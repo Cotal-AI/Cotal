@@ -168,14 +168,37 @@ async function stoppedServiceStaysStopped() {
     assert.ok(existsSync(join(paths.state, "service-stopped-by-you")));
     scheduler.mutations.length = 0;
     await assert.rejects(restartInstalled(paths, home), { native: { code: "RESTART_STOPPED" } });
-    await assert.rejects(restartDesktopService({}, paths, home, {}), { native: { code: "RESTART_STOPPED" } });
-    const lifecycle = await windowsGenerationLifecycle(paths, Date.now() + 5000);
+    const deadline = performance.now() + 5000;
+    const lifecycle = await windowsGenerationLifecycle(paths, () => deadline - performance.now());
     const lines: string[] = [], log = console.log;
     try {
       console.log = (line: string) => { lines.push(line); };
       assert.equal(await lifecycle.poll(5000), false, "update startup must preserve Stop");
     } finally { console.log = log; lifecycle.close(); }
     return { enabled: scheduler.enabled, mutations: [...scheduler.mutations], lines };
+  });
+}
+
+async function desktopRestartsStoppedService() {
+  const home = join(root, "desktop-restart-stopped");
+  const paths = daemonPathsFor(home);
+  const marker = join(paths.state, "service-stopped-by-you");
+  return withTaskScheduler(serviceFixture(paths, home), async scheduler => {
+    scheduler.enabled = false;
+    scheduler.instances = 0;
+    writeSecretFile(marker, "stopped\n");
+    const peers: string[] = [];
+    let close: (() => Promise<void>) | undefined;
+    scheduler.onRun = () => { close = fixtureDaemon(paths, peers); };
+    try {
+      const errorOrResult: unknown = await restartDesktopService({ confirm: true, agents: [] }, paths, home, {}).catch(error => error);
+      return {
+        state: errorOrResult && typeof errorOrResult === "object" && "state" in errorOrResult ? errorOrResult.state : undefined,
+        error: errorOrResult instanceof Error ? errorOrResult.message : undefined,
+        enabled: scheduler.enabled, instances: scheduler.instances, mutations: [...scheduler.mutations],
+        marker: existsSync(marker), ready: peers.includes("status"),
+      };
+    } finally { await close?.(); }
   });
 }
 
@@ -284,8 +307,11 @@ try {
     result => result.waiting && result.restarts === 0);
   await cell("s5-9: cleanup resolves a dead helper's activation without enabling an ambiguous disabled task", () => interruptedActivation(home),
     result => result.custody === "completed" && result.activation === "interrupted" && result.mutations.length === 0);
-  await cell("a completed Stop refuses CLI and desktop Restart without changing the disabled task", stoppedServiceStaysStopped,
+  await cell("a completed Stop refuses CLI Restart and automatic activation without changing the disabled task", stoppedServiceStaysStopped,
     result => !result.enabled && result.mutations.length === 0 && result.lines.some(line => line.includes("you stopped the background service; it was not started")));
+  await cell("confirmed Settings Restart starts a stopped service and clears the stop marker", desktopRestartsStoppedService,
+    result => result.state === "restarted" && result.enabled && result.instances === 1 && result.ready && !result.marker
+      && result.mutations.join(" ") === "/ENABLE /Run");
 } finally {
   Reflect.deleteProperty(globalThis, Symbol.for("cotal.execution.identity"));
   if (oldHome === undefined) delete process.env.COTAL_HOME;

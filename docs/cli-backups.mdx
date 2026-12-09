@@ -190,6 +190,15 @@ process and every recorded watchdog and broker are proven dead, and either every
 started is proven gone or the claim's deadline has passed. Commit intent forbids rollback. The
 receipt names `cotal up`, which resumes the space from its preserved state, and
 `cotal backup restore <directory>`, which tries the restore again, as its next steps.
+For an interrupted restore that an earlier release began, whose commit intent recorded no label cut and
+whose stopped target holds a display label stream, `backup recover` takes one other step. `--dry-run` reads
+the journal and the stream's folder, names the stream, says what `--yes` does on an empty stream that `cotal up` accepts (it refuses, removes nothing and names `cotal up`) and opens nothing. `--yes` opens the stopped target
+privately under the lock, prints the stream name and the rows it holds, and removes that one stream only if it
+is not an empty display label stream that `cotal up` accepts (sealed, or left unsealed and empty by a crash).
+For such a stream it refuses, removes nothing, and the next step is `cotal up`. Its result kind is `backup-label-stream-removed`. It changes no
+other stream, the journal or the previous store, and `cotal up` then creates the stream sealed and empty and
+continues the attempt. In every other state `recover` answers as before.
+When `cotal up` resumes a restore, and when this step opens the stopped target, a record of a maintenance broker start that was interrupted is removed: an empty record older than 30 seconds with no broker log written beside it. The command prints `removed the leftover record of an interrupted start: <path>` on stderr. A younger empty record refuses and stays, and so does an empty record whose time lies in the future. No command removes it while its time is ahead of the computer's clock. After that it is treated like any other empty record.
 `backup cleanup-fallback <full-attempt-id>` selects the fallback recorded for that attempt. It does
 not take `--store-dir`. It requires the matching healthy active restore and
 removes only its unchanged retained old-store identity; it never removes the restored target.
@@ -214,6 +223,8 @@ only copy of what it left out. In that case, `--dry-run` warns with
 `HISTORY_ONLY_IN_PREVIOUS_STORE` and names what it left out, with those accounts in `otherAccounts`, and the cleanup refuses
 `USAGE_INVALID` (exit 1) and deletes nothing unless `--discard-history` is given.
 That refusal names the flag and does not print the command help.
+If the restore cannot rule out additional display label history in the retained store, the review
+names possible display label history and cleanup requires `--discard-history`.
 The age difference alone does not require consent if restore verifies that the newer cut held no
 additional backed-up state.
 Both review full paths and default to Cancel. Scripts need `--yes`; `--dry-run` reads the plan
@@ -266,7 +277,7 @@ history and workflow runs start empty. Its receipt says so with a `HISTORY_NOT_R
 If the restore set aside a store, `previousStore` names it and the receipt says that
 `backup cleanup-fallback` deletes it only with `--discard-history`. A full restore of
 an artifact made before the state it replaced was preserved, such as a backup taken before a later
-`cotal up` and `down --preserve-state`, can omit changes to channel settings, access grants, members,
+`cotal up` and `down --preserve-state`, can omit changes to channel settings, display labels, access grants, members,
 history limits, message history, or workflow runs. When the full artifact includes the workflow
 journal, restore checks the newer cut on an isolated copy. A fresh cut can qualify if its streams
 hold no additional state, its history limits match the backup, and any initial channel-default
@@ -277,9 +288,14 @@ the age difference alone. If the check finds additional state or cannot rule it 
 `NEWER_HISTORY_NOT_RESTORED` and cleanup still requires `--discard-history`.
 When the store a restore replaced also held another account's streams, the receipt says they are not
 restored and names the accounts in `otherAccounts`. That is an `OTHER_ACCOUNTS_NOT_RESTORED` warning,
-or the warning above when the restore also left out history or workflow runs. Deleting the previous
-store requires `--discard-history` in either case. `previousStore` names the store a restore set aside whenever
-that store holds the only copy of something the restore left out, and is null otherwise. A restore
+or the warning above when the restore also left out history or workflow runs. A restore that left out
+display label history, because the previous store's display label stream was written to or could not be inspected, also
+warns with `DISPLAY_LABEL_HISTORY_NOT_RESTORED`, next to `HISTORY_NOT_RESTORED`,
+`NEWER_HISTORY_NOT_RESTORED`, `RUNS_NOT_RESTORED` or `OTHER_ACCOUNTS_NOT_RESTORED` when one of those
+applies, and alone when label history is all it left out. A restore with no label history to leave out
+prints only the warnings it always printed. Deleting the previous
+store requires `--discard-history` in either case. `previousStore` names the store the restore set
+aside, or is null if it retained no store. A restore
 made by an earlier release recorded no other accounts. For it, `status`, the cleanup preview and
 the cleanup read them from the store it set aside while that store is still the one the restore
 recorded, and name only the accounts the restore's auth mode rules out: every account but `$G` after
@@ -292,6 +308,19 @@ store it set aside. A reopened step accepts an answer again. `cotal status` and 
 `backup cleanup-fallback` preview name the same runs. Restore checks for additional state and reads
 the prior run journals on the same isolated copy of the store it sets aside, so such a restore takes
 longer and needs disk space for that copy.
+When a restore retains the previous store, it also checks display label history on an isolated copy,
+which takes time and disk space. If the check cannot inspect that store, the restore usually continues, the
+receipt and cleanup preview say so, and deleting the previous store requires `--discard-history`. They
+keep every other reason the restore left history out, name the store once, and say that it may hold the
+only copy. When the check found the label stream written to and the restore brought no label history
+back, they say that the store has a display label stream that was written to and may hold the only copy of its
+display label history, and a cleanup with `--discard-history` reports `historyDiscarded: true`. Without
+a proof that the labels were there, that cleanup leaves `historyDiscarded` out of the JSON and warns with
+`DISPLAY_LABEL_HISTORY_DISCARDED_UNPROVED`. A previous label stream whose broker reports lost messages cannot be inspected. If the restore
+journal cannot be read, or does not hold the restore after it was activated, the receipt warns with
+`PREVIOUS_DISPLAY_LABEL_HISTORY_UNKNOWN` and leaves `previousStore` out of the JSON instead of
+reporting `null`. A registry restore still says that display label history starts empty. If the receipt
+itself cannot be read, the warning is `DISPLAY_LABEL_RECEIPT_UNAVAILABLE`.
 
 Restore refuses `USAGE_INVALID` (exit 1) before staging if `--store-dir` names a symbolic link or a regular file, or if a regular file blocks the path. The only store path allowed inside `.cotal` is the project's default store. For an alternate store, choose an unused path in an existing writable directory outside `.cotal`. The restore creates the store directory.
 
@@ -364,8 +393,20 @@ identity and reopens the store recorded in the active restore journal. You do no
 Full backups retain tool arguments and results in the EVP payload stream. Restore preserves their
 owner and actor subjects without widening payload read permissions. Registry-only restores recreate
 EVP empty, as they do the other message streams.
-New artifacts use `cotal-space-backup/v3`. Restore also accepts `v2` artifacts without EVP and
-`v1` artifacts without EVP or workflow stores, recreating those omitted streams empty.
+New artifacts use `cotal-space-backup/v4`. Older releases cannot read backups written by this
+release. Restore still accepts `v3`, `v2` without EVP, and `v1` without EVP or workflow stores.
+An interrupted restore from an earlier release is finished by plain `cotal up` on this version and ends with display label history starting empty, which loses nothing because an earlier release could not back up or restore a space that had labels. Cleanup after such a recovery asks for the same consent as after any restore that left nothing else out, because the attempt was begun by an earlier release and its previous store was never inspected for labels. A journal that keeps a previous store only because it may hold display label history is written as journal version 2, so an earlier release refuses it instead of cleaning that store; running an earlier release's binary on a journal this release wrote is not supported.
+While `cotal up` serves the live listener of such a restore, display labels are off for that space: reads, edits and a purge that would clear labels are refused by name and write nothing, and one `cotal down` and `cotal up` makes the labels available read-only. A hosted composition that starts the auth service with its own state directory reads that mark from its state directory, so it never sees a mark that a `cotal up` wrote elsewhere. A hosted box has no `up` adoption.
+When plain `cotal up` adopts the listener that an earlier release's interrupted restore left running, the
+display label store is sealed at the next start of that space, and until then the receipt says "The display
+label store is not sealed yet. It is sealed the next time this space starts." Both cleanup commands and the
+cleanup preview refuse with `LIFECYCLE_BLOCKED` until then, delete nothing, and say to start the space once
+with `cotal up`, stopping it first with `cotal down` if it runs, and then to run the cleanup again.
+Resuming an interrupted restore that
+recorded a seal checks the sealed label stream again in the stopped target before any listener starts,
+and refuses by name if it is missing or not sealed. A restore that was already retired is not checked
+again: if its label stream later disappears from disk, startup does not notice.
+An active restore whose journal records a display label state without its label cut is refused by `cotal up` with `<stream>: restore attempt <attempt> recorded a display label state without its label cut, so its seal cannot be checked; nothing was started`.
 
 Stopped client-managed KV ordered consumers are ephemeral read residue, not backup state. Backup
 ignores only the pinned client's exact stopped shapes: ordinary last-value watchers, a watcher of one
@@ -375,12 +416,43 @@ filter outside its bucket, another inbox, lifetime, or other config is still ref
 
 `full` is the default and indivisible: channel registry, CHAT/EVP/DM/TASK/INBOX/DLV, ACL, MEMBERS, on
 a static-auth or open mesh the workflow run stores (the WFJ step journal, the records store and the
-run admission store), and validated durable checkpoints. `registry` is the sole partial artifact. Presence, derived membership
+run admission store), and validated durable checkpoints. If the display label store exists, a full
+backup snapshots it with the channel registry at the same stopped cut. This preserves retained
+edits, empty purge records and historical attribution, even if the channel was purged after the cut. A
+present empty store is snapshotted too. `registry` is the sole partial artifact. Presence, derived membership
 feed, leases, native ephemeral/history consumers, credentials, keys, tokens, owner secrets, and actor
 ledger files are excluded. The other endpoint stores are nonportable control state: endpoint
 submissions, facts, events, timer requests and fires, work pools, contract artifacts, and the
 auth, session and issued-authority stores. Restore recreates those streams empty with their
 canonical configs before exposing the normal listener, so endpoint sessions do not cross a backup.
+
+A registry backup contains channel settings only; it contains no display label history. This also
+applies when restoring only the registry from a full backup: restore checks the label snapshot in
+isolation and leaves it out of the target. Display label history starts empty after a registry
+restore or a full restore of an artifact with no label snapshot. The restored store is read-only
+until a later release. A restore receipt gives the stopped cut for a label snapshot, including a
+snapshot of an empty store. If the backup did not record the label cut, the receipt says so. For an
+archive or selection that holds no label snapshot, the receipt instead says that label history starts
+empty and that the store is read-only. In JSON, `displayLabels.history` is `snapshot` or `empty`,
+`readOnly` is `true`, and `cut` is `null` when there is no recorded label cut to show.
+Before opening the normal listener, restore seals the stream in the broker. The seal and the
+stream description survive a restart and cleanup of the restore journal. The description records
+one of these three outcomes:
+
+- `Cotal restored display labels; read-only; cut <timestamp>` for a snapshot with a recorded cut.
+- `Cotal restored display labels; read-only; snapshot cut not recorded` for an undated snapshot.
+- `Cotal restored display labels; read-only; history started empty at restore` when no snapshot was restored.
+
+Backup refuses a display label stream whose broker reports lost messages, in a full and in a registry
+selection, because its history cannot be read in full.
+
+In a space that runs without authentication, the receipt adds: "This space runs without authentication: any client can replace the display label store."
+
+A restored label is the value in the restored space, and cannot create a channel or grant access. It is the value at the backup's cut, not necessarily the last value before the outage.
+A channel purge in a restored space refuses when the channel has saved labels, and removes nothing, because the sealed store's rows cannot change. A channel with no saved labels purges as usual.
+When `space delete` cannot read a space's display label stream, it fails with `OPERATION_FAILED` (exit 5) before it deletes anything and says `could not read display label stream <stream>; absence and impact were not inferred`.
+A full backup from before a channel purge can still contain the labels and channel as they were at
+its cut.
 A full backup includes the checkpoint of an open-space DM inbox that is still present after its
 seat disconnects, if the inbox has the standard inactivity threshold or none. A full restore
 recreates the inbox at the checkpoint's replay position with the standard inactivity threshold.
@@ -552,7 +624,7 @@ Authenticated restores validate the complete
 space trust bundle before staging, including nkeys, seed matches, JWTs, signers, and space binding;
 full restores commit to the validated operator, system-account, data-account, and active-signer root
 chain in addition to the static/user authority fingerprint. Because the system account is part of that
-commitment, a [`cotal up --rotate-sys`](cli-startup.mdx#up) makes every full artifact taken before it unrestorable
+commitment, a [`cotal up --rotate-sys`](cli-startup-reference.mdx#up) makes every full artifact taken before it unrestorable
 against this root: take a fresh full backup after each rotation. [`cotal clean all`](cli-shutdown.mdx#clean) removes
 the space trust itself, so it does the same. Such an artifact still restores its registry with
 `--only registry`, and chat and DM history start empty. The composed commitment is revalidated

@@ -144,6 +144,10 @@ export function boundedCells(plan) {
     add(platform, "installer", "daemon-scheduler");
   }
   add("linux", "npm", "agent-stop-consent");
+  if (compareVersions(plan.targetVersion, "0.195.0") >= 0) {
+    add("linux", "npm", "aged-state", null, { sourceVersion: "0.192.0" });
+    cells.at(-1).requiredAssertions.push("aged-scheduler", "aged-history", "aged-native-service", "aged-manager-stability", "aged-connector-generation", "aged-seat");
+  }
   add("linux", "npm", "standalone-stop-consent");
   add("linux", "npm", "foreign-config-recovery");
   add("linux", "npm", "container-manager");
@@ -161,6 +165,15 @@ export function boundedCells(plan) {
     });
     cells.at(-1).requiredAssertions.push("project-trust-migrated");
   }
+  // The refusal is the expected result: the run stays on the foreign-owned runner drive root, the
+  // product refuses it and restores the source. Success is this cell's own rollback assertion.
+  add("win32", "npm", "windows-rollback-0.182.1", null, {
+    sourceVersion: "0.182.1", sourceKind: "npm-exact-source", windowsRollback: true, mayReportSkip: true, requiredAssertions: ["windows-rollback"],
+  });
+  // The same rollback with a refusal the cell makes itself, so it does not depend on the runner image's drive root.
+  add("win32", "npm", "windows-rollback-acl-0.182.1", null, {
+    sourceVersion: "0.182.1", sourceKind: "npm-exact-source", windowsRollback: true, windowsRollbackAcl: true, requiredAssertions: ["windows-rollback"],
+  });
   for (const platform of platforms) add(platform, "npm", "daemon-self");
   for (const platform of ["linux", "darwin"]) add(platform, "installer", "daemon-self");
   {
@@ -295,7 +308,7 @@ export function verifyResults(expected, results, { knownRefusals = [] } = {}) {
   const failures = results.filter(r => !known.has(r.id)).map(r => `${r.id}: unexpected coordinate`);
   const acceptedRefusals = [];
   for (const refusal of knownRefusals) requireValue(expected.some(cell => cell.id === refusal.id && cell.required) && typeof refusal.issue === "string" && /^https:\/\/github\.com\/Cotal-AI\/Cotal\/issues\/[1-9]\d*$/.test(refusal.issue), "invalid known refusal coordinate or public issue");
-  const passed = [], excluded = [];
+  const passed = [], excluded = [], skipped = [];
   for (const cell of expected) {
     const result = byId.get(cell.id);
     if (!cell.required) {
@@ -311,14 +324,20 @@ export function verifyResults(expected, results, { knownRefusals = [] } = {}) {
       else acceptedRefusals.push(refusal);
       continue;
     }
+    if (result?.status === "skipped") {
+      if (cell.mayReportSkip !== true) failures.push(`${cell.id}: this cell cannot be skipped`);
+      else if (typeof result.skipReason !== "string" || !result.skipReason.trim()) failures.push(`${cell.id}: skipped without a reason`);
+      else skipped.push({ id: cell.id, reason: result.skipReason });
+      continue;
+    }
     if (!result || result.status !== "passed") { failures.push(`${cell.id}: missing or non-passing result`); continue; }
     const missing = cell.requiredAssertions.filter(a => result.assertions?.[a] !== true);
     if (missing.length) failures.push(`${cell.id}: missing required assertions: ${missing.join(", ")}`);
     else passed.push(cell.id);
   }
   const requiredCount = expected.filter(c => c.required).length;
-  const acceptance = requiredCount > 0 && failures.length === 0 && passed.length + acceptedRefusals.length === requiredCount;
-  return { acceptance, upgradeAcceptance: acceptance && acceptedRefusals.length === 0, requiredCount, passed, knownRefusals: acceptedRefusals, excluded, failures };
+  const acceptance = requiredCount > 0 && failures.length === 0 && passed.length + acceptedRefusals.length + skipped.length === requiredCount;
+  return { acceptance, upgradeAcceptance: acceptance && acceptedRefusals.length === 0 && skipped.length === 0, requiredCount, passed, knownRefusals: acceptedRefusals, skipped, excluded, failures };
 }
 
 if (isMainEntry(import.meta.url)) {

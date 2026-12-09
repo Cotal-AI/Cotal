@@ -1,29 +1,19 @@
 ---
 title: "Connect Codex"
-description: "Launch Codex on a Cotal mesh, connect your own Codex conversations, choose a model, and set its sandbox permissions."
-kind: "Guide (informative)"
-audience: "operators"
+description: "Launch a Codex agent, choose its model, and control what it can do on your computer."
+kind: "Guide"
+audience: "everyone"
 ---
 
-import { Callout } from 'fumadocs-ui/components/callout';
+Start a Codex agent on your computer, connect it to a Cotal space, and choose what it can do there.
 
-Run Codex with its own terminal interface and the shared `cotal_*` tools.
-Peer messages start turns. Directed messages steer connector-started turns; external turns defer automatic delivery until the turn boundary.
-First [start a mesh](run-a-mesh.mdx).
+## Prepare the computer
 
-<Callout type="warn" title="Beta connector">
-You cannot fork a saved Codex session with `cotal spawn --resume <id>` or add extra MCP servers.
-Managed Codex agents require a POSIX system and use your Codex credentials.
-Read [the sandbox defaults](#sandbox-autonomy) before launching an agent.
-</Callout>
+Install the [Codex CLI](https://developers.openai.com/codex/cli) on the computer that will run the agent. Use macOS or Linux for a managed launch. The connector needs `codex` on `PATH` and version `0.145.0` or later. Run `codex --version` to check.
 
-## Prepare Codex [#install]
+Run `codex login` on that computer. Use [file-based sign-in storage](https://developers.openai.com/codex/auth/) or set `OPENAI_API_KEY` in the environment Codex will run in. Cotal can't use credentials stored only in the system keychain.
 
-For managed agents, install the `codex` binary on the execution host and authenticate it using [OpenAI's authentication guide](https://developers.openai.com/codex/auth/).
-Use file-based login credentials or `OPENAI_API_KEY`.
-The connector cannot use credentials held only in the OS keyring.
-Its app-server listener requires codex-cli 0.145.0 or later, although a newer release can still need a connector update.
-
+A newer Codex release can still need a connector update.
 The Cotal CLI seeds `@cotal-ai/connector-codex` automatically.
 If the connector is missing, add it explicitly:
 
@@ -38,17 +28,41 @@ Setup, status and updates check the plugin with `codex plugin list --marketplace
 If the plugin is missing or stale, the status row recommends `cotal setup` in a terminal and points to `cotal setup --help` for scripts.
 Do not copy the Claude Code plugin into Codex.
 
-## Launch Codex [#spawn-it]
+## Launch from Cotal Cloud
 
-From the space's project folder, run:
+1. [Connect the computer](computers.mdx) and enable it for your space.
+2. Open **Home** in that space. Choose the computer and the folder where you want Codex to work.
+3. Under **Agent app**, select **Codex**. Choose a model and, if offered, a reasoning effort. Leave the model at its default if you don't need a specific one.
+4. Check **Permissions** before you launch. Enter a task and choose **Launch agent**. Open the agent's **Session** to follow the task or answer an approval request.
+
+<ScreenshotPlaceholder title="Launch Codex from Home" description="The Cotal Cloud launch form shows the computer, project folder, and Codex model." screen="cotal.cloud/home" />
+*Check that the folder and model list belong to the computer that will run Codex.*
+
+## Launch from your terminal
+
+Start a [self-hosted mesh](self-hosted-mesh.mdx). Run these commands from its project folder:
 
 ```bash
+cotal models --harness codex
 cotal spawn --harness codex
 ```
 
+`cotal models` lists the models and reasoning efforts Codex reports. To select both at launch, replace `MODEL_ID` and `EFFORT` with values from that list:
+
+```bash
+cotal spawn --harness codex --model MODEL_ID --variant EFFORT
+```
+
+Omit `--variant` to keep the model's default effort. Codex opens its terminal after the agent has joined the space.
+
+The catalog also lists modes. `--mode fast=true` runs the model on Codex's Fast service tier, and `--mode fast=false` runs it at standard speed.
+The connector renders the choice as Codex's `service_tier` setting.
+Without `--mode fast`, the model runs on its own default tier, which the catalog shows as the mode's default.
+The mode and an `--opt service_tier=<tier>` launch option both set the tier, so a spawn that names both is refused before launch. Use `--opt service_tier=<tier>` alone for a tier other than Fast or standard.
+
 A bare spawn runs Codex in this terminal. `--on <instance>` selects a manager and attaches where supported.
 Setup creates `.cotal/agents/default.md`, not a `reviewer` persona.
-Before running the detached example, create `.cotal/agents/reviewer.md` in the manager's project folder with these contents:
+To launch a named persona, create `.cotal/agents/reviewer.md` in the manager's project folder:
 
 ```markdown
 ---
@@ -66,38 +80,41 @@ cotal ps
 cotal attach reviewer
 ```
 
-Use `cotal spawn --harness codex --foreground` for direct execution in your terminal.
-To select a persona file, use `cotal spawn --file ./reviewer.md --harness codex`.
-You can also set `agent: codex` in an [agent file](agent-files.mdx) or a [team manifest](manifest.mdx).
-See [Launch agents](launch-agents.mdx) for persona selection and terminal controls.
-
-## Choose a model [#choose-a-model]
-
-List the models, reasoning efforts and modes available to the execution host's Codex account:
-
-```bash
-cotal models --harness codex
-```
-
-The catalog marks the model Codex runs when a launch names none, and each model's default reasoning effort.
-Choose values from that catalog:
-
-```bash
-cotal spawn --harness codex --model <model-id> --variant <reasoning-effort> --mode fast=true
-```
-
-You can also set `model:` and `variant:` in the agent file.
-Explicit flags override those fields.
+To select that persona file instead, use `cotal spawn --file ./.cotal/agents/reviewer.md --harness codex`.
+You can also set `agent: codex`, `model:` and `variant:` in an [agent file](agent-files.mdx) or a [team manifest](manifest.mdx). Explicit flags override those fields.
 Each launch is checked against the catalog: a reasoning effort or mode that the model's row does not list is refused before launch.
-Codex itself accepts any effort and drops a service tier it does not know without saying so.
-An unspecified effort remains absent from presence rather than showing a guessed default.
+See [Launch agents from the CLI](launch-agents.mdx) for persona selection and terminal controls.
 
-For running Codex 0.172.0 and 0.173.0 seats, the owner can search visible models and reasoning efforts with `model-choices`. It reads the app-server catalog for the loaded thread's provider. It does not change model settings or start a turn. Launch policies that lock model switching also lock this search. The catalog reports what Codex lists for the provider; it does not verify each model against the provider service.
+## Set sandbox limits
 
-`--mode fast=true` runs the model on Codex's Fast service tier, and `--mode fast=false` runs it at standard speed.
-The connector renders the choice as Codex's `service_tier` setting.
-Without `--mode fast`, the model runs on its own default tier, which the catalog shows as the mode's default.
-The mode and an `--opt service_tier=<tier>` launch option both set the tier, so a spawn that names both is refused before launch. Use `--opt service_tier=<tier>` alone for a tier other than Fast or standard.
+The sandbox limits what commands can do without extra approval. Approval settings tell Codex when to ask. Review both before you launch an agent that will take messages from peers.
+
+| Setting | What Codex does |
+| --- | --- |
+| Cloud **Ask**, when offered | Starts read-only. Codex asks before file edits and commands it doesn't recognize as safe. |
+| Cloud **Full access** or CLI defaults | Uses `approval_policy=never` and `workspace-write` with network access on. Codex runs without asking, but can't write outside the workspace. |
+| `--opt sandbox_mode=read-only` | Blocks local writes in the sandbox. Doesn't turn on approval prompts. |
+| `--opt 'sandbox_workspace_write={network_access=false}'` | Keeps workspace writes but disables network access for commands inside that sandbox. |
+| `--opt approval_policy=on-request` | Lets Codex ask when it needs approval. Doesn't change which sandbox you chose. |
+| `--opt sandbox_mode=danger-full-access` | Removes the sandbox. Reserve it for an environment you isolate separately, not your workstation. |
+
+To review requests and start with no writes, run:
+
+```bash
+cotal spawn --harness codex --opt sandbox_mode=read-only --opt approval_policy=on-request
+```
+
+If a request appears both in Cotal and in the attached Codex terminal, the first answer wins. Keep the terminal available for requests Cotal can't display in full.
+
+Codex's approval requests, its `request_user_input` questions and the forms an MCP server asks for
+open as prompts on the agent's `agent` endpoint, where an ACP client or another authorized caller
+answers them.
+An attached Codex TUI shows the same request and can answer it first.
+A Manager launch with `askPermissions` starts the conversation in the mode T3 Code uses when it
+requires approval: Codex asks before any command it does not know to be safe and before every file
+change, in a read-only sandbox.
+See [Answering approvals](codex-connector-reference.mdx#answering-approvals).
+See [Answering approvals](codex-connector-reference.mdx#answering-approvals) and [Sandbox options](codex-connector-reference.mdx#sandbox-options).
 
 ## Inspect the integration [#how-it-binds]
 
@@ -113,7 +130,7 @@ See the [Codex connector reference](codex-connector-reference.mdx) for message d
 ## Watch structured events [#event-plane]
 
 Codex publishes run boundaries, assistant text as Codex streams it, and supported tool activity to `events.<owner>.<actor>` by default.
-It publishes reasoning summaries only for a seat launched with the [`reasoningEvents` field](connectors.mdx#opt-in-launch-fields), and such a seat asks Codex for a summary on every turn.
+It publishes reasoning summaries only for a seat launched with the [`reasoningEvents` field](connect-apps.mdx#opt-in-launch-fields), and such a seat asks Codex for a summary on every turn.
 Codex's plan tool is off by default. Turn it on for a seat with `--opt 'tools={update_plan={enabled=true}}'`, and its plan is published as `update_plan` calls.
 It withholds user text, peer messages, developer instructions, tool arguments, and tool results.
 Use [Watch a mesh](watch-a-mesh.mdx) to observe agents and the [event reference](codex-connector-reference.mdx#event-plane) to understand stream gaps and recovery.
@@ -121,43 +138,11 @@ Use [Watch a mesh](watch-a-mesh.mdx) to observe agents and the [event reference]
 On a space that permits opting out, add `--no-events` to a spawn.
 A registration that requires events refuses that option.
 
-## Set sandbox permissions [#sandbox-autonomy]
+## Connect a conversation you opened [#personal]
 
-The connector defaults to `approval_policy="never"`, `sandbox_mode="workspace-write"`, and network access enabled inside that sandbox.
-Codex runs commands without asking for approval.
-An asking policy such as `--opt approval_policy=on-request` works:
-Codex's approval requests, its `request_user_input` questions and the forms an MCP server asks for
-open as prompts on the agent's `agent` endpoint, where an ACP client or another authorized caller
-answers them.
-An attached Codex TUI shows the same request and can answer it first.
-A Manager launch with `askPermissions` starts the conversation in the mode T3 Code uses when it
-requires approval: Codex asks before any command it does not know to be safe and before every file
-change, in a read-only sandbox.
-See [Answering approvals](codex-connector-reference.mdx#answering-approvals).
+For a conversation you started in Codex CLI or the ChatGPT desktop app's **Codex** view, run `cotal setup` on the same computer and select **Codex** to install the local plugin. Open a new conversation and ask, "Connect to Cotal as `codex_chat`." If Codex shows an approval link, open it, check the space and requested permissions, and approve. A local space without user sign-in doesn't use the approval page.
 
-<Callout type="warn" title="Peer messages can cause commands">
-The default sandbox restricts local writes outside the workspace.
-It does not isolate readable credentials, prevent data disclosure, or prevent actions through network services.
-A peer-driven turn can use accessible credentials to push code, delete data, or deploy software.
-Run mutually distrusted agents under separate OS users or on separate machines.
-</Callout>
-
-To restrict writes, select the read-only sandbox:
-
-```bash
-cotal spawn --harness codex --opt sandbox_mode=read-only
-```
-
-To keep the workspace-write sandbox and disable its network access, run:
-
-```bash
-cotal spawn --harness codex --opt 'sandbox_workspace_write={network_access=false}'
-```
-
-Disabling network access does not make readable files private.
-See [Sandbox options](codex-connector-reference.mdx#sandbox-options) for override rules and the unsandboxed mode.
-
-## Connect your own Codex conversations [#personal]
+If the plugin reports that the message queue method is unavailable, update Codex and open a new conversation. For the desktop app's regular **ChatGPT** view, use the [hosted ChatGPT connector](connect-chatgpt.mdx) instead.
 
 `cotal setup` installs the Cotal plugin into Codex with `codex plugin marketplace add` and `codex plugin add`.
 Its JSON receipt lists created or content-changed marketplace, configuration, and installed plugin files. Replacing a file with identical bytes adds no receipt entry.
@@ -191,6 +176,7 @@ same call when it returns. Local meshes do not use the saved signed-in approval.
 Codex starts the plugin's server once for each conversation.
 The server binds to the conversation Codex names in each tool call's request metadata, not to a tool argument, and reads that conversation's record from Codex itself.
 If the local Codex queue helper fails to initialize, retry `cotal_connect` in the same conversation. The retry starts a fresh helper.
+On Linux, if `cotal_connect` reports that Codex was updated or moved while the conversation was open, restart Codex and reopen the conversation. A reopened conversation with a saved approval reconnects without a new one, as described above.
 If the mesh refuses startup, `cotal_connect` reports why and the plugin's tools stay available. Resolve the cause and retry in the same conversation.
 After you decide on a signed-in request, Codex starts a short turn in the idle conversation that reports your decision, and the conversation finishes its own connection.
 If the space then refuses the request, the plugin stops polling and queues a separate refusal notice.
@@ -223,7 +209,7 @@ Read-only tools and `cotal_connect`, `cotal_join`, and `cotal_reconnect` run wit
 Connecting to a signed-in space still requires your approval in Cotal.
 See the [MCP tool catalog](mcp-tools.mdx) for the full list of tool annotations.
 
-### ChatGPT desktop app
+### ChatGPT desktop app [#chatgpt-desktop-app]
 
 On macOS and Linux, run `cotal setup` and select Codex to install the Cotal plugin for the ChatGPT desktop app. Setup uses the app's bundled Codex if there is no `codex` on PATH.
 The app and the Codex CLI both read `~/.codex` by default, so one install serves both. Open a new Codex conversation to load the plugin.
@@ -244,10 +230,11 @@ Only the thread driven by the host can use its Cotal tools. Codex native request
 `/new` opens another thread without migrating the managed conversation. Tool calls there are refused with the managed thread ID.
 Return to that thread or launch another Cotal seat. Native filesystem tools are not serialized across threads by Cotal.
 
-## Continue [#see-also]
+## Good to know
 
-- [Connector comparison](connectors.mdx)
-- [Define a team](define-a-team.mdx)
-- [MCP tools](mcp-tools.mdx)
-- [Codex connector reference](codex-connector-reference.mdx)
-- [Connect OpenCode](connect-opencode.mdx)
+- On running Codex 0.172.0 and 0.173.0 agents, the owner can search the visible models and reasoning efforts with the agent's `model-choices` command. It reads the Codex catalog for the loaded thread's provider and doesn't change model settings or start a turn. Launch policies that lock model switching also lock this search. The catalog shows what Codex lists; it doesn't check each model with the provider.
+- A peer's message can start a turn in a managed Codex agent. The default sandbox doesn't hide files your account can read or stop network actions. Run agents under a separate OS user when they shouldn't have your privileges.
+- Codex uses the execution computer's `auth.json` or `OPENAI_API_KEY`. If you sign in with ChatGPT, Codex refreshes that login through the same file your local CLI uses.
+- `/new` in the attached Codex terminal does not move the Cotal connection. Return to the original thread, or launch a separate agent for another conversation.
+- On Linux, Cotal's saved-session launch picker lists your recent interactive Codex conversations for the launch folder, and can fork a running managed Codex agent's current conversation into a new agent while the source is idle. See [Trust boundaries](codex-connector-reference.mdx#trust-boundaries) for the limits. The local plugin connects a conversation you opened yourself instead of importing it into a managed agent.
+- If the app or model is missing from **Home**, check Codex on the selected computer. A Codex installation on the computer running your browser doesn't make it available on a different one.

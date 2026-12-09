@@ -5,6 +5,7 @@ import { execFileSync } from "node:child_process";
 import { z } from "zod";
 import { peerLabel, assertLifecycleToken, isPermissionDenied, renderLifecycleBlocked, LANG_PROBLEM_DETAIL_KIND, parseDuration, type ControlReply, type InlinePersona, type PersonaEndpoint } from "@cotal-ai/core";
 import type { AgentConfig } from "./config.js";
+import { DELEGATION_GUIDANCE } from "./delegation.js";
 import { submitFeedback, type FeedbackInput } from "./feedback.js";
 import { ok, err, type CotalToolSpecDecl, type ToolResult } from "./tool-specs-shared.js";
 
@@ -115,7 +116,7 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
       title: "Cotal: spawn a new teammate",
       description:
         "Start another agent on the mesh to do a job. It runs as its own process: it shows up on the roster, the user can watch it work, and any agent can message it. " +
-        "A subagent that your own harness starts, such as Claude Code's Task tool, runs inside your session, where nobody else can see or reach it. Prefer cotal_spawn. Use a subagent only for a self-contained job nobody else needs to follow, where it keeps the work contained and can be more efficient, depending on the harness. " +
+        "A subagent that your own harness starts, such as Claude Code's Task tool, runs inside your session, where nobody else can see or reach it. " + DELEGATION_GUIDANCE + " " +
         "Usually you write the new agent's persona here: pass persona, whose prompt says who it is, and a name. The top-level prompt is the first message it works on, so say there what to do. If others could use its work, put it on the task's channel with join and say in the prompt where the brief is. " +
         "To start a saved persona instead, pass its name and no persona; cotal_personas lists them. Pass persona.save: true, or use cotal_persona, only for a persona worth reusing. " +
         'Example: `{name: "reviewer", join: ["review.login-page"], persona: {prompt: "You review the login page change and report each finding with its file and line.", allowSubscribe: ["review.login-page"], allowPublish: ["review.login-page"]}, prompt: "Read the brief on #review.login-page, post your findings there, then despawn yourself."}` ' +

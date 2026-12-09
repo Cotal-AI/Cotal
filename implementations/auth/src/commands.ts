@@ -28,7 +28,7 @@ import {
   normalizeIdpUrl,
 } from "./login.js";
 import { refreshServiceSessions } from "./service-sessions.js";
-import { conversationLogoutWarnings, previousAccountConversationsNotice, signOutIdpSession } from "./logout.js";
+import { conversationLogoutWarnings, previousAccountConversationsNotice, retryConversationCleanup, signOutIdpSession } from "./logout.js";
 import { inspectHandleFile } from "./handle-inspect.js";
 import { inspectHandleFileOnline } from "./handle-verification.js";
 import { checkedEviction } from "./barrier-evict.js";
@@ -99,6 +99,7 @@ async function retireInteractiveActorLifecycle(
   try {
     response = await fetch(`${service.url}${INTERACTIVE_RETIRE_PATH}`, {
       method: "POST",
+      redirect: "manual",
       headers: {
         "content-type": "application/json",
         authorization: `Bearer ${service.cap}`,
@@ -113,6 +114,8 @@ async function retireInteractiveActorLifecycle(
       throw notRun("DEPENDENCY_UNAVAILABLE", `the auth service at ${service.url} refused the connection`, "restart the stack with `cotal up`, then retry");
     throw mayHaveRun(`its lifecycle retirement request failed (${error instanceof Error ? error.message : String(error)})`);
   }
+  if (response.status >= 300 && response.status < 400)
+    throw mayHaveRun(`the auth service's lifecycle retirement endpoint answered ${response.status} with redirect Location ${JSON.stringify(response.headers.get("location") ?? "")} - redirects are refused`);
   const body = await readAuthResponseJson(response, `the auth service's lifecycle retirement endpoint at ${service.url}${INTERACTIVE_RETIRE_PATH}`)
     .catch((error: unknown) => { throw mayHaveRun(error instanceof Error ? error.message : String(error)); }) as { error?: string; outcome?: unknown; retired?: unknown; lifecycleUid?: unknown; alreadyRetired?: unknown };
   if (!response.ok) {
@@ -282,6 +285,7 @@ async function runLogin(args: ParsedArgs): Promise<void> {
       throw error;
     });
     const skippedServices: string[] = [];
+    await retryConversationCleanup(homeCotalDir(), idp, session);
     const refreshedServices = refreshServiceSessions(homeCotalDir(), idp, session, skippedServices);
     const provider = resolveAuthProvider();
     let credentialsKept: ReturnType<typeof removeCatalogAccount>["credentialsKept"] = [];
@@ -363,18 +367,20 @@ export function renderLogoutResult(
     writeResult(presentation, { command: "logout", target: { idp }, result, noOp: !result.disconnectedSpaces?.length && !result.skippedServices?.length }, () => ({ sections: [{ title: "No cached sign-in", blocks: [{ kind: "fields", rows: [["Provider", idp], ...(result.disconnectedSpaces?.length ? [["Spaces disconnected", result.disconnectedSpaces.join(", ")] as [string, string]] : [])] }, { kind: "lines", lines: [{ text: "No local session was found. Other server sessions were not checked or revoked.", tone: "hint" }] }] }, ...(result.skippedServices?.length ? [{ title: "Manager services skipped", blocks: [{ kind: "lines" as const, lines: [...result.skippedServices] }] }] : [])] }));
     return;
   }
+  const { localLoginCleared } = result;
+  const title = localLoginCleared ? (local ? "Signed out on this computer" : "Signed out") : "Newer sign-in kept";
   const conversationWarnings = conversationLogoutWarnings(result);
   writeResult(presentation, { command: "logout", target: { idp }, result }, (data) => ({ sections: [
-    { title: local ? "Signed out on this computer" : "Signed out", blocks: [{ kind: "fields", rows: [
+    { title, blocks: [{ kind: "fields", rows: [
       ["Provider", idp],
-      ["Provider session", local ? { text: "not contacted; it stays valid until it expires or is revoked at the provider", tone: "waiting" } : { text: "revoked", tone: "ok" }],
-      ["Local login", "cleared"],
+      ["Provider session", local ? { text: "not contacted; it stays valid until it expires or is revoked at the provider", tone: "waiting" } : { text: localLoginCleared ? "revoked" : "previous session revoked", tone: "ok" }],
+      ["Local login", localLoginCleared ? "cleared" : "kept"],
       ...(data.disconnectedSpaces?.length ? [["Spaces disconnected", data.disconnectedSpaces.join(", ")] as [string, string]] : []),
-      ["Discovered spaces removed", String(data.removedRegistrations.length)],
-    ] }, { kind: "lines", lines: [{ text: "Sign in again to use this computer from your spaces.", tone: "hint" }] }] },
+      ["Spaces removed from this computer", String(data.removedRegistrations.length)],
+    ] }, ...(localLoginCleared ? [{ kind: "lines" as const, lines: [{ text: "Sign in again to use this computer from your spaces.", tone: "hint" as const }] }] : [])] },
     ...(data.skippedServices.length ? [{ title: "Manager services skipped", blocks: [{ kind: "lines" as const, lines: data.skippedServices }] }] : []),
     ...(conversationWarnings.length ? [{ title: "Conversation retirements not confirmed", blocks: [{ kind: "lines" as const, lines: conversationWarnings }] }] : []),
-    { title: "Next", blocks: [{ kind: "commands", items: [{ command: "cotal login", description: "Sign in deliberately when needed" }] }] },
+    ...(localLoginCleared ? [{ title: "Next", blocks: [{ kind: "commands" as const, items: [{ command: "cotal login", description: "Sign in deliberately when needed" }] }] }] : []),
   ] }));
 }
 
@@ -469,7 +475,7 @@ async function resolveGrantOwner(
 
 /** The two explicit shapes of a grant in either spelling, printed by its usage refusal. */
 const grantForms = (command: "auth" | "actor"): string =>
-  `cotal ${command} grant <actor> --sub <IdP subject> --full   (all channels, scope spawn,run,role:default; a named flag still overrides its field), or cotal ${command} grant <actor> --sub <IdP subject> --scope a,b --allow-subscribe a,b --allow-publish a,b   ('' = none, e.g. --scope '' --allow-subscribe general --allow-publish ''). [--role r] [--label l]`;
+  `cotal ${command} grant <actor> --sub <IdP subject> --full   (all channels, scope spawn,run,tags,role:default; a named flag still overrides its field), or cotal ${command} grant <actor> --sub <IdP subject> --scope a,b --allow-subscribe a,b --allow-publish a,b   ('' = none, e.g. --scope '' --allow-subscribe general --allow-publish ''). [--role r] [--label l]`;
 
 /** The grant verbs of each spelling. */
 const grantUsage = (command: "auth" | "actor"): string =>
@@ -644,7 +650,7 @@ async function runActor(args: ParsedArgs, target: AuthTarget, command: "auth" | 
       const grantRow = {
         owner,
         actor,
-        scope: csv(values.scope, ["spawn", "run", "role:default"]),
+        scope: csv(values.scope, ["spawn", "run", "tags", "role:default"]),
         allowSubscribe: csv(values["allow-subscribe"], [">"]),
         allowPublish: csv(values["allow-publish"], [">"]),
         ...(values.role ? { role: values.role } : {}),
@@ -775,8 +781,8 @@ const authCommands: Command[] = [
       { name: "space", type: "string", value: "<s>", description: "space whose ledger to manage (default: the resolved mesh, as for auth grants)" },
       { name: "sub", type: "string", value: "<subject>", description: "the IdP subject (shown by `cotal login`) the actor belongs to; with list, only that subject's rows" },
       { name: "owner", type: "string", value: "<u_…>", description: "the derived owner token (alternative to --sub)" },
-      { name: "full", type: "boolean", description: "grant: the full row - every ACL flag left off takes its wide default (all channels; scope spawn,run,role:default). Without it, grant needs --scope, --allow-subscribe and --allow-publish" },
-      { name: "scope", type: "string", value: "<a,b>", description: "capability scope for the bearer, from admin, run, spawn, supervise and role:<r> (with --full: default spawn,run,role:default; '' = none; spawn = may run agents, role:<r> = may delegate role r)" },
+      { name: "full", type: "boolean", description: "grant: the full row - every ACL flag left off takes its wide default (all channels; scope spawn,run,tags,role:default). Without it, grant needs --scope, --allow-subscribe and --allow-publish" },
+      { name: "scope", type: "string", value: "<a,b>", description: "capability scope for the bearer, from admin, artifacts, run, spawn, supervise, tags and role:<r> (with --full: default spawn,run,tags,role:default; '' = none; spawn = may run agents, role:<r> = may delegate role r)" },
       { name: "allow-subscribe", type: "string", value: "<a,b>", description: "channel read ACL (with --full: default > = all channels) - the user's envelope: their agents can never read beyond it" },
       { name: "allow-publish", type: "string", value: "<a,b>", description: "channel post ACL (with --full: default > = all channels) - also the envelope for their agents' posting" },
       { name: "role", type: "string", value: "<r>", description: "role (scopes the task-queue consumer)" },
@@ -936,7 +942,7 @@ function validateGrantUsage(command: "auth" | "actor", mode: string | undefined,
   const values = flags as { owner?: string; sub?: string; role?: string; parent?: string; scope?: string; full?: boolean; "allow-subscribe"?: string; "allow-publish"?: string };
   const problems: string[] = [];
   const omitted = mode === "grant" && !values.full ? (["scope", "allow-subscribe", "allow-publish"] as const).filter((flag) => values[flag] === undefined) : [];
-  if (omitted.length) problems.push(`with ${omitted.map((flag) => `--${flag}`).join(", ")} left off: an omitted flag would be the WIDE default (scope spawn,run,role:default, read '>', post '>')`);
+  if (omitted.length) problems.push(`with ${omitted.map((flag) => `--${flag}`).join(", ")} left off: an omitted flag would be the WIDE default (scope spawn,run,tags,role:default, read '>', post '>')`);
   if (values.owner === undefined && values.sub === undefined) problems.push("with no --sub <IdP subject> (shown by `cotal login`) or --owner <u_…> to say whose actor it is");
   else if (values.owner !== undefined && values.sub !== undefined) problems.push("with both --sub and --owner: choose one explicit authority target");
   else if (values.owner === "" || values.sub === "") problems.push("with an empty --sub or --owner");
@@ -970,7 +976,7 @@ function validateGrantUsage(command: "auth" | "actor", mode: string | undefined,
 
 /** The ledger capabilities a grant's `--scope` may name, besides `role:<role>`: what the auth
  *  service, the manager and the views check a row's scope for. */
-const GRANT_CAPABILITIES = ["admin", "artifacts", "run", "spawn", "supervise"] as const;
+const GRANT_CAPABILITIES = ["admin", "artifacts", "run", "spawn", "supervise", "tags"] as const;
 
 function isGrantCapability(scope: string): boolean {
   if ((GRANT_CAPABILITIES as readonly string[]).includes(scope)) return true;

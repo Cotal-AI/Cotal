@@ -61,7 +61,7 @@ export interface ApprovalAuthority {
   /** `slow` retirements each answer after 35 s, past the client's own request deadline. */
   readonly retirement: { driverRan: boolean; slow: number; served: number };
   /** Temporarily stop advertising resume or answering retirement for a live test. */
-  readonly availability: { resume: boolean; retirement: boolean; humanSession: boolean; withheldSpace?: string; unavailableSpace?: string; resumeReply?: { status: 429 | 503; retryAfter?: string } };
+  readonly availability: { resume: boolean; retirement: boolean; retirementFailures?: number; humanSession: boolean; withheldSpace?: string; unavailableSpace?: string; resumeReply?: { status: 429 | 503; retryAfter?: string } };
   /** Serve a mesh's discovery and identities, and record it in the workspace as a signed-in mesh.
    *  `exchange` is the auth service's public exchange URL; `local` issues into a real ledger. */
   addMesh(mesh: {
@@ -232,7 +232,10 @@ export async function startApprovalAuthority(o: { home: string; human: string; r
       if (req.method === "DELETE" && route[2]) {
         counts.retirementAttempts++;
         if (!availability.humanSession) return send(401, { error: "session revoked" });
-        if (!availability.retirement) return send(503, { error: "retirement unavailable" });
+        if (!availability.retirement) {
+          if (availability.retirementFailures !== undefined && --availability.retirementFailures <= 0) availability.retirement = true;
+          return send(503, { error: "retirement unavailable" });
+        }
         const row = [...requests.values()].find((r) => r.space === at && r.actor === route[2] && url.searchParams.get("lifecycleUid") === r.lifecycleUid);
         if (!row) return send(404, { error: "unknown lifecycle" });
         if (mesh.local) counts.deletes++; else counts.foreignDeletes++;

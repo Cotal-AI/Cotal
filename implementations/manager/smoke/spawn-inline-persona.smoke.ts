@@ -780,12 +780,14 @@ try {
   {
     // The ledger is the bound on a user-auth mesh, and it runs inside the grant: the real provider,
     // with the spawner's row reading review only and the record asking for general.
-    const { ensureCalloutAuth, findActorUnified, grantActor } = await import("@cotal-ai/auth");
+    const { ensureCalloutAuth, findActorUnified, grantActor, saveServiceKeys } = await import("@cotal-ai/auth");
     const root = join(scratch, "user");
     mkdirSync(join(root, ".cotal", "agents"), { recursive: true });
-    const U = managerAt(root, {});
+    const U = managerAt(root, { auth: true });
     (U.mgr as unknown as { userMode: boolean }).userMode = true;
-    await ensureCalloutAuth(workspaceSecretStore(root), { space, operatorSeed: auth.operator.seed, accountPub: auth.account.pub });
+    const secrets = workspaceSecretStore(root);
+    await ensureCalloutAuth(secrets, { space, operatorSeed: auth.operator.seed, accountPub: auth.account.pub });
+    await saveServiceKeys(secrets, space, { dataAccount: { pub: auth.account.pub, signingSeed: auth.account.signingSeed } });
     const owner = "u_smokeownersmokeownersmokeo";
     const ledger = userAuthStateDir(root, space);
     grantActor(ledger, { owner, actor: "parent", scope: ["spawn"], allowSubscribe: ["review"], allowPublish: [], label: "smoke spawner" });

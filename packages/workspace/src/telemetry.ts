@@ -138,6 +138,19 @@ export function telemetryLevelFromEnv(env: NodeJS.ProcessEnv): { level: Telemetr
   return { level: named, source: "COTAL_TELEMETRY" };
 }
 
+/** Record an environment opt-out in the settings file, for a background service this process
+ *  installs or repairs. The service starts with its own unit's environment, not this process's, so
+ *  the file is the setting it reads. Only `off` is recorded, and a recorded `off` is never switched
+ *  back on. Returns whether the file changed. */
+export function recordEnvironmentOptOut(env: NodeJS.ProcessEnv): boolean {
+  if (telemetryLevelFromEnv(env)?.level !== "off") return false;
+  return withLockedSettings((current) => {
+    if (current?.level === "off") return false;
+    write({ ...(current ?? freshSettings()), level: "off" });
+    return true;
+  });
+}
+
 /** The level in force and where it comes from, with the settings file that holds the install id
  *  and whether this read created that file. The file is neither read nor created when the
  *  environment forces `off`, so a machine that opts out by environment keeps no install id.

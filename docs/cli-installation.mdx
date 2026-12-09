@@ -111,7 +111,7 @@ the space's `harness` preference, runs the application's setup actions, and reco
 skills. When you have no `harness` preference of your own, setup also records the application as
 yours, so a space you prepare later with `space create` uses it. A value you already set stays.
 A preferences folder another account could write is refused with `PERMISSION_DENIED`, exit 2, before
-anything is written (see [Preferences](config.mdx#preferences)).
+anything is written (see [Preferences](config-reference.mdx#preferences)).
 If application, client or runtime preparation is incomplete, the next step explains what to repair.
 When it asks you to repeat setup, run the original command from the same folder so relative paths still work.
 After successful preparation, the result names the next command: `cotal up` in the project for a local space, or
@@ -183,7 +183,7 @@ out.
 
 When T3 Code or Zed is on this computer, setup installs `@cotal-ai/acp` as `cotal ext add` does, at
 this cotal's version, and adds the space to each client it finds (see
-[Use an ACP client](acp-clients.mdx#add-to-a-client)). A client settings file setup cannot change
+[Use an ACP client](connect-more-apps.mdx)). A client settings file setup cannot change
 leaves the rest saved and the result `partial`. `cotal update` points those entries at the Cotal it
 installed, and `cotal status` shows one whose command is gone.
 
@@ -212,12 +212,23 @@ schedule. If no daemon answers, it names `cotal daemon install` and `cotal daemo
 If a daemon answers at the socket but does not own the lock for this Cotal home, the command
 reports the saved preference and says the schedule could not be checked. It sends no request to
 that daemon.
-An answering daemon without an active automatic schedule is reported separately, including one
-paused by an unreadable update-attempt record with no next attempt. The preference stays saved;
+An answering daemon without an active automatic schedule is reported separately. The preference stays saved;
 the command installs and starts nothing.
+The scheduler preserves a damaged attempt record in `update-attempt.json.corrupt.<id>` and schedules a retry.
 After a failed installation, automatic updates wait before trying again. After two failures
 for the same release, automatic installation waits for a newer release or a manual update.
 `cotal update --auto` and `cotal daemon status` show why there is no scheduled attempt.
+Every manual and automatic update also records how long it took in `update-attempt.json`, under
+`lastAttemptTiming`. The record holds only numbers: when the update started, its total time, its exit
+code, and the milliseconds spent in each of fifteen steps: `latest`, `archives`, `closure`, the staging
+steps `stage-install`, `stage-verify`, `stage-retain`, `stage-preinstall` and `stage-manager`,
+`replacement-prep`, `snapshot`, `install`, `reconcile`, `activation`, `cleanup` and `rollback`. A step the
+update did not reach is 0. It is written after the update saves its own result, on success and on failure, and
+a failure to write it never fails the update.
+The record also holds `partsMs`, the milliseconds spent in named pieces of two steps: `archives-view` and `archives-cache` inside
+`archives` (the target release's check; the check of the release being left is not timed), and `reconcile-seed`, `reconcile-verify`, `reconcile-refresh` and `reconcile-replay` inside `reconcile`. A piece can lie
+inside another, so they are not summed. `reconcile-verify` runs inside `reconcile-seed`. `reconcile-replay` is the operator extension update on every platform: on Windows it runs before the connector refresh, and elsewhere after it.
+`snapshotEntries` counts the paths the snapshot copy visited, when the update took a snapshot.
 `cotal update --notify off` silences notices independently, and `--notify on` enables them.
 Both preferences can be read or changed even if the extension manifest is corrupt.
 Both `--auto` and `--notify` refuse `--on`, even with an empty value, without changing preferences.
@@ -236,15 +247,19 @@ automatic attempt. Boot identity uses the OS-loader sequence, not the wall clock
 
 The desktop app's bundled runtime never runs npm updates. In a configured updater build,
 **Install updates automatically** uses the same saved preference as `cotal update --auto`.
-A build without an updater key keeps its release summary, installer link and **Notify me about updates**
-control. Settings explains that this build updates through the installer. Configured macOS and Windows builds
+A macOS or Windows build without an updater key checks GitHub Releases at launch and while the app
+runs, even when the background service is stopped. **Download update** opens the installer for this
+computer. Settings keeps **Notify me about updates** and **Check now**. Configured macOS and Windows builds
 request the manifest again on **Check now** rather than using the automatic daily cache.
-They download and replace the installation only before a window appears, with all windows hidden,
-or after **Restart to update**. Sign-in, setup and connection operations hold that work back.
-Turning off **Install updates automatically** does not remove **Restart to update**. If you
-opened Cotal from a Mac disk image, choose **Move to Applications** in Settings before updating.
-The app relaunches after replacement, then waits for the target background service and ready
-inventories before reporting success. Linux deb/rpm builds still use the [package installer](installation.mdx#install-the-desktop-app-on-linux).
+Choose **Download update** to download while the window is open. If the connection drops
+or stops sending data for 30 seconds, choose **Retry download**. Once Cotal verifies the download,
+choose **Restart to update**. These buttons also work with **Install updates automatically** off.
+Automatic updates still run with all windows hidden. Sign-in, setup and connection operations hold
+that work back. If you opened Cotal from a Mac disk image, choose **Move to Applications** in Settings before updating.
+On Windows, if running agents block an automatic update, Cotal tries again once the last agent has ended and all windows are hidden.
+The app relaunches after replacement. It shows **Restarting the background service**, then names
+the spaces that are starting. The update continues on its own. If a space fails to start, choose
+**Repair** to check what failed. Linux deb/rpm builds still use the [package installer](computers.mdx).
 There is no automatic rollback.
 The app does not change a separately installed command line.
 
@@ -255,6 +270,8 @@ The check runs in the background. The entry screen and help requests neither che
 JSON, plain, CI and redirected output receive no notice.
 Version output reports the cached update state without waiting for the registry. If the recorded
 updater is still running, version output says to wait rather than asking you to restore the update.
+When a running Manager receives a spawn during an installation change, it waits before launching
+the seat and keeps answering other requests. If the lock wait expires, retry once the update finishes.
 
 Before replacing the global package, the updater verifies both the target and previous release
 archives and fetches the installed first-party extensions with their dependency closures in a
@@ -308,10 +325,11 @@ and asks for `cotal update --self`; unattended updates remain paused until manua
 A daemon that starts while an update is paused keeps running. `cotal daemon status` names the pause
 and the repair command, and the daemon loads no new version until the repair succeeds.
 
-From 0.167.1 on Linux, an automatic updater and its reconcile child move into an authenticated
-sibling systemd scope. After reconciliation, the updater restarts the owned service and waits
-for the target daemon. A failed activation restores and verifies the previous generation before
-recording the failed attempt. macOS and Windows retain their separate activation behavior.
+On Linux, automatic update work starts in a separate systemd user unit with a 30-minute limit.
+If the attempt times out, the daemon keeps serving and retains the update journal and snapshot.
+`cotal daemon status` reports the timeout and counts it once. When systemd confirms no updater
+processes remain, the next scheduled attempt restores the interrupted update and can retry.
+If custody is unresolved, run `cotal update --self` to recheck it. Activation waits for custody to clear.
 On Linux, rerun `cotal update --self` after an interruption. The update resumes when it can prove
 the previous updater died before its child was allowed to start, or that the recorded child and
 its process group are gone. A live writer or unreadable evidence leaves the record intact.
@@ -391,9 +409,10 @@ the install, it can find that same Node as `node` without changes to the caller'
 Removing an unrelated working folder before or during update does not block it or its npm and
 reconciliation children. A relative `--creds` path keeps its meaning from the original folder.
 
-After `update --self` replaces the installation, its verified replacement waits up to 120 seconds
+After `update --self` replaces the installation, its verified replacement waits
 for the recorded same-installation daemon to load the new version and its intended hosted Managers
-to answer. It prints this wait before the continuity check. The daemon owns its automatic restart;
+to answer. New startup progress renews the 120-second wait. A definitive refusal ends the wait
+immediately and reports its reason. It prints this wait before the continuity check. The daemon owns its automatic restart;
 the updater does not start a competing native job. On Linux, after a manual update verifies and
 reconciles the replacement, it asks the prepared daemon to exit so systemd can start the new version.
 Hosted Managers can prepare the installed Claude Code connector during startup without waiting for
@@ -486,8 +505,10 @@ when the package closure is current and the daemon already runs that version wit
 Managers answering. It does not ask to stop those agents or restart the daemon in that case.
 When the update may change the package closure or restart the global installation, it checks all
 active hosted Managers before reconciliation, even with `--space`.
-It pins each status request to its instance and refuses unreadable custody or a non-answering
-Manager. A hosted `legacy` Manager with running agents blocks update because restarting it would
+It pins each status request for a Manager that cannot be retained to its instance and refuses
+unreadable custody or a non-answering Manager. On Linux, macOS and Windows, an installed service that supports
+retention can update with running agents, including through `cotal update --self` and automatic
+updates. An older hosted Manager with running agents blocks a restart because restarting it would
 end them. The refusal names agents from the Manager's status and gives `cotal stop <name>` and
 `cotal ps` commands pinned to their Manager instance and space. The list command requires admin
 scope on user-auth spaces. Save their work and stop them, then rerun the same update command,
@@ -497,21 +518,67 @@ within one shared 120-second budget. The command reports the host and the remain
 HTTP 4xx responses, including credential denials and rate limits, fail without retry. If the host
 does not recover before the deadline, restore its connection and run `cotal update` again.
 Reconciliation still requires a fresh status answer from each pinned Manager.
-After reconciliation, update waits up to 120 seconds
+After reconciliation, update uses the same progress-based wait
 for the matching daemon version and the previously active hosted spaces to report answering
-Managers. When the daemon version differs, update prepares every hosted child through the local
+Managers. On services without retention, update prepares every hosted child through the local
 preservation guard before restarting the recorded native service. A refused preparation leaves
 the occupied Managers running.
 
 A direct installed `npm i -g cotal-ai@<version>` replacement is detected by the running daemon.
-It verifies the replacement entry's reported version and its recorded native service, then asks
-every hosted child locally to prepare through the existing preservation fence. Occupied legacy
-Managers keep running while activation waits and retries. Once their seats stop and every child
-confirms preparation, the daemon stops its owned children and exits. The recorded supervisor then
-resumes the daemon and its hosting intents automatically. These are local daemon and child IPC
-operations and require no additional external admin scope. This path does not itself wait for
-restored Manager readiness. Native restart
-requests and endpoint readiness do not establish login or reboot autostart on any OS.
+It verifies the replacement entry's reported version and its recorded native service. Hosted Managers
+run in separate systemd user services on Linux, LaunchAgents on macOS, and per-user scheduled
+tasks on Windows. They keep their agents and mesh connections when the background service updates
+or recovers from a crash. Status marks these Managers as retained
+and reports the version they started with. Managers launched after activation use the new version.
+
+A retained Manager on an older version moves to the installed version by itself, on Linux, macOS and
+Windows alike. This applies to the installed background service, the one the system's service manager
+starts, which is the one that hosts Managers in separate units. A daemon you started in a terminal
+does not move its Managers. The background service checks each retained Manager every few seconds. Once it has hosted nothing on every
+check for 60 seconds, the service confirms that the replacement can start, stops the Manager from taking
+new work, reads its work again, and only then stops it and starts the installed version. Status shows
+the new version and a higher restart count. The Manager keeps its instance id.
+
+The service asks each Manager for its status at most once at a time, so its own checks do not make the
+Manager look busy. A request from outside the service at the moment the service reads makes the Manager
+look busy, and the 60 seconds start again. A caller that asks the Manager for its status about once a
+second can delay the move this way, and one that keeps requests in flight most of the time can keep it
+from happening while it does.
+
+The move never touches a Manager that hosts an agent, a pending start, a workflow run or a sleeping
+agent, or whose work the service cannot read. Such a Manager stays as it is and is checked again later.
+If the connector check finds a mismatch, or any other check before the stop fails, the old Manager
+keeps answering and its status next step says why. The service tries again after five minutes.
+
+An agent start sent to the Manager while it is fenced is refused as not executed, and nothing ran.
+After the old Manager has left and before the new one has registered, a start pinned to its instance
+id is refused before anything is sent, either at the sign-in exchange with the message that the manager
+instance is not registered, or at the connection. Send either one again after a few seconds. Once the new Manager answers, it refuses new agent starts
+for a short time with the message that it is still reconciling accepted goals at boot, and nothing ran.
+The sign-in exchange allows 30 refused pinned requests per signed-in person in a rolling minute. A caller
+that retries faster than that during a move is told to wait a minute, and the Manager's own status read
+waits with it.
+A request to the background service to start the Manager, such as setup, waits for the move for up to
+60 seconds and then goes on as usual, so it finds the Manager that is answering. If the move takes
+longer, the request answers `starting`, with the reason that the Manager is moving to the installed
+version and the next step that it starts again by itself. The move cannot be undone once the old Manager has stopped. If the new Manager then
+fails to start, the service retries it once, and then refuses with the reason in status and the usual
+next step. While the Manager moves, the window can show its usual starting state for a few seconds.
+On Linux, Cotal copies the running Node executable into private storage when it retains the
+background service or a hosted Manager. Setup from an installed CLI works when another account
+owns its Node executable or when the executable is writable by other users. Installations with
+dependencies outside the CLI package start hosted Managers from the installed CLI.
+For a first upgrade from Linux Cotal 0.192.0, the installed service switches automatically after
+its agents finish. The updated app can use the controls the running service supports during that
+time. Updates initiated by older releases have not been qualified for this behavior.
+On macOS, a first upgrade from 0.192.0 or 0.193.1 also waits for its agents to finish. A Manager
+started by one of those releases cannot survive its service restarting. Later upgrades can activate
+while Managers started in separate LaunchAgents are still hosting agents.
+On Windows, a first update from 0.192 or 0.193 waits while an older service still hosts live agents.
+After their work finishes and the new service starts, subsequent updates can retain its Managers.
+Stopping or removing the Windows background service still stops its hosted Managers and agents,
+including when the service process is already down. Signing out stops the independent Managers
+hosted for that sign-in.
 
 For Managers outside machine-daemon hosting, `update` reads the selected running manager before
 disk reconciliation. A machine with no recorded
@@ -663,6 +730,14 @@ From 0.167.1, an npm `ETARGET` that names a date bound stops the update immediat
 exit code 1. The diagnostic names `min-release-age` and `before`: adjust the setting that
 excludes the release, then run `cotal update --self` again. Cotal leaves the npm configuration
 and installed version unchanged instead of waiting for registry propagation.
+Each npm call of the release archive check also has a time limit, as a backstop for an npm process that stops
+answering: 60 seconds for a package's metadata and 10 minutes for a group of archives. When it comes, Cotal stops
+the check's npm processes, removes the check's private cache, leaves the installation unchanged, names what npm was
+reading and exits with status 1. Run `cotal update --self` again.
+This limit applies on Linux and macOS. On Windows the check can still wait without end.
+On Linux and macOS, Cotal also stops checking the release being left if the target's check refuses or defers.
+The same limits apply during rollback and interrupted-update recovery. A timeout pauses recovery.
+If Cotal cannot confirm that the npm processes stopped, it refuses the update and retains the private cache for later cleanup.
 Entry version verification allows up to five minutes for a busy or slow machine. A verification
 timeout is reported separately from a wrong version or an entry that exits unsuccessfully.
 Cotal then installs the exact version it validated, resolves and verifies that
@@ -680,6 +755,31 @@ without the installer's external launcher. The vendored Node runtime's own npm p
 used. A missing or redirected global bin link, a conflicting `npm_config_prefix`, or an npm
 root that disagrees with that prefix refuses before installation. Local/npx copies and source
 checkouts still install a separate global copy; Windows keeps npm's configured global root.
+
+On Windows, your account must own the connector retention directory, or Administrators or the
+system must: a first run from an administrator session leaves a folder owned by Administrators,
+and that is accepted for Cotal's private folders and files. TrustedInstaller is not accepted as
+their owner. Other ordinary accounts must be unable to write it, delete its contents, or replace
+its parent directories. The path check refuses a drive root owned by Network Service. If connector reconciliation refuses, the
+npm updater attempts to restore the previous version.
+The CLI checks Windows extension staging and rollback scratch paths under the global config
+folder with the same drive-root ownership and access rules. The separate `COTAL_HOME` write
+check applies POSIX permissions only.
+
+If connector retention refuses because another account can delete a folder's contents, the npm
+self-update reports that folder in the CLI. Cotal Desktop's Updates settings run the desktop
+installer and cannot retry the npm update.
+
+While npm replaces the installed package on Windows, the update's npm worker uses a private copy of
+the installed identity helper, `creation.node`, so the worker does not hold that file in the tree
+npm is replacing. An update with a background service installed can still map another helper from
+that tree. The copy is made in a new folder in the update's temporary scratch folder that only
+your account can use, after the installed file matches the build receipt beside it. The receipt shows
+the file is not corrupted. It sits in the same folder, so the trust in the installed tree is the same
+as before. If the file does not match, or the private folder cannot be made, the update stops and says
+so. It does not load the installed file instead. The update removes the copy when it finishes. A
+killed update leaves its scratch folder, as it did before. An update from a release without this
+change still maps the installed helper for its first npm run.
 
 From 0.167.1, self-update restores owner write permission on user-owned package, `dist`,
 `node_modules` and `lib` directories before checking release archives. It leaves file modes and
@@ -776,6 +876,32 @@ it is not installed. Reinstall it with `cotal ext add <original-spec>` or drop t
 `cotal ext remove <package>`. An installed local copy is kept even when its source directory is gone.
 
 
+### A release that does not start [#release-that-does-not-start]
+
+On Linux and macOS, a release that an update installed is unconfirmed until its background service has
+started, told the service manager it is ready, and answered one status request. If the service of an
+unconfirmed release exits with an error three times in a row, the next start runs the version it
+replaced, once. The daemon records the update as failed, with the version that did not start and the
+reason, in `cotal daemon status` under Updates. A start that the service manager, the system or a person
+stopped is not counted, and a release that has answered once is never left. Another daemon home on the
+same installation counts its own starts, and a release that any home has confirmed is not left.
+
+After that, the automatic update does not install the version that did not start again by itself, and
+takes a newer version when there is one. The record says so: `Cotal 0.152.0 did not start, so Cotal went back to 0.151.2`.
+With automatic updates off, it ends with `Run cotal update --self to try 0.152.0 again, or wait for a newer version`,
+and that command installs the version again and counts its starts the same way. A later successful update
+to a newer version clears the record.
+
+The service log has the error text of the failed starts: `journalctl --user -u cotal-daemon` on Linux, or
+`daemon.log` in the daemon folder on macOS. Once the older release answers, the store keeps the selected
+release and the one it replaced, and removes the others.
+
+On Linux an update swaps the daemon's worker and does not restart its owner process, so a new release's
+owner first starts at the next service restart or reboot. The version Cotal goes back to may therefore
+never have run as an owner on this computer. The guard acts only in a release that contains it, so it
+protects the update after the release that ships it, and the first update from an earlier release only
+when that earlier release is still the installed package. Windows keeps its own activation behavior.
+
 ### Update availability [#update-availability]
 
 `cotal update --check` queries the latest registry version and reads recorded extension versions.
@@ -831,7 +957,7 @@ cotal join --link <url> | --token <t>
 An interactive presence: join a space under your own name and role, without launching an agent
 harness. Another participant whose name is only whitespace is shown as the id, in the roster,
 on an incoming line, and on a DM you send. A `--link` supplies the where and the auth in one value. See
-[Spaces](spaces.mdx) and [Identity and auth](identity-and-auth.mdx).
+[Spaces](spaces-and-teams.mdx) and [Identity and auth](identity-authority.mdx).
 
 `join` checks the channel before connecting. It accepts one optional leading `#` on `--channel`,
 then checks the rest of the name. A channel in a join link must omit `#`. To override a malformed
@@ -1122,14 +1248,17 @@ the seed keeps stdout to itself:
 | `--reset` | Discard the record and re-seed all seven built-ins (the six connectors plus the web dashboard). **Resurrects any you removed.** Rebuilds cleanly over corrupt seed state. |
 | `--force` | Re-seed the built-ins even when the version stamp is current. Refuses to downgrade a newer shared store. |
 
-On Linux and macOS, an installed CLI's `cotal ext seed` (with or without a flag), `cotal ext add`
-and `cotal ext remove` work on a copy beside the current connectors. They switch new launches to
-it only when the change is complete.
+On Linux, macOS and Windows, an installed CLI's `cotal ext seed` (with or without a flag), `cotal ext add`
+and `cotal ext remove` work on a copy beside the current connectors. On Linux and macOS, so does the desktop app's
+bundled runtime, including its Repair and the connector setup after an app update. They switch new
+launches to it only when the change is complete. None of them is refused because agents or a Manager
+run, including a Manager still running the version from before an app update.
 Agents that are already running keep the copy they started with until they exit. A change that
 fails leaves the current connectors selected and removes its copy. Cotal removes an earlier copy
 once no running process uses it. It keeps every copy while it cannot read which copy a running
-process uses. This doesn't apply on Windows, in a source checkout or in the desktop app, which
-still change their single copy in place.
+process uses. It removes only copies that a connector change made or replaced, so a copy that an
+unreadable selection record named stays. On Windows, Cotal checks retained paths for other writers and uses process ID, creation time and boot identity to verify holders. It keeps a copy when the evidence is unreadable.
+Source checkouts and the desktop app on Windows still change their single copy in place.
 
 After a successful seed, Cotal can remove older connector sets from this installation when it
 can verify that nothing running or recovering needs them. This also applies after an upgrade
@@ -1139,8 +1268,9 @@ every set it could use. On Linux, Cotal checks local same-account processes' arg
 environment, working directories, open files and file mappings. If it cannot finish the check
 or cannot inspect a process that could use the private connector store, it keeps the older sets.
 This includes a Cotal process running under another account. On macOS, Cotal keeps
-older sets because it cannot make those checks. This cleanup does not run on Windows or in the
-desktop app. Cotal does not stop any process or remove sets from separate installations.
+older sets because it cannot make those checks. Windows also keeps older version sets; its holder
+checks apply to copies within a version set. Cleanup does not run in the desktop app on Windows. Cotal does
+not stop any process or remove sets from separate installations.
 `cotal ext seed` and `cotal status` explain why older sets stay, with the disk size when it can
 be measured within a short scan. `cotal update` protects the previous set while rollback is
 possible. After committing the new version and removing the recovery snapshot, it checks for
@@ -1199,7 +1329,7 @@ connector fails loud with the exact
 seed/refresh entirely (for a controlled or offline setup that manages connectors by hand); `cotal ext
 seed` still runs on request. `cotal agent-bearer` never takes the seed at all: it is exec'd by
 spawned seats on every bearer refresh, so it neither reconciles nor is refused by the store's
-generation (see [Plumbing](cli-auth.mdx#plumbing)).
+generation (see [Plumbing](cli-auth-reference.mdx#plumbing)).
 `cotal logout` skips the seed as well. Signing out does not install a connector, and a seed
 refusal must not leave the cached login in place.
 `cotal completion` skips the seed as well, so a shell profile that sources its stub never reconciles
@@ -1270,7 +1400,7 @@ cotal config unset <key> [--user | --space <name>] [--json | --plain]
 | `--json` / `-j` | off | One JSON document |
 | `--plain` | off | The same report without color |
 
-Your [preferences](config.mdx#preferences): `harness`, `persona`, `detach-key`, `color`, `editor` and `name`.
+Your [preferences](config-reference.mdx#preferences): `harness`, `persona`, `detach-key`, `color`, `editor` and `name`.
 Bare `config` lists every key with the value a command uses, where it came from (a variable, your
 value for the space, your own value, or the default) and the values it outranks. `get` shows one
 key. A read looks through `--space`, else the space a launch here uses, the space `spawn` resolves
@@ -1308,7 +1438,7 @@ with `USAGE_INVALID` and the valid choices, and a write that lost a race with an
 refused with `CONFLICT`. A preferences folder you cannot write is refused with `PERMISSION_DENIED`
 (exit 2), naming the folder, before anything is changed. So is a folder another account could write,
 with the `chmod` that fixes it, and a linked `preferences.json`, which `config set` never replaces
-(see [Preferences](config.mdx#preferences)).
+(see [Preferences](config-reference.mdx#preferences)).
 
 `result.settings` (or `result.setting` for `get`) holds each key's `value`, its `winner` and the
 `shadowed` layers below it. `winner` is `null` when no preference layer applies. Each winning or
@@ -1546,7 +1676,7 @@ cotal telemetry off|minimal|regular [--json|--plain]
 ```
 
 The CLI sends anonymous usage data: one small event per command as it exits, and at the default
-`regular` level one install summary per day. [Telemetry](telemetry.mdx) lists every field and what
+`regular` level one install summary per day. [Telemetry](watch-a-mesh.mdx) lists every field and what
 is never sent. The bare form prints the level in force, what set it (the settings file,
 `COTAL_TELEMETRY`, `DO_NOT_TRACK` or `COTAL_TELEMETRY_DISABLED`), the install id, the intake URL and
 the settings file. A level argument writes the file; `on` is an alias of `regular`, and writing the
@@ -1574,7 +1704,7 @@ folder that is already trusted is a `no-op`. A path that is not a folder refuses
 A folder whose `.cotal` another account owns refuses `PERMISSION_DENIED`.
 The refusal for an untrusted project prints a command you can copy into your shell. The command
 uses `--hex` when a path contains characters that a shell might interpret.
-[Trusted project folders](config.mdx#trusted-project-folders) describes the rule.
+[Trusted project folders](config-reference.mdx#trusted-project-folders) describes the rule.
 
 
 ### Preparation [#preparation]
@@ -1587,11 +1717,11 @@ See the [current command contract](cli-installation.mdx#setup) for this behavior
 
 ### Runtimes [#runtimes]
 
-See the [current command contract](cli-agents.mdx#runtimes) for this behavior.
+See the [current command contract](cli-agents-reference.mdx#runtimes) for this behavior.
 
 ### Setup outcomes [#setup-outcomes]
 
-See the [current command contract](cli-agents.mdx#runtimes) for this behavior.
+See the [current command contract](cli-agents-reference.mdx#runtimes) for this behavior.
 
 ### Reconciliation [#reconciliation]
 

@@ -67,8 +67,8 @@ const tlsOperations: { args: string[]; dials: number }[] = [
   { args: ["clean", "history", "--force"], dials: 2 },
   { args: ["channel", "set", "tls-policy", "--desc", "Compatibility fixture"], dials: 2 },
   { args: ["channel", "defaults", "--no-replay"], dials: 2 },
-  // Two preflights, the registry precheck, the purge, and the registry delete.
-  { args: ["channel", "remove", "tls-policy", "--purge", "--yes"], dials: 5 },
+  // Two preflights, the registry precheck, and one dial for history, registry and label cleanup.
+  { args: ["channel", "remove", "tls-policy", "--purge", "--yes"], dials: 4 },
 ];
 
 async function checkOperationTls(dir: string, server: string, space: string, ca: Record<string, string>): Promise<void> {
@@ -448,7 +448,7 @@ check("history help tells reads and previews to omit --force", rootHelp.status =
 const help = run(["history", "clear", "--help"]);
 check("help for history clear lists --yes, --dry-run and its structured outputs", help.status === 0 && help.stdout.includes("--yes") && help.stdout.includes("--dry-run") && help.stdout.includes("Structured output: json, plain"), help.stdout.slice(0, 1600));
 
-const docs = (await readDocument(join(REPO, "docs", "cli-messaging.mdx"))).markdown;
+const docs = (await readDocument(join(REPO, "docs", "cli-messaging-reference.mdx"))).markdown;
 const start = docs.indexOf("\n## history\n");
 const section = docs.slice(start, docs.indexOf("\n## ", start + 1));
 const clearLine = section.split("\n").find((line) => line.startsWith("cotal history clear")) ?? "";

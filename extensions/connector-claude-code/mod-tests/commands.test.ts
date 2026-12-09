@@ -2,7 +2,7 @@
 // `pnpm smoke:claude-command-mod` runs them and checks the count.
 import { describe, expect, mock, test, type Engine } from 'claude-code/testing'
 import type { On, SessionMessage } from 'claude-code'
-import { rejected } from '../hooks/commands.js'
+import { rejected, STEER_AT_END, STEER_NOTE, STEER_SECTION } from '../hooks/commands.js'
 
 type Source = 'builtin' | 'user' | 'plugin' | 'mcp'
 type Entry = { name: string; description: string; source: Source }
@@ -36,24 +36,51 @@ interface Options {
   abort?: (turnId: string) => Stub
   messages?: SessionMessage[] | (() => SessionMessage[])
   stop?: (taskId: string) => Stub
+  node?: string
+  nativeBinding?: string
   readerFails?: boolean
   drop?: string
   usage?: { context: { tokens?: number; window: number }; cost?: { usd: number } }
   model?: string
+  /** The prompt the session is on, read at each call. */
+  promptId?: () => string
+  /** Claude refuses the mod's rows with this reason. */
+  appendDenied?: string
 }
 
 // Stands in for Claude Code under the mod and for the seat server beyond its reader and helper.
 function seat(on: On, options: Options = {}) {
-  const record = { reader: [] as string[][], helper: [] as string[][], runs: [] as string[][], aborts: [] as string[], stops: [] as string[], prompts: [] as unknown[], steps: [] as unknown[][] }
+  const record = { reader: [] as string[][], helper: [] as string[][], runs: [] as string[][], aborts: [] as string[], stops: [] as string[], prompts: [] as unknown[], steps: [] as unknown[][],
+    rows: [] as unknown[], ends: 0, logs: [] as string[] }
   const lines: string[] = []
   const answers = new Map<string, (frame: Frame) => void>()
   let wake = () => {}
   mock.env(on, options.env ?? { COTAL_NAME: 'seat-a' })
-  on('fs.read', () => ({ deny: 'this test has no CLI record' }))
-  on('ui.log', () => ({ value: undefined }))
+  on('fs.read', (_, e) => e.path.endsWith('/.mcp.json')
+    ? { value: JSON.stringify({ mcpServers: { cotal: { command: options.node ?? 'node' } } }) }
+    : options.nativeBinding ? { value: JSON.stringify({ argv: [options.node ?? 'node'] }) } : { deny: 'this test has no CLI record' })
+  on('session.id', () => ({ value: 'sdk-session' }))
+  on('ui.log', ($, e) => {
+    record.logs.push(String((e as { text?: unknown }).text ?? ''))
+    return { value: undefined }
+  })
+  on('session.info', () => ({ value: { transcriptPath: '/work/session.jsonl', promptId: options.promptId?.() ?? 'p1' } }))
+  on('session.append', ($, e, next) => {
+    if (options.appendDenied !== undefined) return { deny: options.appendDenied }
+    const { name, data, content } = e.message as { name?: string; data?: unknown; content?: unknown }
+    record.rows.push({ name, data, content })
+    return next(e)
+  })
+  on('prompt.compose', () => ({ sections: [{ id: 'intro', text: 'You are Claude Code.', scope: 'shared' as const }] }))
+  // The settings hooks beneath the mod: where a turn's end is reported.
+  on('classic.Stop', () => {
+    record.ends += 1
+    return {}
+  })
   on('session.start', () => ({ cwd: '/work' }))
   on('session.version', () => ({ value: { version: '2.1.330' } }))
   on('process.spawn', async function* ($, e) {
+    if (e.argv.includes('--native')) await new Promise<void>(() => {})
     record.reader.push([...e.argv])
     if (options.readerFails) throw new Error('node is not on PATH')
     for (;;) {
@@ -62,6 +89,7 @@ function seat(on: On, options: Options = {}) {
     }
   })
   on('process.run', ($, e) => {
+    if (e.argv.includes('--native')) return { value: { exitCode: 0, stdout: JSON.stringify({ session_id: options.nativeBinding }), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     record.helper.push([...e.argv])
     const frame = JSON.parse(e.init?.stdin ?? '{}') as Frame
     answers.get(String(frame.id))?.(frame)
@@ -103,6 +131,7 @@ function seat(on: On, options: Options = {}) {
     return { value: settled ? list : list.slice(0, list.findLastIndex(isPrompt) + 1) }
   })
   on('tool.call', ($, e) => {
+    if (e.tool === 'mcp__cotal__cotal_connect') return { result: { ok: true } }
     if (e.tool !== 'TaskStop') return { deny: `this test runs no ${e.tool}` }
     const task = String((e as { task_id?: unknown }).task_id)
     record.stops.push(task)
@@ -477,6 +506,113 @@ describe('prompt', () => {
   })
 })
 
+describe('steer', () => {
+  const STOP = { session_id: 'sdk-session', transcript_path: '/work/session.jsonl', cwd: '/work', hook_event_name: 'Stop' as const, stop_hook_active: false }
+  const note = (text: string) => ({ name: 'cotal.steer', data: { text }, content: [{ type: 'text', text: `${STEER_NOTE}\n\n${text}` }] })
+  test('no turn is running: refused, and nothing is stored', async ($, on) => {
+    const { ask, record } = seat(on)
+    await start($)
+    expect(await ask({ op: 'steer', text: 'use tabs', prompt: 'p1' })).toEqual({ id: 'r1', op: 'steer', outcome: 'refused', reason: 'no turn is running' })
+    await $.tool.call({ tool: 'Read', file_path: '/work/a' })
+    expect(record.rows).toHaveLength(0)
+  })
+  test('the running turn began with another prompt: refused', async ($, on) => {
+    const { ask, record } = seat(on)
+    await start($)
+    await $.turn.start({ text: 'hi', turnId: 't1' })
+    expect(await ask({ op: 'steer', text: 'use tabs', prompt: 'p0' })).toEqual({ id: 'r1', op: 'steer', outcome: 'refused', reason: 'the turn running now began with another prompt' })
+    await $.tool.call({ tool: 'Read', file_path: '/work/a' })
+    expect(record.rows).toHaveLength(0)
+  })
+  test('the words join after the turn\'s next tool call, once, as the owner\'s note', async ($, on) => {
+    const { ask, record } = seat(on)
+    await start($)
+    await $.turn.start({ text: 'hi', turnId: 't1' })
+    expect(await ask({ op: 'steer', text: 'use tabs', prompt: 'p1' })).toEqual({ id: 'r1', op: 'steer', outcome: 'queued' })
+    expect(await ask({ op: 'steer', text: 'and no semicolons', prompt: 'p1' })).toEqual({ id: 'r2', op: 'steer', outcome: 'queued' })
+    expect(record.rows).toHaveLength(0)
+    await $.tool.call({ tool: 'Read', file_path: '/work/a' })
+    expect(record.rows).toEqual([note('use tabs'), note('and no semicolons')])
+    await $.tool.call({ tool: 'Read', file_path: '/work/b' })
+    expect(record.rows).toHaveLength(2)
+    expect(record.prompts).toHaveLength(0)
+  })
+  test('a subagent\'s tool call takes nothing', async ($, on) => {
+    const { ask, record } = seat(on)
+    await start($)
+    await $.turn.start({ text: 'hi', turnId: 't1' })
+    await ask({ op: 'steer', text: 'use tabs', prompt: 'p1' })
+    await $.tool.call({ tool: 'Read', file_path: '/work/a', agentId: 'a1' })
+    expect(record.rows).toHaveLength(0)
+  })
+  test('words that came after the last tool call hold the turn\'s end open, and the next end goes beneath', async ($, on) => {
+    const { ask, record } = seat(on)
+    await start($)
+    await $.turn.start({ text: 'hi', turnId: 't1' })
+    await ask({ op: 'steer', text: 'use tabs', prompt: 'p1' })
+    expect(await $.classic.Stop(STOP)).toEqual({ block: STEER_AT_END })
+    expect(record.rows).toEqual([note('use tabs')])
+    expect(record.ends).toBe(0)
+    expect(await $.classic.Stop({ ...STOP, stop_hook_active: true })).toEqual({})
+    expect(record.ends).toBe(1)
+    expect(record.rows).toHaveLength(1)
+  })
+  test('a turn whose end went beneath takes no more words, until another step shows it goes on', async ($, on) => {
+    const { ask, record } = seat(on)
+    await start($)
+    await $.turn.start({ text: 'hi', turnId: 't1' })
+    await $.classic.Stop(STOP)
+    expect(await ask({ op: 'steer', text: 'use tabs', prompt: 'p1' })).toEqual({ id: 'r1', op: 'steer', outcome: 'refused', reason: 'the turn is ending' })
+    await step($, 't1')
+    expect(await ask({ op: 'steer', text: 'use tabs', prompt: 'p1' })).toEqual({ id: 'r2', op: 'steer', outcome: 'queued' })
+    expect(await $.classic.Stop({ ...STOP, stop_hook_active: true })).toEqual({ block: STEER_AT_END })
+    expect(record.rows).toEqual([note('use tabs')])
+  })
+  test('a subagent\'s end goes beneath and closes nothing', async ($, on) => {
+    const { ask, record } = seat(on)
+    await start($)
+    await $.turn.start({ text: 'hi', turnId: 't1' })
+    await ask({ op: 'steer', text: 'use tabs', prompt: 'p1' })
+    expect(await $.classic.Stop({ ...STOP, agent_id: 'a1' })).toEqual({})
+    expect(record.rows).toHaveLength(0)
+    expect(await ask({ op: 'steer', text: 'more', prompt: 'p1' })).toEqual({ id: 'r2', op: 'steer', outcome: 'queued' })
+  })
+  test('an interrupted turn drops the words it had not taken, says so, and the next turn gets none', async ($, on) => {
+    let prompt = 'p1'
+    const { ask, record } = seat(on, { promptId: () => prompt })
+    await start($)
+    await $.turn.start({ text: 'hi', turnId: 't1' })
+    await ask({ op: 'steer', text: 'use tabs', prompt: 'p1' })
+    await $.turn.complete({ turnId: 't1', answer: '', durationMs: 5, isAborted: true, reason: 'aborted' })
+    expect(record.logs).toEqual(['Cotal: this turn ended before it took 1 message its owner sent into it'])
+    prompt = 'p2'
+    await $.turn.start({ text: 'next', turnId: 't2' })
+    await $.tool.call({ tool: 'Read', file_path: '/work/a' })
+    expect(await $.classic.Stop(STOP)).toEqual({})
+    expect(record.rows).toHaveLength(0)
+    expect(record.prompts).toHaveLength(0)
+  })
+  test('the session\'s system prompt says what the owner\'s note is, after the engine\'s own sections', async ($, on) => {
+    seat(on)
+    await start($)
+    const composed = await $.prompt.compose({ model: 'claude-opus-5-5', promptModel: 'claude-opus-5-5', surfaces: ['terminal'], tools: [], outputStyle: null, traits: [] })
+    expect(composed.sections.map((s) => s.id)).toEqual(['intro', 'cotal:steer'])
+    expect(composed.sections[1]).toEqual(STEER_SECTION)
+    expect(STEER_SECTION.text).toContain(STEER_NOTE.slice(0, 'Cotal: your owner sent this'.length))
+  })
+  test('a row Claude refuses is not counted as handed over, and the turn ends', async ($, on) => {
+    const { ask, record } = seat(on, { appendDenied: 'a policy refuses plugin rows' })
+    await start($)
+    await $.turn.start({ text: 'hi', turnId: 't1' })
+    expect(await ask({ op: 'steer', text: 'use tabs', prompt: 'p1' })).toEqual({ id: 'r1', op: 'steer', outcome: 'queued' })
+    await $.tool.call({ tool: 'Read', file_path: '/work/a' })
+    expect(await $.classic.Stop(STOP)).toEqual({})
+    expect(record.ends).toBe(1)
+    await $.turn.complete({ turnId: 't1', answer: 'done', durationMs: 5, isAborted: false, reason: 'answer' })
+    expect(record.logs).toHaveLength(1)
+  })
+})
+
 describe('usage', () => {
   test('reports the window, the tokens over it and the cost', async ($, on) => {
     const { ask } = seat(on, { usage: { context: { tokens: 1234, window: 200000 }, cost: { usd: 0.5 } } })
@@ -487,6 +623,31 @@ describe('usage', () => {
     const { ask } = seat(on, { usage: { context: { window: 200000 } } })
     await start($)
     expect(await ask({ op: 'usage' })).toEqual({ id: 'r1', op: 'usage', window: 200000 })
+  })
+})
+
+describe('state', () => {
+  test('a session with no main turn reads idle, with its id', async ($, on) => {
+    const { ask } = seat(on)
+    await start($)
+    const answer = await ask({ op: 'state' })
+    expect({ ...answer, turns: undefined }).toEqual({ id: 'r1', op: 'state', running: false, turns: undefined, session: 'sdk-session' })
+  })
+  test('a main turn reads running until it completes, and counts once', async ($, on) => {
+    const { ask } = seat(on)
+    await start($)
+    const before = Number((await ask({ op: 'state' })).turns)
+    await $.turn.start({ text: 'hi', turnId: 't1' })
+    expect(await ask({ op: 'state' })).toEqual({ id: 'r2', op: 'state', running: true, turns: before + 1, session: 'sdk-session' })
+    await $.turn.complete({ turnId: 't1', answer: '', durationMs: 5, isAborted: false, reason: 'answer' })
+    expect(await ask({ op: 'state' })).toEqual({ id: 'r3', op: 'state', running: false, turns: before + 1, session: 'sdk-session' })
+  })
+  test('a subagent turn neither reads running nor counts', async ($, on) => {
+    const { ask } = seat(on)
+    await start($)
+    const before = Number((await ask({ op: 'state' })).turns)
+    await $.turn.start({ text: 'sub', turnId: 's1', agentId: 'agent-1' })
+    expect(await ask({ op: 'state' })).toEqual({ id: 'r2', op: 'state', running: false, turns: before, session: 'sdk-session' })
   })
 })
 
@@ -556,6 +717,29 @@ describe('reader and helper', () => {
     await clock.settle()
     expect(record.reader).toHaveLength(0)
   })
+  for (const bound of [true, false]) {
+    test(`a noninteractive native conversation ${bound ? 'serves one prompt and relays its streamed reply' : 'refuses a foreign binding'}`, async ($, on) => {
+      const clock = mock.clock(on)
+      const node = '/bundled runtime/cotal-node'
+      on('classic.MessageDisplay', () => ({}))
+      const { record, ask } = seat(on, { env: {}, node, nativeBinding: bound ? 'sdk-session' : 'other-session' })
+      await $.session.start({ surface: null, isInteractive: false, cwd: '/work' })
+      for (let i = 0; i < 2; i++) await $.tool.call({ tool: 'mcp__cotal__cotal_connect', input: {} })
+      await clock.settle()
+      expect(record.reader).toHaveLength(bound ? 1 : 0)
+      if (bound) {
+        expect(await ask({ op: 'prompt', text: 'one native instruction' })).toEqual({ id: 'r1', op: 'prompt', outcome: 'submitted' })
+        expect(record.reader[0]?.[0]).toBe(node)
+        expect(record.helper[0]?.[0]).toBe(node)
+        expect(record.prompts).toHaveLength(1)
+        const streamed = ask({ op: 'stream' })
+        await clock.settle()
+        await $.classic.MessageDisplay({ turn_id: 't', prompt_id: 'p', message_id: 'm', index: 0, final: true, delta: 'reply' })
+        expect(await streamed).toEqual({ id: 'r2', op: 'deltas', deltas: [{ key: 'stream:p:1', text: 'reply' }] })
+        expect(record.helper[1]).toEqual([node, record.reader[0]![1], 'answer', ROUTE])
+      }
+    })
+  }
   test('a reader that fails leaves nothing unhandled', async ($, on) => {
     const clock = mock.clock(on)
     const { record } = seat(on, { readerFails: true })

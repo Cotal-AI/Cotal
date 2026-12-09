@@ -86,7 +86,7 @@ import**; a composition root just imports the surfaces it wants. An unknown agen
 with no silent fallback.
 
 - `**@cotal-ai/core**` (`packages/core`): endpoint, subjects, message types; the NATS client
-layer plus the extension contracts (`Connector`, `Command`, `Runtime`) and the `Registry`
+layer plus the extension contracts (`Connector`, `Command`, `Runtime`, `ArtifactStore`) and the `Registry`
 they self-register into. The wire standard — depends on nothing else in the repo.
 - `**@cotal-ai/workspace**` (`packages/workspace`): the machine-local operator and client-surface
 layer over `~/.cotal` — the mesh registry, target resolution, preflight, the `.cotal/` auth-path
@@ -285,6 +285,38 @@ list. Update the Linear issue in the same step as the event, never as a sweep la
 
   An agent without Linear access reports each of these moments to its coordinator, who records
   it. Live work never sits at New or Ready.
+
+## Plugins run on service endpoints
+
+An outside plugin hosts a service endpoint in a space so the space's agents can call its commands.
+The embedder owns installation in each space. These plugins are separate from Cotal's command
+extensions (`cotal ext`). Cotal provides endpoint names (`name-bind`), owner approval (`decide`),
+host operations and revocation ([host](docs/embedding-service-host.mdx)), registration and callout
+credentials ([access](docs/embedding-service-access.mdx)), and caller grants
+([callers](docs/embedding-service-callers.mdx)).
+Restore quarantine (`quarantine-restored`, `admission-open`) is declared but has no handler yet:
+`handle` in `implementations/auth/src/service-host-ops.ts` answers `unsupported`.
+
+Embedders build their plugin install on the published packages and never patch them. So a gap is
+closed here, as a released change, and these surfaces are a contract (in
+`implementations/auth/src/` unless the path is given):
+
+- Host operations and typed answers: `ServiceHostInputs`, `ServiceHostResult`, `SERVICE_HOST_REASONS`
+  and `SERVICE_OPERATION_REFUSALS` in `service-host-contract.ts`.
+- Safe repeats: `serviceHostOperationId` in `service-host-kernel.ts` keys an operation by space and
+  request id; the same body gets the stored answer, another body `conflict`.
+- Only the owner grants a caller: `parseServiceHostRequest` in `service-host-contract.ts` and
+  `callerGrant` in `service-host-caller.ts` refuse an operator granter.
+- Operator-only operations: `OPERATOR_HOST_OPERATIONS` and `serviceHostGranterFor` in
+  `service-endpoint-authority.ts`, served on the loopback face only by `service-routes.ts`.
+- Limits and lifetimes: `packages/core/src/service-authority-limits.ts`, the `S2A_MAX_*`, `S3_MAX_*`
+  caps in `service-host-records.ts` and the `S2A_*` lifetimes in `service-host-kernel.ts`.
+
+Changing the wire behaviour or refusal codes of these surfaces breaks embedders: ship its changeset
+and doc page in the same change. A new public operation or a wider operator power is the owner's
+decision: open an issue and wait. Open examples: #11287 (the operator settles an owner's approval
+without the owner), #11297 (refuse a host request meant for another account), #11330 (an owner's
+recorded caller decision covers later grantees).
 
 ## Closing out a lane
 

@@ -15,12 +15,13 @@ export interface ConversationAuthority {
 }
 
 /** Discover without human proof, then bind every returned trust pin to the selected registration. */
-export async function discoverConversationAuthority(target: Pick<MeshTarget, "space" | "server" | "tlsRequired" | "userAuth">): Promise<ConversationAuthority> {
+export async function discoverConversationAuthority(target: Pick<MeshTarget, "space" | "server" | "tlsRequired" | "userAuth">, signal?: AbortSignal): Promise<ConversationAuthority> {
   const pinned = target.userAuth;
   if (!pinned?.endpoints?.url) throw new Error("the selected mesh has no pinned user-auth exchange");
   const url = discoveryDocumentUrl(new URL(pinned.endpoints.url));
   secureUrl(url.href);
-  const response = await fetch(url, { redirect: "manual", credentials: "omit", signal: AbortSignal.timeout(5_000) });
+  const timeout = AbortSignal.timeout(5_000);
+  const response = await fetch(url, { redirect: "manual", credentials: "omit", signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
   if (!response.ok) throw new Error(`conversation identity discovery answered HTTP ${response.status}; no identity was requested`);
   const raw = await response.text();
   const checked = checkUserBundle(raw);

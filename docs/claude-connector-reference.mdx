@@ -59,7 +59,7 @@ claude --mcp-config '{"mcpServers":{"cotal":{…}}}' \
   Cotal never answers it. A managed seat that stops on it fails at the startup bound, and the error
   names both ways forward: accept it yourself once with `claude --permission-mode bypassPermissions`
   in a terminal, or launch with `--opt permission-mode=default`. A launch with `askPermissions`
-  ([opt-in launch fields](connectors.mdx#opt-in-launch-fields)) starts in `--permission-mode default`,
+  ([opt-in launch fields](connector-runtime-reference.mdx)) starts in `--permission-mode default`,
   managed or foreground, and refuses a launch option that sets `permission-mode` or
   `dangerously-skip-permissions` as well. Windows does not take `askPermissions`, because nothing
   serves the prompts there.
@@ -69,7 +69,7 @@ claude --mcp-config '{"mcpServers":{"cotal":{…}}}' \
   `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`), `ANTHROPIC_API_KEY` /
   `ANTHROPIC_AUTH_TOKEN`, and the cloud-provider flags plus their credential vars. Host-session
   markers (`CLAUDE_CODE_CHILD_SESSION`, `CLAUDECODE`) stay out so a nested seat still saves a
-  transcript. See [Deploy](deploy.mdx).
+  transcript. See [Deploy](operate-and-upgrade.mdx).
 - **Persona privacy.** The persona body is written to a private file and Claude receives only
   `--append-system-prompt-file <path>`. The body never appears in the spawned process argv. The
   carrier is a 0600 file inside a 0700 directory on POSIX, with equivalent owner-only ACL hardening
@@ -101,9 +101,9 @@ claude --mcp-config '{"mcpServers":{"cotal":{…}}}' \
   per-project installs as they are. A session Cotal launches loads the package's own copy with `--plugin-dir`,
   which replaces the installed one for that session, so it still runs one cotal server.
   The repo's `.claude-plugin/marketplace.json` lists the committed plugin tree under
-  `claude-plugin/`, which each release regenerates with the built bundles, the skills and the
-  release version, so an install from the repo or from a pinned commit runs without a build
-  ([Release](release.md)). `cotal setup` (npx, no clone) materializes the same marketplace under
+  `claude-plugin/`, which each release regenerates with the built bundles, both Windows process
+  identity bindings, the skills and the release version. You can install from the repo or from a
+  pinned commit without a build ([Release](release.md)). `cotal setup` (npx, no clone) materializes the same marketplace under
   `~/.cotal/claude-plugin/` from the installed CLI (each plugin dir is rebuilt from scratch and
   atomically replaced, never merged, so no stale file rides in). The
   `cotal-skills` plugin installs from that same marketplace at user scope (`claude plugin install
@@ -213,7 +213,7 @@ This is the native plugin's `cotal_connect` argument. It takes precedence over t
 and the project folder, without changing either. `cotal space` lists this machine's registered
 spaces. A blank or unknown space is refused; it is never replaced by another mesh. With no `space`,
 the plugin uses the mesh a bare `cotal spawn` from the session's directory would pick, following
-[the CLI's selection rules](cli.mdx#selecting-a-space). Do not rename `.cotal` directories or add
+[the CLI's selection rules](cli-reference.mdx#selecting-a-space). Do not rename `.cotal` directories or add
 `COTAL_SPACE` to choose a personal conversation's target.
 
 If mesh startup fails in a personal Claude Code or Codex conversation, `cotal_connect` reports the
@@ -509,6 +509,9 @@ delivers, the other only wakes:
   still waiting, which remain unacknowledged for another hook or `cotal_inbox`. A message
   too large for one hook is left for the inbox, which can return it in parts. The budget
   includes the orientation card, the session briefing, run turns, repeat labels and waiting notice.
+  A main-conversation `PreToolUse` hook can also deliver a pending `once` task as context alongside
+  the tool result. This lets a turn that starts without `UserPromptSubmit` pick up the task. The
+  task is claimed once and confirmed only on the handoff receipt for the hook that carries it.
   If a channel notice accompanies a batch the hook already delivered, an empty `cotal_inbox`
   reply identifies the most recent confirmed hook handoff by count and event. It does not return
   those bodies again or describe the receipt as a new message. A confirmed handoff means the
@@ -701,7 +704,7 @@ A `SessionStart` during an open turn, including compaction, preserves the curren
 |---|---|
 | `SessionStart` | `idle` only when no turn is open (join; surfaces the inbox; captures the live model into `meta.model` when no pin) |
 | `UserPromptSubmit` | `working` (turn starts; surfaces the inbox) |
-| `PreToolUse` | `working` on the first main-agent tool if no turn is open, including a mesh turn without `UserPromptSubmit`; records only the tool name for a permission wait. A subagent tool does not open the main turn. |
+| `PreToolUse` | `working` on the first main-agent tool if no turn is open, including a mesh turn without `UserPromptSubmit`. A classic main-agent hook can also deliver a pending `once` task. The hook records only the tool name for a permission wait. A subagent tool does not open the main turn. |
 | `PostToolBatch` | `working` when the main agent's batch resolves after a prompt left the seat `waiting`, which clears its condition so the turn's `Stop` yields. While the main turn is open, a classic hook also retries a stalled inbox. A subagent's batch (it carries `agent_id`) or one relayed after the turn's terminal changes nothing. |
 | `Notification` (`permission_prompt` / `agent_needs_input`) | `waiting` with condition `approval` / `input` (activity names only the pending tool, e.g. `Bash`, without command text or arguments) |
 | `Stop` / `StopFailure` | `idle` (turn done / died on an API error; flushes anything held while busy). `StopFailure` also relays Claude Code's native error value as `condition.source` and maps it to the closed condition vocabulary. On the [event plane](#event-plane) it closes the run with `RUN_ERROR`. |
@@ -796,7 +799,7 @@ A seat and a plain Claude Code session run
 `hooks/commands.js`. The mod needs Claude Code 2.1.330 or later with mods on. The session's MCP
 server serves a command socket for its Claude Code process, in a private directory under the
 system temp directory. The mod starts a reader that connects to it and says hello with its
-connector version and Claude Code's version, and each answer goes back through a one-shot helper.
+connector version and Claude Code's version, and each answer goes back through a one-shot helper. Interactive sessions start the reader at startup. A noninteractive SDK conversation starts it when `cotal_connect` binds that native session. An unconnected one-shot run does not start it.
 
 The list is Claude Code's own `/` list, without the entries it hides and the commands that do not
 run remotely. Claude does not say which entries are skills, and it runs a skill the same way as a
@@ -848,6 +851,20 @@ names it on a line of its own, `[Image 1: <path>]`. The model reads the file wit
 launch lets it read that folder without a permission prompt, and removes the folder once the seat
 ends. A plain Claude Code session that Cotal did not launch has no such folder, so it
 takes no images.
+
+`steer` hands the owner's words to the turn Claude Code is running, on a seat that publishes its
+activity. The run a steer names is the one the event plane shows open, and the connector resolves it
+to the prompt whose transcript record opened that run. The mod takes the words only while a main turn
+runs on that same prompt, and refuses them otherwise, so a turn that ended in between takes nothing.
+Claude Code accepts a person's prompt only between turns, so the words join the running turn as the
+plugin's note, with the model's next request: after the turn's next tool call, or at the turn's end,
+which the mod then holds open for one more request. The note begins `Cotal: your owner sent this`,
+and the mod adds a line to the session's system prompt that says such a note is the person's own
+message. The event
+plane shows the words as a user message inside the run. A steer never starts a turn: an interrupt or
+an error that ends the turn first drops the words it had not taken, and the seat's log says so. A
+run that a background task's notification began, and one that was open when the session's MCP server
+restarted, name no prompt, so a steer on either is refused.
 
 `usage` reports what Claude Code's status line shows: the input tokens of the last response over the
 model's context window, and the session's cost in US dollars as `/cost` totals it. Before the first
@@ -903,6 +920,13 @@ typed, assistant replies, run boundaries, and each tool call's start and end. To
 results publish by default on a separately authorized payload rail (below). A turn a peer message
 started opens a run without republishing that message. Native wake and inline prompts attributed
 to the Cotal plugin follow the same rule, including when they arrive during an open run.
+A prompt another Claude Code plugin submits opens a run too: as the person's when the plugin
+submits it as the user, otherwise as a program's with its text withheld. A prompt whose origin the
+connector does not know opens a run marked `unknown` with its text withheld, and the connector's
+log names the value; it does not stop the plane. A turn that begins when a background task
+finishes opens its run at the agent's first activity, marked `notification`; the notification's
+own text is not published. A prompt Claude Code fires on a schedule, such as each round of `/loop`
+or a scheduled wakeup, opens a run marked `auto-continuation` with its text withheld.
 Reasoning is off by default. A launch with `reasoningEvents` publishes it as `REASONING_*` events,
 and sets `showThinkingSummaries: true` in the launch's one `--settings` flag, beside any modes:
 without that setting Claude records each thinking block with empty text, and an empty block
@@ -941,7 +965,7 @@ terminal, so it publishes.
 Claude Code's terminal turns its to-do tools off for current models, so a seat on one keeps no task
 list and a client shows no plan for it. The connector leaves that as Claude Code sets it. An
 operator can opt in: set `CLAUDE_CODE_ENABLE_TODO_TOOLS=true` in the environment that starts the
-Manager, and name it on `spawn.env` ([Launcher variables](config.mdx#launcher-variables)). The
+Manager, and name it on `spawn.env` ([Launcher variables](config-reference.mdx#launcher-variables)). The
 seat's task tool calls, such as `TaskCreate` and `TaskUpdate`, then publish as tool calls, and an
 ACP client shows them as the thread's plan.
 
@@ -981,7 +1005,7 @@ attribution. Every turn that ends while the plane is down keeps its own terminal
 to the last turn the transcript had begun when its hook fired: the connector reports a turn's
 terminal once that turn's records are written and before the next turn's are, so the position the
 transcript has reached at the hook names the turn, including a turn the connector opens no run for,
-such as a task notification, which takes its terminal and publishes nothing. A terminal repeated
+such as a local command's output, which takes its terminal and publishes nothing. A terminal repeated
 for a turn that has one replaces nothing and is kept for no later turn. A line the connector cannot
 read, written past that position while the plane was down, does not hold the terminal: the
 re-establish reports the gap and places the terminal after the records before it. A record no read
@@ -1119,7 +1143,7 @@ cotal actor grant <reader> --owner <owner> --scope '' --allow-subscribe 'events.
 
 Every field, deliberately. `actor grant` is an upsert of the whole row, so it refuses a grant that
 leaves off any of the three ACL flags. Only `--full` turns an omitted flag into the wide default
-(`>` read, `>` post, `spawn,run,role:default` scope). A scoped watcher needs the explicit narrow grant above.
+(`>` read, `>` post, `spawn,run,tags,role:default` scope). A scoped watcher needs the explicit narrow grant above.
 
 On a **static** mesh there is no actor ledger for `actor grant` to write to, and the refusal says
 so; mint the reader instead:
@@ -1243,6 +1267,12 @@ new native fork before any model turn. If the source changed before copying, lis
 Manager recovery reopens that fork, including one that never took a turn. A missing or replaced
 copy is refused without forking the original again.
 
+On Linux, the picker can also fork a running managed Claude Code seat's current session into a new
+agent. The seat reads its transcript, 2 MiB at most, only between two answers from its command mod
+that agree no main turn is running and none started, and reads it twice. It needs the command mod,
+so Claude Code 2.1.330 or later with mods on. The new agent forks that copy the same way as a saved
+session, before any model turn. The source session is not changed and keeps running.
+
 - `cotal spawn --resume <id>` (foreground) is the primary surface: the transcript is on
   *your* machine, and errors are Claude's own stderr, inline.
 - `--detach --resume <id> --on <instance>` carries a session held on *your* machine to that
@@ -1284,7 +1314,7 @@ copy is refused without forking the original again.
 - Resume is an **operator surface only**, deliberately not exposed on MCP `cotal_spawn`
   (a mesh peer naming host-local transcripts would widen `spawn` into transcript
   disclosure). Claude, Hermes, Jcode and pi support it, each by forking; OpenCode and Codex fail
-  loud ([Connectors](connectors.mdx)).
+  loud ([Connectors](connect-apps.mdx)).
 - Needs a `claude` new enough for `--resume … --fork-session` (verified on 2.1.197).
 
 ## MCP configuration
@@ -1453,11 +1483,13 @@ payload's manifest version and file contents. If Claude Code cannot run, status 
 on-disk records without claiming to have checked the payload Claude loads. A folder-backed plugin
 can retain older version metadata in Claude's installation records; that metadata does not override
 the files Claude loads. Running sessions keep the code they loaded. When a newer release is installed
-in the plugin folder, the command hook shows a restart reminder on your next prompt and adds it to
-the conversation so the agent sees it too. The reminder appears once per Claude Code process. Resuming
-in a new process loads the update without a reminder. If the hook cannot identify the Claude Code
-process, it skips the reminder. Existing tools stay available. A plugin reload can show the new
-plugin version while its MCP server still runs the previous release.
+in the folder the running session uses, the command hook shows a restart reminder on your next prompt and adds it to
+the conversation so the agent sees it too. The reminder appears once per Claude Code process. On
+Windows, the hook uses the process creation time to distinguish reused process IDs. Resuming in a
+new process loads the update without a reminder. If the hook cannot identify the Claude Code
+process, it skips the reminder. A Git marketplace update that installs a separate versioned cache
+does not change the folder the running hook reads. Existing tools stay available. A plugin reload
+can show the new plugin version while its MCP server still runs the previous release.
 The `cotal-mesh` marketplace and user MCP entry `cotal` belong to one Cotal home per Claude
 profile. Setup, skills installation and refresh refuse a registration pointing into another
 home before changing either registration. The error names the existing home. Run with that

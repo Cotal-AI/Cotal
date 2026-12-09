@@ -49,6 +49,7 @@ import {
   type Presentation,
   type Report,
 } from "@cotal-ai/workspace";
+import { preferredWindowsCodex, resolvedWindowsCodex } from "@cotal-ai/workspace";
 import { OFFICIAL_CLIENT_APPS, OFFICIAL_RUNTIMES, OFFICIAL_RUNTIME_TOOLS, extensionNames, materializeExtension, nonReleaseCoreSkew } from "../ext-loader.js";
 import { agentSkillsHome, agentSkillsSkew, canonicalSkillsDir, installAgentSkills, validateAgentSkillsManifest, type AgentSkillsResult } from "../lib/agent-skills.js";
 import { cliVersion } from "../lib/version.js";
@@ -731,7 +732,7 @@ async function prepare(plan: SetupPlan, opts: { demo: boolean; interactive: bool
     const provider = await connectorSetupProvider(candidate.connector);
     const entry = findMesh(inputs.space);
     const signedIn = provider?.connector && entry?.mode === "user" ? await signedInSpace(entry) : undefined;
-    if (provider?.connector) await actions.run(candidate.value, actionStep(provider.connector, { cotal: connectorArgv(), wrote, ...(signedIn ? { signedIn } : {}) }, provider));
+    if (provider?.connector) await actions.run(candidate.value, actionStep(provider.connector, { cotal: connectorArgv(), wrote, ...(signedIn ? { signedIn } : {}), ...(provider.name === "codex" ? resolvedWindowsCodex() : {}) }, provider));
     // Recheck inside each selected action so lost readiness is a recorded failure, never a skipped step.
     const share = await connectorSetupProvider(candidate.connector);
     if (share?.mcpServers) await actions.run(candidate.value, actionStep(share.mcpServers, connectorShareInput(candidate.connector), share));
@@ -778,7 +779,7 @@ async function prepare(plan: SetupPlan, opts: { demo: boolean; interactive: bool
     space: inputs.space,
     project: inputs.project,
     spaceState,
-    harness: { name: candidate.value, missing: candidate.missing, unavailable: candidate.unavailable && (candidate.connector.requires ?? []).every((bin) => !!resolveOnPath(bin)), failed },
+    harness: { name: candidate.value, missing: candidate.missing, unavailable: candidate.unavailable && (candidate.connector.requires ?? []).every(setupHarnessFound), failed },
     actions: actions.ran,
     runtimes: runtimes.rows,
     written,
@@ -1145,11 +1146,13 @@ export interface SetupConnectorCandidate {
   launchRestriction?: string;
 }
 
+const setupHarnessFound = (bin: string): boolean => !!resolveOnPath(bin === "codex" ? preferredWindowsCodex() ?? bin : bin);
+
 /** Every connector becomes a choice. Its provider owns setup readiness; the connector's launch
  * requirements apply when no provider overrides them. Names never gate membership. */
 export async function setupConnectorCandidates(
   connectors: readonly Connector[],
-  pathProbe: (bin: string) => boolean = (bin) => !!resolveOnPath(bin),
+  pathProbe: (bin: string) => boolean = setupHarnessFound,
   providerFor: (connector: Connector) => Promise<ConnectorSetupProvider | null> = connectorSetupProvider,
 ): Promise<SetupConnectorCandidate[]> {
   return Promise.all([...connectors]
@@ -1295,7 +1298,7 @@ export async function refreshConnectorInstalls(report?: (line: string) => void, 
     // distinguish an absent integration from one it cannot update; availability must not hide it.
     const refresh = (await connectorSetupProvider(connector))?.refresh;
     if (!refresh) continue;
-    const input = { cotal: connectorArgv(), skills: connectorSkillsInput() };
+    const input = { cotal: connectorArgv(), skills: connectorSkillsInput(), ...(connector.name === "codex" ? resolvedWindowsCodex() : {}) };
     const started = Date.now();
     console.error(refresh.title);
     let detail: string;
@@ -1356,7 +1359,7 @@ async function setUpClients(space: string, narrate: boolean, interactive: boolea
     }
     if (!provider.connector || !setupProviderAvailable(provider)) continue;
     const runner = actionRunner(narrate, interactive, log);
-    await runner.run(provider.name, actionStep(provider.connector, { cotal: selfArgv(), wrote, space }, provider));
+    await runner.run(provider.name, actionStep(provider.connector, { cotal: selfArgv(), wrote, space, ...(provider.name === "codex" ? resolvedWindowsCodex() : {}) }, provider));
     ran.push(...runner.ran);
     if (runner.failed) problems.push({ message: `${runner.failed.title} did not finish (${runner.failed.message})`, remedy: "fix it, then run the same setup again" });
   }

@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { closeSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve, relative, sep } from "node:path";
 import { registry, type Command, type Connector, type Extension, type FlagSpec, type FlagValues, type ParsedArgs } from "@cotal-ai/core";
 import { CommandFailure, RESERVED_CONNECTOR_NAMES, beginExtensionNpmMutation, bindExtensionPeers, cacheExtensionServiceMetadata, cacheServicePreset, cacheCommand, cacheConnector, cacheExtension, cacheLocalProcess, cmdSpawnSpec, extensionLocalProcesses, extensionPackageDir, extensionProvides, extensionsDir, extensionsManifestPath, importExtensionEntry, installedExtensionPackage, loadExtensionsManifest, loadMeshes, localProcessPath, parsePid, probeLiveness, providedWords, jsonFlag, plainFlag, presentationOf, provenance, saveExtensionsManifest, seededCommandsMismatch, writeResult, type InstalledExtension, type InstalledExtensionPackage, type LocalProcess, type LocalProcessContext, type Presentation, type Report, type ServicePreset } from "@cotal-ai/workspace";
@@ -15,8 +15,9 @@ import { assertExtensionCorePeer } from "../lib/extension-core-peer.js";
 import { readUpdatePending } from "../lib/update-pending.js";
 import { offlineRemovalNeedsCache } from "../lib/extension-remove-cache.js";
 import { assertSeedRemovalIdle, runSeed } from "../seed/reconcile.js";
-import { assertStageVerifier, stageExtensions } from "../lib/extension-stage.js";
-import { connectorConfigDir, extensionReinstallAdvice, isExtensionPathSpec as isPathSpec, resolveExtensionEntry, withConnectorWrite } from "@cotal-ai/workspace";
+import { assertStageVerifier, createExtensionScratch, stageExtensions } from "../lib/extension-stage.js";
+import { connectorConfigDir, connectorInventoryOrigin, copyConnectorTree, extensionReinstallAdvice, isExtensionPathSpec as isPathSpec, resolveExtensionEntry, startUpdatePart, withConnectorWrite } from "@cotal-ai/workspace";
+import { extensionInventoryNote } from "../lib/version.js";
 import { codeSpan, CorruptExtensionPackageError, CorruptExtensionsManifestError, ExtensionLoadError, inspectLock, extensionNpmMutationPath, oneLine, windowsShellWord, type OutputWarning } from "@cotal-ai/workspace";
 import { displayCmd, displayRemedy, selfArgv } from "../lib/self-exec.js";
 import { spawnSync } from "node:child_process";
@@ -443,6 +444,7 @@ async function installExtensionSetOnCopy(
   const stage = stageExtensions();
   const manifestBefore = loadExtensionsManifest();
   const closing: string[] = [];
+  let endVerify = (): void => {};
   const originalConfig = process.env.XDG_CONFIG_HOME;
   let interrupted = false;
   const interrupt = (): void => { interrupted = true; };
@@ -495,8 +497,8 @@ async function installExtensionSetOnCopy(
     if (result.status !== 0) {
       const localFailure = opts?.localOperand === undefined ? undefined : localTarballFailure(result.output, npmPrefix, requests[0]!, opts.localOperand);
       const stopped = result.status !== null && !pendingMutation;
-      const reason = stopped && opts?.automatic ? (await import("./update-release.js")).npmRegistryFailure(result.output) : undefined;
-      throw new Error(localFailure ?? `extension set npm install failed: ${npmInstallFailure(result.output, result.scrub)}`, reason ? { cause: reason } : undefined);
+      const reason = stopped ? (await import("./update-release.js")).npmRegistryFailure(result.output) : undefined;
+      throw new Error(localFailure ?? `extension set npm install failed: ${npmInstallFailure(result.output, result.scrub, reason)}`, reason ? { cause: reason } : undefined);
     }
     recordRegistryArchives(npmPrefix, archives);
     process.env.XDG_CONFIG_HOME = stage.config;
@@ -533,6 +535,7 @@ async function installExtensionSetOnCopy(
       }
     }
     const invocation = requests.length > 1 || opts?.isolate ? selfArgv() : undefined;
+    endVerify = startUpdatePart("reconcile-verify");
     for (const request of requests) {
       if (!invocation) {
         closing.push(...await verifyCandidate(request.pkg, request.spec, stage.prefix, loadExtensionsManifest().extensions, request.source === "seeded", false, console.error));
@@ -546,6 +549,7 @@ async function installExtensionSetOnCopy(
       if (child.status !== 0) throw new Error(`extension set verification failed for ${request.pkg}: ${child.stderr || child.error?.message || child.status}`);
       if (child.stdout) closing.push(child.stdout.trimEnd());
     }
+    endVerify();
     // The verifiers wrote one complete inventory inside the stage. Rebind every retained package,
     // including packages not changed by this pass, just as each former individual add did.
     linkExtensionPeers(loadExtensionsManifest().extensions, requests[0]!.pkg, console.error);
@@ -570,6 +574,7 @@ async function installExtensionSetOnCopy(
     stage.promote();
     for (const line of closing) announce(line);
   } finally {
+    endVerify();
     process.off("SIGINT", interrupt); process.off("SIGTERM", interrupt);
     if (originalConfig === undefined) delete process.env.XDG_CONFIG_HOME;
     else process.env.XDG_CONFIG_HOME = originalConfig;
@@ -617,8 +622,8 @@ async function addTransaction(pkg: string, resolved: string, expectedPkg: string
   // can validate it. A failed update must restore the previously working prefix byte-for-byte.
   const updating = manifest.extensions.some((entry) => entry.pkg === pkg) || existsSync(extensionPackageDir(pkg));
   const staging = !seeding && expectedPkg === undefined && !updating && !existsSync(extensionPackageDir(pkg));
-  const rollbackRoot = updating ? mkdtempSync(join(dirname(liveDir), ".extensions.rollback-")) : undefined;
-  const stageRoot = staging ? mkdtempSync(join(dirname(liveDir), ".extensions.stage-")) : undefined;
+  const rollbackRoot = updating ? createExtensionScratch(dirname(liveDir), "rollback") : undefined;
+  const stageRoot = staging ? createExtensionScratch(dirname(liveDir), "stage") : undefined;
   const rollbackDir = rollbackRoot ? join(rollbackRoot, "extensions") : undefined;
   const stageDir = stageRoot ? join(stageRoot, "cotal", "extensions") : undefined;
   if (stageDir) {
@@ -628,7 +633,12 @@ async function addTransaction(pkg: string, resolved: string, expectedPkg: string
   if (rollbackDir) {
     // Snapshot beside the prefix (same filesystem), preserving npm's relative symlinks verbatim.
     // npm mutates the live tree; rollback removes it and atomically renames this snapshot back.
-    cpSync(liveDir, rollbackDir, { recursive: true, verbatimSymlinks: true });
+    try { copyConnectorTree(liveDir, rollbackDir); }
+    catch (error) {
+      if (process.platform === "win32") try { rmSync(rollbackRoot!, { recursive: true, force: true }); }
+      catch { /* Preserve the original snapshot failure. */ }
+      throw error;
+    }
     // npm otherwise treats a same-spec/same-version re-add as already current, even when the
     // installed files are stale or damaged. Remove only the disposable copy's package so install
     // must materialize it again; the untouched snapshot remains the rollback source.
@@ -665,7 +675,7 @@ async function addTransaction(pkg: string, resolved: string, expectedPkg: string
       const liveLock = existsSync(lockPath) ? metadata(lockPath, liveDir) : {};
       const stagedLock = metadata(join(stageDir, "package-lock.json"));
       unlinkReplacedLinks(join(stageDir, "node_modules"), join(liveDir, "node_modules"));
-      cpSync(join(stageDir, "node_modules"), join(liveDir, "node_modules"), { recursive: true, verbatimSymlinks: true });
+      copyConnectorTree(join(stageDir, "node_modules"), join(liveDir, "node_modules"));
       writeFileSync(join(liveDir, "package.json"), JSON.stringify({ ...livePackage, dependencies }, null, 2) + "\n");
       writeFileSync(lockPath, JSON.stringify({ ...liveLock, ...stagedLock,
         packages: { ...liveLock.packages, ...stagedLock.packages, "": { ...stagedLock.packages?.[""], dependencies } },
@@ -712,7 +722,8 @@ async function installCandidate(pkg: string, resolved: string, dir: string, reco
   // realpath would escape the prefix and Node could no longer resolve the linked core from it.
   const r = await npm(["install", "--save", "--no-audit", "--no-fund", "--install-links", resolved], dir, seeding);
   if (r.status !== 0) {
-    fail(pkg, `npm install failed: ${npmInstallFailure(r.output, r.scrub)}`);
+    const reason = (await import("./update-release.js")).npmRegistryFailure(r.output);
+    fail(pkg, `npm install failed: ${npmInstallFailure(r.output, r.scrub, reason)}`);
   }
 
   return verifyCandidate(pkg, resolved, dir, recorded, seeding, staged, note);
@@ -859,11 +870,11 @@ function localTarballFailure(output: string, prefix: string, request: ExtensionI
     "For distribution, use a dependency npm can install from a registry.";
 }
 
-/** Why `npm install` did not finish, as one line. A spawn that cannot find npm says so. Any other
- *  output keeps its last lines, joined, so a stored seed reason never carries a newline. */
-function npmInstallFailure(output: string, scrub?: (text: string) => string): string {
+/** Why `npm install` did not finish, as one line for the stored seed reason. */
+function npmInstallFailure(output: string, scrub?: (text: string) => string, reason?: string): string {
   const lines = output.split("\n").map((line) => line.trim()).filter((line) => line.length > 0);
   if (lines.some((line) => /^spawn error: spawn npm ENOENT\b/.test(line))) return "npm is not on PATH";
+  if (reason === "unreachable" || reason === "timeout") return "npm could not reach the configured registry";
   const tail = lines.slice(-8).join(" ");
   return tail ? scrub?.(tail) ?? tail : "npm install produced no output";
 }
@@ -1054,6 +1065,7 @@ export interface ExtensionRow {
   readonly pkg: string;
   /** The manifest pin recorded at add time. */
   readonly version: string;
+  readonly note?: string;
   /** What `ext add` was given, when recorded. */
   readonly spec?: string;
   /** Whether the built-in seed installed the entry. */
@@ -1093,8 +1105,10 @@ function list(presentation: Presentation): void {
     }
     return [{ code: "DEPENDENCY_UNAVAILABLE", target: { pkg: entry.pkg }, message: `Extension ${entry.pkg} ${problem}. ${extensionReinstallAdvice(entry)}` }];
   })];
+  const origin = connectorInventoryOrigin();
+  const items = entries.map(entry => extensionRow(entry, extensionInventoryNote(origin, entry.version)));
   writeResult(presentation, {
-    command: "ext", target: null, result: { kind: "extensions", root: extensionsDir(), items: entries.map(extensionRow) },
+    command: "ext", target: null, result: { kind: "extensions", root: extensionsDir(), items },
     warnings,
     ...(missing.length ? { completeness: "partial" as const, partial: { message: "the installed extensions could not be listed", remedy: pending.kind === "unreadable" ? pending.instruction : undefined } } : warnings.length ? { completeness: "partial" as const, partial: { message: "Some recorded extension packages could not be verified." } } : {}),
   }, (result) => extensionsView(result, missing.length > 0));
@@ -1106,7 +1120,7 @@ function extensionsView(r: { readonly root: string; readonly items: readonly Ext
       { title: "Extensions", blocks: inventoryMissing ? [{ kind: "lines", lines: ["The extensions inventory is missing."] }] : r.items.length ? [{
         kind: "table",
         columns: [{ key: "pkg", label: "Package" }, { key: "version", label: "Version" }, { key: "source", label: "Source" }, { key: "provides", label: "Provides" }],
-        rows: r.items.map((row) => ({ pkg: row.pkg, version: row.version, source: row.seeded ? "included" : "added", provides: { text: row.provides.join(", "), tone: "hint" } })),
+        rows: r.items.map((row) => ({ pkg: row.pkg, version: row.note ? `${row.version} (${row.note})` : row.version, source: row.seeded ? "included" : "added", provides: { text: row.provides.join(", "), tone: "hint" } })),
       }] : [{ kind: "lines", lines: ["No extensions installed."] }] },
       { blocks: [{ kind: "lines", lines: [{ text: "Cotal manages these packages separately from npm's global installation.", tone: "hint" }] }] },
       { title: "Next", blocks: [{ kind: "commands", items: [
@@ -1118,10 +1132,11 @@ function extensionsView(r: { readonly root: string; readonly items: readonly Ext
   };
 }
 
-function extensionRow(e: InstalledExtension): ExtensionRow {
+function extensionRow(e: InstalledExtension, note?: string): ExtensionRow {
   return {
     pkg: e.pkg,
     version: e.version,
+    ...(note ? { note } : {}),
     ...(typeof e.spec === "string" ? { spec: e.spec } : {}),
     seeded: e.source === "seeded",
     provides: extensionProvides(e).map((ref) => `${ref.kind}:${ref.name}`),

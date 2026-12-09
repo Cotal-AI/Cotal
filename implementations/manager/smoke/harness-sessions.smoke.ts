@@ -36,6 +36,7 @@ const { bootDeliveryDaemon } = await import("./_boot-delivery.js");
 const { nativeRemoteManager } = await import("./_native-remote-manager.js");
 const { claudeSavedSessionFixture } = await import("./_claude-saved-session-fixture.js");
 const { hermesSavedSessionFixture } = await import("./_hermes-saved-session-fixture.js");
+const { piSavedSessionFixture } = await import("./_pi-saved-session-fixture.js");
 const { remoteManagerClient, managerClusterArtifacts } = await import("../dist/index.js");
 const managerClusterDocument = () => managerClusterArtifacts().document;
 await import("../../runtime/dist/index.js");
@@ -67,7 +68,9 @@ for (const dir of [join(root, ".cotal", "agents"), controlRoot, join(otherRoot, 
 const cwd = realpathSync(project);
 const claudeFork = "claude_fork", claudeFresh = "claude_fresh";
 const hermesFork = "hermes_saved_fork";
+const piFork = "pi_saved_fork";
 writeFileSync(join(root, ".cotal", "agents", "forker.md"), "---\nname: forker\nagent: sessions-probe\ncapabilities: []\nallowSubscribe: []\nallowPublish: []\n---\n");
+writeFileSync(join(root, ".cotal", "agents", "capturer.md"), "---\nname: capturer\nagent: sessions-approved\ncapabilities: []\nallowSubscribe: []\nallowPublish: []\n---\n");
 writeFileSync(join(root, ".cotal", "agents", "plainer.md"), "---\nname: plainer\nagent: sessions-plain\ncapabilities: []\nallowSubscribe: []\nallowPublish: []\n---\n");
 
 // ---- the fixture harness: a store of saved sessions, and a launch that records what it was given --
@@ -125,7 +128,26 @@ const probe: import("@cotal-ai/core").Connector = {
 // A connector without saved sessions or a seat-mode selector, whose launch records a plain resume.
 const plain: import("@cotal-ai/core").Connector = { kind: "connector", name: "sessions-plain", requires: ["node"], supportsResume: true,
   buildLaunch: (o) => { launches.push({ resume: o.resume, resumeFromHandle: o.resumeFromHandle, resumeSource: o.resumeSource, launchOptions: o.launchOptions }); return childLaunch(o); } };
-registry.register(probe); registry.register(plain);
+// Saved sessions behind a connector that refuses raw ids: one that takes approved sources, and one
+// that takes none.
+const savedListing = (dir: string) => ({ supported: true as const, store: storeId, sessions: saved.filter((s) => s.cwd === dir).map(({ id, title, updatedAt, revision }) => ({ id, title, updatedAt, revision, state: "saved" as const })) });
+// It cannot read its store at launch, so the Manager hands it the captured bytes.
+let captureFailure = false;
+const captures: { id: string; store: string; revision: string; cwd: string }[] = [];
+const approvedLaunches: { resume?: string; snapshot?: string; store?: string }[] = [];
+const approvedOnly: import("@cotal-ai/core").Connector = { kind: "connector", name: "sessions-approved", requires: ["node"], supportsSnapshotFork: true,
+  sessions: { list: async ({ cwd: dir }) => savedListing(dir), capture: async ({ id, store, revision, cwd: dir }) => {
+    captures.push({ id, store, revision, cwd: dir });
+    if (captureFailure) throw new Error("fixture capture refusal");
+    return new TextEncoder().encode(`snapshot of ${id} at ${revision}`);
+  } },
+  buildLaunch: (o) => {
+    approvedLaunches.push({ resume: o.resume, store: o.resumeSource?.store, snapshot: o.resumeSource?.snapshot && new TextDecoder().decode(o.resumeSource.snapshot) });
+    return childLaunch(o);
+  } };
+const closedOnly: import("@cotal-ai/core").Connector = { kind: "connector", name: "sessions-closed", requires: ["node"],
+  sessions: { list: async ({ cwd: dir }) => savedListing(dir) }, buildLaunch: (o) => childLaunch(o) };
+registry.register(probe); registry.register(plain); registry.register(approvedOnly); registry.register(closedOnly);
 // A runtime that runs seats on this host but not as the pty runtime's local child.
 let paneSpawns = 0;
 registry.register({ kind: "runtime", name: "pane-sim", available: () => true,
@@ -150,6 +172,7 @@ let control: Awaited<ReturnType<typeof nativeRemoteManager>> | undefined;
 let nativeClaude: Awaited<ReturnType<typeof claudeSavedSessionFixture>> | undefined;
 let restoreClaudeLaunch: (() => void) | undefined;
 let nativeHermes: Awaited<ReturnType<typeof hermesSavedSessionFixture>> | undefined;
+let nativePi: Awaited<ReturnType<typeof piSavedSessionFixture>> | undefined;
 const callers: Awaited<ReturnType<typeof connect>>[] = [];
 try {
   const claudeBin = process.env.COTAL_SMOKE_CLAUDE_SAVED_SESSIONS;
@@ -167,6 +190,12 @@ try {
     nativeHermes = await hermesSavedSessionFixture(hermesUv, fx.dir, cwd, realpathSync(elsewhere));
     writeFileSync(join(root, ".cotal", "agents", `${hermesFork}.md`), `---\nname: ${hermesFork}\nagent: hermes\ncapabilities: []\nallowSubscribe: []\nallowPublish: []\n---\n`);
   } else console.log("SKIP Hermes saved-session owner smoke: COTAL_SMOKE_HERMES_SAVED_SESSIONS is unset or empty");
+  const piBin = process.env.COTAL_SMOKE_PI_SAVED_SESSIONS;
+  if (piBin) {
+    await import("../../../extensions/pi/dist/index.js");
+    nativePi = await piSavedSessionFixture(piBin, fx.dir, cwd, realpathSync(elsewhere));
+    writeFileSync(join(root, ".cotal", "agents", `${piFork}.md`), `---\nname: ${piFork}\nagent: pi\ncapabilities: []\nallowSubscribe: []\nallowPublish: []\n---\n`);
+  } else console.log("SKIP Pi saved-session owner smoke: COTAL_SMOKE_PI_SAVED_SESSIONS is unset or empty");
   await setupSpaceStreams({ space: a.space, servers: fx.servers, creds: await mintCreds(a.auth, newIdentity(), "provisioner") });
   delivery = await bootDeliveryDaemon({ space: a.space, servers: fx.servers, auth: a.auth, reloadStoreIdentity: a.store.identity });
   service = await startAuthService({ context: { accountPublicKey: a.accountPublicKey, lifecycleUid: mintLifecycleUid() }, space: a.space, servers: fx.servers, stateDir: a.stateDir, store: a.store, storeIdentity: a.store.identity, publicFace: { port: 0, trustedProxy: false }, platformControl: { observeAssignment: async () => assignment } });
@@ -256,6 +285,13 @@ try {
   const unsupported = await call(launcher, "harness-sessions", { agent: "sessions-plain", cwd: project });
   cell("owner read: a connector without saved sessions answers supported: false and no modes",
     unsupported.kind === "answered" && unsupported.data.sessions.supported === false && unsupported.data.modes === undefined, unsupported);
+  const approvedRead = await call(launcher, "harness-sessions", { agent: "sessions-approved", cwd: project });
+  cell("owner read: a connector that takes only approved sources lists its saved sessions under handles",
+    approvedRead.kind === "answered" && approvedRead.data.sessions.supported === true && approvedRead.data.sessions.items.length > 0 &&
+    approvedRead.data.sessions.items.every((i: any) => /^ncs1_/.test(i.handle)), approvedRead);
+  const closedRead = await call(launcher, "harness-sessions", { agent: "sessions-closed", cwd: project });
+  cell("owner read: a connector that forks from neither a raw id nor an approved source lists no saved sessions",
+    closedRead.kind === "answered" && closedRead.data.sessions.supported === false, closedRead);
 
   const wrongCwd = await call(launcher, "harness-sessions", { agent: "sessions-probe", cwd: join(fx.dir, "no-such-dir") });
   cell("wrong cwd: a directory that does not resolve on this host is refused", wrongCwd.kind === "manager-refused" && wrongCwd.code === "failed-precondition", wrongCwd);
@@ -359,6 +395,28 @@ try {
     return r.kind === "answered" && r.data.sessions.supported ? r.data.sessions.items : [];
   };
   const missing = "ncs1_missing-listing-row-000000000";
+
+  // ---- a fork whose bytes the Manager captures --------------------------------------------------------
+  const capturedRows = async (): Promise<any[]> => {
+    const r = await call(launcher, "harness-sessions", { agent: "sessions-approved", cwd: project });
+    return r.kind === "answered" && r.data.sessions.supported ? r.data.sessions.items : [];
+  };
+  const capturedFork = await call(launcher, "spawn", { name: "capturer", cwd: project, events: false, resume: (await capturedRows())[0]?.handle ?? missing }, 60000);
+  const capturedLaunch = approvedLaunches.at(-1);
+  cell("capture: redeeming a handle captures the listed row at its store and revision and hands the bytes to the launch",
+    capturedFork.kind === "answered" && JSON.stringify(captures.at(-1)) === JSON.stringify({ id: "native-session-alpha", store: storeId, revision: "rev-1", cwd }) &&
+    capturedLaunch?.resume === "native-session-alpha" && capturedLaunch.store === storeId && capturedLaunch.snapshot === "snapshot of native-session-alpha at rev-1",
+    { capturedFork, captures: captures.at(-1), capturedLaunch });
+  const capturedSeat = await call(launcher, "inspect", { name: "capturer" });
+  cell("capture: the seat's record keeps no source id", capturedSeat.kind === "answered" && capturedSeat.data.resume === undefined &&
+    !JSON.stringify(capturedSeat.data).includes("native-session-alpha"), capturedSeat);
+  await despawnSeat("capturer");
+  captureFailure = true;
+  const launchesBeforeFailure = approvedLaunches.length;
+  await refusedSpawn("capture: a capture the connector refuses refuses the launch before provisioning", launcher,
+    { name: "capturer", identity: "capturer_two", resume: (await capturedRows())[0]?.handle ?? missing }, /changed or is gone since it was listed/);
+  captureFailure = false;
+  cell("capture: no child was built for the refused capture", approvedLaunches.length === launchesBeforeFailure);
 
   // ---- one handle, two spawns at once ----------------------------------------------------------------
   // The Manager's second listing is held until both requests could have reached it.
@@ -607,6 +665,47 @@ try {
       cell("Hermes owner: the approved source database stayed unchanged by the fork", await fixture.fingerprint() === source);
     }
   }
+  if (nativePi) {
+    const fixture = nativePi;
+    const list = (dir = cwd) => call(launcher, "harness-sessions", { agent: "pi", cwd: dir });
+    const rowsOf = (listed: Outcome) => listed.kind === "answered" && listed.data.sessions.supported ? listed.data.sessions.items : [];
+    const read = await list();
+    const rows = rowsOf(read);
+    const handle = rows[0]?.handle;
+    const offered = typeof handle === "string" && /^ncs1_[A-Za-z0-9_-]{24,96}$/.test(handle);
+    cell("Pi owner: exact directory lists its one saved session under an opaque handle", offered && rows.length === 1 &&
+      rows[0].title === "Pi session" && Object.keys(rows[0]).sort().join() === "handle,state,title,updatedAt" &&
+      ![fixture.nativeId, fixture.agentDir, fixture.sourceText, cwd].some((secret) => JSON.stringify(read).includes(secret)), read);
+    if (offered) {
+      const foreign = rowsOf(await list(elsewhere));
+      cell("Pi owner: the other directory independently lists its own session", foreign.length === 1 && foreign[0].handle !== handle);
+      const launch = { name: piFork, cwd, model: fixture.model, events: false, resume: handle };
+      const requests = fixture.requestCount();
+      await refusedSpawn("Pi owner: another caller cannot redeem the handle", second, launch, /issued to another caller/);
+      await refusedSpawn("Pi owner: another directory cannot redeem the handle", launcher, { ...launch, cwd: elsewhere }, /listed for another directory/);
+      await fixture.changeSource();
+      const changed = fixture.requestCount();
+      await refusedSpawn("Pi owner: a stale record cannot be forked", launcher, launch, /changed or is gone since it was listed/);
+      const source = await fixture.fingerprint();
+      const relisted = rowsOf(await list());
+      const freshHandle = relisted[0]?.handle;
+      cell("Pi owner: refusing and listing starts no model", typeof freshHandle === "string" && freshHandle !== handle &&
+        changed > requests && fixture.requestCount() === changed, { requests, changed, now: fixture.requestCount() });
+      const marker = "PI-SAVED-FORK";
+      const fork = await call(launcher, "spawn", { ...launch, resume: freshHandle, prompt: `Reply with ${marker}. ECHO:${marker}` }, 90_000);
+      cell("Pi owner: the saved handle starts a new seat and carries the saved prefix", fork.kind === "answered" &&
+        fork.data.name === piFork && await until(() => fixture.sawPrefix(marker), 450), { kind: fork.kind, providerRequests: fixture.requestCount() - changed });
+      cell("Pi owner: the source session stayed unchanged by the fork", await fixture.fingerprint() === source);
+      const inspected = await call(launcher, "inspect", { name: piFork });
+      cell("Pi owner: inspection reports only an opaque fork reference", inspected.kind === "answered" &&
+        /^pfr1_[A-Za-z0-9_-]{24}$/.test(inspected.data.resume?.source) && ![fixture.nativeId, fixture.agentDir, cwd].some((secret) => JSON.stringify(inspected.data.resume).includes(secret)), inspected);
+    }
+    {
+      const empty = await list(leaky);
+      cell("Pi owner: an empty directory lists nothing and Pi creates no session folder for it", empty.kind === "answered" &&
+        empty.data.sessions.supported && empty.data.sessions.items.length === 0 && !existsSync(fixture.sessionFolder(realpathSync(leaky))), empty);
+    }
+  }
 } catch (error) {
   failed++; console.log(`FAIL fixture: ${(error as Error).stack}`);
 } finally {
@@ -615,7 +714,7 @@ try {
     await participant?.manager.stop({ withAgents: true }); await other?.manager.stop({ withAgents: true }); await control?.manager.stop();
   } finally {
     restoreClaudeLaunch?.();
-    try { await nativeHermes?.close(); } finally {
+    try { await nativePi?.close(); await nativeHermes?.close(); } finally {
       try { await nativeClaude?.close(); } finally {
         try { await service?.close(); } finally { await delivery?.stop(); await fx.close(); await new Promise<void>((r) => idp.close(() => r())); }
       }

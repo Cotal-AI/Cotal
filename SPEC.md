@@ -1174,7 +1174,7 @@ elapsed time and decoded size. The reference client uses five seconds and 64 KiB
 
 **On by default.** A space is provisioned with decentralized JWT auth. Open unauthenticated
 dev mode is available but out of scope for the security claims here. *(Informative
-operator-facing views of this section: [docs/identity-and-auth.mdx](docs/identity-and-auth.mdx),
+operator-facing views of this section: [docs/identity-authority.mdx](docs/identity-authority.mdx),
 [docs/channels-and-permissions.mdx](docs/channels-and-permissions.mdx); the threat model is
 [docs/security.mdx](docs/security.mdx).)*
 
@@ -3040,8 +3040,8 @@ A responder MAY distribute its scatter and instance rails within a queue group n
 forms, one more token, the caller's issued `<generation>` (32 lowercase hex characters), placed
 between `<uid>` and `<nonce>` on every request and reply form. The legacy `ep.` rail and the
 `ep.v1.` rail are disjoint subject spaces at the broker: an issued credential holds rows on the
-versioned rail only, a legacy credential holds rows on the legacy rail only, and an endpoint
-serves both. A responder derives the reply subject from the authenticated request subject on
+versioned rail only, a legacy credential holds rows on the legacy rail except for the listing
+generation grants in §13.15, and an endpoint serves both. A responder derives the reply subject from the authenticated request subject on
 whichever rail it arrived, generation included. `v1` versions the rail encoding, not the
 protocol.
 
@@ -6070,8 +6070,8 @@ issuance never retries on the legacy rail. The `agent` profile and every other v
 apart from a listing generation's rows (below).
 
 **Listing issuance.** A credential on the legacy rail MAY carry one **listing generation**. It lets
-the credential ask the registry's `endpoints` question (§13.20) and nothing else on the versioned
-rail. The issuer adds three rows: the request publish for `registry` `endpoints` on the `one` route
+the credential ask the registry's `endpoints` question (§13.20) on the versioned rail. The issuer
+adds three baseline rows: the request publish for `registry` `endpoints` on the `one` route
 of `ep.v1` under the listing generation, the reply subscribe on that caller's own `ep.v1` reply rail,
 and the per-key `DIRECT.GET` of the listing's accepted row. That row's token is the first 32
 lowercase hex characters of SHA-256 over `"cotal.listing.v1\0"`, the connection id, `"\0"`, and the
@@ -6090,6 +6090,14 @@ credential MAY instead carry the `endpoints` request row on its own generation. 
 fixed at its first issuance, so a renewal of a credential issued without it stays byte-identical.
 An issued credential without that row has no listing generation either. A client reports any
 credential whose `endpoints` request publish the broker refuses as having no listing binding.
+
+For channel display labels (§13.24), a user-auth credential that has a ledger row and holds `tags`
+also holds the five `auth` request rows of `label-add`, `label-remove`, `label-set`, `label-list` and
+`label-list-many` on that listing generation. A principal with no ledger row, such as a chat session,
+receives none of these rows. A credential of an interactive grant with `admin` also holds the sixth
+row, `label-purge`, and the `channel-purger` view holds that one row and no other label row. The generation binds the exact actor
+grant and root credential. Reuse requires matching sources as well as an identical ceiling.
+Static credentials and elevated user-auth views other than `channel-purger` do not receive the label request rows.
 
 **Platform-owned user supervisor.** A trusted host composition MAY issue the closed manager-service
 registration material for one ordinary derived owner without that owner's IdP proof. This is an
@@ -7981,21 +7989,31 @@ consumes the value and never passes it to the harness as an argument.
 
 **Contract note.** The names in this section are drafts: the endpoint `artifacts`, its eight
 commands, the capability token `artifacts`, the credential profiles `artifact-data` and
-`artifact-sweeper`, the three index buckets, and the audit event `artifact.unconfirmed-commit`. They
-may change before they are declared stable.
+`artifact-sweeper`, the three index buckets, the audit event `artifact.unconfirmed-commit`, and, from
+revision 3, the input `accept`, the value `link`, the reply fields `upload`, `link` and `length`, and
+the refusal messages of the direct path. They may change before they are declared stable.
+
+**Revision 3 (contract note).** Revision 3 adds a direct path for a store that takes bytes itself, so
+that no artifact byte passes through the server or the broker. `put-begin` and `fetch-chunk` gain an
+optional input `accept`, a list that may hold `link`. On a store that takes bytes directly,
+`put-begin` answers with a short-lived upload link and `fetch-chunk` with a short-lived link for one
+byte range, in place of `put-chunk` and inline `data`. On any other store, revision 3 behaves exactly
+as revision 2, whether or not `accept` is sent. No command is added and no capability row changes.
+Revision 2 callers are unchanged on a store without the direct path. On a direct store they are
+refused by name, never served through the server.
 
 The endpoint `artifacts` serves the bytes an `artifact` part (§5) references. Its contract is a core
-constant: cluster URN `ai.cotal.artifacts`, revision 2, every input schema closed. Every command is
+constant: cluster URN `ai.cotal.artifacts`, revision 3, every input schema closed. Every command is
 ephemeral and untargeted. The reference serves it from the delivery daemon, only when asked
 (`cotal up --serve artifacts`); a daemon not asked serves nothing new.
 
 | command | input | output | repeat-safe |
 |---|---|---|---|
-| `put-begin` | `{name, mediaType, size, digest}` | `{uploadId}` | no |
+| `put-begin` | `{name, mediaType, size, digest, accept?}` | `{uploadId, upload?}` | no |
 | `put-chunk` | `{uploadId, seq, data}` (`data` base64, at most one raw chunk) | `{received}` | no |
 | `put-commit` | `{uploadId}` | `{digest, size}` | no |
 | `fetch-begin` | `{digest, channel}` | `{name, mediaType, size}` | yes |
-| `fetch-chunk` | `{digest, channel, offset}` | `{data, complete}` | yes |
+| `fetch-chunk` | `{digest, channel, offset, accept?}` | `{data, complete}` or `{link, length, complete}` | yes |
 | `list` | `{channel, limit?, after?}` | `{rows, next?}` | yes |
 | `confirm-attach` | `{digest, channel, seq}` | `{}` | no |
 | `pin` | `{digest, channel}` | `{}` | no |
@@ -8062,7 +8080,74 @@ finished and was never confirmed by its committer, the server emits the audit ev
 `artifact.unconfirmed-commit {digest, principal, lifecycleUid}`. The reference emits it as a named
 line in the daemon's log; no audit stream carries it.
 
+**Direct path (revision 3).** A store MAY take bytes directly. On such a store no artifact byte
+passes through the server or the broker, and the server signs short-lived links after the same checks
+as above. `accept` is a list that may hold `link`; a caller that sends it states that it can use a
+link. A store without the direct path answers as revision 2 whether or not `accept` is sent. On a
+direct store:
+
+- `put-begin` without `accept: ["link"]` is refused (`failed-precondition`, `not-executed`): `put-begin:
+  this space's store needs a client that uploads directly; nothing was staged`. With it, the server
+  writes the upload's record before it signs, and the reply carries `upload: {url, headers,
+  expiresAt}`: one PUT, with the declared SHA-256, the length, create-only and
+  `content-type: application/octet-stream` signed in.
+- `put-chunk` is refused: `put-chunk: this space's store takes uploads directly; nothing was staged`.
+- `put-commit` asks the store for its own record of the upload and commits only when it holds a
+  full-object SHA-256 equal to the declared digest and the declared length. A missing upload while its
+  link may still be used is `put-commit: the upload has not arrived at the store; send it, then commit
+  again` (`not-executed`), and the upload stays open. An ambiguous answer is `put-commit: the store did
+  not answer; retry` (`not-executed`). A mismatch is a named refusal (`… the store holds <n> bytes, not
+  the declared <m>`, `… the store recorded no SHA-256 for the upload`, `… the store did not record a
+  full-object SHA-256 for the upload`, `… the store does not hold the declared bytes`), the upload
+  ends, and the refusal carries `outcome: unknown` because that is a write. The uploaded object is
+  removed only once its link can no longer start a request, so the link cannot store it again. A store-side `412` or a
+  lost reply to the PUT is not proof of anything: only the store's record decides. A commit retried
+  after a lost reply returns the same `{digest, size}` for at least 7 days. Possession is written only
+  after the server read back a durable copy of this caller's own upload with the declared SHA-256.
+- `fetch-chunk` without `accept: ["link"]` is refused after the read check: `fetch-chunk: this
+  space's store needs a client that downloads directly`. With it, the reply is `{link: {url, headers,
+  expiresAt}, length, complete}` for one closed range of at most 8 MiB. At `offset` equal to the size
+  the reply is `{data: "", complete: true}`. Each range repeats the read and attachment checks.
+- A link starts no request after `expiresAt`, which is at most 5 minutes after it is issued. A link
+  MUST NOT be written into a message, a history row or a log. A client MUST refuse a redirect, MUST
+  require `206` and the asked `Content-Range` on a range, and MUST verify the whole artifact against the
+  digest.
+- Possession and reservation rows record the epoch of the kept object they were written for. A
+  possession counts for `confirm-attach` and `pin`, and a reservation protects the bytes, only at the
+  current epoch. `confirm-attach` consumes the caller's reservation only when it is the one written
+  with the possession that authorized it. A lapsed reservation is deleted only if it has not changed
+  since it was read.
+
+**Store ownership.** A space's artifact index belongs to one store. The direct path's generation
+marker exists exactly when the index belongs to a direct store, and its `configId` names which one;
+with no marker the index belongs to the default store. A server MUST NOT serve a store that does not
+own the index while the index holds anything live: an attachment in state `attached`, expired or not;
+a reservation before its deadline; a direct upload that has not ended, or its pending marker; or a
+kept object whose removal has started and not finished. It then does not serve `artifacts` and names
+the command that binds the owning store again. With nothing live, it removes the left store's rows
+from the index before it serves the new store, the marker last, after recording what it will remove,
+and finishes such a removal before anything else at its next start. It never removes bytes. It does
+this only when no store is serving, never while a set serves. An index with rows of two stores is
+reported and served as before.
+
+The server checks, at every bind of a direct store, that the stored material is the one its last
+bind proof record names, by a digest over the exact stored bytes; a mismatch refuses the bind.
+
+**Operator reads (delivery-admin).** Both are read-only, on the delivery-admin rail, for `{endpoint:
+"artifacts"}`:
+- `serveState` answers `{bound: true, state}` or `{bound: false, cause}`. On a direct store, `state`
+  carries `proofFailed: boolean`, true while the bound store's last daily proof failed.
+- `artifactHolders` answers, from a scan made for the request by the server that holds the space's
+  lease, `{marker: {configId, generation} | null, live, capped, consistent, serving}`, with `refused`
+  set to the reason only while nothing serves because the last bind was refused. `live` counts live rows as above, at most a bound, with `capped`
+  set past it; it is never zero for a scan that did not finish, which is an error instead.
+  `consistent` is false when the index holds rows of two stores. Fields are closed.
+
 **Residuals (named).**
+- On a direct store, a link already issued stays usable until it expires after the reader loses
+  access, and the store sees each uploader's and reader's network address.
+- On a direct store, the possession proof rests on the store's own SHA-256 check, which the reference
+  tests against the bound store before it serves and daily.
 - The attachment records the lifecycle that confirmed it, not the one that published the post: a
   successor that put the same bytes may confirm a predecessor's post.
 - A reference published on a second channel for a digest already attached elsewhere, whose confirm
@@ -8071,6 +8156,95 @@ line in the daemon's log; no audit stream carries it.
 - `pin` has no quota in this revision; a mesh's admission hook decides any limit.
 - The daemon's data credential reads the index buckets by a body-selected leader read and the chat
   stream by sequence for `confirm-attach`; both reads are sealed in one module each.
+- A store change is judged when it is requested and again when the server starts. A hold that lands
+  between the two is not lost, but leaves `artifacts` unserved at the start until the binding is put
+  back.
+
+---
+
+### 13.24 Channel display labels
+
+Display labels are shared metadata for one concrete channel name in one user-auth space. They
+are stored separately from access policy. No access rule reads a display label. Open and static
+credential spaces do not serve display labels.
+
+Revision 5 of `ai.cotal.auth` serves six untargeted, ephemeral display label commands with a reply expected:
+
+| Command | Input | Success data |
+| --- | --- | --- |
+| `label-add` | `{channel, tag}` | `{channel, labelVersion, status}` |
+| `label-remove` | `{channel, tag}` | `{channel, labelVersion, status}` |
+| `label-set` | `{channel, tag}` | `{channel, labelVersion, status}` |
+| `label-list` | `{channel}` | `{channel, labelVersion, labels, restore?}` |
+| `label-list-many` | `{channels}` | `{channels: [{channel, labelVersion, labels}], restore?}` |
+| `label-purge` | `{channel}` | `{channel, result}` |
+
+The shapes are closed. A tag is `name` or `name:value`. Each component matches
+`[a-z0-9][a-z0-9_-]{0,63}`. `label-set` requires the valued form and replaces all valued labels
+with the same name. A bare label of that name remains independent. `label-list` returns distinct
+labels in lexical order and refuses an absent channel. A label record alone does not make a
+channel exist.
+
+`label-list-many` takes 1 to 50 unique concrete channel names. It returns only channels the caller
+may read and ordinary channel discovery shows to exist, in request order. The service checks the
+live caller and `tags` before discovery. It checks current and issued read authority for each name
+before looking up that name. Absent and unreadable names are omitted without a count or a reason.
+Unconfirmed authority or storage evidence fails the call without identifying the affected channel.
+The service rechecks the full returned set for the same issued caller before sending the reply.
+If the visible reply exceeds the broker limit, the entire call is refused as `resource-exhausted`
+with detail `ai.cotal.tags.channel-label-batch-limit`. The client can request fewer names.
+An unavailable discovery or label-store read returns `unavailable` with detail
+`ai.cotal.tags.channel-label-read-failed`.
+
+In a restored space, a successful list or batch returns `restore` once at the top level, even
+when the batch contains no rows. The closed member is `{restored: true, readOnly: true, history,
+cut}`. `history` is `snapshot` or `empty`; `cut` is the recorded UTC time with milliseconds or
+`null` when the cut was not recorded or history started empty. These values are current in the
+restored space. Never-restored spaces omit `restore`. Unproved stream state fails the read.
+After the ordinary edit checks, a broker-sealed restored store refuses edits with
+`failed-precondition`, outcome `not-executed`, detail `ai.cotal.tags.channel-label-restored-read-only`,
+and “Display labels are read-only in this restored space.” While `cotal up` still serves the live listener of a
+restore that an earlier release began and owes the label seal, every label command is refused with
+`failed-precondition`, outcome `not-executed`, detail `ai.cotal.tags.channel-label-seal-owed`, and a sentence that
+says labels are off for the space until the mesh is stopped and started once.
+
+`labelVersion` starts at zero. It changes when a channel's tags change and when a purge writes its fence, including for an empty set. A mutation
+reports `stored` or `unchanged`. Adding an existing label and removing an absent label are
+unchanged. A channel can hold up to 64 labels; a write over the byte bound is refused as a display
+label limit. Display label records do not expire. A channel removed without purge and created
+again under the same name shows its labels. On a user-auth space, the Auth service checks the
+signed-in caller's live `admin` purge right, clears labels before history or registry removal and clears them again after both, except that `cotal channel remove --purge` skips the second clearing when the channel was absent at discovery and the purge purged and removed nothing. The web dashboard and the console do no discovery, so they always clear twice.
+The channel-purger credential the Auth service mints has no label-store permission. A channel-purger credential minted from the space's signing material holds one `STREAM.INFO` row on the label stream and no row access. The purge writes a fence, including
+for a writable empty set, so an earlier admitted edit cannot restore labels after the purge. The
+audit records the purge and the proved endpoint caller. A restore refuses the purge of a non-empty
+label set before any removal; an empty or absent set can proceed without a label write. The success
+reply member `result` is `cleared`, `restored-empty` or `lost`. `lost` is answered, as not executed with no label write, when the broker reports lost messages in the label stream and the channel's own row is absent or holds no labels; the caller then removes history and registry and reports the labels as not cleared. When the label store holds no row for the name and the Auth service finds no card and no retained history for it, the purge is answered `not-found`, as not executed, and the service writes nothing and creates no store. A space without Auth runs a read-only preflight of
+the native store before any deletion, then purges the history, deletes the registry entry and clears the labels once; it follows
+the same restored rules. The preflight refuses, as not executed, every case it can know in advance, including a label row whose
+version cannot advance. A clear that fails after the deletions is reported as partial. One clear is enough there because a static
+space has no label service and static credentials hold no label request rows. If label clearing is
+unconfirmed before the removal, a user-auth purge MUST leave history and registry alone and report the uncertainty. If the final clearing is unconfirmed, the purge reports that history and registry were removed.
+Neither operation modifies access assignments.
+Deleting a space removes its display label store, including its purge fences.
+
+The ordinary user-auth callout grants the five request subjects of `label-add`, `label-remove`,
+`label-set`, `label-list` and `label-list-many` on the credential's issued
+listing generation (§13.15) when the principal has a ledger row and its signed scope includes `tags`.
+It grants the sixth, `label-purge`,
+when the credential belongs to an interactive grant whose signed scope includes `admin`; the
+`channel-purger` view holds only that one. The handler checks that the
+broker-authenticated caller is a proved interactive delegation root with a live user-auth grant and `tags`.
+A person may use these commands from their own signed-in web or terminal session. Started agents
+and connected chats cannot use these commands in this release, even if granted `tags`.
+It checks channel read against
+both the current grant and issued subscribe permissions. It checks all three before an admission
+and again before the reply. Revocation blocks new admissions; an edit already admitted may still commit afterward.
+If the final check refuses, a committed label and its audit entry remain.
+
+Each edit and its audit entry commit together. The audit identifies the credential's verified
+person and issued generation; callers cannot supply attribution. These commands have no
+operation ID and no replay. Clients MUST NOT rerun a mutation whose outcome is unknown. They can
+request a fresh list under current authority.
 
 ---
 
@@ -8751,7 +8925,7 @@ The participant manager refuses a program that places a spawn on any other insta
 ## Appendix B: Profile ACLs
 
 This appendix is normative for the NATS binding. *(The operator-facing summary of these
-grants is [docs/identity-and-auth.mdx](docs/identity-and-auth.mdx).)* Names below use these
+grants is [docs/identity-authority.mdx](docs/identity-authority.mdx).)* Names below use these
 placeholders:
 
 - `P = cotal.<space>`
@@ -8803,7 +8977,9 @@ Grouped placeholders such as `<CHAT|DM|TASK>` mean one concrete subject per list
   profile hold no principal-route row; the static `agent-caller` profile (below) holds the caller rows
 - with a listing generation `<g>` (§13.15): `P.ep.v1.one.registry.endpoints.<owner>.<actor>.<uid>.<g>.*`
   and `$JS.API.DIRECT.GET.KV_cotal_accepted_<space>.$KV.cotal_accepted_<space>.accepted.v1.<token>`,
-  the listing's own accepted row and no other
+  the listing's own accepted row and no other; with scope `tags` on a user-auth mint, also the five
+  `P.ep.v1.one.auth.<label-add|label-remove|label-set|label-list|label-list-many>.<owner>.<actor>.<uid>.<g>.*`
+  rows, and from an interactive grant with `admin` the sixth, `label-purge` (§13.24)
 - endpoint request forms per minted capability (§13.9): every agent gets the baseline set
   (`describe` on all endpoints; the delivery endpoint's durable join/leave/list commands;
   self-targeted manager commands with authz-mode `self`, including `run-answer`, which the manager
@@ -9218,6 +9394,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 | 2026-11-30 | **The owner reads back what it sent an agent (§6, §13.9, §13.12, §13.21, §13.22, Appendix B), additive.** The `agent` cluster advances to revision 8 with `sent` and `sent-item`, capability `agent.sent.read`, `authorities: ["owner"]`. The agent keeps a read-back store per endpoint open of every turn and command it accepted, at most 128 items and 4 MiB of bodies, evicting ended items oldest first. `sent` returns every kept item in one reply with `accepted` and `dropped`, so `items.length + dropped = accepted` proves the list whole; `sent-item` returns one item's state, text and answer, cut to fit 524,288 bytes and marked `{ of, kept }` when cut. The item schema reserves a `steer` kind no revision 8 agent lists. On a mesh that does not authenticate its owner both answer `unimplemented`. Presence `agentEndpoint` gains an optional boolean `sent`, and presence gains `sent: { waiting, seq }`. The queue takes one command at a time and answers an overlapping take once the first settles. An `interactive` ledger row and a static `agent-caller` gain the `owner` rows for `sent` and `sent-item`; no `grant` row admits them. The mint's `MAX_MINTED_JWT_BYTES` refusal now covers a user JWT released for the CONNECT line; the auth callout refuses, with a signed denial, a sealed authorization response larger than the cluster's smallest `max_payload`, and §13.12's operator assertion adds that response to its `max_payload` check. Earlier commands and their digests are unchanged. No subject changes. |
 | 2026-11-29 | **A principal-route caller refuses a request too large for its connection (§13.21), additive.** Before it subscribes or publishes, a caller refuses a request body over the sending connection's `max_payload` as `resource-exhausted`, `not-executed`, with an `ai.cotal.ep.request-size` detail giving `{ endpoint, command, bytes, limit }`. No subject, schema or digest changes. |
 | 2026-11-29 | **Permanent agent identity readers (§13.1), additive.** Define the agent ID and link operation ID grammars and the closed v1 identity record. No writer, credential, command or wire field is enabled. |
+| 2026-12-05 | **A direct path for the `artifacts` endpoint (§13.23), additive, draft names.** The cluster advances to revision 3. `put-begin` and `fetch-chunk` take an optional `accept: ["link"]`. On a store that takes bytes directly, `put-begin` returns a short-lived upload link with the SHA-256 and length signed in, `put-commit` commits only on the store's own full-object SHA-256 and length, and `fetch-chunk` returns a link for one range of at most 8 MiB; `put-chunk` and a caller without `accept` are refused by name. A link lives at most 5 minutes and is never written to a message, a history row or a log. Possession and reservations count only at the kept object's epoch. A store without the direct path is unchanged. |
 | 2026-11-28 | **The `artifacts` endpoint (§5, §13.23), additive, draft names.** A registered endpoint `artifacts` (cluster `ai.cotal.artifacts`, revision 2) serves the bytes an `artifact` part references: `put-begin`, `put-chunk`, `put-commit`, `fetch-begin`, `fetch-chunk`, `list`, `confirm-attach` and `pin`. An agent holds its request rows only when minted with the capability token `artifacts`; no baseline credential changes. Fetch and list check the channel read before anything that depends on the digest; every `confirm-attach` refusal for an unentitled caller is one tuple with no details; a lapsed reservation of a finished, unconfirmed commit emits `artifact.unconfirmed-commit`. The reference serves it from the delivery daemon only when asked (`cotal up --serve artifacts`). §5 names it as one transport for the referenced bytes. No existing subject, cluster or digest changes. |
 | 2026-11-26 | **Targeted session evictions run outside the in-order admin chain (Appendix B).** A slow eviction can hold one slot without holding the other targeted requests. A delivery daemon runs at most four `evictSessionConnections` requests at once, alongside other admin commands. The verb's request and reply are unchanged. |
 | 2026-11-25 | **A spawn runs only the variant and modes its model catalog lists (§13.6), breaking.** The Manager cluster advances to revision 58. A variant the catalog does not list was launched and then run at another effort by the harness; it is now refused. `spawn` takes `modes`, a map of mode ids to a toggle's boolean or a choice's option id. A `models` row MAY carry `isDefault`, `defaultVariant` and `modes`. Before anything is minted, the Manager refuses a variant or mode the connector's catalog does not list for the launched model, or for the default row when none is named, and refuses `modes` for a connector that does not render them or a runtime that starts seats elsewhere. A seat's modes are recorded with its launch and replayed on resume. A launch that names no variant and no mode is unchanged. |
@@ -9262,7 +9439,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 | 2026-10-30 | **`spawn` takes an inline persona (§13.7).** An agent defines its helper on the spawn itself: the persona body, role, model, channels and capabilities, bounded as a catalog file is. The manager keeps the record in a private per-lifecycle snapshot written after the grant, refuses a restart once the snapshot changed, and removes it at retirement. `save: true` writes a create-only catalog copy of the checked grant under the requested name, owned as `define-persona` would own it for the spawner, or by the run's starter for a run's spawn. `define-persona` takes `capabilities`, bounded against the definer before the write. A run's spawn names its run (`runId`), so a static manager that does not host the run bounds it by the run's admission. The manager cluster advances to revision 45. Additive. |
 | 2026-10-30 | **A static spawn is bounded against the spawner's issued evidence (§13.15), breaking.** A caller that could spawn on a static space could hand its helper any channel or capability, because nothing compared the grant with what the caller held. The manager now resolves the caller's issued authority and refuses, by name, every channel and capability token the evidence does not cover, measured at the caller's own coordinate. A caller with no resolvable authority hands on no grant. Operator instruments and admin spawners are exempt. The helper's role and a workflow run's spawns are outside the bound in this revision. The user-auth ledger's own scope rule learns that `run` carries `spawn`. No wire change. |
 | 2026-10-30 | **The chat stream's history limit is configurable per space (§4, §7, §8).** `CHAT_<space>` keeps a post until it is older than the space's age or its sender has posted the space's count of newer ones on that channel, whichever comes first. A new space starts at 30 days and 1000 per sender. A stream with no age and any count, as every stream before this change was created, stays valid. The durable guarantee is bounded by this limit, and `replayWindow` is a read horizon that removes nothing. The reference implementation moves a stream still on no age and 1000 per sender to the default when `cotal up` starts its broker, which deletes posts older than 30 days. |
-| 2026-10-30 | **A registry lists the endpoints a caller can call (§13.15, §13.20), additive.** A space MAY run a registry, a registered endpoint named `registry` whose `endpoints` command lists the registered endpoints the caller holds a command on, with the request forms its recorded ceiling covers. It leaves out every endpoint the ceiling covers nothing of. On a space with a permission system the question rides `ep.v1`, and a credential on the legacy rail MAY carry a listing generation for it: three rows that reach only `registry` `endpoints` and the listing's own accepted row, with evidence recording the credential's complete ceiling. An issued credential MAY carry the same request row on its own generation, fixed at its first issuance. The registry reads that ceiling with a disclosure read that checks no source liveness and admits no effect. |
+| 2026-10-30 | **A registry lists the endpoints a caller can call (§13.15, §13.20), additive.** A space MAY run a registry, a registered endpoint named `registry` whose `endpoints` command lists the registered endpoints the caller holds a command on, with the request forms its recorded ceiling covers. It leaves out every endpoint the ceiling covers nothing of. On a space with a permission system the question rides `ep.v1`, and a credential on the legacy rail MAY carry a listing generation for it: three baseline rows that reach only `registry` `endpoints` and the listing's own accepted row, with evidence recording the credential's complete ceiling. A user-auth credential with `tags` also holds the `auth` display label request rows on that generation (§13.24). An issued credential MAY carry the same request row on its own generation, fixed at its first issuance. The registry reads that ceiling with a disclosure read that checks no source liveness and admits no effect. |
 | 2026-10-29 | **Manager connector status declares event-plane support (§13.7), additive.** Every `status.connectors` row now requires `eventPlane: boolean`, including rows built from the declared extension inventory before its package is imported. The fact is true only when the connector declares its event channel; it is never defaulted to true. The reference Manager cluster advances to revision 42. |
 | 2026-10-29 | **The Manager persona catalog has a typed removal command (§13.7), additive.** `remove-persona` rides the same `manager.persona` capability as `define-persona`, removes only the machine-local definition, refuses an unknown name, and accepts a safe filename stem even when it exceeds the current spawn-name limit. The reference Manager cluster advances to revision 41. |
 | 2026-10-28 | **A retiring lifecycle's fence is its ACL row (Appendix B).** The fence of the next entry lived only in one daemon's memory and was checked before a join wrote its row, so a join whose ACL lookup outlived the fence, a join from a still-connected seat after a daemon restart, or a join a quiesced predecessor finished after its successor's inventory each kept one row of a retired lifecycle. The manager now narrows the lifecycle's ACL row to an empty `allowSubscribe` before it asks for the inventory. The daemon re-reads that exact row before and after the write that creates a membership row, and removes the row and refuses the join when the channel is no longer within it. Other membership writes only update the revision they read. The daemon's own refusal and its wait for running writes stay, for a manager that does not narrow, as on a hosted daemon serving older managers. No wire change. |

@@ -1,13 +1,14 @@
+import type { ExecutionConnector } from "./execution-connector.js";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   discardLaunchArtifacts, EpEnvelopeError, loadCotalConfig, modelPolicyEnv, rejectionText,
-  type AttachSession, type Connector, type CotalEndpoint, type LaunchOpts, type LaunchSpec, type RuntimeReference,
+  type AttachSession, type CotalEndpoint, type LaunchOpts, type LaunchSpec, type RuntimeReference,
 } from "@cotal-ai/core";
 import type { ControlEndpoint } from "@cotal-ai/core";
 import { isTrustedProject } from "@cotal-ai/workspace";
 import type { ForkProvenance, FreeSlotCause, ManagedAgent, ManagerResumeAgent } from "./manager.js";
-import type { AgentHandle, Runtime } from "./runtime/index.js";
+import type { AgentHandle, ExecutionRuntime } from "./runtime/index.js";
 import { writeContinuityAssignment } from "./launch.js";
 import { controlSession } from "./control-session.js";
 import { RESTART_WORK_EXIT_MS, withTimeout } from "./manager-timeout.js";
@@ -32,11 +33,11 @@ export interface SessionRecoveryDeps {
   inlineSnapshotChange: (agent: ManagedAgent) => string | undefined;
   agentFor: (name: string) => ManagedAgent | undefined;
   maintenanceState: () => "active" | "preserving" | "preserved";
-  resolveConnector: (name: string) => Promise<Connector>;
-  runtimeFor: (kind?: string) => Runtime;
-  reserveCustody: (runtime: Runtime) => RuntimeReference | undefined;
+  resolveConnector: (name: string) => Promise<ExecutionConnector>;
+  runtimeFor: (kind?: string) => ExecutionRuntime;
+  reserveCustody: (runtime: ExecutionRuntime) => RuntimeReference | Promise<RuntimeReference> | undefined;
   recordSlotCustody: (agent: { name: string; id: string; lifecycleUid: string }, reference: RuntimeReference) => Promise<void>;
-  spawnCustodied: (runtime: Runtime, name: string, spec: LaunchSpec, cwd: string, reserved: RuntimeReference | undefined) => Promise<AgentHandle>;
+  spawnCustodied: (runtime: ExecutionRuntime, name: string, spec: LaunchSpec, cwd: string, reserved: RuntimeReference | undefined) => Promise<AgentHandle>;
   awaitReadiness: (agent: ManagedAgent, timeoutMs: number, opts: { reapOnExit?: boolean; joinedAfter?: number }) => Promise<Readiness>;
   recordSlotRuntime: (agent: ManagedAgent) => Promise<void>;
   refreshSeatRecord: (agent: ManagedAgent) => void;
@@ -111,7 +112,7 @@ export class SessionRecovery {
    *  keeps no pointer of its own has no session to prove, so it refuses rather than resume fresh.
    *  A connector's recorded pointer file is consulted first, because it is the seat's own proof
    *  of the session it ran. */
-  retainedSessionId(entry: ManagerResumeAgent, connector: Connector): string | undefined {
+  retainedSessionId(entry: ManagerResumeAgent, connector: ExecutionConnector): string | undefined {
     if (entry.launch.sessionId) return entry.launch.sessionId;
     if (!connector.supportsSessionContinuation) return undefined;
     const statePath = entry.launch.sessionStatePath;
@@ -337,7 +338,7 @@ export class SessionRecovery {
         if (this.deps.agentFor(a.name) !== a || a.terminalizing || this.deps.maintenanceState() !== "active") return;
         const connector = await this.deps.resolveConnector(a.agent);
         if (this.deps.agentFor(a.name) !== a || a.terminalizing || this.deps.maintenanceState() !== "active") return;
-        const unavailable = connector.launchUnavailable?.({ cwd: a.launch.cwd });
+        const unavailable = await connector.launchUnavailable?.({ cwd: a.launch.cwd });
         if (unavailable !== undefined) throw new Error(unavailable);
         await this.parts.connectorInventory.refreshConnectors(connector.name, true);
         if (this.deps.agentFor(a.name) !== a || a.terminalizing || this.deps.maintenanceState() !== "active") return;
@@ -350,7 +351,11 @@ export class SessionRecovery {
         const named = { ...restart.opts, ...(harness.binaries ? { resolvedBinaries: harness.binaries } : {}), displayName: a.displayName, model: a.launch.model, variant: a.launch.variant, resume: undefined, reopenSession: undefined, prompt: undefined, firstCommand: undefined, autoName: undefined };
         const opts: LaunchOpts = continueSession !== undefined ? { ...named, continueSession } : named;
         const policyEnv = modelPolicyEnv(loadCotalConfig(this.config.workspaceRoot, isTrustedProject), a.role);
-        const spec = connector.buildLaunch(opts);
+        const spec = await connector.buildLaunch(opts);
+        if (this.deps.agentFor(a.name) !== a || a.terminalizing || this.deps.maintenanceState() !== "active") {
+          discardLaunchArtifacts(spec.artifacts);
+          return;
+        }
         spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: this.managerInstanceId, ...policyEnv };
         const wanted = this.deps.managedPrincipal(a);
         const joinedAfter = this.deps.endpoint().getRoster()
@@ -359,7 +364,7 @@ export class SessionRecovery {
         // Same ordering as the spawn path: the replacement seat's reference is recorded on the
         // still-active slot before its processes exist, so a crash here never strands it.
         const runtime = this.deps.runtimeFor(a.launch.runtime);
-        const custody = this.deps.reserveCustody(runtime);
+        const custody = await this.deps.reserveCustody(runtime);
         if (custody) await this.deps.recordSlotCustody(a, custody);
         if (this.deps.agentFor(a.name) !== a || a.terminalizing || this.deps.maintenanceState() !== "active") {
           discardLaunchArtifacts(spec.artifacts); // No spawn was attempted, so no child can use them.

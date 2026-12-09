@@ -11,9 +11,9 @@
         <p class="muted sr-only" id="machine-details">Reading computer information…</p><span id="machine-icon" hidden></span>
       </div>
       <div id="desktop-views" role="tablist" aria-label="Cotal views" aria-orientation="vertical">
-        <button id="view-connection" type="button" role="tab" aria-selected="true" aria-controls="connection-view" aria-label="Connection" title="Connection">
+        <button id="view-connection" type="button" role="tab" aria-selected="true" aria-controls="connection-view" aria-label="Home" title="Home">
           <svg class="view-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.5 9.5l3-3M6 11l-1 1a2.1 2.1 0 0 1-3-3l2.5-2.5a2.1 2.1 0 0 1 3 0m1 3a2.1 2.1 0 0 0 3 0L14 7a2.1 2.1 0 0 0-3-3l-1 1"/></svg>
-          <span class="view-label">Connection</span>
+          <span class="view-label">Home</span>
         </button>
         <button id="view-apps" type="button" role="tab" aria-selected="false" aria-controls="apps-panel" tabindex="-1" aria-label="Agent apps" title="Agent apps">
           <svg class="view-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="2" y="2" width="4" height="4" rx=".75"/><rect x="10" y="2" width="4" height="4" rx=".75"/><rect x="2" y="10" width="4" height="4" rx=".75"/><rect x="10" y="10" width="4" height="4" rx=".75"/></svg>
@@ -43,7 +43,7 @@
         <section aria-labelledby="updates-heading">
           <h2 id="updates-heading" class="group-heading">Updates</h2>
           <div class="row-group">
-            <div class="settings-row"><div><p id="settings-update-summary" role="status"></p><p id="settings-last-check" class="muted">Not checked yet</p><p id="settings-message" class="muted" role="status"></p></div><button id="check-updates" class="button secondary" type="button">Check now</button><button id="restart-update" class="text-button" type="button" hidden>Restart to update</button><button id="move-update" class="text-button" type="button" hidden>Move to Applications</button></div>
+            <div class="settings-row"><div><p id="settings-update-summary" role="status"></p><p id="settings-last-check" class="muted">Not checked yet</p><p id="settings-message" class="muted" role="status"></p></div><button id="check-updates" class="button secondary" type="button">Check now</button><button id="restart-update" class="text-button" type="button" hidden>Restart to update</button><button id="move-update" class="text-button" type="button" hidden>Move to Applications</button><button id="update-repair" class="text-button" type="button" hidden>Repair</button></div>
             <div id="settings-download-row" class="settings-row" hidden><p id="settings-download-copy"></p><button id="settings-download" class="text-button" type="button">Open release page</button></div>
             <div id="settings-service-row" class="settings-row" hidden><p id="settings-service-copy" role="status"></p><button id="settings-service-fix" class="text-button" type="button"></button></div>
             <div id="update-preference-row" class="settings-row"><div><p id="update-preference-label">Notify me about updates</p><p id="update-policy" class="muted"></p></div><label id="update-preference-switch" class="switch"><input id="update-preference" type="checkbox" aria-labelledby="update-preference-label"><span></span></label></div>
@@ -52,7 +52,7 @@
         <section aria-labelledby="account-heading">
           <h2 id="account-heading" class="group-heading">Account</h2>
           <div class="row-group">
-            <div class="settings-row"><div><p id="settings-account">No account information available</p><p id="settings-spaces" class="muted" hidden></p><div id="account-confirmation" class="account-confirmation" role="region" aria-labelledby="account-confirm-title" hidden><h3 id="account-confirm-title" tabindex="-1"></h3><p id="account-confirm-copy"></p><ul id="account-confirm-spaces" tabindex="0" aria-label="Spaces to disconnect"></ul><div class="account-actions"><button id="account-confirm" class="text-button" type="button">Confirm</button><button id="account-cancel" class="text-button" type="button">Cancel</button></div></div><p id="account-outcome" class="muted" role="status" tabindex="-1"></p><details id="account-outcome-details" hidden><summary>Details</summary><pre id="account-outcome-detail"></pre></details><button id="account-outcome-retry" class="button primary" type="button" hidden>Try again</button><button id="account-outcome-back" class="text-button" type="button" hidden>Back to Settings</button></div><div class="account-actions"><button id="settings-signout" class="button secondary" type="button">Sign out</button></div></div>
+            <div class="settings-row"><div><label hidden>Account <select id="settings-account-picker"></select></label><p id="settings-account">No account information available</p><p id="settings-spaces" class="muted" hidden></p><div id="account-confirmation" class="account-confirmation" role="region" aria-labelledby="account-confirm-title" hidden><h3 id="account-confirm-title" tabindex="-1"></h3><p id="account-confirm-copy"></p><ul id="account-confirm-spaces" tabindex="0" aria-label="Spaces to disconnect"></ul><div class="account-actions"><button id="account-confirm" class="text-button" type="button">Confirm</button><button id="account-cancel" class="text-button" type="button">Cancel</button></div></div><p id="account-outcome" class="muted" role="status" tabindex="-1"></p><details id="account-outcome-details" hidden><summary>Details</summary><pre id="account-outcome-detail"></pre></details><button id="account-outcome-retry" class="button primary" type="button" hidden>Try again</button><button id="account-outcome-back" class="text-button" type="button" hidden>Back to Settings</button></div><div class="account-actions"><button id="settings-signout" class="button secondary" type="button">Sign out</button></div></div>
           </div>
         </section>
         <section aria-labelledby="advanced-heading">
@@ -60,15 +60,15 @@
           <div class="row-group">
             <div class="settings-row"><div><h3>About</h3><p id="settings-versions"></p></div><button id="release-notes" class="button secondary" type="button">Release notes</button></div>
             <div class="settings-row"><div><h3>Disconnect this computer</h3><p class="muted">Your spaces stop using this computer. It stays in your account.</p></div><button id="settings-disconnect" class="button secondary" type="button">Disconnect</button></div>
-            <div class="settings-row"><div><h3>Repair this computer</h3><p class="muted">Check the background service, your sign-in and your spaces, and fix what Repair can.</p></div><button id="settings-repair" class="button secondary" type="button">Repair</button></div>
-            <div class="settings-row" id="service-manage-row"><div><h3>Background service</h3><p id="service-portrait" role="status"></p><p id="service-agents"></p><ul id="service-agent-names"></ul><div id="service-manage-confirmation" class="account-confirmation" role="region" aria-labelledby="service-manage-title" hidden><h3 id="service-manage-title" tabindex="-1">Restart the background service?</h3><p id="service-manage-copy">These agents stop, and you'll need to start them again:</p><ul id="service-manage-agents"></ul><div class="account-actions"><button id="service-manage-confirm" class="text-button" type="button">Restart</button><button id="service-manage-cancel" class="text-button" type="button">Cancel</button></div></div></div><div class="account-actions"><button id="stop-service" class="button secondary" type="button">Stop</button><button id="start-service" class="button secondary" type="button" hidden>Start</button><button id="restart-service" class="button secondary" type="button">Restart</button><button id="remove-service" class="button secondary" type="button">Remove</button><button id="service-manage-action" class="button secondary" type="button" hidden>Check again</button></div></div>
+            <div class="settings-row"><div><h3>Repair this computer</h3><p id="settings-repair-copy" class="muted">Check the background service, your sign-in and your spaces, and fix what Repair can.</p></div><button id="settings-repair" class="button secondary" type="button">Repair</button></div>
+            <div class="settings-row" id="service-manage-row"><div><h3>Background service</h3><p id="service-portrait" role="status"></p><p id="service-location" hidden></p><p id="service-agents"></p><ul id="service-agent-names"></ul><div id="service-manage-confirmation" class="account-confirmation" role="region" aria-labelledby="service-manage-title" hidden><h3 id="service-manage-title" tabindex="-1">Restart the background service?</h3><p id="service-manage-copy">These agents stop, and you'll need to start them again:</p><ul id="service-manage-agents"></ul><div class="account-actions"><button id="service-manage-confirm" class="text-button" type="button">Restart</button><button id="service-manage-cancel" class="text-button" type="button">Cancel</button></div></div></div><div class="account-actions"><button id="stop-service" class="button secondary" type="button">Stop</button><button id="start-service" class="button secondary" type="button" hidden>Start</button><button id="restart-service" class="button secondary" type="button">Restart</button><button id="remove-service" class="button secondary" type="button">Remove</button><button id="service-manage-action" class="button secondary" type="button" hidden>Check again</button></div></div>
             <div id="settings-service-tools">
               <details id="service-log"><summary>Background service log</summary><p class="muted">Recent output from this computer. Review it before sharing.</p><button id="refresh-log" class="text-button" type="button">Refresh log</button><p id="service-log-status" class="muted" role="status"></p><pre id="service-log-text" role="region" tabindex="0" aria-label="Recent background service log"></pre></details>
               <div id="service-controls" hidden>
                 <div id="service-stop-refusal" hidden><p id="service-stop-refusal-copy" role="status"></p><button id="stop-service-retry" class="text-button" type="button"></button></div>
                 <div id="service-confirmation" class="account-confirmation" role="region" aria-labelledby="service-confirm-title" hidden>
                   <h3 id="service-confirm-title" tabindex="-1">Stop the background service?</h3>
-                  <p>Stopping the background service stops these agents:</p>
+                  <p id="service-confirm-copy">Stopping the background service stops these agents:</p>
                   <ul id="service-confirm-agents" aria-labelledby="service-confirm-title"></ul>
                   <div class="account-actions"><button id="service-confirm" class="text-button" type="button">Stop</button><button id="service-cancel" class="text-button" type="button">Cancel</button></div>
                 </div>
@@ -94,6 +94,7 @@
         <h1 id="loading-title" class="pane-title" data-testid="loading-title"><span id="loading-icon" aria-hidden="true"></span>Checking this computer…</h1>
         <h1 id="connection-title" class="pane-title" tabindex="-1">Welcome to Cotal</h1>
         <p id="connection-description" class="pane-description">Connect this computer to launch agent applications from your space's dashboard. People authorized in the space can launch them as your operating-system user, with those applications' own sign-in and file permissions.</p>
+        <p id="connection-wait-time" class="muted" hidden></p>
         <ol id="journey" aria-label="Connection steps">
           <li data-stage="welcome"><span class="step-marker">1</span><span>Welcome</span></li>
           <li data-stage="sign-in"><span class="step-marker">2</span><span>Sign in</span></li>
@@ -102,9 +103,10 @@
         </ol>
         <section id="update-banner" class="update-banner" aria-label="Desktop update" hidden><span id="update-banner-copy"></span><button id="update-restart" class="text-button" type="button" hidden>Restart to update</button><button id="update-move" class="text-button" type="button" hidden>Move to Applications</button><button id="update-download" class="text-button" type="button">Open release page</button><button id="update-later" class="text-button" type="button">Later</button></section>
         <p id="step-caption" class="eyebrow">Let's get started</p>
-        <p id="applied-update" class="muted" role="status" hidden></p>
+        <p id="applied-update" class="muted" role="status" hidden></p><button id="applied-update-retry" class="text-button" type="button" hidden>Try again</button>
         <p id="link-context" class="context" hidden></p>
         <div id="notice-wrap" class="notice-wrap"><div><div id="notice" hidden></div></div></div>
+        <p id="command-line-note" class="muted" role="status" hidden></p>
         <div id="sign-in-panel">
           <form id="login-form">
             <div id="custom-host" hidden><label for="provider">Cotal host sign-in URL</label><input id="provider" type="url" required autocomplete="url" aria-describedby="host-help"><p id="host-help" class="muted">Ask the person running your Cotal host for its sign-in URL.</p></div>
@@ -152,7 +154,7 @@
         </div>
         <div id="recovery-panel" data-testid="recovery-panel" class="actions" hidden><button id="recover" data-testid="recover" class="button primary" type="button">Try again</button><a id="setup-installer" class="text-button" href="https://github.com/Cotal-AI/Cotal/releases/latest" hidden>Download installer</a></div>
         <div id="service-start-result" hidden><p role="status">Cotal couldn't confirm that the background service started.</p></div>
-        <section id="repair-panel" data-testid="repair-panel" class="repair-panel" aria-labelledby="repair-title" hidden><h2 id="repair-title" tabindex="-1">Repair this computer</h2><ol id="repair-steps" data-testid="repair-steps"></ol><p id="repair-consent" class="context" hidden></p><ul id="repair-agents" data-testid="repair-agents" aria-label="Agents that stop" hidden></ul><div class="actions"><button id="repair-apply" data-testid="repair-apply" class="button primary" type="button">Repair</button><button id="repair-cancel" class="text-button" type="button">Cancel</button></div></section>
+        <section id="repair-panel" data-testid="repair-panel" class="repair-panel" aria-labelledby="repair-title" hidden><h2 id="repair-title" tabindex="-1">Repair this computer</h2><p id="repair-progress" class="waiting-line" role="status" hidden></p><ol id="repair-steps" data-testid="repair-steps"></ol><p id="repair-consent" class="context" hidden></p><ul id="repair-agents" data-testid="repair-agents" aria-label="Agents that stop" hidden></ul><div class="actions"><button id="repair-apply" data-testid="repair-apply" class="button primary" type="button">Repair</button><button id="repair-cancel" class="text-button" type="button">Cancel</button></div></section>
         <details id="details" hidden><summary>Details</summary><div class="details-content"><div><pre id="refusal-detail"></pre><ol id="setup-lines"></ol></div></div></details>
         <button id="refresh" class="text-button" type="button" hidden>Refresh status</button>
       </section>

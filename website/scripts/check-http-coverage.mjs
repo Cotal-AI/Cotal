@@ -124,6 +124,7 @@ const exclusions = new Map([
   ['implementations/linear/src/oauth.ts', 'Ephemeral /callback is the one-use OAuth PKCE login callback.'],
   ['implementations/auth/dev-idp.ts', 'Development-only Better Auth provider, outside shipped HTTP references.'],
   ['packages/smoke-kit/src/telemetry-intake.ts', 'Test-only loopback telemetry intake in the private smoke kit, which is never published.'],
+  ['packages/reference-direct-store/src/server.ts', 'Test-only loopback object server of the private reference store, which is never published.'],
 ]);
 let listenerFiles = 0;
 for (const [file, tree] of trees) {

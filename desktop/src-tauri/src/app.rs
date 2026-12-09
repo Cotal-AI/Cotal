@@ -1,4 +1,4 @@
-use crate::{browser_url, daemon_env_key, DesktopRequest, NODE_SIDECAR};
+use crate::{app_activity::request_activity, browser_url, daemon_env_key, DesktopRequest, NODE_SIDECAR};
 use crate::native_presence;
 use crate::first_paint::{FirstPaint, ShowAction};
 use serde_json::Value;
@@ -23,6 +23,97 @@ struct TrayUpdate(MenuItem<tauri::Wry>);
 struct PaintState(std::sync::Mutex<FirstPaint>);
 struct ActiveWatch(std::sync::Mutex<Option<(u32, tauri_plugin_shell::process::CommandChild)>>);
 
+/// Ending the app must end its bridges. `kill_on_drop` runs only when the app exits on its own, and an
+/// update ends it from outside (the updater exits it; setup's running-app check terminates it), so a
+/// bridge would keep running the installation's own Node and hold its files while setup replaces them.
+/// Each bridge joins one job that ends when the app's last handle to it closes, however the app ends.
+/// General requests allow service launchers to survive. Codex replacement keeps its children in a
+/// request-owned job so they also stop if the app drops the bridge before its normal cleanup.
+#[cfg(windows)]
+mod bridge_job {
+    use std::sync::OnceLock;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject, TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK};
+    use windows::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
+
+    pub(super) struct Process(HANDLE);
+    unsafe impl Send for Process {}
+    impl Drop for Process {
+        fn drop(&mut self) { unsafe { let _ = CloseHandle(self.0); } }
+    }
+    impl Process {
+        pub(super) fn open(pid: u32) -> Option<Self> {
+            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok().map(Self) }
+        }
+        pub(super) fn exited(&self) -> bool {
+            let mut code = 0;
+            unsafe { GetExitCodeProcess(self.0, &mut code).is_ok() && code != 259 /* STILL_ACTIVE */ }
+        }
+    }
+
+    pub(super) struct Job(HANDLE);
+    impl Drop for Job {
+        fn drop(&mut self) { unsafe { let _ = CloseHandle(self.0); } }
+    }
+    unsafe impl Send for Job {}
+    unsafe impl Sync for Job {}
+
+    impl crate::app_activity::ReadJob for Job {
+        fn terminate(&self) -> bool { unsafe { TerminateJobObject(self.0, 1).is_ok() } }
+        fn empty(&self) -> bool {
+            let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+            unsafe {
+                QueryInformationJobObject(Some(self.0), JobObjectBasicAccountingInformation,
+                    (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                    std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32, None).is_ok() && info.ActiveProcesses == 0
+            }
+        }
+    }
+
+    fn new_job(allow_breakaway: bool) -> Option<Job> {
+        unsafe {
+            let job = CreateJobObjectW(None, PCWSTR::null()).ok()?;
+            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if allow_breakaway { limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK; }
+            if SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits as *const _ as *const std::ffi::c_void, std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32).is_err() {
+                let _ = CloseHandle(job);
+                return None;
+            }
+            Some(Job(job))
+        }
+    }
+
+    /// A bridge that cannot join still answers its request. Setup then waits for it to exit before it
+    /// replaces any file, so a failure here costs time, never a half-replaced installation.
+    pub(super) fn adopt(pid: u32) {
+        static BRIDGE_JOB: OnceLock<Option<Job>> = OnceLock::new();
+        if let Some(job) = BRIDGE_JOB.get_or_init(|| new_job(true)) { assign(job, pid); }
+    }
+
+    pub(super) fn installer(pid: u32) -> Option<Job> {
+        let job = new_job(false)?;
+        assign(&job, pid).then_some(job)
+    }
+
+    fn assign(job: &Job, pid: u32) -> bool {
+        unsafe {
+            let Ok(process) = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, pid) else { return false };
+            let assigned = AssignProcessToJobObject(job.0, process).is_ok();
+            let _ = CloseHandle(process);
+            assigned
+        }
+    }
+}
+
+/// The system this app runs on, from the app itself. The bridge's `about` answers it too, but every bridge
+/// request is refused while setup is incomplete, and the updater, which fixes that state, needs it.
+#[tauri::command]
+fn app_platform() -> &'static str {
+    match std::env::consts::OS { "windows" => "win32", "macos" => "darwin", other => other }
+}
+
 pub(crate) fn stop_watch(app: &AppHandle) {
     if let Ok(mut active) = app.state::<ActiveWatch>().0.lock() {
         if let Some((_, prev)) = active.take() {
@@ -38,25 +129,37 @@ async fn daemon_request(
     request: DesktopRequest,
     on_event: Channel<Value>,
 ) -> Result<Value, String> {
-    let activity = app.state::<crate::app_activity::Activity>().request()?;
-    if request.is_watch() {
-        drop(activity);
+    let activity = request_activity(&app.state::<crate::app_activity::Activity>(), &request);
+    #[cfg(windows)]
+    if crate::app_activity::cancellable_read(&request) && activity.as_ref().is_err_and(|error| error == crate::app_activity::REPLACING) {
+        return Ok(cancelled_read());
     }
-    run_request(&app, &slots, request, Some(on_event)).await
+    let activity = activity?;
+    run_request_with(&app, &slots, request, Some(on_event), false, activity).await
 }
 
+/// What a request is refused with when every slot is taken. Nothing was sent to the service.
+pub(crate) const SLOTS_BUSY: &str = "Too many app requests are running. Wait for an operation to finish.";
+/// How long a request that waits for a slot waits before it gives up with `SLOTS_BUSY`.
+const SLOT_WAIT: Duration = Duration::from_secs(10);
+
 pub(crate) async fn run_request(app: &AppHandle, slots: &RequestSlots, request: DesktopRequest, on_event: Option<Channel<Value>>) -> Result<Value, String> {
+    run_request_with(app, slots, request, on_event, false, None).await
+}
+
+/// Like `run_request`, but waits for a slot instead of being refused for lack of one.
+pub(crate) async fn run_request_waiting(app: &AppHandle, slots: &RequestSlots, request: DesktopRequest) -> Result<Value, String> {
+    run_request_with(app, slots, request, None, true, None).await
+}
+
+async fn run_request_with(app: &AppHandle, slots: &RequestSlots, request: DesktopRequest, on_event: Option<Channel<Value>>, wait: bool, _activity: Option<crate::app_activity::Request>) -> Result<Value, String> {
     let is_watch = request.is_watch();
-    let _permit = if is_watch {
+    let _permit = if is_watch || request.is_ownership_observation() {
         None
+    } else if wait {
+        Some(tokio::time::timeout(SLOT_WAIT, slots.0.clone().acquire_owned()).await.map_err(|_| SLOTS_BUSY)?.map_err(|_| SLOTS_BUSY)?)
     } else {
-        Some(
-            slots
-                .0
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| "Too many app requests are running. Wait for an operation to finish.")?,
-        )
+        Some(slots.0.clone().try_acquire_owned().map_err(|_| SLOTS_BUSY)?)
     };
     request.validate()?;
     let operation = match &request {
@@ -77,6 +180,10 @@ pub(crate) async fn run_request(app: &AppHandle, slots: &RequestSlots, request: 
         Err(_) => return Ok(serde_json::json!({"v":1,"event":"result","ok":false,"error":{"code":"SETUP_INTERRUPTED","message":"Run the installer again to finish updating Cotal."}})),
     };
     if setup_interrupted {
+        // The handover is open while every setup runs. Only one that is no longer running was interrupted.
+        if crate::setup_state::running() {
+            return Ok(serde_json::json!({"v":1,"event":"result","ok":false,"error":{"code":"SETUP_RUNNING","message":"Cotal is being updated. This window updates when it finishes."}}));
+        }
         return Ok(serde_json::json!({"v":1,"event":"result","ok":false,"error":{"code":"SETUP_INTERRUPTED","message":"Run the installer again to finish updating Cotal."}}));
     }
     let entry = runtime.join("dist").join("cotal.js");
@@ -86,14 +193,33 @@ pub(crate) async fn run_request(app: &AppHandle, slots: &RequestSlots, request: 
                 .into(),
         );
     }
-    let env = std::env::vars().filter(|(key, _)| daemon_env_key(key));
+    let env = std::env::vars().filter(|(key, value)| {
+        daemon_env_key(key) && (!key.eq_ignore_ascii_case("CODEX_HOME") || std::path::Path::new(value.trim()).is_absolute())
+    });
+    #[cfg(all(windows, feature = "updater-e2e"))]
+    let hold_listing = if matches!(request, DesktopRequest::AgentApps { refresh: None | Some(false) }) {
+        app.path().app_config_dir().ok().filter(|dir| {
+            std::fs::rename(dir.join("desktop-hold-listing"), dir.join("desktop-listing-armed")).is_ok()
+        })
+    } else { None };
+    #[cfg(all(windows, feature = "updater-e2e"))]
+    let hold_service = if matches!(request, DesktopRequest::Service {}) {
+        app.path().app_config_dir().ok().filter(|dir| {
+            std::fs::rename(dir.join("desktop-hold-service"), dir.join("desktop-service-armed")).is_ok()
+        })
+    } else { None };
     let command = app
         .shell()
         .sidecar(NODE_SIDECAR)
         .map_err(|_| "The packaged Node runtime is unavailable.")?
         .env_clear()
         .envs(env)
-        .env("DO_NOT_TRACK", "1")
+        .env("DO_NOT_TRACK", "1");
+    #[cfg(all(windows, feature = "updater-e2e"))]
+    let command = if hold_listing.is_some() {
+        command.args(["--import", "data:text/javascript,setTimeout(()%3D%3E%7B%7D%2C150000)"])
+    } else { command };
+    let command = command
         .args([entry.to_string_lossy().as_ref(), "daemon", "desktop"])
         .kill_on_drop(true)
         .set_process_group(false);
@@ -101,10 +227,74 @@ pub(crate) async fn run_request(app: &AppHandle, slots: &RequestSlots, request: 
         .spawn()
         .map_err(|_| "The packaged daemon client could not start.")?;
     let watch_pid = child.pid();
+    #[cfg(windows)]
+    let mut activity = _activity;
+    #[cfg(windows)]
+    let (read, cancelled) = {
+        let listing = matches!(request, DesktopRequest::AgentApps { refresh: None | Some(false) });
+        if activity.is_some() && crate::app_activity::cancellable_read(&request) {
+            let tracker = app.state::<crate::app_activity::Activity>();
+            let process = bridge_job::Process::open(watch_pid);
+            let Some(job) = bridge_job::installer(watch_pid) else {
+                let _ = child.kill();
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                let confirmed = loop {
+                    if process.as_ref().is_some_and(bridge_job::Process::exited) { break true; }
+                    if tokio::time::Instant::now() >= deadline { break false; }
+                    if matches!(tokio::time::timeout(Duration::from_millis(25), events.recv()).await, Ok(Some(CommandEvent::Terminated(_)))) { break true; }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                };
+                if !confirmed {
+                    tracker.track_unconfirmed_read_exit(move || process.as_ref().is_some_and(bridge_job::Process::exited));
+                }
+                return Err("The daemon client could not be tied to the app's lifetime.".into());
+            };
+            let (send, receive) = tokio::sync::oneshot::channel();
+            let read = match tracker.promote_read(Box::new(job), Box::new(move || { let _ = send.send(()); }), listing) {
+                Ok(read) => read,
+                Err(job) => {
+                    let _ = job.terminate();
+                    if tokio::time::timeout(Duration::from_secs(5), async {
+                        while !job.empty() { tokio::time::sleep(Duration::from_millis(25)).await; }
+                    }).await.is_err() {
+                        tracker.track_unconfirmed_read_exit(move || job.empty());
+                    }
+                    return Ok(cancelled_read());
+                }
+            };
+            drop(activity.take());
+            (Some(read), Some(receive))
+        } else { (None, None) }
+    };
+    #[cfg(windows)]
+    let _installer_job = {
+        let replacing = matches!(&request, DesktopRequest::AgentAppInstall { replace: Some(true), .. });
+        if replacing {
+            let Some(job) = bridge_job::installer(watch_pid) else {
+                let _ = child.kill();
+                return Ok(serde_json::json!({"v":1,"event":"result","ok":false,"error":{
+                    "code":"OPERATION_FAILED",
+                    "message":"Cotal couldn’t start a Windows process group for the Codex installer. Choose Check again.",
+                    "native":{"code":"CODEX_REPLACE_FAILED","detail":{"recovery":"check-again"}}
+                }}));
+            };
+            Some(job)
+        } else {
+            if read.is_none() { bridge_job::adopt(watch_pid); }
+            None
+        }
+    };
     let mut input =
         serde_json::to_vec(&request).map_err(|_| "The request could not be encoded.")?;
     input.push(b'\n');
-    if child.write(&input).is_err() {
+    #[cfg(windows)]
+    let wrote = if let Some(read) = &read {
+        let Some(result) = read.while_live(|| child.write(&input)) else { return Ok(cancelled_read()); };
+        result
+    } else { child.write(&input) };
+    #[cfg(not(windows))]
+    let wrote = child.write(&input);
+    if wrote.is_err() {
         let _ = child.kill();
         return Err("The daemon client input closed.".into());
     }
@@ -132,17 +322,43 @@ pub(crate) async fn run_request(app: &AppHandle, slots: &RequestSlots, request: 
                     let mut frame: Value = serde_json::from_slice(&line).map_err(|_| "The daemon client returned an invalid JSON frame.")?;
                     if frame.get("v").and_then(Value::as_u64) != Some(1) { return Err("The daemon client protocol is unsupported.".into()); }
                     match frame.get("event").and_then(Value::as_str) {
-                        Some("login-prompt" | "setup-progress" | "agent-app-progress" | "repair-progress") => on_event.as_ref().ok_or("Unexpected progress from the update preference reader.")?.send(frame).map_err(|_| "The application closed its progress view.")?,
+                        Some("login-prompt" | "setup-progress" | "agent-app-progress" | "repair-progress" | "logout-cleanup") => on_event.as_ref().ok_or("Unexpected progress from the update preference reader.")?.send(frame).map_err(|_| "The application closed its progress view.")?,
                         Some("status") if is_watch => {
                             if agent_terminal.is_none() { agent_terminal = Some(terminal_available().await); }
                             frame["result"]["agentTerminal"] = Value::Bool(agent_terminal.unwrap_or(false));
-                            write_tray(app, &frame)?;
-                            if let Err(message) = native_presence::observe(app, "status", &frame) {
-                                app.emit("desktop-presence-error", message).map_err(|e| e.to_string())?;
-                            }
-                            on_event.as_ref().ok_or("Unexpected status stream without an event channel.")?.send(frame).map_err(|_| "The application closed its status view.")?;
+                            let publish = || -> Result<(), String> {
+                                write_tray(app, &frame)?;
+                                if let Err(message) = native_presence::observe(app, "status", &frame) {
+                                    app.emit("desktop-presence-error", message).map_err(|e| e.to_string())?;
+                                }
+                                on_event.as_ref().ok_or("Unexpected status stream without an event channel.")?.send(frame).map_err(|_| "The application closed its status view.".to_string())
+                            };
+                            #[cfg(windows)]
+                            if let Some(read) = &read {
+                                let Some(result) = read.while_live(publish) else { return Ok(cancelled_read()); };
+                                result?;
+                            } else { publish()?; }
+                            #[cfg(not(windows))]
+                            publish()?;
                         }
-                        Some("result") if result.is_none() => result = Some(frame),
+                        Some("result") if result.is_none() => {
+                            #[cfg(all(windows, feature = "updater-e2e"))]
+                            if let Some(dir) = &hold_service {
+                                let _ = std::fs::write(dir.join("desktop-service-held"), []);
+                                tokio::time::sleep(Duration::from_secs(12)).await;
+                                let _ = std::fs::write(dir.join("desktop-service-released"), []);
+                            }
+                            #[cfg(all(windows, feature = "updater-e2e"))]
+                            if let Some(dir) = &hold_listing {
+                                let route = match frame["result"]["management"].as_str() {
+                                    Some(route @ ("service" | "local" | "other-copy" | "checking" | "foreground" | "unrecorded-service" | "no-user-services" | "version-conflict" | "older-service")) => route,
+                                    _ => "no-inventory-result",
+                                };
+                                let _ = std::fs::write(dir.join("desktop-listing-held"), route);
+                                std::future::pending::<()>().await;
+                            }
+                            result = Some(frame);
+                        }
                         _ => return Err("The daemon client returned an unexpected frame.".into()),
                     }
                 }
@@ -181,13 +397,28 @@ pub(crate) async fn run_request(app: &AppHandle, slots: &RequestSlots, request: 
         }
         Err("The daemon client closed without an exit receipt.".into())
     };
-    let frame = if is_watch {
-        read_events.await
-    } else {
-        tokio::time::timeout(Duration::from_secs(seconds), read_events)
-            .await
-            .map_err(|_| "The daemon client timed out. The operation outcome is unknown; check status before retrying.".to_string())?
+    let receive = async {
+        if is_watch {
+            read_events.await
+        } else {
+            tokio::time::timeout(Duration::from_secs(seconds), read_events)
+                .await
+                .map_err(|_| "The daemon client timed out. The operation outcome is unknown; check status before retrying.".to_string())?
+        }
     };
+    #[cfg(windows)]
+    let frame = if let Some(cancelled) = cancelled {
+        // Poll cancellation and bridge events together without detaching either future.
+        let mut receive = std::pin::pin!(receive);
+        let mut cancelled = std::pin::pin!(cancelled);
+        std::future::poll_fn(|cx| {
+            use std::{future::Future, task::Poll};
+            if cancelled.as_mut().poll(cx).is_ready() { return Poll::Ready(Ok(cancelled_read())); }
+            receive.as_mut().poll(cx)
+        }).await
+    } else { receive.await };
+    #[cfg(not(windows))]
+    let frame = receive.await;
     if let Some(c) = child.take() {
         let _ = c.kill();
     } else if is_watch {
@@ -199,6 +430,8 @@ pub(crate) async fn run_request(app: &AppHandle, slots: &RequestSlots, request: 
             }
         }
     }
+    #[cfg(windows)]
+    if read.as_ref().is_some_and(|read| read.while_live(|| ()).is_none()) { return Ok(cancelled_read()); }
     let mut frame = frame?;
     if frame.get("ok").and_then(Value::as_bool) == Some(true) {
         if operation == "agent-terminal" { return launch_agent_terminal(&mut frame).await; }
@@ -218,6 +451,9 @@ pub(crate) async fn run_request(app: &AppHandle, slots: &RequestSlots, request: 
     Ok(frame)
 }
 
+#[cfg(windows)]
+fn cancelled_read() -> Value { serde_json::json!({"v":1,"event":"result","ok":false,"error":{"code":"APP_READ_CANCELLED"}}) }
+
 async fn terminal_available() -> bool {
     tauri::async_runtime::spawn_blocking(crate::terminal::available).await.unwrap_or(false)
 }
@@ -235,6 +471,28 @@ fn open_browser(app: AppHandle, url: String) -> Result<(), String> {
     app.opener()
         .open_url(url.as_str(), None::<&str>)
         .map_err(|_| "The browser could not be opened.".into())
+}
+
+#[tauri::command]
+#[cfg(windows)]
+fn open_codex_recovery() -> Result<(), String> {
+    let system = std::env::var_os("SystemRoot").map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .ok_or("Windows recovery tools could not be found.")?;
+    let folder = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .ok_or("The Codex folder could not be found.")?
+        .join(r"Programs\OpenAI\Codex\bin");
+    if !folder.is_dir() { return Err("The Codex folder could not be found.".into()); }
+    std::process::Command::new(system.join("explorer.exe"))
+        .arg(folder).current_dir(system.join("System32")).spawn().map(|_| ())
+        .map_err(|_| "The Codex folder could not be opened.".into())
+}
+
+#[tauri::command]
+#[cfg(not(windows))]
+fn open_codex_recovery() -> Result<(), String> {
+    Err("This Codex recovery action is unavailable.".into())
 }
 
 #[tauri::command]
@@ -349,10 +607,14 @@ pub fn run() {
         .plugin(autostart.build())
         .invoke_handler(tauri::generate_handler![
             daemon_request,
+            app_platform,
             open_browser,
+            open_codex_recovery,
             set_connection_state,
             first_paint,
             crate::native_presence::desktop_presence,
+            crate::command_line::desktop_commands::prepare_command_line,
+            crate::command_line::desktop_commands::take_command_line_note,
             crate::native_presence::set_login_preference,
             crate::native_presence::dismiss_presence_offer,
             crate::native_presence::move_to_applications,
@@ -364,6 +626,7 @@ pub fn run() {
             crate::updater::app_update_download,
             crate::updater::app_update_apply,
             crate::updater::app_update_receipt,
+            crate::updater::app_update_service_record,
             crate::linux_package::linux_package_format
         ])
         .setup(|app| {
@@ -372,18 +635,13 @@ pub fn run() {
                 app.handle().plugin(tauri_plugin_updater::Builder::new()
                     .pubkey(env!("COTAL_UPDATER_PUBLIC_KEY")).build())?;
                 app.manage(crate::updater::load(app.handle()));
+                crate::updater::watch_service(app.handle().clone());
             }
             let window = app.get_webview_window("main").ok_or("The main window is unavailable.")?;
             window.set_background_color(Some(tauri::window::Color(255, 252, 238, 255)))?;
             #[cfg(target_os = "macos")]
             app.handle().set_activation_policy(tauri::ActivationPolicy::Accessory)?;
-            #[allow(unused_mut)]
-            let mut presence = native_presence::load(app.handle())?;
-            #[cfg(target_os = "macos")]
-            if let Err(reason) = crate::command_line::ensure_on_shell_path(app.handle()) {
-                presence.1 = Some(match presence.1.take() { Some(notice) => format!("{notice}\n{reason}"), None => reason });
-            }
-            app.manage(presence);
+            app.manage(native_presence::load(app.handle())?);
             let status = MenuItem::with_id(app, "status", "Starting", false, None::<&str>)?;
             let settings = MenuItem::with_id(app, "settings", "Settings…", true, None::<&str>)?;
             let repair = MenuItem::with_id(app, "repair", "Repair…", true, None::<&str>)?;

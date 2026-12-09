@@ -1,5 +1,35 @@
 # Upgrading a running deployment
 
+## Display labels for channels
+
+Update the auth service before the clients. Until then `cotal channel remove --purge`, and the console and web delete, refuse with a new client and remove nothing. One machine with `cotal up` moves both together.
+
+An embedder that calls the channel clear (`clearChannel`) on a user-auth space must now pass the signed-in session bearer as `labelDiscoveryBearer`. A purge with only the channel-purger bearer refuses by name before anything is removed.
+
+A channel-purger credentials file minted by an earlier release must be minted again only when the purge is run without the space's signing material at hand.
+
+Every user-auth space gets a label store at its first signed-in delete of a channel that exists, tags used or not, and from then on a purge with a channel-purger credentials file is refused there. Delete the channel signed in instead. On a space with no Auth service that has a display label store, run the purge on the machine that holds the space's signing material.
+
+`cotal actor grant --full` now includes `tags` for people.
+
+## Running an earlier release after label backups
+
+Full space backups now carry display label history. Upgrading needs no action. Two limits apply
+only if you run an earlier release afterwards, and both refuse before anything changes.
+
+A backup written by this release uses `cotal-space-backup/v4`. An earlier release cannot read it and
+reports that the manifest "is not a valid cotal-space-backup manifest: it names an unsupported
+format". Restore it with this release or a later one.
+
+A restore that keeps its previous store only because that store may hold display label history
+writes a version 2 maintenance journal. An earlier release refuses that journal and keeps the
+store. `cotal backup cleanup-fallback <id> --yes --json` exits 2 with `LIFECYCLE_BLOCKED` and the
+message "the local root has no safely readable single-space maintenance record; no recovery or
+cleanup was attempted". `cotal clean restore-fallback --attempt <id> --force` exits 1 with
+"✗ unsupported maintenance journal version". Releases 0.198.0 and 0.199.1 print these. Run the
+cleanup with this release instead. A journal with any other reason stays version 1 and an earlier
+release handles it as before.
+
 ## Ended terminal sessions on user-auth spaces
 
 A user-auth terminal connection closes when the full auth service or a callout replica confirms
@@ -383,7 +413,7 @@ channel history and backup coverage remain deferred. The private consent path in
 requirements, for holders not admitted to the payload rail. See the
 [connector reference](claude-connector-reference.mdx#event-plane) for limits and recovery details.
 
-> **Guide** (informative) · **For:** operators upgrading a mesh that already exists · **See also:** [Interface stability](stability.md), [Run a mesh](run-a-mesh.mdx), [Identity and auth](identity-and-auth.mdx)
+> **Guide** (informative) · **For:** operators upgrading a mesh that already exists · **See also:** [Interface stability](stability.md), [Run your own mesh](self-hosted-mesh.mdx), [Credential authority](identity-authority.mdx)
 
 [Interface stability](stability.md) says what the version numbers promise. This page says what to
 do when a deployment already exists, holds credentials, and cannot be torn down and recreated. Every
@@ -493,6 +523,8 @@ Manager-place question and lists the live Managers with their `--on` selectors.
 
 A new `cotal actor grant --full` with no `--scope` now grants `spawn,run,role:default`.
 The added `run` scope allows workflow runs where supported and covers the shipped default persona.
+With display labels, the same default also includes `tags`, so it is `spawn,run,tags,role:default`.
+The shipped default persona does not gain `tags`: a started agent gets nothing from it in this release, and an older row without `tags` still starts the default persona.
 Explicit scopes, including an empty scope, still override this default.
 
 Existing actor rows keep their scope during upgrade. To add workflow permission to an existing
@@ -676,7 +708,7 @@ the one call, and the helper does that read.
 ## More streams take a history limit after 0.139.1
 
 `cotal history limit` now also sets the limits of the delivery daemon's streams and of DMs, and
-takes `none` for any age or count ([CLI messaging](cli-messaging.mdx#history)). An upgrade changes no
+takes `none` for any age or count ([CLI messaging](cli-messaging-reference.mdx#history)). An upgrade changes no
 stream's limit. A space keeps 1000 stored copies per agent and every DM, as before.
 
 ### What changes for you
@@ -693,7 +725,7 @@ stream's limit. A space keeps 1000 stored copies per agent and every DM, as befo
 
 A Jcode launch that cannot read Cursor's `User/globalStorage/state.vscdb` used to stop with
 `private_state`. It now waits up to 2 seconds for a lock that Cursor holds, then stops with
-`cursor_state_unreadable` and a reason ([Connect Jcode](connect-jcode.mdx)).
+`cursor_state_unreadable` and a reason ([Jcode](connect-more-apps.mdx#jcode)).
 
 One kind of database that used to launch now stops. If a value under an auth key that Jcode reads
 is not text, or is larger than 16 KB, the launch stops. The previous reader copied that value as
@@ -1135,7 +1167,7 @@ mount or a folder that another user owns. The host then stops at startup with no
   into a directory that user can write, and point the unit at the new path.
 - The file holds `{"version": 1, "sha256": "<hex>"}`, the SHA-256 of the manifest the host applied.
   A tool that stops one space by removing it from the manifest can wait for that hash. See
-  [Server daemons](cli.mdx#server-daemons).
+  [Server daemons](cli-reference.mdx#server-daemons).
 
 ## Issued-authority stores after 0.111.0
 
@@ -1187,7 +1219,7 @@ start.
 
 If your own composition provisions a space instead of `cotal up`, run the same step through
 `removeIssuedStoresBeforeRetention`. See
-[Older issued-authority stores](embedding.mdx#issued-authority-stores-from-before-01110) in
+[Older issued-authority stores](embedding-reference.mdx#issued-authority-stores-from-before-01110) in
 Embedding Cotal.
 
 ### What refuses
@@ -2835,7 +2867,7 @@ it reaches.
 
 The cotal config reader now checks each server under `connectors.<name>.mcpServers` when it reads
 the file. It refuses a server that cannot launch as written, and the refusal names the file and the
-field. The rules are in [the config file](config.mdx#the-config-file).
+field. The rules are in [the config file](config-reference.mdx#the-config-file).
 
 ### What stops working
 
@@ -3297,7 +3329,7 @@ already hold that frame, so the halt cannot settle it.
    Clearing the halt means purging the agent's event channel and removing the agent's whole
    directory under the events state root. You then abandon the pending frame whether or not the
    broker has it. The purge also drops the earlier frames of every session of that agent. See
-   [Inspect events](connect-claude.mdx#event-plane).
+   [Inspect events](claude-connector-reference.mdx#event-plane).
 4. When step 2 prints nothing, upgrade.
 
 If a session halts with `egress-run-error` after the upgrade, go back to step 3 for that session on
@@ -3545,7 +3577,7 @@ is promised. Ordinary agent sessions survive only where their runtime and creden
 verification fails, keep mutations paused and repair forward from the preserved state instead of
 resetting it. This release does not add host-backed enrollment or terminal release for stock
 participant detached agents. See
-[Remote supervised agents](run-a-mesh.mdx#remote-supervised-agents).
+[Split the broker from the Manager](operate-and-upgrade.mdx#split-the-broker-from-the-manager).
 
 ## From 0.48.2 to 0.49.0
 

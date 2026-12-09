@@ -10,6 +10,7 @@ import { epRequestSubject, parseEpSubject, callerRailTokens, epPlaneTokens, asse
 import { EpEnvelopeError, EP_UNBOUND_RESPONDER, EP_UNANSWERED, EP_REGISTRY_READ_FAILED, EP_UNDECLARED_ARG, EP_BIND_REFUSED, EP_REQUEST_SIZE, type EpRequestSizeDetail, bindRefusalMarked, parseEndpointReply, assertArgsValid, assertOutputValid, type EndpointRequest, type EndpointReply, type EpCorrelation, type EpTargetBlock, type EpUnboundResponderDetail, type EpBindRefusedDetail, type EpUnansweredDetail, type EpRegistryReadFailedDetail, type EpErrorDetail, type EpBindBlock } from "./endpoint-envelope.js";
 import type { CompiledContract } from "./schema-profile.js";
 import { trackServiceReply } from "./endpoint-service-replies.js";
+import { assertDisplayLabelReply } from "./display-label-reply.js";
 
 // ---- shared request construction ---------------------------------------------------------------
 
@@ -136,7 +137,11 @@ export function buildRequest(
   op: EpVerbOp,
   verb: { replyExpected: boolean; deadlineMs?: number },
 ): { subject: string; requestId: string; n: string; body: Uint8Array } {
-  const args = validatedArgs(op);
+  return buildValidatedRequest(space, route, op, verb, validatedArgs(op));
+}
+
+function buildValidatedRequest(space: string, route: EpRoute, op: EpVerbOp,
+  verb: { replyExpected: boolean; deadlineMs?: number }, args: Record<string, unknown> | undefined) {
   // The responder refuses these too (§13.3), but a caller that would emit an unservable request
   // should not have to learn it from a round trip: `describe` is what produces a bind, and a
   // scatter addresses every incarnation, so neither can carry one.
@@ -362,7 +367,7 @@ function staleEpochRefusal(
     answeredEpoch: responder.epoch, heldEpoch: held, reference, pinned: rail === "inst",
   };
   return new EpEnvelopeError("expired",
-    `${situation}. THIS SAYS NOTHING ABOUT WHETHER THE COMMAND RAN: ${responder.instanceId} received the request and answered it, so if "${op.command}" mutates, that effect may already have landed; verify the outcome ('ps'/'inspect'/roster) before re-issuing (SPEC 13.2, the stale-reply rejection rule)`,
+    `${situation}. THIS SAYS NOTHING ABOUT WHETHER THE COMMAND RAN: ${responder.instanceId} received the request and answered it, so if "${op.command}" mutates, that effect may already have landed; check whether the requested change took effect before re-issuing (SPEC 13.2, the stale-reply rejection rule)`,
     [detail]);
 }
 
@@ -443,7 +448,8 @@ export async function epCall(
       throw new EpEnvelopeError("unavailable", `${op.endpoint}.${op.command}: the connection reports no payload limit, so the request cannot be sized; nothing was sent`, undefined, "not-executed");
     op = { ...op, args: opts.fitArgs((args) => requestFrameBytes(space, route, { ...op, args }, deadlineMs), max - EP_REQUEST_HEADER_ALLOWANCE) };
   }
-  const req = buildRequest(space, route, op, { replyExpected: true, deadlineMs });
+  const args = validatedArgs(op);
+  const req = buildValidatedRequest(space, route, op, { replyExpected: true, deadlineMs }, args);
   const expect = route.mode === "inst" ? { instanceId: route.instanceId, epoch: route.epoch } : undefined;
   const started = Date.now();
   // A no-responders reply-to that lands on THIS caller's OWN rail (within its §13.9 read grant, no
@@ -522,6 +528,7 @@ export async function epCall(
     if (attributed.responder.epoch !== cur)
       throw staleEpochRefusal(op, attributed.responder, cur, opts.currencyReference ?? "registry", "one");
   }
+  if (attributed.reply.ok) assertDisplayLabelReply(op.endpoint, op.command, args, attributed.reply.data);
   return attributed;
 }
 

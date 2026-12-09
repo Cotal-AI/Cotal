@@ -17,9 +17,22 @@ export * from "./registry-contract.js";
 export * from "./agent-endpoint.js";
 export * from "./agent-command-list.js";
 export * from "./registry-client.js";
+export * from "./display-label-client.js";
+export * from "./display-label-contract.js";
+export { clearDisplayLabels, inspectDisplayLabelStream, openDisplayLabelBucket, preflightDisplayLabelPurge, readDisplayLabels, writeDisplayLabels } from "./display-label-kv.js";
+export { DISPLAY_LABEL_KIND, DISPLAY_LABEL_LIMIT, displayLabelCaller, displayLabelChannel, nextLabels,
+  type DisplayLabelEdit, type DisplayLabelTarget } from "./display-label-record.js";
 export type { RegistryService, RegistryServiceHandle, RegistryServiceInputs } from "./registry-service.js";
 export * from "./endpoint-envelope.js";
-export * from "./endpoint-records.js";
+export {
+  recordsBucket, openRecordsBucket, readRecordLeader, LIFECYCLE_HEAD, UID_RESERVATION,
+  OBLIGATION_EP_SENTINEL, OBLIGATION, POLICY_VERSION, RETIREMENT_FRONTIER, GOVERN_HEAD,
+  RECORD_KINDS, AUTHORITY_KIND_DEFS, callerReadableRecordKind, registerRecordKind,
+  recordAtomicKey, recordSpecKey, recordStatusKey, parseRecordKey, isCasLoss, createRecordEntry,
+  updateRecordEntry, deleteRecordEntry, assertStatusValue, decodeRecordJson, decodeEntry,
+  readRecord, readAtomicRecord, watchRecord,
+  type RecordQualifier, type RecordKindDef, type ParsedRecordKey, type MergedRecord,
+} from "./endpoint-records.js";
 export * from "./lifecycle-state.js";
 export * from "./environment-manager-grants.js";
 export * from "./lifecycle-saga.js";
@@ -150,6 +163,7 @@ export * from "./canonical.js";
 export * from "./artifact.js";
 export * from "./artifact-index-stores.js";
 export * from "./artifacts-contract.js";
+export * from "./artifact-store.js";
 export * from "./artifacts-client.js";
 export * from "./parts.js";
 export * from "./agui-kind.js";

@@ -15,6 +15,7 @@ import {
   mintLifecycleUid,
   newIdentity,
   clearChannel,
+  purgeFailureText,
   hardenPrivate,
   openPrivateAppend,
   writePrivateRecord,
@@ -26,6 +27,7 @@ import {
 import {
   c,
   connectOrExit,
+  connectUserControlOrThrow,
   inputDisabledByFlag,
   localProcessPath,
   parsePid,
@@ -34,6 +36,7 @@ import {
   webBoundUrl as boundUrl,
   readPidfile,
   readWebSession,
+  staticLabelPurgerCreds,
   removePidPair,
   userViewAuth,
   userViewAuthOrExit,
@@ -89,6 +92,7 @@ import {
   agentEventsPage,
   eventsGrantFor,
   activityBackfill,
+  fixedReaderActivity,
 } from "./web-read.js";
 export {
   MEMBERSHIP_READ_FAILED,
@@ -390,6 +394,7 @@ async function connectWithoutSeed(
   user: UserViewAuth | undefined;
   pidPath: string | undefined;
   purgeCreds: string | undefined;
+  staticLabelCreds: string | undefined;
   post: PostCapability;
   poster: OperatorPoster | undefined;
 } | undefined> {
@@ -410,13 +415,21 @@ async function connectWithoutSeed(
     process.once("exit", () => releasePid(pidPath));
   }
   const purgeCreds = !user && auth ? await mintCreds(auth, newIdentity(), "channel-purger") : conn.creds;
+  const staticLabelCreds = user ? undefined : await staticLabelPurgerCreds({ ...conn, auth });
   const post = postCapability(values.creds, user !== undefined);
   const operator = post.mode === "participant" && auth ? await mintOperatorCred(auth) : undefined;
   // The operator the dashboard posts as. Built here so its credential never enters `web()`'s scope,
   // where the request handlers are, and so its id is fixed for the process. It starts on the first
   // post, so it is not on the roster before then.
   const poster = post.mode === "participant" ? operatorPoster({ space: conn.space, server: conn.server, tls: conn.tls }, operator) : undefined;
-  return { conn, user, pidPath, purgeCreds, post, poster };
+  return { conn, user, pidPath, purgeCreds, staticLabelCreds, post, poster };
+}
+
+/** The sign-in bearer the stored login yields now, for the mesh this dashboard was started for. */
+async function currentSignIn(conn: Omit<Connection, "auth">): Promise<string> {
+  const fresh = await connectUserControlOrThrow({ space: conn.space, server: conn.server, readOnly: true });
+  if (fresh.root !== conn.root) throw new Error(`the stored sign-in now belongs to another mesh root (${fresh.root}); restart the dashboard`);
+  return fresh.bearer!;
 }
 
 /** Trusted native service embedding. The supplied connection is explicitly scoped by its
@@ -449,10 +462,10 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
   // `cotal actor revoke` kills the dashboard live (eviction) while a scope edit bites at the next
   // refresh.
   const started = lifecycle
-    ? { conn: lifecycle.connection, user: undefined, pidPath: undefined, purgeCreds: undefined, post: (lifecycle.posting ? { mode: "participant" } : { mode: "off", reason: POST_OFF_SERVICE }) as PostCapability, poster: lifecycle.posting ? operatorPoster(lifecycle.connection, { ...lifecycle.posting, lifecycleUid: mintLifecycleUid() }) : undefined }
+    ? { conn: lifecycle.connection, user: undefined, pidPath: undefined, purgeCreds: undefined, staticLabelCreds: undefined, post: (lifecycle.posting ? { mode: "participant" } : { mode: "off", reason: POST_OFF_SERVICE }) as PostCapability, poster: lifecycle.posting ? operatorPoster(lifecycle.connection, { ...lifecycle.posting, lifecycleUid: mintLifecycleUid() }) : undefined }
     : await connectWithoutSeed(args.raw, values, host, port);
   if (!started) return;
-  const { conn, user, pidPath, purgeCreds, post, poster } = started;
+  const { conn, user, pidPath, purgeCreds, staticLabelCreds, post, poster } = started;
   const { server, space } = conn;
   const sessionPath = !lifecycle && conn.root ? localProcessPath(WEB_SESSION_FILE, { root: conn.root, space }) : undefined;
 
@@ -552,7 +565,9 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
     const { mode, senderId, channel, msg } = verdict.data;
     broadcast("message", { mode, senderId, channel, msg });
   };
-  const subscriptions = conn.creds ? credsClaims(conn.creds).nats?.sub : undefined;
+  const fixedClaims = conn.creds ? credsClaims(conn.creds) : undefined;
+  const subscriptions = fixedClaims?.nats?.sub;
+  const activitySource = !user && fixedClaims ? fixedReaderActivity(ep, space, fixedClaims) : ep;
   for (const plane of ["chat", "inst", "svc"]) {
     const subject = `${spacePrefix(space)}.${plane}.>`;
     if (subscriptions?.allow?.length && !patternInAllow(subscriptions.allow, subject)) continue;
@@ -700,7 +715,7 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
       // is a payload claim and the sequence is the broker's own record, so selecting on arrival is
       // the narrower of the two.
       const limit = historyLimit(query, 200);
-      const page = await activityBackfill(ep, limit);
+      const page = await activityBackfill(activitySource, limit);
       // A partial page is worth SAYING on the server too: the operator watching this log is the one
       // who can tell a slow link from a half of the feed that refused, and the browser's marker
       // never reaches them. What `missing` names is a source, `chat` or `direct messages`, so this
@@ -826,15 +841,16 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
         const target = { servers: server, space, tls: conn.tls, channel };
         // User mode mints a one-shot channel-purger VIEW per delete — the ledger is re-checked at
         // this click, and a mid-session revoke becomes this handler's 400, never a dead dashboard.
+        // The label discovery bearer is the sign-in as it stands at this click, so a re-grant is followed.
         const result = user
-          ? await userViewAuth(conn, "channel-purger").then((p: UserViewAuth) =>
-              clearChannel({ ...target, bearer: p.bearer, sentinelCreds: p.sentinelCreds }),
+          ? await userViewAuth(conn, "channel-purger").then(async (p: UserViewAuth) =>
+              clearChannel({ ...target, bearer: p.bearer, sentinelCreds: p.sentinelCreds, labelDiscoveryBearer: await currentSignIn(conn) }),
             )
-          : await clearChannel({ ...target, creds: purgeCreds });
+          : await clearChannel({ ...target, creds: purgeCreds, staticLabelCreds });
         return json(res, { ok: true, ...result });
       } catch (e) {
         res.writeHead(400, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: (e as Error).message }));
+        res.end(JSON.stringify({ error: purgeFailureText(e) }));
         return;
       }
     }

@@ -34,6 +34,7 @@ export const RUNTIME_NO_TERMINAL_DETAIL = "ai.cotal.manager.runtime-no-terminal"
  *  assigns after construction is always current, and a Manager method a test replaces is the one that runs. */
 export interface TerminalInputDeps {
   agents: () => Manager["agents"];
+  sleep: () => Manager["sleepComponent"];
   roster: () => ReturnType<Manager["ep"]["getRoster"]>;
   runtimeFor: (...args: Parameters<Manager["runtimeFor"]>) => ReturnType<Manager["runtimeFor"]>;
   resolveConnector: (...args: Parameters<Manager["resolveConnector"]>) => ReturnType<Manager["resolveConnector"]>;
@@ -44,6 +45,7 @@ export interface TerminalInputDeps {
 export function terminalInputDeps(m: Manager): TerminalInputDeps {
   return {
     agents: () => m["agents"],
+    sleep: () => m["sleepComponent"],
     roster: () => m["ep"].getRoster(),
     runtimeFor: (...args) => m["runtimeFor"](...args),
     resolveConnector: (...args) => m["resolveConnector"](...args),
@@ -90,6 +92,7 @@ export class TerminalInput {
     // These refuse before the first write, so nothing was typed (SPEC 13.3). A write the
     // runtime rejects below states no outcome: the runtime contract does not say a rejected write
     // delivered nothing, and an earlier slice may already have reached the seat.
+    this.refuseSleepingSeat(a);
     if (this.agents.get(a.name) !== a)
       throw new EpEnvelopeError("failed-precondition", `agent "${a.name}" was replaced during authorization - retry`, undefined, "not-executed");
     requireTerminal(a);
@@ -192,6 +195,14 @@ export class TerminalInput {
     return { name: a.name, bytes };
   }
 
+  private refuseSleepingSeat(a: ManagedAgent): void {
+    const sleeping = this.deps.sleep().asleepEntry(a.name);
+    if (sleeping && sleeping.record.agent.identity.lifecycleUid === a.lifecycleUid) {
+      const refusal = freshRelaySleepRefusal({ status: "asleep", sleep: { at: sleeping.record.sleep.at } }, a.name)!;
+      throw new EpEnvelopeError("failed-precondition", refusal.message, [{ kind: AGENT_ASLEEP_DETAIL, code: refusal.code }], "not-executed");
+    }
+  }
+
   private refuseSleepingInput(a: ManagedAgent): void {
     const row = this.deps.roster().find((peer) => this.parts.seatStop.isOwnPresence(a, peer));
     const refusal = freshRelaySleepRefusal(row, a.name);
@@ -207,6 +218,7 @@ export class TerminalInput {
    *  the key states nothing about the turn: a seat with no live turn takes it as a stray keypress,
    *  and the run's end, if any, rides the event plane. */
   async interruptAuthorized(a: ManagedAgent): Promise<{ name: string }> {
+    this.refuseSleepingSeat(a);
     if (this.agents.get(a.name) !== a)
       throw new EpEnvelopeError("failed-precondition", `agent "${a.name}" was replaced during authorization - retry`, undefined, "not-executed");
     requireTerminal(a);
@@ -234,6 +246,7 @@ export class TerminalInput {
    *  backends (pty/host) attach; an external runtime's attach() throws with per-runtime guidance. */
   async attachAuthorized(a: ManagedAgent, caller: { owner: string; actor: string; uid: string }): Promise<ControlReply> {
     // Every refusal before establishAttach below has opened no session, so it states that (SPEC 13.3).
+    this.refuseSleepingSeat(a);
     if (!this.parts.servePlane.sessionPlane) throw new EpEnvelopeError("failed-precondition", "the manager session plane is not available (the manager is not fully started)", undefined, "not-executed");
     // A name is a reusable slot and the authorization above can await (user mode reads the ledger).
     // The ep target is incarnation-pinned, so `a` cannot BE a successor — but the slot it names can

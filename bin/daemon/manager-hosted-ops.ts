@@ -1,0 +1,202 @@
+import { randomUUID } from "node:crypto";
+import { retainManagerAuthorityRoute } from "@cotal-ai/auth";
+import { mkSecretDir } from "@cotal-ai/core";
+import { writeDefaultPersonaForLaunch } from "@cotal-ai/cli/default-persona";
+import { join } from "node:path";
+import { isDiskFull, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
+import { readManagerCleanup, STALE_MANAGER_CLEANUP, StaleManagerAuthorityRefusal, validateManagerCleanupAuthority, writeManagerCleanup } from "./manager-cleanup.js";
+import { readStaleManagerCleanup, staleCleanupDeps } from "./manager-cleanup-recovery.js";
+import { removeStaleManagerRegistration, repairStaleCleanup, staleCleanupFailure, StaleCleanupRefusal, type StaleCleanup, type StaleCleanupOutcome } from "./manager-stale-cleanup.js";
+import { safeDiagnostic } from "./manager-unit-log.js";
+import { daemonManagerRoot } from "./manager-root.js";
+import { existsSync, rmSync } from "node:fs";
+import type { DaemonPaths } from "./endpoint.js";
+import { HOSTED_AGENT_INVENTORY_BYTES, readHostedAgents, readHostedConnectors } from "./agents.js";
+import { verifyHostedHandoff } from "./manager-adoption.js";
+import type { hostedManagerChildren } from "./manager-children.js";
+import type { Live } from "./manager.js";
+import { ManagerUnit, type ManagerChild } from "./manager-unit.js";
+import { daemonManagerIntentFile } from "./manager-withdrawal.js";
+import { ManagerStartupError, type ManagerStartFailureCode } from "./manager-start-failure.js";
+import type { HostedAgents, HostedManager } from "./protocol.js";
+
+export async function retainedManagerSpaces(login: { owner: string } | undefined, attachingUnits: Promise<void> | undefined, blockedUnits: ReadonlyMap<string, string>, live: ReadonlyMap<string, Live>): Promise<string[]> {
+  await attachingUnits;
+  if (blockedUnits.size) throw new Error("Cannot verify the retained Managers' sign-ins");
+  const spaces: string[] = [];
+  for (const [space, row] of live) {
+    if (!(row.child instanceof ManagerUnit)) continue;
+    const target = await row.child.withdrawalTarget();
+    if (!target || !login) throw new Error("Cannot verify the retained Managers' sign-ins");
+    if (target.binding.owner === login.owner) spaces.push(space);
+  }
+  return spaces;
+}
+
+export async function prepareHostedHandoff(independentUnits: DaemonPaths | undefined, generationPending: () => boolean, begin: () => void, abort: () => void, live: Parameters<typeof verifyHostedHandoff>[0], blockedUnits: Parameters<typeof verifyHostedHandoff>[1]): Promise<boolean> {
+  if (!independentUnits || (await import("./runtime-layout.js")).linkedLinuxRuntime()) return false;
+  if (generationPending()) throw new Error("another generation transition is in progress");
+  begin();
+  try {
+    if (await verifyHostedHandoff(live, blockedUnits)) return true;
+  } catch (error) { abort(); throw error; }
+  abort(); return false;
+}
+
+export async function retryHostedManagerAdoption(space: string, initial: boolean, home: string, blockedUnits: Map<string, string>, attachUnit: (space: string) => Promise<boolean>, startupFailure: (space: string) => ManagerStartFailureCode | undefined, start: (space: string) => Promise<HostedManager>): Promise<boolean> {
+  const attached = await attachUnit(space);
+  blockedUnits.delete(space);
+  if (!attached && !initial && startupFailure(space) !== "connector-generation-mismatch" && existsSync(daemonManagerIntentFile(space, home)))
+    setImmediate(() => void start(space).catch(() => {}));
+  return attached;
+}
+
+export async function refreshHostedConnectors(live: ReadonlyMap<string, Live>, stale: () => boolean, notify: () => void): Promise<void> {
+  if (stale()) return;
+  const changed = await Promise.all([...live.values()].map(l => {
+    const child = l.child, instance = l.view.instanceId;
+    if (!child || l.stopping || l.starting || l.view.state !== "answering") return false;
+    return l.refreshingConnectors ??= readHostedConnectors(child).then(connectors => {
+      if (l.child !== child || l.view.instanceId !== instance || l.stopping || l.view.state !== "answering" || stale()) return false;
+      const old = l.view.connectors?.map(({ agent, state, reason }) => ({ agent, state, ...(reason === undefined ? {} : { reason }) }));
+      if (JSON.stringify(old) === JSON.stringify(connectors)) return false;
+      l.view = { ...l.view, connectors };
+      return true;
+    }, () => false).finally(() => { l.refreshingConnectors = undefined; });
+  }));
+  if (changed.some(Boolean)) notify();
+}
+
+export async function hostedAgentInventory(cachedOnly: boolean, attachingUnits: Promise<void> | undefined, live: ReadonlyMap<string, Live>, blockedUnits: ReadonlyMap<string, string>): Promise<HostedAgents[]> {
+  if (attachingUnits) await attachingUnits;
+  const observations = await Promise.all([...live.values()].filter(l => l.view.state !== "stopped").map(async l => {
+    if (cachedOnly && l.agents && l.child && !l.stopping) return l.agents;
+    const child = l.child;
+    const space = l.view.space;
+    // A host that is being started has no inventory to read yet, which is not the same as a running host that did not answer.
+    const notRunning = (l.view.state === "starting" || l.view.state === "restarting") && (!child || l.starting !== undefined);
+    try {
+      // The launch already reads inventory after readiness. A booting child does not
+      // answer this IPC, so status must not wait for its inventory timeout.
+      if (!child || (l.starting && l.view.state !== "answering")) throw new Error("Manager unavailable");
+      const agents = await readHostedAgents(child);
+      if (l.child !== child || l.stopping) throw new Error("Manager changed");
+      const row: HostedAgents = { space, observedAt: new Date().toISOString(), state: "read" as const, agents };
+      l.agents = row;
+      return row;
+    } catch {
+      const row: HostedAgents = { space, observedAt: new Date().toISOString(), state: "unreadable" as const, message: "Could not read agents for this space.", ...(notRunning ? { starting: true as const } : {}) };
+      l.agents = row;
+      return row;
+    }
+  }));
+  for (const space of blockedUnits.keys()) if (!observations.some(row => row.space === space)) observations.push({ space, observedAt: new Date().toISOString(), state: "unreadable", message: "Could not verify the retained Manager for this space." });
+  let bytes = 0;
+  return observations.map(row => {
+    bytes += Buffer.byteLength(JSON.stringify(row));
+    return bytes <= HOSTED_AGENT_INVENTORY_BYTES ? row : { space: row.space, observedAt: row.observedAt, state: "unreadable" as const, message: "Could not read agents within the local response limit." };
+  });
+}
+
+export async function preparedEvidence(generationPrepared: () => boolean, live: ReadonlyMap<string, Live>, generationCall: ReturnType<typeof hostedManagerChildren>["generationCall"], generationAttempts: ReadonlyMap<ManagerChild, string>): Promise<{ prepared: boolean; managers: { space: string; seats: number; fenced: boolean }[] }> {
+  // Only a prepared restart has evidence to give. An ordinary status asks no Manager anything.
+  if (!generationPrepared()) return { prepared: false, managers: [] };
+  const rows = await Promise.all([...live.values()].filter(l => l.child).map(async l => {
+    const child = l.child!;
+    const work = await generationCall(child, randomUUID(), "inspect");
+    if (work === undefined || l.child !== child) throw new Error(`hosted Manager for ${l.view.space} changed during prepared observation`);
+    return { space: l.view.space, seats: work.seats, fenced: generationPrepared() && generationAttempts.has(child) && !work.workflowsActive };
+  }));
+  return { prepared: generationPrepared(), managers: rows };
+}
+
+export function recoverHostedManagerCleanup(home: string, space: string, startupFailure: ManagerStartFailureCode | undefined): string | Promise<string | undefined> | undefined {
+  const stale = readStaleManagerCleanup(home, space);
+  if (!stale) return undefined;
+  return (async () => {
+    try {
+      const saved = readManagerCleanup(home, space);
+      if (saved?.phase === "unknown" || startupFailure === "manager-cleanup-repair-required")
+        return STALE_MANAGER_CLEANUP;
+      const recovered = await removeStaleManagerRegistration(stale, staleCleanupDeps(home, space));
+      if (recovered.state !== "removed") return recovered.message;
+    } catch (error) {
+      if (isDiskFull(error)) throw error;
+      return error instanceof Error ? error.message : STALE_MANAGER_CLEANUP;
+    }
+  })();
+}
+
+export function prepareHostedManagerCleanup(home: string, space: string, root: string, provider: string) {
+  const savedCleanup = readManagerCleanup(home, space);
+  const storeIdentity = workspaceSecretStore(root).identity;
+  if (storeIdentity.kind !== "fs") throw new ManagerStartupError("local-state-error", "hosted Manager cleanup requires the original filesystem store identity");
+  if (savedCleanup) {
+    try { validateManagerCleanupAuthority(savedCleanup); } catch (error) { throw new ManagerStartupError("local-state-error", error instanceof Error ? error.message : String(error)); }
+    if (savedCleanup.root !== root || savedCleanup.provider !== provider || JSON.stringify(savedCleanup.storeIdentity) !== JSON.stringify(storeIdentity))
+      throw new ManagerStartupError("local-state-error", "the hosted Manager cleanup coordinates do not match this space's authority");
+  } else {
+    writeManagerCleanup(home, { version: 1, space, root, provider, storeIdentity, phase: "hosted" });
+  }
+  if (provider === "cotal") return retainManagerAuthorityRoute(workspaceSecretStore(root), userAuthStateDir(root, space, { readOnly: true }), space);
+}
+
+export function prepareHostedManagerRoot(home: string, space: string): string {
+  const root = daemonManagerRoot(space, home);
+  mkSecretDir(root);
+  mkSecretDir(join(root, ".cotal"));
+  writeDefaultPersonaForLaunch(root);
+  return root;
+}
+
+export async function repairHostedManagerCleanup({ home, space, options, attachingUnits, blockedUnits, live, status, disconnect, refusalFile, start, notify, schedule }: {
+  home: string;
+  space: string;
+  options?: { withdrawnOnly?: boolean; expected?: StaleCleanup };
+  attachingUnits: Promise<void> | undefined;
+  blockedUnits: ReadonlyMap<string, string>;
+  live: Map<string, Live>;
+  status: (space: string) => HostedManager;
+  disconnect: (space: string) => Promise<unknown>;
+  refusalFile: (space: string) => string;
+  start: (space: string) => Promise<HostedManager>;
+  notify: () => void;
+  schedule: (live: Live) => void;
+}): Promise<HostedManager & { readonly repair: StaleCleanupOutcome }> {
+  await attachingUnits;
+  if (options?.withdrawnOnly && existsSync(daemonManagerIntentFile(space, home))) throw new Error("This computer is set to host the space again.");
+  if (options?.expected && readManagerCleanup(home, space)?.phase === "unknown") throw new Error("Previous cleanup was not confirmed.");
+  const current = live.get(space);
+  if (current?.starting) await current.starting;
+  if (blockedUnits.has(space) || live.get(space)?.child) return { ...status(space), repair: { state: "kept", reason: "liveness-uncertain", message: "The hosted Manager must be verified dead before repairing its registration" } };
+  if (!options?.expected && status(space).registrationCleanup === "pending" && !status(space).hostingIntent) {
+    try { await disconnect(space); }
+    catch (error) { return { ...status(space), repair: { state: "removed-unfinished", message: "Repair could not finish this step.", detail: safeDiagnostic(String(error)) } }; }
+    return { ...status(space), repair: { state: "removed", message: `The old registration in ${space} was removed and the space stays disconnected from this computer.` } };
+  }
+  const deps = staleCleanupDeps(home, space);
+  if (deps.read() && current?.timer) { clearTimeout(current.timer); current.timer = undefined; }
+  const expected = options?.expected;
+  const outcome = await repairStaleCleanup({ ...deps,
+    read: () => {
+      const pair = deps.read();
+      return !expected || (pair?.recorded === expected.recorded && pair.current === expected.current) ? pair : undefined;
+    },
+    rebind: (instance) => {
+      deps.rebind(instance);
+      rmSync(refusalFile(space), { force: true });
+      live.delete(space);
+    },
+    start: async () => { if ((await start(space)).state !== "answering") throw new Error("The agent host did not start answering."); },
+    finishDisconnect: async () => { await disconnect(space); },
+  }).catch(error => {
+    if (error instanceof StaleManagerAuthorityRefusal) {
+      if (expected) throw error;
+      return staleCleanupFailure(new StaleCleanupRefusal("authority", error.message));
+    }
+    return staleCleanupFailure(error);
+  });
+  notify();
+  if (current && live.get(space) === current && current.view.state === "restarting" && !current.timer) schedule(current);
+  return { ...status(space), repair: outcome };
+}

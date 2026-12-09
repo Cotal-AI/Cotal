@@ -28,6 +28,9 @@
  *      reconnecting.
  *   D. bearers long enough to renew inside their lifetime: the endpoint moves its live connection
  *      onto each new one, so the broker never closes it for an expired bearer.
+ *   E. a serving endpoint's temporary overlap connection is admitted and calls keep answering
+ *      while the resident connection renews.
+ *   F. a temporary connection that closes before handoff falls back to in-place renewal.
  *
  * Run: pnpm smoke:expiry-renewal:auth   (needs nats-server on PATH; operator-mode callout, local-only)
  */
@@ -36,11 +39,11 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { connect, credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
+import { connect, credsAuthenticator, NoRespondersError, RequestError, type NatsConnection } from "@nats-io/transport-node";
 import { SignJWT, generateKeyPair, type CryptoKey } from "jose";
 import {
   CotalEndpoint, createSpaceAuth, isReachable, mintCreds, newIdentity, serverConfig,
-  setupSpaceStreams, chatSubject, type CotalMessage, mintLifecycleUid } from "@cotal-ai/core";
+  setupSpaceStreams, chatSubject, type CotalMessage, mintLifecycleUid, standaloneConnectOpts } from "@cotal-ai/core";
 import { createCalloutAuth, calloutPermissions, deriveOwnerToken, startAuthCallout, USER_TOKEN_VER } from "../src/index.js";
 import { pickFreePort } from "./_free-port.js";
 import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
@@ -56,6 +59,9 @@ const ARM_A_WATCH_MS = 22_000;
 /** Arm D's bearer lifetime and watch: long enough that renewal lands inside the lifetime. */
 const LONG_TTL_SEC = 20;
 const ARM_D_WATCH_MS = 50_000;
+const OVERLAP_ACTOR = "overlapserver";
+const CALLER_ACTOR = "overlapcaller";
+const FALLBACK_ACTOR = "overlapfallback";
 
 const smokeUid = mintLifecycleUid();
 const PORT = await pickFreePort();
@@ -73,6 +79,7 @@ let pass = 0, fail = 0;
 const check = (name: string, cond: boolean, extra?: unknown) => { if (cond) { pass++; console.log(`  ✓ ${name}`); } else { fail++; console.log(`  ✗ FAIL: ${name}`, extra ?? ""); } };
 
 const space = `expren-${randomUUID().slice(0, 8)}`;
+const command = `cotal.${space}.smoke.renewal-command`;
 const auth = await createSpaceAuth(space);
 const callout = await createCalloutAuth({ space, operatorSeed: auth.operator.seed, accountPub: auth.account.pub });
 const dir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
@@ -96,6 +103,8 @@ async function bearer(actor: string, ttlSec = TTL_SEC): Promise<string> {
 /** Every callout denial, exactly as the auth service logs it: the per-attempt connection nkey and
  *  the reason. This is the live evidence stream the issue was measured from. */
 const denials: Array<{ ms: number; nkey: string; reason: string }> = [];
+const overlapCalloutLines: string[] = [];
+const actorPermissions = calloutPermissions(() => ({ allowSubscribe: ["general"], allowPublish: ["general"], lifecycleUid: smokeUid, scope: [] }));
 const t0 = Date.now();
 
 let calloutNc: NatsConnection | undefined, witnessNc: NatsConnection | undefined;
@@ -116,14 +125,162 @@ try {
     token: { key: publicKey as never, issuer: ISS },
     recordIssuance: async () => {},
     authorizeActor: () => {},
-    permissionsFor: calloutPermissions(() => ({ allowSubscribe: ["general"], allowPublish: ["general"], lifecycleUid: smokeUid, scope: [] })),
+    permissionsFor: (t, connId, readerId) => t.act.actor === OVERLAP_ACTOR
+      ? { sub: { allow: [command, `_INBOX_${connId}.>`] }, resp: { max: 1, ttl: 2_000_000_000 } }
+      : t.act.actor === CALLER_ACTOR ? { pub: { allow: [command] }, sub: { allow: [`_INBOX_${connId}.>`] } }
+      : actorPermissions(t, connId, readerId),
     log: (l) => {
+      if (l.includes(` actor=${OVERLAP_ACTOR} `)) {
+        overlapCalloutLines.push(l);
+        console.log(l);
+      }
+      if (l.includes(` actor=${FALLBACK_ACTOR} `)) console.log(l);
       // One line per answered request; every outcome but `minted` refused the connect.
       const m = /outcome=(denied|timeout|shed) space=\S+ req=(\S+).*?(?: reason=(".*"))?$/.exec(l);
       if (m) denials.push({ ms: Date.now() - t0, nkey: m[2]!, reason: m[3] ? JSON.parse(m[3]) as string : m[1]! });
     },
   });
 
+  await checkServingOverlap();
+  await checkRejectedOverlap();
+  if (!process.argv.includes("--overlap-only")) {
+    await checkUnavailableRenewal();
+    await checkHealthyRenewal();
+  }
+  console.log(`\nEXPIRY-RENEWAL SMOKE ${fail === 0 ? "OK ✅" : "FAILED ❌"}  (${pass} passed, ${fail} failed)`);
+  if (fail) process.exitCode = 1;
+} catch (e) {
+  fail++;
+  console.error("  ✗ scenario threw:", e);
+  console.log(`\nEXPIRY-RENEWAL SMOKE FAILED ❌  (${pass} passed, ${fail} failed)`);
+  process.exitCode = 1;
+} finally {
+  for (const ep of [epA, epA2, epB, epD]) { try { await ep?.stop(); } catch { /* */ } }
+  for (const nc of [witnessNc, calloutNc]) { try { await nc?.close(); } catch { /* */ } }
+  srv.kill("SIGKILL");
+  await awaitExit(srv);
+  rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  releaseBroker(); // last: ownership is held until this teardown has actually finished
+}
+
+async function checkServingOverlap(): Promise<void> {
+  const caller = await connect({ servers: SERVERS, ...standaloneConnectOpts({
+    bearer: await bearer(CALLER_ACTOR, 90), sentinelCreds: callout.sentinelCreds, tls: false,
+  }) });
+  const overlaps: number[] = [];
+  const errors = new Map<string, number>();
+  let resident: NatsConnection | undefined;
+  let renewals = 0;
+  let calls = 0;
+  let noResponders = 0;
+  let retired = 0;
+  let handler = "none";
+  const endpoint = new CotalEndpoint({
+    space, servers: SERVERS, sentinelCreds: callout.sentinelCreds,
+    bearer: () => bearer(OVERLAP_ACTOR, 12),
+    card: { name: "renewal-serve", kind: "endpoint", owner: OWNER, actor: OVERLAP_ACTOR },
+    channels: [], registerPresence: false, watchPresence: false, watchChannels: false, consume: false,
+    overlapOnConnectionRenewal: true,
+    onConnection: (nc) => {
+      if (!resident) resident = nc;
+      else if (nc.info?.client_id !== undefined) {
+        overlaps.push(nc.info.client_id);
+        void nc.closed().then(() => { retired++; });
+      }
+      nc.subscribe(command, { queue: "renewal-serve", callback: (err, msg) => {
+        if (err) return;
+        handler = nc === resident ? "resident" : "overlap";
+        msg.respond(msg.data);
+      } });
+    },
+  });
+  try {
+    endpoint.on("error", (error: Error) => console.error(error));
+    await endpoint.start();
+    await resident!.flush();
+    if ((await caller.request(command, enc("ready"), { timeout: 1_000 })).string() !== "ready")
+      throw new Error("serving endpoint failed its readiness call");
+    const watch = async () => {
+      for await (const status of resident!.status()) if (status.type === "reconnect") renewals++;
+    };
+    void watch();
+    const deadline = Date.now() + 40_000;
+    while ((renewals < 3 || (overlaps.length >= 3 && retired < 3)) && Date.now() < deadline) {
+      handler = "none";
+      try {
+        const reply = await caller.request(command, enc(String(calls)), { timeout: 1_000 });
+        if (reply.string() !== String(calls)) throw new Error("unexpected command response");
+      } catch (error) {
+        if (error instanceof NoRespondersError || (error instanceof RequestError && error.isNoResponders())) noResponders++;
+        const reason = `${error instanceof Error ? error.message : String(error)} (handler=${handler}, reconnected=${renewals}, retired=${retired})`;
+        errors.set(reason, (errors.get(reason) ?? 0) + 1);
+      }
+      calls++;
+      await wait(1);
+    }
+    const admitted = overlaps.filter((cid) => overlapCalloutLines.some((line) =>
+      line.startsWith("auth callout: level=") && line.includes(" outcome=minted ") && line.includes(` cid=${cid} `)));
+    check("the callout admits a serving overlap on each of three renewals", admitted.length >= 3, { renewals, overlaps, admitted });
+    check("continuous command calls survive at least three resident renewals",
+      renewals >= 3 && errors.size === 0 && noResponders === 0,
+      { renewals, retired, calls, noResponders, errors: Object.fromEntries(errors) });
+    console.log(`  serving overlap: ${admitted.length} admitted, ${renewals} renewals, ${calls} calls, ${noResponders} no responders`);
+  } finally {
+    try { await endpoint.stop(); } finally { await caller.close(); }
+  }
+}
+
+async function checkRejectedOverlap(): Promise<void> {
+  let resident: NatsConnection | undefined;
+  let rejectedOverlaps = 0;
+  const clientIds = new Set<number>();
+  const expiries: number[] = [];
+  const reboundAt: number[] = [];
+  const endpoint = new CotalEndpoint({
+    space, servers: SERVERS, sentinelCreds: callout.sentinelCreds,
+    bearer: () => {
+      expiries.push((Math.floor(Date.now() / 1000) + 12) * 1_000);
+      return bearer(FALLBACK_ACTOR, 12);
+    },
+    card: { name: "renewal-fallback", kind: "endpoint", owner: OWNER, actor: FALLBACK_ACTOR },
+    channels: [], registerPresence: false, watchPresence: false, watchChannels: false, consume: false,
+    overlapOnConnectionRenewal: true,
+    onConnection: (nc) => {
+      if (!resident) { resident = nc; return; }
+      // The broker accepted the temporary connection. Drop it after its initial flush, before
+      // the handoff can use it, so this reaches the handoff rejection rather than a dial failure.
+      const flush = nc.flush.bind(nc);
+      nc.flush = async () => {
+        await flush();
+        await nc.close();
+        rejectedOverlaps++;
+      };
+    },
+  });
+  try {
+    endpoint.on("error", (error: Error) => console.error(error));
+    await endpoint.start();
+    const original = resident!;
+    const initialClientId = original.info!.client_id;
+    void (async () => {
+      for await (const status of original.status()) {
+        const cid = original.info?.client_id;
+        if (status.type === "reconnect" && cid !== undefined && cid !== initialClientId) {
+          clientIds.add(cid);
+          reboundAt.push(Date.now());
+        }
+      }
+    })();
+    await until(() => clientIds.size >= 2 || original.isClosed() || (reboundAt.length === 0 && Date.now() >= expiries[0]!), 30_000);
+    check("a rejected overlap falls back to fresh credentials on the resident and renews again",
+      rejectedOverlaps >= 2 && clientIds.size >= 2 && reboundAt.every((at, i) => at < expiries[i]!) && !original.isClosed(),
+      { rejectedOverlaps, initialClientId, reboundClientIds: [...clientIds], reboundAt, expiries, residentClosed: original.isClosed() });
+  } finally {
+    await endpoint.stop();
+  }
+}
+
+async function checkUnavailableRenewal(): Promise<void> {
   // ARM A — a bearer handed over as a VALUE: nothing this endpoint can renew with.
   const errorsA: Array<{ ms: number; msg: string }> = [];
   epA = new CotalEndpoint({
@@ -218,7 +375,9 @@ try {
   );
   await epA2.stop();
   epA2 = undefined;
+}
 
+async function checkHealthyRenewal(): Promise<void> {
   // ARM B — the same expiry, with the renewal source the product already has. This must still
   // recover: a fix that bounded arm A by giving up on reconnecting would fail here.
   witnessNc = await connect({ servers: SERVERS, authenticator: credsAuthenticator(enc(await mintCreds(auth, newIdentity(), "admin"))) });
@@ -275,19 +434,4 @@ try {
   check("the broker never closed it for an expired bearer", !errorsD.some((m) => /Authentication Expired/i.test(m)), errorsD);
   check("and it still publishes on the swapped connection", !!sentD && (await until(() => got.some((g) => g.id === sentD!.id))));
   check("the swaps presented no expired bearer", denials.slice(denialsBeforeD).length === 0, denials.slice(denialsBeforeD));
-
-  console.log(`\nEXPIRY-RENEWAL SMOKE ${fail === 0 ? "OK ✅" : "FAILED ❌"}  (${pass} passed, ${fail} failed)`);
-  if (fail) process.exitCode = 1;
-} catch (e) {
-  fail++;
-  console.error("  ✗ scenario threw:", e);
-  console.log(`\nEXPIRY-RENEWAL SMOKE FAILED ❌  (${pass} passed, ${fail} failed)`);
-  process.exitCode = 1;
-} finally {
-  for (const ep of [epA, epA2, epB, epD]) { try { await ep?.stop(); } catch { /* */ } }
-  for (const nc of [witnessNc, calloutNc]) { try { await nc?.close(); } catch { /* */ } }
-  srv.kill("SIGKILL");
-  await awaitExit(srv);
-  rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-  releaseBroker(); // last: ownership is held until this teardown has actually finished
 }

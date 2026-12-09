@@ -19,7 +19,7 @@ import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createSuite } from "@cotal-ai/smoke-kit";
+import { createSuite, smokeTelemetryOff } from "@cotal-ai/smoke-kit";
 import { CommandFailure, exitCode } from "@cotal-ai/workspace";
 import { ptySpawn } from "../../implementations/cli/smoke/_console-pty.js";
 import { daemonPathsFor } from "../daemon/endpoint.js";
@@ -79,7 +79,7 @@ if (process.platform === "linux") {
   Object.assign(env, {
     HOME: context.home, USER: "smoke", LOGNAME: "smoke", COTAL_HOME: join(root, "cotal"),
     XDG_CONFIG_HOME: config, XDG_RUNTIME_DIR: join(root, "rt"), XDG_STATE_HOME: join(root, "state"),
-    PATH: `${join(root, "native")}:/usr/bin:/bin`, DAEMON_UNIT_FIXTURE: contextFile, DO_NOT_TRACK: "1", NO_COLOR: "1",
+    PATH: `${join(root, "native")}:/usr/bin:/bin`, DAEMON_UNIT_FIXTURE: contextFile, NO_COLOR: "1", ...smokeTelemetryOff,
   });
   const operations = (): string[] => existsSync(calls)
     ? readFileSync(calls, "utf8").trim().split("\n").filter(Boolean).map((line) => (JSON.parse(line) as { operation: string }).operation)
@@ -122,16 +122,19 @@ if (process.platform === "linux") {
   };
   writeFileSync(contextFile, `${JSON.stringify({ ...JSON.parse(readFileSync(contextFile, "utf8")), unitFileState: "enabled" })}\n`);
   const asked = operations().length;
-  const plainStop = desktop({ op: "stop" });
+  const plainStop = desktop({ op: "stop", confirm: true, agents: [] });
   const plainOps = operations().slice(asked);
   check("the app stop request disables and then stops when no agent is running", plainStop.status === 0 && plainStop.frame?.ok === true && plainStop.frame.result?.state === "stopped"
     && plainOps.indexOf("disable") >= 0 && plainOps.indexOf("disable") < plainOps.lastIndexOf("stop") && existsSync(unitPath), plainStop.frame);
+  const beforeStoppedStatus = operations().length;
   const afterStop = desktop({ op: "status" });
   check("status after an intentional stop says stopped by you", afterStop.frame?.ok === false && afterStop.frame?.error?.code === "NOT_RUNNING" && afterStop.frame.error.detail?.installed === true && afterStop.frame.error.detail.stopped === "by-you", afterStop.frame);
   const marker = join(resolvedHome, "service-stopped-by-you");
   check("an intentional stop writes the person-stop marker", existsSync(marker));
   const watched = desktop({ op: "status-watch" });
   check("status-watch after an intentional stop says stopped by you", watched.frame?.ok === false && watched.frame?.error?.code === "NOT_RUNNING" && watched.frame.error.detail?.installed === true && watched.frame.error.detail.stopped === "by-you", watched.frame);
+  const stoppedStatusOps = operations().slice(beforeStoppedStatus);
+  check("desktop status and status-watch never call the service manager after an intentional stop", stoppedStatusOps.length === 0, stoppedStatusOps);
   const appStart = desktop({ op: "start" });
   const appStartOps = operations().slice(asked + plainOps.length);
   check("the app start request enables and then starts", appStart.status === 0 && appStart.frame?.ok === true && appStart.frame.result?.state === "start-requested"
@@ -144,7 +147,7 @@ if (process.platform === "linux") {
   check("an unexpected stop leaves no person-stop marker", !existsSync(marker));
   const askedAgain = operations().length;
   const confirmAlone = desktop({ op: "stop", confirm: true });
-  check("confirm without the agent list does not stop", confirmAlone.frame?.result?.state === "needs-confirm" && !operations().slice(askedAgain).some((op) => op === "disable" || op === "stop"), confirmAlone.frame);
+  check("confirm without the agent list does not stop", confirmAlone.frame?.error?.code === "BAD_REQUEST" && !operations().slice(askedAgain).some((op) => op === "disable" || op === "stop"), confirmAlone.frame);
   const changed = desktop({ op: "stop", confirm: true, agents: ["someone-else"] });
   check("a different agent list does not stop", changed.frame?.result?.state === "needs-confirm" && !operations().slice(askedAgain).includes("stop"), changed.frame);
   const noTerminal = run("stop");
@@ -182,9 +185,28 @@ if (process.platform === "linux") {
   check("install on an already-installed service leaves the stop marker", alreadyInstalled.status === 0 && existsSync(marker) && (alreadyInstalled.doc?.error?.message ?? "") === "", { status: alreadyInstalled.status, error: alreadyInstalled.doc?.error, marker: existsSync(marker) });
   writeFileSync(marker, "stopped\n", { mode: 0o600 });
   const beforeSetup = operations().length;
-  const setupStart = spawnSync(process.execPath, ["--input-type=module", "-e", "import { readFileSync } from 'node:fs'; import { runSetup } from './bin/dist/daemon/setup.js'; import { daemonPathsFor } from './bin/dist/daemon/endpoint.js'; const home = process.argv[1]; const calls = JSON.parse(readFileSync(process.env.DAEMON_UNIT_FIXTURE, 'utf8')).calls; const watch = setInterval(() => { const rows = readFileSync(calls, 'utf8'); if (rows.includes('\"start\"')) { clearInterval(watch); process.exit(0); } }, 100); await runSetup({ space: 'smoke', version: 'test', waitSeconds: 0, paths: daemonPathsFor(home, process.env), daemonHome: home, report() {} });", resolvedHome], { cwd: join(here, "../.."), env, encoding: "utf8", timeout: 30_000 });
+  const setupStart = spawnSync(process.execPath, ["--input-type=module", "-e", `
+    import { existsSync } from 'node:fs';
+    import { runSetup } from './bin/dist/daemon/setup.js';
+    import { daemonPathsFor } from './bin/dist/daemon/endpoint.js';
+    const [home, marker] = process.argv.slice(1);
+    // The recording supervisor logs start before its reply reaches setup. Wait for setup to clear
+    // the marker after that reply, then exit without waiting for later requests to the fake daemon.
+    const deadline = performance.now() + 20_000;
+    const watch = setInterval(() => {
+      if (!existsSync(marker)) process.exit(0);
+      if (performance.now() >= deadline) {
+        console.error('setup did not clear the stop marker within 20 seconds');
+        process.exit(1);
+      }
+    }, 25);
+    try {
+      await runSetup({ space: 'smoke', version: 'test', waitSeconds: 0, paths: daemonPathsFor(home, process.env), daemonHome: home, report() {} });
+    } finally { clearInterval(watch); }
+  `, resolvedHome, marker], { cwd: join(here, "../.."), env, encoding: "utf8", timeout: 30_000 });
   const setupOps = operations().slice(beforeSetup);
-  check("setup after a stop enables before it starts and clears the marker", setupStart.status === 0 && setupOps.indexOf("enable") >= 0 && setupOps.indexOf("enable") < setupOps.lastIndexOf("start") && !existsSync(marker), { status: setupStart.status, stderr: setupStart.stderr, setupOps });
+  const markerRemains = existsSync(marker);
+  check("setup after a stop enables before it starts and clears the marker", setupStart.status === 0 && setupOps.indexOf("enable") >= 0 && setupOps.indexOf("enable") < setupOps.lastIndexOf("start") && !markerRemains, { status: setupStart.status, stderr: setupStart.stderr, setupOps, markerRemains });
   writeFileSync(contextFile, `${JSON.stringify({ ...JSON.parse(readFileSync(contextFile, "utf8")), unitFileState: "disabled" })}\n`);
   writeFileSync(marker, "stopped\n", { mode: 0o600 });
   const beforeDirectInstall = operations().length;
@@ -196,7 +218,11 @@ if (process.platform === "linux") {
     "  const loaded = next(url, context);",
     "  const source = Buffer.isBuffer(loaded.source) ? loaded.source.toString('utf8') : loaded.source;",
     "  if (String(url).endsWith('/daemon/desktop-path.js') && typeof source === 'string') {",
-    "    return { format: loaded.format, shortCircuit: true, source: source.replace('[\"-l\", \"-i\", \"-c\", print]', '[\"-c\", print]') };",
+    // A login shell would rebuild PATH and drop the fixture tools, so the probe runs the shell without -l and -i.
+    // The patch must match: an unpatched probe would reach the machine's own systemctl.
+    "    const loginArgs = '[\"-l\", ...(interactive ? [\"-i\"] : []), \"-c\", print]';",
+    "    if (!source.includes(loginArgs)) { process.stderr.write('the PATH probe arguments changed; update this fixture\\n'); process.exit(3); }",
+    "    return { format: loaded.format, shortCircuit: true, source: source.replace(loginArgs, '[\"-c\", print]') };",
     "  }",
     "  return loaded;",
     "}});",
@@ -204,8 +230,10 @@ if (process.platform === "linux") {
     "const { daemonPathsFor } = await import('./bin/dist/daemon/endpoint.js');",
     "const home = process.argv[1];",
     "const calls = JSON.parse(readFileSync(process.env.DAEMON_UNIT_FIXTURE, 'utf8')).calls;",
+    // Earlier cells already recorded a start, so only a start recorded by this install ends the wait.
+    "const recorded = readFileSync(calls, 'utf8').length;",
     "const watch = setInterval(() => {",
-    "  if (readFileSync(calls, 'utf8').includes('\"start\"')) { clearInterval(watch); process.exit(0); }",
+    "  if (readFileSync(calls, 'utf8').slice(recorded).includes('\"start\"')) { clearInterval(watch); process.exit(0); }",
     "}, 100);",
     "const input = Readable.from(['{\"op\":\"install\"}\\n']);",
     "const output = new Writable({ write(chunk, _e, done) { process.stderr.write(chunk); done(); } });",

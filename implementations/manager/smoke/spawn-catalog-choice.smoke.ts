@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
-import { DEV_OWNER, principalKey, registry, type AgentHandle, type Connector, type LaunchOpts, type ModelCatalog } from "@cotal-ai/core";
+import { DEV_OWNER, principalKey, registry, type AgentHandle, type Connector, type EpCommandDef, type EpServeContext, type LaunchOpts, type ModelCatalog } from "@cotal-ai/core";
 import { trustProject } from "@cotal-ai/workspace";
 import { Manager } from "../src/manager.js";
 import { MANAGER_CONTRACTS, managerShippedSurface } from "../src/manager-service-contract.js";
@@ -183,6 +183,53 @@ const trusted = await spawn("cat-env", { model: "deep", variant: "high" });
 check("a trusted project's catalog is read with the spawn.env names its launch gets",
   trusted.ok && reads["cat-env"] === 1 && isDeepStrictEqual(catalogEnv, ["CATALOG_SMOKE_TOKEN"]) && isDeepStrictEqual(launched[0]?.envAllow, ["CATALOG_SMOKE_TOKEN"]),
   { trusted, reads, catalogEnv, envAllow: launched[0]?.envAllow });
+
+let stalledReads = 0;
+fixture("cat-stalled", undefined, { listModels: () => { stalledReads++; return new Promise<ModelCatalog>(() => {}); } });
+const readModels = (manager as unknown as { opModels(args: Record<string, unknown>, deadlineMs: number, receivedAt: number): Promise<Reply & { code?: string }> }).opModels.bind(manager);
+const deadlineMs = 1_250;
+async function beforeDeadline(args: Record<string, unknown>) {
+  const started = performance.now();
+  let watchdog: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const reply = await Promise.race([readModels(args, deadlineMs, started), new Promise<undefined>(resolve => { watchdog = setTimeout(() => resolve(undefined), deadlineMs); })]);
+    return performance.now() - started < deadlineMs ? reply : undefined;
+  } finally { clearTimeout(watchdog); }
+}
+const partial = await beforeDeadline({});
+const rows = Array.isArray(partial?.data) ? partial.data : [];
+check("models answers before the caller deadline with a stalled row and the healthy peer", stalledReads === 1 && partial?.ok === true &&
+  rows.some(row => row.agent === "cat-stalled" && row.supported === true && row.models.length === 0 && row.error?.includes("cat-stalled did not list its models")) &&
+  rows.some(row => row.agent === "cat" && row.models.some((model: { id: string }) => model.id === deep.id)), partial);
+const scoped = await beforeDeadline({ agent: "cat-stalled" });
+check("a scoped model cutoff returns the same internal failure as a throwing probe", stalledReads === 2 && scoped?.ok === false && scoped.code === "internal" &&
+  scoped.error?.includes("cat-stalled did not list its models"), scoped);
+
+const exhausted = await readModels({}, 1_000, performance.now());
+const exhaustedRows = Array.isArray(exhausted.data) ? exhausted.data : [];
+check("an exhausted model budget keeps connector capabilities and starts no probe", stalledReads === 2 &&
+  exhaustedRows.some(row => row.agent === "cat-blind" && row.supported === false && !row.error) &&
+  exhaustedRows.some(row => row.agent === "cat-stalled" && row.supported === true && row.error), exhausted);
+const missing = await readModels({ agent: "cat-not-installed" }, 1_000, performance.now());
+const ordinaryMissing = await readModels({ agent: "cat-not-installed" }, deadlineMs, performance.now());
+check("an exhausted model budget preserves the missing connector refusal", !missing.ok && missing.code !== "internal" &&
+  isDeepStrictEqual(missing, ordinaryMissing), { missing, ordinaryMissing });
+
+const modelsHandler = (manager as unknown as { managerServiceDefs(): EpCommandDef[] }).managerServiceDefs().find(def => def.command === "models")!;
+const dispatchStarted = performance.now();
+const context: EpServeContext = {
+  identity: { endpoint: "manager", instanceId: "catalog-smoke-manager", epoch: 1 },
+  subject: { plane: "request", route: "one", endpoint: "manager", command: "models", target: null,
+    caller: { owner: DEV_OWNER, actor: "owner", uid: "00112233445566778899aabbccddeeff" }, nonce: "ffeeddccbbaa99887766554433221100" },
+  request: { v: 1, id: "ffeeddccbbaa99887766554433221100", deadlineMs } as EpServeContext["request"],
+  receivedAtMonotonicMs: dispatchStarted,
+};
+let dispatchWatchdog: ReturnType<typeof setTimeout> | undefined;
+try {
+  const dispatched = await Promise.race([modelsHandler.handler(context), new Promise<undefined>(resolve => { dispatchWatchdog = setTimeout(() => resolve(undefined), deadlineMs); })]) as { catalogs?: { agent: string; error?: string }[] } | undefined;
+  check("models dispatch passes the caller deadline to the stalled probe", performance.now() - dispatchStarted < deadlineMs &&
+    dispatched?.catalogs?.some(row => row.agent === "cat-stalled" && row.error), dispatched);
+} finally { clearTimeout(dispatchWatchdog); }
 
 rmSync(root, { recursive: true, force: true });
 emitSentinel({ passed, failed });

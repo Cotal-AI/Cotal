@@ -1,13 +1,11 @@
 import { delimiter, resolve } from "node:path";
-import { catalogChoiceRefusal, connectorServers, readModelCatalog, registry, spawnEnvAllow } from "@cotal-ai/core";
-import type { CommandInput, Connector, CotalConfig, FixedOptions, LaunchChoice, LaunchModes, LaunchOpts, ModelCatalog } from "@cotal-ai/core";
-import { connectorInstallHint, manifestExtensionNames, materializeFromManifest, resolveOnPath } from "@cotal-ai/workspace";
+import { catalogChoiceRefusal, connectorServers, readModelCatalog, spawnEnvAllow } from "@cotal-ai/core";
+import type { CommandInput, CotalConfig, FixedOptions, LaunchChoice, LaunchModes, LaunchOpts, ModelCatalog } from "@cotal-ai/core";
+import { preferredWindowsCodex, resolveOnPath } from "@cotal-ai/workspace";
+import { resolveExecutionConnector, type ExecutionConnector } from "./execution-connector.js";
 import type { Manager } from "./manager.js";
 import type { ManagerParts } from "./manager-parts.js";
 import type { ManagerConfig } from "./manager-config.js";
-
-/** The requested connector is absent from this Manager's installed extension manifest. */
-export class ConnectorNotInstalled extends Error {}
 
 /** The opt-in launch fields a seat keeps, each present only when asked, so a launch without them is
  *  built and recorded as before and every relaunch of the seat asks as its spawn did. Fixed options
@@ -51,12 +49,21 @@ export function resolveHarness(
   requires: readonly string[],
   recorded?: Readonly<Record<string, string>>,
   env: NodeJS.ProcessEnv = process.env,
-): { binaries: Record<string, string>; reason?: string } {
+): { binaries: Record<string, string>; reason?: string; selectedCodex?: true } {
   const binaries: Record<string, string> = {};
   const missing: string[] = [];
   const unpinned: string[] = [];
   const moved: string[] = [];
+  let selectedCodex = false;
   for (const bin of requires) {
+    const codex = name === "codex" && bin === "codex" ? preferredWindowsCodex(env) : undefined;
+    if (codex) {
+      selectedCodex = true;
+      const selected = resolveOnPath(codex, env);
+      if (selected) binaries[bin] = selected;
+      else missing.push(codex);
+      continue;
+    }
     const pinned = recorded?.[bin];
     if (pinned !== undefined) {
       if (recordedOnPath(bin, pinned, env)) {
@@ -78,7 +85,7 @@ export function resolveHarness(
     ...(unpinned.length ? [`${name} harness needs pinned ${unpinned.join(", ")} on PATH - not found (no fallback to another copy on PATH)`] : []),
     ...(missing.length ? [`${name} harness needs ${missing.join(", ")} on PATH - not found`] : []),
   ];
-  return reasons.length ? { binaries: {}, reason: reasons.join("; ") } : { binaries };
+  return reasons.length ? { binaries: {}, reason: reasons.join("; ") } : { binaries, ...(selectedCodex ? { selectedCodex: true } : {}) };
 }
 
 /** What {@link HarnessResolution} reads from the Manager. Every entry is read at use, so a field the Manager
@@ -109,25 +116,15 @@ export class HarnessResolution {
   // is the one that runs.
   private get installedExtensions() { return this.deps.installedExtensions(); }
 
-  /** Resolve a connector by agent type. Library composition (installedExtensions off) → a registry
-   *  hit, exactly as before (the composition root imported what it wants). The published binary gates
-   *  on MANIFEST membership FIRST — so a live `cotal ext remove` is honored even though the registry
-   *  still holds a connector imported earlier this session — then returns the registry hit or lazily
-   *  imports the providing package (transactional + single-flight, via the workspace primitive).
-   *  The captured Manager generation is checked for first-party providers under that lock,
-   *  including providers already present in the registry.
-   *  Fail-loud with an install hint; no fallback. */
-  async resolveConnector(name: string): Promise<Connector> {
-    if (!this.installedExtensions) return registry.resolve<Connector>("connector", name);
-    if (!manifestExtensionNames("connector").includes(name)) throw new ConnectorNotInstalled(connectorInstallHint(name));
-    return materializeFromManifest<Connector>({ kind: "connector", name }, { hint: (ref) => connectorInstallHint(ref.name), expectedGeneration: this.config.expectedConnectorGeneration });
+  resolveConnector(name: string): Promise<ExecutionConnector> {
+    return resolveExecutionConnector(name, this.installedExtensions, this.config.expectedConnectorGeneration);
   }
 
   /** The harness binaries a managed launch runs, or the refusal naming what is missing. Spawn, resume,
    *  command listing and the model catalog refresh the named connector row first and read its outcome
    *  here, so each path checks once. A connector registered after boot has no inventory row and is
    *  checked on PATH now. */
-  launchHarness(connector: Connector): { binaries?: Readonly<Record<string, string>> } | { refusal: string } {
+  launchHarness(connector: ExecutionConnector): { binaries?: Readonly<Record<string, string>> } | { refusal: string } {
     const row = this.parts.connectorInventory.connectorStatuses.find((status) => status.agent === connector.name);
     if (row?.state === "unavailable") return { refusal: row.reason ?? `${connector.name} harness is unavailable` };
     if (row) return { binaries: row.binaries };
@@ -173,7 +170,7 @@ export class HarnessResolution {
   /** The refusal for a launch choice the connector cannot honour. Spawn and resume both ask before
    *  a seat's launch is built, so a rule changed here holds on both paths. */
   capabilityRefusal(
-    connector: Connector,
+    connector: ExecutionConnector,
     launch: { variant?: string; modes?: LaunchModes; prompt?: string; firstCommand?: CommandInput; exact: boolean; askPermissions?: boolean; reasoningEvents?: boolean; fixedOptions?: FixedOptions; events: boolean },
   ): string | undefined {
     if (launch.variant && !connector.supportsModelVariant)
@@ -201,7 +198,7 @@ export class HarnessResolution {
   /** Read the connector's catalog from its harness now and keep it for spawn checks. A read that fails,
    *  is malformed or reports no catalog is not kept, so the next spawn reads again. `envAllow` is the
    *  spawn.env names a launch would receive, so the catalog lists the models a seat reaches. */
-  readCatalog(connector: Connector, binaries: Readonly<Record<string, string>> | undefined, envAllow: readonly string[] | undefined, refresh = false): Promise<ModelCatalog> {
+  readCatalog(connector: ExecutionConnector, binaries: Readonly<Record<string, string>> | undefined, envAllow: readonly string[] | undefined, refresh = false): Promise<ModelCatalog> {
     const read = readModelCatalog(connector, { refresh, resolvedBinaries: binaries, ...(envAllow ? { envAllow } : {}) });
     this.catalogs.set(connector.name, { harness: catalogKey(binaries, envAllow), read });
     const forget = () => { if (this.catalogs.get(connector.name)?.read === read) this.catalogs.delete(connector.name); };
@@ -211,7 +208,7 @@ export class HarnessResolution {
 
   /** The refusal for a variant or modes the connector's catalog does not list for the launched model.
    *  It reads the kept catalog, and the harness only when none is kept for these files and names. */
-  catalogRefusal(connector: Connector, binaries: Readonly<Record<string, string>> | undefined, envAllow: readonly string[] | undefined, choice: LaunchChoice): Promise<string | undefined> {
+  catalogRefusal(connector: ExecutionConnector, binaries: Readonly<Record<string, string>> | undefined, envAllow: readonly string[] | undefined, choice: LaunchChoice): Promise<string | undefined> {
     return catalogChoiceRefusal(connector, choice, () => {
       const kept = this.catalogs.get(connector.name);
       return kept?.harness === catalogKey(binaries, envAllow) ? kept.read : this.readCatalog(connector, binaries, envAllow);
@@ -221,7 +218,7 @@ export class HarnessResolution {
   /** The refusal for an event-plane choice the registration policy or the connector cannot meet.
    *  Spawn and resume both ask before a seat's launch is built, so a seat retained without the
    *  plane cannot come back on a space that now requires it. An absent choice arms supported planes. */
-  eventsRefusal(connector: Connector, events: boolean | undefined): string | undefined {
+  eventsRefusal(connector: ExecutionConnector, events: boolean | undefined): string | undefined {
     if (this.config.eventsRequired && events === false)
       return `space "${this.config.space}" requires the event plane by registration policy; --no-events (events: false on the start op) is not allowed`;
     if ((this.config.eventsRequired || events === true) && !connector.eventChannel)

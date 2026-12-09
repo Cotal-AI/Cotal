@@ -7,7 +7,7 @@ audience: "integrators"
 
 `@cotal-ai/pi` loads Cotal into the operator's pi process.
 The connector does not include a pi runtime.
-[Connect pi](connect-pi.mdx) contains installation and launch procedures.
+[Connect pi](connect-more-apps.mdx) contains installation and launch procedures.
 
 ## Host integration
 
@@ -130,10 +130,20 @@ or maintenance cut never restarts the seat.
 A manifest agent declared `continuity: exact` is reopened with `pi --session <id>`, which
 fails when Pi no longer has that session instead of creating an empty one under the same id.
 
-Pi is not available in Cotal's saved-session launch picker. Pi 1.7.0's native list reads full
-transcripts, can create a session directory, and can return sessions from another working directory
-when Pi maps both directories to the same store. Forking by ID can also search outside the current
-project. The explicit `cotal spawn --resume` option still uses Pi's native lookup and fork behavior.
+A local owner Manager can offer saved sessions from an installed Pi 0.84.3 or 1.7.0 package. It
+picks the session folder as Pi's startup does and lists it with Pi's own session manager. The picker
+shows up to 256 sessions recorded for the exact launch directory, each up to 8 MiB, with dates and
+no titles or transcript text. Listing starts no model and creates no session folder. A selection
+forks a private copy of the session as it was listed, so Pi never looks it up by ID. If the session
+changed since the listing, list it again. The seat's record keeps an opaque reference instead of the
+source path. Other Pi versions do not offer the picker. The explicit `cotal spawn --resume` option
+still uses Pi's native lookup and fork behavior.
+
+On Linux, the picker can also fork a running managed Pi agent's current session into a new agent.
+The source must run an installed Pi 0.84.3 or 1.7.0 package and be idle: no turn, Cotal batch or
+owner command in flight. It gives the Manager its current session file, 2 MiB at most, and only for
+the directory it was launched in. The new agent forks a private copy of those bytes with
+`pi --fork`, as it does for a saved session. The source session is not changed and keeps running.
 
 ## Agent commands [#agent-commands]
 

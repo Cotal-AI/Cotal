@@ -1,0 +1,81 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { setTimeout as pause } from "node:timers/promises";
+import { globalConfigDir } from "@cotal-ai/core";
+import { saveIdpSession } from "@cotal-ai/auth";
+import { recordMesh } from "@cotal-ai/workspace";
+import { createHostedManagers, daemonManagerRoot } from "../daemon/manager.js";
+
+const home = mkdtempSync(join(tmpdir(), "manager-progress-"));
+const space = "startup-progress";
+const idp = "http://127.0.0.1:1";
+process.env.XDG_CONFIG_HOME = join(home, "config");
+process.env.COTAL_HOME = home;
+process.argv[1] = resolve("bin/cotal.ts");
+const stamp = join(globalConfigDir(), "seed", "stamp.json");
+mkdirSync(join(stamp, ".."), { recursive: true, mode: 0o700 });
+writeFileSync(stamp, JSON.stringify({ generation: JSON.parse(readFileSync(resolve("bin/package.json"), "utf8")).version }), { mode: 0o600 });
+
+const quiet = join(home, "quiet");
+const repeated = "startup-repeat";
+const fixture = `if (process.argv.includes('__machine-manager')) {
+  const { existsSync } = await import('node:fs');
+  process.once('disconnect', () => process.exit(0));
+  process.on('message', frame => {
+    if (frame.kind === 'machine-generation') process.send({ ...frame, kind: 'machine-generation-result', ok: true, seats: 0 });
+  });
+  const repeating = process.argv.includes(${JSON.stringify(repeated)});
+  let completed = 0;
+  const tick = () => {
+    if (repeating) console.error('manager startup: binding the service endpoint');
+    else if (!existsSync(${JSON.stringify(quiet)})) console.error('manager registration: revoked ' + ++completed + ' of 200 superseded credential rows');
+  };
+  tick();
+  setInterval(tick, 3000);
+  await new Promise(() => {});
+}`;
+process.execArgv.push("--import", `data:text/javascript,${encodeURIComponent(fixture)}`);
+const managers = createHostedManagers(home);
+try {
+  for (const name of [space, repeated]) recordMesh({ space: name, server: "nats://127.0.0.1:1", root: home, mode: "user", origin: "manual", ts: new Date().toISOString(),
+    userAuth: { provider: "cotal", remote: true, idp: { url: idp, issuer: idp, audience: idp }, endpoints: { url: idp } } });
+  saveIdpSession(home, idp, { token: "synthetic-session", sub: "fixture", expiresAt: Math.floor(Date.now() / 1000) + 3600 });
+  const launched = managers.start(space);
+  const repeatedLaunch = managers.start(repeated);
+  void launched.catch(() => {});
+  void repeatedLaunch.catch(() => {});
+  const created = performance.now();
+  while (!managers.hasLiveChild(space) && performance.now() - created < 15_000) await pause(50);
+  const { pid } = managers.status(space);
+  assert.ok(pid, "the real hosted Manager child started");
+  const observed = await Promise.race([launched.then(view => ({ view, completed: true })),
+    pause(96_000, undefined, { ref: false }).then(() => ({ view: managers.status(space), completed: false }))]);
+  const log = readFileSync(join(daemonManagerRoot(space, home), "manager.log"), "utf8");
+  const ticks = [...log.matchAll(/revoked (\d+) of 200/g)];
+  console.log(JSON.stringify({ elapsedMs: Math.round(performance.now() - created), latestProgress: ticks.at(-1)?.[0], ...observed }));
+  assert.ok(ticks.length >= 25, "the child kept reporting completed work close to the old deadline");
+  assert.equal(observed.completed, false, "the daemon stopped a Manager that kept making startup progress");
+  assert.equal(observed.view.state, "starting");
+  assert.equal(observed.view.pid, pid);
+  assert.ok((observed.view.startup?.elapsedSeconds ?? 0) >= 90);
+  assert.match(observed.view.startup?.lastLine ?? "", /revoked \d+ of 200/);
+  const quietAt = performance.now();
+  writeFileSync(quiet, "done");
+  const repeatResult = await repeatedLaunch;
+  const stalled = await Promise.race([launched, pause(105_000, undefined, { ref: false }).then(() => assert.fail("silent child did not stop"))]);
+  assert.ok(performance.now() - quietAt >= 86_000, "the stall wait began at the last progress, not at launch");
+  const repeatedLog = readFileSync(join(daemonManagerRoot(repeated, home), "manager.log"), "utf8");
+  assert.ok([...repeatedLog.matchAll(/^manager startup: binding the service endpoint$/gm)].length >= 25, "the repeated line was still being emitted");
+  for (const [view, evidence] of [[repeatResult, /binding the service endpoint/], [stalled, /revoked \d+ of 200/]] as const) {
+    assert.equal(view.state, "restarting");
+    assert.match(view.reason ?? "", /no startup progress for 90 seconds/);
+    assert.match(view.lastExit ?? "", evidence);
+    assert.ok(readFileSync(join(daemonManagerRoot(view.space, home), "manager.log"), "utf8").includes(view.lastExit!));
+    console.log(`${view.space}: ${view.lastExit}`);
+  }
+} finally {
+  await managers.close();
+  rmSync(home, { recursive: true, force: true });
+}

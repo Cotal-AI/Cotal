@@ -1,5 +1,6 @@
 /** Live Linux local-control checks through the actual desktop stdio entry, with an owned daemon. */
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -8,7 +9,7 @@ import { PassThrough, Readable } from "node:stream";
 import { createServer } from "node:net";
 import { fileURLToPath } from "node:url";
 import { peerCredentials } from "@cotal-ai/seat";
-import { skipSuite } from "@cotal-ai/smoke-kit";
+import { skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
 import { homeCotalDir, recordMesh, spaceSegment } from "@cotal-ai/workspace";
 import { daemonPaths } from "../daemon/endpoint.js";
 import { openVerified, readLine } from "../daemon/client.js";
@@ -42,6 +43,8 @@ await assert.rejects(readDesktopRequest(Readable.from(['{"op":"status"}\n{"op":"
 check("one framed request is decoded", (await readDesktopRequest(Readable.from(['{"op":"status"}\n']))).op === "status");
 
 const repo = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
+/** Hides /run/user/<uid> from a bridge child, so a configured runtime that cannot be used is refused as on a machine with no per-user directory. */
+const noPerUserRuntime = new URL("fixtures/no-per-user-runtime.mjs", import.meta.url).href;
 const root = mkdtempSync(join(tmpdir(), "cotal-desktop-")); chmodSync(root, 0o700);
 // Restoration-only entries, never a child environment.
 const saved = Object.entries(process.env);
@@ -60,13 +63,13 @@ async function request(value: unknown, opts: { runtime?: boolean | string; daemo
   const env: NodeJS.ProcessEnv = {
     HOME: process.env.HOME, COTAL_HOME: process.env.COTAL_HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
     XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR, XDG_DATA_HOME: process.env.XDG_DATA_HOME, XDG_CACHE_HOME: process.env.XDG_CACHE_HOME,
-    TMPDIR: root, DO_NOT_TRACK: "1", POSIXLY_CORRECT: process.env.POSIXLY_CORRECT,
+    TMPDIR: root, POSIXLY_CORRECT: process.env.POSIXLY_CORRECT,
     ...native.env,
   };
   if (opts.runtime === false) delete env.XDG_RUNTIME_DIR;
   else if (typeof opts.runtime === "string") env.XDG_RUNTIME_DIR = opts.runtime;
   return await new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ["--import", native.preload, "--import", import.meta.resolve("tsx"), join(repo, "bin/cotal.ts"), "daemon", ...(opts.cli ?? ["desktop"]), ...(opts.daemonHome ? ["--daemon-home", opts.daemonHome] : [])], { cwd: root, env, stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(process.execPath, [...(typeof opts.runtime === "string" ? ["--import", noPerUserRuntime] : []), "--import", native.preload, "--import", import.meta.resolve("tsx"), join(repo, "bin/cotal.ts"), "daemon", ...(opts.cli ?? ["desktop"]), ...(opts.daemonHome ? ["--daemon-home", opts.daemonHome] : [])], { cwd: root, env: smokeTelemetryEnv(env), stdio: ["pipe", "pipe", "pipe"] });
     let stdout = "", stderr = "";
     const deadline = setTimeout(() => { child.kill("SIGKILL"); }, 30_000);
     child.stdout.on("data", (chunk: Buffer) => { stdout += chunk.toString(); if (stdout.length > 256 * 1024) child.kill("SIGKILL"); });
@@ -147,6 +150,14 @@ try {
   const status = await request({ op: "status" });
   check("kernel-authenticated bridge reaches the actual daemon pid", status.ok === true && status.result.pid === process.pid);
   check("local readiness is explicit", status.result.state === "ready");
+  for (const id of ["hold", "hold-again"]) {
+    const peer = await openVerified({ paths });
+    try {
+      peer.write(`${JSON.stringify({ v: 1, id, op: "service-hold-admission" })}\n`);
+      const reply = JSON.parse(await readLine(peer, 5000));
+      check("the live daemon grants a connection-scoped hold with a fresh agent list", reply.ok === true && reply.id === id && Array.isArray(reply.result.agents) && reply.result.agents.length === 0);
+    } finally { peer.end(); await new Promise<void>(resolve => peer.once("close", resolve)); }
+  }
   const managed = join(root, "managed"); mkdirSync(managed, { mode: 0o700 });
   const selected = await request({ op: "status" }, { daemonHome: managed });
   check("lazy resolution preserves the explicitly selected daemon home", selected.ok === false && selected.error.code === "NOT_RUNNING");
@@ -249,16 +260,49 @@ try {
   check("status-watch emits closed result when daemon closes", watchFrames.at(-1)?.event === "result" && watchFrames.at(-1)?.ok === true && watchFrames.at(-1)?.result?.closed === true);
 
   daemon = await serveDaemon({ paths, version: "0.0.0-test-skew", peerUid: (sock) => peerCredentials(sock).uid });
-  const skewWatch = await request({ op: "status-watch" });
-  check("status-watch against mismatched daemon version returns explicit VERSION_MISMATCH", skewWatch.ok === false && skewWatch.error.code === "VERSION_MISMATCH" && skewWatch.error.native?.detail?.watchMode === "version-mismatch" && skewWatch.error.native?.detail?.daemonVersion === "0.0.0-test-skew");
+  const skewFrames: any[] = [];
+  const skewDaemon = daemon;
+  const skewOutput = new PassThrough();
+  skewOutput.on("data", bytes => {
+    skewFrames.push(JSON.parse(String(bytes)));
+    if (skewFrames.length === 1) void skewDaemon.close();
+  });
+  await runDesktopBridge({ resolveTarget: () => ({ paths }), version, input: Readable.from(['{"op":"status-watch"}\n']),
+    output: skewOutput });
+  check("status-watch streams the compatible service's actual version", skewFrames[0]?.event === "status" && skewFrames[0]?.result.version === "0.0.0-test-skew");
+  const update = { current: "0.0.0-test-skew", automatic: false, failures: 0, lastResult: "fixture" };
+  daemon = await serveDaemon({ paths, version: "0.0.0-test-skew", updateStatus: () => update, peerUid: (sock) => peerCredentials(sock).uid });
+  daemon.generationPending(version, "The old service cannot activate. Run `cotal daemon restart`.");
+  const pending = await request({ op: "status" });
+  check("desktop status does not expose a terminal instruction in generation state", !JSON.stringify(pending.result.generation).includes("cotal daemon restart"));
+  for (const op of ["name", "update-settings"] as const) {
+    const reply = await request({ op });
+    check(`${op} returns sanitized generation state`, reply.ok && !JSON.stringify(reply.result).includes("cotal daemon restart"));
+  }
+  const beforeRegister = daemon.counters.framesDecoded;
   const skew = await request({ op: "register", space: "test" });
-  check("app refuses a mutation against another daemon version", skew.ok === false && skew.error.code === "VERSION_MISMATCH");
-  check("version refusal sends no registration", daemon.counters.registersAnswered === 0);
+  check("compatible service decides whether to register", skew.ok === true || skew.error.code !== "VERSION_MISMATCH");
+  check("register request reached the compatible service", daemon.counters.framesDecoded === beforeRegister + 2);
   const savedAcrossUpgrade = await request({ op: "spaces", refresh: false });
   check("a replacement app can list saved spaces without mutating a compatible old daemon", savedAcrossUpgrade.ok === true && Array.isArray(savedAcrossUpgrade.result.spaces));
   const refreshAcrossUpgrade = await request({ op: "spaces", refresh: true });
-  check("catalog refresh remains refused across mismatched versions", refreshAcrossUpgrade.ok === false && refreshAcrossUpgrade.error.code === "VERSION_MISMATCH");
+  check("catalog refresh is forwarded to the compatible service", refreshAcrossUpgrade.ok === true || refreshAcrossUpgrade.error.code !== "VERSION_MISMATCH");
   await daemon.close(); daemon = undefined;
+
+  daemon = await serveDaemon({ paths, version });
+  daemon.generationPending("1.0.0", "The old service cannot activate. Run `cotal daemon restart`.");
+  mkdirSync(dirname(native.unitPath), { recursive: true, mode: 0o700 });
+  const unit = `[Service]\nExecStart="${process.execPath}" "${join(repo, "bin/cotal.ts")}" daemon serve\n`;
+  writeFileSync(native.unitPath, unit, { mode: 0o600 });
+  const receipt = join(paths.state, "service-unit.json");
+  writeFileSync(receipt, JSON.stringify({ v: 1, unit: "cotal-daemon.service", unitPath: native.unitPath, unitSha256: createHash("sha256").update(unit).digest("hex"), installedAt: new Date().toISOString() }), { mode: 0o600 });
+  try {
+    const installed = await request({ op: "install" });
+    check("install returns sanitized nested status", installed.ok && installed.result.status.generation?.waiting === "The background service is checking the installed version.");
+  } finally {
+    await daemon.close(); daemon = undefined;
+    rmSync(receipt); rmSync(native.unitPath);
+  }
 
   // Simulate an older pre-status-watch daemon that replies UNKNOWN_OP to status-watch and answers status.
   const lock = holdLifetime(paths.lock);
@@ -272,6 +316,8 @@ try {
       const req = JSON.parse(buf.slice(0, nl)) as { id: string; op: string };
       if (req.op === "status-watch") {
         sock.end(`${JSON.stringify({ v: 1, id: req.id, ok: false, error: { code: "UNKNOWN_OP", message: 'unknown op "status-watch"' } })}\n`);
+      } else if (req.op === "spaces") {
+        sock.end(`${JSON.stringify({ v: 1, id: req.id, ok: false, error: { code: "UNKNOWN_FIELD", message: 'unknown request field "refresh"' } })}\n`);
       } else if (req.op === "status") {
         sock.end(`${JSON.stringify({ v: 1, id: req.id, ok: true, result: { state: "ready", protocol: 1, version: "0.164.15", pid: process.pid, startedAt: new Date().toISOString(), uptimeMs: 10, managers: [], agents: [] } })}\n`);
       }
@@ -280,22 +326,24 @@ try {
   await new Promise<void>((resolve) => oldServer.listen(paths.socket, () => resolve()));
   chmodSync(paths.socket, 0o600);
   try {
+    const unknownField = await request({ op: "spaces", refresh: true });
+    check("a compatible service that lacks a requested field returns a plain refusal", unknownField.error?.code === "UNKNOWN_OP" && unknownField.error.message === "The running background service does not support this action.");
     const unknownOpReply = await request({ op: "status-watch" });
     check(
-      "pre-status-watch daemon UNKNOWN_OP maps to VERSION_MISMATCH with watchMode refused-unknown-op",
+      "pre-status-watch daemon reports only the unsupported operation",
       unknownOpReply.ok === false &&
-        unknownOpReply.error?.code === "VERSION_MISMATCH" &&
-        unknownOpReply.error?.native?.code === "UNKNOWN_OP" &&
-        unknownOpReply.error?.native?.detail?.watchMode === "refused-unknown-op" &&
-        unknownOpReply.error?.native?.detail?.appVersion === version &&
-        unknownOpReply.error?.native?.detail?.daemonVersion === "0.164.15" &&
-        unknownOpReply.result?.status?.version === "0.164.15",
+        unknownOpReply.error?.code === "UNKNOWN_OP" &&
+        unknownOpReply.error?.message === "The running background service does not support this action.",
     );
   } finally {
     await new Promise<void>((resolve) => oldServer.close(() => resolve()));
     rmSync(paths.socket, { force: true });
     lock.release();
   }
+  const confirmedEmptyRestart = await request({ op: "restart", confirm: true, agents: [] });
+  assert.equal(confirmedEmptyRestart.error?.native?.code, "SERVICE_ABSENT",
+    `confirming an empty list must reach service dispatch: ${JSON.stringify(confirmedEmptyRestart)}`);
+  checks++;
   console.log(`daemon-desktop: ${checks} passed, 0 failed (native Linux IPC; no service install, login or broker)`);
 } finally {
   await daemon?.close();

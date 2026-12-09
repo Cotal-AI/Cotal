@@ -2,7 +2,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
-import { daemonArgv } from "@cotal-ai/cli";
+import { daemonArgv } from "@cotal-ai/cli/self-exec";
 import { CommandFailure } from "@cotal-ai/workspace";
 
 /** A mounted file system: where it is mounted and whether it is mounted read-only. */

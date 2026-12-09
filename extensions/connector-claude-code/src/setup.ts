@@ -22,6 +22,7 @@ import { ENV_REFERENCE, isConfigProtected, isDirectoryProtected } from "@cotal-a
 import { CLI_RECORD } from "./cli-record.js";
 import { desktopConfigPath, desktopEntryCurrent, desktopNameClash, readDesktopEntry, writeDesktopEntry, type DesktopEntry } from "./desktop-config.js";
 import { claudeUserMcpPath, claudeUserMcpServers } from "./user-mcp.js";
+import { win32CreationAsset } from "./win32-creation-asset.js";
 
 const PACKAGE_ROOT = fileURLToPath(new URL("..", import.meta.url));
 
@@ -29,7 +30,10 @@ const PACKAGE_ROOT = fileURLToPath(new URL("..", import.meta.url));
 type PluginEntry = Record<string, unknown>;
 
 /** What the `cotal` plugin carries from this package. */
-const COTAL_ASSETS = [join(".claude-plugin", "plugin.json"), ".mcp.json", "hooks", "monitors", "dist/seat.cjs", "dist/mcp.cjs", "dist/docs-bundle.bin", "dist/docs-index.bin", "dist/hook.cjs", "dist/monitor.cjs", "dist/command-reader.cjs"] as const;
+const COTAL_ASSETS = [
+  join(".claude-plugin", "plugin.json"), ".mcp.json", "hooks", "monitors", "dist/seat.cjs", "dist/mcp.cjs", "dist/docs-bundle.bin", "dist/docs-index.bin", "dist/hook.cjs", "dist/monitor.cjs", "dist/command-reader.cjs",
+  ...(process.platform === "win32" ? [win32CreationAsset] : []),
+] as const;
 
 /** The version the materialized `cotal` plugin carries: this release, then a digest of every file it
  *  holds, so `cotal status` can tell a copy an earlier release wrote. */

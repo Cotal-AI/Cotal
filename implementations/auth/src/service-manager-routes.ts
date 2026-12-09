@@ -163,6 +163,24 @@ export async function handleManagedLifecycleRetirement(
 
 const MANAGED_ACTIVATE_KEYS = new Set(["accountPublicKey", "owner", "actor", "lifecycleUid"]);
 
+/** Local sleep validation uses the same auth store and the authority's already-open registry. */
+export async function handleLocalRetainedExpiry(req: IncomingMessage, res: ServerResponse, ctx: HandlerCtx): Promise<void> {
+  if (req.method !== "POST") return send(res, 405, { error: "POST only" });
+  if (req.headers.origin !== undefined) return send(res, 403, { error: "browser-origin requests are not served here" });
+  if (!/^application\/json\b/.test(req.headers["content-type"] ?? "")) return send(res, 415, { error: "content-type must be application/json" });
+  if (req.headers.authorization !== `Bearer ${ctx.cap}`) return refuseCapability(res, ctx, "missing/invalid exchange capability");
+  const body = await readJsonBody(req);
+  if (body === null || typeof body !== "object" || Array.isArray(body) || Object.keys(body).length !== 5)
+    return send(res, 400, { error: "expected a retained agent proof" });
+  const { space, owner, actor, actorToken, sentinelCreds } = body as Record<string, unknown>;
+  if (space !== ctx.space || typeof owner !== "string" || typeof actor !== "string" || typeof actorToken !== "string" || typeof sentinelCreds !== "string")
+    return send(res, 400, { error: "expected a retained agent proof for this space" });
+  if (!ctx.readRetainedRootExpiresAt) return send(res, 501, { error: "local retained expiry is unavailable" });
+  const retained = await validateRetainedManagedAgent({ store: ctx.secrets, dir: ctx.dir, space, owner, actor, actorToken, sentinelCreds });
+  const rootExpiresAt = await ctx.readRetainedRootExpiresAt(retained);
+  return send(res, 200, { lifecycleUid: retained.lifecycleUid, rootExpiresAt });
+}
+
 /** The separate host process's exact activation door. The capability selects this running auth
  *  authority, while `accountPublicKey` binds the request to the account assignment the host meant
  *  to address. Every route and parser refusal precedes the plane call. The plane then supplies the

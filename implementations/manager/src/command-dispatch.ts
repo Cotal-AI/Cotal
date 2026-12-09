@@ -412,7 +412,7 @@ export class CommandDispatch {
         }));
       }),
       models: (ctx) => this.serveGated(ctx, async () => {
-        const data = unwrap(await this.opModels(args(ctx)));
+        const data = unwrap(await this.opModels(args(ctx), ctx.request.deadlineMs, ctx.receivedAtMonotonicMs));
         return { catalogs: Array.isArray(data) ? data : [data] };
       }),
       goalResult: (ctx) => this.serveGated(ctx, async () => {

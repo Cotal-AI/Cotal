@@ -1,5 +1,6 @@
+import type { ExecutionConnector } from "./execution-connector.js";
 import { copyPersonaEndpoints, DEV_OWNER, discardLaunchArtifacts, EpEnvelopeError, identityFromCreds, idFromCreds, isDelegableCapability, loadCotalConfig, modelPolicyEnv, parsePrincipalKey, principalKey, rejectionText, resolveAuthProvider } from "@cotal-ai/core";
-import type { Connector, ControlReply, LaunchOpts, LaunchSpec, MeshLaunchAgent, Presence, RuntimeReference, UserAuthLaunch } from "@cotal-ai/core";
+import type { ControlReply, LaunchOpts, LaunchSpec, MeshLaunchAgent, Presence, RuntimeReference, UserAuthLaunch } from "@cotal-ai/core";
 import { agentCredsDir, agentLifecycleSecretFilePaths, agentSecretFilePaths, agentSecretKeyForFile, isTrustedProject, loadTrustCheckedPersona, manifestPersonaLaunchOptionsRefusal, userAuthStateDir } from "@cotal-ai/workspace";
 import { createHash, randomBytes } from "node:crypto";
 import { lstatSync, realpathSync } from "node:fs";
@@ -902,8 +903,8 @@ export class PreservedResume {
   /** Re-verify retained authority, connector executable availability and the seat mode against the
    *  connector and runtime as they are now, before launching a prepared batch entry across earlier
    *  seats' sequential readiness waits. */
-  private async recheckPreparedResume(entry: ManagerResumeAgent, prepared: PreparedResume): Promise<Connector | string> {
-    let connector: Connector;
+  private async recheckPreparedResume(entry: ManagerResumeAgent, prepared: PreparedResume): Promise<ExecutionConnector | string> {
+    let connector: ExecutionConnector;
     try {
       await this.validateRetainedAuthority(entry);
       connector = await this.resolveConnector(entry.launch.connector);
@@ -914,7 +915,7 @@ export class PreservedResume {
     const harness = this.parts.harnessResolution.launchHarness(connector);
     if ("refusal" in harness) return harness.refusal;
     try {
-      return seatModeRefusal(connector, this.runtimeFor(entry.launch.runtime), prepared.launchOpts.launchOptions, harness.binaries) ?? connector;
+      return await seatModeRefusal(connector, this.runtimeFor(entry.launch.runtime), prepared.launchOpts.launchOptions, harness.binaries) ?? connector;
     } catch (e) {
       return rejectionText(e);
     }
@@ -925,15 +926,15 @@ export class PreservedResume {
       const connector = await this.recheckPreparedResume(entry, cached);
       if (typeof connector === "string") return { ok: false, error: connector };
       const config = loadCotalConfig(this.config.workspaceRoot, isTrustedProject);
-      const materialized = this.materializeResume(connector, cached, config);
+      const materialized = await this.materializeResume(connector, cached, config);
       return this.launchPreparedResume(entry, materialized, batchReserved, supervised);
     } catch (e) {
       return { ok: false, error: rejectionText(e) };
     }
   }
 
-  private materializeResume(connector: Connector, prepared: PreparedResume, config: ReturnType<typeof loadCotalConfig>): MaterializedResume {
-    const spec = connector.buildLaunch(prepared.launchOpts);
+  private async materializeResume(connector: ExecutionConnector, prepared: PreparedResume, config: ReturnType<typeof loadCotalConfig>): Promise<MaterializedResume> {
+    const spec = await connector.buildLaunch(prepared.launchOpts);
     spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: this.managerInstanceId, ...modelPolicyEnv(config, prepared.launchOpts.role) };
     return Object.assign(prepared, { spec });
   }
@@ -975,7 +976,7 @@ export class PreservedResume {
         return { ok: false, error: `retained cwd unavailable: ${entry.launch.cwd} (${rejectionText(e)})` };
       }
 
-      let connector: Connector;
+      let connector: ExecutionConnector;
       try {
         // The SAME resolver the spawn path uses. A bare `registry.resolve` here made preserve→resume
         // fail for EVERY retained agent on the published binary: the resuming manager is a fresh
@@ -988,7 +989,7 @@ export class PreservedResume {
       } catch (e) {
         return { ok: false, error: rejectionText(e) };
       }
-      const unavailable = connector.launchUnavailable?.({ cwd: entry.launch.cwd, resume: entry.launch.forkSource });
+      const unavailable = await connector.launchUnavailable?.({ cwd: entry.launch.cwd, resume: entry.launch.forkSource });
       if (unavailable !== undefined) return { ok: false, error: unavailable };
       await this.parts.connectorInventory.refreshConnectors(connector.name, true);
       const harness = this.parts.harnessResolution.launchHarness(connector);
@@ -1037,7 +1038,7 @@ export class PreservedResume {
       // Asked once `exact` is known: an exact seat reopens its retained session or fails, like its
       // manifest launch, so the connector must honor reopenSession before the batch starts any child.
       const unsupported = this.capabilityRefusal(connector, { ...entry.launch, exact })
-        ?? seatModeRefusal(connector, this.runtimeFor(entry.launch.runtime), launchOptions, harness.binaries);
+        ?? await seatModeRefusal(connector, this.runtimeFor(entry.launch.runtime), launchOptions, harness.binaries);
       if (unsupported) return { ok: false, error: unsupported };
       const eventsRefused = this.eventsRefusal(connector, entry.launch.events);
       if (eventsRefused) return { ok: false, error: eventsRefused };
@@ -1089,13 +1090,13 @@ export class PreservedResume {
         const value = { launchOpts, ...authority, exact } satisfies PreparedResume;
         if (preflightOnly) {
           if (connector.supportsLaunchValidation) {
-            const preflightSpec = connector.buildLaunch({ ...launchOpts, validateOnly: true });
+            const preflightSpec = await connector.buildLaunch({ ...launchOpts, validateOnly: true });
             discardLaunchArtifacts(preflightSpec.artifacts);
           }
           prepared?.set(entry.name, value);
           return { ok: true, data: { name: entry.name, preflight: true } };
         }
-        return this.launchPreparedResume(entry, this.materializeResume(connector, value, config), batchReserved, supervised);
+        return this.launchPreparedResume(entry, await this.materializeResume(connector, value, config), batchReserved, supervised);
       } catch (e) {
         return { ok: false, error: rejectionText(e) };
       }
@@ -1134,7 +1135,7 @@ export class PreservedResume {
         return { ok: false, error: `connector ${connector.name} declares invalid readinessTimeoutMs ${JSON.stringify(connector.readinessTimeoutMs)}; expected a positive safe integer` };
       const resumeId = entry.identity.mode === "user" ? principalKey(entry.identity.owner, entry.identity.actor).key : entry.identity.id;
       const runtime = this.runtimeFor(entry.launch.runtime);
-      const custody = this.reserveCustody(runtime);
+      const custody = await this.reserveCustody(runtime);
       if (custody) await this.recordSlotCustody({ name: entry.name, id: resumeId, lifecycleUid: entry.identity.lifecycleUid }, custody);
       prepared.spawned = true;
       const handle = await this.spawnCustodied(runtime, entry.name, prepared.spec, entry.launch.cwd, custody);
@@ -1232,7 +1233,7 @@ export class PreservedResume {
    *  after it (#4144). A supervised restart arms the way its spawn did: a connector with no session
    *  continuation is armed at readiness, one with it once its session is proved. Returns why the
    *  session could not be rebound, and the caller stops the seat. */
-  private async armResumedSeat(managed: ManagedAgent, connector: Connector, prepared: PreparedResume, supervised: SupervisedRestart | undefined): Promise<string | undefined> {
+  private async armResumedSeat(managed: ManagedAgent, connector: ExecutionConnector, prepared: PreparedResume, supervised: SupervisedRestart | undefined): Promise<string | undefined> {
     if (supervised && managed.restart && !connector.supportsSessionContinuation && !prepared.exact) {
       managed.restart.armed = true;
       return undefined;
@@ -1261,7 +1262,7 @@ export class PreservedResume {
   /** A resumed seat whose readiness was uncertain gets what a ready one gets once it joins: its
    *  restart is armed and its record rewritten. Without this, a supervised seat restarted after a
    *  manager crash that joined late was retired on its next exit instead of restarted. */
-  private async armLateResume(managed: ManagedAgent, connector: Connector, prepared: PreparedResume, supervised: SupervisedRestart | undefined): Promise<void> {
+  private async armLateResume(managed: ManagedAgent, connector: ExecutionConnector, prepared: PreparedResume, supervised: SupervisedRestart | undefined): Promise<void> {
     const current = (): boolean => this.agents.get(managed.name) === managed && !managed.terminalizing;
     if (!current()) return;
     const unbound = await this.armResumedSeat(managed, connector, prepared, supervised);

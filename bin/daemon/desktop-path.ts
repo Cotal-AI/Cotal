@@ -5,6 +5,7 @@ import { homedir, userInfo } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, posix, win32 } from "node:path";
 import { CommandFailure } from "@cotal-ai/workspace";
 import { serviceAgentAppBinDirs } from "./desktop-agent-apps.js";
+import { windowsPowerShellModules } from "./windows-powershell-modules.js";
 
 /** The invocation's own `PATH`, pinned absolute. A relative or empty entry would resolve against
  *  whichever directory the unit happens to start in, so it refuses instead. */
@@ -112,7 +113,7 @@ export function filterDesktopApplicationPath(raw: string, nodeDir: string): Disc
 export async function windowsApplicationPath(timeoutMs?: number, requireAccountEntries = false): Promise<string> {
   const root = process.env.SystemRoot ?? process.env.SYSTEMROOT;
   if (!root || !win32.isAbsolute(root)) throw new CommandFailure("refused", "UNSUPPORTED", "the Windows system directory is unavailable; no application PATH was guessed");
-  const script = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $ErrorActionPreference = 'Stop'; $p = @([Environment]::GetEnvironmentVariable('Path','Machine'), [Environment]::GetEnvironmentVariable('Path','User')) | Where-Object { $_ }; [Console]::Write([Environment]::ExpandEnvironmentVariables(($p -join ';')))";
+  const script = windowsPowerShellModules() + "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $p = @([Environment]::GetEnvironmentVariable('Path','Machine'), [Environment]::GetEnvironmentVariable('Path','User')) | Where-Object { $_ }; [Console]::Write([Environment]::ExpandEnvironmentVariables(($p -join ';')))";
   const value = await run(join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], "PowerShell", "choose Try again, or run `cotal daemon install` in a terminal for diagnostics", "wait a moment and choose Try again", undefined, timeoutMs);
   if (requireAccountEntries) requireAbsoluteAccountEntries(value, win32);
   return pinnedPath(`${value};${dirname(process.execPath)}`, win32);

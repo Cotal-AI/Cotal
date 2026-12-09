@@ -16,6 +16,7 @@ import {
   assertSingleSpaceBroker,
   authDir,
   cleanupRestoreFallback,
+  DISPLAY_LABEL_SEAL_OWED_REFUSAL,
   codeSpan,
   deleteSpaceAuth,
   localProcessPath,
@@ -41,7 +42,9 @@ import {
   type LocalProcess,
   type LocalProcessContext,
   restoreLeftOut,
+  restoreLeftOutParts,
   restoreLeftOutReason,
+  restoreOnlyCopyClause,
   userAuthSpacesOnDisk,
 } from "@cotal-ai/workspace";
 import { connectOrExit, userViewAuthOrExit } from "../lib/connect.js";
@@ -216,6 +219,8 @@ export async function clean(args: ParsedArgs): Promise<void> {
           target: { root, attemptId: values.attempt, state: journal.state },
           remedy: restoreNextStep(journal.state, values.attempt),
         });
+      if (journal.state === "active" && journal.launch.displayLabelSealOwed === true)
+        throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", DISPLAY_LABEL_SEAL_OWED_REFUSAL, { target: { root, attemptId: values.attempt, state: journal.state }, remedy: restoreNextStep(journal.state, values.attempt, journal) });
       const active = journal.state === "active" && journal.restore.attemptId === values.attempt && !journal.restore.cleanup ? journal : undefined;
       const leftOut = active ? restoreLeftOut(active) : undefined;
       const onlyCopy = leftOut ? active?.restore.previousSource?.identity.path : undefined;
@@ -223,7 +228,7 @@ export async function clean(args: ParsedArgs): Promise<void> {
       const foreign = oldStoreForeignEntries(oldStore);
       if (foreign.length) throw foreignEntriesRefusal(oldStore!, foreign, "the previous store", "nothing was deleted", `\`cotal clean restore-fallback --attempt ${values.attempt} --force${values["discard-history"] ? " --discard-history" : ""}\``, { root, attemptId: values.attempt });
       if (onlyCopy && !values["discard-history"])
-        throw new MissingFlags(`${values.attempt}: ${restoreLeftOutReason(active!)}, so the previous store at ${onlyCopy} holds the only copy of the ${leftOut} it left out; nothing was deleted`, `keep that store, or delete it and the ${leftOut} it holds with \`cotal clean restore-fallback --attempt ${values.attempt} --force --discard-history\``);
+        throw new MissingFlags(`${values.attempt}: ${restoreLeftOutReason(active!)}, so the previous store at ${onlyCopy} ${restoreOnlyCopyClause(restoreLeftOutParts(active!), "hold", { tail: " it left out" })}; nothing was deleted`, `keep that store, or delete it and the ${leftOut} it holds with \`cotal clean restore-fallback --attempt ${values.attempt} --force --discard-history\``);
       const record = cleanupRestoreFallback(lock, values.attempt, { discardHistory: values["discard-history"] === true });
       console.log(c.green(record.restore.method === "disaster" ? `✓ retired restore ${record.restore.attemptId}; it replaced a missing source, so no old store was removed` : `✓ removed retained source for restore ${record.restore.attemptId}`));
     } finally {
@@ -308,6 +313,8 @@ export async function clean(args: ParsedArgs): Promise<void> {
     if (lock) releaseMaintenanceLock(lock);
     stopReporting?.();
   }
+  if (dryRun && values.force)
+    stderrLine("! ", "Preview only: --force is ignored when --dry-run is set. Use --force without --dry-run to apply.", c.yellow);
   if (removed.length === 0) {
     console.log(c.dim("nothing to clean - no local state found"));
     return;

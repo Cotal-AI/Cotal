@@ -2,7 +2,8 @@
  * `cotal history [channel]` on the structured output contract, against brokers this suite owns. Real
  * agents post to channels and DM each other; the CLI child reads with its own one-shot credential.
  * Covers one channel and every channel, `--limit`, `--since` by sequence and by time, `--from` and
- * `--grep`, `--dms`, the usage refusals, a credential that may not read history, writes an observer
+ * `--grep`, `--dms`, the usage refusals, a credential that may not read history and the telemetry
+ * of a grant refusal (sent only to a local sink), writes an observer
  * credential may not make, one another space's
  * account issued (also with `--server`, when that space is registered here at another address),
  * `--follow` as NDJSON
@@ -41,6 +42,8 @@ import {
   dialerFor,
   dmStream,
   idFromCreds,
+  HISTORY_READERS,
+  historyReaderConsumer,
   isReachable,
   mintCreds,
   mintLifecycleUid,
@@ -665,6 +668,25 @@ try {
   const all = await run(["history", "--json"]);
   check("history with no channel reads every channel, newest last", JSON.stringify(texts(all)) === JSON.stringify(["deploy started", "looks good", "paging ops", "deploy finished"]) && all.envelope?.result?.items[2]?.channel === "ops", texts(all));
 
+  for (const names of [["general"], ["general", "ops"]]) {
+    const id = newIdentity(), file = join(home, `named-${names.length}.creds`);
+    const { pub, sub } = credsClaims(await mintCreds(auth, id, "observer")).nats!;
+    const create = `$JS.API.CONSUMER.CREATE.${chatStream(space)}`;
+    const allow = (pub?.allow ?? []).filter(route => route !== create && !route.startsWith(`${create}.`));
+    for (let slot = 0; slot < HISTORY_READERS; slot++) for (const ch of names)
+      allow.push(`${create}.${historyReaderConsumer(id.id, slot)}.${chatSubject(space, "*", "*", ch)}`);
+    const signer = fromSeed(new TextEncoder().encode(auth.account.signingSeed));
+    try {
+      const jwt = await encodeUser("observer", fromPublic(id.id), fromPublic(auth.account.pub), { pub: { ...pub, allow }, sub }, { signer, exp: Math.floor(Date.now() / 1000) + 60 });
+      writeFileSync(file, credsFromJwt(jwt, id), { mode: 0o600 });
+    } finally { signer.clear(); }
+    const read = await run(["history", "--creds", file, "--space", space, "--server", servers, "--json"]);
+    const partial = names.length === 1;
+    check(`an all-channel read uses ${names.length} named history grants and keeps stream order`,
+      read.status === (partial ? 4 : 0) && read.envelope?.warnings.some(w => w.code === "CHANNELS_DENIED") === partial &&
+      JSON.stringify(read.envelope?.result?.items) === JSON.stringify((partial ? general : all).envelope?.result?.items), shown(read));
+  }
+
   const two = await run(["history", "general", "--limit", "2", "--json"]);
   check("--limit 2 keeps the two newest and says older ones are retained", JSON.stringify(texts(two)) === JSON.stringify(["looks good", "deploy finished"]) && two.envelope?.result?.window.olderRetained === true, two.envelope?.result);
 
@@ -866,6 +888,18 @@ try {
   const outside = await run(["history", "ops", "--json", "--creds", agentCreds]);
   check("a channel its grant leaves out is PERMISSION_DENIED, quoting the grant it holds",
     outside.status === 2 && outside.envelope?.error?.code === "PERMISSION_DENIED" && outside.envelope.error.message === `this credential may not read #ops in ${space}: its history grant is #general`, shown(outside));
+  // Its telemetry, sent only to a local sink, keeps the code and names no space or channel in any field.
+  const grantIntake = await openTelemetryIntake();
+  try {
+    const measured = await run(["history", "ops", "--json", "--creds", agentCreds], shell, { DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: grantIntake.url });
+    await grantIntake.waitForCommand(0, row => row.command === "history");
+    const events = grantIntake.received.filter(row => row.event === "command" && row.command === "history");
+    const event = events[0], sent = JSON.stringify(grantIntake.received);
+    check("a grant refusal's telemetry is PERMISSION_DENIED with fixed text and no space, requested channel or granted channel",
+      measured.status === 2 && events.length === 1 && event?.outcome === "refused" && event.errorCode === "PERMISSION_DENIED" && event.exitCode === 2 &&
+        event.errorMessage === "the credential may not read the requested channel" && event.errorStack === null &&
+        !sent.includes(space) && !/\bops\b/.test(sent) && !/\bgeneral\b/.test(sent), { event, run: shown(measured) });
+  } finally { grantIntake.server.close(); }
   const everyAgent = await run(["history", "--json", "--creds", agentCreds]);
   check("with no channel named, it reads #general and names #ops as denied, quoting the grant",
     everyAgent.status === 4 && JSON.stringify(texts(everyAgent)) === JSON.stringify(["deploy started", "looks good", "deploy finished"]) &&
@@ -954,6 +988,7 @@ try {
   fp.child.kill("SIGTERM");
   const plainExit = await fp.exited;
   for (const [signal, status, expected] of [["SIGINT", code, 130], ["SIGTERM", plainExit, 143]] as const) {
+    await signalIntake.waitForCommand(0, row => row.command === "history" && row.exitCode === expected);
     const event = signalIntake.received.find(row => row.event === "command" && row.command === "history" && row.exitCode === expected);
     check(`history follow records its handled ${signal} without a stack`, status === expected && event?.outcome === "error" && event.errorCode === null &&
       event.errorMessage === `history follow ended after ${signal}` && event.errorStack === null);

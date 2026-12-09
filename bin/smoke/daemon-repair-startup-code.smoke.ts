@@ -23,6 +23,11 @@ const refused = (extra: Partial<HostedManager>): HostedManager => ({ space: "tea
 cell("a reworded refusal with the connector-setup-failed code still gets the connectors step", () => {
   assert.equal(connectors([refused({ startupFailure: "connector-setup-failed" })]), "fix", "the code, not the wording, decides");
 });
+cell("a connector generation mismatch offers connector repair and starts the intended space", () => {
+  const plan = planFrom(probe([refused({ startupFailure: "connector-generation-mismatch" })]), VERSION);
+  assert.equal(plan.steps.find(step => step.step === "connectors")?.outcome, "fix");
+  assert.deepEqual(plan.steps.find(step => step.step === "spaces")?.spaces, ["team"]);
+});
 cell("the same reworded refusal with another start-failure code gets no connectors step", () => {
   assert.equal(connectors([refused({ startupFailure: "start-failed" })]), "ok");
   assert.equal(connectors([refused({ startupFailure: "sign-in-required" })]), "ok");

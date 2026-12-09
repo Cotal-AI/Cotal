@@ -34,6 +34,7 @@ import {
 } from "@cotal-ai/core";
 import { activateTerminalSeat, defaultPersonaRef, homeCotalDir, isWorkspaceTargetError, issueTerminalSeat, resolveTargetOrThrow, retireTerminalSeat, type MeshTarget } from "@cotal-ai/workspace";
 import { withProvisioner } from "../lib/provisioner.js";
+import { CatalogLockRefusal, prepareCatalogCommand } from "./sync.js";
 import { shellWord } from "../lib/endpoint-errors.js";
 import { displayCmd } from "../lib/self-exec.js";
 import { defaultPersonaFix } from "../lib/default-persona.js";
@@ -148,9 +149,19 @@ async function provision(values: FlagValues<typeof appIdentityFlags>): Promise<A
   try { t = await target(values.space); }
   catch (error) {
     const cause = error instanceof Error ? error.cause : undefined;
-    if (values.space !== undefined || !isWorkspaceTargetError(cause) || cause.code !== "ambiguous-target" || !cause.details.spaces?.length) throw error;
-    const choices = cause.details.spaces.map(space => JSON.stringify(space)).join(", ");
-    return { ok: false, error: `Choose a mesh for this conversation: ${choices}. If the person named one, use it; otherwise ask which mesh they want. Call cotal_connect with that name in the space argument. No approval was requested.` };
+    if (!isWorkspaceTargetError(cause)) throw error;
+    if (values.space !== undefined && cause.code === "unknown-space") {
+      // A conversation can name a space created since the computer last synced. Refresh on a
+      // registry miss only; do not retry an identity or approval operation.
+      // A held catalog lock keeps the lock's own text here, which names the file a person may remove.
+      await prepareCatalogCommand({ positionals: [], raw: [], values: { space: values.space } }, false, "app-identity")
+        .catch((e: unknown) => { throw e instanceof CatalogLockRefusal ? e.cause : e; });
+      t = await target(values.space);
+    } else {
+      if (values.space !== undefined || cause.code !== "ambiguous-target" || !cause.details.spaces?.length) throw error;
+      const choices = cause.details.spaces.map(space => JSON.stringify(space)).join(", ");
+      return { ok: false, error: `Choose a mesh for this conversation: ${choices}. If the person named one, use it; otherwise ask which mesh they want. Call cotal_connect with that name in the space argument. No approval was requested.` };
+    }
   }
   if (t.mode === "user") {
     const connection = await provisionUserApp(t, name, values.session, values.events === true, selection, values["watch-approval"] === true);

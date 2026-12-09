@@ -8,7 +8,7 @@ import { createServer as createSocketServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { skipSuite } from "@cotal-ai/smoke-kit";
+import { skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
 import { countedAssert, emitSentinel } from "./sentinel.mjs";
 import { DAEMON_PROTOCOL_VERSION, daemonPaths } from "../daemon/endpoint.js";
 import { generationOf, holdLifetime } from "../daemon/lifetime.js";
@@ -36,7 +36,7 @@ const workflowWait = "The new Cotal version is waiting for workflow run run-1111
 
 async function setupCli(dir: string, env: NodeJS.ProcessEnv, ...args: string[]) {
   const child = spawn(process.execPath, [cliEntry, "daemon", "setup", ...args], {
-    cwd: dir, env, stdio: ["ignore", "pipe", "pipe"], timeout: 30_000, killSignal: "SIGKILL",
+    cwd: dir, env: smokeTelemetryEnv(env), stdio: ["ignore", "pipe", "pipe"], timeout: 30_000, killSignal: "SIGKILL",
   });
   let stdout = "", stderr = "";
   child.stdout.on("data", chunk => { stdout += String(chunk); });
@@ -336,7 +336,7 @@ fetch(${JSON.stringify(`http://127.0.0.1:${controlPort}/enable-linger`)}).then(r
     const doc = JSON.parse(stdout) as { outcome: string; error?: { code: string; message: string } };
     assert.equal(doc.outcome, "unknown");
     assert.equal(doc.error?.code, "OPERATION_UNKNOWN");
-    assert.match(doc.error?.message ?? "", /the native daemon start did not confirm completion \(unit start denied by fixture\); it was not retried/);
+    assert.equal(doc.error?.message, "the native daemon start did not confirm completion (unit start denied by fixture. Last evidence: no startup checkpoint received); it was not retried");
     console.log(`  ✓ ${opts.name}: prints updating before rewrite, omits restarted on failure, and preserves refusal`);
   } finally {
     await new Promise<void>(resolve => daemon.close(() => resolve()));

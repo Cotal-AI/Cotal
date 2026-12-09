@@ -11,7 +11,15 @@ export function opencodeLine(raw: string, bin: string): 1 | 2 {
   );
 }
 
-const QUALIFIED_VERSION = /^(?:opencode\s+)?v?(2\.0\.20|2\.4\.3)$/i;
+const QUALIFIED_VERSION = /^(?:opencode\s+)?v?(2\.4\.3)$/i;
 
 export const qualifiedOpenCode2Version = (version: string | undefined): string | undefined =>
   QUALIFIED_VERSION.exec(version?.trim() ?? "")?.[1];
+
+/** OpenCode introduced experimental.location_idle_timeout in 2.1.2. */
+export function supportsLocationIdleTimeout(version: string): boolean {
+  const match = /^(?:opencode\s+)?v?2\.(\d+)\.(\d+)\b/i.exec(version);
+  if (!match) return false;
+  const minor = Number(match[1]);
+  return minor > 1 || (minor === 1 && Number(match[2]) >= 2);
+}

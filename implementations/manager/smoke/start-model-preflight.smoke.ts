@@ -44,7 +44,7 @@ import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Manager } from "../src/manager.js";
-import { principalKey, registry, DEV_OWNER, type Connector, type LaunchOpts, type LaunchSpec, type AgentHandle } from "@cotal-ai/core";
+import { discardLaunchArtifacts, principalKey, registry, DEV_OWNER, type Connector, type LaunchOpts, type LaunchSpec, type AgentHandle } from "@cotal-ai/core";
 // Import the real connectors so they self-register (and expose their objects for the buildLaunch matrix).
 import { claudeConnector } from "@cotal-ai/connector-claude-code";
 import { opencodeConnector } from "@cotal-ai/connector-opencode";
@@ -243,13 +243,16 @@ registry.register(recNoResumeCon);
 
   const localId = "01234567-89ab-4cde-8123-0123456789ab";
   const handleLaunch = { ...base, resume: localId, resumeFromHandle: true as const };
-  const forkArgs = cArgs({ ...handleLaunch, launchOptions: { "seat-mode": "interactive" } });
-  check("claude: a resolved handle emits only its native fork source",
-    forkArgs.filter((arg) => arg === "--resume").length === 1 && forkArgs.slice(forkArgs.indexOf("--resume") + 1, forkArgs.indexOf("--resume") + 3).join(" ") === `${localId} --fork-session`);
+  // The argv matrix does not list a transcript. Approved snapshot forks are covered by harness-sessions.
+  let noSource = "";
+  try { cArgs({ ...handleLaunch, launchOptions: { "seat-mode": "interactive" } }); } catch (error) { noSource = String(error); }
+  check("claude: a handle without an approved source asks to list saved sessions again",
+    /has no approved local source; list the saved sessions again/.test(noSource), noSource);
   for (const launchOptions of [{ resume: "another-session" }, { worktree: "another-folder" }, { "no-session-persistence": "" }, { "seat-mode": "structured" }]) {
     let refusal = "";
     try { cArgs({ ...handleLaunch, launchOptions }); } catch (error) { refusal = String(error); }
-    check(`claude: a resolved handle refuses ${Object.keys(launchOptions)[0]}`, /saved-session handle/.test(refusal), refusal);
+    const expected = launchOptions["seat-mode"] === "structured" ? /requires an interactive seat/ : /cannot be combined with raw native launch options/;
+    check(`claude: a handle refuses ${Object.keys(launchOptions)[0]} before source lookup`, expected.test(refusal), refusal);
   }
   const legacyArgs = cArgs({ ...base, resume: localId, launchOptions: { "permission-mode": "default" } });
   check("claude: a plain native id can still use raw launch options", legacyArgs.includes("--permission-mode") && legacyArgs.includes("--fork-session"));
@@ -259,7 +262,7 @@ registry.register(recNoResumeCon);
     try {
       let refusal = "";
       try { cArgs({ ...handleLaunch, envAllow: [key], validateOnly: true }); } catch (error) { refusal = String(error); }
-      check(`claude: a resolved handle refuses the effective ${key} override`, /default local project store/.test(refusal), refusal);
+      check(`claude: a handle refuses the effective ${key} override before source lookup`, /default local project store/.test(refusal), refusal);
       check(`claude: a plain native id retains the ${key} launch option`, cArgs({ ...base, resume: localId, envAllow: [key], validateOnly: true }).length === 0);
     } finally {
       if (previous === undefined) delete process.env[key];
@@ -312,16 +315,30 @@ registry.register(recNoResumeCon);
     check("claude: prompt+resume → --resume still emitted", a.includes("--resume"), a);
     check("claude: prompt+resume → --fork-session still emitted", a.includes("--fork-session"), a);
   }
-  // Exact-session continuation is Pi-only. Every other connector throws instead of silently fresh-launching.
-  const noContinue = onWin ? [claudeConnector, opencodeConnector] : [claudeConnector, opencodeConnector, hermesConnector];
+  // Claude and Hermes refuse exact-session continuation. OpenCode and Codex pass the exact
+  // session ID to their host in the child environment, separate from a reopen or fork.
+  const noContinue = onWin ? [claudeConnector] : [claudeConnector, hermesConnector];
   for (const con of noContinue) {
     let threw = false;
     try { con.buildLaunch({ ...base, continueSession: "current" }); } catch { threw = true; }
     check(`${con.name}: buildLaunch({continueSession}) throws`, threw);
   }
-  let codexContinueThrew = false;
-  try { (await import("@cotal-ai/connector-codex")).codexConnector.buildLaunch({ ...base, continueSession: "current" }); } catch { codexContinueThrew = true; }
-  check("codex: buildLaunch({continueSession}) throws", codexContinueThrew);
+  const { codexConnector } = await import("@cotal-ai/connector-codex");
+  const sessionId = "fixture-current-session";
+  for (const [connector, prefix, entry] of [
+    [opencodeConnector, "OPENCODE", /(?:^|[/\\])serve\.js$/],
+    [codexConnector, "CODEX", /(?:^|[/\\])(?:host\.js|host-main\.ts)$/],
+  ] as const) {
+    let spec: LaunchSpec | undefined;
+    let error: unknown;
+    try { spec = connector.buildLaunch({ ...base, continueSession: sessionId }); } catch (caught) { error = caught; }
+    try {
+      check(`${connector.name}: buildLaunch({continueSession}) carries the exact session to its host`,
+        !!spec?.command && spec.args.length === 1 && entry.test(spec.args[0]!) &&
+        spec.env?.[`COTAL_${prefix}_CONTINUE_SESSION`] === sessionId && spec.env?.[`COTAL_${prefix}_REOPEN_SESSION`] === undefined,
+      error ?? spec?.args);
+    } finally { discardLaunchArtifacts(spec?.artifacts); }
+  }
 
   // hermes forks: the id rides to its launcher, and the fork's record path rides the spec and the env.
   // Skipped on win32 (its buildLaunch throws Unix-only regardless — asserted in §3).

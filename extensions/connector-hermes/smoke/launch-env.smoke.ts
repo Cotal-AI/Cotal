@@ -564,7 +564,7 @@ writeFileSync(
 writeFileSync(join(noPs, "ps"), "#!/bin/sh\necho 'ps: unavailable' >&2\nexit 1\n", { mode: 0o755 });
 writeFileSync(join(home, "config.yaml"), "plugins:\n  enabled: [cotal]\ngateway:\n  platforms:\n    cotal:\n      enabled: true\n");
 writeFileSync(join(home, "SOUL.md"), OP_SOUL);
-const guide = readFileSync(new URL("../../../docs/connect-hermes.mdx", import.meta.url), "utf8");
+const guide = readFileSync(new URL("../../../docs/hermes-connector-reference.mdx", import.meta.url), "utf8");
 const example = /`\.cotal\/agents\/([\w-]+\.md)`[^\n]*\n\n```markdown\n([\s\S]+?)\n```[\s\S]+?^cotal spawn --foreground --harness hermes --file \.cotal\/agents\/\1$/m.exec(guide);
 if (!example) throw new Error("The Hermes guide must show the agent file selected by its adopted-profile launch");
 const agentFile = join(stopRoot, example[1]);

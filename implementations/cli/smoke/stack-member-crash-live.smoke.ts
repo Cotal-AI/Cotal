@@ -98,6 +98,7 @@ async function checkSilentRoster(pid: number): Promise<void> {
     check("ps identifies the suspended manager and suggests resuming it", exit === 2 && error?.code === "TARGET_UNAVAILABLE" &&
       error.message.includes(`(pid ${pid}) is suspended`) && error.remedy.includes(`kill -CONT ${pid}`) && !error.remedy.includes("kill -KILL") && report.result === null,
       { exit, code: error?.code });
+    await intake.waitForCommand();
     const events = intake.received.filter(row => row.event === "command" && row.command === "ps"), [event] = events;
     check("the roster event records fixed text without the local Manager PID", events.length === 1 && event?.exitCode === 2 &&
       event.outcome === "refused" && event.errorCode === "TARGET_UNAVAILABLE" && event.errorStack === null &&

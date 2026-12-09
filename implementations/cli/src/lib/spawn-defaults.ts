@@ -2,6 +2,7 @@ import { accessSync, constants, lstatSync, realpathSync, statSync } from "node:f
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { agentFilePath, oneLine, personaDir, personaLinkTarget } from "@cotal-ai/core";
 import { cachedPreferences, canonicalRoot, codeSpan, CommandFailure, describeLayer, isWorkspaceTargetError, loadLaunchPersonaFile, OFFICIAL_CONNECTORS, preparedNeverStarted, pruneStaleMeshes, resolveMeshTarget, resolveOnPath, resolvePreference, resolveReadsLiveness, shellPath, type MeshTarget, type PreferenceContext, type Presentation } from "@cotal-ai/workspace";
+import { preferredWindowsCodex } from "@cotal-ai/workspace";
 import { localDiagnostic } from "../telemetry.js";
 import { defaultPersonaFix } from "./default-persona.js";
 import { displayCmd } from "./self-exec.js";
@@ -58,7 +59,7 @@ export function defaultPersonaPin(path: string, implicit: boolean): string | und
 }
 
 export function missingHarnessExecutables(requires: readonly string[]): string[] {
-  const pins: Record<string, string | undefined> = { opencode: process.env.COTAL_OPENCODE_BIN, codex: process.env.COTAL_CODEX_BIN };
+  const pins: Record<string, string | undefined> = { opencode: process.env.COTAL_OPENCODE_BIN, codex: requires.includes("codex") ? preferredWindowsCodex() ?? process.env.COTAL_CODEX_BIN : undefined };
   return requires.filter((bin) => !resolveOnPath(pins[bin]?.trim() || bin));
 }
 
@@ -135,7 +136,7 @@ export async function launchSpace(cwd: string): Promise<{ space: string; source:
 }
 
 /** The mesh a persona was looked for in. A preview of a space that is not started has no broker. */
-export type PersonaSite = Pick<MeshTarget, "space" | "root" | "personaRoot"> & Partial<Pick<MeshTarget, "server" | "source" | "origin">>;
+export type PersonaSite = Pick<MeshTarget, "space" | "root" | "personaRoot"> & Partial<Pick<MeshTarget, "server" | "source" | "origin" | "mode">>;
 
 export function missingPersonaFailure(site: PersonaSite, ref: string, from: string | undefined, path: string, target = { space: site.space, path }, presentation: Presentation = "rich"): CommandFailure {
   const broken = brokenPersonaLink(path, target);

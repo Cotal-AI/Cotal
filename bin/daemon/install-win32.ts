@@ -34,6 +34,7 @@ import { CommandFailure, readLocalRecordSource } from "@cotal-ai/workspace/local
 import { xmlText } from "./install-xml.js";
 import type { DaemonPaths } from "./endpoint.js";
 import type { NativePlan, NativeRun, NativeService, UnitReceipt } from "./install.js";
+import { windowsPowerShellModules } from "./windows-powershell-modules.js";
 
 /** A System32 tool, resolved from the Windows directory and never from `PATH`. */
 export function system32(...segments: string[]): string {
@@ -130,9 +131,7 @@ interface RegisteredTask {
  *  every task and filters, because a filtered `Get-ScheduledTask` that matches nothing is an error
  *  rather than an empty answer. */
 const READ_TASK = [
-  "$ErrorActionPreference = 'Stop'",
-  "Import-Module ScheduledTasks",
-  "Import-Module Microsoft.PowerShell.Utility",
+  windowsPowerShellModules("Utility", "Management", "ScheduledTasks"),
   "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
   "$task = @(Get-ScheduledTask | Where-Object { $_.TaskPath -ceq '\\' -and $_.TaskName -ceq $env:COTAL_DAEMON_TASK })",
   "if ($task.Count -eq 0) { '{\"present\":false}'; exit 0 }",
@@ -160,7 +159,7 @@ interface WindowsTaskService extends NativeService {
   readonly pendingEnd: boolean;
   /** Start only an enabled idle task, never overriding an operator disable. */
   startEnabled(receipt: UnitReceipt): void;
-  start(receipt: UnitReceipt, resume?: boolean, beforeMutation?: () => void): void;
+  start(receipt: UnitReceipt, resume?: boolean, beforeMutation?: () => void, restoreRegistration?: boolean): void;
   prepareStop(receipt: UnitReceipt): void;
   finishStop(receipt: UnitReceipt): Promise<void>;
 }
@@ -204,6 +203,31 @@ async function endOwned(receipt: UnitReceipt, owned: (receipt: UnitReceipt, requ
   });
 }
 
+/** Restart the recorded Windows task only after the pinned daemon lifetime exits. A person's start
+ *  that was not proven ends disabled, and the marker stays because nothing started. */
+export function disableFailedPersonStart(task: { prepareStop(receipt: UnitReceipt): unknown }, receipt: UnitReceipt): boolean {
+  try { task.prepareStop(receipt); return true; }
+  catch { return false; }
+}
+
+/** A pre-start refusal does not own any Scheduler mutation to roll back. */
+export function windowsPersonStartFailure(error: unknown, attempted: boolean, rollback: () => boolean, phase = "prepare"): unknown {
+  if (!attempted || error instanceof CommandFailure && error.native?.code === "TASK_REGISTRATION_REFUSED") return error;
+  const disabled = rollback();
+  const native = error instanceof CommandFailure ? error.native : undefined;
+  return new CommandFailure("unknown", "OPERATION_UNKNOWN", `Windows daemon restart failed during ${phase}: ${error instanceof Error ? error.message : String(error)}; the start was not proven (a start does not pause the task); the generation fence, source and receipt were retained`, { native, cause: disabled ? "disabled" : "enabled" });
+}
+
+function restoreTaskRegistration(receipt: UnitReceipt, owned: (receipt: UnitReceipt, requireInstances?: boolean) => RegisteredTask, step: (args: readonly string[]) => void): void {
+  try { step(["/Create", "/TN", receipt.unit, "/XML", receipt.unitPath]); }
+  catch (error) {
+    let absent = false;
+    try { absent = !owned(receipt, true).present; } catch { /* The original outcome remains unknown. */ }
+    if (!absent) throw error;
+    throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "Windows refused to add the missing scheduled task back, so the background service was not started. Nothing else was changed.", { native: { code: "TASK_REGISTRATION_REFUSED" }, remedy: "run `cotal daemon start` again" });
+  }
+}
+
 /** The person's start, stop, and restart of the owned scheduled task. */
 function personTaskControls(
   owned: (receipt: UnitReceipt, requireInstances?: boolean) => RegisteredTask,
@@ -212,8 +236,16 @@ function personTaskControls(
   pending: { current: boolean },
 ): Pick<WindowsTaskService, "start" | "stop" | "prepareStop" | "finishStop" | "restart"> {
   return {
-    start(receipt, resume = false, beforeMutation) {
+    start(receipt, resume = false, beforeMutation, restoreRegistration = false) {
       const task = owned(receipt, true);
+      if (!task.present && resume && restoreRegistration) {
+        beforeMutation?.();
+        restoreTaskRegistration(receipt, owned, step);
+        const registered = owned(receipt, true);
+        if (!registered.present || registered.enabled !== true) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the owned task did not confirm enabled state");
+        if (registered.instances === 0) step(["/Run", "/TN", receipt.unit]);
+        return;
+      }
       if (!task.present) throw new CommandFailure("refused", "TARGET_NOT_FOUND", "the recorded scheduled task is absent; no replacement task was created");
       // Only the person's start asks to resume. A plain start never enables a task they stopped.
       // A disabled task that still has an instance is refused either way: ending one is not what a start does.
@@ -363,6 +395,11 @@ export function scheduledTaskService(run: NativeRun): WindowsTaskService {
     register(plan) {
       step(["/Create", "/TN", plan.unit, "/XML", plan.unitPath]);
       step(["/Run", "/TN", plan.unit]);
+    },
+    finishInstall(receipt) {
+      const task = owned(receipt, true);
+      if (!task.present) this.register(receipt);
+      else if (task.enabled && task.instances === 0) this.start(receipt);
     },
     check(receipt) {
       owned(receipt);

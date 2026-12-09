@@ -28,7 +28,7 @@
  * the pty-launched agent child imports @cotal-ai/core from dist).
  * Set COTAL_SMOKE_RETAIN_FIXTURES=1 to keep the private fixture directories after processes stop.
  */
-import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { openTelemetryIntake, SMOKE_BROKER_TOKEN, smokeTelemetryOff, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
 // ---------- SELF-DISPATCH (must be the FIRST thing that runs) ----------
 // The manager builds the agent's bearer argv from `process.argv[1]` — which, in this in-process smoke,
@@ -178,18 +178,21 @@ const SELF = process.argv[1]; // this smoke file — the bearer/auth-service re-
 const CLI_BIN = join(import.meta.dirname, "..", "..", "..", "bin", "cotal.ts");
 const TSX = join(import.meta.dirname, "..", "..", "..", "node_modules", ".bin", "tsx");
 // The real binary must see the fixture's registry and login state, but never the operator's home,
-// Cotal state, or seeded extension registry.
+// Cotal state, or seeded extension registry. It sends no telemetry, whatever the runner exports.
 const cliEnv = {
   ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))),
   HOME: cliHome,
   COTAL_HOME: home,
   XDG_CONFIG_HOME: cliConfig,
   COTAL_SKIP_CONNECTOR_SEED: "1",
+  ...smokeTelemetryOff,
 };
-function cotal(args: string[], timeoutMs = 20_000): Promise<{ status: number | null; out: string; timedOut: boolean; launchError?: string }> {
+function cotal(args: string[], timeoutMs = 20_000, env: NodeJS.ProcessEnv = cliEnv): Promise<{ status: number | null; out: string; stdout: string; stderr: string; timedOut: boolean; launchError?: string }> {
   return new Promise((resolve) => {
-    const child = spawn(TSX, [CLI_BIN, ...args], { cwd: root, env: cliEnv, stdio: ["ignore", "pipe", "pipe"], detached: true });
+    const child = spawn(TSX, [CLI_BIN, ...args], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"], detached: true });
     let out = "";
+    let stdout = "";
+    let stderr = "";
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
@@ -197,10 +200,10 @@ function cotal(args: string[], timeoutMs = 20_000): Promise<{ status: number | n
         try { process.kill(-child.pid, "SIGKILL"); } catch { /* already gone */ }
       }
     }, timeoutMs);
-    child.stdout.on("data", (data: Buffer) => { out += data.toString(); });
-    child.stderr.on("data", (data: Buffer) => { out += data.toString(); });
-    child.on("error", (error) => { clearTimeout(timer); resolve({ status: null, out, timedOut, launchError: error.message }); });
-    child.on("close", (status) => { clearTimeout(timer); resolve({ status, out, timedOut }); });
+    child.stdout.on("data", (data: Buffer) => { out += data.toString(); stdout += data.toString(); });
+    child.stderr.on("data", (data: Buffer) => { out += data.toString(); stderr += data.toString(); });
+    child.on("error", (error) => { clearTimeout(timer); resolve({ status: null, out, stdout, stderr, timedOut, launchError: error.message }); });
+    child.on("close", (status) => { clearTimeout(timer); resolve({ status, out, stdout, stderr, timedOut }); });
   });
 }
 /** Run the real binary until `ready` appears in its output (or it exits, or the deadline), then
@@ -606,7 +609,7 @@ try {
     grantActor(dir, { ...cliRow0, allowPublish: [...cliRow0.allowPublish, eventChannel({ owner: OWNER, actor: "cli" })] });
     try {
       await foregroundRootExpiry({ root, dir, space: SPACE, server: SERVER, owner: OWNER, auth,
-        env: { ...cliEnv, NODE_EXTRA_CA_CERTS: cert, DO_NOT_TRACK: "1" }, observer, childProgram: CHILD });
+        env: { ...cliEnv, NODE_EXTRA_CA_CERTS: cert }, observer, childProgram: CHILD });
     } finally { grantActor(dir, cliRow0); }
     check(foregroundExpiryCheck, true);
   } catch (error) {
@@ -890,8 +893,8 @@ try {
   // missing `--name` request proves the generic targeted resolver uses the authorized name-keyed inspect path, not
   // manager-wide ps, without creating a session or changing a managed seat.
   console.log("B1g) the shipped generic endpoint CLI rides the user bearer without widening it");
-  const cliResult = async (args: string[], timeoutMs?: number) => {
-    const result = await cotal(args, timeoutMs);
+  const cliResult = async (args: string[], timeoutMs?: number, env?: NodeJS.ProcessEnv) => {
+    const result = await cotal(args, timeoutMs, env);
     return { ...result, plain: result.out.replace(/\x1b\[[0-9;]*m/g, "") };
   };
   const described = await cliResult(["describe", "manager", "--space", SPACE]);
@@ -1041,6 +1044,45 @@ try {
   check("native narrow user history refuses a channel outside its grant without content",
     deniedHistory.status === 2 && parseHistory(deniedHistory)?.error?.code === "PERMISSION_DENIED" && parseHistory(deniedHistory)?.result === null,
     deniedHistory);
+  // `channel members` reads membership on the admin view and `channel set` writes on the
+  // channel-writer view. This sign-in holds neither. Each refusal is classified like any other, and
+  // its telemetry event names the code.
+  const sink = await openTelemetryIntake();
+  try {
+    const telemetryEnv = { ...cliEnv, DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: sink.url };
+    const refusedView = async (args: string[]) => {
+      const after = sink.received.length;
+      const result = await cliResult(args, undefined, telemetryEnv);
+      await sink.waitForCommand(after, (body) => body.command === "channel");
+      return { result, event: sink.received.slice(after).find((body) => body.event === "command" && body.command === "channel") };
+    };
+    for (const [label, args] of [
+      ["channel members without the admin view", ["channel", "members", "general", "--json", "--space", SPACE]],
+      ["channel set without the channel-writer view", ["channel", "set", "general", "--desc", "narrow", "--json", "--space", SPACE]],
+    ] as const) {
+      const { result, event } = await refusedView([...args]);
+      check(`${label} is refused PERMISSION_DENIED, not a bare exit 1`,
+        !result.timedOut && result.status === 2 && parseHistory(result)?.error?.code === "PERMISSION_DENIED", result);
+      check(`…and the telemetry event for ${label} carries that code`, event?.outcome === "refused" && event.errorCode === "PERMISSION_DENIED", event);
+      // The refusal names the owner and prints the whole re-grant line for the operator. Neither is telemetry.
+      check(`…and that event carries neither the owner nor the re-grant line`,
+        event !== undefined && !JSON.stringify(event).includes(OWNER) && !JSON.stringify(event).includes("actor grant"), event);
+    }
+  } finally {
+    sink.server.close();
+  }
+  // Without --json the refusal is the standard failure report on stderr, and stdout stays empty. The
+  // exit code is the same 2, because a command with a JSON output exits by its outcome either way.
+  for (const [label, flags] of [["--plain", ["--plain"]], ["human output", []]] as const) {
+    const result = await cliResult(["channel", "members", "general", ...flags, "--space", SPACE], undefined, { ...cliEnv, NO_COLOR: "1" });
+    const report = result.stderr.replace(/\x1b\[[0-9;]*m/g, "");
+    const lines = report.split("\n");
+    check(`channel members ${label} without the admin view exits 2 with the failure report on stderr only`,
+      !result.timedOut && result.status === 2 && result.stdout === "" &&
+      report.replace(/\s+/g, " ").includes('the exchange for actor "cli" (view "admin") was refused') &&
+      lines.some((line) => /\bCode\b/.test(line) && line.includes("PERMISSION_DENIED")) &&
+      lines.some((line) => /\bSpace\b/.test(line) && line.includes(SPACE)), result);
+  }
   } finally {
     grantActor(dir, cliRow0); // subsequent manager tests still need the original spawn grant
   }
@@ -1611,7 +1653,7 @@ try {
   // around them: the static half named a profile that ignores `--allow-subscribe`, and this half
   // named a bare `cotal actor grant`. A bare grant is not a narrow one. `runActor` fills every
   // omitted flag from `csv(values.x, dflt)` with the WIDE default (`>` read, `>` post,
-  // `spawn,run,role:default` scope), and it says so in its own comment, so an operator following this
+  // `spawn,run,tags,role:default` scope), and it says so in its own comment, so an operator following this
   // refusal to the letter in order to grant a READER would have written a row that reads and posts
   // everywhere and can spawn and start workflows. That is a worse outcome than the spawn the refusal blocked, and it
   // arrives carrying the manager's authority.
@@ -1634,11 +1676,11 @@ try {
   // A THIRD claim, and the one no cell read until now: the RATIONALE. The two cells above grade the
   // printed command and the row it writes; both stay green while the sentence explaining WHY every
   // field must be spelled out understates how wide the default is. It said `spawn` scope when
-  // `runActor` omitting `--scope` writes `spawn,run,role:default` - dropping a DELEGATION capability
+  // `runActor` omitting `--scope` writes `spawn,run,tags,role:default` - dropping a DELEGATION capability
   // from a sentence whose only job is calibration. An operator auditing a past omitted-scope grant
   // by that sentence concludes it "only got spawn" and closes a question that is open.
   check("the user-mesh remedy states the omitted-scope default in FULL, including workflow and role delegation",
-    /spawn,run,role:default/.test(remedyText) && !/`spawn` scope/.test(remedyText), remedyText);
+    /spawn,run,tags,role:default/.test(remedyText) && !/`spawn` scope/.test(remedyText), remedyText);
   const READER = "evtreader";
   grantActor(dir, {
     owner: ownerFlag ?? "",
@@ -1680,11 +1722,11 @@ try {
   const svc = loadAuthServiceInfo(dir)!;
   const freshIdpJwt = async () =>
     fetchIdpJwt(base, (await establishIdpSession({ dir: home, idpUrl: base, clientId: CLIENT_ID, onPrompt: (p) => approve(p.userCode) })).session.token);
-  const humanViewEx = async (view: string, ttlSec?: number) => {
+  const humanViewEx = async (view: string | undefined, ttlSec?: number) => {
     const res = await fetch(`${svc.url}/exchange`, {
       method: "POST",
       headers: { "content-type": "application/json", authorization: `Bearer ${svc.cap}` },
-      body: JSON.stringify({ idpToken: await freshIdpJwt(), actor: "cli", view, ...(ttlSec ? { ttlSec } : {}) }),
+      body: JSON.stringify({ idpToken: await freshIdpJwt(), actor: "cli", ...(view ? { view } : {}), ...(ttlSec ? { ttlSec } : {}) }),
     });
     return { status: res.status, body: (await res.json().catch(() => ({}))) as { token?: string; error?: string } };
   };
@@ -1793,7 +1835,9 @@ try {
   await writer.multicast("me too", { channel: "viewtest" });
   const purgeView = await humanViewEx("channel-purger");
   check("the channel-purger view mints under scope admin", purgeView.status === 200 && !!purgeView.body.token, purgeView);
-  const purged = await clearChannel({ servers: SERVER, space: SPACE, channel: "viewtest", bearer: purgeView.body.token!, sentinelCreds: sentinel });
+  const session = await humanViewEx(undefined);
+  check("the signed-in session exchange mints the bearer a purge discovers the Auth service with", session.status === 200 && !!session.body.token, session);
+  const purged = await clearChannel({ servers: SERVER, space: SPACE, channel: "viewtest", bearer: purgeView.body.token!, sentinelCreds: sentinel, labelDiscoveryBearer: session.body.token! });
   check("clearChannel purges over the purger-view bearer (standalone user-mode connect)", purged.purged >= 2, purged);
   // deployer view: spawn-gated (no admin needed — but cli has both), control rides the ep manager endpoint (owner mode).
   const depView = await humanViewEx("deployer");
@@ -2094,7 +2138,11 @@ try {
   // These combined expectations still require an actual integrated run.
   // 148 -> 151: D2's spawn and admin views also read ps.
   // Eight hosted-enrollment checks include uncommitted attempts, changed authority and refused replay.
-  const EXPECTED = endpointCliFocus ? 76 : 165;
+  // 76/165 -> 80/169: B1g's four channel view refusal cells. Measured in focus mode, inferred for the full run.
+  // 80/169 -> 82/171: their two telemetry privacy cells.
+  // 82/171 -> 84/173: the --plain and human-output reports of that refusal.
+  // 84/173 -> 84/174: the signed-in session exchange that the channel purge discovers the Auth service with.
+  const EXPECTED = endpointCliFocus ? 84 : 174;
   check(`every cell ran - ${EXPECTED} expected`, cells === EXPECTED + 1, `${cells} cells reported`);
 
   console.log(`\n${endpointCliFocus ? "USER-ENDPOINT CLI SMOKE" : "USER-SPAWN SMOKE"} ${fail === 0 ? "OK ✅" : "FAILED ❌"}  (${pass} passed, ${fail} failed)`);

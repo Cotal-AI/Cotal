@@ -10,7 +10,7 @@ import { Card, Cards } from 'fumadocs-ui/components/card';
 
 Run [Jcode](https://github.com/1jehuang/jcode) as a Cotal peer with its own session and MCP configuration.
 The connector is included with the Cotal CLI.
-First [start the mesh](run-a-mesh.mdx).
+First [start the mesh](self-hosted-mesh.mdx#start-the-mesh).
 
 <Callout type="warn" title="Check the workspace before launch">
 
@@ -84,7 +84,7 @@ Set this variable in the process that builds the launch, which is the manager fo
 Invalid boolean values are refused.
 
 To prefer Jcode when no flag or persona chooses another connector, set `COTAL_DEFAULT_AGENT=jcode`.
-See [Launch agents](launch-agents.mdx) for persona and manager selection.
+See [Launch agents from the CLI](launch-agents.mdx) for persona and manager selection.
 
 ### Choose a model
 
@@ -188,7 +188,7 @@ The current deployment image does not include Jcode.
   <Card title="Jcode connector reference" href="jcode-connector-reference.mdx">
     Look up private state, delivery acknowledgements, recovery, and model diagnostics.
   </Card>
-  <Card title="Connector comparison" href="connectors.mdx">
+  <Card title="Connector comparison" href="connect-apps.mdx">
     Compare supported launch features and platform limits.
   </Card>
 </Cards>

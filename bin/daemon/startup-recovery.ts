@@ -23,13 +23,12 @@
  *     `cotal daemon serve`, `cotal update` children, and macOS and Windows keep the receipt and the
  *     wait.
  *
- *  2. `systemctl --user start` for an installed daemon uses a 65-second call timeout derived from
- *     the unit's `TimeoutStartSec=60` plus a 5-second margin. When `systemctl --user start` fails
+ *  2. `systemctl --user start` for an installed daemon waits through verified startup progress.
+ *     Its initial silence window is the unit's `TimeoutStartSec=60` plus a 5-second margin. When start fails
  *     only because startup recovery intentionally exited after restoring the previous CLI, the
  *     caller waits up to `TimeoutStartSec` for `Restart=always` to bring up the restored daemon at
  *     that exact `previous` version, gated on before/after proof on `<home>/update-recovery.json`.
  */
-import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { closeSync, existsSync, fsyncSync, lstatSync, openSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -57,12 +56,14 @@ import { nativeRun } from "./install-native-run.js";
 import { unitReceiptFile } from "./install-receipt.js";
 import type { NativeRun } from "./install.js";
 import { processBirth, readLifetimeRecord } from "./lifetime.js";
+import { observeSystemdStart } from "./systemd-start-observer.js";
+import { workerStartupSilenceMs } from "./systemd-notify.js";
 
 /** `TimeoutStartSec` in the rendered systemd user unit, and the post-recovery readiness bound. */
 export const DAEMON_SYSTEMD_START_TIMEOUT_SEC = 60;
 /** Margin above `TimeoutStartSec` so `systemctl --user start` returns its own exit status rather than `ETIMEDOUT`. */
 export const DAEMON_SYSTEMD_START_CALL_MARGIN_SEC = 5;
-/** Call timeout passed to `systemctl --user start` for the daemon unit. */
+/** Initial observation window before any Linux startup progress is visible. */
 export const DAEMON_SYSTEMD_START_TIMEOUT_MS =
   (DAEMON_SYSTEMD_START_TIMEOUT_SEC + DAEMON_SYSTEMD_START_CALL_MARGIN_SEC) * 1000;
 /** Maximum wait for `Restart=always` to bring up the restored daemon after proven startup recovery. */
@@ -663,7 +664,7 @@ function unconfirmedStartFailure(style: SystemdStartRefusalStyle, unit: string, 
     return new CommandFailure(
       "unknown",
       "OPERATION_UNKNOWN",
-      "the native start request did not confirm completion; it was not retried",
+      `the native start request did not confirm completion${detail ? ` (${detail})` : ""}; it was not retried`,
       { target: { unit, operation: "start" } },
     );
   }
@@ -675,28 +676,12 @@ function unconfirmedStartFailure(style: SystemdStartRefusalStyle, unit: string, 
   );
 }
 
-function invokeControlStart(unit: string, env: NodeJS.ProcessEnv, timeoutMs: number): { status: number | null; detail: string; failed: boolean } {
-  const result = spawnSync("systemctl", ["--user", "--no-ask-password", "--no-pager", "start", unit], {
-    env,
-    encoding: "utf8",
-    timeout: timeoutMs,
-    maxBuffer: 32 * 1024,
-    windowsHide: true,
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  if (result.error || result.signal || result.status !== 0) {
-    return { status: result.status, detail: "", failed: true };
-  }
-  return { status: 0, detail: "", failed: false };
-}
-
 /**
- * Run `systemctl --user start <unit>` with the derived 65s call timeout.
+ * Submit one native start and observe progress to completion.
  *
  * - `refusalStyle === "unit-control"` (default for `startInstalled` and `startEnabledInstalled`)
- *   preserves `submitSystemdUnitControl("start", unit)`'s exact `OPERATION_UNKNOWN` message,
- *   `target: { unit, operation: "start" }`, and exit code `3` on every failure, including timeouts
- *   and signals.
+ *   preserves `OPERATION_UNKNOWN`, `target: { unit, operation: "start" }`, and exit code `3`
+ *   when systemctl cannot confirm completion.
  * - `refusalStyle === "daemon-restart"` (`restartInstalled`) preserves `nativeRun`'s
  *   `DEPENDENCY_UNAVAILABLE` timeout/signal refusal and `restartInstalled`'s `OPERATION_UNKNOWN`
  *   non-zero status refusal.
@@ -704,7 +689,7 @@ function invokeControlStart(unit: string, env: NodeJS.ProcessEnv, timeoutMs: num
  * When pre-start restorable proof holds, both `.update-closure.lock` (if held via
  * `claimSuspendableDaemonClosure`) and `service-repair.lock` (if passed via `suspendServiceLock`)
  * are suspended across `systemctl --user start` AND the post-start recovery wait so neither lock is
- * held across the up-to-60s wait. On proven recovery, returns `{ recoveredVersion: previous }`.
+ * held across the wait. On proven recovery, returns `{ recoveredVersion: previous }`.
  */
 export async function startSystemdDaemonUnit(
   paths: DaemonPaths,
@@ -714,6 +699,7 @@ export async function startSystemdDaemonUnit(
     readonly homeDir?: string;
     readonly lookupOwner?: (pid: number) => string | undefined;
     readonly suspendServiceLock?: <T>(fn: () => Promise<T>, remainingBudgetMs?: () => number) => Promise<T>;
+    readonly onStartupProgress?: () => void;
   } = {},
 ): Promise<{ readonly recoveredVersion?: string }> {
   const style = deps.refusalStyle ?? "unit-control";
@@ -727,21 +713,24 @@ export async function startSystemdDaemonUnit(
   });
 
   const waitMs = deps.waitMs ?? DAEMON_SYSTEMD_RECOVERY_WAIT_MS;
-  const budgetDeadline = Date.now() + DAEMON_SYSTEMD_START_TIMEOUT_MS + waitMs;
+  let budgetDeadline = Date.now() + DAEMON_SYSTEMD_START_TIMEOUT_MS + waitMs;
   const remainingBudgetMs = () => Math.max(0, budgetDeadline - Date.now());
 
   const runStartAndWait = async (): Promise<{ readonly recoveredVersion?: string }> => {
     let startFailed = false;
     let startDetail = "";
-    if (style === "unit-control" && !deps.run) {
-      const outcome = invokeControlStart(unit, env, DAEMON_SYSTEMD_START_TIMEOUT_MS);
+    if (!deps.run) {
+      const outcome = await observeSystemdStart(unit, env, DAEMON_SYSTEMD_START_TIMEOUT_MS, workerStartupSilenceMs, ms => {
+        budgetDeadline += ms;
+        deps.onStartupProgress?.();
+      });
       startFailed = outcome.failed;
       startDetail = outcome.detail;
     } else if (style === "unit-control") {
       try {
         const outcome = deps.run!("systemctl", ["--user", "--no-ask-password", "--no-pager", "start", unit], env, DAEMON_SYSTEMD_START_TIMEOUT_MS);
         startFailed = outcome.status !== 0;
-        startDetail = outcome.detail;
+        startDetail = "";
       } catch {
         throw unconfirmedStartFailure("unit-control", unit);
       }

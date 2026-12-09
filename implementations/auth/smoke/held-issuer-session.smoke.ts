@@ -241,10 +241,17 @@ async function storeKeys(acct: HostedAuthAccount): Promise<{ evidence: Set<strin
   return { evidence: new Set([...await keys(issuedBucket(acct.space))].filter((k) => k.startsWith("v1."))), accepted: await keys(acceptedBucket(acct.space)) };
 }
 
+const AUTH_REFUSAL = /Authorization Violation|Authentication/i;
+/** After a close nothing answers a connect, so it ends on the broker's refusal or on the client's own
+ *  connect timeout, a nats `TimeoutError` with the message "timeout". Any other error is not accepted. */
+const NOT_ADMITTED = (e: unknown): boolean =>
+  e instanceof Error && (AUTH_REFUSAL.test(e.message) || (e.name === "TimeoutError" && e.message === "timeout"));
+
 /** `n` concurrent connects. `cut` runs once, on the first evidence row the burst writes, so it lands
  *  while the burst's issuances are between their writes. Counts the connects admitted with their
  *  accepted row, denied with or without one, and admitted without one, and the evidence and
- *  accepted rows the burst added. */
+ *  accepted rows the burst added. `other` counts the connects that failed without the broker's auth
+ *  refusal, a client timeout or a transport error. */
 async function burst(ctx: Ctx, n: number, cut: () => Promise<unknown>) {
   const all = await tokens(ctx, n);
   const before = await storeKeys(ctx.acct);
@@ -256,9 +263,9 @@ async function burst(ctx: Ctx, n: number, cut: () => Promise<unknown>) {
     const nonce = mintLifecycleUid();
     try {
       await (await dial(ctx, token, nonce)).close();
-      return { nonce, admitted: true };
-    } catch {
-      return { nonce, admitted: false };
+      return { nonce, admitted: true, authRefusal: false };
+    } catch (e) {
+      return { nonce, admitted: false, authRefusal: AUTH_REFUSAL.test((e as Error).message) };
     }
   }));
   sub.unsubscribe();
@@ -266,7 +273,7 @@ async function burst(ctx: Ctx, n: number, cut: () => Promise<unknown>) {
   const rows = await Promise.all(results.map((r) => hasAcceptedRow(ctx.acct, r.nonce)));
   const after = await storeKeys(ctx.acct);
   const counts = {
-    cut: cutting !== undefined, admitted: 0, deniedAfterWrite: 0, deniedBeforeWrite: 0, admittedWithoutRow: 0,
+    cut: cutting !== undefined, admitted: 0, deniedAfterWrite: 0, deniedBeforeWrite: 0, admittedWithoutRow: 0, other: 0,
     staged: [...after.evidence].filter((k) => !before.evidence.has(k)).length,
     accepted: [...after.accepted].filter((k) => !before.accepted.has(k)).length,
   };
@@ -274,6 +281,7 @@ async function burst(ctx: Ctx, n: number, cut: () => Promise<unknown>) {
     if (r.admitted) { if (rows[i]) counts.admitted++; else counts.admittedWithoutRow++; }
     else if (rows[i]) counts.deniedAfterWrite++;
     else counts.deniedBeforeWrite++;
+    if (!r.admitted && !r.authRefusal) counts.other++;
   });
   return counts;
 }
@@ -379,14 +387,25 @@ try {
   console.log(`  fence mid-burst: ${JSON.stringify(fence)}`);
 
   // ---- 5b. a shutdown mid-burst ----
+  // A close answers the connects its callout already accepted before it releases the plane
+  // (docs/embedding-daemons.mdx), so a burst can finish whole and the close need not catch one
+  // mid-issuance. What it promises is checked below.
+  const lateTokenB = await exchange(b);
   const shutdown = await burst(b, 48, () => b.service.close());
   ok(await until(async () => (await named(b.acct, b.issuerName)).conns.length === 0), "B's close closed its issuer connection");
   ok((await named(b.acct, b.issuerName, "closed")).conns.every((c) => c.reason === "Client Closed"), "B drained its issuer connection on close; the broker expired none");
   ok(clean(shutdown, 48), "the close admitted no connect without its accepted row and wrote nothing twice", shutdown);
-  ok(shutdown.staged > shutdown.accepted || shutdown.deniedAfterWrite > 0, "the close landed while issuances were in flight: one staged and was stopped, or finished and was refused", shutdown);
   const closedCounts = await storeCounts(b.acct);
   await wait(1500);
   ok(await storeCounts(b.acct) === closedCounts, "nothing reached B's issued or accepted store after its close", closedCounts);
+  ok(shutdown.other === 0,
+    "every connect the burst dialed ended admitted with its accepted row or with the broker's auth refusal, none on a client timeout or a transport error", shutdown);
+  const lateNonce = mintLifecycleUid();
+  await assert.rejects(dial(b, lateTokenB, lateNonce), NOT_ADMITTED);
+  count++;
+  const lateRow = await hasAcceptedRow(b.acct, lateNonce);
+  const afterLate = await storeCounts(b.acct);
+  ok(!lateRow && afterLate === closedCounts, "a connect attempted after the close resolved is not admitted and adds no row", { lateRow, afterLate, closedCounts });
   console.log(`  shutdown mid-burst: ${JSON.stringify(shutdown)}`);
 
   console.log(`held issuer session: ${count} assertions passed`);

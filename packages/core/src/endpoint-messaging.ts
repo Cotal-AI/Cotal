@@ -9,7 +9,7 @@ import { headers, PermissionViolationError, TimeoutError } from "@nats-io/transp
 import { JetStreamApiCodes } from "@nats-io/jetstream";
 import { eventPayloadSubject, eventPayloadStream } from "./event-payloads.js";
 import { assertIdToken } from "./endpoint-subjects.js";
-import { isCasLoss } from "./endpoint-records.js";
+import { casLossSubjectTip, isCasLoss } from "./endpoint-records.js";
 import { isJetStreamMissing } from "./jetstream-missing.js";
 import {
   anycastSubject,
@@ -25,6 +25,8 @@ import {
   unicastSubject,
 } from "./subjects.js";
 import type { CotalMessage, EndpointRef, HistoryMessage, Part } from "./types.js";
+
+const DM_PUBLISH_TIMEOUT_MS = 5_000;
 
 /** The options of a multicast: the concrete channel (default: the first concrete one joined), parts,
  *  thread and context links, and mentions. */
@@ -313,9 +315,9 @@ export class EndpointMessaging {
         { msgID: opts.id, expect: { lastSubjectSequence: opts.expectedLastSubjectSeq } });
       return { ack: { seq: ack.seq, duplicate: ack.duplicate === true } };
     } catch (error) {
-      if (!retry || !isCasLoss(error) || !(error instanceof Error)) throw error;
-      const tip = Number(/^wrong last sequence: (\d+)$/.exec(error.message)?.[1]);
-      if (!Number.isSafeInteger(tip) || tip <= opts.expectedLastSubjectSeq) throw error;
+      if (!retry) throw error;
+      const tip = casLossSubjectTip(error);
+      if (tip === undefined || tip <= opts.expectedLastSubjectSeq) throw error;
       const rows = await this.parts.history.streamHistory(eventPayloadStream(this.identity.space), [subject], 1,
         undefined, AbortSignal.timeout(5000)).catch(() => []);
       const row = rows.at(-1);
@@ -374,7 +376,8 @@ export class EndpointMessaging {
     text: string,
     opts?: { parts?: Part[]; replyTo?: string; contextId?: string; addressFence?: { lifecycleUid: string; sequence: number } },
   ): Promise<{ msg: CotalMessage; ack: { seq: number; duplicate: boolean } }> {
-    if (!this.conn.js) throw new Error(this.notLiveMsg());
+    const js = this.conn.js;
+    if (!js) throw new Error(this.notLiveMsg());
     const msg: CotalMessage = {
       id: randomUUID(),
       ts: Date.now(),
@@ -398,17 +401,26 @@ export class EndpointMessaging {
       throw new Error("offline DM requires a positive address revision; nothing sent");
     const expect = fence ? { streamName: dmStream(this.identity.space), lastSubjectSequence: fence.sequence,
       lastSubjectSequenceSubject: dmAddressFenceSubject(this.identity.space, recip.owner, recip.actor, fence.lifecycleUid) } : undefined;
+    const payload = JSON.stringify(msg);
+    const publish = (timeout: number) => js.publish(subject, payload, { msgID: msg.id, ...(expect ? { expect } : {}), timeout });
+    const deadline = performance.now() + DM_PUBLISH_TIMEOUT_MS;
     try {
-      const ack = await this.conn.js.publish(subject, JSON.stringify(msg), { msgID: msg.id, ...(expect ? { expect } : {}) });
+      const ack = await publish(DM_PUBLISH_TIMEOUT_MS / 2);
       return { msg, ack: { seq: ack.seq, duplicate: ack.duplicate === true } };
     } catch (error) {
       if (fence && isCasLoss(error)) throw new Error("the offline recipient address changed or expired; the message was not stored", { cause: error });
-      if (error instanceof TimeoutError)
-        throw new Error(
-          `${error.message} publishing to ${JSON.stringify(subject)}. The send outcome is unknown: the broker may have stored the message. Check before resending.`,
-          { cause: error },
-        );
-      throw error;
+      if (!(error instanceof TimeoutError)) throw error;
+      const remaining = Math.floor(deadline - performance.now());
+      if (remaining > 0) {
+        try {
+          const ack = await publish(remaining);
+          return { msg, ack: { seq: ack.seq, duplicate: ack.duplicate === true } };
+        } catch (retryError) {
+          // A refusal of the retry cannot prove that the original attempt failed to store.
+          throw unconfirmedDm(subject, msg.id, new AggregateError([error, retryError], "DM publish and retry were not acknowledged"));
+        }
+      }
+      throw unconfirmedDm(subject, msg.id, error);
     }
   }
 
@@ -469,6 +481,13 @@ export class EndpointMessaging {
       throw error;
     }
   }
+}
+
+function unconfirmedDm(subject: string, id: string, cause: unknown): Error {
+  return new Error(
+    `Delivery is not confirmed: no storage acknowledgement was received for ${JSON.stringify(subject)}. If the broker stored the message, it remains subject to DM retention and can still be delivered. Check before resending.\nmessage_id: ${id}`,
+    { cause },
+  );
 }
 
 /** A `data` part value the wire can carry faithfully: a JSON value at EVERY depth (SPEC §5's

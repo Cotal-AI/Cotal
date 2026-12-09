@@ -1,3 +1,4 @@
+import "@cotal-ai/smoke-kit";
 import "./_session-build-freshness.js";
 import * as core from "../../../packages/core/dist/index.js";
 import * as auth from "../../auth/dist/index.js";

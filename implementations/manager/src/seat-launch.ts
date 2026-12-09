@@ -1,3 +1,4 @@
+import type { ExecutionConnector } from "./execution-connector.js";
 import { accessSync, constants, existsSync, lstatSync, realpathSync, statSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { isAbsolute, join, sep } from "node:path";
@@ -11,7 +12,7 @@ import { MANAGER_ENDPOINT } from "./manager-service-contract.js";
 import type { Manager } from "./manager.js";
 import type { ManagerParts } from "./manager-parts.js";
 import type { RunHosting } from "./run-hosting.js";
-import type { Runtime } from "./runtime/index.js";
+import type { ExecutionRuntime } from "./runtime/index.js";
 import { SeatStart } from "./seat-start.js";
 import type { ManagedAgent, SpawnHooks, StartAgentOpts } from "./seat-types.js";
 import { onceTurnNote, turnHoldToken } from "./turn-relay.js";
@@ -169,7 +170,7 @@ export interface SeatLaunchDeps {
   ep: () => CotalEndpoint;
   agentFor: (name: string) => ManagedAgent | undefined;
   runHosting: () => RunHosting | undefined;
-  requiredRuntime: () => Runtime;
+  requiredRuntime: () => ExecutionRuntime;
   meshMode: () => "open" | "static" | "user";
   executionRefusal: () => string;
   nameError: (name: string) => string | undefined;
@@ -394,7 +395,7 @@ export class SeatLaunch {
 
   /** The refusal for a `once` spawn this manager cannot run as one task: every check is made before
    *  anything is allocated, so a refused spawn leaves nothing behind. */
-  onceRefusal(connector: Connector, runtime: Runtime, launch: Pick<StartAgentOpts, "once" | "supervise" | "launchOptions" | "prompt" | "autoName">, spawner: string | undefined, hooks: SpawnHooks | undefined): string | undefined {
+  async onceRefusal(connector: ExecutionConnector, runtime: ExecutionRuntime, launch: Pick<StartAgentOpts, "once" | "supervise" | "launchOptions" | "prompt" | "autoName">, spawner: string | undefined, hooks: SpawnHooks | undefined): Promise<string | undefined> {
     if (!hooks?.onOnce) return "once: a once task rides the spawn action, which this launch door is not";
     if (launch.prompt === undefined || launch.prompt.trim() === "") return "once: needs a prompt, which is the task";
     if (launch.supervise !== undefined) return "once: a once seat is never restarted, so it cannot carry supervise";
@@ -405,7 +406,7 @@ export class SeatLaunch {
     if (connector.onceNeedsConfirmed !== undefined && !runtime.reportsStartupOutcome)
       return `once: runtime "${runtime.kind}" does not report how a seat's startup ended, which a once seat on the ${connector.name} connector needs`;
     if (runtime.spawnDelegated) return `once: runtime "${runtime.kind}" starts seats outside this host, where this manager cannot prove the seat's exit`;
-    const operator = connector.waitsForOperator?.(launch.launchOptions);
+    const operator = await connector.waitsForOperator?.(launch.launchOptions);
     if (operator !== undefined) return `once: these launch options make the seat wait at ${operator} before it starts, so nothing could take its task`;
     // The task's relay record, measured with the widest deadline it could carry.
     const { note, payload } = onceTurnNote({
@@ -724,8 +725,8 @@ export class SeatLaunch {
    *  `resume` that names an `ncs1_` handle is refused unless it resolves. A resolved handle is written
    *  back to `opts.resume` as the session id it stands for. The host fields carry its validated
    *  source to the connector. A plain `resume` passes through unchanged. */
-  async sessionChoice(connector: Connector, runtime: Runtime, opts: Pick<StartAgentOpts, "resume" | "resumeClaim" | "served">, launchOptions: Record<string, unknown> | undefined, cwd: string, harness: Pick<LaunchOpts, "resolvedBinaries" | "envAllow" | "resumeSource">, caller: EpCaller | undefined): Promise<string | undefined> {
-    const modeRefused = seatModeRefusal(connector, runtime, launchOptions, harness.resolvedBinaries);
+  async sessionChoice(connector: ExecutionConnector, runtime: ExecutionRuntime, opts: Pick<StartAgentOpts, "resume" | "resumeClaim" | "served">, launchOptions: Record<string, unknown> | undefined, cwd: string, harness: Pick<LaunchOpts, "resolvedBinaries" | "envAllow" | "resumeSource">, caller: EpCaller | undefined): Promise<string | undefined> {
+    const modeRefused = await seatModeRefusal(connector, runtime, launchOptions, harness.resolvedBinaries);
     if (modeRefused) return modeRefused;
     if (!isSessionHandle(opts.resume)) return undefined;
     if (opts.resumeClaim !== undefined) return "resume: a saved-session handle names a session on this host, so it carries no resumeClaim";

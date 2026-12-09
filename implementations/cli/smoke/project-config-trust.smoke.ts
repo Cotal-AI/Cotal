@@ -324,6 +324,7 @@ try {
       assertSmokeSandboxDown(guard, args, options);
       const child = spawnProcess(process.execPath, [cliEntry, ...args], { ...options, stdio: "ignore" });
       const status = await new Promise<number | null>((resolve, reject) => child.once("error", reject).once("close", resolve));
+      await intake.waitForCommand();
       const events = intake.received.filter(row => row.event === "command"), [event] = events;
       check("the partial legacy preview reports that no stop was attempted and keeps its records local",
         status === 4 && noEffects() && events.length === 1 && event?.command === "down" && event.exitCode === 4 && event.errorCode === "OPERATION_PARTIAL" &&

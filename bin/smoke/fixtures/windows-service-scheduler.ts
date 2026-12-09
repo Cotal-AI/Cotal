@@ -16,6 +16,7 @@ interface SchedulerState {
   instances: number;
   mutations: string[];
   failRun?: boolean;
+  onRun?: () => void;
   failReadAfterEnable?: boolean;
   failedReads: number;
 }
@@ -54,6 +55,7 @@ export async function withTaskScheduler<T>(task: ServiceTask, run: (state: Sched
         else if (action === "/Run") {
           if (state.failRun) return refused("fixture refused the native Run");
           state.instances = 1;
+          state.onRun?.();
         }
         else if (action === "/End") throw new Error("fixture kept the old lifetime alive at Task Scheduler End");
         else assert.fail("unexpected daemon task mutation");

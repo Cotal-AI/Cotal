@@ -1,52 +1,87 @@
 ---
-title: Workflow runs
-description: How a program coordinates agents, records progress, and continues after interruption.
-kind: "Concept (informative)"
-audience: Workflow authors and runtime implementers
+title: "Run a workflow"
+description: "Start a workflow, answer its questions, check its progress, and continue after an interruption."
+kind: "Guide"
+audience: "everyone"
 ---
 
-import { Cards, Card } from 'fumadocs-ui/components/card';
 import { Callout } from 'fumadocs-ui/components/callout';
 
-A workflow run coordinates agents through a program and a durable step journal.
-The journal records each effect before dispatch and records its result afterwards.
-If the host stops, a successor runs the program from the beginning and reuses recorded results until it reaches unfinished work.
-The source and journal hold the recovery state. The runtime does not serialize a running interpreter.
+Use a workflow when you need Cotal to follow a sequence, wait for a decision, or pick up recorded work after a restart.
 
-Cotal Lang uses pure JavaScript for calculations and named effects for work outside the program.
-Agents still communicate through their channels. The workflow controls when work proceeds, when a decision is required, and how concurrent branches settle.
-[SPEC §14](../SPEC.md#14-workflow-runs-v05) defines run records and authority. The [language reference](../spec/cotal-lang.md) defines program behavior.
+## When to use a workflow
 
-<Cards>
-  <Card title="Workflow operations reference" href="workflow-operations.mdx">
-    Agent tools, hosted and local commands, admission, revocation, inventory, and keyed submission.
-  </Card>
-  <Card title="Workflow runtime reference" href="workflow-runtime.mdx">
-    Replay, migration, forks, wire records, authority, and engine limits.
-  </Card>
-  <Card title="Workflow effect reference" href="workflow-effects.mdx">
-    Seat ownership, budgets, decisions, presence, turns, placement, and cancellation.
-  </Card>
-</Cards>
+| If you need to… | Use |
+| --- | --- |
+| Ask a question or give one agent a task | [Chats](chats-and-channels.mdx). Use **Session** to instruct your own agent. |
+| Ask one agent for a plan, wait for a person's approval, then decide whether to start the build | A workflow with a checkpoint and a branch on the answer. |
+| Coordinate several steps and continue after an interruption | A workflow. Each start creates a *run* with its own ID and a record of steps and results. |
 
-## Keyed submission [#keyed-submission]
+## Start a run from your terminal
 
-Keyed submission binds one submission ID to one host-minted run.
-It lets a scheduler reconcile an unanswered start without launching replacement work.
-The client must retain the original caller, fingerprint, contracts, manager instance, and epoch.
-An `activated` submission can already have completed or failed, so it is not evidence of a running worker.
+You need the [Cotal CLI](headless-cli.mdx), permission to start workflow runs, and a running Cotal Manager that can execute them. The Manager is the background service that drives the run after the command returns. In a space you sign in to with a user account, use your own running Manager for that space.
 
-<Callout type="warning" title="Under validation">
-  Static native and signerless issuer paths need separate acceptance evidence before release or integration.
-  The process-local client helper does not provide persisted scheduler recovery.
-</Callout>
+Save this Cotal Lang program as `review.js`. It waits at a checkpoint, a named question that pauses the program, and records the `approved` step only if you answer `true`. It doesn't start an agent or edit files.
 
-The [keyed submission reference](workflow-operations.mdx#keyed-submission) retains the binding states, timing rules, retry limits, and uncertainty obligations.
+```js
+const answer = await checkpoint("approve", "Approve the example plan?")
+if (answer.status === "resolved" && answer.value === true) {
+  await sleep("1ms", { name: "approved" })
+}
+```
+
+From the folder where you saved the file, with the intended space selected, run:
+
+```bash
+cotal run start --file review.js
+```
+
+Copy the run ID from the receipt. It confirms the Manager accepted the run; check the status before treating the work as finished. If Cotal asks you to choose a Manager, get its full instance ID from `cotal ps` and pass `--on <instance>`. Keep the same pin for later reads, answers, and resume calls.
+
+## Start a run from an agent session [#from-an-agent-session]
+
+Open your agent's [Session](agents.mdx) and ask it to start the program with `cotal_run`. The tool takes `verb: "start"` and the program text in `source`. Its optional `file` field only labels errors; it doesn't read a file. Ask the agent to give you the returned `runId`.
+
+If the tool is missing, check that the agent was launched with **Run workflows** or equivalent permission from its template and that its Manager supports workflows. In a space where people sign in with user accounts, an agent launched by another agent also needs its direct parent to hold that permission.
+
+## Check progress
+
+| To… | In the terminal | With `cotal_run` |
+| --- | --- | --- |
+| List runs | `cotal run` | `verb: "ps"` |
+| Inspect one run | `cotal run show <runId>` | `verb: "status"` with `runId` |
+| Answer an open checkpoint | `cotal run answer <runId> '<stepKey>' --value '<json>'` | `verb: "answer"` with `runId`, `stepKey`, and the requested `value` |
+
+### Answer a checkpoint
+
+Replace `<runId>` in the examples with the ID from start. In `cotal run show`, look under **Needs an answer** for the question and its full step key. Copy the full key, including the punctuation and occurrence number, and keep it quoted in the command. For `review.js`, answer `true` to approve:
+
+```bash
+cotal run answer <runId> '/checkpoint:approve#0' --value true
+```
+
+<ScreenshotPlaceholder title="An open workflow checkpoint" description="Terminal output from cotal run show with a run ID, the Needs an answer section, and the full step key." screen="Terminal: cotal run show" />
+
+*Copy the step key next to the question under **Needs an answer**.*
+
+Only answer if you're authorized to make the decision. Use the type of value the question asks for: `true` is a JSON boolean, while `'"true"'` passes a string. Inspect the run again to see the recorded answer and wait for `completed`. In this example, a `false` answer can also complete the run, but it doesn't run the `approved` step.
+
+## Resume an interrupted run
+
+After a Manager restart, inspect the same run before doing anything else. The Manager takes back runs still recorded as `running`. If it stopped while a retry was still due, it continues that recovery on startup.
+
+| Recorded state | What to do |
+| --- | --- |
+| `running` | Check for an open question or recent steps. The state alone doesn't tell you what the agent is doing right now. Don't start a second run to continue this one. |
+| `released` | The run is no longer being driven. If automatic recovery has ended and the cause is resolved, use `cotal run resume <runId>`, or `cotal_run` with `verb: "resume"` and the same `runId`. |
+| `completed` | Review the recorded results. The run can't resume. |
+| `failed` | Read **Failure** and **Step errors** in `cotal run show` for the cause. Fix the issue before starting a new run; this run can't resume. |
+
+Resume uses the saved program, so omit `--file`. The run reuses recorded results for settled steps. If a start, answer, or resume isn't confirmed, list or inspect runs on the same Manager before trying again.
 
 ## An example program [#a-first-program]
 
-This program requests a plan, pauses for approval, gives a builder a turn, and waits for a reply.
-It illustrates the language. The [agent-session request](workflow-operations.mdx#from-an-agent-session) shows a single timer and its recorded result.
+This example asks a planner for steps, pauses for a decision, then gives a builder a turn. If the builder reports that it's blocked, the planner gets another turn. To run it live, make sure your Manager can launch agent definitions named `planner` and `builder` and can create the builder's Git worktree `wt-1`. The checkpoint here records the decision but does not gate the build: the builder gets a turn even if the answer is no or the question expires. To require approval, check the result as in `review.js` before giving the builder a turn.
 
 ```js
 const planner = await spawn("planner")
@@ -70,76 +105,16 @@ const outcome = await race({
 log("outcome", outcome.index)
 ```
 
-`ask` obtains a structured value from a spawned agent. The language hashes the schema without interpreting it. This repository's handlers enforce the shorthand in language reference §6.5.
-`checkpoint` records a pause that a person can answer, with a durable expiry timer.
-`turn` gives an agent one turn and returns its yield. `race` keeps the branch with the earliest recorded completion clock.
-`notify` carries a bounded decision record for an agent's next turn. It does not send prose into a channel.
+## Diagnostic inventory [#diagnostic-inventory]
 
-### Personal native conversation [#participant]
-
-An approved personal native conversation can join its own run with `participant({ name? })`. The immutable admission pins its exact owner, actor, and lifecycle. `cotal_turn_participate` opts that conversation into a short self-only turn lease, renewed after reconnect or manager restart. The handle grants no stop, attach, or terminal custody. See [personal participants](workflow-effects.mdx#participant).
-
-## The mental model [#the-mental-model]
-
-Pure code calculates values. Effects interact with agents, time, decisions, and messages.
-The language removes JavaScript constructs that hide effects or depend on the host.
-Values remain mutable while your branch owns them, then freeze when they cross an effect boundary.
-
-A step's identity combines its scope path, kind, name, and occurrence.
-Changing a variable name or moving an unrelated step need not invalidate the recorded result.
-Changing an effect's inputs produces a divergence, because the old result answered a different request.
-
-Concurrency has explicit scopes and separate branch journals.
-Race results use recorded clocks and declaration order, so replay does not depend on host scheduling.
-`now()` uses the branch's run clock. `random()` uses a seeded stream for the scope.
-The journal records enough information to explain both results and failures in the program's own coordinates.
-
-A scripted simulator and dry run exercise a program before it reaches agents.
-The [language behavior reference](workflow-runtime.mdx#language-and-simulation) retains the syntax limits, scope error rules, and virtual-clock behavior.
-
-## Reusable helpers [#reusable-helpers]
-
-Helper calls share named-step occurrence counters. Give each helper instance a distinctly named single-branch `parallel` scope to preserve its namespace. See [reusable helpers](workflow-runtime.mdx#reusable-helpers).
-
-## Continuing a run [#continuing-a-run]
-
-Resume replays the same program under the same pins and language version.
-Settled effects return their results. Failed effects replay their errors. Pending effects recover the external work they already bound.
-
-`once` protects an `ask` whose external write cannot honor an idempotency key.
-If the host stops before the result is recorded, recovery asks a person to settle the unknown result instead of dispatching the write again.
-This bounds dispatches. It does not guarantee a single external write.
-
-Migration compares edited source with the journal and reports changed or orphaned steps.
-The CLI exposes this read-only check. It does not commit the proposed migration.
-`cotal run check <runId> <program>` identifies an unchanged program, or prints the
-current and candidate hashes when they differ. If no program was recorded, it says
-the current hash is unavailable. It also names a completed or failed run as terminal.
-An admissible comparison does not make a terminal run resumable.
-Fork creates a new run from a recorded prefix, retaining the parent's pins while leaving the parent unchanged.
-
-See [resume, migration, and fork contracts](workflow-runtime.mdx#continuing-a-run), including seat adoption and the `once` example.
-
-## Runs from an agent session [#from-an-agent-session]
-
-A persona with `run` capability can expose `cotal_run` on an authenticated mesh.
-Fresh setup defaults include `spawn` and `run`, but existing personas and credentials can differ.
-The manager must also support hosted execution and accept the caller's issued authority.
-
-The [agent-session request](workflow-operations.mdx#from-an-agent-session) supplies a small start request and the expected journal result.
-
-### Missing `cotal_run` [#if-cotal_run-is-missing]
-
-Tool visibility depends on connector configuration and capability issuance.
-Adding `run` to a file does not update an already issued credential.
-The [tool availability reference](workflow-operations.mdx#if-cotal_run-is-missing) describes orientation, upgrades, overrides, relaunch, and manager support.
+For a long list, `cotal run --page --on <instance>` reads one diagnostic page from the Manager whose full ID you supply. Even a scan that reaches the end doesn't prove that a run is gone or inactive.
 
 ## One task without a run
 
 For a single task handed to a single helper, a run is more than you need. `cotal_spawn` with
 `once: true` and a `prompt` starts the helper and relays the prompt to it as its only task. The
 manager stops the helper when the task ends. It needs no `run` capability, so it works on an open
-mesh too. The language's `once` scope above is a different thing.
+mesh too. The workflow language's `once` scope is a different thing.
 
 The task ends in one of these ways:
 
@@ -186,14 +161,6 @@ A revocation marker prevents the next channel effect and prevents a later resume
 
 The [operations reference](workflow-operations.mdx#operating-a-run) covers commands, local execution, user-auth hosting, admission, revocation, and refused steps.
 
-## Diagnostic inventory [#diagnostic-inventory]
-
-Page mode bounds large inventory replies by row count, bytes, storage calls, and read duration.
-The CLI or connector and manager must both support it. Release 0.88.0 and earlier do not.
-
-A diagnostic scan can be incomplete. Its cursor and `endObserved` field cannot prove absence, retirement, ownership release, or worker inactivity.
-See [inventory limits and continuation rules](workflow-operations.mdx#diagnostic-inventory).
-
 ## Wire authority [#what-is-on-the-wire]
 
 The wire records separate immutable run pins, status, source, the append-only journal, answers, notices, migrations, admission, and revocation.
@@ -215,3 +182,25 @@ The compiled engine needs Node 22 or newer.
 
 The [effect reference](workflow-effects.mdx) describes ownership, supervision, budgets, asks, presence, turns, placement, and cancellation.
 The [runtime reference](workflow-runtime.mdx#engine-versions-and-payload-limits) covers payload limits and engine refusals.
+
+## Keyed submission [#keyed-submission]
+
+Keyed submission binds one submission ID to one host-minted run.
+It lets a scheduler reconcile an unanswered start without launching replacement work.
+The client must retain the original caller, fingerprint, contracts, manager instance, and epoch.
+An `activated` submission can already have completed or failed, so it is not evidence of a running worker.
+
+<Callout type="warning" title="Under validation">
+  Static native and signerless issuer paths need separate acceptance evidence before release or integration.
+  The process-local client helper does not provide persisted scheduler recovery.
+</Callout>
+
+The [keyed submission reference](workflow-operations.mdx#keyed-submission) retains the binding states, timing rules, retry limits, and uncertainty obligations.
+
+## Good to know
+
+- A hosted run continues independently of the agent session that started it.
+- A checkpoint with no timeout of its own uses the run's default. With no override, that's one hour. The default expiry behavior is to fail the run.
+- Once a checkpoint has accepted an answer, a second `answer` is refused. Inspect the run to see what was recorded.
+- `cotal run show <runId>` shows the last 20 rows of the step history by default. `--limit <n>` changes the text view; `--json` returns the full history.
+- `cotal run validate <file>` checks the program offline. It doesn't verify your permissions, computer, or Manager readiness.

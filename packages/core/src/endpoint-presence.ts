@@ -4,10 +4,11 @@ import type { EndpointIdentity } from "./endpoint-identity.js";
 import type { EndpointParts } from "./endpoint-parts.js";
 import type { ConsumerInfo } from "@nats-io/jetstream";
 import type { KV, KvEntry } from "@nats-io/kv";
-import { TimeoutError } from "@nats-io/transport-node";
+import { RequestError, TimeoutError } from "@nats-io/transport-node";
 import type { Presence, PresenceAgentEndpoint, PresenceStatus, PresenceCondition, AttentionMode, ChannelMode } from "./types.js";
 import { processRuntime } from "./process-runtime.js";
 import { lastKvEntries } from "./kv-scan.js";
+import { isStreamNotFound } from "./jetstream-missing.js";
 import { TTL_RECONCILE_CANARY_KEY } from "./streams.js";
 import { presenceBucket, isPresenceRow, assertPresenceRow, unknownPresenceStatus } from "./subjects.js";
 import { validSleepAt } from "./presence-text.js";
@@ -66,6 +67,8 @@ export class EndpointPresence {
 
   /** Consecutive latest-evidence refusals on the current connection epoch. A success resets it. */
   private presenceWriteFailures = 0;
+  private presenceRecoveryAfter?: number;
+  private presenceRecovery?: { epoch: number; work: Promise<boolean> };
 
   /** One named non-transient warning per failed run. A success re-arms it. */
   private presenceWriteEscalated = false;
@@ -166,6 +169,9 @@ export class EndpointPresence {
   private emit(event: string, value: unknown) { return this.deps.emit(event, value); }
   private emitRecoverable(error: Error) { this.deps.recoverable(error); }
 
+  /** A restarted broker may have lost its memory bucket. A successful new put rules this out. */
+  presenceTransportReconnected(): void { this.presenceRecoveryAfter = this.presencePutGeneration; }
+
   configureEnvironment(environment: string | undefined): void { this.environment = environment; }
   seedChannelModes(modes: Record<string, ChannelMode> | undefined): void {
     this.channelModes = modes && Object.keys(modes).length ? modes : undefined;
@@ -183,6 +189,8 @@ export class EndpointPresence {
   }
   resetConnection(): void {
     this.roster.clear();
+    this.presenceRecoveryAfter = undefined;
+    this.presenceRecovery = undefined;
     // A read in flight on the old connection must not land in the new connection's roster.
     this.presenceRead = undefined;
     this.presenceReadGeneration++;
@@ -230,6 +238,13 @@ export class EndpointPresence {
       let entries: KvEntry[];
       try {
         entries = await lastKvEntries(kv);
+        const recovery = this.presenceRecovery;
+        if (entries.length === 0 && recovery?.epoch === this.lifecycle.presenceEpoch && await recovery.work) {
+          entries = await lastKvEntries(kv);
+        }
+        if (entries.length === 0 && this.identity.doRegister && this.presenceRecoveryAfter !== undefined && this.roster.size > 0) {
+          throw new Error("presence has not been republished after reconnect");
+        }
       } catch (e) {
         if (!this.deps.isPublishPermissionDenied(e)) throw e;
         throw new Error(
@@ -425,6 +440,10 @@ export class EndpointPresence {
   }
 
   async publishPresence(): Promise<void> {
+    await this.writePresence(true);
+  }
+
+  private async writePresence(retryMissing: boolean): Promise<void> {
     if (!this.identity.doRegister || !this.conn.kv) return; // observers watch but never publish their own record
     const p: Presence = {
       card: this.identity.card,
@@ -487,6 +506,11 @@ export class EndpointPresence {
         this.presenceWriteFailures++;
         this.escalatePresenceWriteFailureIfStuck();
       }
+      if (retryMissing && this.presenceRecoveryAfter !== undefined && generation > this.presenceRecoveryAfter &&
+        (isStreamNotFound(e) ||
+        (e instanceof Error && e.cause instanceof RequestError && e.cause.isNoResponders()))) {
+        if (await this.restorePresence(epoch)) return;
+      }
       if (e instanceof TimeoutError)
         throw new Error(
           `${e.message}. The presence write outcome is unknown: the broker may have stored the update. Read the roster before retrying.`,
@@ -507,6 +531,7 @@ export class EndpointPresence {
     const superseded = (this.presencePutSettled ?? 0) > generation;
     this.presencePutSettled = Math.max(this.presencePutSettled ?? 0, generation);
     if (epoch !== this.lifecycle.presenceEpoch || this.lifecycle.stopped || superseded) return;
+    if (this.presenceRecoveryAfter !== undefined && generation > this.presenceRecoveryAfter) this.presenceRecoveryAfter = undefined;
     // Presence writes may overlap. If this put carried an older condition, repair the KV with the
     // latest local state before returning so a late failure publish cannot resurrect after a new
     // turn cleared it. The revision is condition-specific; unrelated heartbeat overlap is unchanged.
@@ -515,6 +540,21 @@ export class EndpointPresence {
       return;
     }
     this.clearPresenceWriteFailure();
+  }
+
+  private async restorePresence(epoch: number): Promise<boolean> {
+    const kv = this.conn.kv;
+    if (!kv || epoch !== this.lifecycle.presenceEpoch || this.lifecycle.stopped) return false;
+    if (this.presenceRecovery?.epoch === epoch) return this.presenceRecovery.work;
+    const work = (async () => {
+      if (!await this.parts.connection.restorePresenceBucket(kv, epoch)) return false;
+      // Rebuild the record after the probe/create so its timestamp and status are current.
+      await this.writePresence(false);
+      return true;
+    })();
+    this.presenceRecovery = { epoch, work };
+    try { return await work; }
+    finally { if (this.presenceRecovery?.work === work) this.presenceRecovery = undefined; }
   }
 
   /** #1356: drop the presence-refusal record when the connection that OBSERVED those refusals goes

@@ -73,7 +73,7 @@ export interface ManagedStaticLifecycleDeps {
   withRetirementSlot: <T>(run: () => Promise<T>) => Promise<T>;
   refreshSeatRecord: (a: ManagedAgent) => void;
   dial: (opts: Parameters<ReturnType<typeof dialerFor>>[0]) => Promise<NatsConnection>;
-  seatRecordFor: (row: StaticManagedSlotRow, recoverLive: boolean) => SeatRecord | "held" | undefined;
+  seatRecordFor: (row: StaticManagedSlotRow, recoverLive: boolean) => SeatRecord | "asleep" | "held" | undefined;
   restartSupervisedSeat: (row: StaticManagedSlotRow, record: SeatRecord) => Promise<string | undefined>;
   adoptSeat: (row: StaticManagedSlotRow, record: SeatRecord) => Promise<string | undefined>;
   dropSeatRecord: (a: { name: string; lifecycleUid: string }) => void;
@@ -600,7 +600,7 @@ export class ManagedStaticLifecycle {
     }));
   }
 
-  private planSeatRecord(row: StaticManagedSlotRow, recoverLive: boolean): SeatRecord | "held" | undefined {
+  private planSeatRecord(row: StaticManagedSlotRow, recoverLive: boolean): SeatRecord | "asleep" | "held" | undefined {
     const record = this.deps.seatRecordFor(row, recoverLive);
     if (record === "held") this.holdStaticReconcileSlot(row);
     else {
@@ -722,8 +722,15 @@ export class ManagedStaticLifecycle {
     const live = this.deps.agentFor(row.alias);
     const adopted = live !== undefined && live.lifecycleUid === row.lifecycleUid;
     const terminal = planStaticSlotResume(row, adopted) === "drive-terminal";
-    if (terminal && this.deps.seatRecordFor(row, false) === "held") {
+    const seatCheck = terminal ? this.deps.seatRecordFor(row, false) : undefined;
+    if (seatCheck === "held") {
       this.holdStaticReconcileSlot(row);
+      return;
+    }
+    if (seatCheck === "asleep") {
+      item.disposition = "refused";
+      item.remedy = "wake or stop the sleeping seat";
+      item.lastError = "the durable lifecycle is held asleep by its seat record";
       return;
     }
     if (heldBeforeRead) {
@@ -925,6 +932,10 @@ export class ManagedStaticLifecycle {
         const awaitingResume = !postAdoption && row.phase === "active" && this.deps.resumeRequired();
         const record = this.planSeatRecord(row, !postAdoption && row.phase === "active" && !awaitingResume);
         if (record === "held") continue;
+        if (record === "asleep") {
+          preservedAdopted++;
+          continue;
+        }
         // Boot sweep with a resume PENDING: an active slot may yet be adopted (the resume path runs
         // AFTER this boot sweep), so DEFER it - the post-adoption sweep terminalizes any the resume
         // did not claim. provisioning/terminalizing NEVER defer (they are crashed operations, never

@@ -7,7 +7,7 @@
 //   THREAD_CALLS  one JSON line per event, appended: `{ start }` with the names of the variables it
 //                 started with, `{ list: true }` for each tool listing, and `{ tool, args }` per call.
 // Results carry `structuredContent` and the same JSON as text, as T3's server answers.
-import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
@@ -38,7 +38,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     return answer({ thread: { threadId: now.threadId, title: now.title }, recentRuns: [], items: [], nextPosition: null, hasMore: false });
   }
   if (args.action !== "rename" || typeof args.title !== "string") return refuse("rename requires title");
-  writeFileSync(statePath, JSON.stringify({ ...now, title: args.title }));
+  // Written beside the file and renamed over it, so a smoke reading the state never sees it empty.
+  const next = `${statePath}.${process.pid}.tmp`;
+  writeFileSync(next, JSON.stringify({ ...now, title: args.title }));
+  renameSync(next, statePath);
   return answer({ threadId: now.threadId, action: "rename", title: args.title });
 });
 await server.connect(new StdioServerTransport());

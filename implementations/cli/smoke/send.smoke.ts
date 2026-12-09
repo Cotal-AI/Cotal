@@ -58,7 +58,7 @@ import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
 import { execWords } from "../src/lib/exec-words.js";
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-const EXPECTED = process.platform === "win32" ? 135 : 137;
+const EXPECTED = process.platform === "win32" ? 138 : 140;
 let pass = 0;
 let fail = 0;
 const check = (name: string, cond: boolean, extra?: unknown) => {
@@ -708,7 +708,7 @@ try {
   });
   check("`cotal send --stdin` waits for a writer that pauses, then stores the message",
     late.code === 0 && late.stdout.includes('"outcome":"ok"') && late.stdout.includes('"bodySource":"stdin"'), late);
-  const guide = readFileSync(new URL("../../../docs/cli-messaging.mdx", import.meta.url), "utf8");
+  const guide = readFileSync(new URL("../../../docs/cli-messaging-reference.mdx", import.meta.url), "utf8");
   const example = guide.match(/^```powershell\r?\n([^`]*?\$text \| cotal send -c updates --stdin)\r?\n```/m)?.[1];
   const unicode = "café ✓ → ┌ 🙂\r\n";
   const sendUtf8 = async (): ReturnType<typeof run> => {

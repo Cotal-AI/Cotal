@@ -24,12 +24,18 @@ jobs:
   select:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     outputs:
       mode: ${{ steps.select.outputs.mode }}
       staged: ${{ steps.release-mode.outputs.staged }}
+      run: ${{ steps.native.outputs.run }}
+      source: ${{ steps.native.outputs.source }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
         with:
@@ -50,10 +56,19 @@ jobs:
         run: |
           printf '%s\n' 'Merge the Changesets version PR before publishing.'
           exit 1
+      - run: node --test scripts/native-artifact-source.test.mjs
+        if: github.event_name == 'push' && steps.select.outputs.mode == 'version'
+      - name: Select native build artifacts with identical inputs
+        if: github.event_name == 'push' && steps.select.outputs.mode == 'version'
+        id: native
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: node scripts/native-artifact-source.mjs select "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
 
   version-pr:
-    needs: select
-    if: github.event_name == 'push' && needs.select.outputs.mode == 'version'
+    needs: [select, workspace-native]
+    if: always() && !cancelled() && needs.select.result == 'success' && github.event_name == 'push' && needs.select.outputs.mode == 'version' && (needs.select.outputs.run != '' || needs.workspace-native.result == 'success')
     runs-on: ubuntu-latest
     concurrency:
       group: ${{ github.workflow }}-version-pr
@@ -66,12 +81,10 @@ jobs:
     outputs:
       current: ${{ steps.tip.outputs.current }}
       sha: ${{ steps.head.outputs.sha }}
-      native-run: ${{ steps.native.outputs.run }}
-      native-source: ${{ steps.native.outputs.source }}
+      native-run: ${{ needs.select.outputs.run }}
+      native-source: ${{ needs.select.outputs.source }}
     steps:
-      # Runs wait here in push order, and each one versions its own commit. A run that gets its turn
-      # after main has moved on would put an older tree on the version PR. It stops here instead,
-      # and the run for the newer commit, queued behind it, prepares the release.
+      # Only main's current commit may update the version PR. Recheck after the native jobs and queue.
       - name: Check that this commit is still main's tip
         id: tip
         env:
@@ -95,8 +108,31 @@ jobs:
           node-version: 24
       - run: pnpm install --frozen-lockfile --ignore-scripts
         if: steps.tip.outputs.current == 'true'
+      - name: Verify native input identity against the versioning tree
+        if: steps.tip.outputs.current == 'true'
+        env:
+          NATIVE_SOURCE: ${{ needs.select.outputs.source }}
+        run: node scripts/native-artifact-source.mjs verify "$NATIVE_SOURCE" HEAD
+      - name: Download the x64 Windows binding for the Git marketplace
+        if: steps.tip.outputs.current == 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.select.outputs.run || github.run_id }}
+          name: workspace-native-x64
+          path: packages/workspace/build/Release/win32-x64
+      - name: Download the arm64 Windows binding for the Git marketplace
+        if: steps.tip.outputs.current == 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.select.outputs.run || github.run_id }}
+          name: workspace-native-arm64
+          path: packages/workspace/build/Release/win32-arm64
       - uses: changesets/action/version@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
         if: steps.tip.outputs.current == 'true'
+        env:
+          NATIVE_SOURCE: ${{ needs.select.outputs.source }}
         with:
           github-token: ${{ secrets.GH_PAT }}
           script: pnpm ci:version
@@ -110,20 +146,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: printf 'sha=%s\n' "$(gh api "repos/$GITHUB_REPOSITORY/commits/changeset-release/main" --jq .sha)" >> "$GITHUB_OUTPUT"
 
-      - run: node --test scripts/native-artifact-source.test.mjs
-        if: steps.tip.outputs.current == 'true'
-      - name: Select native build artifacts with identical inputs
-        id: native
-        if: steps.tip.outputs.current == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: node scripts/native-artifact-source.mjs select "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
-
   # Rebuild when native inputs change or no complete, unexpired artifact set is available.
   native:
-    needs: [select, version-pr]
-    if: github.event_name == 'push' && needs.select.outputs.mode == 'version' && needs.version-pr.outputs.current == 'true' && needs.version-pr.outputs.native-run == ''
+    needs: select
+    if: github.event_name == 'push' && needs.select.outputs.mode == 'version' && needs.select.outputs.run == ''
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -152,8 +178,8 @@ jobs:
           if-no-files-found: error
 
   workspace-native:
-    needs: [select, version-pr]
-    if: github.event_name == 'push' && needs.select.outputs.mode == 'version' && needs.version-pr.outputs.current == 'true' && needs.version-pr.outputs.native-run == ''
+    needs: select
+    if: github.event_name == 'push' && needs.select.outputs.mode == 'version' && needs.select.outputs.run == ''
     uses: ./.github/workflows/workspace-native.yml
     with:
       darwin: true
@@ -413,6 +439,51 @@ jobs:
           path: ${{ runner.temp }}/upgrade-publication
           if-no-files-found: error
 
+  # The version tag starts the desktop build, so it is made when publish ends and the installers are being built while the
+  # registry install check runs. The Release itself is made public only by verify-install, after that check. This job holds
+  # the token that can push a tag, publish holds none, and nothing waits for this job.
+  release-tag:
+    needs: publish
+    if: needs.publish.outputs.published == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Create the version tag
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+        run: |
+          set -euo pipefail
+          version=$(jq -r .version bin/package.json)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.-]+)?$ ]] || { echo "bin/package.json has no valid version" >&2; exit 1; }
+          tag="v$version"
+          existing() {
+            gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" --jq "[.[] | select(.ref == \"refs/tags/$tag\")][0] // empty | \"\(.object.type) \(.object.sha)\""
+          }
+          found=$(existing)
+          if [ -z "$found" ]; then
+            if gh api "repos/$GITHUB_REPOSITORY/git/refs" -X POST -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" > /dev/null; then
+              echo "Created $tag at $GITHUB_SHA."
+              exit 0
+            fi
+            # Another writer can make the same tag between the read and the create.
+            found=$(existing)
+          fi
+          if [ "$found" = "commit $GITHUB_SHA" ]; then
+            echo "$tag already points at $GITHUB_SHA."
+            exit 0
+          fi
+          if [ -z "$found" ]; then
+            echo "::error::$tag could not be created and no tag of that name can be read. Nothing was changed." >&2
+            exit 1
+          fi
+          echo "::error::$tag already exists as a ${found%% *} at ${found#* }, not as a tag at $GITHUB_SHA. Nothing was changed." >&2
+          exit 1
+
   verify-install:
     needs: publish
     if: needs.publish.outputs.published == 'true'
@@ -445,17 +516,21 @@ jobs:
       # changelogs) and end with GitHub's generated list of merged PRs since the previous version
       # release, which .github/release.yml keeps the version PR out of. GH_PAT rather than the job
       # token, so the Release fires the release-published workflows (the Discord announcement).
+      # The desktop build starts at the version tag, before this job, and makes a draft Release for it. That draft is given
+      # these notes and published here, after the registry check, and never earlier. A public release is left as it is.
       - name: Cut the GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GH_PAT }}
         run: |
           version=$(node --print "require('./bin/package.json').version")
           tag="v$version"
-          if gh release view "$tag" >/dev/null 2>&1; then
+          view() { gh release view "$tag" --json isDraft,isPrerelease,assets 2>/dev/null; }
+          release=$(view) || release=""
+          if [ -n "$release" ] && [ "$(jq -r .isDraft <<< "$release")" != true ]; then
             echo "Release $tag already exists."
             exit 0
           fi
-          previous=$(gh release list --limit 200 --json tagName --jq 'map(select(.tagName | startswith("v")))[0].tagName // empty')
+          previous=$(gh release list --limit 200 --json tagName,isDraft --jq "map(select(.isDraft | not) | select(.tagName | startswith(\"v\")) | select(.tagName != \"$tag\"))[0].tagName // empty")
           notes=$(gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
             -f tag_name="$tag" -f target_commitish="$GITHUB_SHA" ${previous:+-f previous_tag_name="$previous"} --jq .body)
           # GitHub refuses a release body over 125000 characters (0.101.0 hit it with 266 merged
@@ -475,4 +550,50 @@ jobs:
             if [ -n "$detail" ]; then printf '%s\n' "$detail"; fi
             printf '\n%s\n' "$notes"
           } > "$RUNNER_TEMP/release-notes.md"
-          gh release create "$tag" --target "$GITHUB_SHA" --title "$tag" --latest=false --notes-file "$RUNNER_TEMP/release-notes.md"
+          if [ -z "$release" ]; then
+            if gh release create "$tag" --target "$GITHUB_SHA" --title "$tag" --latest=false --notes-file "$RUNNER_TEMP/release-notes.md"; then
+              exit 0
+            fi
+            # The desktop run makes its draft about a minute after the version tag and this step runs about seventeen minutes
+            # later, so the draft is normally there before the check above and the create is the unusual path. If the draft
+            # appears between the check and the create, this read finds it. It was not verified whether GitHub refuses a
+            # create while a draft of the same tag exists, which is the case this fallback is for.
+            release=$(view) || { echo "::error::Release $tag could not be created and does not exist." >&2; exit 1; }
+            if [ "$(jq -r .isDraft <<< "$release")" != true ]; then
+              echo "Release $tag already exists."
+              exit 0
+            fi
+          fi
+          gh release edit "$tag" --notes-file "$RUNNER_TEMP/release-notes.md" --draft=false --latest=false
+          # The desktop run's promotion step leaves a draft alone, so when its installers were attached before this
+          # release became public, nothing else would move GitHub Latest. The files and the rule are those of that step
+          # (.github/workflows/desktop.yml, promote-release); scripts/release-tag-early.test.mjs holds the two equal.
+          TAG=$tag
+          GH_REPO=$GITHUB_REPOSITORY
+          release=$(view) || { echo "::error::Release $tag was published but could not be read back. GitHub Latest is unchanged." >&2; exit 1; }
+          version=${TAG#v}
+          expected=("Cotal_${version}_amd64.deb" "Cotal-${version}-1.x86_64.rpm"
+                    "Cotal_${version}_aarch64.dmg" "Cotal_${version}_x64.dmg"
+                    "Cotal_${version}_x64-setup.exe" "Cotal_${version}_x64_en-US.msi" desktop-latest.json)
+          complete=true
+          if jq -e '.isDraft or .isPrerelease' <<< "$release" > /dev/null; then
+            echo "Release $TAG is a draft or prerelease. GitHub Latest is unchanged."
+            complete=false
+          fi
+          for asset in "${expected[@]}"; do
+            if ! jq -e --arg name "$asset" 'any(.assets[]; .name == $name and .state == "uploaded" and .size > 0)' <<< "$release" > /dev/null; then
+              echo "Release $TAG does not have uploaded asset $asset yet. The desktop run moves GitHub Latest when it has all of them."
+              complete=false
+            fi
+          done
+          if [ "$complete" = true ]; then
+            # Installer runs for different versions can finish out of order. Only advance Latest.
+            latest=$(gh api graphql -f owner="${GH_REPO%%/*}" -f repo="${GH_REPO#*/}" \
+              -f query='query($owner: String!, $repo: String!) { repository(owner: $owner, name: $repo) { latestRelease { tagName } } }' \
+              --jq '.data.repository.latestRelease.tagName // empty')
+            if [ -z "$latest" ] || { [ "$latest" != "$TAG" ] && [ "$(printf '%s\n' "$latest" "$TAG" | sort -V | tail -n 1)" = "$TAG" ]; }; then
+              gh release edit "$TAG" --latest
+            else
+              echo "Release $latest stays GitHub Latest."
+            fi
+          fi

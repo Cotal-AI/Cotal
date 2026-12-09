@@ -5,10 +5,12 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 import type { NativeRow, NativeRows } from "@cotal-ai/core";
-import type { NativeReadPage, NativeReadQuery } from "@cotal-ai/connector-core";
-import { claudeLocalStore, claudeRecordRevision, claudeRecordSnapshot, hasClaudeProjectOverride, type ClaudeLocalStore } from "./saved-session-record.js";
+import { NativeRefused, type NativeReadPage, type NativeReadQuery, type NativeSettlement } from "@cotal-ai/connector-core";
+import type { AskClaude } from "./claude-initialize.js";
+import { claudeLocalStore, claudeRecordRevision, claudeRecordSnapshot, claudeRecordTitled, hasClaudeProjectOverride, type ClaudeLocalStore } from "./saved-session-record.js";
 import { projectClaudeSavedSessions } from "./saved-sessions.js";
 import { claudeCheckpointRow, claudeHistoryRow } from "./structured-history-rows.js";
+import { ClaudeControlRefused } from "./structured-transport.js";
 
 const exec = promisify(execFile);
 const MAX_HISTORY_ROWS = 256;
@@ -17,6 +19,9 @@ const READER_TIMEOUT_MS = 4_000;
 
 export interface StructuredSessionReads {
   read(query: NativeReadQuery): Promise<NativeReadPage>;
+  /** Rename the seat's own session through Claude's `rename_session`. `applied` means the
+   *  transcript shows the new title; a lost or unconfirmed answer settles later or stays unknown. */
+  rename(resourceId: string, title: string, send: AskClaude, settle: (outcome: NativeSettlement) => void): Promise<{ status: "applied" }>;
 }
 
 async function runReader(reader: string, cwd: string, env: NodeJS.ProcessEnv, kind: "sessions" | "history", sessionId?: string): Promise<unknown> {
@@ -74,7 +79,48 @@ export async function bindStructuredSessionReads(cwd: string, childEnv: NodeJS.P
     }
   };
   let reading = false;
-  return { async read(query) {
+  // Row ids offered for the seat's own session. A row id carries the transcript revision, so each
+  // turn issues a new one; any of them names the same current session.
+  const ownRows: string[] = [];
+  const remember = (id: string): void => {
+    if (ownRows.includes(id)) return;
+    ownRows.push(id);
+    if (ownRows.length > 64) ownRows.shift();
+  };
+  const titled = (title: string): Promise<boolean> => claudeRecordTitled(store, cwd, currentId, title).catch(() => false);
+  /** Settle an unknown rename `applied` when the transcript later shows the title. A title that never
+   *  shows proves nothing, so this never settles the rename refused. */
+  const watchTitle = (title: string, settle: (outcome: NativeSettlement) => void): void => {
+    const checks = [250, 1_000, 3_000, 10_000];
+    const check = (): void => {
+      const delay = checks.shift();
+      if (delay === undefined) return;
+      setTimeout(() => void titled(title).then((yes) => (yes ? settle({ status: "applied" }) : check())), delay).unref();
+    };
+    check();
+  };
+  return { async rename(resourceId, value, send, settle) {
+    if (!ownRows.includes(resourceId)) throw new NativeRefused("only the seat's own session is renamed", "failed-precondition");
+    const title = value.trim();
+    if (!title || title.startsWith("/") || /[a-z][a-z0-9+.-]*:\/\//i.test(title)) {
+      throw new NativeRefused("a session title is plain words, not a command or a URL", "bad-request");
+    }
+    await checkStore();
+    // A title the session already has would read back as applied whether or not this rename landed.
+    if (await titled(title)) throw new NativeRefused("the session already has this title", "failed-precondition");
+    try {
+      // Claude refuses a session_id that is not its current session, so the rename cannot land
+      // on a session this seat has left.
+      await send({ subtype: "rename_session", title, session_id: currentId, source: "host" });
+    } catch (error) {
+      if (error instanceof ClaudeControlRefused) throw new NativeRefused("Claude Code refused the name", "failed-precondition");
+      watchTitle(title, settle);
+      throw error;
+    }
+    if (await titled(title)) return { status: "applied" };
+    watchTitle(title, settle);
+    throw new Error("Claude Code answered the rename but its transcript shows another name");
+  }, async read(query) {
     if (reading) throw new Error("A Claude session read is already running");
     reading = true;
     try {
@@ -89,10 +135,10 @@ export async function bindStructuredSessionReads(cwd: string, childEnv: NodeJS.P
       records.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
       const resources = new Map(records.map((record) => [coordinate("session", record.id, record.revision), record]));
       if (query.kind === "sessions") {
-        const rows = Array.from(resources, ([id, record]): NativeRows["sessions"] => ({
-          id, title: record.title, scope: "project", actions: [], updatedAt: record.updatedAt,
-          ...(record.id === currentId ? { state: "active", current: true } : { state: record.state }),
-        }));
+        const rows = Array.from(resources, ([id, record]): NativeRows["sessions"] => record.id === currentId
+          ? { id, title: record.title, scope: "project", actions: [{ action: "session-rename", availability: "enabled" }], updatedAt: record.updatedAt, state: "active", current: true }
+          : { id, title: record.title, scope: "project", actions: [], updatedAt: record.updatedAt, state: record.state });
+        for (const row of rows) if (row.current) remember(row.id);
         await checkStore();
         return page(query, coordinate("sessions", JSON.stringify(rows)), rows);
       }

@@ -159,7 +159,9 @@ the authority plane, the callout subscription and the loopback listener are boun
 attempts to close its connections and release its plane claim. If closing the plane fails, it logs
 that failure through the context's diagnostic sink (stderr by default) and throws the original
 start error. A claim left held requires liveness adjudication before a later start can reclaim it.
-A fenced plane or
+Closing it stops HTTP admission and withdraws the callout from its queue group. Broker connects the
+callout already accepted still get their replies before the plane claim is released, bounded by the
+broker auth timeout. A fenced plane or
 a lost broker connection makes that context `unavailable` and closes it without exiting the process.
 The host writes no discovery file for it.
 
@@ -233,7 +235,13 @@ connection. Both use the same incarnation's queue groups, so overlap does not ex
 twice. The old connection has five seconds to drain in-flight handlers and flush replies before
 closing. If that deadline expires, the manager reports the unfinished drain and closes only the
 retired transport. An unfinished request's outcome is unknown and must not be retried blindly.
-An endpoint that serves on its resident connection can ask for the same overlap with `overlapOnConnectionRenewal`. A planned credential swap dials a second connection, calls `onConnection`, and flushes before it reconnects the resident connection. It closes the second connection after the resident connection has flushed the subscriptions it restored. `onConnection` must accept a connection that exists only for the swap. The daemon's machine-status serve sets this. An endpoint that does not set it still reconnects in place.
+An endpoint that serves on its resident connection can request overlap with `overlapOnConnectionRenewal`.
+A planned credential swap dials a temporary connection, calls `onConnection`, and flushes it.
+Matching queue subscriptions hand off to the temporary connection before the resident connection
+reconnects. Once the resident subscriptions are restored and flushed, the temporary connection has
+up to five seconds to drain before it closes. `onConnection` must accept a connection that exists
+only for the swap. The daemon enables overlap for `machine-status`. Endpoints without this option
+reconnect in place.
 The supervisor, goal writer and session ledger retain their connections during planned renewal.
 They wait up to five seconds for outgoing requests to finish before requesting a native reconnect.
 If requests stay busy, the manager reports the deferred refresh and retries after one second.

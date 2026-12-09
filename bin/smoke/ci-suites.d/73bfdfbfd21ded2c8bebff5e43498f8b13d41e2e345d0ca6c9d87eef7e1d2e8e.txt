@@ -1,0 +1,2 @@
+# Prepare on the caller own retired manager gate, through the public face of a real auth service and broker.
+smoke:manager-prepare-retired-gate-broker

@@ -9,104 +9,33 @@
  * created first-instance-only, so a name anything else already serves is refused. A peer whose
  * kernel-reported user differs is dropped before one byte of its input is decoded.
  *
- * A restarted daemon comes back by itself. The lifetime lock is kernel-held, so a predecessor
- * killed with SIGKILL has already released it, and the record it left names the socket it published
- * by `(dev, ino)`. Holding the lock, this daemon removes that exact socket and no other (a Windows
- * pipe name dies with its holder), then resumes the service connections its predecessor held (see
- * lifetime.ts, service.ts).
+ * A restarted daemon comes back by itself. The endpoint lock serializes Unix socket recovery
+ * across daemon homes. A socket owned by this uid that no process listens on can be recovered;
+ * the per-home lifetime record still identifies the daemon to clients.
  */
 import { chmodSync, closeSync, linkSync, unlinkSync, lstatSync } from "node:fs";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { createServer, type Server, type Socket } from "node:net";
 import { localPeerCredentials, listenPipe, windowsUserSid, type PipeListener, type PipePeer, type PipeRefused } from "@cotal-ai/seat";
 import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES, EndpointRefusal, adoptPipe, assertSocketPathFits, assertSupportedPlatform, checkDir, checkSocket, defaultPeerUid, ensureDir, ensureStateDir, type DaemonPaths, type PeerUid } from "./endpoint.js";
-import { claimSocketPath, generationOf, holdLifetime, processBirth, type DaemonPeerLifetime, type HeldLifetime } from "./lifetime.js";
-import { encode, parseRequest, type ConnectCheckResult, type DaemonResponse, type DaemonStatus, type HostedManager, type RegisterResult, type ServiceConnectionResult } from "./protocol.js";
-import { createLoginCoordinator, type LoginCoordinator } from "./login.js";
-import { connectCheck } from "./connect.js";
-import { createServiceConnections } from "./service.js";
-import { CommandFailure, homeCotalDir, isCommandFailure, isConnectRefusal, isDiskFull, isMeshRegistryError, meshesDir, oneLine, shellPath, spaceSegment } from "@cotal-ai/workspace";
-import { desktopSpaces } from "./desktop-state.js";
+import { generationOf, holdLifetime, holdSocketEndpoint, processBirth, reclaimSocket, type DaemonPeerLifetime, type HeldLifetime } from "./lifetime.js";
+import { encode, parseRequest, type DaemonResponse, type DaemonStatus } from "./protocol.js";
+import type { LoginCoordinator } from "./login.js";
+import { createServiceConnections, type ServiceConnections } from "./service.js";
+import { homeCotalDir } from "@cotal-ai/workspace";
 import { idpTimeoutMs, withIdpSessionDir } from "@cotal-ai/auth";
-import { createHostedManagers, HostedManagerRefusal } from "./manager.js";
-import { HostedWorkflowsActive } from "./manager-children.js";
-import { createDiskFullState, daemonStatusFrame, diskFullRefusal, updateDaemonSettings } from "./disk-state.js";
-import { writeDirectory, type ObserveWrite } from "./write-observation.js";
-import { serviceRequest } from "./service-request.js";
-import { createAccountReconciler } from "./account-reconcile.js";
-import { createAccountComputer } from "./account.js";
-import { serviceCloudRepair } from "./cloud-repair-service.js";
-import { runDaemonLogout } from "./logout-computer.js";
-import { agentAppRequest, type AgentAppRequest } from "./desktop-agent-apps.js";
-import { withAppMutation } from "./agent-app-admission.js";
-
-type ManagerResult = DaemonStatus | HostedManager | ServiceConnectionResult | { argv: string[] };
-function managerResultError(op: string, error: unknown, log: (message: string) => void) {
-  if (isDiskFull(error)) return diskFullRefusal(op);
-  const clean = (value: string) => value.replace(/\u001b\[[0-9;]*m/g, "").replace(/eyJ[A-Za-z0-9_.-]*/g, "<redacted>").slice(0, 1000);
-  const cause = clean(String(error instanceof Error ? error.message : error));
-  log(`daemon: ${op} refused: ${cause}`);
-  if (op === "status" && isMeshRegistryError(error)) {
-    const file = oneLine(error.file);
-    const folder = error.file === meshesDir();
-    const notDirectory = (error.cause as NodeJS.ErrnoException | undefined)?.code === "ENOTDIR";
-    const path = shellPath(error.file);
-    return {
-      code: "DEPENDENCY_UNAVAILABLE" as const,
-      file: error.file,
-      message: error.summary ? `${oneLine(error.summary)}.` : folder
-        ? `The space registrations folder ${file} could not be read.` : `The space registration file ${file} could not be read.`,
-      remedy: error.remedy ?? (folder && notDirectory
-        ? `Restore the space registrations folder at ${path}, then try again.` : `Restore read access to ${path}, then try again.`),
-    };
-  }
-  if (error instanceof HostedManagerRefusal) return { code: error.code, message: error.message.slice(0, 1500), remedy: error.remedy.slice(0, 1500) };
-  if (op !== "agent-stop" && op !== "agent-terminal") return managerUnavailable(op, cause);
-  const failure = isConnectRefusal(error) ? error.failure() : error;
-  if (!isCommandFailure(failure)) return managerUnavailable(op, cause);
-  return { code: failure.code, message: clean(failure.message), ...(failure.remedy ? { remedy: clean(failure.remedy) } : {}) };
-}
-
-function managerUnavailable(op: string, cause: string) {
-  return { code: "MANAGER_UNAVAILABLE" as const, message: `the daemon could not complete ${op}: ${cause}`, remedy: "read \`cotal daemon status\`, restore the Manager connection if needed, then run the same command again" };
-}
+import { createDiskFullState } from "./disk-state.js";
+import type { ObserveWrite } from "./write-observation.js";
+import { tryServiceAdmission } from "./agent-app-admission.js";
+import { createDaemonWorker, managerResultError } from "./worker.js";
+import { DAEMON_OWNER_PROTOCOLS } from "./worker-protocol.js";
 
 /** Requests one connection may send. A sign-in needs two (start, cancel); status polling a few. */
 const MAX_REQUESTS_PER_CONNECTION = 64;
 
-async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: string }, opts: ServeOptions, write: (frame: DaemonResponse) => Promise<void>): Promise<void> {
-  const base = { v: DAEMON_PROTOCOL_VERSION, id: req.id } as const;
-  try {
-    if (req.appVersion !== opts.version) {
-      await write({ ...base, ok: false, error: { code: "CONFLICT", message: "This app and the background service have different versions." } });
-      return;
-    }
-    if (req.op === "agent-app-install") {
-      // The bridge holds one admission from installation through any native service pickup.
-      await write({ ...base, ok: false, error: { code: "UNKNOWN_OP", message: "The desktop app must run the installer through its bridge." } });
-      return;
-    }
-    const run = async () => {
-      const owner = await opts.stopAllowed?.();
-      if (owner !== true && !(typeof owner === "object" && owner.state === "owned")) {
-        throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "The background service could not be confirmed. Nothing was changed.");
-      }
-      return agentAppRequest(req, "service", line => { void write({ ...base, ok: true, event: "agent-app-progress", line }); });
-    };
-    const result = await (req.op === "agent-apps" ? run() : withAppMutation(opts.paths, run));
-    await write({ ...base, ok: true, result });
-  } catch (error) {
-    if (isCommandFailure(error) && error.code === "LIFECYCLE_BLOCKED") {
-      await write({ ...base, ok: false, error: { code: error.code, message: "The background service could not be confirmed. Nothing was changed." } });
-      return;
-    }
-    await write({ ...base, ok: false, error: { code: "OPERATION_FAILED", message: "The agent app operation could not finish." } });
-  }
-}
-
 /** Counters a test or `status` can read. Every security decision increments exactly one. */
-interface ServerCounters {
+export interface ServerCounters {
   accepted: number;
   peerRejected: number;
   framesDecoded: number;
@@ -119,7 +48,7 @@ interface ServerCounters {
   connectChecksAnswered: number;
   registersAnswered: number;
   serviceAnswered: number;
-  /** Sockets a dead predecessor left that this start recovered: 0 or 1. */
+  /** Dead sockets this start recovered on its selected endpoint: 0 or 1. */
   socketsRecovered: number;
   /** Service connections this start resumed from a recorded intent. */
   connectionsResumed: number;
@@ -135,9 +64,12 @@ export interface RunningDaemon {
   generationSeats(): Promise<{ space: string; seats: number }[]>;
   generationPending(installed: string | undefined, waiting?: string): void;
   prepareGenerationRestart(): Promise<void>;
+  prepareHostedHandoff(): Promise<boolean>;
+  abortHostedHandoff(): void;
   abortGenerationRestart(): Promise<void>;
-  close(): Promise<void>;
+  close(retainManagers?: boolean): Promise<void>;
   readonly stopped: Promise<void>;
+  readonly workerReady?: Promise<void>;
 }
 
 export interface ServeOptions {
@@ -160,7 +92,15 @@ export interface ServeOptions {
   readonly stopAllowed?: (peer?: DaemonPeerLifetime) => Promise<boolean | { state: "owned" | "not-owned" | "unknown" }>;
   /** Native startup admission, checked under the lifetime lock before publishing an endpoint. */
   readonly admit?: () => void;
+  readonly independentManagerUnits?: boolean;
+  readonly runtimeNotice?: string;
+  readonly worker?: (opts: ServeOptions, home: string, services: ServiceConnections, notify: () => void) => Promise<DaemonRequestWorker>;
 }
+
+export type DaemonRequestWorker = Pick<Awaited<ReturnType<typeof createDaemonWorker>>,
+  "status" | "snapshotStatus" | "handle" | "cancelLogin" | "holdServiceAdmission" |
+  "generationSeats" | "prepareHostedHandoff" | "abortHostedHandoff" | "generationPending" |
+  "prepareGenerationRestart" | "abortGenerationRestart" | "start" | "close" | "settled">;
 
 /** A published endpoint: closing it stops new connections and removes only what it published. */
 interface Endpoint {
@@ -189,44 +129,40 @@ export async function serveDaemon(opts: ServeOptions): Promise<RunningDaemon> {
   idpTimeoutMs();
   const uid = process.platform === "win32" ? undefined : (opts.uid ?? process.geteuid!());
   const { paths } = opts;
-  // The lifetime lock comes before any endpoint path, for both daemon forms. A second serve for the
-  // same daemon refuses here and never reaches the socket; and because publishing the socket needs
-  // this lock, holding it is what makes removing a dead predecessor's socket safe below.
+  // The home lock comes first. A second serve for the same home never reaches the endpoint.
   ensureStateDir(paths, uid);
   const lock = holdLifetime(paths.lock);
+  let releaseSocket: (() => void) | undefined;
   try {
     opts.admit?.();
-    return await serveLocked(opts, uid, lock);
+    let dirOutcome: RunningDaemon["dirOutcome"] = "none";
+    if (paths.dir !== undefined) {
+      if (paths.parent !== undefined) ensureDir(paths.parent, uid);
+      dirOutcome = ensureDir(paths.dir, uid);
+      // Worker setup can use a sibling socket. Exclude another home before initializing it.
+      releaseSocket = holdSocketEndpoint(paths.dir, uid!);
+    }
+    const socketRecovered = paths.dir === undefined ? 0 : await prepareSocket(paths, uid!, lock, opts.log);
+    return await serveLocked(opts, uid, lock, dirOutcome, socketRecovered, releaseSocket);
   } catch (e) {
     // A failed start keeps any predecessor socket evidence it has not consumed or rejected.
     // A started daemon releases the lock only in close(), clearing its own record.
-    lock.release({ preservePrevious: true });
+    try { lock.release({ preservePrevious: true }); }
+    finally { releaseSocket?.(); }
     throw e;
   }
 }
 
-async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: HeldLifetime): Promise<RunningDaemon> {
+async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: HeldLifetime, dirOutcome: RunningDaemon["dirOutcome"], socketRecovered: number, releaseSocket?: () => void): Promise<RunningDaemon> {
   let resolveStopped!: () => void;
   const stopped = new Promise<void>(resolve => { resolveStopped = resolve; });
   const log = opts.log ?? (() => {});
   const { paths } = opts;
-  let dirOutcome: RunningDaemon["dirOutcome"] = "none";
-  if (paths.dir !== undefined) {
-    if (paths.parent !== undefined) ensureDir(paths.parent, uid);
-    dirOutcome = ensureDir(paths.dir, uid);
-  }
 
-  const counters: ServerCounters = { accepted: 0, peerRejected: 0, framesDecoded: 0, requestsRefused: 0, statusAnswered: 0, spacesAnswered: 0, loginsStarted: 0, loginsRefused: 0, cancelsAnswered: 0, connectChecksAnswered: 0, registersAnswered: 0, serviceAnswered: 0, socketsRecovered: 0, connectionsResumed: 0 };
+  const counters: ServerCounters = { accepted: 0, peerRejected: 0, framesDecoded: 0, requestsRefused: 0, statusAnswered: 0, spacesAnswered: 0, loginsStarted: 0, loginsRefused: 0, cancelsAnswered: 0, connectChecksAnswered: 0, registersAnswered: 0, serviceAnswered: 0, socketsRecovered: socketRecovered, connectionsResumed: 0 };
   const machineHome = opts.sessionDir ?? homeCotalDir();
-  const records = join(machineHome, "daemon");
   const diskFull = createDiskFullState(() => notifyStatusWatchers());
   const observeDiskFull = diskFull.observe;
-  const observeRequest = (error: unknown, space?: string) => {
-    if (isDiskFull(error)) observeDiskFull(error, writeDirectory(error, space === undefined ? records : join(records, spaceSegment(space))));
-  };
-  const login = opts.login ?? createLoginCoordinator({ sessionDir: machineHome });
-  let loginActive = false;
-  let logoutActive = false;
   interface StatusWatcher {
     id: string;
     sock: Socket;
@@ -237,18 +173,12 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
   let watchNotifying = false;
   let watchNotifyQueued = false;
   let notifyStatusWatchers = (): void => {};
+  let restoreLifetime: (() => boolean) | undefined;
   const services = createServiceConnections(machineHome, observeDiskFull);
-  const managers = createHostedManagers(machineHome, opts.version, opts.sessionDir, () => notifyStatusWatchers(), { failed: observeDiskFull, wrote: diskFull.wrote });
-  const reconciler = createAccountReconciler(machineHome, services, managers, observeDiskFull);
-  const account = createAccountComputer(machineHome, opts.version, reconciler, () => notifyStatusWatchers(), serviceCloudRepair({ paths: opts.paths, daemonHome: opts.sessionDir, version: opts.version }, log, () => account), observeDiskFull, log);
-  const serviceDeps = { home: machineHome, services, managers, account, reconciler, observeDiskFull };
-  const startedAt = new Date();
-  let generation: DaemonStatus["generation"];
-  const status = (): DaemonStatus => daemonStatusFrame({
-    diskFull: diskFull.full(), update: opts.updateStatus, version: opts.version, startedAt, generation,
-    vitals: account.vitals(), vitalsError: account.vitalsError(), computer: account.name(), computerNameWarning: account.nameWarning(),
-    managers: managers.all(), account: account.status(),
-  });
+  const notify = () => notifyStatusWatchers();
+  const worker = opts.worker ? await opts.worker(opts, machineHome, services, notify)
+    : await createDaemonWorker(DAEMON_OWNER_PROTOCOLS, { opts, machineHome, services, diskFull, counters, notifyStatusWatchers: notify });
+  const { status, snapshotStatus } = worker;
   const statusWatchKey = (s: DaemonStatus): string => {
     const normAccount = (a: DaemonStatus["account"]) => a ? {
       ...a,
@@ -264,22 +194,13 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
       version: s.version,
       pid: s.pid,
       startedAt: s.startedAt,
-      managers: s.managers?.map(({ observedAt: _o, ...m }) => m),
+      managers: s.managers?.map(({ observedAt: _o, startup, ...m }) => ({ ...m, startup: startup && { progress: startup.progress, lastLine: startup.lastLine } })),
       account: normAccount(s.account),
+      reconnectNotSaved: s.reconnectNotSaved,
       agents: s.agents?.map(({ observedAt: _o, ...a }) => a),
       update: s.update,
       generation: s.generation,
     });
-  };
-  const snapshotStatus = async (cachedAgents: boolean): Promise<DaemonStatus> => {
-    const [agents] = await Promise.all([managers.agents(cachedAgents), cachedAgents ? undefined : managers.refreshConnectors()]);
-    const result = { ...status(), agents };
-    if (!result.update) return result;
-    // A hosted Manager that is starting or stopping cannot give restart evidence. Status still
-    // answers, and an updater that needs the evidence refuses without it.
-    let restartEvidence: Awaited<ReturnType<typeof managers.preparedGenerationEvidence>> | undefined;
-    try { restartEvidence = await managers.preparedGenerationEvidence(); } catch { restartEvidence = undefined; }
-    return { ...result, update: { ...result.update, ...(restartEvidence ? { restartEvidence } : {}) } };
   };
   notifyStatusWatchers = (): void => {
     if (watchers.size === 0) return;
@@ -314,7 +235,7 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
   };
   // One connection whose peer the kernel already reported as this user: decode its requests.
   const daemonRestartOwner = `daemon:${process.pid}:${processBirth(process.pid)}`;
-  const serveConnection = (sock: Socket, restartOwner: () => string, peerLifetime?: DaemonPeerLifetime): void => {
+  const serveConnection = (sock: Socket, restartOwner: (connection?: string) => string, peerLifetime?: DaemonPeerLifetime): void => {
     counters.accepted++;
     let buf = "";
     let bufBytes = 0;
@@ -324,6 +245,14 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
     // requester that went away. Once the result is delivered the attempt is no longer here, so a
     // close after it changes nothing.
     const owned = new Set<string>();
+    const disconnectObservers = new Set<() => void>();
+    const disconnect = {
+      closed: () => sock.destroyed || sock.readableEnded,
+      watch(callback: () => void) {
+        disconnectObservers.add(callback);
+        return () => { disconnectObservers.delete(callback); };
+      },
+    };
     const write = (r: DaemonResponse): Promise<void> => new Promise((resolve) => {
       if (sock.destroyed || !sock.writable) return resolve();
       sock.write(encode(r), () => resolve());
@@ -348,15 +277,29 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
       sock.end();
       sock.destroySoon();
     };
-    const refuse = (id: string | null, code: "LOGIN_IN_PROGRESS" | "TOO_MANY_REQUESTS", message: string) => {
+    const refuse = (id: string | null, code: "TOO_MANY_REQUESTS", message: string) => {
       counters.requestsRefused++;
       return write({ v: DAEMON_PROTOCOL_VERSION, id, ok: false, error: { code, message } });
     };
     sock.once("close", () => {
-      for (const attempt of owned) void login.cancel(attempt);
+      for (const observe of disconnectObservers) observe();
+      disconnectObservers.clear();
+      for (const attempt of owned) void worker.cancelLogin(attempt);
       owned.clear();
     });
     let stopPrepared = false;
+    let serviceAdmission: Promise<void> | undefined;
+    let admissionOwner: string | undefined;
+    sock.once("close", () => {
+      const owner = admissionOwner;
+      if (owner && serviceAdmission) void serviceAdmission.catch(() => {}).then(async () => {
+        while (!closed) {
+          const release = tryServiceAdmission(paths);
+          if (release) { release(); await worker.abortGenerationRestart(owner); return; }
+          await new Promise<void>(resolve => setTimeout(resolve, 250).unref());
+        }
+      }).catch(() => {});
+    });
     const handle = (line: string): void => {
       counters.framesDecoded++;
       const parsed = parseRequest(line);
@@ -366,7 +309,12 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
         return;
       }
       const req = parsed.request;
-      if ("appVersion" in req) { replyTask(answerAgentApp(req, opts, write)); return; }
+      if (req.op === "restore-lifetime") {
+        replyTask(Promise.resolve().then(() => !closed && restoreLifetime?.() === true).catch(() => false).then(restored => write(restored
+          ? { v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: true, result: status() }
+          : { v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: false, error: { code: "CONFLICT", message: "The running background service could not restore its lifetime lock." } })));
+        return;
+      }
       if (req.op === "daemon-stop") {
         // The reply acknowledges the request, not completed shutdown. The uninstaller
         // independently waits for this process and endpoint to disappear.
@@ -383,51 +331,26 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
           // Only an explicit commit on this prepared connection follows native removal.
           // A dropped connection or failed native step must leave the daemon running.
           stopPrepared = true;
+          if (req.commit) explicitShutdown = true;
           await write({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: true, result: status() });
           if (req.commit) await close();
         })().catch(error => log(`daemon: shutdown failed: ${String(error)}`));
         return;
       }
-      const managerResult = (run: () => ManagerResult | Promise<ManagerResult>) => {
-        replyTask(Promise.resolve().then(run).then((result) => {
-          if (req.op !== "status") notifyStatusWatchers();
+      if (req.op === "service-hold-admission") {
+        replyTask(Promise.resolve().then(async () => {
+          if (sock.destroyed) throw new Error("the service request connection closed");
+          const owner = admissionOwner ??= restartOwner(randomUUID());
+          serviceAdmission ??= worker.holdServiceAdmission(owner, () => sock.destroyed);
+          await serviceAdmission;
+          return snapshotStatus(false);
+        }).then(result => {
+          notifyStatusWatchers();
           return write({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: true, result });
         }, (error: unknown) => {
-          if (req.op !== "name" && req.op !== "update-settings") observeRequest(error, "space" in req ? req.space : undefined);
           counters.requestsRefused++;
           return write({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: false, error: managerResultError(req.op, error, log) });
         }));
-      };
-      if (req.op === "manager-start" || req.op === "manager-status" || req.op === "manager-repair-cleanup") {
-        managerResult(() => req.op === "manager-start" ? managers.start(req.space) : req.op === "manager-repair-cleanup" ? managers.repairCleanup(req.space) : managers.refresh(req.space));
-        return;
-      }
-      if (req.op === "managers-stop" || req.op === "connectors-repair") {
-        managerResult(async () => { if (req.op === "connectors-repair") await managers.repairConnectors(); else await Promise.all(managers.all().map((manager) => managers.disconnect(manager.space))); return status(); });
-        return;
-      }
-      if (req.op === "managers-prepare-restart" || req.op === "managers-abort-restart") {
-        managerResult(async () => {
-          if (req.op === "managers-prepare-restart" && req.checkWorkflowsOnly) {
-            await managers.generationSeats().catch(error => {
-              if (error instanceof HostedWorkflowsActive) throw new HostedManagerRefusal("GENERATION_PENDING", error.message, error.message);
-              throw error;
-            });
-            return status();
-          }
-          const owner = restartOwner();
-          if (req.op === "managers-prepare-restart") {
-            if (req.holdWorkflowsOnly) await resumed;
-            await managers.prepareGenerationRestart(owner, req.holdWorkflowsOnly);
-          }
-          else await managers.abortGenerationRestart(owner);
-          return status();
-        });
-        return;
-      }
-      if (req.op === "status") {
-        counters.statusAnswered++;
-        managerResult(() => { diskFull.recheck(); return snapshotStatus(false); });
         return;
       }
       if (req.op === "status-watch") {
@@ -443,110 +366,13 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
         }).catch(() => { watchers.delete(watcher); }));
         return;
       }
-      if (req.op === "update-settings" || req.op === "update-check") {
-        managerResult(async () => {
-          if (req.op === "update-check") {
-            if (!opts.updateCheck) throw new Error("Update checks are unavailable in this daemon.");
-            await opts.updateCheck();
-          } else updateDaemonSettings(diskFull, req);
-          return status();
-        });
-        return;
-      }
-      if (req.op === "name") {
-        const { name } = req;
-        managerResult(async () => { if (name !== undefined) diskFull.guard(records, () => account.rename(name)); return status(); });
-        return;
-      }
-      if (req.op === "spaces") {
-        replyTask(desktopSpaces(machineHome, req.refresh === true).then((result) => {
-          counters.spacesAnswered++;
-          return write({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: true, result });
-        }, (error: unknown) => {
-          counters.requestsRefused++;
-          if (isCommandFailure(error) && error.code === "DEPENDENCY_UNAVAILABLE")
-            return write({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: false, error: { code: error.code, message: error.message, remedy: error.remedy } });
-          return write({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: false, error: { code: "SPACES_UNAVAILABLE", message: "the daemon could not read its spaces" } });
-        }));
-        return;
-      }
-      if (req.op === "space-recover") {
-        managerResult(async () => { await account.recover(req.space, req.candidate, req.holder); return status(); });
-        return;
-      }
-      if (req.op === "space-intent" || req.op === "agent-stop" || req.op === "agent-terminal") {
-        managerResult(() => req.op === "agent-terminal" ? managers.terminalAgent(req.space, req.lifecycleUid)
-          : (req.op === "agent-stop" ? managers.stopAgent(req.space, req.lifecycleUid) : account.intent(req.space, req.enabled)).then(() => status()));
-        return;
-      }
-      if (req.op === "connect-check") {
-        replyTask(connectCheck(req.space, machineHome, undefined, undefined, observeDiskFull).catch((error: unknown): ConnectCheckResult => {
-            observeRequest(error, req.space);
-            return { outcome: "refused", space: req.space, message: isDiskFull(error) ? diskFullRefusal(req.op).message : "the daemon could not complete the check" };
-          })
-          .then((result) => {
-            counters.connectChecksAnswered++;
-            return write({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: true, result });
-          }));
-        return;
-      }
-      if (req.op === "register") {
-        replyTask(withIdpSessionDir(machineHome, () => services.register(req.space)).catch((error: unknown): RegisterResult => {
-            observeRequest(error, req.space);
-            return { outcome: "refused", space: req.space, message: isDiskFull(error) ? diskFullRefusal(req.op).message : "the daemon could not complete the registration request; nothing is connected" };
-          })
-          .then((result) => {
-            counters.registersAnswered++;
-            notifyStatusWatchers();
-            return write({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: true, result });
-          }));
-        return;
-      }
-      if (req.op === "service-connect" || req.op === "service-disconnect" || req.op === "service-status") {
-        managerResult(async () => { const result = await serviceRequest(req, serviceDeps); counters.serviceAnswered++; return result; });
-        return;
-      }
-      if (req.op === "login-cancel") {
-        replyTask(login.cancel(req.attempt).then((result) => {
-          counters.cancelsAnswered++;
-          return write({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: true, result });
-        }));
-        return;
-      }
-      if (req.op === "logout") {
-        if (loginActive || logoutActive) { void refuse(req.id, "LOGIN_IN_PROGRESS", "an account operation is already in progress on this daemon; wait for its result"); return; }
-        logoutActive = true;
-        replyTask(runDaemonLogout({ home: machineHome, idp: req.idp, local: req.local, stopAgents: req.stopAgents, fixPermissions: req.fixPermissions, localOnly: req.localOnly, managers, services, reconciler, account, notifyStatusWatchers }).then(async (outcome) => {
-          if (outcome.ok) { await write({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: true, result: outcome.result }); return; }
-          counters.requestsRefused++;
-          await write({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: false, error: outcome.error });
-        }, async () => {
-          counters.requestsRefused++;
-          await write({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: false, error: { code: "OPERATION_UNKNOWN", outcome: "unknown", message: "the sign-out outcome could not be confirmed; no success is assumed" } });
-        }).finally(() => { logoutActive = false; }));
-        return;
-      }
-      if (logoutActive) { void refuse(req.id, "LOGIN_IN_PROGRESS", "a sign-out is already in progress on this daemon; wait for its result"); return; }
-      const started = login.start({
-        idp: req.idp,
-        discoveryPins: req.discoveryPins,
-        ...(req.clientId !== undefined ? { clientId: req.clientId } : {}),
-        onPrompt: (attempt, prompt) => void write({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: true, event: "login-prompt", attempt, prompt }),
-        onResult: async (attempt, result) => {
-          owned.delete(attempt);
-          if (result.outcome === "signed-in") account.signedIn();
-          await write({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: true, event: "login-result", attempt, result });
+      worker.handle(req, { write, replyTask, restartOwner, disconnect,
+        loginStarted: attempt => {
+          if (sock.destroyed) void worker.cancelLogin(attempt).catch(() => {});
+          else owned.add(attempt);
         },
+        loginFinished: attempt => { owned.delete(attempt); },
       });
-      if (!started) {
-        counters.loginsRefused++;
-        void refuse(req.id, "LOGIN_IN_PROGRESS", "a sign-in is already in progress on this daemon; cancel it or wait for its result");
-        return;
-      }
-      loginActive = true;
-      void started.settled.finally(() => { loginActive = false; }).catch(() => {});
-      counters.loginsStarted++;
-      owned.add(started.attempt);
     };
     sock.setEncoding("utf8");
     sock.on("data", (chunk: string) => {
@@ -592,14 +418,14 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
   if (paths.dir === undefined) {
     endpoint = publishPipe(paths, counters, log, (sock, peer) => {
       track(sock);
-      serveConnection(sock, () => {
+      serveConnection(sock, (connection) => {
         if (!Number.isSafeInteger(peer.pid) || peer.pid <= 0 || !peer.birth) throw new Error("restart owner process identity is unavailable");
-        return JSON.stringify(["peer", peer.user, peer.pid, peer.birth]);
+        return JSON.stringify(["peer", peer.user, peer.pid, peer.birth, ...(connection ? [connection] : [])]);
       });
     });
   } else {
     const peerUid = opts.peerUid ?? defaultPeerUid;
-    endpoint = await publishSocket(paths, uid!, lock, counters, log, (sock) => {
+    endpoint = await bindSocket(paths, uid!, lock, (sock) => {
       track(sock);
       let peer: number;
       try {
@@ -624,57 +450,64 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
           lifetime = { pid: identity.pid, birth };
         }
       } catch { /* Ordinary requests do not require restart ownership. */ }
-      serveConnection(sock, () => {
+      serveConnection(sock, (connection) => {
         if (!lifetime) throw new Error("restart owner process identity is unavailable");
-        return JSON.stringify(["peer", uid, lifetime.pid, lifetime.birth]);
+        return JSON.stringify(["peer", uid, lifetime.pid, lifetime.birth, ...(connection ? [connection] : [])]);
       }, lifetime);
     });
+    if (process.platform === "linux") {
+      const published = generationOf(paths.socket);
+      restoreLifetime = () => {
+        checkDir(paths.state, uid);
+        checkSocket(paths.socket, uid);
+        const current = generationOf(paths.socket);
+        return current.dev === published.dev && current.ino === published.ino && lock.restoreUnlinked(published);
+      };
+    }
   }
 
   let closed: Promise<void> | undefined;
+  let explicitShutdown = false;
   // Read current account intent before resuming saved hosting. A successful reconciliation
   // removes withdrawn intents; an unavailable account leaves them intact for offline recovery.
   // The endpoint is already published, so account or space latency never delays local readiness.
-  const resumed = account.start().then(() => reconciler.serial(async () => {
-    if (closed) return;
-    await Promise.all([
-      managers.resume().catch(() => { log("daemon: hosted Manager records could not be resumed; inspect daemon status and the hosting records"); }),
-      withIdpSessionDir(machineHome, () => services.resume()).then((spaces) => {
-        counters.connectionsResumed = spaces.length;
-        if (spaces.length) log(`daemon: resumed ${spaces.length} recorded service connection(s)`);
-      }, () => {}),
-    ]);
-  }));
+  worker.start(() => closed !== undefined, progress => withIdpSessionDir(machineHome, () => services.resume(progress)).then((spaces) => {
+    counters.connectionsResumed = spaces.length;
+    if (spaces.length) log(`daemon: resumed ${spaces.length} recorded service connection(s)`);
+  }, () => {}));
   const stopDiskFullRecheck = diskFull.startRecheck();
 
-  const close = (): Promise<void> => {
+  const close = (retainManagers = false): Promise<void> => {
+    if (!retainManagers) explicitShutdown = true;
     closed ??= (async () => {
       stopDiskFullRecheck();
       const servicesClosed = services.close();
-      const managersClosed = managers.close();
-      await account.close();
-      // In-flight account work observes service cancellation before shutdown waits for it.
-      // An in-flight sign-in is cancelled through the stock fence before the listener goes away.
-      await login.close();
-      await managersClosed;
+      await worker.close(() => !explicitShutdown);
       // Every service connection, its endpoint and its renewal source close before the socket does.
       await servicesClosed;
-      await resumed;
+      await worker.settled().catch(error => { if (!opts.worker) throw error; });
+      if (opts.independentManagerUnits && explicitShutdown) await (await import("./manager-unit-offline.js")).stopIndependentManagers(paths, opts.sessionDir);
       for (const s of sockets) s.destroy();
       await endpoint.close();
       // The lock is released only once this daemon's own endpoint is gone. If its socket is still
       // published (its removal threw), the lock stays held until this process exits, so no other
       // serve can start beside a live endpoint.
-      lock.release();
+      try { lock.release(); }
+      finally { releaseSocket?.(); }
       resolveStopped();
     })();
     return closed;
   };
 
   return { paths, counters, dirOutcome, status, close, stopped, observeDiskFull,
-    generationSeats: () => managers.generationSeats(),
-    generationPending(installed, waiting = "preparing activation") { generation = installed ? { installed, running: opts.version, waiting } : undefined; notifyStatusWatchers(); },
-    async prepareGenerationRestart() { await resumed; await managers.prepareGenerationRestart(daemonRestartOwner); notifyStatusWatchers(); }, abortGenerationRestart: () => managers.abortGenerationRestart(daemonRestartOwner).finally(() => notifyStatusWatchers()) };
+    ...(opts.worker ? { workerReady: worker.settled() } : {}),
+    generationSeats: worker.generationSeats,
+    prepareHostedHandoff: worker.prepareHostedHandoff,
+    abortHostedHandoff: worker.abortHostedHandoff,
+    generationPending: worker.generationPending,
+    prepareGenerationRestart: () => worker.prepareGenerationRestart(daemonRestartOwner),
+    abortGenerationRestart: () => worker.abortGenerationRestart(daemonRestartOwner).finally(notifyStatusWatchers),
+  };
 }
 
 /** Recover a predecessor's socket before a different Linux runtime replaces its record. */
@@ -691,34 +524,28 @@ async function recoverPreviousRuntime(paths: DaemonPaths, uid: number, previous:
     if (paths.parent !== undefined) checkDir(parent, uid);
     checkDir(dir, uid);
     checkSocket(socket.path, uid);
-    if (await claimSocketPath(socket.path, socket) !== "recover") return;
-    const current = lstatSync(socket.path);
-    if (current.isSocket() && current.uid === uid && current.dev === socket.dev && current.ino === socket.ino) unlinkSync(socket.path);
+    const release = holdSocketEndpoint(dir, uid);
+    try { await reclaimSocket(socket.path, uid, socket); }
+    finally { release(); }
   } catch {
     // The old runtime may be gone or inaccessible. It cannot block serving in the selected runtime.
   }
 }
 
-/** Linux and macOS: publish the unix socket, and on close remove it only if it is still ours. */
-async function publishSocket(paths: DaemonPaths, uid: number, lock: HeldLifetime, counters: ServerCounters, log: (line: string) => void, accept: (sock: Socket) => void): Promise<Endpoint> {
-  const server = createServer({ allowHalfOpen: false, pauseOnConnect: true }, accept);
-  // Clear the public path. The lifetime lock is held, so nobody else can be publishing there, and
-  // the only socket this may remove is the exact inode the dead predecessor's record names, once a
-  // connect to it is refused.
-  let claim: "clear" | "recover";
-  try { claim = await claimSocketPath(paths.socket, lock.previous?.socket); }
-  catch (error) {
+async function prepareSocket(paths: DaemonPaths, uid: number, lock: HeldLifetime, log?: (line: string) => void): Promise<number> {
+  const recovered = await reclaimSocket(paths.socket, uid);
+  if (recovered) {
     lock.discardPrevious();
-    throw error;
+    log?.(`daemon: recovered the stale socket at ${paths.socket} (${recovered.ageSeconds}s old): it belonged to this user and no process was listening`);
   }
-  if (claim === "recover") unlinkSync(paths.socket);
   await recoverPreviousRuntime(paths, uid, lock.previous);
   lock.discardPrevious();
-  if (claim === "recover") {
-    counters.socketsRecovered++;
-    log(`daemon: recovered the socket its predecessor left at ${paths.socket} (its lifetime lock was already released)`);
-  }
+  return recovered ? 1 : 0;
+}
 
+/** Publish the Unix socket without replacing another name, and only remove our inode on close. */
+async function bindSocket(paths: DaemonPaths, uid: number, lock: HeldLifetime, accept: (sock: Socket) => void): Promise<Endpoint> {
+  const server = createServer({ allowHalfOpen: false, pauseOnConnect: true }, accept);
   // Bind on a private name inside the verified 0700 directory, then publish it at the fixed path
   // with link(2), which refuses to replace anything already there. Node's server.close() unlinks
   // whatever sits at the path it bound (measured on Node 24), so binding the private name means

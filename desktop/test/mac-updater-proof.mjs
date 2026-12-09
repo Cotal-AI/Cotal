@@ -8,6 +8,8 @@ import { homedir, userInfo } from 'node:os';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
+import { closedWindowCase } from './mac-updater-closed-case.mjs';
+import { closedPreferenceCase } from './mac-updater-preference-case.mjs';
 
 const execute = promisify(execFile);
 assert.equal(process.platform, 'darwin');
@@ -15,6 +17,8 @@ assert.equal(process.env.GITHUB_ACTIONS, 'true');
 assert.equal(process.env.RUNNER_ENVIRONMENT, 'github-hosted');
 const root = join(process.env.RUNNER_TEMP, 'mac-updater-build');
 const hiddenApply = process.argv[2] === 'hidden';
+const closedWindow = process.argv[2] === 'closed-window';
+const closedPreference = process.argv[2] === 'closed-window-preference';
 const out = join(process.env.RUNNER_TEMP, 'mac-updater-result');
 mkdirSync(out, { mode: 0o700, recursive: true });
 const build = JSON.parse(readFileSync(join(root, 'build-result.json'), 'utf8'));
@@ -63,6 +67,7 @@ const server = createServer((req, res) => {
 await new Promise(resolve => server.listen(43189, '127.0.0.1', resolve));
 const records = [];
 const record = (name, value) => { records.push({ name, at: new Date().toISOString(), value }); writeFileSync(join(out, 'observations.json'), JSON.stringify(records, null, 2)); };
+const diagnostic = error => error.cmd || error.observation?.args ? 'Fixture process failed' : error.message;
 record('runner PATH filter', { droppedCount: droppedPath.length, dropped: droppedPath });
 const run = async (command, args, options = {}) => {
   const result = await execute(command, args, { env, timeout: 180_000, maxBuffer: 4 * 1024 * 1024, ...options });
@@ -78,17 +83,22 @@ const call = async (...args) => {
   const envelope = JSON.parse(raw);
   return { ...envelope, ok: envelope.outcome === 'ok' };
 };
-const ax = async (operation, ...args) => {
-  const result = JSON.parse(await run('/usr/bin/swift', [driver, app, operation, ...args], { timeout: 30_000 }));
-  if (operation === 'click' || operation === 'settings') record(`ax ${[operation, ...args].join(' ')}`, result);
-  return result;
+let axTurn = Promise.resolve();
+const ax = (operation, ...args) => {
+  const next = axTurn.then(async () => {
+    const result = JSON.parse(await run('/usr/bin/swift', [driver, app, operation, ...args], { timeout: 30_000 }));
+    if (operation === 'click' || operation === 'settings') record(`ax ${[operation, ...args].join(' ')}`, result);
+    return result;
+  });
+  axTurn = next.then(() => {}, () => {});
+  return next;
 };
 async function until(name, observe, accept, timeout = 180_000) {
   const deadline = Date.now() + timeout;
   let last;
   do {
     try { last = await observe(); if (accept(last)) { record(name, last); return last; } }
-    catch (error) { last = { error: error.message }; }
+    catch (error) { last = { error: diagnostic(error) }; }
     await delay(500);
   } while (Date.now() < deadline);
   throw new Error(`${name} did not complete: ${JSON.stringify(last)}`);
@@ -138,9 +148,13 @@ try {
   await until('cotal command N in a new login shell', terminalCotal, text => text.includes('0.164.8'), 30_000);
   await ax('settings');
   await until('initial publication gap', () => ax('text', 'settings-update-summary'), text => text.includes('still being prepared'));
+  if (closedWindow || closedPreference) {
+    seat = undefined; // No agent runs in these cases, so cleanup has no seat to stop.
+    await (closedPreference ? closedPreferenceCase : closedWindowCase)({ requests, record, ax, run, call, env, until, diagnostic, setMode: value => { mode = value; }, installed, target: '0.164.9', out, source: build.source, node, cli, app, firstApp, cotalHome: workspace.homeCotalDir() });
+  } else {
   mode = 'valid';
   await ax('click', 'check-updates');
-  await until('visible candidate remains uninstalled', () => ax('text', 'settings-update-summary'), text => text.includes('0.164.9') && text.includes('Restart to update'));
+  await until('visible candidate remains uninstalled', () => ax('text', 'settings-update-summary'), text => text.includes('0.164.9') && text.includes('Download update'));
   assert.equal(installed(), '0.164.8');
   assert.equal(requests.filter(item => item.path === '/update.tar.gz').length, 0, 'A visible app does not repeatedly download');
   // Exercise shared preference through the actual public CLI, not a private settings fixture.
@@ -159,7 +173,7 @@ try {
   await ax('settings');
   mode = 'slow';
   await ax('click', 'check-updates');
-  await until('slow candidate', () => ax('text', 'settings-update-summary'), text => text.includes('Restart to update'));
+  await until('slow candidate', () => ax('text', 'settings-update-summary'), text => text.includes('Download update'));
   let count = requests.filter(item => item.path === '/update.tar.gz').length;
   await ax('close');
   await until('hidden slow download started', async () => requests.filter(item => item.path === '/update.tar.gz').length, value => value > count);
@@ -176,7 +190,7 @@ try {
   await until('N visible before Quit download control', () => ax('describe'), value => value.visible);
   await ax('settings');
   mode = 'slow'; await ax('click', 'check-updates');
-  await until('second slow candidate', () => ax('text', 'settings-update-summary'), text => text.includes('Restart to update'));
+  await until('second slow candidate', () => ax('text', 'settings-update-summary'), text => text.includes('Download update'));
   count = requests.filter(item => item.path === '/update.tar.gz').length;
   await ax('close');
   await until('second hidden slow download started', async () => requests.filter(item => item.path === '/update.tar.gz').length, value => value > count);
@@ -187,7 +201,7 @@ try {
   mode = 'publication'; await run('/usr/bin/open', ['-n', app]);
   await until('N reopened after cancelled download', () => ax('describe'), value => value.visible);
   await ax('settings'); mode = 'valid'; await ax('click', 'check-updates');
-  await until('candidate for permission control', () => ax('text', 'settings-update-summary'), text => text.includes('Restart to update'));
+  await until('candidate for permission control', () => ax('text', 'settings-update-summary'), text => text.includes('Download update'));
   async function bridgeStarts(seconds) {
     const owned = await ax('describe');
     const seen = new Set();
@@ -227,45 +241,131 @@ try {
     await until(`${control} manifest requested`, async () => requests.filter(item => item.path === '/latest.json').length, count => count > priorRequests);
     if (control !== 'missing-signature') {
       await ax('settings');
-      await until(`${control} candidate`, () => ax('text', 'settings-update-summary'), text => text.includes('Restart to update'));
+      await until(`${control} candidate`, () => ax('text', 'settings-update-summary'), text => text.includes('Download update'));
       const priorDownloads = requests.filter(item => item.path === '/update.tar.gz').length;
       await ax('click', 'restart-update');
       await until(`${control} native download requested`, async () => requests.filter(item => item.path === '/update.tar.gz').length, count => count > priorDownloads);
     }
-    await until(`${control} native refusal`, () => ax('text', 'settings-update-summary'), text => text.includes('failed:'));
+    if (control === 'install-error') {
+      await until('signed invalid installer is ready', () => ax('text', 'settings-update-summary'), text => text.includes('downloaded and verified'));
+      await ax('click', 'restart-update');
+    }
+    const refusal = control === 'interrupted' ? 'The download was interrupted.' : control === 'bad-signature' ? 'The downloaded update could not be verified.' : 'failed:';
+    await until(`${control} native refusal`, () => ax('text', 'settings-update-summary'), text => text.includes(refusal));
     assert.equal(installed(), '0.164.8');
     const healthy = await call('daemon', 'status');
     assert.equal(healthy.ok, true); assert.equal(healthy.result.version, '0.164.8');
     record(`${control} preserves running N`, { version: installed(), daemon: healthy.result.pid });
+    if (control === 'bad-signature' || control === 'interrupted') {
+      // The failed download offers Retry download. Restart the test app to check a different manifest.
+      await quitApp(`N exited after ${control}`);
+      mode = 'publication';
+      await run('/usr/bin/open', ['-n', app]);
+      await until(`N visible after ${control}`, () => ax('describe'), value => value.visible);
+      await ax('settings');
+      await until(`manifest reset after ${control}`, () => ax('text', 'settings-update-summary'), text => text.includes('still being prepared'));
+    }
   }
   mode = 'valid';
   await ax('click', 'check-updates');
-  await until('valid manifest after controls', () => ax('text', 'settings-update-summary'), text => text.includes('Restart to update'));
+  await until('valid manifest after controls', () => ax('text', 'settings-update-summary'), text => text.includes('Download update'));
   const started = await seat.spawn(manager.instanceId); // A refusal here is a prerequisite failure, never a substituted seat.
   const seatBirth = lifetime.processBirth(started.pid);
   assert.ok(seatBirth, 'Actual PTY child birth must be readable');
   record('real joined PTY seat', { pid: started.pid, birth: seatBirth, name: started.name, manager: manager.instanceId });
-  const occupiedDaemon = (await call('daemon', 'status')).result;
+  const occupiedDaemon = await until('occupied service N inventory', async () => {
+    const reply = await call('daemon', 'status');
+    if (!reply.ok) return undefined;
+    const { pid, version, managers, agents } = reply.result;
+    return { pid, version, managers: managers?.filter(item => item.space === fixture.space).map(({ instanceId, pid, state }) => ({ instanceId, pid, state })),
+      agents: agents?.filter(row => row.space === fixture.space && row.state === 'read').map(row => ({ space: row.space, state: row.state, agents: row.agents.map(({ name, lifecycleUid, state, startedAt }) => ({ name, lifecycleUid, state, startedAt })) })) };
+  }, item => item?.version === '0.164.8' && item.managers?.some(host => host.instanceId === manager.instanceId && host.state === 'answering') && item.agents?.some(row => row.agents.some(agent => agent.name === started.name && agent.state === 'running' && agent.lifecycleUid)));
+  const occupiedManager = occupiedDaemon.managers.find(item => item.instanceId === manager.instanceId);
+  assert.equal(occupiedManager.instanceId, manager.instanceId);
+  const occupiedAgent = occupiedDaemon.agents.find(row => row.space === fixture.space && row.state === 'read')?.agents.find(item => item.name === started.name && item.state === 'running');
+  assert.ok(occupiedAgent?.lifecycleUid, 'The joined agent must have an inventory identity');
   const preApplyApp = await ax('describe');
   await ax('settings');
-  await until('Restart action', () => ax('text', 'settings-update-summary'), text => text.includes('Restart to update'));
-  if (hiddenApply) await ax('close');
-  else {
+  await until('Download action', () => ax('text', 'settings-update-summary'), text => text.includes('Download update'));
+  if (!hiddenApply) {
     assert.ok((await run(node, [cli, 'update', '--auto', 'off'])).includes('Automatic updates: off'));
     await ax('click', 'check-updates');
-    await until('manual update available with automatic updates off', () => ax('text', 'settings-update-summary'), text => text.includes('Automatic updates are off. Choose Restart to update.'));
+    await until('manual update available with automatic updates off', () => ax('text', 'settings-update-summary'), text => text.includes('Automatic updates are off. Choose Download update.'));
     await ax('click', 'restart-update');
+    await until('verified manual update', () => ax('text', 'settings-update-summary'), text => text.includes('downloaded and verified'));
   }
-  await until('target app bundle replaced', async () => installed(), version => version === '0.164.9');
-  const held = await until('real launchd watcher holds old occupied service', () => call('daemon', 'status'), reply => reply.ok && reply.result.version === '0.164.8' && reply.result.generation?.waiting?.includes('seat'));
-  assert.equal(held.result.pid, occupiedDaemon.pid);
-  assert.equal(lifetime.processBirth(started.pid), seatBirth);
-  record('seat survives bundle replacement', { pid: started.pid, birth: seatBirth, daemon: held.result.pid, generation: held.result.generation });
-  await until('target app restored visibility', () => ax('describe'), value => value.visible === !hiddenApply && value.pid !== firstApp.pid && value.pid !== preApplyApp.pid);
-  if (hiddenApply) { await run('/usr/bin/open', [app]); await until('target shown after requested reopen', () => ax('describe'), value => value.visible); }
+  const windowSamples = [];
+  let sampling = true;
+  const sampleWindow = (async () => {
+    while (sampling) {
+      const snapshot = await ax('dump').catch(() => undefined);
+      if (snapshot && snapshot.pid !== preApplyApp.pid) {
+        const sidebar = snapshot.nodes.find(item => item.id === 'connection-status')?.text;
+        const title = snapshot.nodes.find(item => item.id === 'connection-title')?.text;
+        const description = snapshot.nodes.find(item => item.id === 'connection-description')?.text;
+        const updated = snapshot.nodes.find(item => item.id === 'applied-update')?.text;
+        // The per-space fixture's Home agent list does not reflect its inventory. The service read proves the agent survives instead.
+        if (sidebar) {
+          const content = { pid: snapshot.pid, sidebar, title, description, updated };
+          const at = new Date().toISOString();
+          const last = windowSamples.at(-1);
+          if (last && Object.keys(content).every(key => last[key] === content[key])) {
+            last.lastAt = at;
+            last.count++;
+          } else windowSamples.push({ ...content, firstAt: at, lastAt: at, count: 1 });
+        }
+      }
+      await delay(100);
+    }
+  })();
+  try {
+    if (hiddenApply) await ax('close');
+    else await ax('click', 'restart-update');
+    await until('target app bundle replaced', async () => installed(), version => version === '0.164.9');
+    const updated = await until('launchd service answers on target with a new process', async () => {
+      const reply = await call('daemon', 'status');
+      return reply.ok ? { version: reply.result.version, pid: reply.result.pid, state: reply.result.state } : undefined;
+    }, item => item?.version === '0.164.9' && item.pid !== occupiedDaemon.pid && item.state === 'ready');
+    const retained = await until('occupied agent host retained by target service', async () => {
+      const reply = await call('daemon', 'status');
+      const item = reply.ok && reply.result.version === '0.164.9' && reply.result.pid === updated.pid
+        ? reply.result.managers?.find(item => item.space === fixture.space) : undefined;
+      return item && { pid: item.pid, instanceId: item.instanceId, retained: item.retained, restarts: item.restarts, state: item.state, managerVersion: item.managerVersion };
+    }, item => item?.instanceId === occupiedManager.instanceId && item.retained === true && item.restarts === 0 && item.state === 'answering');
+    assert.equal(retained.pid, occupiedManager.pid);
+    assert.equal(lifetime.processBirth(started.pid), seatBirth);
+    const observedAgent = await until('retained agent still in inventory', async () => {
+      const reply = await call('daemon', 'status');
+      const item = reply.ok && reply.result.pid === updated.pid
+        ? reply.result.agents?.find(row => row.space === fixture.space && row.state === 'read')?.agents.find(item => item.lifecycleUid === occupiedAgent.lifecycleUid) : undefined;
+      return item && { name: item.name, lifecycleUid: item.lifecycleUid, state: item.state, startedAt: item.startedAt };
+    }, item => item?.name === started.name && item.state === 'running');
+    assert.equal(observedAgent.startedAt, occupiedAgent.startedAt);
+    assert.equal(lifetime.processBirth(started.pid), seatBirth);
+    record('seat survives service handover', { name: started.name, pid: started.pid, birth: seatBirth, daemon: updated.pid, manager: retained.instanceId });
+    const targetApp = await until('target app restored visibility', () => ax('describe'), value => value.visible === !hiddenApply && value.pid !== firstApp.pid && value.pid !== preApplyApp.pid);
+    if (hiddenApply) { await run('/usr/bin/open', [app]); await until('target shown after requested reopen', () => ax('describe'), value => value.visible && value.pid === targetApp.pid); }
+    await until('connected target window sampled repeatedly', async () => windowSamples.filter(item => item.pid === targetApp.pid), samples => samples.reduce((count, sample) => count + sample.count, 0) >= 3 && samples.at(-1).sidebar === 'Connected' && samples.at(-1).title === 'This computer is connected' && samples.at(-1).updated === 'Updated to Cotal 0.164.9.');
+  } finally {
+    sampling = false;
+    await sampleWindow;
+    record('target window samples', windowSamples);
+  }
+  const words = windowSamples.map(item => item.sidebar);
+  const firstConnected = words.indexOf('Connected');
+  assert.ok(words.every(word => ['Updating', 'Starting', 'Connected'].includes(word)) && words.at(-1) === 'Connected' && firstConnected !== -1 && words.slice(firstConnected).every(word => word === 'Connected'),
+    `The target window may show only Updating, Starting, then Connected during handover: ${JSON.stringify(windowSamples)}`);
   await seat.stop(manager.instanceId); seat = undefined;
-  await until('target service and ready Manager', () => call('daemon', 'status'), reply => reply.ok && reply.result.version === '0.164.9' && reply.result.managers?.every(item => item.state === 'answering' && item.connectors?.some(connector => connector.state === 'available')));
-  await until('app confirms updated target', () => ax('text', 'applied-update'), text => text === 'Updated to Cotal 0.164.9.');
+  manager = await until('target service and ready Manager', async () => {
+    const reply = await call('daemon', 'status');
+    const item = reply.ok && reply.result.version === '0.164.9' ? reply.result.managers?.find(item => item.space === fixture.space) : undefined;
+    return item && { instanceId: item.instanceId, pid: item.pid, state: item.state, managerVersion: item.managerVersion, available: item.connectors?.some(connector => connector.state === 'available') };
+  }, item => item?.managerVersion === '0.164.9' && item.state === 'answering' && item.available);
+  seat = await installFixtureSeat({ root: join(root, 'occupied'), runtime, node, env, cwd: fixture.participant, space: fixture.space });
+  const joined = await seat.spawn(manager.instanceId);
+  assert.ok(lifetime.processBirth(joined.pid), 'A new agent joins on the updated host');
+  record('agent joins target host', { name: joined.name, pid: joined.pid, manager: manager.instanceId });
+  await seat.stop(manager.instanceId); seat = undefined;
   if (!hiddenApply) {
     await ax('settings');
     await ax('click', 'check-updates');
@@ -293,17 +393,18 @@ try {
   assert.ok(Object.values(connectorVersions).every(version => version === '0.164.9'));
   record('target bundled graph', { version: installed(), connectorVersions, checkedRuntimeFiles: inventory.files.length });
   writeFileSync(join(out, 'result.json'), JSON.stringify({ schema: 1, source: build.source, passed: true, debug: true, realLaunchd: true, realFixturePty: true, publication: false, applyMode: hiddenApply ? 'hidden-automatic' : 'explicit', controls: ['visible-waits', 'off', 'open-during-download', 'quit-during-download', 'hidden-permission-refusal', 'second-start-result-retired', 'missing-signature', 'bad-signature', 'interrupted-download', 'install-error', 'explicit-restart', 'occupied-seat', 'target-service-ready'] }, null, 2));
+  }
 } catch (error) {
-  writeFileSync(join(out, 'failure.json'), JSON.stringify({ message: error.message, stack: error.stack, observation: error.observation }, null, 2));
-  try { writeFileSync(join(out, 'app-ax.json'), JSON.stringify(await ax('dump'), null, 2)); } catch (diagnostic) { writeFileSync(join(out, 'app-ax-error.txt'), diagnostic.message); }
+  writeFileSync(join(out, 'failure.json'), JSON.stringify({ message: diagnostic(error), code: error.code ?? error.observation?.code, signal: error.signal ?? error.observation?.signal }, null, 2));
+  try { writeFileSync(join(out, 'app-ax.json'), JSON.stringify(await ax('dump'), null, 2)); } catch (error) { writeFileSync(join(out, 'app-ax-error.txt'), diagnostic(error)); }
   throw error;
 } finally {
   try { if (seat && manager) await seat.stop(manager.instanceId); } catch (error) { cleanupError = error; }
-  try { await ax('quit'); } catch (error) { record('app quit observation', { reason: error.message }); }
+  try { await ax('quit'); } catch (error) { record('app quit observation', { reason: diagnostic(error) }); }
   try { if (serviceInstalled) { const removed = await call('daemon', 'uninstall', '--yes'); assert.equal(removed.ok, true, JSON.stringify(removed)); } } catch (error) { cleanupError ??= error; }
   try { await fixture?.close(); } catch (error) { cleanupError ??= error; }
   await new Promise(resolve => server.close(resolve));
   writeFileSync(join(out, 'requests.json'), JSON.stringify(requests, null, 2));
-  writeFileSync(join(out, 'cleanup.json'), JSON.stringify({ confirmed: !cleanupError, reason: cleanupError?.message }, null, 2));
+  writeFileSync(join(out, 'cleanup.json'), JSON.stringify({ confirmed: !cleanupError, reason: cleanupError && diagnostic(cleanupError) }, null, 2));
   if (cleanupError) throw cleanupError;
 }

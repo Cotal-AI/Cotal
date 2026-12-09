@@ -50,7 +50,8 @@
  *
  * Run: pnpm smoke:space-registration
  */
-import { spawn, spawnSync } from "node:child_process";
+import { exec, spawn, spawnSync } from "node:child_process";
+import { promisify } from "node:util";
 import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -132,10 +133,10 @@ const run = (args: string[], extraEnv: Record<string, string> = {}, cwd = home) 
     child.stderr.on("data", (d) => (stderr += d));
     child.on("close", (status) => done({ status, stdout, stderr }));
   });
-const json = async (args: string[], cwd = home) => {
+const json = async (args: string[], cwd = home, extraEnv: Record<string, string> = {}) => {
   // After a `--` every argument is a name, so --json goes before it.
   const end = args.indexOf("--");
-  const r = await run(end < 0 ? [...args, "--json"] : [...args.slice(0, end), "--json", ...args.slice(end)], {}, cwd);
+  const r = await run(end < 0 ? [...args, "--json"] : [...args.slice(0, end), "--json", ...args.slice(end)], extraEnv, cwd);
   let env: Record<string, any> | undefined;
   try {
     env = JSON.parse(r.stdout);
@@ -213,12 +214,20 @@ const file = join(home, "hosted.json");
 writeFileSync(file, JSON.stringify(bundle()));
 const userRoot = projectRoot("hosted-root");
 const emptyInventory = await run(["space", "--plain"]);
-const registrationTemplate = /^[ \t]*(cotal space add <name> --server <url>[^\n]*?)[ \t]{2,}Register an existing broker/m;
+const registrationTemplate = /^[ \t]*(\S.*? space add <name> --server <url>[^\n]*?)[ \t]{2,}Register an existing broker/m;
 const emptyCommand = registrationTemplate.exec(emptyInventory.stdout)?.[1];
-const outsideCommand = "cotal space add <name> --server <url> --root <dir>";
+const outsideCommand = " space add <name> --server <url> --root <dir>";
 check("empty inventory outside a project names the required root and which folder to use",
-  emptyInventory.status === 0 && emptyCommand === outsideCommand &&
+  emptyInventory.status === 0 && emptyCommand?.endsWith(outsideCommand) === true &&
     emptyInventory.stdout.includes("any existing folder for an open space") && emptyInventory.stdout.includes(".cotal/auth"), shown(emptyInventory));
+// Its Next rows carry the launcher this CLI runs from, which works from any folder with no global cotal.
+const printedLauncher = emptyCommand?.endsWith(outsideCommand) ? emptyCommand.slice(0, -outsideCommand.length) : undefined;
+const launcherRead = printedLauncher === undefined ? undefined
+  : spawnSync("sh", ["-c", `${printedLauncher} space --plain`], { cwd: mkdtempSync(join(home, "elsewhere-")), env: runEnv, encoding: "utf8", timeout: 120_000 });
+check("empty inventory's Next commands use one launcher that runs from another folder",
+  launcherRead?.status === 0 && /No spaces registered\./.test(launcherRead.stdout) &&
+    emptyInventory.stdout.includes(`${printedLauncher} login`) && emptyInventory.stdout.includes(`${printedLauncher} setup`) &&
+    emptyInventory.stdout.includes(`\`${printedLauncher} login\``), { printedLauncher, launcherRead, inventory: shown(emptyInventory) });
 recordMesh({ space: "keep", server: DEAD, root, mode: "open", origin: "manual", ts: new Date(0).toISOString() });
 setCurrent("keep");
 
@@ -298,11 +307,11 @@ for (const origin of ["manual", "up"] as const) {
   const outside = await run(["space", "--plain"]);
   const inside = await run(["space", "--plain"], {}, root);
   check("nonempty inventory names --root only when the project cannot be inferred",
-    outside.status === 0 && registrationTemplate.exec(outside.stdout)?.[1] === outsideCommand &&
-    inside.status === 0 && registrationTemplate.exec(inside.stdout)?.[1] === "cotal space add <name> --server <url>", { outside: shown(outside), inside: shown(inside) });
-  if (!emptyCommand) throw new Error(`inventory printed no registration command: ${emptyInventory.stdout}`);
+    outside.status === 0 && registrationTemplate.exec(outside.stdout)?.[1] === `${printedLauncher}${outsideCommand}` &&
+    inside.status === 0 && registrationTemplate.exec(inside.stdout)?.[1] === `${printedLauncher} space add <name> --server <url>`, { outside: shown(outside), inside: shown(inside) });
+  if (!emptyCommand || printedLauncher === undefined) throw new Error(`inventory printed no registration command: ${emptyInventory.stdout}`);
   const args: Record<string, string> = { "<name>": "open1", "<url>": LIVE, "<dir>": root };
-  const added = await json(emptyCommand.split(" ").slice(1).map((arg) => args[arg] ?? arg));
+  const added = await json(emptyCommand.slice(printedLauncher.length + 1).split(" ").map((arg) => args[arg] ?? arg));
   const r = added.env?.result;
   check("an open broker is added: ok, verified, not a replacement", added.status === 0 && added.env?.outcome === "ok" && r?.kind === "space-added" && r.verified === true && r.replaced === false, shown(added));
   check("its record is the space show detail: open, manual, reachable", r?.space?.space === "open1" && r.space.mode === "open" && r.space.origin === "manual" && r.space.check === "reachable" && r.space.root === root, r?.space);
@@ -456,11 +465,12 @@ for (const origin of ["manual", "up"] as const) {
   const whoUnchecked = await json(["whoami", "--space", "dead1"]);
   check("whoami does not state an unchecked mode as fact: partial, exit 4, MODE_NOT_CHECKED",
     whoUnchecked.status === 4 && whoUnchecked.env?.outcome === "partial" && whoUnchecked.env.result.modeChecked === false && whoUnchecked.env.warnings.some((w: { code: string }) => w.code === "MODE_NOT_CHECKED"), shown(whoUnchecked));
-  const next = /^run `cotal (space show dead1 --json)` to check the broker without removing its registration$/.exec(whoUnchecked.env?.error?.remedy ?? "");
-  const inspected = next && await run(next[1]!.split(" "));
+  const next = /^run `([^`]+ space show dead1 --json)` to check the broker without removing its registration$/.exec(whoUnchecked.env?.error?.remedy ?? "")?.[1];
+  setCurrent("keep");
+  const inspected = next && JSON.parse((await promisify(exec)(next, { cwd: home, env: runEnv, timeout: 30_000 })).stdout);
   check("following the JSON whoami remedy reads the offline registration as JSON and preserves the selection",
-    inspected?.status === 0 && JSON.parse(inspected.stdout).result.check === "unreachable" &&
-    JSON.stringify(registryFiles()) === JSON.stringify(beforeVerify) && getCurrent() === "dead1", { who: shown(whoUnchecked), inspected: inspected && shown(inspected) });
+    inspected?.result?.check === "unreachable" && inspected.result.server === DEAD &&
+    JSON.stringify(registryFiles()) === JSON.stringify(beforeVerify) && getCurrent() === "keep", shown(whoUnchecked));
   recordMesh({ ...findMesh("dead1")!, space: "-old" });
   try {
     const legacy = await run(["whoami", "--space=-old", "--plain"]);
@@ -1903,18 +1913,23 @@ if (process.platform === "linux") {
       records[0]?.data.code === "TARGET_UNAVAILABLE" && records[0].data.message === stoppedHistory.env?.error?.message &&
       records[0].data.remedy === stoppedHistory.env?.error?.remedy && records[1]?.data.reason === "setup-failed", shown(watch));
   }
+  const noLauncher = { PATH: join(home, "no-global-cli") };
+  const outsideHistory = await json(["history", "news", "--space", "demo"], elsewhere, noLauncher);
+  const restart = outsideHistory.env?.error?.remedy;
+  const command = typeof restart === "string" ? /^start it again with `([^`]+ up --no-manager)` in /.exec(restart)?.[1] : undefined;
   for (const args of [
     ["history", "news", "--server", server],
     ["history", "news", "--server", `${server}/`],
     ["send", "-c", "news", "test", "--server", server],
   ]) {
-    const explicit = await json([...args, "--space", "demo"], elsewhere);
+    const explicit = await json([...args, "--space", "demo"], elsewhere, noLauncher);
     check(`${args.join(" ")} reports the clean stop and restart root just like name-only history`,
-      refused(stoppedHistory, 2, "TARGET_UNAVAILABLE") && refused(explicit, 2, "TARGET_UNAVAILABLE") &&
+      refused(outsideHistory, 2, "TARGET_UNAVAILABLE") && refused(explicit, 2, "TARGET_UNAVAILABLE") &&
       explicit.env?.target?.space === "demo" && explicit.env.target.root === fresh &&
-      explicit.env.error.message === stoppedHistory.env?.error.message && explicit.env.error.remedy === stoppedHistory.env?.error.remedy &&
+      explicit.env.error.message === outsideHistory.env?.error.message && explicit.env.error.remedy === restart &&
       explicit.env.error.message === '"demo" is stopped; its last operation, `cotal down`, completed' &&
-      explicit.env.error.remedy === `start it again with \`cotal up --no-manager\` in ${fresh}`, shown(explicit));
+      command !== undefined && !["cotal", "cotal.cmd", "pnpm cotal"].some(cli => command === `${cli} up --no-manager`) &&
+      restart === `start it again with \`${command}\` in ${fresh}`, { explicit: shown(explicit), history: shown(outsideHistory) });
   }
   const stoppedHistoryOverride = await json(["history", "news", "--space", "demo", "--server", DEAD], elsewhere);
   check("history at a different address still refers to that address, not the stopped stack",

@@ -7,7 +7,7 @@ import { repairStaleCleanup, type StaleCleanup } from "../daemon/manager-stale-c
 const stale: StaleCleanup = { space: "team", recorded: "manager-old", current: "manager-new" };
 type Answer = (request: RemoteEndpointDeregisterRequest) => RemoteEndpointDeregisterResult;
 const removed: Answer = r => ({ ...r, state: "removed", removedSpecRevision: 4, removedStatusRevision: null });
-const refused = (condition: "instance-answered" | "instance-not-affirmed-gone" | "not-registered" | "permission-denied" | "unavailable"): Answer => r => ({ ...r, state: "refused", condition });
+const refused = (condition: Extract<RemoteEndpointDeregisterResult, { state: "refused" }>["condition"]): Answer => r => ({ ...r, state: "refused", condition });
 const unknown: Answer = r => ({ ...r, state: "unknown", condition: "unavailable" });
 
 async function run(answer: Answer | undefined, read: StaleCleanup | null = stale, authority = () => {}, intended = true) {
@@ -17,7 +17,7 @@ async function run(answer: Answer | undefined, read: StaleCleanup | null = stale
     intended: () => { order.push("intent"); return intended; },
     read: () => read ?? undefined, verifyAuthority: authority,
     deregister: async request => { order.push("deregister"); sent.push(request); return answer!(request); },
-    rebind: current => { rebound.push(current); }, start: async () => { starts++; },
+    rebind: current => { assert.ok(current); rebound.push(current); }, start: async () => { starts++; },
     finishDisconnect: async () => { disconnects++; },
   });
   return { outcome, sent, rebound, starts, disconnects, order };
@@ -47,13 +47,14 @@ async function run(answer: Answer | undefined, read: StaleCleanup | null = stale
 for (const condition of ["instance-answered", "instance-not-affirmed-gone"] as const) {
   const r = await run(refused(condition));
   assert.equal(r.outcome.state, "still-answers");
-  assert.equal(r.outcome.message, "An older copy of this computer's agent host still answers in team, so Repair left it alone.");
+  assert.equal(r.outcome.reason, condition === "instance-answered" ? "still-running" : "liveness-uncertain");
   assert.equal(r.rebound.length + r.starts, 0, `${condition}: nothing changed`);
   console.log(`PASS ${condition}: left alone with its own sentence, 0 changes`);
 }
-for (const [name, answer] of [["permission-denied", refused("permission-denied")], ["unavailable", refused("unavailable")], ["unknown", unknown]] as const) {
+for (const [name, answer, reason] of [["permission-denied", refused("permission-denied"), "authority"], ["unavailable", refused("unavailable"), "unconfirmed"], ["unknown", unknown, "unconfirmed"], ["registration-in-flight", refused("registration-in-flight"), "registration-changing"], ["liveness-unestablishable", refused("liveness-unestablishable"), "liveness-uncertain"]] as const) {
   const r = await run(answer);
   assert.equal(r.outcome.state, "kept"); assert.equal(r.rebound.length + r.starts, 0, `${name}: record kept`);
+  assert.equal(r.outcome.reason, reason);
   console.log(`PASS ${name}: record kept, 0 changes`);
 }
 {

@@ -30,8 +30,8 @@ import { acquireLock } from "@cotal-ai/core/advisory-lock";
 import { openPrivateAppend } from "@cotal-ai/core/secret-fs";
 import type { ControlEndpoint } from "@cotal-ai/core/control-exchange";
 import { OPENCODE_BOOT_TIMEOUT_MS } from "./startup.js";
-import { opencodeLine, qualifiedOpenCode2Version } from "./opencode-line.js";
-import { FORK_FILE_ENV, FORK_REVISION_ENV } from "./fork-snapshot2.js";
+import { opencodeLine, qualifiedOpenCode2Version, supportsLocationIdleTimeout } from "./opencode-line.js";
+import { OPENCODE_FORK_FILE_ENV, OPENCODE_FORK_REVISION_ENV } from "./fork-snapshot2.js";
 import { freePort } from "./private-serve.js";
 import { mintTuiEndpoint, startTuiControl, TUI_SOCKET_ENV, TUI_TOKEN_ENV } from "./tui-control.js";
 
@@ -141,6 +141,21 @@ function isLiveOpencodeServe(pid: number): boolean {
   );
 }
 
+function reserveForkDatabase(versionRaw: string, dbPath: string): void {
+  if (process.env[OPENCODE_FORK_FILE_ENV] !== undefined || process.env[OPENCODE_FORK_REVISION_ENV] !== undefined) {
+    if (!process.env[OPENCODE_FORK_FILE_ENV] || !process.env[OPENCODE_FORK_REVISION_ENV] || process.platform !== "linux" || !qualifiedOpenCode2Version(versionRaw))
+      throw new Error("approved OpenCode forks require a qualified OpenCode 2.x build and a local snapshot");
+    // Reserve an empty destination database under this launch's existing name lock. `wx` also
+    // refuses a symlink, hard link or previous database; stale SQLite sidecars cannot be reused.
+    try {
+      if (["-wal", "-shm", "-journal"].some(suffix => lstatSync(dbPath + suffix, { throwIfNoEntry: false }))) throw new Error();
+      closeSync(openSync(dbPath, "wx", 0o600));
+    } catch {
+      throw new Error("approved OpenCode forks require a fresh private database in the destination seat");
+    }
+  }
+}
+
 /** The foreground TUI's argv, built from the server it attaches to. Its env carries the server's
  *  basic-auth credentials, so the argv never needs the secret. */
 type TuiArgv = (server: { url: string; session: string; line: 1 | 2 }) => [command: string, ...args: string[]];
@@ -149,6 +164,15 @@ type TuiArgv = (server: { url: string; session: string; line: 1 | 2 }) => [comma
  *  once no seat of this name is running, so a refused launch never rewrites files a running seat's
  *  server still reads. */
 type ServeEnv = (agentHome: string) => NodeJS.ProcessEnv;
+
+function seatServerEnv(env: NodeJS.ProcessEnv, line: 1 | 2): NodeJS.ProcessEnv {
+  if (line === 1) return env;
+  // The seat needs the location's plugin to accept a mesh message while OpenCode is idle.
+  // Inline config overrides project/user files without changing them or sending keepalive turns.
+  const config = JSON.parse(env.OPENCODE_CONFIG_CONTENT ?? "{}") as { experimental?: Record<string, unknown> };
+  config.experimental = { ...config.experimental, location_idle_timeout: false };
+  return { ...env, OPENCODE_CONFIG_CONTENT: JSON.stringify(config) };
+}
 
 export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<void> {
   const port = process.env.COTAL_OPENCODE_PORT?.trim() || String(await freePort());
@@ -220,20 +244,11 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
     process.exit(1);
   }
   const line = opencodeLine(versionRaw, BIN);
+  if (line === 2 && !supportsLocationIdleTimeout(versionRaw))
+    throw new Error(`Installed binary reports "${versionRaw}" and cannot keep an idle Cotal seat loaded; use OpenCode 2.1.2 or later in the 2.x line`);
 
   mkdirSync(agentHome, { recursive: true });
-  if (process.env[FORK_FILE_ENV] !== undefined || process.env[FORK_REVISION_ENV] !== undefined) {
-    if (!process.env[FORK_FILE_ENV] || !process.env[FORK_REVISION_ENV] || process.platform !== "linux" || !qualifiedOpenCode2Version(versionRaw))
-      throw new Error("approved OpenCode forks require a qualified OpenCode 2.x build and a local snapshot");
-    // Reserve an empty destination database under this launch's existing name lock. `wx` also
-    // refuses a symlink, hard link or previous database; stale SQLite sidecars cannot be reused.
-    try {
-      if (["-wal", "-shm", "-journal"].some(suffix => lstatSync(dbPath + suffix, { throwIfNoEntry: false }))) throw new Error();
-      closeSync(openSync(dbPath, "wx", 0o600));
-    } catch {
-      throw new Error("approved OpenCode forks require a fresh private database in the destination seat");
-    }
-  }
+  reserveForkDatabase(versionRaw, dbPath);
   // A launcher killed between starting the serve and recording it would leave a serve on this DB that
   // the next launch cannot see, so the record has to exist before the serve does: the process writes
   // its own pid and only then becomes the serve, which keeps that pid. Windows has no exec, so there
@@ -255,8 +270,7 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
   const tuiControl = process.env.COTAL_SERVE_HEADLESS?.trim() === "1" ? undefined : mintTuiEndpoint();
   const serve = spawn(serveCommand, serveArgs, {
     env: {
-      ...process.env,
-      ...serveEnv?.(agentHome),
+      ...seatServerEnv({ ...process.env, ...serveEnv?.(agentHome) }, line),
       COTAL_OPENCODE_SERVER_URL: url,
       COTAL_OPENCODE_LINE: String(line),
       COTAL_OPENCODE_VERSION: versionRaw,

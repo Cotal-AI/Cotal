@@ -28,6 +28,8 @@ import { EpEnvelopeError, assertDerivedOwnerToken, assertLifecycleToken, isConcr
 import {
   CHAT_LABEL_MAX,
   CHAT_SESSION_MAX_TTL_MS,
+  ChatSessionRowError,
+  ChatSessionRowSpaceError,
   advanceChatSessionRow,
   assertChatActor,
   assertChatList,
@@ -259,6 +261,31 @@ function chatConnectChecks(deps: ChatConnectDeps) {
 export function chatConnectAuthority(deps: ChatConnectDeps): Pick<ChatSessionAuthority, "isChatPrincipal" | "authorizeConnect"> {
   const { isChatPrincipal, authorizeConnect } = chatConnectChecks(deps);
   return { isChatPrincipal, authorizeConnect };
+}
+
+/** Keep the row position before any unclassified entry so a later pass can resume after repair. */
+async function sweepChatRowPage(
+  dir: string, after: string, limit: number,
+  sweepRow: (name: string) => Promise<"done" | "blocked">, log: (line: string) => void,
+): Promise<string> {
+  let rowName = after;
+  try {
+    const names = listChatSessionRowNames(dir, after, limit);
+    for (const name of names) {
+      try {
+        if (await sweepRow(name) === "blocked") return rowName;
+      } catch (e) {
+        if (!(e instanceof ChatSessionRowError)) throw e;
+        log(`auth-service: chat sweep skipped a refused file: ${JSON.stringify(e.message)}`);
+      }
+      rowName = name;
+    }
+    return names.length < limit ? "" : rowName;
+  } catch (e) {
+    if (!(e instanceof ChatSessionRowSpaceError)) throw e;
+    log(`auth-service: chat sweep could not scan chat-session files: ${JSON.stringify(e.message)}`);
+    return rowName;
+  }
 }
 
 /**
@@ -846,14 +873,7 @@ export function openChatSessionAuthority(deps: ChatSessionAuthorityDeps): ChatSe
     let rowName = cursor.rowName;
     if (take(b)) {
       const asked = Math.max(1, b.cap - b.reads);
-      const names = listChatSessionRowNames(dir, cursor.rowName, asked);
-      let blocked = false;
-      for (const name of names) {
-        if ((await sweepRow(name, b)) === "blocked") { blocked = true; break; }
-        rowName = name;
-      }
-      // Fewer names than asked, all done: the end of the row space was reached.
-      if (!blocked && names.length < asked) rowName = "";
+      rowName = await sweepChatRowPage(dir, rowName, asked, (name) => sweepRow(name, b), deps.log);
     }
 
     b.cap = b.reads + Math.floor((CHAT_SWEEP_READS - b.reads) / 2);

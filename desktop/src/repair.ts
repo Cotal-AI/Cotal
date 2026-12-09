@@ -2,7 +2,7 @@
  *  that stops agents or moves the background service, then run that plan and nothing else. */
 import { forTerminal, type Request } from "./model";
 
-export interface RepairStepView { step: string; outcome: "ok" | "fix" | "needs-you" | "cannot" | "unchecked"; found: string; change?: string; changed?: string; failed?: string; detail?: string; consent?: "takeover" | "start-stopped" | "remove-old-registration"; space?: string; spaces?: string[]; action?: "update" | "reinstall" | "move"; disconnected?: true; agentsUnknown?: true; agents?: { space: string; name: string; application: string }[]; owner?: { kind: "app" | "cli" } }
+export interface RepairStepView { step: string; outcome: "ok" | "fix" | "needs-you" | "cannot" | "unchecked"; found: string; change?: string; changed?: string; failed?: string; failureReason?: string; detail?: string; consent?: "takeover" | "start-stopped" | "remove-old-registration" | "replace-service-registration"; space?: string; spaces?: string[]; action?: "update" | "reinstall" | "move"; disconnected?: true; finishDisconnect?: true; agentsUnknown?: true; agents?: { space: string; name: string; application: string }[]; owner?: { kind: "app" | "cli" } }
 export interface RepairPlanView { digest: string; steps: RepairStepView[] }
 /** What applying returned: each step as applied, and what a new check finds still needs fixing. */
 export interface RepairResultView { steps: RepairStepView[]; repaired: boolean; remaining?: RepairStepView[] }
@@ -24,13 +24,17 @@ export function consentCopy(plan: RepairPlanView): string {
   if (plan.steps.some(step => step.outcome === "fix" && step.consent === "start-stopped")) parts.push("The background service was stopped on this computer. Repair starts it again.");
   const stale = plan.steps.filter(step => step.outcome === "fix" && step.consent === "remove-old-registration" && step.space);
   if (stale.length) {
-    const hosted = stale.filter(step => !step.disconnected).map(step => step.space!), left = stale.filter(step => step.disconnected).map(step => step.space!);
+    const hosted = stale.filter(step => !step.disconnected).map(step => step.space!), left = stale.filter(step => step.disconnected && !step.finishDisconnect).map(step => step.space!);
     const where = [
       ...(hosted.length ? [`in ${list(hosted)} and starts ${hosted.length === 1 ? "its agent host" : "their agent hosts"} again`] : []),
       ...(left.length ? [`${hosted.length ? "" : "in "}${list(left)}, which ${left.length === 1 ? "stays" : "stay"} disconnected from this computer`] : []),
     ];
-    parts.push(`Repair ${parts.length ? "also " : ""}removes this computer's old agent host registration ${where.join(", and in ")}. If an older copy still answers there, Repair leaves it alone.`);
+    if (where.length) parts.push(`Repair ${parts.length ? "also " : ""}removes this computer's old agent host registration ${where.join(", and in ")}. If an older copy still answers there, Repair leaves it alone.`);
+    const unfinished = stale.filter(step => step.finishDisconnect).map(step => step.space!);
+    if (unfinished.length) parts.push(`Repair finishes disconnecting ${list(unfinished)} from this computer.`);
   }
+  if (plan.steps.some(step => step.outcome === "fix" && step.consent === "replace-service-registration"))
+    parts.push("Repair closes the old registration request and sends a new one. The space owner will be asked to approve this computer again.");
   return parts.join(" ");
 }
 
@@ -57,12 +61,12 @@ export function updateNeeded(plan: RepairPlanView): boolean {
 }
 
 /** What a row left after Repair offers: its one button. */
-export type RepairRowAction = "repair" | "sign-in" | "update" | "reinstall" | "move";
-export interface RepairResultRow { key: string; text: string; outcome: string; action?: RepairRowAction }
+export type RepairRowAction = "repair" | "finish-removal" | "sign-in" | "update" | "reinstall" | "move";
+export interface RepairResultRow { key: string; text: string; outcome: string; action?: RepairRowAction; provider?: string }
 /** The screen after applying: one line for what was fixed, then only what still needs the person. */
 export interface RepairResultScreen { line: string; rows: RepairResultRow[] }
 
-const ROW_BUTTON: Record<RepairRowAction, string> = { repair: "Repair again", "sign-in": "Sign in", update: "Check for updates", reinstall: "Download installer", move: "Move to Applications" };
+const ROW_BUTTON: Record<RepairRowAction, string> = { repair: "Repair again", "finish-removal": "Repair", "sign-in": "Sign in", update: "Check for updates", reinstall: "Download installer", move: "Move to Applications" };
 /** One row per step and space: a step named by the run and again by the new check is one row. */
 export const stepKey = (step: RepairStepView): string => `${step.step}|${step.space ?? ""}|${(step.spaces ?? []).join(",")}`;
 
@@ -74,11 +78,25 @@ function rowAction(step: RepairStepView): RepairRowAction | undefined {
 
 /** A run's words for a step it left as it was: not a fix, whatever the new check says. */
 const leftAsItWas = (changed: string): boolean => /^Nothing needed|\bleft it (?:alone|as it was)\b/.test(changed);
+const removalReasons = {
+  authority: "Cotal couldn't confirm that registration belongs to this computer, so it left it in place.",
+  "still-running": "The old agent host is still running, so Cotal left its registration in place.",
+  "liveness-uncertain": "Cotal couldn't confirm that the old agent host stopped, so it left the registration in place.",
+  "registration-changing": "The registration was changing while Repair checked it, so Cotal left it in place.",
+  unsupported: "This space doesn't support removing the old registration through Repair.",
+  unconfirmed: "The space didn't confirm whether the registration was removed.",
+} as const;
+
+function removalFailure(step: RepairStepView): string {
+  if (step.failureReason === "unfinished" && step.disconnected) return `Cotal removed the old registration in ${step.space}, but couldn't finish disconnecting the space.`;
+  const reason = step.failureReason && Object.hasOwn(removalReasons, step.failureReason) ? removalReasons[step.failureReason as keyof typeof removalReasons] : undefined;
+  return [step.failureReason === "unfinished" ? `Repair could not finish the step in ${step.space}.` : `${step.found} Repair could not remove the old registration.`, reason].filter(Boolean).join(" ");
+}
 
 /** What the person approves about one fix step: what changes, where, and which agents stop. */
 function approvalOf(step: RepairStepView): string {
   const agents = (step.agents ?? []).map(agent => `${agent.space}/${agent.name}/${agent.application}`).sort();
-  return JSON.stringify([step.step, step.consent ?? "", step.space ?? "", [...(step.spaces ?? [])].sort(), agents, step.agentsUnknown === true, step.owner?.kind ?? "", step.disconnected === true, step.action ?? ""]);
+  return JSON.stringify([step.step, step.consent ?? "", step.space ?? "", [...(step.spaces ?? [])].sort(), agents, step.agentsUnknown === true, step.owner?.kind ?? "", step.disconnected === true, step.finishDisconnect === true, step.action ?? ""]);
 }
 
 /** A fresh plan may run without asking again only when every change it would make was approved
@@ -90,23 +108,23 @@ export function approvedAlready(fresh: RepairPlanView, approved: RepairPlanView)
 }
 
 export function resultScreen(result: RepairResultView): RepairResultScreen {
-  const failed = result.steps.find(step => step.failed);
+  const steps = result.steps;
+  const failed = steps.find(step => step.failed);
   // A repaired computer was checked again and nothing was left.
   const remaining = result.remaining ?? (result.repaired ? [] : undefined);
   const left = new Set((remaining ?? []).map(stepKey));
   // Fixed: the step changed something and the new check no longer finds it.
-  const fixed = result.steps.flatMap(step => step.changed && !left.has(stepKey(step)) && !leftAsItWas(step.changed) ? [step.changed] : []);
+  const fixed = steps.flatMap(step => step.changed && !left.has(stepKey(step)) && !leftAsItWas(step.changed) ? [step.changed] : []);
   const rows = new Map<string, RepairResultRow>();
   const add = (step: RepairStepView) => {
     if (step.outcome === "ok" || step.outcome === "unchecked" || rows.has(stepKey(step))) return;
     const action = rowAction(step);
-    rows.set(stepKey(step), { key: stepKey(step), text: step.found, outcome: step.outcome, ...(action ? { action } : {}) });
+    rows.set(stepKey(step), { key: stepKey(step), text: step.found, outcome: step.outcome, ...(action ? { action } : {}), ...(action === "sign-in" && step.space ? { provider: step.space } : {}) });
   };
-  // After a failed step the new check repeats what that step names, so only the failed step is listed.
-  if (failed) rows.set(stepKey(failed), { key: stepKey(failed), text: failed.failed!, outcome: "failed" });
-  else if (remaining) remaining.forEach(add);
+  if (failed) rows.set(stepKey(failed), { key: stepKey(failed), text: failed.step === "stale-registration" ? removalFailure(failed) : failed.step === "service-registration" ? `Repair couldn't finish. ${failed.failed}` : failed.failed!, outcome: "failed", ...(failed.failureReason === "unfinished" && failed.disconnected ? { action: "finish-removal" } : {}) });
+  if (remaining) remaining.forEach(add);
   // No new check: a step the run left as it was is still left, never a fix.
-  else result.steps.filter(step => step.changed && leftAsItWas(step.changed)).forEach(add);
+  else steps.filter(step => step.changed && leftAsItWas(step.changed)).forEach(add);
   const count = rows.size;
   const tail = failed ? (fixed.length ? "Then Repair stopped at a step it couldn't finish." : "Repair stopped at a step it couldn't finish.")
     : !remaining ? "Repair couldn't check this computer again."
@@ -117,17 +135,32 @@ export function resultScreen(result: RepairResultView): RepairResultScreen {
 /** What Details shows for a failed step: the service's words, unless they are written for a terminal
  *  (a command, a path or an address), in which case the step's own plain words (rule 0). */
 export function failedDetail(step: RepairStepView): string {
+  if (step.step === "stale-registration") return removalFailure(step);
   return step.detail && !forTerminal(step.detail) ? step.detail : step.failed ?? "Repair could not finish this step.";
 }
 
 /** A sign-in only the person can give: Repair cannot fix it, so its one button is Sign in. */
 export function signInNeeded(plan: RepairPlanView): boolean {
-  return plan.steps.some(step => step.step === "account" && step.outcome === "needs-you");
+  return signInStep(plan) !== undefined;
+}
+
+export function signInStep(plan: RepairPlanView): RepairStepView | undefined {
+  return plan.steps.find(step => step.step === "account" && step.outcome === "needs-you");
 }
 
 /** Consents the person gives by choosing the apply button. */
 export function consents(plan: RepairPlanView): NonNullable<RepairStepView["consent"]>[] {
   return [...new Set(plan.steps.flatMap(step => step.outcome === "fix" && step.consent ? [step.consent] : []))];
+}
+
+export type RepairHandover = { target: string; until: number };
+
+/** The two Repair requests. While an installed update may still be handing the service over, both carry the same fact. */
+export function repairPlanRequest(space: string | undefined, handover: RepairHandover | undefined): Request {
+  return { op: "repair-plan", ...(space ? { space } : {}), ...(handover ? { handover } : {}) };
+}
+export function repairApplyRequest(digest: string, consent: string[], space: string | undefined, handover: RepairHandover | undefined): Request {
+  return { op: "repair-apply", digest, consent, ...(space ? { space } : {}), ...(handover ? { handover } : {}) };
 }
 
 export function renderRepair(root: HTMLElement, plan: RepairPlanView, retried = false): void {
@@ -154,8 +187,8 @@ export function renderRepair(root: HTMLElement, plan: RepairPlanView, retried = 
   root.querySelector<HTMLButtonElement>("#repair-apply")!.textContent = applyLabel(plan, retried);
 }
 
-/** The finished screen: the line in the heading's place, each row left with its one button, and Done. */
-export function renderRepairResult(root: HTMLElement, screen: RepairResultScreen, act: (action: RepairRowAction) => void): void {
+/** The finished screen: the result, the remaining actions, and a way home. */
+export function renderRepairResult(root: HTMLElement, screen: RepairResultScreen, act: (action: RepairRowAction, provider?: string) => void): void {
   root.querySelector("#repair-title")!.textContent = screen.line;
   root.querySelector<HTMLOListElement>("#repair-steps")!.replaceChildren(...screen.rows.map((row, index) => {
     const li = document.createElement("li");
@@ -167,13 +200,13 @@ export function renderRepairResult(root: HTMLElement, screen: RepairResultScreen
       button.type = "button"; button.className = "button"; button.textContent = ROW_BUTTON[action];
       // Two rows can carry the same label: the row's own sentence tells them apart for a screen reader.
       button.setAttribute("aria-describedby", text.id);
-      button.addEventListener("click", () => act(action));
+      button.addEventListener("click", () => act(action, row.provider));
       li.append(button);
     }
     return li;
   }));
   for (const id of ["#repair-consent", "#repair-agents", "#repair-cancel"]) root.querySelector<HTMLElement>(id)!.hidden = true;
-  root.querySelector<HTMLButtonElement>("#repair-apply")!.textContent = "Done";
+  root.querySelector<HTMLButtonElement>("#repair-apply")!.textContent = "Home";
 }
 
 export type RepairRequest = (request: Request & { digest?: string; consent?: string[] }) => Promise<Record<string, unknown>>;

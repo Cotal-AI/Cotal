@@ -68,6 +68,13 @@ function trusted(sid: string, self: string): boolean {
   return sid === self || sid === SYSTEM || sid === ADMINISTRATORS || sid === TRUSTED_INSTALLER;
 }
 
+/** Who may own a private entry: this account, or Administrators or SYSTEM. A first run from an administrator session leaves the
+ *  group as owner of what the account creates. TrustedInstaller is trusted above an entry and in access lists but never owns one
+ *  of Cotal's, so it is not accepted here. */
+function privateOwner(owner: string, self: string): boolean {
+  return owner === self || owner === ADMINISTRATORS || owner === SYSTEM;
+}
+
 function names(mask: number): string {
   const parts: string[] = [];
   if (mask & (FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES)) parts.push("write");
@@ -96,9 +103,10 @@ function untrustedRights(security: WindowsSecurity, self: string, rights: number
   return undefined;
 }
 
-/** Why another account could write or replace `path`, or undefined when it could not. `chain` is
+/** Why another account could write or replace the entry, or undefined when it could not. `chain` is
  *  the entry first and then every folder above it up to the root, each read with
- *  {@link WindowsSecurity}. `self` is this account's SID.
+ *  {@link WindowsSecurity}. `self` is this account's SID. `requireEntryOwner` marks the entry as private: its owner must be this
+ *  account, Administrators or SYSTEM, and delete-child rights on the entry itself are checked.
  *
  *  What it covers: another local account, or a group such as Users or Everyone, holding a right that
  *  writes the entry (write, append, attributes, EA, DELETE, WRITE_DAC, WRITE_OWNER), or one that
@@ -117,13 +125,16 @@ function untrustedRights(security: WindowsSecurity, self: string, rights: number
  *  - Every reparse tag is refused, not only links. That includes WOF/CompactOS-compressed files,
  *    OneDrive placeholders, dedup files, and app-execution aliases such as WinGet `Links` and Store
  *    `WindowsApps` entries, so those always report a gap. */
-export function windowsWriterGap(chain: readonly { path: string; security: WindowsSecurity }[], self: string): { path: string; reason: string } | undefined {
+export function windowsWriterGap(chain: readonly { path: string; security: WindowsSecurity }[], self: string, requireEntryOwner = false): { path: string; reason: string } | undefined {
   if (!chain.length) return { path: "", reason: "could not be read" };
   for (const [index, { path, security }] of chain.entries()) {
     const entry = index === 0;
+    const privateEntry = entry && requireEntryOwner;
     if (security.reparse) return { path, reason: "is a link, junction or other reparse point" };
-    if (!trusted(security.owner, self)) return { path, reason: "is owned by another account" };
-    const own = untrustedRights(security, self, entry ? ENTRY_RIGHTS : ANCESTOR_RIGHTS);
+    const ownerAllowed = privateEntry ? privateOwner(security.owner, self) : trusted(security.owner, self);
+    if (!ownerAllowed) return { path, reason: "is owned by another account" };
+    const entryRights = privateEntry && security.directory ? ENTRY_RIGHTS | FILE_DELETE_CHILD : ENTRY_RIGHTS;
+    const own = untrustedRights(security, self, entry ? entryRights : ANCESTOR_RIGHTS);
     if (own?.unknown) return { path, reason: "has an access entry this check does not understand" };
     if (own) return { path, reason: `lets another account ${names(own.mask)}` };
     // The folder above can let an account delete this entry and put another in its place.

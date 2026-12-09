@@ -3,6 +3,7 @@
  * strict flags, shorts, positional gating, rawArgs passthrough — plus commandUsage
  * generation and the dispatcher's flag-name completion. Run: pnpm smoke:cli-kernel
  */
+import "@cotal-ai/smoke-kit";
 import "./update-isolation.js";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -10,7 +11,7 @@ import { once } from "node:events";
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { commandUsage, findCommand, parseCommandArgs, registry, type Command } from "@cotal-ai/core";
 import type { InstalledExtension } from "@cotal-ai/workspace";
 import "../src/index.js"; // self-register the CLI commands (for the completion check)
@@ -19,7 +20,7 @@ import { scaffoldCheckCommand } from "../src/commands/endpoint-authoring.js";
 import { displayCmd } from "../src/lib/self-exec.js";
 import { EXT_UPDATE_PARENT_ENV, ext } from "../src/commands/ext.js";
 import { hostPackageDir, isCommandFailure, MeshTargetError, seededCommandsMismatch, telemetrySettingsPath, writeUpdateRecovery, readUpdateRecovery, clearUpdateRecovery } from "@cotal-ai/workspace";
-import { executeUpdate, installedUpdatePrefix, parseNpmVersion, printLegacyReport, reportRunningManagers, update, validateUpdateArguments, verifyCurrentExtension, verifyGlobalEntry, type UpdateRuntime } from "../src/commands/update.js";
+import { executeUpdate, recoverInterruptedUpdate, installedUpdatePrefix, parseNpmVersion, printLegacyReport, reportRunningManagers, update, validateUpdateArguments, verifyCurrentExtension, verifyGlobalEntry, type UpdateRuntime } from "../src/commands/update.js";
 import { runNpmAsync } from "../src/commands/update-process.js";
 import { supervisorMayServe } from "../src/lib/manager-proc.js";
 import { claimExtensionMutation, claimExtensionUpdatePass } from "../src/lib/ext-mutation.js";
@@ -191,6 +192,23 @@ const noop = async (): Promise<void> => {};
         assert.match(report.error.message, /--timeout .* is out of range/);
         assert.ok(report.error.message.includes(timeout));
       }
+    }
+    if (process.platform !== "win32") {
+      const retryEnv = { ...env, PATH: join(root, "empty-path"), COTAL_SKIP_CONNECTOR_SEED: "1" };
+      const handler = "simulation results.json";
+      writeFileSync(join(root, handler), "{}");
+      const first = run(["run", "simulate", "workflow.cotal.js", "--handler", handler, "--json"], retryEnv);
+      assert.equal(first.status, 5);
+      const failure = JSON.parse(first.stdout).error;
+      assert.equal(failure.cause.code, "L6001");
+      const retry = /rerun with `([^`]+)`/.exec(failure.remedy)?.[1];
+      assert.ok(retry, "missing simulation retry");
+      writeFileSync(join(root, handler), '{"checkpoints":{"approve-plan":{"status":"resolved","value":true}}}');
+      const copied = spawnSync("/bin/sh", ["-c", retry], { cwd: root, env: retryEnv, encoding: "utf8", timeout: 30_000 });
+      assert.equal(copied.status, 0, copied.stderr);
+      const receipt = JSON.parse(copied.stdout);
+      assert.equal(receipt.target.file, "workflow.cotal.js");
+      assert.equal(receipt.result.outcome, "completed");
     }
     writeFileSync(join(root, "bad-results.json"), '{"checkpoints":{"approve-plan":{"status":"done"}}}');
     const refused = run(["r", "simulate", "./workflow.cotal.js", "--handler", "./bad-results.json"]);
@@ -1677,10 +1695,15 @@ if (process.platform !== "win32") {
     const arriving = ["root-404", "transitive-404", "metadata-404", "target-missing"].includes(scenario);
     const ready = scenario === "ready" || scenario === "ready-array";
     assert.equal(await executeUpdate(true, fixture.rt), ready || arriving ? 0 : 1, scenario);
-    assert.ok(caches.size === (ready ? 2 : arriving ? 41 : 1) && [...caches].every(cache => !existsSync(cache)), "every private preflight cache is removed");
+    // The target's check makes a cache per attempt, 41 while its release is arriving and one otherwise, and the rollback release's check, which runs beside it, makes one.
+    const expectedCaches = (arriving ? 41 : 1) + 1;
+    assert.equal(caches.size, expectedCaches, `${scenario}: ${caches.size} private preflight caches were made, expected ${expectedCaches}`);
+    const left = [...caches].filter(cache => existsSync(cache));
+    assert.deepEqual(left, [], `${scenario}: every private preflight cache is removed; ${left.length} of ${caches.size} remain`);
     assert.equal(waits, arriving ? 40 : 0, "only structured missing release data waits, for ten minutes total");
     if (ready) {
-      assert.deepEqual(downloaded, [version, "0.13.1"].flatMap(release => Object.keys(manifests).map(name => `${name}@${release}`)), "target and rollback transitive and optional archives are fetched once, despite peer cycles");
+      // The target's and the rollback release's checks run beside each other, so which group starts first is not fixed.
+      assert.deepEqual([...downloaded].sort(), [version, "0.13.1"].flatMap(release => Object.keys(manifests).map(name => `${name}@${release}`)).sort(), "target and rollback transitive and optional archives are fetched once, despite peer cycles");
       assert.equal(fixture.events.filter(event => event.startsWith("npm:cache add")).length, 2, "one bounded archive batch per four-package release replaces repeated npm startup");
       const lastFetch = fixture.events.findLastIndex(event => event.startsWith("npm:cache add"));
       assert.ok(lastFetch < fixture.events.findIndex(event => event.startsWith("claim-global:")), "readiness precedes global mutation custody");
@@ -1765,15 +1788,17 @@ if (process.platform !== "win32") {
   const fixture = updateRuntime({
     npm: args => ({ status: 0, stdout: args[0] === "view" ? '"0.13.2"' : "/global/node_modules" }),
     releaseNpm: args => {
-      if (args[0] === "cache") return ++attempts < 3 ? { status: 1, stdout: JSON.stringify({ error: { code: "E404" } }) } : { status: 0 };
+      // Only the target is still arriving. The release being left is installed, so the registry serves it, and its check runs beside the target's.
+      if (args[0] === "cache") return args[2].endsWith("@0.13.2") && ++attempts < 3 ? { status: 1, stdout: JSON.stringify({ error: { code: "E404" } }) } : { status: 0 };
       const spec = args[1], at = spec.lastIndexOf("@");
       return { status: 0, stdout: JSON.stringify({ name: spec.slice(0, at), version: spec.slice(at + 1), dist: { tarball: "https://registry.example/package.tgz", integrity: "sha512-fixture" } }) };
     },
   });
   fixture.rt.now = () => clock;
   fixture.rt.sleep = async milliseconds => { clock += milliseconds; };
-  assert.equal(await executeUpdate(true, fixture.rt), 0);
-  assert.equal(clock, 30_000);
+  const status = await executeUpdate(true, fixture.rt);
+  assert.equal(status, 0, `a listed release that becomes downloadable during the wait: the update returned ${status}\n${fixture.events.filter(event => event.startsWith("err:")).join("\n")}`);
+  assert.equal(clock, 30_000, "the target's two refused attempts wait fifteen seconds each");
   assert.ok(fixture.events.some(event => event.startsWith("global:install:")), "arrival continues into the unchanged installer");
   assert.ok(fixture.events.some(event => event.includes("Waiting for cotal-ai@0.13.2")));
   assert.ok(!fixture.events.some(event => event.includes("Keeping cotal-ai@0.13.1")));
@@ -1920,6 +1945,107 @@ for (const code of ["ENETUNREACH", "EHOSTUNREACH", "ENETDOWN", "EHOSTDOWN", "ECO
   assert.doesNotMatch(error, /Automatic updates are paused/);
 }
 
+// A timeout while restoring the previous release must retain the recovery journal and refuse.
+if (process.platform === "linux" || process.platform === "darwin") {
+  {
+    const fixture = updateRuntime({ npm: args => ({ status: 0, stdout: args[0] === "view" ? '"0.13.2"' : "/global/node_modules" }) });
+    const npm = fixture.rt.npmAsync;
+    let retained: string | undefined;
+    fixture.rt.npmAsync = async (args, cache, forward, stop) => {
+      if (args[1] !== "cotal-ai@0.13.2") return npm(args, cache, forward, stop);
+      retained = cache;
+      return { status: null, stdout: "", stderr: "", stopped: true, stopUnconfirmed: true };
+    };
+    const priorExitCode = process.exitCode;
+    process.exitCode = undefined;
+    try {
+      await update({ values: { self: true }, positionals: [], raw: ["--self"] }, fixture.rt);
+      assert.equal(process.exitCode, 1);
+      assert.ok(retained && existsSync(join(retained, ".owner")), "unconfirmed archive cache retains its owner record");
+      const scratch = dirname(retained);
+      assert.match(basename(scratch), /^cotal-update-/);
+      assert.deepEqual(readdirSync(scratch), [basename(retained)], "only the unconfirmed archive cache remains in update scratch");
+    } finally {
+      process.exitCode = priorExitCode;
+      if (retained) rmSync(dirname(retained), { recursive: true, force: true });
+    }
+  }
+  for (const unconfirmed of [false, true]) {
+    const fixture = updateRuntime({ npm: args => ({ status: 0, stdout: args[0] === "view" ? '"0.13.2"' : "/global/node_modules" }) });
+    let retainedCache: string | undefined;
+    fixture.rt.npmAsync = async (args, cache, _forward, stop) => {
+      if (args[1] === "cotal-ai@0.13.1") {
+        retainedCache = cache;
+        assert.ok(stop);
+        if (!stop.aborted) await new Promise<void>(resolve => stop.addEventListener("abort", () => resolve(), { once: true }));
+        return { status: null, stdout: "", stderr: "", stopped: true, ...(unconfirmed ? { stopUnconfirmed: true as const } : {}) };
+      }
+      return { status: 1, stdout: JSON.stringify({ error: { code: "ENETUNREACH" } }), stderr: "" };
+    };
+    try {
+      assert.equal(await executeUpdate(true, fixture.rt), unconfirmed ? 1 : 0);
+      assert.equal(fixture.events.some(event => event.includes("npm process group could not be confirmed stopped")), unconfirmed);
+      assert.ok(!fixture.events.some(event => event.startsWith("global:install:")));
+    } finally { if (retainedCache) rmSync(retainedCache, { recursive: true, force: true }); }
+  }
+  for (const unconfirmed of [false, true]) {
+    const fixture = updateRuntime({ npm: args => ({ status: 0, stdout: args[0] === "view" ? '"0.13.2"' : "/global/node_modules" }) });
+    const npm = fixture.rt.npmAsync;
+    let retained: string | undefined;
+    fixture.rt.archiveViewLimitMs = 1000;
+    fixture.rt.npmAsync = async (args, cache, forward, stop) => {
+      if (args[1] !== "cotal-ai@0.13.2") return npm(args, cache, forward, stop);
+      retained = cache;
+      assert.ok(stop);
+      if (!stop.aborted) await new Promise<void>(resolve => stop.addEventListener("abort", () => resolve(), { once: true }));
+      return { status: null, stdout: "", stderr: "", stopped: true, ...(unconfirmed ? { stopUnconfirmed: true as const } : {}) };
+    };
+    try {
+      assert.equal(await executeUpdate(true, fixture.rt), 1);
+      const sentence = unconfirmed ? "npm process group could not be confirmed stopped" : "npm was still reading metadata for cotal-ai@0.13.2 after 1 seconds, so the release check was stopped";
+      assert.ok(fixture.events.some(event => event.includes(`${sentence}. No installed packages were replaced. Run \`cotal update --self\` again.`)));
+      assert.ok(!fixture.events.some(event => event.startsWith("global:install:")));
+    } finally { if (retained) rmSync(retained, { recursive: true, force: true }); }
+  }
+  const fixture = updateRuntime({ npm: args => ({ status: 0, stdout: args[0] === "view" ? '"0.13.2"' : "/global/node_modules" }) });
+  const npm = fixture.rt.npmAsync;
+  let replacing = false;
+  let restoreChecks = 0;
+  fixture.rt.archiveViewLimitMs = 50;
+  fixture.rt.npmAsync = async (args, cache, forward, stop) => {
+    if (replacing && args[0] === "view" && args[1] === "cotal-ai@0.13.1") {
+      restoreChecks++;
+      assert.ok(stop);
+      if (!stop.aborted) await new Promise<void>(resolve => stop.addEventListener("abort", () => resolve(), { once: true }));
+      return { status: null, stdout: "", stderr: "", stopped: true };
+    }
+    return npm(args, cache, forward, stop);
+  };
+  const spawnGlobal = fixture.rt.spawnGlobal;
+  fixture.rt.spawnGlobal = async (...args) => {
+    if (args[1] === "install") replacing = true;
+    if (args[1] === "reconcile") return { status: 1, stdout: "", stderr: "fixture reconciliation failed" };
+    return spawnGlobal(...args);
+  };
+  try {
+    assert.equal(await executeUpdate(true, fixture.rt), 1);
+    assert.equal(restoreChecks, 1, "rollback checked the previous release and timed out");
+    const recovery = readUpdateRecovery();
+    assert.equal(recovery?.phase, "paused");
+    assert.match(recovery?.reason ?? "", /release check was stopped/);
+    assert.equal(fixture.events.filter(event => event.startsWith("global:install:")).length, 1);
+    fixture.rt.recoveryOwnerStart = () => undefined;
+    await assert.rejects(recoverInterruptedUpdate(fixture.rt), /release check was stopped/);
+    assert.equal(restoreChecks, 2, "interrupted recovery checked the previous release and timed out");
+    assert.equal(readUpdateRecovery()?.phase, "paused");
+    assert.equal(fixture.events.filter(event => event.startsWith("global:install:")).length, 1);
+  } finally {
+    const recovery = readUpdateRecovery();
+    if (recovery?.snapshot) rmSync(recovery.snapshot, { recursive: true, force: true });
+    clearUpdateRecovery();
+  }
+}
+
 // --- archive metadata overlaps only independent reads and preserves deterministic failure order ---
 {
   const fixture = updateRuntime({ npm: args => ({ status: 0, stdout: args[0] === "view" ? '"0.13.2"' : "/global/node_modules" }) });
@@ -1940,8 +2066,12 @@ for (const code of ["ENETUNREACH", "EHOSTUNREACH", "ENETDOWN", "EHOSTDOWN", "ECO
     } finally { active--; }
   };
   assert.equal(await executeUpdate(true, fixture.rt), 1);
-  assert.equal(maximum, 3, "metadata process concurrency is bounded at three");
-  assert.equal(completed, 4, "all in-flight requests settle before failure");
+  // The target reads its root, then its three dependencies at once. The check of the release being left starts first and reads only its
+  // root, which this fake registry refuses, so that check ends after one request. That read has the same 1 ms delay as the target's
+  // root read and starts before it, so it has ended when the target's dependency reads begin, and the widest moment is the target's
+  // three. The update's own limit is four npm processes counting both checks.
+  assert.equal(maximum, 3, `metadata process concurrency: the most reads in flight at once was ${maximum}, expected the target's three dependencies`);
+  assert.equal(completed, 5, `every started request settles before the update returns: ${completed} settled, expected 5, the target's root and three dependency reads and the release being left's root read`);
   assert.ok(fixture.events.some(event => event.includes("metadata for @cotal-ai/first@0.13.2 is unavailable")), "first discovery-order failure wins, not fastest failure");
   assert.ok([...caches].every(cache => !existsSync(cache)));
   assert.ok(!fixture.events.some(event => event.startsWith("global:")));
@@ -1970,6 +2100,10 @@ for (const [code, summary, deferred] of [
     return { status: 1, stdout: JSON.stringify({ error: { code, summary } }), stderr: "" };
   };
   assert.equal(await executeUpdate(true, fixture.rt), deferred ? 0 : 1, `${code}: ${summary}`);
+  assert.equal(
+    fixture.events.includes("out:cotal-ai@0.13.2 is not available yet. The release is still arriving; the next update check will try it again. No packages were replaced."),
+    deferred,
+  );
   assert.equal(fixture.events.some(event => event.includes("release is still arriving")), deferred);
   assert.equal(fixture.events.some(event => event === "global:reconcile"), !deferred, "only a real install failure enters repair");
 }
@@ -2775,6 +2909,35 @@ if (process.platform !== "win32") {
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }
+}
+
+// --- a surface completer belongs to the runCli call that was given it ---------------------------
+// The binary gives one completer per process. A library that calls runCli again in one process must not
+// inherit the last call's completer or its finished progress, and a completion that failed is tried again.
+{
+  const { completeSurface, setSurfaceCompletion } = await import("../src/lib/surface-completion.js");
+  const { runCli } = await import("../src/command.js");
+  let first = 0, second = 0, attempts = 0;
+  const quiet = async (argv: string[], completer?: () => Promise<void>) => {
+    const realLog = console.log;
+    console.log = () => {};
+    try { await runCli(registry, argv, completer ? { completeSurface: completer } : {}); }
+    finally { console.log = realLog; }
+  };
+  setSurfaceCompletion(async () => { first++; });
+  await completeSurface(); await completeSurface();
+  assert.equal(first, 1, "one completer runs once however many times it is asked");
+  await quiet(["ext", "--help"], async () => { second++; });
+  assert.equal(second, 1, "the next runCli runs its own completer, not the finished one");
+  assert.equal(first, 1, "…and not the one before it");
+  await quiet(["ext", "--help"]);
+  await completeSurface();
+  assert.equal(second, 1, "a runCli given no completer inherits none");
+  setSurfaceCompletion(async () => { if (++attempts === 1) throw new Error("surface import failed"); });
+  await assert.rejects(completeSurface(), /surface import failed/);
+  await completeSurface();
+  assert.equal(attempts, 2, "a failed completion is not remembered as done");
+  setSurfaceCompletion(undefined);
 }
 
 assert.ok(!existsSync(telemetrySettingsPath()), "kernel smoke commands must not create a telemetry install record");

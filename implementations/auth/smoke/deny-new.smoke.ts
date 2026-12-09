@@ -21,21 +21,23 @@
  */
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect, credsAuthenticator, NoRespondersError, PermissionViolationError, type NatsConnection, type ConnectionOptions } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
+import { SignJWT } from "jose";
 import { createEndpointStreams, createSpaceAuth, isReachable, serverConfig, standaloneConnectOpts, mintLifecycleUid } from "@cotal-ai/core";
 import {
   calloutPermissions, createCalloutAuth, createUserTokenIssuer, deriveOwnerToken, generateSigningKey,
-  grantManagedActor, ledgerAclResolver, newActorToken, openAuthAuthorityPlane, startAuthCallout,
+  grantManagedActor, ledgerAclResolver, newActorToken, openAuthAuthorityPlane, startAuthCallout, USER_TOKEN_ALG,
 } from "../src/index.js";
 import { openLifecycleRegistry, registryStores } from "../src/lifecycle-registry.js";
 import { credRowKey, finalizeAgentMint, markLedgerRowRevoked, stageAgentMint } from "../src/credential-ledger.js";
 import { authorityWriterGrants, openAuthorityClient } from "../src/authority-client.js";
 import { ROOT_CREDENTIAL_TTL_MS } from "../src/root-credential.js";
+import { managedActorLedgerDir } from "../src/ledger.js";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
 import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
@@ -122,6 +124,7 @@ try {
   // ---- the callout, composed EXACTLY as the daemon composes it ----
   const key = await generateSigningKey();
   const issuer = createUserTokenIssuer({ issuer: ISS, key });
+  let beforeRecordIssuance: (() => void) | undefined;
   calloutNc = await connect({ servers: SERVERS, authenticator: credsAuthenticator(enc(callout.calloutCreds)) });
   startAuthCallout(calloutNc as never, {
     xkeySeed: callout.xkey.seed,
@@ -129,7 +132,10 @@ try {
     dataAccount,
     space,
     token: { key: issuer.localKeySet(), issuer: ISS },
-    recordIssuance: plane.recordIssuance,
+    recordIssuance: (issuance) => {
+      beforeRecordIssuance?.();
+      return plane!.recordIssuance(issuance);
+    },
     authorizeActor: plane.authorizeConnect,
     permissionsFor: calloutPermissions(ledgerAclResolver(dir)),
     log: quiet,
@@ -138,6 +144,39 @@ try {
 
   const bearer1 = await issuer.issue({ owner: OWNER, space, actor: "worker", scope: ["spawn"], lifecycleUid: uid1, credentialId: credid1 });
   check("HAPPY: a bearer carrying the stamped credential CONNECTS", (await tryConnect(bearer1)) === "connected");
+
+  const agentUid = `ag_${"b".repeat(26)}`;
+  const now = Math.floor(Date.now() / 1000);
+  const linkedBearer = await new SignJWT({
+    ver: 2, scope: ["spawn"],
+    act: { owner: OWNER, actor: "worker", scope: ["spawn"], lifecycleUid: uid1, credentialId: credid1, agentUid },
+  }).setProtectedHeader({ alg: USER_TOKEN_ALG, kid: key.kid })
+    .setSubject(OWNER).setIssuer(ISS).setAudience(space).setIssuedAt(now).setNotBefore(now)
+    .setExpirationTime(now + 60).sign(key.privateKey);
+  check("a linked bearer cannot use an unlinked grant", (await tryConnect(linkedBearer)) === "denied");
+
+  const workerFile = join(managedActorLedgerDir(dir), `${OWNER}.worker.json`);
+  const unlinkedBytes = readFileSync(workerFile);
+  const linkedBytes = JSON.stringify({
+    ...JSON.parse(unlinkedBytes.toString("utf8")), ver: 2, agentUid, linkOperationId: "c".repeat(32),
+  });
+  try {
+    writeFileSync(workerFile, linkedBytes);
+    check("a legacy bearer cannot use a linked grant", (await tryConnect(bearer1)) === "denied");
+    check("a matching linked bearer and grant cannot connect without a verified link", (await tryConnect(linkedBearer)) === "denied");
+    writeFileSync(workerFile, unlinkedBytes);
+    let reachedRelease = false;
+    beforeRecordIssuance = () => {
+      reachedRelease = true;
+      writeFileSync(workerFile, linkedBytes);
+    };
+    check("a grant that becomes linked before release denies the legacy bearer",
+      (await tryConnect(bearer1)) === "denied" && reachedRelease);
+  } finally {
+    beforeRecordIssuance = undefined;
+    writeFileSync(workerFile, unlinkedBytes);
+  }
+  check("restoring the unlinked fixture keeps the original bearer usable", (await tryConnect(bearer1)) === "connected");
 
   // Keep one LIVE connection open before revocation to test the same-connection bearer-TTL boundary:
   liveNc = await connect({ servers: SERVERS, ...standaloneConnectOpts({ bearer: bearer1, sentinelCreds: callout.sentinelCreds, tls: false }), maxReconnectAttempts: 0 });

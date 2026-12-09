@@ -1,3 +1,4 @@
+import { generationKey, recordParentAdmission } from "./managed-parent-admission.js";
 /**
  * The decisions the auth callout runs for every connect: the connect authority, the native-key
  * issuance recorder and the permission hooks. The full auth service and a callout-only replica
@@ -7,7 +8,7 @@
 import type { JetStreamManager } from "@nats-io/jetstream";
 import type { KV } from "@nats-io/kv";
 import {
-  acceptedReadGrant, actorLedgerSource, assertDerivedOwnerToken, assertLifecycleToken, canonicalJson, connectionAcceptedToken, EpEnvelopeError,
+  acceptedReadGrant, actorLedgerSource, assertDerivedOwnerToken, assertLifecycleToken, canonicalJson, connectionAcceptedToken, credRowKey, epAuthBucket, EpEnvelopeError, DISPLAY_LABEL_PURGE_SCOPE, TAGS_CAPABILITY,
   importNativeSubjectPermissions, mintGeneration, parseServiceSpec, prepareListing, parseServiceStatus, readPluginChannelSpaceState, readSvcRecordLeader, recordSpecKey, recordStatusKey,
   RECORD_KINDS, remoteManagerServePrincipal, serveIssuanceGateKv, SERVICE_ACCESS_TTL_SECONDS, writeAcceptedRow,
   type EpGateState, type HeldIssuerSession, type IssuedAuthorityRef,
@@ -16,11 +17,11 @@ import type { ManagerInstanceIdentity } from "@cotal-ai/workspace";
 import { startAuthCallout, type AuthCalloutLimits, type CalloutAuth, type CalloutConnection } from "./callout.js";
 import { assertChatListsContained, readChatParentRow } from "./chat-parent-pin.js";
 import { chatAwareAclResolver, type ChatSessionAuthority } from "./chat-session-authority.js";
-import { authorizeConnectCredential, type ConnectReader } from "./connect-reader.js";
+import { authorizeConnectCredential, authorizeNativeCredential, type ConnectReader } from "./connect-reader.js";
 import type { ConnectLimiter } from "./connect-limit.js";
 import type { UserTokenIssuer } from "./issuer.js";
 import { ledgerAclResolver, ledgerAuthorizeConnect } from "./ledger.js";
-import { registryStores, type LifecycleRegistry } from "./lifecycle-registry.js";
+import { observeGate, registryStores, type LifecycleRegistry } from "./lifecycle-registry.js";
 import { recordSessionConnection } from "./session-connections.js";
 import { makeNativeIssuanceRecorder, type NativeIssuanceRecorder } from "./native-issuance.js";
 import type { NativeServiceCalloutAuthority } from "./native-service-callout.js";
@@ -202,7 +203,7 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
       const verdict = await gate.managerGate(owner, assertLifecycleToken(instanceId, "managerInstanceId"));
       if (verdict !== "candidate") throw new Error(`manager instance ${instanceId} is ${verdict} at the permission mint`);
     },
-    issueUserCaller: async ({ t, connId, mint }) => {
+    issueUserCaller: async ({ t, connId, mint, grantOccurrence }) => {
       refuse();
       const owner = assertDerivedOwnerToken(t.owner);
       const actor = t.act.actor;
@@ -225,6 +226,7 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
             version: 1, ref, sources: [actorLedgerSource(space, owner, actor, uid)], permissions: importNativeSubjectPermissions(perms), expiresAt: t.exp,
           });
           await session.store.release(prepared, async () => {});
+          if (grantOccurrence) recordParentAdmission(dir, space, "generation", generationKey(ref), grantOccurrence);
           await writeAcceptedRow(session.accepted, acceptedToken, ref);
           return perms;
         }
@@ -250,10 +252,23 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
       const owner = assertDerivedOwnerToken(t.owner);
       const actor = t.act.actor;
       const uid = assertLifecycleToken(t.act.lifecycleUid ?? "", "lifecycleUid");
+      const source = actorLedgerSource(space, owner, actor, uid);
+      const labelCaller = (t.act.view === undefined && t.act.scope?.some(scope => scope === TAGS_CAPABILITY || scope === DISPLAY_LABEL_PURGE_SCOPE)) ||
+        t.act.view === "channel-purger";
+      const credid = labelCaller && !chat.isChatPrincipal(owner, actor) ? t.act.credentialId : undefined;
+      const root = credid === undefined ? undefined : { space, bucket: epAuthBucket(space), key: credRowKey(uid, credid) };
+      const beforeRelease = credid === undefined ? undefined : async () => {
+        refuse();
+        if ((await observeGate(registry, uid))?.row.state !== "open")
+          throw new EpEnvelopeError("permission-denied", "display labels require an open caller lifecycle");
+        await authorizeNativeCredential(await deps.reader(), { owner, actor, uid, credid }, Date.now, true);
+        fileArm(t);
+      };
       return issuer.run(async (session) => {
         // The horizon is the bearer's expiry, which bounds every connection minted on it.
         const prepared = await prepareListing(session, {
-          space, owner, actor, uid, connId, horizon: t.exp, sources: [actorLedgerSource(space, owner, actor, uid)], expiresAt: t.exp,
+          space, owner, actor, uid, connId, horizon: t.exp, sources: root ? [source, root] : [source], expiresAt: t.exp,
+          ...(beforeRelease ? { beforeRelease } : {}),
         }, mint);
         await prepared.commit();
         return prepared.permissions;
@@ -291,7 +306,7 @@ export function serveCallout(nc: CalloutConnection, args: {
   /** The connect limits, shared with the exchange in the full service. Absent: the callout keeps
    *  its own at the defaults, as a replica does. */
   connectLimiter?: ConnectLimiter;
-}): { done: Promise<void> } {
+}): { done: Promise<void>; drain(): Promise<void> } {
   const { space, dir, callout, issuer, hooks } = args;
   const resolveLedgerAcl = ledgerAclResolver(dir);
   const resolveAcl = chatAwareAclResolver(dir, resolveLedgerAcl);

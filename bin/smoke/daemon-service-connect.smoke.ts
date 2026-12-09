@@ -63,6 +63,9 @@
  * Account startup intent: --hosting-only --account-only --account-restart-repro, optionally
  * --account-hosted. Uses power cuts, a held initial account reply, and offline/legacy controls.
  * Closed account proposal: --hosting-only --account-only --account-closed-proposal.
+ * Hosted identity recovery: --hosting-only --account-only --account-hosted --manager-identity-recovery,
+ * optionally with --manager-identity-repair or --manager-identity-first-crash.
+ * Service identity loss after registration: --status-only --service-identity-recovery.
  * Direct per-space withdrawal: --hosting-only --account-only --account-unsupported
  * --direct-disconnect-repro. Checks live-seat retirement and cleanup refusals cannot retain the
  * machine connection. Add --direct-disconnect-intent-repro to check failed intent removal.
@@ -76,6 +79,7 @@
  * Add --renewal-only for the two-access-lifetime service renewal observation.
  * Add --renewal-resume-only for shipped restarts with an expired or removed human sign-in.
  * Service-only setup: --hosting-only --no-manager-only, optionally --account-only.
+ * Lost daemon-home recovery with a hosted seat: --hosting-only --lost-home-seat-repro.
  * Stock connector seeding: --hosting-only with --daemon-seed-repro or --hosted-seed-repro.
  * Both seed modes supply a stand-in pi executable without starting a seat.
  * Claude Code host setup: --hosting-only --claude-wake-only (stock connector, stand-in executable).
@@ -87,42 +91,60 @@
  * Manual empty-legacy admission: --hosting-only --update-repro --manual-admission-race-repro.
  * Add --manual-admission-empty-repro instead for empty admission fencing and failure release.
  * Uses private same-source upgrade archives and holds then fails npm before replacement.
+ * Occupied service handoff: daemon-generation-live.smoke.ts --retain-hosted-repro, with a real systemd user manager.
+ * Idle move of a kept Manager, with --retain-hosted-repro --real-manager-units (any one):
+ * --retained-idle-move, --idle-move-start (a start sent during the move runs once),
+ * --idle-move-launch-fails-once, --idle-move-launch-fails, --idle-move-sleeper (an asleep seat record keeps the Manager),
+ * --idle-move-slow-start (a start still provisioning when the quiet minute ends keeps the Manager),
+ * --idle-move-setup (the request setup sends, repeated through the move, never gets the old restart advice),
+ * --idle-move-account-poll (the daemon signed in to an account, so it probes the Manager every 5 s, and a login shell that takes a second to start).
+ * Add --retained-service-connection for the machine endpoint, client sockets and push watches;
+ * add --retained-service-requests to hold device login and a finite authority check at activation.
  * Credential expiry regression only: add --credential-expiry-only (C1, C2, C7, C10, C15 and C18).
  */
 import assert from "node:assert/strict";
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
 import { connect as netConnect, createServer as createNetServer, type AddressInfo, type Server as NetServer, type Socket } from "node:net";
-import { cpSync, mkdtempSync, chmodSync, mkdirSync, rmSync, existsSync, readFileSync, readdirSync, renameSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, mkdtempSync, chmodSync, mkdirSync, rmSync, existsSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
-import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { execFile, spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { promisify } from "node:util";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { Transform } from "node:stream";
 import { peerCredentials } from "@cotal-ai/seat";
 import { connect as connectNats } from "@nats-io/transport-node";
+import { jetstreamManager } from "@nats-io/jetstream";
+import { readSvcRecordLeader } from "../../packages/core/src/endpoint-service.js";
+import { describeEndpoint } from "../../packages/core/src/endpoint-caller.js";
 import {
   CotalEndpoint, EpEnvelopeError, SERVICE_AUTHORITY_MAX_BYTES, VOID_SCHEMA, compileContract, epAuthBucket, epCall, unansweredRequest, composeSpaceAuth, createBrokerAuth, createSpaceAccountAuth, isReachable, mintCreds, mintLifecycleUid, mkSecretDir, newIdentity, serverConfig, setupSpaceStreams,
-  standaloneConnectOpts, issuedUserCaller, resolveService, invokeCommand,
+  standaloneConnectOpts, issuedUserCaller, resolveService, invokeCommand, partsToText, provisionAgentDurables, type CotalMessage,
   writeSecretFileAtomic, mintMembershipObserverCreds, mintConnectionEvictorCreds, type RunStatusView, type SecretStore,
 } from "@cotal-ai/core";
 import {
   deleteIdpSession, deriveOwnerForIdpSubject, ensureCalloutAuth, ensureIssuer, ensureOwnerSecret, ensurePinnedIdp, grantActor, loadIdpSession, loadOwnerSecret, saveIdpSession,
   saveServiceKeys, startAuthService, cotalAuthProvider, mintServiceCallerPayloadObserverCreds, openSessionAuthStore, type AuthServiceHandle,
 } from "@cotal-ai/auth";
-import { canonicalLocalProcessPath, claimGlobalNpmUpdateLock, connectionEvictorCredsKey, deliveryCredsKey, MANAGER_SEAT_CAP_RECORD, membershipObserverCredsKey, membershipRwCredsKey, findMesh, meshFile, readUpdateRecovery, removeMesh, recordMesh, resolveControlTarget, spaceSegment, userAuthStateDir, workspaceSecretStore, type MeshEntry } from "@cotal-ai/workspace";
+import { isConnectRefusal, canonicalLocalProcessPath, connectionEvictorCredsKey, deliveryCredsKey, MANAGER_SEAT_CAP_RECORD, membershipObserverCredsKey, membershipRwCredsKey, findMesh, meshFile, readUpdateRecovery, removeMesh, recordMesh, resolveControlTarget, SEEDED_EXTENSIONS, spaceSegment, userAuthStateDir, workspaceSecretStore, type MeshEntry } from "@cotal-ai/workspace";
 import { askManager } from "@cotal-ai/workspace/control";
 import { startDeliveryService } from "@cotal-ai/delivery";
-import { freePort, killAndAwaitExit, skipSuite, teardownOnSignal, SMOKE_BROKER_TOKEN } from "@cotal-ai/smoke-kit";
+import { freePort, killAndAwaitExit, skipSuite, smokeTelemetryOff, teardownOnSignal, SMOKE_BROKER_TOKEN } from "@cotal-ai/smoke-kit";
 import { openLifecycleRegistry, readLifecycleHeadForOperation } from "../../implementations/auth/src/lifecycle-registry.js";
 import { openAuthorityClient } from "../../implementations/auth/src/authority-client.js";
 import { daemonPaths, daemonPathsFor } from "../daemon/endpoint.js";
+import { lostHomeNativeFixture } from "./fixtures/daemon-lost-home.js";
+import { refusedBeforeSend } from "./fixtures/move-refusals.js";
+import { holdUpdateRequests, observeAcrossActivation, probeVerifiedClient, readMachineBindings, updateRequestGate, watchDesktopUpdate, watchUpdateConnections } from "./fixtures/daemon-update-connections.js";
 import { cachedDaemonStatus } from "../daemon/client.js";
 import { exchangeDesktopRequest } from "../daemon/desktop.js";
 import { processBirth } from "../daemon/lifetime.js";
 import { managerCleanupFile, writeManagerCleanup } from "../daemon/manager-cleanup.js";
+import { recordedManagerInvocation } from "../daemon/manager-unit.js";
+import { writeManagerWithdrawal } from "../daemon/manager-withdrawal.js";
 import { daemonManagerRoot } from "../daemon/manager-root.js";
 import { daemonConnectIntentFile } from "../daemon/service.js";
 import { runSetup } from "../daemon/setup.js";
@@ -134,12 +156,65 @@ const scratchParent = process.env.COTAL_DAEMON_SMOKE_TMP ?? tmpdir();
 const upgradeFixture = process.env.COTAL_DAEMON_UPGRADE_FIXTURE;
 const retiredAppRuntime = process.env.COTAL_DAEMON_RETIRED_APP_RUNTIME;
 const upgrading = ["--upgrade-repro", "--update-repro", "--setup-upgrade-repro"].some((flag) => process.argv.includes(flag));
+const retainHostedRepro = process.argv.includes("--retain-hosted-repro");
+const retainedLateIdentity = process.argv.includes("--retained-late-identity");
+const retainedSelfUpdate = process.argv.includes("--retained-self-update");
+const retainedIncompatibleWorker = process.argv.includes("--retained-incompatible-worker");
+const retainedInterruptedUpdate = process.argv.includes("--retained-interrupted-update");
+// AGTEC-7275 qualification: the retained-Manager slice still restarts the daemon's serving sockets.
+const retainedServiceConnection = process.argv.includes("--retained-service-connection");
+const intentSaveOnly = process.argv.includes("--intent-save-only");
+const doneWithIntentSave = Symbol("intent save fixture finished");
+const retainedWorkerDeath = process.argv.includes("--retained-worker-death");
+const retainedRenewal = process.argv.includes("--retained-service-renewal");
+const retainedRequests = process.argv.includes("--retained-service-requests");
+if (retainedRequests) assert.ok(retainedServiceConnection && retainHostedRepro, "held requests require the retained service connection cell");
+const retainedAutoUpdate = process.argv.includes("--retained-auto-update");
+const retainedForeignUpdater = process.argv.includes("--retained-foreign-updater");
+const retainedSlowUpdate = process.argv.includes("--retained-slow-update");
+const retainedOfflineStop = process.argv.includes("--retained-offline-stop");
+const retainedOfflineLogout = process.argv.includes("--retained-offline-logout");
+const retainedDamagedLocalLogout = process.argv.includes("--retained-damaged-local-logout");
+const damagedLogoutCase = process.argv.find(arg => arg.startsWith("--damaged-logout-case="))?.split("=")[1];
+const damagedLogoutOnMain = process.argv.includes("--damaged-logout-on-main");
+const retainedInterruptedLogout = process.argv.includes("--retained-interrupted-logout");
+const retainedLocalLogoutRetry = process.argv.includes("--retained-local-logout-retry");
+const retainedDesiredLogout = process.argv.includes("--retained-desired-logout");
+const retainedAdoptionRetry = process.argv.includes("--retained-adoption-retry");
+const retainedWithdrawal = process.argv.includes("--retained-withdrawal");
+const retainedReadOnlyInstall = process.argv.includes("--retained-readonly-install");
+const retainedNativeIdentity = process.argv.includes("--retained-native-identity");
+const retainedFreshIdentity = process.argv.includes("--retained-fresh-identity");
+const occupiedBridgeRepro = process.argv.includes("--occupied-bridge-repro");
+const realManagerUnits = process.argv.includes("--real-manager-units");
+const overlapEarly = process.argv.includes("--update-service-overlap-a-early");
+const overlapLate = process.argv.includes("--update-service-overlap-a-late");
+const overlapControl = process.argv.includes("--update-service-overlap-control");
+const overlapStopped = process.argv.includes("--update-service-overlap-stopped");
+const overlapAlreadyStopped = process.argv.includes("--update-service-overlap-already-stopped");
+const overlapA = overlapEarly || overlapLate || overlapControl || overlapStopped || overlapAlreadyStopped;
+const overlapB = process.argv.includes("--update-service-overlap-b");
+if (overlapA || overlapB) assert.ok(realManagerUnits && retainHostedRepro && upgrading && [overlapEarly, overlapLate, overlapControl, overlapStopped, overlapAlreadyStopped, overlapB].filter(Boolean).length === 1);
+const idleMoveStart = process.argv.includes("--idle-move-start");
+const idleMoveFailsOnce = process.argv.includes("--idle-move-launch-fails-once");
+const idleMoveFails = process.argv.includes("--idle-move-launch-fails");
+const idleMoveSleeper = process.argv.includes("--idle-move-sleeper");
+const idleMoveSlowStart = process.argv.includes("--idle-move-slow-start");
+const idleMoveSetup = process.argv.includes("--idle-move-setup");
+const idleMoveAccountPoll = process.argv.includes("--idle-move-account-poll");
+const retainedIdleMove = process.argv.includes("--retained-idle-move") || idleMoveStart || idleMoveFailsOnce || idleMoveFails || idleMoveSleeper || idleMoveSlowStart || idleMoveSetup || idleMoveAccountPoll;
+if (retainedIdleMove) assert.ok(retainHostedRepro && upgrading, "the idle move cells require the occupied installed-upgrade cell");
+const realUserRuntime = `/run/user/${process.getuid!()}`;
+const realUserBus = `unix:path=${realUserRuntime}/bus`;
+const realFixtureUnit = retainedAutoUpdate ? "cotal-daemon.service" : `cotal-handoff-smoke-${process.pid}.service`;
+if (realManagerUnits) assert.ok(retainHostedRepro && upgrading, "real user units require the occupied installed-upgrade cell");
 const manualAdmissionEmpty = process.argv.includes("--manual-admission-empty-repro");
 const restoreWait = process.argv.includes("--round-three-rollback-private");
 const restoreBound = process.argv.includes("--rollback-wait-bound");
 const restoreObstructed = process.argv.includes("--rollback-obstruction");
 const manualAdmissionRace = manualAdmissionEmpty || process.argv.includes("--manual-admission-race-repro");
 const deferredActivationRepro = process.argv.includes("--deferred-activation-repro");
+const legacyStopConsentRepro = process.argv.includes("--legacy-stop-consent-repro");
 const brokerUpdateRepro = process.argv.includes("--broker-update-repro");
 const invalidManagerRepro = process.argv.includes("--invalid-manager-update-repro");
 const wholeHostUpdateRepro = process.argv.includes("--whole-host-update-repro");
@@ -163,7 +238,7 @@ const claudeWakeLateRepro = process.argv.includes("--claude-wake-late-repro");
 const claudeCurrentUpdate = process.argv.includes("--claude-current-update");
 const claudeWakeOnly = claudeWakeLateRepro || process.argv.includes("--claude-wake-only") || claudeCurrentUpdate;
 // The CLI children get no mesh identity or connection material from whatever runs this suite.
-for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
+for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_") && key !== "COTAL_TELEMETRY") delete process.env[key];
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = join(here, "..", "..");
@@ -295,6 +370,7 @@ async function exerciseRestoreWait(opts: {
   }
 }
 async function cell(title: string, body: () => Promise<void>): Promise<void> {
+  if (process.argv.includes("--service-identity-recovery") && !title.startsWith("C1 ")) return;
   if (process.argv.includes("--renewal-resume-only") && !/^(C1 |C2 |C15 |C6d |C14 |C8 |C11 |C10 )/.test(title)) return;
   if (process.argv.includes("--renewal-only") && !/^(C1 |C2 |C15 |C12 |C10 )/.test(title)) return;
   if (process.argv.includes("--retirement-only") && !/^(C1 |C2 |C15 |C3 |C5r |C10 )/.test(title)) return;
@@ -351,6 +427,24 @@ function pollStartupStatus(socket: string) {
     check("desktop Manager startup keeps new status connections responsive", failure === undefined && replies > 1 && slowestMs < 1000, { replies, slowestMs, failure: String(failure ?? "") });
   };
 }
+async function retainedSeatReply(caller: CotalEndpoint, seatId: string, text: string) {
+  const replies: CotalMessage[] = [];
+  const hear = (message: CotalMessage, delivery: { ack(): void }) => {
+    if (message.from.id === seatId) replies.push(message);
+    delivery.ack();
+  };
+  caller.on("message", hear);
+  try {
+    const sent = await caller.unicast(seatId, text);
+    const deadline = Date.now() + 5000;
+    do {
+      const reply = replies.find(message => message.replyTo === sent.id);
+      if (reply) return partsToText(reply.parts);
+      await sleep(50);
+    } while (Date.now() < deadline);
+    throw new Error(`live seat did not answer ${text}`);
+  } finally { caller.off("message", hear); }
+}
 const resultOf = (f: Frame) => (f.result ?? {}) as Record<string, any>;
 const errorOf = (f: Frame) => (f.error ?? {}) as Record<string, unknown>;
 
@@ -369,7 +463,7 @@ chmodSync(root, 0o700);
 const home = join(root, claudeCurrentUpdate ? "home with spaces" : "home"), participant = join(root, "participant"), rtDir = join(root, "rt"), jsDir = mkdtempSync(join(tmpdir(), `${SMOKE_BROKER_TOKEN}a2b2-js-`));
 for (const d of [home, participant, rtDir]) mkdirSync(d, { mode: 0o700 });
 process.env.COTAL_HOME = home;
-process.env.DO_NOT_TRACK = "1";
+Object.assign(process.env, smokeTelemetryOff);
 {
   process.env.HOME = home;
   process.env.XDG_CONFIG_HOME = join(root, "config");
@@ -377,7 +471,8 @@ process.env.DO_NOT_TRACK = "1";
   process.env.XDG_DATA_HOME = join(root, "data");
   process.env.XDG_CACHE_HOME = join(root, "cache");
 }
-const explicitHome = process.argv.includes("--explicit-home-repro") ? join(root, "explicit-daemon") : undefined;
+const lostHomeSeat = process.argv.includes("--lost-home-seat-repro");
+const explicitHome = lostHomeSeat || process.argv.includes("--explicit-home-repro") ? join(root, "explicit-daemon") : undefined;
 const paths = explicitHome ? daemonPathsFor(explicitHome, { XDG_RUNTIME_DIR: rtDir }) : daemonPaths({ XDG_RUNTIME_DIR: rtDir });
 
 // A loopback signed-JWT IdP: /jwks and /token (bearer = the session handle).
@@ -409,12 +504,16 @@ let accountHangs = 0;
 let accountGetGate: (() => Promise<void>) | undefined;
 let catalog: unknown;
 const accountTargets = new Map<string, string>();
-const closedProposal = process.argv.includes("--account-closed-proposal");
+const declinedProposal = process.argv.includes("--account-declined-proposal");
+const closedProposal = declinedProposal || process.argv.includes("--account-closed-proposal");
 const accountRegisters: { requestId: string; status: number; proposalId?: string; reason?: string }[] = [];
 let catalogSpace: string | undefined;
 let catalogTarget: string | undefined;
 let deregisterMode: "unsupported" | "unknown" | undefined;
+let refuseDeregisterAt: number | undefined;
 let deregisterRequests = 0;
+let holdRemoval: Promise<void> | undefined;
+let retainedDesiredSpace: string | undefined;
 const jwtsIssued: string[] = [];
 /** R11: the IdP rejects the session handle, as for an expired or revoked session. */
 let idpRevoked = false;
@@ -428,8 +527,10 @@ let tokenOutage: number | undefined;
 let recoverOnApproval = false;
 let deviceCodeRequests = 0;
 let deviceFailure: "denied" | "expired" | "unreachable" | undefined;
+let deviceTokenGate: (() => Promise<void>) | undefined;
 let catalogUnavailable = false;
 let catalogAuthorityDown = false;
+let refuseReplacementManager = false;
 let standingRenewals = 0;
 let shutdownLatency = false;
 let catalogAuthorityRequests = 0;
@@ -469,11 +570,13 @@ const idpRequest = async (req: IncomingMessage, res: ServerResponse) => {
   if (req.url === "/api/auth/device/code") { deviceCodeRequests++; if (deviceFailure === "unreachable") { req.socket.destroy(); return; } return void res.end(JSON.stringify({ device_code: "daemon-smoke-device", user_code: "DAEMON", verification_uri: `${idpOrigin}/approve`, verification_uri_complete: `${idpOrigin}/approve?code=DAEMON`, expires_in: 60, interval: 1 })); }
   if (req.url === "/api/auth/device/token" && deviceFailure) { res.writeHead(400); return void res.end(JSON.stringify({ error: deviceFailure === "denied" ? "access_denied" : "expired_token" })); }
   if (req.url === "/api/auth/device/token") {
+    await deviceTokenGate?.();
+    if (res.destroyed) return;
     if (recoverOnApproval) idpRevoked = false;
     return void res.end(JSON.stringify({ access_token: SESSION, expires_in: 3600 }));
   }
   // Per-space fixtures do not implement account-computer routes.
-  if (!accountOnly && (req.url?.startsWith("/api/cli/machines/") || req.url?.startsWith("/api/machines/"))) {
+  if (!accountOnly && !((retainedDesiredLogout || idleMoveAccountPoll || damagedLogoutCase === "restored") && accountDesired) && (req.url?.startsWith("/api/cli/machines/") || req.url?.startsWith("/api/machines/"))) {
     if (process.argv.includes("--exchange-retry-repro")) {
       if (req.headers.authorization !== `Bearer ${SESSION}`) { res.writeHead(401); res.end("{}"); return; }
       unsupportedComputerReads++;
@@ -492,7 +595,7 @@ const idpRequest = async (req: IncomingMessage, res: ServerResponse) => {
     if (accountDesired !== intent.enabled) { accountDesired = intent.enabled; accountBindingRevision = ++accountRevision; }
     res.end(JSON.stringify({ v: 1, machineId: req.url.split("/")[3], revision: accountRevision })); return;
   }
-  if (accountOnly && req.url?.startsWith("/api/cli/machines/")) {
+  if ((accountOnly || retainedDesiredLogout || idleMoveAccountPoll || damagedLogoutCase === "restored") && req.url?.startsWith("/api/cli/machines/")) {
     if (process.argv.includes("--account-custody-repro") && req.headers.host === new URL(idpOrigin).host && custodyOldFails) {
       if (custodyStatus === 429) res.setHeader("retry-after", "1");
       res.writeHead(custodyStatus); res.end("{}"); return;
@@ -511,7 +614,7 @@ const idpRequest = async (req: IncomingMessage, res: ServerResponse) => {
     if (accountHang && req.method === "GET") { accountHangs++; return; }
     if (accountHttp !== 200) { res.writeHead(accountHttp); res.end(accountHttp === 304 ? undefined : "{}"); return; }
     const snapshot = catalog as { account: unknown; spaces: { id: string }[] };
-    const spaces = accountDesired ? snapshot.spaces.map(row => {
+    const spaces = snapshot.spaces.filter(row => accountDesired || row.id === retainedDesiredSpace).map(row => {
       if (!process.argv.includes("--account-custody-repro") || req.headers.host === new URL(idpOrigin).host) return row;
       if (process.env.CUSTODY_RELEASE_ENTRY) return { id: row.id, slug: row.id, name: row.id, kind: "team", role: "owner", unavailable: "fixture authority unavailable" };
       const aliasRow = JSON.parse(JSON.stringify(row));
@@ -519,7 +622,7 @@ const idpRequest = async (req: IncomingMessage, res: ServerResponse) => {
       auth.idp.url = `http://${req.headers.host}/api/auth`;
       for (const field of ["url", "agentProvisioningUrl", "managerAuthorityUrl"]) if (auth.endpoints[field]) auth.endpoints[field] = auth.endpoints[field].replace(idpOrigin, `http://${req.headers.host}`);
       return aliasRow;
-    }) : [];
+    });
     res.setHeader("etag", JSON.stringify(accountRevision));
     res.end(JSON.stringify({ v: 1, machineId, revision: accountRevision, account: process.argv.includes("--account-custody-repro") ? { ...(snapshot.account as object), idpUrl: `http://${req.headers.host}/api/auth`, ...custodySubject(req.headers.host) } : snapshot.account, spaces, bindingRevisions: Object.fromEntries(spaces.map(row => [row.id, accountBindingRevision])), ...(accountRepairPlan ? { repair: { request: "plan", revision: 1 } } : {}) })); return;
   }
@@ -537,7 +640,8 @@ const idpRequest = async (req: IncomingMessage, res: ServerResponse) => {
   if (catalogSpace && catalogTarget && req.url?.startsWith(`/space/${catalogSpace}/`)) {
     if (req.url.endsWith("/endpoint-deregister")) {
       deregisterRequests++;
-      if (deregisterMode === "unsupported") { res.writeHead(404); res.end("{}"); return; }
+      await holdRemoval;
+      if (deregisterMode === "unsupported" || deregisterRequests === refuseDeregisterAt) { res.writeHead(404); res.end("{}"); return; }
       if (deregisterMode === "unknown") { req.socket.destroy(); return; }
     }
     if (req.url.endsWith("/service-endpoint-authority")) {
@@ -552,7 +656,15 @@ const idpRequest = async (req: IncomingMessage, res: ServerResponse) => {
     if (catalogAuthorityDown) { res.writeHead(503); res.end("{}"); return; }
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(chunk as Buffer);
+    if (req.method === "POST" && req.url.endsWith("/service-endpoint-authority")) {
+      await connectGates.get(catalogSpace)?.(String(JSON.parse(Buffer.concat(chunks).toString()).request?.operation), res);
+      if (res.destroyed) return;
+    }
     if (req.method === "POST" && req.url.endsWith("/manager-service-authority") && JSON.parse(Buffer.concat(chunks).toString()).request?.operation === "prepare") catalogManagerStarts++;
+    if (refuseReplacementManager && req.url.endsWith("/manager-service-authority")) {
+      res.writeHead(400).end(JSON.stringify({ error: "fixture temporarily refuses Manager startup" }));
+      return;
+    }
     if (startupFailureRepro && req.url.endsWith("/manager-service-authority") && ["permission-denied", "start-failed"].includes(startupCause)) {
       res.writeHead(startupCause === "permission-denied" ? 403 : 400);
       res.end(JSON.stringify({ error: "fixture authority refusal" })); return;
@@ -603,6 +715,7 @@ const idpUrl = `${idpOrigin}/api/auth`;
 
 // Count every request reaching each public face's authority route, through a counting relay.
 const hits: Array<{ space: string; method: string; path: string; operation?: string; status?: number; state?: string }> = [];
+let dropServiceCloseReply = false;
 /** C7: spaces whose authority door the relay drops, as an unreachable auth service. */
 const relayDown = new Set<string>();
 const changedAccount = new Map<string, string>();
@@ -618,15 +731,17 @@ async function relay(space: string, target: string): Promise<string> {
       req.socket.destroy(); return;
     }
     if (req.method === "GET" && req.url === "/service-endpoint-authority") await authorityGates.get(space)?.();
+    if (req.destroyed) return;
     const chunks: Buffer[] = [];
-    for await (const c of req) chunks.push(c as Buffer);
+    try { for await (const c of req) chunks.push(c as Buffer); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === "ECONNRESET") return; throw error; }
     if (req.url === "/service-endpoint-authority") {
       const operation = req.method === "GET" ? "info" : String(JSON.parse(Buffer.concat(chunks).toString()).request?.operation);
       await connectGates.get(space)?.(operation, res);
       if (res.destroyed) return;
     }
     const hit = { space, method: req.method ?? "", path: new URL(req.url!, "http://x").pathname,
-      operation: req.method === "POST" && req.url === "/service-endpoint-authority" ? JSON.parse(Buffer.concat(chunks).toString()).request?.operation as string | undefined : undefined,
+      operation: req.method === "POST" && (req.url === "/service-endpoint-authority" || req.url === "/service-endpoint-host") ? JSON.parse(Buffer.concat(chunks).toString()).request?.operation as string | undefined : undefined,
       status: undefined as number | undefined, state: undefined as string | undefined };
     hits.push(hit);
     let up: Response;
@@ -637,6 +752,11 @@ async function relay(space: string, target: string): Promise<string> {
     let body = Buffer.from(await up.arrayBuffer());
     hit.status = up.status;
     if (hit.operation && up.ok) hit.state = (JSON.parse(body.toString()) as { state?: string }).state;
+    if (dropServiceCloseReply && hit.path === "/service-endpoint-host" && hit.operation === "decide") {
+      dropServiceCloseReply = false;
+      req.socket.destroy();
+      return;
+    }
     if (changedAccount.has(space) && req.method === "GET" && req.url === "/service-endpoint-authority" && up.ok) {
       const info = JSON.parse(body.toString()) as Record<string, unknown>;
       info.accountPublicKey = changedAccount.get(space);
@@ -680,7 +800,9 @@ try {
   const port = await freePort();
   const wsPort = tlsUpdateRepro ? await freePort() : undefined;
   const servers = `nats://127.0.0.1:${port}`;
-  writeFileSync(join(jsDir, "server.conf"), serverConfig(broker, accounts, { transport: { kind: "plaintext" }, port, wsPort, storeDir: jsDir, maxPayload: SERVICE_AUTHORITY_MAX_BYTES + 1024, extraAccounts: ctx.map((c) => ({ pub: c.callout.account.pub, jwt: c.callout.account.jwt })) }));
+  const monitorPort = retainedServiceConnection ? await freePort() : undefined;
+  writeFileSync(join(jsDir, "server.conf"), serverConfig(broker, accounts, { transport: { kind: "plaintext" }, port, wsPort, storeDir: jsDir, maxPayload: SERVICE_AUTHORITY_MAX_BYTES + 1024, extraAccounts: ctx.map((c) => ({ pub: c.callout.account.pub, jwt: c.callout.account.jwt })) })
+    + (monitorPort ? `\nhttp: "127.0.0.1:${monitorPort}"\n` : ""));
   if (wsPort !== undefined) idp.on("upgrade", (request, socket, head) => {
     if (!hostedEdgeUp || request.url !== "/mesh-ws") { socket.destroy(); return; }
     if (refuseWebSocketUpgrade) { socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"); return; }
@@ -794,7 +916,99 @@ try {
     const native = join(root, "native"), config = join(root, "config");
     mkdirSync(native, { recursive: true, mode: 0o700 });
     mkdirSync(join(config, "systemd", "user"), { recursive: true, mode: 0o700 });
-    writeFileSync(join(native, "systemctl"), `#!${process.execPath}\nif (process.argv.slice(2).join(" ") !== "--user show-environment") process.exit(89);\nconsole.log(${JSON.stringify(`XDG_CONFIG_HOME=${config}`)});\n`, { mode: 0o700 });
+    writeFileSync(join(native, "systemctl"), `#!${process.execPath}
+const args = process.argv.slice(2);
+const cleanEnv = { ...process.env };
+for (const key of Object.keys(cleanEnv)) if (key.startsWith("COTAL_")) delete cleanEnv[key];
+if (args.filter(arg => arg !== "--no-ask-password").join(" ") === "--user show-environment") {
+  console.log(${JSON.stringify(`XDG_CONFIG_HOME=${config}`)});
+} else if (${overlapA || overlapB} && args.includes("cotal-daemon.service") && ["show", "start", "stop", "restart", "is-enabled", "is-active"].some(op => args.includes(op))) {
+  if (args.some(arg => arg.endsWith('.service') && arg !== 'cotal-daemon.service')) process.exit(89);
+  if (${overlapStopped || overlapAlreadyStopped} && args.includes("--property=UnitFileState")) { console.log("transient"); process.exit(0); }
+  const owned = args.map(arg => arg === "cotal-daemon.service" ? ${JSON.stringify(realFixtureUnit)} : arg);
+  const r = require('node:child_process').spawnSync('/usr/bin/systemctl', owned, { stdio: 'inherit', env: { ...cleanEnv, XDG_RUNTIME_DIR: ${JSON.stringify(realUserRuntime)}, DBUS_SESSION_BUS_ADDRESS: ${JSON.stringify(realUserBus)} } });
+  process.exit(r.status ?? 89);
+} else if (${realManagerUnits && retainedAutoUpdate} && args[2] === "show" && args[3] === "cotal-daemon.service" && args.includes("--property=FragmentPath")) {
+  console.log(${JSON.stringify(join(config, "systemd", "user", "cotal-daemon.service"))});
+} else if (${realManagerUnits && retainedAutoUpdate} && args[2] === "show" && (args[3] === "cotal-daemon.service" || /^cotal-update-[a-f0-9]+\\.scope$/.test(args[3]))) {
+  const r = require('node:child_process').spawnSync('/usr/bin/systemctl', args, { stdio: 'inherit', env: { ...cleanEnv, XDG_RUNTIME_DIR: ${JSON.stringify(realUserRuntime)}, DBUS_SESSION_BUS_ADDRESS: ${JSON.stringify(realUserBus)} } });
+  process.exit(r.status ?? 89);
+} else if (${realManagerUnits} && ["show", "stop", "kill"].includes(args[2]) && args.slice(3).some(arg => /^cotal-(?:manager|daemon-worker)-[a-f0-9-]+\\.service$/.test(arg))) {
+  const r = require('node:child_process').spawnSync('/usr/bin/systemctl', args, { stdio: 'inherit', env: { ...cleanEnv, XDG_RUNTIME_DIR: ${JSON.stringify(realUserRuntime)}, DBUS_SESSION_BUS_ADDRESS: ${JSON.stringify(realUserBus)} } });
+  process.exit(r.status ?? 89);
+} else if (${retainHostedRepro} && args[2] === "show" && /^cotal-manager-[a-f0-9-]+\\.service$/.test(args.at(-1))) {
+  const fs = require('node:fs');
+  const file = ${JSON.stringify(native)} + '/' + args.at(-1);
+  if (!args.includes('--value') && args.some(arg => arg.includes('InvocationID'))) console.log('InvocationID=' + require('node:crypto').createHash('sha256').update(args.at(-1)).digest('hex').slice(0,32));
+  try {
+    const pid = Number(fs.readFileSync(file, 'utf8'));
+    if (/\\) [ZX] /.test(fs.readFileSync('/proc/' + pid + '/stat', 'utf8'))) {
+      console.log('LoadState=not-found\\nActiveState=inactive');
+      process.exit(0);
+    }
+  } catch {}
+  try { const pid = Number(fs.readFileSync(file, 'utf8')); process.kill(pid, 0); const group = fs.readFileSync('/proc/' + pid + '/cgroup', 'utf8').trim().slice(3); console.log(args.includes('--value') ? pid : 'LoadState=loaded\\nActiveState=active\\nTransient=yes\\nMainPID=' + (fs.existsSync(${JSON.stringify(join(root, "unit-identity-withheld"))}) ? 0 : pid) + '\\nControlGroup=' + group); }
+  catch { console.log('LoadState=not-found\\nActiveState=inactive'); }
+} else if (${retainedOfflineStop} && args.includes('disable') && args.at(-1) === 'cotal-daemon.service') {
+} else if (${retainedOfflineStop} && args.includes('--property=UnitFileState')) {
+  console.log('disabled');
+} else if (${retainedOfflineStop} && args.includes('stop') && args.at(-1) === 'cotal-daemon.service') {
+} else if (${retainedOfflineStop || retainedOfflineLogout || retainedWithdrawal} && args.includes('stop') && /^cotal-manager-[a-f0-9-]+\\.service$/.test(args.at(-1))) {
+  const fs = require('node:fs');
+  const pid = Number(fs.readFileSync(${JSON.stringify(native)} + '/' + args.at(-1), 'utf8'));
+  if (${damagedLogoutCase === "before-stop"}) {
+    const cut = ${JSON.stringify(join(root, "unit-stop-entry-cut"))};
+    if (!fs.existsSync(cut)) { fs.writeFileSync(cut, "1"); process.kill(process.ppid, 'SIGKILL'); process.exit(0); }
+  }
+  process.kill(pid, 'SIGTERM');
+  const until = Date.now() + 20000;
+  for (;;) {
+    try { if (/\\) [ZX] /.test(fs.readFileSync('/proc/' + pid + '/stat', 'utf8'))) break; }
+    catch (error) { if (error.code === 'ENOENT') break; throw error; }
+    if (Date.now() >= until) process.exit(89);
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+  }
+  if (${retainedInterruptedLogout || damagedLogoutCase === "restored"}) process.kill(process.ppid, 'SIGKILL');
+} else process.exit(89);
+`, { mode: 0o700 });
+    if (retainHostedRepro) writeFileSync(join(native, "systemd-run"), `#!${process.execPath}
+const args = process.argv.slice(2);
+const match = /^--unit=(cotal-(?:manager${realManagerUnits ? "|daemon-worker" : ""})-[a-f0-9-]+\\.service)$/.exec(args.find(arg => arg.startsWith('--unit=')) ?? '');
+const work = args.find(arg => arg.startsWith('--working-directory='));
+const sep = args.indexOf('--');
+if (!match || !work || sep < 0 || !args.includes('--user')) process.exit(89);
+const fs = require('node:fs');
+const envFile = args.find(arg => arg.startsWith('--property=EnvironmentFile='));
+if (!envFile) process.exit(89);
+const env = { ...Object.fromEntries([...fs.readFileSync(envFile.slice('--property=EnvironmentFile='.length), 'utf8').matchAll(/^([A-Za-z_][A-Za-z0-9_]*)="((?:\\\\[\\s\\S]|[^"\\\\])*)"$/gm)].map(row => [row[1], row[2].replace(/\\\\(["\\\\])/g, '$1')])), ...${JSON.stringify(smokeTelemetryOff)} };
+const failures = ${JSON.stringify(join(root, "manager-launch-failures"))};
+if (match[1].startsWith('cotal-manager-') && fs.existsSync(failures)) {
+  const left = Number(fs.readFileSync(failures, 'utf8'));
+  if (left > 1) fs.writeFileSync(failures, String(left - 1)); else fs.rmSync(failures);
+  console.error('Failed to start transient service unit: Access denied.');
+  process.exit(1);
+}
+if (${realManagerUnits}) {
+  const cleanEnv = { ...process.env };
+  for (const key of Object.keys(cleanEnv)) if (key.startsWith("COTAL_")) delete cleanEnv[key];
+  const runnerEnv = {
+    ...cleanEnv,
+    XDG_RUNTIME_DIR: ${JSON.stringify(realUserRuntime)},
+    DBUS_SESSION_BUS_ADDRESS: ${JSON.stringify(`unix:path=/run/user/${process.getuid!()}/bus`)},
+  };
+  const r = require('node:child_process').spawnSync('/usr/bin/systemd-run', args, { stdio: 'inherit', env: runnerEnv });
+  process.exit(r.status ?? 89);
+}
+const [command, ...argv] = args.slice(sep + 1).map(arg => arg.replaceAll('$$', '$'));
+const file = ${JSON.stringify(native)} + '/' + match[1];
+env.INVOCATION_ID = require('node:crypto').createHash('sha256').update(match[1]).digest('hex').slice(0,32);
+const log = fs.openSync(file + '.log', 'a', 0o600);
+const gate = ${JSON.stringify(join(root, "release-manager-identity"))};
+const launch = ${retainedLateIdentity} ? ['-e', 'const fs = require("node:fs"); const [gate, command, ...args] = process.argv.slice(1); const timer = setInterval(() => { if (fs.existsSync(gate)) { clearInterval(timer); process.execve(command, [command, ...args], process.env); } }, 50);', '--', gate, command, ...argv] : argv;
+const child = require('node:child_process').spawn(${retainedLateIdentity} ? process.execPath : command, launch, { cwd: work.slice(20), env, detached: true, stdio: ['ignore', log, log] });
+child.once('spawn', () => { fs.writeFileSync(file, String(child.pid), { mode: 0o600 }); child.unref(); });
+child.once('error', error => { console.error(error.message); process.exitCode = 89; });
+`, { mode: 0o700 });
     process.env.PATH = `${native}:${originalPath ?? ""}`;
     const unit = explicitHome ? `cotal-daemon-${createHash("sha256").update(explicitHome).digest("hex").slice(0, 16)}.service` : "cotal-daemon.service";
     const unitPath = join(config, "systemd", "user", unit);
@@ -809,13 +1023,19 @@ try {
     return f ? JSON.parse(readFileSync(join(daemonDir, f), "utf8")) as { instanceId: string; endpoint: string; accountPublicKey: string } : undefined;
   };
   /** The space's own view of this daemon's instance, read through the stock door with the owner's IdP proof. */
-  const instanceStatus = async (space: string): Promise<string | undefined> => {
+  const instanceAuthority = async (space: string) => {
     const id = identityOf(space);
     if (!id) return undefined;
-    const r = await cotalAuthProvider.serviceEndpointAuthority!({ store: workspaceSecretStore(participant), dir: userAuthStateDir(participant, space, { readOnly: true }),
+    const root = findMesh(space)?.root ?? participant;
+    const r = await cotalAuthProvider.serviceEndpointAuthority!({ store: workspaceSecretStore(root), dir: userAuthStateDir(root, space, { readOnly: true }),
       request: { v: 1, kind: "service-endpoint-authority", operation: "status", requestId: rid(), space, accountPublicKey: id.accountPublicKey, endpoint: id.endpoint,
         instanceId: id.instanceId, target: { kind: "instance" } } as never });
-    return r.result.state === "status" ? r.result.status.state : `denied:${(r.result as { reason?: string }).reason}`;
+    return r.result;
+  };
+  const instanceStatus = async (space: string): Promise<string | undefined> => {
+    const result = await instanceAuthority(space);
+    if (!result) return undefined;
+    return result.state === "status" ? result.status.state : `denied:${(result as { reason?: string }).reason}`;
   };
   const frames: string[] = [];
   const askLogged = async (req: Frame, ms?: number) => { const f = await ask(paths.socket, req, ms); frames.push(JSON.stringify(f)); return f; };
@@ -875,38 +1095,65 @@ try {
   };
 
   let probeCalls = 0;
-  const probeMachine = async (direct?: { instanceId: string; epoch: number }, idpToken?: string) => {
-    if (!idpToken) {
-      const tokenResponse = await fetch(`${idpUrl}/token`, { headers: { authorization: `Bearer ${SESSION}` } });
-      if (!tokenResponse.ok) throw new Error("fixture IdP refused the probe");
-      idpToken = (await tokenResponse.json() as { token: string }).token;
-    }
-    const exchange = await fetch(`${svc[0]!.publicUrl!.replace(/\/$/, "")}/exchange`, {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ idpToken, actor: "probe" }),
-    });
-    if (!exchange.ok) throw new Error(`fixture probe exchange refused (${exchange.status})`);
-    const token = (await exchange.json() as { token: string }).token;
+  const openMachineProbe = async (direct?: { instanceId: string; epoch: number }, idpToken?: string, renewable = false) => {
+    const fetchToken = async () => {
+      let proof = idpToken;
+      if (!proof) {
+        const tokenResponse = await fetch(`${idpUrl}/token`, { headers: { authorization: `Bearer ${SESSION}` } });
+        if (!tokenResponse.ok) throw new Error("fixture IdP refused the probe");
+        proof = (await tokenResponse.json() as { token: string }).token;
+      }
+      const exchange = await fetch(`${svc[0]!.publicUrl!.replace(/\/$/, "")}/exchange`, {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ idpToken: proof, actor: "probe" }),
+      });
+      if (!exchange.ok) throw new Error(`fixture probe exchange refused (${exchange.status})`);
+      return (await exchange.json() as { token: string }).token;
+    };
+    const token = await fetchToken();
+    let first = true;
     let directCall: (() => ReturnType<typeof epCall>) | undefined;
+    let directDescribe: (() => ReturnType<typeof describeEndpoint>) | undefined;
     const contract = compileContract({ root: VOID_SCHEMA });
-    const caller = new CotalEndpoint({ space: ON, servers, sentinelCreds: fixture.sentinelCreds, bearer: async () => token,
+    const caller = new CotalEndpoint({ space: ON, servers, sentinelCreds: fixture.sentinelCreds, bearer: async () => {
+      if (!first && renewable) return fetchToken();
+      first = false;
+      return token;
+    },
       onConnection: (nc) => {
-        if (direct) directCall = () => epCall(nc, ON, { mode: "inst", ...direct }, {
-          endpoint: "ai.cotal.machine", command: "machine-status", contract: { input: contract, output: contract },
-          caller: { owner: fixture.owner, actor: "probe", uid: fixture.callerUid }, bind: direct,
+        if (!direct) return;
+        const principal = { owner: fixture.owner, actor: "probe", uid: fixture.callerUid };
+        directCall = () => epCall(nc, ON, { mode: "inst", ...direct }, {
+          endpoint: "ai.cotal.machine", command: "machine-status", contract: { input: contract, output: contract }, caller: principal, bind: direct,
         }, { deadlineMs: 3000 });
+        directDescribe = () => describeEndpoint(nc, ON, "ai.cotal.machine", principal, { instanceId: direct.instanceId, deadlineMs: 3000 });
       },
       card: { name: "daemon-probe", kind: "endpoint", owner: fixture.owner, actor: "probe" }, lifecycleUid: fixture.callerUid,
       channels: [], registerPresence: false, watchPresence: false, watchChannels: false, consume: false });
     caller.on("warning", () => {}); caller.on("error", () => {});
-    try {
-      await caller.start();
-      probeCalls++;
-      if (direct) {
-        if (!directCall) throw new Error("fixture caller has no transport");
-        return await directCall();
-      }
-      return await caller.invokeService("ai.cotal.machine", "machine-status", undefined, { instanceId: identityOf(ON)!.instanceId, deadlineMs: 3000 });
-    } finally { await caller.stop(); }
+    try { await caller.start(); }
+    catch (error) { await caller.stop(); throw error; }
+    return {
+      call() {
+        probeCalls++;
+        if (direct) {
+          if (!directCall) throw new Error("fixture caller has no transport");
+          return directCall();
+        }
+        return caller.invokeService("ai.cotal.machine", "machine-status", undefined, { instanceId: identityOf(ON)!.instanceId, deadlineMs: 3000 });
+      },
+      describe: () => caller.describeService("ai.cotal.machine", { instanceId: direct?.instanceId ?? identityOf(ON)!.instanceId, deadlineMs: 3000 }),
+      async pinnedDescribe() {
+        assert.ok(direct && directDescribe, "fixture caller has no pinned describe transport");
+        const { responder } = await directDescribe();
+        assert.deepEqual(responder, direct);
+      },
+      stop: () => caller.stop(),
+    };
+  };
+  const probeMachine = async (direct?: { instanceId: string; epoch: number }, idpToken?: string) => {
+    const probe = await openMachineProbe(direct, idpToken);
+    try { return await probe.call(); }
+    finally { await probe.stop(); }
   };
 
   let d = await serveDaemon({ paths, version: fixtureVersion, peerUid, sessionDir: home } as Parameters<typeof serveDaemon>[0]);
@@ -1003,7 +1250,115 @@ try {
       });
     }
     await cell("C1 connect before approval is approval-pending, never connected", async () => {
-      await ask(paths.socket, { op: "register", space: ON });
+      const registration = await ask(paths.socket, { op: "register", space: ON });
+      if (process.argv.includes("--service-identity-recovery")) {
+        assert.equal(resultOf(registration).outcome, "approval-required");
+        if (process.argv.includes("--service-registration-progress")) {
+          seedUnitReceipt();
+          const dir = join(home, "daemon", spaceSegment(ON));
+          const identity = join(dir, "service-identity.json"), request = join(dir, "register-request.json");
+          const oldId = JSON.parse(readFileSync(identity, "utf8")).instanceId;
+          for (const name of ["service-identity.json", "register-request.json"]) {
+            const file = join(dir, name), original = readFileSync(file);
+            writeFileSync(file, "{damaged");
+            try {
+              const progress: unknown[] = [];
+              let failure: unknown;
+              try {
+                await runSetup({ paths, daemonHome: undefined, noManager: true, space: ON, idp: idpUrl, peerUid, peerPid, waitSeconds: 0,
+                  report: (line, event) => progress.push({ line, event }), onPrompt: () => { throw new Error("unexpected sign-in"); } });
+              } catch (error) { failure = error; }
+              const refusal = failure as { message?: string; native?: { code?: string }; detail?: { native?: { code?: string } } } | undefined;
+              check("Setup distinguishes saved registration failures without exposing a filename", !!refusal
+                && (refusal.native?.code ?? refusal.detail?.native?.code) === (name === "service-identity.json" ? "SAVED_SERVICE_IDENTITY" : "SAVED_SERVICE_REQUEST")
+                && !JSON.stringify([refusal.message, progress]).includes(name)
+                && progress.length > 0, { refusal, progress });
+            } finally { writeFileSync(file, original); }
+          }
+          writeFileSync(identity, "{damaged");
+          const plan = await desktop({ op: "repair-plan", space: ON });
+          assert.equal(plan.result?.steps[0]?.step, "service-registration");
+          const repaired = await desktop({ op: "repair-apply", space: ON, digest: plan.result.digest, consent: ["replace-service-registration"] });
+          check("One scoped Repair replaces the damaged identity after closing its request", repaired.result?.repaired === true
+            && JSON.parse(readFileSync(identity, "utf8")).instanceId !== oldId, repaired.result);
+          const requests = hits.filter(hit => hit.space === ON && hit.operation === "register").length;
+          writeFileSync(request, "{damaged");
+          const blocked = await desktop({ op: "repair-plan", space: ON });
+          check("An unidentifiable request is kept without sending a replacement", blocked.result?.steps.length === 0
+            && readFileSync(request, "utf8") === "{damaged" && hits.filter(hit => hit.space === ON && hit.operation === "register").length === requests, blocked.result);
+          return;
+        }
+        const active = process.argv.includes("--service-identity-active");
+        if (active) {
+          await approve(host, ON, fixture.owner);
+          assert.equal(resultOf(await connectS(ON)).state, "connected");
+        }
+        const directory = join(home, "daemon", spaceSegment(ON));
+        const request = join(directory, "register-request.json");
+        const identity = join(directory, "service-identity.json");
+        const original = readFileSync(request);
+        assert.equal(JSON.parse(original.toString()).instanceId, JSON.parse(readFileSync(identity, "utf8")).instanceId);
+        const damage = process.argv.includes("--service-identity-directory");
+        renameSync(identity, `${identity}.fixture-moved`);
+        if (damage) {
+          mkdirSync(identity, { mode: 0o700 });
+          writeFileSync(join(identity, "marker"), "preserve-me", { mode: 0o600 });
+          assert.equal(resultOf(await ask(paths.socket, { op: "register", space: DENY })).outcome, "approval-required");
+        }
+        const readiness = resultOf(await ask(paths.socket, { op: "connect-check", space: ON }));
+        check("Readiness does not replace an unusable identity while the request survives", readiness.outcome === "local-state-error" && (damage ? statSync(identity).isDirectory() : !existsSync(identity)), readiness);
+        const posts = hits.filter(hit => hit.space === ON && hit.method === "POST").length;
+        const retry = resultOf(await ask(paths.socket, { op: "register", space: ON }));
+        check("Registration keeps the original request and sends no new POST", retry.outcome === "local-state-error" && readFileSync(request).equals(original)
+          && hits.filter(hit => hit.space === ON && hit.method === "POST").length === posts, retry);
+        seedUnitReceipt();
+        const plan = await desktop({ op: "repair-plan", space: ON });
+        assert.equal(plan.ok, true, JSON.stringify(plan));
+        assert.deepEqual(plan.result.steps.map((step: { step: string }) => step.step), ["service-registration"]);
+        const apply = () => desktop({ op: "repair-apply", space: ON, digest: plan.result.digest, consent: ["replace-service-registration"] });
+        const lost = process.argv.includes("--service-identity-lost-reply");
+        if (lost) dropServiceCloseReply = true;
+        const first = await apply();
+        if (active || lost) {
+          check("Repair preserves the old local records without confirmation", first.result?.repaired === false && !existsSync(identity) && readFileSync(request).equals(original), first.result);
+          if (active) {
+            check("Repair does not close an active registration", first.result.steps[0]?.failed === "The old registration is still active, so nothing changed. Try again in a moment."
+              && !hits.some(hit => hit.space === ON && hit.path === "/service-endpoint-host" && hit.operation === "decide"));
+            return;
+          }
+          const blocked = resultOf(await ask(paths.socket, { op: "status" }));
+          check("Status exposes that Repair could not confirm closure", blocked.serviceIdentityRepair?.some((row: any) => row.space === ON && row.unconfirmed === true));
+          assert.equal(hits.filter(hit => hit.space === ON && hit.path === "/service-endpoint-host" && hit.operation === "decide").length, 1);
+        }
+        const applied = lost ? await apply() : first;
+        assert.equal(applied.result?.repaired, true, JSON.stringify(applied));
+        if (damage) {
+          assert.equal(resultOf(await ask(paths.socket, { op: "service-status", space: ON })).state, "approval-pending");
+          const archives = () => readdirSync(directory).filter(name => name.startsWith(".damaged-service-identity-"));
+          assert.equal(archives().length, 1);
+          assert.equal(readFileSync(join(directory, archives()[0]!, "service-identity.json", "marker"), "utf8"), "preserve-me");
+          check("One Repair preserves the damaged entry and replaces the closed request", applied.result.steps[0]?.changed === "Repair set the damaged registration aside and asked the space owner to approve this computer again."
+            && JSON.parse(readFileSync(request, "utf8")).instanceId !== JSON.parse(original.toString()).instanceId);
+          const good = readFileSync(identity);
+          renameSync(identity, `${identity}.healthy`);
+          writeFileSync(identity, "{damaged", { mode: 0o600 });
+          const removed = resultOf(await ask(paths.socket, { op: "service-disconnect", space: ON }));
+          check("Disconnect preserves the damaged bytes and withdraws only this space", removed.state === "disconnected" && !existsSync(identity)
+            && archives().some(name => { const path = join(directory, name, "service-identity.json"); return statSync(path).isFile() && readFileSync(path, "utf8") === "{damaged"; })
+            && readFileSync(`${identity}.healthy`).equals(good));
+          return;
+        }
+        const after = JSON.parse(readFileSync(request, "utf8"));
+        const replacement = JSON.parse(readFileSync(identity, "utf8")).instanceId;
+        check("One Repair closes the old proposal and submits one replacement", after.instanceId === replacement
+          && after.instanceId !== JSON.parse(original.toString()).instanceId
+          && hits.filter(hit => hit.space === ON && hit.operation === "register").length === 2, applied.result);
+        if (lost) check("Retry reads the closed proposal without repeating the close", hits.filter(hit => hit.space === ON && hit.path === "/service-endpoint-host" && hit.operation === "decide").length === 1);
+        const prior = await host({ v: 1, kind: "service-endpoint-host", requestId: rid(), operation: "proposal-read", granter: { kind: "owner", owner: fixture.owner },
+          input: { proposalId: resultOf(registration).proposalId } });
+        check("The real authority records the old proposal as refused", prior.operation === "proposal-read" && prior.state === "present" && prior.record.value.state === "refused", prior);
+        return;
+      }
       check("C1 registration alone retains approval-pending for offline status", stateOf(await statusS(ON)) === "approval-pending");
       const r = await connectS(ON);
       check("C1 approval-pending", r.ok === true && stateOf(r) === "approval-pending", r);
@@ -1068,6 +1423,7 @@ try {
       assignmentDigest = a.decided.approval?.assignment.assignmentDigest ?? "";
       approvedInstance = identityOf(ON)!.instanceId;
       check("C2 instrument: fixture operator bound and fixture owner approved through the stock host", a.bound.state === "bound" && a.decided.state === "approved", a);
+      if (intentSaveOnly) return;
       const r = await connectS(ON);
       const spaceSays = await instanceStatus(ON);
       check("C2 connected", r.ok === true && stateOf(r) === "connected", r);
@@ -1078,6 +1434,40 @@ try {
         filesUnder(daemonDir).filter((p) => p.includes("service-renewal") && p.endsWith(".json")).every((p) => (statSync(join(daemonDir, p)).mode & 0o777) === 0o600)
         && filesUnder(daemonDir).some((p) => p.includes("service-renewal")));
     });
+
+    if (intentSaveOnly) {
+      await cell("reconnect intent write refused by the filesystem", async () => {
+        await pauseFixtureConnection();
+        const intent = intentFile(ON);
+        mkdirSync(intent, { mode: 0o700 });
+        const connected = await desktop({ op: "service-connect", space: ON });
+        const current = await desktop({ op: "service-status", space: ON });
+        const broker = await instanceStatus(ON);
+        assert.equal(broker, "ready", "the real transport came up despite the write fault");
+        assert.ok(statSync(intent).isDirectory());
+        console.log(`  Reconnect write blocked by a directory at the intent path; authority=${broker}; desktop connect=${connected.result?.state}; desktop status=${current.result?.state}`);
+        await d.close();
+        d = await serveDaemon({ paths, version: fixtureVersion, peerUid, sessionDir: home });
+        const afterRestart = await desktop({ op: "service-status", space: ON });
+        console.log(`  Same daemon home after restart: desktop status=${afterRestart.result?.state}`);
+        assert.notEqual(afterRestart.result?.state, "connected", "no usable reconnect intent existed");
+        assert.notEqual(connected.result?.state, "connected", "desktop must see that reconnect intent was not saved");
+        assert.equal(current.result?.state, "reconnect-not-saved", "the next status read must preserve the failure");
+        assert.equal((await desktop({ op: "service-connect", space: ON })).result?.state, "reconnect-not-saved");
+        assert.deepEqual((await desktop({ op: "status" })).result?.reconnectNotSaved, [ON]);
+        const plan = (await desktop({ op: "repair-plan", space: ON })).result;
+        assert.deepEqual(plan?.steps.map((step: any) => [step.step, step.outcome]), [["space-reconnect", "fix"]]);
+        renameSync(intent, `${intent}.obstruction`);
+        const repaired = await desktop({ op: "repair-apply", space: ON, digest: plan.digest, consent: [] });
+        assert.equal(repaired.result?.repaired, true, JSON.stringify(repaired));
+        assert.equal(JSON.parse(readFileSync(intent, "utf8")).space, ON);
+        await d.close();
+        d = await serveDaemon({ paths, version: fixtureVersion, peerUid, sessionDir: home });
+        assert.equal(await waitState(ON, state => state === "connected"), "connected");
+        console.log("  Scoped Repair saved the intent; the next restart reconnected the space.");
+      });
+      throw doneWithIntentSave;
+    }
 
     await cell("D0 current desktop connection has no hosted launch target", async () => {
       const registered = await desktop({ op: "register", space: ON });
@@ -1305,7 +1695,7 @@ try {
       };
       const start = async () => {
         foreground = spawn(process.execPath, [join(repo, "bin/dist/cotal.js"), "daemon", "serve"], {
-          cwd: root, env: { ...process.env, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", NO_COLOR: "1" }, stdio: "ignore",
+          cwd: root, env: { ...process.env, COTAL_SKIP_CONNECTOR_SEED: "1", ...smokeTelemetryOff, NO_COLOR: "1" }, stdio: "ignore",
         });
         for (let i = 0; i < 100; i++) {
           try { await ask(paths.socket, { op: "status" }, 1000); return; } catch { await sleep(100); }
@@ -1369,7 +1759,7 @@ try {
       const original = findMesh(ON)!;
       const env = { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(root, "config"), XDG_DATA_HOME: join(root, "data"),
         XDG_CACHE_HOME: join(root, "cache"), XDG_RUNTIME_DIR: rtDir, TMPDIR: scratchParent, COTAL_HOME: home,
-        COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", NO_COLOR: "1" };
+        COTAL_SKIP_CONNECTOR_SEED: "1", ...smokeTelemetryOff, NO_COLOR: "1" };
       const entry = join(repo, "bin/dist/cotal.js");
       let child: ChildProcess | undefined;
       const stop = async (signal: NodeJS.Signals) => {
@@ -1519,7 +1909,7 @@ try {
       await d.close();
       const env = { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(root, "config"), XDG_DATA_HOME: join(root, "data"),
         XDG_CACHE_HOME: join(root, "cache"), XDG_RUNTIME_DIR: rtDir, TMPDIR: scratchParent, COTAL_HOME: home,
-        COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", COTAL_TELEMETRY: "off", NO_COLOR: "1" };
+        COTAL_SKIP_CONNECTOR_SEED: "1", ...smokeTelemetryOff, NO_COLOR: "1" };
       const entry = join(repo, "bin/dist/cotal.js");
       let child: ChildProcess | undefined;
       const stop = async () => { if (child) await killAndAwaitExit(child, "SIGTERM"); child = undefined; };
@@ -1792,7 +2182,7 @@ try {
       for (const command of ["systemctl", "loginctl", "launchctl", "schtasks"])
         writeFileSync(join(native, command), "#!/bin/sh\nexit 89\n", { mode: 0o700 });
       const env = { PATH: `${native}:${originalPath ?? ""}`, HOME: home, XDG_CONFIG_HOME: join(root, "config"), XDG_RUNTIME_DIR: rtDir,
-        COTAL_HOME: home, TMPDIR: scratchParent, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", NO_COLOR: "1" };
+        COTAL_HOME: home, TMPDIR: scratchParent, COTAL_SKIP_CONNECTOR_SEED: "1", ...smokeTelemetryOff, NO_COLOR: "1" };
       const startSkewed = () => spawn(process.execPath, ["--import", pathToFileURL(skew).href, join(repo, "bin/dist/cotal.js"), "daemon", "serve"], {
         cwd: root, env, stdio: ["ignore", "pipe", "pipe"],
       });
@@ -1903,7 +2293,7 @@ try {
       check("C17 the connection it made is recorded for resume", existsSync(intentFile(ON)));
       check("C17 the space reads this instance ready", stateOf(await statusS(ON)) === "connected");
       check("C17 nothing secret reached its progress lines", !lines.some((l) => [SESSION, ...jwtsIssued].some((t) => l.includes(t))) && !lines.some((l) => /eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\./.test(l)));
-      const env = { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(root, "config"), XDG_STATE_HOME: join(root, "state"), XDG_DATA_HOME: join(root, "data"), XDG_CACHE_HOME: join(root, "cache"), XDG_RUNTIME_DIR: rtDir, TMPDIR: scratchParent, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", COTAL_TELEMETRY: "off", NO_COLOR: "1" };
+      const env = { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(root, "config"), XDG_STATE_HOME: join(root, "state"), XDG_DATA_HOME: join(root, "data"), XDG_CACHE_HOME: join(root, "cache"), XDG_RUNTIME_DIR: rtDir, TMPDIR: scratchParent, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", ...smokeTelemetryOff, NO_COLOR: "1" };
       const followupCli = async (args: string[]) => {
         const child = spawn(process.execPath, [join(repo, "bin/dist/cotal.js"), ...args], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
         let out = "", err = "";
@@ -1928,7 +2318,7 @@ try {
     await cell("BASELINE shipped setup connects but provides no Manager to call", async () => {
       const child = spawn(process.execPath, [join(repo, "bin", "dist", "cotal.js"), "daemon", "setup", "--no-manager", "--space", ON, "--wait", "0", "--json"], {
         cwd: root,
-        env: { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(root, "config"), XDG_DATA_HOME: join(root, "data"), XDG_CACHE_HOME: join(root, "cache"), XDG_RUNTIME_DIR: rtDir, TMPDIR: scratchParent, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", COTAL_TELEMETRY: "off", NO_COLOR: "1" },
+        env: { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(root, "config"), XDG_DATA_HOME: join(root, "data"), XDG_CACHE_HOME: join(root, "cache"), XDG_RUNTIME_DIR: rtDir, TMPDIR: scratchParent, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", ...smokeTelemetryOff, NO_COLOR: "1" },
         stdio: ["ignore", "pipe", "pipe"],
       });
       let out = "", err = "";
@@ -1969,7 +2359,10 @@ try {
       const file = join(home, "daemon", regFile(ON)!);
       const original = readFileSync(file);
       const marker = "PRIVATE_SETUP_RECORD_MARKER";
-      for (const phase of ["before-registration", "before-connect"]) {
+      for (const [phase, nativeCode] of [
+        ["before-registration", "SAVED_SERVICE_REQUEST"],
+        ["before-connect", "LOCAL_STATE_ERROR"],
+      ] as const) {
         await pauseFixtureConnection();
         const lines: string[] = [];
         let failure: Record<string, any> | undefined;
@@ -1981,7 +2374,11 @@ try {
               report: (line) => { lines.push(line); if (phase === "before-connect" && line.startsWith("register: ")) writeFileSync(file, marker); },
               onPrompt: () => { throw new Error("setup asked for an unnecessary sign-in"); } });
           } catch (e) { failure = e as Record<string, any>; }
-          check(`C17c ${phase} refuses local state without the approval wait`, failure?.outcome === "refused" && failure?.code === "CONFLICT" && failure?.native?.code === "LOCAL_STATE_ERROR" && Date.now() - started < 5000, failure && { outcome: failure.outcome, code: failure.code, native: failure.native });
+          check(`C17c ${phase} refuses with ${nativeCode} without the approval wait`, failure?.outcome === "refused" && failure?.code === "CONFLICT" && failure?.native?.code === nativeCode && Date.now() - started < 5000, failure && { outcome: failure.outcome, code: failure.code, native: failure.native });
+          if (phase === "before-registration") {
+            check("C17c before-registration explains why Setup cannot make a new request",
+              failure?.message === "Cotal couldn't read this computer's earlier registration request for this space, so it can't safely make a new one.");
+          }
           check(`C17c ${phase} keeps the damaged record private and creates no resume intent`, readFileSync(file, "utf8") === marker && !JSON.stringify({ lines, message: failure?.message }).includes(marker) && !existsSync(intentFile(ON)));
         } finally { writeFileSync(file, original); }
         const restored = await connectS(ON);
@@ -2005,7 +2402,7 @@ try {
 
     await cell("C14 the shipped daemon diagnoses damaged ready and renewal records", async () => {
       await d.close();
-      const env = { PATH: process.env.PATH ?? "", HOME: home, XDG_RUNTIME_DIR: rtDir, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", NO_COLOR: "1" };
+      const env = { PATH: process.env.PATH ?? "", HOME: home, XDG_RUNTIME_DIR: rtDir, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", ...smokeTelemetryOff, NO_COLOR: "1" };
       const cli = async (mode: string) => {
         const child = spawn(process.execPath, [join(repo, "bin", "dist", "cotal.js"), "daemon", mode, "--space", ON, "--json"], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
         let out = "", err = "";
@@ -2076,7 +2473,7 @@ try {
       const sessionHost = svc[4]!.serviceEndpointHost!;
       const sessionOwner = deriveOwnerForIdpSubject((await loadOwnerSecret(ctx[4]!.store, sessionSpace))!, idpOrigin, "machine-owner");
       const cliEntry = join(repo, "bin/dist/cotal.js");
-      const env: NodeJS.ProcessEnv = { USER: "smoke", LOGNAME: "smoke", PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(root, "config"), XDG_DATA_HOME: join(root, "data"), XDG_CACHE_HOME: join(root, "cache"), XDG_RUNTIME_DIR: rtDir, TMPDIR: scratchParent, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", COTAL_TELEMETRY: "off", NO_COLOR: "1" };
+       const env: NodeJS.ProcessEnv = { USER: "smoke", LOGNAME: "smoke", PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(root, "config"), XDG_DATA_HOME: join(root, "data"), XDG_CACHE_HOME: join(root, "cache"), XDG_RUNTIME_DIR: rtDir, TMPDIR: scratchParent, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", ...smokeTelemetryOff, NO_COLOR: "1" };
       const cli = async (...args: string[]) => {
         const child = spawn(process.execPath, [cliEntry, "daemon", ...args, "--json"], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
         let out = "", err = "";
@@ -2228,7 +2625,7 @@ try {
     });
 
     await cell("H1 shipped setup hosts an answering Manager independently of machine approval", async () => {
-      seedUnitReceipt(join(repo, "bin/dist/cotal.js"), true);
+      if (!lostHomeSeat) seedUnitReceipt(join(repo, "bin/dist/cotal.js"), true);
       await d.close();
       // D0 already activated this interactive actor. Extend its grant without replacing its lifecycle.
       const cliLifecycle = grantActor(ctx[0]!.stateDir, { owner: fixture.owner, actor: "cli", lifecycleUid: fixture.cliUid, scope: ["supervise", "spawn", "run", "role:default"], allowSubscribe: [">"], allowPublish: [">"] }).lifecycleUid!;
@@ -2258,11 +2655,24 @@ try {
       writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: "daemon-smoke-connector", version: "1.0.0", type: "module", main: "index.js", peerDependencies: { "@cotal-ai/core": ">=0.1.0" } }));
       const coreUrl = pathToFileURL(upgrading ? join(root, "global-cli/lib/node_modules/cotal-ai/node_modules/@cotal-ai/core/dist/index.js") : join(repo, "packages/core/dist/index.js")).href;
       const seatScript = join(root, "seat.mjs");
-      writeFileSync(seatScript, `import {CotalEndpoint} from ${JSON.stringify(coreUrl)}; import {readFileSync} from 'node:fs'; import {execFile} from 'node:child_process';
+       writeFileSync(seatScript, `import {CotalEndpoint, partsToText} from ${JSON.stringify(coreUrl)}; import {readFileSync, appendFileSync} from 'node:fs'; import {execFile} from 'node:child_process';
 const cmd=JSON.parse(process.env.COTAL_BEARER_CMD); const bearer=()=>new Promise((resolve,reject)=>execFile(cmd[0],cmd.slice(1),(e,out)=>e?reject(e):resolve(out.trim())));
-const ep=new CotalEndpoint({space:process.env.COTAL_SPACE,servers:process.env.COTAL_SERVERS,bearer,sentinelCreds:readFileSync(process.env.COTAL_SENTINEL_CREDS,'utf8'),lifecycleUid:process.env.COTAL_LIFECYCLE_UID,channels:[],consume:false,card:{owner:process.env.COTAL_OWNER,actor:process.env.COTAL_ACTOR,name:process.env.COTAL_NAME,kind:'agent'}});ep.on('error',()=>{});await ep.start();`);
+const ep=new CotalEndpoint({space:process.env.COTAL_SPACE,servers:process.env.COTAL_SERVERS,bearer,sentinelCreds:readFileSync(process.env.COTAL_SENTINEL_CREDS,'utf8'),lifecycleUid:process.env.COTAL_LIFECYCLE_UID,channels:[],consume:${retainHostedRepro},card:{owner:process.env.COTAL_OWNER,actor:process.env.COTAL_ACTOR,name:process.env.COTAL_NAME,kind:'agent'}});ep.on('error',()=>{});
+${retainHostedRepro ? `const evidence = ${JSON.stringify(join(root, "seat-processes.log"))};
+if (process.env.COTAL_NAME === 'retained_upgrade_seat') {
+  appendFileSync(evidence, 'start ' + process.pid + '\\n');
+  ep.on('transport', state => { if (!state.connected) appendFileSync(evidence, 'disconnect ' + process.pid + '\\n' + 'at ' + Date.now() + '\\n'); });
+}
+if (['move_seat', 'slow_seat'].includes(process.env.COTAL_NAME)) appendFileSync(evidence + '.move', 'start ' + process.pid + '\\n');
+if (process.env.COTAL_NAME === 'slow_seat') await new Promise(resolve => setTimeout(resolve, 20000));
+ep.on('message', (message, delivery) => {
+  const text = partsToText(message.parts);
+  if (!text.startsWith('retain-hosted:')) { delivery.ack(); return; }
+  void ep.unicast(message.from.id, process.pid + ':' + text, { replyTo: message.id }).then(() => delivery.ack());
+});` : ""}
+await ep.start();`);
       // A self-update rebinds the extension's core peer to the generation importing it.
-      const registryImport = deferredActivationRepro || manualAdmissionRace || managerUpdateRepro ? "@cotal-ai/core" : coreUrl;
+      const registryImport = retainHostedRepro || retainedSelfUpdate || deferredActivationRepro || manualAdmissionRace || managerUpdateRepro ? "@cotal-ai/core" : coreUrl;
       writeFileSync(join(pkg, "index.js"), `import {registry} from ${JSON.stringify(registryImport)}; registry.register({kind:"connector",name:"daemon-smoke",requires:["node"],${process.argv.includes("--dashboard-shape-repro") ? 'eventChannel: p=>"events."+p.owner+"."+p.actor,' : ""}buildLaunch:o=>({command:process.execPath,args:[${JSON.stringify(seatScript)}],env:{PATH:process.env.PATH,HOME:process.env.HOME,XDG_CONFIG_HOME:process.env.XDG_CONFIG_HOME,COTAL_HOME:process.env.COTAL_HOME,COTAL_SKIP_CONNECTOR_SEED:'1',COTAL_SPACE:o.space,COTAL_SERVERS:o.servers,COTAL_NAME:o.name,COTAL_OWNER:o.userAuth.owner,COTAL_ACTOR:o.userAuth.actor,COTAL_SENTINEL_CREDS:o.userAuth.sentinelCredsPath,COTAL_BEARER_CMD:JSON.stringify(o.userAuth.bearerCmd),COTAL_LIFECYCLE_UID:o.lifecycleUid}})});`);
       writeFileSync(join(prefix, "extensions.json"), JSON.stringify({ extensions: [{ pkg: "daemon-smoke-connector", version: "1.0.0", spec: "daemon-smoke-connector@1.0.0", provides: [{ kind: "connector", name: "daemon-smoke" }], commands: [], connectors: [{ name: "daemon-smoke", requires: ["node"], eventPlane: process.argv.includes("--dashboard-shape-repro") }] }] }));
       const hostedSeedRepro = process.argv.includes("--hosted-seed-repro");
@@ -2276,7 +2686,7 @@ const ep=new CotalEndpoint({space:process.env.COTAL_SPACE,servers:process.env.CO
         writeFileSync(join(seed, "witness.json"), JSON.stringify({ initialized: true, firstGeneration: fixtureVersion }));
         writeFileSync(join(seed, "stamp.json"), JSON.stringify({ generation: fixtureVersion }));
       }
-      const env: NodeJS.ProcessEnv = { USER: "smoke", LOGNAME: "smoke", PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(root, "config"), XDG_DATA_HOME: join(root, "data"), XDG_CACHE_HOME: join(root, "cache"), XDG_RUNTIME_DIR: rtDir, TMPDIR: scratchParent, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", COTAL_TELEMETRY: "off", NO_COLOR: "1" };
+      const env: NodeJS.ProcessEnv = { USER: "smoke", LOGNAME: "smoke", PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(root, "config"), XDG_DATA_HOME: join(root, "data"), XDG_CACHE_HOME: join(root, "cache"), XDG_RUNTIME_DIR: rtDir, TMPDIR: scratchParent, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", ...smokeTelemetryOff, NO_COLOR: "1" };
       env.PATH = env.PATH!.split(":").filter(entry => entry.startsWith("/")).join(":");
       if (privateTls) env.NODE_EXTRA_CA_CERTS = privateTls.certFile;
       if (serviceDnsUpdateRepro) env.NODE_OPTIONS = "--dns-result-order=ipv4first";
@@ -2408,8 +2818,13 @@ process.stdin.once('data', () => {
         const packed = spawnSync("tar", ["-czhf", sdkArchive, "--transform=s,^\\./,package/,", "-C", sdkRoot, "."]);
         if (packed.status !== 0) throw new Error("could not assemble installed SDK fixture archive");
       }
-      if (process.argv.includes("--update-repro")) {
+      const fixtureUpdateRegistry = process.argv.includes("--update-repro") || retainedSelfUpdate || retainedAutoUpdate;
+      if (fixtureUpdateRegistry || overlapA || overlapB) {
         npmRegistry = createHttpServer(async (request, response) => {
+          if ((overlapA || overlapB) && !/^\/(?:cotal-ai(?:-0\.151\.[23]\.tgz)?|@cotal-ai%2f[a-z0-9-]+|@cotal-ai\/[a-z0-9-]+)(?:\?.*)?$/i.test(request.url ?? "")) {
+            response.writeHead(404).end("not a fixture registry path");
+            return;
+          }
           if (closureRollback && request.url === "/jcode-sdk.tgz") { response.end(readFileSync(sdkArchive)); return; }
           if (closureRollback && decodeURIComponent(request.url ?? "").includes("@1jehuang/jcode-sdk")) {
             const metadata = JSON.parse(readFileSync(join(sdkRoot, "package.json"), "utf8"));
@@ -2498,8 +2913,8 @@ process.stdin.once('data', () => {
         });
         await new Promise<void>((resolve) => npmRegistry!.listen(0, "127.0.0.1", resolve));
         npmRegistryUrl = `http://127.0.0.1:${(npmRegistry.address() as AddressInfo).port}`;
-        env.npm_config_registry = npmRegistryUrl;
-        if (process.argv.includes("--auto-update-repro")) {
+        if (fixtureUpdateRegistry) env.npm_config_registry = npmRegistryUrl;
+         if (process.argv.includes("--auto-update-repro") || retainedAutoUpdate) {
           writeFileSync(join(home, "update-settings.json"), JSON.stringify({ v: 1, auto: false, notify: true }));
           writeFileSync(join(home, "update-check.json"), JSON.stringify({ v: 1, latest: "0.151.3", checkedAt: Date.now(), attemptedAt: Date.now(), firstSeenAt: Date.now() - 3601_000 }));
           writeFileSync(join(home, "update-attempt.json"), JSON.stringify({ version: "0.151.3", failures: 0, result: "fixture due", next: 0 }));
@@ -2507,8 +2922,8 @@ process.stdin.once('data', () => {
       }
       let cliEntry = claudeUpdateEntry ?? process.env.CUSTODY_RELEASE_ENTRY ?? join(repo, "bin", "dist", "cotal.js");
       let cliNode = process.execPath;
-      const npmRun = async (args: string[]) => {
-        const child = spawn("npm", args, { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
+       const npmRun = async (args: string[]) => {
+         const child = spawn("npm", retainHostedRepro || occupiedBridgeRepro ? [...args, "--offline", "--no-audit"] : args, { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
         let output = "";
         child.stdout.on("data", (b) => { output += String(b); }); child.stderr.on("data", (b) => { output += String(b); });
         const code = await new Promise<number | null>((resolve) => child.once("exit", resolve));
@@ -2519,6 +2934,17 @@ process.stdin.once('data', () => {
       if (upgrading) {
         await npmRun(["install", "-g", "--prefix", globalPrefix, "--ignore-scripts", join(upgradeFixture!, "cotal-ai-0.151.2.tgz")]);
         cliEntry = join(globalPrefix, "lib/node_modules/cotal-ai/dist/cotal.js");
+        if (process.platform === "linux" && restoreBound && !realManagerUnits) {
+          // This fixture mocks native service ownership and has no systemd bus at its private socket runtime.
+          // Set the scheduler's existing fixture option only in this disposable installed copy.
+          const scheduler = join(globalPrefix, "lib/node_modules/cotal-ai/dist/daemon/auto-update.js");
+          const source = readFileSync(scheduler, "utf8");
+          const entry = "function automaticUpdates(host, observe) {";
+          if (source.includes("host.testDetachedUpdater")) {
+            assert.equal(source.split(entry).length, 2, "expected one installed automatic update scheduler entry");
+            writeFileSync(scheduler, source.replace(entry, `${entry}\n    host = { ...host, testDetachedUpdater: true };`));
+          }
+        }
         if (process.argv.includes("--desktop-update-repro")) {
           writeFileSync(join(globalPrefix, "lib/node_modules/cotal-ai/desktop-runtime.json"), "{}\n");
           writeFileSync(join(home, "update-attempt.log"), "desktop fixture retained log\n");
@@ -2530,7 +2956,18 @@ process.stdin.once('data', () => {
         }
         seedUnitReceipt(cliEntry, true);
       }
-      const connectorUpgrade = process.argv.includes("--upgrade-connectors-repro");
+       const connectorUpgrade = process.argv.includes("--upgrade-connectors-repro");
+       const installedExtensionRoot = () => {
+         const result = spawnSync(cliNode, [cliEntry, "ext", "root"], { cwd: root, env, encoding: "utf8" });
+         assert.ifError(result.error);
+         assert.equal(result.status, 0, result.stderr);
+         const directory = result.stdout.trim();
+         assert.ok(directory.startsWith(`${root}/`), result.stdout);
+         return directory;
+       };
+      let repairedAppSelection: string | undefined;
+      let originalAppSet: string | undefined;
+      const hostedRepairRefusal = process.argv.includes("--hosted-repair-refusal");
       if (retiredAppRuntime) {
         cliEntry = join(retiredAppRuntime, "dist/cotal.js");
         cliNode = join(retiredAppRuntime, "../../MacOS/cotal-node");
@@ -2544,8 +2981,22 @@ process.stdin.once('data', () => {
         assert.equal(added.status, 0, added.stdout + added.stderr);
         console.log("  retired runtime: public ext add exited 0");
         const version = JSON.parse(readFileSync(join(retiredAppRuntime, "package.json"), "utf8")).version;
-        for (const [file, data] of [["stamp.json", { generation: version }], ["witness.json", { initialized: true, firstGeneration: version }]] as const) {
-          writeFileSync(join(root, "config", "cotal", "seed", file), JSON.stringify(data));
+        const entry = realpathSync(cliEntry);
+        const sets = join(root, "config", "cotal", "installs", createHash("sha256").update(entry).digest("hex"), "sets");
+        const predecessor = hostedRepairRefusal ? version : "0.151.1";
+        const set = join(sets, predecessor);
+        const selection = join(set, "cotal");
+        originalAppSet = selection;
+        mkdirSync(selection, { recursive: true, mode: 0o700 });
+        cpSync(prefix, join(selection, "extensions"), { recursive: true, verbatimSymlinks: true });
+        mkdirSync(join(selection, "seed"), { mode: 0o700 });
+        const record = JSON.stringify({ v: 1, entry, version: predecessor, root: selection });
+        writeFileSync(join(set, "selection.json"), record, { mode: 0o600 });
+        writeFileSync(join(sets, "current.json"), record, { mode: 0o600 });
+        repairedAppSelection = join(sets, version, "selection.json");
+        assert.equal(existsSync(repairedAppSelection), hostedRepairRefusal);
+        for (const [file, data] of [["stamp.json", { generation: version }], ["witness.json", { initialized: true, firstGeneration: predecessor }], ["authority.json", { everSeeded: Object.keys(SEEDED_EXTENSIONS) }], ["authority.bak.json", { everSeeded: Object.keys(SEEDED_EXTENSIONS) }]] as const) {
+          writeFileSync(join(selection, "seed", file), JSON.stringify(data));
         }
         saveIdpSession(home, idpUrl, { token: SESSION, expiresAt: Math.floor(Date.now() / 1000) + 3600, sub: "machine-owner" });
       }
@@ -2566,7 +3017,7 @@ process.stdin.once('data', () => {
         const seedChild = spawn(process.execPath, [cliEntry, "ext", "seed"], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
         let output = ""; seedChild.stdout.on("data", (b) => { output += String(b); }); seedChild.stderr.on("data", (b) => { output += String(b); });
         const code = await new Promise<number | null>((resolve) => seedChild.once("exit", resolve));
-        const installed = JSON.parse(readFileSync(join(prefix, "extensions.json"), "utf8")).extensions;
+         const installed = JSON.parse(readFileSync(join(installedExtensionRoot(), "extensions.json"), "utf8")).extensions;
         check("U0 actual seed installs one current-generation stock connector", code === 0 && installed.some((entry: { pkg: string; source?: string; version: string }) => entry.pkg === "@cotal-ai/connector-claude-code" && entry.source === "seeded" && entry.version === "0.151.2"), { code, output });
         }
       }
@@ -2614,16 +3065,41 @@ process.stdin.once('data', () => {
         console.log("  H1 plain stderr", JSON.stringify(err));
         return { code, out, err };
       };
-      let serviceDnsCut = false;
-      let serviceProxy = false;
-      const startDaemon = async (managedHome = explicitHome) => {
+       let serviceDnsCut = false;
+       let serviceProxy = false;
+       const fixtureDaemonUnit = realFixtureUnit;
+       const realNativeEnv = { ...process.env, XDG_RUNTIME_DIR: realUserRuntime, DBUS_SESSION_BUS_ADDRESS: realUserBus };
+       if (realManagerUnits && retainedAutoUpdate) {
+         const state = spawnSync("/usr/bin/systemctl", ["--user", "show", "--property=LoadState", "--value", fixtureDaemonUnit], { env: realNativeEnv, encoding: "utf8", timeout: 5000 });
+         assert.equal(state.stdout?.trim(), "not-found", "the automatic-update native fixture requires a disposable user's free cotal-daemon.service name");
+       }
+       const stopRealDaemon = () => promisify(execFile)("/usr/bin/systemctl", ["--user", "--no-ask-password", "stop", fixtureDaemonUnit], { env: realNativeEnv, timeout: 95_000 }).catch((error: unknown) => {
+         if ((overlapStopped || overlapAlreadyStopped) && error instanceof Error && /not loaded|could not be found/i.test(error.message)) return;
+         throw error;
+       });
+       const fixtureWorkers = async () => {
+         const { stdout } = await promisify(execFile)("/usr/bin/systemctl", ["--user", "list-units", "cotal-daemon-worker-*.service", "--no-legend", "--plain"], { env: realNativeEnv });
+         const rows = await Promise.all(stdout.trim().split("\n").filter(Boolean).map(async line => {
+           const unit = line.trim().split(/\s+/)[0]!;
+           const result = await promisify(execFile)("/usr/bin/systemctl", ["--user", "show", "-p", "MainPID", "-p", "BindsTo", unit], { env: realNativeEnv });
+           const pid = Number(/^MainPID=(\d+)$/m.exec(result.stdout)?.[1]);
+           return /^BindsTo=(.+)$/m.exec(result.stdout)?.[1]?.split(/\s+/).includes(fixtureDaemonUnit) && pid > 0 ? { unit, pid } : undefined;
+         }));
+         return rows.filter(row => row !== undefined);
+       };
+       const startDaemon = async (managedHome = explicitHome) => {
         const socket = managedHome ? daemonPathsFor(managedHome, env).socket : paths.socket;
         // A mode that pins PATH in the unit runs the daemon with that PATH, as the native service does,
         // so an application installed into a directory only the terminal has stays unseen until setup refreshes it.
         const servicePath = process.argv.includes("--setup-path-repro") || process.argv.includes("--account-setup-journey") || process.argv.includes("--setup-no-connectors-repro") ? JSON.parse(/^Environment=PATH=(.+)$/m.exec(readFileSync(join(root, "config/systemd/user/cotal-daemon.service"), "utf8"))![1]!) as string : env.PATH;
         let recoveryRestarts = 0;
-        const launch = () => spawn(cliNode, [cliEntry, "daemon", "serve", ...(managedHome ? ["--daemon-home", managedHome] : [])], { cwd: root, env: { ...env, ...(serviceDnsCut ? { NODE_OPTIONS: "--dns-result-order=ipv6first --no-network-family-autoselection" } : {}), ...(serviceProxy ? { NODE_USE_ENV_PROXY: "1", HTTPS_PROXY: "http://127.0.0.1:1" } : {}), PATH: servicePath, COTAL_SKIP_CONNECTOR_SEED: "1", ...(!startupFailureRepro && (!upgrading || !process.argv.includes("--generation-process-skew-repro") || process.argv.includes("--generation-marked-repro")) ? { COTAL_DAEMON_NATIVE_SERVICE: "1" } : {}) }, stdio: ["ignore", "pipe", "pipe"] as const });
-        let child = launch();
+        const launch = () => spawn(cliNode, [cliEntry, "daemon", "serve", ...(managedHome ? ["--daemon-home", managedHome] : [])], { cwd: root, env: { ...env, ...(serviceDnsCut ? { NODE_OPTIONS: "--dns-result-order=ipv6first --no-network-family-autoselection" } : {}), ...(serviceProxy ? { NODE_USE_ENV_PROXY: "1", HTTPS_PROXY: "http://127.0.0.1:1" } : {}), PATH: servicePath, COTAL_SKIP_CONNECTOR_SEED: "1", ...(!startupFailureRepro && (!upgrading || !process.argv.includes("--generation-process-skew-repro") || process.argv.includes("--generation-marked-repro")) ? { COTAL_DAEMON_NATIVE_SERVICE: "1" } : {}), ...smokeTelemetryOff }, stdio: ["ignore", "pipe", "pipe"] as const });
+         const launchReal = () => spawn("/usr/bin/systemd-run", ["--user", "--no-ask-password", "--quiet", "--wait", "--collect",
+           "--service-type=exec", `--unit=${fixtureDaemonUnit}`, "--property=Restart=always", "--property=RestartSec=1s", "--property=KillMode=mixed", "--property=TimeoutStopSec=90s",
+           `--working-directory=${root}`, ...Object.keys({ ...env, ...smokeTelemetryOff }).filter(key => key !== "INVOCATION_ID").map(key => `--setenv=${key}`),
+            "--setenv=COTAL_DAEMON_NATIVE_SERVICE=1", `--setenv=COTAL_DAEMON_OWNER_UNIT=${fixtureDaemonUnit}`, "--", cliNode, cliEntry, "daemon", "serve"],
+         { cwd: root, env: { ...realNativeEnv, ...env, DBUS_SESSION_BUS_ADDRESS: realUserBus, ...smokeTelemetryOff }, stdio: ["ignore", "pipe", "pipe"] });
+         let child = realManagerUnits ? launchReal() : launch();
         let errors = "";
         const attach = () => {
           child.stdout.on("data", chunk => { if (process.argv.includes("--rollback-busy-repro")) console.log("RB DAEMON STDOUT", String(chunk)); });
@@ -2637,11 +3113,13 @@ process.stdin.once('data', () => {
           });
         };
         attach();
-        for (let i = 0; i < (process.argv.includes("--rollback-busy-repro") ? 1200 : 100); i++) {
+         for (let i = 0; i < (process.argv.includes("--rollback-busy-repro") ? 1200 : realManagerUnits ? 400 : 100); i++) {
           if (child.exitCode !== null || child.signalCode !== null) break;
-          try { await ask(socket, { op: "status" }, 1000); return child; } catch { await sleep(100); }
+           try { if ((await ask(socket, { op: "status" }, 1000)).ok) return child; } catch {}
+           await sleep(100);
         }
-        await killAndAwaitExit(child, "SIGTERM");
+         if (realManagerUnits) await stopRealDaemon();
+         else await killAndAwaitExit(child, "SIGTERM");
         throw new Error(`shipped daemon did not answer${errors ? `: ${errors.trim()}` : ""}`);
       };
       if (process.argv.includes("--setup-no-connectors-repro")) {
@@ -2679,14 +3157,52 @@ process.stdin.once('data', () => {
         manifest.extensions[0].connectors = [{ name: "daemon-smoke", requires: ["cotal-owned-first-app"], eventPlane: false, setup: null }, { name: "daemon-second", requires: ["cotal-owned-second-app"], eventPlane: false, setup: null }];
         writeFileSync(join(prefix, "extensions.json"), JSON.stringify(manifest));
       }
-      const recoveryBin = join(root, "application-bin");
-      mkdirSync(recoveryBin, { mode: 0o700 });
-      env.PATH = `${recoveryBin}:${env.PATH}`;
+       const recoveryBin = join(root, "application-bin");
+       mkdirSync(recoveryBin, { mode: 0o700 });
+       env.PATH = `${recoveryBin}:${env.PATH}`;
+        if (retainHostedRepro && !realManagerUnits) env.INVOCATION_ID = "00000000000000000000000000000001";
+       if (realManagerUnits) env.DBUS_SESSION_BUS_ADDRESS = realUserBus;
+       if (realManagerUnits && retainedAutoUpdate) env.npm_config_prefix = globalPrefix;
+       if (retainedReadOnlyInstall) chmodSync(join(globalPrefix, "lib/node_modules"), 0o555);
+      if (damagedLogoutCase === "restored" && !damagedLogoutOnMain) {
+        const owner = createHash("sha256").update(`${idpOrigin}\0machine-owner`).digest("hex");
+        writeFileSync(join(daemonDir, "account-spaces.json"), JSON.stringify({ v: 1, spaces: { [ON]: { owner, id: ON, revision: accountBindingRevision } } }), { mode: 0o600 });
+      }
+      const lostHomeNative = lostHomeSeat ? lostHomeNativeFixture(root, explicitHome!, home, env.XDG_CONFIG_HOME) : undefined;
+      if (lostHomeNative) {
+        mkdirSync(explicitHome!, { recursive: true, mode: 0o700 });
+        Object.assign(env, lostHomeNative.env);
+        const installed = await cli("install");
+        assert.equal(installed.code, 0, JSON.stringify(installed));
+      }
+      const crashMarker = join(root, "identity-published-before-crash");
+      if (process.argv.includes("--manager-identity-first-crash")) {
+        const hook = join(root, "crash-after-identity.mjs");
+        writeFileSync(hook, `
+          import fs from 'node:fs';
+          import { syncBuiltinESMExports } from 'node:module';
+          const link = fs.linkSync;
+          fs.linkSync = (src, dest) => {
+            link(src, dest);
+            if (!process.argv.includes('__machine-manager') || !String(dest).startsWith(${JSON.stringify(join(daemonManagerRoot(ON, home), ".cotal", "remote-manager."))})) return;
+            const identity = JSON.parse(fs.readFileSync(dest)).instanceId;
+            const cleanup = JSON.parse(fs.readFileSync(${JSON.stringify(managerCleanupFile(home, ON))})).instanceId ?? null;
+            fs.writeFileSync(${JSON.stringify(crashMarker)}, JSON.stringify({ identity, cleanup }));
+            process.kill(process.pid, 'SIGKILL');
+          };
+          syncBuiltinESMExports();
+        `, { mode: 0o600 });
+        env.NODE_OPTIONS = `--import=${hook}`;
+      }
       let child = await startDaemon();
+      if (lostHomeNative) lostHomeNative.running(child.pid!);
       let interferenceAt: number | undefined;
+      let replaceManualManagerIdentity: (() => void) | undefined;
       const capRecord = invalidManagerRepro ? canonicalLocalProcessPath(MANAGER_SEAT_CAP_RECORD, { root: daemonManagerRoot(ON, home), space: ON }) : undefined;
       let cutListener: Promise<void> | undefined;
       const beforeReplacement = () => {
+        replaceManualManagerIdentity?.();
+        replaceManualManagerIdentity = undefined;
         if (!managerUpdateRepro) return;
         if (interferenceAt !== undefined) {
           if (capRecord) rmSync(capRecord, { force: true });
@@ -2714,9 +3230,9 @@ process.stdin.once('data', () => {
           cutBrokerPath();
         } else if (capRecord) writeFileSync(capRecord, "{", { mode: 0o600, flag: "wx" });
       };
-      let recordingRestart = process.argv.includes("--upgrade-repro") || process.argv.includes("--update-repro");
+       let recordingRestart = !realManagerUnits && (process.argv.includes("--upgrade-repro") || process.argv.includes("--update-repro"));
       const watchRecordedRestart = (owned: ChildProcess) => owned.once("exit", (code) => {
-        if (recordingRestart && code === 0) { beforeReplacement(); void startDaemon().then((next) => { child = next; watchRecordedRestart(next); }); }
+          if (recordingRestart && (code === 0 || retainHostedRepro && owned.signalCode === "SIGKILL")) { beforeReplacement(); void startDaemon().then((next) => { child = next; watchRecordedRestart(next); }); }
       });
       if (recordingRestart) watchRecordedRestart(child);
       let upgradeControl: ReturnType<typeof createHttpServer> | undefined;
@@ -2731,7 +3247,7 @@ process.stdin.once('data', () => {
         });
         await new Promise<void>((resolve) => upgradeControl!.listen(0, "127.0.0.1", resolve));
         const controlPort = (upgradeControl.address() as AddressInfo).port;
-        writeFileSync(join(recorder, "systemctl"), `#!${process.execPath}\n(async()=>{const args=process.argv.slice(2).join(' ');if(args==='--user show-environment'){console.log(${JSON.stringify(`XDG_CONFIG_HOME=${join(root, "config")}`)});process.exit(0)}if(${deferredActivationEmpty}&&args==='--user --no-ask-password --no-pager show cotal-daemon.service --property=UnitFileState --value'){console.log('enabled');process.exit(0)}if(!['--user --no-ask-password --no-pager stop cotal-daemon.service','--user --no-ask-password --no-pager start cotal-daemon.service'].includes(args))process.exit(99);const op=args.includes(' stop ')?'stop':'start';const r=await fetch('http://127.0.0.1:${controlPort}/'+op);if(!r.ok)process.exit(99);})();\n`, { mode: 0o700 });
+        writeFileSync(join(recorder, "systemctl"), `#!${process.execPath}\n(async()=>{const argv=process.argv.slice(2);const args=argv.join(' ');if(${retainHostedRepro} && (argv.at(-1)?.startsWith('cotal-manager-') || argv.includes('show-environment'))){const r=require('node:child_process').spawnSync(${JSON.stringify(join(root, 'native/systemctl'))},argv,{stdio:'inherit'});process.exit(r.status??99)}if(args==='--user show-environment'){console.log(${JSON.stringify(`XDG_CONFIG_HOME=${join(root, "config")}`)});process.exit(0)}if(${deferredActivationEmpty}&&args==='--user --no-ask-password --no-pager show cotal-daemon.service --property=UnitFileState --value'){console.log('enabled');process.exit(0)}if(!['--user --no-ask-password --no-pager stop cotal-daemon.service','--user --no-ask-password --no-pager start cotal-daemon.service'].includes(args))process.exit(99);const op=args.includes(' stop ')?'stop':'start';const r=await fetch('http://127.0.0.1:${controlPort}/'+op);if(!r.ok)process.exit(99);})();\n`, { mode: 0o700 });
         env.PATH = `${recorder}:${env.PATH}`;
       }
       if (pathRecording) {
@@ -2746,8 +3262,15 @@ process.stdin.once('data', () => {
         const port = (pathControl.address() as AddressInfo).port;
         writeFileSync(join(pathBin, "systemctl"), `#!${process.execPath}\nconst args=process.argv.slice(2);if(args.join(' ')==='--user show-environment'){console.log(${JSON.stringify(`XDG_CONFIG_HOME=${join(root, "config")}`)});process.exit(0)}const op=args.includes('daemon-reload')?'daemon-reload':args.at(-2);if(!['stop','start','disable','daemon-reload'].includes(op))process.exit(99);fetch('http://127.0.0.1:${port}/'+op).then(r=>{if(!r.ok)process.exit(99)}).catch(()=>process.exit(99));\n`, { mode: 0o700 });
       }
-      try {
-        if (process.argv.includes("--signin-parity")) {
+       try {
+         if (overlapA) {
+           const { checkServiceUpdateOverlap } = await import("./update-service-overlap.js");
+           await checkServiceUpdateOverlap({ arm: overlapControl ? "control" : overlapStopped ? "stopped" : overlapAlreadyStopped ? "already-stopped" : "A", restartPoint: overlapEarly ? "early" : "late", cliNode, cliEntry, root, env, globalPrefix,
+             registryUrl: npmRegistryUrl,
+             unit: fixtureDaemonUnit, nativeEnv: realNativeEnv, stopService: stopRealDaemon, check });
+           return;
+         }
+         if (process.argv.includes("--signin-parity")) {
           const publicCli = async (...args: string[]) => {
             const command = spawn(process.execPath, [cliEntry, ...args], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
             let out = "", err = "";
@@ -3054,8 +3577,8 @@ process.stdin.once('data', () => {
                 accountRepairPlan = true;
                 await poll(() => accountRegistration?.repair?.state === "planned", "the account receives a repair plan", 25_000);
                 const accountSteps = accountRegistration?.repair?.steps ?? [];
-                check("account Repair names the space and asks for connector repair on this computer",
-                  accountSteps.some(step => step.step === "connectors" && step.outcome === "needs-you")
+                check("account Repair names the space and offers connector repair for its own stopped space",
+                  accountSteps.some(step => step.step === "connectors" && step.outcome === "fix")
                   && accountSteps.some(step => step.step === "spaces" && step.outcome === "fix" && step.spaces?.join() === spaceId), accountSteps);
                 const applied = await cli("repair", "--apply", plan.digest);
                 const result = applied.doc.result as import("../daemon/repair.js").RepairResult | undefined;
@@ -3099,6 +3622,31 @@ process.stdin.once('data', () => {
               assert.equal(connected.code, 0, JSON.stringify(connected));
               assert.equal(connected.doc.result?.state, "connected");
               assert.ok(existsSync(intentFile(ON)), "positive control: accepted service records its connection intent");
+              if (process.env.PARTIAL_REMOVAL_FIXTURE) {
+                const store = join(home, "daemon", spaceSegment(ON), "service-store");
+                const held = `${store}.held`;
+                renameSync(store, held);
+                writeFileSync(store, "invalid store", { mode: 0o600 });
+                let disconnected;
+                try {
+                  const reply = await exchangeDesktopRequest({ paths }, { op: "service-disconnect", space: ON });
+                  assert.ok(reply.ok);
+                  assert.equal(resultOf(reply).state, "local-state-error");
+                  assert.equal(existsSync(intentFile(ON)), false);
+                  assert.ok(existsSync(store));
+                  disconnected = resultOf(reply);
+                } finally { rmSync(store); renameSync(held, store); }
+                const retried = await exchangeDesktopRequest({ paths }, { op: "service-disconnect", space: ON });
+                assert.ok(retried.ok);
+                assert.equal(resultOf(retried).state, "disconnected");
+                assert.equal(existsSync(store), false);
+                writeFileSync(process.env.PARTIAL_REMOVAL_FIXTURE, JSON.stringify({ space: ON, disconnected, repaired: resultOf(retried) }), { mode: 0o600 });
+                return;
+              }
+              if (process.env.SETTINGS_DISCONNECT_FIXTURE) {
+                const store = join(home, "daemon", spaceSegment(ON), "service-store");
+                assert.ok(readdirSync(store, { recursive: true }).some(name => String(name).includes("service-renewal")), "the connected service has saved renewal records");
+              }
               const instanceId = connected.doc.result.manager.instanceId as string;
               const seatName = `direct_withdrawal_${mode ?? "supported"}`;
               const seat = spawn(process.execPath, [cliEntry, "spawn", "--on", instanceId, "--space", ON, "--harness", "daemon-smoke", "--name", seatName, "--no-events", "--detach", "--json"], { cwd: participant, env, stdio: ["ignore", "pipe", "pipe"] });
@@ -3107,6 +3655,23 @@ process.stdin.once('data', () => {
               seat.stderr.on("data", chunk => { seatError += String(chunk); });
               const seatCode = await new Promise<number | null>(resolve => seat.once("exit", resolve));
               assert.ok(seatCode === 0 && JSON.parse(seatOutput).result?.readiness === "joined", JSON.stringify({ seatCode, seatOutput, seatError }));
+              if (process.env.SETTINGS_DISCONNECT_FIXTURE) {
+                const request = (op: "service-disconnect" | "service-status" | "service-connect" | "register") => exchangeDesktopRequest({ paths }, { op, space: ON });
+                const disconnected = await request("service-disconnect"), status = await request("service-status");
+                assert.ok(disconnected.ok && status.ok);
+                assert.equal(resultOf(disconnected).state, "disconnected");
+                assert.equal(resultOf(status).state, "not-requested");
+                assert.equal(existsSync(join(home, "daemon", spaceSegment(ON), "service-store")), false);
+                const observer = await connectNats({ servers, ...standaloneConnectOpts({ creds: await mintCreds(ctx[0]!.auth, newIdentity(), "provisioner"), tls: false }) });
+                try { assert.equal((await readLifecycleHeadForOperation(await openLifecycleRegistry(observer, ON), fixture.owner, seatName))?.mapping.state, "retired"); }
+                finally { await observer.close(); }
+                const registered = await request("register"), reconnect = await request("service-connect");
+                console.log("SETTINGS_RECONNECT", JSON.stringify({ registered: resultOf(registered), reconnect: resultOf(reconnect) }));
+                assert.equal(resultOf(reconnect).state, "approval-pending");
+                writeFileSync(process.env.SETTINGS_DISCONNECT_FIXTURE, JSON.stringify({ space: ON, disconnected: resultOf(disconnected), status: resultOf(status) }), { mode: 0o600 });
+                check("Settings disconnect retires the running agent and reconnect needs approval", true);
+                return;
+              }
               if (process.argv.includes("--direct-disconnect-intent-repro")) {
                 const intent = intentFile(ON), saved = `${intent}.before-removal-error`;
                 renameSync(intent, saved);
@@ -3262,6 +3827,16 @@ process.stdin.once('data', () => {
             check(label, predicate(value), detail(value)); return value;
           };
           const hostedShape = process.argv.includes("--account-hosted");
+          if (process.argv.includes("--account-spawn-grant")) {
+            const grant = (scope: string[]) => grantActor(ctx[0]!.stateDir, { owner: fixture.owner, actor: "cli", lifecycleUid: cliLifecycle, scope, allowSubscribe: [], allowPublish: [] });
+            grant(["supervise"]);
+            accountDesired = true;
+            const before = await waitAccount(s => s.managers?.some((row: any) => row.space === ON && row.state === "refused" && /space owner must grant.*spawn scope/.test(row.lastRefusal ?? "")), "The account's Manager is refused without spawn permission");
+            assert.ok(before.managers?.some((row: any) => row.space === ON && row.state === "refused"));
+            grant(["supervise", "spawn"]);
+            await waitAccount(s => s.managers?.some((row: any) => row.space === ON && row.state === "answering"), "Account polling starts the Manager after the grant without a Desktop request");
+            return;
+          }
           const stopStatusPoll = retiredAppRuntime ? pollStartupStatus(paths.socket) : undefined;
           try {
             accountDesired = true;
@@ -3269,6 +3844,13 @@ process.stdin.once('data', () => {
             if (closedProposal) {
               const { requestId, proposalId } = accountRegisters.at(-1)!;
               assert.ok(proposalId);
+              const closedReason = declinedProposal ? "proposal-refused" : "proposal-expired";
+              if (declinedProposal) {
+                const proposal = await host({ v: 1, kind: "service-endpoint-host", requestId: rid(), operation: "proposal-read", input: { proposalId }, granter: operator } as never) as { record?: { revision: number } };
+                const decision = await host({ v: 1, kind: "service-endpoint-host", requestId: rid(), operation: "decide", granter: { kind: "owner", owner: fixture.owner },
+                  input: { proposalId, expectedProposalRevision: proposal.record?.revision ?? 0, expectedNameRevision: 0, decision: "refuse", callerCeiling: [] } } as never);
+                assert.match(JSON.stringify(decision), /refused/);
+              } else {
               const bucket = epAuthBucket(ON), proposalKey = `svcprop.${proposalId}`;
               const writer = await openAuthorityClient({ server: servers, space: ON, dataAccount: { pub: ctx[0]!.auth.account.pub, signingSeed: ctx[0]!.auth.account.signingSeed! },
                 label: "daemon smoke proposal expiry", grants: id => ({ publish: ["$JS.API.INFO", `$JS.API.STREAM.INFO.KV_${bucket}`, `$JS.API.STREAM.MSG.GET.KV_${bucket}`, `$KV.${bucket}.${proposalKey}`, `$KV.${bucket}.svccap.space`], subscribe: [`_INBOX_${id}.>`] }), log: () => {} });
@@ -3280,9 +3862,10 @@ process.stdin.once('data', () => {
                 await kv.update(proposalKey, JSON.stringify({ ...JSON.parse(proposal.string()), expiresAtMs }), proposal.revision);
                 await kv.update("svccap.space", JSON.stringify({ ...cap, pending: cap.pending.map(row => row.proposalId === proposalId ? { ...row, expiresAtMs } : row) }), capacity.revision);
               } finally { await writer.close(); }
+              }
               await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.machineService === "refused"), "closed proposal becomes refused");
               const firstDenial = accountRegisters.length, poll = accountPolls, started = Date.now();
-              assert.deepEqual(accountRegisters.at(-1), { requestId, status: 409, proposalId: undefined, reason: "proposal-expired" });
+              assert.deepEqual(accountRegisters.at(-1), { requestId, status: 409, proposalId: undefined, reason: closedReason });
               while (Date.now() - started < 50_000 && (Date.now() - started < 35_000 || accountPolls < poll + 7)) await sleep(250);
               assert.ok(accountPolls >= poll + 7, "account polls continued past the registration backoff");
               const json = await cli("status");
@@ -3290,14 +3873,266 @@ process.stdin.once('data', () => {
               const row = json.doc.result?.account?.spaces?.find((r: any) => r.space === ON);
               console.log("  closed proposal observation", JSON.stringify({ firstDenial, accountPolls: accountPolls - poll, registers: accountRegisters, row, service: { state: service.doc.result?.state, reason: service.doc.result?.reason } }));
               assert.equal(accountRegisters.length, firstDenial, "later account polls must not replay the closed proposal");
-              check("account row preserves the authority reason without losing launch readiness", json.code === 0 && row?.observed === "connected" && row.machineService === "refused" && row.lastRefusal === "proposal-expired", row);
-              check("service status preserves the authority reason and keeps the same answering Manager", service.code === 0 && service.doc.result?.state === "refused" && service.doc.result.reason === "proposal-expired" && service.doc.result.manager?.state === "answering" && service.doc.result.manager.pid === pending.managers?.find((r: any) => r.space === ON)?.pid, service);
+              check("account row preserves the authority reason without losing launch readiness", json.code === 0 && row?.observed === "connected" && row.machineService === "refused" && row.lastRefusal === closedReason, row);
+              check("service status preserves the authority reason and keeps the same answering Manager", service.code === 0 && service.doc.result?.state === "refused" && service.doc.result.reason === closedReason && service.doc.result.manager?.state === "answering" && service.doc.result.manager.pid === pending.managers?.find((r: any) => r.space === ON)?.pid, service);
+              const reread = await observed();
+              assert.equal(reread.account?.spaces?.find((r: any) => r.space === ON)?.lastRefusal, closedReason);
+              assert.equal(accountRegisters.length, firstDenial, "Check again sends no fresh request");
+              const replay = await ask(paths.socket, { op: "register", space: ON });
+              assert.equal(resultOf(replay).reason, closedReason);
+              assert.equal(accountRegisters.at(-1)?.requestId, requestId);
+              console.log("  explicit register still replays the closed proposal", closedReason, requestId);
+              const asked = resultOf(await ask(paths.socket, { op: "register-again", space: ON }));
+              assert.equal(asked.outcome, "approval-required");
+              assert.notEqual(asked.requestId, requestId);
+              assert.notEqual(asked.proposalId, proposalId);
+              const repeated = resultOf(await ask(paths.socket, { op: "register-again", space: ON }));
+              assert.equal(repeated.requestId, asked.requestId);
+              assert.equal(repeated.proposalId, asked.proposalId);
+              const approved = await approve(host, ON, fixture.owner);
+              assert.equal(approved.pid, asked.proposalId);
+              await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.observed === "connected" && r.machineService === undefined && !r.lastRefusal), "fresh approval connects without stopping the agent host");
+              assert.equal((await observed()).managers?.find((r: any) => r.space === ON)?.pid, pending.managers?.find((r: any) => r.space === ON)?.pid);
+              const removed = await ask(paths.socket, { op: "service-disconnect", space: ON }, 100_000);
+              assert.equal(removed.ok, true);
+              await waitAccount(s => !s.account?.spaces?.some((r: any) => r.space === ON && r.observed === "connected"), "Remove disconnects the space");
+
               return;
             }
             if (!hostedShape) await approve(host, ON, fixture.owner);
             await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.observed === "connected" && r.machineService === undefined), "A1 desired 200 connects real broker service");
             await waitAccount(s => s.managers?.some((r: any) => r.space === ON && r.state === "answering"), "A2 account desired starts answering Manager");
           } finally { await stopStatusPoll?.(); }
+          if (process.argv.includes("--manager-identity-recovery")) {
+            const cleanupPath = managerCleanupFile(home, ON);
+            const cleanupBytes = readFileSync(cleanupPath);
+            const old = JSON.parse(cleanupBytes.toString()).instanceId;
+            const managerRow = (s: Record<string, any>) => s.managers?.find((row: any) => row.space === ON);
+            assert.equal(managerRow(await observed()).instanceId, old);
+            if (process.argv.includes("--manager-identity-first-crash")) {
+              check("First-mint crash reuses the published identity on retry", readFileSync(crashMarker, "utf8") === JSON.stringify({ identity: old, cleanup: null }));
+              return;
+            }
+            const identityDir = join(daemonManagerRoot(ON, home), ".cotal");
+            const name = readdirSync(identityDir).find(file => /^remote-manager\..+\.json$/.test(file));
+            assert.ok(name);
+            const identityPath = join(identityDir, name);
+            await killAndAwaitExit(child, "SIGTERM");
+            renameSync(identityPath, `${identityPath}.fixture-moved`);
+            const manual = process.argv.includes("--manager-identity-repair");
+            if (manual) deregisterMode = "unsupported";
+            const calls = deregisterRequests;
+            child = await startDaemon();
+            if (manual) {
+              await waitAccount(s => managerRow(s)?.startupFailure === "manager-cleanup-repair-required", "Wanted space offers Repair after the guarded attempt refuses");
+              check("The failed guarded attempt keeps the old cleanup and creates no identity", deregisterRequests === calls + 1 && !existsSync(identityPath) && readFileSync(cleanupPath).equals(cleanupBytes));
+              const bridge = async (request: object) => {
+                const proc = spawn(cliNode, [cliEntry, "daemon", "desktop"], { cwd: root, env: { ...env, ...smokeTelemetryOff }, stdio: ["pipe", "pipe", "pipe"], timeout: 55_000 });
+                let stdout = "";
+                proc.stdout.on("data", bytes => { stdout += String(bytes); });
+                proc.stderr.resume();
+                proc.stdin.end(JSON.stringify(request) + "\n");
+                await new Promise(resolve => proc.once("close", resolve));
+                const frame = JSON.parse(stdout.trim().split("\n").at(-1)!);
+                assert.equal(frame.ok, true, stdout);
+                return frame.result;
+              };
+              if (process.argv.includes("--manager-identity-remove")) {
+                const removal = await bridge({ op: "service-disconnect", space: ON });
+                assert.equal(removal.state, "unavailable");
+                const row = (await observed()).account.spaces.find((row: any) => row.space === ON);
+                assert.equal(row.desired, true);
+                assert.equal(row.observed, "removed on this computer");
+                const binding = JSON.parse(readFileSync(join(home, "daemon", "account-spaces.json"), "utf8")).spaces[ON];
+                assert.ok(Number.isSafeInteger(binding.removedAt) && binding.removedAt === binding.revision);
+                assert.equal(JSON.parse(readFileSync(cleanupPath, "utf8")).instanceId, old);
+              }
+              const plan = await bridge({ op: "repair-plan", space: ON });
+              assert.equal(plan.steps.length, 1);
+              assert.equal(plan.steps[0].step, "stale-registration");
+              deregisterMode = undefined;
+              const applied = await bridge({ op: "repair-apply", space: ON, digest: plan.digest, consent: ["remove-old-registration"] });
+              assert.equal(applied.repaired, true, JSON.stringify(applied));
+              if (process.argv.includes("--manager-identity-remove")) {
+                const after = await observed();
+                check("One Repair finishes local removal without reminting or starting", managerRow(after)?.hostingIntent !== true && !existsSync(identityPath) && !existsSync(cleanupPath));
+                return;
+              }
+            }
+            const repaired = await waitAccount(s => managerRow(s)?.state === "answering", "Wanted space answers after guarded identity recovery");
+            const replacement = JSON.parse(readFileSync(identityPath, "utf8")).instanceId;
+            check("The replacement matches cleanup after guarded removal", replacement !== old && managerRow(repaired).instanceId === replacement
+              && JSON.parse(readFileSync(cleanupPath, "utf8")).instanceId === replacement && deregisterRequests === calls + (manual ? 2 : 1));
+            return;
+          }
+          if (process.argv.includes("--desktop-refused-removal") || process.argv.includes("--desktop-auto-removal")) {
+            const autoRemoval = process.argv.includes("--desktop-auto-removal");
+            const uncertain = process.argv.includes("--uncertain-removal-authority");
+            const concurrent = process.argv.includes("--concurrent-removal-repair");
+            const before = await observed();
+            retainedDesiredSpace = DENY;
+            const other = before.managers.filter((row: any) => row.space !== ON).map((row: any) => ({ space: row.space, state: row.state, pid: row.pid, instanceId: row.instanceId }));
+            assert.ok(other.length, "the fixture must have a different hosted space");
+            const othersUnchanged = (s: Record<string, any>) => other.every((prior: any) => s.managers?.some((row: any) => row.space === prior.space && row.state === prior.state && row.pid === prior.pid && row.instanceId === prior.instanceId));
+            const cleanupPath = managerCleanupFile(home, ON);
+            const cleanup = JSON.parse(readFileSync(cleanupPath, "utf8"));
+            assert.equal(cleanup.instanceId, before.managers.find((row: any) => row.space === ON)?.instanceId);
+            const dormant = managerCleanupFile(home, "dormant");
+            mkdirSync(dirname(dormant), { recursive: true, mode: 0o700 });
+            writeFileSync(dormant, JSON.stringify({ ...cleanup, space: "dormant" }), { mode: 0o600 });
+            const dormantBefore = readFileSync(dormant, "utf8");
+            if (uncertain || concurrent || !autoRemoval) writeFileSync(cleanupPath, JSON.stringify({ ...cleanup, storeIdentity: { ...cleanup.storeIdentity, id: randomUUID() } }), { mode: 0o600 });
+            const identityDir = join(daemonManagerRoot(ON, home), ".cotal");
+            const identityName = readdirSync(identityDir).find(name => /^remote-manager\..+\.json$/.test(name));
+            assert.ok(identityName, "the Manager saved its remote identity");
+            const identityPath = join(identityDir, identityName);
+            const identity = JSON.parse(readFileSync(identityPath, "utf8"));
+            assert.equal(identity.instanceId, cleanup.instanceId);
+            writeFileSync(identityPath, JSON.stringify({ ...identity, instanceId: mintLifecycleUid() }), { mode: 0o600 });
+            const refusedRemoval = (s: Record<string, any>) => s.account?.spaces?.some((row: any) => row.space === ON && row.desired === false && row.lastRefusal === "disconnect refused; inspect daemon status before retrying")
+              && s.managers?.some((row: any) => row.space === ON && row.state === "refused" && row.hostingIntent === false && row.lastRefusal === "Manager cleanup identity differs from its recorded instance");
+            const requestsBefore = deregisterRequests;
+            let releaseRemoval!: () => void;
+            if (autoRemoval && !uncertain) holdRemoval = new Promise<void>(resolve => { releaseRemoval = resolve; });
+            const requestRemoval = exchangeDesktopRequest({ paths }, { op: "space-intent", space: ON, enabled: false });
+            if (holdRemoval) {
+              try {
+                await waitAccount(s => deregisterRequests > requestsBefore || refusedRemoval(s), "The account removal reaches guarded cleanup or the baseline refusal");
+                if (deregisterRequests > requestsBefore) {
+                  const running = (await observed()).account?.spaces?.find((row: any) => row.space === ON);
+                  assert.deepEqual(running?.removal, { state: "running" });
+                  assert.equal(running.lastRefusal, undefined);
+                }
+              } finally { holdRemoval = undefined; releaseRemoval(); }
+            }
+            const requested = await requestRemoval;
+            assert.equal(requested.ok, true, JSON.stringify(requested));
+            assert.equal(accountDesired, false);
+            if (autoRemoval && !uncertain) {
+              await waitAccount(s => !s.account?.spaces?.some((row: any) => row.space === ON) && !existsSync(cleanupPath) && othersUnchanged(s),
+                "Account reconciliation finishes the requested removal without any Repair request", s => ({ account: s.account?.spaces, managers: s.managers }));
+              if (!existsSync(cleanupPath)) assert.ok(deregisterRequests > requestsBefore, "the automatic removal reached the guarded endpoint");
+              assert.equal(readFileSync(dormant, "utf8"), dormantBefore);
+              return;
+            }
+            await waitAccount(refusedRemoval, "Desktop removal leaves the stale cleanup refusal on the account and Manager");
+            const refusalPath = join(dirname(cleanupPath), "manager-refusal.json");
+            const first = statSync(refusalPath).mtimeMs;
+            if (autoRemoval && uncertain) {
+              await waitAccount(s => refusedRemoval(s) && s.account?.spaces?.some((row: any) => row.space === ON && row.removal?.state === "failed" && /authority/.test(row.removal.reason)),
+                "Uncertain cleanup authority leaves the removal refused and records the automatic failure");
+              await sleep(31_000);
+              const after = await observed();
+              assert.ok(refusedRemoval(after) && othersUnchanged(after));
+              assert.equal(statSync(refusalPath).mtimeMs, first, "the same refusal is not retried on the next poll");
+              assert.equal(deregisterRequests, requestsBefore, "uncertain authority sends no deregistration request");
+              assert.equal(readFileSync(dormant, "utf8"), dormantBefore);
+              const plan = await cli("repair");
+              assert.equal(plan.code, 0, plan.err);
+              assert.ok(plan.doc.result.steps.some((step: { step: string; space?: string }) => step.step === "stale-registration" && step.space === ON));
+              return;
+            }
+            await waitAccount(s => refusedRemoval(s) && (statSync(refusalPath).mtimeMs > first || s.account?.spaces?.some((row: any) => row.space === ON && row.removal?.state === "failed")),
+              "The stale disconnect stays refused until Repair");
+            writeFileSync(cleanupPath, JSON.stringify(cleanup), { mode: 0o600 });
+            const repair = await cli("repair");
+            assert.equal(repair.code, 0, repair.err);
+            const staleStep = (step: { step: string; space?: string }) => step.step === "stale-registration" && step.space === ON;
+            assert.ok(repair.doc.result.steps.some(staleStep), JSON.stringify(repair.doc));
+            const bridgeFrame = async (request: Record<string, unknown>) => {
+              const bridge = spawn(cliNode, [cliEntry, "daemon", "desktop"], { cwd: root, env, stdio: ["pipe", "pipe", "pipe"], timeout: 90_000 });
+              let output = "", diagnostics = "";
+              bridge.stdout.on("data", bytes => { output += String(bytes); });
+              bridge.stderr.on("data", bytes => { diagnostics += String(bytes); });
+              bridge.stdin.end(JSON.stringify(request) + "\n");
+              const code = await new Promise<number | null>((resolve, reject) => { bridge.once("error", reject); bridge.once("close", resolve); });
+              assert.equal(code, 0, diagnostics + output);
+              return JSON.parse(output.trim().split("\n").at(-1)!);
+            };
+            const bridgeRequest = async (request: Record<string, unknown>) => {
+              const desktop = await bridgeFrame(request);
+              assert.equal(desktop.ok, true, JSON.stringify(desktop));
+              return desktop.result;
+            };
+            const plan = await bridgeRequest({ op: "repair-plan" }) as import("../daemon/repair.js").RepairPlan;
+            console.log("REFUSED_REMOVAL_PLANS", JSON.stringify({ plain: repair.doc.result.steps.filter(staleStep), desktop: plan.steps.filter(staleStep) }));
+            assert.ok(plan.steps.some(staleStep), "Desktop Repair omits the stale registration for the requested removal");
+            if (process.env.UNFINISHED_REPAIR_FIXTURE) {
+              refuseDeregisterAt = deregisterRequests + 2;
+              const applied = await bridgeRequest({ op: "repair-apply", digest: plan.digest, consent: ["remove-old-registration"] }) as import("../daemon/repair.js").RepairResult;
+              assert.ok(applied.steps.some(step => staleStep(step) && step.failureReason === "unfinished"), JSON.stringify(applied));
+              const followUp = await bridgeRequest({ op: "repair-plan", space: ON }) as import("../daemon/repair.js").RepairPlan;
+              assert.equal(followUp.steps.length, 1);
+              assert.ok(staleStep(followUp.steps[0]!) && followUp.steps[0]!.finishDisconnect);
+              const completed = await bridgeRequest({ op: "repair-apply", space: ON, digest: followUp.digest, consent: ["remove-old-registration"] });
+              assert.equal(completed.repaired, true, JSON.stringify(completed));
+              assert.equal(completed.steps[0]?.changed, `${ON} is removed from this computer.`);
+              assert.equal(existsSync(cleanupPath), false);
+              writeFileSync(process.env.UNFINISHED_REPAIR_FIXTURE, JSON.stringify({ plan, applied, followUp, completed, space: ON }), { mode: 0o600 });
+              check("Scoped Repair finishes the disconnect after the old registration was removed", true);
+              return;
+            }
+            if (process.env.GLOBAL_REPAIR_FIXTURE) {
+              writeFileSync(cleanupPath, JSON.stringify({ ...cleanup, storeIdentity: { ...cleanup.storeIdentity, id: "00000000-0000-4000-8000-000000000000" } }), { mode: 0o600 });
+              const applied = await bridgeRequest({ op: "repair-apply", digest: plan.digest, consent: ["remove-old-registration"] }) as import("../daemon/repair.js").RepairResult;
+              assert.equal(applied.repaired, false);
+              assert.ok(applied.steps.some(step => staleStep(step) && step.failed === "Repair could not remove the old registration." && step.failureReason === "authority"), JSON.stringify(applied));
+              assert.ok(applied.remaining?.some(staleStep), JSON.stringify(applied));
+              writeFileSync(process.env.GLOBAL_REPAIR_FIXTURE, JSON.stringify({ plan, applied, space: ON }), { mode: 0o600 });
+              check("Global Desktop Repair returns the failed removal and the remaining step", true);
+              return;
+            }
+            const scoped = await bridgeRequest({ op: "repair-plan", space: ON }) as import("../daemon/repair.js").RepairPlan;
+            assert.equal(scoped.steps.length, 1);
+            assert.ok(staleStep(scoped.steps[0]!) && scoped.steps[0]!.disconnected === true);
+            if (concurrent) {
+              const race = process.argv.includes("--removal-shutdown") ? "shutdown" : process.argv.includes("--removal-signout") ? "sign-out" : "repair";
+              await killAndAwaitExit(child, "SIGTERM");
+              let release!: () => void;
+              holdRemoval = new Promise<void>(resolve => { release = resolve; });
+              let applied: Promise<any> | undefined;
+              let closing: Promise<unknown> | undefined;
+              try {
+                child = await startDaemon();
+                const retry = await waitAccount(() => deregisterRequests > requestsBefore, "The same pair receives one fresh guarded attempt after restart");
+                assert.ok(deregisterRequests > requestsBefore, JSON.stringify(retry.account));
+                assert.equal((await observed()).account?.spaces?.find((row: any) => row.space === ON)?.removal?.state, "running");
+                let returned = false;
+                applied = bridgeFrame({ op: "repair-apply", space: ON, digest: scoped.digest, consent: ["remove-old-registration"] });
+                void applied.then(() => { returned = true; }, () => { returned = true; });
+                await sleep(1_500);
+                assert.equal(returned, false, "Desktop Repair waits while automatic removal owns the queue");
+                if (race === "shutdown") closing = killAndAwaitExit(child, "SIGTERM");
+                if (race === "sign-out") closing = bridgeFrame({ op: "logout", idp: idpUrl, stopAgents: true });
+                if (closing) { void closing.catch(() => {}); await sleep(500); }
+              } finally { holdRemoval = undefined; release(); }
+              if (closing) {
+                const [operation, repairResult] = await Promise.allSettled([closing, applied]);
+                assert.equal(operation.status, "fulfilled");
+                if (race === "shutdown") assert.notEqual(child.signalCode, "SIGKILL", "daemon shutdown must finish without the fixture's kill escalation");
+                if (race === "sign-out") assert.equal((operation.value as { ok?: boolean }).ok, true, JSON.stringify(operation.value));
+                assert.ok(repairResult.status === "rejected" || repairResult.value?.ok === false, "queued Repair must not act across shutdown or sign-out");
+                check(`Automatic cleanup, queued Repair and ${race} all settle`, true);
+                return;
+              }
+              const result = await applied;
+              assert.equal(result?.ok, false, JSON.stringify(result));
+              assert.equal(result?.error?.native?.code, "PLAN_CHANGED", JSON.stringify(result));
+              const after = await bridgeRequest({ op: "repair-plan", space: ON });
+              assert.deepEqual(after.steps, []);
+              assert.equal(deregisterRequests, requestsBefore + 2, "only the automatic old and current IDs reached the guarded endpoint");
+              assert.equal(readFileSync(dormant, "utf8"), dormantBefore);
+              check("Desktop Repair waits for the restarted automatic attempt and finds no cleanup left", !existsSync(cleanupPath));
+              return;
+            }
+            const applied = await bridgeRequest({ op: "repair-apply", space: ON, digest: scoped.digest, consent: ["remove-old-registration"] }) as import("../daemon/repair.js").RepairResult;
+            assert.equal(applied.repaired, true, JSON.stringify(applied));
+            assert.equal(applied.steps.length, 1);
+            await waitAccount(s => !s.account?.spaces?.some((row: any) => row.space === ON) && !existsSync(cleanupPath)
+              && othersUnchanged(s),
+              "Scoped desktop Repair finishes removal and leaves the other Managers unchanged");
+            return;
+          }
           if (process.argv.includes("--token-outage-repro")) {
             for (const status of [429, 503]) {
               const before = (await observed()).managers.find((row: any) => row.space === ON && row.state === "answering");
@@ -3982,20 +4817,60 @@ process.stdin.once('data', () => {
           console.log("HOSTED_REFUSAL before setup", JSON.stringify(refused));
         }
         const stopStatusPoll = retiredAppRuntime && !explicitHome ? pollStartupStatus(paths.socket) : undefined;
+        if (retainedFreshIdentity) writeFileSync(join(root, "unit-identity-withheld"), "unknown");
         const setup = explicitHome
           ? { code: 0, doc: { result: { launchReady: true, manager: resultOf(await ask(paths.socket, { op: "manager-start", space: ON }, 100_000)) } } as Record<string, any>, err: "" }
-          : await cli("setup", "--space", ON, "--idp", idpUrl).finally(() => stopStatusPoll?.());
+          : await cli("setup", "--space", ON, "--idp", idpUrl).finally(() => {
+            stopStatusPoll?.();
+            if (retainedLateIdentity) writeFileSync(join(root, "release-manager-identity"), "released", { mode: 0o600 });
+          });
         console.log("  H1 setup", JSON.stringify(setup));
+        if (retainedLateIdentity) {
+          assert.match(setup.doc.error?.message ?? "", /did not publish its process identity/);
+          const native = join(root, "native");
+          const unit = readdirSync(native).find(file => /^cotal-manager-.*\.service$/.test(file));
+          assert.ok(unit, "the supervisor must still own the original Manager launch");
+          const pid = Number(readFileSync(join(native, unit), "utf8"));
+          const deadline = Date.now() + 35_000;
+          const identity = join(daemonDir, spaceSegment(ON), "manager-unit.json.pid");
+          while (!existsSync(identity) && Date.now() < deadline) await sleep(100);
+          assert.equal(JSON.parse(readFileSync(identity, "utf8")).pid, pid, "the original unit must publish its identity after setup returns");
+          let manager;
+          do {
+            manager = resultOf(await ask(paths.socket, { op: "status" })).managers?.find((row: { space: string }) => row.space === ON);
+            if (manager?.state === "answering") break;
+            assert.notEqual(manager?.state, "refused", "late identity must not leave the hosted Manager refused");
+            await sleep(200);
+          } while (Date.now() < deadline);
+          assert.equal(manager?.state, "answering", "the daemon must adopt the late Manager without another setup");
+          assert.equal(manager.pid, pid, "adoption must keep the original Manager process");
+          check("RH automatically adopts the original Manager after a late identity", true);
+          return;
+        }
+        if (retainedFreshIdentity) {
+          rmSync(join(root, "unit-identity-withheld"));
+          assert.notEqual(setup.doc.result?.manager?.state, "answering", "a fresh Manager must not answer until systemd confirms its MainPID and cgroup");
+          check("RH unverified fresh Manager refused", true);
+          return;
+        }
         if (pathRecovery) {
           check("P1 initial setup refuses without applications", setup.code === 2 && setup.doc.error?.cause?.code === "NO_AVAILABLE_CONNECTOR", setup);
           check("P1 remedy names applications in the setup terminal", setup.doc.error?.remedy?.includes("terminal") && !setup.doc.error?.remedy?.includes("daemon's PATH"), setup.doc.error);
-          const daemonBefore = child.pid;
+          const daemonBefore = desktopSetupOnly ? resultOf(await ask(paths.socket, { op: "status" })).pid : child.pid;
+          const unitBeforePickup = readFileSync(pathUnit, "utf8");
+          const pinFromUnit = (source: string): string => JSON.parse(/^Environment=PATH=(.+)$/m.exec(source)![1]!);
           writeFileSync(join(recoveryBin, "cotal-owned-first-app"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
           // The terminal has a new directory and no longer carries the old application's directory.
           env.PATH = env.PATH!.split(":").filter(entry => entry !== oldBin).join(":");
           const recovered = await cli("setup", "--space", ON);
           console.log("  P1 setup after PATH addition", JSON.stringify(recovered));
-          check("P1 Setup repairs the service PATH after a late install even while the account PATH read fails", recovered.code === 0 && recovered.doc.result?.launchReady === true && child.pid !== daemonBefore, recovered);
+          if (desktopSetupOnly) {
+            check("P1 desktop Setup becomes launch-ready after a late install", recovered.code === 0 && recovered.doc.result?.launchReady === true, recovered);
+            const daemonAfter = resultOf(await ask(paths.socket, { op: "status" })).pid;
+            check("P1 desktop Setup keeps the daemon running", typeof daemonBefore === "number" && daemonAfter === daemonBefore, { before: daemonBefore, after: daemonAfter });
+          } else {
+            check("P1 Setup repairs the service PATH after a late install even while the account PATH read fails", recovered.code === 0 && recovered.doc.result?.launchReady === true && child.pid !== daemonBefore, recovered);
+          }
           if (recovered.code !== 0) return;
           let manager = recovered.doc.result.manager;
           const target = await resolveControlTarget({ space: ON }, "control-caller-privileged", manager.instanceId, { onRefusal: "throw", readOnly: true });
@@ -4005,23 +4880,43 @@ process.stdin.once('data', () => {
           const secondBin = join(root, "second-application-bin"); mkdirSync(secondBin, { mode: 0o700 });
           writeFileSync(join(secondBin, "cotal-owned-second-app"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
           env.PATH = `${secondBin}:${env.PATH}`;
-          const beforeCalls = pathCalls.length, occupiedPid = child.pid;
+          const beforeCalls = pathCalls.length;
+          const occupiedPid = desktopSetupOnly ? resultOf(await ask(paths.socket, { op: "status" })).pid : child.pid;
           const beforeUnit = readFileSync(pathUnit, "utf8"), beforeReceipt = readFileSync(pathReceipt, "utf8");
-          const blocked = await cli("setup", "--space", ON);
-          console.log("  P2 occupied setup", JSON.stringify(blocked));
+          const occupiedSetup = await cli("setup", "--space", ON);
+          console.log("  P2 occupied setup", JSON.stringify(occupiedSetup));
+          const daemonAfter = desktopSetupOnly ? resultOf(await ask(paths.socket, { op: "status" })) : undefined;
+          const after = daemonAfter?.managers?.find((row: { space: string }) => row.space === ON);
           const status = await askManager(client, ON, servers, "managerStatus", undefined, target.auth, "owner", 3000, { instanceId: manager.instanceId });
-          check("P2 occupied seat prevents any service mutation or restart", launched.ok && blocked.code === 2 && child.pid === occupiedPid && pathCalls.length === beforeCalls && readFileSync(pathUnit, "utf8") === beforeUnit && readFileSync(pathReceipt, "utf8") === beforeReceipt && status.ok && (status.data as { agentCount?: number })?.agentCount === 1, blocked);
-          check("P2 refusal says stop seats then rerun setup", /after the seats stop/.test(blocked.doc.error?.message ?? "") && /setup/.test(blocked.doc.error?.remedy ?? ""), blocked);
+          if (desktopSetupOnly) {
+            check("P2 desktop Setup succeeds with an occupied seat", occupiedSetup.code === 0, occupiedSetup.doc.error);
+            check("P2 daemon PID is unchanged", typeof occupiedPid === "number" && daemonAfter?.pid === occupiedPid, { before: occupiedPid, after: daemonAfter?.pid });
+            check("P2 hosted Manager PID is unchanged", typeof manager.pid === "number" && after?.pid === manager.pid, { before: manager.pid, after: after?.pid });
+            check("P2 hosted Manager instance is unchanged", typeof manager.instanceId === "string" && after?.instanceId === manager.instanceId, { before: manager.instanceId, after: after?.instanceId });
+            check("P2 the Manager still reports one seat", status.ok && (status.data as { agentCount?: number })?.agentCount === 1, status);
+            check("P2 installed unit bytes are unchanged", readFileSync(pathUnit, "utf8") === beforeUnit);
+            check("P2 install receipt bytes are unchanged", readFileSync(pathReceipt, "utf8") === beforeReceipt);
+            check("P2 Setup issued no native service changes", pathCalls.length === beforeCalls, pathCalls.slice(beforeCalls));
+            check("P2 the new application is available with the seat still running", after?.connectors?.some((entry: { agent: string; state: string }) => entry.agent === "daemon-second" && entry.state === "available") === true, after?.connectors);
+          } else {
+            check("P2 occupied seat prevents any service mutation or restart", launched.ok && occupiedSetup.code === 2 && child.pid === occupiedPid && pathCalls.length === beforeCalls && readFileSync(pathUnit, "utf8") === beforeUnit && readFileSync(pathReceipt, "utf8") === beforeReceipt && status.ok && (status.data as { agentCount?: number })?.agentCount === 1, occupiedSetup);
+            check("P2 refusal says stop seats then rerun setup", /after the seats stop/.test(occupiedSetup.doc.error?.message ?? "") && /setup/.test(occupiedSetup.doc.error?.remedy ?? ""), occupiedSetup);
+          }
           await askManager(client, ON, servers, "stop", { name: "path_seat" }, target.auth, "owner", 10_000, { instanceId: manager.instanceId });
           const second = await cli("setup", "--space", ON);
           console.log("  P3 second application setup", JSON.stringify(second));
           manager = second.doc.result?.manager;
           check("P3 setup discovers second application while first was already available", second.code === 0 && manager?.connectors?.filter((entry: any) => entry.state === "available").length === 2, second);
-          const pin = JSON.parse(/^Environment=PATH=(.+)$/m.exec(readFileSync(pathUnit, "utf8"))![1]!) as string;
-          check("P4 terminal entries lead and old PATH entries survive", pin.startsWith([...new Set(env.PATH!.split(":"))].join(":")) && pin.split(":").includes(oldBin) && new Set(pin.split(":")).size === pin.split(":").length, pin);
-          check("P4 old application still executes through refreshed service PATH", spawnSync("old-application", [], { env: { ...env, PATH: pin } }).status === 0);
+          const pin = pinFromUnit(readFileSync(pathUnit, "utf8"));
+          if (desktopSetupOnly) {
+            check("P4 live pickup keeps the exact original service PATH order", pin === pinFromUnit(unitBeforePickup), pin);
+            check("P4 the account's new directories are not written into the service PATH", !pin.split(":").includes(recoveryBin) && !pin.split(":").includes(secondBin), pin);
+          } else {
+            check("P4 terminal entries lead and old PATH entries survive", pin.startsWith([...new Set(env.PATH!.split(":"))].join(":")) && pin.split(":").includes(oldBin) && new Set(pin.split(":")).size === pin.split(":").length, pin);
+          }
+          check("P4 old application still executes through the service PATH", spawnSync("old-application", [], { env: { ...env, PATH: pin } }).status === 0);
           const receipt = JSON.parse(readFileSync(pathReceipt, "utf8"));
-          check("P5 receipt digest names actual refreshed unit", receipt.unitPath === pathUnit && receipt.unitSha256 === createHash("sha256").update(readFileSync(pathUnit)).digest("hex"));
+          check("P5 receipt digest names the actual unit", receipt.unitPath === pathUnit && receipt.unitSha256 === createHash("sha256").update(readFileSync(pathUnit)).digest("hex"));
           const idlePid = child.pid, idleCalls = pathCalls.length;
           const repeated = await cli("setup", "--space", ON);
           check("P6 no new application leaves service running unchanged", repeated.code === 0 && child.pid === idlePid && pathCalls.length === idleCalls, repeated);
@@ -4037,7 +4932,7 @@ process.stdin.once('data', () => {
             if (launch.ok) await askManager(client, ON, servers, "stop", { name: "desktop_relaunch" }, resumedTarget.auth, "owner", 10_000, { instanceId });
           }
           const removed = await cli("uninstall", "--yes");
-          check("P5 uninstall accepts refreshed receipt and removes unit and daemon", removed.code === 0 && !existsSync(pathUnit) && !existsSync(pathReceipt) && !existsSync(paths.socket), removed);
+          check("P5 uninstall accepts the receipt and removes unit and daemon", removed.code === 0 && !existsSync(pathUnit) && !existsSync(pathReceipt) && !existsSync(paths.socket), removed);
           return;
         }
         if (process.argv.includes("--setup-no-connectors-repro")) {
@@ -4051,6 +4946,30 @@ process.stdin.once('data', () => {
           return;
         }
         if (!claudeWakeOnly) check(explicitHome ? "Explicit-home manager-start returns answering hosted Manager" : "H1 setup exits 0 with answering hosted Manager", setup.code === 0 && setup.doc.result?.launchReady === true && setup.doc.result?.manager?.state === "answering", setup);
+        if (lostHomeNative) {
+          const manager = setup.doc.result?.manager;
+          assert.equal(manager?.state, "answering");
+          saveIdpSession(home, idpUrl, { token: SESSION, expiresAt: Math.floor(Date.now() / 1000) + 3600, sub: "machine-owner" });
+          const target = await resolveControlTarget({ space: ON }, "control-caller-privileged", manager.instanceId, { onRefusal: "throw", readOnly: true });
+          const client = { versionSkew: (text: string) => text, roster: async () => [] };
+          const name = "lost_home_seat";
+          const launched = await askManager(client, ON, servers, "start", { name, agent: "daemon-smoke", events: false, persona: { prompt: "Keep the owned seat running through recovery.", subscribe: [], allowSubscribe: [], allowPublish: [], capabilities: [] } }, target.auth, "owner", 40_000, { instanceId: manager.instanceId });
+          assert.ok(launched.ok, JSON.stringify(launched.error));
+          const seat = (snapshot: any) => snapshot?.agents?.flatMap((row: any) => row.agents ?? []).find((agent: any) => agent.name === name && agent.state === "running");
+          const before = (await cli("status")).doc.result;
+          assert.ok(seat(before)?.lifecycleUid, "the named seat is running before losing the daemon home");
+          const recordedCalls = readFileSync(lostHomeNative.calls, "utf8").length;
+          rmSync(explicitHome!, { recursive: true });
+          const receipt = await cli("install");
+          assert.equal(receipt.doc.result?.recovered, true, JSON.stringify(receipt));
+          const after = await cli("status");
+          assert.equal(after.code, 0, JSON.stringify(after));
+          check("H1 home recovery keeps the daemon and the same hosted agent serving", after.doc.result.pid === before.pid && after.doc.result.startedAt === before.startedAt
+            && seat(after.doc.result)?.lifecycleUid === seat(before).lifecycleUid);
+          assert.doesNotMatch(readFileSync(lostHomeNative.calls, "utf8").slice(recordedCalls), /"operation":"(?:start|stop|restart|enable|disable|daemon-reload)"/);
+          await askManager(client, ON, servers, "stop", { name }, target.auth, "owner", 10_000, { instanceId: manager.instanceId });
+          return;
+        }
         if (daemonSeedRepro || hostedSeedRepro) {
           const pi = setup.doc.result?.manager?.connectors?.find((row: { agent: string }) => row.agent === "pi");
           check("H1 hosted Manager discovers the seed fixture's pi executable", pi?.state === "available" && pi.binaries?.pi === seedPi, pi);
@@ -4094,6 +5013,10 @@ process.stdin.once('data', () => {
               const pluginRoot = readFileSync(join(home, "claude-generated-plugin-root"), "utf8");
               const types = join(pluginRoot, ".claude-plugin", "types");
               assert.ok(existsSync(join(types, "claude-code", "index.d.ts")));
+              // The metadata controls target the selected copy; they do not verify the copy held by the running seat.
+              const installKey = createHash("sha256").update(realpathSync(cliEntry)).digest("hex");
+              const selection = join(env.XDG_CONFIG_HOME!, "cotal", "installs", installKey, "sets", fixtureVersion, "selection.json");
+              const selectedPlugin = () => join(JSON.parse(readFileSync(selection, "utf8")).root, "extensions/node_modules/@cotal-ai/connector-claude-code");
               const sameSeat = async () => {
                 assert.deepEqual(await seat(), before);
                 const currentManager = await status();
@@ -4109,10 +5032,15 @@ process.stdin.once('data', () => {
                 await sameSeat();
                 check(`current update ${args.join(" ")} preserves the joined Claude connector seat`, true);
               };
-              for (const file of [undefined, join(types, "future-editor-metadata.json")]) {
-                if (file) writeFileSync(file, "{}\n");
-                await currentUpdate([], /connector integrations refreshed/);
+              const metadataFile = ".claude-plugin/types/future-editor-metadata.json";
+              for (const withMetadata of [false, true]) {
+                if (withMetadata) {
+                  const file = join(selectedPlugin(), metadataFile);
+                  mkdirSync(dirname(file), { recursive: true });
+                  writeFileSync(file, "{}\n");
+                }
                 await currentUpdate(["--self"], /installed package closure is current/);
+                await currentUpdate([], /connector integrations refreshed/);
                 const checked = await run("update", "--check", "--json");
                 assert.equal(checked.code, 0, checked.out + checked.err);
                 const { result } = JSON.parse(checked.out);
@@ -4123,31 +5051,35 @@ process.stdin.once('data', () => {
                 assert.equal(result.processesRestarted, false);
                 await sameSeat();
                 assert.ok(existsSync(join(types, "claude-code", "index.d.ts")));
-                if (file) assert.equal(readFileSync(file, "utf8"), "{}\n");
+                if (withMetadata) assert.equal(readFileSync(join(selectedPlugin(), metadataFile), "utf8"), "{}\n");
                 const refreshed = join(home, "claude-plugin", "cotal", ".claude-plugin");
                 assert.ok(existsSync(join(refreshed, "plugin.json")));
                 assert.ok(!existsSync(join(refreshed, "types")), "refresh does not copy Claude's generated editor metadata");
               }
-              const shipped = join(pluginRoot, "hooks", "hooks.json");
-              const original = readFileSync(shipped);
-              for (const [file, plant] of [
-                [join(types, "unexpected.js"), (file: string) => writeFileSync(file, "")],
-                [join(types, "linked.d.ts"), (file: string) => symlinkSync(shipped, file)],
-                [join(pluginRoot, "unshipped.json"), (file: string) => writeFileSync(file, "{}")],
-                [shipped, (file: string) => writeFileSync(file, `${original.toString()}\n`)],
+              const hooksFile = "hooks/hooks.json";
+              for (const [relative, plant] of [
+                [".claude-plugin/types/unexpected.js", (file: string) => writeFileSync(file, "")],
+                [".claude-plugin/types/linked.d.ts", (file: string, shipped: string) => symlinkSync(shipped, file)],
+                ["unshipped.json", (file: string) => writeFileSync(file, "{}")],
+                [hooksFile, (file: string) => writeFileSync(file, `${readFileSync(file, "utf8")}\n`)],
               ] as const) {
-                plant(file);
-                try {
-                  for (const args of [[], ["--self"]]) {
-                    const changed = await run("update", ...args);
-                    assert.equal(changed.code, 1, changed.out + changed.err);
-                    assert.match(changed.out + changed.err, /cannot preserve running agents/);
-                    await sameSeat();
-                  }
-                } finally {
-                  if (file === shipped) writeFileSync(shipped, original);
-                  else rmSync(file);
-                }
+                const selected = selectedPlugin();
+                const shipped = join(selected, hooksFile);
+                const original = readFileSync(shipped);
+                const file = join(selected, relative);
+                mkdirSync(dirname(file), { recursive: true });
+                plant(file, shipped);
+                const guarded = await run("update", "--self");
+                assert.equal(guarded.code, 1, `update --self (${relative}) exited ${guarded.code}: ${guarded.err}\n${guarded.out}`);
+                assert.match(guarded.err, /will switch to the new version after the running agents finish/);
+                assert.equal(selectedPlugin(), selected);
+                await sameSeat();
+                const repaired = await run("update");
+                assert.equal(repaired.code, 0, `update (${relative}) exited ${repaired.code}: ${repaired.err.trim().split("\n").slice(-5).join("\n")}`);
+                assert.match(repaired.out, /connectors reconciled - .*refreshed claude/);
+                assert.deepEqual(readFileSync(join(selectedPlugin(), hooksFile)), original);
+                if (relative !== hooksFile) assert.equal(existsSync(join(selectedPlugin(), relative)), false);
+                await sameSeat();
               }
               check("only Claude's unshipped generated files are ignored by update", true);
             } finally {
@@ -4275,8 +5207,8 @@ process.stdin.once('data', () => {
               check("the replacement reconnects without another update", recovered?.pid === after?.pid && recovered?.managers?.find(row => row.space === ON)?.state === "answering", recovered);
             } else {
               check("a broken Manager with a reachable broker restores the previous generation", code === 1 && after?.version === "0.151.2" && after.update?.automatic === true && brokerReachable && after.managers?.find(row => row.space === ON)?.state === "answering", output);
-              assert.match(output, /did not become ready within 120s: hosted Manager/);
-              if (invalidManagerRepro) assert.match(output, /seat-cap record .*is not valid JSON/);
+              if (invalidManagerRepro) assert.match(output, /hosted Manager .*: .*seat-cap record .*is not valid JSON/);
+              else assert.match(output, /no convergence progress for 120s.*: hosted Manager/);
               assert.doesNotMatch(output, /hosted Manager for .* is not connected/);
               assert.match(output, /Restoring verified cotal-ai@0\.151\.2/);
             }
@@ -4306,7 +5238,34 @@ process.stdin.once('data', () => {
           return;
         }
         if (retiredAppRuntime) {
+          assert.ok(repairedAppSelection && existsSync(repairedAppSelection), "the initial hosted start published the current connector selection");
+          const current = JSON.parse(readFileSync(repairedAppSelection, "utf8"));
+          if (!hostedRepairRefusal) {
+            assert.notEqual(current.root, originalAppSet);
+            check("hosted start repaired the predecessor selection and reached answering", manager.state === "answering");
+          }
           assert(manager.connectors?.some((connector: { agent: string; state: string }) => connector.agent === "daemon-smoke" && connector.state === "available"));
+          if (hostedRepairRefusal) {
+            const manifest = join(current.root, "extensions", "extensions.json");
+            const stamp = join(current.root, "seed", "stamp.json");
+            const originalStamp = readFileSync(stamp, "utf8");
+            const inventory = readFileSync(manifest, "utf8");
+            const skew = JSON.parse(inventory);
+            skew.extensions.push({ pkg: "@cotal-ai/connector-claude-code", version: "0.0.0", source: "seeded", commands: [], provides: [{ kind: "connector", name: "claude" }] });
+            writeFileSync(manifest, JSON.stringify(skew));
+            // Repair must never move a newer store back to this app's release.
+            writeFileSync(stamp, JSON.stringify({ generation: "999.0.0" }));
+            try {
+              const attempted = await ask(paths.socket, { op: "manager-start", space: ON }, 25_000);
+              assert.equal(attempted.ok, false);
+              const still = resultOf(await ask(paths.socket, { op: "manager-status", space: ON }, 25_000));
+              assert.equal(still.state, "answering");
+              assert.equal(still.pid, manager.pid);
+              assert.equal(still.restarts, manager.restarts);
+              check("failed unattended repair preserved the answering Manager", /connector-claude-code@0\.0\.0 does not match.*Automatic connector repair failed/.test((attempted.error as { message?: string } | undefined)?.message ?? ""));
+            } finally { writeFileSync(manifest, inventory); writeFileSync(stamp, originalStamp); }
+            return;
+          }
           const observeCli = async (...args: string[]) => {
             const command = spawn(process.execPath, [join(repo, "bin/dist/cotal.js"), ...args], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"], timeout: 60_000 });
             let out = "", err = "";
@@ -4340,30 +5299,31 @@ process.stdin.once('data', () => {
           return;
         }
         if (deferredActivationRepro) {
+          const extensionRoot = installedExtensionRoot();
+          assert.notEqual(extensionRoot, prefix, "hosted setup must select a connector set even with a current shared stamp");
+          const selection = JSON.parse(readFileSync(join(dirname(dirname(extensionRoot)), "selection.json"), "utf8"));
+          assert.equal(selection.version, "0.151.2");
+          assert.equal(selection.root, dirname(extensionRoot));
           const target = await resolveControlTarget({ space: ON }, "control-caller-privileged", manager.instanceId, { onRefusal: "throw", readOnly: true });
           const caller = { versionSkew: (text: string) => text, roster: async () => [] };
           const seat = "deferred_activation_seat";
           const request = (command: "start" | "stop" | "managerStatus", body?: Record<string, unknown>) =>
             askManager(caller, ON, target.server, command, body, target.auth, "owner", 40_000, { instanceId: manager.instanceId });
-          const runInstalled = async (extraEnv: NodeJS.ProcessEnv, args: string[], onStdout?: (text: string) => void) => {
-            const proc = spawn(join(globalPrefix, "bin", "cotal"), args, { cwd: root, env: { ...env, ...extraEnv, npm_config_prefix: globalPrefix }, stdio: ["ignore", "pipe", "pipe"], timeout: 360_000, killSignal: "SIGKILL" });
+          const installed = async (...args: string[]) => {
+            const proc = spawn(join(globalPrefix, "bin", "cotal"), args, { cwd: root, env: { ...env, npm_config_prefix: globalPrefix }, stdio: ["ignore", "pipe", "pipe"], timeout: 360_000, killSignal: "SIGKILL" });
             let text = "";
-            let stdout = "";
-            proc.stdout.on("data", b => { const chunk = String(b); text += chunk; stdout += chunk; onStdout?.(stdout); });
+            proc.stdout.on("data", b => { text += String(b); });
             proc.stderr.on("data", b => { text += String(b); });
             const code = await new Promise<number | null>((resolve, reject) => { proc.once("error", reject); proc.once("close", resolve); });
             console.log("DEFERRED_ACTIVATION command", JSON.stringify({ args, code, text }));
             return { code, text };
           };
-          const installedWithEnv = (extraEnv: NodeJS.ProcessEnv, ...args: string[]) => runInstalled(extraEnv, args);
-          const installed = (...args: string[]) => installedWithEnv({}, ...args);
           const daemon = async () => {
             const observed = await cli("status");
             assert.equal(observed.code, 0, observed.err);
             return observed.doc.result;
           };
-          const currentPackages = "No newer CLI version; installed package closure is current. No connector reconciliation was run.";
-          const hint = /run `(?:pnpm )?cotal update --self --stop-agents` to activate/;
+          const { legacyStopConsentHint, waitForLegacySeats } = await import("../daemon/update-watcher-admission.js");
           const start = () => request("start", { name: seat, agent: "daemon-smoke", events: false, persona: { prompt: "Owned activation regression, no model.", subscribe: [], allowSubscribe: [], allowPublish: [], capabilities: [] } });
           const started = await start();
           assert.ok(started.ok, started.error);
@@ -4371,234 +5331,130 @@ process.stdin.once('data', () => {
             const before = await daemon();
             assert.equal(before.version, "0.151.2");
             assert.equal(before.generation, undefined);
-            const initial = await installed("update", "--self");
-            assert.equal(initial.code, 0, initial.text);
-            assert.match(initial.text, hint);
-            assert.match(initial.text, /cotal-ai@0\.151\.3 in use and reconciled/);
-            const activationRecord = readdirSync(home).find(name => /^update-activation-[a-f\d]{64}\.json$/.test(name));
-            assert.ok(activationRecord, "staged update must leave an activation record");
-            const record = join(home, activationRecord);
-            const validRecord = readFileSync(record, "utf8");
-            if (workflowActivationRepro) {
-              const withoutRecord = process.argv.includes("--workflow-activation-without-record");
-              if (withoutRecord) {
-                const stopped = await request("stop", { name: seat });
-                assert.ok(stopped.ok, stopped.error);
-              }
-              const file = join(root, "activation.cotal.js");
-              writeFileSync(file, 'await checkpoint("release", "Continue the workflow?", { timeout: "3m" });');
-              const run = async (...args: string[]) => {
-                const reply = await installed("run", ...args, "--space", ON, "--json");
-                assert.equal(reply.code, 0, reply.text);
-                return JSON.parse(reply.text.split(/\r?\n/).find(line => line.startsWith("{"))!).result;
-              };
-              let runId: string;
-              if (!withoutRecord) {
-                const launcher = `'${join(globalPrefix, "bin", "cotal").replaceAll("'", "'\\''")}'`;
-                const terminal = spawn("script", ["-qefc", `${launcher} update --self`, "/dev/null"], { cwd: root, env: { ...env, TERM: "xterm", npm_config_prefix: globalPrefix }, stdio: ["pipe", "pipe", "pipe"], timeout: 90_000 });
-                const prompt = "Stop these agents and continue the update? [y/N]";
-                let text = "", prompted = false;
-                const closed = new Promise<number | null>((resolve, reject) => { terminal.once("error", reject); terminal.once("close", resolve); });
-                try {
-                  await Promise.race([closed.then(code => { throw new Error(`update exited ${code} before asking about the seat: ${text}`); }), new Promise<void>(resolve => {
-                    terminal.stdout.on("data", chunk => { text += String(chunk); if (!prompted && text.includes(prompt)) { prompted = true; resolve(); } });
-                    terminal.stderr.on("data", chunk => { text += String(chunk); });
-                  })]);
-                  ({ runId } = (await run("start", "--file", file)).result);
-                  terminal.stdin.write("y\n");
-                  assert.equal(await closed, 0, text);
-                  assert.ok(text.includes(`workflow run ${runId} in space ${ON}`), text);
-                } finally { terminal.stdin.end(); if (terminal.exitCode === null && terminal.signalCode === null) terminal.kill(); await closed.catch(() => {}); }
-                check("a workflow started at the consent prompt prevents the approved stop", (await daemon()).agents?.some((row: any) => row.space === ON && row.agents?.some((agent: any) => agent.name === seat && agent.lifecycleUid === (started.data as any).lifecycleUid)) === true);
-              } else ({ runId } = (await run("start", "--file", file)).result);
-              const show = async (): Promise<RunStatusView> => (await run("show", runId)).view;
-              const awaitRun = async (reached: (view: RunStatusView) => boolean) => {
-                const deadline = Date.now() + 15_000;
-                for (;;) {
-                  const view = await show();
-                  if (reached(view)) return view;
-                  assert.ok(Date.now() < deadline, JSON.stringify(view));
-                  await sleep(200);
-                }
-              };
-              const open = (view: RunStatusView) => view.journal.some(row => row.kind === "step" && row.state === "pending" && row.asks === "Continue the workflow?");
-              const active = await awaitRun(open);
-              assert.equal(active.status?.state, "running");
-              const during = await daemon();
-              const waitLine = (text: string) => text.split(/\r?\n/).map(line => line.trim()).find(line => line.startsWith("The new Cotal version is waiting for "));
-              let reason: string | undefined;
-              for (const flags of [["--self", "--stop-agents"], ["--self"], []]) {
-                const retry = await installed("update", ...flags);
-                const after = await daemon();
-                const observed = await show();
+            const record = join(home, `update-activation-${createHash("sha256").update(cliEntry).digest("hex")}.json`);
+            if (!workflowActivationRepro) {
+              const initial = await installed("update", "--self");
+              assert.equal(initial.code, 0, initial.text);
+              assert.ok(initial.text.includes(process.platform === "linux" ? legacyStopConsentHint : waitForLegacySeats), initial.text);
+              assert.match(initial.text, /cotal-ai@0\.151\.3 in use and reconciled/);
+              assert.ok(!existsSync(record), "the legacy occupancy deferral belongs to the service watcher");
+              const waiting = await daemon();
+              const occupied = await request("managerStatus");
+              assert.equal(waiting.pid, before.pid);
+              assert.equal(waiting.version, "0.151.2");
+              assert.ok(occupied.ok && (occupied.data as any).stopImpact?.agents?.some((agent: any) => agent.name === seat && agent.lifecycleUid === (started.data as any).lifecycleUid));
+              check("Publication leaves the old service and the same occupied seat running", true);
+              if (legacyStopConsentRepro) {
+                const legacyRecord = JSON.stringify({ v: 1, installation: cliEntry, target: "0.151.3", reason: waitForLegacySeats });
+                writeFileSync(record, legacyRecord, { mode: 0o600 });
+                const retry = await installed("update", "--self");
                 assert.equal(retry.code, 0, retry.text);
-                const line = waitLine(retry.text);
-                assert(line?.includes(`workflow run ${runId} in space ${ON}`) && line.includes("can take days"), retry.text);
-                reason ??= line;
-                assert.equal(line, reason);
-                assert.equal(after.pid, during.pid);
-                assert.equal(after.managers?.[0]?.pid, during.managers?.[0]?.pid);
-                assert.deepEqual(observed.journal, active.journal);
-                assert.equal(observed.status?.epoch, active.status?.epoch);
-                if (!withoutRecord) assert(after.agents?.some((row: any) => row.space === ON && row.agents?.some((agent: any) => agent.name === seat && agent.lifecycleUid === (started.data as any).lifecycleUid)));
+                assert.match(retry.text, /switch the background service now instead of waiting.*cotal update --self --stop-agents/);
+                assert.equal((await daemon()).pid, before.pid);
+                writeFileSync(record, "{", { mode: 0o600 });
+                const refused = await installed("update", "--self", "--stop-agents");
+                assert.notEqual(refused.code, 0, refused.text);
+                assert.equal((await daemon()).pid, before.pid);
+                writeFileSync(record, legacyRecord, { mode: 0o600 });
+                const activation = await installed("update", "--self", "--stop-agents");
+                const ready = await daemon();
+                check("Current self-update honors stop consent after a legacy activation deferral", activation.code === 0 && ready.version === "0.151.3" && ready.agents?.every((row: any) => row.state === "read" && row.agents.length === 0), { activation, ready });
+                return;
               }
-              check("updates return without changing the Manager, the workflow journal or any consented seat", true);
-              if (withoutRecord) rmSync(record);
-              else assert.equal(JSON.parse(readFileSync(record, "utf8")).reason, reason);
-              const deadline = Date.now() + 30_000;
-              for (;;) {
-                const watching = await daemon();
-                assert.equal(watching.pid, during.pid);
-                if (watching.generation?.waiting === reason) break;
-                assert.ok(Date.now() < deadline, JSON.stringify(watching.generation));
-                await sleep(250);
+              if (deferredActivationEmpty) {
+                const held = await ask(paths.socket, { op: "managers-prepare-restart", holdWorkflowsOnly: true });
+                assert.equal(held.ok, true, JSON.stringify(held));
+                try {
+                  assert.ok((await request("stop", { name: seat })).ok, "the workflow hold must not fence agent controls");
+                } finally {
+                  const released = await ask(paths.socket, { op: "managers-abort-restart" });
+                  assert.equal(released.ok, true, JSON.stringify(released));
+                }
+                check("The workflow hold allows the last agent to stop", true);
+              } else {
+                assert.ok((await request("stop", { name: seat })).ok);
               }
-              const status = await installed("status", "--space", ON, "--json");
-              assert.equal(status.code, 0, status.text);
-              const report = JSON.parse(status.text.split(/\r?\n/).find(line => line.startsWith("{"))!);
-              assert(report.result.hints.includes(reason));
-              check("the generation watcher and status carry the same live reason as update", true);
-              if (!withoutRecord) assert.ok((await request("stop", { name: seat })).ok);
-              await run("answer", runId, "/checkpoint:release#0");
-              const activationDeadline = Date.now() + 45_000;
+              const deadline = Date.now() + 60_000;
               for (;;) {
                 const ready = await daemon().catch(() => undefined);
-                if (ready?.version === "0.151.3" && ready.pid !== during.pid && !ready.generation && !existsSync(record) && ready.managers?.some((manager: any) => manager.space === ON && manager.state === "answering")) break;
-                assert.ok(Date.now() < activationDeadline, JSON.stringify(ready));
+                if (ready?.version === "0.151.3" && ready.pid !== before.pid && !ready.generation && !existsSync(record)) break;
+                assert.ok(Date.now() < deadline, JSON.stringify(ready));
                 await sleep(250);
               }
-              const completed = await awaitRun(view => view.status?.state === "completed");
-              assert.equal(completed.status?.epoch, active.status?.epoch);
-              check("the service activates the release and clears the reason without another update command", true);
+              check("The watcher activates the published version after the last seat stops", true);
               return;
             }
-            if (deferredActivationEmpty) {
-              const quotedEntry = `'${join(globalPrefix, "bin", "cotal").replaceAll("'", "'\\''")}'`;
-              const terminal = spawn("script", ["-qefc", `${quotedEntry} update --self`, "/dev/null"], { cwd: root, env: { ...env, TERM: "xterm", npm_config_prefix: globalPrefix }, stdio: ["pipe", "pipe", "pipe"], timeout: 90_000 });
-              const prompt = "Stop these agents and continue the update? [y/N]";
-              let terminalText = "", answered = false;
-              terminal.stdout.on("data", chunk => {
-                terminalText += String(chunk);
-                if (!answered && terminalText.includes(prompt)) { answered = true; terminal.stdin.write("n\n"); }
-              });
-              terminal.stderr.on("data", chunk => { terminalText += String(chunk); });
-              const terminalCode = await new Promise<number | null>((resolve, reject) => { terminal.once("error", reject); terminal.once("close", resolve); });
-              const afterDecline = await daemon();
-              check("A terminal retry asks once and preserves the same seat when declined", terminalCode === 0 && answered && terminalText.split(prompt).length === 2 && terminalText.includes(seat) && hint.test(terminalText) && afterDecline.pid === before.pid && afterDecline.agents?.some((row: any) => row.agents?.some((agent: any) => agent.name === seat && agent.lifecycleUid === (started.data as any).lifecycleUid)), { terminalCode, terminalText, afterDecline });
-              writeFileSync(record, "{");
-              try {
-                const damaged = await installed("update", "--self", "--stop-agents");
-                const same = await daemon();
-                check("Unreadable activation record preserves the running daemon and seat", damaged.code === 0 && damaged.text.includes("the deferred activation record could not be read") && readFileSync(record, "utf8") === "{" && same.pid === before.pid && same.agents?.some((row: any) => row.agents?.some((agent: any) => agent.name === seat)), { damaged, same });
-              } finally { writeFileSync(record, validRecord); }
-              const receipt = unitReceiptFile(paths);
-              renameSync(receipt, `${receipt}.saved`);
-              try {
-                const unrecorded = await installed("update", "--self", "--stop-agents");
-                const same = await daemon();
-                check("Pending activation leaves a daemon without a recorded service running", unrecorded.code === 0 && unrecorded.text.includes("has no recorded service") && readFileSync(record, "utf8") === validRecord && same.pid === before.pid && same.agents?.some((row: any) => row.agents?.some((agent: any) => agent.name === seat)), { unrecorded, same });
-              } finally { renameSync(`${receipt}.saved`, receipt); }
-            }
-            const lockWaitLine = "Waiting for another updater to release npm's global root";
-            let sawHeldWaitLine = false;
-            const retry = await (async () => {
-              if (!deferredActivationEmpty) return installed("update", "--self");
-              const release = claimGlobalNpmUpdateLock(join(globalPrefix, "lib", "node_modules"));
-              let notify!: () => void;
-              const announced = new Promise<void>(resolve => { notify = resolve; });
-              const running = runInstalled({}, ["update", "--self"], text => {
-                if (text.split(/\r?\n/).includes(lockWaitLine)) notify();
-              });
-              let timer: ReturnType<typeof setTimeout> | undefined;
-              try {
-                sawHeldWaitLine = await Promise.race([
-                  announced.then(() => true), running.then(() => false),
-                  new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), 20_000); }),
-                ]);
-              } finally { clearTimeout(timer); release(); }
-              return running;
-            })();
-            if (deferredActivationEmpty) check("A contended activation retry prints one npm lock wait line before release and still exits successfully", sawHeldWaitLine && retry.code === 0 && retry.text.split(/\r?\n/).filter(line => line === lockWaitLine).length === 1, { sawHeldWaitLine, retry });
-            const pending = await daemon();
-            const occupied = await request("managerStatus");
-            check("Current self-update without consent keeps activation pending and preserves the same seat", retry.code === 0 && retry.text.includes(currentPackages) && retry.text.includes("activation is still waiting") && hint.test(retry.text) && pending.pid === before.pid && pending.version === "0.151.2" && pending.generation?.installed === "0.151.3" && pending.generation?.running === "0.151.2" && hint.test(pending.generation.waiting) && occupied.ok && (occupied.data as any).stopImpact?.agents?.some((agent: any) => agent.name === seat && agent.lifecycleUid === (started.data as any).lifecycleUid), { retry, pending, occupied });
-            if (deferredActivationEmpty) {
-              const file = join(root, "consent-hold.cotal.js");
-              writeFileSync(file, 'log("not during a workflow admission hold");');
-              const held = await ask(paths.socket, { op: "managers-prepare-restart", holdWorkflowsOnly: true });
-              assert.equal(held.ok, true, JSON.stringify(held));
-              try {
-                const launch = await installed("run", "start", "--file", file, "--space", ON, "--json");
-                assert.notEqual(launch.code, 0, launch.text);
-                assert.match(launch.text, /Manager is preserving its generation/);
-                assert.ok((await request("stop", { name: seat })).ok, "the workflow hold must not fence agent controls");
-              } finally {
-                const released = await ask(paths.socket, { op: "managers-abort-restart" });
-                assert.equal(released.ok, true, JSON.stringify(released));
+            const withoutRecord = process.argv.includes("--workflow-activation-without-record");
+            const file = join(root, "activation.cotal.js");
+            writeFileSync(file, 'await checkpoint("release", "Continue the workflow?", { timeout: "3m" });');
+            const run = async (...args: string[]) => {
+              const reply = await installed("run", ...args, "--space", ON, "--json");
+              assert.equal(reply.code, 0, reply.text);
+              return JSON.parse(reply.text.split(/\r?\n/).find(line => line.startsWith("{"))!).result;
+            };
+            const { runId } = (await run("start", "--file", file)).result;
+            const show = async (): Promise<RunStatusView> => (await run("show", runId)).view;
+            const awaitRun = async (reached: (view: RunStatusView) => boolean) => {
+              const deadline = Date.now() + 15_000;
+              for (;;) {
+                const view = await show();
+                if (reached(view)) return view;
+                assert.ok(Date.now() < deadline, JSON.stringify(view));
+                await sleep(200);
               }
-              const launch = await installed("run", "start", "--file", file, "--space", ON, "--json");
-              assert.equal(launch.code, 0, launch.text);
-              const runId = JSON.parse(launch.text.split(/\r?\n/).find(line => line.startsWith("{"))!).result.result.runId;
-              const show = await installed("run", "show", runId, "--space", ON, "--json");
-              assert.equal(show.code, 0, show.text);
-              check("the consent hold allows an agent stop and releases workflow admission on abort", true);
-              const gate = join(root, "deferred-fence-gate.cjs"), entered = join(root, "deferred-fence-entered"), proceed = join(root, "deferred-fence-proceed");
-              writeFileSync(gate, `const fs = require('node:fs'); const net = require('node:net'); const write = net.Socket.prototype.write;
-if (process.argv.includes('update')) net.Socket.prototype.write = function(chunk, ...args) {
-  if (String(chunk).includes('managers-prepare-restart')) {
-    fs.writeFileSync(${JSON.stringify(entered)}, 'ready'); const deadline = Date.now() + 60000;
-    while (!fs.existsSync(${JSON.stringify(proceed)})) {
-      if (Date.now() > deadline) throw Error('deferred fence gate timed out');
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
-    }
-  }
-  return write.call(this, chunk, ...args);
-};`);
-              const racing = installedWithEnv({ NODE_OPTIONS: `--require=${gate}` }, "update", "--self");
-              try {
-                const deadline = Date.now() + 60_000;
-                while (!existsSync(entered)) {
-                  if (Date.now() > deadline) throw new Error("deferred retry did not reach its restart fence");
-                  await sleep(20);
-                }
-                const raced = await start();
-                assert.ok(raced.ok, raced.error);
-              } finally { writeFileSync(proceed, "ready"); await racing; }
-              const racedRetry = await racing;
-              const stillRunning = await daemon();
-              check("A hosted launch between admission and the fence completes without activating", racedRetry.code === 0 && hint.test(racedRetry.text) && stillRunning.pid === before.pid && stillRunning.agents?.some((row: any) => row.agents?.some((agent: any) => agent.name === seat)), { racedRetry, stillRunning });
-              const stoppedRace = await request("stop", { name: seat });
-              assert.ok(stoppedRace.ok, stoppedRace.error);
+            };
+            const open = (view: RunStatusView) => view.journal.some(row => row.kind === "step" && row.state === "pending" && row.asks === "Continue the workflow?");
+            await awaitRun(open);
+            const initial = await installed("update", "--self");
+            assert.equal(initial.code, 0, initial.text);
+            assert.match(initial.text, /cotal-ai@0\.151\.3 in use and reconciled/);
+            const reason = JSON.parse(readFileSync(record, "utf8")).reason;
+            assert.ok(typeof reason === "string" && reason.includes(`workflow run ${runId} in space ${ON}`), initial.text);
+            if (withoutRecord) rmSync(record);
+            const active = await show();
+            assert.equal(active.status?.state, "running");
+            if (withoutRecord) assert.ok((await request("stop", { name: seat })).ok);
+            const during = await daemon();
+            for (const flags of withoutRecord ? [] : [["--self", "--stop-agents"], ["--self"], []]) {
+              const retry = await installed("update", ...flags);
+              const after = await daemon();
+              const observed = await show();
+              assert.equal(retry.code, 0, retry.text);
+              assert.ok(retry.text.includes(reason), retry.text);
+              assert.equal(after.pid, during.pid);
+              assert.equal(after.managers?.[0]?.pid, during.managers?.[0]?.pid);
+              assert.deepEqual(observed.journal, active.journal);
+              assert.equal(observed.status?.epoch, active.status?.epoch);
+              if (!withoutRecord) assert(after.agents?.some((row: any) => row.space === ON && row.agents?.some((agent: any) => agent.name === seat && agent.lifecycleUid === (started.data as any).lifecycleUid)));
             }
-            const activation = await installed("update", "--self", ...(deferredActivationEmpty ? [] : ["--stop-agents"]));
-            const ready = await daemon();
-            check(deferredActivationEmpty ? "Current self-update activates after the seat exits without a flag" : "Current self-update with consent stops the seat and activates the installed daemon", activation.code === 0 && activation.text.includes(currentPackages) && activation.text.includes("activated installed Cotal 0.151.3") && ready.pid !== before.pid && ready.version === "0.151.3" && ready.generation === undefined && ready.managers?.some((row: any) => row.space === ON && row.state === "answering") && ready.agents?.some((row: any) => row.space === ON && row.state === "read" && row.agents.length === 0), { activation, ready });
-            const current = await installed("update", "--self", "--stop-agents");
-            const after = await daemon();
-            check("Current self-update without deferred activation keeps the existing fast path", current.code === 0 && current.text.includes(currentPackages) && !current.text.includes(lockWaitLine) && !/activation is still waiting|activated installed Cotal|Built-in connectors/.test(current.text) && after.pid === ready.pid && after.version === ready.version && after.generation === undefined, { current, after });
-            if (deferredActivationEmpty) {
-              const stopWithPendingRecord = async () => {
-                writeFileSync(record, validRecord, { mode: 0o600 });
-                const stopped = await fetch(`http://127.0.0.1:${(upgradeControl!.address() as AddressInfo).port}/stop`);
-                assert.ok(stopped.ok, "fixture service must be stopped before retry");
-                await stopped.text();
-              };
-              await stopWithPendingRecord();
-              const cold = await installed("update", "--self");
-              const running = await daemon();
-              check("Pending activation starts the stopped enabled service through the guarded path", cold.code === 0 && cold.text.includes(currentPackages) && !cold.text.includes("activation is still waiting") && running.pid !== ready.pid && running.version === "0.151.3" && running.managers?.some((row: any) => row.space === ON && row.state === "answering"), { cold, running });
-              await stopWithPendingRecord();
-              const vanish = join(root, "deferred-record-vanish.cjs");
-              writeFileSync(vanish, `const fs = require('node:fs'); const read = fs.readFileSync; let reads = 0;
-fs.readFileSync = function(path, ...args) {
-  if (path === ${JSON.stringify(record)} && ++reads === 2) fs.unlinkSync(path);
-  return read.call(this, path, ...args);
-};
-require('node:module').syncBuiltinESMExports();`);
-              const vanished = await installedWithEnv({ NODE_OPTIONS: `--require=${vanish}` }, "update", "--self");
-              const startedAfterRemoval = await daemon();
-              check("An activation record removed during retry falls through to guarded startup", vanished.code === 0 && vanished.text.includes(currentPackages) && !/activation is still waiting|activated installed Cotal/.test(vanished.text) && !existsSync(record) && startedAfterRemoval.pid !== running.pid && startedAfterRemoval.version === "0.151.3" && startedAfterRemoval.managers?.some((row: any) => row.space === ON && row.state === "answering"), { vanished, startedAfterRemoval });
+            check("The workflow gate preserves the Manager and workflow journal", true);
+            if (withoutRecord) assert.ok(!existsSync(record));
+            else assert.equal(JSON.parse(readFileSync(record, "utf8")).reason, reason);
+            const deadline = Date.now() + 30_000;
+            for (;;) {
+              const watching = await daemon();
+              assert.equal(watching.pid, during.pid);
+              if (watching.generation?.waiting === reason) break;
+              assert.ok(Date.now() < deadline, JSON.stringify(watching.generation));
+              await sleep(250);
             }
+            const status = await installed("status", "--space", ON, "--json");
+            assert.equal(status.code, 0, status.text);
+            const report = JSON.parse(status.text.split(/\r?\n/).find(line => line.startsWith("{"))!);
+            assert(report.result.hints.includes(reason));
+            check("the generation watcher and status carry the same live reason as update", true);
+            if (!withoutRecord) assert.ok((await request("stop", { name: seat })).ok);
+            await run("answer", runId, "/checkpoint:release#0");
+            const activationDeadline = Date.now() + 45_000;
+            for (;;) {
+              const ready = await daemon().catch(() => undefined);
+              if (ready?.version === "0.151.3" && ready.pid !== during.pid && !ready.generation && !existsSync(record) && ready.managers?.some((manager: any) => manager.space === ON && manager.state === "answering")) break;
+              assert.ok(Date.now() < activationDeadline, JSON.stringify(ready));
+              await sleep(250);
+            }
+            const completed = await awaitRun(view => view.status?.state === "completed");
+            assert.equal(completed.status?.epoch, active.status?.epoch);
+            check("the service activates the release and clears the reason without another update command", true);
           } finally { await request("stop", { name: seat }).catch(() => {}); }
           return;
         }
@@ -4636,8 +5492,8 @@ require('node:module').syncBuiltinESMExports();`);
               const args = [cliEntry, "update", ...(mode === "self" ? ["--self"] : [])];
               const command = [process.execPath, ...args].map(value => `'${value.replaceAll("'", "'\\''")}'`).join(" ");
               const updating = nonterminal
-                ? spawn(process.execPath, args, { cwd: root, env: updateEnv, stdio: ["ignore", "pipe", "pipe"], timeout: 75_000 })
-                : spawn("script", ["-q", "-e", "-c", command, "/dev/null"], { cwd: root, env: updateEnv, stdio: ["pipe", "pipe", "pipe"], timeout: 75_000 });
+                ? spawn(process.execPath, args, { cwd: root, env: { ...updateEnv, ...smokeTelemetryOff }, stdio: ["ignore", "pipe", "pipe"], timeout: 75_000 })
+                : spawn("script", ["-q", "-e", "-c", command, "/dev/null"], { cwd: root, env: { ...updateEnv, ...smokeTelemetryOff }, stdio: ["pipe", "pipe", "pipe"], timeout: 75_000 });
               let text = "", declined = false;
               updating.stdout.on("data", chunk => { text += String(chunk); if (!declined && text.includes("[y/N]")) { declined = true; updating.stdin?.write("N\n"); } });
               updating.stderr.on("data", chunk => { text += String(chunk); });
@@ -4938,17 +5794,117 @@ process.exit(result.status ?? 93);
               const retry = await runUpdate("--self");
               const daemon = resultOf(await ask(paths.socket, { op: "status" }, 25_000));
               console.log("MANUAL_ADMISSION plain retry", JSON.stringify({ ...retry, daemonVersion: daemon.version }));
-              check("Plain self-update reconciles while the old daemon and raced seat stay live", retry.code === 0 && retry.text.includes("cotal-ai@0.151.3 in use and reconciled") && retry.text.includes("machine daemon activation deferred") && daemon.version === "0.151.2" && !readUpdateRecovery() && await sameRacedSeat(), retry);
+              const { legacyStopConsentHint } = await import("../daemon/update-watcher-admission.js");
+              check("Plain self-update reconciles while the old daemon and raced seat stay live", retry.code === 0 && retry.text.includes("cotal-ai@0.151.3 in use and reconciled") && retry.text.split(/\r?\n/).includes(legacyStopConsentHint) && daemon.version === "0.151.2" && !readUpdateRecovery() && await sameRacedSeat(), retry);
+              if (process.argv.includes("--replacement-manager-identity")) replaceManualManagerIdentity = () => {
+                const state = join(daemonManagerRoot(ON, home), ".cotal");
+                const identity = readdirSync(state).find(name => /^remote-manager\..+\.json$/.test(name));
+                assert.ok(identity, "old Manager saved a remote identity");
+                // The old daemon has exited. Start the new process without its predecessor's identity.
+                rmSync(join(state, identity));
+                rmSync(managerCleanupFile(home, ON));
+                refuseReplacementManager = process.argv.includes("--manual-admission-hosting-recovery");
+              };
             }
           } finally { if (raceSeat) await stop("manual_install_race"); }
-          const empty = await status();
-          check("Manual admission cleanup leaves zero real seats", empty.ok && (empty.data as any)?.agentCount === 0, empty);
+          // Stopping the raced seat releases the activation the daemon already queued behind it, and the
+          // Manager refuses ordinary control work while that activation prepares and restarts it. Read the
+          // seat count only once the activation has finished: the daemon reports no pending generation and
+          // its Manager answers. A daemon that is mid-restart does not answer, which counts as not finished.
+          const activationState = async () => {
+            try {
+              const daemonStatus = resultOf(await ask(paths.socket, { op: "status" }, 5_000));
+              const hosted = resultOf(await ask(paths.socket, { op: "manager-status", space: ON }, 5_000));
+              return { version: daemonStatus.version, generation: daemonStatus.generation ?? null, prepared: daemonStatus.update?.restartEvidence?.prepared ?? null, managerState: hosted.state ?? null, managerInstance: hosted.instanceId ?? null, managerPid: hosted.pid ?? null };
+            } catch { return { version: null, generation: "daemon did not answer", prepared: null, managerState: null, managerInstance: null, managerPid: null }; }
+          };
+          const logWait = (when: string, state: Awaited<ReturnType<typeof activationState>>) =>
+            console.log("MANUAL_ADMISSION cleanup wait", JSON.stringify({ when, generation: state.generation, prepared: state.prepared, managerState: state.managerState, sameManager: state.managerInstance === manager.instanceId }));
+          let released = await activationState();
+          logWait("after the seat stop", released);
+          if (released.generation === null) console.log("MANUAL_ADMISSION cleanup wait", JSON.stringify({ when: "first poll", note: "no pending generation was reported at the first poll; the wait ended at once" }));
+          const activationBy = Date.now() + 20_000;
+          while ((released.generation !== null || released.managerState !== "answering") && Date.now() < activationBy) {
+            await sleep(200);
+            released = await activationState();
+            logWait("poll", released);
+          }
+          // The child that makes the fixture refuse the replacement Manager on purpose ends in "refused", and the
+          // recovery step after the count restores it. Every other child ends in "answering".
+          const refusedOnPurpose = process.argv.includes("--manual-admission-hosting-recovery");
+          const endState = refusedOnPurpose ? "refused" : "answering";
+          const activationDone = released.generation === null && released.managerState === endState;
+          check("The activation the seat stop released has finished before the seat count is read", activationDone, released);
+          assert.ok(activationDone, `the activation the seat stop released had not finished after 20 s; last generation ${JSON.stringify(released.generation)}, Manager ${JSON.stringify(released.managerState)}, expected ${endState}`);
+          // The claim is about the computer: no real seat is left, on whichever Manager is current now.
+          // The same instance answers the pinned read as before. When the update replaced the Manager, the old
+          // instance must no longer answer (so no seat can sit on it) and the count is read from the new one.
+          // The old count read the pinned Manager that the update was about to retire; it only returned there
+          // because the read landed before the retirement.
+          const replaced = released.managerInstance !== null && released.managerInstance !== manager.instanceId;
+          let empty: Awaited<ReturnType<typeof status>> | undefined;
+          if (refusedOnPurpose) {
+            console.log("MANUAL_ADMISSION cleanup count", JSON.stringify({ manager: "refused on purpose", note: "the count is left to the recovery step that follows" }));
+          } else if (!replaced) {
+            console.log("MANUAL_ADMISSION cleanup count", JSON.stringify({ manager: "same instance" }));
+            empty = await status();
+          } else {
+            console.log("MANUAL_ADMISSION cleanup count", JSON.stringify({ manager: "replaced", oldInstance: manager.instanceId, newInstance: released.managerInstance }));
+            // The broker refuses a connection pinned to an instance that is no longer registered. Only that
+            // refusal, which names this instance, counts as "no longer answers". Any other throw or any
+            // reply fails the cell. The thrown error is a ConnectRefusal for the connect stage with code
+            // PERMISSION_DENIED; the broker's own "is not registered" reason is only in its auth log, so the
+            // instance in the message is what ties the refusal to this instance.
+            let oldAnswers: unknown = "no reply";
+            try { oldAnswers = await askManager(caller, ON, target.server, "managerStatus", undefined, target.auth, "owner", 10_000, pin); }
+            catch (error) {
+              const refusal = isConnectRefusal(error) && error.native?.code === "connect-refused" && String(error.message).includes(`manager instance ${manager.instanceId}`);
+              oldAnswers = refusal ? "refused at connect" : error;
+            }
+            check("The replaced Manager instance no longer answers", oldAnswers === "refused at connect", oldAnswers);
+            const next = await resolveControlTarget({ space: ON }, "control-caller-privileged", released.managerInstance!, { onRefusal: "throw", readOnly: true });
+            empty = await askManager(caller, ON, next.server, "managerStatus", undefined, next.auth, "owner", 10_000, { instanceId: released.managerInstance! });
+          }
+          if (empty) check("Manual admission cleanup leaves zero real seats", empty.ok && (empty.data as any)?.agentCount === 0, empty);
           if (racedLifecycle) {
             const activation = await runUpdate();
             const daemon = resultOf(await ask(paths.socket, { op: "status" }, 25_000));
             const evidence = { ...activation, daemonVersion: daemon.version };
             console.log("MANUAL_ADMISSION post-seat activation", JSON.stringify(evidence));
             check("Plain update after the raced seat exits activates the reconciled daemon release", activation.code === 0 && daemon.version === "0.151.3", evidence);
+            if (refuseReplacementManager) {
+              refuseReplacementManager = false;
+              const recovery = await plainCommand("setup", "--space", ON);
+              const restored = resultOf(await ask(paths.socket, { op: "manager-status", space: ON }, 30_000));
+              check("The suggested setup restores hosting after the authority returns", activation.text.includes(`cotal daemon setup --space ${ON}`) && recovery.code === 0 && restored.state === "answering", { code: recovery.code, state: restored.state });
+            } else if (process.argv.includes("--replacement-manager-identity")) {
+              const replacement = daemon.managers?.find((row: any) => row.space === ON);
+              const alreadyActivated = replaced && released.version === "0.151.3";
+              const answeringReplacement = replacement?.state === "answering" && typeof replacement.pid === "number" && replacement.pid !== manager.pid && !!replacement.instanceId && replacement.instanceId !== manager.instanceId;
+              // If the watcher already finished, the plain update can just report its version.
+              // Tie the final status to the same replacement whose pinned count we read above.
+              const verified = answeringReplacement && (alreadyActivated
+                ? replacement.pid === released.managerPid && replacement.instanceId === released.managerInstance && !daemon.generation && empty?.ok === true && (empty.data as any)?.agentCount === 0
+                : activation.text.includes(`instance ${replacement.instanceId} answered; 0 seat(s)`));
+              check("Plain update checks the answering replacement under its own instance", verified, { alreadyActivated, beforeUpdate: released, previous: manager.instanceId, replacement: replacement?.instanceId, state: replacement?.state, code: activation.code, output: activation.text });
+            }
+            if (!process.argv.includes("--replacement-manager-identity")) {
+              const foreign = join(root, "foreign-install");
+              mkdirSync(foreign, { mode: 0o700 });
+              writeFileSync(join(foreign, "package.json"), '{"bin":{"cotal":"./cotal.js"}}');
+              const entry = join(foreign, "cotal.js");
+              writeFileSync(entry, 'console.log("ready"); setInterval(() => {}, 1000);');
+              const peer = spawn(process.execPath, [entry, "__machine-manager", "--space", ON, "--session-directory", join(foreign, "missing-home")], { cwd: foreign, stdio: ["ignore", "pipe", "inherit"] });
+              try {
+                await new Promise<void>((ready, reject) => {
+                  peer.stdout.once("data", () => ready());
+                  peer.once("error", reject);
+                  peer.once("exit", code => reject(new Error(`foreign Manager fixture exited ${code}`)));
+                });
+                const reconciled = await runUpdate();
+                check("Plain update ignores a foreign Manager with a missing session directory", reconciled.code === 0 && !reconciled.text.includes("cannot resolve machine Manager session directory"), { code: reconciled.code });
+              } finally { await killAndAwaitExit(peer, "SIGTERM"); }
+            }
           }
           return;
         }
@@ -5703,6 +6659,947 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
           check("U3 setup restarts recorded old-generation daemon and restores readiness", setupNew.code === 0 && after.doc.result?.version === "0.151.3" && setupNew.doc.result?.manager?.state === "answering", { setupNew, after });
           return;
         }
+        if (retainHostedRepro || occupiedBridgeRepro) {
+          const name = "retained_upgrade_seat";
+          const renewalStage = retainedRenewal ? join(globalPrefix, "lib/node_modules", ".renewal-fixture-staged") : undefined;
+          if (renewalStage) cpSync(join(upgradeFixture!, "hoisted-fix2-0.151.3"), renewalStage, { recursive: true, verbatimSymlinks: true });
+          const pin = { instanceId: manager.instanceId };
+          const resolveTarget = () => resolveControlTarget({ space: ON }, "control-caller-privileged", manager.instanceId, { onRefusal: "throw", readOnly: true });
+          const target = await resolveTarget();
+           const renewProbeAuth = realManagerUnits;
+          const control = { versionSkew: (text: string) => text, roster: async () => [] };
+          const call = async (op: "start" | "stop" | "ps" | "managerStatus", args?: Record<string, unknown>) => {
+            const { server, auth } = renewProbeAuth ? await resolveTarget() : target;
+            return askManager(control, ON, server, op, args, auth, "owner", 40_000, pin);
+          };
+          const provisioner = new CotalEndpoint({ space: ON, servers: target.server, creds: await mintCreds(ctx[0]!.auth, newIdentity(), "provisioner"),
+            channels: [], consume: false, registerPresence: false, watchPresence: false, watchChannels: false,
+            card: { name: "retained-upgrade-provisioner", kind: "endpoint" } });
+          try {
+            await provisioner.start();
+            await provisionAgentDurables(provisioner, { owner: fixture.owner, actor: "cli", lifecycleUid: cliLifecycle });
+          } finally { await provisioner.stop(); }
+          const fetchBearer = async () => {
+            const token = await fetch(`${idpUrl}/token`, { headers: { authorization: `Bearer ${SESSION}` } });
+            assert.ok(token.ok);
+            const { token: idpToken } = await token.json() as { token: string };
+            const exchange = await fetch(`${catalogTarget}/exchange`, {
+              method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ idpToken, actor: "cli" }),
+            });
+            assert.ok(exchange.ok, `fixture messaging exchange returned ${exchange.status}`);
+            return (await exchange.json() as { token: string }).token;
+          };
+          // Keep the probe usable without changing the Manager or seat being observed.
+          const bearer = renewProbeAuth ? fetchBearer : await fetchBearer();
+          const caller = new CotalEndpoint({ space: ON, servers: target.server, sentinelCreds: fixture.sentinelCreds, bearer,
+            lifecycleUid: cliLifecycle, channels: [], registerPresence: false, watchPresence: false, watchChannels: false,
+            card: { name: "retained-upgrade-probe", kind: "endpoint", owner: fixture.owner, actor: "cli" } });
+          caller.on("error", () => {});
+          const leaseReader = retainHostedRepro ? new CotalEndpoint({ space: ON, servers: target.server,
+            creds: await mintCreds(ctx[0]!.auth, newIdentity(), "deployer", { lifecycleUid: mintLifecycleUid() }), channels: [], consume: false,
+            registerPresence: false, watchPresence: false, watchChannels: false, card: { name: "retained-lease-reader", kind: "endpoint" } }) : undefined;
+          leaseReader?.on("error", () => {});
+          const seat = async () => {
+            const reply = await call("ps");
+            assert.equal(reply.ok, true, reply.error);
+            const rows = reply.data as { name: string; id: string; pid: number; lifecycleUid: string }[];
+            assert.deepEqual(rows.map(row => row.name), [name]);
+            const { id, pid, lifecycleUid } = rows[0]!;
+            assert.ok(id && Number.isInteger(pid) && pid > 0 && lifecycleUid);
+            return { id, pid, lifecycleUid };
+          };
+          const desktop = async (request: Frame = { op: "service-status", space: ON }) => {
+            const bridge = spawn(cliNode, [cliEntry, "daemon", "desktop"], { cwd: root, env, stdio: ["pipe", "pipe", "pipe"], timeout: 15_000 });
+            let out = "", err = "";
+            bridge.stdout.on("data", bytes => { out += String(bytes); });
+            bridge.stderr.on("data", bytes => { err += String(bytes); });
+            bridge.stdin.end(`${JSON.stringify(request)}\n`);
+            const code = await new Promise<number | null>((resolve, reject) => { bridge.once("error", reject); bridge.once("close", resolve); });
+            assert.equal(code, 0, err);
+            return out.trim().split("\n").map(line => JSON.parse(line) as Frame);
+          };
+          let watcher: Awaited<ReturnType<typeof watchUpdateConnections>> | undefined;
+          let desktopWatch: ReturnType<typeof watchDesktopUpdate> | undefined;
+          let heldRequests: Awaited<ReturnType<typeof holdUpdateRequests>> | undefined;
+          let releaseRequests: (() => void) | undefined;
+          let renewalGate: ReturnType<typeof updateRequestGate> | undefined;
+          let renewalReleased = false;
+          const renewalCallFailures = { machineStatus: 0, describe: 0 };
+          let finishRenewal: (() => Promise<void>) | undefined;
+          const bindingSwitch = updateRequestGate();
+          let machineProbe: Awaited<ReturnType<typeof openMachineProbe>> | undefined;
+          const endObservation = new AbortController();
+          let observations: ReturnType<typeof observeAcrossActivation>[] = [];
+          try {
+            await caller.start();
+            await leaseReader?.start();
+            const launched = await call("start", { name, agent: "daemon-smoke", events: false, persona: { prompt: "Owned occupied upgrade probe.", subscribe: [], allowSubscribe: [], allowPublish: [], capabilities: [] } });
+            assert.equal(launched.ok, true, launched.error);
+            const before = resultOf(await ask(paths.socket, { op: "status" }));
+            assert.equal(before.version, "0.151.2");
+             const previous = await seat();
+             if (overlapB) {
+               const { checkServiceUpdateOverlap } = await import("./update-service-overlap.js");
+               await checkServiceUpdateOverlap({ arm: "B", cliNode, cliEntry, root, env, globalPrefix,
+                 unit: fixtureDaemonUnit, nativeEnv: realNativeEnv, registryUrl: npmRegistryUrl, stopService: stopRealDaemon, check, async endAgent() {
+                   const inventory = await call("ps");
+                   assert.ok(inventory.ok && Array.isArray(inventory.data), inventory.error);
+                   const current = (inventory.data as { name: string; id: string; lifecycleUid: string }[]).find(row => row.name === name);
+                   if (!current) return false;
+                   assert.equal(current.id, previous.id);
+                   assert.equal(current.lifecycleUid, previous.lifecycleUid);
+                   const stopped = await call("stop", { name });
+                   assert.ok(stopped.ok, stopped.error);
+                   return true;
+                 } });
+               return;
+             }
+            if (retainedServiceConnection) {
+              const { decided } = await approve(host, ON, fixture.owner);
+              assert.equal(decided.state, "approved");
+              const connected = await cli("service-connect", "--space", ON);
+              assert.equal(connected.doc.result?.state, "connected", JSON.stringify(connected.doc));
+              const { instanceId, endpoint } = identityOf(ON)!;
+              const authority = await instanceAuthority(ON);
+              assert.ok(authority?.state === "status" && authority.status.state === "ready");
+              const witness = authority.status.witness;
+              const grant = await host({ v: 1, kind: "service-endpoint-host", operation: "caller-grant", requestId: rid(), granter: { kind: "owner", owner: fixture.owner },
+                input: { grantee: { owner: fixture.owner, actor: "probe", lifecycleUid: fixture.callerUid },
+                  service: { endpoint, instanceId, approvalDigest: witness.approvalDigest },
+                  capabilities: [{ endpoint, command: "machine-status", instanceId, instanceOnly: true }], expectedPolicyRevision: 0 } });
+              assert.equal(grant.state, "granted");
+              const probe = machineProbe = await openMachineProbe({ instanceId, epoch: witness.processEpoch }, undefined, true);
+              const checkMachine = async () => {
+                const reply = await probe.call();
+                assert.ok(reply.reply.ok, "machine-status did not answer");
+                assert.equal(reply.reply.data, null);
+                assert.equal(reply.responder.instanceId, instanceId);
+                assert.equal(reply.responder.epoch, witness.processEpoch);
+              };
+              await checkMachine();
+              await probe.describe();
+               const bindings = () => readMachineBindings(monitorPort!, ON, instanceId);
+               const initialBindings = await bindings();
+                if (retainedRenewal) {
+                  renewalGate = updateRequestGate();
+                  connectGates.set(ON, async operation => { if (operation === "renew" && !renewalReleased) await renewalGate!.wait(); });
+                }
+               if (retainedRenewal) {
+                 finishRenewal = async () => {
+                   assert.deepEqual(await bindings(), initialBindings, "the worker switch changed the binding before credential renewal completed");
+                   renewalReleased = true;
+                   renewalGate!.release();
+                   const deadline = Date.now() + 15_000;
+                   while (Date.now() < deadline) {
+                      const current = await bindings().catch(() => undefined);
+                      if (current?.length === initialBindings.length && current.every(row => !initialBindings.some(old => old.cid === row.cid))) {
+                       console.log("RH overlapped credential renewal", JSON.stringify({ before: [...new Set(initialBindings.map(row => row.cid))], after: [...new Set(current.map(row => row.cid))] }));
+                       return;
+                     }
+                     await sleep(100);
+                   }
+                   assert.fail("the held credential renewal did not complete after the worker switch");
+                 };
+               }
+              watcher = await watchUpdateConnections(paths);
+              await watcher.checkA();
+              desktopWatch = watchDesktopUpdate(cliNode, cliEntry, root, env);
+              await desktopWatch.check("0.151.2", 10000);
+                let lastBindings = initialBindings;
+                let lastBindingVersion = "0.151.2";
+                const duringRenewal = (kind: keyof typeof renewalCallFailures, call: () => Promise<void>) => async () => {
+                  const rotating = renewalReleased;
+                  try { await call(); }
+                  catch (error) { if (!rotating && !renewalReleased) throw error; renewalCallFailures[kind]++; }
+                };
+                observations = [
+                  observeAcrossActivation(endObservation.signal, duringRenewal("machineStatus", checkMachine)),
+                 observeAcrossActivation(endObservation.signal, async () => {
+                  const status = await probeVerifiedClient(paths);
+                  const initialAccount = before.account?.machineId;
+                  if (initialAccount) assert.equal(status.account?.machineId, initialAccount, "account identity disappeared during activation");
+                  const hosted = status.managers?.find(row => row.space === ON);
+                  assert.ok(hosted, "the daemon stopped reporting the retained Manager");
+                  assert.equal(hosted.instanceId, manager.instanceId);
+                  assert.equal(hosted.pid, manager.pid);
+                 }),
+                 observeAcrossActivation(endObservation.signal, async () => {
+                   const rows = await bindings().catch(error => { if (!renewalReleased) throw error; });
+                   if (!rows) return;
+                   const status = await probeVerifiedClient(paths);
+                   const same = lastBindings.every(row => rows.some(current => current.cid === row.cid && current.subject === row.subject && current.qgroup === row.qgroup));
+                   if (lastBindingVersion !== status.version) {
+                     assert.ok(same, "machine service changed broker connection or queue membership at the worker switch");
+                     void bindingSwitch.wait();
+                     console.log("RH worker switch broker CIDs", JSON.stringify({ before: [...new Set(lastBindings.map(row => row.cid))], after: [...new Set(rows.map(row => row.cid))], at: Date.now() }));
+                   } else if (!same && !retainedRenewal && !retainedWorkerDeath) {
+                     console.log("RH natural broker CID change", JSON.stringify({ before: [...new Set(lastBindings.map(row => row.cid))], after: [...new Set(rows.map(row => row.cid))], at: Date.now() }));
+                   }
+                   if (!same && !renewalReleased && (retainedRenewal || retainedWorkerDeath)) assert.fail("machine binding was replaced during the continuity observation");
+                   lastBindings = rows.filter(row => rows.filter(other => other.cid === row.cid).length === initialBindings.length);
+                   lastBindingVersion = status.version;
+                 }),
+                 observeAcrossActivation(endObservation.signal, duringRenewal("describe", () => probe.pinnedDescribe())),
+              ];
+            }
+            const birth = processBirth(previous.pid), managerBirth = processBirth(manager.pid);
+            assert.ok(birth && managerBirth);
+            if (realManagerUnits) {
+              const cgroup = (pid: number) => readFileSync(`/proc/${pid}/cgroup`, "utf8");
+              assert.notEqual(cgroup(manager.pid), cgroup(before.pid));
+              assert.match(cgroup(manager.pid), /cotal-manager-[a-f0-9-]+\.service/);
+              assert.equal(cgroup(previous.pid), cgroup(manager.pid));
+            }
+            const lease = async () => {
+              const row = await leaseReader!.readOwnManagerLease(manager.instanceId);
+              assert.ok(row, "the original Manager must hold its mesh lease");
+              const { holder, instanceId, pid, root } = row.info;
+              return { holder, instanceId, pid, root };
+            };
+             const leaseBefore = leaseReader ? await lease() : undefined;
+             const workerBefore = realManagerUnits ? (await fixtureWorkers())[0] : undefined;
+             if (realManagerUnits) assert.ok(workerBefore, "A must run in a separate systemd worker unit");
+             const readyAfter = async (version: string, previousPid: number, changingWorker = false) => {
+              let observed: Record<string, any> = {};
+              const deadline = Date.now() + 40_000;
+              do {
+                const status = await ask(paths.socket, { op: "status" }, 1000).catch(() => undefined);
+                if (status?.ok) observed = resultOf(status);
+                if (occupiedBridgeRepro && /1 seat\(s\)|running agents to finish/.test(observed.generation?.waiting ?? "")) break;
+                 if (observed.version === version && (changingWorker || observed.pid !== previousPid) && observed.managers?.some((row: any) => row.space === ON && row.state === "answering")) break;
+                await sleep(250);
+              } while (Date.now() < deadline);
+              return observed;
+            };
+             if (retainHostedRepro) assert.equal(await retainedSeatReply(caller, previous.id, "retain-hosted:before"), `${previous.pid}:retain-hosted:before`);
+             if (retainedWorkerDeath) {
+               assert.ok(workerBefore && watcher);
+               const token = updateRequestGate();
+               const checkRequest = updateRequestGate();
+               releaseRequests = () => { token.release(); checkRequest.release(); };
+               deviceTokenGate = token.wait;
+               authorityGates.set(DENY, checkRequest.wait);
+               heldRequests = await holdUpdateRequests(paths, idpUrl, DENY);
+               await heldRequests.prompt();
+               await Promise.race([checkRequest.entered, sleep(5000).then(() => { throw new Error("fixture did not hold the in-flight connect-check"); })]);
+               await promisify(execFile)("/usr/bin/systemctl", ["--user", "kill", "--kill-who=main", "--signal=SIGKILL", workerBefore.unit], { env: realNativeEnv });
+               await heldRequests.interrupted();
+               const deadline = Date.now() + 30_000;
+               let workerAfter: Awaited<ReturnType<typeof fixtureWorkers>>[number] | undefined;
+               while (Date.now() < deadline) {
+                 workerAfter = (await fixtureWorkers()).find(row => row.unit === workerBefore.unit && row.pid !== workerBefore.pid);
+                 if (workerAfter) {
+                   const reply = await probeVerifiedClient(paths);
+                   if (!reply.generation && reply.managers?.some(row => row.pid === manager.pid && row.state === "answering")) break;
+                 }
+                 await sleep(100);
+               }
+               assert.ok(workerAfter && Date.now() < deadline, "systemd did not return an answering worker");
+               watcher.checkWorkerRestart();
+               await desktopWatch!.check("0.151.2", 1000);
+               endObservation.abort();
+               const reports = await Promise.all(observations);
+               for (const { failures } of reports) assert.deepEqual(failures, []);
+               console.log("RH worker restart", JSON.stringify({ before: workerBefore, after: workerAfter, reports }));
+               check("RH systemd restarted the worker without interrupting watches or machine bindings", true);
+               return;
+             }
+            if (retainedReadOnlyInstall) {
+              check("RH a read-only global installation hosts an answering Manager and live seat", true);
+              return;
+            }
+            if (retainedOfflineLogout) {
+              recordingRestart = false;
+              await killAndAwaitExit(child, "SIGKILL");
+              if (!damagedLogoutOnMain) {
+                const refused = (await desktop({ op: "logout", idp: idpUrl })).at(-1);
+                assert.equal(errorOf(refused!).code, "AGENTS_RUNNING", JSON.stringify(refused));
+                assert.equal(processBirth(previous.pid), birth);
+              }
+              if (retainedDamagedLocalLogout) {
+                const accountFile = join(daemonDir, "account-spaces.json");
+                const originalAccountState = existsSync(accountFile) ? readFileSync(accountFile) : undefined;
+                const broker = await connectNats({ servers, ...standaloneConnectOpts({ creds: await mintCreds(ctx[0]!.auth, newIdentity(), "provisioner"), tls: false }) });
+                const readRegistration = async () => readSvcRecordLeader(await jetstreamManager(broker), ON, `svc.manager.${manager.instanceId}.spec`);
+                const restore = () => {
+                  // The suite brings its own daemon back after this cell.
+                  if (originalAccountState) writeFileSync(accountFile, originalAccountState, { mode: 0o600 });
+                  else rmSync(accountFile, { force: true });
+                };
+                const exited = (pid: number, started: string) => processBirth(pid) !== started || /\) [ZX] /.test(readFileSync(`/proc/${pid}/stat`, "utf8"));
+                try {
+                  if (damagedLogoutOnMain) {
+                    const deadline = Date.now() + 10_000;
+                    while (!exited(manager.pid, managerBirth) && Date.now() < deadline) await sleep(100);
+                  }
+                  const registration = await readRegistration();
+                  const lifecycle = await openLifecycleRegistry(broker, ON);
+                  const seatHead = await readLifecycleHeadForOperation(lifecycle, fixture.owner, name);
+                  if (!damagedLogoutOnMain) assert.ok(registration && "revision" in registration, "broker must record the Manager before logout");
+                  const intent = join(daemonDir, spaceSegment(ON), "manager-host.json");
+                  if (damagedLogoutCase === "forged" || damagedLogoutCase === "stale") {
+                    if (damagedLogoutCase === "stale") {
+                      const current = recordedManagerInvocation(home, ON, paths);
+                      assert.ok(current);
+                      writeManagerWithdrawal(home, ON, { ...current, invocation: "f".repeat(32), binding: { ...current.binding, revision: current.binding.revision + 1 } }, true);
+                    } else writeFileSync(`${intent}.withdrawn`, JSON.stringify({ v: 1, space: ON, local: true }), { mode: 0o600 });
+                    child = await startDaemon();
+                    const deadline = Date.now() + 15_000;
+                    let attached = false;
+                    while (Date.now() < deadline && !exited(manager.pid, managerBirth)) {
+                      const status = resultOf(await ask(paths.socket, { op: "status" }));
+                      if (status.managers?.some((row: any) => row.pid === manager.pid && row.state === "answering")) { attached = true; break; }
+                      await sleep(100);
+                    }
+                    assert.ok(attached, "an unbound withdrawal must not stop an answering Manager");
+                    assert.equal(processBirth(previous.pid), birth);
+                    check("RH ignores a fabricated withdrawal", true);
+                    return;
+                  }
+                  if (damagedLogoutCase === "before-stop") {
+                    writeFileSync(accountFile, "{", { mode: 0o600 });
+                    await assert.rejects(desktop({ op: "logout", idp: idpUrl, localOnly: true }));
+                    assert.ok(existsSync(`${intent}.withdrawn`));
+                    assert.equal(processBirth(previous.pid), birth, "the cut must precede unit stop");
+                    const restarting = startDaemon().then(next => { child = next; }, () => {});
+                    const deadline = Date.now() + 20_000;
+                    while (!exited(manager.pid, managerBirth) && Date.now() < deadline) await sleep(100);
+                    await restarting;
+                    assert.ok(exited(manager.pid, managerBirth) && exited(previous.pid, birth), "startup must stop the withdrawn unit even while account state is damaged");
+                    assert.deepEqual(await readRegistration(), registration);
+                    assert.deepEqual((await readLifecycleHeadForOperation(lifecycle, fixture.owner, name))?.mapping, seatHead?.mapping);
+                    check("RH resumes local withdrawal before parsing account state", true);
+                    return;
+                  }
+                  if (damagedLogoutCase === "restored") {
+                    const owner = createHash("sha256").update(`${idpOrigin}\0machine-owner`).digest("hex");
+                    const backup = JSON.stringify({ v: 1, spaces: { [ON]: { owner, id: ON, revision: accountBindingRevision } } });
+                    writeFileSync(accountFile, "{", { mode: 0o600 });
+                    if (!damagedLogoutOnMain) await assert.rejects(desktop({ op: "logout", idp: idpUrl, localOnly: true }));
+                    assert.ok(exited(manager.pid, managerBirth), "the original Manager must exit before account state is restored");
+                    assert.ok(loadIdpSession(home, idpUrl), "the interrupted sign-out must still have a login");
+                    writeFileSync(accountFile, backup, { mode: 0o600 });
+                    const intent = join(daemonDir, spaceSegment(ON), "manager-host.json");
+                    const pollsBefore = accountPolls;
+                    const startsBefore = catalogManagerStarts;
+                    const registrationsBefore = exchangeReads.length;
+                    accountDesired = true;
+                    child = await startDaemon();
+                    const deadline = Date.now() + 45_000;
+                    while (accountPolls < pollsBefore + 7 && Date.now() < deadline) await sleep(100);
+                    assert.ok(accountPolls >= pollsBefore + 7, "the restored binding must be polled repeatedly");
+                    const status = resultOf(await ask(paths.socket, { op: "status" }));
+                    const withdrew = status.account?.spaces?.find((row: { space: string }) => row.space === ON)?.observed;
+                    const custody = JSON.parse(readFileSync(accountFile, "utf8")).spaces[ON];
+                    const attempts = catalogManagerStarts - startsBefore;
+                    const managerMints = exchangeReads.slice(registrationsBefore).filter(row => row.managerInstanceId === manager.instanceId).length;
+                    console.log("RH restored state", JSON.stringify({ intent: existsSync(intent), custody, attempts, managerMints, polls: accountPolls - pollsBefore }));
+                    if (!damagedLogoutOnMain) {
+                      assert.equal(withdrew, "removed on this computer", "the restored binding must remain explicitly withdrawn");
+                      assert.equal(existsSync(intent), false, "restoring account state cannot rehost a locally withdrawn Manager");
+                      assert.equal(attempts, 0, "restoring account state cannot request fresh Manager authority for a withdrawn space");
+                      assert.equal(managerMints, 0, "restoring account state cannot mint credentials for a withdrawn Manager");
+                    }
+                    check("RH restored account state was reconciled after interrupted local-only sign-out", true);
+                    return;
+                  }
+                  if (damagedLogoutCase === "empty-binding") {
+                    await call("stop", { name });
+                    const spare = `${ON}-unhosted`;
+                    const owner = createHash("sha256").update(`${idpOrigin}\0machine-owner`).digest("hex");
+                    writeFileSync(accountFile, JSON.stringify({ v: 1, spaces: { [spare]: { owner, id: spare, revision: 1 } } }), { mode: 0o600 });
+                    const retry = spawn(cliNode, [cliEntry, "logout", "--idp", idpUrl, "--local", "--stop-agents", "--json"], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
+                    let output = "";
+                    retry.stdout.on("data", bytes => { output += String(bytes); });
+                    retry.stderr.on("data", bytes => { output += String(bytes); });
+                    const code = await new Promise<number | null>((resolve, reject) => { retry.once("error", reject); retry.once("close", resolve); });
+                    assert.equal(code, 0, output);
+                    check("RH local sign-out handles a binding with no Manager directory", true);
+                    return;
+                  }
+                  if (damagedLogoutCase === "missing-mesh") removeMesh(ON);
+                  writeFileSync(accountFile, damagedLogoutCase === "schema" || damagedLogoutCase === "missing-mesh" ? '{"v":1,"spaces":[]}' : "{", { mode: 0o600 });
+                  const signedOut = (await desktop({ op: "logout", idp: idpUrl, localOnly: true })).at(-1);
+                  const after = await readRegistration();
+                  const seatHeadAfter = await readLifecycleHeadForOperation(lifecycle, fixture.owner, name);
+                  if (damagedLogoutOnMain) {
+                    console.log("RH main local-only", JSON.stringify({ signedOut, registrationBefore: registration, registrationAfter: after, managerExited: exited(manager.pid, managerBirth), seatExited: exited(previous.pid, birth), loginKept: Boolean(loadIdpSession(home, idpUrl)) }));
+                    return;
+                  }
+                  assert.equal(signedOut?.ok, true, JSON.stringify(signedOut));
+                  assert.equal(resultOf(signedOut!).localLoginCleared, true, JSON.stringify(signedOut));
+                  assert.equal(resultOf(signedOut!).serverRevoked, false);
+                  assert.ok(resultOf(signedOut!).disconnectedSpaces?.includes(ON));
+                  assert.equal(loadIdpSession(home, idpUrl), undefined);
+                  assert.ok(exited(manager.pid, managerBirth));
+                  assert.ok(exited(previous.pid, birth), "offline local-only sign-out must stop the live seat");
+                  assert.deepEqual(after, registration, "local-only sign-out must leave the Manager's broker registration untouched");
+                  assert.deepEqual(seatHeadAfter?.mapping, seatHead?.mapping, "local-only sign-out must leave the seat's broker lifecycle untouched");
+                  check("RH offline local-only sign-out retires the retained Manager despite damaged account state", true);
+                } finally { accountDesired = false; restore(); await broker.close(); }
+                return;
+              }
+              if (retainedInterruptedLogout) {
+                if (retainedDesiredLogout) {
+                  const owner = createHash("sha256").update(`${idpOrigin}\0machine-owner`).digest("hex");
+                  writeFileSync(join(daemonDir, "account-spaces.json"), JSON.stringify({ v: 1, spaces: { [ON]: { owner, id: ON, revision: accountBindingRevision } } }), { mode: 0o600 });
+                }
+                await assert.rejects(desktop({ op: "logout", idp: idpUrl, stopAgents: true }));
+                const intent = join(home, "daemon", spaceSegment(ON), "manager-host.json");
+                assert.ok(existsSync(`${intent}.withdrawn`), "interrupted offline sign-out must leave a durable withdrawal before stopping the unit");
+                if (retainedLocalLogoutRetry) {
+                  const before = deregisterRequests;
+                  const retry = spawn(cliNode, [cliEntry, "logout", "--idp", idpUrl, "--local", "--stop-agents", "--json"], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
+                  let output = "";
+                  retry.stdout.on("data", bytes => { output += String(bytes); });
+                  retry.stderr.on("data", bytes => { output += String(bytes); });
+                  const code = await new Promise<number | null>((resolve, reject) => { retry.once("error", reject); retry.once("close", resolve); });
+                  assert.equal(code, 0, output);
+                  assert.equal(deregisterRequests, before, "an explicit local retry must not deregister the retained Manager remotely");
+                  check("RH offline local retry narrows the pending withdrawal", true);
+                  return;
+                }
+                const pollsBefore = accountPolls;
+                if (retainedDesiredLogout) accountDesired = true;
+                child = await startDaemon();
+                const deadline = Date.now() + (retainedDesiredLogout ? 45_000 : 15_000);
+                while (existsSync(`${intent}.withdrawn`) && Date.now() < deadline) await sleep(100);
+                if (retainedDesiredLogout) {
+                  while (accountPolls < pollsBefore + 3 && !existsSync(intent) && Date.now() < deadline) await sleep(100);
+                  assert.ok(existsSync(intent) || accountPolls >= pollsBefore + 3, "the restarted daemon must reconcile the still-desired account binding across multiple polls");
+                  const custody = JSON.parse(readFileSync(join(daemonDir, "account-spaces.json"), "utf8")).spaces[ON];
+                  assert.equal(custody.removedAt, accountBindingRevision, "the completed withdrawal must fence rehosting at the current desired binding revision");
+                }
+                assert.equal(existsSync(intent), false, "startup must finish the withdrawal without relaunching the Manager");
+                check("RH interrupted offline sign-out leaves no Manager to relaunch", true);
+                return;
+              }
+              const stopped = (await desktop({ op: "logout", idp: idpUrl, stopAgents: true })).at(-1);
+              assert.equal(stopped?.ok, true, JSON.stringify(stopped));
+              assert.ok(processBirth(manager.pid) !== managerBirth || /\) [ZX] /.test(readFileSync(`/proc/${manager.pid}/stat`, "utf8")));
+              check("RH offline sign-out requires consent and retires only the selected account's retained Manager", true);
+              return;
+            }
+            if (retainedOfflineStop) {
+              recordingRestart = false;
+              await killAndAwaitExit(child, "SIGKILL");
+              const terminal = await cli("stop");
+              assert.notEqual(terminal.code, 0, "offline terminal Stop requires consent");
+              assert.match(`${terminal.err}\n${JSON.stringify(terminal.doc.error)}`, new RegExp(name), "offline terminal Stop must name the live seat");
+              const reply = (await desktop({ op: "stop" })).at(-1);
+              assert.equal(resultOf(reply!).state, "needs-confirm", `Stop must name the live agents even while the daemon is down: ${JSON.stringify(reply)}`);
+              assert.ok(resultOf(reply!).agents.some((label: string) => label.startsWith(name)));
+              const stopped = (await desktop({ op: "stop", confirm: true, agents: resultOf(reply!).lines.map((line: { id: string }) => line.id) })).at(-1);
+              assert.equal(resultOf(stopped!).state, "stopped", JSON.stringify(stopped));
+              assert.ok(processBirth(manager.pid) !== managerBirth || /\) [ZX] /.test(readFileSync(`/proc/${manager.pid}/stat`, "utf8")));
+              check("RH offline Stop lists and retires the independent Manager and seat", true);
+              return;
+            }
+
+            // Only install B. The recorded supervisor relaunches the daemon if its watcher exits.
+            if (retainedRequests) {
+              const token = updateRequestGate();
+              const check = updateRequestGate();
+              releaseRequests = () => { token.release(); check.release(); };
+              deviceTokenGate = token.wait;
+              authorityGates.set(DENY, check.wait);
+              heldRequests = await holdUpdateRequests(paths, idpUrl, DENY);
+              await heldRequests.prompt();
+              await Promise.race([Promise.all([token.entered, check.entered]), sleep(5000).then(() => { throw new Error("fixture did not hold both local operations"); })]);
+            }
+            if (retainedNativeIdentity) writeFileSync(join(root, "unit-identity-withheld"), "unknown");
+             if (retainedForeignUpdater) {
+               assert.ok(realManagerUnits && retainedAutoUpdate && workerBefore);
+               const scope = `cotal-smoke-outside-worker-${process.pid}.scope`;
+               const { stdout, stderr } = await promisify(execFile)("/usr/bin/systemd-run", ["--user", "--scope", "--quiet", `--unit=${scope}`,
+                 "/usr/bin/env", `XDG_RUNTIME_DIR=${env.XDG_RUNTIME_DIR}`, "COTAL_AUTO_UPDATE=1", cliNode, cliEntry, "update", "--self"],
+               { cwd: root, env: { ...env, XDG_RUNTIME_DIR: realUserRuntime, DBUS_SESSION_BUS_ADDRESS: realUserBus }, timeout: 240_000 }).then(
+                 result => assert.fail(`an updater outside the worker was accepted: ${result.stdout}`),
+                 (error: Error & { code?: number | string; stdout: string; stderr: string }) => {
+                   assert.equal(error.code, 1, `${error.stdout}\n${error.stderr}`);
+                   return error;
+                 });
+               const output = `${stdout}\n${stderr}`;
+               const refusal = output.split("\n").find(line => line.includes("updater pair is neither in its owned service nor its authenticated transaction scope"));
+               assert.ok(refusal?.includes("reconciliation was not started"), output);
+               assert.doesNotMatch(output, /connectors reconciled|connector integrations refreshed/);
+               const current = await probeVerifiedClient(paths);
+               assert.equal(current.version, before.version);
+               assert.equal(current.pid, before.pid);
+               assert.deepEqual((await fixtureWorkers()).find(row => row.unit === workerBefore.unit), workerBefore);
+               console.log("RH foreign updater refusal", refusal);
+               check("RH a same-user updater outside the worker unit cannot reconcile", true);
+               return;
+             }
+             if (retainedAutoUpdate) {
+              writeFileSync(join(home, "update-settings.json"), JSON.stringify({ v: 1, auto: true, notify: true }));
+              const deadline = Date.now() + 40_000;
+              for (;;) {
+                const attempt = JSON.parse(readFileSync(join(home, "update-attempt.json"), "utf8"));
+                assert.doesNotMatch(attempt.result, /waiting for idle Managers/, "scheduled updates must not wait for occupied independent Managers");
+                if (attempt.result === "updated to 0.151.3" || (attempt.result === "updating to 0.151.3" && !realManagerUnits)) {
+                  console.log(`RH automatic scheduler persisted result: ${attempt.result}`);
+                  break;
+                }
+                 if (realManagerUnits && Date.now() >= deadline + 240_000) {
+                   const updateLog = join(home, "update-attempt.log");
+                   if (existsSync(updateLog)) console.log("RH automatic updater log", readFileSync(updateLog, "utf8"));
+                   assert.fail(`automatic update did not advance: ${attempt.result}`);
+                 }
+                 assert.ok(realManagerUnits || Date.now() < deadline, `automatic update did not advance: ${attempt.result}`);
+                await sleep(250);
+              }
+              if (!realManagerUnits) {
+                check("RH automatic scheduler admits a host with a live seat", true);
+                return;
+              }
+              if (retainedSlowUpdate) {
+                console.log("RH holding the scheduled update probe past five minutes before checking the retained seat");
+                await sleep(310_000);
+              }
+            } else if (retainedSelfUpdate) {
+              const gate = join(root, "updater-before-completion");
+              const preload = join(root, "updater-before-completion.cjs");
+              if (retainedInterruptedUpdate) writeFileSync(preload, `const fs = require('node:fs');
+const write = process.stdout.write;
+if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...rest) {
+  if (String(chunk).includes('Removing completed update recovery snapshot')) {
+    fs.writeFileSync(${JSON.stringify(gate)}, 'ready');
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 120000);
+  }
+  return write.call(this, chunk, ...rest);
+};`);
+              const updater = spawn(cliNode, [cliEntry, "update", "--self", ...(occupiedBridgeRepro || process.argv.includes("--retained-stop-consent") ? ["--stop-agents"] : [])], { cwd: root, env: { ...env, ...(retainedInterruptedUpdate ? { NODE_OPTIONS: `--require=${preload}` } : {}), npm_config_prefix: globalPrefix, ...smokeTelemetryOff }, stdio: ["ignore", "pipe", "pipe"], timeout: 240_000 });
+              let output = "";
+              updater.stdout.on("data", bytes => { output += String(bytes); });
+              updater.stderr.on("data", bytes => { output += String(bytes); });
+              if (retainedInterruptedUpdate) {
+                try {
+                  const deadline = Date.now() + 180_000;
+                  while (!existsSync(gate) && updater.exitCode === null && Date.now() < deadline) await sleep(100);
+                  assert.ok(existsSync(gate), output);
+                  const published = await readyAfter("0.151.3", before.pid);
+                  assert.equal(published.version, "0.151.3");
+                  assert.equal(readUpdateRecovery()?.phase, "verified-ready");
+                  await killAndAwaitExit(updater, "SIGKILL");
+                  const restored = await readyAfter("0.151.2", published.pid);
+                  assert.equal(restored.version, "0.151.2", "the daemon must finish rollback without waiting on its own reconcile child");
+                  assert.equal(processBirth(manager.pid), managerBirth);
+                  assert.deepEqual(await seat(), previous);
+                  assert.deepEqual(await lease(), leaseBefore);
+                  check("RH interrupted update restores A with the same Manager, seat and mesh lease", true);
+                } finally { if (updater.exitCode === null && updater.signalCode === null) await killAndAwaitExit(updater, "SIGKILL"); }
+                return;
+              }
+              const code = await new Promise<number | null>((resolve, reject) => { updater.once("error", reject); updater.once("close", resolve); });
+               console.log("RH self-update", JSON.stringify({ code, output }));
+               assert.doesNotMatch(output, new RegExp(`Managers outside the machine daemon were not all read[^\\n]*Manager pid ${manager.pid}(?:\\D|$)`));
+               assert.doesNotMatch(output, new RegExp(`kill -TERM ${manager.pid}(?:\\D|$)`));
+               if (retainedIncompatibleWorker) {
+                 assert.notEqual(code, 0, "an incompatible worker must fail the update");
+                 assert.match(output, /owner supports \[1, 2\]; worker requires one of \[99\]/);
+                 const current = await probeVerifiedClient(paths);
+                 assert.equal(current.version, before.version);
+                 assert.equal(current.pid, before.pid);
+                 assert.deepEqual((await fixtureWorkers()).find(row => row.unit === workerBefore?.unit), workerBefore);
+                 await watcher?.checkA();
+                 await desktopWatch?.check(before.version, 1000);
+                 if (machineProbe) { assert.ok((await machineProbe.call()).reply.ok); await machineProbe.pinnedDescribe(); }
+                 check("RH incompatible worker protocol fails the update while A keeps serving", true);
+                 return;
+               }
+              assert.equal(code, 0, `occupied cotal update --self must succeed without stopping agents or asking for consent: ${output.trim()}`);
+              assert.doesNotMatch(output, /stop (?:these |the )?(?:running )?agents|waiting for (?:1|\d+) seat/i);
+              if (!occupiedBridgeRepro) assert.doesNotMatch(output, /activation deferred/i);
+             } else if (renewalStage && renewalGate) {
+               const installed = dirname(dirname(cliEntry));
+               await Promise.race([renewalGate.entered, sleep(55_000).then(() => { throw new Error("fixture did not observe machine credential renewal"); })]);
+               renameSync(installed, `${renewalStage}-previous`);
+               renameSync(renewalStage, installed);
+             } else await npmRun(["install", "-g", "--prefix", globalPrefix, "--ignore-scripts", join(upgradeFixture!, "cotal-ai-0.151.3.tgz")]);
+            if (retainedNativeIdentity) {
+              try {
+                await sleep(12_000);
+                const whileUnverified = resultOf(await ask(paths.socket, { op: "status" }));
+                assert.equal(whileUnverified.pid, before.pid, "the daemon must keep serving until systemd confirms its Manager identity");
+              } finally { rmSync(join(root, "unit-identity-withheld")); }
+            }
+              const rolling = realManagerUnits;
+             const after = await readyAfter("0.151.3", before.pid, rolling);
+            releaseRequests?.();
+            const frames = await desktop();
+            const bridge = frames.at(-1);
+            if (occupiedBridgeRepro) {
+              assert.equal(after.version, "0.151.2", "the compatibility cell must still be talking to A");
+              assert.equal(bridge?.ok, true, `B desktop must forward A's supported service-status while its seat is live: ${JSON.stringify(bridge?.error)}`);
+              assert.equal(resultOf(bridge!).manager?.pid, manager.pid);
+              const status = resultOf((await desktop({ op: "status" })).at(-1)!);
+              assert.equal(status.compatibleServiceVersion, true);
+              assert.equal(status.serviceActivationPending, true);
+              assert.match(status.generation.waiting, /will switch to the new version after the running agents finish/);
+              assert.deepEqual(await seat(), previous);
+              check("RH B desktop keeps A's occupied service controls available", true);
+              return;
+            }
+            assert.equal(after.version, "0.151.3", `installed service must activate B while its seat is live; generation=${JSON.stringify(after.generation)}; desktop=${JSON.stringify(bridge?.error)}`);
+             if (rolling) {
+               assert.equal(after.pid, before.pid, "the connection owner must keep its PID");
+               const workerAfter = (await fixtureWorkers()).find(row => row.unit !== workerBefore!.unit);
+               assert.ok(workerAfter && workerAfter.pid !== workerBefore!.pid, "B must be a new systemd worker process");
+                console.log("RH worker activation", JSON.stringify({ before: { ...workerBefore, version: before.version }, after: { ...workerAfter, version: after.version }, owner: after.pid, observedAt: Date.now() }));
+             }
+             else assert.notEqual(after.pid, before.pid, "the service must have switched daemon processes");
+            assert.equal(bridge?.ok, true, JSON.stringify(frames));
+             if (watcher) {
+               const streams = await Promise.allSettled([watcher.checkB(), desktopWatch!.check("0.151.3", 1000), ...(heldRequests ? [heldRequests.results()] : [])]);
+                console.log("RH stream observations", JSON.stringify(streams.map(result => result.status === "fulfilled" ? "open" : (result.reason as Error).message)));
+                let reports: Awaited<(typeof observations)[number]>[] = [];
+                try {
+                  await Promise.race([bindingSwitch.entered, sleep(3000).then(() => { throw new Error("broker bindings were not sampled on both sides of the worker switch"); })]);
+                  await finishRenewal?.();
+                  if (retainedRenewal) { assert.ok((await machineProbe!.call()).reply.ok); await machineProbe!.pinnedDescribe(); }
+                } finally {
+                  endObservation.abort();
+                  reports = await Promise.all(observations);
+                  console.log("RH connection observations", JSON.stringify({ machineCalls: reports[0], newClients: reports[1], machineBindings: reports[2], describeCalls: reports[3] }));
+                }
+              for (const stream of streams) if (stream.status === "rejected") throw stream.reason;
+               if (retainedRenewal) console.log("RH natural renewal call failures", JSON.stringify(renewalCallFailures));
+               for (const { successes, failures } of reports) {
+                 assert.ok(successes > 1, "probe must answer repeatedly during activation");
+                 assert.deepEqual(failures, []);
+              }
+              await machineProbe!.describe();
+              assert.equal(await instanceStatus(ON), "ready");
+              assert.equal((await cli("service-status", "--space", ON)).doc.result?.state, "connected");
+            }
+            assert.ok(!frames.some(frame => frame.event === "login-prompt" || resultOf(frame).state === "needs-confirm"));
+            const retained = after.managers?.find((row: any) => row.space === ON);
+            assert.equal(retained?.pid, manager.pid, "the Manager PID must survive the daemon switch");
+            assert.equal(retained?.instanceId, manager.instanceId);
+            assert.equal(retained?.retained, true, "daemon B must report the original Manager as retained");
+            assert.equal(retained?.managerVersion, "0.151.2");
+            assert.equal(processBirth(manager.pid), managerBirth);
+            const managerStatus = await call("managerStatus");
+            assert.equal(managerStatus.ok, true, managerStatus.error);
+            assert.equal((managerStatus.data as { version: string }).version, "0.151.2");
+            assert.deepEqual(await seat(), previous);
+            assert.equal(processBirth(previous.pid), birth);
+            assert.equal(await retainedSeatReply(caller, previous.id, "retain-hosted:after"), `${previous.pid}:retain-hosted:after`);
+            assert.deepEqual(await lease(), leaseBefore);
+            // The slow run outlives the seat's 300 s credential, and each renewal reconnects its transport.
+            const seatEvents = () => readFileSync(join(root, "seat-processes.log"), "utf8").trimEnd().split("\n")
+              .filter(line => !retainedSlowUpdate || line !== `disconnect ${previous.pid}`);
+            assert.deepEqual(seatEvents(), [`start ${previous.pid}`], "the seat must neither relaunch nor disconnect");
+            check(retainedAutoUpdate
+              ? "RH scheduled update activates B with the same Manager, seat and mesh lease"
+              : "RH installed daemon activates B with the same answering Manager and seat", true);
+            if (retainedWithdrawal) {
+              const intent = join(home, "daemon", spaceSegment(ON), "manager-host.json");
+              const invocation = recordedManagerInvocation(home, ON, paths);
+              assert.ok(invocation);
+              writeManagerWithdrawal(home, ON, invocation, true);
+              const remoteBefore = deregisterRequests;
+              rmSync(intent);
+              await killAndAwaitExit(child, "SIGKILL");
+              const deadline = Date.now() + 30_000;
+              while ((existsSync(intent) || existsSync(managerCleanupFile(home, ON))) && Date.now() < deadline) await sleep(250);
+              assert.equal(existsSync(`${intent}.withdrawn`), true, "completed local withdrawal must keep fencing automatic rehosting");
+              assert.equal(existsSync(intent), false, "withdrawal must not recreate hosting intent");
+              assert.equal(deregisterRequests, remoteBefore, "a crash must not turn local withdrawal into remote deregistration");
+              check("RH startup completes a durable Manager withdrawal", true);
+              return;
+            }
+            if (retainedAdoptionRetry) process.kill(manager.pid, "SIGSTOP");
+            if (realManagerUnits) process.kill(after.pid, "SIGKILL");
+            else { assert.equal(child.pid, after.pid); await killAndAwaitExit(child, "SIGKILL"); }
+            if (retainedAdoptionRetry) {
+              try {
+                const deadline = Date.now() + 5000;
+                let startup: Frame | undefined;
+                while (!startup && Date.now() < deadline) {
+                  startup = await ask(paths.socket, { op: "status" }, 500).catch(() => undefined);
+                  if (!startup) await sleep(50);
+                }
+                if (startup?.ok) assert.ok(resultOf(startup).agents?.some((row: Frame) => row.space === ON), "a replacement must not report an empty inventory while adoption is unresolved");
+                await sleep(16_000);
+              }
+              finally { process.kill(manager.pid, "SIGCONT"); }
+            }
+            if (retainedAdoptionRetry) {
+              const reconnection = await ask(paths.socket, { op: "manager-start", space: ON }, 20_000);
+              assert.equal(reconnection.ok, true, `a transient hosted adoption failure must not block a later Manager request: ${JSON.stringify(reconnection.error)}`);
+            }
+            const recovered = await readyAfter("0.151.3", after.pid);
+            assert.equal(recovered.version, "0.151.3");
+            assert.notEqual(recovered.pid, after.pid);
+            const adopted = recovered.managers?.find((row: any) => row.space === ON);
+            assert.equal(adopted?.pid, manager.pid);
+            assert.equal(adopted?.instanceId, manager.instanceId);
+            assert.equal(processBirth(manager.pid), managerBirth);
+            assert.deepEqual(await seat(), previous);
+            assert.deepEqual(await lease(), leaseBefore);
+            assert.equal(await retainedSeatReply(caller, previous.id, "retain-hosted:after-crash"), `${previous.pid}:retain-hosted:after-crash`);
+            assert.deepEqual(seatEvents(), [`start ${previous.pid}`], "the seat must neither relaunch nor disconnect after the crash");
+            check("RH daemon crash reattaches to the same Manager, lease and seat", true);
+            const other = ctx[1]!;
+            grantActor(other.stateDir, { owner: deriveOwnerForIdpSubject((await loadOwnerSecret(other.store, OFF))!, idpOrigin, "machine-owner"), actor: "cli", scope: ["supervise", "spawn"], allowSubscribe: [], allowPublish: [] });
+            recordMesh({ ...findMesh(OFF)!, tlsRequired: false, policyCheckedAt: new Date(Date.now() + 3600_000).toISOString() });
+            const second = await ask(paths.socket, { op: "manager-start", space: OFF }, 100_000);
+            assert.equal(second.ok, true, JSON.stringify(second.error));
+            const fresh = resultOf(second);
+            assert.equal(fresh?.state, "answering");
+            assert.equal(fresh?.managerVersion, "0.151.3");
+            assert.notEqual(fresh?.pid, manager.pid);
+            check("RH a Manager first started after activation runs B", true);
+            if (retainedIdleMove) try {
+              const moveBoundMs = 300_000;
+              if (idleMoveAccountPoll) {
+                // A computer signed in to an account: the daemon asks the account service for its spaces every 5 s and, for every space it hosts, probes the
+                // Manager with a pinned status request that reads the login shell's PATH. Every other cell runs per-space, where there is no such poll.
+                // The Manager's PATH read runs "<login shell> -l -i -c" with HOME from the fixture, so a profile that sleeps a second makes each read take one.
+                // The machine service of the space is approved and connected first, as on a computer in use. Without it every pass of the poll ends at the
+                // approval step and waits 30 seconds, so the poll would probe the Manager only about every 35 seconds, not every pass.
+                const { decided } = await approve(host, ON, fixture.owner);
+                assert.equal(decided.state, "approved");
+                const connected = await cli("service-connect", "--space", ON);
+                assert.equal(connected.doc.result?.state, "connected", JSON.stringify(connected.doc));
+                writeFileSync(join(home, ".bash_profile"), "sleep 1\n", { mode: 0o600 });
+                const owner = createHash("sha256").update(`${idpOrigin}\0machine-owner`).digest("hex");
+                writeFileSync(join(daemonDir, "account-spaces.json"), JSON.stringify({ v: 1, spaces: { [ON]: { owner, id: ON, revision: accountBindingRevision } } }), { mode: 0o600 });
+                accountDesired = true; accountBindingRevision = ++accountRevision; retainedDesiredSpace = ON;
+                const pollsBefore = accountPolls;
+                const daemonPid = resultOf(await ask(paths.socket, { op: "status" })).pid as number;
+                process.kill(daemonPid, "SIGKILL");
+                const until = Date.now() + 90_000;
+                let ready = false;
+                while (Date.now() < until && !ready) {
+                  const frame = await ask(paths.socket, { op: "status" }, 2000).catch(() => undefined);
+                  const row = frame?.ok ? resultOf(frame).managers?.find((item: any) => item.space === ON) : undefined;
+                  ready = !!row && row.state === "answering" && row.pid === manager.pid && resultOf(frame!).pid !== daemonPid && accountPolls >= pollsBefore + 3;
+                  if (!ready) await sleep(500);
+                }
+                assert.ok(ready, "the restarted daemon must adopt the same Manager and poll the account service three times");
+                const readStart = Date.now();
+                assert.equal((await ask(paths.socket, { op: "status" }, 10_000)).ok, true);
+                const readMs = Date.now() - readStart;
+                assert.ok(readMs >= 1000, `the login shell's one second sleep did not reach the Manager's PATH read: a daemon status read took ${readMs} ms`);
+                console.log("RH account poll: a daemon status read takes", readMs, "ms");
+                assert.equal((await cli("service-status", "--space", ON)).doc.result?.state, "connected", "the machine service is still connected after the daemon restarted");
+                check("RH the daemon is signed in to an account and polls it, with a login shell that takes a second", true);
+              }
+              const managerRow = async () => {
+                const reply = await ask(paths.socket, { op: "status" }, 2000).catch(() => undefined);
+                return reply?.ok ? resultOf(reply).managers?.find((row: any) => row.space === ON) : undefined;
+              };
+              const kept = await managerRow();
+              assert.ok(kept && kept.pid === manager.pid && kept.managerVersion === "0.151.2", JSON.stringify(kept));
+              for (const until = Date.now() + 20_000; Date.now() < until; await sleep(1000)) {
+                const row = await managerRow();
+                assert.equal(row?.pid, manager.pid, "a Manager that hosts an agent must not be replaced");
+                assert.equal(row?.managerVersion, "0.151.2");
+              }
+              assert.equal(processBirth(previous.pid), birth, "the agent must still run");
+              check("RH an occupied kept Manager is not moved", true);
+              if (idleMoveFails || idleMoveFailsOnce) writeFileSync(join(root, "manager-launch-failures"), idleMoveFails ? "100000" : "1");
+              const sleeperRecord = join(daemonManagerRoot(ON, home), ".cotal", "seat-records", ON, "sleeper.json");
+              if (idleMoveSleeper) {
+                mkdirSync(dirname(sleeperRecord), { recursive: true, mode: 0o700 });
+                writeFileSync(sleeperRecord, JSON.stringify({ version: "cotal-seat-record/v2", state: "asleep", instanceId: manager.instanceId, crashes: [] }), { mode: 0o600 });
+              }
+              let endedAt = Date.now();
+              const ended = await call("stop", { name });
+              assert.equal(ended.ok, true, ended.error);
+              try {
+                if (idleMoveSleeper) {
+                  for (const until = Date.now() + 100_000; Date.now() < until; await sleep(1000)) {
+                    const row = await managerRow();
+                    assert.equal(row?.pid, manager.pid, "a Manager with an asleep seat record must not be replaced");
+                    assert.equal(row?.managerVersion, "0.151.2");
+                  }
+                  rmSync(sleeperRecord, { force: true });
+                  endedAt = Date.now();
+                }
+              } finally { if (idleMoveSleeper) rmSync(sleeperRecord, { force: true }); }
+              if (idleMoveSetup) {
+                // The request setup sends. Its status probe counts as one operation in flight, so a steady stream would keep the quiet minute from
+                // completing: ask once a second near the end of the quiet minute, and every 100 ms once the service row leaves answering.
+                const replies: { at: number; ms: number; state?: string; version?: string; next?: string; ok: boolean }[] = [];
+                const advice = /correct its connection or restart the daemon/;
+                let finalReply: Record<string, any> | undefined;
+                for (let idleSince = Date.now(); Date.now() < endedAt + moveBoundMs; ) {
+                  const row = await managerRow();
+                  const moving = Date.now() > endedAt + 50_000 && (row?.state !== "answering" || row?.managerVersion !== "0.151.2");
+                  if (Date.now() > endedAt + 50_000 && (moving || Date.now() - idleSince >= 1000)) {
+                    idleSince = Date.now();
+                    const begun = Date.now();
+                    const reply = await ask(paths.socket, { op: "manager-start", space: ON }, 100_000);
+                    const view = resultOf(reply);
+                    replies.push({ at: begun - endedAt, ms: Date.now() - begun, ok: reply.ok === true, state: view.state, version: view.managerVersion, next: view.next ?? (reply.error as { message?: string } | undefined)?.message });
+                    if (reply.ok && view.state === "answering" && view.managerVersion === "0.151.3") { finalReply = view; break; }
+                  }
+                  await sleep(moving ? 100 : 250);
+                }
+                const longest = Math.max(0, ...replies.map(row => row.ms));
+                const advised = replies.filter(row => advice.test(String(row.next)));
+                console.log("RH idle move setup", JSON.stringify({ seconds: Math.round((Date.now() - endedAt) / 1000), requests: replies.length, longestMs: longest, states: [...new Set(replies.map(row => `${row.state}@${row.version}`))], advised: advised.length, last: replies.at(-1) }));
+                assert.deepEqual(advised, [], "no answer to the request setup sends carries the advice to correct its connection or restart the daemon");
+                assert.ok(finalReply, `the request setup sends never got the installed version answering: ${JSON.stringify(replies.slice(-3))}`);
+                assert.equal(finalReply.instanceId, manager.instanceId, "the moved Manager keeps its instance id");
+                assert.equal(finalReply.restarts, kept.restarts + 1, "one launch: the move counted exactly one restart");
+                check("RH the request setup sends, repeated through a move, never gets the restart advice and ends on the installed version", true);
+                return;
+              }
+              if (idleMoveSlowStart) {
+                const steady = async () => {
+                  const row = await managerRow();
+                  if (row) {
+                    assert.equal(row.pid, manager.pid, "a Manager with a start in flight must not be replaced");
+                    assert.equal(row.managerVersion, "0.151.2");
+                    assert.equal(row.restarts, kept.restarts, "no move may be counted");
+                  }
+                };
+                while (Date.now() < endedAt + 50_000) { await steady(); await sleep(1000); }
+                let answered = false;
+                const slow = call("start", { name: "slow_seat", agent: "daemon-smoke", events: false, persona: { prompt: "Owned slow start probe, no model.", subscribe: [], allowSubscribe: [], allowPublish: [], capabilities: [] } });
+                void slow.then(() => { answered = true; }, () => { answered = true; });
+                while (!answered) { await steady(); await sleep(500); }
+                const reply = await slow;
+                assert.equal(reply.ok, true, reply.error);
+                const answeredAt = Date.now();
+                console.log("RH slow start", JSON.stringify({ sinceEndSeconds: Math.round((answeredAt - endedAt) / 1000) }));
+                while (Date.now() < answeredAt + 30_000) { await steady(); await sleep(1000); }
+                assert.equal(readFileSync(join(root, "seat-processes.log.move"), "utf8").trimEnd().split("\n").length, 1, "a start accepted before the quiet minute ended must run once");
+                assert.deepEqual(((await call("ps")).data as { name: string }[]).map(row => row.name), ["slow_seat"]);
+                await call("stop", { name: "slow_seat" });
+                check("RH a start still provisioning when the quiet minute ends keeps the Manager and is answered once", true);
+                return;
+              }
+              // Each probe the daemon's own refresh makes of the Manager sets the row's observedAt; the mover's read does not. Distinct values are polls.
+              const observed = new Map<string, number>();
+              const states: string[] = [];
+              const transitions: string[] = [];
+              const refusals: string[] = [];
+              const refusedAt: number[] = [];
+              let duringMove: Promise<unknown> | undefined;
+              // The auth service sheds a principal that has had 30 pinned selection refusals in a rolling minute: it answers "wait a minute and retry" to
+              // every pinned exchange of that principal, including the daemon's own read of the Manager it just started, until the oldest refusals are a
+              // minute old. A start refused at the exchange spends one of the 30, and so does each failed pinned read the daemon makes. Stay far under it:
+              // 200 ms apart for the first 10 refusals, 3 s for the next 5, then 10 s. No rolling minute holds more than 19 of this cell's refusals, and the
+              // first 10 cover the first two seconds of the gap, where the typed fence refusal and the first exchange refusals fall.
+              const pace = () => refusedAt.length < 10 ? 200 : refusedAt.length < 15 ? 3000 : 10_000;
+              if (idleMoveStart) {
+                duringMove = (async () => {
+                  // The window between the old Manager leaving and the new one registering is about three seconds. Watch the old process itself, which a
+                  // read costs nothing, and the service row off the same loop, and start as soon as either shows the move.
+                  let rowChanged = false;
+                  void (async () => {
+                    while (!rowChanged && Date.now() < endedAt + moveBoundMs) {
+                      const row = await managerRow();
+                      if (row && row.state !== "answering") rowChanged = true;
+                      else await sleep(1000);
+                    }
+                  })();
+                  const gone = () => processBirth(manager.pid) !== managerBirth || /\) [ZX] /.test(readFileSync(`/proc/${manager.pid}/stat`, "utf8"));
+                  while (!rowChanged && Date.now() < endedAt + moveBoundMs) {
+                    let exited = false;
+                    try { exited = gone(); } catch { exited = true; }
+                    if (exited) break;
+                    await sleep(20);
+                  }
+                  while (Date.now() < endedAt + moveBoundMs) {
+                    let reply: Awaited<ReturnType<typeof call>>;
+                    try {
+                      reply = await call("start", { name: "move_seat", agent: "daemon-smoke", events: false, persona: { prompt: "Owned idle move probe, no model.", subscribe: [], allowSubscribe: [], allowPublish: [], capabilities: [] } });
+                    } catch (error) {
+                      // Between the old Manager's deregistration and the new one's registration a pinned caller is turned away before anything is sent to a Manager:
+                      // at the credential exchange with the auth service, or at the connection the broker refuses.
+                      const text = error instanceof Error ? error.message : String(error);
+                      if (!refusedBeforeSend(text)) throw error;
+                      refusals.push(text.slice(0, 500));
+                      refusedAt.push(Date.now());
+                      await sleep(pace());
+                      continue;
+                    }
+                    if (reply.ok) return reply;
+                    refusals.push(JSON.stringify({ ...reply, data: undefined }).slice(0, 500));
+                    refusedAt.push(Date.now());
+                    assert.notEqual((reply as { nativeOutcome?: string }).nativeOutcome, "executed", "a refused start must not have run");
+                    await sleep(pace());
+                  }
+                  throw new Error("the start sent during the move was never answered");
+                })();
+                void duringMove.catch(() => {});
+              }
+              let moved: any;
+              let last: any;
+              while (Date.now() < endedAt + moveBoundMs) {
+                last = await managerRow();
+                if (typeof last?.observedAt === "string" && !observed.has(last.observedAt)) observed.set(last.observedAt, Date.now() - endedAt);
+                if (last && states.at(-1) !== last.state) { states.push(last.state); transitions.push(`${Math.round((Date.now() - endedAt) / 100) / 10}s ${last.state}`); }
+                if (last?.managerVersion === "0.151.3" && last.state === "answering") { moved = last; break; }
+                if (idleMoveFails && last?.state === "refused" && !last.pid) break;
+                await sleep(100);
+              }
+              const pollsFirstMinute = [...observed.values()].filter(at => at <= 60_000).length;
+              if (idleMoveAccountPoll) console.log("RH account polls", JSON.stringify({ firstMinute: pollsFirstMinute, wholeWait: observed.size, at: [...observed.values()].map(at => Math.round(at / 100) / 10) }));
+              console.log("RH idle move", JSON.stringify({ seconds: Math.round((Date.now() - endedAt) / 1000), states, transitions, firstRefusedAtS: refusedAt.length ? Math.round((refusedAt[0]! - endedAt) / 100) / 10 : undefined, refusals: [...new Set(refusals)], refused: refusals.length, refusedForMs: refusedAt.length ? refusedAt.at(-1)! - refusedAt[0]! : 0, last }));
+              if (idleMoveAccountPoll) assert.ok(pollsFirstMinute >= 8, `the daemon polled the Manager ${pollsFirstMinute} times in the first minute after its agent ended, fewer than 8: this run does not exercise a computer signed in to an account`);
+              if (idleMoveFails) {
+                assert.ok(!moved, "a Manager whose new start keeps failing must not report the installed version");
+                assert.ok(last?.state === "refused" && !last.pid, `status must say there is no Manager: ${JSON.stringify(last)}`);
+                assert.match(String(last.reason), /transient service unit|Access denied/, "status must carry why the new start failed");
+                assert.match(String(last.next), /cotal daemon setup/, "status must carry the existing next step");
+                assert.notEqual(processBirth(manager.pid), managerBirth, "the old Manager cannot be kept once it has stopped");
+                rmSync(join(root, "manager-launch-failures"), { force: true });
+                const restarted = await ask(paths.socket, { op: "manager-start", space: ON }, 100_000);
+                assert.equal(restarted.ok, true, JSON.stringify(restarted.error));
+                assert.equal(resultOf(restarted).managerVersion, "0.151.3");
+                check("RH a new start that keeps failing reports why, and the existing next step starts the installed version", true);
+              } else {
+                assert.ok(moved, `the kept Manager still reported ${last?.managerVersion} ${moveBoundMs / 1000} seconds after its last agent ended`);
+                assert.equal(moved.instanceId, manager.instanceId, "the moved Manager keeps its instance id");
+                assert.notEqual(moved.pid, manager.pid);
+                assert.notEqual(moved.retained, true);
+                assert.ok(moved.restarts > kept.restarts, "restarts must say a move happened");
+                const allowed = idleMoveFailsOnce ? ["answering", "stopping", "starting", "restarting", "refused"] : ["answering", "stopping", "starting"];
+                assert.deepEqual(states.filter(state => !allowed.includes(state)), [], `a move showed ${states.join(" > ")}`);
+                assert.equal(states.at(-1), "answering");
+                if (idleMoveFailsOnce) assert.ok(states.some(state => state === "refused" || state === "restarting"), `the failed start must be visible before the retry: ${states.join(" > ")}`);
+                assert.equal(((await call("managerStatus")).data as { version: string }).version, "0.151.3");
+                assert.equal((await lease()).instanceId, leaseBefore!.instanceId, "the moved Manager holds the same mesh lease identity");
+                if (idleMoveStart) {
+                  await duringMove;
+                  assert.equal(readFileSync(join(root, "seat-processes.log.move"), "utf8").trimEnd().split("\n").length, 1, "a start sent during the move must run once");
+                  const rows = (await call("ps")).data as { name: string }[];
+                  assert.deepEqual(rows.map(row => row.name), ["move_seat"]);
+                  await call("stop", { name: "move_seat" });
+                  check("RH a start sent during the move runs once", true);
+                } else check(idleMoveSleeper ? "RH an asleep seat record keeps the Manager for longer than the quiet period, and removing it lets the Manager move" : idleMoveFailsOnce ? "RH a new start that fails once is retried onto the installed version" : "RH a kept Manager moves to the installed version after its last agent ended, with the same instance id", true);
+              }
+            } catch (error) {
+              throw new Error(`RH idle move cell (${process.argv.filter(arg => /^--(retained-idle-move|idle-move-)/.test(arg)).join(" ")}): ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+            }
+          } finally {
+            endObservation.abort();
+            watcher?.close();
+            desktopWatch?.close();
+            heldRequests?.close();
+             if (releaseRequests) {
+              deviceTokenGate = undefined;
+              authorityGates.delete(DENY);
+               releaseRequests();
+             }
+             if (renewalGate) { connectGates.delete(ON); renewalGate.release(); }
+             bindingSwitch.release();
+            await Promise.all(observations);
+            await machineProbe?.stop();
+            await call("stop", { name }).catch(() => {});
+            await leaseReader?.stop();
+            await caller.stop();
+          }
+          return;
+        }
         if (process.argv.includes("--upgrade-repro") || process.argv.includes("--update-repro")) {
           if (process.argv.includes("--prepare-abort-repro")) {
             const prepared = await ask(paths.socket, { op: "managers-prepare-restart" });
@@ -5716,10 +7613,30 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
             return;
           }
           let activeTarget: Awaited<ReturnType<typeof resolveControlTarget>> | undefined;
+          const watcherSeatRepro = process.argv.includes("--watcher-seat-repro");
+          const watcherCaller = { versionSkew: (text: string) => text, roster: async () => [] };
+          const readUpgradeCustody = async () => {
+            assert.ok(activeTarget);
+            const daemon = resultOf(await ask(paths.socket, { op: "status" }));
+            const hosted = daemon.managers?.find((row: { space: string }) => row.space === ON);
+            const target = { instanceId: manager.instanceId };
+            const health = await askManager(watcherCaller, ON, activeTarget.server, "managerStatus", undefined, activeTarget.auth, "owner", 5000, target);
+            const seats = await askManager(watcherCaller, ON, activeTarget.server, "ps", undefined, activeTarget.auth, "owner", 5000, target);
+            assert.ok(health.ok && seats.ok && hosted?.pid);
+            const { lifecycleUid } = health.data as { lifecycleUid?: string };
+            const seat = (seats.data as { name: string; id: string; pid: number; lifecycleUid: string }[]).find(row => row.name === "npm_upgrade_custody");
+            assert.ok(lifecycleUid && seat?.id && seat.pid && seat.lifecycleUid);
+            const managerBirth = processBirth(hosted.pid), seatBirth = processBirth(seat.pid);
+            assert.ok(managerBirth && seatBirth);
+            return { manager: { pid: hosted.pid, birth: managerBirth, instanceId: hosted.instanceId, epoch: health.managerEpoch, lifecycleUid },
+              seat: { id: seat.id, pid: seat.pid, birth: seatBirth, lifecycleUid: seat.lifecycleUid } };
+          };
+          let custodyBefore: Awaited<ReturnType<typeof readUpgradeCustody>> | undefined;
           if (process.argv.includes("--upgrade-active-repro")) {
             activeTarget = await resolveControlTarget({ space: ON }, "control-caller-privileged", manager.instanceId, { onRefusal: "throw", readOnly: true });
             const launched = await askManager({ versionSkew: (text: string) => text, roster: async () => [] }, ON, activeTarget.server, "start", { name: "npm_upgrade_custody", agent: "daemon-smoke", events: false, persona: { prompt: "Owned direct upgrade custody smoke.", subscribe: [], allowSubscribe: [], allowPublish: [], capabilities: [] } }, activeTarget.auth, "owner", 40_000, { instanceId: manager.instanceId });
             check("U1 direct upgrade starts with a real legacy seat", launched.ok, launched.error);
+            if (watcherSeatRepro && launched.ok) custodyBefore = await readUpgradeCustody();
           }
           if (process.argv.includes("--notify-check-repro")) {
             writeFileSync(join(home, "update-settings.json"), JSON.stringify({ v: 1, auto: false, notify: true }));
@@ -6053,34 +7970,66 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
             const secondAfter = resultOf(await ask(paths.socket, { op: "manager-status", space: OFF }));
             check("U2 update waits for both hosted Managers to answer again", secondAfter.state === "answering");
           } else {
-            await npmRun(["install", "-g", "--prefix", globalPrefix, "--ignore-scripts", join(upgradeFixture!, "cotal-ai-0.151.3.tgz")]);
-            if (process.argv.includes("--generation-cold-seed-repro")) {
-              const payload = join(globalPrefix, "lib/node_modules/cotal-ai/seeded-connectors/claude");
-              renameSync(payload, `${payload}.held`);
-              try {
-                await sleep(8000);
-                const held = await cli("status", "--space", ON);
-                const row = held.doc.result?.managers?.[0];
-                check("3A replacement restarts before reconcile and refuses stale connectors without an old Manager", held.doc.result?.version === "0.151.3" && row?.state === "refused" && row?.pid === undefined && /reconcil|seed/i.test(String(row?.reason)), held);
-              } finally { renameSync(`${payload}.held`, payload); }
-              // Recovery must happen on the daemon's backed-off retry, without another setup.
-              let recovered: Awaited<ReturnType<typeof cli>> | undefined;
-              for (let i = 0; i < 240; i++) {
-                recovered = await cli("status", "--space", ON);
-                if (recovered.doc.result?.managers?.[0]?.state === "answering") break;
-                await sleep(500);
-              }
-              check("3A failed startup reconciliation retries into an answering new-generation Manager", recovered?.doc.result?.version === "0.151.3" && recovered?.doc.result?.managers?.[0]?.state === "answering", recovered);
-              return;
-            }
+            const archive = join(upgradeFixture!, "cotal-ai-0.151.3.tgz");
+            const coldSeed = process.argv.includes("--generation-cold-seed-repro");
             if (connectorUpgrade) {
-              const payload = join(globalPrefix, "lib/node_modules/cotal-ai/seeded-connectors/claude");
-              renameSync(payload, `${payload}.held`);
+              const stagedPrefix = join(root, "staged-upgrade");
+              const staged = join(stagedPrefix, "lib/node_modules/cotal-ai");
+              const installed = dirname(dirname(cliEntry));
+              await npmRun(["install", "-g", "--prefix", stagedPrefix, "--ignore-scripts", archive]);
+              const payload = "seeded-connectors/claude";
+              const program = "dist/cotal-program.js";
+              const hold = (relative: string) => renameSync(join(staged, relative), join(staged, `${relative}.held`));
+              const release = (relative: string) => renameSync(join(installed, `${relative}.held`), join(installed, relative));
+              hold(payload);
+              if (!coldSeed) hold(program);
+              const before = resultOf(await ask(paths.socket, { op: "status" }));
+              const waitForStatus = async (matches: (status: Record<string, any>) => boolean) => {
+                const deadline = Date.now() + 120_000;
+                let observed: Record<string, any> = {};
+                do {
+                  const frame = await ask(paths.socket, { op: "status" }, 1000).catch(() => undefined);
+                  if (frame?.ok) {
+                    observed = resultOf(frame);
+                    if (matches(observed)) return observed;
+                  }
+                  await sleep(250);
+                } while (Date.now() < deadline);
+                throw new Error(`expected replacement state was not observed: ${JSON.stringify(observed)}`);
+              };
+              const managerIn = (status: Record<string, any>) => status.managers?.find((row: any) => row.space === ON);
+              const hasRunningSeats = (status: Record<string, any>) => status.agents?.some((row: any) =>
+                row.space === ON && row.agents?.some((agent: any) => agent.state === "running")) ?? false;
+              const persona = join(daemonManagerRoot(ON, home), ".cotal", "agents", "default.md");
+              const personaBefore = readFileSync(persona, "utf8");
+              assert.equal(hasRunningSeats(before), false);
+              // Publish B only after both obstructions are in place.
+              renameSync(installed, join(stagedPrefix, "previous"));
+              renameSync(staged, installed);
               try {
-                await sleep(5000);
-                const held = await cli("status", "--space", ON);
-                check("U0 missing replacement connector blocks activation without stopping old daemon", held.doc.result?.version === "0.151.2" && held.doc.result?.managers?.[0]?.state === "answering", held);
-              } finally { renameSync(`${payload}.held`, payload); }
+                if (!coldSeed) {
+                  try {
+                    const held = await waitForStatus(status => status.generation?.installed === "0.151.3"
+                      && status.generation.waiting.includes("entry verification did not confirm its version"));
+                    const row = managerIn(held);
+                    check("U0 an unverifiable replacement leaves the original daemon and Manager answering",
+                      held.version === "0.151.2" && held.pid === before.pid && row?.state === "answering"
+                      && row.pid === manager.pid && row.instanceId === manager.instanceId && !hasRunningSeats(held), held);
+                  } finally { release(program); }
+                }
+                const held = await waitForStatus(status => status.version === "0.151.3" && managerIn(status)?.state === "refused");
+                const row = managerIn(held);
+                check("3A replacement restarts before reconcile and refuses stale connectors without an old Manager",
+                  held.pid !== before.pid && row.pid === undefined && row.hostingIntent === true
+                  && /reconcil|seed/i.test(String(row.reason)) && !hasRunningSeats(held)
+                  && readFileSync(persona, "utf8") === personaBefore, held);
+              } finally { release(payload); }
+              const recovered = await waitForStatus(status => status.version === "0.151.3" && managerIn(status)?.state === "answering");
+              check("3A failed startup reconciliation retries into an answering new-generation Manager",
+                !hasRunningSeats(recovered) && readFileSync(persona, "utf8") === personaBefore, recovered);
+              if (coldSeed) return;
+            } else {
+              await npmRun(["install", "-g", "--prefix", globalPrefix, "--ignore-scripts", archive]);
             }
           }
           if (activeTarget) {
@@ -6088,12 +8037,35 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
             const held = await cli("status", "--space", ON);
             const status = await askManager({ versionSkew: (text: string) => text, roster: async () => [] }, ON, activeTarget.server, "managerStatus", undefined, activeTarget.auth, "owner", 3000, { instanceId: manager.instanceId });
             check("U1 installed replacement waits without killing active legacy custody", held.doc.result?.version === "0.151.2" && status.ok && (status.data as { agentCount?: number }).agentCount === 1, { held, status });
-            if (process.argv.includes("--watcher-seat-repro")) {
+            if (watcherSeatRepro) {
               const waiting = held.doc.result?.generation;
               check("R2-1 occupied replacement is visible in daemon status", waiting?.installed === "0.151.3" && waiting?.waiting?.includes("1 seat(s)") && waiting?.waiting?.includes(ON), held);
               const admitted = await askManager({ versionSkew: (text: string) => text, roster: async () => [] }, ON, activeTarget.server, "start", { name: "watcher_admission", agent: "daemon-smoke", events: false, persona: { prompt: "Owned admission during pending version.", subscribe: [], allowSubscribe: [], allowPublish: [], capabilities: [] } }, activeTarget.auth, "owner", 40_000, { instanceId: manager.instanceId });
               check("R2-1 waiting version does not block a new seat", admitted.ok, admitted);
+              const custodyAfter = await readUpgradeCustody();
+              assert.deepEqual(custodyAfter.manager, custodyBefore?.manager, "the original Manager PID and lifecycle survive the new start");
+              assert.deepEqual(custodyAfter.seat, custodyBefore?.seat, "the original agent PID and lifecycle survive the new start");
+              check("R2-1 new start preserves the Manager and running agent", true);
               await askManager({ versionSkew: (text: string) => text, roster: async () => [] }, ON, activeTarget.server, "stop", { name: "watcher_admission" }, activeTarget.auth, "owner", 10_000, { instanceId: manager.instanceId });
+              if (admitted.ok) {
+                const entry = realpathSync(cliEntry);
+                const sets = join(root, "config", "cotal", "installs", createHash("sha256").update(entry).digest("hex"), "sets");
+                const selection = join(sets, "0.151.2", "selection.json");
+                const original = JSON.parse(readFileSync(selection, "utf8"));
+                const lineage = readFileSync(join(sets, "current.json"));
+                const managerLog = join(daemonManagerRoot(ON, home), "manager.log");
+                const recoveries = () => readFileSync(managerLog, "utf8").split("\n")
+                  .filter(line => line.endsWith("restored the connector selection for the release this Manager runs")).length;
+                const loggedBefore = recoveries();
+                rmSync(selection);
+                const repaired = await askManager(watcherCaller, ON, activeTarget.server, "start", { name: "watcher_repaired_selection", agent: "daemon-smoke", events: false, persona: { prompt: "Owned admission with a missing connector selection.", subscribe: [], allowSubscribe: [], allowPublish: [], capabilities: [] } }, activeTarget.auth, "owner", 40_000, { instanceId: manager.instanceId });
+                check("R2-1 a missing selection is repaired from the held connector copy", repaired.ok && existsSync(selection), repaired);
+                assert.deepEqual(JSON.parse(readFileSync(selection, "utf8")), original);
+                assert.deepEqual(readFileSync(join(sets, "current.json")), lineage);
+                assert.deepEqual(await readUpgradeCustody(), custodyBefore);
+                assert.equal(recoveries(), loggedBefore + 1);
+                if (repaired.ok) await askManager(watcherCaller, ON, activeTarget.server, "stop", { name: "watcher_repaired_selection" }, activeTarget.auth, "owner", 10_000, { instanceId: manager.instanceId });
+              }
             }
             await askManager({ versionSkew: (text: string) => text, roster: async () => [] }, ON, activeTarget.server, "stop", { name: "npm_upgrade_custody" }, activeTarget.auth, "owner", 10_000, { instanceId: manager.instanceId });
           }
@@ -6110,9 +8082,10 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
           console.log("  UPGRADE MANAGER", JSON.stringify(reply));
           check("U1 npm upgrade restores answering Manager at installed generation", reply.ok && (reply.data as { version?: string })?.version === "0.151.3");
           if (connectorUpgrade) {
-            const installed = JSON.parse(readFileSync(join(prefix, "extensions.json"), "utf8")).extensions;
+            const installedPrefix = installedExtensionRoot();
+            const installed = JSON.parse(readFileSync(join(installedPrefix, "extensions.json"), "utf8")).extensions;
             check("U0 replacement activation installs core-matched seeded connector", installed.some((entry: { pkg: string; source?: string; version: string }) => entry.pkg === "@cotal-ai/connector-claude-code" && entry.source === "seeded" && entry.version === "0.151.3"));
-            const meta = JSON.parse(readFileSync(join(prefix, "node_modules/@cotal-ai/connector-claude-code/package.json"), "utf8"));
+            const meta = JSON.parse(readFileSync(join(installedPrefix, "node_modules/@cotal-ai/connector-claude-code/package.json"), "utf8"));
             check("U0 installed connector bytes identify replacement generation", meta.version === "0.151.3");
           }
           return;
@@ -6290,8 +8263,10 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
             && !existsSync(intent), { code: reinstalledStatus.code, managers: reinstalledManagers, error: reinstalledStatus.doc.error, err: reinstalledStatus.err });
         } finally { env.PATH = defaultPath; defaultControl.close(); }
       } finally {
+        if (retainedReadOnlyInstall) chmodSync(join(globalPrefix, "lib/node_modules"), 0o755);
         recordingRestart = false;
-        await killAndAwaitExit(child, "SIGTERM");
+        if (realManagerUnits) await stopRealDaemon();
+        else await killAndAwaitExit(child, "SIGTERM");
         npmRegistry?.close();
         upgradeControl?.close();
         pathControl?.close();
@@ -6345,7 +8320,7 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
       for (const name of ["systemctl", "loginctl", "launchctl", "schtasks"])
         writeFileSync(join(native, name), "#!/bin/sh\nexit 89\n", { mode: 0o700 });
       const env = { PATH: `${native}:${originalPath ?? ""}`, HOME: home, XDG_CONFIG_HOME: config,
-        XDG_RUNTIME_DIR: rtDir, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", NO_COLOR: "1" };
+        XDG_RUNTIME_DIR: rtDir, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", ...smokeTelemetryOff, NO_COLOR: "1" };
       const renewalFile = filesUnder(daemonDir).find((p) => p.includes(Buffer.from(ON).toString("hex")) && p.includes("service-renewal") && p.endsWith(".json"));
       if (!renewalFile) throw new Error("C18 needs the renewal record from C2");
       const requestIds = () => {
@@ -6570,8 +8545,10 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
     await d.close(); brokerPath.close(); for (const s of pathSockets) s.destroy();
   }
 } catch (e) {
-  fail++;
-  console.error("  ✗ smoke crashed:", e instanceof Error ? (e.stack ?? e.message) : e);
+  if (e !== doneWithIntentSave) {
+    fail++;
+    console.error("  ✗ smoke crashed:", e instanceof Error ? (e.stack ?? e.message) : e);
+  }
 } finally {
   for (const h of handles) await h.close().catch(() => {});
   for (const r of relays) r.close();

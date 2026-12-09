@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { c, cachedUpdateSummary, CorruptExtensionsManifestError, exitCode, globalConfigDirProblem, isCommandFailure, logicalExecutionEntry, extensionProvides, loadExtensionsManifest, recordOperationContext, stderrLine, UnreadableConnectorSelection } from "@cotal-ai/workspace";
+import { c, cachedUpdateSummary, connectorInventoryOrigin, CorruptExtensionsManifestError, exitCode, globalConfigDirProblem, isCommandFailure, logicalExecutionEntry, extensionProvides, loadExtensionsManifest, recordOperationContext, stderrLine, UnreadableConnectorSelection } from "@cotal-ai/workspace";
 import { cliPackageRoot, cliVersion, extensionsInventoryMissing, installedCliVersion } from "../seed/paths.js";
 import { isNpx } from "./self-exec.js";
 import { manifestRepair, readUpdatePending } from "./update-pending.js";
@@ -37,6 +37,11 @@ export function npmRecordedVersion(): string | undefined {
   return meta.version;
 }
 
+export function extensionInventoryNote(origin: ReturnType<typeof connectorInventoryOrigin>, version: string): string | undefined {
+  if (!origin) return;
+  return `from ${origin.version ?? `${version} (legacy shared inventory)`}; reconciliation to ${origin.target} pending`;
+}
+
 export interface ExtensionVersion {
   /** Short label — the extension's provided names (`claude`, `web`), deduped; the package name if
    *  it provides nothing named. */
@@ -45,6 +50,7 @@ export interface ExtensionVersion {
   version: string;
   /** The npm package name (what `cotal ext list` keys on). */
   pkg: string;
+  note?: string;
 }
 
 /** Installed extensions (seeded built-in connectors + operator `ext add`s) with their pinned
@@ -60,9 +66,11 @@ export function extensionVersions(): ExtensionVersion[] {
 export function readExtensionVersions(): { versions: ExtensionVersion[]; unreadable?: string; unreadableSelection?: true; remedy?: string } {
   try {
     if (extensionsInventoryMissing()) return { versions: [], unreadable: "the extensions inventory is missing", remedy: manifestRepair };
+    const origin = connectorInventoryOrigin();
     const versions = loadExtensionsManifest().extensions.map((entry) => {
       const refs = extensionProvides(entry);
-      return { label: [...new Set(refs.map((ref) => ref.name))].join(", ") || entry.pkg, version: entry.version, pkg: entry.pkg };
+      const note = extensionInventoryNote(origin, entry.version);
+      return { label: [...new Set(refs.map((ref) => ref.name))].join(", ") || entry.pkg, version: entry.version, pkg: entry.pkg, ...(note ? { note } : {}) };
     });
     return { versions };
   } catch (e) {

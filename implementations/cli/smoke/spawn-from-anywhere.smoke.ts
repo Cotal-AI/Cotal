@@ -61,6 +61,7 @@ let checkEnrollmentBundle!: typeof import("../src/commands/spawn.js").checkEnrol
 let runBearerPreflight!: typeof import("../src/commands/spawn.js").runBearerPreflight;
 let listPersonas!: typeof import("../src/lib/personas.js").listPersonas;
 let pruneStaleMeshes!: typeof import("../src/lib/meshes.js").pruneStaleMeshes;
+let launchManagedPersona!: typeof import("../src/commands/spawn-managed-launch.js").launchManagedPersona;
 try {
   ({ probeConnect, createSpaceAuth } = await import("@cotal-ai/core"));
   ({
@@ -81,6 +82,7 @@ try {
   ({ listPersonas } = await import("../src/lib/personas.js"));
   ({ spaceCompletion } = await import("../src/lib/completion.js"));
   ({ pruneStaleMeshes } = await import("../src/lib/meshes.js"));
+  ({ launchManagedPersona } = await import("../src/commands/spawn-managed-launch.js"));
 } catch (e) { cleanScratch(e); }
 
 let pass = 0;
@@ -199,6 +201,25 @@ try {
     "1 mesh: personas come from the TARGET mesh",
     listPersonas(one.root).map((p) => p.name).join(",") === "researcher,reviewer",
     listPersonas(one.root).map((p) => p.name),
+  );
+
+  // A detached spawn from a shell carrying seat variables acts as that seat or not at all. When the
+  // seat cannot act as itself, the refusal names the seat's own launch path, never the operator's.
+  const seatName = process.env.COTAL_NAME;
+  process.env.COTAL_NAME = "stray-seat";
+  let seatRefusal: { code?: unknown; remedy?: unknown } | undefined;
+  try {
+    await launchManagedPersona({ detach: true, space: "teamA" } as Parameters<typeof launchManagedPersona>[0], [], undefined, undefined);
+  } catch (e) {
+    seatRefusal = e as { code?: unknown; remedy?: unknown };
+  } finally {
+    if (seatName === undefined) delete process.env.COTAL_NAME;
+    else process.env.COTAL_NAME = seatName;
+  }
+  check(
+    "a seat that cannot act as itself is refused with its own launch path as the remedy",
+    seatRefusal?.code === "UNSUPPORTED" && typeof seatRefusal.remedy === "string" && seatRefusal.remedy.includes("`cotal_spawn` tool"),
+    seatRefusal,
   );
 
   // `cotal use` is authoritative even with one recorded mesh, and inside a project with no space of its own.

@@ -23,6 +23,7 @@ async function checkDrainRace() {
   const aborted: string[] = [];
   const generation = parentGenerationHandler({
     hostedRunId: () => drive, hostedSeatCount: () => 0, holdWorkflowStarts: () => true,
+    holdServiceAdmission: async () => true,
     async preparePreservation(attemptId) {
       await drained;
       return { attemptId, ok: true, state: "prepared", inventory: { version: "cotal-manager-resume/v2", space: "unit", createdAt: new Date().toISOString(), agents: [] }, failures: [] };

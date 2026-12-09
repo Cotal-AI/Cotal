@@ -5,6 +5,7 @@ import { findNatsServer, natsServerProblem } from "./nats-bin.js";
 import { displayCmd } from "./self-exec.js";
 import { serviceInstanceStore, serviceInstances } from "./service-instances.js";
 import { missingHarnessExecutables } from "./spawn-defaults.js";
+import { resolvedWindowsCodex } from "@cotal-ai/workspace";
 import { cliVersion } from "./version.js";
 
 // Moved into `@cotal-ai/workspace` (stage 4); re-exported for the CLI's many importers.
@@ -142,7 +143,7 @@ export async function connectorStatusRows(harnesses: readonly HarnessStatus[], s
         : harness.setup;
       if (!setup) continue;
       const provider = await materializeExtension<ConnectorSetupProvider>(setup);
-      rows.push(...(provider.status?.(input) ?? []));
+      rows.push(...(provider.status?.({ ...input, ...(provider.name === "codex" ? resolvedWindowsCodex() : {}) }) ?? []));
     } catch (e) {
       rows.push({ label: `${harness.name} setup`, state: "error", text: (e as Error).message });
     }

@@ -21,7 +21,7 @@ import { console_ } from "./commands/console.js";
 import { spawn, spawnComplete, spawnFlags, spawnRequiredExtensions, validateSpawnArguments } from "./commands/spawn.js";
 import { refuseRemovedStart } from "./commands/removed-start.js";
 import { appIdentity, appIdentityFlags } from "./commands/app-identity.js";
-import { conversationSignOut } from "./lib/app-user-identity.js";
+import { registerConversationSignOut } from "./lib/conversation-sign-out.js";
 import { attach, attachFlags, input, inputFlags, inputArguments, managedAgentComplete, managedTarget, ps, psFlags, stop, stopFlags, validateStopArguments } from "./commands/agents.js";
 import { models, modelsComplete, modelsFlags, validateModelsArguments } from "./commands/models.js";
 import { watch, watchComplete, watchFlags, validateWatchArguments } from "./commands/watch.js";
@@ -34,7 +34,9 @@ import { trust, trustFlags, validateTrustArguments } from "./commands/trust.js";
 import { mint } from "./commands/mint.js";
 import { revokeCredential } from "./commands/revoke-credential.js";
 import { channels, channelArguments, channelComplete, channelFlags } from "./commands/channels.js";
+import { tagsCommand } from "./commands/tags.js";
 import { history, historyComplete, historyFlags, historySubcommands, validateHistoryArguments } from "./commands/history.js";
+import { artifacts, artifactsFlags, artifactsSubcommands, validateArtifactsArguments } from "./commands/artifacts-store.js";
 import { clean, cleanComplete, validateCleanArguments } from "./commands/clean.js";
 import { reset, resetComplete, resetFlags, validateResetArguments } from "./commands/reset.js";
 import { feedback, feedbackFlags, validateFeedbackArguments } from "./commands/feedback.js";
@@ -591,6 +593,7 @@ const baseCommands: Command[] = [
     run: channels,
     complete: channelComplete,
   },
+  tagsCommand,
   {
     kind: "command",
     name: "history",
@@ -821,6 +824,21 @@ const baseCommands: Command[] = [
   },
   {
     kind: "command",
+    name: "artifacts",
+    group: "Endpoints",
+    summary: "show where a space's artifacts are stored, or move it back to the default store: `artifacts store`, run from the space's root on the broker host",
+    usage: "cotal artifacts store [show] [--json|--plain] | artifacts store unbind [-y]",
+    positionals: "store [show | unbind]",
+    subcommands: artifactsSubcommands,
+    flags: artifactsFlags,
+    outputs: ["json", "plain"],
+    prepareMeshTarget: false,
+    examples: [{ command: "cotal artifacts store", note: "show the binding and its last bind proof" }, { command: "cotal artifacts store unbind", note: "go back to the default store" }],
+    validate: validateArtifactsArguments,
+    run: artifacts,
+  },
+  {
+    kind: "command",
     name: "endpoints",
     hidden: true,
     group: "Observe",
@@ -932,7 +950,8 @@ const baseProcesses: LocalProcess[] = [
 
 const credentialMintAction: CredentialAction = { kind: "credential-action", name: "mint", validate: validateCredentialMintArguments, run: mint };
 const credentialRevokeAction: CredentialAction = { kind: "credential-action", name: "revoke-credential", validate: validateCredentialRevokeArguments, run: revokeCredential };
-registry.register(...baseCommands, ...baseProcesses, credentialMintAction, credentialRevokeAction, conversationSignOut);
+registry.register(...baseCommands, ...baseProcesses, credentialMintAction, credentialRevokeAction);
+registerConversationSignOut();
 
 export { runCli } from "./command.js";
 export { stdoutError } from "./lib/stdout-owner.js";

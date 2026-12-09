@@ -1,0 +1,2 @@
+# The pinned exchange of `cotal agent-bearer`: one more attempt when the first times out, and no other retry.
+smoke:agent-bearer-retry:auth

@@ -5,9 +5,12 @@ export * from "./auth-paths.js";
 export * from "./agent-secrets.js";
 export * from "./agent-health.js";
 export * from "./bin-path.js";
+export * from "./codex-selection.js";
 export * from "./cloud-login.js";
 export * from "./colors.js";
 export * from "./connect.js";
+export * from "./static-label-purger.js";
+export * from "./display-label-seal-owed.js";
 export * from "./cotal-config.js";
 export * from "./control-target.js";
 export * from "./default-agent.js";
@@ -37,12 +40,14 @@ export * from "./output.js";
 export * from "./local-write.js";
 export * from "./preferences.js";
 export * from "./updates.js";
+export * from "./update-fallback.js";
+export * from "./update-timing.js";
 export * from "./update-windows-state.js";
 export * from "./update-recovery.js";
 export * from "./execution-identity.js";
 export {
   claimLocalLaunchClosure, claimUpdateClosureAccess, deferredUpdateActivation, installationWriter,
-  liveUpdateClosureOwner, recordUpdateActivation, updateActivationBlocked, updateClosureChildEnv,
+  linuxUpdateActivationFenced, liveUpdateClosureOwner, recordUpdateActivation, updateActivationBlocked, updateClosureChildEnv,
   updateClosureOwner, waitForLocalLaunchClosure, waitForUpdateClosure,
 } from "./update-closure.js";
 export * from "./update-check.js";
@@ -65,6 +70,7 @@ export * from "./broker-display.js";
 export * from "./broker-url.js";
 export * from "./mesh-target.js";
 export * from "./messaging.js";
+export * from "./history-read-grants.js";
 export * from "./preflight.js";
 export * from "./render.js";
 export * from "./renewal.js";
@@ -79,7 +85,7 @@ export * from "./telemetry.js";
 export * from "./win-cmd.js";
 export * from "./pid.js";
 export { darwinProcessBinding, type DarwinProcess, type DarwinProcessBinding } from "./darwin-process.js";
-export { win32ProcessBinding, withWindowsUpdateIdentity, windowsCommandLine, windowsEnvironmentBlock, type Win32ProcessBinding, type Win32ProcessPin, type Win32TreePin } from "./win32-process.js";
+export { win32ProcessBinding, win32ProcessBindingFromCopy, withWindowsUpdateIdentity, windowsCommandLine, windowsEnvironmentBlock, type Win32ProcessBinding, type Win32ProcessPin, type Win32TreePin } from "./win32-process.js";
 export { managerMachineId, osMachineId, SYSTEM_ID_SOURCES, type OsMachineId, type Win32SystemIdSource } from "./machine-identity.js";
 export { custodyRequest, custodyStatus, isCustodyPipe, startWin32Custodian, type CustodyRequest, type CustodyStatus, type Win32Custody } from "./win32-custody.js";
 export * from "./progress.js";

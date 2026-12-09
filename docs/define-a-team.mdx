@@ -1,100 +1,88 @@
 ---
-title: "Define a team"
-description: "Describe agents and channels in a manifest, then boot or deploy that team."
-kind: "Guide (informative)"
-audience: "operators"
+title: Define a team in cotal.yaml
+description: Save agent instructions and channel permissions in files, then use them to start a self-hosted team.
+kind: Guide
+audience: "everyone"
 ---
 
 import { Callout } from 'fumadocs-ui/components/callout';
 
-Describe your team's agents, channels, and access rules in one `cotal.yaml` file.
-Then use a fresh mesh for that team or deploy it to a mesh that is already running.
-First install the required [connectors](connectors.mdx) and complete the [Quickstart](getting-started.mdx).
+Define your agents and their channel permissions in `cotal.yaml` so you can launch the team without starting each agent by hand.
 
-## Describe the team [#what-a-manifest-is]
+## Create the persona files
 
-A manifest has `kind: Mesh` and one `space:`.
-It describes the broker, channel cards, and agents to launch without adding a new wire concept.
-Each agent receives a credential limited to the channel access you declare.
+Use a project folder with no existing stack and a space name that your computer does not already use. This example uses `studio` and the `opencode` connector. [Install and configure OpenCode](connect-opencode.mdx) on the host that will run the team, or substitute the connector for your [agent application](connect-apps.mdx).
 
-For each channel, choose these permissions:
+From that folder, run `cotal space create studio --root .`. Skip this command if the folder is already prepared for `studio`. Save this file at `.cotal/agents/planner.md`:
 
-- `subscribe` names agents that listen at startup. Those agents also have read permission.
-- `allowSubscribe` grants read permission. It defaults to `subscribe` and must include every startup subscriber.
-- `allowPublish` grants post permission. An empty or omitted list grants it to nobody.
+```markdown
+---
+name: planner
+---
+Break work into small steps. Post your plan in #planning.
+```
 
-A reader does not have to subscribe at startup.
-In the example below, `builder` may read `review`, but only `planner` starts subscribed.
-The [manifest reference](manifest.mdx) covers all fields, persona forms, channel cards, and resolution rules.
+Save a second file at `.cotal/agents/reviewer.md`:
 
-## Start a fresh team [#quickstart]
+```markdown
+---
+name: reviewer
+---
+Read plans and identify what still needs to be checked.
+```
 
-Save this file as `cotal.yaml`:
+The text below the second `---` supplies each agent's instructions.
+
+## Declare channel permissions
+
+Save this file as `cotal.yaml` at the project root:
 
 ```yaml
 apiVersion: cotal/v1
 kind: Mesh
-space: main
-agent: claude                          # the harness that runs each agent
-
-agents:                                # inline personas (no external files needed)
-  planner:
-    instructions: Break the work into steps and post the plan.
-  builder:
-    instructions: Implement the smallest change that works.
-
+space: studio
+agent: opencode
+agents:
+  planner: ./.cotal/agents/planner.md
+  reviewer: ./.cotal/agents/reviewer.md
 channels:
-  general:
-    subscribe:    [planner, builder]   # auto-listen at boot
-    allowPublish: [planner, builder]   # may post: default-deny, so list everyone who posts
-  review:
-    subscribe:      [planner]          # only planner auto-listens
-    allowSubscribe: [planner, builder] # builder MAY read #review, but isn't auto-subscribed
-    allowPublish:   [planner, builder]
+  planning:
+    subscribe: [planner]
+    allowSubscribe: [planner, reviewer]
+    allowPublish: [planner]
 ```
 
-From that folder, check the file, prepare the root, and boot the team:
+The planner starts listening and can post. The reviewer can read the channel, but does not start subscribed and cannot post there.
+
+| Field | What it sets |
+| --- | --- |
+| `apiVersion`, `kind`, `space` | Use `cotal/v1`, `Mesh`, and one space name. The name must match the prepared project. |
+| `agent`, `agents` | `agent` selects a default connector. Each entry under `agents` names an agent and can point to a persona file relative to `cotal.yaml`. |
+| `channels` | Declare concrete names without `#` or wildcards. Use names from `agents` in the grant lists. |
+| `subscribe` | Agents that start listening. |
+| `allowSubscribe` | Agents that can read. Defaults to `subscribe`. If set, it must include every startup subscriber. |
+| `allowPublish` | Agents that can post. An empty or omitted list grants no agent permission to post. |
+
+Review the manifest and persona files before running them. They can set launch options and working directories as well as instructions. Keep credentials and runtime records out of version control. Share only the manifest and persona text you intend to publish.
+
+## Start a fresh team [#quickstart]
+
+From the project folder, check the manifest and review the grants before booting:
 
 ```bash
 cotal team check cotal.yaml --graph
-cotal space create main --root .
-cotal team boot cotal.yaml
-cotal ps --space main
-cotal watch --space main
 ```
 
-The check resolves personas and access rules without a broker.
-The boot command starts a fresh stack using the prepared root.
-Inspect `cotal ps` to confirm which requested agents joined; a started manager alone does not prove every agent is ready.
-Native `up -f` returns before those launches settle. If an agent is absent from `ps`, run `cotal service logs stack-manager --space <space> --tail 30` for its launch failure. Add `--instance <full-id>` when more than one instance matches; `cotal service --space <space> --json` lists them. Only the retained legacy launcher writes the manager log under the project's `.cotal/`.
-If its output cannot be read, the log names the agent and says `last output unavailable` with the
-reader's reason. This is distinct from a child that printed nothing; the launch still fails and
-cleanup proceeds. The same diagnostic applies to failed supervised recovery.
-Use [Watch a mesh](watch-a-mesh.mdx) to inspect activity.
+Check that `planner` can read and post to `#planning`, and `reviewer` can only read it. Then start the team:
 
-Before the first managed Claude launch, run `claude` once as the same user, choose a text style, and log in.
-Managed Claude agents default to Bypass Permissions mode, whose one-time warning only you may accept.
-Run `claude --permission-mode bypassPermissions` yourself, or give each agent `launchOptions: {permission-mode: default}` and answer prompts at its terminal.
-See [Before the manager launches Claude Code](getting-started.mdx#before-the-manager-launches-claude-code).
+```bash
+cotal up -f cotal.yaml
+cotal ps --space studio
+```
 
-If `main` already belongs to another root, choose an unused name in both the manifest and `space create` command.
-Preparation does not take over an existing registration.
-Skip `space create` if this folder already holds the matching prepared space.
-Keep `.cotal/` in `.gitignore`; commit the manifest and persona files rather than credentials and runtime records.
+`up -f` can return before the agents join. Check `ps` for both names. If a launch fails, read the Manager log named in the startup output. Once the agents join, [watch the mesh](watch-a-mesh.mdx) to follow their activity.
 
-<Callout type="warn" title="Fresh boot needs a stopped target">
-
-A fresh boot refuses if the broker address is already serving a mesh, even if that mesh has a different space name.
-It does not reseed a live broker or stop a leftover manager.
-Review the existing stack before stopping it, or choose another broker address.
-`broker: { servers: nats://127.0.0.1:14999 }` selects a different address in the manifest.
-
-</Callout>
-
-`cotal up -f cotal.yaml` remains the native fresh-boot spelling.
-It accepts `--dry-run` and `--server`, `--host`, `--runtime`, or `--open` overrides for that run.
-An explicit `--space` that differs from the manifest's space is refused before any write.
-Its fresh run summary is historical. `cotal team show <id>` reads that summary, not a live roster or additive ownership ledger.
+If the broker address is in use, add `broker: { servers: 'nats://127.0.0.1:14222' }` to the manifest with a free local port. If the project already has a stack with saved service records, `up -f` refuses to replace it. Use a separate prepared folder and space for the fresh team.
 
 ## Choose a lifecycle command [#the-command-lifecycle]
 
@@ -155,7 +143,7 @@ An unreachable broker or uncertain outcome leaves the ledger for later inspectio
 It never tears down a foreign actor merely because a manifest mentions one.
 A legacy ledger preview supplies no authority for a new `team remove`, and legacy `down -f` cannot remove resources recorded by current `team deploy`.
 
-## Deploy to a running mesh [#deploying-onto-a-shared-mesh-spawn--f]
+## Add to a running mesh [#deploying-onto-a-shared-mesh-spawn--f]
 
 Register the mesh locally and run the deployment from the project root that owns that registration.
 If you stopped a local stack, run `cotal up` from its recorded project root before previewing or applying a deployment.
@@ -221,7 +209,7 @@ cotal ps --space research-team
 The registry resolves its recorded port for messaging, channel commands, console, web, team commands, and manager operations.
 `--server` remains an explicit override for an off-registry broker.
 
-## Start agents from a roster [#roster-files]
+## Start personas with the Manager [#roster-files]
 
 Use a manager roster when you want the same personas started each time that manager starts:
 
@@ -249,9 +237,17 @@ Optional keys are:
 - `role` overrides the persona's role.
 - `config` chooses an agent file by catalog name or path.
 - `cwd` selects an existing working directory, resolved against the manager's workspace root.
-- `share-tools` lists the MCP servers to share from [configuration](config.mdx#the-config-file).
+- `share-tools` lists the MCP servers to share from [configuration](config-reference.mdx#the-config-file).
 
 Unknown keys, including keys beside `agents:`, are refused before startup.
 This catches spelling errors such as `share_tools` or `cdw` before they silently change a launch.
 
 See [Agent files](agent-files.mdx) for persona fields and [Channels and permissions](channels-and-permissions.mdx) for access rules.
+
+## Good to know
+
+- `cotal team check cotal.yaml --graph` checks the declaration and resolves persona permissions without starting or contacting a broker. It does not prove that the agents can launch.
+- Write the manifest in UTF-8. Unknown keys and missing persona files fail validation. Cotal reports the file and location so you can fix the declaration before booting.
+- `personaPermissions: include` can inherit grants for channels the manifest does not declare. For a channel the manifest does declare, its grant lists still control access.
+- An additive deployment does not patch existing channels or restart agents. If Cotal reports a stale policy on a retained deployment, `--allow-stale <names>` is an apply-only waiver. It leaves the named agents on their old policy rather than applying the new grants.
+- `cotal spawn --file` loads a persona on the execution host. Use `cotal up -f` to boot a fresh manifest or `cotal team deploy` to add supported resources to a running mesh.

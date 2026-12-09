@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { closeSync, existsSync, fsyncSync, lstatSync, openSync, readFileSync, readdirSync, renameSync, rmdirSync, unlinkSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import {
   acquireLock, assertLifecycleToken, canonicalJson, checkConversationApprovalDecision, checkConversationApprovalPending, checkConversationPendingAnswer,
@@ -8,7 +8,7 @@ import {
   principalKey, provisionAgentDurables, processStartToken, registry, resolveAuthProvider, writeSecretFileAtomic, type AuthProvider,
   type ConversationApprovalPending, type ConversationApprovalRefusal, type ConversationGrant, type ConversationPending, type ConversationSelection,
 } from "@cotal-ai/core";
-import { checkDiscoveryDocument, checkIdpUrl, codeSpan, discoveryDocumentUrl, pinnedFetch, getSpaceAuth, homeCotalDir, loginRecoveryCommand, oneLine, resolveTargetOrThrow, userAuthStateDir, windowsShellWord, workspaceSecretStore, type ConversationAccount, type ConversationSignOut, type MeshTarget, type UnconfirmedConversation } from "@cotal-ai/workspace";
+import { authDir, checkDiscoveryDocument, checkIdpUrl, codeSpan, discoveryDocumentUrl, pinnedFetch, getSpaceAuth, homeCotalDir, loginRecoveryCommand, oneLine, resolveTargetOrThrow, spaceSegment, userAuthStateDir, windowsShellWord, workspaceSecretStore, type ConversationAccount, type ConversationSignOut, type MeshTarget, type UnconfirmedConversation } from "@cotal-ai/workspace";
 import { CONVERSATION_RESUME_PREFIX, type ConversationResumeProof } from "@cotal-ai/workspace/conversation-resume";
 import {
   agentCapRefusal, checkConversationMaterial, conversationRetirementPhase, discoverConversationAuthority, legacyAgentCapRefusal, legacyNameTakenRefusal, nameTakenRefusal, selectionRefusal, signedInSpace,
@@ -27,6 +27,7 @@ interface SavedIdentity {
   trust: string;
   /** Original registration pins, used only to retire at the authority that issued this request. */
   retirementTarget?: RetirementTarget;
+  signOutCleanup?: true;
   session: string;
   requestId: string;
   replaces?: string;
@@ -704,7 +705,7 @@ function matchesSignOut(entry: string, record: SavedIdentity, idp: string, accou
 
 export const conversationSignOut: ConversationSignOut = {
   kind: "conversation-sign-out", name: "native",
-  async retire({ dir: home, idp, accountKey }) {
+  async retire({ dir: home, idp, accountKey, pendingOnly, signal, onProgress }) {
     const root = join(home, "app-identities");
     if (!existsSync(root)) return [];
     privateDir(root);
@@ -715,13 +716,21 @@ export const conversationSignOut: ConversationSignOut = {
       if ((!/^[a-f0-9]{64}$/.test(entry) && !setAside) || !existsSync(join(dir, RECORD))) continue;
       let failure: UnconfirmedConversation = {};
       try {
-        const matches = (r: SavedIdentity) => matchesSignOut(entry, r, idp, accountKey);
+        const matches = (r: SavedIdentity) => matchesSignOut(entry, r, idp, accountKey)
+          && (!pendingOnly || Boolean(accountKey && r.accountKey === accountKey && (r.signOutCleanup === true || r.state === "retiring")));
         const record = read(dir);
         if (!matches(record)) continue;
+        onProgress?.();
         failure = { label: oneLine(record.label), space: oneLine(record.space) };
         if (record.proof && !matchesResumeBinding(record, record.proof)) throw new Error("the saved proof does not match this record");
-        await retire(dir, (current) => matches(current) && (!current.proof || matchesResumeBinding(current, current.proof)), home, true);
+        await retire(dir, (current) => matches(current) && (!current.proof || matchesResumeBinding(current, current.proof)), home, true, signal);
       } catch {
+        if (failure.label !== undefined && accountKey) {
+          try {
+            const saved = read(dir);
+            if (saved.accountKey === accountKey && saved.signOutCleanup === true) failure = { ...failure, retryAtSignIn: true };
+          } catch { /* The record is retained, but an automatic retry cannot be promised. */ }
+        }
         failures.push(failure);
       }
     }
@@ -745,6 +754,11 @@ export const conversationSignOut: ConversationSignOut = {
     return total;
   },
 };
+
+/** Register the native handler for a composition that can sign in or out. */
+export function registerConversationSignOut(): void {
+  if (!registry.has(conversationSignOut.kind, conversationSignOut.name)) registry.register(conversationSignOut);
+}
 
 function isUnconfirmedDirectory(entry: string): boolean {
   return /^unconfirmed-[A-Za-z0-9_-]{22,81}$/.test(entry);
@@ -785,26 +799,61 @@ function setAside(dir: string, record: SavedIdentity, suffix = ""): void {
 }
 
 /** `when` is decided under the record's lock, so a consumer that reissued it in between keeps it. */
-async function retire(dir: string, when?: (record: SavedIdentity) => boolean, home = homeCotalDir(), signOut = false): Promise<void> {
+async function retire(dir: string, when?: (record: SavedIdentity) => boolean, home = homeCotalDir(), signOut = false, signal?: AbortSignal): Promise<void> {
   if (dirname(resolve(dir)) !== resolve(home, "app-identities") || !(/^[a-f0-9]{64}$/.test(basename(dir)) || (signOut && isUnconfirmedDirectory(basename(dir)))))
     throw new Error("not a saved conversation identity directory");
   const lock = acquireLock(`${dir}.lock`, { waitMs: 0 });
   try {
     const record = read(dir);
     if (when && !when(record)) return;
+    if (signOut && record.accountKey && !record.signOutCleanup) {
+      record.signOutCleanup = true;
+      save(dir, record);
+    }
+    signal?.throwIfAborted();
     const current = signOut && record.retirementTarget ? undefined : await resolveTargetOrThrow({ space: record.space });
     let target = record.retirementTarget ?? current!;
     if (!record.retirementTarget && record.remote?.material && trust(target) !== record.trust) {
       try {
         const address = new URL(record.remote.material.exchangeUrl);
-        const response = await pinnedFetch(discoveryDocumentUrl(address).href, "the original conversation registration");
+        const response = await pinnedFetch(discoveryDocumentUrl(address).href, "the original conversation registration", signal);
         if (response.ok) {
           const checked = await checkDiscoveryDocument(response);
           if (checked.ok) {
             const { space, server, tlsRequired, userAuth } = checked.value;
-            const original = { ...target, root: record.root, space, server, tlsRequired,
-              userAuth: { ...target.userAuth, ...userAuth } };
-            if (trust(original) === record.trust) target = original;
+            const mergedUserAuth = { ...target.userAuth, ...userAuth };
+            const mergedOriginal = { ...target, root: record.root, space, server, tlsRequired, userAuth: mergedUserAuth };
+            if (trust(mergedOriginal) === record.trust) {
+              target = mergedOriginal;
+            } else {
+              let canonicalStateDir: string | undefined;
+              try { canonicalStateDir = join(authDir(record.root), spaceSegment(space)); } catch {}
+              const sentinelCandidates: (string | undefined)[] = [];
+              if (target.userAuth?.sentinelCredsPath) {
+                const leaf = basename(target.userAuth.sentinelCredsPath);
+                if (canonicalStateDir) {
+                  sentinelCandidates.push(join(canonicalStateDir, leaf), join(canonicalStateDir, "sentinel.creds"));
+                }
+                if (target.root) {
+                  try { sentinelCandidates.push(resolve(record.root, relative(target.root, target.userAuth.sentinelCredsPath))); } catch {}
+                }
+                sentinelCandidates.push(target.userAuth.sentinelCredsPath);
+              } else if (canonicalStateDir) {
+                sentinelCandidates.push(join(canonicalStateDir, "sentinel.creds"));
+              }
+              sentinelCandidates.push(undefined);
+
+              for (const sentinelPath of new Set(sentinelCandidates)) {
+                const candidateUserAuth = { ...mergedUserAuth };
+                if (sentinelPath !== undefined) candidateUserAuth.sentinelCredsPath = sentinelPath;
+                else delete candidateUserAuth.sentinelCredsPath;
+                const original = { ...target, root: record.root, space, server, tlsRequired, userAuth: candidateUserAuth };
+                if (trust(original) === record.trust) {
+                  target = original;
+                  break;
+                }
+              }
+            }
           }
         }
       } catch { /* Unavailable original pins leave the record set aside, without authenticated recovery. */ }
@@ -825,14 +874,14 @@ async function retire(dir: string, when?: (record: SavedIdentity) => boolean, ho
       let unavailable = false;
       const originalRequest = async (args: Parameters<ReturnType<typeof request>>[0]) => {
         try {
-          const response = await requestForRecord(provider, record)(args);
+          const response = await requestForRecord(provider, record)({ ...args, signal });
           if ([401, 403].includes(response.status)) unavailable = true;
           return response;
         } catch (error) { unavailable = true; throw error; }
       };
       try {
         let authority: ConversationAuthority;
-        try { authority = await discoverConversationAuthority(target); }
+        try { authority = await discoverConversationAuthority(target, signal); }
         catch (error) { unavailable = true; throw error; }
         if (authority.url !== record.remote.url || record.remote.idpUrl !== target.userAuth?.idp.url)
           throw new Error("conversation identity authority changed; recovery was not sent");
