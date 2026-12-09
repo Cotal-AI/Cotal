@@ -27,6 +27,7 @@ import { EVICT_PRINCIPALS_MAX } from "./evict.js";
 import type { EpRegistrationState } from "./endpoint-verbs.js"; // type-only: the runtime graph stays verbs → service
 import { ISSUANCE_GATE_OP_KINDS, type EndpointRepairCursor } from "./lifecycle-state.js";
 import { type ServiceSpec, type ServiceStatus, SERVICE_READY, SERVICE_EXITED, SERVICE_ESCALATED, SERVICE_RESTART_HISTORY_FIELD, SERVICE_RETIRED_MARK_FIELD, parseServiceSpec, parseServiceStatus, type ServiceNameAuthority, assertServiceNameAuthority } from "./endpoint-service-spec.js";
+import { holderRepairPlanOf, repairByHolders, requireApplied, type HolderRepairPlan } from "./endpoint-repair-holders.js";
 import { type EpServeGrant, authorizeServeGrant, type EpGateSuccessor, type EpIssuanceBarrier, type EpServeLedgerRow, type RecoveredLegacyKey } from "./endpoint-service-grant.js";
 export * from "./endpoint-service-grant.js";
 export * from "./endpoint-service-spec.js";
@@ -620,6 +621,8 @@ export async function brokerRevocationPlan(
 async function revokeAndEvictSupersededFamily(barrier: EpIssuanceBarrier, token: number, opId: string | undefined): Promise<number | null> {
   let progressRevision: number | null = null;
   const family = await barrier.enumerate();
+  // A composed plan is read before any write, so its split and any refusal are decided first (SPEC 13.1).
+  const holderPlan = await holderRepairPlanOf(barrier, family);
   // Independent row CASes overlap so historical renewals do not cost two serial round trips
   // apiece. Drain the whole bounded batch, including synchronous throws, before any refusal
   // or eviction. A failed batch leaves completed revocations durable and the gate frozen.
@@ -633,6 +636,7 @@ async function revokeAndEvictSupersededFamily(barrier: EpIssuanceBarrier, token:
     revoked += results.length;
     barrier.onRevocationProgress?.({ revoked, total: family.length });
   }
+  if (barrier.cursorMode === "holders") return familyByHolders(barrier, token, opId, family, holderPlan);
   // Broker revocation of every key in the family, before any eviction (§13.1): once it is applied, an
   // evicted connection cannot reconnect on a superseded credential. `at` is the later of now and the
   // row's own expiry, so it covers every JWT on that key whatever its signer's clock.
@@ -669,7 +673,7 @@ async function revokeAndEvictSupersededFamily(barrier: EpIssuanceBarrier, token:
   // a claim that already carries every key is idempotent. The cursor records the keys applied.
   let revokedKeys: string[] | undefined;
   if (plan && barrier.revokeAtBroker) {
-    if (plan.keys.length > 0) await barrier.revokeAtBroker(plan.keys);
+    if (plan.keys.length > 0) requireApplied(await barrier.revokeAtBroker(plan.keys));
     // The broker confirmed the recovered pre-upgrade key revoked: record it on its row, so a later takeover finds a
     // keyed row whose key is already revoked instead of an unkeyed row nothing binds any more (SPEC 13.1).
     if (plan.recovered) await barrier.recordRecoveredKey?.(plan.recovered.credentialId, plan.recovered.key, plan.recovered.iat);
@@ -707,6 +711,20 @@ async function revokeAndEvictSupersededFamily(barrier: EpIssuanceBarrier, token:
       throw new Error(`principal(s) ${unverified.map((h) => `"${h}"`).join(", ")} not verified evicted`);
   }
   return progressRevision;
+}
+
+/** PHASE 2's eviction with the holder-only cursor ({@link repairByHolders}), after the ledger revoke. */
+async function familyByHolders(
+  barrier: EpIssuanceBarrier, token: number, opId: string | undefined, family: readonly EpServeLedgerRow[], plan: HolderRepairPlan | undefined,
+): Promise<number | null> {
+  const progress = barrier.progress && opId ? barrier.progress : undefined;
+  const done = await repairByHolders({
+    opId: opId ?? "", freezeToken: token, holders: [...new Set(family.map((row) => row.holderPrincipal))].sort(),
+    evict: (h, k) => barrier.evict(h, k), log: barrier.log ?? (() => {}),
+    ...(progress ? { cursor: { load: progress.load, save: progress.save } } : {}),
+    ...(plan && barrier.revokeAtBroker ? { step: { plan, revokeAtBroker: barrier.revokeAtBroker } } : {}),
+  });
+  return done.revision;
 }
 
 /** Register an instance that serves: {@link registerServiceInstance}, then its serve grant

@@ -9,7 +9,7 @@ import { Kvm } from "@nats-io/kv";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, countedAssert, emitSentinel, freePort, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import {
   completeFrozenRegistrationFromSpec, contractDigest, createEndpointStreams, epAuthBucket, epcredRowKey, epgateKey,
-  endpointRegistrationBarrier, isReachable, loadEndpointRepairCursor, mintLifecycleUid, openRecordsBucket, parseEndpointGate,
+  endpointRegistrationBarrier, isReachable, loadEndpointRepairCursor, mintLifecycleUid, newIdentity, openRecordsBucket, parseEndpointGate,
   provisionEndpointGateOpen, recordSpecKey, RECORD_KINDS, registerServiceInstance, type EndpointGateRow, type EpIssuanceBarrier,
 } from "../src/index.js";
 
@@ -130,6 +130,36 @@ try {
     const key = epgateKey(endpoint, instanceId), gate = parseEndpointGate((await kv.get(key))!.value, key);
     assert.deepEqual([gate.state, gate.generation], ["open", 2]);
     assert.equal(await loadEndpointRepairCursor(kv, endpoint, instanceId), null);
+  }
+  // The holder-only cursor through the barrier: an applied attempt dies in its unfiltered sweep, and the resume's
+  // step answers skipped. The resume clears the verdicts first, then sweeps every holder with no key filter.
+  {
+    const endpoint = "org.example.stamps.holders", instanceId = mintLifecycleUid(), principal = `${owner}.${actor}`;
+    const spec = { endpoint, owner, clusterDigests: [contractDigest(manifest)], protocol: { v: 1 as const } };
+    const keyed = `${owner}.keyed`, legacy = `${owner}.legacy`, userKey = newIdentity().id, now = Math.floor(Date.now() / 1000);
+    await provisionEndpointGateOpen(kv, { endpoint, instanceId, principal });
+    const row = (id: string, holderPrincipal: string, key?: string) => kv.create(epcredRowKey(endpoint, instanceId, id), bytes({ credentialId: id,
+      holderPrincipal, lifecycleUid: instanceId, endpoint, sourceChain: ["root"], state: "active", exp: now + 600, ...(key ? { credentialKey: key, iat: now - 5 } : {}) }));
+    await row("credk", keyed, userKey);
+    await row("credl", legacy);
+    const plan = { keys: [{ key: userKey, at: now }], holderOf: new Map([[userKey, keyed]]), evictByHolder: [legacy], uncovered: [] };
+    const calls: { holders: string[]; userKeys?: string[] }[] = [];
+    const opId = mintLifecycleUid();
+    const barrier = (answer: { applied: true } | { skipped: string }, gone: (h: string) => boolean) => endpointRegistrationBarrier(kv, space, {
+      endpoint, instanceId, opId, cursorMode: "holders", brokerPlan: async () => plan, revokeAtBroker: async () => answer,
+      evict: (holders, userKeys) => { calls.push({ holders: [...holders], ...(userKeys ? { userKeys: [...userKeys] } : {}) }); return holders.map(gone); } });
+    const run = (b: EpIssuanceBarrier) => registerServiceInstance(records, { space, spec, instanceId, registrant: { owner },
+      authority: { authorize: () => ({ authorized: true, revision: 0 }) }, barrier: b, readClusterArtifact: (digest) => documents.get(digest) });
+    await assert.rejects(run(barrier({ applied: true }, (h) => h !== legacy)), /not verified evicted/);
+    assert.deepEqual(calls, [{ holders: [keyed], userKeys: [userKey] }, { holders: [legacy] }], "applied: by key, then the unfiltered sweep");
+    const killed = (await loadEndpointRepairCursor(kv, endpoint, instanceId))!;
+    assert.deepEqual(Object.keys(killed.cursor).sort(), ["freezeToken", "holders", "opId", "v", "verified"], "the cursor carries no key field");
+    assert.deepEqual(killed.cursor.verified, [keyed], "the keyed holder is recorded once its key is verified");
+    calls.length = 0;
+    await run(barrier({ skipped: "not in the last applied claim" }, () => true));
+    assert.deepEqual(calls, [{ holders: [keyed, legacy].sort() }], "skipped: every holder in one unfiltered sweep, the earlier verdict discarded");
+    const key = epgateKey(endpoint, instanceId);
+    assert.equal(parseEndpointGate((await kv.get(key))!.value, key).state, "open");
   }
   console.log("service registration: abort preservation, atomic success, lost reply, op-bound native recovery and own-cursor resume cleanup passed");
   emitSentinel({ passed: counted.cells(), failed: 0 });

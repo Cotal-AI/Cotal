@@ -18,6 +18,7 @@ import { canonicalJson, contractDigest } from "./canonical.js";
 import { isCanonicalEd25519PublicCoordinate, type ServiceAuthorityInfo, type ServiceIssuerKey, type ServiceRegistration, type ServiceRegistrationWitness } from "./remote-service-authority.js";
 import type { EVICT_PRINCIPALS_MAX } from "./evict.js"; // type-only: only a {@link} names it, so no runtime edge into the cycle
 import type { EndpointRepairCursor, GateStateOp } from "./lifecycle-state.js";
+import type { BrokerStepAnswer, HolderRepairPlan, repairByHolders } from "./endpoint-repair-holders.js"; // type-only: repairByHolders is named by a {@link}
 import type { ServiceEndpointCredential } from "./auth-provider.js";
 import { type ServiceSpec, parseServiceSpec, type ServiceNameAuthority, assertServiceNameAuthority } from "./endpoint-service-spec.js";
 
@@ -739,7 +740,15 @@ export interface EpIssuanceBarrier {
    *  barrier without it keeps ledger revocation plus verified eviction only. With it, every row must
    *  carry its `credentialKey` (or the step refuses), and it runs after the ledger revoke and before the
    *  eviction, so an evicted connection cannot come back on the same credential. */
-  revokeAtBroker?: (keys: readonly { key: string; at: number; raise?: true }[]) => Promise<void>;
+  revokeAtBroker?: (keys: readonly { key: string; at: number; raise?: true }[]) => Promise<BrokerStepAnswer>;
+  /** The composition's own plan for the family, read before the ledger revoke and used in place of the
+   *  ledger-derived plan. Requires `cursorMode: "holders"`. */
+  brokerPlan?: (family: readonly EpServeLedgerRow[]) => Promise<HolderRepairPlan>;
+  /** `"holders"`: the repair cursor carries no key fields and no verdict is resumed across attempts
+   *  ({@link repairByHolders}). A `{ skipped }` answer from {@link revokeAtBroker} is accepted only here. */
+  cursorMode?: "holders";
+  /** Where the holder-only repair logs its step outcome. */
+  log?: (line: string) => void;
   /** The key of a row written before keys were recorded, from evidence bound to that exact row (the
    *  retained credential whose digest is the row's `credentialId`), or `undefined`. Never derived from
    *  `holderPrincipal`. Used only with {@link revokeAtBroker}. With the credential's issue time, the key is
