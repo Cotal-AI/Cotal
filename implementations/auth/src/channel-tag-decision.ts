@@ -61,8 +61,7 @@ export async function decideChannelTagWrite(original: Registered, pinned: Pinned
       if (cut.kind === "legacy-prior") return { kind: "prior", reason: cut.reason, application };
       return cut.kind === "expired" ? { kind: "expired", application } : { kind: "unresolved", application };
     }
-    let terminal = (cut.chosen.kind !== "stored" && cut.chosen.phase !== "failed-target"
-      && cut.result === "prior" ? cut.chosen : undefined) as ChannelTagTerminal | undefined;
+    let terminal = undefined as ChannelTagTerminal | undefined;
     const application = await continueOriginalChannelTagEntry(proof.authority, original,
       {
         ...(cut.chosen.phase === "failed-target" ? { failedProjection: true as const } : {}),
