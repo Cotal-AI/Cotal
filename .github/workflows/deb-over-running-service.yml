@@ -28,10 +28,14 @@ jobs:
         source: ['0.189.0', '0.199.7']
         restart: [systemctl, desktop, sigkill]
         include:
+          - source: '0.199.7'
+            target: '0.200.0'
+            restart: observe
           - source: '0.189.0'
             restart: remove
     env:
       DEB_REHEARSAL_SOURCE: ${{ matrix.source }}
+      DEB_REHEARSAL_TARGET: ${{ matrix.target || '0.199.7' }}
       DEB_REHEARSAL_RESTART: ${{ matrix.restart }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -41,7 +45,7 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: 24
-      - name: Fetch and verify the two released desktop packages
+      - name: Fetch and verify the selected desktop releases
         shell: bash
         run: |
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -50,16 +54,31 @@ jobs:
           work=$(mktemp -d "$RUNNER_TEMP/deb-rehearsal.XXXXXX")
           echo "DEB_REHEARSAL_DOWNLOADS=$work" >> "$GITHUB_ENV"
           cd "$work"
-          while read -r version checksum; do
-            if [[ "$version" != "$DEB_REHEARSAL_SOURCE" && "$version" != 0.199.7 ]]; then continue; fi
+          fetch_deb() {
+            local version="$1" checksum="$2" name digest
             name="Cotal_${version}_amd64.deb"
+            if [[ -z "$checksum" ]]; then
+              digest=$(curl --fail --silent --show-error --retry 3 --max-time 60 \
+                "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/v$version" |
+                jq -er --arg name "$name" '[.assets[] | select(.name == $name and .state == "uploaded") | .digest] | if length == 1 then .[0] else empty end') || {
+                echo "Fetch release metadata: v$version has no published $name with a digest" >&2
+                return 1
+              }
+              [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]] || { echo "Verify release metadata: no SHA-256 for $name" >&2; return 1; }
+              checksum=${digest#sha256:}
+            fi
             curl --fail --silent --show-error --location --retry 3 --max-time 180 \
               "https://github.com/$GITHUB_REPOSITORY/releases/download/v$version/$name" -o "$name"
             printf '%s  %s\n' "$checksum" "$name" | sha256sum --check -
-          done <<'RELEASES'
-          0.189.0 b9112d04b4353447f7f6f4701ab35d4313c4c6bf0992a53621b64f33878f3d5c
-          0.199.7 bef8de5b025851cd65c6e98d0ac1bf5166fcb05db97c47720985309d957b863e
-          RELEASES
+          }
+          declare -A digests=(
+            [0.189.0]=b9112d04b4353447f7f6f4701ab35d4313c4c6bf0992a53621b64f33878f3d5c
+            [0.199.7]=bef8de5b025851cd65c6e98d0ac1bf5166fcb05db97c47720985309d957b863e
+          )
+          fetch_deb "$DEB_REHEARSAL_SOURCE" "${digests[$DEB_REHEARSAL_SOURCE]:-}"
+          if [[ "$DEB_REHEARSAL_SOURCE" != "$DEB_REHEARSAL_TARGET" ]]; then
+            fetch_deb "$DEB_REHEARSAL_TARGET" "${digests[$DEB_REHEARSAL_TARGET]:-}"
+          fi
       - name: Prepare the disposable user manager and package dependencies
         shell: bash
         run: |
