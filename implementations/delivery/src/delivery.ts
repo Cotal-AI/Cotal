@@ -745,7 +745,7 @@ async function runStartedDelivery(
     // loudly on a pre-evictor space. Rare repair/flip step — never a standing $SYS conn here.
     evictPrincipal: (principal, connections) => executeEviction(server, scanTarget, principal, kickAuthority, connections),
     // The same executor over a set: one shared sweep for a large credential family's holders.
-    evictPrincipals: (principals) => executeEvictions(server, scanTarget, principals, "evictPrincipals", kickAuthority),
+    evictPrincipals: (principals, userKeys) => executeEvictions(server, scanTarget, principals, "evictPrincipals", kickAuthority, undefined, userKeys),
     // Plane-claim liveness oracle (#29 HIGH 3): read-only $SYS CONNZ per call; the auth plane's
     // stale-claim reclaim gates on this verdict (any refusal/unknown blocks takeover, fail-closed).
     planeConnLiveness: (query) => executePlaneLiveness(server, scanTarget, query),

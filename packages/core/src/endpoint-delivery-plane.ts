@@ -17,6 +17,7 @@ import { isFromSubjectSender } from "./endpoint-messages.js";
 import { hasStoredOrigin } from "./endpoint-provenance.js";
 import { deliveryLimitOf, fitHistoryPage, type HistoryPage } from "./endpoint-options.js";
 import { EVICT_PRINCIPALS_MAX, type KickTarget } from "./evict.js";
+import { isUserNkey } from "./identity.js";
 import { issuedPermitsSubject } from "./issued-authority.js";
 import { isConsumerAlreadyExists, isJetStreamMissing } from "./jetstream-missing.js";
 import { deleteMember, durableEligible, listLifecycleMemberChannels, listMembers, membersForFanout, readMember } from "./members.js";
@@ -148,7 +149,7 @@ export class EndpointDeliveryPlane {
     evictPrincipal?: (principal: string, connections?: KickTarget[]) => Promise<unknown>;
     /** Composition-root hook: {@link evictPrincipal} for a SET of denied principals in one shared
      *  scan→KICK→verify sweep, one result per principal in request order. */
-    evictPrincipals?: (principals: string[]) => Promise<unknown>;
+    evictPrincipals?: (principals: string[], userKeys?: string[]) => Promise<unknown>;
     /** Composition-root hook: the plane-claim liveness oracle (#29 HIGH 3) — answer whether the
      *  two claimed sealed-scanner connections are live/gone/unknown via the daemon's $SYS observer
      *  cred (opened per call; read-only, never the evictor). */
@@ -200,7 +201,7 @@ export class EndpointDeliveryPlane {
    *  is required, not optional (the responder would otherwise be lost on a broker blip). */
   async startPlane3(
     aclFor: (owner: string, lifecycleUid: string) => MaybePromise<string[] | undefined>,
-    opts: { reloadMembershipCreds?: (expected?: string) => Promise<unknown>; evictPrincipal?: (principal: string, connections?: KickTarget[]) => Promise<unknown>; evictPrincipals?: (principals: string[]) => Promise<unknown>; planeConnLiveness?: (query: unknown) => Promise<unknown>; principalLiveness?: (principal: string) => Promise<unknown>; reloadStoreIdentity?: () => SecretStoreIdentity; onDeliveryCredsAdopted?: () => void; startupComplete?: () => boolean; servedEndpoints?: { adopt: (endpoint: string, adoptionOpId: string, jsm: JetStreamManager) => Promise<unknown>; state: (endpoint: string) => unknown; holders?: (endpoint: string) => Promise<unknown> } } = {},
+    opts: { reloadMembershipCreds?: (expected?: string) => Promise<unknown>; evictPrincipal?: (principal: string, connections?: KickTarget[]) => Promise<unknown>; evictPrincipals?: (principals: string[], userKeys?: string[]) => Promise<unknown>; planeConnLiveness?: (query: unknown) => Promise<unknown>; principalLiveness?: (principal: string) => Promise<unknown>; reloadStoreIdentity?: () => SecretStoreIdentity; onDeliveryCredsAdopted?: () => void; startupComplete?: () => boolean; servedEndpoints?: { adopt: (endpoint: string, adoptionOpId: string, jsm: JetStreamManager) => Promise<unknown>; state: (endpoint: string) => unknown; holders?: (endpoint: string) => Promise<unknown> } } = {},
   ): Promise<void> {
     if (!this.conn.js) throw new Error(this.notLiveMsg());
     this.plane3 = { aclFor, reloadMembershipCreds: opts.reloadMembershipCreds, evictPrincipal: opts.evictPrincipal, evictPrincipals: opts.evictPrincipals, planeConnLiveness: opts.planeConnLiveness, principalLiveness: opts.principalLiveness, reloadStoreIdentity: opts.reloadStoreIdentity, onDeliveryCredsAdopted: opts.onDeliveryCredsAdopted, startupComplete: opts.startupComplete, servedEndpoints: opts.servedEndpoints };
@@ -682,8 +683,13 @@ export class EndpointDeliveryPlane {
         return { ok: false, error: "evictPrincipals: principals must be a non-empty array of owner.actor dot-form principals" };
       if (principals.length > EVICT_PRINCIPALS_MAX || new Set(principals).size !== principals.length)
         return { ok: false, error: `evictPrincipals: principals must be distinct and at most ${EVICT_PRINCIPALS_MAX}` };
+      // Optional: evict only the connections authenticated with these user keys (a takeover's superseded
+      // credentials), so a successor under the same principal stays connected (SPEC 13.1).
+      const rawKeys: unknown = req.args?.userKeys;
+      if (rawKeys !== undefined && (!Array.isArray(rawKeys) || rawKeys.length === 0 || rawKeys.length > 256 || rawKeys.some((k) => !isUserNkey(k))))
+        return { ok: false, error: "evictPrincipals: userKeys, when given, must be a non-empty array of at most 256 user public keys" };
       try {
-        return { ok: true, data: await this.plane3.evictPrincipals(principals) };
+        return { ok: true, data: await this.plane3.evictPrincipals(principals, rawKeys as string[] | undefined) };
       } catch (e) {
         return { ok: false, error: (e as Error).message };
       }

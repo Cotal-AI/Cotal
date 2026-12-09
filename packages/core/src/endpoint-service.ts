@@ -27,7 +27,7 @@ import { EVICT_PRINCIPALS_MAX } from "./evict.js";
 import type { EpRegistrationState } from "./endpoint-verbs.js"; // type-only: the runtime graph stays verbs → service
 import { ISSUANCE_GATE_OP_KINDS, type EndpointRepairCursor } from "./lifecycle-state.js";
 import { type ServiceSpec, type ServiceStatus, SERVICE_READY, SERVICE_EXITED, SERVICE_ESCALATED, SERVICE_RESTART_HISTORY_FIELD, SERVICE_RETIRED_MARK_FIELD, parseServiceSpec, parseServiceStatus, type ServiceNameAuthority, assertServiceNameAuthority } from "./endpoint-service-spec.js";
-import { type EpServeGrant, authorizeServeGrant, type EpGateSuccessor, type EpIssuanceBarrier } from "./endpoint-service-grant.js";
+import { type EpServeGrant, authorizeServeGrant, type EpGateSuccessor, type EpIssuanceBarrier, type EpServeLedgerRow } from "./endpoint-service-grant.js";
 export * from "./endpoint-service-grant.js";
 export * from "./endpoint-service-spec.js";
 
@@ -450,6 +450,15 @@ export async function registerServiceInstance(
       revoked += results.length;
       args.barrier.onRevocationProgress?.({ revoked, total: family.length });
     }
+    // Broker revocation of every key in the family, before any eviction (§13.1): once it is applied, an
+    // evicted connection cannot reconnect on a superseded credential. `at` is the later of now and the
+    // row's own expiry, so it covers every JWT on that key whatever its signer's clock.
+    let revokedKeys: string[] | undefined;
+    if (args.barrier.revokeAtBroker) {
+      const keys = await brokerRevocationKeys(family, args.barrier.recoverLegacyKey);
+      if (keys.length > 0) await args.barrier.revokeAtBroker(keys);
+      revokedKeys = keys.map((k) => k.key);
+    }
     const holders = [...new Set(family.map((row) => row.holderPrincipal))].sort();
     const opId = args.barrier.operationId ?? obs.op?.opId;
     let progress: EndpointRepairCursor | undefined;
@@ -475,7 +484,10 @@ export async function registerServiceInstance(
     // registration executor still advances, and a refused later sweep keeps the earlier verdicts.
     for (let i = 0; i < pending.length; i += EVICT_PRINCIPALS_MAX) {
       const sweep = pending.slice(i, i + EVICT_PRINCIPALS_MAX);
-      const gone = await args.barrier.evict(sweep);
+      // With broker revocation, eviction is by key: a successor shares the principal, never the key.
+      const gone = revokedKeys === undefined ? await args.barrier.evict(sweep)
+        : revokedKeys.length === 0 ? sweep.map(() => true)
+        : await args.barrier.evict(sweep, revokedKeys);
       if (gone.length !== sweep.length)
         throw new Error(`the evictor answered ${gone.length} verdict(s) for ${sweep.length} holder(s)`);
       const evicted = sweep.filter((_, j) => gone[j] === true);
@@ -560,6 +572,39 @@ export async function registerServiceInstance(
     catch { /* gate is already open; a stale freeze-bound cursor is safe to retain */ }
   }
   return { registrationRevision: newRev, processEpoch };
+}
+
+/** A row written before keys were recorded is past revocation once its credential has expired by this
+ *  margin: the broker then refuses it on its own (SPEC 13.1). */
+const LEGACY_EXPIRY_MARGIN_SEC = 60;
+
+/** The keys the broker must refuse for a superseded family, each with its revocation time. A keyed row
+ *  contributes its key. A row without a recorded key contributes the key bound to it by `recover`, is
+ *  skipped once its credential has expired, and otherwise refuses the barrier, naming when the last such
+ *  row expires; a key is never derived from the holder principal. `at` is the later of now and the row's
+ *  own expiry, so it covers every JWT on that key whatever its signer's clock; no JWT is minted on a
+ *  superseded key again, so a future `at` cannot refuse a successor. */
+export async function brokerRevocationKeys(
+  family: readonly EpServeLedgerRow[],
+  recover?: (row: EpServeLedgerRow) => Promise<string | undefined> | string | undefined,
+): Promise<{ key: string; at: number }[]> {
+  const now = Math.floor(Date.now() / 1000);
+  const atByKey = new Map<string, number>();
+  const unbound: EpServeLedgerRow[] = [];
+  const add = (key: string, row: EpServeLedgerRow) => atByKey.set(key, Math.max(atByKey.get(key) ?? now, now, row.exp ?? now));
+  for (const row of family) {
+    if (row.credentialKey) { add(row.credentialKey, row); continue; }
+    if (row.exp !== undefined && row.exp + LEGACY_EXPIRY_MARGIN_SEC < now) continue;
+    const key = await recover?.(row);
+    if (key) add(key, row);
+    else unbound.push(row);
+  }
+  if (unbound.length > 0) {
+    const clears = Math.max(...unbound.map((row) => (row.exp ?? Number.POSITIVE_INFINITY) + LEGACY_EXPIRY_MARGIN_SEC));
+    const when = Number.isFinite(clears) ? `after ${new Date(clears * 1000).toISOString()}, when the broker refuses them by expiry` : "never by expiry, as they carry no expiry";
+    throw new Error(`${unbound.length} credential(s) in the superseded family were written before keys were recorded and no retained credential binds them (${unbound.map((row) => row.credentialId).join(", ")}); the broker cannot be told to refuse them, so the takeover waits: it can proceed ${when}`);
+  }
+  return [...atByKey].map(([key, at]) => ({ key, at }));
 }
 
 /** Register an instance that serves: {@link registerServiceInstance}, then its serve grant

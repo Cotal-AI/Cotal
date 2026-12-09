@@ -48,6 +48,8 @@ interface LiveConn extends KickTarget {
   cid: number;
   serverId: string;
   principal: string;
+  /** The user key it authenticated with, when CONNZ reports one (a static credential's `authorized_user`). */
+  userNkey?: string;
 }
 
 interface ConnzConn {
@@ -98,6 +100,10 @@ export interface EvictionResult {
 export interface EvictOptions {
   /** Restrict eviction to these broker-authenticated connection coordinates, in addition to principal. */
   connections?: readonly KickTarget[];
+  /** Restrict eviction to connections authenticated with one of these user keys, in addition to
+   *  principal. A superseded credential and its successor share a principal; only the key tells them
+   *  apart, so a takeover evicts by key and leaves the successor connected (SPEC 13.1). */
+  userKeys?: readonly string[];
   /** How many verify re-scans to attempt before reporting `remaining` (default 3). */
   maxVerifyRounds?: number;
   /** Per-CONNZ-round settle window in ms after the last reply (default 250). */
@@ -155,7 +161,7 @@ async function scanLive(
           malformed = true;
           continue;
         }
-        conns.push({ cid: c.cid, serverId, principal });
+        conns.push({ cid: c.cid, serverId, principal, ...(isUserNkey(c.authorized_user) ? { userNkey: c.authorized_user } : {}) });
       }
       // Same progress rule as `livenessSweep`: answering is not delivering (see there).
       if (connections.length > 0 || offset >= total) deliveredThisRound.add(serverId);
@@ -313,6 +319,8 @@ export async function evictDeniedPrincipals(
   if (options.connections !== undefined && (options.connections.length === 0 || options.connections.length > 256 ||
     options.connections.some((t) => !t || !/^N[A-Z2-7]{55}$/.test(t.serverId) || !Number.isSafeInteger(t.cid) || t.cid <= 0)))
     throw new Error("evictDeniedPrincipals: exact connections must be non-empty serverId and positive cid pairs");
+  if (options.userKeys !== undefined && (options.userKeys.length === 0 || options.userKeys.length > 256 || options.userKeys.some((k) => !isUserNkey(k))))
+    throw new Error("evictDeniedPrincipals: userKeys must be a non-empty list of user public keys");
   const opts = {
     maxVerifyRounds: options.maxVerifyRounds ?? 3,
     settleMs: options.settleMs ?? 250,
@@ -328,6 +336,7 @@ export async function evictDeniedPrincipals(
     const m = new Map<string, LiveConn[]>([...among].map((p) => [p, []]));
     for (const c of conns) {
       if (options.connections !== undefined && !options.connections.some((t) => t.serverId === c.serverId && t.cid === c.cid)) continue;
+      if (options.userKeys !== undefined && (c.userNkey === undefined || !options.userKeys.includes(c.userNkey))) continue;
       m.get(c.principal)?.push(c);
     }
     return m;

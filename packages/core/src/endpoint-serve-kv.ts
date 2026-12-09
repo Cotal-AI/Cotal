@@ -402,13 +402,15 @@ export function endpointRegistrationBarrier(
   space: string,
   args: { endpoint: string; instanceId: string; opId: string;
     serviceRegistration?: { requestId: string; requestDigest: string };
-    evict?: (holderPrincipals: readonly string[]) => Promise<boolean[]> | boolean[] },
+    evict?: (holderPrincipals: readonly string[], userKeys?: readonly string[]) => Promise<boolean[]> | boolean[];
+    revokeAtBroker?: (keys: readonly { key: string; at: number }[]) => Promise<void>;
+    recoverLegacyKey?: (row: import("./endpoint-service-grant.js").EpServeLedgerRow) => Promise<string | undefined> | string | undefined },
 ): import("./endpoint-service.js").EpIssuanceBarrier {
   const { endpoint } = args;
   const instanceId = assertLifecycleToken(args.instanceId, "instanceId");
   const opId = assertLifecycleToken(args.opId, "opId");
   const key = epgateKey(endpoint, instanceId);
-  const evict = args.evict ?? ((holderPrincipals: readonly string[]) => holderPrincipals.map(() => false)); // FAIL-CLOSED: no evictor ⇒ eviction not verified (a takeover fails closed)
+  const evict = args.evict ?? ((holderPrincipals: readonly string[], _userKeys?: readonly string[]) => holderPrincipals.map(() => false)); // FAIL-CLOSED: no evictor ⇒ eviction not verified (a takeover fails closed)
   const observed = () => readEndpointGate(kv, key);
   const assertEmptyServiceFamily = async () => {
     const current = await observed();
@@ -486,7 +488,9 @@ export function endpointRegistrationBarrier(
     revoke: async (row) => {
       await markLedgerRowRevoked(kv, epcredRowKey(endpoint, instanceId, row.credentialId));
     },
-    evict: async (holderPrincipals: readonly string[]) => evict(holderPrincipals),
+    evict: async (holderPrincipals: readonly string[], userKeys?: readonly string[]) => evict(holderPrincipals, userKeys),
+    ...(args.revokeAtBroker ? { revokeAtBroker: args.revokeAtBroker } : {}),
+    ...(args.recoverLegacyKey ? { recoverLegacyKey: args.recoverLegacyKey } : {}),
     reopen: async (token: number, successor) => {
       const cur = await observed();
       // Token-pinned: only THIS barrier (still holding its freeze at `token`) reopens; a reconciler
