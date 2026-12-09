@@ -247,6 +247,7 @@ const spaces = [`ducr-on-${stamp}`, `ducr-off-${stamp}`] as const;
 const [ON, OFF] = spaces;
 const superviseOnly = process.argv.includes("--status-scope-refusal");
 const silentManager = process.argv.includes("--silent-manager");
+const repairTruth = process.argv.includes("--repair-truth");
 let restrictedCliUid: string | undefined;
 const accounts = await Promise.all(spaces.map((s) => createSpaceAccountAuth(broker, s)));
 const handles: AuthServiceHandle[] = [];
@@ -380,13 +381,14 @@ try {
     `const fs = require('node:fs'); const net = require('node:net'); const origWrite = net.Socket.prototype.write; net.Socket.prototype.write = function(chunk, ...a) { if (typeof chunk === 'string' && fs.existsSync(${JSON.stringify(beforeRestartMarker)}) && chunk.includes('"version":' + ${JSON.stringify(JSON.stringify(targetVersion))})) { chunk = chunk.replace('"version":' + ${JSON.stringify(JSON.stringify(targetVersion))}, '"version":' + ${JSON.stringify(JSON.stringify(sourceVersion))}); } return origWrite.call(this, chunk, ...a); };\n`,
   );
 
-  // Only the --silent-manager cell loads this. It does nothing until `silentArm` exists, and then acts
+  // Only the --silent-manager and --repair-truth cells load this. It does nothing until `silentArm` exists, and then acts
   // once, in the first hosted Manager child of ON: it prints one startup line and blocks that
   // process's event loop, so the child neither answers the daemon nor exits on its own.
   const silentArm = join(root, "silent-arm");
   const silentFired = join(root, "silent-fired");
   const silentHook = join(root, "silent-manager.cjs");
-  if (silentManager) writeFileSync(
+  const loadSilentHook = silentManager || repairTruth;
+  if (loadSilentHook) writeFileSync(
     silentHook,
     `const fs = require('node:fs');
 if (process.argv.includes('__machine-manager') && process.argv.includes(${JSON.stringify(ON)}) && fs.existsSync(${JSON.stringify(silentArm)})) {
@@ -418,7 +420,7 @@ if (process.argv.includes('__machine-manager') && process.argv.includes(${JSON.s
     XDG_CACHE_HOME: join(root, "cache"),
     XDG_RUNTIME_DIR: rtDir,
     TMPDIR: root,
-    NODE_OPTIONS: `--require=${versionHook}${silentManager ? ` --require=${silentHook}` : ""}`,
+    NODE_OPTIONS: `--require=${versionHook}${loadSilentHook ? ` --require=${silentHook}` : ""}`,
     COTAL_SKIP_CONNECTOR_SEED: "1",
     COTAL_ALLOW_CHECKOUT_SEED: "1",
     DO_NOT_TRACK: "1",
@@ -656,6 +658,76 @@ if (process.argv.includes('__machine-manager') && process.argv.includes(${JSON.s
     const relaunched = stopping !== undefined && samples.some((s) => s.pid !== undefined && !earlier.has(s.pid) && s.at > stopping.at);
     check("S4 the daemon starts the Manager again by itself, with no command from this cell", relaunched, { samples });
     check("S5 the relaunched Manager is ready at the end", ready?.state === "answering" && ready.pid !== fired?.pid, { ready });
+  } else if (repairTruth) {
+    const RUNNING = "The background service is running.";
+    const ALL_RUNNING = "Every space on this computer is running.";
+    const flat = (text: string) => text.replace(/\s+/g, " ");
+    const readOn = async (): Promise<HostedManager | undefined> => {
+      const snap = await queryDaemon({ paths }).catch(() => undefined);
+      return snap !== undefined && snap.ok ? snap.result.managers?.find((m) => m.space === ON) : undefined;
+    };
+    const seen = (m: HostedManager | undefined) => m === undefined ? "no row" : `${m.state}${m.pid === undefined ? "" : ` (pid ${m.pid})`}`;
+    const silentPid = (): number | undefined => {
+      try { return Number(readFileSync(silentFired, "utf8").split(" ")[0]) || undefined; } catch { return undefined; }
+    };
+    // Async on purpose: the broker's auth and delivery services run in this process, and the daemon's
+    // Manager status exchange needs them while repair runs.
+    const runRepair = (flags: string[]) => new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
+      const proc = spawn(process.execPath, [cliEntry, "daemon", "repair", ...flags], { cwd: participant, env: childEnv, stdio: ["ignore", "pipe", "pipe"] });
+      let stdout = "", stderr = "";
+      proc.stdout.on("data", (chunk) => { stdout += String(chunk); });
+      proc.stderr.on("data", (chunk) => { stderr += String(chunk); });
+      const limit = setTimeout(() => proc.kill("SIGKILL"), 30_000);
+      proc.once("close", (code) => { clearTimeout(limit); resolve({ code, stdout, stderr }); });
+    });
+    const cell = async (label: string, want: HostedManager["state"]) => {
+      const before = await readOn();
+      const runs = [];
+      for (const flags of [[], ["--plain"]]) runs.push({ form: ["cotal daemon repair", ...flags].join(" "), result: await runRepair(flags) });
+      const after = await readOn();
+      console.log(`  [${label}] the daemon reported ${seen(before)} before and ${seen(after)} after the repair calls`);
+      for (const { form, result } of runs) console.log(`  [${label}] \`${form}\` exited ${result.code}:\n${flat(result.stderr) ? `      stderr: ${flat(result.stderr).slice(0, 300)}\n` : ""}${result.stdout.replace(/^/gm, "      ")}`);
+      const held = before?.state === want && after?.state === want && before.pid === after.pid;
+      const planned = runs.every(({ result }) => result.code === 0 && flat(result.stdout).includes(RUNNING));
+      if (!held || !planned) {
+        check(`${label}: condition not produced`, false, { want, before: seen(before), after: seen(after), exits: runs.map(({ result }) => result.code), serviceLineSeen: planned });
+        return;
+      }
+      for (const { form, result } of runs) {
+        const said = flat(result.stdout).includes(ALL_RUNNING);
+        check(want === "answering" ? `${label}: \`${form}\` says every space is running` : `${label}: \`${form}\` does not say every space is running`, want === "answering" ? said : !said, { said });
+        if (want !== "answering") {
+          const line = want === "starting" ? `${ON} is still starting. The background service is waiting for it to answer.` : `${ON} is being restarted by the background service.`;
+          const row = result.stdout.split("\n").find(item => /^\s*spaces:/.test(item));
+          check(`${label}: \`${form}\` prints the line for ${want}`, row !== undefined && row.endsWith(line), { line, row, output: flat(result.stdout).slice(0, 600) });
+          check(`${label}: \`${form}\` ends with the waiting Next and exits 0`, result.code === 0 && flat(result.stdout).includes("Run `cotal daemon status`; when every space answers, run `cotal daemon repair` again."), { output: flat(result.stdout).slice(0, 600) });
+        }
+      }
+    };
+
+    const first = await readOn();
+    assert.equal(first?.state, "answering");
+    await cell("R0 ready, the control", "answering");
+
+    writeFileSync(silentArm, "1");
+    process.kill(first!.pid!, "SIGKILL");
+    let starting: HostedManager | undefined;
+    for (const until = Date.now() + 60_000; Date.now() < until && !starting;) {
+      const row = await readOn();
+      if (row?.state === "starting" && row.pid !== undefined && row.pid !== first!.pid && row.pid === silentPid()) starting = row;
+      else await sleep(100);
+    }
+    if (starting) await cell("R1 starting", "starting");
+    else check("R1 starting: condition not produced", false, { stage: "no silent Manager launch seen within 60 s of the kill", last: seen(await readOn()) });
+
+    let stopping: HostedManager | undefined;
+    for (const until = Date.now() + (starting ? 130_000 : 0); Date.now() < until && !stopping;) {
+      const row = await readOn();
+      if (row?.state === "stopping" && row.pid === starting?.pid) stopping = row;
+      else await sleep(100);
+    }
+    if (stopping) await cell("R2 stopping", "stopping");
+    else check("R2 stopping: condition not produced", false, { stage: "the silent Manager was never seen stopping", last: seen(await readOn()) });
   } else {
 
   writeFileSync(beforeRestartMarker, "1");

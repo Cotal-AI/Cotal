@@ -1233,6 +1233,7 @@
     "smoke:daemon-paused-update": "pnpm --filter cotal-ai... build && tsx bin/smoke/daemon-paused-update.smoke.ts",
     "smoke:daemon-update-connect-rate": "pnpm --filter cotal-ai... build && tsx bin/smoke/daemon-update-connect-rate.smoke.ts && tsx bin/smoke/daemon-update-connect-rate.smoke.ts --goal-progress && tsx bin/smoke/daemon-update-connect-rate.smoke.ts --status-scope-refusal",
     "smoke:daemon-update-silent-manager": "pnpm --filter cotal-ai... build && tsx bin/smoke/daemon-update-connect-rate.smoke.ts --silent-manager",
+    "smoke:daemon-repair-truth": "pnpm --filter cotal-ai... build && tsx bin/smoke/daemon-update-connect-rate.smoke.ts --repair-truth",
     "smoke:daemon-expired-provider": "tsx bin/smoke/daemon-other-providers.smoke.ts --expired",
     "smoke:daemon-login-signals": "pnpm --filter cotal-ai... build && tsx bin/smoke/daemon-login-signals.smoke.ts",
     "smoke:daemon-login": "pnpm --filter @cotal-ai/auth... --filter @cotal-ai/seat build && tsx bin/smoke/daemon-login.smoke.ts",
