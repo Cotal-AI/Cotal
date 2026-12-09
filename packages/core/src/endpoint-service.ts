@@ -453,24 +453,26 @@ export async function registerServiceInstance(
     // Broker revocation of every key in the family, before any eviction (§13.1): once it is applied, an
     // evicted connection cannot reconnect on a superseded credential. `at` is the later of now and the
     // row's own expiry, so it covers every JWT on that key whatever its signer's clock.
-    let revokedKeys: string[] | undefined;
-    if (args.barrier.revokeAtBroker) {
-      const keys = await brokerRevocationKeys(family, args.barrier.recoverLegacyKey);
-      if (keys.length > 0) await args.barrier.revokeAtBroker(keys);
-      revokedKeys = keys.map((k) => k.key);
-    }
+    const plan = args.barrier.revokeAtBroker ? await brokerRevocationPlan(family, args.barrier.recoverLegacyKey) : undefined;
+    const userKeys = plan ? plan.keys.map((k) => k.key).sort() : undefined;
     const holders = [...new Set(family.map((row) => row.holderPrincipal))].sort();
     const opId = args.barrier.operationId ?? obs.op?.opId;
     let progress: EndpointRepairCursor | undefined;
     if (args.barrier.progress && opId) {
-      progress = { v: 1, opId, freezeToken: token, holders, verified: [] };
+      progress = {
+        v: 1, opId, freezeToken: token, holders, verified: [],
+        ...(userKeys ? { userKeys, revokedKeys: [], verifiedKeys: [] } : {}),
+        ...(plan?.recoveredCredentialId ? { recoveredCredentialId: plan.recoveredCredentialId } : {}),
+      };
       const stored = await args.barrier.progress.load();
+      const sameList = (a: readonly string[] | undefined, b: readonly string[] | undefined) =>
+        a === b || (a !== undefined && b !== undefined && a.length === b.length && a.every((x, i) => x === b[i]));
       if (
         stored
         && stored.cursor.opId === progress.opId
         && stored.cursor.freezeToken === progress.freezeToken
-        && stored.cursor.holders.length === holders.length
-        && stored.cursor.holders.every((h, i) => h === holders[i])
+        && sameList(stored.cursor.holders, holders)
+        && sameList(stored.cursor.userKeys, userKeys)
       ) {
         progress = stored.cursor;
         progressRevision = stored.revision;
@@ -478,21 +480,42 @@ export async function registerServiceInstance(
         progressRevision = await args.barrier.progress.save(progress, stored?.revision ?? null);
       }
     }
+    // The broker step, recorded per key so a resumed barrier neither skips nor repeats it.
+    let revokedKeys: string[] | undefined;
+    if (plan && args.barrier.revokeAtBroker) {
+      const done = new Set(progress?.revokedKeys ?? []);
+      const todo = plan.keys.filter((k) => !done.has(k.key));
+      if (todo.length > 0) {
+        await args.barrier.revokeAtBroker(todo);
+        if (args.barrier.progress && progress) {
+          progress = { ...progress, revokedKeys: [...userKeys!] };
+          progressRevision = await args.barrier.progress.save(progress, progressRevision);
+        }
+      }
+      revokedKeys = userKeys!;
+    }
+    const verifiedKeys = new Set(progress?.verifiedKeys ?? []);
     const verified = new Set(progress?.verified ?? []);
-    const pending = holders.filter((h) => !verified.has(h));
+    // Keyed: a holder is pending while any of its superseded keys is not verified absent.
+    const pending = plan
+      ? holders.filter((h) => revokedKeys!.some((k) => plan.holderOf.get(k) === h && !verifiedKeys.has(k)))
+      : holders.filter((h) => !verified.has(h));
     // Each bounded sweep is recorded before the next starts, so a family whose sweeps outlast one
     // registration executor still advances, and a refused later sweep keeps the earlier verdicts.
     for (let i = 0; i < pending.length; i += EVICT_PRINCIPALS_MAX) {
       const sweep = pending.slice(i, i + EVICT_PRINCIPALS_MAX);
       // With broker revocation, eviction is by key: a successor shares the principal, never the key.
-      const gone = revokedKeys === undefined ? await args.barrier.evict(sweep)
-        : revokedKeys.length === 0 ? sweep.map(() => true)
-        : await args.barrier.evict(sweep, revokedKeys);
+      const sweepKeys = plan ? revokedKeys!.filter((k) => sweep.includes(plan.holderOf.get(k)!) && !verifiedKeys.has(k)) : undefined;
+      const gone = sweepKeys === undefined ? await args.barrier.evict(sweep) : await args.barrier.evict(sweep, sweepKeys);
       if (gone.length !== sweep.length)
         throw new Error(`the evictor answered ${gone.length} verdict(s) for ${sweep.length} holder(s)`);
       const evicted = sweep.filter((_, j) => gone[j] === true);
       if (args.barrier.progress && progress && evicted.length > 0) {
-        progress = { ...progress, verified: [...progress.verified, ...evicted].sort() };
+        const keysGone = sweepKeys?.filter((k) => evicted.includes(plan!.holderOf.get(k)!)) ?? [];
+        progress = {
+          ...progress,
+          ...(sweepKeys === undefined ? { verified: [...progress.verified, ...evicted].sort() } : { verifiedKeys: [...new Set([...(progress.verifiedKeys ?? []), ...keysGone])].sort() }),
+        };
         progressRevision = await args.barrier.progress.save(progress, progressRevision);
       }
       const unverified = sweep.filter((_, j) => gone[j] !== true);
@@ -588,15 +611,29 @@ export async function brokerRevocationKeys(
   family: readonly EpServeLedgerRow[],
   recover?: (row: EpServeLedgerRow) => Promise<string | undefined> | string | undefined,
 ): Promise<{ key: string; at: number }[]> {
+  return (await brokerRevocationPlan(family, recover)).keys;
+}
+
+/** {@link brokerRevocationKeys}, also naming each superseded key's holder and the pre-upgrade row whose key
+ *  was recovered, for the repair cursor. */
+export async function brokerRevocationPlan(
+  family: readonly EpServeLedgerRow[],
+  recover?: (row: EpServeLedgerRow) => Promise<string | undefined> | string | undefined,
+): Promise<{ keys: { key: string; at: number }[]; holderOf: Map<string, string>; recoveredCredentialId?: string }> {
   const now = Math.floor(Date.now() / 1000);
   const atByKey = new Map<string, number>();
+  const holderOf = new Map<string, string>();
   const unbound: EpServeLedgerRow[] = [];
-  const add = (key: string, row: EpServeLedgerRow) => atByKey.set(key, Math.max(atByKey.get(key) ?? now, now, row.exp ?? now));
+  let recoveredCredentialId: string | undefined;
+  const add = (key: string, row: EpServeLedgerRow) => {
+    atByKey.set(key, Math.max(atByKey.get(key) ?? now, now, row.exp ?? now));
+    holderOf.set(key, row.holderPrincipal);
+  };
   for (const row of family) {
     if (row.credentialKey) { add(row.credentialKey, row); continue; }
     if (row.exp !== undefined && row.exp + LEGACY_EXPIRY_MARGIN_SEC < now) continue;
     const key = await recover?.(row);
-    if (key) add(key, row);
+    if (key) { add(key, row); recoveredCredentialId = row.credentialId; }
     else unbound.push(row);
   }
   if (unbound.length > 0) {
@@ -604,7 +641,7 @@ export async function brokerRevocationKeys(
     const when = Number.isFinite(clears) ? `after ${new Date(clears * 1000).toISOString()}, when the broker refuses them by expiry` : "never by expiry, as they carry no expiry";
     throw new Error(`${unbound.length} credential(s) in the superseded family were written before keys were recorded and no retained credential binds them (${unbound.map((row) => row.credentialId).join(", ")}); the broker cannot be told to refuse them, so the takeover waits: it can proceed ${when}`);
   }
-  return [...atByKey].map(([key, at]) => ({ key, at }));
+  return { keys: [...atByKey].map(([key, at]) => ({ key, at })), holderOf, ...(recoveredCredentialId ? { recoveredCredentialId } : {}) };
 }
 
 /** Register an instance that serves: {@link registerServiceInstance}, then its serve grant

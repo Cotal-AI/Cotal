@@ -350,13 +350,16 @@ export async function deleteEndpointRepairCursor(
 /** True only when the stored cursor is the SAME freeze op, freeze token, and holder set. */
 export function repairCursorMatches(
   cursor: EndpointRepairCursor,
-  binding: { opId: string; freezeToken: number; holders: readonly string[] },
+  binding: { opId: string; freezeToken: number; holders: readonly string[]; userKeys?: readonly string[] },
 ): boolean {
   const holders = [...new Set(binding.holders)].sort();
+  const keys = binding.userKeys === undefined ? undefined : [...new Set(binding.userKeys)].sort();
   return cursor.opId === binding.opId
     && cursor.freezeToken === binding.freezeToken
     && cursor.holders.length === holders.length
-    && cursor.holders.every((h, i) => h === holders[i]);
+    && cursor.holders.every((h, i) => h === holders[i])
+    && (keys === undefined ? cursor.userKeys === undefined
+      : cursor.userKeys !== undefined && cursor.userKeys.length === keys.length && cursor.userKeys.every((k, i) => k === keys[i]));
 }
 
 /** Provision the endpoint's issuance gate OPEN (create-only), the §13.1 pre-registration a

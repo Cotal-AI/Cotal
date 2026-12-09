@@ -282,12 +282,30 @@ export interface EndpointRepairCursor {
   holders: string[];
   /** Holders whose eviction was already verified under THIS binding. Subset of `holders`. */
   verified: string[];
+  /** With broker revocation only (SPEC 13.1): the sorted unique superseded user keys this freeze revokes, */
+  userKeys?: string[];
+  /** those the broker has applied, */
+  revokedKeys?: string[];
+  /** those verified absent from the broker, */
+  verifiedKeys?: string[];
+  /** and the pre-upgrade row whose key was recovered from the retained credential, by `credentialId`. */
+  recoveredCredentialId?: string;
+}
+
+/** A sorted unique list of user keys from a repair cursor, or a refusal. */
+function cursorKeys(raw: unknown, key: string, field: string): string[] {
+  if (!Array.isArray(raw) || raw.some((k) => !isUserNkey(k)))
+    throw new EpEnvelopeError("internal", `the repair cursor ${key} ${field} is not an array of user keys`);
+  const sorted = [...new Set(raw as string[])].sort();
+  if (sorted.length !== raw.length || sorted.some((k, i) => k !== raw[i]))
+    throw new EpEnvelopeError("internal", `the repair cursor ${key} ${field} are not unique and sorted`);
+  return sorted;
 }
 
 export function parseEndpointRepairCursor(raw: Uint8Array, key: string): EndpointRepairCursor {
   const o = decodeRecordJson(raw, key);
   if (!isRec(o)) throw new EpEnvelopeError("internal", `the repair cursor ${key} is not an object`);
-  const allowed = new Set(["v", "opId", "freezeToken", "holders", "verified"]);
+  const allowed = new Set(["v", "opId", "freezeToken", "holders", "verified", "userKeys", "revokedKeys", "verifiedKeys", "recoveredCredentialId"]);
   for (const k of Object.keys(o)) if (!allowed.has(k)) throw new EpEnvelopeError("internal", `the repair cursor ${key} carries the unknown field "${k}" (closed schema)`);
   if (o.v !== 1 || typeof o.opId !== "string" || !uint(o.freezeToken) || o.freezeToken < 1)
     throw new EpEnvelopeError("internal", `the repair cursor ${key} does not validate (v/opId/freezeToken)`);
@@ -321,7 +339,24 @@ export function parseEndpointRepairCursor(raw: Uint8Array, key: string): Endpoin
   } catch {
     throw new EpEnvelopeError("internal", `the repair cursor key ${key} does not rebuild from its endpoint/instanceId`);
   }
-  return { v: 1, opId: o.opId, freezeToken: o.freezeToken, holders: sortedHolders, verified: sortedVerified };
+  const keyed: Pick<EndpointRepairCursor, "userKeys" | "revokedKeys" | "verifiedKeys" | "recoveredCredentialId"> = {};
+  if (o.userKeys !== undefined) {
+    const userKeys = cursorKeys(o.userKeys, key, "userKeys");
+    const revokedKeys = cursorKeys(o.revokedKeys ?? [], key, "revokedKeys");
+    const verifiedKeys = cursorKeys(o.verifiedKeys ?? [], key, "verifiedKeys");
+    const all = new Set(userKeys);
+    if (revokedKeys.some((k) => !all.has(k)) || verifiedKeys.some((k) => !revokedKeys.includes(k)))
+      throw new EpEnvelopeError("internal", `the repair cursor ${key} records a key revoked or verified outside the bound key set, or verified before revoked`);
+    Object.assign(keyed, { userKeys, revokedKeys, verifiedKeys });
+  } else if (o.revokedKeys !== undefined || o.verifiedKeys !== undefined) {
+    throw new EpEnvelopeError("internal", `the repair cursor ${key} records key progress without a bound key set`);
+  }
+  if (o.recoveredCredentialId !== undefined) {
+    if (typeof o.recoveredCredentialId !== "string" || !o.recoveredCredentialId || o.userKeys === undefined)
+      throw new EpEnvelopeError("internal", `the repair cursor ${key} carries a malformed recoveredCredentialId`);
+    keyed.recoveredCredentialId = o.recoveredCredentialId;
+  }
+  return { v: 1, opId: o.opId, freezeToken: o.freezeToken, holders: sortedHolders, verified: sortedVerified, ...keyed };
 }
 
 // ---- the endpoint-instance issuance gate (auth store, endpoint family `epgate.<endpoint>.<instanceId>`) ----
