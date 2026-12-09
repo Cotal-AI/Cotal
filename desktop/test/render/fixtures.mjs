@@ -1267,7 +1267,11 @@ export const scenarios = [
       releaseAssets: ["Cotal_0.161.0_aarch64.dmg", "Cotal_0.161.0_x64-setup.exe"].map(name => ({ name, url: `https://github.com/Cotal-AI/Cotal/releases/download/v0.161.0/${name}` })) },
     expect: async page => {
       await page.locator("#update-banner:visible").waitFor();
-      assert.equal(await page.locator("#update-banner-copy").textContent(), "Cotal 0.161.0 is available.");
+      assert.equal(await page.locator("#update-banner-copy").textContent(), {
+        available: "Version 0.161.0 is available. Automatic updates are off. Choose Download update.",
+        ready: "Cotal 0.161.0 is downloaded and verified. Choose Restart to update.",
+        failed: "Cotal 0.161.0 is available.",
+      }[phase]);
       const action = page.locator("#update-banner").getByRole("button", { name: phase === "ready" ? "Restart to update" : phase === "failed" ? "Try again" : "Download update" });
       assert.equal(await action.isVisible(), true);
       assert.equal(await page.locator("#update-download").isVisible(), false, "no download where the app updates itself");
@@ -1276,10 +1280,33 @@ export const scenarios = [
       await action.click();
       await page.waitForFunction(() => (window.__renderState.appApplies ?? []).length === 1 || window.__renderState.appDownloads === 1);
       const state = await page.evaluate(() => window.__renderState);
-      if (phase === "available") assert.equal(state.appDownloads, 1);
+      if (phase === "available") {
+        assert.equal(state.appDownloads, 1);
+        assert.deepEqual(state.appApplies ?? [], [], "Download update never hands off to the installer");
+      }
       else assert.deepEqual(state.appApplies, [{ explicit: true }], "the same operation as the Settings button");
       assert.equal(state.browserOpens ?? 0, 0, "nothing opens in the browser");
       assert.equal(state.releaseReads ?? 0, 0, "the installer list is not read for a button that is not shown");
+    },
+  })),
+  ...[
+    ["available", "on", "Version 0.161.0 is available. Download update, or close the window to update automatically."],
+    ["available", "off", "Version 0.161.0 is available. Automatic updates are off. Choose Download update."],
+    ["available", "unreadable", "Version 0.161.0 is available. Choose Download update. Could not read the automatic update preference."],
+    ["ready", "on", "Cotal 0.161.0 is downloaded and verified. Restart to update, or close the window to update automatically."],
+    ["ready", "off", "Cotal 0.161.0 is downloaded and verified. Choose Restart to update."],
+    ["ready", "unreadable", "Cotal 0.161.0 is downloaded and verified. Choose Restart to update. Could not read the automatic update preference."],
+  ].map(([phase, preference, copy]) => ({
+    name: `banner-copy-${phase}-${preference}`,
+    state: { installed: true, signedIn: true, connected: true, platform: "darwin", autoUpdates: preference !== "off", policyError: preference === "unreadable",
+      appUpdate: { phase, version: "0.161.0" } },
+    expect: async page => {
+      const banner = page.locator("#update-banner");
+      assert.equal(await page.locator("#settings-update-summary").textContent(), copy);
+      assert.equal(await banner.isVisible(), true);
+      assert.equal(await page.locator("#update-banner-copy").textContent(), copy);
+      assert.deepEqual(await banner.locator("button:visible").allTextContents(), [phase === "available" ? "Download update" : "Restart to update", "Later"]);
+      assert.equal(await page.evaluate(() => window.__renderState.trayUpdate), "0.161.0");
     },
   })),
   { name: "banner-move-temporary-mac-copy", state: { installed: true, signedIn: true, connected: true, autoUpdates: false, update, appUpdate: { phase: "available", version: "0.161.0", moveRequired: true } },

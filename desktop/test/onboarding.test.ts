@@ -550,6 +550,84 @@ test("an unreadable automatic update preference read that has not answered is no
   } finally { a.dom.window.close(); }
 });
 
+function assertHomeUpdate(a: Awaited<ReturnType<typeof app>>, copy: string, action: string) {
+  assert.equal(a.node("update-banner").hidden, false);
+  assert.equal(a.node("update-banner-copy").textContent, copy);
+  const buttons = [...a.node("update-banner").querySelectorAll<HTMLButtonElement>("button:not([hidden])")].map(button => button.textContent);
+  assert.deepEqual(buttons, [action, "Later"]);
+  for (const label of ["Download update", "Restart to update", "Download installer", "Install again", "Retry download", "Try again", "Repair", "Settings"]) {
+    if (copy.includes(label)) assert.ok(buttons.includes(label), `The banner names an action it does not offer: ${label}`);
+  }
+}
+
+for (const [phase, preference, copy, action] of [
+  ["available", "on", "Version 0.165.0 is available. Download update, or close the window to update automatically.", "Download update"],
+  ["available", "off", "Version 0.165.0 is available. Automatic updates are off. Choose Download update.", "Download update"],
+  ["available", "unreadable", "Version 0.165.0 is available. Choose Download update. Could not read the automatic update preference.", "Download update"],
+  ["ready", "on", "Cotal 0.165.0 is downloaded and verified. Restart to update, or close the window to update automatically.", "Restart to update"],
+  ["ready", "off", "Cotal 0.165.0 is downloaded and verified. Choose Restart to update.", "Restart to update"],
+  ["ready", "unreadable", "Cotal 0.165.0 is downloaded and verified. Choose Restart to update. Could not read the automatic update preference.", "Restart to update"],
+] as const) {
+  test(`Home update banner shares Settings copy: ${phase}, ${preference}`, async () => {
+    const a = await app({ installed: true, connected: true, autoUpdates: preference !== "off", policyError: preference === "unreadable", appUpdate: { phase, version: "0.165.0" } });
+    try {
+      assertHomeUpdate(a, copy, action);
+      assert.notEqual(a.node("sidebar-status-word").textContent, "Updating");
+      await a.emit("desktop-open-settings");
+      assert.equal(a.node("settings-update-summary").textContent, copy);
+    } finally { a.dom.window.close(); }
+  });
+}
+
+test("Home update banner shares Settings copy for a ready update on Windows", async () => {
+  const a = await app({ installed: true, connected: true, platform: "win32", appUpdate: { phase: "ready", version: "0.165.0" } });
+  try {
+    const copy = "Cotal 0.165.0 is downloaded and verified. Restart to update, or close the window to update automatically.";
+    assertHomeUpdate(a, copy, "Restart to update");
+    await a.emit("desktop-open-settings");
+    assert.equal(a.node("settings-update-summary").textContent, copy);
+    assert.equal(a.node("restart-update").textContent, "Restart to update");
+  } finally { a.dom.window.close(); }
+});
+
+for (const [kind, phase, reason, receiptReason, action] of [
+  ["Settings action", "available", "This app needs administrator permission to update. Update from Settings or use the installer.", undefined, "Download update"],
+  ["installer action", "ready", "This app needs administrator permission to update. Use Restart to update or the installer.", undefined, "Restart to update"],
+  ["wrong-phase action", "available", "An app operation is still running. Finish it, then choose Restart to update.", undefined, "Download update"],
+  ["interrupted setup", "available", undefined, "Setup code 25: Setup stopped after replacing files.", "Install again"],
+  ["still-closing receipt", "available", undefined, "Setup code 24: A program is still closing.", undefined],
+  ["occupied update receipt", "available", undefined, "Setup code 20: An agent is running.", "Download update"],
+] as const) {
+  test(`Home update banner keeps existing copy for ${kind}`, async () => {
+    const appReceipt: AppUpdateReceipt | undefined = receiptReason
+      ? { schema: 1, from: "0.164.0", target: "0.165.0", phase: "failed", reopen: false, reason: receiptReason } : undefined;
+    const a = await app({ installed: true, connected: true, appVersion: "0.164.0", autoUpdates: false, appReceipt, appUpdate: { phase, version: "0.165.0", reason } });
+    try {
+      if (action === undefined) assert.equal(a.node("update-banner").hidden, true);
+      else assertHomeUpdate(a, "Cotal 0.165.0 is available.", action);
+    } finally { a.dom.window.close(); }
+  });
+}
+
+test("Home update banner stays hidden for an unconfirmed service receipt", async () => {
+  const appReceipt: AppUpdateReceipt = { schema: 1, from: "0.163.0", target: "0.164.0", phase: "installed", reopen: false, code: 23, outcome: "started-unconfirmed" };
+  const a = await app({ installed: true, connected: true, appVersion: "0.164.0", autoUpdates: false, appReceipt, appUpdate: { phase: "available", version: "0.165.0" } });
+  try {
+    assert.equal(a.node("update-banner").hidden, true);
+  } finally { a.dom.window.close(); }
+});
+
+test("Home update banner shares a Windows wait reason that needs no other action", async () => {
+  const reason = "writer still uses files that this update replaces, so the update installs when it finishes. Nothing is stopped.";
+  const a = await app({ installed: true, connected: true, platform: "win32", appUpdate: { phase: "available", version: "0.165.0", reason, reasonCode: "agents-running" } });
+  try {
+    const copy = `Version 0.165.0 is available. ${reason}`;
+    assertHomeUpdate(a, copy, "Download update");
+    await a.emit("desktop-open-settings");
+    assert.equal(a.node("settings-update-summary").textContent, copy);
+  } finally { a.dom.window.close(); }
+});
+
 test("manual updater puts a failed check beside the check button and recovers on retry", async () => {
   const a = await app({ installed: true, connected: true, appUpdate: { phase: "current" } });
   try {

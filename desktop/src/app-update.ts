@@ -212,6 +212,18 @@ export function appUpdateSummary(state: AppUpdate, automatic: AutomaticUpdatePre
     ? `${summary} Could not read the automatic update preference.`
     : summary;
 }
+
+export function homeAppUpdateSummary(state: AppUpdate, automatic: AutomaticUpdatePreference, action: string): string | undefined {
+  if (state.moveRequired || (state.phase !== "available" && state.phase !== "ready")) return;
+  const expectedAction = state.phase === "available" ? "Download update" : "Restart to update";
+  if (action !== expectedAction) return;
+  const otherAction = state.phase === "available" ? /\bRestart to update\b/i : /\bDownload update\b/i;
+  const reason = state.reason ?? "";
+  // Native reasons can direct the person to actions outside the banner.
+  if (otherAction.test(reason) || /\b(?:Settings|installer|Repair|Try again|Install again|Retry download|Check now|Check again|Move to Applications|Open Cotal from Applications|stop them|stop the seats|stop the agents)\b/i.test(reason)) return;
+  return appUpdateSummary(state, automatic);
+}
+
 function appUpdateResult(state: AppUpdate, automatic: AutomaticUpdatePreference): string {
   if (state.moveRequired && state.phase !== "checking") {
     const message = `${TEMPORARY_COPY} Move it to Applications to update it.`;
