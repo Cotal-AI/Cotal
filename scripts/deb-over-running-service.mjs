@@ -110,6 +110,7 @@ const restartNotes = [
   '[Read, v0.199.7] App Stop sends the reviewed IDs unchanged (desktop/src/main.ts:2247–2257; bin/daemon/desktop.ts:273–303). Stop refusal copy is filtered at desktop.ts:584–611, and desktop/src/model.ts:680–689 maps a retryable result to Stop again. The Stop variant does not invoke that retry.',
   'The no-restart variant installs a newer package after both original seats start. Each timed sample reads status and models and submits one distinct additional fake-seat start; those probe seats are left alone. No service restart, stop or activation is requested. Worker versions are read from the immutable retained runtime of each observed worker, separately from the service-reported version.',
   'The deleted-foreign-host variant leaves an independently running supervisor whose scratch package and launch directory were removed. Both no-restart variants run the same separately installed npm CLI in the service home after sampling. The update record contains exit status, output byte counts, and two fixed phrase checks across stdout and stderr. The desktop refusal in v0.200.0 applies to explicit self-updates.',
+  'The post-update sample keeps the original process, seat and attachment baselines. The version comparison uses live status immediately before and after the CLI update, and is unknown if either version is unreadable.',
   'Manager process relation compares PID and start ticks, independently of the instance ID. A new answering daemon with the same Manager process demonstrates continued ownership of the original process; a different Manager process does not. The retained field is reported separately when present.',
   'Samples are timed from the selected action returning, or from sending SIGKILL to the verified unit MainPID. The SIGKILL variant does not request a restart or stop. An attachment opening is evidenced by receiving the fixture marker; new output requires a heartbeat written after the attempt began.',
   'Original attachment samples report the local client separately from received heartbeats. A running local client alone does not establish a live connection to the seat; a timestamped heartbeat records seat output, not whether the connection stayed open afterwards.',
@@ -639,11 +640,19 @@ async function observeWithoutRestart({ root, call, invoke, record, setStage, soc
     setStage('install replacement package without restarting');
     const installed = await installPackage(call, targetVersion);
     record(installed);
-    await observeReplacementWindow({ call, invoke, record, socket, space, instanceId, openAttachment, snapshot, cotalHome, setAttachmentBoundary, before, identities, installed, leftover });
+    const replacedAt = Date.parse(installed.finishedAt);
+    setAttachmentBoundary(replacedAt);
+    const sample = (stage, probeName) => sampleReplacement({ stage, probeName, call, invoke, space, instanceId, snapshot, cotalHome, before, identities, replacedAt, leftover });
+    await observeReplacementWindow({ record, instanceId, openAttachment, sample, replacedAt });
     setStage('run installed command-line update after observations');
+    const preUpdateVersion = version((await readStatus(socket, 'status')).status?.version);
     const result = await call(process.execPath, [commandLine, 'update', '--plain'], 175_000);
     record({ stage: 'installed command-line update --plain', ...updateProbeOutcome(result),
       ...(leftover ? { foreignManager: { ...leftover.identity, sameProcessAlive: processStillPresent(leftover.identity) } } : {}) });
+    const { status, probes } = await sample('after installed command-line update', 'after_update');
+    status.preUpdateReportedVersion = preUpdateVersion;
+    status.reportedVersionChangedAcrossUpdate = preUpdateVersion && status.reportedVersion ? preUpdateVersion !== status.reportedVersion : null;
+    await probes;
   } finally { await leftover?.close(); }
 }
 
@@ -742,35 +751,39 @@ function updateProbeOutcome(result) {
     hasDesktopSelfUpdateRefusal: contains(desktopSelfUpdateRefusal) };
 }
 
-async function observeReplacementWindow({ call, invoke, record, space, instanceId, openAttachment, snapshot, cotalHome, setAttachmentBoundary, before, identities, installed, leftover }) {
-  const replacedAt = Date.parse(installed.finishedAt);
-  setAttachmentBoundary(replacedAt);
-  const probes = [];
+async function sampleReplacement({ stage, probeName, call, invoke, space, instanceId, snapshot, cotalHome, before, identities, replacedAt, leftover }) {
+  const sampledAt = Date.now();
+  const present = Object.fromEntries(Object.entries(identities.processes).map(([name, process]) => [name, processStillPresent(process)]));
+  const workerRead = observeWorkers(call, cotalHome);
+  const status = await snapshot(stage, true);
+  status.observedAfterMs = sampledAt - replacedAt;
+  status.sameProcessesAlive = present;
+  if (leftover) status.foreignManager = { ...leftover.identity, sameProcessAlive: processStillPresent(leftover.identity) };
+  status.serviceProcessRelation = identities.daemonProcess && status.daemonProcess
+    ? identities.daemonProcess.pid === status.daemonProcess.pid && identities.daemonProcess.startTicks === status.daemonProcess.startTicks ? 'same' : 'different'
+    : null;
+  status.workers = await workerRead;
+  status.originalSeatsListed = Object.fromEntries(['firstSeat', 'secondSeat'].map(seat => [seat,
+    status[seat].listed == null ? null : Boolean(status[seat].listed && before[seat].lifecycle && status[seat].lifecycle === before[seat].lifecycle)]));
+  const pin = status.managerInstanceId ?? instanceId;
+  const probes = Promise.all([
+    invoke(['models', '--harness', harness, '--refresh', '--on', pin, '--space', space, '--json'], 30_000),
+    invoke(['spawn', '--harness', harness, '--on', pin, '--name', `deb_probe_${probeName}`, '--detach', '--no-events', '--space', space, '--json'], 35_000),
+  ]).then(([models, launched]) => {
+    status.modelsProbe = { ...outcome(models), fixtureModel: parseJson(models.stdout)?.result?.items?.some(item => item.models?.some(model => model.id === 'rehearsal-model')) ?? false };
+    status.spawnProbe = outcome(launched);
+  });
+  return { status, probes };
+}
+
+async function observeReplacementWindow({ record, instanceId, openAttachment, sample, replacedAt }) {
+  const pending = [];
   let final;
   for (const seconds of [10, 60, 120, 240, 360]) {
     await delay(Math.max(0, replacedAt + seconds * 1000 - Date.now()));
-    const sampledAt = Date.now();
-    const present = Object.fromEntries(Object.entries(identities.processes).map(([name, process]) => [name, processStillPresent(process)]));
-    const workerRead = observeWorkers(call, cotalHome);
-    const status = await snapshot(`${seconds}s after dpkg without restart`, true);
-    status.observedAfterMs = sampledAt - replacedAt;
-    status.sameProcessesAlive = present;
-    if (leftover) status.foreignManager = { ...leftover.identity, sameProcessAlive: processStillPresent(leftover.identity) };
-    status.serviceProcessRelation = identities.daemonProcess && status.daemonProcess
-      ? identities.daemonProcess.pid === status.daemonProcess.pid && identities.daemonProcess.startTicks === status.daemonProcess.startTicks ? 'same' : 'different'
-      : null;
-    status.workers = await workerRead;
-    status.originalSeatsListed = Object.fromEntries(['firstSeat', 'secondSeat'].map(seat => [seat,
-      status[seat].listed == null ? null : Boolean(status[seat].listed && before[seat].lifecycle && status[seat].lifecycle === before[seat].lifecycle)]));
-    const pin = status.managerInstanceId ?? instanceId;
+    const { status, probes } = await sample(`${seconds}s after dpkg without restart`, seconds);
     // Keep an unresponsive command from shifting the next scheduled observation.
-    probes.push(Promise.all([
-      invoke(['models', '--harness', harness, '--refresh', '--on', pin, '--space', space, '--json'], 30_000),
-      invoke(['spawn', '--harness', harness, '--on', pin, '--name', `deb_probe_${seconds}`, '--detach', '--no-events', '--space', space, '--json'], 35_000),
-    ]).then(([models, launched]) => {
-      status.modelsProbe = { ...outcome(models), fixtureModel: parseJson(models.stdout)?.result?.items?.some(item => item.models?.some(model => model.id === 'rehearsal-model')) ?? false };
-      status.spawnProbe = outcome(launched);
-    }));
+    pending.push(probes);
     final = status;
   }
   const attachment = openAttachment(final.managerInstanceId ?? instanceId);
@@ -778,7 +791,7 @@ async function observeReplacementWindow({ call, invoke, record, space, instanceI
     await waitFor(() => attachment.result, result => result.newOutput || result.ended, 10_000);
     record({ stage: 'fresh attachment after six-minute observation', attachment: { ...attachment.result, opened: attachment.result.markerSeen } });
   } finally { attachment.close(); }
-  await Promise.all(probes);
+  await Promise.all(pending);
 }
 
 async function sampleRestart({ snapshot, record, beforeRestart, restartedAt, openAttachment, instanceId, reviewed, seatLifecycles, preAction }) {
@@ -849,6 +862,7 @@ async function main() {
       'sameProcessesAlive', 'managerProcess', 'managerProcessRelation', 'managerRetained', 'serviceChanged', 'unitFileChanged', 'observedAfterMs',
       'generation', 'serviceProcessRelation', 'workers', 'originalSeatsListed', 'foreignManager', 'modelsProbe', 'spawnProbe', 'exit', 'outcome', 'code', 'nativeCode', 'replySentence', 'button',
       'stdoutBytes', 'stderrBytes', 'timedOut', 'truncated', 'hasNoProvenCliEntry', 'hasDesktopSelfUpdateRefusal',
+      'preUpdateReportedVersion', 'reportedVersionChangedAcrossUpdate',
       'fixtureModel', 'review', 'listedCount', 'request', 'reviewedAfter'];
     const table = [columns, columns.map(() => '---'), ...rows.map(row => columns.map(key => row[key] == null ? '—' : JSON.stringify(row[key])))].map(cells => `| ${cells.join(' | ')} |`).join('\n');
     const markdown = `## Service action: ${sourceVersion} → ${targetVersion}, ${restart}\n\n${table}\n\n${restartNotes.map(note => `- ${note}`).join('\n')}\n`;
