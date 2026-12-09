@@ -525,6 +525,9 @@ export interface LivenessSweep {
   singleServerProven: boolean;
   clusterDeclared: boolean;
   repliers: number;
+  /** The one replying server's id, present exactly when {@link singleServerProven} is true. It comes from
+   *  the reply envelope, so an account with no live connection still names its server. */
+  provenServerId?: string;
 }
 
 /**
@@ -621,9 +624,10 @@ async function livenessSweep(
     if (page === MAX_PAGES - 1) truncated = true;
   }
   const sweepComplete = gotAnyReply && !truncated && !malformed && !lostPage;
+  const singleServerProven = sweepComplete && !clusterDeclared && repliers.size === 1;
   return {
-    conns, gotAnyReply, truncated, sweepComplete, clusterDeclared, repliers: repliers.size,
-    singleServerProven: sweepComplete && !clusterDeclared && repliers.size === 1,
+    conns, gotAnyReply, truncated, sweepComplete, clusterDeclared, repliers: repliers.size, singleServerProven,
+    ...(singleServerProven ? { provenServerId: [...repliers][0]! } : {}),
   };
 }
 
@@ -706,11 +710,14 @@ export async function observeAccountLivenessWithCreds(opts: {
   observerCreds: string;
   accountId: string;
   options?: EvictOptions;
+  /** Require TLS on the observer dial, as every other dial to this broker does. */
+  tls?: boolean;
 }): Promise<LivenessSweep> {
   if (!isAccountNkey(opts.accountId))
     throw new Error("account liveness requires one account public key");
   const observer = await dialerFor(opts.servers)({
     servers: opts.servers,
+    ...standaloneConnectOpts({ tls: opts.tls === true }),
     authenticator: credsAuthenticator(enc(opts.observerCreds)),
     inboxPrefix: MEMBERSHIP_INBOX_PREFIX,
     maxReconnectAttempts: 0,

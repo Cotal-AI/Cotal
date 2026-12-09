@@ -529,6 +529,43 @@ export async function brokerRevocationKeys(
   return (await brokerRevocationPlan(family, recover)).keys;
 }
 
+/** `cursor` with `keys` added to its verified keys, and each holder whose every key is now verified added to
+ *  its verified holders, so a repair resuming the cursor skips exactly those holders. */
+export function withVerifiedKeys(cursor: EndpointRepairCursor, keys: readonly string[], holderOf: ReadonlyMap<string, string>): EndpointRepairCursor {
+  const verifiedKeys = [...new Set([...(cursor.verifiedKeys ?? []), ...keys])].sort();
+  const done = new Set(verifiedKeys);
+  const complete = cursor.holders.filter((h) => (cursor.userKeys ?? []).every((k) => holderOf.get(k) !== h || done.has(k)));
+  return { ...cursor, verifiedKeys, verified: [...new Set([...cursor.verified, ...complete])].sort() };
+}
+
+/** The keyed verify-evict, shared by the registration barrier and the repair: the superseded keys not yet
+ *  verified, in sweeps of at most {@link EVICT_PRINCIPALS_MAX} keys, each sweep naming only the holders of its
+ *  own keys. `onVerified` is told each sweep's verified keys before the next sweep starts, so durable
+ *  progress is per key. A holder counts as evicted only once every one of its keys is verified. Throws
+ *  naming the holders whose keys were not verified gone. */
+export async function evictSupersededKeys(
+  keys: readonly string[],
+  holderOf: ReadonlyMap<string, string>,
+  alreadyVerified: ReadonlySet<string>,
+  evict: (holderPrincipals: readonly string[], userKeys: readonly string[]) => Promise<boolean[]> | boolean[],
+  onVerified: (keys: string[]) => Promise<void>,
+): Promise<void> {
+  const pending = keys.filter((k) => !alreadyVerified.has(k));
+  for (let i = 0; i < pending.length; i += EVICT_PRINCIPALS_MAX) {
+    const batch = pending.slice(i, i + EVICT_PRINCIPALS_MAX);
+    const holders = [...new Set(batch.map((k) => holderOf.get(k)!))].sort();
+    const gone = await evict(holders, batch);
+    if (gone.length !== holders.length)
+      throw new Error(`the evictor answered ${gone.length} verdict(s) for ${holders.length} holder(s)`);
+    const goneHolders = new Set(holders.filter((_, j) => gone[j] === true));
+    const verifiedNow = batch.filter((k) => goneHolders.has(holderOf.get(k)!));
+    if (verifiedNow.length > 0) await onVerified(verifiedNow);
+    const unverified = holders.filter((_, j) => gone[j] !== true);
+    if (unverified.length > 0)
+      throw new Error(`the superseded keys of ${unverified.map((h) => `"${h}"`).join(", ")} were not verified gone`);
+  }
+}
+
 /** {@link brokerRevocationKeys}, also naming each superseded key's holder and the pre-upgrade row whose key
  *  was recovered, for the repair cursor. */
 export async function brokerRevocationPlan(
@@ -542,7 +579,7 @@ export async function brokerRevocationPlan(
   let recoveredCredentialId: string | undefined;
   const raised = new Set<string>();
   const add = (key: string, row: EpServeLedgerRow) => {
-    atByKey.set(key, Math.max(atByKey.get(key) ?? now, now, row.exp ?? now));
+    atByKey.set(key, Math.max(atByKey.get(key) ?? now, now, row.iat ?? now, row.exp ?? now));
     holderOf.set(key, row.holderPrincipal);
   };
   for (const row of family) {
@@ -611,42 +648,40 @@ async function revokeAndEvictSupersededFamily(barrier: EpIssuanceBarrier, token:
       progressRevision = await barrier.progress.save(progress, stored?.revision ?? null);
     }
   }
-  // The broker step, recorded per key so a resumed barrier neither skips nor repeats it.
+  // The broker step runs on every attempt for the whole key set, a resumed one included: a cursor cannot prove
+  // that the broker serving NOW applied an earlier attempt's publication (it may be a later run, or an
+  // unanswered push may have frozen publication since), and only the step's own answer can. Re-publishing
+  // a claim that already carries every key is idempotent. The cursor records the keys applied.
   let revokedKeys: string[] | undefined;
   if (plan && barrier.revokeAtBroker) {
-    const done = new Set(progress?.revokedKeys ?? []);
-    const todo = plan.keys.filter((k) => !done.has(k.key));
-    if (todo.length > 0) {
-      await barrier.revokeAtBroker(todo);
-      if (barrier.progress && progress) {
-        progress = { ...progress, revokedKeys: [...userKeys!] };
-        progressRevision = await barrier.progress.save(progress, progressRevision);
-      }
+    if (plan.keys.length > 0) await barrier.revokeAtBroker(plan.keys);
+    if (barrier.progress && progress && (progress.revokedKeys ?? []).length !== userKeys!.length) {
+      progress = { ...progress, revokedKeys: [...userKeys!] };
+      progressRevision = await barrier.progress.save(progress, progressRevision);
     }
     revokedKeys = userKeys!;
   }
-  const verifiedKeys = new Set(progress?.verifiedKeys ?? []);
+  if (plan) {
+    // With broker revocation, eviction is by key: a successor shares the principal, never the key.
+    await evictSupersededKeys(revokedKeys!, plan.holderOf, new Set(progress?.verifiedKeys ?? []), (h, k) => barrier.evict(h, k), async (keys) => {
+      if (!barrier.progress || !progress) return;
+      progress = withVerifiedKeys(progress, keys, plan.holderOf);
+      progressRevision = await barrier.progress.save(progress, progressRevision);
+    });
+    return progressRevision;
+  }
   const verified = new Set(progress?.verified ?? []);
-  // Keyed: a holder is pending while any of its superseded keys is not verified absent.
-  const pending = plan
-    ? holders.filter((h) => revokedKeys!.some((k) => plan.holderOf.get(k) === h && !verifiedKeys.has(k)))
-    : holders.filter((h) => !verified.has(h));
+  const pending = holders.filter((h) => !verified.has(h));
   // Each bounded sweep is recorded before the next starts, so a family whose sweeps outlast one
   // registration executor still advances, and a refused later sweep keeps the earlier verdicts.
   for (let i = 0; i < pending.length; i += EVICT_PRINCIPALS_MAX) {
     const sweep = pending.slice(i, i + EVICT_PRINCIPALS_MAX);
-    // With broker revocation, eviction is by key: a successor shares the principal, never the key.
-    const sweepKeys = plan ? revokedKeys!.filter((k) => sweep.includes(plan.holderOf.get(k)!) && !verifiedKeys.has(k)) : undefined;
-    const gone = sweepKeys === undefined ? await barrier.evict(sweep) : await barrier.evict(sweep, sweepKeys);
+    const gone = await barrier.evict(sweep);
     if (gone.length !== sweep.length)
       throw new Error(`the evictor answered ${gone.length} verdict(s) for ${sweep.length} holder(s)`);
     const evicted = sweep.filter((_, j) => gone[j] === true);
     if (barrier.progress && progress && evicted.length > 0) {
-      const keysGone = sweepKeys?.filter((k) => evicted.includes(plan!.holderOf.get(k)!)) ?? [];
-      progress = {
-        ...progress,
-        ...(sweepKeys === undefined ? { verified: [...progress.verified, ...evicted].sort() } : { verifiedKeys: [...new Set([...(progress.verifiedKeys ?? []), ...keysGone])].sort() }),
-      };
+      progress = { ...progress, verified: [...progress.verified, ...evicted].sort() };
       progressRevision = await barrier.progress.save(progress, progressRevision);
     }
     const unverified = sweep.filter((_, j) => gone[j] !== true);

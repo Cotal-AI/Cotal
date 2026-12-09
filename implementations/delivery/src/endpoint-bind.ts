@@ -238,7 +238,9 @@ export function assertServeCandidateClaims(creds: string, grant: EpServeGrant, s
   if (key === undefined || idFromCreds(creds) !== key)
     throw new EpEnvelopeError("permission-denied", `the ${grant.endpoint} serve credential's seed does not match its subject ${key ?? "(none)"}`);
   const principal = principalFromTags(claims.nats?.tags);
-  if (principal !== principalKey(DEV_OWNER, serveId).key && key !== serveId)
+  // A legacy credential signed on `serveId` itself carries no principal tag; one that carries a tag must name
+  // the serve principal, whatever key it is signed on.
+  if (principal !== principalKey(DEV_OWNER, serveId).key && !(principal == null && key === serveId))
     throw new EpEnvelopeError("permission-denied", `the ${grant.endpoint} serve credential is under ${principal ?? "no principal"}, not the persisted serve principal ${principalKey(DEV_OWNER, serveId).key}`);
   const ephemeralCommands = grant.commands.filter((cmd) => grant.surface[cmd].class === "ephemeral");
   if (grant.journalClass || grant.pools.length > 0)
