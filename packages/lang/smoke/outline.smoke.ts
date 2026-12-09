@@ -13,7 +13,7 @@ import { outline, type OutlineStep } from "../src/outline.js";
 import { run } from "../src/interpret.js";
 import { journalEntryKeyString } from "../src/journal.js";
 import { LangErrors } from "../src/errors.js";
-import { SimHandler } from "../src/sim.js";
+import { SimHandler, type SimScript } from "../src/sim.js";
 
 let pass = 0;
 const ok = (name: string, cond: boolean, extra?: unknown) => {
@@ -79,7 +79,7 @@ await parallel([
 ], { name: "final-checks" })
 `;
 
-const SCRIPT = {
+const SCRIPT: SimScript = {
   turns: { build: { status: "done" }, "open-review": { status: "done" }, smoke: { status: "done" }, "docs-check": { status: "done" } },
   asks: { plan: { steps: ["build"] }, "ci-status": [{ state: "pending" }, { state: "green" }], publish: { version: "1.4.0" } },
   checkpoints: { "approve-plan": { status: "resolved", value: true, by: "owner" } },
