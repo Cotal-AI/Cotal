@@ -1,4 +1,4 @@
-import { renderAppUpdate, appUpdateFailure, appUpdateNotice, appUpdateSummary, appliedUpdateSummary, appliedUpdateProgress, continuityLoss, handoverFact, restartWaitProgress, serviceNotConfirmed, withServiceRecord, connectorRepairProgress, updateStillClosing, updateStoppedPartway, stoppedPartwayRecovery, hasReadableEmptyInventory, occupiedUpdateReceipt, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference, type ServiceRecord } from "./app-update";
+import { renderAppUpdate, appUpdateFailure, appUpdateNotice, appUpdateSummary, homeAppUpdateSummary, appliedUpdateSummary, appliedUpdateProgress, continuityLoss, handoverFact, restartWaitProgress, serviceNotConfirmed, withServiceRecord, connectorRepairProgress, updateStillClosing, updateStoppedPartway, stoppedPartwayRecovery, hasReadableEmptyInventory, occupiedUpdateReceipt, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference, type ServiceRecord } from "./app-update";
 import { listen } from "@tauri-apps/api/event";
 import { renderAgents, runningAgentNamesInSpaces, shownAgentName, applicationName, type AgentAction, type LocalAgent } from "./agents";
 import { AgentApps } from "./agent-apps";
@@ -485,23 +485,22 @@ function renderSettings(skipPortraitLoad = false): void {
   el("restart-update").hidden = !canUpdate || repairInRow;
   // After setup found Cotal still closing, or stopped partway, running the same update again is the one fix (rule 0).
   const restartLabel = downloadFailed ? "Retry download" : updateStillClosing(appliedUpdate) || phase === "failed" ? "Try again" : updateStoppedPartway(appliedUpdate) ? "Install again" : phase === "ready" ? "Restart to update" : "Download update";
-  text("restart-update", pressedLabel ?? restartLabel);
-  text("update-restart", pressedLabel ?? restartLabel);
+  for (const id of ["restart-update", "update-restart"]) text(id, pressedLabel ?? restartLabel);
   // Settings and the banner offer the same move step: Move to Applications, then Open Cotal from Applications once
   // a copy is already there, Check again or Download installer when that is the step, and nothing when the refusal
   // has no step this window can take. Its reason stays on the banner in every case.
   const moveShown = moveRequired && moveNext !== "none";
   const moveLabel = MOVE_LABELS[moveNext];
   el("move-update").hidden = !moveShown || repairInRow;
-  text("move-update", moveLabel);
-  // While the newest release is still being prepared the updater has nothing to install yet, so the banner
-  // says what Settings says and offers the installer Settings offers.
+  for (const id of ["move-update", "update-move"]) text(id, moveLabel);
   const preparing = selfUpdating && appUpdate?.phase === "preparing";
   const bannerAction = moveRequired ? moveShown ? "move" : undefined : canUpdate ? "restart" : selfUpdating && !preparing ? undefined : "download";
-  text("update-banner-copy", !latest ? "" : bannerMoving ? "Moving Cotal to Applications…" : preparing ? "The newest release is still being prepared." : downloadFailure ?? (selfUpdating && phase === "downloading" ? `Cotal ${latest} is downloading.` : moveRequired && moveReason ? `Cotal ${latest} is available. ${moveReason}` : moveShown ? `Cotal ${latest} is available. ${moveNext === "open" ? "Open Cotal from Applications" : "Move Cotal to Applications"} to update it.` : `Cotal ${latest} is available.`));
+  const receiptInRow = canUpdate && (updateStillClosing(appliedUpdate) || updateStoppedPartway(appliedUpdate) && phase !== "failed") || appliedUpdate?.phase === "failed" && (appliedUpdate.code === 20 || /^Setup code 20:/.test(appliedUpdate.reason ?? ""));
+  const unconfirmedService = serviceNotConfirmed(appliedUpdate) && serviceStatus?.version !== appliedUpdate?.target;
+  const homeSummary = bannerAction === "restart" && !receiptInRow && !unconfirmedService ? homeAppUpdateSummary(appUpdate!, autoUpdates, pressedLabel ?? restartLabel) : undefined;
+  text("update-banner-copy", !latest ? "" : bannerMoving ? "Moving Cotal to Applications…" : preparing ? "The newest release is still being prepared." : downloadFailure ?? (selfUpdating && phase === "downloading" ? `Cotal ${latest} is downloading.` : moveRequired && moveReason ? `Cotal ${latest} is available. ${moveReason}` : moveShown ? `Cotal ${latest} is available. ${moveNext === "open" ? "Open Cotal from Applications" : "Move Cotal to Applications"} to update it.` : homeSummary ?? `Cotal ${latest} is available.`));
   el("update-restart").hidden = bannerAction !== "restart";
   el("update-move").hidden = bannerAction !== "move";
-  text("update-move", moveLabel);
   el("update-download").hidden = bannerAction !== "download";
   const updateActionBusy = busy || loginActive || setupActive || appApplyRunning || appMoveRunning || appCheckRunning || manualCheckRunning;
   for (const id of ["restart-update", "move-update", "update-restart", "update-move", "applied-update-retry"]) el<HTMLButtonElement>(id).disabled = updateActionBusy;
@@ -515,12 +514,12 @@ function renderSettings(skipPortraitLoad = false): void {
   else if (appUpdaterConfigured()) {
     // The updater started the new service and it never answered: Settings says what Home says, and the update view's own
     // message and raw setup line stay out of it. The raw line remains in Details.
-    if (serviceNotConfirmed(appliedUpdate) && serviceStatus?.version !== appliedUpdate?.target) {
+    if (unconfirmedService) {
       text("settings-update-summary", restartWaitProgress(appliedUpdate, serviceStatus, undefined, statusReadDone)?.text ?? "");
       el("settings-update-summary").dataset.updateState = "service-not-confirmed";
       // Windows puts setup's own line in the update view's reason. It stays readable in Details, closed, and only when Details is free.
       if (appUpdate?.reason && !el("refusal-detail").textContent) { text("refusal-detail", appUpdate.reason); el("details").hidden = false; }
-    } else if (canUpdate && (updateStillClosing(appliedUpdate) || updateStoppedPartway(appliedUpdate) && phase !== "failed") || appliedUpdate?.phase === "failed" && (appliedUpdate.code === 20 || /^Setup code 20:/.test(appliedUpdate.reason ?? ""))) {
+    } else if (receiptInRow) {
       text("settings-update-summary", appliedUpdateSummary(appliedUpdate, appVersion, serviceStatus, autoUpdates, statusReadDone) ?? "");
       el("settings-update-summary").dataset.updateState = appUpdate!.phase;
     } else renderAppUpdate(el("settings-update-summary"), appUpdate!, autoUpdates);
