@@ -16,7 +16,7 @@ async function legacyCase(broker: HostedAuthFixture, account: HostedAuthAccount,
     // STAND-IN: the legacy row (a stop with a decision record and no terminal) is seeded by a fixture head edit.
     await f.editFixtureHead((head, position) => {
       const row = head.registrations[original.key];
-      assert(row);
+      assert(row && head.now !== null);
       return { ...head, registrations: { ...head.registrations, [original.key]: {
         ...row, stop: legacy.stop, decision: { phase: legacy.phase, at: head.now, predecessor: position },
       } } };
