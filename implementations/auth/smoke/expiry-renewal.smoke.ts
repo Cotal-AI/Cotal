@@ -22,7 +22,7 @@
  *   A. no renewal source (a bearer handed over as a value): zero denials, and the refusal is loud,
  *      names the missing renewal path, and is said once rather than once per rebuild attempt.
  *   A2. a renewal source that stops answering: zero denials, one notice for the run of failures,
- *      and the source is retried on a growing wait, not once per rebuild attempt.
+ *      and the source is retried on a wait of 2.5-5 s and then 5-10 s, not once per rebuild attempt.
  *   B. renewal source present and healthy: the endpoint re-mints through the exchange and publishes
  *      again after its bearer expired. This is the arm that would catch a fix that simply stopped
  *      reconnecting.
@@ -364,13 +364,14 @@ async function checkUnavailableRenewal(): Promise<void> {
       warningsA2.filter((e) => /renewal through the auth exchange is failing/.test(e.msg)).length <= 1,
     warningsA2.map((e) => e.msg),
   );
-  // The retry wait must GROW. Flat-rate retrying is the defect: a source that did not answer one
-  // second ago is no likelier to answer now, so the same call at the same interval forever is pure
-  // load. A source call per rebuild attempt would also show here, as a gap far below the backoff.
+  // The retry wait must not be flat from the first try. A source that did not answer one second ago
+  // is no likelier to answer now, so the same call at a fixed short interval is load. The first gap
+  // is 2.5-5 s and the later ones 5-10 s for the first five minutes of the run. A source call per
+  // rebuild attempt would also show here, as a gap far below the backoff.
   const sourceGaps = sourceFailuresAtMs.slice(1).map((ms, i) => ms - sourceFailuresAtMs[i]!);
   check(
-    "the failing source is retried on a growing wait",
-    sourceFailuresAtMs.length >= 3 && sourceGaps[0]! >= 2_500 && sourceGaps.every((g, i) => i === 0 || g >= sourceGaps[i - 1]!),
+    "the failing source is retried on a wait that starts at 2.5-5s and settles at 5-10s",
+    sourceFailuresAtMs.length >= 3 && sourceGaps[0]! >= 2_500 && sourceGaps[0]! <= 5_500 && sourceGaps.slice(1).every((g) => g >= 5_000 && g <= 10_500),
     { callsAtMs: sourceFailuresAtMs, gaps: sourceGaps },
   );
   await epA2.stop();

@@ -18,6 +18,8 @@ export interface CredentialState {
   /** Consecutive failed bearer renewals: the retry's step, and whether this run of failures has
    *  already been surfaced. */
   bearerRenewalFailures: number;
+  /** When the current run of failed bearer renewals began. Read only while a run is open. */
+  bearerRenewalFailingSinceMs?: number;
   /** Safe operator text for a missing spawner grant, cleared when a fresh bearer is adopted. */
   bearerRenewalRefusal?: string;
   /** When the held bearer was adopted: its lifetime's start when it carries no `iat`. */
