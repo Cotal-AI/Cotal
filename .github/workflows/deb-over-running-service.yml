@@ -1,0 +1,117 @@
+name: Rehearse a desktop Debian package replacement
+
+on:
+  workflow_dispatch:
+    inputs:
+      rehearse:
+        description: Compare Debian replacement and same-version restarts on disposable Linux runners
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  DO_NOT_TRACK: '1'
+  COTAL_TELEMETRY: 'off'
+
+jobs:
+  deb-over-running-service:
+    if: github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && inputs.rehearse
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        source: ['0.189.0', '0.199.7']
+        restart: [systemctl, desktop]
+    env:
+      DEB_REHEARSAL_SOURCE: ${{ matrix.source }}
+      DEB_REHEARSAL_RESTART: ${{ matrix.restart }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+      - name: Fetch and verify the two released desktop packages
+        shell: bash
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(uname -m)" = x86_64
+          test "$(id -u)" -ne 0
+          work=$(mktemp -d "$RUNNER_TEMP/deb-rehearsal.XXXXXX")
+          echo "DEB_REHEARSAL_DOWNLOADS=$work" >> "$GITHUB_ENV"
+          cd "$work"
+          while read -r version checksum; do
+            if [[ "$DEB_REHEARSAL_SOURCE" == 0.199.7 && "$version" != 0.199.7 ]]; then continue; fi
+            name="Cotal_${version}_amd64.deb"
+            curl --fail --silent --show-error --location --retry 3 --max-time 180 \
+              "https://github.com/$GITHUB_REPOSITORY/releases/download/v$version/$name" -o "$name"
+            printf '%s  %s\n' "$checksum" "$name" | sha256sum --check -
+          done <<'RELEASES'
+          0.189.0 b9112d04b4353447f7f6f4701ab35d4313c4c6bf0992a53621b64f33878f3d5c
+          0.199.7 bef8de5b025851cd65c6e98d0ac1bf5166fcb05db97c47720985309d957b863e
+          RELEASES
+      - name: Prepare the disposable user manager and package dependencies
+        shell: bash
+        run: |
+          sudo loginctl enable-linger "$USER"
+          sudo systemctl start "user@$(id -u).service"
+          printf 'XDG_RUNTIME_DIR=/run/user/%s\nDBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%s/bus\n' "$(id -u)" "$(id -u)" >> "$GITHUB_ENV"
+          sudo apt-get -qq update
+          for package in "$DEB_REHEARSAL_DOWNLOADS"/*.deb; do
+            dependencies=$(dpkg-deb -f "$package" Depends)
+            if [[ -n "$dependencies" ]]; then
+              sudo env DO_NOT_TRACK=1 COTAL_TELEMETRY=off apt-get -qy satisfy "$dependencies"
+            fi
+          done
+      - name: Prepare the loopback participant fixture
+        shell: bash
+        run: |
+          cd "$DEB_REHEARSAL_DOWNLOADS"
+          archive=nats-server-v2.14.0-linux-amd64
+          curl -fsSLO --retry 3 "https://github.com/nats-io/nats-server/releases/download/v2.14.0/$archive.tar.gz"
+          curl -fsSLO --retry 3 https://github.com/nats-io/nats-server/releases/download/v2.14.0/SHA256SUMS
+          awk -v file="$archive.tar.gz" '$2 == file' SHA256SUMS > nats.sha256
+          test -s nats.sha256
+          sha256sum -c nats.sha256
+          tar -xzf "$archive.tar.gz"
+          echo "$PWD/$archive" >> "$GITHUB_PATH"
+          cd "$GITHUB_WORKSPACE"
+          pnpm install --frozen-lockfile --child-concurrency=2
+          pnpm --filter @cotal-ai/auth... --workspace-concurrency 3 build
+      - name: Record the live Debian package replacement and one restart
+        shell: bash
+        run: |
+          umask 077
+          status=0
+          node --import tsx scripts/deb-over-running-service.mjs >"$DEB_REHEARSAL_DOWNLOADS/private-run.log" 2>&1 || status=$?
+          evidence="$RUNNER_TEMP/deb-rehearsal-evidence"
+          if [[ ! -d "$evidence" ]]; then
+            mkdir -m 700 "$evidence"
+            printf '{"stage":"initialize rehearsal", "program":"node", "exit":%s, "outputBytes":%s}\n' \
+              "$status" "$(wc -c < "$DEB_REHEARSAL_DOWNLOADS/private-run.log")" > "$evidence/failure.txt"
+          fi
+          test ! -L "$evidence"
+          members=()
+          for name in observations.json observations.md failure.txt; do
+            if [[ -e "$evidence/$name" || -L "$evidence/$name" ]]; then
+              test -f "$evidence/$name" && test ! -L "$evidence/$name" || exit 1
+              members+=("$name")
+            fi
+          done
+          test "${#members[@]}" -gt 0
+          tar -czf "$RUNNER_TEMP/deb-rehearsal-results.tar.gz" -C "$evidence" -- "${members[@]}"
+          if [[ -f "$evidence/observations.md" ]]; then cat "$evidence/observations.md"; fi
+          if [[ -f "$evidence/failure.txt" ]]; then cat "$evidence/failure.txt" >&2; fi
+          exit "$status"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: deb-over-running-service-${{ matrix.source }}-${{ matrix.restart }}
+          path: ${{ runner.temp }}/deb-rehearsal-results.tar.gz
+          if-no-files-found: warn

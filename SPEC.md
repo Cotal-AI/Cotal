@@ -1299,8 +1299,10 @@ Every revision 58 command keeps its schemas, digests and capability. `spawn`'s s
 its `resume` MAY name an `ncs1_` handle, and its `launchOptions` MAY carry `seat-mode`.
 Revision 62 adds an optional live `source` pin to `harness-sessions`. It changes no other command
 or grant.
-Revision 63 requires `promptsReason` on every `status.connectors` row whose `prompts` is false and
-refuses it on a row whose `prompts` is true (§13.7). The closed status schema of revision 62 rejects
+Revision 63 adds the optional `outline` request and the `outline` and `outlineUnreadable` reply
+fields to `run-status`. It changes no other command or grant.
+Revision 64 requires `promptsReason` on every `status.connectors` row whose `prompts` is false and
+refuses it on a row whose `prompts` is true (§13.7). The closed status schema of revision 63 rejects
 the field.
 
 On such a runtime, a caller-supplied persona `config` override MUST be refused before resolving,
@@ -3041,8 +3043,8 @@ A responder MAY distribute its scatter and instance rails within a queue group n
 forms, one more token, the caller's issued `<generation>` (32 lowercase hex characters), placed
 between `<uid>` and `<nonce>` on every request and reply form. The legacy `ep.` rail and the
 `ep.v1.` rail are disjoint subject spaces at the broker: an issued credential holds rows on the
-versioned rail only, a legacy credential holds rows on the legacy rail only, and an endpoint
-serves both. A responder derives the reply subject from the authenticated request subject on
+versioned rail only, a legacy credential holds rows on the legacy rail except for the listing
+generation grants in §13.15, and an endpoint serves both. A responder derives the reply subject from the authenticated request subject on
 whichever rail it arrived, generation included. `v1` versions the rail encoding, not the
 protocol.
 
@@ -6075,8 +6077,8 @@ issuance never retries on the legacy rail. The `agent` profile and every other v
 apart from a listing generation's rows (below).
 
 **Listing issuance.** A credential on the legacy rail MAY carry one **listing generation**. It lets
-the credential ask the registry's `endpoints` question (§13.20) and nothing else on the versioned
-rail. The issuer adds three rows: the request publish for `registry` `endpoints` on the `one` route
+the credential ask the registry's `endpoints` question (§13.20) on the versioned rail. The issuer
+adds three baseline rows: the request publish for `registry` `endpoints` on the `one` route
 of `ep.v1` under the listing generation, the reply subscribe on that caller's own `ep.v1` reply rail,
 and the per-key `DIRECT.GET` of the listing's accepted row. That row's token is the first 32
 lowercase hex characters of SHA-256 over `"cotal.listing.v1\0"`, the connection id, `"\0"`, and the
@@ -6095,6 +6097,14 @@ credential MAY instead carry the `endpoints` request row on its own generation. 
 fixed at its first issuance, so a renewal of a credential issued without it stays byte-identical.
 An issued credential without that row has no listing generation either. A client reports any
 credential whose `endpoints` request publish the broker refuses as having no listing binding.
+
+For channel display labels (§13.24), a user-auth credential that has a ledger row and holds `tags`
+also holds the five `auth` request rows of `label-add`, `label-remove`, `label-set`, `label-list` and
+`label-list-many` on that listing generation. A principal with no ledger row, such as a chat session,
+receives none of these rows. A credential of an interactive grant with `admin` also holds the sixth
+row, `label-purge`, and the `channel-purger` view holds that one row and no other label row. The generation binds the exact actor
+grant and root credential. Reuse requires matching sources as well as an identical ceiling.
+Static credentials and elevated user-auth views other than `channel-purger` do not receive the label request rows.
 
 **Platform-owned user supervisor.** A trusted host composition MAY issue the closed manager-service
 registration material for one ordinary derived owner without that owner's IdP proof. This is an
@@ -8159,6 +8169,92 @@ bind proof record names, by a digest over the exact stored bytes; a mismatch ref
 
 ---
 
+### 13.24 Channel display labels
+
+Display labels are shared metadata for one concrete channel name in one user-auth space. They
+are stored separately from access policy. No access rule reads a display label. Open and static
+credential spaces do not serve display labels.
+
+Revision 5 of `ai.cotal.auth` serves six untargeted, ephemeral display label commands with a reply expected:
+
+| Command | Input | Success data |
+| --- | --- | --- |
+| `label-add` | `{channel, tag}` | `{channel, labelVersion, status}` |
+| `label-remove` | `{channel, tag}` | `{channel, labelVersion, status}` |
+| `label-set` | `{channel, tag}` | `{channel, labelVersion, status}` |
+| `label-list` | `{channel}` | `{channel, labelVersion, labels, restore?}` |
+| `label-list-many` | `{channels}` | `{channels: [{channel, labelVersion, labels}], restore?}` |
+| `label-purge` | `{channel}` | `{channel, result}` |
+
+The shapes are closed. A tag is `name` or `name:value`. Each component matches
+`[a-z0-9][a-z0-9_-]{0,63}`. `label-set` requires the valued form and replaces all valued labels
+with the same name. A bare label of that name remains independent. `label-list` returns distinct
+labels in lexical order and refuses an absent channel. A label record alone does not make a
+channel exist.
+
+`label-list-many` takes 1 to 50 unique concrete channel names. It returns only channels the caller
+may read and ordinary channel discovery shows to exist, in request order. The service checks the
+live caller and `tags` before discovery. It checks current and issued read authority for each name
+before looking up that name. Absent and unreadable names are omitted without a count or a reason.
+Unconfirmed authority or storage evidence fails the call without identifying the affected channel.
+The service rechecks the full returned set for the same issued caller before sending the reply.
+If the visible reply exceeds the broker limit, the entire call is refused as `resource-exhausted`
+with detail `ai.cotal.tags.channel-label-batch-limit`. The client can request fewer names.
+An unavailable discovery or label-store read returns `unavailable` with detail
+`ai.cotal.tags.channel-label-read-failed`.
+
+In a restored space, a successful list or batch returns `restore` once at the top level, even
+when the batch contains no rows. The closed member is `{restored: true, readOnly: true, history,
+cut}`. `history` is `snapshot` or `empty`; `cut` is the recorded UTC time with milliseconds or
+`null` when the cut was not recorded or history started empty. These values are current in the
+restored space. Never-restored spaces omit `restore`. Unproved stream state fails the read.
+After the ordinary edit checks, a broker-sealed restored store refuses edits with
+`failed-precondition`, outcome `not-executed`, detail `ai.cotal.tags.channel-label-restored-read-only`,
+and “Display labels are read-only in this restored space.” While `cotal up` still serves the live listener of a
+restore that an earlier release began and owes the label seal, every label command is refused with
+`failed-precondition`, outcome `not-executed`, detail `ai.cotal.tags.channel-label-seal-owed`, and a sentence that
+says labels are off for the space until the mesh is stopped and started once.
+
+`labelVersion` starts at zero. It changes when a channel's tags change and when a purge writes its fence, including for an empty set. A mutation
+reports `stored` or `unchanged`. Adding an existing label and removing an absent label are
+unchanged. A channel can hold up to 64 labels; a write over the byte bound is refused as a display
+label limit. Display label records do not expire. A channel removed without purge and created
+again under the same name shows its labels. On a user-auth space, the Auth service checks the
+signed-in caller's live `admin` purge right, clears labels before history or registry removal and clears them again after both, except that `cotal channel remove --purge` skips the second clearing when the channel was absent at discovery and the purge purged and removed nothing. The web dashboard and the console do no discovery, so they always clear twice.
+The channel-purger credential the Auth service mints has no label-store permission. A channel-purger credential minted from the space's signing material holds one `STREAM.INFO` row on the label stream and no row access. The purge writes a fence, including
+for a writable empty set, so an earlier admitted edit cannot restore labels after the purge. The
+audit records the purge and the proved endpoint caller. A restore refuses the purge of a non-empty
+label set before any removal; an empty or absent set can proceed without a label write. The success
+reply member `result` is `cleared`, `restored-empty` or `lost`. `lost` is answered, as not executed with no label write, when the broker reports lost messages in the label stream and the channel's own row is absent or holds no labels; the caller then removes history and registry and reports the labels as not cleared. When the label store holds no row for the name and the Auth service finds no card and no retained history for it, the purge is answered `not-found`, as not executed, and the service writes nothing and creates no store. A space without Auth runs a read-only preflight of
+the native store before any deletion, then purges the history, deletes the registry entry and clears the labels once; it follows
+the same restored rules. The preflight refuses, as not executed, every case it can know in advance, including a label row whose
+version cannot advance. A clear that fails after the deletions is reported as partial. One clear is enough there because a static
+space has no label service and static credentials hold no label request rows. If label clearing is
+unconfirmed before the removal, a user-auth purge MUST leave history and registry alone and report the uncertainty. If the final clearing is unconfirmed, the purge reports that history and registry were removed.
+Neither operation modifies access assignments.
+Deleting a space removes its display label store, including its purge fences.
+
+The ordinary user-auth callout grants the five request subjects of `label-add`, `label-remove`,
+`label-set`, `label-list` and `label-list-many` on the credential's issued
+listing generation (§13.15) when the principal has a ledger row and its signed scope includes `tags`.
+It grants the sixth, `label-purge`,
+when the credential belongs to an interactive grant whose signed scope includes `admin`; the
+`channel-purger` view holds only that one. The handler checks that the
+broker-authenticated caller is a proved interactive delegation root with a live user-auth grant and `tags`.
+A person may use these commands from their own signed-in web or terminal session. Started agents
+and connected chats cannot use these commands in this release, even if granted `tags`.
+It checks channel read against
+both the current grant and issued subscribe permissions. It checks all three before an admission
+and again before the reply. Revocation blocks new admissions; an edit already admitted may still commit afterward.
+If the final check refuses, a committed label and its audit entry remain.
+
+Each edit and its audit entry commit together. The audit identifies the credential's verified
+person and issued generation; callers cannot supply attribution. These commands have no
+operation ID and no replay. Clients MUST NOT rerun a mutation whose outcome is unknown. They can
+request a fresh list under current authority.
+
+---
+
 ## 14. Workflow runs (v0.5)
 
 ### Keyed submission prerequisite
@@ -8690,6 +8786,13 @@ program record alone. It is absent when the run has no recorded program. A progr
 cannot be read or parsed MUST be reported as `programUnreadable: string`, with no `programHash`,
 and never as a hash or as an absent program.
 
+A `run-status` request MAY carry `outline: true`. The view then also carries `outline`, the
+language's outline of the recorded program: every effect and scope its source writes, nested as
+step keys nest, with nothing run. A view MUST NOT carry `outline` unless the request asked for it.
+It is absent when the run has no readable recorded program. A recorded program that the answering
+host reads but refuses to parse MUST be reported as `outlineUnreadable: string` beside its
+`programHash`, with no `outline`, and never as an empty outline.
+
 An open checkpoint's journal step row MAY carry `schema`, the uninterpreted value recorded with
 its question. A status reader MUST preserve a recorded schema, including an empty record or
 `null`, and MUST NOT infer one from the program when the entry recorded none. This field provides
@@ -8881,7 +8984,9 @@ Grouped placeholders such as `<CHAT|DM|TASK>` mean one concrete subject per list
   profile hold no principal-route row; the static `agent-caller` profile (below) holds the caller rows
 - with a listing generation `<g>` (§13.15): `P.ep.v1.one.registry.endpoints.<owner>.<actor>.<uid>.<g>.*`
   and `$JS.API.DIRECT.GET.KV_cotal_accepted_<space>.$KV.cotal_accepted_<space>.accepted.v1.<token>`,
-  the listing's own accepted row and no other
+  the listing's own accepted row and no other; with scope `tags` on a user-auth mint, also the five
+  `P.ep.v1.one.auth.<label-add|label-remove|label-set|label-list|label-list-many>.<owner>.<actor>.<uid>.<g>.*`
+  rows, and from an interactive grant with `admin` the sixth, `label-purge` (§13.24)
 - endpoint request forms per minted capability (§13.9): every agent gets the baseline set
   (`describe` on all endpoints; the delivery endpoint's durable join/leave/list commands;
   self-targeted manager commands with authz-mode `self`, including `run-answer`, which the manager
@@ -9288,7 +9393,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
-| 2026-12-08 | **The Manager says why a connector serves no prompts (§13.7), additive.** The Manager cluster advances to revision 63. Every `status.connectors` row whose `prompts` is false carries `promptsReason`, a non-empty sentence a client shows where it would offer the choice of how the agent asks, and a row whose `prompts` is true carries none. A connector declares the reason beside its `prompts` declaration, and the installed extension inventory caches it. A connector that gives none, and an inventory cached before the field existed, read as declaring no prompts, and the reason says so. The closed status schema of revision 62 rejects the field. No subject changes. |
+| 2026-12-08 | **The Manager says why a connector serves no prompts (§13.7), additive.** The Manager cluster advances to revision 64. Every `status.connectors` row whose `prompts` is false carries `promptsReason`, a non-empty sentence a client shows where it would offer the choice of how the agent asks, and a row whose `prompts` is true carries none. A connector declares the reason beside its `prompts` declaration, and the installed extension inventory caches it. A connector that gives none, and an inventory cached before the field existed, read as declaring no prompts, and the reason says so. The closed status schema of revision 63 rejects the field. No subject changes. |
 | 2026-12-01 | **Saved-session handles bind the native store, and replies keep native details on the host (§13.22), clarification.** A connector's `sessions.list` names the store it read and each record's revision. A handle binds both, and `spawn` refuses one whose store or revision changed. A request claims a handle before the Manager reads the store again and checks claim and expiry after, so two requests at once launch one seat. Connector rejection text, its `supported: false` reason, titles that show native details and filesystem diagnostics stay off the wire. A cursor is checked before its `cwd`, and a full table refuses `resource-exhausted` instead of dropping a live handle or cursor. A preserved-Manager resume rechecks the seat mode before each launch. Only a connector that implements `Connector.sessions` lists sessions. Revision 59's schemas and digests are unchanged. |
 | 2026-12-01 | **The owner lists a harness's saved sessions before launch (§13.6, §13.21, §13.22, Appendix B), additive.** The Manager cluster advances to revision 59 with `harness-sessions`, capability `manager.sessions.read`, minted only into an interactive ledger row's `manager-caller` view that holds `spawn` and answered only for the owner the Manager is registered for. It lists a directory's saved sessions under opaque `ncs1_` handles, newest first, at most 32 a page with a cursor, and the connector's `launchOptions["seat-mode"]` values. A `spawn` whose `resume` names a handle resolves it before anything is provisioned, for the same caller, connector and directory, within 120 s, and refuses a stale, foreign or retaken handle without falling back. A `spawn` naming a seat mode the connector does not list, or a non-default one on a runtime other than the local `pty` child, is refused before provisioning. Earlier commands and their digests are unchanged; a plain `resume` still names a session id and forks. |
 | 2026-11-30 | **A setting that widens is writable only to what its launch names (§13.22), additive.** `set-option` on an approval policy, a sandbox or another setting that widens what the harness may do without asking takes only the values the launch's `fixedOptions` names; any other setting and any other value stays `locked` and is refused `failed-precondition`. The map rides the launch material file only, the Manager writes it fresh from its launch record on every relaunch, a delegated runtime refuses it, and a launch whose own start value lies outside its set is refused. No public launch field names the map yet. A harness client the seat does not control can still widen: the seat detects it afterwards, writes the allowed value back and interrupts a turn outside the set, and the harness's managed requirements remain the boundary. No cluster revision or digest changes. |
@@ -9342,7 +9447,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 | 2026-10-30 | **`spawn` takes an inline persona (§13.7).** An agent defines its helper on the spawn itself: the persona body, role, model, channels and capabilities, bounded as a catalog file is. The manager keeps the record in a private per-lifecycle snapshot written after the grant, refuses a restart once the snapshot changed, and removes it at retirement. `save: true` writes a create-only catalog copy of the checked grant under the requested name, owned as `define-persona` would own it for the spawner, or by the run's starter for a run's spawn. `define-persona` takes `capabilities`, bounded against the definer before the write. A run's spawn names its run (`runId`), so a static manager that does not host the run bounds it by the run's admission. The manager cluster advances to revision 45. Additive. |
 | 2026-10-30 | **A static spawn is bounded against the spawner's issued evidence (§13.15), breaking.** A caller that could spawn on a static space could hand its helper any channel or capability, because nothing compared the grant with what the caller held. The manager now resolves the caller's issued authority and refuses, by name, every channel and capability token the evidence does not cover, measured at the caller's own coordinate. A caller with no resolvable authority hands on no grant. Operator instruments and admin spawners are exempt. The helper's role and a workflow run's spawns are outside the bound in this revision. The user-auth ledger's own scope rule learns that `run` carries `spawn`. No wire change. |
 | 2026-10-30 | **The chat stream's history limit is configurable per space (§4, §7, §8).** `CHAT_<space>` keeps a post until it is older than the space's age or its sender has posted the space's count of newer ones on that channel, whichever comes first. A new space starts at 30 days and 1000 per sender. A stream with no age and any count, as every stream before this change was created, stays valid. The durable guarantee is bounded by this limit, and `replayWindow` is a read horizon that removes nothing. The reference implementation moves a stream still on no age and 1000 per sender to the default when `cotal up` starts its broker, which deletes posts older than 30 days. |
-| 2026-10-30 | **A registry lists the endpoints a caller can call (§13.15, §13.20), additive.** A space MAY run a registry, a registered endpoint named `registry` whose `endpoints` command lists the registered endpoints the caller holds a command on, with the request forms its recorded ceiling covers. It leaves out every endpoint the ceiling covers nothing of. On a space with a permission system the question rides `ep.v1`, and a credential on the legacy rail MAY carry a listing generation for it: three rows that reach only `registry` `endpoints` and the listing's own accepted row, with evidence recording the credential's complete ceiling. An issued credential MAY carry the same request row on its own generation, fixed at its first issuance. The registry reads that ceiling with a disclosure read that checks no source liveness and admits no effect. |
+| 2026-10-30 | **A registry lists the endpoints a caller can call (§13.15, §13.20), additive.** A space MAY run a registry, a registered endpoint named `registry` whose `endpoints` command lists the registered endpoints the caller holds a command on, with the request forms its recorded ceiling covers. It leaves out every endpoint the ceiling covers nothing of. On a space with a permission system the question rides `ep.v1`, and a credential on the legacy rail MAY carry a listing generation for it: three baseline rows that reach only `registry` `endpoints` and the listing's own accepted row, with evidence recording the credential's complete ceiling. A user-auth credential with `tags` also holds the `auth` display label request rows on that generation (§13.24). An issued credential MAY carry the same request row on its own generation, fixed at its first issuance. The registry reads that ceiling with a disclosure read that checks no source liveness and admits no effect. |
 | 2026-10-29 | **Manager connector status declares event-plane support (§13.7), additive.** Every `status.connectors` row now requires `eventPlane: boolean`, including rows built from the declared extension inventory before its package is imported. The fact is true only when the connector declares its event channel; it is never defaulted to true. The reference Manager cluster advances to revision 42. |
 | 2026-10-29 | **The Manager persona catalog has a typed removal command (§13.7), additive.** `remove-persona` rides the same `manager.persona` capability as `define-persona`, removes only the machine-local definition, refuses an unknown name, and accepts a safe filename stem even when it exceeds the current spawn-name limit. The reference Manager cluster advances to revision 41. |
 | 2026-10-28 | **A retiring lifecycle's fence is its ACL row (Appendix B).** The fence of the next entry lived only in one daemon's memory and was checked before a join wrote its row, so a join whose ACL lookup outlived the fence, a join from a still-connected seat after a daemon restart, or a join a quiesced predecessor finished after its successor's inventory each kept one row of a retired lifecycle. The manager now narrows the lifecycle's ACL row to an empty `allowSubscribe` before it asks for the inventory. The daemon re-reads that exact row before and after the write that creates a membership row, and removes the row and refuses the join when the channel is no longer within it. Other membership writes only update the revision they read. The daemon's own refusal and its wait for running writes stay, for a manager that does not narrow, as on a hosted daemon serving older managers. No wire change. |

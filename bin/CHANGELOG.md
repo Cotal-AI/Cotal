@@ -1,5 +1,146 @@
 # cotal-ai
 
+## 0.201.1
+
+### Patch Changes
+
+- 6355acf: The macOS desktop installers build again. 0.201.0 shipped without them because a test of the release workflow ran a Linux-only script on the macOS build machines.
+- @cotal-ai/connector-core@0.201.1
+  - @cotal-ai/auth@0.201.1
+  - @cotal-ai/cli@0.201.1
+  - @cotal-ai/delivery@0.201.1
+  - @cotal-ai/manager@0.201.1
+  - @cotal-ai/registry@0.201.1
+  - @cotal-ai/runtime@0.201.1
+  - @cotal-ai/core@0.201.1
+  - @cotal-ai/owner-session@0.201.1
+  - @cotal-ai/seat@0.201.1
+  - @cotal-ai/workspace@0.201.1
+
+## 0.201.0
+
+### Patch Changes
+
+- beac8ad: When the desktop app cannot stop or remove an older background service, it now explains why and leaves the service and its agents running as before.
+- dd05b02: When the desktop app cannot restart an older background service, it now says why and no longer offers Check again. The service and its agents keep running, as before.
+- Updated dependencies [effacc0]
+- Updated dependencies [19f1411]
+  - @cotal-ai/connector-core@0.201.0
+  - @cotal-ai/core@0.201.0
+  - @cotal-ai/runtime@0.201.0
+  - @cotal-ai/manager@0.201.0
+  - @cotal-ai/auth@0.201.0
+  - @cotal-ai/cli@0.201.0
+  - @cotal-ai/delivery@0.201.0
+  - @cotal-ai/registry@0.201.0
+  - @cotal-ai/owner-session@0.201.0
+  - @cotal-ai/workspace@0.201.0
+  - @cotal-ai/seat@0.201.0
+
+## 0.200.0
+
+### Minor Changes
+
+- 4116e42: Add shared display labels for channels on user-auth meshes. People can list and edit labels from their own signed-in web or terminal sessions. Started agents and connected chats cannot yet use these commands.
+  
+  A signed-in browser can call the auth endpoint's label commands with its own session and build-time validators.
+  After a restore, signed-in readers see the restored labels and their recorded cut when available. The restored label store is read-only.
+  Channel purge checks the signed-in caller's purge right and clears labels before removing history or metadata. A restored space refuses purges of channels with saved labels.
+  A channel-purger credentials file minted by an earlier release must be minted again only when the purge is run without the space's signing material at hand.
+  While plain `cotal up` serves the live listener of a restore that an earlier release began, display labels are off for that space and refuse reads, edits and purges by name until the mesh is stopped and started once.
+  An embedder that calls the channel clear on a user-auth space must now pass the signed-in session bearer as `labelDiscoveryBearer`: a purge with only the channel-purger bearer refuses by name before anything is removed.
+  `cotal actor grant --full` now includes `tags` for people, existing rows keep their scope, and the default persona is unchanged.
+  A channel purge of a name that never existed on a user-auth space writes no label row: the command line refuses it as an unknown channel, the dashboard's delete answers that there were no labels to clear, and the console's delete answers success with no messages purged.
+
+### Patch Changes
+
+- 5d26807: The desktop app now keeps trying to read the automatic update preference while an update is waiting, so one failed read no longer holds an update back for up to an hour.
+- fae3f21: Home now shows the same desktop update instructions as Settings.
+- 5a427e2: In the desktop app, a space that asks you to repair its registration is no longer drawn as connected, with a green dot and green text. It now uses the red dot and red text that other spaces with a problem you can fix already have. The page title and the sidebar are unchanged.
+- 41887c5: In the desktop app, when a space that is working asks you to repair its registration, the description under "This computer is connected" now says how many spaces below need a repair, instead of saying every space can use the agent applications. The headline and the sidebar word are unchanged.
+- f62ca23: `cotal update --self` names the copy that owns the running background service, or says that Cotal has no record of which copy started it.
+- Updated dependencies [6977472]
+- Updated dependencies [f8cefdd]
+- Updated dependencies [4116e42]
+- Updated dependencies [4116e42]
+- Updated dependencies [4116e42]
+  - @cotal-ai/connector-core@0.200.0
+  - @cotal-ai/cli@0.200.0
+  - @cotal-ai/core@0.200.0
+  - @cotal-ai/workspace@0.200.0
+  - @cotal-ai/auth@0.200.0
+  - @cotal-ai/manager@0.200.0
+  - @cotal-ai/delivery@0.200.0
+  - @cotal-ai/registry@0.200.0
+  - @cotal-ai/runtime@0.200.0
+  - @cotal-ai/owner-session@0.200.0
+  - @cotal-ai/seat@0.200.0
+
+## 0.199.7
+
+### Patch Changes
+
+- 185e230: `cotal ext add` and `cotal ext remove` now start the npm call that looks up npm's global configuration under the same umask as the rest of their npm calls, with group and other write removed, instead of under the shell's own umask. The lookup ran before the install, so a shell umask of 002 reached it.
+- 2753fa9: The background service now tells a space whose agent host keeps exiting while it starts apart from an ordinary start, and no longer reports that space as waiting for an approval that nobody can give. It reports how many times in a row the host exited at start, and the reason only when every one of those exits had it. The agent list says a host that is still starting is not running yet, instead of "could not read". The desktop app now says a space's agent host keeps stopping while it starts once that has happened twice in a row, with no Check again, and the agent list says its agents show once the space has started.
+- Updated dependencies [1e1637a]
+- Updated dependencies [a368b45]
+- Updated dependencies [91705c5]
+- Updated dependencies [185e230]
+  - @cotal-ai/connector-core@0.199.7
+  - @cotal-ai/workspace@0.199.7
+  - @cotal-ai/manager@0.199.7
+  - @cotal-ai/cli@0.199.7
+  - @cotal-ai/auth@0.199.7
+  - @cotal-ai/delivery@0.199.7
+  - @cotal-ai/runtime@0.199.7
+  - @cotal-ai/registry@0.199.7
+  - @cotal-ai/core@0.199.7
+  - @cotal-ai/owner-session@0.199.7
+  - @cotal-ai/seat@0.199.7
+
+## 0.199.6
+
+### Patch Changes
+
+- 5af2e10: `cotal ext seed` at an unchanged version answers without loading the manager, delivery, workflow, auth, daemon, mcp, docs and renderer surfaces it does not use. Every other `ext` command, and a seed that has work to do, still loads the whole surface first, so `ext add` keeps refusing a name a built-in already holds.
+- 68841a9: The desktop app's Home no longer says "Can't connect to your spaces" while a space is only starting. When some spaces are connected and others are not, it says how many it can't connect to.
+- 39582fb: On Linux, an update waits for the background service to answer if it is restarting, instead of immediately reporting an unknown outcome.
+- Updated dependencies [5af2e10]
+- Updated dependencies [2c7b014]
+- Updated dependencies [2c7b014]
+- Updated dependencies [b6152ec]
+  - @cotal-ai/cli@0.199.6
+  - @cotal-ai/workspace@0.199.6
+  - @cotal-ai/auth@0.199.6
+  - @cotal-ai/core@0.199.6
+  - @cotal-ai/delivery@0.199.6
+  - @cotal-ai/manager@0.199.6
+  - @cotal-ai/runtime@0.199.6
+  - @cotal-ai/connector-core@0.199.6
+  - @cotal-ai/registry@0.199.6
+  - @cotal-ai/owner-session@0.199.6
+  - @cotal-ai/seat@0.199.6
+
+## 0.199.5
+
+### Patch Changes
+
+- Updated dependencies [b9a2ed0]
+- Updated dependencies [57e13bb]
+- Updated dependencies [dd49032]
+- Updated dependencies [c6c41ed]
+  - @cotal-ai/auth@0.199.5
+  - @cotal-ai/workspace@0.199.5
+  - @cotal-ai/core@0.199.5
+  - @cotal-ai/connector-core@0.199.5
+  - @cotal-ai/cli@0.199.5
+  - @cotal-ai/manager@0.199.5
+  - @cotal-ai/delivery@0.199.5
+  - @cotal-ai/runtime@0.199.5
+  - @cotal-ai/registry@0.199.5
+  - @cotal-ai/owner-session@0.199.5
+  - @cotal-ai/seat@0.199.5
+
 ## 0.199.4
 
 ### Patch Changes

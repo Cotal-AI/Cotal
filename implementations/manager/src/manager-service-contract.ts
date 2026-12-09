@@ -1164,10 +1164,14 @@ export const MANAGER_STATUS_CONTRACT: { input: CompiledContract; output: Compile
  *
  *  62 = `harness-sessions` accepts the optional `source` pin for an exact managed live seat.
  *
- *  63 = every `status.connectors` row whose `prompts` is false carries `promptsReason`, why its
- *  sessions serve none. The status output schema is closed, so a revision-62 contract rejects it. */
+ *  63 = `run-status` accepts `outline` and answers with the recorded program's `outline`, or
+ *  `outlineUnreadable` when this host refuses to parse it. Both schemas are closed, so a
+ *  revision-62 contract rejects the request and the reply.
+ *
+ *  64 = every `status.connectors` row whose `prompts` is false carries `promptsReason`, why its
+ *  sessions serve none. The status output schema is closed, so a revision-63 contract rejects it. */
 export function managerClusterDocument(): ClusterDocument {
-  return buildClusterDocument(MANAGER_CLUSTER_URN, 63, ROWS);
+  return buildClusterDocument(MANAGER_CLUSTER_URN, 64, ROWS);
 }
 
 /** Revision, count, and names from the shipped cluster document. Reached smokes derive surface pins from this. */

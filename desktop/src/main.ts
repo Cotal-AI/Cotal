@@ -1,4 +1,4 @@
-import { renderAppUpdate, appUpdateFailure, appUpdateNotice, appUpdateSummary, appliedUpdateSummary, appliedUpdateProgress, continuityLoss, handoverFact, restartWaitProgress, serviceNotConfirmed, withServiceRecord, connectorRepairProgress, updateStillClosing, updateStoppedPartway, stoppedPartwayRecovery, hasReadableEmptyInventory, occupiedUpdateReceipt, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference, type ServiceRecord } from "./app-update";
+import { renderAppUpdate, appUpdateFailure, appUpdateNotice, appUpdateSummary, homeAppUpdateSummary, appliedUpdateSummary, appliedUpdateProgress, continuityLoss, handoverFact, restartWaitProgress, serviceNotConfirmed, withServiceRecord, connectorRepairProgress, updateStillClosing, updateStoppedPartway, stoppedPartwayRecovery, hasReadableEmptyInventory, occupiedUpdateReceipt, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference, type ServiceRecord } from "./app-update";
 import { listen } from "@tauri-apps/api/event";
 import { renderAgents, runningAgentNamesInSpaces, shownAgentName, applicationName, type AgentAction, type LocalAgent } from "./agents";
 import { AgentApps } from "./agent-apps";
@@ -8,7 +8,8 @@ import { updateNotice, updatePolicy, updateSummary, releaseUpdateRow, newerVersi
 import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
 import { getCurrent, onOpenUrl } from "@tauri-apps/plugin-deep-link";
 import { refreshPresence, setLoginPreference, startPresence } from "./presence";
-import { forTerminal, setupDetailLine, unavailableLinkNotice, canonicalProvider, sameProvider, disconnectSpacesForProvider, activeComputerAccount, isSignedOutComputerAccount, logoutConfirmationCopy, localOnlyLogoutConfirmationCopy, localOnlyLogoutNotice, conversationLogoutNotice, logoutFailureOutcome, type LogoutRecoveryAction, catalogRefreshNotice, keptCredentialsNotice, type ComputerAccount, approvalUrl, connectionView, refusalView, moveFailure, requireResult, onboardingLink, launchReady, machinesUrl, COTAL_CLOUD_IDP, isCotalCloudIdp, DaemonRefusal, initialSpace, computerSpaces, computerSpaceState, computerSummary, spaceRowRefusal, spaceConnectionRefused, closedApproval, approvalFailure, CONNECTION_COPY, networkState, surfaceState, surfaceInputs, SERVICE_START, type SurfaceFrame, shownSpaceLabel, shownSpaceKind, shownAccountLabel, accountPickerLabels, type ComputerSpace, type AccountSpace, type Frame, type Request, type SurfaceState } from "./model";
+import { preferenceRetry } from "./preference-retry";
+import { forTerminal, setupDetailLine, unavailableLinkNotice, canonicalProvider, sameProvider, disconnectSpacesForProvider, activeComputerAccount, isSignedOutComputerAccount, logoutConfirmationCopy, localOnlyLogoutConfirmationCopy, localOnlyLogoutNotice, conversationLogoutNotice, logoutFailureOutcome, type LogoutRecoveryAction, catalogRefreshNotice, keptCredentialsNotice, type ComputerAccount, approvalUrl, connectionView, refusalView, moveFailure, requireResult, onboardingLink, launchReady, machinesUrl, COTAL_CLOUD_IDP, isCotalCloudIdp, DaemonRefusal, initialSpace, computerSpaces, withExitsInARow, withRepairFlag, computerSpaceState, computerSummary, spaceRowRefusal, spaceConnectionRefused, closedApproval, approvalFailure, CONNECTION_COPY, networkState, surfaceState, surfaceInputs, SERVICE_START, type SurfaceFrame, shownSpaceLabel, shownSpaceKind, shownAccountLabel, accountPickerLabels, type ComputerSpace, type AccountSpace, type Frame, type Request, type SurfaceState } from "./model";
 import { icon, type Icon } from "./icons";
 import { approvedAlready, consents, failedDetail, moveNeeded, readPlan, reinstallNeeded, renderRepair, renderRepairResult, repairApplyRequest, repairPlanRequest, resultScreen, signInStep, updateNeeded, type RepairPlanView, type RepairResultView, type RepairRowAction } from "./repair";
 import { reportFirstPaint } from "./first-paint";
@@ -171,7 +172,7 @@ function readSurface(anyConnected: boolean): SurfaceState {
   const account = computerAccount ?? (frame?.account?.accounts ? undefined : frame?.account);
   const unsaved = [...computerRows.values()].filter(row => row.observed === "reconnect-not-saved");
   const accountRows = frame?.account?.accounts?.flatMap(computerSpaces) ?? (account ? computerSpaces(account) : []);
-  const rows = [...accountRows.filter(row => !unsaved.some(item => item.space === row.space)), ...unsaved];
+  const rows = [...accountRows.filter(row => !unsaved.some(item => item.space === row.space)).map(row => withRepairFlag(row, computerRows)), ...unsaved];
   const refused = new Set(rows.filter(row => spaceConnectionRefused(row) || row.observed === "reconnect-not-saved").map(row => row.space));
   const managers = Array.isArray(serviceStatus?.managers) ? serviceStatus.managers : [];
   const readySpaces = new Set<string>(frame?.account?.accounts
@@ -316,6 +317,8 @@ async function readUpdatePolicy(background = false): Promise<void> {
   }
 }
 function appUpdaterConfigured(): boolean { return appUpdate !== undefined && appUpdate.phase !== "unconfigured"; }
+const retryUnreadablePreference = preferenceRetry({ preference: () => autoUpdates, update: () => appUpdate, occupied: () => !appUpdaterConfigured() || appCheckRunning || manualCheckRunning || appApplyRunning || appMoveRunning,
+  read: () => readUpdatePolicy(true).then(() => renderSettings()), apply: () => applyAppUpdate(false, true) });
 function installerOnly(): boolean { return appUpdate?.phase === "unconfigured" && ["darwin", "win32"].includes(appPlatform); }
 async function checkAppUpdates(manual = false): Promise<void> {
   if (appCheckRunning || appApplyRunning || appMoveRunning || (!manual && (manualCheckRunning || Date.now() < nextAppCheck))) return;
@@ -419,13 +422,14 @@ function renderServiceControls(): void {
   const canStop = serviceStatus?.state === "ready";
   const disabled = busy || loginActive || setupActive || appApplyRunning;
   const shown = servicePowerShown();
-  const reviewing = !!stopNames || !!stopRefusal;
+  const retry = stopRefusal?.action === "stop" ? stopRefusal : undefined;
+  const reviewing = !!stopNames || !!retry;
   el("service-controls").hidden = servicePowerUnknown === "stop" || !reviewing;
   el("stop-service").hidden = servicePowerUnknown === "stop" || reviewing || (shown ? !shown.stop : !canStop);
   el("start-service").hidden = servicePowerUnknown !== undefined || reviewing || (shown ? !shown.start : true);
-  el("service-stop-refusal").hidden = !stopRefusal;
-  text("service-stop-refusal-copy", stopRefusal?.description ?? "");
-  text("stop-service-retry", stopRefusal?.label ?? "");
+  el("service-stop-refusal").hidden = !retry;
+  text("service-stop-refusal-copy", retry?.description ?? "");
+  text("stop-service-retry", retry?.label ?? "");
   el<HTMLButtonElement>("stop-service-retry").disabled = disabled || !canStop;
   el("service-confirmation").hidden = !stopNames;
   el<HTMLButtonElement>("stop-service").disabled = disabled || !canStop;
@@ -443,7 +447,7 @@ function renderSettings(skipPortraitLoad = false): void {
   syncViewTabs();
   renderApps();
   renderServiceControls();
-  renderServiceManagement(settingsOpen, serviceStatus, skipPortraitLoad);
+  renderServiceManagement(settingsOpen, serviceStatus, skipPortraitLoad, stopRefusal?.action === "none" ? stopRefusal.description : undefined);
   const offered = offeredVersion();
   const release = currentReleaseCheck();
   const notify = installerOnly() ? notifyUpdates ?? updateStatus?.notify ?? false : updateStatus?.notify;
@@ -482,23 +486,22 @@ function renderSettings(skipPortraitLoad = false): void {
   el("restart-update").hidden = !canUpdate || repairInRow;
   // After setup found Cotal still closing, or stopped partway, running the same update again is the one fix (rule 0).
   const restartLabel = downloadFailed ? "Retry download" : updateStillClosing(appliedUpdate) || phase === "failed" ? "Try again" : updateStoppedPartway(appliedUpdate) ? "Install again" : phase === "ready" ? "Restart to update" : "Download update";
-  text("restart-update", pressedLabel ?? restartLabel);
-  text("update-restart", pressedLabel ?? restartLabel);
+  for (const id of ["restart-update", "update-restart"]) text(id, pressedLabel ?? restartLabel);
   // Settings and the banner offer the same move step: Move to Applications, then Open Cotal from Applications once
   // a copy is already there, Check again or Download installer when that is the step, and nothing when the refusal
   // has no step this window can take. Its reason stays on the banner in every case.
   const moveShown = moveRequired && moveNext !== "none";
   const moveLabel = MOVE_LABELS[moveNext];
   el("move-update").hidden = !moveShown || repairInRow;
-  text("move-update", moveLabel);
-  // While the newest release is still being prepared the updater has nothing to install yet, so the banner
-  // says what Settings says and offers the installer Settings offers.
+  for (const id of ["move-update", "update-move"]) text(id, moveLabel);
   const preparing = selfUpdating && appUpdate?.phase === "preparing";
   const bannerAction = moveRequired ? moveShown ? "move" : undefined : canUpdate ? "restart" : selfUpdating && !preparing ? undefined : "download";
-  text("update-banner-copy", !latest ? "" : bannerMoving ? "Moving Cotal to Applications…" : preparing ? "The newest release is still being prepared." : downloadFailure ?? (selfUpdating && phase === "downloading" ? `Cotal ${latest} is downloading.` : moveRequired && moveReason ? `Cotal ${latest} is available. ${moveReason}` : moveShown ? `Cotal ${latest} is available. ${moveNext === "open" ? "Open Cotal from Applications" : "Move Cotal to Applications"} to update it.` : `Cotal ${latest} is available.`));
+  const receiptInRow = canUpdate && (updateStillClosing(appliedUpdate) || updateStoppedPartway(appliedUpdate) && phase !== "failed") || appliedUpdate?.phase === "failed" && (appliedUpdate.code === 20 || /^Setup code 20:/.test(appliedUpdate.reason ?? ""));
+  const unconfirmedService = serviceNotConfirmed(appliedUpdate) && serviceStatus?.version !== appliedUpdate?.target;
+  const homeSummary = bannerAction === "restart" && !receiptInRow && !unconfirmedService ? homeAppUpdateSummary(appUpdate!, autoUpdates, pressedLabel ?? restartLabel) : undefined;
+  text("update-banner-copy", !latest ? "" : bannerMoving ? "Moving Cotal to Applications…" : preparing ? "The newest release is still being prepared." : downloadFailure ?? (selfUpdating && phase === "downloading" ? `Cotal ${latest} is downloading.` : moveRequired && moveReason ? `Cotal ${latest} is available. ${moveReason}` : moveShown ? `Cotal ${latest} is available. ${moveNext === "open" ? "Open Cotal from Applications" : "Move Cotal to Applications"} to update it.` : homeSummary ?? `Cotal ${latest} is available.`));
   el("update-restart").hidden = bannerAction !== "restart";
   el("update-move").hidden = bannerAction !== "move";
-  text("update-move", moveLabel);
   el("update-download").hidden = bannerAction !== "download";
   const updateActionBusy = busy || loginActive || setupActive || appApplyRunning || appMoveRunning || appCheckRunning || manualCheckRunning;
   for (const id of ["restart-update", "move-update", "update-restart", "update-move", "applied-update-retry"]) el<HTMLButtonElement>(id).disabled = updateActionBusy;
@@ -512,12 +515,12 @@ function renderSettings(skipPortraitLoad = false): void {
   else if (appUpdaterConfigured()) {
     // The updater started the new service and it never answered: Settings says what Home says, and the update view's own
     // message and raw setup line stay out of it. The raw line remains in Details.
-    if (serviceNotConfirmed(appliedUpdate) && serviceStatus?.version !== appliedUpdate?.target) {
+    if (unconfirmedService) {
       text("settings-update-summary", restartWaitProgress(appliedUpdate, serviceStatus, undefined, statusReadDone)?.text ?? "");
       el("settings-update-summary").dataset.updateState = "service-not-confirmed";
       // Windows puts setup's own line in the update view's reason. It stays readable in Details, closed, and only when Details is free.
       if (appUpdate?.reason && !el("refusal-detail").textContent) { text("refusal-detail", appUpdate.reason); el("details").hidden = false; }
-    } else if (canUpdate && (updateStillClosing(appliedUpdate) || updateStoppedPartway(appliedUpdate) && phase !== "failed") || appliedUpdate?.phase === "failed" && (appliedUpdate.code === 20 || /^Setup code 20:/.test(appliedUpdate.reason ?? ""))) {
+    } else if (receiptInRow) {
       text("settings-update-summary", appliedUpdateSummary(appliedUpdate, appVersion, serviceStatus, autoUpdates, statusReadDone) ?? "");
       el("settings-update-summary").dataset.updateState = appUpdate!.phase;
     } else renderAppUpdate(el("settings-update-summary"), appUpdate!, autoUpdates);
@@ -1086,7 +1089,7 @@ function spaceRow(space: string, state: string, using: boolean): HTMLLIElement {
   const accountRow: ComputerSpace | undefined = incompleteRemovalRows.has(space) ? { space, desired: false, observed: "local-state-error" } : computerRows.get(space);
   const detail = document.createElement("small"); detail.className = "space-state";
   const dot = document.createElement("span"); dot.setAttribute("aria-hidden", "true");
-  dot.className = `dot ${spaceConnectionRefused(accountRow) ? "error" : state === "launch-ready" ? "connected" : ""}`;
+  dot.className = `dot ${spaceConnectionRefused(accountRow) || (state === "launch-ready" && accountRow?.serviceIdentityNeedsRepair) ? "error" : state === "launch-ready" ? "connected" : ""}`;
   // A lost connection's reason is plain words; a Manager refusal's reason stays off the row (rule 0).
   const reason = accountRow && (accountRow.observed === "offline" || accountRow.observed === "unreachable") ? managerReasons.get(space) : undefined;
   const failedApproval = accountRow && !accountRow.removal && !accountRow.removalNeedsRepair && !accountRow.withdrawalNeeded && !accountRow.hostingNeedsRepair && !accountRow.serviceIdentityNeedsRepair && closedApproval(accountRow) && approvalFailures.has(space) ? approvalFailure(accountRow, approvalFailures.get(space)!) : undefined;
@@ -1565,7 +1568,7 @@ async function showStatus(status: Record<string, unknown>, current: () => boolea
     const managers = Array.isArray(status.managers) ? status.managers : [];
     const serviceIdentityRepair = new Map((Array.isArray(status.serviceIdentityRepair) ? status.serviceIdentityRepair : []).map(row => [row.space, row.unconfirmed ? "unconfirmed" as const : row.damaged ? "damaged" as const : "lost" as const]));
     const stale = new Map(managers.filter(manager => manager.startupFailure === "manager-cleanup-repair-required" || manager.lastRefusal === "Manager cleanup identity differs from its recorded instance").map(manager => [manager.space, manager]));
-    const spaces = computerAccount.spaces.map(row => {
+    const spaces = computerAccount.spaces.map(row => withExitsInARow(row, managers)).map(row => {
       const manager = stale.get(row.space);
       if (manager?.hostingIntent === false && (row.observed === "removed on this computer" || (!row.desired && row.lastRefusal === "disconnect refused; inspect daemon status before retrying")))
         return { ...row, removalNeedsRepair: true as const };
@@ -2488,7 +2491,7 @@ async function start(): Promise<void> {
       if (!busy && !appApplyRunning) {
         lastTickAt = Date.now();
         if (!watchActive) await refresh(false, true);
-        void checkAppUpdates(); void applyAppUpdate(false, true);
+        void checkAppUpdates(); void applyAppUpdate(false, true); void retryUnreadablePreference();
       }
     } finally {
       tickRunning = false;

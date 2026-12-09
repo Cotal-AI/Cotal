@@ -38,6 +38,14 @@ on:
         description: 'Verify the Windows automatic update retries after the last agent ends'
         type: boolean
         default: false
+      updater_closed_window:
+        description: 'Run the Mac case where the update is published after the window has been closed for 11 minutes (about 45 minutes, dispatch only)'
+        type: boolean
+        default: false
+      updater_closed_window_preference:
+        description: 'Run the Mac case where the preference read fails once at the check that finds the update, window closed (about 45 minutes, dispatch only)'
+        type: boolean
+        default: false
       updater_fixture_head:
         description: 'Immutable reviewed source head containing the shared real-seat fixture'
         type: string
@@ -97,7 +105,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   render:
-    if: '!inputs.codex_windows_preserve_files && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
     runs-on: ubuntu-24.04
     # The render suite takes 10 to 25 minutes on a hosted runner, depending on the runner, and grows with
     # every case. At 25 the job was cancelled with every case so far passing.
@@ -143,11 +151,11 @@ jobs:
       - run: pnpm --dir desktop build
       - run: pnpm --dir desktop test:control-feedback
   native-build:
-    if: '!inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    if: '!inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(inputs.codex_windows_preserve_files && '[{"os":"windows-2022","bundles":"nsis,msi"}]' || '[{"os":"ubuntu-24.04","bundles":"deb,rpm"},{"os":"macos-15","bundles":"app,dmg"},{"os":"macos-15-intel","bundles":"app,dmg"},{"os":"windows-2022","bundles":"nsis,msi"}]') }}
+        include: ${{ fromJSON(inputs.codex_windows_preserve_files && '[{"os":"windows-2022","bundles":"nsis,msi"}]' || '[{"os":"macos-15","bundles":"app,dmg"},{"os":"macos-15-intel","bundles":"app,dmg"},{"os":"windows-2022","bundles":"nsis,msi"}]') }}
     runs-on: ${{ matrix.os }}
     # A tag's macOS build waits for Apple's notary service inside the build step, which can take well over an hour.
     timeout-minutes: ${{ startsWith(matrix.os, 'macos') && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && 180 || 60 }}
@@ -175,9 +183,6 @@ jobs:
           node-version: '24'
           cache: pnpm
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-      - name: Install Linux webview and tray build dependencies
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
       - run: pnpm install --frozen-lockfile
       - name: Build the stock Windows identity bindings
         if: runner.os == 'Windows'
@@ -223,54 +228,9 @@ jobs:
       - run: cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml --no-default-features --lib
       - run: pnpm smoke:daemon-install-native
       - run: pnpm smoke:daemon-repair-takeover
-      - name: Verify Linux Manager runtime retention
-        if: runner.os == 'Linux'
-        run: |
-          pnpm exec tsx bin/smoke/daemon-generation-live.smoke.ts --runtime-copy-only
-          pnpm exec tsx bin/smoke/daemon-generation-live.smoke.ts --runtime-owner-only
       - name: Verify macOS hosted Manager connector selection
         if: runner.os == 'macOS'
         run: pnpm exec tsx bin/smoke/daemon-generation-live.smoke.ts --retained-app-connectors-only
-      - name: Verify retention from a pnpm global installation
-        if: runner.os == 'Linux'
-        run: pnpm exec tsx bin/smoke/daemon-pnpm-runtime.smoke.ts
-      - name: Prepare the disposable Linux user manager
-        if: runner.os == 'Linux'
-        run: |
-          test "$RUNNER_ENVIRONMENT" = github-hosted
-          test "$(id -u)" -ne 0
-          test "$USER" = "$(id -un)"
-          sudo loginctl enable-linger "$USER"
-          sudo systemctl start "user@$(id -u).service"
-          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
-          systemctl --user show-environment > /dev/null
-          test "$(loginctl show-user "$USER" --property=Linger --value)" = yes
-          printf 'XDG_RUNTIME_DIR=%s\nDBUS_SESSION_BUS_ADDRESS=%s\n' "$XDG_RUNTIME_DIR" "$DBUS_SESSION_BUS_ADDRESS" >> "$GITHUB_ENV"
-      - name: Smoke-test the globally installed Linux background service
-        if: runner.os == 'Linux'
-        timeout-minutes: 18
-        run: |
-          system_node=$(mktemp -d "$RUNNER_TEMP/cotal-system-node.XXXXXX")
-          trap 'rm -rf -- "$system_node"' EXIT
-          sudo install -o root -g root -m 0755 "$(command -v node)" "$system_node/node"
-          export PATH="$system_node:$PATH"
-          TMPDIR="$RUNNER_TEMP" pnpm smoke:daemon-installed-systemd --real-systemd --expect-root-node
-      - name: Verify native hosted Manager exit evidence
-        if: runner.os == 'Linux'
-        run: pnpm exec tsx bin/smoke/daemon-manager-exit.smoke.ts
-      - name: Verify hosted Managers start with an oversized systemd user environment
-        if: runner.os == 'Linux'
-        run: pnpm exec tsx bin/smoke/daemon-user-environment-size.smoke.ts
-      - name: Verify the hosted Manager startup silence limit
-        if: runner.os == 'Linux'
-        run: pnpm exec tsx bin/smoke/daemon-manager-progress.smoke.ts
-      - name: Verify the Linux daemon extends the native startup timeout on progress
-        if: runner.os == 'Linux'
-        run: pnpm exec tsx bin/smoke/daemon-worker-start-progress.smoke.ts
-      - name: Verify the Linux start caller follows native progress
-        if: runner.os == 'Linux'
-        run: pnpm exec tsx bin/smoke/daemon-systemd-start-observer.smoke.ts
       - name: Verify the real per-user daemon service
         if: inputs.real_service
         env:
@@ -453,22 +413,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Desktop build failed.' }
           & pnpm --dir desktop check:size
           if ($LASTEXITCODE -ne 0) { throw 'Desktop bundle size budget exceeded.' }
-      - name: Verify installed Linux RPM files and bundled CLI
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          docker run --rm -i -e DO_NOT_TRACK=1 \
-            -v "$PWD/desktop/src-tauri/target/release/bundle/rpm:/packages:ro" fedora:41 bash -se <<'FEDORA'
-          set -o pipefail
-          scratch=$(mktemp -d)
-          export HOME="$scratch/home" COTAL_HOME="$scratch/cotal" XDG_CONFIG_HOME="$scratch/config" TMPDIR="$scratch/tmp"
-          mkdir -p "$HOME" "$COTAL_HOME" "$XDG_CONFIG_HOME" "$TMPDIR"
-          dnf install -y /packages/*.rpm
-          rpm -V cotal
-          test "$(cat /usr/lib/Cotal/package-format)" = rpm
-          rpm -qf /usr/lib/Cotal/package-format
-          /usr/bin/cotal-node /usr/lib/Cotal/runtime/dist/cotal.js --version
-          FEDORA
       # The only notarization: Tauri gets no notarization login, so it signs the app and the disk image and
       # skips submitting. Gatekeeper assesses a downloaded disk image on open and rejects a signed, unnotarized
       # one; the notary service checks everything nested in the image, the app included, so one submission and
@@ -611,8 +555,290 @@ jobs:
           $msi = Get-ChildItem desktop/src-tauri/target/release/bundle/msi/*.msi | Select-Object -First 1
           powershell -NoLogo -NoProfile -ExecutionPolicy Bypass -File ./desktop/scripts/check-command-line-windows.ps1 -Setup $setup.FullName -Msi $msi.FullName
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload native presence evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: desktop-presence-${{ runner.os }}-${{ runner.arch }}
+          path: |
+            ${{ runner.temp }}/desktop-presence/
+            ${{ runner.temp }}/desktop-command-line/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Stage release installers
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: desktop-release-${{ runner.os }}-${{ runner.arch }}
+          path: |
+            desktop/src-tauri/target/release/bundle/**/*.dmg
+            desktop/src-tauri/target/release/bundle/**/*.deb
+            desktop/src-tauri/target/release/bundle/**/*.rpm
+            desktop/src-tauri/target/release/bundle/**/*.msi
+            desktop/src-tauri/target/release/bundle/**/*.exe
+            desktop/src-tauri/target/release/bundle/**/*.app.tar.gz
+            desktop/src-tauri/target/release/bundle/**/*.app.tar.gz.sig
+            desktop/src-tauri/target/release/bundle/**/*-setup.exe.sig
+          if-no-files-found: error
+          retention-days: 7
+  # The Linux desktop leg, split so its proofs run beside the build and not after it. This job makes the packages and
+  # runs the proofs that read the staged runtime. Every other linux job is a proof or the stage job, and the stage job
+  # uploads the release installers only when all of them have passed, as the last step of the one job did.
+  linux-package:
+    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      packages: ${{ steps.packages.outputs.sha256 }}
+    steps:
+      # A release tag must point at a commit that is already on main. Checked before anything is checked out, here
+      # and not in the proof jobs: only this job makes the packages the release stages.
+      - name: Refuse a version tag whose commit is not on main
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          status=$(gh api "repos/$REPO/compare/main...$SHA" --jq .status)
+          case "$status" in
+            identical|behind) echo "tagged commit $SHA is on main ($status)" ;;
+            *) echo "::error::tagged commit $SHA is not on main (compare status: ${status:-unknown}); refusing to build and stage release installers from it"; exit 1 ;;
+          esac
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Install Linux webview and tray build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --workspace-concurrency=1 --filter cotal-ai... build
+      - name: Build the daemon host primitives
+        run: pnpm --filter @cotal-ai/seat build:native
+      - run: pnpm --filter cotal-ai seeded-connectors
+      - run: pnpm --dir desktop prepare:runtime
+      - run: pnpm --dir desktop check:runtime
+      - name: Check notarization credential selection
+        shell: pwsh
+        run: ./desktop/scripts/check-notarization.ps1
+      - name: Build desktop packages
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Write-Output 'Building unsigned validation packages.'
+          $args = @('--dir', 'desktop', 'exec', 'tauri', 'build', '--bundles', 'deb,rpm')
+          & pnpm @args
+          if ($LASTEXITCODE -ne 0) { throw 'Desktop build failed.' }
+          & pnpm --dir desktop check:size
+          if ($LASTEXITCODE -ne 0) { throw 'Desktop bundle size budget exceeded.' }
+      - name: Verify compiled updater release inputs
+        run: node desktop/scripts/check-updater-release.mjs
+      - name: Record the digest of the built packages
+        id: packages
+        run: |
+          set -euo pipefail
+          cd desktop/src-tauri/target/release/bundle
+          test -n "$(find deb -name '*.deb' -print -quit)"
+          test -n "$(find rpm -name '*.rpm' -print -quit)"
+          digest=$(find deb rpm -type f \( -name '*.deb' -o -name '*.rpm' \) -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum | sha256sum | cut -d' ' -f1)
+          [[ "$digest" =~ ^[a-f0-9]{64}$ ]]
+          echo "sha256=$digest" >> "$GITHUB_OUTPUT"
+      - name: Upload built desktop packages
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: desktop-validation-${{ runner.os }}-${{ runner.arch }}
+          path: desktop/src-tauri/target/release/bundle/
+          if-no-files-found: error
+          retention-days: 7
+  linux-daemon:
+    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --workspace-concurrency=1 --filter cotal-ai... build
+      - name: Build the daemon host primitives
+        run: pnpm --filter @cotal-ai/seat build:native
+      - run: pnpm smoke:daemon-transport
+      - run: pnpm smoke:daemon-install-native
+      - run: pnpm smoke:daemon-repair-takeover
+      - name: Verify Linux Manager runtime retention
+        run: |
+          pnpm exec tsx bin/smoke/daemon-generation-live.smoke.ts --runtime-copy-only
+          pnpm exec tsx bin/smoke/daemon-generation-live.smoke.ts --runtime-owner-only
+      - name: Verify retention from a pnpm global installation
+        run: pnpm exec tsx bin/smoke/daemon-pnpm-runtime.smoke.ts
+  linux-systemd-installed:
+    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --workspace-concurrency=1 --filter cotal-ai... build
+      - name: Build the daemon host primitives
+        run: pnpm --filter @cotal-ai/seat build:native
+      - name: Prepare the disposable Linux user manager
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(id -u)" -ne 0
+          test "$USER" = "$(id -un)"
+          sudo loginctl enable-linger "$USER"
+          sudo systemctl start "user@$(id -u).service"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          systemctl --user show-environment > /dev/null
+          test "$(loginctl show-user "$USER" --property=Linger --value)" = yes
+          printf 'XDG_RUNTIME_DIR=%s\nDBUS_SESSION_BUS_ADDRESS=%s\n' "$XDG_RUNTIME_DIR" "$DBUS_SESSION_BUS_ADDRESS" >> "$GITHUB_ENV"
+      - name: Smoke-test the globally installed Linux background service
+        timeout-minutes: 18
+        run: |
+          system_node=$(mktemp -d "$RUNNER_TEMP/cotal-system-node.XXXXXX")
+          trap 'rm -rf -- "$system_node"' EXIT
+          sudo install -o root -g root -m 0755 "$(command -v node)" "$system_node/node"
+          export PATH="$system_node:$PATH"
+          TMPDIR="$RUNNER_TEMP" pnpm smoke:daemon-installed-systemd --real-systemd --expect-root-node
+  linux-systemd-hosted:
+    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --workspace-concurrency=1 --filter cotal-ai... build
+      - name: Build the daemon host primitives
+        run: pnpm --filter @cotal-ai/seat build:native
+      - name: Prepare the disposable Linux user manager
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(id -u)" -ne 0
+          test "$USER" = "$(id -un)"
+          sudo loginctl enable-linger "$USER"
+          sudo systemctl start "user@$(id -u).service"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          systemctl --user show-environment > /dev/null
+          test "$(loginctl show-user "$USER" --property=Linger --value)" = yes
+          printf 'XDG_RUNTIME_DIR=%s\nDBUS_SESSION_BUS_ADDRESS=%s\n' "$XDG_RUNTIME_DIR" "$DBUS_SESSION_BUS_ADDRESS" >> "$GITHUB_ENV"
+      - name: Verify native hosted Manager exit evidence
+        run: pnpm exec tsx bin/smoke/daemon-manager-exit.smoke.ts
+      - name: Verify hosted Managers start with an oversized systemd user environment
+        run: pnpm exec tsx bin/smoke/daemon-user-environment-size.smoke.ts
+      - name: Verify the hosted Manager startup silence limit
+        run: pnpm exec tsx bin/smoke/daemon-manager-progress.smoke.ts
+      - name: Verify the Linux daemon extends the native startup timeout on progress
+        run: pnpm exec tsx bin/smoke/daemon-worker-start-progress.smoke.ts
+      - name: Verify the Linux start caller follows native progress
+        run: pnpm exec tsx bin/smoke/daemon-systemd-start-observer.smoke.ts
+      - name: Verify the real per-user daemon service
+        if: inputs.real_service
+        env:
+          COTAL_TEST_REAL_SERVICE: '1'
+        run: node bin/smoke/daemon-install-real.smoke.mjs
+      - name: Upload the real service result
+        if: always() && inputs.real_service
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: daemon-service-${{ runner.os }}-${{ runner.arch }}
+          path: ${{ runner.temp }}/daemon-service-result.json
+          if-no-files-found: error
+          retention-days: 7
+      - run: pnpm --filter cotal-ai seeded-connectors
+      - name: Agent apps through the desktop bridge
+        run: pnpm smoke:daemon-desktop-agent-apps
+  linux-desktop-unit:
+    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Install Linux webview and tray build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --workspace-concurrency=1 --filter cotal-ai... build
+      - name: Build the daemon host primitives
+        run: pnpm --filter @cotal-ai/seat build:native
+      - run: pnpm --dir desktop test
+      - run: cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml --no-default-features --lib
+  linux-rpm-files:
+    needs: [linux-package]
+    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: desktop-validation-Linux-X64
+          path: desktop/src-tauri/target/release/bundle
+      - name: Check these are the packages that were built
+        env:
+          PACKAGES: ${{ needs.linux-package.outputs.packages }}
+        run: |
+          set -euo pipefail
+          cd desktop/src-tauri/target/release/bundle
+          digest=$(find deb rpm -type f \( -name '*.deb' -o -name '*.rpm' \) -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum | sha256sum | cut -d' ' -f1)
+          [[ "$digest" =~ ^[a-f0-9]{64}$ && "$digest" = "$PACKAGES" ]] || { echo "the downloaded packages are not the ones the package job built" >&2; exit 1; }
+      - name: Verify installed Linux RPM files and bundled CLI
+        run: |
+          set -euo pipefail
+          docker run --rm -i -e DO_NOT_TRACK=1 \
+            -v "$PWD/desktop/src-tauri/target/release/bundle/rpm:/packages:ro" fedora:41 bash -se <<'FEDORA'
+          set -o pipefail
+          scratch=$(mktemp -d)
+          export HOME="$scratch/home" COTAL_HOME="$scratch/cotal" XDG_CONFIG_HOME="$scratch/config" TMPDIR="$scratch/tmp"
+          mkdir -p "$HOME" "$COTAL_HOME" "$XDG_CONFIG_HOME" "$TMPDIR"
+          dnf install -y /packages/*.rpm
+          rpm -V cotal
+          test "$(cat /usr/lib/Cotal/package-format)" = rpm
+          rpm -qf /usr/lib/Cotal/package-format
+          /usr/bin/cotal-node /usr/lib/Cotal/runtime/dist/cotal.js --version
+          FEDORA
+  linux-deb:
+    needs: [linux-package]
+    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: desktop-validation-Linux-X64
+          path: desktop/src-tauri/target/release/bundle
+      - name: Check these are the packages that were built
+        env:
+          PACKAGES: ${{ needs.linux-package.outputs.packages }}
+        run: |
+          set -euo pipefail
+          cd desktop/src-tauri/target/release/bundle
+          digest=$(find deb rpm -type f \( -name '*.deb' -o -name '*.rpm' \) -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum | sha256sum | cut -d' ' -f1)
+          [[ "$digest" =~ ^[a-f0-9]{64}$ && "$digest" = "$PACKAGES" ]] || { echo "the downloaded packages are not the ones the package job built" >&2; exit 1; }
       - name: Verify Linux launcher packaging
-        if: runner.os == 'Linux'
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/desktop-presence"
@@ -625,26 +851,17 @@ jobs:
             grep -E 'share/icons/.*\.png' "$manifest"
           done
           # Each package names its own format, so Check now offers the matching download. The deb's is read
-          # here; the rpm's is read from a real install in the Fedora step above.
+          # here; the rpm's is read from a real install in the linux-rpm-files job.
           deb_format=$(dpkg-deb --fsys-tarfile "$deb" | tar -xO --wildcards '*usr/lib/Cotal/package-format')
           echo "deb marker: $deb_format"
           test "$deb_format" = deb
       - name: Verify the cotal command from the Linux deb
-        if: runner.os == 'Linux'
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/desktop-command-line"
           deb=$(realpath "$(find desktop/src-tauri/target/release/bundle/deb -name '*.deb' -print -quit)")
           docker run --rm -v "$PWD/desktop/scripts:/scripts:ro" -v "$(dirname "$deb"):/pkg:ro" ubuntu:24.04 \
             bash /scripts/check-command-line-linux.sh "/pkg/$(basename "$deb")" | tee "$RUNNER_TEMP/desktop-command-line/deb.txt"
-      - name: Verify the cotal command from the Linux rpm
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/desktop-command-line"
-          rpm=$(realpath "$(find desktop/src-tauri/target/release/bundle/rpm -name '*.rpm' -print -quit)")
-          docker run --rm -v "$PWD/desktop/scripts:/scripts:ro" -v "$(dirname "$rpm"):/pkg:ro" fedora:41 \
-            bash /scripts/check-command-line-linux.sh "/pkg/$(basename "$rpm")" | tee "$RUNNER_TEMP/desktop-command-line/rpm.txt"
       - name: Upload native presence evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -655,6 +872,61 @@ jobs:
             ${{ runner.temp }}/desktop-command-line/
           if-no-files-found: warn
           retention-days: 7
+  linux-rpm-command:
+    needs: [linux-package]
+    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: desktop-validation-Linux-X64
+          path: desktop/src-tauri/target/release/bundle
+      - name: Check these are the packages that were built
+        env:
+          PACKAGES: ${{ needs.linux-package.outputs.packages }}
+        run: |
+          set -euo pipefail
+          cd desktop/src-tauri/target/release/bundle
+          digest=$(find deb rpm -type f \( -name '*.deb' -o -name '*.rpm' \) -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum | sha256sum | cut -d' ' -f1)
+          [[ "$digest" =~ ^[a-f0-9]{64}$ && "$digest" = "$PACKAGES" ]] || { echo "the downloaded packages are not the ones the package job built" >&2; exit 1; }
+      - name: Verify the cotal command from the Linux rpm
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/desktop-command-line"
+          rpm=$(realpath "$(find desktop/src-tauri/target/release/bundle/rpm -name '*.rpm' -print -quit)")
+          docker run --rm -v "$PWD/desktop/scripts:/scripts:ro" -v "$(dirname "$rpm"):/pkg:ro" fedora:41 \
+            bash /scripts/check-command-line-linux.sh "/pkg/$(basename "$rpm")" | tee "$RUNNER_TEMP/desktop-command-line/rpm.txt"
+      - name: Upload native presence evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: desktop-presence-${{ runner.os }}-${{ runner.arch }}-rpm
+          path: |
+            ${{ runner.temp }}/desktop-command-line/
+          if-no-files-found: warn
+          retention-days: 7
+  # The release job attaches the Linux installers when this job has staged them. It runs only when the package job and
+  # every proof above passed, so a failed proof leaves no installers to attach.
+  linux-stage:
+    needs: [linux-package, linux-daemon, linux-systemd-installed, linux-systemd-hosted, linux-desktop-unit, linux-rpm-files, linux-rpm-command, linux-deb]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: desktop-validation-Linux-X64
+          path: desktop/src-tauri/target/release/bundle
+      - name: Check these are the packages that were built
+        env:
+          PACKAGES: ${{ needs.linux-package.outputs.packages }}
+        run: |
+          set -euo pipefail
+          cd desktop/src-tauri/target/release/bundle
+          digest=$(find deb rpm -type f \( -name '*.deb' -o -name '*.rpm' \) -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum | sha256sum | cut -d' ' -f1)
+          [[ "$digest" =~ ^[a-f0-9]{64}$ && "$digest" = "$PACKAGES" ]] || { echo "the downloaded packages are not the ones the package job built" >&2; exit 1; }
       - name: Stage release installers
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -694,6 +966,20 @@ jobs:
     with:
       runner: ${{ matrix.runner }}
       mode: ${{ matrix.mode }}
+      fixture_head: ${{ inputs.updater_fixture_head }}
+  updater-closed-window:
+    if: github.event_name == 'workflow_dispatch' && inputs.updater_closed_window
+    uses: ./.github/workflows/desktop-mac-updater.yml
+    with:
+      runner: macos-15
+      mode: closed-window
+      fixture_head: ${{ inputs.updater_fixture_head }}
+  updater-closed-window-preference:
+    if: github.event_name == 'workflow_dispatch' && inputs.updater_closed_window_preference
+    uses: ./.github/workflows/desktop-mac-updater.yml
+    with:
+      runner: macos-15
+      mode: closed-window-preference
       fixture_head: ${{ inputs.updater_fixture_head }}
   updater-windows:
     if: inputs.updater_apply || inputs.updater_windows_resume_service || inputs.updater_windows_idle_manager || inputs.updater_windows_automatic_agent_retry || inputs.updater_windows_install_again == 'automatic' || inputs.updater_windows_install_again == 'manual'
@@ -780,27 +1066,84 @@ jobs:
           fi
           attached=" "
           final=false
+          failed_passes=0
+          jobs_url="repos/$GH_REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs"
+          # A read that fails is not an answer. It is never taken as "no build is running", "Linux has not ended" or "no such
+          # artifact": the pass that had one decides nothing about the end, and the loop reads again on its next pass. A run of
+          # twenty such passes, ten minutes at one pass per thirty seconds, stops the job with the calls that failed.
           while :; do
+            failed=()
+            native_ok=false
+            linux_ok=false
+            linux_ended=false
+            running=1
             # Read the jobs before the artifacts: a build that has ended has already staged what it will stage.
-            running=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs" --paginate \
-              -q '.jobs[] | select((.name | startswith("native-build")) and .status != "completed") | .name' | wc -l)
-            [ "$running" -eq 0 ] && final=true
+            if native=$(gh api "$jobs_url" --paginate \
+              -q '.jobs[] | select((.name | startswith("native-build")) and .status != "completed") | .name'); then
+              native_ok=true
+              running=$(grep -c . <<< "$native" || true)
+            else
+              failed+=("the read of the native builds")
+            fi
+            # Linux is several jobs, and a job that waits for the others is not listed until they have ended. Its stage job
+            # stages the artifact, so Linux has ended when that job has completed, or when any Linux job has completed with
+            # a conclusion other than success: the stage job then never runs, listed or not.
+            if linux=$(gh api "$jobs_url" --paginate \
+              -q '.jobs[] | select(.name | startswith("linux-")) | "\(.name) \(.status) \(.conclusion // "-")"'); then
+              linux_ok=true
+              if grep -qE '^linux-stage completed ' <<< "$linux" || awk '$2 == "completed" && $3 != "success" { found = 1 } END { exit !found }' <<< "$linux"; then linux_ended=true; fi
+            else
+              failed+=("the read of the Linux jobs")
+            fi
+            [ "$native_ok" = true ] && [ "$linux_ok" = true ] && [ "$running" -eq 0 ] && [ "$linux_ended" = true ] && final=true
             for name in "${expected[@]}"; do
               [[ "$attached" == *" $name "* ]] && continue
-              id=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/artifacts?name=$name" -q '[.artifacts[] | select(.expired | not)] | max_by(.created_at) | .id // empty')
+              if ! id=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/artifacts?name=$name" -q '[.artifacts[] | select(.expired | not)] | max_by(.created_at) | .id // empty'); then
+                failed+=("the artifact lookup for $name")
+                continue
+              fi
               [ -n "$id" ] || continue
               rm -rf "installers/$name" && mkdir -p "installers/$name"
-              curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -o "installers/$name.zip" "https://api.github.com/repos/$GH_REPO/actions/artifacts/$id/zip"
-              unzip -q "installers/$name.zip" -d "installers/$name"
+              if ! curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -o "installers/$name.zip" "https://api.github.com/repos/$GH_REPO/actions/artifacts/$id/zip" \
+                || ! unzip -q "installers/$name.zip" -d "installers/$name"; then
+                failed+=("the download of $name")
+                continue
+              fi
               mapfile -d '' packages < <(find "installers/$name" -type f -print0)
               test "${#packages[@]}" -gt 0
-              gh release upload "$TAG" --clobber "${packages[@]}"
+              # The upload replaces a file of the same name, so repeating it is safe. Three tries, thirty seconds apart. gh exits 1
+              # for every failure and words a refusal and a server failure alike (a 4xx or a 5xx with a body that is not JSON reads
+              # "non-200 OK status code", a dropped connection has no status), so the step does not guess which it was: it shows what
+              # gh said after every try and in the error that ends the job.
+              tries=0
+              until upload_out=$(gh release upload "$TAG" --clobber "${packages[@]}" 2>&1); do
+                echo "$upload_out"
+                tries=$((tries + 1))
+                if [ "$tries" -ge 3 ]; then
+                  echo "::error::the upload of the installers from $name failed $tries times in a row, so the release is not complete. gh said: $(tr '\n' ' ' <<< "$upload_out")"
+                  exit 1
+                fi
+                sleep 30
+              done
               attached+="$name "
               echo "Attached ${#packages[@]} installers from $name."
             done
+            # What this loop has attached itself is known whatever a read did, so nothing missing ends the wait.
             missing=()
             for name in "${expected[@]}"; do [[ "$attached" == *" $name "* ]] || missing+=("$name"); done
             [ "${#missing[@]}" -eq 0 ] && { echo "All ${#expected[@]} platforms attached."; break; }
+            if [ "${#failed[@]}" -gt 0 ]; then
+              failed_passes=$((failed_passes + 1))
+              reasons=$(printf '%s; ' "${failed[@]}")
+              echo "A read of the run failed, so this pass decides nothing (${failed_passes} in a row): ${reasons%; }"
+              if [ "$failed_passes" -ge 20 ]; then
+                echo "::error::A call failed in 20 passes in a row, so the release stops waiting: ${reasons%; }"
+                exit 1
+              fi
+              sleep 30
+              continue
+            fi
+            failed_passes=0
             $final && { echo "::error::Builds ended without installers for: ${missing[*]}"; exit 1; }
             sleep 30
           done
@@ -833,13 +1176,16 @@ jobs:
         run: echo '::notice::Installer publication failed. This run did not change GitHub Latest.'
 
   promote-release:
-    needs: [native-build, release]
+    needs: [native-build, release, linux-package, linux-daemon, linux-systemd-installed, linux-systemd-hosted, linux-desktop-unit,
+            linux-rpm-files, linux-rpm-command, linux-deb, linux-stage]
     runs-on: ubuntu-24.04
     concurrency:
       group: desktop-release-latest
       cancel-in-progress: false
       queue: max
+    # actions: read is for the read of the Changesets run's jobs below, as the release job holds it for its own read of this run's jobs.
     permissions:
+      actions: read
       contents: write
     steps:
       - name: Mark the complete release as GitHub Latest
@@ -847,6 +1193,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
+          COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
           release=$(gh release view "$TAG" --json isDraft,isPrerelease,assets)
@@ -864,6 +1211,47 @@ jobs:
               exit 1
             fi
           done
+          # The version tag is made when npm publish ends, so this run can finish before the registry install check of the
+          # same commit has. A release is promoted only when that check, the verify-install job of the Changesets run for
+          # this commit, has succeeded. A check that is still running is waited for, up to ten reads thirty seconds apart.
+          # Success is the only way on. Here the release is public and has all seven files, so any other outcome leaves a
+          # complete release off GitHub Latest, and this job ends red so that someone sees it: the install check of the
+          # commit failed or was cancelled after the cut step published the release, it was skipped (a tag pushed by hand
+          # has no such check), or it could not be read, found or finished.
+          state=""
+          why=""
+          for attempt in {1..10}; do
+            state=""
+            why=""
+            if run=$(gh run list --workflow changesets.yml --event push --branch main --commit "$COMMIT" --limit 1 --json databaseId --jq '.[0].databaseId // empty'); then
+              if [ -z "$run" ]; then
+                why="no Changesets run was found for the commit"
+              elif state=$(gh api "repos/$GH_REPO/actions/runs/$run/jobs?filter=latest" --paginate \
+                  -q '.jobs[] | select(.name == "verify-install") | "\(.status) \(.conclusion // "-")"' | tail -n 1); then
+                [ -n "$state" ] || why="the run has no verify-install job"
+              else
+                state=""
+                why="the jobs of the run could not be read"
+              fi
+            else
+              why="the run list could not be read"
+            fi
+            case "$state" in
+              completed*) break ;;
+              "") ;;
+              *) why="verify-install was still running ($state)" ;;
+            esac
+            if (( attempt < 10 )); then sleep 30; fi
+          done
+          case "$state" in
+            "completed success") ;;
+            completed*)
+              echo "::error::Release $TAG is public and has all seven installers, and was left off GitHub Latest because the install check for its commit did not succeed (verify-install: $state). GitHub Latest is unchanged." >&2
+              exit 1 ;;
+            *)
+              echo "::error::Release $TAG is not promoted: the Changesets run for $COMMIT has no verify-install job that succeeded ($why after ten reads). GitHub Latest is unchanged." >&2
+              exit 1 ;;
+          esac
           # Installer runs for different versions can finish out of order. Only advance Latest.
           latest=$(gh api graphql -f owner="${GH_REPO%%/*}" -f repo="${GH_REPO#*/}" \
             -f query='query($owner: String!, $repo: String!) { repository(owner: $owner, name: $repo) { latestRelease { tagName } } }' \

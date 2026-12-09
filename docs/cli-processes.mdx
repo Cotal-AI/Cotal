@@ -1119,7 +1119,9 @@ applies share one run, and each account gets its own ack.
 `daemon status` and its JSON `account` section separate desired spaces from observed connection
 state, with computer identity, host support, last registration, desired revision and refusals.
 A desired space reads `connected` once its hosted Manager answers, because that is what lets the
-account launch agent applications on this computer. On a space that also hosts service endpoints,
+account launch agent applications on this computer. While the service is starting or restarting that
+Manager, the space reads `starting`, whatever the machine status service's registration says. A space
+with no Manager being started keeps reading that registration's state. On a space that also hosts service endpoints,
 the daemon's machine status service needs the space owner's approval. Until then the row carries
 `machineService: approval-pending` and status adds that it waits for the owner. The wait refuses
 nothing and the daemon asks again every 30 seconds. If the space reports that the proposal expired
@@ -1172,7 +1174,7 @@ when a successor Manager answers or registration removal is confirmed.
 An explicit `service-disconnect` closes the machine service and forgets its connection intent
 even when Manager registration cleanup refuses. The cleanup refusal remains visible in status.
 
-Daemon status includes `agents`, a per-space local inventory read from each hosted Manager over its parent IPC channel. A `read` observation contains agent name, application, optional pinned model, folder, start time and running or exited state. An `unreadable` observation means the Manager did not answer, changed during the read or exceeded the response bound. It never means no agents. Text and JSON show the same observation. The read changes no seat or admission state and carries no prompts, credentials or console links.
+Daemon status includes `agents`, a per-space local inventory read from each hosted Manager over its parent IPC channel. A `read` observation contains agent name, application, optional pinned model, folder, start time and running or exited state. An `unreadable` observation means the Manager did not answer, changed during the read or exceeded the response bound. It never means no agents. While the service is starting a Manager, its `unreadable` observation also carries `starting: true`: the Manager is not running yet, so there is nothing to read. A running Manager that did not answer has no `starting`. Text and JSON show the same observation. The read changes no seat or admission state and carries no prompts, credentials or console links.
 
 When the daemon observes a write failure because a filesystem is out of space or over quota,
 status includes `diskFull: true` and the text output adds a Disk row. Status requests and a
@@ -1686,6 +1688,10 @@ success line is plain text; `--json` shapes its refusals. `status` prints the
 state, version, protocol, process ID, start time and uptime. It also lists each hosted Manager's last
 observed state, instance, PID, restart count, last refusal and Next. The status read does not wait for
 the space. The daemon reports a detected connection loss separately from the Manager's state.
+The restart count includes every restart since the service started. While a Manager is starting or
+restarting, its status reply also carries `exitsInARow`, how many times in a row it exited at start
+since it last answered. It carries `startupFailure` then only when every one of those exits had the same
+cause, so a reason never describes an exit it does not belong to.
 `--space <s>` selects one hosted space from the same observation, including a hosted Manager that is
 stopped or refused. When the background service does not host a Manager for `<s>`,
 `status` refuses with exit 2 instead of reporting a stopped Manager. The refusal lists the spaces

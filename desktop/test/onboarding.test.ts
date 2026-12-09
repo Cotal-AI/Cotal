@@ -58,7 +58,7 @@ const bundle = build({ root: fileURLToPath(new URL("..", import.meta.url)), logL
   const entry = output.output.find(file => file.type === "chunk" && file.isEntry);
   assert.ok(entry && "code" in entry); return entry.code;
 });
-async function app(options: { commandLineUnavailable?: boolean; takeCommandLineNote?: () => boolean; homeStatus?: Record<string, unknown>; serviceControl?: (request: Request) => Record<string, unknown> | undefined; relocated?: string; moveFails?: string; openFails?: string; installCode?: string; logoutError?: Frame["error"] | ((r: Request & Record<string, unknown>) => Frame["error"] | undefined); repairPlan?: Record<string, unknown>; repairApply?: Record<string, unknown>; removedAccount?: boolean; managerRefused?: boolean; seedFailed?: boolean; seedRepairFails?: boolean; managerStarting?: { reason: string; startedAgoMs: number }; recovery?: boolean; browserFailureAt?: number; copyFailure?: boolean; appReceipt?: AppUpdateReceipt; serviceRecord?: { target: string; outcome: string; code: number } | null; platform?: string; appVersion?: string; update?: UpdateStatus; nativeCheckError?: boolean; nativeCheckPending?: boolean; policyError?: boolean; appUpdate?: AppUpdate; autoUpdates?: boolean; registryLatest?: string; personal?: boolean; label?: string; kind?: string; account?: Record<string, unknown>; provider?: string; link?: string; installed?: boolean; installNotAnswering?: string | boolean; connected?: boolean; count?: number; serviceState?: string; loginReason?: string; setupCode?: string; statusError?: boolean | string; interrupted?: boolean; interruptedAbout?: boolean; runningAbout?: boolean; mismatch?: boolean; loading?: boolean; otherProviderFailed?: boolean; ownProviderFailed?: boolean; oldDaemon?: boolean; switched?: boolean; credentialsKept?: { space: string; path: string; reason: string }[] } = {}, managerRows?: Record<string, unknown>[]) {
+async function app(options: { commandLineUnavailable?: boolean; takeCommandLineNote?: () => boolean; homeStatus?: Record<string, unknown>; serviceControl?: (request: Request) => Record<string, unknown> | undefined; relocated?: string; moveFails?: string; openFails?: string; installCode?: string; logoutError?: Frame["error"] | ((r: Request & Record<string, unknown>) => Frame["error"] | undefined); repairPlan?: Record<string, unknown>; repairApply?: Record<string, unknown>; removedAccount?: boolean; managerRefused?: boolean; seedFailed?: boolean; seedRepairFails?: boolean; managerStarting?: { reason: string; startedAgoMs: number }; recovery?: boolean; browserFailureAt?: number; copyFailure?: boolean; appReceipt?: AppUpdateReceipt; serviceRecord?: { target: string; outcome: string; code: number } | null; platform?: string; appVersion?: string; update?: UpdateStatus; nativeCheckError?: boolean; nativeCheckPending?: boolean; policyError?: boolean; policyPending?: boolean; appUpdate?: AppUpdate; autoUpdates?: boolean; registryLatest?: string; personal?: boolean; label?: string; kind?: string; account?: Record<string, unknown>; provider?: string; link?: string; installed?: boolean; installNotAnswering?: string | boolean; connected?: boolean; count?: number; serviceState?: string; loginReason?: string; setupCode?: string; statusError?: boolean | string; interrupted?: boolean; interruptedAbout?: boolean; runningAbout?: boolean; mismatch?: boolean; loading?: boolean; otherProviderFailed?: boolean; ownProviderFailed?: boolean; oldDaemon?: boolean; switched?: boolean; credentialsKept?: { space: string; path: string; reason: string }[] } = {}, managerRows?: Record<string, unknown>[]) {
   const html = readFileSync(new URL("../index.html", import.meta.url), "utf8").replace(/<script\b[^>]*><\/script>/g, "");
   const dom = new JSDOM(html, { url: "http://localhost/", pretendToBeVisual: true, runScripts: "outside-only" });
   const win = dom.window, doc = win.document as Document;
@@ -87,6 +87,8 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
   let releaseOwnership: (() => void) | undefined;
   let holdManualCheck = false;
   let releaseManualCheck: (() => void) | undefined;
+  let holdAutomaticCheck = false;
+  let releaseAutomaticCheck: (() => void) | undefined;
   let closeWatch: ((frame: Frame) => void) | undefined;
   let pushWatchStatus: (() => void) | undefined;
   const manager = { space: "team", state: "answering", instanceId: "instance", connectors: [{ state: "available" }] };
@@ -119,6 +121,7 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
         if (options.nativeCheckError) throw new Error("Native check unavailable");
         if (options.nativeCheckPending) await new Promise(() => {});
         if (args.manual && holdManualCheck) await new Promise<void>(resolve => { releaseManualCheck = resolve; });
+        if (!args.manual && holdAutomaticCheck) await new Promise<void>(resolve => { releaseAutomaticCheck = resolve; });
         return options.appUpdate ?? { phase: "unconfigured" };
       }
       if (cmd === "app_update_receipt") return options.appReceipt;
@@ -145,7 +148,7 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
       const serviceControl = options.serviceControl?.(r);
       if (serviceControl) return ok(serviceControl);
       const send = (frame: Frame, index: number) => callbacks.get(args.onEvent!.id)!({ message: frame, index });
-      if (r.op === "update-policy") { if (options.policyError) throw new Error("Preference unavailable"); if (r.auto !== undefined) autoUpdates = r.auto; if (r.notify !== undefined) update = { ...update!, notify: r.notify }; return ok({ auto: autoUpdates, notify: update?.notify !== false }); }
+      if (r.op === "update-policy") { if (options.policyPending) await new Promise(() => {}); if (options.policyError) throw new Error("Preference unavailable"); if (r.auto !== undefined) autoUpdates = r.auto; if (r.notify !== undefined) update = { ...update!, notify: r.notify }; return ok({ auto: autoUpdates, notify: update?.notify !== false }); }
       if (r.op === "update-settings") { update = { ...update!, ...(r.notify !== undefined ? { notify: r.notify } : {}), ...(r.auto !== undefined ? { automatic: r.auto } : {}) }; return ok({ update }); }
       if (r.op === "update-latest") return ok({ version: update?.latest ?? options.appVersion ?? "0.0.0", checkedAt: now });
       if (r.op === "update-release") return ok({ assets: [] });
@@ -307,7 +310,9 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
   const finishOwnership = async () => { assert.ok(releaseOwnership); releaseOwnership(); await settle(); };
   const pauseCheck = () => { holdManualCheck = true; };
   const finishCheck = async () => { assert.ok(releaseManualCheck); holdManualCheck = false; releaseManualCheck(); await settle(); };
-  return { finishOwnership, pauseCheck, finishCheck, failApply, returnApply, holdApply, push: async () => { pushWatchStatus?.(); await settle(); }, dom, doc, node, click, calls, urls, nativeCalls, checkArgs, applyArgs, moveArgs, options, connect: () => { managers.set(manager.space, manager); }, arm: () => { installed = true; stopped = false; stoppedByYou = false; }, stop: () => { stopped = true; stoppedByYou = false; pushWatchStatus = undefined; closeWatch?.({ v: 1, event: "result", ok: true, result: { closed: true, watchMode: "push" } }); closeWatch = undefined; return new Promise(resolve => realTimeout(resolve, 0)); }, stopByYou: () => { stopped = true; stoppedByYou = true; pushWatchStatus = undefined; closeWatch?.({ v: 1, event: "result", ok: true, result: { closed: true, watchMode: "push" } }); closeWatch = undefined; return new Promise(resolve => realTimeout(resolve, 0)); }, emit: async (event: string, payload: unknown = null) => { fire(event, payload); await settle(); }, copied: () => copied, advance: (ms: number) => { now += ms; clock?.(); }, tick: async () => { pushWatchStatus?.(); await tick?.(); await settle(); }, login: async () => { assert.ok(releaseLogin); releaseLogin(); await settle(); }, setup: async () => { assert.ok(releaseSetup); releaseSetup(); await settle(); } };
+  const pauseAutomaticCheck = () => { holdAutomaticCheck = true; };
+  const finishAutomaticCheck = async () => { assert.ok(releaseAutomaticCheck); holdAutomaticCheck = false; releaseAutomaticCheck(); await settle(); };
+  return { finishOwnership, pauseCheck, finishCheck, pauseAutomaticCheck, finishAutomaticCheck, failApply, returnApply, holdApply, push: async () => { pushWatchStatus?.(); await settle(); }, dom, doc, node, click, calls, urls, nativeCalls, checkArgs, applyArgs, moveArgs, options, connect: () => { managers.set(manager.space, manager); }, arm: () => { installed = true; stopped = false; stoppedByYou = false; }, stop: () => { stopped = true; stoppedByYou = false; pushWatchStatus = undefined; closeWatch?.({ v: 1, event: "result", ok: true, result: { closed: true, watchMode: "push" } }); closeWatch = undefined; return new Promise(resolve => realTimeout(resolve, 0)); }, stopByYou: () => { stopped = true; stoppedByYou = true; pushWatchStatus = undefined; closeWatch?.({ v: 1, event: "result", ok: true, result: { closed: true, watchMode: "push" } }); closeWatch = undefined; return new Promise(resolve => realTimeout(resolve, 0)); }, emit: async (event: string, payload: unknown = null) => { fire(event, payload); await settle(); }, copied: () => copied, advance: (ms: number) => { now += ms; clock?.(); }, tick: async () => { pushWatchStatus?.(); await tick?.(); await settle(); }, login: async () => { assert.ok(releaseLogin); releaseLogin(); await settle(); }, setup: async () => { assert.ok(releaseSetup); releaseSetup(); await settle(); } };
 }
 
 const installerStatus: UpdateStatus = { channel: "desktop", current: "0.164.7", latest: "0.165.0", lastCheck: "2026-11-14T07:00:00Z", lastResult: "available", automatic: false, notify: true };
@@ -467,6 +472,159 @@ test("an unreadable automatic update preference is not off and does not block ex
     assert.equal(a.node("check-updates").textContent, "Check now");
     assert.equal(a.node<HTMLInputElement>("update-preference").checked, true);
     assert.equal(a.node("update-preference").closest("label")?.hidden, false);
+  } finally { a.dom.window.close(); }
+});
+
+const policyReads = (a: { calls: Request[] }) => a.calls.filter(call => call.op === "update-policy").length;
+const WAITING: AppUpdate = { phase: "available", version: "0.165.0" };
+
+test("an unreadable automatic update preference is read again on the tick while an update waits, and installs nothing until a read answers on", async () => {
+  const a = await app({ installed: true, connected: true, appUpdate: WAITING, policyError: true });
+  try {
+    await a.emit("desktop-hidden");
+    a.pauseAutomaticCheck();
+    a.advance(3_600_000);
+    const beforeCheck = policyReads(a);
+    await a.tick();
+    assert.equal(policyReads(a), beforeCheck, "no retry starts while an automatic check is in flight");
+    await a.finishAutomaticCheck();
+    for (let i = 0; i < 3; i++) {
+      const before = policyReads(a);
+      a.advance(60_000);
+      await a.tick();
+      assert.equal(policyReads(a) - before, 1, "one read of the preference per tick while it is unreadable and an update waits");
+    }
+    assert.deepEqual(a.applyArgs, [], "a read that keeps failing never counts as on");
+    a.options.policyError = false;
+    const before = policyReads(a);
+    a.advance(60_000);
+    await a.tick();
+    assert.equal(policyReads(a) - before, 1);
+    assert.deepEqual(a.applyArgs, [{ explicit: false }], "the read that answers on starts one automatic attempt through the existing path");
+    a.advance(60_000);
+    await a.tick();
+    assert.equal(policyReads(a) - before, 1, "no further read once it answers");
+  } finally { a.dom.window.close(); }
+});
+
+test("an unreadable automatic update preference that reads off again installs nothing and is not read again", async () => {
+  const a = await app({ installed: true, connected: true, appUpdate: WAITING, autoUpdates: false, policyError: true });
+  try {
+    await a.emit("desktop-hidden");
+    a.options.policyError = false;
+    const before = policyReads(a);
+    a.advance(60_000);
+    await a.tick();
+    assert.equal(policyReads(a) - before, 1, "the retry reads the preference once it can");
+    for (let i = 0; i < 3; i++) { a.advance(60_000); await a.tick(); }
+    assert.equal(policyReads(a) - before, 1, "off is an answer: no further read");
+    assert.deepEqual(a.applyArgs, [], "automatic updates off means nothing is applied by itself");
+  } finally { a.dom.window.close(); }
+});
+
+test("an unreadable automatic update preference is not read again once the update stops waiting", async () => {
+  const a = await app({ installed: true, connected: true, appUpdate: WAITING, policyError: true });
+  try {
+    const before = policyReads(a);
+    a.advance(60_000);
+    await a.tick();
+    assert.equal(policyReads(a) - before, 1, "it is read again while the update waits");
+    a.options.appUpdate = { phase: "current" };
+    a.advance(3_600_000);
+    await a.tick();
+    const settled = policyReads(a);
+    for (let i = 0; i < 3; i++) { a.advance(60_000); await a.tick(); }
+    assert.equal(policyReads(a), settled, "nothing waits, so nothing is read");
+    assert.deepEqual(a.applyArgs, []);
+  } finally { a.dom.window.close(); }
+});
+
+test("an unreadable automatic update preference read that has not answered is not started again by the next tick", async () => {
+  const a = await app({ installed: true, connected: true, appUpdate: WAITING, policyError: true });
+  try {
+    a.options.policyPending = true;
+    const before = policyReads(a);
+    for (let i = 0; i < 4; i++) { a.advance(60_000); await a.tick(); }
+    assert.equal(policyReads(a) - before, 1, "one read in flight at a time");
+    assert.deepEqual(a.applyArgs, []);
+  } finally { a.dom.window.close(); }
+});
+
+function assertHomeUpdate(a: Awaited<ReturnType<typeof app>>, copy: string, action: string) {
+  assert.equal(a.node("update-banner").hidden, false);
+  assert.equal(a.node("update-banner-copy").textContent, copy);
+  const buttons = [...a.node("update-banner").querySelectorAll<HTMLButtonElement>("button:not([hidden])")].map(button => button.textContent);
+  assert.deepEqual(buttons, [action, "Later"]);
+  for (const label of ["Download update", "Restart to update", "Download installer", "Install again", "Retry download", "Try again", "Repair", "Settings"]) {
+    if (copy.includes(label)) assert.ok(buttons.includes(label), `The banner names an action it does not offer: ${label}`);
+  }
+}
+
+for (const [phase, preference, copy, action] of [
+  ["available", "on", "Version 0.165.0 is available. Download update, or close the window to update automatically.", "Download update"],
+  ["available", "off", "Version 0.165.0 is available. Automatic updates are off. Choose Download update.", "Download update"],
+  ["available", "unreadable", "Version 0.165.0 is available. Choose Download update. Could not read the automatic update preference.", "Download update"],
+  ["ready", "on", "Cotal 0.165.0 is downloaded and verified. Restart to update, or close the window to update automatically.", "Restart to update"],
+  ["ready", "off", "Cotal 0.165.0 is downloaded and verified. Choose Restart to update.", "Restart to update"],
+  ["ready", "unreadable", "Cotal 0.165.0 is downloaded and verified. Choose Restart to update. Could not read the automatic update preference.", "Restart to update"],
+] as const) {
+  test(`Home update banner shares Settings copy: ${phase}, ${preference}`, async () => {
+    const a = await app({ installed: true, connected: true, autoUpdates: preference !== "off", policyError: preference === "unreadable", appUpdate: { phase, version: "0.165.0" } });
+    try {
+      assertHomeUpdate(a, copy, action);
+      assert.notEqual(a.node("sidebar-status-word").textContent, "Updating");
+      await a.emit("desktop-open-settings");
+      assert.equal(a.node("settings-update-summary").textContent, copy);
+    } finally { a.dom.window.close(); }
+  });
+}
+
+test("Home update banner shares Settings copy for a ready update on Windows", async () => {
+  const a = await app({ installed: true, connected: true, platform: "win32", appUpdate: { phase: "ready", version: "0.165.0" } });
+  try {
+    const copy = "Cotal 0.165.0 is downloaded and verified. Restart to update, or close the window to update automatically.";
+    assertHomeUpdate(a, copy, "Restart to update");
+    await a.emit("desktop-open-settings");
+    assert.equal(a.node("settings-update-summary").textContent, copy);
+    assert.equal(a.node("restart-update").textContent, "Restart to update");
+  } finally { a.dom.window.close(); }
+});
+
+for (const [kind, phase, reason, receiptReason, action] of [
+  ["Settings action", "available", "This app needs administrator permission to update. Update from Settings or use the installer.", undefined, "Download update"],
+  ["installer action", "ready", "This app needs administrator permission to update. Use Restart to update or the installer.", undefined, "Restart to update"],
+  ["wrong-phase action", "available", "An app operation is still running. Finish it, then choose Restart to update.", undefined, "Download update"],
+  ["interrupted setup", "available", undefined, "Setup code 25: Setup stopped after replacing files.", "Install again"],
+  ["still-closing receipt", "available", undefined, "Setup code 24: A program is still closing.", undefined],
+  ["occupied update receipt", "available", undefined, "Setup code 20: An agent is running.", "Download update"],
+] as const) {
+  test(`Home update banner keeps existing copy for ${kind}`, async () => {
+    const appReceipt: AppUpdateReceipt | undefined = receiptReason
+      ? { schema: 1, from: "0.164.0", target: "0.165.0", phase: "failed", reopen: false, reason: receiptReason } : undefined;
+    const a = await app({ installed: true, connected: true, appVersion: "0.164.0", autoUpdates: false, appReceipt, appUpdate: { phase, version: "0.165.0", reason } });
+    try {
+      if (action === undefined) assert.equal(a.node("update-banner").hidden, true);
+      else assertHomeUpdate(a, "Cotal 0.165.0 is available.", action);
+    } finally { a.dom.window.close(); }
+  });
+}
+
+test("Home update banner stays hidden for an unconfirmed service receipt", async () => {
+  const appReceipt: AppUpdateReceipt = { schema: 1, from: "0.163.0", target: "0.164.0", phase: "installed", reopen: false, code: 23, outcome: "started-unconfirmed" };
+  const a = await app({ installed: true, connected: true, appVersion: "0.164.0", autoUpdates: false, appReceipt, appUpdate: { phase: "available", version: "0.165.0" } });
+  try {
+    assert.equal(a.node("update-banner").hidden, true);
+  } finally { a.dom.window.close(); }
+});
+
+test("Home update banner shares a Windows wait reason that needs no other action", async () => {
+  const reason = "writer still uses files that this update replaces, so the update installs when it finishes. Nothing is stopped.";
+  const a = await app({ installed: true, connected: true, platform: "win32", appUpdate: { phase: "available", version: "0.165.0", reason, reasonCode: "agents-running" } });
+  try {
+    const copy = `Version 0.165.0 is available. ${reason}`;
+    assertHomeUpdate(a, copy, "Download update");
+    await a.emit("desktop-open-settings");
+    assert.equal(a.node("settings-update-summary").textContent, copy);
   } finally { a.dom.window.close(); }
 });
 
@@ -2158,6 +2316,50 @@ test("the row can retry an unconfirmed machine registration close with the same 
   } finally { a.dom.window.close(); }
 });
 
+test("a launch-ready space row that asks for Repair is not drawn as connected", async () => {
+  const account = { mode: "account", hostSupport: "supported", spaces: [{ space: "team", desired: true, observed: "connected" }] };
+  // The Manager answers and the row has no saved refusal, so the window marks the space launch-ready; the registration is lost.
+  const status = { state: "ready", version: "test", account, serviceIdentityRepair: [{ space: "team" }],
+    managers: [{ space: "team", state: "answering", instanceId: "instance", connectors: [{ state: "available" }] }] };
+  const a = await app({ installed: true, account, serviceControl: request => request.op === "status" ? status : undefined });
+  try {
+    const row = a.doc.querySelector('#connected-spaces [data-space="team"]')!;
+    assert.ok(row, "the launch-ready space is listed");
+    assert.equal(row.querySelector("small")?.textContent, "This computer's registration in this space was lost. Repair registers it again.");
+    assert.deepEqual([...row.querySelectorAll("button")].map(button => button.textContent), ["Repair", "Remove"]);
+    const dot = row.querySelector(".dot")!;
+    assert.equal(dot.classList.contains("connected"), false, "a row that asks for Repair is not drawn with the connected dot");
+    assert.equal(dot.classList.contains("error"), true, "it uses the tone a row with a problem it can fix already has");
+  } finally { a.dom.window.close(); }
+});
+
+for (const [count, description] of [[1, "One space below needs a repair."], [2, "2 spaces below need a repair."]] as const) {
+  test(`the headline stays Connected and the description points at the ${count === 1 ? "row" : "rows"} that ask for a registration repair`, async () => {
+    const spaces = ["team", "research", "plain"].slice(0, count).map(space => ({ space, desired: true, observed: "connected" }));
+    const account = { mode: "account", hostSupport: "supported", spaces: [...spaces, { space: "plain", desired: true, observed: "connected" }] };
+    const status = { state: "ready", version: "test", account, serviceIdentityRepair: spaces.map(({ space }) => ({ space })),
+      managers: account.spaces.map(({ space }) => ({ space, state: "answering", instanceId: `instance-${space}`, connectors: [{ state: "available" }] })) };
+    const a = await app({ installed: true, account, serviceControl: request => request.op === "status" ? status : undefined });
+    try {
+      assert.equal(a.node("sidebar-status-word").textContent, "Connected");
+      assert.equal(a.node("connection-title").textContent, "This computer is connected");
+      assert.equal(a.node("connection-description").textContent, description);
+    } finally { a.dom.window.close(); }
+  });
+}
+
+test("a space row with a saved refusal that asks for a registration repair keeps the existing headline", async () => {
+  const account = { mode: "account", hostSupport: "supported", spaces: [{ space: "team", desired: true, observed: "connected" }, { space: "plain", desired: true, observed: "connected" },
+    { space: "held", desired: true, observed: "connected", lastRefusal: "space connection refused; inspect daemon status" }] };
+  const status = { state: "ready", version: "test", account, serviceIdentityRepair: [{ space: "team" }, { space: "held" }],
+    managers: account.spaces.map(({ space }) => ({ space, state: "answering", instanceId: `instance-${space}`, connectors: [{ state: "available" }] })) };
+  const a = await app({ installed: true, account, serviceControl: request => request.op === "status" ? status : undefined });
+  try {
+    assert.equal(a.node("connection-title").textContent, "Can't connect to one of your spaces");
+    assert.equal(a.node("connection-description").textContent, "Each space below shows what happened.");
+  } finally { a.dom.window.close(); }
+});
+
 const runningService = { availability: "running", version: "0.192.0", kind: "app", own: true, identityKnown: true, agents: [], lines: [] };
 const reviewer = { id: "agent:team:reviewer-1", label: "reviewer in My team", kind: "agent" };
 
@@ -2730,3 +2932,32 @@ for (const [code, label] of [["not-signed-in", "Sign in"], ["local-state-error",
     } finally { a.dom.window.close(); }
   });
 }
+
+test("a space whose agent host exited at start twice in a row says so on its row, with no Check again, and reads Starting after one exit", async () => {
+  const account = { mode: "account", hostSupport: "supported", spaces: [
+    { space: "team", desired: true, observed: "starting", machineService: "approval-pending", lastRefusal: "Manager is not answering" },
+  ] };
+  for (const [exitsInARow, text, buttons] of [
+    [1, "Starting this space. Cotal keeps trying by itself.", ["Check again", "Remove"]],
+    [2, "This space's agent host keeps stopping while it starts. Cotal keeps trying by itself.", ["Remove"]],
+  ] as const) {
+    const a = await app({ installed: true, account }, [{ space: "team", state: "restarting", restarts: 4, hostingIntent: true, exitsInARow, lastExit: "Manager exited (code 1)" }]);
+    try {
+      const row = a.doc.querySelector('#connected-spaces [data-space="team"]');
+      assert.ok(row);
+      assert.equal(row.querySelector("small")?.textContent, text, `${exitsInARow} exits in a row`);
+      assert.deepEqual([...row.querySelectorAll("button")].map(button => button.textContent), buttons);
+      assert.doesNotMatch(row.textContent ?? "", /code 1|Manager|restarts/, "the service's own words stay off the row");
+    } finally { a.dom.window.close(); }
+  }
+});
+
+test("the agent list says a starting space shows its agents once it has started and counts what was read so far", async () => {
+  const account = { mode: "account", hostSupport: "supported", spaces: [{ space: "team", desired: true, observed: "starting" }, { space: "slow", desired: true, observed: "starting" }] };
+  const agents = [{ space: "team", state: "read", agents: [{ name: "writer", application: "codex", cwd: "/work", startedAt: "2026-12-01T00:00:00Z", state: "running" }] }, { space: "slow", state: "unreadable", starting: true }];
+  const a = await app({ installed: true, appVersion: "0.197.1", homeStatus: { state: "ready", version: "0.197.1", managers: [{ space: "slow", state: "restarting", restarts: 4, hostingIntent: true, exitsInARow: 3 }], account: { idpUrl: COTAL_CLOUD_IDP, sub: "user-1", ...account }, agents } });
+  try {
+    assert.equal(a.node("agents-heading").textContent, "Running on this computer (1 so far)");
+    assert.equal(a.node("agents-unavailable").textContent, "Agents in slow show here once it has started.");
+  } finally { a.dom.window.close(); }
+});

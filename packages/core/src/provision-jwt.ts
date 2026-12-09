@@ -107,6 +107,7 @@ export const CREDENTIAL_LIFETIMES: Record<CredentialKind, CredentialLifetimePoli
   probe: { class: "one-shot", defaultTtlSeconds: 60, note: "connect-only preflight" },
   "channel-writer": { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "channel registry mutation command" },
   "channel-purger": { class: "mixed", note: "one-shot for CLI, standing inside web; split or renewal required before default exp" },
+  "static-label-purger": { class: "mixed", note: "one-shot for CLI and workspace, standing inside web" },
   teardown: { class: "one-shot", note: "space teardown can be long/destructive; needs TTL budget/remint guard before default exp" },
   "membership-store-recreate": { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "one stopped-space conversion of the derived membership stream from File to Memory; exact stream info/delete only" },
   "issued-store-recreate": { class: "one-shot", defaultTtlSeconds: 30 * 60, note: "one `up --recreate-issued-stores` step: snapshot and delete the two pre-retention issued-authority stores of one space; 30 minutes bounds a large store's snapshot" },
@@ -598,6 +599,10 @@ export interface MintOpts {
    *  for every row and gains exactly {@link listingGrantRows}. `agent` and `manager-caller` only,
    *  and never beside {@link MintOpts.issued}, whose own generation carries the listing. */
   listing?: ListingBinding;
+  /** Adds display-label callers to a generation issued by the ordinary user-auth callout. */
+  displayLabels?: true;
+  /** Adds only the purge command to an ordinary user-auth listing generation. */
+  displayLabelPurge?: true;
   /** The issuer handles a static `agent` mint decides its listing generation over. The horizon is
    *  the credential's own expiry, so a mint with no expiry gets no listing generation. */
   listingSeam?: ListingSeam;

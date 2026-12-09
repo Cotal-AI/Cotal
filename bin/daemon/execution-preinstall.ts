@@ -20,6 +20,8 @@ export interface ExecutionPreinstallRequest {
   readonly flags: Record<string, unknown>;
 }
 
+export const independentServiceAdmissionReason = "the running daemon belongs to another installation or has no recorded service; it and its Managers were left running";
+
 /** Read-only target policy. Unknown custody permits software publication, never a destructive restart. */
 export async function readExecutionPreinstall(request: ExecutionPreinstallRequest) {
   const daemon = await observeUpdateDaemon();
@@ -33,7 +35,7 @@ export async function readExecutionPreinstall(request: ExecutionPreinstallReques
       // goes on to start a recorded service, or to report why it stays stopped.
       admission = { disposition: "restart-empty", occupied: 0, hostedSpaces: [] };
     } else if (!recorded || !installedDaemonIdentity(state, undefined, request.daemonArgv).same) {
-      admission = deferred("the running daemon belongs to another installation or has no recorded service; it and its Managers were left running");
+      admission = deferred(independentServiceAdmissionReason);
     } else {
       const reply = await queryDaemon({ paths: daemonPaths() });
       if (!reply.ok) throw new Error(`daemon custody is unavailable: ${reply.error.message}`);

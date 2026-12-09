@@ -4,12 +4,14 @@ import * as prompts from "../lib/prompts.js";
 import {
   CHANNEL_DEFAULTS_KEY,
   assertValidChannel, clearChannel, deleteChannels, effectiveDeliveryClass, effectiveReplay,
-  ChannelRegistryConflict, ChannelRegistryRemovalFailed, channelBucket, isConcreteChannel, isPublishPermissionDenied, readChannelRegistry, seedChannelRegistry, UndecodableRegistryEntry, validateChannelConfig,
+  ChannelHistoryRemovalFailed, ChannelLabelPurgeError, ChannelLabelCleanupUnconfirmed, ChannelLabelStoreRefused, ChannelLabelStoreUnavailable, ChannelRegistryConflict, ChannelRegistryRemovalFailed,
+  channelBucket, isConcreteChannel, isPublishPermissionDenied,
+  readChannelRegistry, seedChannelRegistry, UndecodableRegistryEntry, validateChannelConfig,
   type ChannelConfig, type ChannelRegistryFile, type ChannelRegistryRead, type CompletionResult, type FlagSpec, type FlagValues, type ParsedArgs,
 } from "@cotal-ai/core";
 import {
   ConfirmationRequired,
-  checkServer, codeSpan, CommandFailure, findMesh, jsonFlag, plainFlag, presentationOf, recordOperationWarning, targetFlags, userViewAuthOrThrow, writeResult,
+  checkServer, codeSpan, CommandFailure, findMesh, jsonFlag, nativeEndpointRefusal, plainFlag, presentationOf, recordOperationWarning, staticLabelPurgerCreds, targetFlags, userViewAuthOrThrow, writeResult,
   type Presentation, type Report,
 } from "@cotal-ai/workspace";
 import { connectOrThrow } from "../lib/connect.js";
@@ -34,7 +36,7 @@ export const channelFlags = [
   { name: "delivery", type: "string", value: "<live|durable>", description: "set/defaults: channel delivery class" },
   { name: "desc", type: "string", value: "<text>", description: "set: channel description" },
   { name: "instructions", type: "string", value: "<text>", description: "set: advisory instructions for joiners" },
-  { name: "purge", type: "boolean", description: "remove: also delete this channel's retained history" },
+  { name: "purge", type: "boolean", description: "remove: also delete this channel's retained history and clear its display labels" },
   { name: "yes", short: "y", type: "boolean", description: "remove: confirm the stated channel and deletion scope" },
   { name: "follow", type: "boolean", description: "members: follow broker-observed membership changes" },
 ] as const satisfies readonly FlagSpec[];
@@ -154,24 +156,52 @@ export async function channels(args: ParsedArgs): Promise<void> {
     writeResult(presentation, { command: "channel", target, result: { action, name, space: connection.space, registry, scope: "configured channel metadata" } }, (result) => registryView(result, connection.mode === "open", values));
     return;
   }
-  if (action === "remove") await refuseUnknownChannel(name!, values, target, "remove");
+  const absentFromDiscovery = action === "remove" && await refuseUnknownChannel(name!, values, target,
+    values.purge && user ? "purge" : "remove");
   if (action === "remove" && !await confirmRemoval(name!, connection.space, values, presentation)) {
     writeResult(presentation, { command: "channel", target, result: { action: "cancelled", channel: name }, noOp: true }, () => ({ sections: [{ blocks: [{ kind: "lines", lines: ["Channel removal cancelled. Nothing was deleted."] }] }] }));
     return;
   }
   let purged: number | undefined;
+  let displayLabels: "cleared" | "not-present" | "checked" | "restored-empty" | "kept" = "kept";
   let removed = false;
   let wrote = false;
   try {
     if (action === "remove") {
-      if (values.purge) ({ purged, removed } = await clearChannel({ ...options, channel: name! }));
-      // clearChannel's best-effort config cleanup is not an acknowledgement of the registry delete.
-      removed = (await deleteChannels({ ...options, channels: [name!] })).length > 0 || removed;
+      if (values.purge) {
+        const staticLabelCreds = await staticLabelPurgerCreds(connection);
+        ({ purged, removed, displayLabels } = await clearChannel({ ...options, channel: name!, absentFromDiscovery, labelDiscoveryBearer: connection.bearer, staticLabelCreds }));
+      }
+      else removed = (await deleteChannels({ ...options, channels: [name!] })).length > 0;
     } else {
       const file = action === "defaults" ? { defaults: patch(values) } : { channels: { [name!]: patch(values) } };
       wrote = await seedChannelRegistry({ ...options, file });
     }
   } catch (error) {
+    if (error instanceof CommandFailure) throw error;
+    if (error instanceof ChannelLabelPurgeError && error.code === "not-found" && absentFromDiscovery)
+      await refuseUnknownChannel(name!, values, target, "remove");
+    if (error instanceof ChannelLabelPurgeError) throw labelPurgeFailure(error, { space: connection.space, channel: name! }, values.server);
+    if (error instanceof ChannelHistoryRemovalFailed || (error instanceof ChannelRegistryRemovalFailed && error.labelsCleared)) {
+      const history = error instanceof ChannelRegistryRemovalFailed ? error.purged : undefined;
+      throw new CommandFailure("partial", "OPERATION_PARTIAL", error.message, { target,
+        changed: [{ kind: "display-labels", channel: name, status: "cleared" }, ...(history === undefined ? [] : [{ kind: "channel-history", channel: name, purged: history }])] });
+    }
+    if (error instanceof ChannelLabelStoreUnavailable)
+      throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", error.message, { target });
+    if (error instanceof ChannelLabelStoreRefused)
+      throw new CommandFailure("refused", error.reason === "cannot-check" ? "PERMISSION_DENIED" : "UNSUPPORTED", error.message, { target });
+    if (error instanceof ChannelLabelCleanupUnconfirmed) {
+      const { channel, purged, removed, cause } = error;
+      const changed = [{ kind: "channel-history", channel, purged }, ...(removed ? [{ kind: "channel-registry", channel, removed }] : [])];
+      if (cause instanceof ChannelLabelPurgeError)
+        throw new CommandFailure(cause.outcome === "unknown" ? "unknown" : "partial", cause.outcome === "unknown" ? "OPERATION_UNKNOWN" : "OPERATION_PARTIAL",
+          error.message, { target, changed, remedy: labelListCommand({ space: connection.space, channel }, values.server), remedyIsCommand: true });
+      throw new CommandFailure("partial", "OPERATION_PARTIAL", error.message, { target, changed,
+        remedy: error.labelStore === "lost"
+          ? "Check the channel state before reusing this name. The display labels cannot be listed while the broker reports lost messages in the label store."
+          : "Verify the display labels and channel state before reusing this name." });
+    }
     if (error instanceof Error && error.cause instanceof Error && error.cause.message === "server does not support 'tls'") {
       if (purged === undefined) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", error.message, { target });
       throw new CommandFailure("partial", "OPERATION_PARTIAL", error.message, { target, changed: [{ kind: "channel-history", channel: name, purged }] });
@@ -195,18 +225,37 @@ export async function channels(args: ParsedArgs): Promise<void> {
       { target, ...(purged === undefined ? {} : { changed: [{ kind: "channel-history", channel: name, purged }] }), remedy: "Read the channel and its history before retrying; do not assume the change failed." });
   }
   seedReapplies(connection.space, action, name, action === "remove" ? [] : Object.keys(patch(values)));
-  // A channel with no saved entry and no retained message to purge is left as it was, and so is an
-  // entry that already holds every value a set gives.
-  const unchanged = action === "remove" ? !removed && !purged : !wrote;
-  const result = { action, name, space: connection.space, patch: action === "remove" ? null : patch(values), purged: purged ?? null, removed: action === "remove" ? removed : null };
+  // A confirmed purge can advance the label fence even if no card or message was removed.
+  const unchanged = action === "remove" ? !removed && !purged && displayLabels !== "cleared" : !wrote;
+  const result = { action, name, space: connection.space, patch: action === "remove" ? null : patch(values), purged: purged ?? null,
+    removed: action === "remove" ? removed : null, ...(action === "remove" ? { displayLabels } : {}) };
   const scope = targetWords({ ...values, space: result.space });
   writeResult(presentation, { command: "channel", target, result, noOp: unchanged }, (r) => ({ sections: [
     { title: action !== "remove" ? action === "defaults" ? unchanged ? "Channel defaults unchanged" : "Channel defaults saved" : unchanged ? `Channel unchanged · #${name}` : `Channel saved · #${name}` : removed ? `Channel removed · #${name}` : unchanged ? `Nothing removed · #${name}` : `Channel history purged · #${name}`, blocks: [
       { kind: "fields", rows: [["Space", r.space], ...(action === "remove" ? [["Metadata", removed ? "removed" : "no saved entry"], ["History", r.purged === null ? "kept" : `${r.purged} retained messages purged`]] as [string, string][] : Object.entries(r.patch!).map(savedRow))] },
+      ...(r.displayLabels ? [{ kind: "lines" as const, lines: [`Display labels: ${r.displayLabels === "not-present" ? "none to clear" : r.displayLabels === "restored-empty" ? "none (restored store is read-only)" : r.displayLabels}.`] }] : []),
       { kind: "lines", lines: [{ text: action !== "remove" ? unchanged ? `${action === "defaults" ? "The space defaults already hold" : `#${name} already holds`} every value given, so nothing was written.` : "Metadata does not grant read or post access. Replay controls backfill, not confidentiality." : unchanged ? `${connection.space} has no saved entry for #${name}, so nothing changed.` : "This does not stop members or revoke access. Future posts can create new retained history.", tone: "hint" }] },
     ] },
     { title: "Next", blocks: [{ kind: "commands", items: [{ command: `cotal ch${scope}`, description: "See saved channel metadata" }, { command: `${name ? channelHistoryCommand(name) : "cotal history <channel>"}${scope}`, description: "Read retained messages within your grant" }] }] },
   ] }));
+}
+
+function labelListCommand(target: { space: string; channel: string }, server?: string): string {
+  const channel = shellWord(target.channel.startsWith("-") ? `#${target.channel}` : target.channel);
+  return `cotal tags list ${channel}${targetWords({ space: target.space, server })}`;
+}
+
+function labelPurgeFailure(error: ChannelLabelPurgeError, target: { space: string; channel: string }, server?: string): CommandFailure {
+  const native = { code: error.code, outcome: error.outcome };
+  if (error.outcome === "executed")
+    return new CommandFailure("partial", "OPERATION_PARTIAL", error.message, { target, native,
+      changed: [{ kind: "display-labels", channel: target.channel, status: "cleared" }] });
+  if (error.outcome === "unknown")
+    return new CommandFailure("unknown", "OPERATION_UNKNOWN", error.message, { target, native, remedy: labelListCommand(target, server), remedyIsCommand: true });
+  const unreadable = error.message.startsWith("The display label record for #");
+  const code = unreadable ? "DEPENDENCY_UNAVAILABLE" : error.code === "conflict" ? "CONFLICT" : nativeEndpointRefusal(error.code) ?? "DEPENDENCY_UNAVAILABLE";
+  return new CommandFailure("refused", code, error.message, { target, native,
+    ...(error.code === "unimplemented" && { remedy: "Update the auth service before purging a channel." }) });
 }
 
 /** Warn when the root's default seed, `.cotal/channels.json`, names what this write changed. A start
@@ -237,18 +286,19 @@ function seedReapplies(space: string, action: string, name: string | undefined, 
  *  is read on the operator credential, as `cotal channel` reads it, because the writer and purger may
  *  not read it. When the registry or the history cannot be read with this credential, such as an
  *  explicit `--creds` without that grant, the command goes ahead and reports what it found. */
-export async function refuseUnknownChannel(name: string, values: Values, target: object, action: "members" | "remove"): Promise<void> {
+export async function refuseUnknownChannel(name: string, values: Values, target: object, action: "members" | "remove" | "purge"): Promise<boolean> {
   const reader = await connectOrThrow(values, "operator");
   const auth = reader.bearer ? { bearer: reader.bearer, sentinelCreds: reader.sentinelCreds } : { creds: reader.creds };
   let registry: ChannelRegistryRead;
   try { registry = await readChannelRegistry({ servers: reader.server, space: reader.space, tls: reader.tls, ...auth, directGet: batchedRead(reader, channelBucket(reader.space)) }); }
   catch (error) {
-    if (isPublishPermissionDenied(error)) return;
+    if (isPublishPermissionDenied(error)) return false;
     throw error;
   }
   const registered = Object.keys(registry.channels ?? {}).sort();
   const saved = new Set([...registered, ...(registry.undecodable ?? []).map((entry) => entry.key)]);
-  if (saved.has(name) || (await earlierMessages(values, name)) !== false) return;
+  if (saved.has(name) || (await earlierMessages(values, name)) !== false) return false;
+  if (action === "purge") return true;
   const spelled = registered.find((channel) => channel.toLowerCase() === name.toLowerCase());
   const known = registered.length ? `registered channels: ${registered.map((channel) => `#${channel}`).join(", ")}` : "this space registers no channels";
   const word = spelled === undefined ? undefined : shellWord(spelled.startsWith("-") ? `#${spelled}` : spelled);
@@ -341,8 +391,8 @@ function registryView(result: { action: string; name?: string; space: string; re
 
 async function confirmRemoval(name: string, space: string, values: Values, presentation: Presentation): Promise<boolean> {
   if (values.yes) return true;
-  if (presentation === "json" || !canPrompt()) throw new ConfirmationRequired(`${yesRequired("channel removal", presentation === "json")}; --purge also deletes retained history for that channel`, { remedy: `confirm with ${codeSpan(`cotal channel remove ${shellWord(name.startsWith("-") ? `#${name}` : name)}${targetWords(values)}${values.purge ? " --purge" : ""} --yes${presentation === "rich" ? "" : ` --${presentation}`}`)}` });
-  const question = `Remove #${name} from ${space}? ${values.purge ? "Its retained history will also be deleted." : "Its retained history will be kept."} Access grants and members are unchanged.`;
+  if (presentation === "json" || !canPrompt()) throw new ConfirmationRequired(`${yesRequired("channel removal", presentation === "json")}; --purge also deletes retained history and clears display labels for that channel`, { remedy: `confirm with ${codeSpan(`cotal channel remove ${shellWord(name.startsWith("-") ? `#${name}` : name)}${targetWords(values)}${values.purge ? " --purge" : ""} --yes${presentation === "rich" ? "" : ` --${presentation}`}`)}` });
+  const question = `Remove #${name} from ${space}? ${values.purge ? "Its retained history will be deleted and its display labels cleared." : "Its retained history and display labels will be kept."} Access grants and members are unchanged.`;
   if (presentation === "plain") return (await prompts.askLine(`${question}\n1) Cancel\n2) Remove\nChoice [1]: `))?.trim() === "2";
   const answer = await prompts.confirm({ message: question, initialValue: false });
   return !prompts.isCancel(answer) && answer;

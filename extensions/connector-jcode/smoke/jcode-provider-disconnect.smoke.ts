@@ -59,6 +59,7 @@ const safetyCloseOnce = join(root, "safety-first-bridge-closed");
 const safetyFailAttachOnce = join(root, "safety-recovery-attach-failed");
 const safetySessionState = join(root, "safety-session.json");
 const safetyLaunchCount = join(root, "safety-launch-count");
+const safetyProbeLog = join(root, "safety-version-probes");
 const kickoffLog = join(root, "kickoff.jsonl");
 const kickoffSessionState = join(root, "kickoff-session.json");
 const kickoffNoticeClosed = join(root, "kickoff-notice-closed");
@@ -420,9 +421,13 @@ try {
     // launch identity from replacement 2 so stopPrivateTree takes its documented fail-loud path; the
     // host must exit while that identity is still current, rather than launch replacement 3 and lose
     // the only safe handle for the unproven tree.
+    // The shim counts launches, so it must not count the host's one-argument `jcode --version` release
+    // probe (host.ts launchPrivateJcode, host-support.ts probeJcodeRelease). That call starts no bridge,
+    // session or private tree. The probe is logged on its own so a change in how often the host probes is
+    // reported instead of shifting which launch loses its identity. Any other invocation is a launch.
     writeFileSync(
       shim,
-      `#!/bin/sh\nn=0\n[ ! -f "${safetyLaunchCount}" ] || n=$(cat "${safetyLaunchCount}")\nn=$((n+1))\nprintf '%s' "$n" > "${safetyLaunchCount}"\nif [ "$n" -eq 2 ]; then exec env -u JCODE_COTAL_LAUNCH_IDENTITY "${process.execPath}" "${fake}" "$@"; fi\nexec "${process.execPath}" "${fake}" "$@"\n`,
+      `#!/bin/sh\nif [ "$#" -eq 1 ] && [ "$1" = "--version" ]; then echo probe >> "${safetyProbeLog}"; exec "${process.execPath}" "${fake}" "$@"; fi\nn=0\n[ ! -f "${safetyLaunchCount}" ] || n=$(cat "${safetyLaunchCount}")\nn=$((n+1))\nprintf '%s' "$n" > "${safetyLaunchCount}"\nif [ "$n" -eq 2 ]; then exec env -u JCODE_COTAL_LAUNCH_IDENTITY "${process.execPath}" "${fake}" "$@"; fi\nexec "${process.execPath}" "${fake}" "$@"\n`,
     );
     safetyChild = spawn(tsx, [host], {
       cwd: root,
@@ -473,6 +478,8 @@ try {
         safetyStderr.includes("does not carry its launch-bound identity — refusing unsafe teardown"),
       { code: safetyChild.exitCode, launches: safetyLaunches, bridges: safetyBridges, stderr: safetyStderr },
     );
+    const safetyProbes = existsSync(safetyProbeLog) ? readFileSync(safetyProbeLog, "utf8").split("\n").filter(Boolean).length : 0;
+    check("the host makes one version probe per launch, so the launch count excludes probes", safetyProbes === safetyLaunches, { probes: safetyProbes, launches: safetyLaunches });
     check(
       "the ownership-refused replacement stays live until exact harness cleanup (instrument control)",
       safetyBridges.length === 2 && alive(safetyBridges[1]!.pid),

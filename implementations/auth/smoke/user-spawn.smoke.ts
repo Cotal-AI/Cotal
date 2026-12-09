@@ -1653,7 +1653,7 @@ try {
   // around them: the static half named a profile that ignores `--allow-subscribe`, and this half
   // named a bare `cotal actor grant`. A bare grant is not a narrow one. `runActor` fills every
   // omitted flag from `csv(values.x, dflt)` with the WIDE default (`>` read, `>` post,
-  // `spawn,run,role:default` scope), and it says so in its own comment, so an operator following this
+  // `spawn,run,tags,role:default` scope), and it says so in its own comment, so an operator following this
   // refusal to the letter in order to grant a READER would have written a row that reads and posts
   // everywhere and can spawn and start workflows. That is a worse outcome than the spawn the refusal blocked, and it
   // arrives carrying the manager's authority.
@@ -1676,11 +1676,11 @@ try {
   // A THIRD claim, and the one no cell read until now: the RATIONALE. The two cells above grade the
   // printed command and the row it writes; both stay green while the sentence explaining WHY every
   // field must be spelled out understates how wide the default is. It said `spawn` scope when
-  // `runActor` omitting `--scope` writes `spawn,run,role:default` - dropping a DELEGATION capability
+  // `runActor` omitting `--scope` writes `spawn,run,tags,role:default` - dropping a DELEGATION capability
   // from a sentence whose only job is calibration. An operator auditing a past omitted-scope grant
   // by that sentence concludes it "only got spawn" and closes a question that is open.
   check("the user-mesh remedy states the omitted-scope default in FULL, including workflow and role delegation",
-    /spawn,run,role:default/.test(remedyText) && !/`spawn` scope/.test(remedyText), remedyText);
+    /spawn,run,tags,role:default/.test(remedyText) && !/`spawn` scope/.test(remedyText), remedyText);
   const READER = "evtreader";
   grantActor(dir, {
     owner: ownerFlag ?? "",
@@ -1722,11 +1722,11 @@ try {
   const svc = loadAuthServiceInfo(dir)!;
   const freshIdpJwt = async () =>
     fetchIdpJwt(base, (await establishIdpSession({ dir: home, idpUrl: base, clientId: CLIENT_ID, onPrompt: (p) => approve(p.userCode) })).session.token);
-  const humanViewEx = async (view: string, ttlSec?: number) => {
+  const humanViewEx = async (view: string | undefined, ttlSec?: number) => {
     const res = await fetch(`${svc.url}/exchange`, {
       method: "POST",
       headers: { "content-type": "application/json", authorization: `Bearer ${svc.cap}` },
-      body: JSON.stringify({ idpToken: await freshIdpJwt(), actor: "cli", view, ...(ttlSec ? { ttlSec } : {}) }),
+      body: JSON.stringify({ idpToken: await freshIdpJwt(), actor: "cli", ...(view ? { view } : {}), ...(ttlSec ? { ttlSec } : {}) }),
     });
     return { status: res.status, body: (await res.json().catch(() => ({}))) as { token?: string; error?: string } };
   };
@@ -1835,7 +1835,9 @@ try {
   await writer.multicast("me too", { channel: "viewtest" });
   const purgeView = await humanViewEx("channel-purger");
   check("the channel-purger view mints under scope admin", purgeView.status === 200 && !!purgeView.body.token, purgeView);
-  const purged = await clearChannel({ servers: SERVER, space: SPACE, channel: "viewtest", bearer: purgeView.body.token!, sentinelCreds: sentinel });
+  const session = await humanViewEx(undefined);
+  check("the signed-in session exchange mints the bearer a purge discovers the Auth service with", session.status === 200 && !!session.body.token, session);
+  const purged = await clearChannel({ servers: SERVER, space: SPACE, channel: "viewtest", bearer: purgeView.body.token!, sentinelCreds: sentinel, labelDiscoveryBearer: session.body.token! });
   check("clearChannel purges over the purger-view bearer (standalone user-mode connect)", purged.purged >= 2, purged);
   // deployer view: spawn-gated (no admin needed — but cli has both), control rides the ep manager endpoint (owner mode).
   const depView = await humanViewEx("deployer");
@@ -2139,7 +2141,8 @@ try {
   // 76/165 -> 80/169: B1g's four channel view refusal cells. Measured in focus mode, inferred for the full run.
   // 80/169 -> 82/171: their two telemetry privacy cells.
   // 82/171 -> 84/173: the --plain and human-output reports of that refusal.
-  const EXPECTED = endpointCliFocus ? 84 : 173;
+  // 84/173 -> 84/174: the signed-in session exchange that the channel purge discovers the Auth service with.
+  const EXPECTED = endpointCliFocus ? 84 : 174;
   check(`every cell ran - ${EXPECTED} expected`, cells === EXPECTED + 1, `${cells} cells reported`);
 
   console.log(`\n${endpointCliFocus ? "USER-ENDPOINT CLI SMOKE" : "USER-SPAWN SMOKE"} ${fail === 0 ? "OK ✅" : "FAILED ❌"}  (${pass} passed, ${fail} failed)`);

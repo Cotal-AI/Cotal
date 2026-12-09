@@ -89,6 +89,8 @@ function githubLatest(step, { missing, state = 'uploaded', size = 12, latest = '
 case "$1:$2" in
   release:view) test "$3" = "$TAG" && printf '%s\\n' "$RELEASE" ;;
   api:graphql) printf '%s' "$LATEST" ;;
+  run:list) printf '%s\\n' 4242 ;;
+  api:repos/*/actions/runs/4242/jobs*) printf '%s\\n' 'completed success' ;;
   release:edit)
     test "$3" = "$TAG" && test "$4" = --latest && printf '%s\\n' "$3" > promoted ;;
   *) exit 2 ;;
@@ -96,7 +98,7 @@ esac
 `, { mode: 0o700 });
   const result = spawnSync('/bin/bash', ['--noprofile', '--norc', '-eo', 'pipefail', '-c', step.run], {
     cwd: dir, encoding: 'utf8', timeout: 10_000,
-    env: { PATH: `${dir}:${process.env.PATH}`, HOME: dir, TAG: `v${version}`, GH_REPO: 'fixture/repository',
+    env: { PATH: `${dir}:${process.env.PATH}`, HOME: dir, TAG: `v${version}`, GH_REPO: 'fixture/repository', COMMIT: 'f'.repeat(40),
       LATEST: latest, RELEASE: JSON.stringify(release) },
   });
   if (result.error) throw result.error;
@@ -213,7 +215,7 @@ try {
 
   const desktop = parse(readFileSync(join(root, '.github/workflows/desktop.yml'), 'utf8')).jobs;
   const promotion = desktop['promote-release'];
-  suite.check('only successful native builds and uploads unlock serialized Latest promotion', promotion.needs.join(',') === 'native-build,release' && !promotion.if && promotion.concurrency.queue === 'max' && promotion.concurrency['cancel-in-progress'] === false);
+  suite.check('only successful native builds and uploads unlock serialized Latest promotion', [...promotion.needs].sort().join(',') === ['native-build', 'release', ...Object.keys(desktop).filter(name => name.startsWith('linux-'))].sort().join(',') && Object.keys(desktop).filter(name => name.startsWith('linux-')).length === 9 && !promotion.if && promotion.concurrency.queue === 'max' && promotion.concurrency['cancel-in-progress'] === false);
   const promote = promotion.steps[0];
   const complete = githubLatest(promote);
   suite.check('six uploaded installers and the app update feed advance Latest', complete.status === 0 && complete.latest === `v${version}`, complete.stderr);

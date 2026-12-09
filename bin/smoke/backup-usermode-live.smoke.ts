@@ -28,6 +28,9 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { assertSmokeSandboxDown, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { approveDevice } from "../../implementations/auth/smoke/_device-approval.js";
+import { jetstream, jetstreamManager, JetStreamApiError, PubHeaders } from "@nats-io/jetstream";
+import { headers } from "@nats-io/transport-node";
+import { signedConnector } from "../../packages/core/smoke/_snapshot-ack.js";
 
 const worktree = resolve(import.meta.dirname, "..", "..");
 
@@ -55,7 +58,7 @@ const { deviceAuthorization } = await fromAuth("better-auth/plugins/device-autho
 const { bearer } = await fromAuth("better-auth/plugins/bearer");
 const { toNodeHandler } = await fromAuth("better-auth/node");
 
-const { CotalEndpoint, isReachable, mintCreds, mintLifecycleUid, newIdentity, principalKey } = await import("@cotal-ai/core");
+const { CotalEndpoint, displayLabelStreamConfig, isReachable, mintCreds, mintLifecycleUid, newIdentity, principalKey } = await import("@cotal-ai/core");
 const { authDir, loadSoleSpaceAuth, spaceSegment, userAuthStateDir, workspaceSecretStore } = await import("@cotal-ai/workspace");
 const { cotalAuthProvider, establishIdpSession, findActorUnified } = await import("@cotal-ai/auth");
 type DeviceLoginPrompt = import("@cotal-ai/auth").DeviceLoginPrompt;
@@ -75,6 +78,115 @@ const BIN = join(worktree, "bin", "cotal.ts");
 const TSX = join(worktree, "node_modules", ".bin", "tsx");
 const CHANNEL = "general";
 const SEEDED_TEXT = "seeded before the user-mode backup";
+const LABEL_BODY = '{"labels":["before-cut"],"audit":{"owner":"original","actor":"person","uid":"old-uid"}}';
+
+/** Use the same exact fixture grant on both listeners, without a display label service. */
+async function labelFixture() {
+  const auth = loadSoleSpaceAuth(authDir(root));
+  if (!auth) throw new Error("display label fixture requires the retained account");
+  const config = displayLabelStreamConfig(SPACE);
+  const subject = `$KV.cotal_display_labels_${SPACE}.channel.preserved`;
+  const absent = `$KV.cotal_display_labels_${SPACE}.channel.absent`;
+  const connect = await signedConnector(auth, "user_backup_label_fixture", {
+    pub: { allow: ["$JS.API.INFO", subject, absent, ...["INFO", "CREATE", "UPDATE", "MSG.GET", "MSG.DELETE", "PURGE"].map((verb) => `$JS.API.STREAM.${verb}.${config.name}`)] },
+    sub: { allow: ["_INBOX_user_backup_label_fixture.>"] },
+  });
+  return { connect, config, subject, absent };
+}
+
+async function checkLabelFixture(fixture: Awaited<ReturnType<typeof labelFixture>>, restored: boolean): Promise<void> {
+  const { connect, config, subject, absent } = fixture;
+  const nc = await connect(SERVER);
+  try {
+    const manager = await jetstreamManager(nc);
+    const js = jetstream(nc);
+    if (!restored) {
+      await manager.streams.add(config);
+      check("user-mode fixture writer can publish before the restore", (await js.publish(subject, Buffer.from(LABEL_BODY))).stream === config.name);
+      return;
+    }
+    const observed = await manager.streams.info(config.name);
+    const message = await manager.streams.getMessage(config.name, { seq: 1 });
+    const cas = headers();
+    cas.set(PubHeaders.ExpectedLastSubjectSequenceHdr, "1");
+    const refuses = async (label: string, operation: () => Promise<unknown>, reason = /sealed/i) => {
+      try { await operation(); check(label, false, "broker accepted the request"); }
+      catch (error) { check(label, error instanceof JetStreamApiError && reason.test(error.message), String(error)); }
+    };
+    check("user-mode restore seals the fixture stream", observed.config.sealed === true);
+    await refuses("the sealed stream refuses the held credential's CAS edit", () => js.publish(subject, Buffer.from("delayed fixture edit"), { headers: cas }));
+    cas.set(PubHeaders.ExpectedLastSubjectSequenceHdr, "0");
+    await refuses("the sealed stream refuses the held credential's CAS create", () => js.publish(absent, Buffer.from("delayed fixture create"), { headers: cas }));
+    await refuses("the sealed stream refuses the held credential's purge", () => manager.streams.purge(config.name));
+    await refuses("the sealed stream refuses the held credential's message delete", () => manager.streams.deleteMessage(config.name, 1));
+    const unsealed = { ...config, sealed: false };
+    await refuses("the broker refuses to unseal the stream", () => manager.streams.update(config.name, unsealed));
+    await refuses("the broker refuses to create a writable stream over the sealed name", () => manager.streams.add(config), /stream name already in use with a different configuration|sealed/i);
+    const readback = await manager.streams.getMessage(config.name, { seq: 1 });
+    check("the restored user-mode label stream preserves the row byte-for-byte after refused writes",
+      message?.subject === subject && readback?.subject === subject && Buffer.from(readback.data).toString() === LABEL_BODY &&
+      (await manager.streams.info(config.name)).state.messages === 1);
+  } finally { await nc.close(); }
+}
+
+type HeldWrite = { subject: string; data: Uint8Array; expected: string };
+type LabelState = { config: string; state: string; row: string; absent: string };
+
+/** The stream, its first row and the never-written key, as one comparable string set. */
+async function labelState(manager: Awaited<ReturnType<typeof jetstreamManager>>, fixture: Awaited<ReturnType<typeof labelFixture>>): Promise<LabelState> {
+  const info = await manager.streams.info(fixture.config.name);
+  const message = await manager.streams.getMessage(fixture.config.name, { seq: 1 });
+  const absent = await manager.streams.getMessage(fixture.config.name, { last_by_subj: fixture.absent })
+    .then((found) => found ? "present" : "no row", (error) => error instanceof JetStreamApiError ? `no row ${error.code}` : String(error));
+  return {
+    config: JSON.stringify(info.config), state: JSON.stringify(info.state), absent,
+    row: JSON.stringify({ subject: message?.subject, seq: message?.seq, time: message?.time.toISOString(), data: Buffer.from(message?.data ?? []).toString("base64") }),
+  };
+}
+
+/** Prepare the held label writes while the stream is still writable: the revisions are read now. */
+async function prepareHeldWrites(fixture: Awaited<ReturnType<typeof labelFixture>>) {
+  const nc = await fixture.connect(SERVER);
+  try {
+    const manager = await jetstreamManager(nc);
+    const row = await manager.streams.getMessage(fixture.config.name, { last_by_subj: fixture.subject });
+    const before = await labelState(manager, fixture);
+    check("the held writes are prepared against the pre-cut row revision and an absent key",
+      row?.seq === 1 && before.absent.startsWith("no row"), { seq: row?.seq, absent: before.absent });
+    const edit: HeldWrite = { subject: fixture.subject, data: Buffer.from("held edit prepared before the cut"), expected: String(row?.seq) };
+    const create: HeldWrite = { subject: fixture.absent, data: Buffer.from("held create prepared before the cut"), expected: "0" };
+    return { edit, create, before };
+  } finally { await nc.close(); }
+}
+
+/** Release the held requests on a new connection that presents the pre-cut credential. */
+async function releaseHeldWrites(fixture: Awaited<ReturnType<typeof labelFixture>>, held: Awaited<ReturnType<typeof prepareHeldWrites>>, restore: string): Promise<void> {
+  let nc;
+  try { nc = await fixture.connect(SERVER); }
+  catch (error) {
+    check(`the pre-cut credential no longer authenticates after ${restore} (${String(error).slice(0, 120)})`, /authorization|authentication|permission/i.test(String(error)), String(error));
+    return;
+  }
+  try {
+    check(`the pre-cut credential still authenticates after ${restore}`, true);
+    const manager = await jetstreamManager(nc);
+    const js = jetstream(nc);
+    const before = await labelState(manager, fixture);
+    for (const [name, write] of [["edit", held.edit], ["create of an absent key", held.create]] as const) {
+      const cas = headers();
+      cas.set(PubHeaders.ExpectedLastSubjectSequenceHdr, write.expected);
+      try { await js.publish(write.subject, write.data, { headers: cas }); check(`the held ${name} is refused after ${restore}`, false, "broker accepted the request"); }
+      catch (error) { check(`the held ${name} is refused after ${restore}`, error instanceof JetStreamApiError && /sealed/i.test(error.message), String(error)); }
+    }
+    try { await manager.streams.purge(fixture.config.name); check(`the held purge is refused after ${restore}`, false, "broker accepted the request"); }
+    catch (error) { check(`the held purge is refused after ${restore}`, error instanceof JetStreamApiError && /sealed/i.test(error.message), String(error)); }
+    const after = await labelState(manager, fixture);
+    check(`after ${restore} the held requests left the row, the stream state and the absent key unchanged`,
+      JSON.stringify(after) === JSON.stringify(before) && after.absent.startsWith("no row"), { before, after });
+    check(`after ${restore} the restored row is the pre-cut row`, JSON.parse(after.row).seq === 1 && JSON.parse(after.row).subject === fixture.subject
+      && Buffer.from(JSON.parse(after.row).data, "base64").toString() === LABEL_BODY && JSON.parse(held.before.row).time === JSON.parse(after.row).time, { before: held.before.row, after: after.row });
+  } finally { await nc.close(); }
+}
 
 /** Run the REAL binary in the sandboxed workspace. ASYNC on purpose: a sync child would block this
  *  process's event loop — and the in-process IdP with it — deadlocking every user-mode step. */
@@ -212,6 +324,9 @@ try {
   await must("user-mode send seeds a CHAT message", ["send", "--channel", CHANNEL, SEEDED_TEXT, "--space", SPACE]);
   const seededTexts = textsOf(await chatHistory());
   check("the seeded message is on the wire before the cut", seededTexts.includes(SEEDED_TEXT), seededTexts);
+  const heldLabels = await labelFixture();
+  await checkLabelFixture(heldLabels, false);
+  const heldWrites = await prepareHeldWrites(heldLabels);
 
   // ---------- C. the preserve cut ----------
   console.log("C) down --preserve-state");
@@ -224,9 +339,10 @@ try {
   console.log("D) backup create (full)");
   await must("full backup on a user mesh", ["backup", "create", artifact]);
   const manifest = JSON.parse(readFileSync(join(artifact, "manifest.json"), "utf8")) as {
-    mode: string; selection: string; authority?: { mode: string; scheme: string; authoritySha256: string };
+    mode: string; selection: string; displayLabels: string; authority?: { mode: string; scheme: string; authoritySha256: string };
   };
   check("artifact records auth mode user + full selection", manifest.mode === "user" && manifest.selection === "full", manifest);
+  check("user-mode full artifact snapshots display labels", manifest.displayLabels === "snapshot");
   // The artifact binds to USER authority: the provider scheme over the root chain AND the user
   // trust inputs (owner secret, IdP pin, issuer, callout/sentinel, ledger) — never the static scheme.
   check("artifact binds to the USER authority fingerprint (not static)",
@@ -236,10 +352,15 @@ try {
 
   // ---------- E. restore ----------
   console.log("E) up --restore → active journal, live identity plane, surviving state");
-  await must("restore the user-mode artifact",
+  const receipt = await must("restore the user-mode artifact",
     ["up", "--restore", artifact, "--detach", "--server", SERVER, "--space", SPACE]);
+  const sourceCut = JSON.parse(readFileSync(join(artifact, "manifest.json"), "utf8")).sourceCutAt;
+  check("user-mode receipt gives the stopped label cut and read-only state",
+    typeof sourceCut === "string" && receipt.out.includes(`Restored display labels are read-only (cut: ${sourceCut}).`), receipt.out);
   const active = readJournal();
   check("restore completes to an active journal", active.state === "active", active);
+  await checkLabelFixture(heldLabels, true);
+  await releaseHeldWrites(heldLabels, heldWrites, "the first restore");
 
   // THE IDENTITY PLANE, not just the broker: a user-mode connect has to go login → exchange →
   // bearer → callout on the RESTORED mesh, and land on the wire as the derived principal.
@@ -314,9 +435,10 @@ try {
   await must("the same restore passes once the drift is reverted",
     ["up", "--restore", artifact, "--detach", "--server", SERVER, "--space", SPACE]);
   check("the reverted restore reaches an active journal", readJournal().state === "active", readJournal());
+  await releaseHeldWrites(heldLabels, heldWrites, "the second restore");
 
   console.log(`\nBACKUP USER-MODE SMOKE ${fail === 0 ? "OK ✅" : "FAILED ❌"}  (${pass} passed, ${fail} failed)`);
-  if (fail) process.exitCode = 1;
+  if (fail || pass !== 64) process.exitCode = 1;
 } catch (e) {
   fail++;
   console.error("  ✗ scenario threw:", e);

@@ -24,7 +24,7 @@ import { mkdirSync, rmSync, writeFileSync, readFileSync } from "node:fs";
 import { connect, credsAuthenticator, tokenAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import {
-  issuedUserCaller, mintCreds, mintLifecycleUid, newIdentity, setupSpaceStreams, standaloneConnectOpts,
+  displayLabelBucket, displayLabelStream, isStreamNotFound, isJetStreamMissing, issuedUserCaller, mintCreds, mintLifecycleUid, newIdentity, registryListingCaller, seedChannelRegistry, setupSpaceStreams, standaloneConnectOpts,
   resolveService, invokeCommand, readRunAdmission, withIssuerSession, actorLedgerSource, importNativeSubjectPermissions,
   permissionsFor, connectionAcceptedToken, mintGeneration, writeAcceptedRow, EP_UNBOUND_CALLER_AUTHORITY,
   type EpCaller, type RemoteManagerAuthorityMaterial, type RemoteRunAdmissionResult, type RemoteRunAttemptResult,
@@ -42,15 +42,16 @@ import {
   VERIFY_ENROLLMENT_PATH,
   type AuthServiceHandle,
 } from "../src/index.js";
-import { remoteManagerRegistrationProof } from "../src/authority-client.js";
+import { openAuthorityClient, remoteManagerRegistrationProof } from "../src/authority-client.js";
 import { Manager, managerClusterArtifacts, registerRemoteManagerAuthority } from "../../manager/src/index.js";
 import * as remote from "../../manager/src/remote-authority.js";
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
 import "../../runtime/src/index.js";
-import { jetstreamManager } from "@nats-io/jetstream";
+import { JetStreamApiCodes, jetstreamManager } from "@nats-io/jetstream";
 import { decode, encodeUser, type AuthorizationRequest, type AuthorizationResponse } from "@nats-io/jwt";
 import { fromCurveSeed, fromPublic, fromSeed } from "@nats-io/nkeys";
 import { agentLifecycleSecretFilePaths } from "@cotal-ai/workspace";
+import { decodeJwt } from "jose";
 
 const names = [
   "U1 eligible managed seat receives issued authority and accepted-row read",
@@ -82,6 +83,7 @@ const names = [
   "U1 a retried enrollment whose grant records no read set is refused before its subscribe set becomes the read",
   "U1 a no-read enrollment retried with a subscribe set is refused before that set becomes the read",
   "U1 the signerless Manager becomes ready while its run inventory credential is pending",
+  "an enrolled child with verified original delegation gets the uniform tags refusal and stores nothing",
 ];
 let pass = 0, fail = 0;
 async function cell(index: number, fn: () => Promise<void>) {
@@ -98,7 +100,7 @@ const origin = `http://127.0.0.1:${(idp.address() as import("node:net").AddressI
 rmSync(join(a.stateDir, "idp.json"));
 ensurePinnedIdp(a.stateDir, `${origin}/api/auth`);
 const owner = deriveOwnerForIdpSubject((await loadOwnerSecret(a.store, a.space))!, origin, "u1-human");
-const cli = grantActor(a.stateDir, { owner, actor: "cli", scope: ["admin", "spawn", "run", "supervise"], allowSubscribe: [">"], allowPublish: [">"] });
+const cli = grantActor(a.stateDir, { owner, actor: "cli", scope: ["admin", "spawn", "run", "supervise", "tags"], allowSubscribe: [">"], allowPublish: [">"] });
 const idpToken = await new SignJWT({}).setProtectedHeader({ alg: "EdDSA", kid: "u1-idp" }).setSubject("u1-human").setIssuer(origin).setAudience(origin).setIssuedAt().setExpirationTime("10m").sign(privateKey);
 let service: AuthServiceHandle | undefined;
 let manager: Manager | undefined;
@@ -329,6 +331,47 @@ try {
     assert.equal(runEdge?.occurrence.kind, "run-admission");
     assert.ok((await call(human, humanCaller, "run-answer", { runId, stepKey: "/checkpoint:child#0", value: true })).ok);
     await readyStatus(human, humanCaller, runId, "completed");
+  });
+  await cell(29, async () => {
+    const actor = "attested_labels";
+    await seedChannelRegistry({ servers: fx.servers, space: a.space, tls: false,
+      creds: await mintCreds(a.auth, newIdentity(), "channel-writer"), file: { channels: { [actor]: { description: "Attested label fixture" } } } });
+    const human = await dial("cli");
+    const parent = await issuedUserCaller(human.nc, a.space, human.nonce, { owner, actor: "cli", uid: cli.lifecycleUid! });
+    const spawned = await call(human, parent, "spawn", { name: actor, agent: "u1-fixture", events: false,
+      persona: { prompt: "Check label authority", allowSubscribe: [actor], allowPublish: [], capabilities: ["tags"] } });
+    assert.ok(spawned.ok, spawned.error?.message);
+    const row = findManagedActor(a.stateDir, owner, actor);
+    assert.ok(row?.lifecycleUid);
+    assert.equal(row.originalDelegation?.parent.lifecycleUid, parent.uid);
+    assert.equal(row.originalDelegation?.parent.generation, parent.generation);
+    assert.equal(row.originalDelegation?.occurrence.kind, "issued-spawn");
+    assert.deepEqual(row.scope, ["tags"]);
+    const actorToken = readFileSync(agentLifecycleSecretFilePaths(managerRoot, a.space, actor, row.lifecycleUid).actorToken, "utf8");
+    const { token } = await post<{ token: string }>("/exchange", { owner, actor, actorToken });
+    const opts = standaloneConnectOpts({ bearer: token, sentinelCreds: a.sentinelCreds, tls: false });
+    const child = await connect({ ...opts, servers: fx.servers, reconnect: false });
+    try {
+      const caller = { owner, actor, uid: row.lifecycleUid };
+      const issued = await registryListingCaller(child, a.space, caller, { connId: String(opts.name), exp: decodeJwt(token).exp });
+      assert.ok(issued);
+      const labels = await resolveService(child, a.space, "auth", caller, { commands: ["label-add"] });
+      const reply = (await invokeCommand(child, a.space, labels, "label-add", { channel: actor, tag: "attested" },
+        { caller: issued, noInstanceRepair: true })).reply;
+      assert.equal(reply.ok, false);
+      assert.deepEqual(reply.error, { code: "permission-denied", outcome: "not-executed",
+        message: "You are not authorized to use display labels on that channel." });
+      const bucket = displayLabelBucket(a.space), stream = displayLabelStream(a.space);
+      const reader = await openAuthorityClient({ server: fx.servers, space: a.space, log: console.error,
+        dataAccount: { pub: a.accountPublicKey, signingSeed: a.auth.account.signingSeed! }, label: "smoke:attested-label-reader",
+        grants: id => ({ publish: ["$JS.API.INFO", `$JS.API.STREAM.MSG.GET.${stream}`], subscribe: [`_INBOX_${id}.>`] }) });
+      try {
+        const jsm = await jetstreamManager(reader.nc);
+        const stored = await jsm.streams.getMessage(stream, { last_by_subj: `$KV.${bucket}.channel.${actor}` })
+          .catch(error => { if (!isStreamNotFound(error) && !isJetStreamMissing(error, JetStreamApiCodes.NoMessageFound)) throw error; });
+        assert.equal(stored ?? null, null);
+      } finally { await reader.close(); }
+    } finally { await child.close(); }
   });
   await cell(2, async () => {
     assert.ok(d && caller);

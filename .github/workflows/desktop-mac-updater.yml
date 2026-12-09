@@ -18,6 +18,17 @@ jobs:
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 90
     steps:
+      # Before the checkout and the 15-minute build: a dispatch without the fixture head, or with a malformed one,
+      # ends here with one sentence. The value reaches the shell through the environment, never through the script.
+      - name: Check the fixture head input
+        shell: bash
+        env:
+          FIXTURE_HEAD: ${{ inputs.fixture_head }}
+        run: |
+          if ! [[ "$FIXTURE_HEAD" =~ ^[a-f0-9]{40}$ ]]; then
+            echo "::error::updater_fixture_head is missing or malformed: it must be forty lowercase hexadecimal characters, the full commit that holds the shared fixture." >&2
+            exit 1
+          fi
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
@@ -37,7 +48,10 @@ jobs:
           FIXTURE_HEAD: ${{ inputs.fixture_head }}
         run: |
           set -euo pipefail
-          [[ "$FIXTURE_HEAD" =~ ^[a-f0-9]{40}$ ]]
+          if ! [[ "$FIXTURE_HEAD" =~ ^[a-f0-9]{40}$ ]]; then
+            echo "::error::updater_fixture_head is missing or malformed: it must be forty lowercase hexadecimal characters, the full commit that holds the shared fixture." >&2
+            exit 1
+          fi
           git fetch origin "$FIXTURE_HEAD"
           git worktree add --detach "$RUNNER_TEMP/mac-updater-fixture" "$FIXTURE_HEAD"
           cd "$RUNNER_TEMP/mac-updater-fixture"

@@ -1,5 +1,31 @@
 # @cotal-ai/connector-opencode
 
+## 0.201.1
+
+No changes in this release.
+
+## 0.201.0
+
+No changes in this release.
+
+## 0.200.0
+
+No changes in this release.
+
+## 0.199.7
+
+No changes in this release.
+
+## 0.199.6
+
+### Patch Changes
+
+- 6c881f4: An OpenCode agent now answers in the same turn when you reject its permission request without a note. OpenCode ends the turn on a rejection that carries no message, so the connector sends `The user declined this tool call` in its place, and the model reads it as the call's result, as it reads a note.
+
+## 0.199.5
+
+No changes in this release.
+
 ## 0.199.4
 
 No changes in this release.

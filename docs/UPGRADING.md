@@ -2,9 +2,39 @@
 
 ## Why a connector serves no prompts
 
-The Manager cluster advances to revision 63. Every `status.connectors` row whose `prompts` is false
-now carries `promptsReason`, and the closed status schema of revision 62 rejects the field, so update
+The Manager cluster advances to revision 64. Every `status.connectors` row whose `prompts` is false
+now carries `promptsReason`, and the closed status schema of revision 63 rejects the field, so update
 Managers and their callers together.
+
+## Display labels for channels
+
+Update the auth service before the clients. Until then `cotal channel remove --purge`, and the console and web delete, refuse with a new client and remove nothing. One machine with `cotal up` moves both together.
+
+An embedder that calls the channel clear (`clearChannel`) on a user-auth space must now pass the signed-in session bearer as `labelDiscoveryBearer`. A purge with only the channel-purger bearer refuses by name before anything is removed.
+
+A channel-purger credentials file minted by an earlier release must be minted again only when the purge is run without the space's signing material at hand.
+
+Every user-auth space gets a label store at its first signed-in delete of a channel that exists, tags used or not, and from then on a purge with a channel-purger credentials file is refused there. Delete the channel signed in instead. On a space with no Auth service that has a display label store, run the purge on the machine that holds the space's signing material.
+
+`cotal actor grant --full` now includes `tags` for people.
+
+## Running an earlier release after label backups
+
+Full space backups now carry display label history. Upgrading needs no action. Two limits apply
+only if you run an earlier release afterwards, and both refuse before anything changes.
+
+A backup written by this release uses `cotal-space-backup/v4`. An earlier release cannot read it and
+reports that the manifest "is not a valid cotal-space-backup manifest: it names an unsupported
+format". Restore it with this release or a later one.
+
+A restore that keeps its previous store only because that store may hold display label history
+writes a version 2 maintenance journal. An earlier release refuses that journal and keeps the
+store. `cotal backup cleanup-fallback <id> --yes --json` exits 2 with `LIFECYCLE_BLOCKED` and the
+message "the local root has no safely readable single-space maintenance record; no recovery or
+cleanup was attempted". `cotal clean restore-fallback --attempt <id> --force` exits 1 with
+"✗ unsupported maintenance journal version". Releases 0.198.0 and 0.199.1 print these. Run the
+cleanup with this release instead. A journal with any other reason stays version 1 and an earlier
+release handles it as before.
 
 ## Ended terminal sessions on user-auth spaces
 
@@ -499,6 +529,8 @@ Manager-place question and lists the live Managers with their `--on` selectors.
 
 A new `cotal actor grant --full` with no `--scope` now grants `spawn,run,role:default`.
 The added `run` scope allows workflow runs where supported and covers the shipped default persona.
+With display labels, the same default also includes `tags`, so it is `spawn,run,tags,role:default`.
+The shipped default persona does not gain `tags`: a started agent gets nothing from it in this release, and an older row without `tags` still starts the default persona.
 Explicit scopes, including an empty scope, still override this default.
 
 Existing actor rows keep their scope during upgrade. To add workflow permission to an existing

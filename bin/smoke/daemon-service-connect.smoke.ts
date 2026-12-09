@@ -187,6 +187,14 @@ const retainedNativeIdentity = process.argv.includes("--retained-native-identity
 const retainedFreshIdentity = process.argv.includes("--retained-fresh-identity");
 const occupiedBridgeRepro = process.argv.includes("--occupied-bridge-repro");
 const realManagerUnits = process.argv.includes("--real-manager-units");
+const overlapEarly = process.argv.includes("--update-service-overlap-a-early");
+const overlapLate = process.argv.includes("--update-service-overlap-a-late");
+const overlapControl = process.argv.includes("--update-service-overlap-control");
+const overlapStopped = process.argv.includes("--update-service-overlap-stopped");
+const overlapAlreadyStopped = process.argv.includes("--update-service-overlap-already-stopped");
+const overlapA = overlapEarly || overlapLate || overlapControl || overlapStopped || overlapAlreadyStopped;
+const overlapB = process.argv.includes("--update-service-overlap-b");
+if (overlapA || overlapB) assert.ok(realManagerUnits && retainHostedRepro && upgrading && [overlapEarly, overlapLate, overlapControl, overlapStopped, overlapAlreadyStopped, overlapB].filter(Boolean).length === 1);
 const idleMoveStart = process.argv.includes("--idle-move-start");
 const idleMoveFailsOnce = process.argv.includes("--idle-move-launch-fails-once");
 const idleMoveFails = process.argv.includes("--idle-move-launch-fails");
@@ -914,6 +922,12 @@ const cleanEnv = { ...process.env };
 for (const key of Object.keys(cleanEnv)) if (key.startsWith("COTAL_")) delete cleanEnv[key];
 if (args.filter(arg => arg !== "--no-ask-password").join(" ") === "--user show-environment") {
   console.log(${JSON.stringify(`XDG_CONFIG_HOME=${config}`)});
+} else if (${overlapA || overlapB} && args.includes("cotal-daemon.service") && ["show", "start", "stop", "restart", "is-enabled", "is-active"].some(op => args.includes(op))) {
+  if (args.some(arg => arg.endsWith('.service') && arg !== 'cotal-daemon.service')) process.exit(89);
+  if (${overlapStopped || overlapAlreadyStopped} && args.includes("--property=UnitFileState")) { console.log("transient"); process.exit(0); }
+  const owned = args.map(arg => arg === "cotal-daemon.service" ? ${JSON.stringify(realFixtureUnit)} : arg);
+  const r = require('node:child_process').spawnSync('/usr/bin/systemctl', owned, { stdio: 'inherit', env: { ...cleanEnv, XDG_RUNTIME_DIR: ${JSON.stringify(realUserRuntime)}, DBUS_SESSION_BUS_ADDRESS: ${JSON.stringify(realUserBus)} } });
+  process.exit(r.status ?? 89);
 } else if (${realManagerUnits && retainedAutoUpdate} && args[2] === "show" && args[3] === "cotal-daemon.service" && args.includes("--property=FragmentPath")) {
   console.log(${JSON.stringify(join(config, "systemd", "user", "cotal-daemon.service"))});
 } else if (${realManagerUnits && retainedAutoUpdate} && args[2] === "show" && (args[3] === "cotal-daemon.service" || /^cotal-update-[a-f0-9]+\\.scope$/.test(args[3]))) {
@@ -2804,8 +2818,13 @@ process.stdin.once('data', () => {
         const packed = spawnSync("tar", ["-czhf", sdkArchive, "--transform=s,^\\./,package/,", "-C", sdkRoot, "."]);
         if (packed.status !== 0) throw new Error("could not assemble installed SDK fixture archive");
       }
-      if (process.argv.includes("--update-repro") || retainedSelfUpdate || retainedAutoUpdate) {
+      const fixtureUpdateRegistry = process.argv.includes("--update-repro") || retainedSelfUpdate || retainedAutoUpdate;
+      if (fixtureUpdateRegistry || overlapA || overlapB) {
         npmRegistry = createHttpServer(async (request, response) => {
+          if ((overlapA || overlapB) && !/^\/(?:cotal-ai(?:-0\.151\.[23]\.tgz)?|@cotal-ai%2f[a-z0-9-]+|@cotal-ai\/[a-z0-9-]+)(?:\?.*)?$/i.test(request.url ?? "")) {
+            response.writeHead(404).end("not a fixture registry path");
+            return;
+          }
           if (closureRollback && request.url === "/jcode-sdk.tgz") { response.end(readFileSync(sdkArchive)); return; }
           if (closureRollback && decodeURIComponent(request.url ?? "").includes("@1jehuang/jcode-sdk")) {
             const metadata = JSON.parse(readFileSync(join(sdkRoot, "package.json"), "utf8"));
@@ -2894,7 +2913,7 @@ process.stdin.once('data', () => {
         });
         await new Promise<void>((resolve) => npmRegistry!.listen(0, "127.0.0.1", resolve));
         npmRegistryUrl = `http://127.0.0.1:${(npmRegistry.address() as AddressInfo).port}`;
-        env.npm_config_registry = npmRegistryUrl;
+        if (fixtureUpdateRegistry) env.npm_config_registry = npmRegistryUrl;
          if (process.argv.includes("--auto-update-repro") || retainedAutoUpdate) {
           writeFileSync(join(home, "update-settings.json"), JSON.stringify({ v: 1, auto: false, notify: true }));
           writeFileSync(join(home, "update-check.json"), JSON.stringify({ v: 1, latest: "0.151.3", checkedAt: Date.now(), attemptedAt: Date.now(), firstSeenAt: Date.now() - 3601_000 }));
@@ -3054,7 +3073,10 @@ process.stdin.once('data', () => {
          const state = spawnSync("/usr/bin/systemctl", ["--user", "show", "--property=LoadState", "--value", fixtureDaemonUnit], { env: realNativeEnv, encoding: "utf8", timeout: 5000 });
          assert.equal(state.stdout?.trim(), "not-found", "the automatic-update native fixture requires a disposable user's free cotal-daemon.service name");
        }
-       const stopRealDaemon = () => promisify(execFile)("/usr/bin/systemctl", ["--user", "--no-ask-password", "stop", fixtureDaemonUnit], { env: realNativeEnv, timeout: 95_000 });
+       const stopRealDaemon = () => promisify(execFile)("/usr/bin/systemctl", ["--user", "--no-ask-password", "stop", fixtureDaemonUnit], { env: realNativeEnv, timeout: 95_000 }).catch((error: unknown) => {
+         if ((overlapStopped || overlapAlreadyStopped) && error instanceof Error && /not loaded|could not be found/i.test(error.message)) return;
+         throw error;
+       });
        const fixtureWorkers = async () => {
          const { stdout } = await promisify(execFile)("/usr/bin/systemctl", ["--user", "list-units", "cotal-daemon-worker-*.service", "--no-legend", "--plain"], { env: realNativeEnv });
          const rows = await Promise.all(stdout.trim().split("\n").filter(Boolean).map(async line => {
@@ -3240,8 +3262,15 @@ process.stdin.once('data', () => {
         const port = (pathControl.address() as AddressInfo).port;
         writeFileSync(join(pathBin, "systemctl"), `#!${process.execPath}\nconst args=process.argv.slice(2);if(args.join(' ')==='--user show-environment'){console.log(${JSON.stringify(`XDG_CONFIG_HOME=${join(root, "config")}`)});process.exit(0)}const op=args.includes('daemon-reload')?'daemon-reload':args.at(-2);if(!['stop','start','disable','daemon-reload'].includes(op))process.exit(99);fetch('http://127.0.0.1:${port}/'+op).then(r=>{if(!r.ok)process.exit(99)}).catch(()=>process.exit(99));\n`, { mode: 0o700 });
       }
-      try {
-        if (process.argv.includes("--signin-parity")) {
+       try {
+         if (overlapA) {
+           const { checkServiceUpdateOverlap } = await import("./update-service-overlap.js");
+           await checkServiceUpdateOverlap({ arm: overlapControl ? "control" : overlapStopped ? "stopped" : overlapAlreadyStopped ? "already-stopped" : "A", restartPoint: overlapEarly ? "early" : "late", cliNode, cliEntry, root, env, globalPrefix,
+             registryUrl: npmRegistryUrl,
+             unit: fixtureDaemonUnit, nativeEnv: realNativeEnv, stopService: stopRealDaemon, check });
+           return;
+         }
+         if (process.argv.includes("--signin-parity")) {
           const publicCli = async (...args: string[]) => {
             const command = spawn(process.execPath, [cliEntry, ...args], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
             let out = "", err = "";
@@ -6708,7 +6737,23 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
             assert.equal(launched.ok, true, launched.error);
             const before = resultOf(await ask(paths.socket, { op: "status" }));
             assert.equal(before.version, "0.151.2");
-            const previous = await seat();
+             const previous = await seat();
+             if (overlapB) {
+               const { checkServiceUpdateOverlap } = await import("./update-service-overlap.js");
+               await checkServiceUpdateOverlap({ arm: "B", cliNode, cliEntry, root, env, globalPrefix,
+                 unit: fixtureDaemonUnit, nativeEnv: realNativeEnv, registryUrl: npmRegistryUrl, stopService: stopRealDaemon, check, async endAgent() {
+                   const inventory = await call("ps");
+                   assert.ok(inventory.ok && Array.isArray(inventory.data), inventory.error);
+                   const current = (inventory.data as { name: string; id: string; lifecycleUid: string }[]).find(row => row.name === name);
+                   if (!current) return false;
+                   assert.equal(current.id, previous.id);
+                   assert.equal(current.lifecycleUid, previous.lifecycleUid);
+                   const stopped = await call("stop", { name });
+                   assert.ok(stopped.ok, stopped.error);
+                   return true;
+                 } });
+               return;
+             }
             if (retainedServiceConnection) {
               const { decided } = await approve(host, ON, fixture.owner);
               assert.equal(decided.state, "approved");
