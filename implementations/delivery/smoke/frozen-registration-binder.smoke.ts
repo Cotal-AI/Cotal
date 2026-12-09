@@ -100,7 +100,9 @@ async function expiry(s: Stack): Promise<void> {
 for (const [label, run] of [["a", heldRail], ["b", forgedEviction], ["c", accountLoss], ["d", expiry]] as const) {
   let s: Stack | undefined;
   try {
-    s = await stack(`b${label}`, 5);
+    // Longer than a registration's own work plus the 5 s margin inside which an executor publishes
+    // nothing, so S6's registration pushes its revocation before it freezes.
+    s = await stack(`b${label}`, 30);
     await run(s);
   } catch (e) {
     check(`${run.name}: the cells ran to completion`, false, (e as Error).stack ?? String(e));

@@ -49,10 +49,12 @@ import {
   makeManagerEndpointHolderEvictor, readDaemonEndpointServeId, renewDaemonEndpoint, spentUserKeys,
 } from "@cotal-ai/workspace";
 import { createSuite } from "@cotal-ai/smoke-kit";
-import { freezeByS6, refusal, spec, stack, wait, type Stack } from "./_frozen-registration.js";
+import { freezeByS6, holdNextAdoption, refusal, spec, stack, wait, type Stack } from "./_frozen-registration.js";
 
 const EXPECTED_CELLS = 34;
-const TTL = 5;
+// The executor lifetime: longer than a registration's own work plus the 5 s margin inside which an
+// executor publishes nothing, so a registration that is not held completes its broker step.
+const TTL = 30;
 const { check, finish, passed, failed } = createSuite();
 
 // The machine registry this suite writes is its own, never the operator's.
@@ -74,10 +76,12 @@ async function healAfterBound(s: Stack): Promise<void> {
   check("S6 leaves the gate frozen under an attributed registration on a root on disk",
     frozen?.row.state === "frozen" && frozen.row.op?.executor?.principal.startsWith("local.epexec_") === true && frozen.row.op.intent !== undefined, { s6, frozen });
 
+  // S6's concurrent renewal can store a credential of its own, so "nothing minted" is measured from here.
+  const afterS6 = await servedKey(s);
   const early = await refusal(renewDaemonEndpoint(s.target("early"), spec()));
   const stillFrozen = await s.gate();
   check("3: a renewal right after the freeze refuses naming the earliest time; gate frozen; nothing minted",
-    /not yet eligible until/.test(early) && stillFrozen?.revision === frozen?.revision && (await servedKey(s)) === before, early);
+    /not yet eligible until/.test(early) && stillFrozen?.revision === frozen?.revision && (await servedKey(s)) === afterS6, { early, stillFrozen: stillFrozen?.revision, frozen: frozen?.revision });
 
   await untilEligible(s);
   const t0 = Date.now();
@@ -148,8 +152,12 @@ async function keyBindings(s: Stack): Promise<void> {
 
 /** Cell 2b2: the heal with the rail still held, then a store-credential put failing once. */
 async function healWhileRailHeld(s: Stack): Promise<void> {
-  const s6 = await freezeByS6(s, { keepRailHeld: true });
+  // The rail is serial, so the repair's own keyed eviction runs on it ahead of the adoption. The hold is
+  // armed once the rail answers a serial request, so it catches the heal's adoption, as in S6.
+  await freezeByS6(s);
   await untilEligible(s);
+  await s.admin.requestDeliveryAdmin("artifactHolders", { endpoint: ARTIFACTS_ENDPOINT }, 120_000).catch(() => undefined);
+  const s6 = { releaseRail: holdNextAdoption(s) };
   const t0 = Date.now();
   let first: unknown;
   try { await renewDaemonEndpoint(s.target("heal"), spec()); } catch (e) { first = e; }
@@ -158,8 +166,10 @@ async function healWhileRailHeld(s: Stack): Promise<void> {
   const during = await s.serveState();
   check("2b2: the heal reopens the gate, its adoption times out, and the line names the adoption with a minute retry",
     first instanceof PostReopenFailure && reopened && /but the daemon's adoption failed: .*; retrying every minute/.test(message), message);
-  check("2b2: serveState answers bound false, connection retrying, throughout the hold",
-    typeof during === "object" && during.bound === false && during.connection === "retrying", during);
+  // The superseded credential was revoked by the repair, so the binder reports it retrying or, once its
+  // row reads revoked, retired; either way it is not reported serving.
+  check("2b2: serveState answers off the held rail, never bound, while the heal's adoption is held",
+    typeof during === "object" && during.bound === false && (during.connection === "retrying" || /ledger row is revoked/.test(String(during.cause))), during);
   s6.releaseRail?.();
   await wait(60_000 + 5_000);
   const retried = await refusal(renewDaemonEndpoint(s.target("retry"), spec()));

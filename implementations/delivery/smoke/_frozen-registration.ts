@@ -230,7 +230,13 @@ export async function freezeByS6(s: Stack, opts: { keepRailHeld?: boolean } = {}
   const out = { reg: await reg, ren: await ren };
   s.holds.splice(0);
   if (!opts.keepRailHeld) return out;
+  return { ...out, releaseRail: holdNextAdoption(s) };
+}
+
+/** Hold the daemon's next adoption on its data-credential read, which keeps the delivery-admin rail's
+ *  serial chain behind it. Returns the release. */
+export function holdNextAdoption(s: Stack): () => void {
   const railHold = new Hold((w, op, k) => w === "daemon" && op === "get" && k === ARTIFACT_DATA_CREDS_KIND);
   s.holds.push(railHold);
-  return { ...out, releaseRail: () => railHold.open() };
+  return () => railHold.open();
 }
