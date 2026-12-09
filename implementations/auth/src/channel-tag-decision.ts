@@ -259,7 +259,7 @@ async function appendTerminal(store: ChannelTagEntryStore, cut: LiveCut, key: st
     const current = await readCut(store);
     const stored = current?.head.registrations[key];
     if (current && stored?.attempt === row.attempt && store.historyProved(current) && current.head.fence >= fence
-      && isDeepStrictEqual(verifiedTagTerminal(stored, current), chosen)) {
+      && isDeepStrictEqual(verifiedTagTerminal(stored, current), chosen) && store.ownsTerminal?.(current, row.attempt) === true) {
       await cleanup(current.head.fence);
       return { kind: "terminal", basis, chosen, result: "landed" };
     }

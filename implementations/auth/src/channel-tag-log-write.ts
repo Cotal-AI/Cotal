@@ -6,12 +6,21 @@ import { liveFloor, recoveryRows, type ChannelTagAppendResult, type Recovery, ty
 import type { TagPrerequisiteGenerations } from "./channel-tag-staging.js";
 import { tagPolicyRevision, type ChannelTagTerminal } from "./channel-tag-terminal.js";
 
+const ownMarkers = new WeakMap<LogBinding, { attempt: string; markerId: string }>();
+
+/** True only when the marker this binding last prepared for the attempt is the attempt's marker and the point after it is its reserved terminal. */
+export function ownsPreparedTerminal(bound: LogBinding, history: RequestLogHistory, attempt: string): boolean {
+  const own = ownMarkers.get(bound), marker = history.rows.get(attempt)?.marker, prefix = `${bound.placement.incarnation}:`;
+  return own?.attempt === attempt && marker?.id === prefix + own.markerId && history.points[marker.position]?.id === prefix + marker.terminalId;
+}
+
 export async function publishPreparedTerminal(bound: LogBinding, history: RequestLogHistory, head: RegistrationHead,
   key: string, row: Registration, recovery: boolean, proved: (snapshot: RegistrationSnapshot) => boolean, checked?: TagPrerequisiteGenerations,
 ): Promise<ChannelTagAppendResult | "oversize"> {
   const original = history.snapshot!;
   if (!recovery && (history.rows.get(row.attempt)?.marker || history.rows.get(row.attempt)?.recovery)) return "unknown";
   const markerId = randomUUID(), terminalId = randomUUID();
+  if (!recovery) ownMarkers.set(bound, { attempt: row.attempt, markerId });
   const markerHead = recovery ? { ...original.head, fence: original.head.fence + 1 } : original.head;
   const terminalHead = { ...head, registrations: { ...head.registrations, [key]: {
     ...head.registrations[key]!, terminal: { ...head.registrations[key]!.terminal!, predecessor: original.revision + 1 },

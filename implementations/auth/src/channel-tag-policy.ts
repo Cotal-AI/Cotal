@@ -6,7 +6,7 @@ import { isRuleId, tagPolicyRevision, type StoredTagTerminal } from "./channel-t
 import { appendRequestLog, ChannelTagStoreUnavailable, inspectRequestLog, logTime, openRequestLog, provisionRequestLog, readRequestLog,
   type RequestLogConnection, type RequestLogHistory } from "./channel-tag-log-broker.js";
 import { logChanges, rawTagPolicy } from "./channel-tag-log-records.js";
-import { publishPreparedTerminal, recoverRequestLog } from "./channel-tag-log-write.js";
+import { ownsPreparedTerminal, publishPreparedTerminal, recoverRequestLog } from "./channel-tag-log-write.js";
 import { tagSaveHead } from "./channel-tag-save-records.js";
 import type { RequestLogLimits } from "./channel-tag-log-proof.js";
 import type { TagPrerequisiteGenerations } from "./channel-tag-staging.js";
@@ -75,6 +75,10 @@ export async function openChannelTagPolicyStore(options: PolicyStoreOptions): Pr
     historyProved(snapshot) {
       logTime(bound);
       return snapshots.has(snapshot) && historyProved(snapshot);
+    },
+    ownsTerminal(snapshot, attempt) {
+      const history = snapshots.get(snapshot);
+      return history !== undefined && ownsPreparedTerminal(bound, history, attempt);
     },
     async append(snapshot, head) {
       const history = snapshots.get(snapshot);

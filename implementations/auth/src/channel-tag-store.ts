@@ -47,6 +47,8 @@ export interface ChannelTagEntryStore {
   read(): Promise<RegistrationSnapshot | undefined>;
   append(snapshot: RegistrationSnapshot, head: RegistrationHead): Promise<ChannelTagAppendResult>;
   readonly preparedTerminals?: true;
+  /** Whether the terminal stored in this snapshot is the one this store prepared for the attempt, proved from the retained log. */
+  ownsTerminal?(snapshot: RegistrationSnapshot, attempt: string): boolean;
   epochProved?(): boolean;
   recover?(abandoned: Recovery): Promise<"reconciled" | "owed">;
 }
