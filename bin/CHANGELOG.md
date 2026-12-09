@@ -1,5 +1,26 @@
 # cotal-ai
 
+## 0.202.1
+
+### Patch Changes
+
+- b1dc268: When `cotal update` carries on past Managers it could not read, its note now gives only the reason, without advice to stop a process or retry.
+- Updated dependencies [0e09cb7]
+- Updated dependencies [ebe7144]
+- Updated dependencies [b1dc268]
+- Updated dependencies [fb1ed90]
+  - @cotal-ai/cli@0.202.1
+  - @cotal-ai/core@0.202.1
+  - @cotal-ai/workspace@0.202.1
+  - @cotal-ai/runtime@0.202.1
+  - @cotal-ai/connector-core@0.202.1
+  - @cotal-ai/auth@0.202.1
+  - @cotal-ai/delivery@0.202.1
+  - @cotal-ai/manager@0.202.1
+  - @cotal-ai/registry@0.202.1
+  - @cotal-ai/owner-session@0.202.1
+  - @cotal-ai/seat@0.202.1
+
 ## 0.202.0
 
 ### Patch Changes

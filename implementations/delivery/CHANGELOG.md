@@ -1,5 +1,13 @@
 # @cotal-ai/delivery
 
+## 0.202.1
+
+### Patch Changes
+
+- Updated dependencies [ebe7144]
+  - @cotal-ai/core@0.202.1
+  - @cotal-ai/workspace@0.202.1
+
 ## 0.202.0
 
 ### Patch Changes
