@@ -302,25 +302,18 @@ try {
     recordedRun !== (await currentRun()) && credsClaims(serveCredsOf(mgr)).iat! > nearAt && (await tryConnect(serveCredsOf(mgr))) === "accepted",
     { recordedRun, nearAt, iat: credsClaims(serveCredsOf(mgr)).iat });
 
-  // Cell 6: an unanswered publication on this broker run refuses the start, naming it. It runs before any cutoff
-  // ahead of now is put on the serve key, so the answered start below can mint that key.
+  // Cell 6, answered: a note on this broker run whose push key and server the applied record carries is cleared, and
+  // the start proceeds. It runs before any cutoff ahead of now is put on the serve key, so this start can mint that
+  // key. The unanswered half runs last: its refusal comes after the gate freeze and leaves the gate frozen for
+  // reconciliation, which this suite's delivery fixture cannot heal (it wires no liveness oracle).
   await mgr.stop();
   mgr = undefined;
-  const runId = await connect({ servers: SERVERS, ...standaloneConnectOpts({ creds: await mintCreds(auth, newIdentity(), "delivery"), tls: false }) })
-    .then(async (c) => { const id = c.info!.server_id; await c.close(); return id; });
-  writeFileSync(join(authDir(workspaceRoot), `${spaceSegment(SPACE)}.claims-unconfirmed.json`),
-    JSON.stringify({ v: 1, serverId: runId, servers: SERVERS, pushKey: newIdentity().id, at: new Date().toISOString() }));
-  const noted = new Manager({ space: SPACE, servers: SERVERS, runtime: "pty", workspaceRoot });
-  const notedError = await noted.start().then(() => "started", (e: Error) => e.message);
-  await noted.stop().catch(() => {});
-  check("cell 6: an unanswered publication on this broker run refuses the start, naming it", /never answered/.test(notedError), notedError);
-
-  // The same note, answered: the applied record carries its push key and this run's server, so the start clears the
-  // note and proceeds, and nothing is published for an answered note.
+  const currentRunId = await currentRun();
   const notePath = join(authDir(workspaceRoot), `${spaceSegment(SPACE)}.claims-unconfirmed.json`);
-  const answeredKey = (JSON.parse(readFileSync(notePath, "utf8")) as { pushKey: string }).pushKey;
+  const answeredKey = newIdentity().id;
+  writeFileSync(notePath, JSON.stringify({ v: 1, serverId: currentRunId, servers: SERVERS, pushKey: answeredKey, at: new Date().toISOString() }));
   const claimNow = (await getSpaceAuth(store, SPACE))!.account.jwt;
-  await writeAppliedClaim(store, SPACE, { accountJwt: claimNow, serverId: runId, pushKey: answeredKey });
+  await writeAppliedClaim(store, SPACE, { accountJwt: claimNow, serverId: currentRunId, pushKey: answeredKey });
   mgr = new Manager({ space: SPACE, servers: SERVERS, runtime: "pty", workspaceRoot });
   const answeredStart = await mgr.start().then(() => "started", (e: Error) => e.message);
   check("cell 6: a note the applied record answers is cleared, and the start proceeds",
@@ -362,6 +355,14 @@ try {
   check("cell 2h: the start refuses before the freeze, naming the time it can run and that nothing was changed",
     /cannot start until/.test(named) && /Nothing was changed/.test(named) && gateAfter?.revision === gateBefore?.revision && gateAfter?.state === "open",
     { named, gateBefore, gateAfter });
+
+  // Cell 6, unanswered: a note on this broker run that no applied record answers refuses the start, naming it.
+  const runId = await currentRun();
+  writeFileSync(notePath, JSON.stringify({ v: 1, serverId: runId, servers: SERVERS, pushKey: newIdentity().id, at: new Date().toISOString() }));
+  const noted = new Manager({ space: SPACE, servers: SERVERS, runtime: "pty", workspaceRoot });
+  const notedError = await noted.start().then(() => "started", (e: Error) => e.message);
+  await noted.stop().catch(() => {});
+  check("cell 6: an unanswered publication on this broker run refuses the start, naming it", /never answered/.test(notedError), notedError);
 
   const EXPECTED = 25;
   check(`every cell ran (${EXPECTED} before the sentinel)`, pass + fail === EXPECTED, { pass, fail });
