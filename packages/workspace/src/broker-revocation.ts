@@ -59,6 +59,10 @@ export interface BrokerRevocationTarget {
   /** The composition's own push-or-skip decision, made under the claim lock once any unanswered publication is
    *  settled and before the claim is re-signed: a reason skips the push and revokes nothing; `undefined` pushes. */
   skipReason?: (ctx: { savedClaimJwt: string; serverId: string }) => Promise<string | undefined>;
+  /** Runs inside the claim lock, immediately before the unconfirmed note is written and the claim is sent.
+   *  A throw writes no note and sends nothing; the re-signed claim is already saved, and the next push
+   *  carries it. */
+  beforePublish?: () => void;
 }
 
 /** What the step did: it published a claim the proven server applied, or a {@link BrokerRevocationTarget.skipReason}
@@ -364,7 +368,7 @@ export async function singleUseKeyExpiry(store: SecretStore, space: string, key:
 }
 
 /** The keys a recorded single JWT of which the broker already holds expired: nothing on them can connect. */
-async function spentKeys(t: BrokerRevocationTarget, keys: Iterable<string>, serverNow: number | undefined): Promise<Set<string>> {
+async function spentKeys(t: Pick<BrokerRevocationTarget, "store" | "space">, keys: Iterable<string>, serverNow: number | undefined): Promise<Set<string>> {
   const spent = new Set<string>();
   if (serverNow === undefined) return spent;
   for (const key of keys) {
@@ -373,6 +377,12 @@ async function spentKeys(t: BrokerRevocationTarget, keys: Iterable<string>, serv
     if (exp !== undefined && exp + REVOCATION_PRUNE_MARGIN_SEC < serverNow) spent.add(key);
   }
   return spent;
+}
+
+/** The keys of `keys` that a push at the broker's clock `serverNow` prunes as spent, by the rule every push
+ *  applies: a recorded single JWT more than {@link REVOCATION_PRUNE_MARGIN_SEC} past its expiry. */
+export async function spentUserKeys(store: SecretStore, space: string, keys: readonly string[], serverNow: number): Promise<Set<string>> {
+  return spentKeys({ store, space }, keys, serverNow);
 }
 
 /** Revoke `keys` in `space`'s account at the broker. Returns only once the proven server answered "jwt updated"
@@ -410,6 +420,7 @@ export async function revokeUserKeysAtBroker(t: BrokerRevocationTarget, keys: re
     else if (t.auth) t.auth.account.jwt = jwt;
     if (prune.length > 0) t.log(`broker-revocation: ${prune.length} spent entr${prune.length === 1 ? "y" : "ies"} pruned from ${t.space}'s account claim`);
     if (pending) t.log(`broker-revocation: the broker restarted since an unanswered publication (server ${pending.serverId} -> ${serverId}); publishing the newest saved claim`);
+    t.beforePublish?.();
     await publish(t, lock, sys, accountPub, jwt, serverId);
     t.log(`broker-revocation: ${keys.length} key(s) revoked in ${t.space}'s account; server ${serverId} applied it`);
     return { applied: true, accountJwt: jwt };

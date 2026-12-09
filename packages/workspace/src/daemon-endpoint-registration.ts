@@ -22,13 +22,14 @@ import {
   registerServiceInstance, serveIssuanceGateKv, SERVICE_READY, withEndpointServeExecutorSession,
   writeServiceStatus, jwtFromCreds, credentialIdOf, credsClaims, type EpServeLedgerRow, type SecretStore,
   type ClusterDocument, type ContractClosureManifest, type EpServeGrant, type Identity,
-  type ServiceNameAuthority, type SpaceAuth,
+  type ServiceNameAuthority, type SpaceAuth, type GateOpExecutor, type RecoveredLegacyKey,
 } from "@cotal-ai/core";
 import { DELIVERY_ADMIN_BOOT_WAIT_MS, makeManagerEndpointHolderEvictor } from "./endpoint-evict.js";
 import { makeManagerHolderLivenessProbe } from "./holder-liveness.js";
 import { brokerRevocationUnavailable, recordSingleUseKey, revokeUserKeysAtBroker } from "./broker-revocation.js";
 import { membershipObserverCredsKey } from "./space-segmentation.js";
 import { daemonEndpointKey, DAEMON_ENDPOINT_SERVE_CREDS_KIND } from "./daemon-endpoint-material.js";
+import { attributedRepairFor, executorTtl, isRootStore, PostReopenFailure, registrationAttribution, repairSession } from "./daemon-endpoint-heal.js";
 
 /** Spaces whose missing broker-revocation step this process has already reported. */
 const warnedWithoutStep = new Set<string>();
@@ -57,6 +58,8 @@ export interface DaemonEndpointTarget {
    *  13.1): it holds the claim lock, the retained serve credential for a pre-upgrade row, and the observer
    *  credential for the single-server proof. */
   store?: SecretStore;
+  /** Test seam: the registration and repair executors' lifetime in seconds, below the 180 s default. */
+  registrationExecutorTtlSec?: number;
 }
 
 /** The SHA-256 of a credential's user JWT, hex: the token a daemon's `serveState` reports. */
@@ -87,63 +90,111 @@ export async function remintDaemonEndpointServe(t: DaemonEndpointTarget, contrac
   return withDaemonEndpointSession(t, contract, "remint");
 }
 
-async function withDaemonEndpointSession(t: DaemonEndpointTarget, contract: DaemonEndpointContract, mode: "register" | "remint"): Promise<{ grant: EpServeGrant; creds: string; fingerprint: string }> {
-  const { endpoint, cluster } = contract;
-  const store = new Map<string, unknown>([[cluster.rootDigest, cluster.document], [cluster.closureDigest, cluster.manifest]]);
-  const readClusterArtifact = (digest: string): unknown => store.get(digest);
-  const authority = nameAuthority(endpoint);
-  const principal = principalKey(DEV_OWNER, t.serveIdentity.id).key;
+type Minted = { grant: EpServeGrant; creds: string; fingerprint: string };
+
+/** One daemon-endpoint session: `register` freezes and registers under a fresh op, `remint` re-mints at
+ *  the open gate, and `heal` repairs the observed attributed freeze and then re-mints, without a second
+ *  registration (SPEC 13.1). Each runs in its own executor session, named for its op or repair. */
+async function withDaemonEndpointSession(t: DaemonEndpointTarget, contract: DaemonEndpointContract, mode: "register" | "remint" | "heal", observed?: ObservedFreeze): Promise<Minted> {
+  const { endpoint } = contract;
   const opId = mintLifecycleUid();
-  return withEndpointServeExecutorSession(sessionArgs(t), { endpoint, instanceId: t.instanceId }, async ({ recordsKv, authKv, nc }) => {
-    const fence = serveIssuanceGateKv(authKv, t.space, { endpoint, instanceId: t.instanceId });
-    const readProcessEpoch = async (): Promise<number> => {
-      const gate = await fence.observe();
-      if (gate === null) throw new Error(`no issuance gate for ${endpoint}/${t.instanceId} after its registration`);
-      return gate.processEpoch;
-    };
-    let processEpoch: number;
-    if (mode === "register") {
-      const ctx = await contractStoreContext(nc, t.space);
-      for (const value of [...contract.artifactValues(), cluster.document, cluster.manifest])
-        await publishContractArtifact(ctx, contractArtifactCanonicalBytes(value));
-      const prior = await fence.observe();
-      if (prior === null)
-        await provisionEndpointGateOpen(authKv, { endpoint, instanceId: t.instanceId, principal });
-      else if (prior.state === "frozen")
-        // A registration that died holding the freeze (E10): finish THAT op by its recorded id, behind
-        // the affirmative holder-gone guard, before this one starts. A fresh op id against a frozen gate
-        // would never resume it, and the barrier's freeze CAS would refuse forever.
-        await resumeFrozenRegistration(t, authKv, recordsKv, endpoint);
-      const barrier = endpointRegistrationBarrier(authKv, t.space, {
-        endpoint, instanceId: t.instanceId, opId,
-        evict: makeManagerEndpointHolderEvictor({ space: t.space, servers: t.servers, auth: t.auth, tlsRequired: t.tls, log: t.log, unreachableWaitMs: DELIVERY_ADMIN_BOOT_WAIT_MS }),
-        ...(t.store ? await brokerRevocationForDaemonEndpoint(t, t.store, endpoint) : {}),
-      });
-      const spec = { endpoint, owner: DEV_OWNER, clusterDigests: [cluster.closureDigest], protocol: { v: 1 as const } };
-      ({ processEpoch } = await registerServiceInstance(recordsKv, {
-        space: t.space, spec, instanceId: t.instanceId, registrant: { owner: DEV_OWNER }, authority, barrier, readClusterArtifact,
-        observeHolderGeneration: (holder) => readEndpointGateGeneration(authKv, { endpoint, instanceId: holder }),
-      }));
-    } else {
-      const gate = await fence.observe();
-      if (gate === null || gate.state !== "open")
-        throw new Error(`${endpoint}/${t.instanceId}: the issuance gate is ${gate?.state ?? "absent"}, so nothing is re-minted; a restart re-registers`);
-      if (gate.principal !== principal)
-        throw new Error(`${endpoint}/${t.instanceId}: the issuance gate names ${gate.principal}, not the persisted serve principal; nothing is re-minted`);
-      processEpoch = gate.processEpoch;
+  const heal = mode === "heal" ? repairSession(t) : undefined;
+  const sessionOpts = heal ? heal.opts : mode === "register" ? { actor: `epexec_${opId}`, expiresInSeconds: executorTtl(t) } : {};
+  return withEndpointServeExecutorSession(sessionArgs(t), { endpoint, instanceId: t.instanceId }, async (s) => {
+    const fence = serveIssuanceGateKv(s.authKv, t.space, { endpoint, instanceId: t.instanceId });
+    if (mode === "register") return mintServeInSession(t, contract, s.recordsKv, fence, await registerInSession(t, contract, s, opId));
+    if (mode === "heal") await healInSession(t, endpoint, s, observed!, heal!.repairId);
+    const processEpoch = await openGateEpoch(t, endpoint, fence);
+    try {
+      return await mintServeInSession(t, contract, s.recordsKv, fence, processEpoch);
+    } catch (e) {
+      throw new PostReopenFailure(endpoint, mode === "heal", processEpoch, "the serve credential mint", e);
     }
-    const grant = await authorizeServeGrant(recordsKv, {
-      space: t.space, endpoint, instanceId: t.instanceId, epoch: processEpoch, holder: { owner: DEV_OWNER }, authority, readClusterArtifact, readProcessEpoch,
-    });
-    // Every serve credential is minted on its own fresh user key under the persisted serve principal, so a
-    // superseded credential's key can be revoked at the broker without touching its successor's (SPEC 13.1).
-    const key = newIdentity();
-    const creds = await mintCreds(t.auth, key, "endpoint-serve", { serveIssuance: fence, endpointServe: grant, principal: { owner: DEV_OWNER, actor: t.serveIdentity.id } });
-    // That key signs this one JWT, so once the broker holds it expired, its revocation is spent (SPEC 13.1).
-    const exp = credsClaims(creds).exp;
-    if (t.store && exp !== undefined) await recordSingleUseKey(t.store, t.space, key.id, exp);
-    return { grant, creds, fingerprint: credentialFingerprint(creds) };
+  }, sessionOpts);
+}
+
+type ExecutorSession = Parameters<Parameters<typeof withEndpointServeExecutorSession>[2]>[0];
+
+/** Publish the contract, take over a frozen gate if one is left, and register under `opId`. An
+ *  attributed registration (a root on disk with a broker step) records its executor and intent on the
+ *  freeze and signs its spec write; its broker step publishes nothing once its executor has ended. */
+async function registerInSession(t: DaemonEndpointTarget, contract: DaemonEndpointContract, s: ExecutorSession, opId: string): Promise<number> {
+  const { endpoint, cluster } = contract;
+  const { recordsKv, authKv, nc } = s;
+  const fence = serveIssuanceGateKv(authKv, t.space, { endpoint, instanceId: t.instanceId });
+  const ctx = await contractStoreContext(nc, t.space);
+  for (const value of [...contract.artifactValues(), cluster.document, cluster.manifest])
+    await publishContractArtifact(ctx, contractArtifactCanonicalBytes(value));
+  const prior = await fence.observe();
+  if (prior === null)
+    await provisionEndpointGateOpen(authKv, { endpoint, instanceId: t.instanceId, principal: principalKey(DEV_OWNER, t.serveIdentity.id).key });
+  else if (prior.state === "frozen" && prior.op.executor)
+    throw new Error(`${endpoint}/${t.instanceId}: the issuance gate is frozen by an attributed registration (${prior.op.executor.principal}); it is healed before a registration, never resumed by one`);
+  else if (prior.state === "frozen")
+    // A registration that died holding the freeze (E10): finish THAT op by its recorded id, behind
+    // the affirmative holder-gone guard, before this one starts. A fresh op id against a frozen gate
+    // would never resume it, and the barrier's freeze CAS would refuse forever.
+    await resumeFrozenRegistration(t, authKv, recordsKv, endpoint);
+  const spec = { endpoint, owner: DEV_OWNER, clusterDigests: [cluster.closureDigest], protocol: { v: 1 as const } };
+  const step = t.store ? await brokerRevocationForDaemonEndpoint(t, t.store, endpoint) : {};
+  const attributed = step.revokeAtBroker && isRootStore(t.store) ? registrationAttribution(s.executor, spec, () => nc.isClosed()) : undefined;
+  const barrier = endpointRegistrationBarrier(authKv, t.space, {
+    endpoint, instanceId: t.instanceId, opId,
+    evict: makeManagerEndpointHolderEvictor({ space: t.space, servers: t.servers, auth: t.auth, tlsRequired: t.tls, log: t.log, unreachableWaitMs: DELIVERY_ADMIN_BOOT_WAIT_MS }),
+    ...step,
+    ...(attributed && step.revokeAtBroker ? { attribution: attributed.attribution, revokeAtBroker: (keys: readonly { key: string; at: number; raise?: true }[]) => step.revokeAtBroker!(keys, attributed.beforePublish) } : {}),
   });
+  const { processEpoch } = await registerServiceInstance(recordsKv, {
+    space: t.space, spec, instanceId: t.instanceId, registrant: { owner: DEV_OWNER }, authority: nameAuthority(endpoint), barrier,
+    readClusterArtifact: clusterReader(contract), observeHolderGeneration: (holder) => readEndpointGateGeneration(authKv, { endpoint, instanceId: holder }),
+  });
+  return processEpoch;
+}
+
+/** The open gate's epoch for a re-mint, refusing a gate that is not open or names another principal. */
+async function openGateEpoch(t: DaemonEndpointTarget, endpoint: string, fence: ReturnType<typeof serveIssuanceGateKv>): Promise<number> {
+  const gate = await fence.observe();
+  if (gate === null || gate.state !== "open")
+    throw new Error(`${endpoint}/${t.instanceId}: the issuance gate is ${gate?.state ?? "absent"}, so nothing is re-minted; a restart re-registers`);
+  if (gate.principal !== principalKey(DEV_OWNER, t.serveIdentity.id).key)
+    throw new Error(`${endpoint}/${t.instanceId}: the issuance gate names ${gate.principal}, not the persisted serve principal; nothing is re-minted`);
+  return gate.processEpoch;
+}
+
+/** Authorize the serve grant at `processEpoch` and mint the serve credential behind the fence. */
+async function mintServeInSession(t: DaemonEndpointTarget, contract: DaemonEndpointContract, recordsKv: ExecutorSession["recordsKv"], fence: ReturnType<typeof serveIssuanceGateKv>, processEpoch: number): Promise<Minted> {
+  const { endpoint } = contract;
+  const readProcessEpoch = async (): Promise<number> => {
+    const gate = await fence.observe();
+    if (gate === null) throw new Error(`no issuance gate for ${endpoint}/${t.instanceId} after its registration`);
+    return gate.processEpoch;
+  };
+  const grant = await authorizeServeGrant(recordsKv, {
+    space: t.space, endpoint, instanceId: t.instanceId, epoch: processEpoch, holder: { owner: DEV_OWNER }, authority: nameAuthority(endpoint),
+    readClusterArtifact: clusterReader(contract), readProcessEpoch,
+  });
+  // Every serve credential is minted on its own fresh user key under the persisted serve principal, so a
+  // superseded credential's key can be revoked at the broker without touching its successor's (SPEC 13.1).
+  const key = newIdentity();
+  const creds = await mintCreds(t.auth, key, "endpoint-serve", { serveIssuance: fence, endpointServe: grant, principal: { owner: DEV_OWNER, actor: t.serveIdentity.id } });
+  // That key signs this one JWT, so once the broker holds it expired, its revocation is spent (SPEC 13.1).
+  const exp = credsClaims(creds).exp;
+  if (t.store && exp !== undefined) await recordSingleUseKey(t.store, t.space, key.id, exp);
+  return { grant, creds, fingerprint: credentialFingerprint(creds) };
+}
+
+/** The contract's own cluster artifacts, by digest. */
+function clusterReader(contract: DaemonEndpointContract): (digest: string) => unknown {
+  const { cluster } = contract;
+  const store = new Map<string, unknown>([[cluster.rootDigest, cluster.document], [cluster.closureDigest, cluster.manifest]]);
+  return (digest) => store.get(digest);
+}
+
+/** A daemon endpoint's composed broker step: none on a root that retained no system seed. `beforePublish`
+ *  runs inside the claim lock before the claim is sent. */
+export interface DaemonBrokerStep {
+  revokeAtBroker?: (keys: readonly { key: string; at: number; raise?: true }[], beforePublish?: () => void) => Promise<void>;
+  recoverLegacyKey?: (row: EpServeLedgerRow) => Promise<RecoveredLegacyKey | undefined>;
 }
 
 /** The barrier's broker-revocation inputs for a daemon-served endpoint: the stock step, and the recovery of a
@@ -158,7 +209,7 @@ async function withDaemonEndpointSession(t: DaemonEndpointTarget, contract: Daem
  *  A missing trust record, a stripped signer, a seed that cannot be trusted, or an unanswered publication an
  *  earlier step left composes the step, which refuses once it has keys to revoke; so does the barrier or
  *  reconciler when the op's cursor already recorded keys for the step. */
-export async function brokerRevocationForDaemonEndpoint(t: Pick<DaemonEndpointTarget, "space" | "servers" | "tls" | "auth" | "log">, store: SecretStore, endpoint: string) {
+export async function brokerRevocationForDaemonEndpoint(t: Pick<DaemonEndpointTarget, "space" | "servers" | "tls" | "auth" | "log">, store: SecretStore, endpoint: string): Promise<DaemonBrokerStep> {
   const composition = store.identity?.kind === "fs" ? { injected: false as const, root: store.identity.root } : { injected: true as const };
   // A refusal here is left to the step, which repeats this check when it has keys to revoke: a registration with
   // nothing superseded is not refused, and the repair reports the refusal as the step's own.
@@ -172,11 +223,13 @@ export async function brokerRevocationForDaemonEndpoint(t: Pick<DaemonEndpointTa
     return {};
   }
   return {
-    revokeAtBroker: async (keys: readonly { key: string; at: number; raise?: true }[]) => {
+    revokeAtBroker: async (keys: readonly { key: string; at: number; raise?: true }[], beforePublish?: () => void) => {
       await brokerRevocationUnavailable(store, t.space); // its refusals name the cause before the topology does
       const observerCreds = await store.get(membershipObserverCredsKey(t.space, composition));
       if (!observerCreds) throw new Error("no membership observer credential is stored for this space, so the broker's topology cannot be proven; nothing was revoked");
-      await revokeUserKeysAtBroker({ space: t.space, servers: t.servers, tls: t.tls, store, auth: t.auth, observerCreds, log: t.log }, keys);
+      // The caller's keys may repeat one key across rows; the step takes each key once.
+      const distinct = [...new Map(keys.map((k) => [k.key, k])).values()];
+      await revokeUserKeysAtBroker({ space: t.space, servers: t.servers, tls: t.tls, store, auth: t.auth, observerCreds, log: t.log, ...(beforePublish ? { beforePublish } : {}) }, distinct);
     },
     recoverLegacyKey: async (row: EpServeLedgerRow) => {
       const retained = await store.get(daemonEndpointKey(t.space, endpoint, DAEMON_ENDPOINT_SERVE_CREDS_KIND));
@@ -215,6 +268,57 @@ async function resumeFrozenRegistration(t: DaemonEndpointTarget, authKv: GateKv,
     }
     throw new Error(`${endpoint}/${t.instanceId}: the issuance gate is frozen by an earlier registration that cannot be completed, so nothing registers: ${(e as Error).message}`);
   }
+}
+
+/** The frozen op a renewal or bootstrap observed, by id and by the freeze's own revision. */
+export interface ObservedFreeze {
+  opId: string;
+  opToken: number;
+  executor?: GateOpExecutor;
+}
+
+/** Read the gate once in a short read-only executor session: open, an observed freeze, or something
+ *  a renewal does not repair (another op kind, retired, absent). */
+export async function observeDaemonEndpointGate(t: DaemonEndpointTarget, endpoint: string): Promise<{ state: "open" } | { state: "frozen"; freeze: ObservedFreeze } | { state: "other"; detail: string }> {
+  return withEndpointServeExecutorSession(sessionArgs(t), { endpoint, instanceId: t.instanceId }, async ({ authKv }) => {
+    const key = epgateKey(endpoint, t.instanceId);
+    const entry = await authKv.get(key);
+    if (!entry || entry.operation !== "PUT") return { state: "other" as const, detail: "absent" };
+    const row = parseEndpointGate(entry.value, key);
+    if (row.state === "open") return { state: "open" as const };
+    if (row.state !== "frozen" || row.op.kind !== "registration") return { state: "other" as const, detail: `${row.state} under a ${row.op.kind} op` };
+    const opToken = row.op.repairClaim?.freezeToken ?? entry.revision;
+    return { state: "frozen" as const, freeze: { opId: row.op.opId, opToken, ...(row.op.executor ? { executor: row.op.executor } : {}) } };
+  });
+}
+
+/** Repair an observed attributed freeze in this `eprep_` session (SPEC 13.1): the guarded reconcile,
+ *  pinned to the observed op, with this session's executor proving and claiming it. */
+async function healInSession(t: DaemonEndpointTarget, endpoint: string, s: ExecutorSession, observed: ObservedFreeze, repairId: string): Promise<void> {
+  if (!t.store || !isRootStore(t.store))
+    throw new Error(`${endpoint}/${t.instanceId}: an attributed freeze is healed only on a root on disk, whose claim lock excludes another push; nothing was written`);
+  const step = await brokerRevocationForDaemonEndpoint(t, t.store, endpoint);
+  const report = await reconcileEndpointGate({
+    kv: s.authKv, recordsKv: s.recordsKv, space: t.space, endpoint, instanceId: t.instanceId,
+    probeHolder: async () => ({ state: "unestablishable", detail: "an attributed freeze is never repaired on the holder's absence" }),
+    evictHolders: makeManagerEndpointHolderEvictor({ space: t.space, servers: t.servers, auth: t.auth, tlsRequired: t.tls, log: t.log, unreachableWaitMs: DELIVERY_ADMIN_BOOT_WAIT_MS }),
+    ...step,
+    expectedFreeze: { opId: observed.opId, opToken: observed.opToken },
+    attributedRepair: attributedRepairFor(t, t.store, s.executor, repairId),
+    log: t.log,
+  });
+  t.log(`✓ ${endpoint}/${t.instanceId}: the frozen registration was settled by repair ${repairId}; the gate reopened at generation ${report.reopenedAtGeneration}, epoch ${report.after.processEpoch}`);
+}
+
+/** Heal an observed attributed freeze and re-mint at the reopened gate, in one `eprep_` session. */
+export async function healDaemonEndpointServe(t: DaemonEndpointTarget, contract: DaemonEndpointContract, observed: ObservedFreeze): Promise<Minted> {
+  return withDaemonEndpointSession(t, contract, "heal", observed);
+}
+
+/** Heal an observed attributed freeze only, closing its `eprep_` session when the gate reopens. */
+export async function healDaemonEndpointGate(t: DaemonEndpointTarget, endpoint: string, observed: ObservedFreeze): Promise<void> {
+  const { repairId, opts } = repairSession(t);
+  await withEndpointServeExecutorSession(sessionArgs(t), { endpoint, instanceId: t.instanceId }, (s) => healInSession(t, endpoint, s, observed, repairId), opts);
 }
 
 /** Write `ready` for the instance only when the daemon reported the credential minted here as bound
