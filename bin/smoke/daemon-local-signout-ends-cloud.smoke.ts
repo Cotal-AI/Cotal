@@ -48,8 +48,25 @@ let deadPort = 0;
 let expectRevokes = 0;
 let signInOnDisk = () => false;
 const hits: Hit[] = [];
-const blocked: string[] = [];
 const endHits = () => hits.filter(hit => hit.path.endsWith("/end"));
+
+/** Every request the process made through fetch, in order, as the service and the sign-out made it. */
+type Entry = { method: string; url: string; who: string; name: string };
+const trail: Entry[] = [];
+const endCalls = () => trail.filter(entry => entry.name === "end call");
+
+const whose = (header: string | null) => header === `Bearer ${TOKEN}` ? "cloud sign-in" : header === `Bearer ${otherSession.token}` ? "other sign-in" : header === null ? "no sign-in" : "other value";
+
+/** The requests a running service makes by itself are named here: it polls each saved sign-in's computer route and, on a bare 401, asks the token route. A request that is none of these, the end call or an ordinary revoke fails its cell. */
+function nameOf(method: string, url: string): string {
+  let path = "";
+  try { path = new URL(url).pathname; } catch { /* an address that does not parse is unnamed */ }
+  if (method === "POST" && path.endsWith("/handoff/sessions/end")) return "end call";
+  if (method === "POST" && path.endsWith("/sign-out")) return "revoke";
+  if ((method === "PUT" || method === "GET") && /^\/api\/cli\/machines\/[0-9a-f-]{36}(\/spaces)?$/.test(path)) return "account poll";
+  if (method === "GET" && path.endsWith("/token")) return "token check";
+  return "unnamed";
+}
 
 const provider = createServer((req, res) => {
   const hit: Hit = { path: req.url ?? "", method: req.method ?? "", authorization: req.headers.authorization, bodyBytes: 0, signInOnDisk: signInOnDisk(), finished: false, closed: false };
@@ -72,13 +89,14 @@ const realFetch = globalThis.fetch;
 const standIn = new Map([[`${CLOUD}${END}`, "/cotal.cloud/end"], [`${OLD_CLOUD}${END}`, "/cloud.cotal.ai/end"], [`${CLOUD}/sign-out`, "/cotal.cloud/sign-out"]]);
 globalThis.fetch = async (input, init) => {
   const url = String(input);
+  const method = init?.method ?? "GET";
+  trail.push({ method, url, who: whose(new Headers(init?.headers).get("authorization")), name: nameOf(method, url) });
   const route = standIn.get(url);
   if (route) {
     if (network === "unresolved") throw Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error("getaddrinfo ENOTFOUND cotal.cloud"), { code: "ENOTFOUND" }) });
     return realFetch(network === "refused" ? `http://127.0.0.1:${deadPort}${route}` : `${base}${route}`, init);
   }
   if (url.startsWith(`${base}/`)) return realFetch(input, init);
-  blocked.push(url);
   throw new TypeError(`blocked by the test: ${url}`);
 };
 
@@ -144,7 +162,18 @@ function expectSignedOut(reply: Awaited<ReturnType<Fixture["request"]>>, f: Fixt
   expectCleared(f);
 }
 
-function expectOneCall(address = "/cotal.cloud/end") {
+function expectNoEndCall() {
+  assert.equal(endCalls().length, 0, "no end call was made");
+  assert.equal(endHits().length, 0);
+}
+
+function expectAttemptedNotReached(attempts: number) {
+  assert.equal(endCalls().length, attempts, "the call was attempted");
+  assert.equal(endHits().length, 0, "nothing reached the server");
+}
+
+function expectOneCall(address = "/cotal.cloud/end", url = `${CLOUD}${END}`) {
+  assert.deepEqual(endCalls().map(entry => `${entry.method} ${entry.url} ${entry.who}`), [`POST ${url} cloud sign-in`], "one end call, with the Cloud sign-in");
   assert.equal(endHits().length, 1, `expected one call, saw ${endHits().length}`);
   const [hit] = endHits();
   assert.equal(hit!.method, "POST");
@@ -157,11 +186,14 @@ function expectOneCall(address = "/cotal.cloud/end") {
 const settle = (ms = 300) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
 async function check(name: string, run: () => Promise<void>) {
-  hits.length = 0; blocked.length = 0; mode = "ok"; network = "up"; expectRevokes = 0;
+  hits.length = 0; trail.length = 0; mode = "ok"; network = "up"; expectRevokes = 0;
   delete process.env.COTAL_IDP_TIMEOUT_MS;
   try {
     await run();
-    assert.equal(hits.filter(hit => hit.path.endsWith("/sign-out")).length, expectRevokes, "only an ordinary sign-out revokes");
+    assert.deepEqual(trail.filter(entry => entry.name === "unnamed").map(entry => `${entry.method} ${entry.url} (${entry.who})`), [], "every request is named");
+    assert.equal(trail.filter(entry => entry.name === "revoke").length, expectRevokes, "only an ordinary sign-out revokes");
+    const ended = trail.findIndex(entry => entry.name === "end call");
+    if (ended >= 0) assert.deepEqual(trail.slice(ended + 1).filter(entry => entry.name !== "end call" && entry.who === "cloud sign-in").map(entry => `${entry.method} ${entry.url}`), [], "nothing carries the Cloud sign-in after the end call");
     console.log(`PASS ${name}`);
   } catch (error) { failed++; console.error(`FAIL ${name}:`, error instanceof Error ? error.message : error); }
 }
@@ -205,13 +237,13 @@ try {
   await check("app-call-goes-to-the-address-the-sign-in-is-saved-under", async () => {
     const f = fixture(OLD_CLOUD);
     expectSignedOut(await signOut(f), f);
-    assert.deepEqual(hits.map(hit => hit.path), ["/cloud.cotal.ai/end"]);
+    expectOneCall("/cloud.cotal.ai/end", `${OLD_CLOUD}${END}`);
   });
 
   await check("app-another-host-gets-no-call", async () => {
     const f = fixture(`${base}/api/auth`);
     expectSignedOut(await signOut(f), f);
-    assert.deepEqual(hits, []);
+    expectNoEndCall();
   });
 
   await check("app-no-network-refused", async () => {
@@ -224,7 +256,7 @@ try {
     network = "unresolved";
     const f = fixture();
     expectSignedOut(await signOut(f), f);
-    assert.deepEqual(hits, []);
+    expectAttemptedNotReached(1);
   });
 
   await check("app-slow-server-past-the-bound", async () => {
@@ -233,6 +265,7 @@ try {
     process.env.COTAL_IDP_TIMEOUT_MS = "60000";
     const { value: reply, ms } = await timed(() => signOut(f));
     expectSignedOut(reply, f);
+    assert.equal(endCalls().length, 1);
     assert.equal(endHits().length, 1, "the request reached the stand-in");
     assert(ms >= 4000 && ms < 8000, `the sign-out waited ${ms} ms for a server that never answers`);
     await settle();
@@ -254,7 +287,7 @@ try {
     const control = fixture(`${base}/api/auth`);
     const expected = await signOut(control);
     expectSignedOut(expected, control);
-    assert.deepEqual(hits, []);
+    expectNoEndCall();
     const f = fixture();
     const reply = await signOut(f);
     expectSignedOut(reply, f);
@@ -283,8 +316,8 @@ try {
     mode = "slow";
     const f = fixture();
     expectSignedOut(await signOut(f), f);
-    assert.deepEqual(hits.map(hit => hit.path), ["/cotal.cloud/end"]);
-    assert.deepEqual(blocked.filter(url => url.includes("/handoff/code")), []);
+    expectOneCall();
+    assert.deepEqual(trail.filter(entry => entry.url.includes("/handoff/code")), [], "no code request");
   });
 
   await check("app-the-sign-in-is-not-written-or-printed", async () => {
@@ -320,7 +353,7 @@ try {
       assert.equal((await f.request()).ok, false);
       assert.equal(loadIdpSession(f.home, f.idp)?.token, TOKEN);
     } finally { await daemon.close(); }
-    assert.deepEqual(hits, []);
+    expectNoEndCall();
   });
 
   await check("app-no-call-when-a-space-cannot-be-disconnected", async () => {
@@ -330,7 +363,7 @@ try {
     mkdirSync(join(dir, "register-request.json"), { mode: 0o700 });
     assert.equal((await signOut(f)).ok, false);
     assert.equal(loadIdpSession(f.home, f.idp)?.token, TOKEN, "the sign-in is kept");
-    assert.deepEqual(hits, []);
+    expectNoEndCall();
   });
 
   await check("app-no-call-and-nothing-else-changes-when-already-signed-out", async () => {
@@ -340,7 +373,7 @@ try {
     assert.equal(reply.result?.localLogin, "absent");
     assert.equal(reply.result?.serverRevoked, null);
     assert.equal(loadIdpSession(f.home, f.otherIdp)?.token, otherSession.token);
-    assert.deepEqual(hits, []);
+    expectNoEndCall();
   });
 
   await check("command-line-local-with-a-running-service-ends-session", async () => {
@@ -387,7 +420,8 @@ try {
     const f = fixture(CLOUD, false);
     const result = await signOutIdpSession({ dir: f.home, idp: CLOUD, local: true });
     assert.equal("localLogin" in result && result.localLogin, "absent");
-    assert.deepEqual(hits, []);
+    expectNoEndCall();
+    assert.deepEqual(trail, [], "no service runs here, so no request of any kind");
   });
 
   await check("command-line-ordinary-sign-out-revokes-and-does-not-call-the-end-route", async () => {
@@ -443,21 +477,22 @@ try {
       network = down;
       assert.deepEqual(await endCloud(CLOUD, TOKEN), { kind: "not-reached" });
     }
-    assert.deepEqual(hits, []);
+    expectAttemptedNotReached(2);
   });
 
   await check("outcome-not-applicable-for-another-address", async () => {
     for (const idp of [`${base}/api/auth`, "https://idp.example.com/api/auth", "http://cotal.cloud/api/auth", "https://cotal.cloud/other/auth", "not an address"]) {
       assert.deepEqual(await endCloud(idp, TOKEN), { kind: "not-applicable" }, idp);
     }
-    assert.deepEqual(hits, []);
-    assert.deepEqual(blocked, [], "no request was made, not even a refused one");
+    assert.deepEqual(trail, [], "no request was made, not even a refused one");
   });
 
   await check("outcome-not-applicable-is-not-a-failed-call", async () => {
     network = "refused";
     assert.deepEqual(await endCloud("https://idp.example.com/api/auth", TOKEN), { kind: "not-applicable" });
+    assert.equal(trail.length, 0, "another address makes no request");
     assert.deepEqual(await endCloud(CLOUD, TOKEN), { kind: "not-reached" });
+    assert.equal(endCalls().length, 1, "the Cloud address does");
   });
 
   await check("outcome-not-reached-past-the-bound", async () => {
