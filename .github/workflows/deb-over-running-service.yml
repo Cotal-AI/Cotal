@@ -8,6 +8,10 @@ on:
         required: true
         type: boolean
         default: false
+      cases:
+        description: 'Comma-separated kinds: systemctl, desktop, sigkill, observe, observe-with-deleted-foreign-host, remove, stop (blank = all)'
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -17,27 +21,45 @@ env:
   COTAL_TELEMETRY: 'off'
 
 jobs:
-  deb-over-running-service:
+  select-cases:
     if: github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && inputs.rehearse
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+    steps:
+      - id: select
+        name: Select rehearsal cases
+        shell: bash
+        env:
+          REHEARSAL_CASES: ${{ inputs.cases }}
+        run: |
+          # Add published source versions here and their package digests below.
+          matrix=$(jq -cen --arg cases "$REHEARSAL_CASES" '
+            [(["0.189.0", "0.199.7"][] as $source
+              | ["systemctl", "desktop", "sigkill"][] as $kind
+              | {source: $source, restart: $kind}),
+             {source: "0.199.7", target: "0.200.0", restart: "observe"},
+             {source: "0.199.7", target: "0.200.0", restart: "observe-with-deleted-foreign-host"},
+             {source: "0.189.0", restart: "remove"},
+             {source: "0.189.0", restart: "stop"}] as $all
+            | def trim: sub("^\\s+"; "") | sub("\\s+$"; "");
+            ($cases | trim) as $input
+            | if $input == "" then $all else
+                ($input | split(",") | map(trim)) as $selected
+                | if ($selected - [$all[].restart] | length) != 0 then
+                    error("Unknown or empty rehearsal kind; see the cases input for allowed names")
+                  else [$all[] | select(.restart as $kind | $selected | index($kind) != null)]
+                  end
+              end
+            | {include: .}')
+          printf 'matrix=%s\n' "$matrix" >> "$GITHUB_OUTPUT"
+  deb-over-running-service:
+    needs: select-cases
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
-      matrix:
-        # Add a published source here and its package digest below.
-        source: ['0.189.0', '0.199.7']
-        restart: [systemctl, desktop, sigkill]
-        include:
-          - source: '0.199.7'
-            target: '0.200.0'
-            restart: observe
-          - source: '0.199.7'
-            target: '0.200.0'
-            restart: observe-with-deleted-foreign-host
-          - source: '0.189.0'
-            restart: remove
-          - source: '0.189.0'
-            restart: stop
+      matrix: ${{ fromJSON(needs.select-cases.outputs.matrix) }}
     env:
       DEB_REHEARSAL_SOURCE: ${{ matrix.source }}
       DEB_REHEARSAL_TARGET: ${{ matrix.target || '0.199.7' }}

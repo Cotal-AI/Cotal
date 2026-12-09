@@ -50,7 +50,7 @@ function replyOutcome(parsed) {
   };
 }
 
-const errorNames = ['Error', 'AssertionError', 'TypeError', 'RangeError', 'SyntaxError', 'AggregateError', 'RehearsalCommandError'];
+const errorNames = ['Error', 'AssertionError', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'AggregateError', 'RehearsalCommandError'];
 const errorCodes = ['ERR_ASSERTION', 'ENOENT', 'EACCES', 'EPERM', 'EEXIST', 'ENOSPC', 'EADDRINUSE', 'ECONNREFUSED', 'ECONNRESET',
   'ETIMEDOUT', 'EPIPE', 'ERR_MODULE_NOT_FOUND', 'ERR_PACKAGE_PATH_NOT_EXPORTED', 'ERR_INVALID_ARG_TYPE', 'ERR_INVALID_ARG_VALUE'];
 const bridgeCodes = ['BAD_FIELD', 'NOT_RUNNING', 'NOT_ANSWERING', 'NO_RUNTIME_DIR', 'UNSUPPORTED_PLATFORM', 'PEER_UID_MISMATCH',
@@ -115,9 +115,16 @@ const restartNotes = [
 
 function safeFailure(stage, error) {
   const command = error instanceof RehearsalCommandError ? error.command : undefined;
+  const raw = typeof error?.message === 'string' ? error.message : '';
+  const missingBinding = error instanceof ReferenceError && /^[A-Za-z_$][\w$]{0,63} is not defined$/.test(raw);
+  const fsFailure = /^(ENOENT|EACCES|EPERM|EEXIST|ENOSPC): (no such file or directory|permission denied|operation not permitted|file already exists|no space left on device), (open|read|stat|lstat|mkdir|unlink|rmdir|realpath|scandir|rename)\b/.exec(raw);
+  const commandExit = /^(?:Command failed|spawn(?:Sync)?)\b/.test(raw);
+  const message = error instanceof RehearsalCommandError ? raw : missingBinding ? raw
+    : fsFailure ? `${fsFailure[1]}: ${fsFailure[2]}, ${fsFailure[3]} <path>`
+    : commandExit ? 'Command failed: <command and output withheld>' : null;
   return { stage, errorName: command?.errorName ?? enumValue(error?.name, errorNames) ?? 'Error',
     errorCode: enumValue(error?.code, errorCodes) ?? command?.code ?? null, ...(command ? { command } : {}),
-    ...(error instanceof RehearsalCommandError && !command ? { reason: error.message } : {}) };
+    message: message ?? '<unclassified message withheld>', messageBytes: Buffer.byteLength(raw) };
 }
 
 function readStatus(socket, op = 'status-watch') {
@@ -331,7 +338,7 @@ async function rehearse({ root, call, invoke, record, setStage, env, project, re
     await waitFor(() => attachment.result, result => result.markerSeen || result.ended, 20_000);
     assertRehearsal(attachment.result.markerSeen && !attachment.result.ended, 'initial terminal attachment did not see the fake seat');
     const openAttachment = instance => attachFirstSeat(env, project, space, instance);
-    await observeReplacement({ root, call, invoke, record, setStage, socket, space, instanceId, originalSeat, attachment, openAttachment, spawnSeat, restart, sourceVersion, targetVersion, unitPath: plan.unitPath, cotalHome });
+    await observeReplacement({ root, call, invoke, record, setStage, socket, space, instanceId, originalSeat, attachment, openAttachment, spawnSeat, restart, sourceVersion, targetVersion, unitPath: plan.unitPath, cotalHome, env });
   } finally {
     try { attachment?.close(); }
     finally { await closeParticipant?.(); }
@@ -515,7 +522,7 @@ async function observeWorkers(call, cotalHome) {
   return { state: 'read', units };
 }
 
-async function observeReplacement({ root, call, invoke, record, setStage, socket, space, instanceId, originalSeat, attachment, openAttachment, spawnSeat, restart, sourceVersion, targetVersion, unitPath, cotalHome }) {
+async function observeReplacement({ root, call, invoke, record, setStage, socket, space, instanceId, originalSeat, attachment, openAttachment, spawnSeat, restart, sourceVersion, targetVersion, unitPath, cotalHome, env }) {
   let cursor, original, attachmentBoundary = null;
   async function snapshot(stage, live = false) {
     setStage(stage);
@@ -552,6 +559,7 @@ async function observeReplacement({ root, call, invoke, record, setStage, socket
   const before = await snapshot('initial service and first seat');
   assertRehearsal(before.reportedVersion === sourceVersion && before.unit.pid && before.managerInstanceId === instanceId, 'initial service or Manager baseline unavailable');
   if (['observe', 'observe-with-deleted-foreign-host'].includes(restart)) {
+    setStage('enter no-restart observation setup');
     return observeWithoutRestart({ root, call, invoke, record, setStage, socket, space, instanceId, openAttachment, spawnSeat, snapshot, targetVersion, cotalHome,
       setAttachmentBoundary: at => { attachmentBoundary = at; }, env, sourceVersion, foreign: restart === 'observe-with-deleted-foreign-host' });
   }
@@ -811,8 +819,7 @@ async function main() {
   try {
     await rehearse({ root, call, invoke: (argv, timeoutMs = 175_000) => call(cli, argv, timeoutMs), record, setStage, env, project, restart, sourceVersion, targetVersion });
   } catch (error) {
-    // Write only our fixed labels and numeric/enum command evidence. Fixture exception text and
-    // process output stay out of the evidence even when the runner fails before observations.
+    // Unknown exception text can embed process arguments or credentials.
     writeFileSync(join(output, 'failure.txt'), `${JSON.stringify(safeFailure(stage, error), null, 2)}\n`, { mode: 0o600 });
     process.exitCode = 1;
   } finally {
