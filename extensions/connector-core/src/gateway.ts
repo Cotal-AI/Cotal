@@ -146,9 +146,18 @@ export const NATIVE_GATEWAY_TOOLS: ReadonlySet<string> = new Set([
   "cotal_reconnect",
 ]);
 
+/** The service endpoint tools an embedder may also register: list, describe and invoke the endpoints
+ *  a connection's own identity may call. Registering or listing them grants nothing: the endpoint
+ *  decides each call from its caller grant for that identity, as it does for any agent. They are not
+ *  in {@link NATIVE_GATEWAY_TOOLS}, so a host that registers that set offers no endpoint tool unless it
+ *  adds these too. */
+export const GATEWAY_ENDPOINT_TOOLS: ReadonlySet<string> = new Set(["cotal_endpoints", "cotal_describe", "cotal_invoke"]);
+
 const READ_ONLY = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
 const ADDITIVE = { readOnlyHint: false, destructiveHint: false, openWorldHint: false };
 const UPDATING = { readOnlyHint: false, destructiveHint: true, openWorldHint: false };
+/** An invoke runs another service's command, which can change things outside the mesh. */
+const EXTERNAL = { readOnlyHint: false, destructiveHint: true, openWorldHint: true };
 
 // Inbox and wait consume messages, and anycast can cancel a request. Status can change attention,
 // and disconnect, leave and channel mode can remove a connection or subscription. None of those are
@@ -179,6 +188,9 @@ const GATEWAY_ANNOTATIONS: Readonly<Record<string, ToolAnnotations>> = {
   cotal_turn_participate: UPDATING,
   cotal_yield: UPDATING,
   cotal_reconnect: ADDITIVE,
+  cotal_endpoints: READ_ONLY,
+  cotal_describe: READ_ONLY,
+  cotal_invoke: EXTERNAL,
 };
 
 function gatewayAnnotations(name: string): ToolAnnotations {
@@ -237,7 +249,7 @@ export interface GatewayOptions {
   /** A native embedder binds the connect call to a host-observed conversation. The value is only
    * a routing key, never authentication; the host must validate its own binding before issue. */
   connectContext?: boolean;
-  /** The tools to register, within {@link NATIVE_GATEWAY_TOOLS}. Defaults to {@link GATEWAY_TOOLS}.
+  /** The tools to register, within {@link NATIVE_GATEWAY_TOOLS} and {@link GATEWAY_ENDPOINT_TOOLS}. Defaults to {@link GATEWAY_TOOLS}.
    *  Registering a tool offers it to no connection by itself: see {@link GatewayConnection.tools}. */
   tools?: ReadonlySet<string>;
   /** `cotal_connect` takes the channels, role and capabilities a connection requests
@@ -533,7 +545,8 @@ export function registerCotalGatewayTools(
     throw new Error(`approvalHoldSeconds must be a whole number of seconds, 0 or more; got ${approvalHoldSeconds}`);
   }
   const offered = options.tools ?? GATEWAY_TOOLS;
-  for (const name of offered) if (!NATIVE_GATEWAY_TOOLS.has(name)) throw new Error(`the gateway cannot offer ${name}`);
+  for (const name of offered)
+    if (!NATIVE_GATEWAY_TOOLS.has(name) && !GATEWAY_ENDPOINT_TOOLS.has(name)) throw new Error(`the gateway cannot offer ${name}`);
   // What one connection may call: what is registered and what its host granted it.
   const toolsOf = (c: GatewayConnection) => new Set([...offered].filter((name) => (c.tools ?? GATEWAY_TOOLS).has(name)));
   const wake = options.wake;
