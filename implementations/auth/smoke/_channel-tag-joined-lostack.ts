@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import type { DecisionCut } from "../src/channel-tag-gates.js";
+import { logDigest } from "../src/channel-tag-log-records.js";
 import { verifiedTagTerminal } from "../src/channel-tag-terminal.js";
 import { decide, decisionModule, pin, reply, type Fixture } from "./_channel-tag-decision-fixture.js";
 import { alice, effectFixture } from "./channel-tag-decision-effects.js";
@@ -66,6 +67,42 @@ async function recoverOnce(s: Staged): Promise<Round> {
     stored: { position: stored.position, fence: stored.head.fence, terminal: terminal ? `${terminal.kind}:${terminal.reason ?? ""}` : null } };
 }
 
+// One recovery call plus the number of publish attempts it makes to the request log's subject, counted by the kind in the transition header.
+// An attempt is counted when the writer's request is called, whether or not a record lands, so a deduplicated repeat shows here and not in the stored counts.
+// STAND-IN: the counter is the cell's wrapper around the writer's request; it withholds and changes nothing.
+async function recoverCounted(s: Staged) {
+  const nc = s.f.writer.nc, request = nc.request, attempts: Record<string, number> = {};
+  nc.request = async function(subject, data, options) {
+    if (subject === s.f.subject) {
+      const kind = options?.headers?.get(eventHeader)?.split(":", 1)[0] ?? "unlabelled";
+      attempts[kind] = (attempts[kind] ?? 0) + 1;
+    }
+    return request.call(this, subject, data, options);
+  };
+  try { return { ...await recoverOnce(s), attempts }; } finally { nc.request = request; }
+}
+
+// The reserved pair of a prepared terminal, read from the broker's retained records from position `from` on and the stored registration row:
+// the terminal record sits right after the marker, the marker's terminal id is the last part of the terminal record's native id,
+// the marker's digest is the shipped `logDigest` of the terminal record's body, and the stored terminal's predecessor is the marker's position.
+export async function reservedPair(f: Fixture, from: number, key: string, attempt: string, kinds: { marker: string; terminal: string }) {
+  const messages = await retained(f, from);
+  const find = (kind: string) => messages.find(message => {
+    const [found, , ref] = message.header?.get(eventHeader)?.split(":") ?? [];
+    return found === kind && ref === attempt;
+  });
+  const marker = find(kinds.marker), terminal = find(kinds.terminal);
+  assert(marker && terminal, `read from the broker: the ${kinds.marker} marker and the ${kinds.terminal} record of the attempt are retained`);
+  const [, , , terminalId, digest] = marker.header!.get(eventHeader)!.split(":");
+  const row = (await f.read()).head.registrations[key]?.terminal as { predecessor?: number } | undefined;
+  return {
+    adjacent: terminal.seq === marker.seq + 1,
+    idMatches: terminalId !== undefined && terminalId === terminal.header?.get("Nats-Msg-Id")?.split(":").at(-1),
+    digestMatches: digest !== undefined && digest === logDigest(terminal.data),
+    predecessorIsMarker: row?.predecessor === marker.seq,
+  };
+}
+
 // What the ruling requires of a round whose broker log is `logged`.
 function required(s: Staged, logged: string[], answer: string, retired: string[], held: number): Round {
   const count = (kind: string) => logged.filter(entry => entry === kind).length;
@@ -89,7 +126,8 @@ async function recoverLosing(s: Staged, kind: "recovery" | "terminal", onLoss: (
     return ack;
   };
   try {
-    const round = await recoverOnce(s);
+    const round = await recoverCounted(s);
+    assert.equal(round.attempts.save ?? 0, 0, "no Save attempt in the losing call");
     return { lost, ...round };
   } finally { nc.request = request; }
 }
@@ -110,45 +148,50 @@ async function proofNow(s: Staged) {
 const loseProof = (s: Staged) => () => { s.f.placementAuthority.witness.refuseReads = true; s.f.withholdHistory(); };
 const restoreProof = (s: Staged) => { s.f.placementAuthority.witness.refuseReads = false; s.f.restoreHistory(); };
 
-// The abort terminal lands, its acknowledgement is lost and every proof is gone: nothing may be appended, retired or answered as settled.
+// The abort terminal lands, its acknowledgement is lost and every proof is gone: the two later calls each make no publish attempt of any kind
+// (counted at the writer's request) and leave no new stored record and no retire entry. The losing call is the setup; its attempts are only reported.
 async function lostWithoutProof(broker: HostedAuthFixture, account: HostedAuthAccount) {
   const s = await staged(broker, account);
   try {
     const loss = await recoverLosing(s, "terminal", loseProof(s));
-    const first = await recoverOnce(s), second = await recoverOnce(s);
+    const first = await recoverCounted(s), second = await recoverCounted(s);
     const owed = required(s, ["recovery", "terminal"], "owed", [], s.controls.length);
     const observed = { loss, first, second };
-    assert.deepEqual(observed, { loss: { lost: 1, ...owed }, first: owed, second: owed }, say(observed));
+    // The losing call is the setup: its attempts are reported and not required.
+    assert.deepEqual(observed, { loss: { lost: 1, ...owed, attempts: loss.attempts }, first: { ...owed, attempts: {} }, second: { ...owed, attempts: {} } },
+      say(observed));
   } finally { await s.f.close(); }
 }
 
-// The same loss, then the proof returns: the landed terminal is verified for this attempt and recovery settles it without a second record.
+// The same loss, then the proof returns: the landed terminal is verified as the reserved pair of the recovery marker (read from the broker)
+// and the settling call makes one cleanup attempt and no marker, terminal or Save attempt; the call after it attempts nothing.
 async function lostWithProof(broker: HostedAuthFixture, account: HostedAuthAccount) {
   const s = await staged(broker, account);
   try {
     const loss = await recoverLosing(s, "terminal", loseProof(s));
     restoreProof(s);
-    const proof = await proofNow(s);
-    const first = await recoverOnce(s), second = await recoverOnce(s);
+    const proof = { ...await proofNow(s), pair: await reservedPair(s.f, s.base + 1, s.key, s.attempt, { marker: "recovery", terminal: "terminal" }) };
+    const first = await recoverCounted(s), second = await recoverCounted(s);
     const closed = required(s, ["recovery", "terminal", "cleanup"], "reconciled", [], 0);
     const observed = { loss, proof, first, second };
-    assert.deepEqual(observed, { loss: { lost: 1, ...required(s, ["recovery", "terminal"], "owed", [], s.controls.length) },
-      proof: { attested: true, attempt: true, terminal: "stop:A" },
-      first: { ...closed, retired: s.controls.map(label) }, second: closed }, say(observed));
+    assert.deepEqual(observed, { loss: { lost: 1, ...required(s, ["recovery", "terminal"], "owed", [], s.controls.length), attempts: loss.attempts },
+      proof: { attested: true, attempt: true, terminal: "stop:A", pair: { adjacent: true, idMatches: true, digestMatches: true, predecessorIsMarker: true } },
+      first: { ...closed, retired: s.controls.map(label), attempts: { cleanup: 1 } }, second: { ...closed, attempts: {} } }, say(observed));
   } finally { await s.f.close(); }
 }
 
 // The recovery marker lands, its acknowledgement is lost, and no drain certificate exists: the fixture supplies the attestation and the lost owner only.
+// The two later calls make no publish attempt (counted at the writer's request) and retire nothing; the losing call is the setup.
 async function markerOnly(broker: HostedAuthFixture, account: HostedAuthAccount) {
   const s = await staged(broker, account);
   try {
     const loss = await recoverLosing(s, "recovery", () => undefined);
     const proof = await proofNow(s);
-    const first = await recoverOnce(s), second = await recoverOnce(s);
+    const first = await recoverCounted(s), second = await recoverCounted(s);
     const owed = required(s, ["recovery"], "owed", [], s.controls.length);
     const observed = { loss, proof, first, second };
-    assert.deepEqual(observed, { loss: { lost: 1, ...owed }, proof: { attested: true, attempt: true, terminal: "none" }, first: owed, second: owed },
-      say(observed));
+    assert.deepEqual(observed, { loss: { lost: 1, ...owed, attempts: loss.attempts }, proof: { attested: true, attempt: true, terminal: "none" },
+      first: { ...owed, attempts: {} }, second: { ...owed, attempts: {} } }, say(observed));
   } finally { await s.f.close(); }
 }
 

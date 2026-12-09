@@ -3,6 +3,7 @@ import type { DecisionCut } from "../src/channel-tag-gates.js";
 import { decide, decisionModule, person, pin, reply, type Fixture } from "./_channel-tag-decision-fixture.js";
 import { alice, effectFixture } from "./channel-tag-decision-effects.js";
 import { emptyGuarantee, mixedInventory, pathAuthority } from "./channel-tag-decision-staging.js";
+import { reservedPair } from "./_channel-tag-joined-lostack.js";
 import { eventHeader, retained } from "./_channel-tag-saved-request.js";
 import { neutralSave } from "./_channel-tag-save-process.js";
 import type { HostedAuthAccount, HostedAuthFixture } from "./_hosted-auth-fixture.js";
@@ -100,10 +101,16 @@ async function ticketOnly(broker: HostedAuthFixture, account: HostedAuthAccount)
     assert.equal(row?.attempt, original.attempt, "read from the broker: the registration row is this attempt");
     assert(terminal?.kind === "stored", "read from the broker: the row's terminal is a stored Save");
     assert.deepEqual(terminal.work.controls, [], "read from the broker: the Save's work names no control");
-    // VERIFIED NO-DUTY: a completed Save for this attempt, no accounting record still missing, no control duty.
+    // The Save record is the reserved terminal of the prepare-save marker, read from the broker: it sits right after the marker, the marker's
+    // terminal id is the last part of its native id, the marker's digest is the shipped `logDigest` of its body, and the stored terminal's
+    // predecessor is the marker's position.
+    assert.deepEqual(await reservedPair(f, from, original.key, original.attempt, { marker: "prepare-save", terminal: "save" }),
+      { adjacent: true, idMatches: true, digestMatches: true, predecessorIsMarker: true }, "read from the broker: the Save is the marker's reserved terminal");
+    // VERIFIED NO-DUTY: a completed Save for this attempt (its own durable terminal and a matching completed log), no required control and
+    // no outstanding accounting. The word `save` or an empty stand-in Map alone is not the basis; the evidence above is.
     const seen = await recoverOnce({ f, trace, paths, controls: [], basis, from }, ["prepare-save", "save"]);
-    assert(seen.answer === "reconciled" || seen.answer === "owed");
     console.log(`D1 classification: verified no-duty; recovery answered ${seen.answer}`);
+    assert.equal(seen.answer, "reconciled", `a verified no-duty Save settles as reconciled; recovery answered ${seen.answer}`);
     assert.deepEqual(seen.retired, [], "no retire entry on the stand-in");
     assert.deepEqual(seen.logged, ["prepare-save", "save"], "read from the broker: recovery appended no record");
     assert.deepEqual(await f.read(), stored, "read from the broker: the store is unchanged");
