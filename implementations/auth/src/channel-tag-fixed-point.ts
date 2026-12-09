@@ -84,7 +84,7 @@ export function tagFixedPoint(domain: ProvedTagDomain, rules: readonly EffectRul
     && (ownerOnly === undefined || isDeepStrictEqual(domain.principals.get(actorKey(rule.author))!.owner, ownerOnly)));
   const seedGrants = seeds.filter(({ id, fact }) => !removed.has(restrictionKey("grant", id)) && unblocked(tagFactKey(fact)));
   // Forbids, exceptions and ceilings are fixed for this view. Only positive dependencies remain.
-  // Every nonfinal sweep adds a previously absent coordinate of the closed domain.
+  // Every nonfinal sweep adds a coordinate of the closed domain that the facts did not hold.
   for (let sweep = 0; sweep <= domain.facts.length; sweep++) {
     const size = facts.size;
     for (const { fact, requires } of seedGrants) {
