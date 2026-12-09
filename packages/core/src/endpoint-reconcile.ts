@@ -30,7 +30,7 @@ import {
   loadEndpointRepairCursor, saveEndpointRepairCursor, deleteEndpointRepairCursor, repairCursorMatches,
 } from "./endpoint-serve-kv.js";
 import { epgateKey, parseEndpointGate, type EndpointGateRow, type EndpointRepairCursor } from "./lifecycle-state.js";
-import { brokerRevocationPlan, completeFrozenRegistrationFromSpec, evictSupersededKeys, withVerifiedKeys, type EpServeLedgerRow, type RecoveredLegacyKey } from "./endpoint-service.js";
+import { brokerRevocationPlan, completeFrozenRegistrationFromSpec, evictSupersededKeys, keyedCursorOfOp, KEYED_CURSOR_WITHOUT_STEP, withVerifiedKeys, type EpServeLedgerRow, type RecoveredLegacyKey } from "./endpoint-service.js";
 import { EVICT_PRINCIPALS_MAX } from "./evict.js";
 import type { KV } from "@nats-io/kv";
 
@@ -120,6 +120,7 @@ async function openRepairCursor(
 ): Promise<{ cursor: EndpointRepairCursor; cursorRevision: number | null }> {
   const { opId, freezeToken, holders } = bound;
   const stored = await loadEndpointRepairCursor(kv, endpoint, instanceId);
+  if (userKeys === undefined && stored && keyedCursorOfOp(stored.cursor, bound)) throw brokerRefused(new Error(KEYED_CURSOR_WITHOUT_STEP));
   if (stored && repairCursorMatches(stored.cursor, { ...bound, ...(userKeys ? { userKeys } : {}) })) {
     log(`repair cursor: resume op=${opId} freezeToken=${freezeToken} verified=${stored.cursor.verified.length}/${holders.length}`);
     return { cursor: stored.cursor, cursorRevision: stored.revision };

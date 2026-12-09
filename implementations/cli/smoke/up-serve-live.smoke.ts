@@ -3,7 +3,8 @@
  * endpoint from the root's signer once the daemon answers, and reports success only after the daemon
  * proves it bound. The decision is recorded on the mesh entry, so a relaunch without the flag keeps
  * serving: a bare `cotal up` after the daemon was killed starts a new one with `--serve artifacts` and
- * binds it again at a later epoch. On a prepared root the controller-owned stack takes the same flag:
+ * binds it again at a later epoch. On a root that retained no system seed the same bare up still binds it, and
+ * logs why its takeover does not revoke at the broker. On a prepared root the controller-owned stack takes the same flag:
  * its delivery member's saved definition carries it, and up returns only after the endpoint bound.
  *
  * Also refused before anything starts: an unknown endpoint name, `--serve` with `--open`, and `--serve`
@@ -16,11 +17,11 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFi
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { ARTIFACTS_ENDPOINT, CotalEndpoint, mintCreds, newIdentity } from "@cotal-ai/core";
-import { canonicalLocalProcessPath, DELIVERY_PIDFILE, findMesh, getSpaceAuth, parsePid, readProcessCommand, workspaceSecretStore } from "@cotal-ai/workspace";
+import { canonicalLocalProcessPath, DELIVERY_PIDFILE, findMesh, getSpaceAuth, parsePid, readProcessCommand, systemSigningSeedKey, workspaceSecretStore } from "@cotal-ai/workspace";
 import { assertSmokeSandboxDown, emitSentinel, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { foregroundCliProbe } from "./_foreground-cli-probe.js";
 
-const EXPECTED = 12;
+const EXPECTED = 13;
 const wt = resolve(import.meta.dirname, "../../..");
 const cliEntry = join(wt, "bin/cotal.ts");
 const tsx = import.meta.resolve("tsx");
@@ -105,6 +106,21 @@ try {
   check("the new daemon re-registers artifacts as a takeover and binds it at a later epoch",
     second.bound === true && second.state!.epoch > first.state!.epoch && second.state!.instanceId === first.state!.instanceId, { first, second });
   check("the record still keeps the decision after the bare up", JSON.stringify(findMesh(space)?.serve) === JSON.stringify(["artifacts"]), findMesh(space));
+
+  // ---- a root created before system seeds were retained: the takeover still completes, and says why ----
+  // Without a retained seed nothing can sign the broker revocation, so the takeover evicts as it did before
+  // that step existed, and the reason is logged with the rotation open to this one-space root.
+  await workspaceSecretStore(mesh).delete(systemSigningSeedKey(space));
+  const pid2b = daemonPid()!;
+  process.kill(pid2b, "SIGKILL");
+  for (let i = 0; i < 100 && alive(pid2b); i++) await wait(50);
+  const unseeded = await cli("unseeded", ["up", "--detach", "--server", server, "--space", space, "--no-manager"], 180_000);
+  const third = await serveState();
+  const said = `${unseeded.out}\n${unseeded.err}`;
+  check("on a root that retained no system seed a bare up's takeover still binds artifacts at a later epoch, and logs why the broker step is absent",
+    unseeded.code === 0 && third.bound === true && third.state!.epoch > second.state!.epoch
+      && /do not revoke superseded serve credentials at the broker: no space of this root retained/.test(said) && /cotal up --rotate-sys/.test(said),
+    { err: unseeded.err, third });
   assertSmokeSandboxDown(sandbox, ["down", "--yes"], { cwd: mesh, env });
   logs.downLegacy = await foregroundCliProbe(cliEntry, tsx, mesh, env, ["down", "--yes"], 60_000);
   started = false;

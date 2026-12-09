@@ -2069,7 +2069,19 @@ broker revocation step into the endpoint barrier and reconciler; when it does:
   `recoveredCredentialId`; these fields are absent when no step is injected.
 - The self-hosted step is the only writer of the account claim besides `auth revoke-credential`;
   both take the space's claim lock and write only the space's account record. It publishes to
-  one proven standalone server (§13.13) and refuses otherwise. One update is in flight per
+  one proven standalone server (§13.13) and refuses otherwise. It pushes as a `$SYS` user signed
+  with the broker's system-account seed. A root takes that seed from its space's trust record or
+  its spaces' retained records, since every space on a root shares the system account; an
+  unreadable account record, or a seed that names another account or does not derive it, refuses
+  before anything is written. A root none of whose spaces retained the seed composes no step for a
+  daemon-served endpoint: its takeovers evict the superseded family as before this step existed,
+  without refusing it at the broker, and the daemon logs the reason once, with the rotation that
+  would retain a seed where one is open to that root. Composing no step never settles what an
+  earlier step started, and never stands in for a root that can run it. A space with an
+  unanswered publication note, a space with no trust record, and a stripped signer, which never
+  hosts the broker, each compose the step, which refuses on that cause once it has keys to
+  revoke; an op whose repair cursor already recorded keys for the step refuses an attempt that
+  composes none. One update is in flight per
   account. Before a push is sent, a durable note records it unconfirmed with the broker run's
   `server_id`; only "jwt updated" clears the note. While the note names the current run, every
   later publication refuses. Only a proven replacement of the same controlled broker clears it: the

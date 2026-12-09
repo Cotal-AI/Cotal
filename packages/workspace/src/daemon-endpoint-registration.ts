@@ -26,9 +26,12 @@ import {
 } from "@cotal-ai/core";
 import { DELIVERY_ADMIN_BOOT_WAIT_MS, makeManagerEndpointHolderEvictor } from "./endpoint-evict.js";
 import { makeManagerHolderLivenessProbe } from "./holder-liveness.js";
-import { revokeUserKeysAtBroker } from "./broker-revocation.js";
+import { brokerRevocationUnavailable, revokeUserKeysAtBroker } from "./broker-revocation.js";
 import { membershipObserverCredsKey } from "./space-segmentation.js";
 import { daemonEndpointKey, DAEMON_ENDPOINT_SERVE_CREDS_KIND } from "./daemon-endpoint-material.js";
+
+/** Spaces whose missing broker-revocation step this process has already reported. */
+const warnedWithoutStep = new Set<string>();
 
 /** What a daemon-served endpoint brings: its name and its built-in contract. */
 export interface DaemonEndpointContract {
@@ -114,7 +117,7 @@ async function withDaemonEndpointSession(t: DaemonEndpointTarget, contract: Daem
       const barrier = endpointRegistrationBarrier(authKv, t.space, {
         endpoint, instanceId: t.instanceId, opId,
         evict: makeManagerEndpointHolderEvictor({ space: t.space, servers: t.servers, auth: t.auth, tlsRequired: t.tls, log: t.log, unreachableWaitMs: DELIVERY_ADMIN_BOOT_WAIT_MS }),
-        ...(t.store ? brokerRevocationForDaemonEndpoint(t, t.store, endpoint) : {}),
+        ...(t.store ? await brokerRevocationForDaemonEndpoint(t, t.store, endpoint) : {}),
       });
       const spec = { endpoint, owner: DEV_OWNER, clusterDigests: [cluster.closureDigest], protocol: { v: 1 as const } };
       ({ processEpoch } = await registerServiceInstance(recordsKv, {
@@ -143,11 +146,30 @@ async function withDaemonEndpointSession(t: DaemonEndpointTarget, contract: Daem
  *  pre-upgrade row's key from the retained serve credential bound to that exact row (its digest is the
  *  row's `credentialId`, its subject's principal is the row's holder, its expiry is the row's). A store
  *  without an observer credential cannot prove a single server, so the step refuses there. Every caller that
- *  finishes a daemon-served endpoint's barrier composes this, `cotal manager reconcile-gate` included. */
-export function brokerRevocationForDaemonEndpoint(t: Pick<DaemonEndpointTarget, "space" | "servers" | "tls" | "auth" | "log">, store: SecretStore, endpoint: string) {
+ *  finishes a daemon-served endpoint's barrier composes this, `cotal manager reconcile-gate` included.
+ *
+ *  A workstation root no space of which retained the broker's system seed composes no step: its takeovers
+ *  complete as they did before broker revocation, evicting the superseded family without refusing it at the
+ *  broker, and the reason is logged once per root, endpoint and space (SPEC 13.1).
+ *  A missing trust record, a stripped signer, a seed that cannot be trusted, or an unanswered publication an
+ *  earlier step left composes the step, which refuses once it has keys to revoke; so does the barrier or
+ *  reconciler when the op's cursor already recorded keys for the step. */
+export async function brokerRevocationForDaemonEndpoint(t: Pick<DaemonEndpointTarget, "space" | "servers" | "tls" | "auth" | "log">, store: SecretStore, endpoint: string) {
   const composition = store.identity?.kind === "fs" ? { injected: false as const, root: store.identity.root } : { injected: true as const };
+  // A refusal here is left to the step, which repeats this check when it has keys to revoke: a registration with
+  // nothing superseded is not refused, and the repair reports the refusal as the step's own.
+  const unavailable = await brokerRevocationUnavailable(store, t.space).catch(() => undefined);
+  if (unavailable) {
+    const warned = `${composition.injected ? "" : composition.root}\0${endpoint}\0${t.space}`;
+    if (!warnedWithoutStep.has(warned)) {
+      warnedWithoutStep.add(warned);
+      t.log(`⚠ ${endpoint}: takeovers in space "${t.space}" do not revoke superseded serve credentials at the broker: ${unavailable}. They are evicted as before and stay valid until they expire.`);
+    }
+    return {};
+  }
   return {
     revokeAtBroker: async (keys: readonly { key: string; at: number; raise?: true }[]) => {
+      await brokerRevocationUnavailable(store, t.space); // its refusals name the cause before the topology does
       const observerCreds = await store.get(membershipObserverCredsKey(t.space, composition));
       if (!observerCreds) throw new Error("no membership observer credential is stored for this space, so the broker's topology cannot be proven; nothing was revoked");
       await revokeUserKeysAtBroker({ space: t.space, servers: t.servers, tls: t.tls, store, auth: t.auth, observerCreds, log: t.log }, keys);
@@ -178,7 +200,7 @@ async function resumeFrozenRegistration(t: DaemonEndpointTarget, authKv: GateKv,
       kv: authKv, recordsKv, space: t.space, endpoint, instanceId: t.instanceId,
       probeHolder: makeManagerHolderLivenessProbe({ space: t.space, servers: t.servers, auth: t.auth, tlsRequired: t.tls, log: t.log, unreachableWaitMs: DELIVERY_ADMIN_BOOT_WAIT_MS }),
       evictHolders: makeManagerEndpointHolderEvictor({ space: t.space, servers: t.servers, auth: t.auth, tlsRequired: t.tls, log: t.log, unreachableWaitMs: DELIVERY_ADMIN_BOOT_WAIT_MS }),
-      ...(t.store ? brokerRevocationForDaemonEndpoint(t, t.store, endpoint) : {}),
+      ...(t.store ? await brokerRevocationForDaemonEndpoint(t, t.store, endpoint) : {}),
       log: t.log,
     });
     t.log(`✓ ${endpoint}/${t.instanceId}: a frozen registration was completed and its gate reopened at generation ${report.reopenedAtGeneration}; registering`);

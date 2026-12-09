@@ -11,6 +11,12 @@
  *    `cotal down` / `cotal up`; after the broker restarts (a new server id), the next revocation publishes
  *    the newest claim and every key is refused;
  *  - a stripped signer, a missing system seed and a clustered (unproven) topology each refuse and revoke nothing;
+ *  - a space with no seed record of its own revokes with the seed another space of the same root retained for the
+ *    shared system account; a retained record naming another system account refuses; a root that retained none
+ *    refuses the step and says why a rotation is or is not open to it, and a daemon endpoint there composes no step
+ *    and warns once; with an unanswered earlier publication, no trust record or a stripped signer the step is
+ *    composed and refuses on that cause; a trust record's own seed that does not derive its account refuses
+ *    before any note is written;
  *  - `auth revoke-credential`'s writer and the step write only the account record; the broker record is untouched;
  *  - another space's account is untouched;
  *  - a real unanswered push (the broker paused with SIGSTOP mid-publication) leaves the note, written before
@@ -28,16 +34,16 @@ import { join } from "node:path";
 import { connect, type NatsConnection } from "@nats-io/transport-node";
 import {
   accountRevocations, createBrokerAuth, createSpaceAccountAuth, composeSpaceAuth, credsClaims, isReachable, mintCreds,
-  mintMembershipObserverCreds, newIdentity, serverConfig, standaloneConnectOpts, type SecretStore, type SpaceAuth,
+  mintMembershipObserverCreds, newIdentity, serverConfig, standaloneConnectOpts, stripSpaceAuth, type SecretStore, type SpaceAuth,
 } from "@cotal-ai/core";
 import {
-  BROKER_AUTH_KEY, NATS_PIDFILE, authDir, getSpaceAuth, identityRecord, putSpaceAuth, recordMesh, retainSystemSigningSeed, revokeUserKeysAtBroker, spaceSegment,
+  BROKER_AUTH_KEY, NATS_PIDFILE, authDir, brokerRevocationForDaemonEndpoint, getSpaceAuth, identityRecord, putSpaceAuth, recordMesh, retainSystemSigningSeed, revokeUserKeysAtBroker, spaceSegment, systemSigningSeedKey,
   workspaceSecretStore, writePidPair,
 } from "@cotal-ai/workspace";
 import { createSuite, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { pickFreePort } from "./_free-port.js";
 
-const EXPECTED_CELLS = 39;
+const EXPECTED_CELLS = 47;
 const { check, finish, passed, failed } = createSuite();
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const refusal = (p: Promise<unknown>): Promise<string> => p.then(() => "ok", (e: Error) => e.message);
@@ -322,6 +328,63 @@ for (const kind of ["memory", "full"] as const) {
     check("no retained system seed refuses and revokes nothing", /system-account signing seed/.test(noSeed) && (await tryConnect(s.servers, k)) === "accepted", noSeed);
     const unproven = await refusal(revokeUserKeysAtBroker({ ...s.target, observerCreds: await mintCreds(s.auth, newIdentity(), "delivery") }, [{ key, at: Math.floor(Date.now() / 1000) }]));
     check("a topology that cannot be proven single-server refuses and revokes nothing", /not proven/.test(unproven) && (await tryConnect(s.servers, k)) === "accepted", unproven);
+    // A space created before seeds were retained has no record of its own; the root's other space retained the
+    // broker's system account seed, which every space on the root shares.
+    const ko = await mintCreds(s.otherAuth, newIdentity(), "delivery");
+    const otherTarget = { ...s.target, space: s.other, observerCreds: await mintMembershipObserverCreds(s.otherAuth, newIdentity()) };
+    const sibling = await refusal(revokeUserKeysAtBroker(otherTarget, [{ key: credsClaims(ko).sub!, at: Math.floor(Date.now() / 1000) }]));
+    check("a space with no seed record of its own revokes with the seed another space of the root retained", sibling === "ok" && (await tryConnect(s.servers, ko)) === "refused", sibling);
+    // A retained record naming another system account is refused, never skipped, whichever space holds it.
+    const foreign = await createBrokerAuth("br-foreign");
+    await s.store.put(systemSigningSeedKey(s.other), JSON.stringify({ v: 1, kind: "system-signing-seed", sysPub: foreign.sys.pub, signingSeed: foreign.sys.signingSeed }));
+    const km = await mintCreds(s.auth, newIdentity(), "delivery");
+    const mismatched = await refusal(revokeUserKeysAtBroker(s.target, [{ key: credsClaims(km).sub!, at: Math.floor(Date.now() / 1000) }]));
+    check("a retained seed record naming another system account refuses and revokes nothing", /not the broker's system account/.test(mismatched) && (await tryConnect(s.servers, km)) === "accepted", mismatched);
+    await s.store.delete(systemSigningSeedKey(s.other));
+    await s.store.delete(systemSigningSeedKey(s.space));
+    const kn = await mintCreds(s.otherAuth, newIdentity(), "delivery");
+    const none = await refusal(revokeUserKeysAtBroker(otherTarget, [{ key: credsClaims(kn).sub!, at: Math.floor(Date.now() / 1000) }]));
+    // This root hosts two spaces, so the rotation that would retain a seed refuses there, and the reason says that.
+    check("a root that retained no seed refuses the step, says why the rotation is not open to it, and revokes nothing",
+      /no space of this root retained/.test(none) && /broker-wide, and this broker hosts 2 spaces/.test(none) && (await tryConnect(s.servers, kn)) === "accepted", none);
+    // A daemon endpoint on that root composes no step: its takeovers complete as before, and say so once.
+    const lines: string[] = [];
+    const composed = await brokerRevocationForDaemonEndpoint({ space: s.other, servers: s.servers, tls: false, auth: s.otherAuth, log: (l: string) => lines.push(l) }, s.store, "artifacts");
+    await brokerRevocationForDaemonEndpoint({ space: s.other, servers: s.servers, tls: false, auth: s.otherAuth, log: (l: string) => lines.push(l) }, s.store, "artifacts");
+    check("a daemon endpoint on a root with no retained seed composes no broker step and warns once with the reason",
+      !("revokeAtBroker" in composed) && lines.length === 1 && /do not revoke superseded serve credentials at the broker: no space of this root retained/.test(lines[0]!), { composed: Object.keys(composed), lines });
+    // What this root cannot decide or cannot trust is left to the step: the composition does not refuse a takeover
+    // with nothing superseded, and the step refuses with the cause once it has keys to revoke.
+    const deferred = async (space: string, auth: SpaceAuth, store: SecretStore) => {
+      const warned: string[] = [];
+      const hooks = await brokerRevocationForDaemonEndpoint({ space, servers: s.servers, tls: false, auth, log: (l: string) => warned.push(l) }, store, "artifacts");
+      const step = hooks.revokeAtBroker ? await refusal(hooks.revokeAtBroker([{ key: newIdentity().id, at: Math.floor(Date.now() / 1000) }])) : "no step";
+      return { step, warned: warned.length };
+    };
+    // An unanswered publication an earlier step left is that step's to settle.
+    const notePath = join(authDir(s.root), `${spaceSegment(s.other)}.claims-unconfirmed.json`);
+    writeFileSync(notePath, JSON.stringify({ v: 1, serverId: "NEARLIER", servers: s.servers, pushKey: newIdentity().id, at: new Date().toISOString() }));
+    const noted = await deferred(s.other, s.otherAuth, s.store);
+    rmSync(notePath);
+    check("with an unanswered earlier publication the step is composed, and refuses on that publication without a warning",
+      /never answered/.test(noted.step) && /no space of this root retained/.test(noted.step) && noted.warned === 0, noted);
+    // A space with no trust record on the root is not a root without a seed.
+    const untrusted = await deferred("nosuchspace", s.auth, s.store);
+    check("a space with no trust record composes the step, which refuses naming the missing record", /no trust record for space "nosuchspace"/.test(untrusted.step) && untrusted.warned === 0, untrusted);
+    // A stripped signer never hosts the broker: the broker's own root revokes, so this one refuses rather than skip.
+    const container = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "brsigner-"));
+    mkdirSync(authDir(container), { recursive: true });
+    writeFileSync(join(authDir(container), "auth.json"), JSON.stringify(stripSpaceAuth(s.otherAuth)));
+    const signer = await deferred(s.other, stripSpaceAuth(s.otherAuth), workspaceSecretStore(container));
+    rmSync(container, { recursive: true, force: true });
+    check("a stripped-signer root composes the step, which refuses on the stripped signer", /stripped signer/.test(signer.step) && signer.warned === 0, signer);
+    // A trust record's own seed is checked like a retained one before any note is written.
+    const writes: string[] = [];
+    const recording = { identity: { kind: "injected" as const, coordinate: `memory:${s.space}` }, get: async () => undefined, put: async (k: string) => { writes.push(k); }, create: async () => true, delete: async () => {} };
+    const kw = await mintCreds(s.auth, newIdentity(), "delivery");
+    const wrongOwn = await refusal(revokeUserKeysAtBroker({ ...s.target, store: recording, auth: { ...s.auth, sys: { ...s.auth.sys, signingSeed: foreign.sys.signingSeed } } }, [{ key: credsClaims(kw).sub!, at: Math.floor(Date.now() / 1000) }]));
+    check("a trust record whose own system seed does not derive its account refuses, writes no note and revokes nothing",
+      /does not derive/.test(wrongOwn) && writes.length === 0 && (await tryConnect(s.servers, kw)) === "accepted", { wrongOwn, writes });
   } catch (e) {
     check("the refusal cells ran to completion", false, (e as Error).stack ?? String(e));
   } finally {

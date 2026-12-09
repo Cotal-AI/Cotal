@@ -529,6 +529,15 @@ export async function brokerRevocationKeys(
   return (await brokerRevocationPlan(family, recover)).keys;
 }
 
+/** True when `cursor` is this freeze op's and recorded broker-revoked keys: an earlier attempt of the same op
+ *  committed to the broker step, so an attempt that composes no step may neither resume nor replace it. */
+export function keyedCursorOfOp(cursor: EndpointRepairCursor, op: { opId: string; freezeToken: number }): boolean {
+  return cursor.opId === op.opId && cursor.freezeToken === op.freezeToken && cursor.userKeys !== undefined;
+}
+
+/** Why an attempt with no broker step refuses a {@link keyedCursorOfOp} cursor. */
+export const KEYED_CURSOR_WITHOUT_STEP = "an earlier attempt of this op recorded superseded keys for broker revocation, and this attempt composes no broker revocation step, so it cannot finish that op without it; nothing was evicted";
+
 /** `cursor` with `keys` added to its verified keys, and each holder whose every key is now verified added to
  *  its verified holders, so a repair resuming the cursor skips exactly those holders. */
 export function withVerifiedKeys(cursor: EndpointRepairCursor, keys: readonly string[], holderOf: ReadonlyMap<string, string>): EndpointRepairCursor {
@@ -638,6 +647,7 @@ async function revokeAndEvictSupersededFamily(barrier: EpIssuanceBarrier, token:
       ...(plan?.recoveredCredentialId ? { recoveredCredentialId: plan.recoveredCredentialId } : {}),
     };
     const stored = await barrier.progress.load();
+    if (!plan && stored && keyedCursorOfOp(stored.cursor, progress)) throw new Error(KEYED_CURSOR_WITHOUT_STEP);
     const sameList = (a: readonly string[] | undefined, b: readonly string[] | undefined) =>
       a === b || (a !== undefined && b !== undefined && a.length === b.length && a.every((x, i) => x === b[i]));
     if (

@@ -1073,7 +1073,7 @@ async function runReconcileGate(args: ParsedArgs): Promise<void> {
       // A delivery-daemon endpoint's registrations revoke at the broker (SPEC 13.1); its repair runs the same
       // step, and refuses with the step's reason when it cannot. Every other endpoint repairs as before.
       ...(Object.hasOwn(DAEMON_ENDPOINT_BOOTSTRAPS, endpoint)
-        ? brokerRevocationForDaemonEndpoint({ space, servers: selected.server, tls: selected.tlsRequired, auth, log: () => {} }, workspaceSecretStore(root), endpoint)
+        ? await brokerRevocationForDaemonEndpoint({ space, servers: selected.server, tls: selected.tlsRequired, auth, log: (line) => console.error(line) }, workspaceSecretStore(root), endpoint)
         : {}),
       log: () => {},
     });
