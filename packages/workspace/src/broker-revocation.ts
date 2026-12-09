@@ -246,22 +246,36 @@ function rotationAdvice(root: string): string {
   }
 }
 
-/** Why a workstation root's step has nothing to sign with, or `undefined` when it has. A stripped signer and a
- *  root no space of which retained the broker's system seed are each "unavailable". It refuses, rather than
- *  answering, for a missing trust record, for a retained seed that is unreadable or names another account (see
- *  {@link retainedSeedForSystemAccount}), and for an unavailable step whose space still has an unanswered
- *  publication note, which an earlier step left and only a step can settle. */
+/** Why a workstation root's step has nothing to sign with, or `undefined` when it has: no space of the root
+ *  retained the broker's system seed. It refuses, rather than answering, for a missing trust record, for a
+ *  stripped signer (which never hosts the broker, so the step it cannot run belongs to a root that can), for a
+ *  seed that is unreadable, names another account or does not derive it (see {@link rootSystemSeed}), and for a
+ *  space with an unanswered publication note, which an earlier step left and only a step can settle. */
 export async function brokerRevocationUnavailable(store: SecretStore, space: string): Promise<string | undefined> {
   const id = store.identity;
   if (id?.kind !== "fs") return undefined;
   const auth = await getSpaceAuth(store, space);
   if (!auth) throw new Error(`no trust record for space "${space}" is on this root, so whether a takeover revokes at the broker cannot be decided; nothing was revoked`);
-  const reason = !auth.operator.seed ? "this root holds a stripped signer (no operator seed), so it cannot re-sign the space account"
-    : auth.sys.signingSeed || (await retainedSeedForSystemAccount(store, id.root, auth.sys.pub)) ? undefined
-    : `no space of this root retained the broker's system-account signing seed, so no push credential can be minted; ${rotationAdvice(id.root)}`;
-  if (reason !== undefined && (await claimLock({ space, servers: "", store, observerCreds: "", log: () => {} }).readNote()))
+  if (!auth.operator.seed) throw new Error("this root holds a stripped signer (no operator seed), so it cannot re-sign the space account, and the broker's own root revokes there; nothing was revoked");
+  if ((await rootSystemSeed(store, id.root, auth)) !== undefined) return undefined;
+  const reason = `no space of this root retained the broker's system-account signing seed, so no push credential can be minted; ${rotationAdvice(id.root)}`;
+  if (await claimLock({ space, servers: "", store, observerCreds: "", log: () => {} }).readNote())
     throw new Error(`an earlier claim publication for space "${space}" was never answered, and ${reason}, so a takeover cannot finish what that publication started; nothing was revoked`);
   return reason;
+}
+
+/** A trust record's own system seed, checked like a retained record. */
+function ownSystemSeed(auth: SpaceAuth): string | undefined {
+  if (!auth.sys.signingSeed) return undefined;
+  assertSeedForSystemAccount({ v: 1, kind: "system-signing-seed", sysPub: auth.sys.pub, signingSeed: auth.sys.signingSeed }, auth.sys.pub, auth.space);
+  return auth.sys.signingSeed;
+}
+
+/** The seed a workstation root signs the step with: the space's own, else one another space retained. Every
+ *  retained record of the root is checked either way (see {@link retainedSeedForSystemAccount}). */
+async function rootSystemSeed(store: SecretStore, root: string, auth: SpaceAuth): Promise<string | undefined> {
+  const retained = await retainedSeedForSystemAccount(store, root, auth.sys.pub);
+  return ownSystemSeed(auth) ?? retained;
 }
 
 /** The trust and the system signing seed the step signs and pushes with. */
@@ -271,14 +285,12 @@ async function signingMaterial(t: BrokerRevocationTarget): Promise<{ auth: Space
     const unavailable = await brokerRevocationUnavailable(t.store, t.space);
     if (unavailable) throw new Error(`${unavailable}; nothing was revoked`);
     const auth = (await getSpaceAuth(t.store, t.space))!;
-    // Every space on a root shares the broker's system account, so another space's record serves this one.
-    const seed = auth.sys.signingSeed ?? (await retainedSeedForSystemAccount(t.store, id.root, auth.sys.pub))!;
-    return { auth, sys: { pub: auth.sys.pub, signingSeed: seed } };
+    return { auth, sys: { pub: auth.sys.pub, signingSeed: (await rootSystemSeed(t.store, id.root, auth))! } };
   }
   const auth = t.auth;
   if (!auth) throw new Error(`no trust record for space "${t.space}"; nothing was revoked`);
   if (!auth.operator.seed) throw new Error("this composition holds a stripped signer (no operator seed), so it cannot re-sign the space account; nothing was revoked");
-  let seed = auth.sys.signingSeed;
+  let seed = ownSystemSeed(auth);
   if (!seed) {
     const record = await readSystemSigningSeed(t.store, t.space);
     if (record) { assertSeedForSystemAccount(record, auth.sys.pub, t.space); seed = record.signingSeed; }

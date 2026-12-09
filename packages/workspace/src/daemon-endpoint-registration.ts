@@ -148,23 +148,28 @@ async function withDaemonEndpointSession(t: DaemonEndpointTarget, contract: Daem
  *  without an observer credential cannot prove a single server, so the step refuses there. Every caller that
  *  finishes a daemon-served endpoint's barrier composes this, `cotal manager reconcile-gate` included.
  *
- *  A workstation root with nothing to sign the step with (no space retained the broker's system seed, or a
- *  stripped signer) composes no step: its takeovers complete as they did before broker revocation, evicting the
- *  superseded family without refusing it at the broker, and the reason is logged once per space (SPEC 13.1).
- *  A missing trust record, or an unanswered publication an earlier step left, refuses instead; so does the
- *  barrier or reconciler when the op's cursor already recorded keys for the step. */
+ *  A workstation root no space of which retained the broker's system seed composes no step: its takeovers
+ *  complete as they did before broker revocation, evicting the superseded family without refusing it at the
+ *  broker, and the reason is logged once per root, endpoint and space (SPEC 13.1).
+ *  A missing trust record, a stripped signer, a seed that cannot be trusted, or an unanswered publication an
+ *  earlier step left composes the step, which refuses once it has keys to revoke; so does the barrier or
+ *  reconciler when the op's cursor already recorded keys for the step. */
 export async function brokerRevocationForDaemonEndpoint(t: Pick<DaemonEndpointTarget, "space" | "servers" | "tls" | "auth" | "log">, store: SecretStore, endpoint: string) {
   const composition = store.identity?.kind === "fs" ? { injected: false as const, root: store.identity.root } : { injected: true as const };
-  const unavailable = await brokerRevocationUnavailable(store, t.space);
+  // A refusal here is left to the step, which repeats this check when it has keys to revoke: a registration with
+  // nothing superseded is not refused, and the repair reports the refusal as the step's own.
+  const unavailable = await brokerRevocationUnavailable(store, t.space).catch(() => undefined);
   if (unavailable) {
-    if (!warnedWithoutStep.has(t.space)) {
-      warnedWithoutStep.add(t.space);
+    const warned = `${composition.injected ? "" : composition.root}\0${endpoint}\0${t.space}`;
+    if (!warnedWithoutStep.has(warned)) {
+      warnedWithoutStep.add(warned);
       t.log(`⚠ ${endpoint}: takeovers in space "${t.space}" do not revoke superseded serve credentials at the broker: ${unavailable}. They are evicted as before and stay valid until they expire.`);
     }
     return {};
   }
   return {
     revokeAtBroker: async (keys: readonly { key: string; at: number; raise?: true }[]) => {
+      await brokerRevocationUnavailable(store, t.space); // its refusals name the cause before the topology does
       const observerCreds = await store.get(membershipObserverCredsKey(t.space, composition));
       if (!observerCreds) throw new Error("no membership observer credential is stored for this space, so the broker's topology cannot be proven; nothing was revoked");
       await revokeUserKeysAtBroker({ space: t.space, servers: t.servers, tls: t.tls, store, auth: t.auth, observerCreds, log: t.log }, keys);
