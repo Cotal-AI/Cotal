@@ -26,12 +26,15 @@
  *    records still naming the old process, pinning a dead one, pinning a live process that is not what listens at
  *    the broker address, a registry entry naming another root, and a note with no process pin each refuse; an injected composition recovers only with its own replacement proof;
  *  - an account with no live connection still has its single server proven;
+ *  - the applied-claim record: written only on "jwt updated" (with the claim, the server and the push key), never on
+ *    a refused or unanswered push; missing or unreadable reads as not confirmed; a note it answers is cleared, and
+ *    a note with another push key still refuses;
  *  - pruning: a key recorded single-use whose one JWT is past its expiry by the broker's clock is neither added
  *    nor kept, and a later step prunes its entry; unrecorded and raised entries are kept; an unreadable record
  *    refuses.
  */
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect, type NatsConnection } from "@nats-io/transport-node";
@@ -40,13 +43,13 @@ import {
   mintMembershipObserverCreds, newIdentity, serverConfig, standaloneConnectOpts, stripSpaceAuth, type SecretStore, type SpaceAuth,
 } from "@cotal-ai/core";
 import {
-  BROKER_AUTH_KEY, NATS_PIDFILE, REVOCATION_PRUNE_MARGIN_SEC, authDir, brokerRevocationForDaemonEndpoint, getSpaceAuth, identityRecord, putSpaceAuth, recordMesh,
+  BROKER_AUTH_KEY, NATS_PIDFILE, REVOCATION_PRUNE_MARGIN_SEC, authDir, brokerRevocationForDaemonEndpoint, getSpaceAuth, identityRecord, putSpaceAuth, readAppliedClaim, recordMesh,
   recordSingleUseKey, retainSystemSigningSeed, revokeUserKeysAtBroker, singleUseKeyKey, spaceSegment, systemSigningSeedKey, workspaceSecretStore, writePidPair,
 } from "@cotal-ai/workspace";
 import { createSuite, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { pickFreePort } from "./_free-port.js";
 
-const EXPECTED_CELLS = 51;
+const EXPECTED_CELLS = 59;
 const { check, finish, passed, failed } = createSuite();
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const refusal = (p: Promise<unknown>): Promise<string> => p.then(() => "ok", (e: Error) => e.message);
@@ -194,6 +197,7 @@ for (const kind of ["memory", "full"] as const) {
     s.proc()!.kill("SIGCONT");
     check("a real unanswered push refuses, and the note written before the send names this broker run",
       paused && unanswered !== "ok" && note?.serverId === runId, { paused, unanswered, note });
+    check("an unanswered push writes no applied record", (await readAppliedClaim(s.store, s.space)) === undefined);
     await wait(500);
     const again = await refusal(revokeUserKeysAtBroker(s.target, [{ key: credsClaims(await mintCreds(s.auth, newIdentity(), "delivery")).sub!, at: Math.floor(Date.now() / 1000) }]));
     check("while that run lasts, the next revocation refuses, naming cotal down / cotal up", /never answered/.test(again) && /cotal up/.test(again), again);
@@ -250,6 +254,9 @@ for (const kind of ["memory", "full"] as const) {
       provesBrokerReplacement: async (pending, serverId) => { asked = { pending, serverId }; return pending.serverId === heldRun && serverId === newRun; } }, [{ key: credsClaims(k).sub!, at: Math.floor(Date.now() / 1000) }]));
     check("an injected composition recovers only with its own replacement proof: none refuses, one that proves exactly that pair publishes",
       /has not proven/.test(unproven) && proven === "ok" && values.get(`${spaceSegment(s.space)}/claims-unconfirmed.json`) === "null", { unproven, proven, asked });
+    const injectedRecord = await readAppliedClaim(injectedStore(), s.space);
+    check("an injected store's applied record is kept in the store and names the run that applied the push",
+      injectedRecord?.serverId === newRun && values.has(`${spaceSegment(s.space)}/claims-applied.json`), injectedRecord);
   } catch (e) {
     check("injected/ownership: the cells ran to completion", false, (e as Error).stack ?? String(e));
   } finally {
@@ -331,6 +338,7 @@ for (const kind of ["memory", "full"] as const) {
     check("no retained system seed refuses and revokes nothing", /system-account signing seed/.test(noSeed) && (await tryConnect(s.servers, k)) === "accepted", noSeed);
     const unproven = await refusal(revokeUserKeysAtBroker({ ...s.target, observerCreds: await mintCreds(s.auth, newIdentity(), "delivery") }, [{ key, at: Math.floor(Date.now() / 1000) }]));
     check("a topology that cannot be proven single-server refuses and revokes nothing", /not proven/.test(unproven) && (await tryConnect(s.servers, k)) === "accepted", unproven);
+    check("a refused step writes no applied record", (await readAppliedClaim(s.store, s.space)) === undefined);
     // A space created before seeds were retained has no record of its own; the root's other space retained the
     // broker's system account seed, which every space on the root shares.
     const ko = await mintCreds(s.otherAuth, newIdentity(), "delivery");
@@ -390,6 +398,53 @@ for (const kind of ["memory", "full"] as const) {
       /does not derive/.test(wrongOwn) && writes.length === 0 && (await tryConnect(s.servers, kw)) === "accepted", { wrongOwn, writes });
   } catch (e) {
     check("the refusal cells ran to completion", false, (e as Error).stack ?? String(e));
+  } finally {
+    for (const c of conns) await c.close().catch(() => {});
+    await s.cleanup();
+  }
+}
+
+// The applied-claim record: written on "jwt updated" only, read as not confirmed when missing or unreadable, and a
+// note it answers (the same push key on the same run) is cleared instead of refusing.
+{
+  const s = await stack("memory", "a");
+  const conns: NatsConnection[] = [];
+  try {
+    const recordPath = join(authDir(s.root), `${spaceSegment(s.space)}.claims-applied.json`);
+    const notePath = join(authDir(s.root), `${spaceSegment(s.space)}.claims-unconfirmed.json`);
+    const noteNow = () => (existsSync(notePath) ? JSON.parse(readFileSync(notePath, "utf8")) as { pushKey?: string } | null : null);
+    check("a root with no push has no applied record, and it reads as not confirmed",
+      !existsSync(recordPath) && (await readAppliedClaim(s.store, s.space)) === undefined);
+    const hold = await connect({ servers: s.servers, ...standaloneConnectOpts({ creds: await mintCreds(s.auth, newIdentity(), "delivery"), tls: false }), maxReconnectAttempts: -1 });
+    conns.push(hold);
+    const runId = hold.info!.server_id;
+    const key = async () => [{ key: credsClaims(await mintCreds(s.auth, newIdentity(), "delivery")).sub!, at: Math.floor(Date.now() / 1000) }];
+    const first = await refusal(revokeUserKeysAtBroker(s.target, await key()));
+    const rec = await readAppliedClaim(s.store, s.space);
+    const stored = existsSync(recordPath) ? JSON.parse(readFileSync(recordPath, "utf8")) as Record<string, unknown> : {};
+    check("a confirmed push records the claim it applied, the proven server and its push key, with nothing secret, mode 0600, and clears the note",
+      first === "ok" && rec?.serverId === runId && rec.accountJwt === (await getSpaceAuth(s.store, s.space))!.account.jwt && /^U/.test(rec.pushKey)
+        && JSON.stringify(Object.keys(stored).sort()) === JSON.stringify(["accountJwt", "pushKey", "serverId", "v"])
+        && (statSync(recordPath).mode & 0o777) === 0o600 && noteNow() === null, { first, rec, stored });
+    // A crash after the record and before the note's clear: the note names this run and carries the record's push key.
+    writeFileSync(notePath, JSON.stringify({ v: 1, serverId: runId, servers: s.servers, pushKey: rec!.pushKey, at: new Date().toISOString(), broker: identityRecord(s.proc()!.pid!) }));
+    const lines: string[] = [];
+    const healedKey = await key();
+    const healed = await refusal(revokeUserKeysAtBroker({ ...s.target, log: (l: string) => lines.push(l) }, healedKey));
+    await wait(300);
+    check("a note the applied record answers (same push key, same run) is cleared and the step publishes without a broker restart",
+      healed === "ok" && lines.some((l) => /note cleared/.test(l)) && noteNow() === null && (await readAppliedClaim(s.store, s.space))?.pushKey !== rec!.pushKey, { healed, lines });
+    // An answered push A, then an identical unanswered push B: B's note carries its own key, which no record does.
+    const recordA = (await readAppliedClaim(s.store, s.space))!;
+    const pushB = newIdentity().id;
+    writeFileSync(notePath, JSON.stringify({ v: 1, serverId: runId, servers: s.servers, pushKey: pushB, at: new Date().toISOString(), broker: identityRecord(s.proc()!.pid!) }));
+    const unmatched = await refusal(revokeUserKeysAtBroker(s.target, await key()));
+    check("a note whose push key no record carries refuses as before, keeps the note and leaves the record",
+      /never answered/.test(unmatched) && noteNow()?.pushKey === pushB && (await readAppliedClaim(s.store, s.space))?.pushKey === recordA.pushKey, unmatched);
+    writeFileSync(recordPath, "{not json");
+    check("an unreadable applied record reads as not confirmed", (await readAppliedClaim(s.store, s.space)) === undefined);
+  } catch (e) {
+    check("applied record: the cells ran to completion", false, (e as Error).stack ?? String(e));
   } finally {
     for (const c of conns) await c.close().catch(() => {});
     await s.cleanup();
