@@ -288,7 +288,7 @@ export async function enterChannelTagWrite(authority: EntryAuthority, request: R
  * excluded. Select F only from durable proof at this cut; the handoff verifies delivery separately. */
 export async function continueOriginalChannelTagEntry(authority: EntryAuthority, original: Registered,
   cut?: "failed-projection" | "silent" | "unresolved" | "expired" | "prior"
-    | TerminalHandoff,
+    | TerminalHandoff, observeRefusal?: (refusal: "A" | "F" | "P") => void,
 ): Promise<EntryResult> {
   const phase = { phase: "original", writer: original.writer } as const;
   if (authority.store.preparedTerminals) {
@@ -315,7 +315,9 @@ export async function continueOriginalChannelTagEntry(authority: EntryAuthority,
     return handoff(authority, original, phase, current => {
       if (!authority.store.preparedTerminals) return selected;
       const currentRow = creatorRow(authority, original, current);
-      return row && currentRow && isDeepStrictEqual(row, currentRow) ? selected : "U";
+      if (!row || !currentRow || !isDeepStrictEqual(row, currentRow)) return "U";
+      if (selected === "F" && row.stop === "F" && terminal === undefined) observeRefusal?.("F");
+      return selected;
     });
   }
   const verifyCreator = cut === "expired" || cut === "prior" || pending !== undefined;
@@ -333,7 +335,10 @@ export async function continueOriginalChannelTagEntry(authority: EntryAuthority,
     if (pending) return "U";
     const refusal = terminalRefusal(row, snapshot);
     if (row.decision?.phase === "continuity" && (refusal === "A" || refusal === "K")) return silent;
-    if (refusal === "A" || refusal === "P") return refusal;
+    if (refusal === "A" || refusal === "P") {
+      observeRefusal?.(refusal);
+      return refusal;
+    }
     if (refusal !== undefined || cut === "prior") return "U";
     const stamp = operationStamp(row.operationId)!;
     const time = rejectStamp(snapshot.head, stamp);

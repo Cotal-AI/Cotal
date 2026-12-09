@@ -57,8 +57,13 @@ export async function decideChannelTagWrite(original: Registered, pinned: Pinned
     if (cut.kind === "unresolved") relinquish(cut.basis);
     if (cut.kind !== "terminal") {
       const release = cut.kind === "legacy-prior" ? cut.reason === "K" ? "silent" : cut.reason === "F" ? "failed-projection" : "prior" : cut.kind;
-      const application = await continueOriginalChannelTagEntry(proof.authority, original, release);
-      if (cut.kind === "legacy-prior") return { kind: "prior", reason: cut.reason, application };
+      let observed: "A" | "F" | "P" | undefined;
+      const application = await continueOriginalChannelTagEntry(proof.authority, original, release,
+        cut.kind === "legacy-prior" ? (refusal) => { observed = refusal; } : undefined);
+      if (cut.kind === "legacy-prior") {
+        if (observed === cut.reason) return { kind: "prior", reason: cut.reason, application };
+        return { kind: "unresolved", application: isUnavailableReply(application, original.transportId) ? application : { kind: "silent" } };
+      }
       return cut.kind === "expired" ? { kind: "expired", application } : { kind: "unresolved", application };
     }
     let terminal = undefined as ChannelTagTerminal | undefined;
