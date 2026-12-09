@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { approvedAlready, resultScreen, type RepairPlanView, type RepairStepView } from "../src/repair.ts";
+import { approvedAlready, readResult, resultScreen, type RepairPlanView, type RepairStepView } from "../src/repair.ts";
 
 /** The screen after Repair: one line for what was fixed, then one row per step and space that still
  *  needs the person, each with its one button. Done steps and steps that needed no change aren't listed. */
@@ -38,6 +38,16 @@ test("each left step gets the button that fixes it: Sign in, Check for updates, 
 test("a repaired computer lists nothing; Nothing needed is not reported as a fix", () => {
   assert.deepEqual(resultScreen({ repaired: true, remaining: [], steps: [{ step: "spaces", outcome: "fix", spaces: ["team"], found: "1 space has stopped on this computer.", changed: "team was started again." }] }), { line: "team was started again.", rows: [] });
   assert.deepEqual(resultScreen({ repaired: true, steps: [{ step: "spaces", outcome: "fix", found: "x", changed: "Nothing needed to start." }] }), { line: "Nothing needed to change.", rows: [] });
+});
+
+test("spaces the background service is still starting are said, never Nothing needed to change", () => {
+  // The service's answer after a run whose new check found a space still starting (`waiting`, AGTEC-8292).
+  const restarted = { step: "service-running", outcome: "fix", found: "x", changed: "The background service was restarted with this version." };
+  assert.deepEqual(resultScreen(readResult({ repaired: true, remaining: [], steps: [], waiting: true })), { line: "Some spaces on this computer are still starting.", rows: [] });
+  assert.deepEqual(resultScreen(readResult({ repaired: true, remaining: [], steps: [restarted], waiting: true })), { line: "The background service was restarted with this version. Some spaces on this computer are still starting.", rows: [] });
+  assert.equal(resultScreen(readResult({ repaired: false, remaining: [stale("demo")], steps: [], waiting: true })).line, "1 step still needs you. Some spaces on this computer are still starting.");
+  assert.deepEqual(resultScreen(readResult({ repaired: true, remaining: [], steps: [] })), { line: "Nothing needed to change.", rows: [] }, "with every space answering the line is unchanged");
+  assert.equal(readResult({ repaired: true, steps: [], waiting: "yes" }).waiting, undefined, "only a true waiting counts");
 });
 
 test("a failed step is the one row; what it fixed first leads the line", () => {

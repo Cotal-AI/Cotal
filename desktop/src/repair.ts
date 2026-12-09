@@ -5,7 +5,11 @@ import { forTerminal, type Request } from "./model";
 export interface RepairStepView { step: string; outcome: "ok" | "fix" | "needs-you" | "cannot" | "unchecked"; found: string; change?: string; changed?: string; failed?: string; failureReason?: string; detail?: string; consent?: "takeover" | "start-stopped" | "remove-old-registration" | "replace-service-registration"; space?: string; spaces?: string[]; action?: "update" | "reinstall" | "move"; disconnected?: true; finishDisconnect?: true; agentsUnknown?: true; agents?: { space: string; name: string; application: string }[]; owner?: { kind: "app" | "cli" } }
 export interface RepairPlanView { digest: string; steps: RepairStepView[] }
 /** What applying returned: each step as applied, and what a new check finds still needs fixing. */
-export interface RepairResultView { steps: RepairStepView[]; repaired: boolean; remaining?: RepairStepView[] }
+/** `waiting`: the new check found spaces the background service is still starting. */
+export interface RepairResultView { steps: RepairStepView[]; repaired: boolean; remaining?: RepairStepView[]; waiting?: true }
+
+/** The same sentence the account's repair report gives for those spaces. */
+const STILL_STARTING = "Some spaces on this computer are still starting.";
 
 /** The approval for every step that needs one, in plain words. Choosing the button approves all of
  *  them, so each is named. Empty when nothing needs asking. */
@@ -128,8 +132,9 @@ export function resultScreen(result: RepairResultView): RepairResultScreen {
   const count = rows.size;
   const tail = failed ? (fixed.length ? "Then Repair stopped at a step it couldn't finish." : "Repair stopped at a step it couldn't finish.")
     : !remaining ? "Repair couldn't check this computer again."
-    : fixed.length ? "" : count ? (count === 1 ? "1 step still needs you." : `${count} steps still need you.`) : "Nothing needed to change.";
-  return { line: [...fixed, tail].filter(Boolean).join(" "), rows: [...rows.values()] };
+    : fixed.length ? "" : count ? (count === 1 ? "1 step still needs you." : `${count} steps still need you.`) : result.waiting ? "" : "Nothing needed to change.";
+  // The new check found spaces the background service is still starting: Repair changes nothing for them.
+  return { line: [...fixed, tail, result.waiting ? STILL_STARTING : ""].filter(Boolean).join(" "), rows: [...rows.values()] };
 }
 
 /** What Details shows for a failed step: the service's words, unless they are written for a terminal
@@ -219,4 +224,9 @@ export function readPlan(value: Record<string, unknown>): RepairPlanView {
     return raw as RepairStepView;
   });
   return { digest: value.digest, steps };
+}
+
+/** What Repair answered after running a plan. */
+export function readResult(value: Record<string, unknown>): RepairResultView {
+  return { steps: Array.isArray(value.steps) ? value.steps : [], repaired: value.repaired === true, ...(Array.isArray(value.remaining) ? { remaining: value.remaining } : {}), ...(value.waiting === true ? { waiting: true as const } : {}) };
 }
