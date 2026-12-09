@@ -2068,7 +2068,10 @@ broker revocation step into the endpoint barrier and reconciler; when it does:
   one proven standalone server (§13.13) and refuses otherwise. One update is in flight per
   account. Before a push is sent, a durable note records it unconfirmed with the broker run's
   `server_id`; only "jwt updated" clears the note. While the note names the current run, every
-  later publication refuses; a new run of the same broker clears it.
+  later publication refuses. Only a proven replacement of the same controlled broker clears it: the
+  same address and a new `server_id`, and on a root its own records pin the broker process the push
+  went to (kept in the note) as exited and now pin a different, running process; an injected
+  composition must supply its own proof of replacement, and without one never clears the note.
 - Every repair of a family whose registrations run the step runs it too (the reconciler and the
   operator's gate repair), and refuses with the step's reason rather than reopen on the ledger
   revoke alone.

@@ -32,6 +32,8 @@ import { authDir, getSpaceAuth, replaceSpaceAccountAuth, spaceSegment, stackJour
 import { readLocalRecordSource } from "./local-record-source.js";
 import { decodeLocalJson } from "./protected-records.js";
 import { brokerUrlKey, canonicalRoot, findMesh } from "./mesh-registry.js";
+import { NATS_PIDFILE } from "./local-process.js";
+import { assertRecordIdentity, verifyIdentityPin, type ProcessIdentityRecord } from "./pid.js";
 import { segmentedKey } from "./space-segmentation.js";
 import { readSystemSigningSeed } from "./system-signing-seed.js";
 
@@ -47,6 +49,11 @@ export interface BrokerRevocationTarget {
   /** The membership observer credential, for the single-server proof (a CONNZ sweep). */
   observerCreds: string;
   log: (line: string) => void;
+  /** An injected composition's proof that `serverId` is a new run of the broker it controls and that the run an
+   *  unanswered publication went to is over (its backend replaced that broker). Without it, an injected
+   *  composition never recovers from an unanswered publication by itself. A root on disk proves this from its
+   *  own process records instead. */
+  provesBrokerReplacement?: (pending: { serverId: string; servers: string }, serverId: string) => Promise<boolean>;
 }
 
 /** The claim locks this async context already holds, so a holder that reaches another writer (`up`'s render
@@ -72,7 +79,11 @@ function claimSlot(store: SecretStore, space: string): string {
 }
 
 /** The note a push leaves while its outcome is unknown. */
-interface Unconfirmed { v: 1; serverId: string; servers: string; pushKey: string; at: string }
+interface Unconfirmed {
+  v: 1; serverId: string; servers: string; pushKey: string; at: string;
+  /** On a root on disk, the owned broker process (pid and start token) the push went to, from the root's records. */
+  broker?: ProcessIdentityRecord;
+}
 
 const PUSH_BUDGET_MS = 30_000;
 const inProcessLocks = new Map<string, Promise<void>>();
@@ -133,34 +144,60 @@ async function provenServerId(t: BrokerRevocationTarget, accountPub: string): Pr
 }
 
 /** Recovery from an unanswered publication is a new run of the SAME controlled broker, never merely a different
- *  server: the same broker address (normalised), a new `server_id`, and, on a root `cotal up` owns, that root's
- *  stack journal naming this space and that address (the broker its controller started and restarts). An
- *  injected composition's broker is its backend's own at that address. Throws naming why otherwise. */
-function assertControlledReplacement(t: BrokerRevocationTarget, pending: Unconfirmed, serverId: string): void {
+ *  server. Every case needs the same broker address (normalised) and a new `server_id`. Then:
+ *   - a root on disk: the push went to an owned broker process its records pinned (pid and start token, kept in
+ *     the note), that process is gone (exited, or its pid reused), and the root's records now pin a different
+ *     process that is alive: the broker this root started for this space at this address. Stale records refuse:
+ *     a record whose process is not alive, or one still naming the old process;
+ *   - an injected composition: its own `provesBrokerReplacement` answers true. Without one it never recovers.
+ *  Throws naming why otherwise. */
+async function assertControlledReplacement(t: BrokerRevocationTarget, pending: Unconfirmed, serverId: string): Promise<void> {
   const here = brokerUrlKey(t.servers);
   if (brokerUrlKey(pending.servers) !== here)
     throw new Error(`an earlier claim publication to the broker at ${pending.servers} was never answered, and this step now reaches ${t.servers}; only a new run of that same broker clears it; nothing was revoked`);
   if (pending.serverId === serverId)
     throw new Error(`an earlier claim publication to this broker run (server ${serverId}) was never answered, so it may still apply; nothing more is published until the broker is restarted (\`cotal down\` then \`cotal up\`)`);
   const id = t.store.identity;
-  if (id?.kind === "fs" && !controllerOwnsBroker(id.root, t.space, here))
-    throw new Error(`an earlier claim publication was never answered, and the broker at ${t.servers} is not the one this root's stack controller started for "${t.space}", so its new run cannot be shown to be that broker's restart; restart this root's own stack with \`cotal down\` then \`cotal up\`; nothing was revoked`);
+  if (id?.kind !== "fs") {
+    if (!t.provesBrokerReplacement || !(await t.provesBrokerReplacement({ serverId: pending.serverId, servers: pending.servers }, serverId)))
+      throw new Error(`an earlier claim publication to server ${pending.serverId} was never answered, and this composition has not proven that server ${serverId} is a new run of the broker it controls with the old run over; nothing was revoked. Clear the note only once that broker run is known to be over`);
+    return;
+  }
+  const refuse = (why: string) => new Error(`an earlier claim publication was never answered, and ${why}, so the new broker run cannot be shown to be this root's own broker restarted with the old run over; restart this root's own stack with \`cotal down\` then \`cotal up\`; nothing was revoked`);
+  if (!pending.broker) throw refuse("the root's records named no owned broker process when that push was sent");
+  const old = assertRecordIdentity(pending.broker).kind;
+  if (old !== "gone" && old !== "mismatch") throw refuse(`the broker process the push went to (pid ${pending.broker.pid}) ${old === "match" ? "is still running" : "cannot be shown to have exited"}`);
+  const now = ownedBrokerProcess(id.root, t.space, here);
+  if (!now) throw refuse(`this root's records name no owned broker for "${t.space}" at ${t.servers}`);
+  if (now.pid === pending.broker.pid && now.token === pending.broker.token) throw refuse("this root's records still name the broker process the push went to");
+  if (assertRecordIdentity(now).kind !== "match") throw refuse(`the broker process this root's records name (pid ${now.pid}) is not running`);
 }
 
-/** Whether `root` started the broker at `serverKey` for `space`: its stack controller journal names that space
- *  and address, or (a root the earlier launcher started) this machine's registry records `space` as started by
- *  `cotal up` at this very root on that address. */
-function controllerOwnsBroker(root: string, space: string, serverKey: string): boolean {
-  try {
-    const entry = findMesh(space);
-    if (entry && entry.origin === "up" && canonicalRoot(entry.root) === canonicalRoot(root) && brokerUrlKey(entry.server) === serverKey) return true;
-  } catch { /* an unreadable registry proves nothing */ }
+/** The broker process `root` started for `space` at `serverKey`, as its records pin it (pid and start token):
+ *  the stack controller journal (root, space and address all matching, and its broker member's process pin),
+ *  or, for a root the earlier launcher started, this machine's registry entry for `space` started by `cotal up`
+ *  at this very root on that address together with the root's broker pidfile and its identity pin. */
+function ownedBrokerProcess(root: string, space: string, serverKey: string): ProcessIdentityRecord | undefined {
+  const canonical = canonicalRoot(root);
   try {
     const bytes = readLocalRecordSource(stackJournalPath(root), 64 * 1024, true);
-    if (bytes === undefined) return false;
-    const j = decodeLocalJson(bytes) as { schemaVersion?: unknown; kind?: unknown; space?: unknown; server?: unknown } | null;
-    return j?.schemaVersion === 1 && j.kind === "cotal-stack-controller" && j.space === space && typeof j.server === "string" && brokerUrlKey(j.server) === serverKey;
-  } catch { return false; }
+    if (bytes !== undefined) {
+      const j = decodeLocalJson(bytes) as { schemaVersion?: unknown; kind?: unknown; root?: unknown; space?: unknown; server?: unknown; members?: unknown } | null;
+      if (j?.schemaVersion !== 1 || j.kind !== "cotal-stack-controller" || typeof j.root !== "string" || canonicalRoot(j.root) !== canonical
+        || j.space !== space || typeof j.server !== "string" || brokerUrlKey(j.server) !== serverKey || !Array.isArray(j.members)) return undefined;
+      const member = (j.members as { role?: unknown; process?: { pid?: unknown; token?: unknown } }[]).find((m) => m?.role === "broker");
+      const p = member?.process;
+      return p && Number.isSafeInteger(p.pid) && typeof p.token === "string" ? { pid: p.pid as number, token: p.token } : undefined;
+    }
+  } catch { return undefined; }
+  try {
+    const entry = findMesh(space);
+    if (!entry || entry.origin !== "up" || canonicalRoot(entry.root) !== canonical || brokerUrlKey(entry.server) !== serverKey) return undefined;
+  } catch { return undefined; }
+  const pin = verifyIdentityPin(join(root, ".cotal", NATS_PIDFILE));
+  if (pin.kind === "match") return pin.record;
+  if (pin.kind === "mismatch") return pin.record;
+  return undefined;
 }
 
 /** Whether the store is a root on disk (its saved trust is read and written there). */
@@ -179,7 +216,8 @@ async function signingMaterial(t: BrokerRevocationTarget): Promise<{ auth: Space
 /** One push of `accountJwt`, noted `unconfirmed` before it is sent and cleared only on "jwt updated". */
 async function publish(t: BrokerRevocationTarget, lock: ReturnType<typeof claimLock>, sys: { pub: string; signingSeed: string }, accountPub: string, accountJwt: string, serverId: string): Promise<void> {
   const pusher = newIdentity();
-  await lock.writeNote({ v: 1, serverId, servers: brokerUrlKey(t.servers), pushKey: pusher.id, at: new Date().toISOString() });
+  const id = t.store.identity, owned = id?.kind === "fs" ? ownedBrokerProcess(id.root, t.space, brokerUrlKey(t.servers)) : undefined;
+  await lock.writeNote({ v: 1, serverId, servers: brokerUrlKey(t.servers), pushKey: pusher.id, at: new Date().toISOString(), ...(owned ? { broker: owned } : {}) });
   const creds = await mintClaimsUpdaterCreds(sys, accountPub, pusher);
   const nc = await dialerFor(t.servers)({
     servers: t.servers, ...standaloneConnectOpts({ tls: t.tls === true }),
@@ -204,7 +242,7 @@ export async function revokeUserKeysAtBroker(t: BrokerRevocationTarget, keys: re
     const accountPub = auth.account.pub;
     const serverId = await provenServerId(t, accountPub);
     const pending = await lock.readNote();
-    if (pending) assertControlledReplacement(t, pending, serverId);
+    if (pending) await assertControlledReplacement(t, pending, serverId);
     // The newest saved claim, never older than what any earlier publication carried; at most one claim a second.
     const current = (onDisk(t) ? await getSpaceAuth(t.store, t.space) : auth)!;
     const iat = (jwt: string) => JSON.parse(Buffer.from(jwt.split(".")[1]!, "base64url").toString("utf8")).iat as number;
