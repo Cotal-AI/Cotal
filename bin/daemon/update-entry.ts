@@ -18,7 +18,9 @@ import { isDaemonStatusInterrupted, legacyMachineConnectionNotice, legacyMachine
 import { cleanupExecutionStore } from "../execution-store.js";
 import { repairExecutionInstallModes } from "../execution-transaction.js";
 import { prepareExecutionUpdate, preflightExecutionUpdate, recoverExecutionUpdate, executionInstallRoot } from "./execution-update.js";
+import { reportIndependentUpdateService } from "./update-service-owner.js";
 import type { ExecutionPreinstallReceipt } from "./execution-preinstall-client.js";
+import { independentServiceAdmissionReason } from "./execution-preinstall.js";
 import { connectorConfigDir, findMesh, isWorkflowUpdateWait, logicalExecutionEntry, pruneRetainedConnectorConfig, retainConnectorConfig, shellPath, spaceFromSegment } from "@cotal-ai/workspace";
 import { hasUnreadMappedUpdateManager, reportRunningManagers } from "@cotal-ai/cli/update";
 import { adoptAutomaticUpdateChild } from "./update-scope.js";
@@ -1006,6 +1008,14 @@ const composed: Command = { ...command, async run(args) {
   // The daemon started this update and restarts itself once this process has exited. A restart
   // asked for from here would stop this process with the rest of the service.
   if (admission?.disposition === "deferred") {
+    // The verified staged publishing parent reports this custody outcome after reconciliation.
+    if (admission === inheritedAdmission && recoveryAdmission?.execution && recoveryAdmission.phase !== "restoring"
+      && process.env.COTAL_UPDATE_PARENT === String(process.ppid) && process.env.COTAL_UPDATE_PARENT_WAITS === "1"
+      && process.env.COTAL_AUTO_UPDATE !== "1" && !linuxUpdateStopConsent(args.values["stop-agents"])
+      && admission.reason === independentServiceAdmissionReason) return;
+    if (recoveryAdmission?.phase !== "restoring" && args.values.self === true && !linuxUpdateStopConsent(args.values["stop-agents"])
+      && !process.env.COTAL_UPDATE_PARENT && process.env.COTAL_AUTO_UPDATE !== "1" && targetReceipt?.daemon && replacementVersion
+      && await reportIndependentUpdateService(logicalExecutionEntry()!, replacementVersion, targetReceipt.daemon)) return;
     if (recoveryAdmission?.phase !== "restoring") finishDeferredUpdate(admission.reason, args.values["stop-agents"], systemdActivationDeferred());
     return;
   }
@@ -1013,6 +1023,7 @@ const composed: Command = { ...command, async run(args) {
   // Only an explicitly deferred activation needs a Manager census. Keep the guarded service start.
   if (packageCheck === "current") {
     const entry = logicalExecutionEntry();
+    if (staged && entry && args.values.self === true && !linuxUpdateStopConsent(args.values["stop-agents"]) && !process.env.COTAL_UPDATE_PARENT && await reportIndependentUpdateService(entry, updateRuntime.version())) return;
     if (staged && entry && !process.env.COTAL_UPDATE_PARENT && await activateDeferredUpdate(entry, updateRuntime.version(), args.values, plan => { admission = plan; return consumeAdmission(args.values); }, args.values.self !== true)) return;
     const state = join(homeCotalDir(), "daemon");
     if (daemonObserved || !existsSync(unitReceiptFile({ state })) || await observeUpdateDaemon()) return;
