@@ -227,7 +227,10 @@ What stays valid until it expires, each named in the log:
   the clocks of hosts that share a manager folder in sync;
 - a credential written by an earlier release with no recorded issue time;
 - the credentials of a manager whose authority is a hosted auth service. Its supervisor and executor
-  credentials have no ledger row and are not evicted either.
+  credentials have no ledger row and are not evicted either;
+- the credentials of a manager on a root that holds a stripped signer (a `cotal supervise` container
+  that mounts `signer.json` and holds no operator seed). Its restart evicts them and logs that they
+  are not revoked at the broker. A repair of another manager's gate from such a root refuses.
 
 ### Delivery lease observations
 
