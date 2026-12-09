@@ -46,7 +46,7 @@ import {
 import { createSuite, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { pickFreePort } from "./_free-port.js";
 
-const EXPECTED_CELLS = 50;
+const EXPECTED_CELLS = 51;
 const { check, finish, passed, failed } = createSuite();
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const refusal = (p: Promise<unknown>): Promise<string> => p.then(() => "ok", (e: Error) => e.message);
@@ -422,6 +422,9 @@ for (const kind of ["memory", "full"] as const) {
     check("a later step prunes the spent entry, does not add it back, and keeps every other entry",
       second === "ok" && two[kOld] === undefined && two[kNew] !== undefined && two[kLive] === later && two[kPlain] === past && two[kRaise] === past
         && lines.some((l) => /1 spent entry pruned/.test(l)), { second, two, lines });
+    // Keys are checked before any is set aside as spent: a spent key named twice still refuses.
+    const twice = await refusal(revokeUserKeysAtBroker(s.target, [{ key: kSpent, at: now() }, { key: kSpent, at: now() }]));
+    check("a key named twice refuses before anything is set aside as spent", /distinct user key/.test(twice), twice);
     // A record that does not read refuses, and the claim is not touched.
     const before = (await getSpaceAuth(s.store, s.space))!.account.jwt;
     await s.store.put(singleUseKeyKey(s.space, kLive), "{not json");

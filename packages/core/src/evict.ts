@@ -533,6 +533,9 @@ export interface LivenessSweep {
   provenServerNow?: number;
 }
 
+/** A server envelope's `time`: an RFC 3339 date-time with a zone, as nats-server writes it. */
+const ISO_DATE_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
+
 /**
  * The read-only CONNZ sweep both liveness verdicts are drawn from — ONE fail-closed observation,
  * shared so a probe and the repair it authorizes can never disagree about what "gone" means.
@@ -591,8 +594,9 @@ async function livenessSweep(
       }
       const serverId = envId;
       repliers.add(serverId);
-      const time = Date.parse(String((r.server as { time?: unknown } | undefined)?.time ?? ""));
-      serverNow = Number.isFinite(time) && serverNow !== null ? Math.min(serverNow ?? Infinity, Math.floor(time / 1000)) : null;
+      const rawTime = (r.server as { time?: unknown } | undefined)?.time;
+      const time = typeof rawTime === "string" && ISO_DATE_TIME.test(rawTime) ? Date.parse(rawTime) : Number.NaN;
+      serverNow = Number.isFinite(time) && time > 0 && serverNow !== null ? Math.min(serverNow ?? Infinity, Math.floor(time / 1000)) : null;
       if (typeof cluster === "string") clusterDeclared = true;
       const cs = r.data.connections as PlaneConnzConn[];
       for (const c of cs) {

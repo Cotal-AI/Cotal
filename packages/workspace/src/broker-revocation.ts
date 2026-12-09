@@ -375,6 +375,9 @@ export async function revokeUserKeysAtBroker(t: BrokerRevocationTarget, keys: re
     const current = (onDisk(t) ? await getSpaceAuth(t.store, t.space) : auth)!;
     const iat = (jwt: string) => JSON.parse(Buffer.from(jwt.split(".")[1]!, "base64url").toString("utf8")).iat as number;
     while (iat(current.account.jwt) >= Math.floor(Date.now() / 1000)) await new Promise((r) => setTimeout(r, 200));
+    // Every key is checked before any is set aside as spent, so a spent key cannot carry a malformed entry through.
+    if (keys.some((k) => !isUserNkey(k.key) || !Number.isSafeInteger(k.at) || k.at <= 0) || new Set(keys.map((k) => k.key)).size !== keys.length)
+      throw new Error("each key to revoke must be a distinct user key with a positive whole `at`; nothing was revoked");
     const revoked = accountRevocations(current.account.jwt);
     const spent = await spentKeys(t, new Set([...Object.keys(revoked), ...keys.map((k) => k.key)]), serverNow);
     const prune = Object.entries(revoked).filter(([key]) => spent.has(key)).map(([key, at]) => ({ key, at }));
