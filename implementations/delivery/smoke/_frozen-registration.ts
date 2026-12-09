@@ -146,8 +146,9 @@ export async function stack(label: string, ttl: number): Promise<Stack> {
   const channel = `work.${label}`;
   const agent = async (actor: string) => {
     const uid = mintLifecycleUid();
-    const prov = new CotalEndpoint({ space, servers, creds: await mintCreds(auth, newIdentity(), "provisioner"), channels: [], consume: false, watchPresence: false, registerPresence: false, watchChannels: false,
-      card: { id: newIdentity().id, name: "prov", kind: "agent" } });
+    const provId = newIdentity();
+    const prov = new CotalEndpoint({ space, servers, creds: await mintCreds(auth, provId, "provisioner"), channels: [], consume: false, watchPresence: false, registerPresence: false, watchChannels: false,
+      card: { id: provId.id, name: "prov", kind: "agent" } });
     prov.on("error", () => {}); await prov.start();
     await provisionAgentDurables(prov, { owner: DEV_OWNER, actor, lifecycleUid: uid }, { subscribe: [], allowSubscribe: [channel] });
     await prov.stop();
