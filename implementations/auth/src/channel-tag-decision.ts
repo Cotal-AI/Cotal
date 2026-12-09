@@ -61,8 +61,8 @@ export async function decideChannelTagWrite(original: Registered, pinned: Pinned
       if (cut.kind === "legacy-prior") return { kind: "prior", reason: cut.reason, application };
       return cut.kind === "expired" ? { kind: "expired", application } : { kind: "unresolved", application };
     }
-    let terminal: ChannelTagTerminal | undefined = cut.chosen.kind !== "stored" && cut.chosen.phase !== "failed-target"
-      && cut.result === "prior" ? cut.chosen : undefined;
+    let terminal = (cut.chosen.kind !== "stored" && cut.chosen.phase !== "failed-target"
+      && cut.result === "prior" ? cut.chosen : undefined) as ChannelTagTerminal | undefined;
     const application = await continueOriginalChannelTagEntry(proof.authority, original,
       {
         ...(cut.chosen.phase === "failed-target" ? { failedProjection: true as const } : {}),
@@ -74,13 +74,8 @@ export async function decideChannelTagWrite(original: Registered, pinned: Pinned
       return { kind: "unresolved", application: { kind: "silent" } };
     }
     if (!terminal) {
-      const acknowledged = cut.result === "landed" && application.kind === "silent" ? nonSaveReceipt(cut.chosen) : undefined;
-      if (acknowledged) {
-        terminal = acknowledged;
-      } else {
-        relinquish(cut.basis);
-        return { kind: "unresolved", application };
-      }
+      relinquish(cut.basis);
+      return { kind: "unresolved", application: { kind: "silent" } };
     }
     if (terminal.kind === "stored" && !(application.kind === "reply" && application.reply.ok)) return { kind: "unresolved", application };
     if (cut.result === "prior" || !isDeepStrictEqual(terminal, cut.chosen)) return { kind: "prior", terminal, application };
@@ -88,10 +83,6 @@ export async function decideChannelTagWrite(original: Registered, pinned: Pinned
     return terminal.kind === "unchanged" ? { kind: "unchanged", terminal, application }
       : { kind: "stopped", reason: terminal.reason, terminal, application };
   });
-}
-
-function nonSaveReceipt(terminal: ChannelTagTerminal): ChannelTagTerminal | undefined {
-  return terminal.kind !== "stored" && terminal.phase !== "failed-target" ? terminal : undefined;
 }
 
 function readCut(store: ChannelTagEntryStore) {
