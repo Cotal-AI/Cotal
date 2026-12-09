@@ -24,6 +24,7 @@ import { lastLoggedLine, type LogStart } from "./private-log.js";
 import { withManagerName } from "./up-manager-name.js";
 import { mappedManagerInstallScope } from "./update-manager-install-linux.js";
 import { readSupervisorEnvironment, supervisorStateIsSeparate } from "./update-manager-state-linux.js";
+import { foreignServiceManagerExclusion } from "./update-manager-service-linux.js";
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -186,7 +187,7 @@ export function supervisorMayServe(space: string, installedEntry?: string): bool
     const pin = process.platform === "linux" ? identityRecord(pid) : undefined;
     if (process.platform === "linux") {
       // ps flattens argv, so a path containing spaces must come from the kernel's boundaries.
-      try { argv = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0"); }
+      try { argv = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").filter(Boolean); }
       catch { argv = []; }
     }
     const scope = supervisorInstallScope(pid, uid, argv, entry);
@@ -201,6 +202,8 @@ export function supervisorMayServe(space: string, installedEntry?: string): bool
         const cwd = readlinkSync(`/proc/${pid}/cwd`);
         const env = readSupervisorEnvironment(pid);
         if (!registry.unusable.length && supervisorStateIsSeparate(pin, uid, argv, cwd, env, entry, registry.entries.map(row => row.root))) return false;
+        if (!registry.unusable.length && argv.includes("__service-manager") &&
+          foreignServiceManagerExclusion(pin, uid, argv, cwd, env, entry, registry.entries).kind === "excluded") return false;
       } catch { /* An incomplete read leaves custody unresolved. */ }
     }
     if (scope === "unknown") throw new Error(`local Manager continuity cannot be established: supervise pid ${pid}, user ${uid} has no proven CLI entry for this installation; inspect this process, then stop it through its original host or run \`kill -TERM ${pid}\` as user ${uid} before retrying; no Manager instance was guessed`);
