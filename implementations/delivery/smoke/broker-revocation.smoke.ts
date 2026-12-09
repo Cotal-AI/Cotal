@@ -49,7 +49,7 @@ import {
 import { createSuite, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { pickFreePort } from "./_free-port.js";
 
-const EXPECTED_CELLS = 59;
+const EXPECTED_CELLS = 60;
 const { check, finish, passed, failed } = createSuite();
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const refusal = (p: Promise<unknown>): Promise<string> => p.then(() => "ok", (e: Error) => e.message);
@@ -441,6 +441,17 @@ for (const kind of ["memory", "full"] as const) {
     const unmatched = await refusal(revokeUserKeysAtBroker(s.target, await key()));
     check("a note whose push key no record carries refuses as before, keeps the note and leaves the record",
       /never answered/.test(unmatched) && noteNow()?.pushKey === pushB && (await readAppliedClaim(s.store, s.space))?.pushKey === recordA.pushKey, unmatched);
+    // A composition's skip, decided under the lock: nothing is re-signed, published or recorded.
+    rmSync(notePath);
+    const claimBefore = (await getSpaceAuth(s.store, s.space))!.account.jwt;
+    const recordBefore = readFileSync(recordPath, "utf8");
+    const skipKey = await key();
+    let asked: { savedClaimJwt: string; serverId: string } | undefined;
+    const skippedOutcome = await revokeUserKeysAtBroker({ ...s.target, skipReason: async (ctx) => { asked = ctx; return "not in the last applied claim"; } }, skipKey);
+    check("a skip reason publishes nothing: the outcome names it, the saved claim and the applied record are unchanged, the key still connects",
+      "skipped" in skippedOutcome && skippedOutcome.skipped === "not in the last applied claim" && asked?.serverId === runId && asked.savedClaimJwt === claimBefore
+        && (await getSpaceAuth(s.store, s.space))!.account.jwt === claimBefore && readFileSync(recordPath, "utf8") === recordBefore && noteNow() === null,
+      { skippedOutcome, asked: asked?.serverId });
     writeFileSync(recordPath, "{not json");
     check("an unreadable applied record reads as not confirmed", (await readAppliedClaim(s.store, s.space)) === undefined);
   } catch (e) {
