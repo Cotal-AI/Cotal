@@ -229,8 +229,9 @@ try {
   check("cell 7: a single-use key already spent gets no entry", afterSessions[spentKey] === undefined, afterSessions[spentKey]);
 
   // Cell 3: two more takeovers raise the three entries each time, and the claim never holds more for them.
-  let last = keys.map((k) => accountRevocations((await getSpaceAuth(store, SPACE))!.account.jwt)[k]!);
-  const entriesBefore = Object.keys(accountRevocations((await getSpaceAuth(store, SPACE))!.account.jwt)).length;
+  const claimBefore = accountRevocations((await getSpaceAuth(store, SPACE))!.account.jwt);
+  let last = keys.map((k) => claimBefore[k]!);
+  const entriesBefore = Object.keys(claimBefore).length;
   for (let i = 0; i < 2; i++) {
     const before = standing(mgr as unknown as MgrPriv);
     await mgr.stop();

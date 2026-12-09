@@ -16,6 +16,7 @@ import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import { connect, credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import { Kvm, type KV } from "@nats-io/kv";
@@ -37,6 +38,21 @@ if (!base || !existsSync(baseCore!)) {
 }
 type BaseCore = { reconcileEndpointGate: (opts: Record<string, unknown>) => Promise<{ reopenedAtGeneration: number }> };
 const baseLib = (await import(pathToFileURL(baseCore!).href)) as BaseCore;
+// The base release's scanners refuse a KV that is not its own `@nats-io/kv` Bucket (`instanceof`), so every bucket it
+// is handed is dialled and opened through the transport and KV modules the base checkout's core resolves, never
+// this checkout's.
+const baseRequire = createRequire(baseCore!);
+const baseKvm = (await import(pathToFileURL(baseRequire.resolve("@nats-io/kv")).href)) as { Kvm: new (nc: unknown) => { open(bucket: string): Promise<KV> } };
+const baseTransport = (await import(pathToFileURL(baseRequire.resolve("@nats-io/transport-node")).href)) as {
+  connect: (opts: Record<string, unknown>) => Promise<{ close(): Promise<void> }>;
+  credsAuthenticator: (creds: Uint8Array) => unknown;
+};
+/** A connection and bucket from the base checkout's own modules. */
+const baseBucket = async (creds: string, bucket: string): Promise<KV> => {
+  const nc = await baseTransport.connect({ servers: SERVERS, authenticator: baseTransport.credsAuthenticator(enc(creds)), maxReconnectAttempts: 0 });
+  baseConns.push(nc);
+  return new baseKvm.Kvm(nc).open(bucket);
+};
 
 let pass = 0, fail = 0;
 const check = (name: string, cond: boolean, extra?: unknown) => {
@@ -59,6 +75,7 @@ writeFileSync(join(dir, "server.conf"), serverConfig(auth, [auth], { transport: 
 const srv = spawn("nats-server", ["-c", join(dir, "server.conf")], { stdio: "ignore" });
 const release = teardownOnSignal(srv, dir);
 const conns: NatsConnection[] = [];
+const baseConns: { close(): Promise<void> }[] = [];
 
 /** A frozen Manager family of two holders, and a holder-only cursor as this build saves it after verifying one. */
 async function crashedTakeover(kv: KV, instanceId: string): Promise<string[]> {
@@ -89,14 +106,13 @@ try {
     conns.push(nc);
     return new Kvm(nc).open(epAuthBucket(space));
   };
-  const recordsNc = await connect({ servers: SERVERS, ...standaloneConnectOpts({ creds: await mintCreds(auth, newIdentity(), "provisioner"), tls: false }), maxReconnectAttempts: 0 });
-  conns.push(recordsNc);
-  const recordsKv = await new Kvm(recordsNc).open(recordsBucket(space));
-  const baseRepair = async (kv: KV, instanceId: string) => {
+  const baseRecordsKv = await baseBucket(await mintCreds(auth, newIdentity(), "provisioner"), recordsBucket(space));
+  const baseRepair = async (instanceId: string) => {
     const evicted: string[][] = [];
+    const kv = await baseBucket(await mintCreds(auth, newIdentity(), "endpoint-serve-executor", { endpointServeExecutor: { endpoint: ENDPOINT, instanceId } }), epAuthBucket(space));
     try {
       const report = await baseLib.reconcileEndpointGate({
-        kv, recordsKv, space, endpoint: ENDPOINT, instanceId, probeHolder: async () => ({ state: "gone", detail: "cell" }), log: () => {},
+        kv, recordsKv: baseRecordsKv, space, endpoint: ENDPOINT, instanceId, probeHolder: async () => ({ state: "gone", detail: "cell" }), log: () => {},
         evictHolders: async (h: readonly string[]) => { evicted.push([...h]); return (await evictDeniedPrincipals(observer, evictor, auth.account.pub, h, { maxWaitMs: 1500, settleMs: 200, maxVerifyRounds: 3 })).map((r) => r.verifiedGone); },
       });
       return { ok: true as const, report, evicted };
@@ -111,7 +127,7 @@ try {
     const stored = await loadEndpointRepairCursor(kvFor, ENDPOINT, instanceId);
     check("2w2(e): the saved Manager cursor carries only v, opId, freezeToken, holders and verified",
       JSON.stringify(Object.keys(stored!.cursor).sort()) === JSON.stringify(["freezeToken", "holders", "opId", "v", "verified"]), stored);
-    const r = await baseRepair(kvFor, instanceId);
+    const r = await baseRepair(instanceId);
     const key = epgateKey(ENDPOINT, instanceId);
     const gate = parseEndpointGate((await kvFor.get(key))!.value, key);
     check("2w2(a): the base release parses the cursor, evicts by holder with no refusal, and reopens the gate",
@@ -127,7 +143,7 @@ try {
     const notePath = join(authDir(root), `${spaceSegment(space)}.claims-unconfirmed.json`);
     const runId = observer.info!.server_id;
     writeFileSync(notePath, JSON.stringify({ v: 1, serverId: runId, servers: SERVERS, pushKey: newIdentity().id, at: new Date().toISOString() }));
-    const r = await baseRepair(kv, instanceId);
+    const r = await baseRepair(instanceId);
     const key = epgateKey(ENDPOINT, instanceId);
     check("2w2(f): after a crash mid-push, the base release reopens by holder eviction and the note remains",
       r.ok && parseEndpointGate((await kv.get(key))!.value, key).state === "open" && existsSync(notePath), r);
@@ -138,7 +154,7 @@ try {
   console.error((e as Error).stack ?? String(e));
   process.exitCode = 1;
 } finally {
-  for (const c of conns) await c.close().catch(() => {});
+  for (const c of [...conns, ...baseConns]) await c.close().catch(() => {});
   srv.kill("SIGKILL");
   await wait(200);
   rmSync(dir, { recursive: true, force: true });
