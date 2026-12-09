@@ -19,7 +19,7 @@ import { serveDaemon } from "../daemon/server.js";
 
 if (process.platform !== "linux") skipSuite("daemon-local-signout-ends-cloud smoke: Linux only");
 
-type Outcome = { kind: "ended"; count?: number } | { kind: "refused"; status: number } | { kind: "not-reached" };
+type Outcome = { kind: "ended"; count?: number } | { kind: "refused"; status: number } | { kind: "not-reached" } | { kind: "not-applicable" };
 const endCloud = (idp: string, token: string): Promise<Outcome> => {
   const run = (auth as unknown as Record<string, unknown>).endCloudSessions;
   if (typeof run !== "function") return Promise.reject(new Error("endCloudSessions is not exported by @cotal-ai/auth"));
@@ -446,9 +446,18 @@ try {
     assert.deepEqual(hits, []);
   });
 
-  await check("outcome-not-reached-for-another-host", async () => {
-    assert.deepEqual(await endCloud(`${base}/api/auth`, TOKEN), { kind: "not-reached" });
+  await check("outcome-not-applicable-for-another-address", async () => {
+    for (const idp of [`${base}/api/auth`, "https://idp.example.com/api/auth", "http://cotal.cloud/api/auth", "https://cotal.cloud/other/auth", "not an address"]) {
+      assert.deepEqual(await endCloud(idp, TOKEN), { kind: "not-applicable" }, idp);
+    }
     assert.deepEqual(hits, []);
+    assert.deepEqual(blocked, [], "no request was made, not even a refused one");
+  });
+
+  await check("outcome-not-applicable-is-not-a-failed-call", async () => {
+    network = "refused";
+    assert.deepEqual(await endCloud("https://idp.example.com/api/auth", TOKEN), { kind: "not-applicable" });
+    assert.deepEqual(await endCloud(CLOUD, TOKEN), { kind: "not-reached" });
   });
 
   await check("outcome-not-reached-past-the-bound", async () => {
