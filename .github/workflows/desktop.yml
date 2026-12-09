@@ -214,7 +214,8 @@ jobs:
           if errorlevel 1 exit /b 1
           node packages/seat/scripts/build-native.mjs --host
           if errorlevel 1 exit /b 1
-      - run: pnpm smoke:daemon-transport
+      - if: runner.os == 'Windows'
+        run: pnpm smoke:daemon-transport
       - name: Replace an older Codex installation through the desktop bridge
         if: runner.os == 'Windows'
         timeout-minutes: 12
@@ -224,13 +225,14 @@ jobs:
       - name: Verify the saved Codex selection on Windows
         if: runner.os == 'Windows'
         run: pnpm exec tsx packages/workspace/smoke/codex-selection.smoke.ts
-      - run: pnpm --dir desktop test
-      - run: cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml --no-default-features --lib
-      - run: pnpm smoke:daemon-install-native
-      - run: pnpm smoke:daemon-repair-takeover
-      - name: Verify macOS hosted Manager connector selection
-        if: runner.os == 'macOS'
-        run: pnpm exec tsx bin/smoke/daemon-generation-live.smoke.ts --retained-app-connectors-only
+      - if: runner.os == 'Windows'
+        run: pnpm --dir desktop test
+      - if: runner.os == 'Windows'
+        run: cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml --no-default-features --lib
+      - if: runner.os == 'Windows'
+        run: pnpm smoke:daemon-install-native
+      - if: runner.os == 'Windows'
+        run: pnpm smoke:daemon-repair-takeover
       - name: Verify the real per-user daemon service
         if: inputs.real_service
         env:
@@ -245,9 +247,6 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       - run: pnpm --filter cotal-ai seeded-connectors
-      - name: Agent apps through the desktop bridge
-        if: runner.os != 'Windows'
-        run: pnpm smoke:daemon-desktop-agent-apps
       # Notarization refuses unsigned nested code, and Tauri does not sign Mach-O files under Resources, so a
       # release build signs the runtime's own before prepare:runtime hashes them. This keychain exists only for
       # that step; Tauri imports the certificate again for the bundle.
@@ -281,14 +280,6 @@ jobs:
         run: |
           if [ -n "${COTAL_RUNTIME_SIGNING_KEYCHAIN:-}" ] && [ -e "$COTAL_RUNTIME_SIGNING_KEYCHAIN" ]; then security delete-keychain "$COTAL_RUNTIME_SIGNING_KEYCHAIN"; fi
       - run: pnpm --dir desktop check:runtime
-      # The macOS updater branch (`cfg(cotal_updater)`) holds the update location rule. A type check with a
-      # throwaway public key compiles it on every macOS leg, so a change there can't go uncompiled.
-      - name: Type-check the macOS updater branch
-        if: runner.os == 'macOS'
-        shell: bash
-        env:
-          COTAL_UPDATER_PUBLIC_KEY: type-check-only-not-a-real-key
-        run: cargo check --locked --manifest-path desktop/src-tauri/Cargo.toml --lib
       - name: Compile configured and no-key updater branches
         if: inputs.updater_compile && runner.os != 'Linux'
         shell: pwsh
@@ -511,6 +502,29 @@ jobs:
           path: desktop/src-tauri/target/release/bundle/
           if-no-files-found: error
           retention-days: 7
+      # The stage job uploads the installers from the validation artifact. This records what was built, so it can check that
+      # the files it stages are those files. The update bundle and its signature exist only where the build step set up the
+      # updater, a tag build, so this runs under the condition that renames them; mac-stage runs only on a tag.
+      - name: Record the digest of the built macOS files
+        if: runner.os == 'macOS' && steps.build.outputs.updater == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/digest"
+          cd desktop/src-tauri/target/release/bundle
+          find . -type f \( -name '*.dmg' -o -name '*.deb' -o -name '*.rpm' -o -name '*.msi' -o -name '*.exe' -o -name '*.app.tar.gz' -o -name '*.app.tar.gz.sig' -o -name '*-setup.exe.sig' \) | LC_ALL=C sort | while IFS= read -r file; do shasum -a 256 "$file"; done > "$RUNNER_TEMP/digest/desktop-digest.txt"
+          grep -q '\.dmg$' "$RUNNER_TEMP/digest/desktop-digest.txt"
+          grep -q '\.app\.tar\.gz$' "$RUNNER_TEMP/digest/desktop-digest.txt"
+          grep -q '\.app\.tar\.gz\.sig$' "$RUNNER_TEMP/digest/desktop-digest.txt"
+          cat "$RUNNER_TEMP/digest/desktop-digest.txt"
+      - name: Upload the digest of the built macOS files
+        if: runner.os == 'macOS' && steps.build.outputs.updater == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: desktop-digest-${{ runner.os }}-${{ runner.arch }}
+          path: ${{ runner.temp }}/digest/desktop-digest.txt
+          if-no-files-found: error
+          retention-days: 7
       - name: Verify macOS window-scoped Dock presence, focus and reopen
         if: runner.os == 'macOS'
         run: bash desktop/scripts/check-presence-macos.sh
@@ -565,11 +579,106 @@ jobs:
             ${{ runner.temp }}/desktop-command-line/
           if-no-files-found: warn
           retention-days: 7
+      # macOS stages in the mac-stage job, after every macOS proof has passed. This job stages Windows.
       - name: Stage release installers
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        if: runner.os == 'Windows' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: desktop-release-${{ runner.os }}-${{ runner.arch }}
+          path: |
+            desktop/src-tauri/target/release/bundle/**/*.dmg
+            desktop/src-tauri/target/release/bundle/**/*.deb
+            desktop/src-tauri/target/release/bundle/**/*.rpm
+            desktop/src-tauri/target/release/bundle/**/*.msi
+            desktop/src-tauri/target/release/bundle/**/*.exe
+            desktop/src-tauri/target/release/bundle/**/*.app.tar.gz
+            desktop/src-tauri/target/release/bundle/**/*.app.tar.gz.sig
+            desktop/src-tauri/target/release/bundle/**/*-setup.exe.sig
+          if-no-files-found: error
+          retention-days: 7
+  # The macOS source proofs, beside the package build and not before it. Each runs on its own build of the same commit
+  # and needs no package; the proofs that read the built app stay in the native build. Nothing here is signed, holds a
+  # secret or writes, and the mac-stage job waits for every one of them before it stages an installer.
+  mac-proofs:
+    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - run: pnpm install --frozen-lockfile
+      - name: Build the stock macOS identity bindings
+        run: node packages/workspace/scripts/build-native.mjs
+      - run: pnpm --workspace-concurrency=1 --filter cotal-ai... build
+      - name: Build the daemon host primitives
+        run: pnpm --filter @cotal-ai/seat build:native
+      - run: pnpm smoke:daemon-transport
+      - run: pnpm --dir desktop test
+      - run: cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml --no-default-features --lib
+      - run: pnpm smoke:daemon-install-native
+      - run: pnpm smoke:daemon-repair-takeover
+      - name: Verify macOS hosted Manager connector selection
+        run: pnpm exec tsx bin/smoke/daemon-generation-live.smoke.ts --retained-app-connectors-only
+      - run: pnpm --filter cotal-ai seeded-connectors
+      - name: Agent apps through the desktop bridge
+        run: pnpm smoke:daemon-desktop-agent-apps
+      # The type check below builds the app crate, and its build script copies the runtime and the sidecar the bundle
+      # names. They are prepared here without signing; check:runtime stays in the native build, on the packaged runtime.
+      - run: pnpm --dir desktop prepare:runtime
+      # The macOS updater branch (`cfg(cotal_updater)`) holds the update location rule. A type check with a
+      # throwaway public key compiles it on every macOS leg, so a change there can't go uncompiled.
+      - name: Type-check the macOS updater branch
+        shell: bash
+        env:
+          COTAL_UPDATER_PUBLIC_KEY: type-check-only-not-a-real-key
+        run: cargo check --locked --manifest-path desktop/src-tauri/Cargo.toml --lib
+  # Uploads the macOS installers once the build and every macOS proof have passed, from the files that were built. It runs
+  # on tags only, holds nothing secret and cannot write: the release job attaches what it stages.
+  mac-stage:
+    needs: [native-build, mac-proofs]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: ARM64
+          - arch: X64
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: desktop-validation-macOS-${{ matrix.arch }}
+          path: desktop/src-tauri/target/release/bundle
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: desktop-digest-macOS-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digest
+      # A missing digest file, a missing or extra entry and a changed file all stop the job before anything is staged.
+      - name: Check these are the files that were built
+        shell: bash
+        run: |
+          set -euo pipefail
+          digest="$RUNNER_TEMP/digest/desktop-digest.txt"
+          [ -s "$digest" ] || { echo "::error::the digest of the built macOS files is missing or empty, so nothing is staged"; exit 1; }
+          cd desktop/src-tauri/target/release/bundle
+          found=$(find . -type f \( -name '*.dmg' -o -name '*.deb' -o -name '*.rpm' -o -name '*.msi' -o -name '*.exe' -o -name '*.app.tar.gz' -o -name '*.app.tar.gz.sig' -o -name '*-setup.exe.sig' \) | LC_ALL=C sort)
+          listed=$(cut -c67- "$digest" | LC_ALL=C sort)
+          [ -n "$found" ] && [ "$found" = "$listed" ] || { echo "::error::the files to stage are not the files whose digest was recorded, so nothing is staged"; exit 1; }
+          sha256sum --check --strict --quiet "$digest" || { echo "::error::a file to stage differs from the file that was built, so nothing is staged"; exit 1; }
+      - name: Stage release installers
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: desktop-release-macOS-${{ matrix.arch }}
           path: |
             desktop/src-tauri/target/release/bundle/**/*.dmg
             desktop/src-tauri/target/release/bundle/**/*.deb
@@ -1076,6 +1185,8 @@ jobs:
             native_ok=false
             linux_ok=false
             linux_ended=false
+            mac_ok=false
+            mac_ended=false
             running=1
             # Read the jobs before the artifacts: a build that has ended has already staged what it will stage.
             if native=$(gh api "$jobs_url" --paginate \
@@ -1095,7 +1206,17 @@ jobs:
             else
               failed+=("the read of the Linux jobs")
             fi
-            [ "$native_ok" = true ] && [ "$linux_ok" = true ] && [ "$running" -eq 0 ] && [ "$linux_ended" = true ] && final=true
+            # macOS stages in two jobs that wait for the builds and the proofs, so they are not listed until those have ended. macOS
+            # has ended when both stage jobs have completed, or when any build or macOS job has completed with a conclusion other
+            # than success: the stage jobs then never run, listed or not.
+            if mac=$(gh api "$jobs_url" --paginate \
+              -q '.jobs[] | select((.name | startswith("mac-")) or (.name | startswith("native-build"))) | "\(.name) \(.status) \(.conclusion // "-")"'); then
+              mac_ok=true
+              if awk '/^mac-stage \(/ && / completed / { stages++ } / completed / && !/ completed success$/ { failed = 1 } END { exit !(stages >= 2 || failed) }' <<< "$mac"; then mac_ended=true; fi
+            else
+              failed+=("the read of the macOS jobs")
+            fi
+            [ "$native_ok" = true ] && [ "$linux_ok" = true ] && [ "$mac_ok" = true ] && [ "$running" -eq 0 ] && [ "$linux_ended" = true ] && [ "$mac_ended" = true ] && final=true
             for name in "${expected[@]}"; do
               [[ "$attached" == *" $name "* ]] && continue
               if ! id=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/artifacts?name=$name" -q '[.artifacts[] | select(.expired | not)] | max_by(.created_at) | .id // empty'); then
@@ -1176,7 +1297,7 @@ jobs:
         run: echo '::notice::Installer publication failed. This run did not change GitHub Latest.'
 
   promote-release:
-    needs: [native-build, release, linux-package, linux-daemon, linux-systemd-installed, linux-systemd-hosted, linux-desktop-unit,
+    needs: [native-build, release, mac-proofs, mac-stage, linux-package, linux-daemon, linux-systemd-installed, linux-systemd-hosted, linux-desktop-unit,
             linux-rpm-files, linux-rpm-command, linux-deb, linux-stage]
     runs-on: ubuntu-24.04
     concurrency:
