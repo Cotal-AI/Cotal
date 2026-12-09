@@ -1328,6 +1328,7 @@
     "smoke:ext-seed-help": "pnpm --filter cotal-ai... build && tsx implementations/cli/smoke/ext-seed-help.smoke.ts",
     "smoke:dry-run-no-seed": "pnpm --filter cotal-ai... build && tsx implementations/cli/smoke/dry-run-no-seed.smoke.ts",
     "smoke:daemon-entry-modules": "pnpm --filter cotal-ai... build && tsx bin/smoke/daemon-entry-modules.smoke.ts",
+    "smoke:module-cache": "pnpm --filter cotal-ai... build && tsx bin/smoke/module-cache.smoke.ts",
     "smoke:large-argv": "pnpm --filter cotal-ai... build && tsx implementations/cli/smoke/large-argv.smoke.ts",
     "smoke:seed-child:live": "node scripts/automatic-update-seed-child.mjs",
     "smoke:retained-reads:live": "node scripts/automatic-update-retained-reads.mjs",

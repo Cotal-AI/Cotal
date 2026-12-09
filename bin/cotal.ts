@@ -7,6 +7,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { setFlagsFromString } from "node:v8";
+import { enableCliModuleCache } from "./module-cache.js";
 
 const MIN_NODE = "22.10";
 const [MIN_MAJOR, MIN_MINOR] = MIN_NODE.split(".").map(Number) as [number, number];
@@ -630,6 +631,8 @@ export function startExecutionProgram(): void {
       });
     }
     if (selected.retained || !direct) process.argv[1] = join(selected.root, "dist", "cotal.js");
+    // Cover the program graph, not this bootstrap. The cache has to be on before that import.
+    enableCliModuleCache();
     void import(pathToFileURL(selected.entry).href);
   }
 }
