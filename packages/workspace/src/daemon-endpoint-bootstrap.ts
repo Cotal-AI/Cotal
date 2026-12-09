@@ -112,7 +112,11 @@ export async function bootstrapDaemonEndpoint(
   return handOver(target, endpoint, "register");
 }
 
-type HandOverTarget = { auth: SpaceAuth; servers: string; space: string; tls?: boolean; store: SecretStore; log: (line: string) => void; registrationExecutorTtlSec?: number };
+type HandOverTarget = {
+  auth: SpaceAuth; servers: string; space: string; tls?: boolean; store: SecretStore; log: (line: string) => void;
+  /** Test seams, never set by a CLI or daemon option: the executors' and the serve credential's lifetimes. */
+  registrationExecutorTtlSec?: number; serveCredentialTtlSec?: number;
+};
 
 /** Renew a delivery-served endpoint's three credentials (the manager's renewal pass): re-mint the serve
  *  credential for the same registration at the current epoch behind the fence, re-mint the store
@@ -136,7 +140,8 @@ async function handOver(
   const instanceId = await loadOrCreateDaemonEndpointInstanceId(store, space, name);
   const serveIdentity = await loadOrCreateDaemonEndpointServeIdentity(store, space, name);
   const reg: DaemonEndpointTarget = { auth: target.auth, servers: target.servers, space, tls: target.tls, instanceId, serveIdentity, log: target.log, store,
-    ...(target.registrationExecutorTtlSec !== undefined ? { registrationExecutorTtlSec: target.registrationExecutorTtlSec } : {}) };
+    ...(target.registrationExecutorTtlSec !== undefined ? { registrationExecutorTtlSec: target.registrationExecutorTtlSec } : {}),
+    ...(target.serveCredentialTtlSec !== undefined ? { serveCredentialTtlSec: target.serveCredentialTtlSec } : {}) };
   if (mode === "register") {
     await healBeforeRegistering(reg, name);
     return adoptMinted(target, endpoint, reg, await registerDaemonEndpoint(reg, endpoint), "registered");

@@ -291,7 +291,8 @@ try {
   check("last-good still answers list while the gate is frozen", duringFreeze.ok, duringFreeze);
   let remintRefused: string | undefined;
   try { await renewDaemonEndpoint(target, DAEMON_ENDPOINT_BOOTSTRAPS[ARTIFACTS_ENDPOINT]!()); } catch (e) { remintRefused = (e as Error).message; }
-  check("renewal against a frozen gate re-mints nothing and says why", remintRefused !== undefined && /frozen/.test(remintRefused), remintRefused);
+  check("renewal against a frozen gate without executor attribution re-mints nothing and names cotal down then cotal up",
+    remintRefused !== undefined && /carries no executor attribution/.test(remintRefused) && /cotal down/.test(remintRefused) && /cotal up/.test(remintRefused), remintRefused);
 
   // ---- a registration revision moved at an unchanged epoch: the whole-tuple re-read refuses ----
   await authKv.update(gateKey, JSON.stringify({ ...openRow, registrationRevision: (openRow.registrationRevision as number) + 1 }), frozenRev);

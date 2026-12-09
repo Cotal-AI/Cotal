@@ -60,6 +60,8 @@ export interface DaemonEndpointTarget {
   store?: SecretStore;
   /** Test seam: the registration and repair executors' lifetime in seconds, below the 180 s default. */
   registrationExecutorTtlSec?: number;
+  /** Test seam: the serve credential's lifetime in seconds, below the profile default. */
+  serveCredentialTtlSec?: number;
 }
 
 /** The SHA-256 of a credential's user JWT, hex: the token a daemon's `serveState` reports. */
@@ -176,7 +178,8 @@ async function mintServeInSession(t: DaemonEndpointTarget, contract: DaemonEndpo
   // Every serve credential is minted on its own fresh user key under the persisted serve principal, so a
   // superseded credential's key can be revoked at the broker without touching its successor's (SPEC 13.1).
   const key = newIdentity();
-  const creds = await mintCreds(t.auth, key, "endpoint-serve", { serveIssuance: fence, endpointServe: grant, principal: { owner: DEV_OWNER, actor: t.serveIdentity.id } });
+  const creds = await mintCreds(t.auth, key, "endpoint-serve", { serveIssuance: fence, endpointServe: grant, principal: { owner: DEV_OWNER, actor: t.serveIdentity.id },
+    ...(t.serveCredentialTtlSec !== undefined ? { expiresInSeconds: t.serveCredentialTtlSec } : {}) });
   // That key signs this one JWT, so once the broker holds it expired, its revocation is spent (SPEC 13.1).
   const exp = credsClaims(creds).exp;
   if (t.store && exp !== undefined) await recordSingleUseKey(t.store, t.space, key.id, exp);

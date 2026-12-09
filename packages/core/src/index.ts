@@ -78,7 +78,7 @@ export * from "./endpoint-serve-kv.js";
 export * from "./endpoint-reconcile.js";
 export * from "./endpoint-repair-holders.js";
 export { type AttributedRepair, type AttributedRepairEvidence } from "./endpoint-repair-proof.js";
-export { specIntentDigest } from "./frozen-spec-outcome.js";
+export { opMark, REGISTRATION_OP_HEADER, REPAIR_FENCE_HEADER, specIntentDigest } from "./frozen-spec-outcome.js";
 export * from "./endpoint-guard.js";
 export * from "./endpoint-handle.js";
 export * from "./endpoint-session.js";
