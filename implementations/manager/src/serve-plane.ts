@@ -13,7 +13,8 @@ import {
   type Identity, type SpaceAuth, type EpServeGrant, type EpServeHandle, type EpCommandDef,
   type ServiceNameAuthority, type dialerFor,
 } from "@cotal-ai/core";
-import { claimManagerSiblingIdentities, recordSingleUseKey } from "@cotal-ai/workspace";
+import { assertManagerStartAdmissible, claimManagerSiblingIdentities, recordSingleUseKey } from "@cotal-ai/workspace";
+import { admissibleMint, assertCommittedGate, managerBrokerStep, type CommittedGate } from "./manager-broker-step.js";
 import { servedConnectorStatuses } from "./connector-inventory.js";
 import { DELIVERY_ADMIN_BOOT_WAIT_MS, makeManagerEndpointHolderEvictor } from "./endpoint-evict.js";
 import { MANAGER_ENDPOINT, managerClusterArtifacts, managerContractArtifactValues, type ManagerConnectorStatus } from "./manager-service-contract.js";
@@ -76,7 +77,7 @@ export interface ServePlaneDeps {
   renewRemoteBeforeRedial: (label: string, read: () => string | undefined) => Promise<void>;
   stop: () => Promise<void>;
   healFrozenRegistrationGate: (authKv: KV, instanceId: string, auth: SpaceAuth, recordsKv: KV) => Promise<void>;
-  mintAndStageGoalWriter: (authKv: KV) => Promise<string>;
+  mintAndStageGoalWriter: (authKv: KV, committed?: CommittedGate) => Promise<string>;
   retireConnection: (nc: NatsConnection) => Promise<void>;
   withTimeout: <T>(task: Promise<T>, ms: number, message: string) => Promise<T>;
   remoteStandingTimeLeft: (deadline: number) => number;
@@ -110,6 +111,9 @@ export function servePlaneDeps(m: Manager): ServePlaneDeps {
     openMeshFrozenGateRefusal,
   };
 }
+
+/** A Manager's three standing credentials: serve, goal-writer and session-ledger. */
+type StandingCreds = { creds: string; goalWriterCreds: string; sessionLedgerCreds: string };
 
 /** Registers and recovers the manager control service and its dedicated session authority. */
 export class ServePlane {
@@ -232,11 +236,28 @@ export class ServePlane {
    *  path rather than needing a second epoch check. */
   async remintServeCreds(s: { identity: Identity; grant: EpServeGrant }): Promise<string> {
     const authRef = this.auth!;
-    return this.deps.withEndpointServeExecutor(({ authKv }) =>
+    return this.admissible(s.identity.id, (authKv) =>
       mintCreds(authRef, s.identity, "endpoint-serve", {
         serveIssuance: serveIssuanceGateKv(authKv, this.config.space, { endpoint: MANAGER_ENDPOINT, instanceId: this.managerInstanceId }),
         endpointServe: s.grant,
       }));
+  }
+
+  /** A mint on the persisted key `key` in its own executor session, minted past that key's broker cutoff, with no
+   *  session open while it waits (SPEC 13.1). Every start, renewal and re-mint on the three persisted keys uses it. */
+  admissible(key: string, mint: (authKv: KV) => Promise<string>): Promise<string> {
+    return admissibleMint(this.config, this.auth, this.config.servers ?? DEFAULT_SERVER, key,
+      () => this.deps.withEndpointServeExecutor(({ authKv }) => mint(authKv)));
+  }
+
+  /** A start's three standing credentials, after its registration returned: each in a fresh executor session, past
+   *  its key's cutoff, fenced on the gate this start committed, so a gate that moved since refuses (SPEC 13.1). */
+  private async mintStanding(serveIdentity: Identity, grant: EpServeGrant): Promise<StandingCreds> {
+    const committed = { processEpoch: grant.epoch, registrationRevision: grant.registrationRevision };
+    const creds = await this.remintServeCreds({ identity: serveIdentity, grant });
+    const goalWriterCreds = await this.admissible(this.parts.goalWriter.goalWriterIdentity!.id, (authKv) => this.deps.mintAndStageGoalWriter(authKv, committed));
+    const sessionLedgerCreds = await this.admissible(this.sessionLedgerIdentity!.id, (authKv) => this.mintAndStageSessionLedger(authKv, committed));
+    return { creds, goalWriterCreds, sessionLedgerCreds };
   }
 
   /** #2073: a closed serve connection is a FAULT the manager acts on, not a log line: this is the
@@ -426,7 +447,7 @@ export class ServePlane {
       // evictor THROWS naming the cure, so PHASE 2 fails closed with the delivery-daemon fix in the
       // error text - a crash-restart never silently skips eviction (no-fallbacks).
       const barrier = endpointRegistrationBarrier(authKv, this.config.space, {
-        endpoint: MANAGER_ENDPOINT, instanceId: iid, opId: registrationOpId,
+        endpoint: MANAGER_ENDPOINT, instanceId: iid, opId: registrationOpId, ...brokerStep,
         evict: auth ? makeManagerEndpointHolderEvictor({ space: this.config.space, servers: this.config.servers ?? DEFAULT_SERVER, auth, log: (line) => console.error(line), unreachableWaitMs: DELIVERY_ADMIN_BOOT_WAIT_MS }) : this.deps.openMeshUnverifiedEviction,
       });
       const spec = { endpoint: MANAGER_ENDPOINT, owner: DEV_OWNER, clusterDigests: [artifacts.closureDigest], protocol: { v: 1 as const } };
@@ -441,21 +462,11 @@ export class ServePlane {
           readEndpointGateGeneration(authKv, { endpoint: MANAGER_ENDPOINT, instanceId: holderInstanceId }),
         status: { connectors: [...this.connectorStatuses] },
       });
-      const fence = serveIssuanceGateKv(authKv, this.config.space, { endpoint: MANAGER_ENDPOINT, instanceId: iid });
-      // Open mesh: NO mint - the §13.1 fence is issuance-only and nothing is ever issued, so the
-      // gate keeps an empty `epcred` family; the serve connection below stays bare.
-      const creds = auth ? await mintCreds(auth, serveIdentity, "endpoint-serve", { serveIssuance: fence, endpointServe: grant }) : undefined;
-      // Mint + family-stage the goal-writer credential HERE, over this executor's
-      // authKv (the fence is live), so its credId lands in `epcred.<e>.<iid>` and the takeover
-      // barrier revokes it. Open mesh: no mint (no credential system; the goal-writer conn is bare).
-      const goalWriterCreds = auth ? await this.deps.mintAndStageGoalWriter(authKv) : undefined;
-      // Mint + family-stage the session-LEDGER credential HERE too (same executor, same
-      // fence, same §13.1 family), so takeover revokes a deposed manager's ledger connection. The
-      // per-session SERVING credentials are minted later, one per redemption, into the SAME family.
-      // Open mesh: no mint (no credential system; the ledger connection stays bare).
-      const sessionLedgerCreds = auth ? await this.mintAndStageSessionLedger(authKv) : undefined;
-      return { grant, creds, goalWriterCreds, sessionLedgerCreds };
+      return { grant };
     };
+    // A start refuses before anything is frozen when the broker enforces a cutoff on its keys it cannot wait past.
+    if (auth) await assertManagerStartAdmissible({ space: this.config.space, servers: this.config.servers ?? DEFAULT_SERVER, root: this.config.workspaceRoot, auth, log: (line) => console.error(line) }, this.config.secrets);
+    const brokerStep = await managerBrokerStep(this.config, auth, iid, this.config.servers ?? DEFAULT_SERVER);
     let registration;
     if (auth) {
       // Boot heal may consume an arbitrarily large prior family. End that executor window here and
@@ -479,7 +490,10 @@ export class ServePlane {
       registration = await this.deps.withOpenServeConnection(completeRegistration).catch((e: unknown) => { throw this.deps.openMeshFrozenGateRefusal(e, iid); });
     }
     if (!registration) throw new Error("manager registration produced no serve authority");
-    const { grant, creds, goalWriterCreds, sessionLedgerCreds } = registration;
+    const { grant } = registration;
+    // Open mesh: NO mint - the §13.1 fence is issuance-only and nothing is ever issued, so the gate keeps an empty
+    // `epcred` family and every standing connection below stays bare.
+    const { creds, goalWriterCreds, sessionLedgerCreds }: Partial<StandingCreds> = auth ? await this.mintStanding(serveIdentity, grant) : {};
     this.parts.goalWriter.goalWriterCreds = goalWriterCreds;
     this.sessionLedgerCreds = sessionLedgerCreds;
     // The serve connection presents the CURRENT credential on every (re)connect (the state object
@@ -510,7 +524,7 @@ export class ServePlane {
    *  `session-ledger` (`userTags`), re-minting the SAME nkey on renewal or restart signs distinct
    *  bytes and stages a distinct ledger row (per-JWT `credentialId` digest) even within one
    *  second. */
-  async mintAndStageSessionLedger(authKv: KV): Promise<string> {
+  async mintAndStageSessionLedger(authKv: KV, committed?: CommittedGate): Promise<string> {
     const auth = this.auth!;
     const identity = this.sessionLedgerIdentity!;
     // Registration instanceId (the persisted logical id), not the per-process lifecycleUid:
@@ -520,6 +534,7 @@ export class ServePlane {
     const observed = await fence.observe();
     if (observed === null)
       throw new Error(`the issuance gate for ${MANAGER_ENDPOINT}/${iid} vanished; the session-ledger cred cannot join its §13.1 revocation family`);
+    assertCommittedGate(observed, committed, "session-ledger");
     const creds = await mintCreds(auth, identity, "session-ledger");
     const { exp, iat } = inspectCredHealth(creds);
     if (exp === undefined || iat === undefined)
@@ -574,7 +589,7 @@ export class ServePlane {
       if (!sw || !identity) return false;
       if (this.remoteAuthority) await this.deps.renewRemoteBeforeRedial("session-ledger", () => sw.creds);
       else if (sw.creds !== undefined && inspectCredHealth(sw.creds).state !== "healthy") {
-        sw.creds = await this.deps.withEndpointServeExecutor(({ authKv }) => this.mintAndStageSessionLedger(authKv));
+        sw.creds = await this.admissible(identity.id, (authKv) => this.mintAndStageSessionLedger(authKv));
         this.sessionLedgerCreds = sw.creds;
       }
       await this.dialSessionLedgerConnection(sw, identity);

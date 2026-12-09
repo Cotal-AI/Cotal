@@ -101,7 +101,7 @@
     "implementations/manager/src/run-hosting.ts": [159],
     "implementations/manager/src/runtime/pty.ts": [236],
     "implementations/manager/src/seat-start.ts": [1067],
-    "implementations/manager/src/serve-plane.ts": [195],
+    "implementations/manager/src/serve-plane.ts": [188],
     "implementations/manager/src/session/bridge.ts": [273],
     "implementations/manager/src/spawn-goal.ts": [232],
     "implementations/runtime/src/fork.ts": [200],

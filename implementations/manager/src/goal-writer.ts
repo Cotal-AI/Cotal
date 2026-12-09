@@ -9,6 +9,7 @@ import { Kvm } from "@nats-io/kv";
 import type { KV } from "@nats-io/kv";
 import type { NatsConnection } from "@nats-io/transport-node";
 import type { ManagerConfig } from "./manager-config.js";
+import { assertCommittedGate, type CommittedGate } from "./manager-broker-step.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 import type { ManagerParts } from "./manager-parts.js";
 import type { SpawnAcceptance } from "./seat-types.js";
@@ -105,7 +106,7 @@ export class GoalWriter {
    *  fresh bounded exp: `mintCreds` stamps a random `issuance:` tag on `goal-writer` (`userTags`),
    *  so each issuance signs distinct bytes and stages a distinct ledger row (per-JWT `credentialId`
    *  digest) even within one second. */
-  async mintAndStageGoalWriter(authKv: KV): Promise<string> {
+  async mintAndStageGoalWriter(authKv: KV, committed?: CommittedGate): Promise<string> {
     const auth = this.auth!;
     const identity = this.goalWriterIdentity!;
     // The issuance gate + §13.1 revocation family are keyed by the REGISTRATION instanceId
@@ -120,6 +121,7 @@ export class GoalWriter {
     const observed = await fence.observe();
     if (observed === null)
       throw new Error(`the issuance gate for ${MANAGER_ENDPOINT}/${iid} vanished; the goal-writer cannot join its §13.1 revocation family`);
+    assertCommittedGate(observed, committed, "goal-writer");
     // The §13.1 open-and-commit fence, the SAME one the serve credential's own mint runs: a frozen
     // gate refuses, and a gate that moved under us loses the CAS and revokes the staged row. Without
     // it a barrier mid-takeover (already past its enumeration) would let this credential land
@@ -189,7 +191,7 @@ export class GoalWriter {
       if (!gw) return false;
       if (this.remoteAuthority) await this.renewRemoteBeforeRedial("goal-writer", () => gw.creds);
       else if (gw.creds !== undefined && inspectCredHealth(gw.creds).state !== "healthy") {
-        gw.creds = await this.withEndpointServeExecutor(({ authKv }) => this.mintAndStageGoalWriter(authKv));
+        gw.creds = await this.parts.servePlane.admissible(gw.identity.id, (authKv) => this.mintAndStageGoalWriter(authKv));
         this.goalWriterCreds = gw.creds;
       }
       await this.dialGoalWriter(gw);

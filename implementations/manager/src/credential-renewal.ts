@@ -2,7 +2,6 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { accountFromCreds, credsClaims, credsRenewalDelayMs, DEFAULT_SERVER, divergentSecretStoreNotice, EpEnvelopeError, inspectCredHealth, mintCreds, parseDaemonStoreAnswer, parseSecretStoreIdentity, rejectionText, REMOTE_MANAGER_IDENTITY_NAMES, requestSafeReconnect, sameSecretStoreIdentity, serveIssuanceGateKv, STANDING_RENEWABLE_TTL_SEC, type ControlReply, type CredHealth, type DaemonStoreAnswer, type DeliveryLeaseInfo, type EpServeHandle, type SecretStoreIdentity } from "@cotal-ai/core";
 import { agentSecretKeyForFile, DAEMON_ENDPOINT_BOOTSTRAPS, DELIVERY_CREDS_KIND, getSpaceAuth, MEMBERSHIP_RW_CREDS_KIND, readDaemonEndpointInstanceId, remintDaemonCreds, renewDaemonEndpoint, spaceMaterialKey, SYSTEM_CREDS_FILES, writeRenewalRecord, type RemintResult, type RenewalRecord } from "@cotal-ai/workspace";
-import type { KV } from "@nats-io/kv";
 import { credsAuthenticator, RequestError, type NatsConnection } from "@nats-io/transport-node";
 import { isUnansweredDeliveryAdmin, untilDeliveryAdminAnswers } from "./endpoint-evict.js";
 import { STATIC_RECONCILE_RETRY_DELAYS_MS } from "./managed-static-lifecycle.js";
@@ -84,7 +83,6 @@ export interface CredentialRenewalDeps {
   probeStaticCredential: (...args: Parameters<Manager["probeStaticCredential"]>) => ReturnType<Manager["probeStaticCredential"]>;
   renewManagedStaticCred: (...args: Parameters<Manager["renewManagedStaticCred"]>) => ReturnType<Manager["renewManagedStaticCred"]>;
   renewSleepingStaticCredentials: (nextPassSec: number) => Promise<void>;
-  withEndpointServeExecutor: <T>(fn: (kvs: { recordsKv: KV; authKv: KV; nc: NatsConnection }) => Promise<T>) => Promise<T>;
   renewRemoteStandingBundle: (...args: Parameters<Manager["renewRemoteStandingBundle"]>) => ReturnType<Manager["renewRemoteStandingBundle"]>;
 }
 
@@ -105,7 +103,6 @@ export function credentialRenewalDeps(m: Manager): CredentialRenewalDeps {
     probeStaticCredential: (...args) => m["probeStaticCredential"](...args),
     renewManagedStaticCred: (...args) => m["renewManagedStaticCred"](...args),
     renewSleepingStaticCredentials: (nextPassSec) => m["sleepComponent"].renewStaticCredentials(nextPassSec),
-    withEndpointServeExecutor: (fn) => m["withEndpointServeExecutor"](fn),
     renewRemoteStandingBundle: (...args) => m["renewRemoteStandingBundle"](...args),
   };
 }
@@ -163,7 +160,6 @@ export class CredentialRenewal {
   private mintAndStageSessionLedger(...args: Parameters<Manager["mintAndStageSessionLedger"]>): ReturnType<Manager["mintAndStageSessionLedger"]> { return this.deps.mintAndStageSessionLedger(...args); }
   private probeStaticCredential(...args: Parameters<Manager["probeStaticCredential"]>): ReturnType<Manager["probeStaticCredential"]> { return this.deps.probeStaticCredential(...args); }
   renewManagedStaticCred(...args: Parameters<Manager["renewManagedStaticCred"]>): ReturnType<Manager["renewManagedStaticCred"]> { return this.deps.renewManagedStaticCred(...args); }
-  private withEndpointServeExecutor<T>(fn: (kvs: { recordsKv: KV; authKv: KV; nc: NatsConnection }) => Promise<T>): Promise<T> { return this.deps.withEndpointServeExecutor(fn); }
 
   /** Proof that this manager remints into the store the delivery daemon reloads from.
    *  Fingerprint-only `reloadCreds` is safe only after this. Two named, different stores
@@ -578,7 +574,7 @@ export class CredentialRenewal {
         try {
           const health = inspectCredHealth(this.parts.servePlane.serviceServe.creds);
           if (health.state !== "healthy") {
-            s.creds = await this.withEndpointServeExecutor(({ authKv }) =>
+            s.creds = await this.parts.servePlane.admissible(s.identity.id, (authKv) =>
               mintCreds(authRef, s.identity, "endpoint-serve", {
                 serveIssuance: serveIssuanceGateKv(authKv, this.config.space, { endpoint: MANAGER_ENDPOINT, instanceId: this.managerInstanceId }),
                 endpointServe: s.grant,
@@ -603,7 +599,7 @@ export class CredentialRenewal {
         const gw = this.parts.goalWriter.goalWriter;
         try {
           if (inspectCredHealth(this.parts.goalWriter.goalWriterCreds).state !== "healthy") {
-            const fresh = await this.withEndpointServeExecutor(({ authKv }) => this.mintAndStageGoalWriter(authKv));
+            const fresh = await this.parts.servePlane.admissible(gw.identity.id, (authKv) => this.mintAndStageGoalWriter(authKv));
             this.parts.goalWriter.goalWriterCreds = fresh;
             gw.creds = fresh;
             await this.pushRenewedCreds(gw.nc);
@@ -624,7 +620,7 @@ export class CredentialRenewal {
         const sw = this.parts.servePlane.sessionLedgerConn;
         try {
           if (inspectCredHealth(this.parts.servePlane.sessionLedgerCreds).state !== "healthy") {
-            const fresh = await this.withEndpointServeExecutor(({ authKv }) => this.mintAndStageSessionLedger(authKv));
+            const fresh = await this.parts.servePlane.admissible(this.parts.servePlane.sessionLedgerIdentity!.id, (authKv) => this.mintAndStageSessionLedger(authKv));
             this.parts.servePlane.sessionLedgerCreds = fresh;
             sw.creds = fresh;
             await this.pushRenewedCreds(sw.nc);
