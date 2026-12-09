@@ -46,6 +46,8 @@ async function advance(ms: number): Promise<void> {
 
 try {
   let gate: "open" | "frozen" = "open";
+  // Read through a function: the renewal closure writes it, so a direct read would stay narrowed.
+  const gateNow = (): "open" | "frozen" => gate;
   const reads: number[] = [];
   const renewals: number[] = [];
   let outcome: () => void = () => {};
@@ -73,7 +75,7 @@ try {
   const firstRenewal = renewals[0];
   check("3c: the poll sees the freeze within 10 minutes and arms a renewal", firstRenewal !== undefined && firstRenewal - frozenAt <= 10 * 60_000 + 5_000, renewals.map((r) => r - frozenAt));
   const heal = renewals.find((r) => r >= eligibleAt);
-  check("3c: a refusal until T arms the timer for T plus at most 5 s, and that renewal heals", gate === "open" && heal !== undefined && heal - eligibleAt <= 5_000, renewals.map((r) => r - eligibleAt));
+  check("3c: a refusal until T arms the timer for T plus at most 5 s, and that renewal heals", gateNow() === "open" && heal !== undefined && heal - eligibleAt <= 5_000, renewals.map((r) => r - eligibleAt));
 
   // Not-healthy cadence and 2b2 scheduling: post-reopen failures retry every minute until one succeeds.
   renewals.length = 0;
