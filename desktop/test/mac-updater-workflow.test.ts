@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { runInNewContext } from "node:vm";
 const { parse } = createRequire(import.meta.url)("yaml");
@@ -72,4 +73,38 @@ test("hosted Mac proof is explicit, ARM first, and uses immutable shared fixture
   const guard = steps.findIndex(step => step.name === 'Verify compiled updater release inputs');
   const upload = steps.findIndex(step => step.name === 'Upload built desktop packages');
   assert.ok(guard >= 0 && upload > guard, 'actual executable production-config check precedes upload');
+});
+
+type Step = { name?: string; uses?: string; run?: string; if?: string; env?: Record<string, string>; "continue-on-error"?: unknown };
+
+test("the hosted Mac proof checks its fixture head before it builds anything, and cannot run past a bad one", { skip: process.platform === "win32" }, () => {
+  const proof = parse(readFileSync(new URL("../../.github/workflows/desktop-mac-updater.yml", import.meta.url), "utf8"));
+  const steps = proof.jobs.native.steps as Step[];
+  const check = steps[0]!;
+  assert.equal(check.name, "Check the fixture head input", "the check is the first step of the job, before the checkout and the 15-minute build");
+  assert.equal(check.uses, undefined);
+  assert.equal(check.env?.FIXTURE_HEAD, "${{ inputs.fixture_head }}");
+  assert.ok(steps.every(step => step["continue-on-error"] === undefined && (step.name === "Upload native updater acceptance evidence" || step.if === undefined)), "no step can be skipped past the check or told to continue after it");
+  assert.ok(steps.findIndex(step => step.uses?.startsWith("actions/checkout@")) > 0);
+
+  const head = "0123456789abcdef0123456789abcdef01234567";
+  const run = (value: string) => spawnSync("bash", ["--noprofile", "--norc", "-e", "-c", check.run!], { encoding: "utf8", timeout: 20_000, env: { PATH: process.env.PATH!, FIXTURE_HEAD: value } });
+  const accepted = run(head);
+  assert.equal(accepted.status, 0, accepted.stdout + accepted.stderr);
+  for (const [label, value] of [["empty", ""], ["short", head.slice(0, 39)], ["too long", `${head}0`], ["uppercase", head.toUpperCase()], ["not hexadecimal", `${head.slice(0, 39)}g`], ["a trailing line break", `${head}\n`], ["a branch name", "main"], ["spaces", ` ${head}`]] as const) {
+    const refused = run(value);
+    assert.notEqual(refused.status, 0, `${label} is refused`);
+    const text = refused.stdout + refused.stderr;
+    assert.match(text, /updater_fixture_head/, `${label}: the message names the input`);
+    assert.match(text, /forty lowercase hexadecimal characters/, `${label}: the message says what is accepted`);
+    if (value.trim() && value !== "main") assert.ok(!text.includes(value.trim()), `${label}: the message does not repeat the input`);
+  }
+
+  const prepare = steps.find(step => step.name === "Prepare immutable shared fixture checkout")!;
+  const lines = prepare.run!.split("\n");
+  const checkLine = lines.findIndex(line => line.includes("FIXTURE_HEAD") && line.includes("=~"));
+  const fetch = lines.findIndex(line => line.includes("git fetch"));
+  assert.ok(checkLine >= 0 && fetch > checkLine, "the later use checks the value before it fetches");
+  assert.match(lines[checkLine]!, /^\s*if ! \[\[|\|\|\s*(\{|exit)/, "and does not rely on the shell's exit-on-error to stop at a failed test");
+  assert.match(lines.slice(checkLine, fetch).join("\n"), /exit 1/);
 });
