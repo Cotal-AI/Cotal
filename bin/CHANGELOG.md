@@ -1,5 +1,25 @@
 # cotal-ai
 
+## 0.201.0
+
+### Patch Changes
+
+- beac8ad: When the desktop app cannot stop or remove an older background service, it now explains why and leaves the service and its agents running as before.
+- dd05b02: When the desktop app cannot restart an older background service, it now says why and no longer offers Check again. The service and its agents keep running, as before.
+- Updated dependencies [effacc0]
+- Updated dependencies [19f1411]
+  - @cotal-ai/connector-core@0.201.0
+  - @cotal-ai/core@0.201.0
+  - @cotal-ai/runtime@0.201.0
+  - @cotal-ai/manager@0.201.0
+  - @cotal-ai/auth@0.201.0
+  - @cotal-ai/cli@0.201.0
+  - @cotal-ai/delivery@0.201.0
+  - @cotal-ai/registry@0.201.0
+  - @cotal-ai/owner-session@0.201.0
+  - @cotal-ai/workspace@0.201.0
+  - @cotal-ai/seat@0.201.0
+
 ## 0.200.0
 
 ### Minor Changes
