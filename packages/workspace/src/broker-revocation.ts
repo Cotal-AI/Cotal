@@ -44,6 +44,13 @@ export interface BrokerRevocationTarget {
   log: (line: string) => void;
 }
 
+/** Run `fn` holding `space`'s claim lock on a root on disk: the lock every writer of the space's account claim
+ *  takes, so no two re-sign it from different reads (SPEC 13.1). */
+export async function withAccountClaimLock<T>(store: SecretStore, space: string, fn: () => Promise<T>): Promise<T> {
+  const release = await claimLock({ space, servers: "", store, observerCreds: "", log: () => {} }).acquire();
+  try { return await fn(); } finally { release(); }
+}
+
 /** The note a push leaves while its outcome is unknown. */
 interface Unconfirmed { v: 1; serverId: string; pushKey: string; at: string }
 
