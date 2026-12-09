@@ -80,7 +80,7 @@ async function successorGap(broker: HostedAuthFixture, account: HostedAuthAccoun
       }
       return request.call(this, subject, data, options);
     };
-    try { assert.deepEqual(await decide(f, original, basis), { kind: "unresolved", application: reply(original.transportId, "U") }); }
+    try { assert.deepEqual(await decide(f, original, basis), { kind: "unresolved", application: { kind: "silent" } }); }
     finally { nc.request = request; f.placementAuthority.beforeAccept = undefined; }
     const winner = await other.read();
     assert(winner);

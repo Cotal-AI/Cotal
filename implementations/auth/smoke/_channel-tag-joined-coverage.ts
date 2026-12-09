@@ -140,7 +140,7 @@ async function saveVsSave(broker: HostedAuthFixture, account: HostedAuthAccount,
     finally { wire.restore(); }
     const { saved, terminal } = storedTerminal({ ...before, position: before.position + 1 }, "7", winner.tag, person, 1);
     assert.deepEqual(won, { kind: "stored", terminal, application: appReply(winner.creator.transportId, "stored") });
-    assert.deepEqual(lost, { kind: "unresolved", application: reply(loser.creator.transportId, "U") });
+    assert.deepEqual(lost, { kind: "unresolved", application: { kind: "silent" } });
     const messages = await retained(f, 1), id = (seq: number) => messages[seq - 1]!.header!.get("Nats-Msg-Id");
     const [winnerSave, loserSave] = wire.seen;
     assert.deepEqual(wire.seen.length, 2, "both Saves are published");

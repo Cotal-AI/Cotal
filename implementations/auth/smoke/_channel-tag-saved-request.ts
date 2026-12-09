@@ -252,7 +252,7 @@ async function saveSuccessor(broker: HostedAuthFixture, account: HostedAuthAccou
       }
       catch (error) { nativeConflict = error; throw error; }
     };
-    try { assert.deepEqual(await decide(f, original, basis), { kind: "unresolved", application: reply(original.transportId, "U") }); }
+    try { assert.deepEqual(await decide(f, original, basis), { kind: "unresolved", application: { kind: "silent" } }); }
     finally { nc.request = request; }
     assert.match(nativeConflict instanceof Error ? nativeConflict.message : JSON.stringify(nativeConflict ?? null),
       /wrong last (sequence|msg)/i, "physical CAS lost on the broker");
@@ -395,7 +395,7 @@ async function retainedExclusion(broker: HostedAuthFixture, account: HostedAuthA
       }
       return request.call(this, subject, data, options);
     };
-    try { assert.deepEqual(await decide(f, first, firstBasis), { kind: "unresolved", application: reply(first.transportId, "U") }); }
+    try { assert.deepEqual(await decide(f, first, firstBasis), { kind: "unresolved", application: { kind: "silent" } }); }
     finally { nc.request = request; f.placementAuthority.beforeAccept = undefined; }
     const ticket = f.abandoned[0]!;
     const firstMarker = await f.manager.streams.getMessage(f.stream, { seq: prepared!.revision });
@@ -484,7 +484,7 @@ async function malformedSave(broker: HostedAuthFixture, account: HostedAuthAccou
       return request.call(this, subject, data, options);
     };
     try { assert.deepEqual(await decide(f, original, basis), { kind: "unresolved",
-      application: corruption === "predecessor" ? reply(original.transportId, "U") : { kind: "silent" } }); }
+      application: { kind: "silent" } }); }
     finally { nc.request = request; }
     assert(attempted);
     const after = await f.read();

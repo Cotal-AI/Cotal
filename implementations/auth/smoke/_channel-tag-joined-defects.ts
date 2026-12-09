@@ -145,7 +145,7 @@ async function inspectNeedsProof(broker: HostedAuthFixture, account: HostedAuthA
       }
       return request.call(this, subject, data, options);
     };
-    try { assert.deepEqual(await decide(f, original, basis), { kind: "unresolved", application: reply(original.transportId, "U") }); }
+    try { assert.deepEqual(await decide(f, original, basis), { kind: "unresolved", application: { kind: "silent" } }); }
     finally { nc.request = request; }
     const ticket = f.abandoned[0]!;
     const after = await f.read();
