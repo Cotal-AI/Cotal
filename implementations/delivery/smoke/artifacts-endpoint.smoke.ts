@@ -18,6 +18,10 @@
  *    advances, and list answers at the new epoch; a genuine serve credential for the superseded
  *    epoch is then refused by claims equality;
  *  - the broker refuses a new connection on the serve credential the takeover superseded;
+ *  - a live connection on the superseded credential is closed, while another key under the same serve
+ *    principal stays connected (eviction is by key) and the successor stays bound;
+ *  - a renewal after the takeover mints on a fresh key that connects, and leaves the successor's
+ *    credential connecting (renewal revokes nothing);
  *  - nativeConnections lists artifacts-serve, artifact-data and artifact-sweeper beside the rest.
  *
  * The caller's `artifacts list` row comes from the `artifacts` capability token (option A): the
@@ -33,7 +37,7 @@ import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import {
   ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, ARTIFACTS_LIST_COMMAND, CotalEndpoint, DEV_OWNER, RECORD_KINDS, SERVICE_READY,
-  artifactAttachBucket, composeSpaceAuth, createBrokerAuth, createSpaceAccountAuth, credsFingerprint, idFromCreds, provisionAgentDurables,
+  artifactAttachBucket, composeSpaceAuth, createBrokerAuth, createSpaceAccountAuth, credsClaims, credsFingerprint, idFromCreds, provisionAgentDurables,
   isReachable, mintConnectionEvictorCreds, mintCreds, mintLifecycleUid, mintMembershipObserverCreds, newIdentity, readSvcRecordLeader, recordStatusKey,
   serverConfig, setupSpaceStreams, epAuthBucket, epgateKey, EpEnvelopeError, endpointRegistrationBarrier, artifactsClusterArtifacts, principalKey, type SecretStore,
 } from "@cotal-ai/core";
@@ -48,7 +52,7 @@ import { artifactsServedEndpoint } from "../src/artifacts-endpoint.js";
 import { jetstreamArtifactStore } from "../src/stores/jetstream-store.js";
 import { pickFreePort } from "./_free-port.js";
 
-const EXPECTED_CELLS = 37;
+const EXPECTED_CELLS = 40;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -352,6 +356,10 @@ try {
   // ---- restart takeover: the same instance re-registers, the epoch advances, the old family goes ----
   const oldServeId = (await readDaemonEndpointServeId(store, space, ARTIFACTS_ENDPOINT))!;
   const superseded = (await store.get(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, DAEMON_ENDPOINT_SERVE_CREDS_KIND)))!;
+  // Held across the takeover: one connection on the superseded key, and one on another key with the
+  // same serve principal, which a principal-keyed eviction would also have kicked.
+  const heldOld = await dial(servers, superseded);
+  const samePrincipal = await dial(servers, await mintCreds(auth, newIdentity(), "observer", { principal: { owner: DEV_OWNER, actor: oldServeId } }));
   const restarted = await bootstrapDaemonEndpoint(target, DAEMON_ENDPOINT_BOOTSTRAPS[ARTIFACTS_ENDPOINT]!());
   const afterRestart = (await admin.requestDeliveryAdmin("serveState", { endpoint: ARTIFACTS_ENDPOINT }, 10_000)).data as { state?: { epoch: number; instanceId: string } };
   check("a re-registration of the same instance is a takeover: the epoch advances and the daemon binds it",
@@ -363,6 +371,21 @@ try {
   const supersededConnect = await dial(servers, superseded).then(async (nc) => { await nc.close(); return "accepted"; }, (e: Error) => e.message);
   check("the broker refuses a new connection on the serve credential the takeover superseded",
     /Authorization Violation/.test(supersededConnect), supersededConnect);
+  await wait(10_000);
+  const boundAfterHold = (await admin.requestDeliveryAdmin("serveState", { endpoint: ARTIFACTS_ENDPOINT }, 10_000)).data as { bound?: boolean; state?: { epoch: number } };
+  check("the superseded live connection is gone after 10 s, another key under the same principal stays connected, and the successor stays bound",
+    heldOld.isClosed() && !samePrincipal.isClosed() && boundAfterHold.bound === true && boundAfterHold.state?.epoch === restarted.epoch,
+    { oldClosed: heldOld.isClosed(), samePrincipalClosed: samePrincipal.isClosed(), boundAfterHold });
+  await samePrincipal.close();
+  const successor = (await store.get(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, DAEMON_ENDPOINT_SERVE_CREDS_KIND)))!;
+  await renewDaemonEndpoint(target, DAEMON_ENDPOINT_BOOTSTRAPS[ARTIFACTS_ENDPOINT]!());
+  const renewedAfter = (await store.get(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, DAEMON_ENDPOINT_SERVE_CREDS_KIND)))!;
+  const keyOf = (creds: string) => credsClaims(creds).sub;
+  const renewedConnect = await dial(servers, renewedAfter).then(async (nc) => { await nc.close(); return "accepted"; }, (e: Error) => e.message);
+  check("a renewal after the takeover mints on a fresh key, never a revoked one, and that credential connects",
+    keyOf(renewedAfter) !== keyOf(successor) && keyOf(renewedAfter) !== keyOf(superseded) && renewedConnect === "accepted", renewedConnect);
+  const successorConnect = await dial(servers, successor).then(async (nc) => { await nc.close(); return "accepted"; }, (e: Error) => e.message);
+  check("the renewal revokes nothing: the successor's credential still connects", successorConnect === "accepted", successorConnect);
 
   // ---- a genuine serve credential for the superseded epoch: claims equality refuses it ----
   // `renewedCreds` was minted behind the fence at the old epoch. Its reply and egress rows name that
