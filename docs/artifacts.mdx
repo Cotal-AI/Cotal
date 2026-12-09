@@ -26,9 +26,10 @@ it bound. The choice is recorded, so a bare `cotal up`, a repair, a resume and a
 daemon keep serving it. An open mesh has no delivery daemon and refuses the flag. See
 [`--serve`](cli-startup.mdx) for every case.
 
-When the endpoint is registered again or its credential is renewed, the previous serving credential
-is revoked at the broker before the new one is issued: its connection is closed and it cannot connect
-again, even from a copy of its file. This needs a single-server broker that `cotal up` started. If
+When the endpoint is registered again, as at every daemon restart, every serving credential issued
+before is revoked at the broker before the new one is issued: its connection is closed and it cannot
+connect again, even from a copy of its file. A renewal between two registrations revokes nothing: the
+credential it replaces still works until it expires or the next registration revokes it. This needs a single-server broker that `cotal up` started. If
 the broker does not confirm the change, registration stops and later changes wait until the broker
 is restarted with `cotal down` then `cotal up`. Reloading the broker some other way (a `SIGHUP`)
 reads the configuration the last `cotal up` wrote, and lets in credentials revoked since then until
