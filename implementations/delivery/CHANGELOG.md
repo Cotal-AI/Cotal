@@ -1,5 +1,12 @@
 # @cotal-ai/delivery
 
+## 0.202.2
+
+### Patch Changes
+
+- @cotal-ai/core@0.202.2
+  - @cotal-ai/workspace@0.202.2
+
 ## 0.202.1
 
 ### Patch Changes
