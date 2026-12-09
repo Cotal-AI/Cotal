@@ -28,6 +28,7 @@ import type { EpRegistrationState } from "./endpoint-verbs.js"; // type-only: th
 import { ISSUANCE_GATE_OP_KINDS, type EndpointRepairCursor } from "./lifecycle-state.js";
 import { type ServiceSpec, type ServiceStatus, SERVICE_READY, SERVICE_EXITED, SERVICE_ESCALATED, SERVICE_RESTART_HISTORY_FIELD, SERVICE_RETIRED_MARK_FIELD, parseServiceSpec, parseServiceStatus, type ServiceNameAuthority, assertServiceNameAuthority } from "./endpoint-service-spec.js";
 import { holderRepairPlanOf, repairByHolders, requireApplied, type HolderRepairPlan } from "./endpoint-repair-holders.js";
+import { opMark, readFrozenSpecOutcome, recoverCommittedSpecWrite, specIntentDigest, writeRegistrationSpec, type FrozenSpecOutcome } from "./frozen-spec-outcome.js";
 import { type EpServeGrant, authorizeServeGrant, type EpGateSuccessor, type EpIssuanceBarrier, type EpServeLedgerRow, type RecoveredLegacyKey } from "./endpoint-service-grant.js";
 export * from "./endpoint-service-grant.js";
 export * from "./endpoint-service-spec.js";
@@ -287,6 +288,8 @@ export async function registerServiceInstance(
       remedy: "cotal reconcile-gate",
     });
   }
+  if (resuming && obs.op.repairClaim)
+    throw new EpEnvelopeError("unavailable", `the issuance gate for "${args.instanceId}" is claimed by repair ${obs.op.repairClaim.repairId}; the original registration stops and completes nothing (SPEC 13.1)`);
   const token = resuming ? obs.revision : await args.barrier.freeze(obs.revision);
   if (token === null)
     throw new EpEnvelopeError("conflict", `a concurrent barrier froze the issuance gate for "${args.instanceId}" first; re-read and re-decide (SPEC 13.1/13.8)`);
@@ -320,6 +323,7 @@ export async function registerServiceInstance(
         registrationRevision: obs.registrationRevision,
         nameAuthorityRevision: obs.nameAuthorityRevision,
       },
+      op: { opId: obs.op.opId, opToken: token, ...(obs.op.intent ? { specDigest: obs.op.intent.specDigest } : {}) },
     });
     if (finished.completed) {
       // The reopen has committed, so a later registration may already have frozen the gate and
@@ -331,6 +335,8 @@ export async function registerServiceInstance(
       } catch { /* the gate is open; stale progress is freeze-bound and safe to retain */ }
       return { registrationRevision: finished.registrationRevision, processEpoch: finished.processEpoch };
     }
+    if (finished.fenced)
+      throw new EpEnvelopeError("unavailable", `the resumed registration of "${args.instanceId}" finds its spec fenced or written by another (${finished.fenced.outcome}); it completes nothing and the gate stays frozen for the repair (SPEC 13.1)`);
     if (finished.raced)
       throw new EpEnvelopeError("unavailable", `the reopen of the issuance gate for "${args.instanceId}" lost its freeze token (a reconciler or newer barrier superseded this one); re-read and re-decide (SPEC 13.1)`);
   }
@@ -451,6 +457,7 @@ export async function registerServiceInstance(
   // revision means THIS write committed, and we continue Phase 3b/4 for the same freeze. A
   // no-commit or unreadable read stays frozen (#1243).
   let newRev: number;
+  const registrationMark = attributedMark(args.barrier, spec, token);
   try {
     // A DEREGISTRATION TOMBSTONE IS RE-REGISTRABLE, and it is the only record kind here that is.
     // `createRecordEntry` fences against the key's entire history, so a create over a DEL marker is
@@ -466,11 +473,9 @@ export async function registerServiceInstance(
     // the (name, owner) pair is authorized fresh under the frozen gate. What a tombstone loses is
     // the stored-owner comparison two branches up — it has no value to compare — and that check is
     // a defence-in-depth read of the same fact the name authority decides.
-    newRev = current
-      ? await updateRecordEntry(kv, key, spec, current.revision)
-      : await createRecordEntry(kv, key, spec);
+    newRev = await writeRegistrationSpec(kv, key, spec, current, registrationMark);
   } catch (err) {
-    newRev = await recoverCommittedSpecWrite(kv, key, spec, current, err);
+    newRev = await recoverCommittedSpecWrite(kv, key, spec, current, err, registrationMark);
   }
 
   // PHASE 3b — PROMOTE the governance slot to binding, now that the spec publish committed: the
@@ -516,6 +521,8 @@ export async function registerServiceInstance(
 /** A row written before keys were recorded is past revocation once its credential has expired by this
  *  margin: the broker then refuses it on its own (SPEC 13.1). */
 const LEGACY_EXPIRY_MARGIN_SEC = 60;
+/** The margin past a recorded executor's `exp` after which the broker has refused it (SPEC 13.1). */
+export const SKEW_MARGIN_SEC = LEGACY_EXPIRY_MARGIN_SEC;
 
 /** The keys the broker must refuse for a superseded family, each with its revocation time. A keyed row
  *  contributes its key. A row without a recorded key contributes the key bound to it by `recover`, is
@@ -759,39 +766,6 @@ export async function registerServingInstance(
   return { registrationRevision, processEpoch, grant };
 }
 
-/** Classify a lost spec-write ack. Sole writer under the freeze: proposed bytes at a revision
- *  past the pre-write snapshot means this write committed. Anything else stays frozen. */
-async function recoverCommittedSpecWrite(
-  kv: KV,
-  key: string,
-  proposed: unknown,
-  prior: Awaited<ReturnType<KV["get"]>>,
-  cause: unknown,
-): Promise<number> {
-  const fail = (extra: string): never => {
-    throw new EpEnvelopeError(
-      "unavailable",
-      `the re-registration spec-write outcome is ambiguous (it may have committed); the gate is left frozen for reconciliation, never reopened at the old coordinate (SPEC 13.1): ${(cause as Error)?.message ?? String(cause)}${extra}`,
-    );
-  };
-  let again: Awaited<ReturnType<KV["get"]>>;
-  try {
-    again = await kv.get(key);
-  } catch (e) {
-    return fail(`; spec read-back failed: ${(e as Error)?.message ?? String(e)}`);
-  }
-  if (!again || again.operation !== "PUT") return fail("; spec read-back shows the write did not commit");
-  if (prior && again.revision === prior.revision) return fail("; spec read-back shows the write did not commit");
-  let got: unknown;
-  try {
-    got = decodeRecordJson(again.value, key);
-  } catch (e) {
-    return fail(`; spec read-back is garbled: ${(e as Error)?.message ?? String(e)}`);
-  }
-  if (JSON.stringify(got) !== JSON.stringify(proposed)) return fail("; spec read-back does not match the proposed registration");
-  return again.revision;
-}
-
 /** The `processEpoch` a completing registration reopen commits (SPEC 13.6 item 7,
  *  13.7). A RE-registration is a restarted/superseded incarnation of the SAME instanceId, so it
  *  advances the epoch and the successor FENCES the predecessor's (old-epoch serve/settle is
@@ -821,19 +795,19 @@ export async function completeFrozenRegistrationFromSpec(
     barrier: EpIssuanceBarrier;
     freezeToken: number;
     gate: { generation: number; processEpoch: number; registrationRevision: number; nameAuthorityRevision: number };
+    /** The frozen op as the gate records it. `opToken` is the freeze's own revision (unchanged by a
+     *  repair claim); `specDigest` is present on an attributed freeze, which then commits only on its
+     *  own `Cotal-Registration-Op` header (SPEC 13.1). Defaults to the barrier's op at `freezeToken`. */
+    op?: { opId: string; opToken: number; specDigest?: string };
   },
-): Promise<{ completed: false; raced: boolean } | { completed: true; registrationRevision: number; processEpoch: number }> {
+): Promise<{ completed: false; raced: boolean; fenced?: FrozenSpecOutcome } | { completed: true; registrationRevision: number; processEpoch: number }> {
   const specKey = recordSpecKey(RECORD_KINDS.svc, [args.endpoint, assertLifecycleToken(args.instanceId, "instanceId")]);
-  let specEntry: Awaited<ReturnType<KV["get"]>>;
+  const op = args.op ?? { opId: args.barrier.operationId ?? "", opToken: args.freezeToken };
+  const outcome = await readFrozenSpecOutcome(recordsKv, specKey, { registrationRevision: args.gate.registrationRevision, ...op });
+  if (outcome.outcome === "fenced" || outcome.outcome === "foreign") return { completed: false, raced: false, fenced: outcome };
+  if (outcome.outcome === "not-committed") return { completed: false, raced: false };
   try {
-    specEntry = await recordsKv.get(specKey);
-  } catch (e) {
-    throw new EpEnvelopeError("unavailable", `the frozen registration's spec read-back failed; the gate stays frozen (SPEC 13.1): ${(e as Error)?.message ?? String(e)}`);
-  }
-  if (!specEntry || specEntry.operation !== "PUT" || specEntry.revision <= args.gate.registrationRevision)
-    return { completed: false, raced: false };
-  try {
-    parseServiceSpec(decodeRecordJson(specEntry.value, specKey), { endpoint: args.endpoint });
+    parseServiceSpec(decodeRecordJson(outcome.value, specKey), { endpoint: args.endpoint });
   } catch (e) {
     throw new EpEnvelopeError("unavailable", `the frozen registration's spec is unreadable; the gate stays frozen (SPEC 13.1): ${(e as Error)?.message ?? String(e)}`);
   }
@@ -842,18 +816,27 @@ export async function completeFrozenRegistrationFromSpec(
   const successor: EpGateSuccessor = {
     generation: args.gate.generation + 1,
     processEpoch,
-    registrationRevision: specEntry.revision,
+    registrationRevision: outcome.revision,
     nameAuthorityRevision: args.gate.nameAuthorityRevision,
   };
   let reopened: boolean;
   try {
     reopened = await args.barrier.reopen(args.freezeToken, successor);
   } catch (err) {
-    throw new EpEnvelopeError("unavailable", `the spec for "${args.instanceId}" is published at revision ${specEntry.revision} but the reopen's outcome is unknown: it may have committed, or the gate is still frozen for reconciliation; re-read the gate before retrying (SPEC 13.1): ${(err as Error)?.message ?? String(err)}`);
+    throw new EpEnvelopeError("unavailable", `the spec for "${args.instanceId}" is published at revision ${outcome.revision} but the reopen's outcome is unknown: it may have committed, or the gate is still frozen for reconciliation; re-read the gate before retrying (SPEC 13.1): ${(err as Error)?.message ?? String(err)}`);
   }
   if (!reopened) return { completed: false, raced: true };
   await releaseHeldGovernance(recordsKv, args.endpoint, args.instanceId, args.gate.generation);
-  return { completed: true, registrationRevision: specEntry.revision, processEpoch };
+  return { completed: true, registrationRevision: outcome.revision, processEpoch };
+}
+
+/** The `Cotal-Registration-Op` mark an attributed barrier's spec write carries, after checking the
+ *  spec is the intent its freeze recorded; undefined for an unattributed barrier. */
+function attributedMark(barrier: EpIssuanceBarrier, spec: unknown, freezeToken: number): string | undefined {
+  if (!barrier.attribution) return undefined;
+  if (barrier.operationId === undefined || specIntentDigest(spec) !== barrier.attribution.intent.specDigest)
+    throw new EpEnvelopeError("internal", "an attributed registration's spec is not the intent its freeze recorded; nothing is written (SPEC 13.1)");
+  return opMark(barrier.operationId, freezeToken);
 }
 
 /** `details[].kind` on every refusal of {@link assertForeignSlotIsOrphaned}. A caller that repairs the
