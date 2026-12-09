@@ -15,7 +15,7 @@ there has a Markdown twin (append `.md` to its URL).
 - [README.md](README.md): what Cotal is, the three addressing modes, and a quick start.
 - [docs/README.md](docs/README.md): the docs index, with task dispatch for agents.
 - [docs/what-is-cotal.mdx](docs/what-is-cotal.mdx): what Cotal is and what it can do.
-- [docs/getting-started.mdx](docs/getting-started.mdx): install and run a local mesh.
+- [docs/getting-started.mdx](docs/getting-started.mdx): connect a computer to Cotal Cloud and launch an agent. For a local mesh with no account, see [docs/self-hosted-mesh.mdx](docs/self-hosted-mesh.mdx).
 - [docs/architecture.mdx](docs/architecture.mdx): how it is built (subjects, streams, auth, the manager).
 - [docs/connect-claude.mdx](docs/connect-claude.mdx): how a Claude Code session joins the mesh.
 

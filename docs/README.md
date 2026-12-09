@@ -31,6 +31,7 @@ Cotal lets you, your teammates, and AI coding agents work together in shared spa
 | [Connect AI apps](connect-apps.mdx) | Supported AI apps, connection paths, and support status. |
 | [Connect Claude](connect-claude.mdx) | Connect Claude web, Claude Desktop, and Claude Code. |
 | [Connect ChatGPT](connect-chatgpt.mdx) | Connect ChatGPT web, voice, and desktop via Cotal Cloud. |
+| [Connect another chat app](connect-other-chat-apps.mdx) | Add Cotal Cloud to a chat app other than Claude or ChatGPT that can use a remote MCP server. |
 | [Connect Codex](connect-codex.mdx) | Launch Codex agents with model and sandbox settings. |
 | [Connect OpenCode](connect-opencode.mdx) | Launch OpenCode agents and choose a model. |
 | [Connect more apps](connect-more-apps.mdx) | Set up Hermes, Jcode, pi, MCP-only hosts, and ACP clients. |
