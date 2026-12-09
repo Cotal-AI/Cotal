@@ -430,7 +430,7 @@ try {
   if (stop.code === 0 || stop.code === 4) rmSync(temp, { recursive: true, force: true });
   else suite.check("fixture shutdown confirmed", false, stop);
 }
-const expected = backupCase === "paired" ? 26 : backupCase === "owed" ? 19 : backupCase === "lost" ? 13 : backupCase ? 4 : 205;
+const expected = backupCase === "paired" ? 26 : backupCase === "owed" ? 19 : backupCase === "lost" ? 13 : backupCase ? 4 : 206;
 const count = suite.passed() + suite.failed();
 if (count !== expected) suite.check(`cell count: ran ${count}, expected ${expected}`, false);
 suite.finish();
@@ -438,11 +438,24 @@ suite.finish();
 type Person = Awaited<ReturnType<typeof signUp>>;
 type Grant = (person: Person, actor: string, scope: string[], allowSubscribe: string[], lifecycleUid?: string) => EpCaller;
 
+function checkJsonReader() {
+  const document = '{"outcome":"ok","result":{"labels":["triage"]}}';
+  const reply = { code: 0, stdout: `${document}\n`, stderr: "a warning the command wrote on standard error\n" };
+  const second = "a second line after the document";
+  const split = { code: 3, stdout: `${document}\n${second}\n`, stderr: reply.stderr };
+  let message = "";
+  try { readJson(split, "reader cell"); } catch (error) { message = (error as Error).message; }
+  suite.check("the JSON reader parses standard output alone and names both streams, whole, when it does not parse",
+    JSON.stringify(readJson(reply, "reader cell")) === document && message.includes("reader cell") && message.includes("exit 3") &&
+    message.includes(`--- stdout ---\n${document}\n${second}\n`) && message.includes(`--- stderr ---\n${reply.stderr}`), { message });
+}
+
 async function checkOrdinaryLabels(alpha: Person, beta: Person, grant: Grant) {
   const a = grant(alpha, "cli", [], [">"]);
   const beforeTags = await connectAs(alpha, a);
   const upgrade = await cli("tags", "list", channel, "--json");
   suite.check("a freshly exchanged credential without tags is refused without restart guidance", upgrade.code === 2 && !/sign in again|restart your managed agent/i.test(upgrade.out), upgrade);
+  checkJsonReader();
   grant(alpha, "cli", ["admin", "tags"], [">"], a.uid);
   await checkPurgeOfUnknownName({ space, server, dataAccount: (await loadServiceKeys(store, space))!.dataAccount, cli, check: suite.check });
   await checkFirstSignedInDelete({ space, server, dataAccount: (await loadServiceKeys(store, space))!.dataAccount, owner: a.owner, actor: a.actor, temp, cli, check: suite.check });
