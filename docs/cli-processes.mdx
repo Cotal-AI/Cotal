@@ -655,7 +655,7 @@ unreadable entry inside `COTAL_HOME` without following symlinks before signing o
 everything unchanged if the state changed in between). On Windows, where POSIX owner mode bits do
 not control access, `fixPermissions` makes no changes and the desktop app offers `localOnly: true`
 instead; when local records are damaged (or unreadable on Windows), `localOnly: true` clears this
-computer's saved sign-in after confirmation without moving files or contacting the provider. An active browser sign-in refuses the request. An unconfirmed provider
+computer's saved sign-in after confirmation without moving files or needing the provider. For a Cotal Cloud sign-in it also tries once to sign out the Cotal Cloud pages in the desktop app. An active browser sign-in refuses the request. An unconfirmed provider
 response keeps the local login and reports an unknown outcome. Local cleanup failures report
 partial progress. The desktop's separate disconnect action uses `service-disconnect` for each
 named space and reports incomplete outcomes per space without signing out.
