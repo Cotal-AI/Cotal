@@ -329,7 +329,8 @@ for (const kind of ["memory", "full"] as const) {
     // A space created before seeds were retained has no record of its own; the root's other space retained the
     // broker's system account seed, which every space on the root shares.
     const ko = await mintCreds(s.otherAuth, newIdentity(), "delivery");
-    const sibling = await refusal(revokeUserKeysAtBroker({ ...s.target, space: s.other }, [{ key: credsClaims(ko).sub!, at: Math.floor(Date.now() / 1000) }]));
+    const otherTarget = { ...s.target, space: s.other, observerCreds: await mintMembershipObserverCreds(s.otherAuth, newIdentity()) };
+    const sibling = await refusal(revokeUserKeysAtBroker(otherTarget, [{ key: credsClaims(ko).sub!, at: Math.floor(Date.now() / 1000) }]));
     check("a space with no seed record of its own revokes with the seed another space of the root retained", sibling === "ok" && (await tryConnect(s.servers, ko)) === "refused", sibling);
     // A retained record naming another system account is refused, never skipped, whichever space holds it.
     const foreign = await createBrokerAuth("br-foreign");
@@ -340,7 +341,7 @@ for (const kind of ["memory", "full"] as const) {
     await s.store.delete(systemSigningSeedKey(s.other));
     await s.store.delete(systemSigningSeedKey(s.space));
     const kn = await mintCreds(s.otherAuth, newIdentity(), "delivery");
-    const none = await refusal(revokeUserKeysAtBroker({ ...s.target, space: s.other }, [{ key: credsClaims(kn).sub!, at: Math.floor(Date.now() / 1000) }]));
+    const none = await refusal(revokeUserKeysAtBroker(otherTarget, [{ key: credsClaims(kn).sub!, at: Math.floor(Date.now() / 1000) }]));
     // This root hosts two spaces, so the rotation that would retain a seed refuses there, and the reason says that.
     check("a root that retained no seed refuses the step, says why the rotation is not open to it, and revokes nothing",
       /no space of this root retained/.test(none) && /broker-wide, and this broker hosts 2 spaces/.test(none) && (await tryConnect(s.servers, kn)) === "accepted", none);

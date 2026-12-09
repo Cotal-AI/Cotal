@@ -24,6 +24,7 @@ import {
   eprepairKey,
   loadEndpointRepairCursor,
   mintLifecycleUid,
+  newIdentity,
   parseEndpointGate,
   permissionsFor,
   principalKey,
@@ -341,7 +342,8 @@ console.log("D. a repair with no broker step refuses a cursor its op keyed for t
   const opId = mintLifecycleUid();
   const freezeToken = await freeze(kv, instanceId, opId);
   const holders = [holder1, freezeHolder].sort();
-  const keyed = { v: 1 as const, opId, freezeToken, holders, verified: [], userKeys: ["UKEYEDCURSOR"], revokedKeys: ["UKEYEDCURSOR"], verifiedKeys: [] };
+  const userKey = newIdentity().id;
+  const keyed = { v: 1 as const, opId, freezeToken, holders, verified: [], userKeys: [userKey], revokedKeys: [userKey], verifiedKeys: [] };
   await saveEndpointRepairCursor(kv, ENDPOINT, instanceId, keyed, null);
   const calls: string[] = [];
   const refused = await attempt(kv, instanceId, async () => ({ state: "gone", detail: "freeze holder gone" }), async (p) => { calls.push(p); return true; });
@@ -349,7 +351,7 @@ console.log("D. a repair with no broker step refuses a cursor its op keyed for t
     /recorded superseded keys for broker revocation/.test(refused.message), refused);
   const kept = await loadEndpointRepairCursor(kv, ENDPOINT, instanceId);
   check("the refusal evicts nothing, keeps the gate frozen and keeps the keyed cursor", calls.length === 0 && gateState(kv, instanceId) === "frozen" &&
-    JSON.stringify(kept?.cursor.userKeys) === JSON.stringify(["UKEYEDCURSOR"]), { calls, gate: gateState(kv, instanceId), kept });
+    JSON.stringify(kept?.cursor.userKeys) === JSON.stringify([userKey]), { calls, gate: gateState(kv, instanceId), kept });
 
   // A keyed cursor an earlier op left (its gate reopened, its cleanup failed) binds that op only.
   await saveEndpointRepairCursor(kv, ENDPOINT, instanceId, { ...keyed, opId: mintLifecycleUid() }, kept!.revision);
