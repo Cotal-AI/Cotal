@@ -233,11 +233,12 @@ async function checkRestartLog(): Promise<void> {
       await sleep(50);
     }
     const current = readFileSync(logPath, "utf8");
-    assert.match(current, /^daemon service launch \S+\ndaemon ready at /);
+    const stamp = "\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z";
+    assert.match(current, new RegExp(`^daemon service launch \\S+\\n${stamp} daemon ready at `));
     assert.doesNotMatch(current, /daemon startup refused:/, "the current log stays scoped to this attempt");
     const after = (await request(target, "log")).result?.text ?? "";
     assert.ok(after.startsWith(`Previous launch:\n${before}`), "Settings retains the first launch's refusal");
-    assert.match(after, /Current launch:\ndaemon service launch \S+\ndaemon ready at /);
+    assert.match(after, new RegExp(`Current launch:\\ndaemon service launch \\S+\\n${stamp} daemon ready at `));
     console.log("native restart: Settings shows the previous refusal and the current ready launch");
   } finally {
     await killAndAwaitExit(next, "SIGTERM");
@@ -627,6 +628,25 @@ try {
   console.log("refused start: current-attempt daemon.log refusal included");
 } finally {
   heldLock.release();
+}
+
+// One service log holds lines written before and after an update, so the refusal is read with or without a leading time.
+{
+  const stamp = new Date().toISOString();
+  const later = new Date(Date.now() + 3_600_000).toISOString();
+  const shapes: [string, string][] = [["unstamped", ""], ["stamped", `${stamp} `]];
+  const results = await Promise.all(shapes.map(async ([name, prefix]) => {
+    const target = isolated(`refusal-${name}`);
+    writeFileSync(join(target.dir, "cotal", "daemon", "daemon.log"),
+      `daemon service launch ${later}\n${prefix}daemon startup refused: held by a test process\n${prefix}daemon startup refusal code: SOCKET_IN_USE\n`, { mode: 0o600 });
+    return [name, await request(target, "install")] as const;
+  }));
+  for (const [name, frame] of results) {
+    assert.equal(frame.error?.native?.code, "NOT_ANSWERING", `${name}: the install did not answer`);
+    assert.equal(frame.error?.message, "Cotal asked the background service on this computer to start, and it did not answer within 15 seconds. It refused to start: held by a test process", `${name}: the refusal line is read`);
+    assert.equal((frame.error?.native?.detail as { startupReason?: string } | undefined)?.startupReason, "SOCKET_IN_USE", `${name}: the refusal code line is read`);
+  }
+  console.log("refusal lines: read with and without a leading time");
 }
 
 // Setup-path non-answer gets the 60-second app wording and attempt-scoped refusal, while an answering

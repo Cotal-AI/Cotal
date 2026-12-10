@@ -173,11 +173,10 @@ const recordFile = (name: "a" | "b") => join(accountRecordDir(machineHome, { iss
 const daemonLog = join(paths.state, "daemon.log");
 // Every launch starts a new daemon.log, so the smoke keeps the lines it has read across restarts.
 const seenLines: string[] = [];
-const logLines = () => {
-  const now = existsSync(daemonLog) ? readFileSync(daemonLog, "utf8").split("\n").filter(Boolean) : [];
-  return [...seenLines, ...now];
-};
-const keepLog = () => { if (existsSync(daemonLog)) seenLines.push(...readFileSync(daemonLog, "utf8").split("\n").filter(Boolean)); };
+// An ordinary line starts with its time; the matches below read the text after it.
+const readLog = () => existsSync(daemonLog) ? readFileSync(daemonLog, "utf8").split("\n").filter(Boolean).map(line => line.replace(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z /, "")) : [];
+const logLines = () => [...seenLines, ...readLog()];
+const keepLog = () => { seenLines.push(...readLog()); };
 const childEnv = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), HOME: home, XDG_CONFIG_HOME: config, XDG_RUNTIME_DIR: runtime, PATH: process.env.PATH, COTAL_HOME: process.env.COTAL_HOME, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1" };
 let daemon: ChildProcess | undefined;
 const serve = async (extra: Record<string, string> = {}) => {

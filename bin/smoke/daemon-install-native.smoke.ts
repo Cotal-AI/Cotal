@@ -514,7 +514,7 @@ try {
     const bounded = readFileSync(log, "utf8");
     check("native launch output is replaced, bounded to its latest lines and credential-redacted", logging.status === 0
       && bounded.includes("<redacted>") && !bounded.includes("eyJ") && !bounded.includes("COTAL_IDP_TIMEOUT_MS")
-      && bounded.startsWith("daemon service launch ") && bounded.endsWith("x\n<redacted>\n")
+      && bounded.startsWith("daemon service launch ") && /x\n\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z <redacted>\n$/.test(bounded)
       && Buffer.byteLength(bounded) <= 64 * 1024 + 128, bounded.slice(0, 200));
     check("native launch log is private", process.platform === "win32" || (lstatSync(log).mode & 0o777) === 0o600);
     check("previous native log retains the refusal", existsSync(previousLog) && readFileSync(previousLog, "utf8") === refusalLog);
@@ -534,6 +534,11 @@ try {
        nativeLog.captureNativeDaemonOutput(state);
        ${script}`, nativeHome, log], { cwd: root, encoding: "utf8", timeout: 60_000, env });
     const body = (text: string) => text.slice(text.indexOf("\n") + 1);
+    // A stamp is 24 characters and a space, so a model of the retention rule uses a slot of that width in its place.
+    const stampPattern = "\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z";
+    const slot = "@".repeat(25);
+    const unstamp = (text: string) => text.replace(new RegExp(`^${stampPattern} `, "gm"), slot);
+    const stamped = (writes: string[]) => writes.map((write) => slot + write);
     // The retention rule restated: append while the log stays within 64 KiB, else keep the newest 32 KiB.
     const newestOutput = (output: string, limit: number) => {
       if (output.length <= limit) return output;
@@ -554,10 +559,30 @@ try {
     const expectLog = (writes: string[]) => retained(writes).saved;
     const lines = (prefix: string, count: number) => Array.from({ length: count }, (_, i) => `${prefix} ${String(i).padStart(4, "0")} ${"n".repeat(40)}\n`);
     const writeLines = (prefix: string) => `for (let i = 0; i < 3000; i++) { process.stderr.write(${JSON.stringify(prefix)} + " " + String(i).padStart(4, "0") + " " + "n".repeat(40) + "\\n"); await settle(); }`;
+    const beforeStamp = Date.now();
+    const stampRun = capture(`process.stderr.write("ordinary line\\n");
+       process.stderr.write("daemon startup refused: a reason\\n");
+       process.stderr.write("daemon startup refusal code: SOCKET_IN_USE\\n");
+       process.stdout.write("split ");
+       process.stdout.write("line\\n");
+       process.stderr.write("first\\nsecond\\n");
+       process.stdout.write("no newline at the end");`);
+    const afterStamp = Date.now();
+    const stampText = readFileSync(log, "utf8");
+    const stampLines = stampText.slice(0, -1).split("\n");
+    const stampOf = (line: string | undefined) => new RegExp(`^(${stampPattern}) (.*)$`).exec(line ?? "");
+    const stampedAt = (line: string | undefined) => Date.parse(stampOf(line)?.[1] ?? "");
+    check("the launch header and the two startup refusal lines stay unstamped, byte for byte", stampRun.status === 0
+      && /^daemon service launch \S+$/.test(stampLines[0]!) && stampLines[2] === "daemon startup refused: a reason" && stampLines[3] === "daemon startup refusal code: SOCKET_IN_USE", stampLines.slice(0, 4));
+    check("an ordinary line starts with its UTC time in ISO form, and the text after the time is unchanged", stampOf(stampLines[1])?.[2] === "ordinary line"
+      && stampedAt(stampLines[1]) >= beforeStamp - 1000 && stampedAt(stampLines[1]) <= afterStamp + 1000, stampLines[1]);
+    check("a line written in two chunks is one stamped line", stampOf(stampLines[4])?.[2] === "split line" && !stampLines.some((line) => line === "split " || line === "line"), stampLines.slice(0, 8));
+    check("each line of one chunk is stamped, and a trailing partial line is stamped when the process ends",
+      stampOf(stampLines[5])?.[2] === "first" && stampOf(stampLines[6])?.[2] === "second" && stampOf(stampLines[7])?.[2] === "no newline at the end" && stampLines.length === 8 && stampText.endsWith("\n"), stampLines.slice(4));
     const ordered = capture(writeLines("line"));
     const orderedLog = readFileSync(log, "utf8");
     check("across the cap the log holds exactly the newest output the retention rule keeps, in order", ordered.status === 0
-      && orderedLog.startsWith("daemon service launch ") && body(orderedLog) === expectLog(lines("line", 3000))
+      && orderedLog.startsWith("daemon service launch ") && unstamp(body(orderedLog)) === expectLog(stamped(lines("line", 3000)))
       && Buffer.byteLength(body(orderedLog)) <= 64 * 1024, body(orderedLog).slice(0, 120));
     const longLine = `${"x".repeat(100_000)}\n`;
     const long = capture(`process.stdout.write("x".repeat(100000) + "\\n" + "fatal\\n");
@@ -567,7 +592,7 @@ try {
        await settle();`);
     const longLog = readFileSync(log, "utf8");
     check("a long line keeps its newest bytes with the lines after it, and a write after the log is removed publishes a new log",
-      long.status === 0 && body(longLog) === newestOutput(`${longLine}fatal\nafter-unlink\n`, 32 * 1024), body(longLog).slice(-80));
+      long.status === 0 && unstamp(body(longLog)) === newestOutput(`${slot}${longLine}${slot}fatal\n${slot}after-unlink\n`, 32 * 1024), body(longLog).slice(-80));
     const counted = join(root, "hardening-calls.mjs");
     const calls = join(root, "hardening-calls.txt");
     writeFileSync(counted, `import { appendFileSync } from "node:fs";
@@ -590,11 +615,13 @@ try {
     const countedCalls = existsSync(calls) ? readFileSync(calls, "utf8").split("\n").filter(Boolean) : [];
     const replacements = countedCalls.filter((call) => call === "replace").length;
     const hardening = countedCalls.filter((call) => call === "icacls").length;
-    const expected = retained(lines("count", 3000));
+    const expected = retained(stamped(lines("count", 3000)));
+    // The first replacement needs more than 64 KiB written, each later one more than 32 KiB, since a replacement keeps at most 32 KiB.
+    const countedBytes = stamped(lines("count", 3000)).join("").length;
     const countedLog = readFileSync(log, "utf8");
     check("3000 log lines replace the log only once per 32 KiB, each replacement hardened once on Windows and never elsewhere",
-      countedRun.status === 0 && expected.replacements <= 5 && replacements === expected.replacements && hardening === (process.platform === "win32" ? replacements : 0)
-      && body(countedLog) === expected.saved, { replacements, hardening, expected: expected.replacements, status: countedRun.status, stderr: countedRun.stderr.slice(-200) });
+      countedRun.status === 0 && expected.replacements <= Math.ceil((countedBytes - 64 * 1024) / (32 * 1024)) && replacements === expected.replacements && hardening === (process.platform === "win32" ? replacements : 0)
+      && unstamp(body(countedLog)) === expected.saved, { replacements, hardening, expected: expected.replacements, status: countedRun.status, stderr: countedRun.stderr.slice(-200) });
     check("the next launch archives the ordered tail of the launch before it", launchNative().status === 1 && readFileSync(previousLog, "utf8") === countedLog);
     if (process.platform !== "win32") console.log("  · N3 win32 log ACL, held-reader, slow-hardening and hardening-deadline cells skipped: they need NTFS ACLs, icacls and a reader without delete sharing");
     else {
@@ -608,9 +635,9 @@ try {
       const rotation = capture(writeLines("acl"));
       const rotatedAcl = acl(log);
       check("win32: after a rotation that published the expected output, the log keeps that launch ACL",
-        rotation.status === 0 && body(readFileSync(log, "utf8")) === expectLog(lines("acl", 3000)) && JSON.stringify(rotatedAcl) === JSON.stringify(launchAcl),
+        rotation.status === 0 && unstamp(body(readFileSync(log, "utf8"))) === expectLog(stamped(lines("acl", 3000))) && JSON.stringify(rotatedAcl) === JSON.stringify(launchAcl),
         { launchAcl, rotatedAcl, stderr: rotation.stderr.slice(-200) });
-      const fits = lines("held", 3000);
+      const fits = stamped(lines("held", 3000));
       let appendOnly = 0;
       while (fits.slice(0, appendOnly + 1).join("").length <= 96 * 1024) appendOnly++;
       const held = capture(`const { spawn } = await import("node:child_process");
@@ -631,11 +658,12 @@ try {
       const heldLog = readFileSync(log, "utf8");
       check("win32: a reader that denies delete held daemon.log and every write returned", held.status === 0 && report.marker === "HELD-READY" && report.returned === 3000, { report: { ...report, whileHeld: undefined }, stderr: held.stderr.slice(-300) });
       check("win32: while held, daemon.log is the launch line plus exactly the append-only prefix, since every replacement failed",
-        typeof report.whileHeld === "string" && /^daemon service launch \S+\n/.test(report.whileHeld) && body(report.whileHeld) === fits.slice(0, appendOnly).join("")
+        typeof report.whileHeld === "string" && /^daemon service launch \S+\n/.test(report.whileHeld) && unstamp(body(report.whileHeld)) === fits.slice(0, appendOnly).join("")
         && Buffer.byteLength(report.whileHeld) <= nativeDaemonLogBytes, typeof report.whileHeld === "string" ? body(report.whileHeld).slice(-120) : report);
-      const everything = fits.concat(lines("after", 1000)).join("");
+      const everything = fits.concat(stamped(lines("after", 1000))).join("");
+      const heldBody = unstamp(body(heldLog));
       check("win32: after the reader releases it, a later write publishes an ordered tail of the output ending with the newest line",
-        body(heldLog).length > 0 && Buffer.byteLength(body(heldLog)) <= 64 * 1024 && everything.endsWith(body(heldLog)) && body(heldLog).endsWith(lines("after", 1000).at(-1)!), body(heldLog).slice(-120));
+        heldBody.length > 0 && Buffer.byteLength(body(heldLog)) <= 64 * 1024 && everything.endsWith(heldBody) && heldBody.endsWith(stamped(lines("after", 1000)).at(-1)!), body(heldLog).slice(-120));
       const slowRoot = join(root, "slow-hardening");
       const slowState = join(slowRoot, "state");
       const slowMarkers = join(slowRoot, "markers");
@@ -651,10 +679,10 @@ try {
         slow.status === 0 && slowReport.answered === true && (slowReport.answeredMs ?? 9999) < 1000
         && slowReport.atRequest === "entry async\nstart async\n" && slowReport.atReply === "entry async\nstart async\n"
         && slowReport.events === "entry async\nstart async\nend async\n", { slowReport: { ...slowReport, published: undefined }, stderr: slow.stderr.slice(-300) });
-      const slowKept = newestOutput(lines("slow", 1400).join(""), 64 * 1024);
+      const slowKept = newestOutput(stamped(lines("slow", 1400)).join(""), 64 * 1024);
       const slowPublished = body(slowReport.published ?? "");
       check("win32: after the slow hardening the log is the newest 32 KiB kept when it settled, then the line after it, in order",
-        slowPublished === `${newestOutput(slowKept, 32 * 1024)}slow-done\n`, slowPublished.slice(-160));
+        unstamp(slowPublished) === `${newestOutput(slowKept, 32 * 1024)}${slot}slow-done\n`, slowPublished.slice(-160));
       const deadlineDir = join(slowRoot, "deadline");
       mkSecretDir(deadlineDir);
       const deadlineMarkers = join(slowRoot, "deadline-markers");

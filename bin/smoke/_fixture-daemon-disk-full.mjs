@@ -375,12 +375,14 @@ function nativeLogCell() {
   assert.ok(child.stdout.endsWith("returned\n"), child.stdout.slice(-200));
   assert.equal([...child.stderr.matchAll(/^while-full /gm)].length, 3, "the original stream still receives every write");
   const saved = JSON.parse(child.stdout.split("\n").find((line) => line.startsWith("SAVED ")).slice("SAVED ".length));
-  assert.match(saved, /^daemon service launch \S+\nbefore-full\n/, "a rewrite that cannot be saved keeps the earlier log readable");
+  const stamp = "\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z";
+  assert.match(saved, new RegExp(`^daemon service launch \\S+\\n${stamp} before-full\\n`), "a rewrite that cannot be saved keeps the earlier log readable");
   const log = readFileSync(join(state, "daemon.log"), "utf8");
   const [launch, ...rest] = log.split("\n");
   assert.match(launch, /^daemon service launch \S+$/);
   const expected = ["before-full", ...Array.from({ length: 3 }, (_, i) => `while-full ${i} ${"y".repeat(8192)}`), "after-free", "returned", ""].join("\n");
-  assert.equal(rest.join("\n"), expected, "once there is room the log holds every line in order, and the next line appends to the published file");
+  assert.equal(rest.join("\n").replace(new RegExp(`^${stamp} `, "gm"), ""), expected, "once there is room the log holds every line in order, and the next line appends to the published file");
+  assert.equal(rest.filter(Boolean).every(line => new RegExp(`^${stamp} `).test(line)), true, "every ordinary line carries its time");
   spawnSync("umount", [state]);
   console.log("  ✓ a full disk never throws from a service log write, keeps the saved log until a rewrite fits, then holds every line in order");
 }
