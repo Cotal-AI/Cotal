@@ -1,5 +1,13 @@
 # @cotal-ai/runtime
 
+## 0.202.5
+
+### Patch Changes
+
+- @cotal-ai/core@0.202.5
+  - @cotal-ai/lang@0.202.5
+  - @cotal-ai/workspace@0.202.5
+
 ## 0.202.4
 
 ### Patch Changes

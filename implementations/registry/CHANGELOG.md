@@ -1,5 +1,11 @@
 # @cotal-ai/registry
 
+## 0.202.5
+
+### Patch Changes
+
+- @cotal-ai/core@0.202.5
+
 ## 0.202.4
 
 ### Patch Changes

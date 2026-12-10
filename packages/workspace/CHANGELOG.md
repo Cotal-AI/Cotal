@@ -1,5 +1,12 @@
 # @cotal-ai/workspace
 
+## 0.202.5
+
+### Patch Changes
+
+- @cotal-ai/core@0.202.5
+  - @cotal-ai/owner-session@0.202.5
+
 ## 0.202.4
 
 ### Patch Changes
