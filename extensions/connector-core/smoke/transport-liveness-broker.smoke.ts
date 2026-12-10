@@ -21,7 +21,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { connect } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
 import type { AgentConfig } from "../src/config.js";
-import { isReachable, chatStream, chatSubject, dmStream, unicastSubject, parsePrincipalKey, setupSpaceStreams, type Presence } from "../../../packages/core/dist/index.js";
+import { isReachable, chatStream, chatSubject, dmStream, channelBucket, unicastSubject, parsePrincipalKey, setupSpaceStreams, type Presence } from "../../../packages/core/dist/index.js";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
 import { assertEphemeralBroker, scrubAmbientBrokerEnv } from "../../../packages/core/smoke/_ephemeral-only.js";
 import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
@@ -890,16 +890,46 @@ try {
     refusedReconnect,
   );
 
+  // The refused reconnect above leaves the endpoint's own rebuild loop running. Its attempt can be
+  // waiting out a JetStream request the reload swallowed, and a reconnect made meanwhile joins that
+  // attempt and fails with its timeout. Wait for JetStream to answer on a separate connection, then
+  // for no rebuild to be in flight. A loop asleep in its backoff is fine: the reconnect cuts it short.
   writeJsConfig(true);
   jsBroker.kill("SIGHUP");
-  await sleep(500);
+  const sighupAt = Date.now();
+  const jsEp = jsAgent.ep as unknown as { lifecycle: { rebuildPromise?: Promise<void> } };
+  const probeStreams = [dmStream(jsCfg.space), `KV_${channelBucket(jsCfg.space)}`];
+  let jsServing = false;
+  const probe = await connect({ servers: jsServers });
+  try {
+    while (!jsServing && Date.now() - sighupAt < 20_000) {
+      try {
+        const jsm = await jetstreamManager(probe, { timeout: 1_500 });
+        for (const stream of probeStreams) await jsm.streams.info(stream);
+        jsServing = true;
+      } catch { await sleep(100); }
+    }
+  } finally { await probe.close(); }
+  const servedAfterMs = jsServing ? Date.now() - sighupAt : undefined;
+  const noRebuildInFlight = await until(() => jsEp.lifecycle.rebuildPromise === undefined, 20_000);
+  const quietAfterMs = Date.now() - sighupAt;
+  const before = await jsStatus();
+  const edges: boolean[] = [];
+  const onEdge = (event: { connected: boolean }): void => { edges.push(event.connected); };
+  jsAgent.on("connection", onEdge);
+  const reconnectAt = Date.now();
   const restoredReconnect = await tool("cotal_reconnect");
+  const reconnectMs = Date.now() - reconnectAt;
+  jsAgent.off("connection", onEdge);
   const restoredJs = await jsStatus();
+  const dropped = edges.indexOf(false);
   check(
     "a successful REAL rebind clears the write failure and restores ready",
-    restoredReconnect.isError !== true && restoredJs.state === "ready" &&
-      !("connectionIssue" in restoredJs) && !("presenceWriteFailure" in restoredJs),
-    { restoredReconnect, restoredJs },
+    jsServing && noRebuildInFlight &&
+      restoredReconnect.isError !== true && restoredJs.state === "ready" &&
+      !("connectionIssue" in restoredJs) && !("presenceWriteFailure" in restoredJs) &&
+      dropped >= 0 && edges.indexOf(true, dropped) > dropped,
+    { restoredReconnect, restoredJs, before, edges, servedAfterMs, quietAfterMs, reconnectMs, sinceSighupMs: Date.now() - sighupAt, jsServing, noRebuildInFlight },
   );
   const fresh = new MeshAgent({ ...jsCfg, name: "not-started" });
   const freshServer = new McpServer({ name: "unbound-inbox", version: "0.0.0" });
