@@ -476,6 +476,7 @@ export class EndpointConnection {
     // armPlane3 after a successful first bind and lands stop() in that window (#1028).
     // Shared-line reasoning is no longer the rebuild proof.
     if (this.lifecycle.stopped) return;
+    this.conn.bound = this.conn.nc;
     this.emit("connection", { connected: true });
     if (this.conn.nc) {
       for (const follower of this.delivery.activeGoalFollowers) {
@@ -874,6 +875,8 @@ export class EndpointConnection {
       }
     }
     this.delivery.streamMsgs.length = 0;
+    this.conn.boundConsumers.clear();
+    this.conn.bound = undefined;
     this.lifecycle.presenceEpoch++;
     this.parts.presence.cancelRebind();
     this.parts.presence.retireWatch();

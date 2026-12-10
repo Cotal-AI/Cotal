@@ -465,12 +465,15 @@ async function joinSpace(args: ParsedArgs): Promise<void> {
   };
 
   ep.on("message", (m: CotalMessage, d: Delivery) => {
+    // A refused ack leaves the copy unacknowledged. Its redelivery has the printed id and is acknowledged
+    // without a second print.
+    const ack = (): void => { try { d.ack(); } catch { /* redelivered under the broker's policy */ } };
     if (alreadyPrinted(m.id)) {
-      d.ack(); // the other path's copy of a message already printed
+      ack(); // the other path's copy of a message already printed
       return;
     }
     print(joinMessageLine(m, me, who(m.from)));
-    d.ack(); // printed = surfaced
+    ack(); // printed = surfaced
   });
 
   ep.on("presence", (ev) => {
