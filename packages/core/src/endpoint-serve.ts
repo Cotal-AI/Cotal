@@ -35,6 +35,7 @@ import {
 import { compileContract, assertCompiledContract, singleDocumentClosure, VOID_SCHEMA, type CompiledContract } from "./schema-profile.js";
 import { assertServeGrantAuthorized, type EpServeGrant } from "./endpoint-service.js";
 import { parseClusterDocument, type ClusterDocument, type DescribeDescriptor } from "./endpoint-cluster.js";
+import { applyOutputDelta, earlierOutputContracts, pinsServedContract, type EarlierOutput } from "./contract-tolerance.js";
 import {
   GOVERNED_TRAIT_URNS, TRAIT_GUARDED, TRAIT_PRICED,
   assertGovernedSurfaceFor, assertGovernedPreEffect, type EpTraitEnforcement,
@@ -90,7 +91,9 @@ const describeContexts = new WeakMap<EpServeContext, DescribeRequestContext>();
  *  Runtime validation at the serving boundary is not optional. */
 export interface EpCommandDef {
   command: string;
-  contract: { input: CompiledContract; output: CompiledContract };
+  /** `toleratedOutputs` are the compiled earlier output contracts the command still answers in, one
+   *  for each digest its registered declaration lists (SPEC 13.7 "Tolerated output"). */
+  contract: { input: CompiledContract; output: CompiledContract; toleratedOutputs?: readonly CompiledContract[] };
   handler: (ctx: EpServeContext) => Promise<unknown> | unknown;
 }
 
@@ -101,8 +104,10 @@ export interface EpCommandDef {
 interface ServedCommand<C> {
   command: string;
   class: EpClass;
-  digests?: { input: string; output: string };
+  digests?: { input: string; output: string; tolerated: readonly string[] };
   validate: { args: ContractValidator; output: ContractValidator };
+  /** The earlier outputs the command answers in, by closure digest (SPEC 13.7); absent for describe. */
+  earlier?: ReadonlyMap<string, EarlierOutput>;
   handler: (ctx: C) => Promise<unknown> | unknown;
 }
 
@@ -208,17 +213,53 @@ async function assertTargetCurrent(env: EndpointRequest, resolve: EpTargetResolv
 }
 
 /** §13.7 invocation binding at the pre-effect seam. `parseEndpointRequest` already enforced
- *  digest PRESENCE for every non-describe command; here the pinned values must EQUAL the served
- *  contract. `describe` has no contract to pin (`digests` absent exactly there), so a digest
- *  carried on it cannot be honored — `contract-mismatch`, never silently ignored. */
-function bindContract(env: EndpointRequest, def: Pick<ServedCommand<unknown>, "digests">): void {
+ *  digest PRESENCE for every non-describe command; here the pinned input must EQUAL the served one,
+ *  and the pinned output must equal the served one or an earlier output the command lists. Returns
+ *  that earlier output, which the reply is then answered in. `describe` has no contract to pin
+ *  (`digests` absent exactly there), so a digest carried on it cannot be honored — `contract-mismatch`,
+ *  never silently ignored. */
+function bindContract(env: EndpointRequest, def: Pick<ServedCommand<unknown>, "digests" | "earlier">): EarlierOutput | undefined {
   if (def.digests === undefined) {
     if (env.op.inputDigest !== undefined || env.op.outputDigest !== undefined)
       throw new EpEnvelopeError("contract-mismatch", "describe pins no contract; a digest carried on it cannot be honored (SPEC 13.7)");
-    return;
+    return undefined;
   }
-  if (env.op.inputDigest !== def.digests.input || env.op.outputDigest !== def.digests.output)
-    throw new EpEnvelopeError("contract-mismatch", `pinned digests ${env.op.inputDigest}/${env.op.outputDigest} do not match the served contract ${def.digests.input}/${def.digests.output}; a member that cannot honor a pinned digest rejects, never coerces (SPEC 13.7)`);
+  const { input, output, tolerated } = def.digests;
+  const earlier = env.op.outputDigest === output ? undefined : def.earlier?.get(env.op.outputDigest ?? "");
+  if (!pinsServedContract({ inputDigest: input, outputDigest: output, toleratedOutputDigests: tolerated }, env.op) || (env.op.outputDigest !== output && earlier === undefined))
+    throw new EpEnvelopeError("contract-mismatch", `pinned digests ${env.op.inputDigest}/${env.op.outputDigest} do not match the served contract ${input}/${output}; a member that cannot honor a pinned digest rejects, never coerces (SPEC 13.7)${tolerated.length > 0 ? `; the output may also pin one of the earlier outputs it lists, ${tolerated.join(", ")}` : ""}`);
+  return earlier;
+}
+
+/** SPEC 13.7 rule 3: a reply to a request pinned to an earlier output, already valid against the
+ *  served schema, loses exactly the properties the served schema adds and must then validate against
+ *  the pinned one. The caller never strips anything. The answer is a copy of the JSON that goes on the
+ *  wire, so nothing the handler still holds, or a release hook changes later, reaches the old caller
+ *  unvalidated. */
+function inEarlierOutput(earlier: EarlierOutput, data: unknown): unknown {
+  const projected = applyOutputDelta(data, earlier.delta);
+  const answered: unknown = projected === undefined ? undefined : JSON.parse(JSON.stringify(projected));
+  assertOutputValid(earlier.validate, answered);
+  return answered;
+}
+
+/** A def's compiled contracts checked against its registered declaration (SPEC 13.7): the served pair
+ *  must equal the declared digests, and every earlier output it answers in must be one the
+ *  declaration lists and the def can prove. */
+function servedContracts(
+  command: string,
+  contract: EpCommandDef["contract"] | undefined,
+  decl: { inputDigest: string; outputDigest: string; toleratedOutputDigests?: readonly string[] },
+): Pick<ServedCommand<unknown>, "digests" | "validate" | "earlier"> {
+  const input = assertCompiledContract(contract?.input, `command "${command}" input contract`);
+  const output = assertCompiledContract(contract?.output, `command "${command}" output contract`);
+  if (input.closureDigest !== decl.inputDigest || output.closureDigest !== decl.outputDigest)
+    throw new Error(`command "${command}" compiled contracts ${input.closureDigest}/${output.closureDigest} do not equal the registered declaration ${decl.inputDigest}/${decl.outputDigest} (SPEC 13.7: the registered cluster document is the schema authority)`);
+  return {
+    digests: { input: decl.inputDigest, output: decl.outputDigest, tolerated: decl.toleratedOutputDigests ?? [] },
+    validate: { args: input.validate, output: output.validate },
+    earlier: earlierOutputContracts(command, output, contract?.toleratedOutputs, decl.toleratedOutputDigests),
+  };
 }
 
 /** §13.2/§13.7 registered admission at the pre-effect seam: a command serves ONLY the form its
@@ -347,7 +388,7 @@ async function runRequest<P extends ParsedEpRequest | ParsedEpPrincipalRequest, 
     if (def === undefined)
       throw new EpEnvelopeError("unimplemented", `command "${parsed.command}" is not served here`);
     assertClassMatches(env, def.class);
-    bindContract(env, def);
+    const earlier = bindContract(env, def);
     // §13.2: the command admits only its declared form — before args validation, so an
     // unadmitted form learns nothing about the input contract.
     steps.admit(parsed, def);
@@ -364,7 +405,9 @@ async function runRequest<P extends ParsedEpRequest | ParsedEpPrincipalRequest, 
           throw new EpEnvelopeError("unavailable", "the serving connection has no valid payload ceiling");
         if (!Number.isSafeInteger(ceiling) || ceiling <= 0)
           throw new EpEnvelopeError("failed-precondition", "reply byte ceiling must be a positive safe integer");
-        return encodeReply(successReply(requestId, data)).byteLength <= Math.min(ceiling, maxPayload);
+        // A reply pinned to an earlier output is sized as the caller will receive it.
+        const sent = earlier === undefined ? data : applyOutputDelta(data, earlier.delta);
+        return encodeReply(successReply(requestId, sent)).byteLength <= Math.min(ceiling, maxPayload);
       },
     });
     dispatched = true;
@@ -378,12 +421,13 @@ async function runRequest<P extends ParsedEpRequest | ParsedEpPrincipalRequest, 
     // same fixed budget as args — an invalid reply is a server bug and fails loud, never
     // reaches the caller as success.
     assertOutputValid(def.validate.output, data);
+    const answered = earlier === undefined ? data : inEarlierOutput(earlier, data);
     if (prepareRelease) {
       releasing = true;
       const release = await prepareRelease();
       release();
     }
-    reply = successReply(env.id, data);
+    reply = successReply(env.id, answered);
   } catch (err) {
     if (env && !env.replyExpected) return; // a failed cast stays silent (§13.5 at-most-once)
     const error = err instanceof EpEnvelopeError
@@ -476,15 +520,10 @@ function activeDefs(serve: EpServeGrant, commands: EpCommandDef[]): { defs: Acti
     // wear a registered digest), and their closure digests must EQUAL the verified registered
     // declaration's, so the schema the caller pinned at describe time is the schema this
     // boundary enforces.
-    const input = assertCompiledContract(def.contract?.input, `command "${def.command}" input contract`);
-    const output = assertCompiledContract(def.contract?.output, `command "${def.command}" output contract`);
-    if (input.closureDigest !== decl.inputDigest || output.closureDigest !== decl.outputDigest)
-      throw new Error(`command "${def.command}" compiled contracts ${input.closureDigest}/${output.closureDigest} do not equal the registered declaration ${decl.inputDigest}/${decl.outputDigest} (SPEC 13.7: the registered cluster document is the schema authority)`);
     defs.push({
       command: def.command,
       class: decl.class,
-      digests: { input: decl.inputDigest, output: decl.outputDigest },
-      validate: { args: input.validate, output: output.validate },
+      ...servedContracts(def.command, def.contract, decl),
       targeted: decl.targeted,
       targetModes: new Set(decl.modes),
       governed: decl.traits.some((t) => GOVERNED_TRAIT_URNS.includes(t)),
@@ -791,7 +830,7 @@ export interface EpPrincipalServeContext {
  *  digests the cluster document declares. */
 export interface EpPrincipalCommandDef {
   command: string;
-  contract: { input: CompiledContract; output: CompiledContract };
+  contract: EpCommandDef["contract"];
   handler: (ctx: EpPrincipalServeContext) => Promise<unknown> | unknown;
 }
 
@@ -867,14 +906,9 @@ export function servePrincipalRoute(
     const decl = declared.get(def.command);
     if (decl === undefined)
       throw new Error(`command "${def.command}" is not in the cluster; the served table is exactly the cluster's commands (SPEC 13.21)`);
-    const input = assertCompiledContract(def.contract?.input, `command "${def.command}" input contract`);
-    const output = assertCompiledContract(def.contract?.output, `command "${def.command}" output contract`);
-    if (input.closureDigest !== decl.inputDigest || output.closureDigest !== decl.outputDigest)
-      throw new Error(`command "${def.command}" compiled contracts ${input.closureDigest}/${output.closureDigest} do not equal the declared ${decl.inputDigest}/${decl.outputDigest} (SPEC 13.7)`);
     defs.push({
       command: def.command, class: "ephemeral",
-      digests: { input: decl.inputDigest, output: decl.outputDigest },
-      validate: { args: input.validate, output: output.validate },
+      ...servedContracts(def.command, def.contract, decl),
       authorities: new Set(decl.authorities),
       handler: def.handler,
     });
@@ -890,6 +924,8 @@ export function servePrincipalRoute(
       protocol: { v: 1 as const },
       clusters: [{
         digest: singleDocumentClosure(serve.cluster).closureDigest,
+        urn: cluster.urn,
+        revision: cluster.revision,
         commands: cluster.commands.map((c) => c.name),
         document: structuredClone(serve.cluster) as unknown as Record<string, unknown>,
       }],
@@ -1056,6 +1092,10 @@ const DESCRIBE_ANSWER_SCHEMA = {
             required: ["digest", "commands"],
             properties: {
               digest: { type: "string", pattern: "^sha256:[0-9a-f]{64}$" },
+              // Optional here because a caller also validates an older responder's answer with this
+              // schema; every answer this code writes carries both (SPEC 13.7).
+              urn: { type: "string", minLength: 1 },
+              revision: { type: "integer", minimum: 0 },
               commands: { type: "array", minItems: 1, items: { type: "string", minLength: 1 } },
               document: { type: "object" },
             },
@@ -1122,7 +1162,7 @@ function describeHandler(descriptor: DescribeDescriptor, authz: DescribeAuthoriz
         // a partial intersection answers by digest only, so a denied command can never leak
         // through the inline copy; the full document rides only a full-cluster authorization.
         const full = commands.length === c.commands.length;
-        return { digest: c.digest, commands, ...(full && c.document !== undefined ? { document: c.document } : {}) };
+        return { digest: c.digest, urn: c.urn, revision: c.revision, commands, ...(full && c.document !== undefined ? { document: c.document } : {}) };
       })
       .filter((c) => c.commands.length > 0);
     return { public: false, descriptor: { ...descriptor, clusters } };

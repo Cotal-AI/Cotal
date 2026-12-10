@@ -92,6 +92,24 @@ On a user-auth mesh manager commands ride a separate manager-call credential, so
 it can call. A session whose bearer comes from its host has no manager-call credential, and the tool
 says so. See [SPEC §13.20](../SPEC.md#1320-registry).
 
+## Tolerated outputs [#tolerated-outputs]
+
+A cluster revision that only adds optional properties to a command's reply can keep serving callers
+that pinned the earlier reply. The command lists the earlier output digests in
+`toleratedOutputDigests`, at most 16. The reference implementation compares each listed schema with
+the served one when it builds the cluster document, generates browser contracts or starts serving,
+and refuses a schema that differs in anything other than optional properties added to closed objects.
+A request pinned to a listed digest gets the reply with those added properties removed, validated
+against the schema it pinned. The input digest must still match. Only ephemeral commands may list
+earlier outputs, and a plugin service host refuses a command that does.
+
+Each cluster in a `describe` answer names its `urn` and `revision`. A browser host that does not
+hold the described cluster uses its highest earlier revision of the same URN. A command keeps
+working while the endpoint honors its pins, and one whose pins are no longer honored refuses
+`contract-mismatch` before it runs. A followed goal on such a host first reads `goal-result`, and
+submits nothing when that read is refused. See
+[SPEC §13.7](../SPEC.md#137-contracts-and-discovery).
+
 ## Machine vitals [#machine-vitals]
 
 The manager's `vitals` command reports one invocation-time sample of host CPU count and load,

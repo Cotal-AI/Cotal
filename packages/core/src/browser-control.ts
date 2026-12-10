@@ -5,9 +5,12 @@
  * The HOST supplies the fixed schema validators it supports, generated at its
  * own build time by `@cotal-ai/core/browser-validators-build` for the endpoint contracts it calls.
  * A closure digest is the closure's identity, so the generated validator for a digest IS that
- * closure's validator. A cluster or closure the host did not generate refuses as
- * `unsupported-version` before any command is sent: never compiled, guessed or skipped. The read-only
- * `describe` that names those digests has already run; no command, and so no mutation, follows it.
+ * closure's validator. A described cluster the host did not generate is read through the host's highest
+ * earlier revision of the same URN, and each command whose pins the endpoint does not honor is refused
+ * before it runs (SPEC 13.7 "Tolerated output"). A cluster with no such revision, or a closure the host
+ * did not generate, refuses as `unsupported-version` before any command is sent: never compiled, guessed
+ * or skipped. The read-only `describe` that names those digests has already run; no command, and so no
+ * mutation, follows it.
  *
  * Authority stays the host's: it passes its own connection (`wsconnect`, its current credentials)
  * and the caller it was issued. This entry mints, persists and selects nothing, and never retries.
@@ -22,12 +25,13 @@ import type { DisplayLabelBatchData, DisplayLabelListData } from "./display-labe
 import { describeEndpoint, goalFollowRefusal, invokeCommand, type ResolvedCommand, type ResolvedService } from "./endpoint-caller.js";
 import { assertDeadline, type EpAttributedReply, type EpVerbTarget } from "./endpoint-call.js";
 import { EpEnvelopeError, replyRefusedBeforeEffect } from "./endpoint-error.js";
+import { proveGoalResult } from "./browser-goal-proof.js";
 import { AUTH_ENDPOINT, type EpCaller } from "./endpoint-subjects.js";
 import type { CompiledContract } from "./schema-profile.js";
 import type { GoalRef, GoalResultFact } from "./endpoint-action.js";
 import { submitAndFollowGoalWith } from "./endpoint-goal-follow.js";
 import { assertGoalResultFactShape, goalOutcomeDigestMismatch } from "./goal-result-fact.js";
-import { DIGEST_PREFIX, canonicalJson } from "./canonical-json.js";
+import { DIGEST_PREFIX, canonicalJson, isContractDigest } from "./canonical-json.js";
 import { issuedCallerOfToken, listingAcceptedMaterial } from "./issued-accepted.js";
 import { managerCallerBinding } from "./manager-caller.js";
 import { userInboxConnId } from "./subjects.js";
@@ -124,19 +128,25 @@ function contractOf(set: BrowserContractSet, closureDigest: string): CompiledCon
   return { validate, closureDigest } as unknown as CompiledContract;
 }
 
+/** A described cluster as this entry reads it off the wire, where nothing has validated it. */
+type DescribedCluster = { digest: string; urn?: unknown; revision?: unknown; commands: readonly string[] };
+
 /**
  * The invocable surface of a described service from host contracts only, assembled as the root's
  * `resolveService` assembles it from the store: clusters in descriptor order, commands narrowed to
  * those the describe view lists, a later cluster's command replacing an earlier one of the same
- * name. Any cluster or closure the host did not generate refuses the WHOLE surface.
+ * name. A cluster the host did not generate is read through the host's highest earlier revision of
+ * the same URN (SPEC 13.7 "Tolerated output", rule 4): its commands are marked `fallback`, and a
+ * listed command that revision lacks is left out. Without such a revision, or with any closure the
+ * host did not generate, the WHOLE surface refuses.
  */
-export function browserServiceSurface(descriptor: { clusters: ReadonlyArray<{ digest: string; commands: readonly string[] }> }, set: BrowserContractSet): Map<string, ResolvedCommand> {
+export function browserServiceSurface(descriptor: { protocol?: { v?: unknown }; clusters: ReadonlyArray<DescribedCluster> }, set: BrowserContractSet): Map<string, ResolvedCommand> {
   const surface = new Map<string, ResolvedCommand>();
   for (const cl of descriptor.clusters) {
-    const doc = Object.hasOwn(set.clusters, cl.digest) ? set.clusters[cl.digest] : undefined;
-    if (!doc) throw new EpEnvelopeError("unsupported-version", `cluster document ${cl.digest} has no host-generated contracts; regenerate the host's contracts for this endpoint (SPEC 13.7)`, undefined, "not-executed");
+    const exact = Object.hasOwn(set.clusters, cl.digest) ? set.clusters[cl.digest] : undefined;
+    const doc = exact ?? heldEarlierRevision(descriptor.protocol?.v, cl, set);
     const visible = new Set(cl.commands);
-    const absent = cl.commands.find(name => !doc.commands.some(cmd => cmd.name === name));
+    const absent = exact && cl.commands.find(name => !exact.commands.some(cmd => cmd.name === name));
     if (absent !== undefined)
       throw new EpEnvelopeError("failed-precondition", `describe lists command "${absent}" but its registered cluster ${cl.digest} does not declare it (SPEC 13.7)`, undefined, "not-executed");
     for (const cmd of doc.commands) {
@@ -146,10 +156,32 @@ export function browserServiceSurface(descriptor: { clusters: ReadonlyArray<{ di
         contract: { input: contractOf(set, cmd.inputDigest), output: contractOf(set, cmd.outputDigest) },
         class: cmd.class, targeted: cmd.targeted, modes: [...(cmd.modes ?? [])], capability: cmd.capability,
         ...(cmd.action ? { action: true as const } : {}),
+        ...(exact ? {} : { fallback: true as const }),
       });
     }
   }
   return surface;
+}
+
+/** The host's document of the described cluster's URN with the highest revision below the described
+ *  one. Only a `protocol.v` 1 descriptor with a well-formed `urn` and `revision` is read this way. A
+ *  held document at the described revision under another digest means a revision number was reused,
+ *  and two held documents at the chosen revision make the choice ambiguous: both refuse. */
+function heldEarlierRevision(protocolV: unknown, cl: DescribedCluster, set: BrowserContractSet): BrowserCluster {
+  const refuse = (why: string): never => {
+    throw new EpEnvelopeError("unsupported-version", `cluster document ${cl.digest} has no host-generated contracts${why}; regenerate the host's contracts for this endpoint (SPEC 13.7)`, undefined, "not-executed");
+  };
+  const { urn, revision } = cl;
+  if (protocolV !== 1 || !isContractDigest(cl.digest) || !Array.isArray(cl.commands) || !cl.commands.every((c) => typeof c === "string")
+    || typeof urn !== "string" || urn.length === 0 || typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 0)
+    return refuse("");
+  const held = Object.entries(set.clusters).filter(([, doc]) => doc.urn === urn && doc.revision <= revision);
+  const reused = held.find(([, doc]) => doc.revision === revision);
+  if (reused) return refuse(`, and the host holds ${urn} revision ${revision} under ${reused[0]}: a revision number was reused`);
+  const top = Math.max(...held.map(([, doc]) => doc.revision));
+  const best = held.filter(([, doc]) => doc.revision === top);
+  if (best.length > 1) return refuse(`, and the host holds ${best.length} documents of ${urn} revision ${top}`);
+  return best[0]?.[1] ?? refuse(`, nor an earlier revision of ${urn}`);
 }
 
 /** Describe the endpoint on the requested route and return a caller bound to the answering instance and epoch. */
@@ -329,6 +361,10 @@ export async function openBrowserManagerCaller(opts: BrowserManagerCallerOptions
               if (q.reply.ok !== true) throw new Error(q.reply.error?.message ?? "goal-result query refused");
               return q.reply.data as { goalId: string; result?: GoalResultFact } | undefined;
             },
+            ...(endpointCaller.service.commands.get("goal-result")?.fallback ? {
+              prepare: (signal: AbortSignal, deadline: number) => proveGoalResult(MANAGER_ENDPOINT, signal,
+                (goalId) => reconcileGoal(goalId, { deadlineMs: Math.max(1, deadline - Date.now()), signal })),
+            } : {}),
             ...(o.signal ? { signal: o.signal } : {}),
           });
       },

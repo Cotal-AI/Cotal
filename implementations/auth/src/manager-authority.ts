@@ -54,6 +54,7 @@ import {
   parseEpSubject,
   parseEndpointRequest,
   checkRequestSubjectAgreement,
+  pinsServedContract,
 } from "@cotal-ai/core";
 import { CheckpointNotAmendable, CheckpointNotOpen, openCheckpointToken, settledPauseToken, type JournalEntry } from "@cotal-ai/lang";
 import type { KV } from "@nats-io/kv";
@@ -364,7 +365,7 @@ export async function handleRemoteRunSubmission(args: {
   /** What the ledger grants a principal now, frozen into the admission as what the run hands on. */
   delegationOf: (owner: string, actor: string) => RunDelegation | undefined;
   recordParentAdmission?: (admission: RunAdmission, caller: IssuedCaller) => void;
-  registeredCommand: (instanceId: string, revision: number, command: string) => Promise<Pick<EpCommandAuthority, "class" | "inputDigest" | "outputDigest">>;
+  registeredCommand: (instanceId: string, revision: number, command: string) => Promise<Pick<EpCommandAuthority, "class" | "inputDigest" | "outputDigest" | "toleratedOutputDigests">>;
   withStore: <T>(runId: string, submission: { caller: import("@cotal-ai/core").EpCaller; id: string },
     work: (kv: KV, jsm: import("@nats-io/jetstream").JetStreamManager) => Promise<T>) => Promise<T>;
 }): Promise<RemoteRunSubmissionResult> {
@@ -380,8 +381,7 @@ export async function handleRemoteRunSubmission(args: {
     || observed.envelope.bind.instanceId !== r.instanceId || observed.envelope.bind.epoch !== r.processEpoch)
     throw new EpEnvelopeError("permission-denied", "keyed submission has no exact observed instance/epoch support proof");
   const contract = await args.registeredCommand(r.instanceId, gate.registrationRevision, parsed.command);
-  if (contract.class !== observed.envelope.class || contract.inputDigest !== observed.envelope.op.inputDigest
-    || contract.outputDigest !== observed.envelope.op.outputDigest)
+  if (contract.class !== observed.envelope.class || !pinsServedContract(contract, observed.envelope.op))
     throw new EpEnvelopeError("permission-denied", "keyed request does not pin the registered contract");
   if (isDerivedOwner(c.owner) && c.owner !== args.owner)
     throw new EpEnvelopeError("permission-denied", "keyed request belongs to another owner");
@@ -519,7 +519,7 @@ export async function handleRemoteRunCancel(args: {
   observations: RunCancelObservations; flush: () => Promise<void>;
   issued: IssuedStore; sourceIsLive: (source: IssuedSourceRef) => Promise<boolean>;
   interactiveScope: (caller: IssuedCaller, sources: readonly IssuedSourceRef[]) => Promise<readonly string[] | undefined>;
-  registeredCommand: (instanceId: string, revision: number, command: string) => Promise<Pick<EpCommandAuthority, "class" | "inputDigest" | "outputDigest">>;
+  registeredCommand: (instanceId: string, revision: number, command: string) => Promise<Pick<EpCommandAuthority, "class" | "inputDigest" | "outputDigest" | "toleratedOutputDigests">>;
   readAdmission: (runId: string) => Promise<RunAdmissionView>;
   readRevocation: (runId: string) => Promise<RunRevocation | undefined>;
   withStore: <T>(runId: string, work: (kv: KV) => Promise<T>) => Promise<T>;
@@ -544,8 +544,7 @@ export async function handleRemoteRunCancel(args: {
       throw new EpEnvelopeError("deadline-exceeded", "run-cancel original observed deadline expired");
     const gate = await authenticateRegisteredManager(request, args, "run cancel recheck");
     const registered = await args.registeredCommand(request.instanceId, gate.registrationRevision, "run-cancel");
-    if (registered.class !== "ephemeral" || registered.class !== observation.class
-      || registered.inputDigest !== observation.inputDigest || registered.outputDigest !== observation.outputDigest)
+    if (registered.class !== "ephemeral" || registered.class !== observation.class || !pinsServedContract(registered, observation))
       throw new EpEnvelopeError("permission-denied", "run-cancel observation does not pin the registered contract");
     const resolved = await args.issued.resolve({ space: args.space, owner: caller.owner, actor: caller.actor, uid: caller.uid, generation: caller.generation }, args.sourceIsLive);
     if (!issuedPermitsSubject(resolved.evidence.permissions.publish, request.subject))
@@ -796,7 +795,7 @@ async function authorizeServedRunCaller(args: {
     throw new EpEnvelopeError("permission-denied", `the observed ${command} request is bound to another manager instance or epoch than the registered one, which refuses it unrun (SPEC 13.2, 14.8)`);
   // It also refuses unrun a request whose class or pinned contract is not the one it registered.
   const registered = await args.registeredCommand(args.instanceId, args.registrationRevision, command);
-  if (declaredClass !== registered.class || op.inputDigest !== registered.inputDigest || op.outputDigest !== registered.outputDigest)
+  if (declaredClass !== registered.class || !pinsServedContract(registered, op))
     throw new EpEnvelopeError("permission-denied", `the observed ${command} request declares another class or pins another contract than the registered manager serves, which refuses it unrun (SPEC 13.7, 14.8)`);
   const caller = parsed.caller;
   if (isDerivedOwner(caller.owner) && caller.owner !== args.runOwner)
@@ -819,7 +818,7 @@ type RegisteredRunCommand = (
   instanceId: string,
   registrationRevision: number,
   command: RunRequestOperation["command"],
-) => Promise<Pick<EpCommandAuthority, "class" | "inputDigest" | "outputDigest">>;
+) => Promise<Pick<EpCommandAuthority, "class" | "inputDigest" | "outputDigest" | "toleratedOutputDigests">>;
 
 /** What the host then signs, and nothing else: one fixed profile per caller-held nkey. */
 export type RemoteRunAttemptGrant =

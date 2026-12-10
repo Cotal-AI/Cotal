@@ -38,6 +38,7 @@ export * from "./environment-manager-grants.js";
 export * from "./lifecycle-saga.js";
 export * from "./native-uid-custody.js";
 export * from "./endpoint-cluster.js";
+export { pinsServedContract } from "./contract-tolerance.js";
 export * from "./endpoint-journal.js";
 export * from "./endpoint-binding.js";
 export * from "./endpoint-schema-diff.js";
