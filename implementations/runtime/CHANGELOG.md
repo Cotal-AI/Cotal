@@ -1,5 +1,14 @@
 # @cotal-ai/runtime
 
+## 0.202.6
+
+### Patch Changes
+
+- Updated dependencies [1d05ce5]
+  - @cotal-ai/core@0.202.6
+  - @cotal-ai/workspace@0.202.6
+  - @cotal-ai/lang@0.202.6
+
 ## 0.202.5
 
 ### Patch Changes

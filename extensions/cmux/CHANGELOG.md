@@ -1,5 +1,9 @@
 # @cotal-ai/cmux
 
+## 0.202.6
+
+No changes in this release.
+
 ## 0.202.5
 
 No changes in this release.
