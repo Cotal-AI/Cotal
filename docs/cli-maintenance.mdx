@@ -170,10 +170,17 @@ nothing and live ones add one broker round trip per 16 connections. The daemon m
 Each sweep durably records the holders it verified before the next sweep starts. If a holder is not
 verified gone, the command leaves the gate frozen with those records kept. An interrupted sweep
 records nothing, and the sweeps before it stay recorded. A retry still repeats the freeze-holder
-liveness check, then skips only progress bound to the same registration operation, frozen-gate
-revision, and holder set.
+liveness check. On a non-manager endpoint it then skips only progress bound to the same registration
+operation, frozen-gate revision, and holder set. On the `manager` endpoint every attempt clears that
+progress and checks every holder again, because a holder seen gone can reconnect on a credential the
+broker does not refuse.
 The output reports holders completed before this attempt, completed now, and still remaining. A new
-freeze or changed holder set starts from zero. Cursor cleanup happens only after reopen; a retained
+freeze or changed holder set starts from zero.
+
+On the `manager` endpoint the repair also revokes the instance's credentials at the broker, as a
+restart does (see [How a Manager restart revokes its predecessor](#manager-broker-revocation)). For an
+instance this folder does not hold, it revokes only keys it can prove sign a single credential. It
+evicts the rest by holder and logs that they stay valid until they expire. Cursor cleanup happens only after reopen; a retained
 cursor is harmless because its old gate revision cannot authorize a later freeze. The governance slot
 release after the reopen is cleanup in the same way: a slot it fails to release does not fail the
 repair, because the reopened gate is already past the slot's generation.
@@ -188,9 +195,42 @@ repair, because the reopened gate is already past the slot's generation.
 | `not-frozen` / `no-gate` | The gate is open, or there is no gate at that coordinate | Nothing to repair: check `--endpoint` / `--instance` |
 | `wrong-op-kind` | Frozen under a takeover or retirement, not a registration | Out of scope for this command; it will not reinterpret another operation's intent |
 | `eviction-unverified` | The holder looked gone but eviction could not be verified | The gate is left frozen, unchanged. Investigate the broker before retrying |
-| `broker-revocation-refused` | On a delivery-daemon endpoint such as `artifacts`, the repair could not revoke the superseded credentials at the broker. The refusal names why: an unproven single-server broker, no operator seed, no retained system seed, an earlier push the broker never answered, or a pre-upgrade credential nothing binds | The gate stays frozen. Fix the named cause and run the command again, or restart the stack with `cotal down` then `cotal up` |
+| `broker-revocation-refused` | On a delivery-daemon endpoint such as `artifacts`, or on the `manager` endpoint, the repair could not revoke the superseded credentials at the broker. The refusal names why: an unproven single-server broker, no operator seed, no retained system seed, an earlier push the broker never answered, or a pre-upgrade credential nothing binds | The gate stays frozen. Fix the named cause and run the command again, or restart the stack with `cotal down` then `cotal up` |
 | `raced` | A newer manager moved the gate mid-repair, and nothing was reopened | Run the command again, which reads the gate afresh |
 
+
+### How a Manager restart revokes its predecessor [#manager-broker-revocation]
+
+A manager restart on the same folder revokes the previous manager's serve, goal-writer and
+session-ledger credentials at the broker, as well as in the ledger. Their connections close and
+cannot reconnect, even from a copy of the credential. The new manager signs its credentials on the
+same keys, so it waits until the broker's revocation time has passed before it signs them. The wait
+is at most 6 seconds and usually under 1, and the manager logs it before it starts waiting.
+Per-session and sleeping-seat credentials are each on their own key, and are revoked until they
+expire.
+
+This needs a single-server broker that `cotal up` started and a root that holds the system account's
+signing seed. A root without that seed restarts as before: it evicts the old credentials and logs
+that they stay valid until they expire. A broker that never answered a revocation stops the restart
+until it is restarted with `cotal down` then `cotal up`.
+
+If the running broker already refuses the manager's key past the next few seconds, the start refuses
+before it changes anything and names the time it can run:
+
+```text
+The Manager for space <space> cannot start until <time> (in about <n> minutes): the broker has revoked this Manager's credential key until then. Nothing was changed. Run the same command again after that time.
+```
+
+What stays valid until it expires, each named in the log:
+
+- a credential of the previous manager signed more than 5 seconds ahead of this host's clock. Keep
+  the clocks of hosts that share a manager folder in sync;
+- a credential written by an earlier release with no recorded issue time;
+- the credentials of a manager whose authority is a hosted auth service. Its supervisor and executor
+  credentials have no ledger row and are not evicted either;
+- the credentials of a manager on a root that holds a stripped signer (a `cotal supervise` container
+  that mounts `signer.json` and holds no operator seed). Its restart evicts them and logs that they
+  are not revoked at the broker. A repair of another manager's gate from such a root refuses.
 
 ### Delivery lease observations
 

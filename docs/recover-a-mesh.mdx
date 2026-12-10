@@ -124,9 +124,10 @@ The recovery result depends on the registration's durable state:
 
 Boot healing and re-registration use separate one-shot executor windows.
 Healing a large predecessor family cannot consume the takeover's credential lifetime.
-If re-registration outlasts a connection's credential lifetime, it retries the same frozen operation with fresh authority and retains verified-holder progress.
+If re-registration outlasts a connection's credential lifetime, it retries the same frozen operation with fresh authority.
 An interrupted holder check resumes only after another liveness check.
-Its progress is bound to that operation, gate revision, and holder set, so a later freeze cannot reuse it.
+On a manager gate, each attempt checks every holder again and keeps no verified holders from an earlier attempt.
+On another endpoint, progress is bound to that operation, gate revision, and holder set, so a later freeze cannot reuse it.
 
 ## Replace the store as a last resort [#last-resort-jetstream-store-replacement]
 

@@ -2277,6 +2277,64 @@ broker revocation step into the endpoint barrier and reconciler; when it does:
 - A caller that injects no step keeps the ledger revoke plus principal-keyed verified eviction
   above.
 
+**Broker-enforced revocation of a superseded Manager family.** A Manager re-signs three persisted
+keys (serve, goal-writer, session-ledger) on every start and renewal, so the daemon rule above,
+`at = max(now, row.exp)`, would refuse its successor. A Manager takeover composes the step with
+this narrower rule instead:
+- Every Manager-family stage records `credentialKey` and `iat`. The per-session `session-serving`
+  and `presence-keeper` credentials are each minted on a fresh key that signs one JWT; the minting
+  root records that key and its expiry, and those keys follow the daemon rule above, pruning
+  included. The three persisted keys are never recorded.
+- The plan is computed from the enumerated family before any write. For the root's own instance
+  (matched by its persisted identity file), each persisted key is revoked with `raise` at
+  `max(now, L)`, `L` the latest `iat` among the family's keyed rows on that key. If `L` is more
+  than 5 s past `now`, the key is revoked at `now` and its rows with `iat` past the cutoff are
+  evicted and logged. A key recorded single-use in the repairing root's store is revoked by the
+  daemon rule. Every other unexpired row (unkeyed, foreign, or keyed on a key not proven
+  single-use) is evicted by holder with no key filter, logged with its expiry, and never refused.
+  An unkeyed row on a persisted principal also revokes that persisted key.
+- The effective cutoff `E` is the larger of the stored and requested `at`. Every mint on a
+  persisted key, at start, at renewal and at a closed-connection re-mint, reads `E` under the
+  space's claim lock and mints only once the local second is past `E`, waiting at most 6 s on a
+  monotonic clock and never inside an executor session. It takes `E` from the applied-claim record
+  when that record names the proven server and no unanswered publication names its run, and
+  otherwise from the newest saved claim. A minted `iat` at or before `E` is never presented; one
+  more mint follows, and is presented whatever its `iat`, logged. With `E` more than 5 s past
+  `now` it mints without waiting. Nothing here refuses a mint.
+- Every confirmed push records the applied claim, the proven server's id and the push's own key,
+  written under the claim lock after "jwt updated" and before the note is cleared. A note naming
+  the current run whose push key and server id the record carries is cleared, and the step
+  proceeds. A missing, older or unreadable record reads as not confirmed.
+- A start refuses before it freezes anything when the record names the current server, no note
+  names its run, and the applied claim revokes one of its persisted keys more than 5 s past `now`.
+  The refusal names the time the start can run and says nothing was changed.
+- Under the claim lock the step skips the push, and evicts every holder with no key filter, when a
+  saved entry more than 5 s ahead on a persisted key is not in what the current server applied, or
+  when no record names the current server. It answers `{ skipped: reason }`; an applied push answers
+  `{ applied: true }`, and a hook that returns nothing is read as applied. The keyed repair cursor
+  accepts only an applied step.
+- The Manager's repair cursor carries only `v`, `opId`, `freezeToken`, `holders` and `verified`, so
+  a build from before this step resumes it. Every attempt clears `verified`, saves it before any
+  eviction, runs the step again, and evicts every holder in the mode the step answered: by key for
+  the planned keys, plus an unfiltered sweep for each holder with an unkeyed row or an `iat` past
+  the cutoff; a holder is recorded only when all of its obligations in that attempt are verified.
+  A skipped step, or none, evicts every holder with no key filter.
+- A root that retained no system seed composes no step for the Manager, as for a daemon endpoint.
+- A root whose trust record is a stripped signer (no operator seed) composes no step for its own
+  instance, logs once that its superseded credentials are not revoked at the broker and stay valid
+  until they expire, and evicts as before. A repair of another instance from such a root refuses,
+  as do an unanswered publication note and a retained seed record that does not name and derive the
+  trust record's system account.
+- Residual, stated. Until it expires, the broker still accepts: a predecessor JWT signed more than
+  5 s ahead of the successor's clock; a JWT on a row written before `iat` was recorded whose `iat`
+  is past the cutoff; the per-session and keeper JWTs of another root's instance, which that root's
+  single-use records do not reach; and every credential of a Manager whose authority is a hosted
+  auth service. That Manager's supervisor and executor credentials have no ledger row and are
+  neither evicted nor revoked.
+- Limit, stated. The guarantee covers writers that share this root's claim lock. A second root
+  holding the space signer publishes under its own lock and record, so its revocation can refuse
+  this root's successor at dial, as any signer holder can.
+
 A standalone user-authorized service gate adds `authorityFamily: "service"` and a required
 `serviceAuthority` value. Its closed fields are `v: 1`, `assignmentDigest`, native
 `lifecycleUid`, `state: pending-root | approved | revoked`, `rootCredentialId`, `rootExpiresAt`,

@@ -9,6 +9,7 @@ import { Kvm } from "@nats-io/kv";
 import type { KV } from "@nats-io/kv";
 import type { NatsConnection } from "@nats-io/transport-node";
 import type { ManagerConfig } from "./manager-config.js";
+import { assertCommittedGate, type CommittedGate } from "./manager-broker-step.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 import type { ManagerParts } from "./manager-parts.js";
 import type { SpawnAcceptance } from "./seat-types.js";
@@ -24,7 +25,6 @@ export interface GoalWriterDeps {
   noticeSeatTurns: (...args: Parameters<Manager["noticeSeatTurns"]>) => ReturnType<Manager["noticeSeatTurns"]>;
   renewRemoteBeforeRedial: (...args: Parameters<Manager["renewRemoteBeforeRedial"]>) => ReturnType<Manager["renewRemoteBeforeRedial"]>;
   retireConnection: (...args: Parameters<Manager["retireConnection"]>) => ReturnType<Manager["retireConnection"]>;
-  withEndpointServeExecutor: <T>(fn: (kvs: { recordsKv: KV; authKv: KV; nc: NatsConnection }) => Promise<T>) => Promise<T>;
   /** One instance's liveness lease row: a row when the read completed and found one, `undefined` when
    *  it completed and found none, a throw when it could not be completed. */
   readInstanceLease: (instanceId: string) => Promise<{ revision: number } | undefined>;
@@ -42,7 +42,6 @@ export function goalWriterDeps(m: Manager): GoalWriterDeps {
     noticeSeatTurns: (...args) => m["noticeSeatTurns"](...args),
     renewRemoteBeforeRedial: (...args) => m["renewRemoteBeforeRedial"](...args),
     retireConnection: (...args) => m["retireConnection"](...args),
-    withEndpointServeExecutor: (fn) => m["withEndpointServeExecutor"](fn),
     readInstanceLease: (instanceId) => m["ep"].readOwnManagerLease(instanceId),
   };
 }
@@ -93,7 +92,6 @@ export class GoalWriter {
   private noticeSeatTurns(...args: Parameters<Manager["noticeSeatTurns"]>): ReturnType<Manager["noticeSeatTurns"]> { return this.deps.noticeSeatTurns(...args); }
   private renewRemoteBeforeRedial(...args: Parameters<Manager["renewRemoteBeforeRedial"]>): ReturnType<Manager["renewRemoteBeforeRedial"]> { return this.deps.renewRemoteBeforeRedial(...args); }
   private retireConnection(...args: Parameters<Manager["retireConnection"]>): ReturnType<Manager["retireConnection"]> { return this.deps.retireConnection(...args); }
-  private withEndpointServeExecutor<T>(fn: (kvs: { recordsKv: KV; authKv: KV; nc: NatsConnection }) => Promise<T>): Promise<T> { return this.deps.withEndpointServeExecutor(fn); }
 
   /** Mint the standing `goal-writer` credential and STAGE it into this
    *  instance's §13.1 revocation family (`epcred.<e>.<iid>`), over the passed executor's `authKv`
@@ -105,7 +103,7 @@ export class GoalWriter {
    *  fresh bounded exp: `mintCreds` stamps a random `issuance:` tag on `goal-writer` (`userTags`),
    *  so each issuance signs distinct bytes and stages a distinct ledger row (per-JWT `credentialId`
    *  digest) even within one second. */
-  async mintAndStageGoalWriter(authKv: KV): Promise<string> {
+  async mintAndStageGoalWriter(authKv: KV, committed?: CommittedGate): Promise<string> {
     const auth = this.auth!;
     const identity = this.goalWriterIdentity!;
     // The issuance gate + §13.1 revocation family are keyed by the REGISTRATION instanceId
@@ -113,20 +111,21 @@ export class GoalWriter {
     // enumerates `epcred.<e>.<managerInstanceId>`, so the goal-writer must stage into that family.
     const iid = this.managerInstanceId;
     const creds = await mintCreds(auth, identity, "goal-writer", { goalWriter: { endpoint: MANAGER_ENDPOINT } });
-    const exp = inspectCredHealth(creds).exp;
-    if (exp === undefined)
-      throw new Error(`the goal-writer credential for ${MANAGER_ENDPOINT}/${iid} is unbounded; the §13.1 ledger row requires an expiry`);
+    const { exp, iat } = inspectCredHealth(creds);
+    if (exp === undefined || iat === undefined)
+      throw new Error(`the goal-writer credential for ${MANAGER_ENDPOINT}/${iid} carries no expiry or no issue time; the §13.1 ledger row requires both`);
     const fence = serveIssuanceGateKv(authKv, this.config.space, { endpoint: MANAGER_ENDPOINT, instanceId: iid });
     const observed = await fence.observe();
     if (observed === null)
       throw new Error(`the issuance gate for ${MANAGER_ENDPOINT}/${iid} vanished; the goal-writer cannot join its §13.1 revocation family`);
+    assertCommittedGate(observed, committed, "goal-writer");
     // The §13.1 open-and-commit fence, the SAME one the serve credential's own mint runs: a frozen
     // gate refuses, and a gate that moved under us loses the CAS and revokes the staged row. Without
     // it a barrier mid-takeover (already past its enumeration) would let this credential land
     // ACTIVE in a family nothing revokes again.
     await commitSiblingIssuance(fence, observed, {
       credentialId: credentialIdOf(creds),
-      credentialKey: identity.id,
+      credentialKey: identity.id, iat,
       holderPrincipal: principalKey(DEV_OWNER, identity.id).key,
       endpoint: MANAGER_ENDPOINT, lifecycleUid: iid, sourceChain: ["root"], state: "active", exp,
       generation: observed.generation, processEpoch: observed.processEpoch,
@@ -189,7 +188,7 @@ export class GoalWriter {
       if (!gw) return false;
       if (this.remoteAuthority) await this.renewRemoteBeforeRedial("goal-writer", () => gw.creds);
       else if (gw.creds !== undefined && inspectCredHealth(gw.creds).state !== "healthy") {
-        gw.creds = await this.withEndpointServeExecutor(({ authKv }) => this.mintAndStageGoalWriter(authKv));
+        gw.creds = await this.parts.servePlane.admissible(gw.identity.id, (authKv) => this.mintAndStageGoalWriter(authKv));
         this.goalWriterCreds = gw.creds;
       }
       await this.dialGoalWriter(gw);

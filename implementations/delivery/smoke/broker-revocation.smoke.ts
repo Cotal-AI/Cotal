@@ -26,27 +26,30 @@
  *    records still naming the old process, pinning a dead one, pinning a live process that is not what listens at
  *    the broker address, a registry entry naming another root, and a note with no process pin each refuse; an injected composition recovers only with its own replacement proof;
  *  - an account with no live connection still has its single server proven;
+ *  - the applied-claim record: written only on "jwt updated" (with the claim, the server and the push key), never on
+ *    a refused or unanswered push; missing or unreadable reads as not confirmed; a note it answers is cleared, and
+ *    a note with another push key still refuses;
  *  - pruning: a key recorded single-use whose one JWT is past its expiry by the broker's clock is neither added
  *    nor kept, and a later step prunes its entry; unrecorded and raised entries are kept; an unreadable record
  *    refuses.
  */
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect, type NatsConnection } from "@nats-io/transport-node";
 import {
-  accountRevocations, createBrokerAuth, createSpaceAccountAuth, composeSpaceAuth, credsClaims, isReachable, mintCreds,
-  mintMembershipObserverCreds, newIdentity, serverConfig, standaloneConnectOpts, stripSpaceAuth, type SecretStore, type SpaceAuth,
+  accountRevocations, addAccountRevocations, createBrokerAuth, createSpaceAccountAuth, composeSpaceAuth, credsClaims, isReachable, mintCreds,
+  mintLifecycleUid, mintMembershipObserverCreds, newIdentity, revokeAccountUser, serverConfig, standaloneConnectOpts, stripSpaceAuth, type SecretStore, type SpaceAuth,
 } from "@cotal-ai/core";
 import {
-  BROKER_AUTH_KEY, NATS_PIDFILE, REVOCATION_PRUNE_MARGIN_SEC, authDir, brokerRevocationForDaemonEndpoint, getSpaceAuth, identityRecord, putSpaceAuth, recordMesh,
-  recordSingleUseKey, retainSystemSigningSeed, revokeUserKeysAtBroker, singleUseKeyKey, spaceSegment, systemSigningSeedKey, workspaceSecretStore, writePidPair,
+  BROKER_AUTH_KEY, NATS_PIDFILE, brokerRevocationForManager, createManagerInstanceIdentity, REVOCATION_PRUNE_MARGIN_SEC, authDir, brokerRevocationForDaemonEndpoint, getSpaceAuth, identityRecord, mintAdmissible, putSpaceAuth, readAppliedClaim, membershipObserverCredsKey, recordMesh,
+  recordSingleUseKey, replaceSpaceAccountAuth, retainSystemSigningSeed, revokeUserKeysAtBroker, singleUseKeyKey, spaceSegment, systemSigningSeedKey, workspaceSecretStore, writePidPair,
 } from "@cotal-ai/workspace";
 import { createSuite, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { pickFreePort } from "./_free-port.js";
 
-const EXPECTED_CELLS = 51;
+const EXPECTED_CELLS = 67;
 const { check, finish, passed, failed } = createSuite();
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const refusal = (p: Promise<unknown>): Promise<string> => p.then(() => "ok", (e: Error) => e.message);
@@ -194,6 +197,7 @@ for (const kind of ["memory", "full"] as const) {
     s.proc()!.kill("SIGCONT");
     check("a real unanswered push refuses, and the note written before the send names this broker run",
       paused && unanswered !== "ok" && note?.serverId === runId, { paused, unanswered, note });
+    check("an unanswered push writes no applied record", (await readAppliedClaim(s.store, s.space)) === undefined);
     await wait(500);
     const again = await refusal(revokeUserKeysAtBroker(s.target, [{ key: credsClaims(await mintCreds(s.auth, newIdentity(), "delivery")).sub!, at: Math.floor(Date.now() / 1000) }]));
     check("while that run lasts, the next revocation refuses, naming cotal down / cotal up", /never answered/.test(again) && /cotal up/.test(again), again);
@@ -250,6 +254,9 @@ for (const kind of ["memory", "full"] as const) {
       provesBrokerReplacement: async (pending, serverId) => { asked = { pending, serverId }; return pending.serverId === heldRun && serverId === newRun; } }, [{ key: credsClaims(k).sub!, at: Math.floor(Date.now() / 1000) }]));
     check("an injected composition recovers only with its own replacement proof: none refuses, one that proves exactly that pair publishes",
       /has not proven/.test(unproven) && proven === "ok" && values.get(`${spaceSegment(s.space)}/claims-unconfirmed.json`) === "null", { unproven, proven, asked });
+    const injectedRecord = await readAppliedClaim(injectedStore(), s.space);
+    check("an injected store's applied record is kept in the store and names the run that applied the push",
+      injectedRecord?.serverId === newRun && values.has(`${spaceSegment(s.space)}/claims-applied.json`), injectedRecord);
   } catch (e) {
     check("injected/ownership: the cells ran to completion", false, (e as Error).stack ?? String(e));
   } finally {
@@ -331,6 +338,7 @@ for (const kind of ["memory", "full"] as const) {
     check("no retained system seed refuses and revokes nothing", /system-account signing seed/.test(noSeed) && (await tryConnect(s.servers, k)) === "accepted", noSeed);
     const unproven = await refusal(revokeUserKeysAtBroker({ ...s.target, observerCreds: await mintCreds(s.auth, newIdentity(), "delivery") }, [{ key, at: Math.floor(Date.now() / 1000) }]));
     check("a topology that cannot be proven single-server refuses and revokes nothing", /not proven/.test(unproven) && (await tryConnect(s.servers, k)) === "accepted", unproven);
+    check("a refused step writes no applied record", (await readAppliedClaim(s.store, s.space)) === undefined);
     // A space created before seeds were retained has no record of its own; the root's other space retained the
     // broker's system account seed, which every space on the root shares.
     const ko = await mintCreds(s.otherAuth, newIdentity(), "delivery");
@@ -390,6 +398,165 @@ for (const kind of ["memory", "full"] as const) {
       /does not derive/.test(wrongOwn) && writes.length === 0 && (await tryConnect(s.servers, kw)) === "accepted", { wrongOwn, writes });
   } catch (e) {
     check("the refusal cells ran to completion", false, (e as Error).stack ?? String(e));
+  } finally {
+    for (const c of conns) await c.close().catch(() => {});
+    await s.cleanup();
+  }
+}
+
+// The applied-claim record: written on "jwt updated" only, read as not confirmed when missing or unreadable, and a
+// note it answers (the same push key on the same run) is cleared instead of refusing.
+{
+  const s = await stack("memory", "a");
+  const conns: NatsConnection[] = [];
+  try {
+    const recordPath = join(authDir(s.root), `${spaceSegment(s.space)}.claims-applied.json`);
+    const notePath = join(authDir(s.root), `${spaceSegment(s.space)}.claims-unconfirmed.json`);
+    const noteNow = () => (existsSync(notePath) ? JSON.parse(readFileSync(notePath, "utf8")) as { pushKey?: string } | null : null);
+    check("a root with no push has no applied record, and it reads as not confirmed",
+      !existsSync(recordPath) && (await readAppliedClaim(s.store, s.space)) === undefined);
+    const hold = await connect({ servers: s.servers, ...standaloneConnectOpts({ creds: await mintCreds(s.auth, newIdentity(), "delivery"), tls: false }), maxReconnectAttempts: -1 });
+    conns.push(hold);
+    const runId = hold.info!.server_id;
+    const key = async () => [{ key: credsClaims(await mintCreds(s.auth, newIdentity(), "delivery")).sub!, at: Math.floor(Date.now() / 1000) }];
+    const first = await refusal(revokeUserKeysAtBroker(s.target, await key()));
+    const rec = await readAppliedClaim(s.store, s.space);
+    const stored = existsSync(recordPath) ? JSON.parse(readFileSync(recordPath, "utf8")) as Record<string, unknown> : {};
+    check("a confirmed push records the claim it applied, the proven server and its push key, with nothing secret, mode 0600, and clears the note",
+      first === "ok" && rec?.serverId === runId && rec.accountJwt === (await getSpaceAuth(s.store, s.space))!.account.jwt && /^U/.test(rec.pushKey)
+        && JSON.stringify(Object.keys(stored).sort()) === JSON.stringify(["accountJwt", "pushKey", "serverId", "v"])
+        && (statSync(recordPath).mode & 0o777) === 0o600 && noteNow() === null, { first, rec, stored });
+    // A crash after the record and before the note's clear: the note names this run and carries the record's push key.
+    writeFileSync(notePath, JSON.stringify({ v: 1, serverId: runId, servers: s.servers, pushKey: rec!.pushKey, at: new Date().toISOString(), broker: identityRecord(s.proc()!.pid!) }));
+    const lines: string[] = [];
+    const healedKey = await key();
+    const healed = await refusal(revokeUserKeysAtBroker({ ...s.target, log: (l: string) => lines.push(l) }, healedKey));
+    await wait(300);
+    check("a note the applied record answers (same push key, same run) is cleared and the step publishes without a broker restart",
+      healed === "ok" && lines.some((l) => /note cleared/.test(l)) && noteNow() === null && (await readAppliedClaim(s.store, s.space))?.pushKey !== rec!.pushKey, { healed, lines });
+    // An answered push A, then an identical unanswered push B: B's note carries its own key, which no record does.
+    const recordA = (await readAppliedClaim(s.store, s.space))!;
+    const pushB = newIdentity().id;
+    writeFileSync(notePath, JSON.stringify({ v: 1, serverId: runId, servers: s.servers, pushKey: pushB, at: new Date().toISOString(), broker: identityRecord(s.proc()!.pid!) }));
+    const unmatched = await refusal(revokeUserKeysAtBroker(s.target, await key()));
+    check("a note whose push key no record carries refuses as before, keeps the note and leaves the record",
+      /never answered/.test(unmatched) && noteNow()?.pushKey === pushB && (await readAppliedClaim(s.store, s.space))?.pushKey === recordA.pushKey, unmatched);
+    // A composition's skip, decided under the lock: nothing is re-signed, published or recorded.
+    rmSync(notePath);
+    const claimBefore = (await getSpaceAuth(s.store, s.space))!.account.jwt;
+    const recordBefore = readFileSync(recordPath, "utf8");
+    const skipKey = await key();
+    let asked: { savedClaimJwt: string; serverId: string } | undefined;
+    const skippedOutcome = await revokeUserKeysAtBroker({ ...s.target, skipReason: async (ctx) => { asked = ctx; return "not in the last applied claim"; } }, skipKey);
+    check("a skip reason publishes nothing: the outcome names it, the saved claim and the applied record are unchanged, the key still connects",
+      "skipped" in skippedOutcome && skippedOutcome.skipped === "not in the last applied claim" && asked?.serverId === runId && asked.savedClaimJwt === claimBefore
+        && (await getSpaceAuth(s.store, s.space))!.account.jwt === claimBefore && readFileSync(recordPath, "utf8") === recordBefore && noteNow() === null,
+      { skippedOutcome, asked: asked?.serverId });
+    writeFileSync(recordPath, "{not json");
+    check("an unreadable applied record reads as not confirmed", (await readAppliedClaim(s.store, s.space)) === undefined);
+  } catch (e) {
+    check("applied record: the cells ran to completion", false, (e as Error).stack ?? String(e));
+  } finally {
+    for (const c of conns) await c.close().catch(() => {});
+    await s.cleanup();
+  }
+}
+
+// A Manager's admissible mint and its push-or-skip step against a real broker (design cells 2b, 2c, 2o, 2s, 2h).
+{
+  const s = await stack("memory", "m");
+  const conns: NatsConnection[] = [];
+  try {
+    const now = () => Math.floor(Date.now() / 1000);
+    const serve = newIdentity();
+    const mintServe = () => mintCreds(s.auth, serve, "delivery");
+    const claimSrc = { space: s.space, servers: s.servers, store: s.store };
+    // As `cotal up` stores it: the observer the applied-record read and the Manager step prove the server with.
+    await s.store.put(membershipObserverCredsKey(s.space, { injected: false, root: s.root }), s.target.observerCreds);
+    const lines: string[] = [];
+    const admit = () => mintAdmissible({ ...claimSrc, log: (l) => lines.push(l) }, serve.id, mintServe);
+    const hold = await connect({ servers: s.servers, ...standaloneConnectOpts({ creds: await mintCreds(s.auth, newIdentity(), "delivery"), tls: false }), maxReconnectAttempts: -1 });
+    conns.push(hold);
+
+    // 2c(a): an operator's saved entry with no push since: the applied record lacks it, so a renewal is neither held nor refused.
+    await revokeUserKeysAtBroker(s.target, [{ key: newIdentity().id, at: now() }]);
+    const saved = (await getSpaceAuth(s.store, s.space))!;
+    await replaceSpaceAccountAuth(s.store, { space: s.space, account: (await revokeAccountUser(saved, serve.id, now())).account });
+    const t0 = Date.now();
+    const unpushed = await admit();
+    check("2c(a): an unpushed operator entry is not waited on and the credential connects, as before",
+      Date.now() - t0 < 1500 && (await tryConnect(s.servers, unpushed)) === "accepted", { ms: Date.now() - t0 });
+
+    // 2o: another writer's push of that entry: the next mint reads the applied record and waits past it.
+    await revokeUserKeysAtBroker(s.target, [{ key: serve.id, at: now(), raise: true }]);
+    const applied = accountRevocations((await readAppliedClaim(s.store, s.space))!.accountJwt)[serve.id]!;
+    const after = await admit();
+    check("2o: after another writer's push, the mint is past that push's cutoff and connects",
+      credsClaims(after).iat! > applied && (await tryConnect(s.servers, after)) === "accepted", { iat: credsClaims(after).iat, applied });
+
+    // 2b: a renewal raced against a push held under the claim lock waits for it and mints past its cutoff.
+    const slowStore = { ...s.store, identity: s.store.identity, get: s.store.get.bind(s.store), create: s.store.create.bind(s.store), delete: s.store.delete.bind(s.store),
+      put: async (k: string, v: string) => { await wait(1_500); return s.store.put(k, v); } } as typeof s.store;
+    const pushing = revokeUserKeysAtBroker({ ...s.target, store: slowStore }, [{ key: serve.id, at: now() + 1, raise: true }]);
+    await wait(300);
+    const raced = await admit();
+    await pushing;
+    const e2 = accountRevocations((await getSpaceAuth(s.store, s.space))!.account.jwt)[serve.id]!;
+    check("2b: a mint during a held push waits for it and is minted past the new cutoff",
+      credsClaims(raced).iat! > e2 && (await tryConnect(s.servers, raced)) === "accepted", { iat: credsClaims(raced).iat, e2 });
+
+    // 2s (same root): a second process's push through this root's lock is seen by the next mint.
+    const sameRoot = revokeUserKeysAtBroker({ ...s.target, store: workspaceSecretStore(s.root) }, [{ key: serve.id, at: now() + 2, raise: true }]);
+    await wait(100);
+    const shared = await admit();
+    await sameRoot;
+    const e3 = accountRevocations((await getSpaceAuth(s.store, s.space))!.account.jwt)[serve.id]!;
+    check("2s: a push by another process on this root is waited past, and the mint connects",
+      credsClaims(shared).iat! > e3 && (await tryConnect(s.servers, shared)) === "accepted", { iat: credsClaims(shared).iat, e3 });
+
+    // 2h (current record lacks a saved entry 10 minutes ahead): the Manager step skips, and the broker's claim is unchanged.
+    const ahead = now() + 600;
+    const savedNow = (await getSpaceAuth(s.store, s.space))!;
+    const other = newIdentity();
+    await replaceSpaceAccountAuth(s.store, { space: s.space, account: (await revokeAccountUser(savedNow, other.id, ahead)).account });
+    const before = (await readAppliedClaim(s.store, s.space))!.accountJwt;
+    const root = s.root, space = s.space;
+    const iid = createManagerInstanceIdentity(root, space, () => ({ instanceId: mintLifecycleUid(), serveIdentity: other })).instanceId;
+    const step = await brokerRevocationForManager({ space, servers: s.servers, root, instanceId: iid, log: (l) => lines.push(l) }, s.store);
+    await step.brokerPlan!([]);
+    const answer = await step.revokeAtBroker!([{ key: other.id, at: now(), raise: true }]);
+    check("2h: a saved entry beyond the budget that the broker has not applied is skipped, logged, and nothing is published",
+      "skipped" in answer && answer.skipped === "not in the last applied claim" && (await readAppliedClaim(s.store, s.space))!.accountJwt === before
+        && lines.some((l) => /may not have applied/.test(l)), { answer, lines: lines.slice(-2) });
+
+    // A saved claim re-signed by a host whose clock ran 10 minutes ahead: a skipping step answers at once, without
+    // waiting for that claim's issue time to pass under the claim lock.
+    const farAuth = (await getSpaceAuth(s.store, s.space))!;
+    const realNow = Date.now;
+    let futureJwt: string;
+    Date.now = () => realNow() + 600_000;
+    try { futureJwt = await addAccountRevocations(farAuth.operator.seed, farAuth.account.jwt, [{ key: newIdentity().id, at: now() }]); }
+    finally { Date.now = realNow; }
+    await replaceSpaceAccountAuth(s.store, { space: s.space, account: { ...farAuth.account, jwt: futureJwt } });
+    const tSkip = Date.now();
+    const quick = await revokeUserKeysAtBroker({ ...s.target, skipReason: async () => "cell: skip" }, [{ key: newIdentity().id, at: now() }]);
+    check("a skipping step over a saved claim issued 10 minutes ahead answers at once, without waiting for that claim's issue time",
+      "skipped" in quick && Date.now() - tSkip < 5_000, { quick, ms: Date.now() - tSkip });
+    // The publishing path keeps its wait: a saved claim issued 2 s ahead is published only once its issue time has
+    // passed, so the new claim's issue time is later than the saved one's.
+    const nearFuture = (await getSpaceAuth(s.store, s.space))!;
+    Date.now = () => realNow() + 2_000;
+    let nearJwt: string;
+    try { nearJwt = await addAccountRevocations(nearFuture.operator.seed, nearFuture.account.jwt, [{ key: newIdentity().id, at: now() }]); }
+    finally { Date.now = realNow; }
+    await replaceSpaceAccountAuth(s.store, { space: s.space, account: { ...nearFuture.account, jwt: nearJwt } });
+    const iatOfClaim = (jwt: string) => JSON.parse(Buffer.from(jwt.split(".")[1]!, "base64url").toString("utf8")).iat as number;
+    const t1 = Date.now();
+    const published = await revokeUserKeysAtBroker(s.target, [{ key: newIdentity().id, at: now() }]);
+    check("a publishing step still waits out a saved claim issued ahead, and its claim is issued after it",
+      "applied" in published && Date.now() - t1 >= 1_000 && iatOfClaim(published.accountJwt) > iatOfClaim(nearJwt), { ms: Date.now() - t1 });
+  } catch (e) {
+    check("manager mint cells: the cells ran to completion", false, (e as Error).stack ?? String(e));
   } finally {
     for (const c of conns) await c.close().catch(() => {});
     await s.cleanup();

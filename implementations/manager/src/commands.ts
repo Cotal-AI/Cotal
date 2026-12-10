@@ -46,6 +46,7 @@ import { managerSetCommand } from "./manager-set-command.js";
 import { answerConnectorQuestion } from "./hosted-connector-observation.js";
 import { acceptManagerServiceStop, armManagerServiceObserver, bindManagerServiceIdentity, managerServiceChild, managerServiceStopRequested, type ManagerServiceChild } from "./service-child.js";
 import { MANAGER_ENDPOINT } from "./manager-service-contract.js";
+import { managerRepairStep } from "./manager-broker-step.js";
 import { makeManagerEndpointHolderEvictor } from "./endpoint-evict.js";
 import { makeManagerHolderLivenessProbe } from "./holder-liveness.js";
 import { GateReconcileRefused, reconcileEndpointGate } from "./reconcile-gate.js";
@@ -1074,7 +1075,9 @@ async function runReconcileGate(args: ParsedArgs): Promise<void> {
       // step, and refuses with the step's reason when it cannot. Every other endpoint repairs as before.
       ...(Object.hasOwn(DAEMON_ENDPOINT_BOOTSTRAPS, endpoint)
         ? await brokerRevocationForDaemonEndpoint({ space, servers: selected.server, tls: selected.tlsRequired, auth, log: (line) => console.error(line) }, workspaceSecretStore(root), endpoint)
-        : {}),
+        : endpoint === MANAGER_ENDPOINT
+          ? await managerRepairStep({ space, workspaceRoot: root, secrets: workspaceSecretStore(root) }, auth, instanceId, selected.server, selected.tlsRequired)
+          : {}),
       log: () => {},
     });
     const result = { kind: "manager-gate-repair", opId: native.opId, freezeToken: native.freezeToken, holderPrincipal: native.holderPrincipal, liveness: native.liveness.state, before: native.before, after: native.after, familyRows: native.familyRows, revokedCredentialIds: native.revoked, holdersVerifiedBeforeAttempt: native.holdersVerifiedBeforeAttempt, holdersVerifiedThisAttempt: native.holdersVerifiedThisAttempt, holdersRemaining: native.holdersRemaining, reopenedAtGeneration: native.reopenedAtGeneration, repairCursorCleanup: native.repairCursorCleanup, managerStarted: false };

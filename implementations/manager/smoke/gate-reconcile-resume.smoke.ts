@@ -359,7 +359,138 @@ console.log("D. a repair with no broker step refuses a cursor its op keyed for t
   check("a keyed cursor of an earlier op does not hold back this op's repair", later.ok && gateState(kv, instanceId) === "open", later);
 }
 
-const EXPECTED = 26;
+console.log("E. the holder-only cursor: verdicts never carry across attempts, and every obligation is swept");
+{
+  const repairKey = (instanceId: string) => eprepairKey(ENDPOINT, instanceId);
+  const cursorWrites = (kv: ReturnType<typeof memKv>, instanceId: string) =>
+    kv.writes.filter((w) => w.key === repairKey(instanceId)).map((w) => JSON.parse(w.value) as Record<string, unknown>);
+  const holderOnly = (c: Record<string, unknown>) => JSON.stringify(Object.keys(c).sort()) === JSON.stringify(["freezeToken", "holders", "opId", "v", "verified"]);
+  const now = Math.floor(Date.now() / 1000);
+  async function stageKeyed(kv: KV, instanceId: string, holderPrincipal: string, credentialKey: string, iat: number): Promise<void> {
+    await serveIssuanceGateKv(kv, SPACE, { endpoint: ENDPOINT, instanceId }).stage({
+      credentialId: mintLifecycleUid(), credentialKey, iat, holderPrincipal, endpoint: ENDPOINT, lifecycleUid: instanceId,
+      sourceChain: ["root"], state: "active", exp: now + 3600, generation: 0, processEpoch: 0, registrationRevision: 0, nameAuthorityRevision: 0,
+    });
+  }
+  type Call = { holders: string[]; userKeys?: string[] };
+  type Step = Pick<Parameters<typeof reconcileEndpointGate>[0], "brokerPlan" | "cursorMode" | "revokeAtBroker">;
+  async function run(kv: KV, instanceId: string, extra: Step, verdict: (h: string, keyed: boolean) => boolean, calls: Call[]) {
+    const evictHolders = async (holders: readonly string[], userKeys?: readonly string[]) => {
+      calls.push({ holders: [...holders], ...(userKeys ? { userKeys: [...userKeys] } : {}) });
+      return holders.map((h) => verdict(h, userKeys !== undefined));
+    };
+    try {
+      return { ok: true as const, report: await reconcileEndpointGate({
+        kv, space: SPACE, endpoint: ENDPOINT, instanceId, probeHolder: async () => ({ state: "gone", detail: "gone" }),
+        evictHolders, log: () => {}, recordsKv: kv, ...extra,
+      }) };
+    } catch (error) {
+      if (error instanceof GateReconcileRefused) return { ok: false as const, condition: error.condition, message: error.message };
+      throw error;
+    }
+  }
+  // A family with every kind of obligation: holder1 has a keyed row and an unkeyed legacy row, holder2 only an
+  // unkeyed row, holder3 a keyed row issued after the cutoff (uncovered), and the freeze-holder staged nothing.
+  async function mixedFamily() {
+    const kv = memKv();
+    const instanceId = mintLifecycleUid();
+    const k1 = newIdentity().id, k3 = newIdentity().id;
+    await provisionEndpointGateOpen(kv, { endpoint: ENDPOINT, instanceId, principal: freezeHolder });
+    await stageKeyed(kv, instanceId, holder1, k1, now - 60);
+    await stage(kv, instanceId, holder1);
+    await stage(kv, instanceId, holder2);
+    await stageKeyed(kv, instanceId, holder3, k3, now + 30);
+    const opId = mintLifecycleUid();
+    const freezeToken = await freeze(kv, instanceId, opId);
+    const planRowStates: string[][] = [];
+    const brokerPlan = async (family: readonly { state: string }[]) => {
+      planRowStates.push(family.map((r) => r.state));
+      return { keys: [{ key: k1, at: now }, { key: k3, at: now }], holderOf: new Map([[k1, holder1], [k3, holder3]]),
+        evictByHolder: [holder1, holder2], uncovered: [{ holder: holder3, credentialId: "c3", iat: now + 30 }] };
+    };
+    return { kv, instanceId, opId, freezeToken, k1, k3, brokerPlan, planRowStates };
+  }
+
+  // 2t, 2g, 2d, 2w2(b), 2w2(e): applied, then killed in the unfiltered sweep, then resumed.
+  const f = await mixedFamily();
+  const applied = { cursorMode: "holders" as const, brokerPlan: f.brokerPlan, revokeAtBroker: async () => ({ applied: true as const }) };
+  const firstCalls: Call[] = [];
+  const first = await run(f.kv, f.instanceId, applied, (h, keyed) => keyed || h !== holder2, firstCalls);
+  check("the composed plan is read before any ledger row is revoked", f.planRowStates[0]?.every((s) => s === "active") === true, f.planRowStates);
+  check("applied: one keyed sweep over the planned keys, then one unfiltered sweep for evictByHolder and uncovered holders",
+    JSON.stringify(firstCalls) === JSON.stringify([
+      { holders: [holder1, holder3].sort(), userKeys: [f.k1, f.k3] },
+      { holders: [holder1, holder2, holder3].sort() },
+    ]), firstCalls);
+  check("an unverified unfiltered sweep refuses eviction-unverified and keeps the gate frozen",
+    !first.ok && first.condition === "eviction-unverified" && gateState(f.kv, f.instanceId) === "frozen", first);
+  const killed = await loadEndpointRepairCursor(f.kv, ENDPOINT, f.instanceId);
+  check("a holder is recorded only once its keys and its unfiltered sweep are verified",
+    JSON.stringify(killed?.cursor.verified) === JSON.stringify([holder1, holder3].sort()), killed);
+  const writesBefore = cursorWrites(f.kv, f.instanceId).length;
+  const resumeCalls: Call[] = [];
+  const resumed = await run(f.kv, f.instanceId, applied, () => true, resumeCalls);
+  const resumeWrites = cursorWrites(f.kv, f.instanceId).slice(writesBefore);
+  check("the resume clears verified and saves that before any eviction",
+    (resumeWrites[0]?.verified as unknown[] | undefined)?.length === 0 && resumeCalls.length > 0, resumeWrites);
+  check("the resume sweeps every obligation again, the holders verified before the kill included",
+    JSON.stringify(resumeCalls) === JSON.stringify(firstCalls), resumeCalls);
+  check("the resume reopens with every holder verified this attempt, none carried over",
+    resumed.ok && gateState(f.kv, f.instanceId) === "open" && resumed.report.holdersVerifiedBeforeAttempt.length === 0 &&
+      JSON.stringify([...resumed.report.holdersVerifiedThisAttempt].sort()) === JSON.stringify(expectedHolders) && resumed.report.holdersRemaining.length === 0, resumed);
+  check("every saved cursor has exactly v, opId, freezeToken, holders and verified",
+    cursorWrites(f.kv, f.instanceId).length > 0 && cursorWrites(f.kv, f.instanceId).every(holderOnly), cursorWrites(f.kv, f.instanceId));
+
+  // 2w2(c): a skipped step sweeps every holder with no key filter.
+  const s = await mixedFamily();
+  const skipCalls: Call[] = [];
+  const skipped = await run(s.kv, s.instanceId, { cursorMode: "holders", brokerPlan: s.brokerPlan, revokeAtBroker: async () => ({ skipped: "not in the last applied claim" }) },
+    () => true, skipCalls);
+  check("skipped: every holder is swept once with no key filter, and the gate reopens",
+    skipped.ok && gateState(s.kv, s.instanceId) === "open" && JSON.stringify(skipCalls) === JSON.stringify([{ holders: expectedHolders }]), { skipped, skipCalls });
+
+  // 2w2(d) and cell 9's Manager half: no step, resuming a cursor that recorded a holder verified.
+  const kv = memKv();
+  const instanceId = mintLifecycleUid();
+  await provisionEndpointGateOpen(kv, { endpoint: ENDPOINT, instanceId, principal: freezeHolder });
+  await stage(kv, instanceId, holder1);
+  await stage(kv, instanceId, holder2);
+  const opId = mintLifecycleUid();
+  const freezeToken = await freeze(kv, instanceId, opId);
+  await saveEndpointRepairCursor(kv, ENDPOINT, instanceId, { v: 1, opId, freezeToken, holders: [holder1, holder2, freezeHolder].sort(), verified: [holder1] }, null);
+  const noStepCalls: Call[] = [];
+  const noStep = await run(kv, instanceId, { cursorMode: "holders" }, () => true, noStepCalls);
+  check("no step: the stored verdict is discarded, every holder is swept unfiltered, and the gate reopens",
+    noStep.ok && gateState(kv, instanceId) === "open" && JSON.stringify(noStepCalls) === JSON.stringify([{ holders: [holder1, holder2, freezeHolder].sort() }]) &&
+      noStep.report.holdersVerifiedBeforeAttempt.length === 0, { noStep, noStepCalls });
+
+  // A composed plan needs the holder-only cursor and a step, and the refusal comes before any write.
+  for (const [label, extra] of [
+    ["a composed plan without the holder-only cursor", { brokerPlan: s.brokerPlan, revokeAtBroker: async () => ({ applied: true as const }) }],
+    ["a holder-only repair with a step but no composed plan", { cursorMode: "holders" as const, revokeAtBroker: async () => ({ applied: true as const }) }],
+  ] as const) {
+    const g = await mixedFamily();
+    const writes = g.kv.writes.length;
+    const calls: Call[] = [];
+    const refused = await run(g.kv, g.instanceId, extra, () => true, calls);
+    check(`${label} refuses before any ledger, cursor or eviction effect`,
+      !refused.ok && refused.condition === "broker-revocation-refused" && g.kv.writes.length === writes && calls.length === 0 && gateState(g.kv, g.instanceId) === "frozen", { refused, calls });
+  }
+
+  // The keyed cursor (daemon endpoints) records only an applied step.
+  const d = memKv();
+  const dInstance = mintLifecycleUid();
+  await provisionEndpointGateOpen(d, { endpoint: ENDPOINT, instanceId: dInstance, principal: freezeHolder });
+  await stageKeyed(d, dInstance, holder1, newIdentity().id, now - 60);
+  await freeze(d, dInstance, mintLifecycleUid());
+  const dCalls: Call[] = [];
+  const keyedSkip = await run(d, dInstance, { revokeAtBroker: async () => ({ skipped: "a reason" }) }, () => true, dCalls);
+  check("a keyed repair refuses a skipped step and evicts nothing",
+    !keyedSkip.ok && keyedSkip.condition === "broker-revocation-refused" && /keyed cursor, which cannot record a skip/.test(keyedSkip.message) &&
+      dCalls.length === 0 && gateState(d, dInstance) === "frozen", { keyedSkip, dCalls });
+}
+
+const EXPECTED = 39;
 check(`every cell ran (${EXPECTED} before the sentinel)`, passed() + failed() === EXPECTED, { passed: passed(), failed: failed() });
 console.log(`\nGATE-RECONCILE RESUME SMOKE ${failed() === 0 ? "OK" : "FAILED"} (${passed()} passed, ${failed()} failed)`);
 finish();

@@ -39,7 +39,7 @@ for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete
 process.env.COTAL_HOME = home;
 const env = { ...process.env, COTAL_HOME: home, XDG_CONFIG_HOME: configDir, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1" };
 const { serviceInstances } = await import("../src/lib/service-instances.js");
-const { findMesh } = await import("@cotal-ai/workspace");
+const { findMesh, loadManagerInstanceIdentity, loadManagerSiblingIdentities } = await import("@cotal-ai/workspace");
 
 const { check, finish } = createSuite();
 const anchors = new Map<string, SmokeSandboxAnchor>();
@@ -58,6 +58,32 @@ const cli = (cwd: string, ...args: string[]): Run => {
 const shown = (run: Run) => ({ status: run.status, error: run.env?.error, out: run.stdout.slice(-1000), err: run.stderr.slice(-1500) });
 const digest = (path: string) => existsSync(path) ? createHash("sha256").update(readFileSync(path)).digest("hex") : "absent";
 const accountFiles = (root: string) => readdirSync(join(root, ".cotal", "auth")).filter((name) => name.startsWith("account.")).sort();
+type AccountRecord = { space: string; account: { pub: string; seed: string; jwt: string; signingPub: string; signingSeed: string } };
+type AccountClaim = { sub: string; iss: string; iat?: number; jti?: string; nats: { signing_keys?: unknown; revocations?: Record<string, number> } & Record<string, unknown> } & Record<string, unknown>;
+const accountRecords = (root: string) => new Map(accountFiles(root).map((name) => [name, JSON.parse(readFileSync(join(root, ".cotal", "auth", name), "utf8")) as AccountRecord]));
+const claimOf = (jwt: string) => JSON.parse(Buffer.from(jwt.split(".")[1]!, "base64url").toString("utf8")) as AccountClaim;
+/** The claim without what a takeover's broker revocation re-signs: its revocations, issue time and id. */
+const withoutRevocations = (claim: AccountClaim) => {
+  const rest = structuredClone(claim);
+  delete rest.iat;
+  delete rest.jti;
+  delete rest.nats.revocations;
+  return rest;
+};
+/** Every account record keeps its identity, and its claim differs only by revocations of `persisted` keys, at most
+ *  three, as a Manager takeover adds them at the broker (SPEC 13.1). */
+const accountIdentityKept = (before: Map<string, AccountRecord>, after: Map<string, AccountRecord>, persisted: readonly string[]) =>
+  JSON.stringify([...after.keys()]) === JSON.stringify([...before.keys()]) && [...before].every(([name, b]) => {
+    const a = after.get(name)!;
+    const bc = claimOf(b.account.jwt), ac = claimOf(a.account.jwt);
+    const added = Object.keys(ac.nats.revocations ?? {}).filter((k) => !(k in (bc.nats.revocations ?? {})));
+    return a.space === b.space && a.account.pub === b.account.pub && a.account.seed === b.account.seed
+      && a.account.signingPub === b.account.signingPub && a.account.signingSeed === b.account.signingSeed
+      && ac.sub === bc.sub && ac.iss === bc.iss && JSON.stringify(ac.nats.signing_keys) === JSON.stringify(bc.nats.signing_keys)
+      && JSON.stringify(withoutRevocations(ac)) === JSON.stringify(withoutRevocations(bc))
+      && Object.entries(bc.nats.revocations ?? {}).every(([k, at]) => (ac.nats.revocations ?? {})[k] !== undefined && ac.nats.revocations![k]! >= at)
+      && added.length <= 3 && added.every((k) => persisted.includes(k));
+  });
 // Project roots sit beside COTAL_HOME, never inside it.
 const folder = (name: string) => {
   const root = mkdtempSync(join(tmpdir(), `cotal-legacy-root-${name}-`));
@@ -81,7 +107,9 @@ try {
     check("an unprepared folder starts on the retained launcher", first.status === 0, shown(first));
     check("the retained launcher writes no stack journal", !existsSync(join(root, ".cotal", "stack-controller.json")));
     const store = digest(join(root, ".cotal", "store.id"));
-    const accounts = accountFiles(root).map((name) => `${name}:${digest(join(root, ".cotal", "auth", name))}`);
+    const accounts = accountRecords(root);
+    const persisted = [loadManagerInstanceIdentity(root, space)?.serveIdentity.id, loadManagerSiblingIdentities(root, space)?.goalWriter.id, loadManagerSiblingIdentities(root, space)?.sessionLedger.id]
+      .filter((k): k is string => k !== undefined);
     const stopped = cli(root, "down", "--yes");
     check("down stops it and removes its registration", stopped.status === 0 && findMesh(space) === undefined, shown(stopped));
 
@@ -94,7 +122,7 @@ try {
     check("it starts again at its own address", findMesh(space)?.server === server && again.stdout.includes(`as it last ran: ${server}`), shown(again));
     check("it still has no stack journal", !existsSync(join(root, ".cotal", "stack-controller.json")));
     check("its store identity is unchanged", digest(join(root, ".cotal", "store.id")) === store);
-    check("its account records are unchanged", JSON.stringify(accountFiles(root).map((name) => `${name}:${digest(join(root, ".cotal", "auth", name))}`)) === JSON.stringify(accounts));
+    check("its account identity is unchanged; only the takeover's revocations were added", accountIdentityKept(accounts, accountRecords(root), persisted), { persisted });
     const last = cli(root, "down", "--yes");
     check("down stops it again", last.status === 0, shown(last));
   }

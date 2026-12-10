@@ -41,7 +41,7 @@ import {
   CotalEndpoint, CONTROL_DELIVERY_ADMIN,
   type ControlReply,
 } from "@cotal-ai/core";
-import { authDir, saveSpaceAuth, recordMesh, loadManagerInstanceIdentity, workspaceSecretStore } from "@cotal-ai/workspace";
+import { authDir, saveSpaceAuth, recordMesh, loadManagerInstanceIdentity, readAppliedClaim, workspaceSecretStore } from "@cotal-ai/workspace";
 import { Manager } from "../src/manager.js";
 import { MANAGER_ENDPOINT } from "../src/manager-service-contract.js";
 import { GateReconcileRefused } from "../src/reconcile-gate.js";
@@ -240,6 +240,16 @@ try {
   check("predecessor registered a persisted instanceId at epoch 0", typeof iid === "string" && iid.length > 0 && epoch1 === 0, { iid, epoch1 });
   await mgr.stop({ withAgents: true });
   mgr = undefined;
+
+  // ── CELL 2r: this root, like one upgraded from an earlier release, has no applied-claim record, no observer
+  // credential and no retained system seed. A plain restart composes no broker step, reads no cutoff, and starts.
+  {
+    const r = await startSuccessor();
+    check("2r: a restart with no applied record, no observer credential and no retained seed starts as before",
+      r.ok === true && (await readAppliedClaim(workspaceSecretStore(workspaceRoot), SPACE)) === undefined,
+      r.ok ? undefined : { message: r.error.message });
+    if (r.ok) { await r.mgr.stop({ withAgents: true }); }
+  }
 
   // ── CELL 1: holder GONE + complete sweep → successor start must SUCCEED (the #783/#871 heal)
   {

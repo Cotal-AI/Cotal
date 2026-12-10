@@ -434,8 +434,11 @@ export function endpointRegistrationBarrier(
   args: { endpoint: string; instanceId: string; opId: string;
     serviceRegistration?: { requestId: string; requestDigest: string };
     evict?: (holderPrincipals: readonly string[], userKeys?: readonly string[]) => Promise<boolean[]> | boolean[];
-    revokeAtBroker?: (keys: readonly { key: string; at: number; raise?: true }[]) => Promise<void>;
-    recoverLegacyKey?: (row: import("./endpoint-service-grant.js").EpServeLedgerRow) => Promise<import("./endpoint-service-grant.js").RecoveredLegacyKey | undefined> | import("./endpoint-service-grant.js").RecoveredLegacyKey | undefined },
+    revokeAtBroker?: (keys: readonly { key: string; at: number; raise?: true }[]) => Promise<import("./endpoint-repair-holders.js").BrokerStepAnswer>;
+    recoverLegacyKey?: (row: import("./endpoint-service-grant.js").EpServeLedgerRow) => Promise<import("./endpoint-service-grant.js").RecoveredLegacyKey | undefined> | import("./endpoint-service-grant.js").RecoveredLegacyKey | undefined;
+    brokerPlan?: (family: readonly import("./endpoint-service-grant.js").EpServeLedgerRow[]) => Promise<import("./endpoint-repair-holders.js").HolderRepairPlan>;
+    cursorMode?: "holders";
+    log?: (line: string) => void },
 ): import("./endpoint-service.js").EpIssuanceBarrier {
   const { endpoint } = args;
   const instanceId = assertLifecycleToken(args.instanceId, "instanceId");
@@ -525,6 +528,9 @@ export function endpointRegistrationBarrier(
     evict: async (holderPrincipals: readonly string[], userKeys?: readonly string[]) => evict(holderPrincipals, userKeys),
     ...(args.revokeAtBroker ? { revokeAtBroker: args.revokeAtBroker } : {}),
     ...(args.recoverLegacyKey ? { recoverLegacyKey: args.recoverLegacyKey } : {}),
+    ...(args.brokerPlan ? { brokerPlan: args.brokerPlan } : {}),
+    ...(args.cursorMode ? { cursorMode: args.cursorMode } : {}),
+    ...(args.log ? { log: args.log } : {}),
     reopen: async (token: number, successor) => {
       const cur = await observed();
       // Token-pinned: only THIS barrier (still holding its freeze at `token`) reopens; a reconciler

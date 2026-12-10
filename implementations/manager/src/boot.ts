@@ -12,6 +12,7 @@ import { interruptedRunRecoveryDir } from "./interrupted-run-recovery.js";
 import { DELIVERY_ADMIN_BOOT_WAIT_MS, makeManagerEndpointHolderEvictor } from "./endpoint-evict.js";
 import { makeManagerHolderLivenessProbe } from "./holder-liveness.js";
 import { MANAGER_ENDPOINT } from "./manager-service-contract.js";
+import { managerRepairStep } from "./manager-broker-step.js";
 import type { Manager } from "./manager.js";
 import type { ManagerParts } from "./manager-parts.js";
 import { GateReconcileRefused, reconcileEndpointGate } from "./reconcile-gate.js";
@@ -595,6 +596,7 @@ export class ManagerBoot {
         kv: authKv, space: this.config.space, endpoint: MANAGER_ENDPOINT, instanceId,
         probeHolder: makeManagerHolderLivenessProbe({ space: this.config.space, servers, auth, log, unreachableWaitMs: DELIVERY_ADMIN_BOOT_WAIT_MS }),
         evictHolders: makeManagerEndpointHolderEvictor({ space: this.config.space, servers, auth, log }),
+        ...await managerRepairStep(this.config, auth, instanceId, servers),
         log,
         recordsKv,
       });

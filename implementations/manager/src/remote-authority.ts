@@ -50,7 +50,7 @@ import {
   type RunAdmission,
   type RetainedAgentAuthority,
 } from "@cotal-ai/core";
-import { claimIdentityRecord, identityOf, spaceKey } from "@cotal-ai/workspace";
+import { claimIdentityRecord, identityOf, spaceKey, type RemoteManagerPublicKeys } from "@cotal-ai/workspace";
 import type { RunHostingContext } from "./run-hosting.js";
 
 export interface RemoteManagerIdentityState {
@@ -332,6 +332,18 @@ function remoteManagerStateOf(space: string) {
 
 /** Read the recorded instance without creating an identity or returning private key material. */
 export function loadRemoteManagerInstanceId(root: string, space: string): string | undefined {
+  return readRemoteManagerState(root, space)?.instanceId;
+}
+
+/** The recorded instance and its five public keys, without creating an identity or returning a seed. */
+export function loadRemoteManagerPublicKeys(root: string, space: string): RemoteManagerPublicKeys | undefined {
+  const state = readRemoteManagerState(root, space);
+  if (!state) return undefined;
+  const { serve, goalWriter, sessionLedger, supervisor, executor } = state.identities;
+  return { instanceId: state.instanceId, serve: serve.id, goalWriter: goalWriter.id, sessionLedger: sessionLedger.id, supervisor: supervisor.id, executor: executor.id };
+}
+
+function readRemoteManagerState(root: string, space: string): RemoteManagerIdentityState | undefined {
   const file = stateFile(root, space);
   let stat;
   try { stat = lstatSync(file); }
@@ -344,7 +356,7 @@ export function loadRemoteManagerInstanceId(root: string, space: string): string
   }
   catch { throw new Error("the recorded remote Manager identity could not be read"); }
   if (!state) throw new Error("invalid recorded remote Manager identity");
-  return state.instanceId;
+  return state;
 }
 
 /** Load or create one participant-owned manager lifecycle identity. Private seeds never leave it. */
