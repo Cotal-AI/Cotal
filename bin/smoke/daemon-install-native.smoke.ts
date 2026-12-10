@@ -48,7 +48,7 @@
  */
 import { createHash } from "node:crypto";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { availableParallelism, homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -205,6 +205,25 @@ try {
     check("KeepAlive and RunAtLoad are true", text.includes("<key>KeepAlive</key><true/>") && text.includes("<key>RunAtLoad</key><true/>"));
     check("PATH is pinned", text.includes("<key>PATH</key><string>/usr/bin:/bin</string>") && text.includes("<key>COTAL_DAEMON_NATIVE_SERVICE</key><string>1</string>"));
     check("digest is of the exact bytes", sha256 === sha(text));
+    // Stamping a service's log lines happens inside the daemon, so the entry an installed service
+    // already holds, and the receipt that records its digest, must keep matching what is rendered.
+    const str = (value: string) => `<string>${xmlText(value)}</string>`;
+    const entryText = [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+      '<plist version="1.0"><dict>',
+      "<key>Label</key><string>ai.cotal.daemon</string>",
+      `<key>ProgramArguments</key><array>${[node, "--max-semi-space-size=1", bootstrap, "/Users/a", "daemon", "serve", "--daemon-home", "/Users/a b/&<home>"].map(str).join("")}</array>`,
+      "<key>EnvironmentVariables</key><dict><key>PATH</key><string>/usr/bin:/bin</string><key>COTAL_DAEMON_NATIVE_SERVICE</key><string>1</string></dict>",
+      "<key>StandardOutPath</key><string>/Users/a/.cotal/daemon/daemon.log</string>",
+      "<key>StandardErrorPath</key><string>/Users/a/.cotal/daemon/daemon.log</string>",
+      "<key>RunAtLoad</key><true/>",
+      "<key>ExitTimeOut</key><integer>90</integer>",
+      "<key>KeepAlive</key><true/>",
+      "</dict></plist>",
+      "",
+    ].join("\n");
+    check("the rendered launch entry is the exact text an installed service holds, with its output on the one daemon.log", text === entryText && sha256 === sha(entryText), text);
     const refreshed = refreshedDaemonPath("launchd-agent", text, "/new &<bin>:/bin:/bin")!;
     check("N1 PATH refresh prepends terminal entries and retains previous directories", refreshed.includes("<key>PATH</key><string>/new &amp;&lt;bin&gt;:/bin:/usr/bin</string>"));
     check("N1 PATH refresh changes no other plist field", refreshed.replace(/<key>PATH<\/key><string>[^<]*<\/string>/, "PATH") === text.replace(/<key>PATH<\/key><string>[^<]*<\/string>/, "PATH"));
@@ -579,6 +598,120 @@ try {
     check("a line written in two chunks is one stamped line", stampOf(stampLines[4])?.[2] === "split line" && !stampLines.some((line) => line === "split " || line === "line"), stampLines.slice(0, 8));
     check("each line of one chunk is stamped, and a trailing partial line is stamped when the process ends",
       stampOf(stampLines[5])?.[2] === "first" && stampOf(stampLines[6])?.[2] === "second" && stampOf(stampLines[7])?.[2] === "no newline at the end" && stampLines.length === 8 && stampText.endsWith("\n"), stampLines.slice(4));
+    if (process.platform !== "win32") {
+      // The macOS service: launchd opens daemon.log, append only, and hands it to the daemon as stdout and stderr.
+      // The daemon stamps in place, through those streams. It starts no launch line, no rotation and no second file.
+      const macState = join(root, "launchd-state");
+      mkSecretDir(macState);
+      const macLog = join(macState, "daemon.log");
+      const macSide = join(root, "launchd-result.json");
+      const before = "daemon startup refused: from before the stamp\nan older line with no time\n";
+      writeFileSync(macLog, before, { mode: 0o644 });
+      chmodSync(macLog, 0o644);
+      const inode = statSync(macLog).ino;
+      const macFd = openSync(macLog, "a");
+      const macStart = Date.now();
+      const macRun = spawnSync(process.execPath, ["--input-type=module", "-e",
+        `const { privateLaunchdLog } = await import(${JSON.stringify(logModule)});
+         const { writeFileSync } = await import("node:fs");
+         const [state, side] = process.argv.slice(1);
+         privateLaunchdLog(state);
+         const returned = [], called = [];
+         returned.push(process.stderr.write("ordinary err\\n"));
+         returned.push(process.stdout.write("ordinary out\\n"));
+         process.stderr.write("daemon startup refused: a reason\\n");
+         process.stderr.write("daemon startup refusal code: SOCKET_IN_USE\\n");
+         process.stdout.write("split ");
+         process.stdout.write("line\\n");
+         process.stderr.write("first\\nsecond\\n");
+         returned.push(process.stdout.write("held", () => called.push("partial")));
+         returned.push(process.stdout.write(" together\\n", () => called.push("complete")));
+         for (let i = 0; i < 3000; i++) process.stderr.write("bulk " + String(i).padStart(4, "0") + " " + "n".repeat(40) + "\\n");
+         process.stdout.write("no newline at the end");
+         await new Promise((resolve) => setImmediate(resolve));
+         writeFileSync(side, JSON.stringify({ returned, called: called.sort() }));`, macState, macSide],
+        { cwd: root, encoding: "utf8", timeout: 30_000, env: nativeEnv, stdio: ["ignore", macFd, macFd] });
+      closeSync(macFd);
+      const macDone = Date.now();
+      const macText = readFileSync(macLog, "utf8");
+      const macRest = macText.slice(before.length).slice(0, -1).split("\n");
+      const macOf = (line: string | undefined) => new RegExp(`^(${stampPattern}) (.*)$`).exec(line ?? "");
+      const macSaw = existsSync(macSide) ? JSON.parse(readFileSync(macSide, "utf8")) as { returned: boolean[]; called: string[] } : undefined;
+      check("macOS: the daemon runs with its output on a launchd-style append-only log", macRun.status === 0 && macSaw !== undefined, { status: macRun.status, stderr: macRun.stderr });
+      check("macOS: lines written before the stamp existed stay in the log byte for byte, unstamped", macText.startsWith(before), macText.slice(0, 160));
+      check("macOS: an ordinary line on stderr and one on stdout each start with their UTC time in ISO form, written once, text unchanged",
+        macOf(macRest[0])?.[2] === "ordinary err" && macOf(macRest[1])?.[2] === "ordinary out"
+        && Date.parse(macOf(macRest[0])![1]!) >= macStart - 1000 && Date.parse(macOf(macRest[1])![1]!) <= macDone + 1000
+        && macText.split("ordinary err").length === 2 && macText.split("ordinary out").length === 2, macRest.slice(0, 3));
+      check("macOS: the two startup refusal lines stay unstamped, byte for byte", macRest[2] === "daemon startup refused: a reason" && macRest[3] === "daemon startup refusal code: SOCKET_IN_USE", macRest.slice(2, 5));
+      check("macOS: a line written in two chunks is one stamped line, and the lines of one chunk are each stamped",
+        macOf(macRest[4])?.[2] === "split line" && macOf(macRest[5])?.[2] === "first" && macOf(macRest[6])?.[2] === "second" && !macRest.some((line) => line === "split " || line === "line"), macRest.slice(4, 8));
+      check("macOS: a write callback runs for a partial chunk too, and every write still reports success", macOf(macRest[7])?.[2] === "held together"
+        && JSON.stringify(macSaw?.called) === JSON.stringify(["complete", "partial"]) && macSaw?.returned.every((value) => value === true) === true, { rest: macRest[7], saw: macSaw });
+      const bulk = macRest.slice(8, 3008);
+      check("macOS: the log is not bounded or archived: every one of 3000 stamped lines stays, in order, in the same file",
+        bulk.length === 3000 && bulk.every((line, i) => macOf(line)?.[2] === `bulk ${String(i).padStart(4, "0")} ${"n".repeat(40)}`)
+        && statSync(macLog).ino === inode && statSync(macLog).size > 96 * 1024, { lines: bulk.length, size: statSync(macLog).size });
+      check("macOS: a trailing partial line is stamped when the process ends", macOf(macRest[3008])?.[2] === "no newline at the end" && macRest.length === 3009 && macText.endsWith("\n"), macRest.slice(3007));
+      check("macOS: no launch line, no previous log and no replacement file are made, and the log is private", !macText.includes("daemon service launch")
+        && JSON.stringify(readdirSync(macState)) === JSON.stringify(["daemon.log"]) && (statSync(macLog).mode & 0o777) === 0o600, readdirSync(macState));
+      // Every line passes through the daemon, so the file holds the same text on every platform: a
+      // JWT-shaped string is replaced before it is written, even when it arrives in two chunks.
+      const fakeToken = "eyJfakeheader.fakepayload.fakesignature";
+      const secretState = join(root, "launchd-secret-state");
+      mkSecretDir(secretState);
+      const secretLog = join(secretState, "daemon.log");
+      const secretFd = openSync(secretLog, "a");
+      const secretRun = spawnSync(process.execPath, ["--input-type=module", "-e",
+        `const { privateLaunchdLog } = await import(${JSON.stringify(logModule)});
+         const [state, token] = process.argv.slice(1);
+         privateLaunchdLog(state);
+         process.stdout.write("out token " + token + " end\\n");
+         process.stderr.write("err auth " + token + "\\n");
+         process.stderr.write("split " + token.slice(0, 16));
+         process.stderr.write(token.slice(16) + " done\\n");
+         process.stdout.write("mid " + token.slice(0, 2));
+         process.stdout.write(token.slice(2) + " end\\n");
+         process.stderr.write("daemon startup refused: bad " + token + "\\n");
+         process.stdout.write("ordinary line, no token\\n");
+         process.stdout.write("tail " + token);`, secretState, fakeToken],
+        { cwd: root, encoding: "utf8", timeout: 30_000, env: nativeEnv, stdio: ["ignore", secretFd, secretFd] });
+      closeSync(secretFd);
+      const secretText = readFileSync(secretLog, "utf8");
+      const secretLines = secretText.slice(0, -1).split("\n");
+      check("macOS: the secret cells run with their output on a launchd-style append-only log", secretRun.status === 0 && secretText.endsWith("\n"), { status: secretRun.status, stderr: secretRun.stderr });
+      check("macOS: a JWT-shaped string on stdout and on stderr is written as the placeholder, on a stamped line, and never as the string",
+        macOf(secretLines[0])?.[2] === "out token <redacted> end" && macOf(secretLines[1])?.[2] === "err auth <redacted>", secretLines.slice(0, 2));
+      check("macOS: a string split over two chunks, even inside its first three characters, does not reach the file in part or whole",
+        macOf(secretLines[2])?.[2] === "split <redacted> done" && macOf(secretLines[3])?.[2] === "mid <redacted> end"
+        && !/eyJ|fakeheader|fakepayload|fakesignature/.test(secretText), secretLines.slice(2, 4));
+      check("macOS: a startup refusal line keeps no time and loses its string, and a trailing partial line is redacted when the process ends",
+        secretLines[4] === "daemon startup refused: bad <redacted>" && macOf(secretLines[6])?.[2] === "tail <redacted>" && secretLines.length === 7, secretLines.slice(4));
+      check("macOS: a line with no such string is stamped and otherwise untouched", macOf(secretLines[5])?.[2] === "ordinary line, no token", secretLines[5]);
+    }
+    // The sink replaces a JWT-shaped string before it writes. The string can arrive in two writes, and neither half
+    // of it may reach the file.
+    const sinkToken = "eyJfakeheader.fakepayload.fakesignature";
+    const sinkRun = capture(`const token = ${JSON.stringify(sinkToken)};
+       process.stdout.write("out token " + token + " end\\n");
+       process.stderr.write("err auth " + token + "\\n");
+       process.stderr.write("split " + token.slice(0, 16));
+       process.stderr.write(token.slice(16) + " done\\n");
+       process.stdout.write("mid " + token.slice(0, 2));
+       process.stdout.write(token.slice(2) + " end\\n");
+       process.stderr.write("daemon startup refused: bad " + token + "\\n");
+       process.stdout.write("ordinary line, no token\\n");
+       process.stdout.write("tail " + token);`);
+    const sinkText = readFileSync(log, "utf8");
+    const sinkLines = sinkText.slice(0, -1).split("\n");
+    check("a JWT-shaped string on stdout and on stderr is written as the placeholder, on a stamped line, and never as the string",
+      sinkRun.status === 0 && stampOf(sinkLines[1])?.[2] === "out token <redacted> end" && stampOf(sinkLines[2])?.[2] === "err auth <redacted>", sinkLines.slice(0, 3));
+    check("a string split over two chunks, once after 16 characters and once inside its first three, reaches the file neither in part nor whole",
+      stampOf(sinkLines[3])?.[2] === "split <redacted> done" && stampOf(sinkLines[4])?.[2] === "mid <redacted> end"
+      && !/eyJ|fakeheader|fakepayload|fakesignature|kepayload/.test(sinkText), sinkLines.slice(3, 5));
+    check("a startup refusal line keeps no time and loses the string, and a trailing partial line is redacted when the process ends",
+      sinkLines[5] === "daemon startup refused: bad <redacted>" && stampOf(sinkLines[7])?.[2] === "tail <redacted>" && sinkLines.length === 8 && sinkText.endsWith("\n"), sinkLines.slice(5));
+    check("a line with no such string is stamped and otherwise untouched", stampOf(sinkLines[6])?.[2] === "ordinary line, no token", sinkLines[6]);
     const ordered = capture(writeLines("line"));
     const orderedLog = readFileSync(log, "utf8");
     check("across the cap the log holds exactly the newest output the retention rule keeps, in order", ordered.status === 0
