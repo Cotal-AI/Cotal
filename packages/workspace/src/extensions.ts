@@ -65,7 +65,7 @@ export interface CachedConnector {
    *  endpoint. Absent in a manifest written before this was cached, which reads as false: no launch
    *  menu offers prompts on a guess. */
   readonly prompts?: boolean;
-  /** Why the connector's sessions serve no prompts, when it declares a limit in place of `true`.
+  /** Why the connector's sessions serve no prompts, when it declares a limit as its `prompts` value.
    *  Absent when they serve them. Also absent when it declares nothing and in a manifest written
    *  before this was cached, which both read as unexplained. */
   readonly promptsLimit?: ConnectorLimit;

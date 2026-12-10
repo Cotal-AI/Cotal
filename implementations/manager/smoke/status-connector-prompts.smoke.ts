@@ -58,7 +58,8 @@ check("status refuses promptsReason", !valid(row({ prompts: false, promptsReason
   // The schema states the grammar in two patterns, the core check in two regexes: hold both to the
   // grammar's one expression over every string of up to six characters from a mixed alphabet.
   const GRAMMAR = /^(?:harness|cotal)$|^[a-z0-9-]+(\.[a-z0-9-]+)+$/;
-  const corpus = ["harness", "cotal", "harness.x", "cotal.", "xcotal", "harnesss", LONGEST, `${LONGEST}c`];
+  const corpus = ["harness", "cotal", "harness.x", "cotal.", "xcotal", "harnesss", LONGEST, `${LONGEST}c`, ".a.b", "a.b.", "a..b",
+    "a.b\n", "a.b\u0000", "a.b\u2028", "caf\u00e9.x", "a.\ud800", "a.b\u202e", "\u0430.b"];
   const grow = (prefix: string, depth: number): void => {
     if (!depth) return;
     for (const c of ["a", "z", "0", "-", ".", "A", "_"]) { corpus.push(prefix + c); grow(prefix + c, depth - 1); }
@@ -92,7 +93,7 @@ function flipping(): object {
   let reads = 0;
   return { get cause() { return reads++ ? "Bad" : "harness"; } };
 }
-const MALFORMED: unknown[] = [false, null, "yes", new String("harness"), [], {}, { cause: "Bad" }, { reason: "Probe sessions raise no requests." }, { cause: "harness", detail: "why" }, { cause: "a..b" }, flipping()];
+const MALFORMED: unknown[] = [false, null, "yes", new String("harness"), new Boolean(true), [], ["harness"], {}, { cause: "Bad" }, { reason: "Probe sessions raise no requests." }, { cause: "harness", detail: "why" }, { cause: "a..b" }, flipping()];
 const asks = connector("prompt-probe-asks", true);
 const silent = connector("prompt-probe-silent");
 const harness = connector("prompt-probe-harness", { cause: "harness" });
@@ -117,7 +118,8 @@ for (const prompts of MALFORMED) {
   registry.register(bad);
   const refusal = await inspect(false).then(() => undefined, (error: unknown) => String(error));
   registry.unregister("connector", bad.name);
-  check(`a registered connector declaring prompts ${json(prompts)} fails the inventory, naming it`, refusal?.includes("connector prompt-probe-malformed declares prompts") === true, refusal);
+  check(`a registered connector declaring prompts ${json(prompts)} fails the inventory, naming it and echoing nothing it declared`,
+    refusal?.includes("connector prompt-probe-malformed declares prompts") === true && !/Probe sessions|Bad|detail|reason|why|a\.\.b|yes/.test(refusal), refusal);
 }
 
 const root = mkdtempSync(join(tmpdir(), "status-connector-prompts-"));
@@ -142,6 +144,8 @@ try {
     try { cacheConnector(connector("cached-malformed", prompts)); return false; } catch (error) { return String(error).includes("connector cached-malformed declares prompts"); }
   });
   check(`the extension cache refuses every malformed declaration (${MALFORMED.length}), so cotal ext add fails`, refused.length === MALFORMED.length, MALFORMED.filter((p) => !refused.includes(p)));
+  check("a 1 MB cause is refused with a message that stays short and carries none of it",
+    (() => { try { cacheConnector(connector("cached-huge", { cause: `a.${"b".repeat(1 << 20)}` })); return false; } catch (error) { return String(error).length < 300 && !String(error).includes("bbbb"); } })());
   check("the declaration check reads a cause once, and refuses one behind a getter",
     (() => { try { cacheConnector(connector("cached-getter", flipping())); return false; } catch { return true; } })());
   check("the extension cache refuses a limit whose cause is only inherited",
@@ -161,13 +165,15 @@ try {
     { prompts: false, promptsLimit: { cause: "harness", detail: "why" } },
     { prompts: true, promptsLimit: { cause: "harness" } },
     { promptsLimit: { cause: "harness" } },
+    { prompts: "false", promptsLimit: { cause: "harness" } },
   ];
   for (const fields of tampered) {
     install([cachedAsks, { name: "cached-tampered", requires: [], eventPlane: false, setup: null, ...fields } as CachedConnector]);
     const failed = await inspect(true);
     check(`a cache tampered to ${json(fields)} gives the inventory-failure row, with no limit`,
       failed.length === 1 && failed[0]!.agent === "(inventory)" && failed[0]!.prompts === false && failed[0]!.limits === undefined
-        && /connector cached-tampered has an invalid cached prompts limit/.test(failed[0]!.reason ?? "") && valid({ ...base, connectors: servedConnectorStatuses(failed) }), failed);
+        && /connector cached-tampered has an invalid cached prompts limit/.test(failed[0]!.reason ?? "") && !/Bad|detail|why/.test(failed[0]!.reason ?? "")
+        && valid({ ...base, connectors: servedConnectorStatuses(failed) }), failed);
   }
 } finally {
   if (oldConfig === undefined) delete process.env.XDG_CONFIG_HOME;
