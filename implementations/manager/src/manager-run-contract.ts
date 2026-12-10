@@ -191,6 +191,7 @@ export const RUN_STATUS_OUTPUT_SCHEMA = {
           startedAt: { type: "number" },
           endedAt: { type: "number" },
           winner: { type: "string" },
+          agents: { type: "array", items: { type: "string" } },
           lostRace: { type: "string" },
           asks: { type: "string" },
           schema: {},

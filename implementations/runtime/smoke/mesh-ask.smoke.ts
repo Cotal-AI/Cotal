@@ -461,6 +461,10 @@ const relayOf = (tok: unknown): { invoke?: (typeof turnInvokes)[number]; ask?: R
     pending?.external?.attempt === 1 && pending?.external?.askToken === pending?.requestId
       && typeof pending?.external?.deadlineAt === "number",
     JSON.stringify(pending?.external));
+  const spawned = allocations.map((a) => `${a.name}#${a.uid}`);
+  c("and with the agent it asks, as the handle the run spawned",
+    typeof pending?.external?.agent === "string" && spawned.filter((h) => h === pending.external!.agent).length === 1,
+    JSON.stringify({ bound: pending?.external?.agent, spawned }));
   const relay = relayOf(pending?.external?.askToken);
   c("the agent was TOLD: the attempt rode the turn relay under its own token, pinned to the spawned seat's incarnation",
     relay.count === 1 && relay.invoke?.target.lifecycleUid === allocations[0]?.uid && relay.run === "ak-1" && String(relay.step).includes("ask:size"),
@@ -881,7 +885,7 @@ const relayOf = (tok: unknown): { invoke?: (typeof turnInvokes)[number]; ask?: R
 
 await Promise.allSettled(terminals);
 await serve.stop().catch(() => { /* teardown */ });
-const EXPECTED_CELLS = 55;
+const EXPECTED_CELLS = 56;
 const ran = ok + fail;
 console.log(`mesh-ask.smoke: ${ok} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {

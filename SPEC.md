@@ -1465,6 +1465,12 @@ fields to `run-status`. It changes no other command or grant.
 Revision 64 adds the optional `variant` to the closed `show-persona` output. It is the stored
 template's variant, not the connector's default. The Manager MUST omit it if the template has no
 variant. The command keeps its existing visibility rules, and `list-personas` is unchanged.
+Revision 65 adds the optional `agents` field to a `run-status` step row: the handles
+(`name#lifecycleUid`) of the agents the step produced or addressed. A settled `spawn` or
+`participant` names the agent it made. A `turn`, `ask` or `monitor` names the agent it addressed
+once its handler has bound it, and a `notify` names every agent it told. The field is read from
+what the run already records, so a step recorded before its handler bound an agent has none. It
+changes no other command or grant, and no one who may read a run.
 
 On such a runtime, a caller-supplied persona `config` override MUST be refused before resolving,
 checking or reading its host path. Every path shape MUST receive `failed-precondition` and the

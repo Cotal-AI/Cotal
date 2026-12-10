@@ -469,6 +469,8 @@ export class TurnAsk {
         await ctx.bind({
           attempt,
           askToken: token,
+          // The agent the ask is told to, which a run view names on the step (run-status `agents`).
+          agent: req.agent.agent,
           deadlineAt,
           ...(refused !== undefined ? { refused } : {}),
         });
