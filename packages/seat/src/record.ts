@@ -33,6 +33,10 @@ export interface SeatRecord {
   /** The temp dir of the launcher that wrote `artifacts`, which every entry must sit directly under.
    *  Recorded because a reap may run in a successor whose own temp dir differs. */
   artifactRoot?: string;
+  /** The space and Manager instance this seat was launched for. Both or neither; a seat without
+   *  them refuses a protocol v2 `hello`. */
+  space?: string;
+  managerInstanceId?: string;
 }
 
 export function seatId(): string {
@@ -204,6 +208,10 @@ export function readRecord(path: string): SeatRecord {
     throw new Error("seat record artifacts is not a list of paths");
   if (raw.artifactRoot !== undefined && (typeof raw.artifactRoot !== "string" || raw.artifactRoot.length === 0))
     throw new Error("seat record artifactRoot is not a path");
+  if ((raw.space === undefined) !== (raw.managerInstanceId === undefined)) throw new Error("seat record carries half an assignment");
+  if (raw.space !== undefined && (typeof raw.space !== "string" || raw.space.length === 0)) throw new Error("seat record space is not a name");
+  if (raw.managerInstanceId !== undefined && (typeof raw.managerInstanceId !== "string" || raw.managerInstanceId.length === 0))
+    throw new Error("seat record managerInstanceId is not an instance id");
   return {
     version: RECORD_VERSION,
     id: raw.id,
@@ -219,5 +227,6 @@ export function readRecord(path: string): SeatRecord {
     ...(raw.bootId !== undefined ? { bootId: raw.bootId } : {}),
     ...(raw.artifacts !== undefined ? { artifacts: raw.artifacts } : {}),
     ...(raw.artifactRoot !== undefined ? { artifactRoot: raw.artifactRoot } : {}),
+    ...(raw.space !== undefined && raw.managerInstanceId !== undefined ? { space: raw.space, managerInstanceId: raw.managerInstanceId } : {}),
   };
 }

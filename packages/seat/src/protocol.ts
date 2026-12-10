@@ -1,5 +1,6 @@
-/** Protocol version this process speaks. Additive later; M2 is a single implicit controller. */
-export const PROTOCOL_VERSION = 1;
+/** Protocol version this process speaks. v2 adds the claim generation (one controller per custodian);
+ *  a v1 `hello` is still served until the first claim. */
+export const PROTOCOL_VERSION = 2;
 
 export const DEFAULT_COLS = 120;
 export const DEFAULT_ROWS = 32;
@@ -22,6 +23,10 @@ export const GRACE_MS = 3_000;
  * exit that left the child running would trade a 65 MB orphan for a blocked one nobody can address.
  */
 export const UNATTENDED_MS = 10 * 60_000;
+/** How long a protocol v2 socket may stay connected after `hello` without claiming the seat. An
+ *  authenticated socket keeps the unattended bound disarmed, so a stray or half-started controller
+ *  must not be able to hold it off for ever. */
+export const CLAIM_WINDOW_MS = 5_000;
 
 /** {@link UNATTENDED_MS}, or the override in `COTAL_SEAT_UNATTENDED_MS` (milliseconds, > 0). A
  *  malformed or non-positive value throws rather than silently restoring the default: a test or
@@ -83,7 +88,9 @@ export function assertSocketPathFits(socket: string): string {
 }
 
 export type ClientRequest =
-  | { id: number; op: "hello"; token: string }
+  | { id: number; op: "hello"; token: string; seat?: string; space?: string; managerInstanceId?: string }
+  | { id: number; op: "claim"; gen: number }
+  | { id: number; op: "release"; gen: number }
   | { id: number; op: "snapshot" }
   | { id: number; op: "subscribe-output" }
   | { id: number; op: "unsubscribe-output"; sub: number }
@@ -105,7 +112,9 @@ export type ServerEvent =
   | { event: "output"; sub: number; data: string }
   // `exit` is the status the custodian reaped, so a reader learns how the child ended from the
   // event itself rather than only from a later hello or wait-exit round trip.
-  | { event: "exit"; sub?: number; exit?: SeatExit };
+  | { event: "exit"; sub?: number; exit?: SeatExit }
+  // Sent once to every other socket when a claim takes the seat, before the custodian closes it.
+  | { event: "superseded"; gen: number };
 
 export type ServerReply =
   | {
@@ -118,7 +127,12 @@ export type ServerReply =
       rows: number;
       status: "running" | "exited";
       exit?: SeatExit;
+      /** Present on a v2 hello only. */
+      gen?: number;
+      protocol?: number;
     }
+  | { id: number; ok: true; op: "claim"; gen: number }
+  | { id: number; ok: true; op: "release"; gen: number }
   | { id: number; ok: true; op: "snapshot"; data: string; cols: number; rows: number }
   | { id: number; ok: true; op: "subscribe-output"; sub: number }
   | { id: number; ok: true; op: "unsubscribe-output" }

@@ -38,6 +38,11 @@ export class SeatClient {
   private pendingExit = false;
   private pendingExitInfo: SeatExit | undefined;
   private closed = false;
+  /** The generation this client claimed. Undefined while it speaks protocol 1. */
+  private gen: number | undefined;
+  /** Set once another controller holds the seat. Every later operation rejects with it. */
+  private lost: Error | undefined;
+  private supersededFns = new Set<() => void>();
 
   constructor(private readonly record: SeatRecord) {}
 
@@ -69,8 +74,14 @@ export class SeatClient {
       if (this.closed && (err as NodeJS.ErrnoException).code === "ECONNRESET") return;
       this.failAll(err);
     });
-    const reply = await this.request({ op: "hello", token: this.record.token });
+    const { space, managerInstanceId } = this.record;
+    const assigned = space !== undefined && managerInstanceId !== undefined;
+    const reply = await this.request(
+      assigned ? { op: "hello", token: this.record.token, seat: this.record.id, space, managerInstanceId } : { op: "hello", token: this.record.token },
+    );
     if (!reply.ok || reply.op !== "hello") throw new Error(reply.ok ? "unexpected hello reply" : reply.error);
+    // A hello reply without a generation comes from a protocol 1 custodian, which has nothing to claim.
+    if (assigned && reply.gen !== undefined) await this.claim(reply.gen + 1);
     this.helloInfo = {
       name: reply.name,
       pid: reply.pid,
@@ -80,6 +91,26 @@ export class SeatClient {
       ...((reply.exit ?? this.pendingExitInfo) ? { exit: reply.exit ?? this.pendingExitInfo } : {}),
     };
     return this.helloInfo;
+  }
+
+  /** Which protocol this client holds the seat under, and its generation under protocol 2. A seat held
+   *  under protocol 1 has no fence against a second controller, so it is not proven survivable. */
+  custody(): { protocol: number; gen?: number } {
+    if (!this.helloInfo) throw new Error("seat client is not connected");
+    return this.gen === undefined ? { protocol: 1 } : { protocol: 2, gen: this.gen };
+  }
+
+  /** Called once if another controller takes the seat, or this client's claim is refused. The client
+   *  then refuses every operation and never claims again. */
+  onSuperseded(fn: () => void): () => void {
+    if (this.lost) {
+      queueMicrotask(fn);
+      return () => {};
+    }
+    this.supersededFns.add(fn);
+    return () => {
+      this.supersededFns.delete(fn);
+    };
   }
 
   info(): HelloInfo {
@@ -163,6 +194,16 @@ export class SeatClient {
     return { pid: reply.pid, status: reply.status, protocol: reply.protocol };
   }
 
+  /** Gives the seat up on a clean stop: the custodian keeps the child running for the next claim. */
+  release(): void {
+    const sock = this.sock;
+    if (sock && !this.closed && !this.lost && this.gen !== undefined) {
+      this.sock = undefined;
+      sock.end(encodeFrame({ id: this.nextId++, op: "release", gen: this.gen }));
+    }
+    this.close();
+  }
+
   close(): void {
     this.closed = true;
     this.connecting?.destroy();
@@ -172,7 +213,31 @@ export class SeatClient {
     this.failAll(new Error("seat client is closed"));
   }
 
+  private async claim(gen: number): Promise<void> {
+    const reply = await this.request({ op: "claim", gen });
+    if (reply.ok && reply.op === "claim") {
+      this.gen = reply.gen;
+      return;
+    }
+    const err = new Error(reply.ok ? "unexpected claim reply" : reply.error);
+    this.lose(err);
+    throw err;
+  }
+
+  /** Stops using the seat at once. The child belongs to another controller now, so no exit is reported. */
+  private lose(err: Error): void {
+    if (this.lost) return;
+    this.lost = err;
+    this.closed = true;
+    this.sock?.destroy();
+    this.sock = undefined;
+    this.failAll(err);
+    for (const fn of this.supersededFns) fn();
+    this.supersededFns.clear();
+  }
+
   private request<T extends Omit<ClientRequest, "id">>(body: T): Promise<ServerReply> {
+    if (this.lost) return Promise.reject(this.lost);
     if (!this.sock || this.closed) return Promise.reject(new Error("seat client is closed"));
     const id = this.nextId++;
     const req = { ...body, id } as ClientRequest;
@@ -193,6 +258,10 @@ export class SeatClient {
       if (msg.event === "output") {
         const fn = this.output.get(msg.sub) ?? this.pendingSubscribe;
         if (fn) fn(Buffer.from(msg.data, "base64"));
+        return;
+      }
+      if (msg.event === "superseded") {
+        this.lose(new Error(`superseded: another controller claimed generation ${msg.gen}`));
         return;
       }
       if (msg.event === "exit") {
@@ -223,7 +292,7 @@ export class SeatClient {
       }
     }
     this.pending.clear();
-    if (this.helloInfo?.status !== "exited") {
+    if (this.helloInfo?.status !== "exited" && !this.lost) {
       for (const fn of this.exits) fn();
       this.exits.clear();
     }

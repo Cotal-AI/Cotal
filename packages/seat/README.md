@@ -115,5 +115,21 @@ through `reapSeat`. One it cannot prove gone is reported as `refused` and left o
 `reapSeat` may already have sent `SIGKILL` to its custodian.
 `cotal manager seats [--drain]` (also spelled `cotal seats`) is the operator command over it.
 
-Generation CAS, the crash journal, N/N-1 protocol compatibility, and manager-worker activation
-are later milestones. This package currently speaks a single implicit controller.
+A custodian serves one controller at a time (protocol 2). `launchSeat` takes an optional
+`space` and `managerInstanceId`, both or neither, and writes them to the seat record. A controller
+says `hello` with the seat id, that space and that instance, and gets the current generation with
+no screen. It then sends `claim { gen }` with the next generation. The claim is refused while the
+current holder's process still runs and has not sent `release { gen }`. Once a claim is granted,
+every other socket gets a final `superseded` event and is closed, and every operation from a socket
+that does not hold the current generation is refused with `superseded`. A `hello` without a seat id
+(protocol 1) still gets every operation until the first claim, and is refused after it. A protocol 2
+socket that has not claimed within five seconds of its `hello` is closed.
+
+`adoptSeat` and `SeatClient` speak protocol 2 when the seat record carries an assignment: they say
+`hello` with it and claim the next generation before any other request. A `hello` reply without a
+generation comes from a protocol 1 custodian; the client then claims nothing, and `custody()` reports
+protocol 1, which a caller treats as not proven survivable. A refused claim or a `superseded` event
+ends the client at once: `onSuperseded` fires once, every later request is refused, and the client
+never claims again. `release()` sends `release` for the held generation and keeps the child running.
+
+The crash journal and manager-worker activation are later milestones.
