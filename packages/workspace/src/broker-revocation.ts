@@ -59,9 +59,8 @@ export interface BrokerRevocationTarget {
   /** The composition's own push-or-skip decision, made under the claim lock once any unanswered publication is
    *  settled and before the claim is re-signed: a reason skips the push and revokes nothing; `undefined` pushes. */
   skipReason?: (ctx: { savedClaimJwt: string; serverId: string }) => Promise<string | undefined>;
-  /** Runs inside the claim lock, immediately before the unconfirmed note is written and the claim is sent.
-   *  A throw writes no note and sends nothing; the re-signed claim is already saved, and the next push
-   *  carries it. */
+  /** Runs inside the claim lock, after any skip and before the claim is re-signed, saved or sent. A throw
+   *  changes nothing: no claim is saved, no note is written and nothing is sent. */
   beforePublish?: () => void;
 }
 
@@ -408,6 +407,7 @@ export async function revokeUserKeysAtBroker(t: BrokerRevocationTarget, keys: re
     if (skipped !== undefined) return { skipped };
     const iat = (jwt: string) => JSON.parse(Buffer.from(jwt.split(".")[1]!, "base64url").toString("utf8")).iat as number;
     while (iat(current.account.jwt) >= Math.floor(Date.now() / 1000)) await new Promise((r) => setTimeout(r, 200));
+    t.beforePublish?.();
     // Every key is checked before any is set aside as spent, so a spent key cannot carry a malformed entry through.
     if (keys.some((k) => !isUserNkey(k.key) || !Number.isSafeInteger(k.at) || k.at <= 0) || new Set(keys.map((k) => k.key)).size !== keys.length)
       throw new Error("each key to revoke must be a distinct user key with a positive whole `at`; nothing was revoked");
@@ -420,7 +420,6 @@ export async function revokeUserKeysAtBroker(t: BrokerRevocationTarget, keys: re
     else if (t.auth) t.auth.account.jwt = jwt;
     if (prune.length > 0) t.log(`broker-revocation: ${prune.length} spent entr${prune.length === 1 ? "y" : "ies"} pruned from ${t.space}'s account claim`);
     if (pending) t.log(`broker-revocation: the broker restarted since an unanswered publication (server ${pending.serverId} -> ${serverId}); publishing the newest saved claim`);
-    t.beforePublish?.();
     await publish(t, lock, sys, accountPub, jwt, serverId);
     t.log(`broker-revocation: ${keys.length} key(s) revoked in ${t.space}'s account; server ${serverId} applied it`);
     return { applied: true, accountJwt: jwt };

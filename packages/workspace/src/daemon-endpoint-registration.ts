@@ -194,7 +194,7 @@ function clusterReader(contract: DaemonEndpointContract): (digest: string) => un
 }
 
 /** A daemon endpoint's composed broker step: none on a root that retained no system seed. `beforePublish`
- *  runs inside the claim lock before the claim is sent. */
+ *  runs inside the claim lock before the claim is re-signed, saved or sent. */
 export interface DaemonBrokerStep {
   revokeAtBroker?: (keys: readonly { key: string; at: number; raise?: true }[], beforePublish?: () => void) => Promise<void>;
   recoverLegacyKey?: (row: EpServeLedgerRow) => Promise<RecoveredLegacyKey | undefined>;

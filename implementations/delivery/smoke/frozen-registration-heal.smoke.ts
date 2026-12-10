@@ -403,16 +403,19 @@ async function brokerClock(s: Stack): Promise<void> {
 /** Cell 4o: a registration whose executor ended publishes nothing. */
 async function endedExecutor(s: Stack): Promise<void> {
   // A 1 s executor is already inside the 5 s push guard when it is minted, so the registration's broker
-  // step refuses before it writes the unconfirmed note or sends a claim. The refusal reaches the caller
-  // as the Phase 2 refusal it is: the gate is left frozen and no new spec is published.
+  // step refuses before it re-signs or saves the claim, writes the unconfirmed note or sends anything.
+  // The refusal reaches the caller as the Phase 2 refusal it is: the gate is left frozen and no new spec
+  // is published.
   const note = join(authDir(s.root), `${spaceSegment(s.space)}.claims-unconfirmed.json`);
+  const claimBefore = (await s.savedAuth()).account.jwt;
   const reg = await refusal(bootstrapDaemonEndpoint(s.target("short", 1), spec()));
+  const claimAfter = (await s.savedAuth()).account.jwt;
   // The broker step logs this line only once the broker answered "jwt updated", so its absence shows
   // that nothing reached the broker.
   const pushed = s.logs.filter((l) => l.startsWith("short: ") && /key\(s\) revoked in .* applied it/.test(l));
   check("4o: a registration whose executor ends before its push publishes nothing, and says so",
     /executor has ended, so it publishes nothing/.test(reg) && /gate is left frozen/.test(reg) && !existsSync(note) && pushed.length === 0
-      && (await s.gate())?.row.state === "frozen", { reg, pushed });
+      && claimAfter === claimBefore && (await s.gate())?.row.state === "frozen", { reg, pushed, claimChanged: claimAfter !== claimBefore });
 }
 
 const RUNS: [string, (s: Stack) => Promise<void>][] = [
