@@ -163,8 +163,9 @@ export async function readDaemonEndpointGate(
 ): Promise<Awaited<ReturnType<typeof observeDaemonEndpointGate>> | undefined> {
   const instanceId = await readDaemonEndpointInstanceId(target.store, target.space, name);
   if (instanceId === undefined) return undefined;
-  const serveIdentity = await loadOrCreateDaemonEndpointServeIdentity(target.store, target.space, name);
-  return observeDaemonEndpointGate({ auth: target.auth, servers: target.servers, space: target.space, tls: target.tls, instanceId, serveIdentity, log: target.log, store: target.store }, name);
+  // Loading the serve identity creates it on first use; the poll keeps that effect though the gate read needs no identity.
+  await loadOrCreateDaemonEndpointServeIdentity(target.store, target.space, name);
+  return observeDaemonEndpointGate({ auth: target.auth, servers: target.servers, space: target.space, tls: target.tls, instanceId, log: target.log, store: target.store }, name);
 }
 
 /** A renewal reads the gate first (SPEC 13.1): open re-mints, an attributed freeze heals and re-mints in

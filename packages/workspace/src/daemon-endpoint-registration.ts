@@ -71,10 +71,10 @@ export function credentialFingerprint(creds: string): string {
   return createHash("sha256").update(jwt).digest("hex");
 }
 
-/** The executor session arguments for this endpoint instance. */
 /** What a repair of the gate needs: the target without the serve identity, which only a mint uses. */
 export type RepairTarget = Omit<DaemonEndpointTarget, "serveIdentity">;
 
+/** The executor session arguments for this endpoint instance. */
 const sessionArgs = (t: RepairTarget) => ({ auth: t.auth, servers: t.servers, space: t.space, tls: t.tls === true });
 
 /** The core-name authority: the signer holder authorizes exactly this endpoint for exactly
