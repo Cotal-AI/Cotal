@@ -321,6 +321,9 @@ The agent's presence carries `agentEndpoint: { interrupt, turn, images, usage, s
 
 Without a dispatcher, all five are false. The field never claims a call the endpoint would refuse.
 
+`steer` is true when the dispatcher has a `steer` with `steerTarget()` and `steer()` and `unsupported()` names no cause. A connector that holds a steer's words in its own list, and not yet in the harness's turn, resolves `steer()` with `{ pending }`, a promise that settles `appended` once the harness accepted them for that turn and `dropped` when the turn ended first, and rejects when the connector cannot tell. The lane then answers `pending` at once, frees the hand-over slot, keeps the key, and moves the steer's row in `sent` when the words settle. At most 5 steers wait this way at once.
+A dispatcher may set `reach` (`next-request` or `tool-boundary`) and `as` (`user` or `note`) on its `steer`, and presence shows them as `steerReach` and `steerAs` while `steer` is true. A connector that cannot say sets neither, and presence shows neither.
+
 `command` and `turn` answer an `id` at once, and the command or turn waits in one queue for the connector's next idle turn.
 `MeshAgent` emits `command`, and the connector calls `dispatchNextCommand()` while no turn runs. It answers `dispatched`, `failed`, or `empty`.
 At most 8 commands and turns are queued. A queued command has no time bound: it waits until the connector takes it, a caller cancels it, or the agent stops.

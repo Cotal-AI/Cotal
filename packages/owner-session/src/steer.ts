@@ -142,12 +142,15 @@ export function steerKey(): string {
 }
 
 /** A steer's state from a `steer-state` detail, as the read-back list would show it: `handed-over`
- *  is `taken`, `delivered` is `started`. Undefined for a detail that is not one. */
+ *  and `pending` (the words wait in the connector's own list for their turn to take them) are `taken`,
+ *  `delivered` is `started`. Undefined for a detail that is not one, and for a state this reader does
+ *  not know, which a newer agent may add. */
 export function steerState(detail: { readonly kind: string; readonly [key: string]: unknown } | undefined): { id: string; state: CommandState } | undefined {
   if (detail?.kind !== STEER_STATE_DETAIL || typeof detail.id !== "string" || detail.id.length === 0) return undefined;
   const code = detail.code;
   switch (detail.state) {
-    case "handed-over": return { id: detail.id, state: { kind: "taken" } };
+    case "handed-over":
+    case "pending": return { id: detail.id, state: { kind: "taken" } };
     case "delivered": return { id: detail.id, state: { kind: "started" } };
     case "refused":
       return code === "not-found" || code === "failed-precondition" || code === "unavailable"

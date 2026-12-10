@@ -9,7 +9,10 @@
  * a re-serve with a fresh dispatcher wrapper keeps the keys of the serve before it.
  *
  * One steer is with the harness at a time, from the hand-over until the harness's own answer, also
- * when the 10 s bound already answered `unknown`; another meanwhile is refused at once. A key binds
+ * when the 10 s bound already answered `unknown`; another meanwhile is refused at once. A connector
+ * that holds the words in its own list, and not yet in the harness's turn, answers at once that they
+ * are `pending`: the slot is free, the key stays held until the words settle, and each settle moves
+ * the read-back store's row, which is what a page watches. A key binds
  * only when its words reach the harness, and keeps that first steer. Every delivery's reply is kept by
  * its envelope id while its key is held, so a second delivery of one request answers what the first
  * answered. The connector's `steerTarget` is the only judge of which run is open, and the harness's
@@ -17,7 +20,7 @@
  * callback runs first decides, and the other finds the reply settled.
  */
 import { createHash } from "node:crypto";
-import { isWellFormedUnicode, type EpErrorCode } from "@cotal-ai/core";
+import { isWellFormedUnicode, type CommandState, type EpErrorCode } from "@cotal-ai/core";
 
 /** How long the lane gives the harness to answer one hand-over before it replies `unknown`. */
 export const STEER_HANDOVER_MS = 10_000;
@@ -42,8 +45,27 @@ export interface DisplayedRun {
   readonly runId: string;
 }
 
-/** The state of a steer that reached the harness. */
-export type SteerState = "handed-over" | "delivered" | "refused" | "unknown";
+/** How many steers may wait at once with their words in a connector's own list and not yet in the
+ *  harness's turn. The read-back store's reserve holds two steps for each. */
+export const STEER_PENDING_MAX = 5;
+
+/** The state of a steer that reached the harness. `pending`: the connector holds the words in its own
+ *  list for that turn, and the harness has not taken them yet. */
+export type SteerState = "handed-over" | "pending" | "delivered" | "refused" | "unknown";
+
+/** What a connector resolves `steer` with when it holds the words in its own list: `pending` settles
+ *  `appended` once the harness accepted them for that turn, `dropped` when the turn ended without them, and
+ *  rejects when the connector cannot tell. */
+export interface SteerPending {
+  readonly pending: Promise<"appended" | "dropped">;
+}
+
+/** What the lane tells the read-back store about a steer: the item at its hand-over, and the state it
+ *  settles into. `admit` answers false when the store can take no more. */
+export interface SteerObserver {
+  admit(item: { readonly kind: "steer"; readonly id: string; readonly text: string; readonly key: string; readonly run: DisplayedRun }): boolean;
+  state(id: string, state: CommandState): void;
+}
 
 /** The harness proved it did not enqueue the words: its expected-turn guard refused them, or it
  *  rejected them before its queue. Thrown by `steerTarget` for a run that is not open, too. */
@@ -61,10 +83,15 @@ export interface SteerDispatcher<H = unknown> {
    *  native success signal is emitted after the text is in that turn's queue; throw
    *  {@link SteerRefused} only for a native error emitted when it was not enqueued. Any other error,
    *  or no answer, leaves the outcome unknown. The lane holds its one-at-a-time slot until this
-   *  promise settles, so a call that never settles stops later steers on this runtime. */
-  steer(handle: H, words: { id: string; text: string }): Promise<void>;
+   *  promise settles, so a call that never settles stops later steers on this runtime. A connector
+   *  that holds the words in its own list resolves {@link SteerPending} instead, which frees the slot. */
+  steer(handle: H, words: { id: string; text: string }): Promise<void | SteerPending>;
   /** Why the connector serves no steer now, or undefined while it does. */
   unsupported?(): string | undefined;
+  /** Where its steers reach the turn, shown in presence when the connector can say. */
+  readonly reach?: "next-request" | "tool-boundary";
+  /** How its steers' words show in the harness's own record, shown in presence when it can say. */
+  readonly as?: "user" | "note";
 }
 
 /** The time the caller gave, as the receiver sees it. */
@@ -118,12 +145,18 @@ export interface SteerLaneOptions {
   readonly mintId?: () => string;
   /** Told about a late native answer and about harness errors. */
   readonly warn?: (message: string) => void;
+  /** The read-back store each steer is admitted to, for a serve that attaches with none of its own. */
+  readonly observer?: SteerObserver;
 }
 
 /** One serve's hold on the lane: its dispatcher, and whether it may still hand words over. */
 export interface SteerAttachment<H = unknown> {
   /** Whether this serve's connector serves `steer` now: the presence flag. */
   served(): boolean;
+  /** Where its steers reach the turn, while it serves steer and the connector says. */
+  reach(): "next-request" | "tool-boundary" | undefined;
+  /** How its steers' words show in the harness's own record, while it serves steer and the connector says. */
+  as(): "user" | "note" | undefined;
   /** Answer one delivery that reached this serve. `signal` is the serve's: once it aborts, nothing is
    *  handed over through this attachment. */
   steer(req: SteerRequest, budget: SteerBudget, signal?: AbortSignal): Promise<SteerAnswer>;
@@ -157,10 +190,23 @@ interface Refusal {
 
 interface Attached<H> {
   readonly dispatcher: SteerDispatcher<H> | undefined;
+  readonly observer: SteerObserver | undefined;
   open: boolean;
 }
 
+const isHeld = (r: unknown): r is SteerPending =>
+  typeof r === "object" && r !== null && typeof (r as { pending?: { then?: unknown } }).pending?.then === "function";
+
+/** What the read-back store shows a steer that settled: the harness accepted the words, did not take them,
+ *  or the connector cannot say. */
+function storeState(state: "delivered" | "refused" | "unknown"): CommandState {
+  if (state === "delivered") return { kind: "started" };
+  if (state === "refused") return { kind: "refused", code: "failed-precondition", message: "the harness did not take these words into the turn" };
+  return { kind: "unknown", code: "internal", message: "the words may or may not have reached the turn" };
+}
+
 const B32 = "abcdefghijklmnopqrstuvwxyz234567";
+const PENDING_MESSAGE = "the words are accepted and wait for their turn to take them; ask again with the same key to read whether it did";
 const runKey = (r: DisplayedRun): string => `${r.threadId}\u0000${r.runId}`;
 const sha = (text: string): string => createHash("sha256").update(text, "utf8").digest("hex");
 
@@ -199,18 +245,22 @@ export class SteerLane<H = unknown> {
   private readonly attachments = new Set<Attached<H>>();
   /** The steer whose words are with the harness: from the hand-over until its native answer. */
   private withHarness: Bound | undefined;
+  /** How many steers' words are pending in a connector's list. */
+  private waiting = 0;
 
   constructor(private readonly opts: SteerLaneOptions = {}) {
     this.now = opts.now ?? (() => performance.now());
     this.mintId = opts.mintId ?? mintSteerId;
   }
 
-  /** A serve attaches before it subscribes, with its own dispatcher. */
-  attach(dispatcher: SteerDispatcher<H> | undefined): SteerAttachment<H> {
-    const a: Attached<H> = { dispatcher, open: true };
+  /** A serve attaches before it subscribes, with its own dispatcher and the store it keeps. */
+  attach(dispatcher: SteerDispatcher<H> | undefined, observer?: SteerObserver): SteerAttachment<H> {
+    const a: Attached<H> = { dispatcher, observer: observer ?? this.opts.observer, open: true };
     this.attachments.add(a);
     return {
       served: () => a.open && servesSteer(dispatcher as SteerDispatcher<unknown> | undefined),
+      reach: () => (a.open && servesSteer(dispatcher as SteerDispatcher<unknown> | undefined) ? dispatcher?.reach : undefined),
+      as: () => (a.open && servesSteer(dispatcher as SteerDispatcher<unknown> | undefined) ? dispatcher?.as : undefined),
       steer: (req, budget, signal) => this.steer(a, req, budget, signal),
       detach: () => {
         a.open = false;
@@ -265,6 +315,7 @@ export class SteerLane<H = unknown> {
         case "delivered": answer = { ok: true, id: bound.id, delivered: "running-turn" }; break;
         case "refused": answer = refuse("failed-precondition", "the harness refused this steer; nothing was delivered", detail("refused", "failed-precondition")); break;
         case "unknown": answer = refuse("internal", "this steer's outcome is not known; it may have been delivered", detail("unknown")); break;
+        case "pending": answer = refuse("unavailable", PENDING_MESSAGE, detail("pending")); break;
         default: answer = refuse("unavailable", "this steer is still with the harness; ask again with the same key once it settles", detail("handed-over"));
       }
     }
@@ -308,12 +359,15 @@ export class SteerLane<H = unknown> {
     if (this.withHarness) return preRefuse("unavailable", "another steer is still with the harness; once it settles, send these words again under a new key");
     const remaining = budget.deadlineMs - (this.now() - budget.receivedAt);
     if (remaining < STEER_MIN_BUDGET_MS) return preRefuse("unavailable", "too little of the request's time is left to hand the steer over");
-    return this.handOver(req, deadlineAt, d, handle);
+    if (this.waiting >= STEER_PENDING_MAX) return preRefuse("resource-exhausted", `${STEER_PENDING_MAX} steers already wait for their turn to take them; try again once one settles`);
+    const id = this.mintId();
+    if (a.observer && !a.observer.admit({ kind: "steer", id, text: req.text, key: req.key, run: req.run }))
+      return preRefuse("resource-exhausted", "this agent's read-back store takes nothing more now; try again later");
+    return this.handOver(a, id, req, deadlineAt, d, handle);
   }
 
   /** Hand over, in the same step as `steerTarget`. */
-  private handOver(req: SteerRequest, deadlineAt: number, d: SteerDispatcher<H>, handle: H): Promise<SteerAnswer> {
-    const id = this.mintId();
+  private handOver(a: Attached<H>, id: string, req: SteerRequest, deadlineAt: number, d: SteerDispatcher<H>, handle: H): Promise<SteerAnswer> {
     let resolve!: (a: SteerAnswer) => void;
     const first = new Promise<SteerAnswer>((r) => (resolve = r));
     const bound: Bound = {
@@ -323,12 +377,14 @@ export class SteerLane<H = unknown> {
     this.keys.set(req.key, bound);
     this.withHarness = bound;
     const detail = (state: SteerState, code?: "failed-precondition"): SteerStateDetail => ({ kind: STEER_STATE_DETAIL, id, state, ...(code ? { code } : {}) });
+    const tell = (state: "delivered" | "refused" | "unknown"): void => a.observer?.state(id, storeState(state));
     let replied = false;
     const reply = (state: Exclude<SteerState, "handed-over">, answer: SteerAnswer): void => {
       if (replied) return;
       replied = true;
       bound.state = state;
       clearTimeout(timer);
+      if (state !== "pending") tell(state);
       resolve(answer);
     };
     // The harness's own answer ends the hand-over, whenever it comes. Before the bound it is the
@@ -345,14 +401,43 @@ export class SteerLane<H = unknown> {
     };
     const timer = setTimeout(() => reply("unknown", refuse("internal", "the harness did not answer in time; the steer may have been delivered", detail("unknown"), "unknown")), STEER_HANDOVER_MS);
     timer.unref?.();
-    let call: Promise<void>;
+    // The connector holds the words in its own list. The hand-over slot is free again, the key stays
+    // held until the words settle, and each settle moves the store's row, which is what a page watches.
+    const held = (settling: Promise<"appended" | "dropped">): void => {
+      if (this.withHarness === bound) this.withHarness = undefined;
+      if (replied) {
+        // The 10 s bound answered `unknown` before the connector said it held the words. The key keeps
+        // that first answer, but the store's row is the owner's record of what became of the words, so
+        // it follows what the connector learns next. A connector that cannot tell leaves it `unknown`.
+        bound.nativeAt = this.now();
+        this.opts.warn?.(`steer ${id}: the connector held the words after the lane replied ${bound.state}; the key keeps ${bound.state}`);
+        settling.then((outcome) => tell(outcome === "appended" ? "delivered" : "refused"), () => {});
+        return;
+      }
+      this.waiting++;
+      reply("pending", refuse("unavailable", PENDING_MESSAGE, detail("pending"), "unknown"));
+      const settled = (state: "delivered" | "refused" | "unknown"): void => {
+        this.waiting--;
+        bound.state = state;
+        bound.nativeAt = this.now();
+        tell(state);
+      };
+      settling.then(
+        (outcome) => settled(outcome === "appended" ? "delivered" : "refused"),
+        (e: unknown) => {
+          this.opts.warn?.(`steer ${id}: the connector could not say whether the harness took the words: ${String((e as Error)?.message ?? e)}`);
+          settled("unknown");
+        },
+      );
+    };
+    let call: Promise<void | SteerPending>;
     try {
       call = d.steer(handle, { id, text: req.text });
     } catch (e) {
       call = Promise.reject(e);
     }
     call.then(
-      () => native("delivered", { ok: true, id, delivered: "running-turn" }),
+      (result) => (isHeld(result) ? held(result.pending) : native("delivered", { ok: true, id, delivered: "running-turn" })),
       (e: unknown) => {
         if (e instanceof SteerRefused) native("refused", refuse("failed-precondition", "the harness refused this steer; nothing was delivered", detail("refused", "failed-precondition")));
         else {

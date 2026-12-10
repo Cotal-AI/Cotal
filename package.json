@@ -740,6 +740,8 @@
     "smoke:agent-endpoint-served": "tsx extensions/connector-core/smoke/agent-endpoint-served.smoke.ts",
     "smoke:first-command": "tsx extensions/connector-core/smoke/first-command.smoke.ts",
     "smoke:steer-lane": "tsx extensions/connector-core/smoke/steer-lane.smoke.ts",
+    "smoke:steer-pending": "tsx extensions/connector-core/smoke/steer-pending.smoke.ts",
+    "smoke:steer-sent": "tsx extensions/connector-core/smoke/steer-sent.smoke.ts",
     "smoke:option-lane": "tsx extensions/connector-core/smoke/option-lane.smoke.ts",
     "smoke:native-lane": "tsx extensions/connector-core/smoke/native-lane.smoke.ts",
     "smoke:native-controls:auth": "tsx extensions/connector-core/smoke/native-controls-auth.smoke.ts",

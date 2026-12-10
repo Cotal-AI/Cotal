@@ -81,6 +81,9 @@ accepts("a prompt submitted answer", { id: ID, op: "prompt", outcome: "submitted
 accepts("a prompt refused answer", { id: ID, op: "prompt", outcome: "refused", reason: "a Stop stands" });
 accepts("a steer queued answer", { id: ID, op: "steer", outcome: "queued" });
 accepts("a steer refused answer", { id: ID, op: "steer", outcome: "refused", reason: "no turn is running" });
+accepts("a settle appended answer", { id: ID, op: "settle", outcome: "appended" });
+accepts("a settle dropped answer", { id: ID, op: "settle", outcome: "dropped" });
+accepts("a settle answer for a steer the mod does not hold", { id: ID, op: "settle", outcome: "unknown" });
 accepts("a usage answer with tokens and dollars", { id: ID, op: "usage", window: 200000, tokens: 1234, usd: 0.5 });
 accepts("a usage answer with the window alone", { id: ID, op: "usage", window: 200000 });
 accepts("a model answer with an effort", { id: ID, op: "model", model: "opus", effort: "low" });
@@ -135,6 +138,9 @@ refuses("a prompt answer with a run outcome", { id: ID, op: "prompt", outcome: "
 refuses("a steer queued answer with a reason", { id: ID, op: "steer", outcome: "queued", reason: "extra" });
 refuses("a steer refused answer with no reason", { id: ID, op: "steer", outcome: "refused" });
 refuses("a steer answer with a prompt outcome", { id: ID, op: "steer", outcome: "submitted" });
+refuses("a settle answer with a steer outcome", { id: ID, op: "settle", outcome: "queued" });
+refuses("a settle answer with a reason", { id: ID, op: "settle", outcome: "dropped", reason: "extra" });
+refuses("a settle answer with no outcome", { id: ID, op: "settle" });
 refuses("a usage answer with no window", { id: ID, op: "usage", tokens: 1 });
 refuses("a usage answer whose tokens are not whole", { id: ID, op: "usage", window: 200000, tokens: 1.5 });
 refuses("a usage answer with negative dollars", { id: ID, op: "usage", window: 200000, usd: -1 });
@@ -149,6 +155,6 @@ refuses("a state answer whose turns are negative", { id: ID, op: "state", runnin
 refuses("a state answer whose session is not a session id", { id: ID, op: "state", running: false, turns: 0, session: "sdk-session" });
 refuses("a state answer with an unknown field", { id: ID, op: "state", running: false, turns: 0, session: SESSION, path: "/x" });
 
-check("ran 29 accepted and 57 refused frames", accepted === 29 && refused === 57, { accepted, refused });
+check("ran 32 accepted and 60 refused frames", accepted === 32 && refused === 60, { accepted, refused });
 console.log(`command-frames.smoke: ${accepted} accepted, ${refused} refused`);
 finish();
