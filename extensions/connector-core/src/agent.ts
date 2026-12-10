@@ -48,6 +48,8 @@ import { AgentMessaging } from "./agent-messaging.js";
 import { AgentTurns, type ActiveTurn, type SettledTurn } from "./agent-turns.js";
 import { AgentPresence } from "./agent-presence.js";
 import { AgentQuiesce } from "./agent-quiesce.js";
+import { AgentOwner } from "./agent-owner.js";
+import { receiveThrough } from "./agent-port.js";
 import {
   AUTOMATIC_QUEUE_STALL_MS,
   buildMeta,
@@ -148,6 +150,8 @@ export class MeshAgent extends EventEmitter {
     { fromId: string; contextId?: string; text?: string; pending?: boolean }
   >();
   private _stopping = false;
+  /** Holds the endpoint's delivered copies; the inbox settles them only through its port. */
+  private readonly owner: AgentOwner;
   /** Labelling from the first message, while the seat's launch asked for it and its connector can. */
   private readonly naming?: AutoNaming;
   private readonly quiesceGate: AgentQuiesce;
@@ -259,10 +263,8 @@ export class MeshAgent extends EventEmitter {
         if (this.pendingWake() > 0) this.requestWake();
       },
     });
-    this.ep.on("message", (m: CotalMessage, d: Delivery, meta?: MessageMeta) => {
-      if (this.quiesceGate.onMessage(m, d, meta)) return;
-      void this.ingestEndpointMessage(m, d, meta);
-    });
+    this.owner = new AgentOwner(this.ep, { log: (msg) => this.log(msg), bound: () => this._connected && this._transportConnected });
+    receiveThrough(this.owner.port(), { message: (m, d, meta) => this.receive(m, d, meta), settled: (ack, outcome) => this.inboxState.settled(ack, outcome) });
     this.ep.on("error", (e: Error) => this.handleEndpointError(e));
     // A warning is a condition the endpoint is already surviving. Log it through the same bounded
     // operator sink, but never turn it into connectionIssue: readiness is still true.
@@ -410,6 +412,11 @@ export class MeshAgent extends EventEmitter {
   /** Lift the sleep quiesce gate: replay held deliveries and resume presence writes. */
   async unquiesce(): Promise<void> {
     await this.quiesceGate.unquiesce();
+  }
+
+  private receive(m: CotalMessage, d: Delivery, meta?: MessageMeta): void {
+    if (this.quiesceGate.onMessage(m, d, meta)) return;
+    void this.ingestEndpointMessage(m, d, meta);
   }
 
   private async ingestEndpointMessage(m: CotalMessage, d: Delivery, meta?: MessageMeta): Promise<void> {
@@ -664,6 +671,7 @@ export class MeshAgent extends EventEmitter {
     this._stopping = true;
     this.emit("stopping");
     this.inboxState.stop();
+    this.owner.stop();
     this.quiesceGate.stop();
     this.managerCalls.clear();
     if (this.turnRetryTimer !== undefined) {

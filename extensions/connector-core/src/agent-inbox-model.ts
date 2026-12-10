@@ -3,6 +3,7 @@
 import { createHash } from "node:crypto";
 import { ANYCAST_NOTICE_KEY, MENTION_NOTICE_KEY, type CotalEndpoint, type CotalMessage, type Delivery } from "@cotal-ai/core";
 import type { AgentConfig } from "./config.js";
+import type { ReceiptResult } from "./agent-port.js";
 
 /** A short reconnect or modest sender-clock skew must not turn a current request into history. */
 export const CHANNEL_CATCHUP_AGE_MS = 5 * 60_000;
@@ -87,8 +88,9 @@ export interface InboxSnapshot {
 /** An inbox entry: the normalized message plus its JetStream ack handle. */
 export interface Pending {
   item: InboxItem;
-  /** Ack the backing stream message — called only once the item is actually surfaced. */
-  ack: () => void;
+  /** Ack the backing stream message — called only once the item is actually surfaced. A receipt
+   *  that waits for a reconnect's bind answers `waiting`. */
+  ack: () => ReceiptResult | void;
   /** The current copy's redelivery state, and the time until which this reader can vouch it still
    *  holds that copy. Both absent on a live copy. */
   redelivery?: Delivery["redelivery"];
@@ -226,12 +228,6 @@ export function deliveryNoticeOf(m: CotalMessage): DeliveryNotice | undefined {
  *  bytes, read through the same authentication, so their content is all that links them. */
 export function idlessDigest(m: CotalMessage): string {
   return createHash("sha256").update(JSON.stringify(m)).digest("base64url");
-}
-
-/** Whether this reader can still vouch that it holds the entry's current durable copy: its ack wait,
- *  as last restarted here, has not run out. A live copy is never held. */
-export function holdsCopy(p: Pending): boolean {
-  return p.ownedUntil !== undefined && Date.now() < p.ownedUntil;
 }
 
 /** Record that this session handed the item's current copy to its host: a take for showing, or a
