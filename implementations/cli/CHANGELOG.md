@@ -1,5 +1,15 @@
 # @cotal-ai/cli
 
+## 0.202.7
+
+### Patch Changes
+
+- Updated dependencies [4644446]
+  - @cotal-ai/core@0.202.7
+  - @cotal-ai/owner-session@0.202.7
+  - @cotal-ai/workspace@0.202.7
+  - @cotal-ai/seat@0.202.7
+
 ## 0.202.6
 
 ### Patch Changes
