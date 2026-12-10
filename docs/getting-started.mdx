@@ -7,8 +7,13 @@ audience: "beginners"
 
 import { Card, Cards } from 'fumadocs-ui/components/card';
 import { Step, Steps } from 'fumadocs-ui/components/steps';
+import { AgentPrompt } from '@/components/agent-setup';
 
 Connect the computer where you want your first agent to work, then send it a task from Cotal Cloud. Sign-up is open and there is a free plan. To connect a server without the Desktop app, use the [Headless CLI](headless-cli.mdx). To run Cotal on your own machine with no account, see [Run your own mesh](self-hosted-mesh.mdx).
+
+To have a coding agent set this up with you, copy this prompt into its session:
+
+<AgentPrompt />
 
 <Steps>
 <Step>
