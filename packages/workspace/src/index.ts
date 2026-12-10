@@ -126,6 +126,7 @@ export * from "./holder-liveness.js";
 export * from "./daemon-endpoint-registration.js";
 export * from "./daemon-endpoint-material.js";
 export * from "./daemon-endpoint-bootstrap.js";
+export { DAEMON_REGISTRATION_EXECUTOR_TTL_SEC, HealNotYetEligible, LEGACY_FREEZE_REFUSAL, PostReopenFailure, ReadyWriteFailed } from "./daemon-endpoint-heal.js";
 export * from "./system-signing-seed.js";
 export * from "./broker-revocation.js";
 export * from "./claims-applied.js";

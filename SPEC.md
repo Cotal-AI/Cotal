@@ -2164,7 +2164,40 @@ verified that the gate's freeze-holder principal is gone, via the same liveness 
 barrier's eviction trusts (`principalLiveness`, §13.9). A holder that is alive, or whose
 liveness cannot be proven, MUST refuse; a timeout or an incomplete sweep is unknowability and
 MUST NOT be read as death. The affirmative check is a PRECONDITION ON TOP OF the barrier's own
-verified eviction, never a replacement for it. A `retired` gate RETAINS the
+verified eviction, never a replacement for it.
+**An attributed daemon-endpoint registration is repaired on its executor's absence.** The
+freeze-holder of an endpoint served by the delivery daemon is the serving instance, which stays
+connected while the daemon runs, so the freeze-holder precondition cannot pass while it serves. A
+registration of such an endpoint MAY record its own executor credential on the freeze, as
+`op.executor: { principal, key, exp }` (the principal `local.epexec_<opId>`, the credential's user
+key, and its expiry), together with `op.intent: { specDigest }`, the digest of the spec it intends
+to write, and then signs its spec write with `Cotal-Registration-Op: <opId>:<freezeToken>`. For a
+freeze that records an executor, the precondition is instead all of the following, read from one
+complete, single-server-proven sweep before any repair mutation: the broker's own clock from that
+sweep is past `exp` plus 60 seconds; no connection is attributed to the executor's principal; no
+connection authenticates with the executor's key, under any principal or none; every connection in
+the sweep carries a readable user key; and every live connection of the freeze-holder is on a key the
+repair revokes at the broker and that the push does not prune as spent. A live freeze-holder requires
+a composed broker step. The repair then claims the gate with a CAS that records its own executor as
+`op.repairClaim: { repairId, freezeToken, executor }`. Another repair's claim is replaced only on the
+same proof for that claim's executor. The repair's own broker step and verified eviction still run
+before it decides. It completes the operation only on a spec entry past the gate's
+`registrationRevision` that carries that operation's own header and intended digest, and refuses on
+any other advanced spec. A freeze without a recorded executor keeps the freeze-holder precondition.
+**The abort coordinate of an attributed repair is an exception to the unchanged-coordinate abort.**
+When the operation did not commit, an attributed repair fences the spec before it reopens: it
+re-writes the spec's own value pinned to the revision it read, or writes a delete marker pinned to
+revision 0 when there is no spec, each carrying `Cotal-Repair-Fence: <opId>:<freezeToken>`. A spec
+entry carrying that header is never read as the operation's commit. The repair then reopens at
+`generation + 1`, with `processEpoch` unchanged and `registrationRevision` set to the fenced revision
+(unchanged for a delete marker). The registered surface is the one before the freeze, at a later
+revision of the same value.
+**Signer holders and executor-grant holders are not fenced.** These checks hold against every party
+that does not hold the space's account signer or an endpoint executor grant. A party that holds
+either is the issuing authority: it can mint an executor credential under any actor, write the
+gate, spec, cursor or ledger rows, and push an account claim directly, so no check on those records
+excludes it.
+A `retired` gate RETAINS the
 terminalizing operation's intent as audit, and an idempotent terminal retry succeeds only
 for that SAME operation. **Successor coordinates are per-kind and derivable, never loose
 prose**: an `activation` or `retirement` intent carries NO `successor` (an activation's

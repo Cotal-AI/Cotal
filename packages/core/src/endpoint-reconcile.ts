@@ -34,43 +34,11 @@ import { brokerRevocationPlan, completeFrozenRegistrationFromSpec, evictSupersed
 import { EVICT_PRINCIPALS_MAX } from "./evict.js";
 import { holderRepairPlanOf, HolderRepairRefused, repairByHolders, requireApplied, type BrokerStepAnswer, type HolderRepairPlan } from "./endpoint-repair-holders.js";
 import type { KV } from "@nats-io/kv";
+import { claimAttributedFreeze, type AttributedRepair } from "./endpoint-repair-proof.js";
+import { settleAttributedRepair } from "./endpoint-repair-fence.js";
 
-/** Which guard refused. The command prints this verbatim, and the smoke asserts on it, so a refusal
- *  can never be confused with a different refusal — the failure mode where an operator reads
- *  "refused" and force-retries the wrong thing. */
-export type GateReconcileCondition =
-  /** No gate row at the coordinate — nothing to reconcile (a typo'd endpoint/instanceId). */
-  | "no-gate"
-  /** The gate is `open` or `retired`: this repairs a frozen gate only. */
-  | "not-frozen"
-  /** Frozen under a takeover/activation/retirement op — this completes a REGISTRATION's obligation. */
-  | "wrong-op-kind"
-  /** The freeze-holder still holds a live connection. The freeze is protecting a live op. */
-  | "holder-alive"
-  /** The sweep under-reported (no responder, truncation, unproven single-server mode). May be live. */
-  | "holder-unknown"
-  /** The oracle could not be consulted at all, or answered unusably (unreachable, unprovisioned,
-   *  garbled, or a reply that did not echo the principal asked about). */
-  | "liveness-unestablishable"
-  /** A holder's eviction was not VERIFIED gone — the barrier's own fail-closed step. */
-  | "eviction-unverified"
-  /** The broker revocation step refused (unproven topology, stripped signer, no system seed, an unconfirmed
-   *  push, an unbound pre-upgrade row): the superseded keys are not refused at the broker, so the gate stays
-   *  frozen. The ledger revocations stand. */
-  | "broker-revocation-refused"
-  /** The token-pinned reopen lost its CAS: a newer barrier moved the gate. Re-observe. */
-  | "raced";
-
-/** A refusal, carrying the condition as DATA rather than only as prose. */
-export class GateReconcileRefused extends Error {
-  constructor(
-    readonly condition: GateReconcileCondition,
-    message: string,
-  ) {
-    super(message);
-    this.name = "GateReconcileRefused";
-  }
-}
+export { GateReconcileRefused, type GateReconcileCondition } from "./endpoint-reconcile-refused.js";
+import { GateReconcileRefused } from "./endpoint-reconcile-refused.js";
 
 /** The freeze-holder liveness verdict as the reconciler consumes it. `unestablishable` is kept
  *  DISTINCT from `unknown`: both refuse, but they tell the operator to fix different things (start
@@ -80,6 +48,10 @@ export type HolderLiveness =
   | { state: "gone"; detail: string }
   | { state: "unknown"; detail: string }
   | { state: "unestablishable"; detail: string };
+
+/** The holder verdict an attributed repair records: the serving daemon is live by construction, and the
+ *  repair proceeds on its executor's proof and the holder check instead (SPEC 13.1). */
+const ATTRIBUTED_HOLDER: HolderLiveness = { state: "live", detail: "the serving instance; the repair proceeds on its registration executor's proof and the holder check (SPEC 13.1)" };
 
 /** What the reconciliation found and did — returned on success, and logged either way. */
 export interface GateReconcileReport {
@@ -150,7 +122,7 @@ async function evictKeyed(
       cursorRevision = await save(cursor, cursorRevision);
     });
   } catch (e) {
-    throw new GateReconcileRefused("eviction-unverified", `eviction of the superseded keys was NOT verified gone — the gate stays frozen (fail-closed, SPEC 13.1). Durable progress: ${(cursor.verifiedKeys ?? []).length} of ${revokedKeys.length} key(s) verified. Cause: ${(e as Error)?.message ?? String(e)}`);
+    throw Object.assign(new GateReconcileRefused("eviction-unverified", `eviction of the superseded keys was NOT verified gone — the gate stays frozen (fail-closed, SPEC 13.1). Durable progress: ${(cursor.verifiedKeys ?? []).length} of ${revokedKeys.length} key(s) verified. Cause: ${(e as Error)?.message ?? String(e)}`), { cause: e });
   }
   const keyless = boundHolders.filter((h) => !revokedKeys.some((k) => plan.holderOf.get(k) === h));
   if (keyless.some((h) => !cursor.verified.includes(h))) {
@@ -295,65 +267,13 @@ async function evictFamilyByHolders(
   }
 }
 
-/**
- * Reconcile ONE frozen gate. Every seam the guard depends on is injected, so the command wires the
- * real ones and the smoke drives the real barrier against an ephemeral broker.
- *
- * `probeHolder` is the AFFIRMATIVE check. It must return `gone` only on a proven-absent verdict;
- * everything else — including any form of "we did not hear back" — must be `unknown` or
- * `unestablishable`. It is a parameter and not an inlined call so that this ordering (probe, then
- * refuse, THEN mutate) is structural: the barrier is not even constructed until the probe passed.
- */
-export async function reconcileEndpointGate(opts: {
-  kv: KV;
-  space: string;
-  endpoint: string;
-  instanceId: string;
-  probeHolder: (principal: string) => Promise<HolderLiveness>;
-  /** Additional registration authority when the executor differs from the serve holder.
-   * The host derives that authority from the observed holder, never the recovery requester.
-   * Every verdict other than affirmative gone refuses before any repair mutation. */
-  probeRegistrationExecutor?: (holderPrincipal: string) => Promise<HolderLiveness>;
-  /** Verify-evict a SET of holders in one shared sweep, answering `verifiedGone` per holder in
-   *  input order. Throwing means nothing in the set is verified. */
-  evictHolders: (holderPrincipals: readonly string[], userKeys?: readonly string[]) => Promise<boolean[]>;
-  /** The same broker revocation a registration barrier runs (SPEC 13.1): when given, the family's keys are
-   *  revoked at the broker after the ledger revoke and before any eviction, and eviction is by key. A normal
-   *  return is applied; `{ skipped }` is accepted only with the holder-only cursor. */
-  revokeAtBroker?: (keys: readonly { key: string; at: number; raise?: true }[]) => Promise<BrokerStepAnswer>;
-  /** The composition's own plan, read before the ledger revoke; requires `cursorMode: "holders"`. */
-  brokerPlan?: (family: readonly EpServeLedgerRow[]) => Promise<HolderRepairPlan>;
-  /** `"holders"`: the cursor carries no key fields and no verdict is resumed ({@link repairByHolders}). */
-  cursorMode?: "holders";
-  /** A pre-upgrade row's key, from evidence bound to that row; used only with {@link revokeAtBroker}. */
-  recoverLegacyKey?: (row: EpServeLedgerRow) => Promise<RecoveredLegacyKey | undefined> | RecoveredLegacyKey | undefined;
-  log: (line: string) => void;
-  /** Records store: same-op Phase-3 completion reads the spec key. Required so a missing store cannot silently abort-reopen a committed write. */
-  recordsKv: KV;
-}): Promise<GateReconcileReport> {
-  const { kv, space, endpoint, instanceId, log, recordsKv } = opts;
-
-  // ---- 1. Observe the gate RAW: the freeze token IS the row revision, and the dead op's opId is
-  // on the row. Both are needed to complete that op's obligation rather than start a new one.
-  const key = epgateKey(endpoint, instanceId);
-  const entry = await kv.get(key);
-  if (!entry || entry.operation !== "PUT")
-    throw new GateReconcileRefused("no-gate", `no endpoint gate at ${key} — nothing to reconcile (check the endpoint and instanceId)`);
-  const row: EndpointGateRow = parseEndpointGate(entry.value, key);
-  const freezeToken = entry.revision;
-
-  log(`gate ${key}: state=${row.state} generation=${row.generation} processEpoch=${row.processEpoch} registrationRevision=${row.registrationRevision} nameAuthorityRevision=${row.nameAuthorityRevision} op=${JSON.stringify(row.op ?? null)} holder=${row.principal} revision=${freezeToken}`);
-
-  if (row.state !== "frozen")
-    throw new GateReconcileRefused("not-frozen", `the gate at ${key} is "${row.state}", not "frozen" — this reconciles a frozen gate only, and an open gate needs no repair`);
-  if (row.op.kind !== "registration")
-    throw new GateReconcileRefused("wrong-op-kind", `the gate at ${key} is frozen under a "${row.op.kind}" op, not a registration — this completes a crashed REGISTRATION's §13.1 obligation only; refusing to reinterpret another op's intent`);
-  const opId = row.op.opId;
-  const barrier = endpointRegistrationBarrier(kv, space, { endpoint, instanceId, opId });
-  if (row.serviceAuthority) await barrier.enumerate();
-
-
-  // ---- 2. THE GUARD. Affirmative liveness, before anything is mutated.
+/** The freeze-holder-gone guard of an unattributed freeze (SPEC 13.1): the holder, and a distinct
+ *  registration executor when the caller names one, must be affirmatively gone. */
+async function guardHolderGone(
+  opts: { probeHolder: (principal: string) => Promise<HolderLiveness>; probeRegistrationExecutor?: (holderPrincipal: string) => Promise<HolderLiveness> },
+  row: EndpointGateRow,
+  log: (line: string) => void,
+): Promise<HolderLiveness> {
   const liveness = await opts.probeHolder(row.principal);
   if (!liveness || typeof liveness !== "object")
     throw new GateReconcileRefused("liveness-unestablishable", `the freeze-holder "${row.principal}" returned malformed liveness evidence`);
@@ -389,6 +309,81 @@ export async function reconcileEndpointGate(opts: {
         `the registration executor for "${row.principal}" is ${executor.state.toUpperCase()} (${executor.detail}); refusing to reconcile a registration whose executor is not proven gone`);
     }
   }
+  return liveness;
+}
+
+/**
+ * Reconcile ONE frozen gate. Every seam the guard depends on is injected, so the command wires the
+ * real ones and the smoke drives the real barrier against an ephemeral broker.
+ *
+ * `probeHolder` is the AFFIRMATIVE check. It must return `gone` only on a proven-absent verdict;
+ * everything else — including any form of "we did not hear back" — must be `unknown` or
+ * `unestablishable`. It is a parameter and not an inlined call so that this ordering (probe, then
+ * refuse, THEN mutate) is structural: the barrier is not even constructed until the probe passed.
+ */
+export async function reconcileEndpointGate(opts: {
+  kv: KV;
+  space: string;
+  endpoint: string;
+  instanceId: string;
+  probeHolder: (principal: string) => Promise<HolderLiveness>;
+  /** Additional registration authority when the executor differs from the serve holder.
+   * The host derives that authority from the observed holder, never the recovery requester.
+   * Every verdict other than affirmative gone refuses before any repair mutation. */
+  probeRegistrationExecutor?: (holderPrincipal: string) => Promise<HolderLiveness>;
+  /** Verify-evict a SET of holders in one shared sweep, answering `verifiedGone` per holder in
+   *  input order. Throwing means nothing in the set is verified. */
+  evictHolders: (holderPrincipals: readonly string[], userKeys?: readonly string[]) => Promise<boolean[]>;
+  /** The same broker revocation a registration barrier runs (SPEC 13.1): when given, the family's keys are
+   *  revoked at the broker after the ledger revoke and before any eviction, and eviction is by key. A normal
+   *  return is applied; `{ skipped }` is accepted only with the holder-only cursor. */
+  revokeAtBroker?: (keys: readonly { key: string; at: number; raise?: true }[]) => Promise<BrokerStepAnswer>;
+  /** The composition's own plan, read before the ledger revoke; requires `cursorMode: "holders"`. */
+  brokerPlan?: (family: readonly EpServeLedgerRow[]) => Promise<HolderRepairPlan>;
+  /** `"holders"`: the cursor carries no key fields and no verdict is resumed ({@link repairByHolders}). */
+  cursorMode?: "holders";
+  /** A pre-upgrade row's key, from evidence bound to that row; used only with {@link revokeAtBroker}. */
+  recoverLegacyKey?: (row: EpServeLedgerRow) => Promise<RecoveredLegacyKey | undefined> | RecoveredLegacyKey | undefined;
+  log: (line: string) => void;
+  /** Records store: same-op Phase-3 completion reads the spec key. Required so a missing store cannot silently abort-reopen a committed write. */
+  recordsKv: KV;
+  /** The freeze the caller observed: a gate under another op or another freeze refuses `raced` first. */
+  expectedFreeze?: { opId: string; opToken: number };
+  /** A daemon-endpoint repair's own proof and claim (SPEC 13.1). An attributed freeze is repaired only
+   *  with it, and it repairs only an attributed freeze ({@link claimAttributedFreeze}). */
+  attributedRepair?: AttributedRepair;
+}): Promise<GateReconcileReport> {
+  const { kv, space, endpoint, instanceId, log, recordsKv } = opts;
+
+  // ---- 1. Observe the gate RAW: the freeze token IS the row revision, and the dead op's opId is
+  // on the row. Both are needed to complete that op's obligation rather than start a new one.
+  const key = epgateKey(endpoint, instanceId);
+  const entry = await kv.get(key);
+  if (!entry || entry.operation !== "PUT")
+    throw new GateReconcileRefused("no-gate", `no endpoint gate at ${key} — nothing to reconcile (check the endpoint and instanceId)`);
+  const row: EndpointGateRow = parseEndpointGate(entry.value, key);
+  const freezeToken = row.op?.repairClaim?.freezeToken ?? entry.revision;
+
+  log(`gate ${key}: state=${row.state} generation=${row.generation} processEpoch=${row.processEpoch} registrationRevision=${row.registrationRevision} nameAuthorityRevision=${row.nameAuthorityRevision} op=${JSON.stringify(row.op ?? null)} holder=${row.principal} revision=${freezeToken}`);
+
+  if (row.state !== "frozen")
+    throw new GateReconcileRefused("not-frozen", `the gate at ${key} is "${row.state}", not "frozen" — this reconciles a frozen gate only, and an open gate needs no repair`);
+  if (row.op.kind !== "registration")
+    throw new GateReconcileRefused("wrong-op-kind", `the gate at ${key} is frozen under a "${row.op.kind}" op, not a registration — this completes a crashed REGISTRATION's §13.1 obligation only; refusing to reinterpret another op's intent`);
+  const opId = row.op.opId;
+  if (opts.expectedFreeze && (opts.expectedFreeze.opId !== opId || opts.expectedFreeze.opToken !== freezeToken))
+    throw new GateReconcileRefused("raced", `the gate at ${key} is frozen under op ${opId} at ${freezeToken}, not the freeze this repair observed; nothing was written`, undefined, true);
+  const barrier = endpointRegistrationBarrier(kv, space, { endpoint, instanceId, opId });
+  if (row.serviceAuthority) await barrier.enumerate();
+
+  // An attributed freeze proves its executor finished and is claimed instead (SPEC 13.1).
+  const attributed = row.op.executor || opts.attributedRepair
+    ? await claimAttributedFreeze(kv, { endpoint, instanceId, row, revision: entry.revision, repair: opts.attributedRepair,
+      enumerate: () => barrier.enumerate(), composed: opts.revokeAtBroker !== undefined, ...(opts.recoverLegacyKey ? { recoverLegacyKey: opts.recoverLegacyKey } : {}), log })
+    : undefined;
+
+  // ---- 2. THE GUARD. Affirmative liveness, before anything is mutated.
+  const liveness = attributed ? ATTRIBUTED_HOLDER : await guardHolderGone(opts, row, log);
 
   // ---- 3. Only now: the shipped composition, in the §13.1 order, over the DEAD op's own id.
   // The repair evicts the family in bounded sets below, so the barrier is built without an evictor
@@ -430,17 +425,22 @@ export async function reconcileEndpointGate(opts: {
   const reopenedAtGeneration = row.generation + 1;
   let processEpochAfter = row.processEpoch;
   let registrationRevisionAfter = row.registrationRevision;
-  const finished = await completeFrozenRegistrationFromSpec(recordsKv, {
-    endpoint, instanceId, barrier, freezeToken,
-    gate: {
-      generation: row.generation, processEpoch: row.processEpoch,
-      registrationRevision: row.registrationRevision, nameAuthorityRevision: row.nameAuthorityRevision,
-    },
-  });
+  const finished = attributed
+    ? await settleAttributedRepair(recordsKv, barrier, { endpoint, instanceId, row, gateToken: attributed.gateToken, stream: opts.attributedRepair!.stream,
+      op: { opId, opToken: attributed.opToken, specDigest: row.op.intent!.specDigest } })
+    : await completeFrozenRegistrationFromSpec(recordsKv, {
+      endpoint, instanceId, barrier, freezeToken,
+      gate: {
+        generation: row.generation, processEpoch: row.processEpoch,
+        registrationRevision: row.registrationRevision, nameAuthorityRevision: row.nameAuthorityRevision,
+      },
+    });
   if (finished.completed) {
     processEpochAfter = finished.processEpoch;
     registrationRevisionAfter = finished.registrationRevision;
-    log(`same-op spec recovery: committed registrationRevision=${registrationRevisionAfter} processEpoch=${processEpochAfter}`);
+    log(`same-op spec recovery: ${"aborted" in finished ? "fenced and aborted" : "committed"} registrationRevision=${registrationRevisionAfter} processEpoch=${processEpochAfter}`);
+  } else if (finished.fenced) {
+    throw new GateReconcileRefused("spec-advanced", `the spec of ${key} carries a repair fence or a write this registration did not make (${finished.fenced.outcome}); the gate stays frozen`);
   } else {
     const reopened = !finished.raced && await barrier.reopen(freezeToken, {
       generation: reopenedAtGeneration,

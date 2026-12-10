@@ -20,14 +20,19 @@
  */
 import {
   ARTIFACTS_ENDPOINT, artifactsClusterArtifacts, artifactsContractArtifactValues,
-  mintCreds, mintLifecycleUid, newIdentity, type ControlReply, type Profile, type SecretStore, type SpaceAuth,
+  GateReconcileRefused, mintCreds, mintLifecycleUid, newIdentity, type ControlReply, type Profile, type SecretStore, type SpaceAuth,
 } from "@cotal-ai/core";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   ARTIFACT_DATA_CREDS_KIND, ARTIFACT_SWEEPER_CREDS_KIND,
   daemonEndpointKey, DAEMON_ENDPOINT_SERVE_CREDS_KIND, loadOrCreateDaemonEndpointInstanceId,
-  loadOrCreateDaemonEndpointServeIdentity,
+  loadOrCreateDaemonEndpointServeIdentity, readDaemonEndpointInstanceId,
 } from "./daemon-endpoint-material.js";
-import { registerDaemonEndpoint, remintDaemonEndpointServe, writeDaemonEndpointReady, type DaemonEndpointContract } from "./daemon-endpoint-registration.js";
+import {
+  healDaemonEndpointGate, healDaemonEndpointServe, observeDaemonEndpointGate, registerDaemonEndpoint, remintDaemonEndpointServe, writeDaemonEndpointReady,
+  type DaemonEndpointContract, type DaemonEndpointTarget,
+} from "./daemon-endpoint-registration.js";
+import { eligibleAtMs, HealNotYetEligible, LEGACY_FREEZE_REFUSAL, PostReopenFailure, ReadyWriteFailed } from "./daemon-endpoint-heal.js";
 import { DELIVERY_ADMIN_BOOT_WAIT_MS, isUnansweredDeliveryAdmin, untilDeliveryAdminAnswers, withScopedEndpoint } from "./endpoint-evict.js";
 
 /** A store credential a served endpoint needs beside its serve credential: the profile it is minted
@@ -101,11 +106,17 @@ async function deliveryAdmin(
 /** Register a delivery-served endpoint, hand its credentials to the daemon, and write `ready` on the
  *  daemon's proof. Returns the epoch it bound at. */
 export async function bootstrapDaemonEndpoint(
-  target: { auth: SpaceAuth; servers: string; space: string; tls?: boolean; store: SecretStore; log: (line: string) => void },
+  target: HandOverTarget,
   endpoint: DaemonEndpointBootstrap,
 ): Promise<{ epoch: number; instanceId: string }> {
   return handOver(target, endpoint, "register");
 }
+
+type HandOverTarget = {
+  auth: SpaceAuth; servers: string; space: string; tls?: boolean; store: SecretStore; log: (line: string) => void;
+  /** Test seams, never set by a CLI or daemon option: the executors' and the serve credential's lifetimes. */
+  registrationExecutorTtlSec?: number; serveCredentialTtlSec?: number;
+};
 
 /** Renew a delivery-served endpoint's three credentials (the manager's renewal pass): re-mint the serve
  *  credential for the same registration at the current epoch behind the fence, re-mint the store
@@ -113,30 +124,124 @@ export async function bootstrapDaemonEndpoint(
  *  checks, and keeps the last-good connection serving on any refusal; `ready` is rewritten only when
  *  it reports this exact credential bound. Throws on any refusal, so the caller records it loudly. */
 export async function renewDaemonEndpoint(
-  target: { auth: SpaceAuth; servers: string; space: string; tls?: boolean; store: SecretStore; log: (line: string) => void },
+  target: HandOverTarget,
   endpoint: DaemonEndpointBootstrap,
 ): Promise<{ epoch: number; instanceId: string }> {
-  return handOver(target, endpoint, "remint");
+  return handOver(target, endpoint, "renew");
 }
 
 async function handOver(
-  target: { auth: SpaceAuth; servers: string; space: string; tls?: boolean; store: SecretStore; log: (line: string) => void },
+  target: HandOverTarget,
   endpoint: DaemonEndpointBootstrap,
-  mode: "register" | "remint",
+  mode: "register" | "renew",
 ): Promise<{ epoch: number; instanceId: string }> {
-  const { store, space, log } = target;
+  const { store, space } = target;
   const name = endpoint.endpoint;
   const instanceId = await loadOrCreateDaemonEndpointInstanceId(store, space, name);
   const serveIdentity = await loadOrCreateDaemonEndpointServeIdentity(store, space, name);
-  const reg = { auth: target.auth, servers: target.servers, space, tls: target.tls, instanceId, serveIdentity, log, store };
-  const minted = mode === "register" ? await registerDaemonEndpoint(reg, endpoint) : await remintDaemonEndpointServe(reg, endpoint);
-  for (const cred of endpoint.storeCreds)
-    await store.put(daemonEndpointKey(space, name, cred.kind), await mintCreds(target.auth, newIdentity(), cred.profile));
-  await store.put(daemonEndpointKey(space, name, DAEMON_ENDPOINT_SERVE_CREDS_KIND), minted.creds);
+  const reg: DaemonEndpointTarget = { auth: target.auth, servers: target.servers, space, tls: target.tls, instanceId, serveIdentity, log: target.log, store,
+    ...(target.registrationExecutorTtlSec !== undefined ? { registrationExecutorTtlSec: target.registrationExecutorTtlSec } : {}),
+    ...(target.serveCredentialTtlSec !== undefined ? { serveCredentialTtlSec: target.serveCredentialTtlSec } : {}) };
+  if (mode === "register") {
+    await healBeforeRegistering(reg, name);
+    return adoptMinted(target, endpoint, reg, await registerDaemonEndpoint(reg, endpoint), "registered");
+  }
+  const { minted, healed } = await renewOrHeal(reg, endpoint);
+  try {
+    return await adoptMinted(target, endpoint, reg, minted, healed ? "healed" : "renewed");
+  } catch (e) {
+    if (e instanceof ReadyWriteFailed) throw e;
+    throw new PostReopenFailure(name, healed, minted.grant.epoch, (e as { step?: string }).step ?? "the daemon's adoption", e);
+  }
+}
+
+/** The renewal owner's gate poll: one read of a served endpoint's gate in a short read-only executor
+ *  session. `undefined` when this space has no instance of the endpoint. */
+export async function readDaemonEndpointGate(
+  target: HandOverTarget,
+  name: string,
+): Promise<Awaited<ReturnType<typeof observeDaemonEndpointGate>> | undefined> {
+  const instanceId = await readDaemonEndpointInstanceId(target.store, target.space, name);
+  if (instanceId === undefined) return undefined;
+  // Loading the serve identity creates it on first use; the poll keeps that effect though the gate read needs no identity.
+  await loadOrCreateDaemonEndpointServeIdentity(target.store, target.space, name);
+  return observeDaemonEndpointGate({ auth: target.auth, servers: target.servers, space: target.space, tls: target.tls, instanceId, log: target.log, store: target.store }, name);
+}
+
+/** A renewal reads the gate first (SPEC 13.1): open re-mints, an attributed freeze heals and re-mints in
+ *  one repair session, and a legacy freeze or any other state refuses. */
+async function renewOrHeal(reg: DaemonEndpointTarget, endpoint: DaemonEndpointBootstrap): Promise<{ minted: Awaited<ReturnType<typeof remintDaemonEndpointServe>>; healed: boolean }> {
+  const name = endpoint.endpoint;
+  const gate = await observeDaemonEndpointGate(reg, name);
+  if (gate.state === "open") return { minted: await remintDaemonEndpointServe(reg, endpoint), healed: false };
+  if (gate.state === "other") throw new Error(`${name}/${reg.instanceId}: the issuance gate is ${gate.detail}, so nothing is re-minted; a restart re-registers`);
+  if (!gate.freeze.executor) throw new Error(`${name}/${reg.instanceId}: ${LEGACY_FREEZE_REFUSAL}; nothing is re-minted`);
+  try {
+    return { minted: await healDaemonEndpointServe(reg, endpoint, gate.freeze), healed: true };
+  } catch (e) {
+    if (e instanceof GateReconcileRefused && e.condition === "not-yet-eligible" && e.eligibleAt !== undefined)
+      throw new HealNotYetEligible(e.eligibleAt, `${name}/${reg.instanceId}: ${e.message}`);
+    throw e;
+  }
+}
+
+/** A bootstrap that finds an attributed freeze waits for its eligibility with no executor open, heals
+ *  it in its own repair session, and only then registers in a fresh one (SPEC 13.1). A legacy freeze is
+ *  left to the registration's freeze-holder-gone repair, as before. */
+async function healBeforeRegistering(reg: DaemonEndpointTarget, name: string): Promise<void> {
+  for (;;) {
+    const gate = await observeDaemonEndpointGate(reg, name);
+    if (gate.state !== "frozen" || !gate.freeze.executor) return;
+    const wait = eligibleAtMs(gate.freeze.executor) - Date.now();
+    if (wait > 0) {
+      reg.log(`• ${name}: the issuance gate is frozen by an earlier registration; waiting until ${new Date(Date.now() + wait).toISOString()} for its executor's bound, then healing it`);
+      await delay(wait);
+      continue;
+    }
+    try {
+      await healDaemonEndpointGate(reg, name, gate.freeze);
+      return;
+    } catch (e) {
+      // The broker's clock can trail the local one; its eligibility time is the one that counts.
+      if (!(e instanceof GateReconcileRefused && e.condition === "not-yet-eligible" && e.eligibleAt !== undefined)) throw e;
+      reg.log(`• ${name}: ${e.message}; waiting`);
+      await delay(Math.max(1000, e.eligibleAt - Date.now()));
+    }
+  }
+}
+
+/** Write the store credentials and the serve credential, have the daemon adopt them, and write `ready`
+ *  on its proof. A failure names the step that failed. */
+async function adoptMinted(
+  target: HandOverTarget, endpoint: DaemonEndpointBootstrap, reg: DaemonEndpointTarget,
+  minted: Awaited<ReturnType<typeof remintDaemonEndpointServe>>, verb: "registered" | "renewed" | "healed",
+): Promise<{ epoch: number; instanceId: string }> {
+  const { store, space, log } = target;
+  const name = endpoint.endpoint;
+  const step = async <T>(label: string, fn: () => Promise<T>): Promise<T> => {
+    try { return await fn(); } catch (e) { throw Object.assign(e instanceof Error ? e : new Error(String(e)), { step: label }); }
+  };
+  await step("the store credentials", async () => {
+    for (const cred of endpoint.storeCreds)
+      await store.put(daemonEndpointKey(space, name, cred.kind), await mintCreds(target.auth, newIdentity(), cred.profile));
+    await store.put(daemonEndpointKey(space, name, DAEMON_ENDPOINT_SERVE_CREDS_KIND), minted.creds);
+  });
+  const s = await step("the daemon's adoption", () => adoptAndConfirm(target, name, reg.instanceId));
+  try {
+    await writeDaemonEndpointReady(reg, name, minted, { epoch: s.epoch, credentialFingerprint: s.credentialFingerprint });
+  } catch (e) {
+    throw new ReadyWriteFailed(name, s.epoch, e);
+  }
+  log(`✓ ${name}: ${verb}, bound by the delivery daemon at epoch ${s.epoch}, ready`);
+  return { epoch: s.epoch, instanceId: reg.instanceId };
+}
+
+/** Ask the daemon to adopt the stored credentials and confirm it reports this adoption bound. */
+async function adoptAndConfirm(target: HandOverTarget, name: string, instanceId: string): Promise<{ epoch: number; credentialFingerprint: string }> {
   const adoptionOpId = mintLifecycleUid();
-  const adopted = await deliveryAdmin(target, "adoptEndpointCreds", { endpoint: name, adoptionOpId }, log);
+  const adopted = await deliveryAdmin(target, "adoptEndpointCreds", { endpoint: name, adoptionOpId }, target.log);
   if (!adopted.ok) throw new Error(`${name}: the delivery daemon did not bind the credential just minted: ${adopted.error}`);
-  const reply = await deliveryAdmin(target, "serveState", { endpoint: name }, log);
+  const reply = await deliveryAdmin(target, "serveState", { endpoint: name }, target.log);
   if (!reply.ok) throw new Error(`${name}: the delivery daemon did not report its serve state: ${reply.error}`);
   const state = reply.data as { bound?: boolean; state?: { epoch?: unknown; credentialFingerprint?: unknown; adoptionOpId?: unknown; instanceId?: unknown } } | undefined;
   const s = state?.state;
@@ -144,9 +249,7 @@ async function handOver(
     throw new Error(`${name}: the delivery daemon reports it unbound after adoption (${JSON.stringify(state ?? null)}); ready was not written`);
   if (s.adoptionOpId !== adoptionOpId || s.instanceId !== instanceId)
     throw new Error(`${name}: the delivery daemon reports a bind from another adoption (op ${String(s.adoptionOpId)}), not the one just sent; ready was not written`);
-  await writeDaemonEndpointReady(reg, name, minted, { epoch: s.epoch, credentialFingerprint: s.credentialFingerprint });
-  log(`✓ ${name}: ${mode === "register" ? "registered" : "renewed"}, bound by the delivery daemon at epoch ${s.epoch}, ready`);
-  return { epoch: s.epoch, instanceId };
+  return { epoch: s.epoch, credentialFingerprint: s.credentialFingerprint };
 }
 
 /** Ask the delivery daemon one read-only question about the `artifacts` endpoint (`serveState` or

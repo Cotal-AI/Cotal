@@ -38,7 +38,7 @@ import {
   mintMembershipObserverCreds, mintConnectionEvictorCreds,
   principalKey, standaloneConnectOpts, epAuthBucket, DEV_OWNER,
   provisionEndpointGateOpen, serveIssuanceGateKv, endpointRegistrationBarrier,
-  epgateKey, parseEndpointGate, mintLifecycleUid, mkSecretDir, writeSecretFile,
+  epgateKey, parseEndpointGate, mintLifecycleUid, mkSecretDir, writeSecretFile, specIntentDigest,
 } from "@cotal-ai/core";
 import { authDir, putSpaceAuth, recordMesh, retainSystemSigningSeed, spaceSegment, workspaceSecretStore } from "@cotal-ai/workspace";
 import { executePrincipalLiveness } from "../../delivery/src/evict-exec.js";
@@ -397,6 +397,42 @@ try {
     check("CLI (artifacts): the repair revokes the superseded key at the broker before it reopens: a copy of it is refused at connect",
       repaired.code === 0 && reopened.state === "open" && /Authorization Violation/.test(copyAfter),
       { code: repaired.code, copyAfter, out: repaired.out.slice(-800), err: repaired.err.slice(-600) });
+  }
+
+  // ---- CELL 4c: an attributed delivery-daemon freeze is repaired by its executor's proof (SPEC 13.1) ----
+  // The freeze records the registration's executor, as a daemon registration on a root on disk does. Before
+  // the executor's bound the command refuses before any write, naming the time; past it, with the executor
+  // gone, it repairs and reopens the gate without minting anything.
+  {
+    const ART = "artifacts";
+    const instanceId = mintLifecycleUid();
+    const principal = principalKey(DEV_OWNER, `h${randomUUID().replace(/-/g, "").slice(0, 12)}`).key;
+    const execCreds = await mintCreds(auth, newIdentity(), "endpoint-serve-executor", { endpointServeExecutor: { endpoint: ART, instanceId } });
+    const execNc = await connect({ servers: SERVERS, ...standaloneConnectOpts({ creds: execCreds, tls: false }), maxReconnectAttempts: 0 });
+    execConns.push(execNc);
+    const kv = await new Kvm(execNc).open(epAuthBucket(space));
+    await provisionEndpointGateOpen(kv, { endpoint: ART, instanceId, principal });
+    const opId = mintLifecycleUid();
+    const exp = Math.floor(Date.now() / 1000) + 20;
+    const executor = { principal: principalKey(DEV_OWNER, `epexec_${opId}`).key, key: newIdentity().id, exp };
+    const spec = { endpoint: ART, owner: DEV_OWNER, clusterDigests: [], protocol: { v: 1 } };
+    const barrier = endpointRegistrationBarrier(kv, space, { endpoint: ART, instanceId, opId, attribution: { executor, intent: { specDigest: specIntentDigest(spec) } } });
+    const observed = (await barrier.observe())!;
+    if ((await barrier.freeze(observed.revision)) === null) throw new Error("the attributed freeze did not take");
+    const gateOf = () => kv.get(epgateKey(ART, instanceId)).then((e) => ({ row: parseEndpointGate(e!.value, epgateKey(ART, instanceId)), revision: e!.revision }));
+    const before = await gateOf();
+    const repairArt = () => runCli(["manager", "reconcile", "--space", space, "--server", SERVERS, "--endpoint", ART, "--instance", instanceId, "--yes", "--json"]);
+    const early = repairArt();
+    check("CLI (attributed): before the executor's bound the repair refuses not-yet-eligible before any write, naming the time; gate unchanged",
+      early.code === 2 && early.envelope?.error?.code === "LIFECYCLE_BLOCKED" && early.envelope.target?.condition === "not-yet-eligible"
+        && /not yet eligible until/.test(guard(early)) && /run the repair again after \d{4}-/.test(early.envelope.error.remedy ?? "") && (await gateOf()).revision === before.revision,
+      { code: early.code, out: early.out.slice(-800), err: early.err.slice(-600) });
+    await wait((exp + 62) * 1000 - Date.now());
+    const repaired = repairArt();
+    const after = await gateOf();
+    check("CLI (attributed): past the bound with the executor gone, the repair proves it finished and reopens the gate",
+      repaired.code === 0 && after.row.state === "open" && after.row.generation === before.row.generation + 1,
+      { code: repaired.code, after: after.row, out: repaired.out.slice(-800), err: repaired.err.slice(-600) });
   }
 
   // ---- CELL 5: THE ORACLE MUST BE LOOKING AT THE RIGHT ACCOUNT --------------------------------

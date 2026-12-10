@@ -752,7 +752,7 @@ export class EndpointDeliveryPlane {
     // Membership inventory and exact session evictions run outside the in-order admin chain.
     this.deliveryAdminServeSub = this.parts.controlPlane.serveControl(CONTROL_DELIVERY_ADMIN, (req) => this.handleDeliveryAdmin(req), {
       boundReply: true,
-      concurrent: (req) => req.op === "lifecycleMemberships" || req.op === "evictSessionConnections",
+      concurrent: (req) => req.op === "lifecycleMemberships" || req.op === "evictSessionConnections" || req.op === "serveState",
     });
   }
 
@@ -792,6 +792,8 @@ export class EndpointDeliveryPlane {
    *  feed's rw connection, and reply with proof (identities + the adopted JWT windows) — or a
    *  structured failure (e.g. the file was never re-signed), never a silent partial. */
   private async handleDeliveryAdmin(req: ControlRequest): Promise<ControlReply> {
+    // `serveState` reads only the binder, so it does not wait for the swap; it still needs the lease.
+    if (req.op === "serveState") return this.plane3MayAct() ? this.deliveryServedEndpoint(req) : { ok: false, error: "delivery: this daemon is not serving this shard (it is re-checking ownership); retry" };
     // A reload's resident swap reconnects the connection every reply here rides. A caller's next
     // request, such as a manager's eviction right after its reload, is answered once that
     // connection is back, not while it is down.

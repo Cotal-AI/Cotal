@@ -59,6 +59,9 @@ export interface BrokerRevocationTarget {
   /** The composition's own push-or-skip decision, made under the claim lock once any unanswered publication is
    *  settled and before the claim is re-signed: a reason skips the push and revokes nothing; `undefined` pushes. */
   skipReason?: (ctx: { savedClaimJwt: string; serverId: string }) => Promise<string | undefined>;
+  /** Runs inside the claim lock, after any skip and before the claim is re-signed, saved or sent. A throw
+   *  changes nothing: no claim is saved, no note is written and nothing is sent. */
+  beforePublish?: () => void;
 }
 
 /** What the step did: it published a claim the proven server applied, or a {@link BrokerRevocationTarget.skipReason}
@@ -364,7 +367,7 @@ export async function singleUseKeyExpiry(store: SecretStore, space: string, key:
 }
 
 /** The keys a recorded single JWT of which the broker already holds expired: nothing on them can connect. */
-async function spentKeys(t: BrokerRevocationTarget, keys: Iterable<string>, serverNow: number | undefined): Promise<Set<string>> {
+async function spentKeys(t: Pick<BrokerRevocationTarget, "store" | "space">, keys: Iterable<string>, serverNow: number | undefined): Promise<Set<string>> {
   const spent = new Set<string>();
   if (serverNow === undefined) return spent;
   for (const key of keys) {
@@ -373,6 +376,12 @@ async function spentKeys(t: BrokerRevocationTarget, keys: Iterable<string>, serv
     if (exp !== undefined && exp + REVOCATION_PRUNE_MARGIN_SEC < serverNow) spent.add(key);
   }
   return spent;
+}
+
+/** The keys of `keys` that a push at the broker's clock `serverNow` prunes as spent, by the rule every push
+ *  applies: a recorded single JWT more than {@link REVOCATION_PRUNE_MARGIN_SEC} past its expiry. */
+export async function spentUserKeys(store: SecretStore, space: string, keys: readonly string[], serverNow: number): Promise<Set<string>> {
+  return spentKeys({ store, space }, keys, serverNow);
 }
 
 /** Revoke `keys` in `space`'s account at the broker. Returns only once the proven server answered "jwt updated"
@@ -398,6 +407,7 @@ export async function revokeUserKeysAtBroker(t: BrokerRevocationTarget, keys: re
     if (skipped !== undefined) return { skipped };
     const iat = (jwt: string) => JSON.parse(Buffer.from(jwt.split(".")[1]!, "base64url").toString("utf8")).iat as number;
     while (iat(current.account.jwt) >= Math.floor(Date.now() / 1000)) await new Promise((r) => setTimeout(r, 200));
+    t.beforePublish?.();
     // Every key is checked before any is set aside as spent, so a spent key cannot carry a malformed entry through.
     if (keys.some((k) => !isUserNkey(k.key) || !Number.isSafeInteger(k.at) || k.at <= 0) || new Set(keys.map((k) => k.key)).size !== keys.length)
       throw new Error("each key to revoke must be a distinct user key with a positive whole `at`; nothing was revoked");

@@ -132,7 +132,7 @@
   "implementations/manager/smoke/delegated-config.smoke.ts": 1,
   "implementations/manager/smoke/first-command-live.smoke.ts": 1,
   "implementations/manager/smoke/gate-reconcile-auth.smoke.ts": 8,
-  "implementations/manager/smoke/gate-reconcile-cli-e2e.smoke.ts": 5,
+  "implementations/manager/smoke/gate-reconcile-cli-e2e.smoke.ts": 6,
   "implementations/manager/smoke/hosted-retirement-native.acceptance.ts": 2,
   "implementations/manager/smoke/hosted-retirement-stock-supervise.acceptance.ts": 4,
   "implementations/manager/smoke/harness-sessions.smoke.ts": 1,

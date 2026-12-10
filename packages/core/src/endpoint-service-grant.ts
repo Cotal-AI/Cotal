@@ -17,8 +17,9 @@ import { createPublicKey, verify as verifySignature } from "node:crypto";
 import { canonicalJson, contractDigest } from "./canonical.js";
 import { isCanonicalEd25519PublicCoordinate, type ServiceAuthorityInfo, type ServiceIssuerKey, type ServiceRegistration, type ServiceRegistrationWitness } from "./remote-service-authority.js";
 import type { EVICT_PRINCIPALS_MAX } from "./evict.js"; // type-only: only a {@link} names it, so no runtime edge into the cycle
-import type { EndpointRepairCursor, GateStateOp } from "./lifecycle-state.js";
+import type { EndpointRepairCursor, GateOpExecutor, GateStateOp } from "./lifecycle-state.js";
 import type { BrokerStepAnswer, HolderRepairPlan, repairByHolders } from "./endpoint-repair-holders.js"; // type-only: repairByHolders is named by a {@link}
+import type { SpecStream } from "./frozen-spec-outcome.js";
 import type { ServiceEndpointCredential } from "./auth-provider.js";
 import { type ServiceSpec, parseServiceSpec, type ServiceNameAuthority, assertServiceNameAuthority } from "./endpoint-service-spec.js";
 
@@ -757,6 +758,10 @@ export interface EpIssuanceBarrier {
   /** Record a recovered key and its credential's issue time on that pre-upgrade row, after the broker confirmed the key
    *  revoked, so a later takeover sees a keyed, already-revoked row (SPEC 13.1). */
   recordRecoveredKey?: (credentialId: string, credentialKey: string, iat: number) => Promise<void>;
+  /** The executor and intended spec this barrier's freeze records (§13.1). When present, the
+   *  registration's spec write carries `Cotal-Registration-Op: <opId>:<freezeToken>`, published and
+   *  read back through `stream`, the records stream. */
+  readonly attribution?: { executor: GateOpExecutor; intent: { specDigest: string }; stream?: SpecStream };
   /** Token-pinned CAS `frozen` → `open` at the successor coordinate (§13.1). TRUE iff the gate is
    *  still frozen at THIS barrier's `token`; FALSE if a reconciler/newer barrier superseded it (a
    *  stale reopen loses and never clobbers the newer gate). Advances the currency the barrier
