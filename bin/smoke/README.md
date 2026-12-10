@@ -3,6 +3,11 @@
 `pnpm smoke:ci` builds the workspace and runs the full gate. CI builds first and calls
 `shard.mjs` for its assigned partition.
 
+The gate needs the native helpers for every platform assembled into `@cotal-ai/seat` and
+`@cotal-ai/workspace` by `scripts/seat-assemble-natives.mjs` and `scripts/workspace-assemble-natives.mjs`.
+A one-machine build has only its own, so `smoke:post-publish-install-probe` and
+`smoke:seat-installed-dist` fail there. `--offline` does not exclude them.
+
 Both serial and pooled suites invoke pnpm with `--silent`. Dependency verification still runs,
 but pnpm's own progress banners stay out of the output graded as test cells. Suite output and
 nonzero exit status remain part of the result. The legacy per-row sentinel format is unchanged.

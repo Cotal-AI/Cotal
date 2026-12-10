@@ -51,6 +51,12 @@ pnpm build         # tsc build across all packages
 pnpm check         # every local check, :live suites included; runs every step and lists each failure at the end
 ```
 
+The gate also needs the native helpers for every platform assembled into `@cotal-ai/seat` and
+`@cotal-ai/workspace`. A one-machine build has only its own, so `smoke:post-publish-install-probe` and
+`smoke:seat-installed-dist` fail there, and `smoke:ci:offline` does not skip them. CI assembles the
+helpers before the shards with `scripts/seat-assemble-natives.mjs` and
+`scripts/workspace-assemble-natives.mjs`.
+
 ESM only (`"type": "module"`); `tsx` runs TS directly, but packages import each other from their
 built `dist/`, so run `pnpm build` after `pnpm install` and after editing a package
 ([CLI usage](https://docs.cotal.ai/api-reference/cli-usage/#running-it)). Node &gt;= 22.10.
