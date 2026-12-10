@@ -14,7 +14,7 @@ import type { MeshAgent, RosterRead } from "./agent.js";
 import { presenceReadCondition } from "./agent-messaging.js";
 import { isAuthed, type AgentConfig } from "./config.js";
 import { DELEGATION_GUIDANCE } from "./delegation.js";
-import { DOCS_VERSION } from "./docs.js";
+import { connectorVersion } from "./connector-version.js";
 
 /** One-line connector bootstrap that points a joining agent at `cotal_orientation`. Folded into each
  *  connector's system prompt / MCP instructions so every agent — Claude Code, OpenCode, Hermes — is
@@ -232,7 +232,7 @@ export function buildOrientation(
       role: config.role,
       space: config.space,
       id: agent.id,
-      cotalVersion: DOCS_VERSION,
+      cotalVersion: connectorVersion(),
       ...(config.model ? { model: config.model } : {}),
     },
     access: {

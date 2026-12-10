@@ -15,6 +15,7 @@ import { lstatSync, unlinkSync, type Stats } from "node:fs";
 import { assertControlEndpoint, assertControlSocketDir, serverExchange, type ControlEndpoint, type SealedReply } from "@cotal-ai/core/control-exchange";
 import type { MeshAgent, InboxItem } from "./agent.js";
 import { fmtDeliveryItem, fmtItem } from "./framing.js";
+import { connectorVersion } from "./connector-version.js";
 
 /** One lifecycle event, as the agent runtime delivers it on stdin. */
 export interface HookEvent {
@@ -47,7 +48,7 @@ export type UnquiesceReply =
  *  it holds the key. Shutdown is an explicit op, NOT a disguised hook event. */
 type ControlFrame =
   | { event?: unknown; handoff?: unknown; op?: undefined }
-  | { op?: "shutdown" | "session" | "quiesce" | "unquiesce" }
+  | { op?: "shutdown" | "session" | "quiesce" | "unquiesce" | "version" }
   | { op: "fork-source"; directory?: unknown; revision?: unknown };
 
 /** Longest receipt line read: the receipt is one 43-character MAC (`Mk` in the exchange). */
@@ -304,6 +305,14 @@ async function serveControlRequest(
     const sessionId = opts.onSession?.();
     try {
       sock.end(seal(JSON.stringify(sessionId ? { ok: true, sessionId } : { ok: false, error: "session not ready" })).line);
+    } catch {
+      /* client gone */
+    }
+    return;
+  }
+  if (op === "version") {
+    try {
+      sock.end(seal(JSON.stringify({ ok: true, version: connectorVersion() })).line);
     } catch {
       /* client gone */
     }

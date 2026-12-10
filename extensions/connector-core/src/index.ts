@@ -29,6 +29,7 @@ export { shownSpawnName, spawnResult } from "./tool-specs-manager.js";
 export * from "./orientation.js";
 export * from "./briefing.js";
 export * from "./docs.js";
+export * from "./connector-version.js";
 export * from "./tools.js";
 export * from "./gateway.js";
 export * from "./control.js";

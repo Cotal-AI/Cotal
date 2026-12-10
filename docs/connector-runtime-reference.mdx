@@ -16,6 +16,12 @@ It is separate from the MCP protocol version and from a newer CLI installed on d
 Jcode's stdio bridge and tool host are separate processes and can temporarily report different releases after an upgrade.
 Updating files does not replace the code a running process loaded.
 
+A running connector reports its own release in two places, so a controller can read which release a running agent loaded.
+`cotal_connection_status` returns it as `connectorVersion`.
+The authenticated control socket answers the `version` op with `{ "ok": true, "version": "<release>" }`.
+Both come from one function, `connectorVersion()` in `@cotal-ai/connector-core`, which returns the release stamped into the build, the same one `serverInfo.version` names.
+The string is diagnostic. The presence card does not carry it, so other agents on the mesh cannot read it from the roster.
+
 ## Connection state
 
 `MeshAgent.transportConnected` reports whether the current NATS transport is live.
