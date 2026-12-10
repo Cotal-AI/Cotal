@@ -2,7 +2,14 @@
  * Run a round-robin SHARD of the `smoke:ci` chain, so CI can fan the (serial) protocol/security
  * suite across N parallel runners without dropping or duplicating a single smoke.
  *
- *   node bin/smoke/shard.mjs <shardIndex> <shardCount> [--offline]
+ *   node bin/smoke/shard.mjs <shardIndex> <shardCount> [--offline] [--keep-going]
+ *
+ * `--keep-going` does not stop at the first red suite. Every planned suite starts, in the same
+ * order and with the same concurrency, and one closing block lists each failed suite with its
+ * reason and the totals. The banner names itself KEEP-GOING, and the exit status is 20 when any
+ * suite failed (0 when none did). No suite in the inventory exits 20, and this mode never passes a
+ * suite's own code through, so 20 means "keep-going ran and something was red". It combines with
+ * `--offline`. Every refusal below still applies.
  *
  * `--offline` runs the SAME shard minus its live-shaped suites, classified by behaviour through the
  * shared predicate in scripts/mutation-command-safety.mjs: a live-named script, a live-named source
@@ -40,7 +47,9 @@ import { smokeTelemetryEnv } from "../../packages/smoke-kit/src/telemetry-env.mj
 const REPO = process.cwd();
 
 const offline = process.argv.includes("--offline");
-const positional = process.argv.slice(2).filter((arg) => arg !== "--offline");
+const keepGoing = process.argv.includes("--keep-going");
+const KEEP_GOING_EXIT = 20;
+const positional = process.argv.slice(2).filter((arg) => arg !== "--offline" && arg !== "--keep-going");
 const shard = Number(positional[0]);
 const count = Number(positional[1]);
 if (!Number.isInteger(shard) || !Number.isInteger(count) || count < 1 || shard < 0 || shard >= count) {
@@ -101,12 +110,12 @@ if (mutationExcluded.length > 0) {
   for (const cmd of mutationExcluded) console.log(`  skipped ${cmd} (mutation execution disabled)`);
 }
 if (offline) {
-  console.log(`smoke:ci OFFLINE shard ${shard}/${count} — excluding ${excluded.length} live-shaped suite(s):`);
+  console.log(`smoke:ci OFFLINE ${keepGoing ? "KEEP-GOING " : ""}shard ${shard}/${count} — excluding ${excluded.length} live-shaped suite(s):`);
   for (const { cmd, reason } of excluded) console.log(`  ${cmd} (${reason})`);
   console.log("");
 }
 console.log(
-  `smoke:ci ${offline ? "OFFLINE " : ""}shard ${shard}/${count} — ${planned.length} of ${all.length} smokes:\n  ${planned.join("\n  ")}\n`,
+  `smoke:ci ${offline ? "OFFLINE " : ""}${keepGoing ? "KEEP-GOING " : ""}shard ${shard}/${count} — ${planned.length} of ${all.length} smokes:\n  ${planned.join("\n  ")}\n`,
 );
 console.log(`[seat-reaper] this run is named ${RUN_MARKER}; custodians it leaves behind are reaped by that marker\n`);
 
@@ -149,6 +158,7 @@ const leakedSeats = [];
 const skipped = [];
 let failure;
 let totalCells = 0;
+const failures = [];
 
 /** One emit site for ordinary failures, pooled failures and interruption. */
 function reportNeverRan(i) {
@@ -156,7 +166,15 @@ function reportNeverRan(i) {
   if (never) console.error(never);
 }
 
+/** A red suite: stop the shard, or in keep-going mode record it and let the next suite start. */
 function failAt(cmd, i, reason, status) {
+  if (!keepGoing) return haltAt(cmd, i, reason, status);
+  failures.push({ cmd, reason, status });
+  console.error(`\n✗ ${cmd} FAILED (${reason}); keep-going continues`);
+}
+
+/** A failure that ends the shard in either mode: a pool fault, an interruption, or a default-mode red. */
+function haltAt(cmd, i, reason, status) {
   console.error(`\n✗ shard ${shard}/${count} FAILED at: ${cmd} (${reason})`);
   reportNeverRan(i);
   // A step that continues on error reports its job green, and then the plan printed above is the
@@ -178,13 +196,16 @@ async function runPoolPhase() {
       jobs: pool.jobs, runMarker: RUN_MARKER,
       indices: new Map(planned.map((cmd, i) => [cmd, i])),
       onStart: (cmd) => started.add(cmd),
+      keepGoing,
     });
+    const red = new Set(result.failures.map((f) => f.cmd));
     for (const r of result.results) {
       if (r.brokers.reaped.length > 0) leaked.push({ cmd: r.cmd, count: r.brokers.reaped.length });
       if (r.seats.reaped.length > 0) leakedSeats.push({ cmd: r.cmd, count: r.seats.reaped.length });
-      if (r.status === 0 && !r.stopped) totalCells += r.cells;
-      if (r.skipped !== undefined) skipped.push({ cmd: r.cmd, reason: r.skipped });
+      if (r.status === 0 && !r.stopped && !red.has(r.cmd)) totalCells += r.cells;
+      if (r.skipped !== undefined && !red.has(r.cmd)) skipped.push({ cmd: r.cmd, reason: r.skipped });
     }
+    failures.push(...result.failures);
     if (result.interrupted) {
       failure = { SIGHUP: 129, SIGINT: 130, SIGTERM: 143 }[result.interrupted];
       console.error(`[pool] interrupted by ${result.interrupted}`);
@@ -196,9 +217,52 @@ async function runPoolPhase() {
   }
 }
 
+/**
+ * The keep-going ending: one block naming every failed suite with the reason the runner has for it,
+ * then the totals. A leak on a suite that did not fail otherwise is a failure of that suite here,
+ * as it is for the gate, and its line says LEAK so it is not read as the suite's own exit. A suite
+ * that failed and also leaked keeps its own reason with the leak appended. An interruption or pool
+ * fault still ends the shard with its own status.
+ * Returns the exit status: 0, the halt status, or KEEP_GOING_EXIT.
+ */
+function finishKeepGoing() {
+  const leaks = new Map();
+  for (const [list, what] of [[leakedSeats, "seat custodian"], [leaked, "broker"]]) {
+    for (const { cmd, count: n } of list) leaks.set(cmd, [...(leaks.get(cmd) ?? []), `${n} ${what}(s)`]);
+  }
+  for (const [cmd, parts] of leaks) {
+    const own = failures.find((f) => f.cmd === cmd);
+    if (own) own.reason += `; also LEAKED ${parts.join(" and ")}`;
+    else failures.push({ cmd, reason: `LEAK, the suite's own result was green: it leaked ${parts.join(" and ")}`, status: 1 });
+  }
+  const named = new Set(failures.map((f) => f.cmd));
+  const mode = `smoke:ci ${offline ? "OFFLINE " : ""}KEEP-GOING shard ${shard}/${count}`;
+  const order = (cmd) => planned.indexOf(cmd);
+  failures.sort((a, b) => order(a.cmd) - order(b.cmd));
+  const ran = failures.filter((f) => started.has(f.cmd)).length;
+  const skips = skipped.filter((s) => !named.has(s.cmd)).length;
+  const green = started.size - ran - skips;
+  const totals = `${planned.length} planned, ${started.size} started, ${green} passed, ${failures.length} failed, ${skips} skipped, ${totalCells} cells`;
+  if (failures.length === 0 && failure !== undefined) return failure;
+  if (failures.length === 0) {
+    const excl = offline ? `; ${excluded.length} live-shaped suite(s) excluded` : "";
+    console.log(`\n✓ ${mode} passed (${totals}${excl})`);
+    for (const { cmd, reason } of skipped) console.log(`  skipped ${cmd} (${reason})`);
+    return 0;
+  }
+  console.error(`\n✗ ${mode}: ${failures.length} suite(s) FAILED (every started suite ran to its end):`);
+  for (const { cmd, reason } of failures) console.error(`  ${cmd} (${reason})`);
+  console.error(`  totals: ${totals}`);
+  if (process.env.GITHUB_ACTIONS === "true") {
+    const message = `${failures.length} suite(s) failed; ${totals}`.replaceAll("%", "%25").replaceAll("\r", "%0D").replaceAll("\n", "%0A");
+    console.log(`::error title=smoke shard ${shard}/${count} keep-going failed::${message}`);
+  }
+  return failure ?? KEEP_GOING_EXIT;
+}
+
 async function main() {
   try { await runPoolPhase(); }
-  catch (error) { failAt("pool", -1, error.message, 1); }
+  catch (error) { haltAt("pool", -1, error.message, 1); }
   for (let i = 0; failure === undefined && i < planned.length; i++) {
     const cmd = planned[i];
     if (started.has(cmd)) continue;
@@ -224,16 +288,16 @@ async function main() {
     if (seats.reaped.length > 0) leakedSeats.push({ cmd, count: seats.reaped.length });
     if (r.status !== 0) {
       failAt(cmd, i, `exit ${r.status}`, r.status || 1);
-      break;
+      continue;
     }
     const sentinel = parseSentinel(r.out);
     if (!sentinel) {
       failAt(cmd, i, "no sentinel", 1);
-      break;
+      continue;
     }
     if (hasPostTallyAssertions(r.out)) {
       failAt(cmd, i, "assertion results after final tally", 1);
-      break;
+      continue;
     }
     if (sentinel.kind === "skipped") {
       skipped.push({ cmd, reason: sentinel.reason });
@@ -241,7 +305,7 @@ async function main() {
     }
     if (sentinel.cells === 0) {
       failAt(cmd, i, "zero cells", 1);
-      break;
+      continue;
     }
     totalCells += sentinel.cells;
   }
@@ -252,6 +316,10 @@ async function main() {
   // suite is reported by its own status first: it already has a reason, and a leak on the way out is a
   // consequence of it, not an independent finding.
   // The pool may have just queued a complete suite log. Let piped output drain before exiting.
+  if (keepGoing) {
+    process.exitCode = finishKeepGoing();
+    return;
+  }
   if (failure !== undefined) {
     process.exitCode = failure;
     return;
