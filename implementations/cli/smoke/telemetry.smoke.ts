@@ -21,6 +21,7 @@ import { assertSmokeSandboxDown, createSuite, freePort, killAndAwaitExit, listen
 import { acquireMaintenanceLock, authDir, canonicalLocalProcessPath, CommandFailure, ConnectRefusal, maintenancePaths, MANAGER_PIDFILE, MeshTargetError, recordEnvironmentOptOut, releaseMaintenanceLock, renewalRecordPath, saveSpaceAuth, spaceSegment, userAuthStateDir } from "@cotal-ai/workspace";
 import { scrubErrorText, telemetryErrorText } from "../src/telemetry.js";
 import { liveServicesRefusal } from "../src/commands/down-services.js";
+import { cardsWithoutLiveDelivery, invalidTeamChannelCards } from "../src/lib/team-deploy-inspection.js";
 import { recordedProcessRefusal } from "../src/commands/service-registry.js";
 import { membershipConversionRefusal } from "../src/commands/up-stores.js";
 import { clean, cotalPty, wait } from "./_console-pty.js";
@@ -1311,6 +1312,149 @@ if (process.platform !== "win32") {
   }
   const usage = telemetryErrorText("daemon", new CommandFailure("refused", "USAGE_INVALID", "expected a flag"));
   check("daemon usage errors still carry masked diagnostics", usage.message === "expected a flag" && typeof usage.stack === "string");
+}
+
+// ---- a hosted Manager's space name stays out of update and daemon error text ----
+{
+  const home = mkdtempSync(join(tmpdir(), "cotal-telemetry-spaces-"));
+  homes.push(home);
+  const registered = "fixture-registered-space", hosted = "fixture-hosted-only-space";
+  mkdirSync(join(home, "meshes"));
+  writeFileSync(join(home, "meshes", `${spaceSegment(registered)}.json`), JSON.stringify({ space: registered, root: join(home, "project"), server: "nats://127.0.0.1:1", mode: "open", ts: new Date().toISOString() }), { mode: 0o600 });
+  mkdirSync(join(home, "daemon", spaceSegment(hosted)), { recursive: true });
+  writeFileSync(join(home, "daemon", spaceSegment(hosted), "manager-host.json"), "{}");
+  const previous = process.env.COTAL_HOME;
+  process.env.COTAL_HOME = home;
+  try {
+    for (const space of [registered, hosted]) {
+      // The update waiting line and refusal (update-generation), the custody refusal (update-entry),
+      // and the hosted Manager refusals a daemon command restates (manager.ts through setup).
+      const cases: [string, string | null, CommandFailure][] = [
+        ["update", null, new CommandFailure("refused", "LIFECYCLE_BLOCKED", `no convergence progress for 120s while waiting for Cotal 0.202.1 and its hosted Managers: hosted Manager ${space}: stopping (waiting for the hosted Manager to initialize and register). Read \`cotal daemon status\` and the recorded daemon user service, restore the daemon and its hosted Managers, then run \`cotal update\` again`)],
+        ["update", null, new CommandFailure("refused", "LIFECYCLE_BLOCKED", `hosted Manager ${space}: startup refused`)],
+        ["update", null, new CommandFailure("refused", "LIFECYCLE_BLOCKED", `hosted Manager for ${space} is stopping; its custody must answer before update`)],
+        ["daemon", "setup", new CommandFailure("refused", "LIFECYCLE_BLOCKED", `hosted Manager for ${space} holds 1 active seat(s); its applications cannot be refreshed. The new application will become available after the seats stop and setup runs again. No service was changed or restarted`, { native: { code: "SEATS_ACTIVE" } })],
+        ["daemon", "setup", new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `hosted Manager for ${space} could not confirm readiness for restart within 15s: the pinned Manager status probe did not answer; no service restart was authorized`, { native: { code: "MANAGER_UNAVAILABLE" } })],
+      ];
+      for (const [index, [command, subcommand, failure]] of cases.entries()) {
+        const sent = telemetryErrorText(command, failure, [], subcommand).message;
+        check(`${command} telemetry sends a ${space === registered ? "registered" : "hosted"} space as <space> (message shape ${index + 1})`,
+          failure.message.includes(space) && sent !== null && !sent.includes(space) && sent.includes("<space>"), sent);
+      }
+    }
+    const word = telemetryErrorText("update", new CommandFailure("refused", "LIFECYCLE_BLOCKED", `the ${registered}s folder and hosted Manager ${registered}.`)).message;
+    check("a recorded space name inside a longer word stays, and the name itself is masked", word === "the fixture-registered-spaces folder and hosted Manager <space>.", word);
+    // The update's failure after the background service stopped and restarted a Manager the wait was renewed for.
+    const restarted = telemetryErrorText("update", new CommandFailure("refused", "LIFECYCLE_BLOCKED", `no convergence progress for 120s while waiting for Cotal 0.202.1 and its hosted Managers: hosted Manager ${registered}: stopping (waiting for the hosted Manager to initialize and register); the background service restarted it once during this update. Run \`cotal daemon status\`; when its hosted Managers answer, run \`cotal update\` again`)).message ?? "";
+    check("the failure after a restart sends the recorded space as <space> and keeps the appended clause",
+      restarted.includes("hosted Manager <space>: stopping (waiting for the hosted Manager to initialize and register); the background service restarted it once during this update.") && !restarted.includes(registered), restarted);
+    if (process.platform !== "win32" && process.getuid?.() !== 0) {
+      chmodSync(join(home, "meshes"), 0);
+      try {
+        const unread = telemetryErrorText("update", new CommandFailure("refused", "LIFECYCLE_BLOCKED", `hosted Manager ${registered}: stopping`));
+        check("with the space names unreadable, the diagnostic is omitted", unread.message === null, unread.message);
+      } finally { chmodSync(join(home, "meshes"), 0o700); }
+    }
+  } finally {
+    if (previous === undefined) delete process.env.COTAL_HOME;
+    else process.env.COTAL_HOME = previous;
+  }
+}
+
+// A space named with a common word hides that word wherever it stands alone: more is masked, never less.
+{
+  const home = mkdtempSync(join(tmpdir(), "cotal-telemetry-word-space-"));
+  homes.push(home);
+  mkdirSync(join(home, "meshes"));
+  writeFileSync(join(home, "meshes", `${spaceSegment("update")}.json`), JSON.stringify({ space: "update", root: join(home, "project"), server: "nats://127.0.0.1:1", mode: "open", ts: new Date().toISOString() }), { mode: 0o600 });
+  const previous = process.env.COTAL_HOME;
+  process.env.COTAL_HOME = home;
+  try {
+    const failure = new CommandFailure("refused", "LIFECYCLE_BLOCKED", "hosted Manager for update is stopping; its custody must answer before update");
+    const sent = telemetryErrorText("update", failure).message;
+    check("a space named update is masked, and so is the word update elsewhere in the text",
+      failure.message === "hosted Manager for update is stopping; its custody must answer before update" && sent === "hosted Manager for <space> is stopping; its custody must answer before <space>", sent);
+  } finally {
+    if (previous === undefined) delete process.env.COTAL_HOME;
+    else process.env.COTAL_HOME = previous;
+  }
+}
+
+// A hosted Manager's active-seats refusal lists up to 8 seat names after the count. A seat name is
+// any text, so telemetry sends the count alone, however a command restates the refusal.
+{
+  const home = mkdtempSync(join(tmpdir(), "cotal-telemetry-seat-names-"));
+  homes.push(home);
+  const previous = process.env.COTAL_HOME;
+  process.env.COTAL_HOME = home;
+  try {
+    const seats = ["fixture-seat-one", "fixture seat, two.", "fixture-seat-three", "fixture-seat-four", "fixture-seat-five", "fixture-seat-six", "fixture-seat-seven", "fixture-seat-eight"];
+    const cases: [string, string | null, Error, string][] = [
+      ["daemon", "setup", new CommandFailure("refused", "LIFECYCLE_BLOCKED", `hosted Manager for fixture-seat-space holds 2 active seat(s): ${seats.slice(0, 2).join(", ")}. The new application will become available after the seats stop and setup runs again. No service was changed or restarted`, { native: { code: "SEATS_ACTIVE" } }), "2"],
+      ["update", null, new Error(`daemon unavailable or refused update preparation: hosted Manager for fixture-seat-space holds 9 active seat(s): ${seats.join(", ")}, …`), "9"],
+      ["update", null, new CommandFailure("refused", "LIFECYCLE_BLOCKED", `restart preparation was not confirmed: the daemon refused managers-prepare-restart: SEATS_ACTIVE hosted Manager for fixture-seat-space holds 1 active seat(s): ${seats[0]}`), "1"],
+    ];
+    for (const [index, [command, subcommand, failure, count]] of cases.entries()) {
+      const sent = telemetryErrorText(command, failure, [], subcommand).message;
+      check(`${command} telemetry sends an active-seats refusal as its count alone (restatement ${index + 1})`,
+        failure.message.includes(seats[0]!) && sent === `a hosted Manager holds ${count} active seat(s)`, sent);
+    }
+    const unnamed = new CommandFailure("refused", "LIFECYCLE_BLOCKED", "hosted Manager for fixture-seat-space holds 1 active seat(s); its applications cannot be refreshed", { native: { code: "SEATS_ACTIVE" } });
+    check("an active-seats refusal that names no seat keeps its text", telemetryErrorText("daemon", unnamed, [], "setup").message === unnamed.message);
+  } finally {
+    if (previous === undefined) delete process.env.COTAL_HOME;
+    else process.env.COTAL_HOME = previous;
+  }
+}
+
+// With the space names unreadable only the free text is omitted: the command event still carries
+// its outcome, exit code and error code.
+if (process.platform !== "win32" && process.getuid?.() !== 0) {
+  const s = sandbox(), space = "fixture-unreadable-names", dir = join(s.env.COTAL_HOME, "meshes");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, `${spaceSegment(space)}.json`), JSON.stringify({ space, root: s.project, server: "nats://127.0.0.1:1", mode: "open", ts: new Date().toISOString() }), { mode: 0o600 });
+  chmodSync(dir, 0);
+  try {
+    const r = await s.run(["status", "--json"]);
+    const events = r.sent.filter(body => body.event === "command"), [event] = events;
+    check("an event whose space names cannot be read keeps its outcome and codes and omits only the text",
+      r.status !== 0 && events.length === 1 && event?.command === "status" && event.outcome !== "ok" && event.exitCode === r.status &&
+      typeof event.errorCode === "string" && event.errorMessage === null && !JSON.stringify(r.sent).includes(space),
+      { exit: r.status, outcome: event?.outcome, code: event?.errorCode, message: event?.errorMessage });
+  } finally { chmodSync(dir, 0o700); }
+}
+
+// ---- a channel the CLI writes as #name stays out of telemetry error text ----
+{
+  const home = mkdtempSync(join(tmpdir(), "cotal-telemetry-channels-"));
+  homes.push(home);
+  const previous = process.env.COTAL_HOME;
+  process.env.COTAL_HOME = home;
+  try {
+    const names = ["fixture-desk.private", "fixture_work", "fixture-a.b-c", ...Array.from({ length: 8 }, (_, i) => `fixture-lane-${i}`)];
+    const notLive = cardsWithoutLiveDelivery(names.map((name) => ({ name })))!;
+    const one = cardsWithoutLiveDelivery([{ name: names[0]! }])!;
+    const cases: [string, string | null, CommandFailure, readonly string[]][] = [
+      ["team", "deploy", new CommandFailure("refused", "UNSUPPORTED", `channel-only additive apply creates a card only with explicit live delivery, and ${notLive.cards} ${notLive.verb} not set deliveryClass: live; inherited or durable delivery needs a verified daemon first, so nothing was created`, { target: { cards: notLive.names } }), names.slice(0, 10)],
+      ["team", "deploy", new CommandFailure("refused", "UNSUPPORTED", `mixed team creation needs explicit live delivery on every channel, and ${one.cards} ${one.verb} not set deliveryClass: live; inherited or durable delivery was not silently replaced`, { target: { cards: one.names } }), names.slice(0, 1)],
+      ["channel", "members", new CommandFailure("refused", "TARGET_NOT_FOUND", `#${names[1]} has no observed members, no saved entry and no retained messages; registered channels: #${names[0]}, #${names[2]}`), names.slice(0, 3)],
+      ["send", null, new CommandFailure("refused", "PERMISSION_DENIED", `#${names[2]} does not exist in fixture-channel-space or this identity may not post to it; the broker refused the message, so it was not stored`), names.slice(2, 3)],
+    ];
+    for (const [index, [command, subcommand, failure, shown]] of cases.entries()) {
+      const sent = telemetryErrorText(command, failure, [], subcommand).message;
+      check(`${command} telemetry sends each #channel as #<channel> (message shape ${index + 1})`,
+        shown.every((name) => failure.message.includes(`#${name}`)) && sent !== null && shown.every((name) => !sent.includes(name)) && sent.includes("#<channel>"), sent);
+    }
+    // An invalid card names its channel by declaration path, with no `#`.
+    const card = invalidTeamChannelCards([{ name: names[0]!, deliveryClass: "fixture-bogus" }] as unknown as Parameters<typeof invalidTeamChannelCards>[0]).values().next().value!;
+    const invalid = new CommandFailure("refused", "SCHEMA_INVALID", `${card}; no intent or channel was written`);
+    const sent = telemetryErrorText("team", invalid, [], "deploy").message;
+    check("team telemetry sends an invalid card's declaration path without the channel name",
+      invalid.message.startsWith(`channels.${names[0]}.deliveryClass: `) && sent !== null && !sent.includes(names[0]!) && sent.startsWith("channels.<name>.deliveryClass: "), sent);
+  } finally {
+    if (previous === undefined) delete process.env.COTAL_HOME;
+    else process.env.COTAL_HOME = previous;
+  }
 }
 
 if (process.platform === "linux") {

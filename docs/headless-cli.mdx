@@ -29,6 +29,8 @@ If the CLI is already installed and you don't want it to open a browser, run jus
 cotal daemon setup --idp https://cotal.cloud/api/auth --no-browser
 ```
 
+`https://cotal.cloud/api/auth` is the Cotal Cloud address. Pass a different `--idp` address only for an identity provider that someone else runs, as in [Run your own mesh](self-hosted-mesh.mdx#register-a-space-that-already-runs-elsewhere).
+
 Open the printed approval link on a device with a browser, approve the code, and enable a space as above. Don't add `--space` to this command: this flow registers the computer first and lets you choose its spaces in Cloud. In Windows PowerShell, use `npm.cmd` and `cotal.cmd` if the execution policy blocks the PowerShell shims.
 
 ## Check the connection

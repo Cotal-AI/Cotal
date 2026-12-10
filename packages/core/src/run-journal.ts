@@ -63,7 +63,7 @@
  */
 import { randomBytes } from "node:crypto";
 import { jetstream, jetstreamManager, type ConsumerInfo, type JetStreamClient, type JetStreamManager } from "@nats-io/jetstream";
-import { headers as natsHeaders, type NatsConnection } from "@nats-io/transport-node";
+import { headers as natsHeaders, TimeoutError, type NatsConnection } from "@nats-io/transport-node";
 import { wfjStreamName, wfjSubject, runJournalConsumerConfig } from "./endpoint-binding.js";
 import { isCasLoss } from "./endpoint-records.js";
 import { isConsumerAlreadyExists, isConsumerNotFound } from "./jetstream-missing.js";
@@ -390,6 +390,10 @@ async function dropReplayConsumer(jsm: JetStreamManager, stream: string, durable
   }
 }
 
+/** How long the broker holds a replay's pull open, and the client's grace on top of it. */
+const REPLAY_FETCH_EXPIRES_MS = 15_000;
+const REPLAY_FETCH_GRACE_MS = 5_000;
+
 /** The replays still queued on one durable name, keyed `<stream>/<durable>`. */
 const replaysOnDurable = new Map<string, Promise<void>>();
 
@@ -508,11 +512,22 @@ async function readReplay(
   const pending = (await consumer.info(true)).num_pending;
   const records: StoredRunJournalRecord[] = [];
   if (pending === 0) return { records, lastSeq: 0 };
-  const iter = await consumer.fetch({ max_messages: pending, expires: 15_000 });
-  for await (const m of iter) {
-    records.push({ seq: m.seq, record: parseRunJournalRecord(m.json(), subject) });
-    m.ack();
-    if (records.length >= pending) break;
+  const iter = await consumer.fetch({ max_messages: pending, expires: REPLAY_FETCH_EXPIRES_MS });
+  // `expires` is the broker's. The client stops watching for missed heartbeats while its connection
+  // is down, so a fetch that began on a link that then dropped would wait for as long as the outage
+  // lasts. `stop` with an error rejects the loop below; `close` would end it as a short replay.
+  const deadline = setTimeout(
+    () => iter.stop(new TimeoutError()),
+    REPLAY_FETCH_EXPIRES_MS + REPLAY_FETCH_GRACE_MS,
+  );
+  try {
+    for await (const m of iter) {
+      records.push({ seq: m.seq, record: parseRunJournalRecord(m.json(), subject) });
+      m.ack();
+      if (records.length >= pending) break;
+    }
+  } finally {
+    clearTimeout(deadline);
   }
   if (records.length !== pending) throw new RunJournalReplayIncomplete(runId, pending, records.length);
   // A count is only self-consistency: it says the consumer delivered what it promised, not that what

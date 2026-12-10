@@ -9,6 +9,7 @@ import { isMainEntry } from "./main-entry.mjs";
 const stableVersion = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 const platforms = ["linux", "darwin", "win32"];
 const runners = { linux: "ubuntu-24.04", darwin: "macos-15", win32: "windows-2022" };
+const armMacRunner = runners.darwin;
 function requireValue(ok, message) { if (!ok) throw new Error(message); }
 function sha(value) {
   requireValue(typeof value === "string" && /^[a-f0-9]{40}$/.test(value), "sourceSHA must be an immutable lowercase 40-character SHA");
@@ -287,6 +288,15 @@ export function planRelease(event, context = {}) {
 export function jobsMatrix(cells) {
   unique(cells, "expected");
   return { include: cells.filter(c => c.required).map(c => ({ ...c })) };
+}
+/** The required cells in two job matrices: the ones that run on an arm64 Mac, and every other cell.
+ *  Both keep the order of jobsMatrix, and every required cell is in exactly one of them. */
+export function splitJobsMatrix(cells) {
+  const { include } = jobsMatrix(cells);
+  return {
+    armMac: { include: include.filter(c => c.runner === armMacRunner) },
+    other: { include: include.filter(c => c.runner !== armMacRunner) },
+  };
 }
 function unique(cells, label) {
   const seen = new Set();

@@ -1,5 +1,115 @@
 # @cotal-ai/workspace
 
+## 0.202.8
+
+### Patch Changes
+
+- Updated dependencies [3132fa1]
+  - @cotal-ai/core@0.202.8
+  - @cotal-ai/owner-session@0.202.8
+
+## 0.202.7
+
+### Patch Changes
+
+- Updated dependencies [4644446]
+  - @cotal-ai/core@0.202.7
+  - @cotal-ai/owner-session@0.202.7
+
+## 0.202.6
+
+### Patch Changes
+
+- 1d05ce5: A manual reconnect does not make the acknowledgement of a message an agent holds fail. The acknowledgement, decline or in-progress signal of a durable copy goes out on the endpoint's current connection once that connection has finished its bind and found the same consumer that delivered the copy, judged by the consumer's creation time as the rebind read it. It throws, as before, when that time changed or while the endpoint is alive and no connection has finished binding, and the copy then stays unacknowledged and is eligible for redelivery under the broker's policy. After the endpoint stopped, an answer is dropped without an error, as before. A consumer replaced after the rebind read its creation time, or restored with the same creation time, is not detected. Before, the answer went out on the connection that delivered the copy, which a manual reconnect fences, so every one of them failed, and that failure is what delivered the message a second time. Delivery is still at-least-once: a copy whose ack wait runs out for another reason is delivered again.
+  
+  The announcement of held role requests that a rebuild triggers now waits for the rebind to finish, instead of firing when the transport comes back, so a host that reads the moment the transport returns keeps its held request. Other wakes are unchanged: the take retry timer can still announce a held request before the bind has finished. A transport blip that the client redials without a rebuild announces held requests as before.
+  
+  The chat session's acknowledgement of a message it showed treats a refused acknowledgement as not acknowledged and does not throw, so a connection that is down at that moment does not end the session. An empty message id is not recognised when the copy is delivered again.
+  
+  `cotal join` treats a refused acknowledgement the same way: the copy is delivered again and acknowledged without a second print, and an empty message id is printed again.
+- Updated dependencies [1d05ce5]
+  - @cotal-ai/core@0.202.6
+  - @cotal-ai/owner-session@0.202.6
+
+## 0.202.5
+
+### Patch Changes
+
+- @cotal-ai/core@0.202.5
+  - @cotal-ai/owner-session@0.202.5
+
+## 0.202.4
+
+### Patch Changes
+
+- Updated dependencies [892f704]
+- Updated dependencies [bb14cb5]
+- Updated dependencies [76998d2]
+  - @cotal-ai/core@0.202.4
+  - @cotal-ai/owner-session@0.202.4
+
+## 0.202.3
+
+### Patch Changes
+
+- @cotal-ai/core@0.202.3
+  - @cotal-ai/owner-session@0.202.3
+
+## 0.202.2
+
+### Patch Changes
+
+- @cotal-ai/core@0.202.2
+  - @cotal-ai/owner-session@0.202.2
+
+## 0.202.1
+
+### Patch Changes
+
+- ebe7144: A daemon endpoint's takeovers no longer grow the space's account claim without bound. The daemon records each serve key it mints, and each of those keys signs one JWT. Once that JWT is more than 10 minutes past its expiry by the broker's own clock, a takeover's broker revocation neither adds the key's entry nor keeps it. Operator revocations, raised entries for recovered pre-upgrade keys, and any key no mint recorded are never dropped, and nothing is dropped when the broker's clock cannot be read.
+  
+  `addAccountRevocations` takes an optional list of entries to prune, and removes an entry only where the claim still holds that key at that `at`. A broker liveness sweep that proves a single server now also reports that server's clock (`provenServerNow`).
+  
+  `cotal auth mint --identity` refuses a key recorded single-use, so a serve key never signs a second JWT.
+- Updated dependencies [ebe7144]
+  - @cotal-ai/core@0.202.1
+  - @cotal-ai/owner-session@0.202.1
+
+## 0.202.0
+
+### Minor Changes
+
+- 5699a4b: When the `artifacts` endpoint is registered again, as at every daemon restart, the broker now refuses every serving credential issued before. Before, the old credentials were revoked only in the ledger, so a copy of one could still connect and serve beside the new one until it expired. Each serving credential is now issued on its own key, and before the new one is issued the old keys are added to the space account's revocations and pushed to the broker, which closes their connections. A renewal between two registrations revokes nothing, as before. This works on a single-server broker that `cotal up` started. If the broker does not confirm the push, registration stops, and later revocations wait until the broker is restarted with `cotal down` then `cotal up`.
+  
+  `cotal manager reconcile` on a delivery-daemon endpoint such as `artifacts` now revokes the superseded credentials at the broker before it reopens the gate. If it cannot, it refuses with `broker-revocation-refused` and the reason, and the gate stays frozen. Repairs of other endpoints are unchanged.
+  
+  On the first registration after upgrading, the old serving key is revoked through the expiry of its last credential, even if `auth revoke-credential` had revoked it earlier and the stack had run again since.
+  
+  `auth revoke-credential` now writes only the space's account record, and waits for any revocation the delivery daemon is making in the same space.
+  
+  For integrators, `@cotal-ai/core` adds an optional broker revocation step to the endpoint barrier and reconciler (`revokeAtBroker`, `recoverLegacyKey`), optional `credentialKey` and `iat` on serve ledger rows, optional key fields on the repair cursor, a `userKeys` filter for eviction, and `mintClaimsUpdaterCreds` and `addAccountRevocations`. `@cotal-ai/workspace` adds `revokeUserKeysAtBroker` and `withAccountClaimLock`. `@cotal-ai/workspace` also exports `brokerRevocationForDaemonEndpoint`, and the reconciler adds the `broker-revocation-refused` condition. A caller that passes no step behaves as before.
+
+### Patch Changes
+
+- 13a4a64: A daemon endpoint's takeover, such as an `artifacts` restart, no longer refuses on a root whose space was created before system-account seeds were retained.
+  
+  - When another space on the same root retained the seed, the broker revocation uses it, since every space on a root shares the broker's system account. A retained record that is unreadable, names another system account or does not derive it still refuses.
+  - When no space on the root retained one, the takeover completes as it did before broker revocation. It evicts the superseded serve credentials without refusing them at the broker, and the daemon logs the reason once. Where a rotation is open to that root, the log names `cotal down`, then `cotal up --rotate-sys`.
+  - Leaving the step out never settles what an earlier step started, and never stands in for a root that can run the step. A space with an unanswered claim publication, a space with no trust record, and a stripped signer refuse once there are keys to revoke. A repair or registration whose op already recorded keys for the step refuses an attempt without it. A registration with nothing superseded is not refused.
+  - A trust record's own system seed is checked like a retained one before any claim publication is noted.
+  
+  `brokerRevocationForDaemonEndpoint` is now async.
+- 697bde4: On Linux, `cotal update` could refuse when an agent host from another Cotal home was still running after its launch folder was deleted; it now continues once it verifies the host uses separate state.
+- 454dbb0: After an upgrade, a second registration of the `artifacts` endpoint, such as a second `cotal up --serve artifacts`, now registers and serves. Before, the first registration after the upgrade revoked the old serving key at the broker but left that credential's ledger row without its key. Every later registration then refused on that row, which left the gate frozen and the endpoint unserved until the old credential expired. Once the broker confirms the old key revoked, the key and its credential's issue time are now recorded on the row, so later registrations find a row whose key is already revoked.
+  
+  For integrators, `@cotal-ai/core`'s `recoverLegacyKey` may now return the key with its credential's issue time (`RecoveredLegacyKey`), and the endpoint barrier gains an optional `recordRecoveredKey` step. A caller that returns a plain key behaves as before.
+- Updated dependencies [13a4a64]
+- Updated dependencies [5699a4b]
+- Updated dependencies [454dbb0]
+- Updated dependencies [6ca5463]
+  - @cotal-ai/core@0.202.0
+  - @cotal-ai/owner-session@0.202.0
+
 ## 0.201.1
 
 ### Patch Changes

@@ -45,6 +45,7 @@ import {
   baselineCallerCapabilities,
   spawnCallerCapabilities,
   epcStreamName,
+  channelBucket,
   spacePrefix,
   dialerFor,
   standaloneConnectOpts,
@@ -238,6 +239,7 @@ async function main() {
           pub: {
             allow: [
               `$JS.API.DIRECT.GET.${epcStreamName(SPACE)}.${spacePrefix(SPACE)}.epc.>`,
+              `$JS.API.STREAM.MSG.GET.KV_${channelBucket(SPACE)}`,
               ...rows.pub,
             ],
           },

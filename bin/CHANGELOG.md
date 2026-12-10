@@ -1,5 +1,189 @@
 # cotal-ai
 
+## 0.202.8
+
+### Patch Changes
+
+- f593b5a: A machine daemon that is stopped right after it reports ready now closes and exits cleanly, instead of being killed by the signal before it cleans up. The daemon installed its stop handling only after it had printed its ready line and waited for its start confirmation, so a stop in that gap left the endpoint and lifetime lock behind. The handling now starts before the ready notice, and a stop during the confirmation ends the wait without confirming that start. The start is not counted as a failed one, so the next launch does not go back to the previous release.
+- 51848a0: On Linux and Windows, the background service's log now starts every line with the UTC time it was written, and a retried read of the account computer names the route and the HTTP status, or the network error's name when the host did not answer. The service log is `daemon.log`. The launch line and the two startup refusal lines keep their text, with no time in front, because an app of an older version matches them whole, and the app now reads those two lines with or without a time. The route is written as a template with no host, query string or computer id, and a retry that repeats the same method, route and status is still logged once.
+- Updated dependencies [3132fa1]
+  - @cotal-ai/core@0.202.8
+  - @cotal-ai/runtime@0.202.8
+  - @cotal-ai/connector-core@0.202.8
+  - @cotal-ai/auth@0.202.8
+  - @cotal-ai/cli@0.202.8
+  - @cotal-ai/delivery@0.202.8
+  - @cotal-ai/manager@0.202.8
+  - @cotal-ai/registry@0.202.8
+  - @cotal-ai/owner-session@0.202.8
+  - @cotal-ai/workspace@0.202.8
+  - @cotal-ai/seat@0.202.8
+
+## 0.202.7
+
+### Patch Changes
+
+- Updated dependencies [4644446]
+- Updated dependencies [d97014d]
+- Updated dependencies [ab00803]
+  - @cotal-ai/core@0.202.7
+  - @cotal-ai/connector-core@0.202.7
+  - @cotal-ai/auth@0.202.7
+  - @cotal-ai/cli@0.202.7
+  - @cotal-ai/delivery@0.202.7
+  - @cotal-ai/manager@0.202.7
+  - @cotal-ai/registry@0.202.7
+  - @cotal-ai/runtime@0.202.7
+  - @cotal-ai/owner-session@0.202.7
+  - @cotal-ai/workspace@0.202.7
+  - @cotal-ai/seat@0.202.7
+
+## 0.202.6
+
+### Patch Changes
+
+- Updated dependencies [56f5c24]
+- Updated dependencies [1d05ce5]
+- Updated dependencies [6c315c6]
+- Updated dependencies [51579bb]
+  - @cotal-ai/cli@0.202.6
+  - @cotal-ai/manager@0.202.6
+  - @cotal-ai/core@0.202.6
+  - @cotal-ai/connector-core@0.202.6
+  - @cotal-ai/workspace@0.202.6
+  - @cotal-ai/auth@0.202.6
+  - @cotal-ai/delivery@0.202.6
+  - @cotal-ai/registry@0.202.6
+  - @cotal-ai/runtime@0.202.6
+  - @cotal-ai/owner-session@0.202.6
+  - @cotal-ai/seat@0.202.6
+
+## 0.202.5
+
+### Patch Changes
+
+- 329b13f: `cotal acp` now brings an official extension that is older than the CLI up to date before it starts, instead of refusing until another command happens to reconcile it. This covers a CLI replaced by `npm i -g cotal-ai` or by the desktop app's updater. An extension ahead of the CLI is still refused and never downgraded.
+- 726c2f1: A computer renamed while its registration is being sent now registers the new name right after that request, instead of at the next minute's heartbeat.
+- Updated dependencies [329b13f]
+  - @cotal-ai/cli@0.202.5
+  - @cotal-ai/connector-core@0.202.5
+  - @cotal-ai/auth@0.202.5
+  - @cotal-ai/delivery@0.202.5
+  - @cotal-ai/manager@0.202.5
+  - @cotal-ai/registry@0.202.5
+  - @cotal-ai/runtime@0.202.5
+  - @cotal-ai/core@0.202.5
+  - @cotal-ai/owner-session@0.202.5
+  - @cotal-ai/seat@0.202.5
+  - @cotal-ai/workspace@0.202.5
+
+## 0.202.4
+
+### Patch Changes
+
+- f4e096b: After Repair runs in the desktop app, its result no longer says "Nothing needed to change." while the background service is still starting a space. It now says "Some spaces on this computer are still starting."
+- 84be147: `cotal daemon repair` no longer says every space is running while a hosted Manager is starting, stopping, restarting or not running.
+  
+  The spaces step prints one line for each such space and changes nothing for it, because the background service handles those Managers itself. Each line is an informational step with the outcome `unchecked` and the Manager's `managerState` in the JSON form. When the service is acting on every such Manager, the plan ends with a Next line that points to `cotal daemon status` and to running Repair again. The exit code and the plan digest do not change, and a refused or answering Manager is reported as before. When a space is started again and its Manager replies that it is starting, Repair now says it is starting again instead of started again.
+- Updated dependencies [892f704]
+- Updated dependencies [bb14cb5]
+- Updated dependencies [76998d2]
+  - @cotal-ai/core@0.202.4
+  - @cotal-ai/connector-core@0.202.4
+  - @cotal-ai/auth@0.202.4
+  - @cotal-ai/cli@0.202.4
+  - @cotal-ai/delivery@0.202.4
+  - @cotal-ai/manager@0.202.4
+  - @cotal-ai/registry@0.202.4
+  - @cotal-ai/runtime@0.202.4
+  - @cotal-ai/owner-session@0.202.4
+  - @cotal-ai/workspace@0.202.4
+  - @cotal-ai/seat@0.202.4
+
+## 0.202.3
+
+### Patch Changes
+
+- 6e4f3ae: Usage telemetry now sends a channel the CLI writes as `#name` as `#<channel>`, and an invalid team channel card's path as `channels.<name>.<field>`. Before, `cotal team`, `cotal channel` and `cotal send` refusals that name channels sent those names in the error text. The text shown on screen is unchanged.
+- ad2d8bc: An update no longer gives up while the background service stops and starts a silent hosted Manager again.
+  
+  The wait for the daemon and its hosted Managers renews its 120-second window when the background service begins stopping a Manager that made no startup progress for 90 seconds, up to two stops for one Manager, and counts the relaunch's startup afresh. It prints one line for each stop it waits for. A Manager that exits on its own, restarts without a stop or refuses to start still ends the wait at the window. When the wait does end after a stop, the failure says how many times the background service restarted the Manager during the update, counted for each Manager, and tells you to run `cotal daemon status` and run `cotal update` again when its hosted Managers answer, instead of telling you to restore the daemon.
+- Updated dependencies [6e4f3ae]
+  - @cotal-ai/cli@0.202.3
+  - @cotal-ai/connector-core@0.202.3
+  - @cotal-ai/auth@0.202.3
+  - @cotal-ai/delivery@0.202.3
+  - @cotal-ai/manager@0.202.3
+  - @cotal-ai/registry@0.202.3
+  - @cotal-ai/runtime@0.202.3
+  - @cotal-ai/core@0.202.3
+  - @cotal-ai/owner-session@0.202.3
+  - @cotal-ai/seat@0.202.3
+  - @cotal-ai/workspace@0.202.3
+
+## 0.202.2
+
+### Patch Changes
+
+- 639ebbc: Usage telemetry now sends a space this computer records as `<space>`. A hosted Manager's refusal for active seats is now sent as its seat count alone. Before, `cotal update` and `cotal daemon` failures about a hosted Manager sent its space name, and up to eight seat names, in the error text. The text shown on screen is unchanged.
+- Updated dependencies [94539fa]
+- Updated dependencies [eb889eb]
+- Updated dependencies [639ebbc]
+  - @cotal-ai/connector-core@0.202.2
+  - @cotal-ai/cli@0.202.2
+  - @cotal-ai/manager@0.202.2
+  - @cotal-ai/auth@0.202.2
+  - @cotal-ai/delivery@0.202.2
+  - @cotal-ai/registry@0.202.2
+  - @cotal-ai/runtime@0.202.2
+  - @cotal-ai/core@0.202.2
+  - @cotal-ai/owner-session@0.202.2
+  - @cotal-ai/seat@0.202.2
+  - @cotal-ai/workspace@0.202.2
+
+## 0.202.1
+
+### Patch Changes
+
+- b1dc268: When `cotal update` carries on past Managers it could not read, its note now gives only the reason, without advice to stop a process or retry.
+- Updated dependencies [0e09cb7]
+- Updated dependencies [ebe7144]
+- Updated dependencies [b1dc268]
+- Updated dependencies [fb1ed90]
+  - @cotal-ai/cli@0.202.1
+  - @cotal-ai/core@0.202.1
+  - @cotal-ai/workspace@0.202.1
+  - @cotal-ai/runtime@0.202.1
+  - @cotal-ai/connector-core@0.202.1
+  - @cotal-ai/auth@0.202.1
+  - @cotal-ai/delivery@0.202.1
+  - @cotal-ai/manager@0.202.1
+  - @cotal-ai/registry@0.202.1
+  - @cotal-ai/owner-session@0.202.1
+  - @cotal-ai/seat@0.202.1
+
+## 0.202.0
+
+### Patch Changes
+
+- Updated dependencies [13a4a64]
+- Updated dependencies [697bde4]
+- Updated dependencies [5699a4b]
+- Updated dependencies [454dbb0]
+- Updated dependencies [6ca5463]
+- Updated dependencies [29d38fa]
+  - @cotal-ai/core@0.202.0
+  - @cotal-ai/workspace@0.202.0
+  - @cotal-ai/manager@0.202.0
+  - @cotal-ai/cli@0.202.0
+  - @cotal-ai/delivery@0.202.0
+  - @cotal-ai/connector-core@0.202.0
+  - @cotal-ai/auth@0.202.0
+  - @cotal-ai/registry@0.202.0
+  - @cotal-ai/runtime@0.202.0
+  - @cotal-ai/owner-session@0.202.0
+  - @cotal-ai/seat@0.202.0
+
 ## 0.201.1
 
 ### Patch Changes

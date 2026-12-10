@@ -274,7 +274,7 @@ export type RegisterResult =
  *  accepted the service connection AND the space accepted it as ready. Every `message` is fixed text,
  *  and `reason` is a fixed stock code (or `unrecognized`). */
 export type ServiceConnectionState =
-  | "not-requested" | "not-registered" | "not-signed-in" | "unsupported" | "approval-pending" | "refused" | "account-mismatch" | "conflict"
+  | "not-requested" | "not-registered" | "not-signed-in" | "unsupported" | "approval-pending" | "registering" | "refused" | "account-mismatch" | "conflict"
   | "connecting" | "connected" | "reconnect-not-saved" | "unavailable" | "ended" | "disconnected" | "local-state-error" | "credential-not-yet-valid" | "credential-expired";
 export interface ServiceConnectionResult {
   readonly registrationRepairUnconfirmed?: true;

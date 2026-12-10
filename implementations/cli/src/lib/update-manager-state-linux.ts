@@ -28,24 +28,46 @@ export function withinStatePath(root: string, path: string): boolean {
   return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
 
-export function hasStateReferences(proc: string, overlaps: (path: string) => boolean): boolean {
-  const sockets = new Set<string>();
+/** What a process holds open: file paths, mapped paths, socket inodes and, for each unix socket among
+ *  them, its kernel state (`01` is unconnected) and bound path (empty when unnamed or abstract).
+ *  Any unreadable source throws. */
+export interface StateReferences {
+  files: string[];
+  maps: string[];
+  inodes: string[];
+  unix: { inode: string; state: string; path: string }[];
+}
+
+export function readStateReferences(proc: string): StateReferences {
+  const files: string[] = [], inodes = new Set<string>();
   for (const fd of readdirSync(`${proc}/fd`)) {
     let path: string;
     try { path = readlinkSync(`${proc}/fd/${fd}`); }
     catch (error) { if (missing(error)) continue; throw error; }
-    if (isAbsolute(path) && overlaps(path)) return true;
     const inode = /^socket:\[(\d+)\]$/.exec(path)?.[1];
-    if (inode) sockets.add(inode);
+    if (inode) inodes.add(inode);
+    else if (isAbsolute(path)) files.push(path);
   }
+  const maps: string[] = [];
   for (const line of readFileSync(`${proc}/maps`, "utf8").split("\n")) {
     const path = /^\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+(\/.*)$/.exec(line)?.[1];
-    if (path && (path.includes("\\012") || overlaps(path))) return true;
+    if (path) maps.push(path);
   }
-  return sockets.size > 0 && readFileSync(`${proc}/net/unix`, "utf8").split("\n").some(line => {
-    const match = /^(?:\S+\s+){6}(\d+)\s+(\/.*)$/.exec(line);
-    return match !== null && sockets.has(match[1]!) && overlaps(match[2]!);
-  });
+  const unix: StateReferences["unix"] = [];
+  if (inodes.size > 0) {
+    for (const line of readFileSync(`${proc}/net/unix`, "utf8").split("\n")) {
+      const match = /^(?:\S+\s+){5}(\S+)\s+(\d+)(?:\s+(\S.*))?$/.exec(line);
+      if (match && inodes.has(match[2]!)) unix.push({ inode: match[2]!, state: match[1]!, path: match[3]?.startsWith("/") ? match[3] : "" });
+    }
+  }
+  const set = (values: Iterable<string>) => [...new Set(values)].sort();
+  return { files: set(files), maps: set(maps), inodes: set(inodes), unix: unix.sort((a, b) => a.inode.localeCompare(b.inode)) };
+}
+
+export function hasStateReferences(proc: string, overlaps: (path: string) => boolean): boolean {
+  const refs = readStateReferences(proc);
+  return refs.files.some(overlaps) || refs.maps.some(path => path.includes("\\012") || overlaps(path)) ||
+    refs.unix.some(row => row.path !== "" && overlaps(row.path));
 }
 
 /** Without a launch entry, exclude a standalone supervisor only when its state is separate. */

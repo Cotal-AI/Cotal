@@ -1,6 +1,5 @@
 import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
 import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { endianness } from "node:os";
 import { assertLifecycleToken } from "@cotal-ai/core";
 import {
   assertRecordIdentity, brokerAddressKey, commandIsCotalSupervisor, identityRecord,
@@ -15,6 +14,9 @@ import { isCliEntry, supervisorInstallScope, supervisorProcessUid } from "./mana
 import { mappedManagerInstallScope } from "./update-manager-install-linux.js";
 import { readSupervisorEnvironment, supervisorStateIsSeparate } from "./update-manager-state-linux.js";
 import { foreignServiceManagerExclusion } from "./update-manager-service-linux.js";
+import { admitGoneDaemon } from "./update-manager-daemon-linux.js";
+import { UpdateCensusRefusal } from "./update-census-refusal.js";
+import { processStartTime } from "./update-manager-age-linux.js";
 import { serviceDefinitionStore } from "./service-definitions.js";
 
 /** Read-only update admission: skip roots that do not stat, or saved broker definitions
@@ -60,8 +62,10 @@ export function isMappedInstallManager(manager: UpdateManager): boolean {
   return mappedInstallManagers.has(manager);
 }
 
-function blocked(detail: string): never {
-  throw new Error(`local Manager continuity cannot be established: ${detail}; inspect the named local process and restore its identity record before retrying; no Manager instance was guessed`);
+function blocked(detail: string, detailAdvice?: string): never {
+  const what = `local Manager continuity cannot be established: ${detail}`;
+  const advice = "inspect the named local process and restore its identity record before retrying; no Manager instance was guessed";
+  throw new UpdateCensusRefusal(what, `${what}; ${detailAdvice === undefined ? "" : `${detailAdvice}; `}${advice}`);
 }
 
 /** Read identity coordinates only. Unlike startup readers this never migrates or creates state. */
@@ -103,18 +107,7 @@ function option(argv: readonly string[], key: string): string | undefined {
 function managerStarted(token: string | undefined): string {
   if (token === undefined) return "unavailable (no process creation pin)";
   try {
-    const aux = readFileSync("/proc/self/auxv");
-    const width = process.arch === "ia32" || process.arch === "arm" ? 4 : 8;
-    const word = (offset: number): number => width === 8
-      ? Number(endianness() === "LE" ? aux.readBigUInt64LE(offset) : aux.readBigUInt64BE(offset))
-      : endianness() === "LE" ? aux.readUInt32LE(offset) : aux.readUInt32BE(offset);
-    let ticksPerSecond: number | undefined;
-    for (let offset = 0; offset + 2 * width <= aux.length; offset += 2 * width) {
-      if (word(offset) === 17) { ticksPerSecond = word(offset + width); break; } // AT_CLKTCK
-    }
-    const boot = /^btime (\d+)$/m.exec(readFileSync("/proc/stat", "utf8"))?.[1];
-    if (!boot || !ticksPerSecond || !Number.isSafeInteger(ticksPerSecond) || !/^\d+$/.test(token)) throw new Error("unreadable kernel clock");
-    return `${new Date((Number(boot) + Number(token) / ticksPerSecond) * 1000).toISOString()} (approximate, start token ${token})`;
+    return `${processStartTime(token).toISOString()} (approximate, start token ${token})`;
   } catch {
     return `unavailable (start token ${token} clock ticks since boot)`;
   }
@@ -122,7 +115,8 @@ function managerStarted(token: string | undefined): string {
 
 function unprovenManagerEntry(pid: number, uid: number, pin: ProcessIdentityRecord | { pid: number }, argv: string[]): never {
   const verb = argv.find(arg => ["supervise", "__daemon-manager", "__service-manager", "__machine-manager"].includes(arg));
-  throw new Error(`local Manager continuity cannot be established: Manager pid ${pid}, user ${uid}, verb ${verb} has no proven CLI entry and may hold this installation's state; started ${managerStarted("token" in pin ? pin.token : undefined)}; confirm this is still the named process, then stop it through its original host or run \`kill -TERM ${pid}\` as user ${uid} and retry once it exits; stopping it can end its running seats; no Manager instance was guessed`);
+  const what = `local Manager continuity cannot be established: Manager pid ${pid}, user ${uid}, verb ${verb} has no proven CLI entry and may hold this installation's state; started ${managerStarted("token" in pin ? pin.token : undefined)}`;
+  throw new UpdateCensusRefusal(what, `${what}; confirm this is still the named process, then stop it through its original host or run \`kill -TERM ${pid}\` as user ${uid} and retry once it exits; stopping it can end its running seats; no Manager instance was guessed`);
 }
 
 /** Local records pin a Manager before an exchange, including hosts without a process-table census. */
@@ -276,7 +270,7 @@ export function localUpdateManagers(
     try { uid = supervisorProcessUid(pid); }
     catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
-      blocked(`cannot inspect process owner for Manager pid ${pid}, user unavailable; stop it through its original host before retrying`);
+      blocked(`cannot inspect process owner for Manager pid ${pid}, user unavailable`, "stop it through its original host before retrying");
     }
     let argv = command.command.split(/\s+/), cwd: string | undefined;
     let env: NodeJS.ProcessEnv = {};
@@ -293,7 +287,7 @@ export function localUpdateManagers(
           const code = (error as NodeJS.ErrnoException).code;
           if (code === "ENOENT" || code === "ESRCH" || probeLiveness(pid) === "dead") continue;
         }
-        blocked(`cannot read launch coordinates for Manager pid ${pid}, user ${uid}, verb supervise; stop it through its original host or run \`kill -TERM ${pid}\` as user ${uid} before retrying`);
+        blocked(`cannot read launch coordinates for Manager pid ${pid}, user ${uid}, verb supervise`, `stop it through its original host or run \`kill -TERM ${pid}\` as user ${uid} before retrying`);
       }
     }
     if (process.platform === "linux" && !argv.some(arg => ["supervise", "__daemon-manager", "__service-manager", "__machine-manager"].includes(arg))) continue;
@@ -320,6 +314,7 @@ export function localUpdateManagers(
       const mapped = process.platform === "linux" ? mappedManagerInstallScope(pin, argv, ownEntry) : "unknown";
       if (mapped === "foreign") continue;
       if (mapped !== "local" && !known.has(pid) && supervisorStateIsSeparate(pin, uid, argv, cwd, env, ownEntry, entries.map(entry => entry.root))) continue;
+      if (mapped !== "local" && !known.has(pid) && admitGoneDaemon(pin, uid, argv, cwd, env, ownEntry)) continue;
       if (mapped !== "local" && argv.includes("__service-manager") &&
         foreignServiceManagerExclusion(pin, uid, argv, cwd, env, ownEntry, entries, known.has(pid)).kind === "excluded") continue;
       if (mapped !== "local") unprovenManagerEntry(pid, uid, pin, argv);

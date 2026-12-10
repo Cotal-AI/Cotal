@@ -5,7 +5,7 @@ import { defaultComputerName, readComputerName, saveComputerName } from "./compu
 import { codeSpan, findMesh } from "@cotal-ai/workspace";
 import { mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
 import { daemonCommandCopy } from "./guidance.js";
-import { ACCOUNT_CLOUD_QUIET_MS, accountCloudNotice, accountSignInRequired, clearAccountRetry, noteAccountRetry, pollAccountComputer, writeAccountSpaceIntent, type AccountCloud, type AccountCloudReason } from "./account-retry.js";
+import { ACCOUNT_CLOUD_QUIET_MS, accountCloudNotice, accountReadFailure, accountSignInRequired, clearAccountRetry, noteAccountRetry, pollAccountComputer, writeAccountSpaceIntent, type AccountCloud, type AccountCloudReason, type AccountRead, type AccountReadFailure } from "./account-retry.js";
 import { IdpSessionRejectedError, IdpUnreachableError, loadIdpSession, normalizeIdpUrl, signedInMachineAccounts, withIdpSessionDir } from "@cotal-ai/auth";
 import type { SpaceCatalogSnapshot } from "@cotal-ai/cli/space-catalog";
 import { accountComputerId, accountRecordDir } from "./account-identity.js";
@@ -15,7 +15,7 @@ import { writeDirectory, type ObserveWrite } from "./write-observation.js";
 import type { AccountScope, CloudRepair } from "./cloud-repair.js";
 
 const ACCOUNT_POLL_MS = 5_000;
-type AccountContext = { state: AccountComputerStatus; etag?: string; intentGeneration?: number; lastHeartbeat: number; sentHosting?: string; sentAck?: string; snapshot?: SpaceCatalogSnapshot; revision?: number; bindingRevisions?: Record<string, number>; abort: AbortController; work?: Promise<void>; failures: number; retryAt: number; pollAt?: number; logged?: string; cloud?: AccountCloud };
+type AccountContext = { state: AccountComputerStatus; etag?: string; intentGeneration?: number; lastHeartbeat: number; sentName?: string; sentHosting?: string; sentAck?: string; snapshot?: SpaceCatalogSnapshot; revision?: number; bindingRevisions?: Record<string, number>; abort: AbortController; work?: Promise<void>; failures: number; retryAt: number; pollAt?: number; logged?: string; cloud?: AccountCloud; reading?: AccountRead };
 
 function readSignedOutIdp(home: string): string | undefined {
   const file = join(home, "daemon", "signed-out-account.json");
@@ -157,8 +157,8 @@ export function createAccountComputer(home: string, version: string, reconciler:
     log(`daemon: account computer ${next}`);
   };
   const runningAgents = () => reconciler.view().some(row => row.observed === "connected");
-  const beginRetry = (context: AccountContext, reason: AccountCloudReason, retryAfterMs?: number) => {
-    const next = noteAccountRetry(context.cloud, context.failures, Date.now(), reason, runningAgents(), retryAfterMs);
+  const beginRetry = (context: AccountContext, reason: AccountCloudReason, retryAfterMs?: number, failure?: AccountReadFailure) => {
+    const next = noteAccountRetry(context.cloud, context.failures, Date.now(), reason, runningAgents(), retryAfterMs, failure);
     context.cloud = next.cloud;
     context.state.cloud = next.cloud;
     context.failures = next.failures;
@@ -221,7 +221,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
           context.state.message = error.message; return;
         }
         const reason: AccountCloudReason = error instanceof IdpUnreachableError ? "unreachable" : "refused";
-        beginRetry(context, reason);
+        beginRetry(context, reason, undefined, accountReadFailure(context.reading, error));
       }).finally(() => { tasks.delete(context.work!); context.work = undefined; context.pollAt = Date.now() + ACCOUNT_POLL_MS; notify(); if (!stopped && pendingNames.delete(account.ownerKey)) void tick().catch(() => {}); arm(); });
       tasks.add(context.work);
     });

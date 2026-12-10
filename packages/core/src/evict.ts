@@ -528,7 +528,13 @@ export interface LivenessSweep {
   /** The one replying server's id, present exactly when {@link singleServerProven} is true. It comes from
    *  the reply envelope, so an account with no live connection still names its server. */
   provenServerId?: string;
+  /** That server's own clock in Unix seconds, the earliest its reply envelopes read; present only with
+   *  {@link provenServerId} and when every reply carried a readable time. */
+  provenServerNow?: number;
 }
+
+/** A server envelope's `time`: an RFC 3339 date-time with a zone, as nats-server writes it. */
+const ISO_DATE_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
 
 /**
  * The read-only CONNZ sweep both liveness verdicts are drawn from — ONE fail-closed observation,
@@ -562,6 +568,7 @@ async function livenessSweep(
   // must not read that silence as the end of the data (see `lostPage`).
   let owed = new Set<string>();
   let lostPage = false;
+  let serverNow: number | null | undefined;
   for (let page = 0; page < MAX_PAGES; page++) {
     const offset = page * opts.pageLimit;
     const replies = await connzRound(observerConn, accountId, offset, opts, sweep, seq++);
@@ -587,6 +594,9 @@ async function livenessSweep(
       }
       const serverId = envId;
       repliers.add(serverId);
+      const rawTime = (r.server as { time?: unknown } | undefined)?.time;
+      const time = typeof rawTime === "string" && ISO_DATE_TIME.test(rawTime) ? Date.parse(rawTime) : Number.NaN;
+      serverNow = Number.isFinite(time) && time > 0 && serverNow !== null ? Math.min(serverNow ?? Infinity, Math.floor(time / 1000)) : null;
       if (typeof cluster === "string") clusterDeclared = true;
       const cs = r.data.connections as PlaneConnzConn[];
       for (const c of cs) {
@@ -628,6 +638,7 @@ async function livenessSweep(
   return {
     conns, gotAnyReply, truncated, sweepComplete, clusterDeclared, repliers: repliers.size, singleServerProven,
     ...(singleServerProven ? { provenServerId: [...repliers][0]! } : {}),
+    ...(singleServerProven && typeof serverNow === "number" ? { provenServerNow: serverNow } : {}),
   };
 }
 

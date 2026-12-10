@@ -116,6 +116,23 @@ function abortReason(signal: AbortSignal | undefined): Error {
     : new DOMException("This operation was aborted", "AbortError");
 }
 
+/** The connection's round trip to its server, measured with one ping and cut short by `signal`. */
+async function roundTripMs(nc: NatsConnection, signal: AbortSignal): Promise<number> {
+  signal.throwIfAborted();
+  const ping = nc.rtt();
+  ping.catch(() => {}); // a ping that settles after the abort has nothing left to report to
+  let onAbort = () => {};
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => reject(abortReason(signal));
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([ping, aborted]);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
 /** The options of a `channelHistoryPage` read. */
 export interface ChannelHistoryPageOptions {
   limit?: number;
@@ -124,6 +141,22 @@ export interface ChannelHistoryPageOptions {
    *  filter is its own subject, whose sender slots the broker's publish permissions police. */
   publisher?: { owner: string; actor: string };
 }
+
+/** Messages one `channelHistoryPage` pull keeps in flight. */
+const CHAT_HIST_PULL = 32;
+/** How long reading a whole channel may be expected to take before `channelHistoryPage` reads it
+ *  from its tail instead. */
+const CHAT_HIST_FULL_READ_MS = 1_000;
+/** The shortest inactive threshold a `channelHistoryPage` consumer is created with. */
+const CHAT_HIST_INACTIVE_MS = 250;
+/** The longest inactive threshold a `channelHistoryPage` consumer is created with, which bounds how
+ *  long one outlives its read. A link whose round trip passes 2.5 s cannot finish even a one-step read
+ *  (ping, create, pull, ownership check) inside the ten-second budget, so no read needs more. */
+const CHAT_HIST_INACTIVE_MAX_MS = 5_000;
+/** What every step of one `channelHistoryPage` read shares. */
+type ChatHistRead = { jsm: JetStreamManager; js: JetStreamClient; stream: string; name: string; subject: string; signal: AbortSignal; inactiveMs: number };
+/** One `chathist_` consumer this read created, with what its create reported. */
+type ChatHistStep = { consumer: Consumer; pending: number; rttMs: number; owns: (info: ConsumerInfo) => boolean };
 
 /** Retained-history reads and private reader allocation for one endpoint. */
 export class EndpointHistory {
@@ -201,41 +234,90 @@ export class EndpointHistory {
     const subject = from === undefined
       ? route.subject("*", "*")
       : route.subject(assertValidOwnerToken(from.owner), assertValidOwnerToken(from.actor));
+    // The broker reaps a step's consumer once nothing has pulled from it for its inactive threshold
+    // (plus 100 ms and a random part), and a create or an INFO does not count. A step's consumer has to
+    // outlive the round trip between its create and its first pull, and between its last delivery and
+    // its ownership check, so the threshold is twice the link's round trip, from 250 ms to 5 s.
+    const inactiveMs = Math.min(CHAT_HIST_INACTIVE_MAX_MS,
+      Math.max(CHAT_HIST_INACTIVE_MS, Math.ceil(2 * await roundTripMs(this.conn.nc, signal))));
+    const reader: ChatHistRead = { jsm, js: this.conn.js, stream, name, subject, signal, inactiveMs };
+    const first = await this.openChatHistStep(reader, { deliver_policy: DeliverPolicy.All });
+    const total = first.pending;
+    // Reading the whole channel costs about one round trip per pull, so it is kept while the round
+    // trip the create just measured puts that under a second. A busier channel or a slower link is
+    // read from its tail: its oldest and newest matching sequences bound it, and a window sized from
+    // its density holds the page, widened while it holds less. Every step creates its consumer under
+    // the same name, so each one waits for native inactivity to reap the one before it.
+    if (total <= limit + 1 || Math.ceil(total / CHAT_HIST_PULL) * first.rttMs <= CHAT_HIST_FULL_READ_MS) {
+      const out = await this.drainChatHistStep(reader, first, limit);
+      return { items: out.slice(-limit), complete: out.length <= limit };
+    }
+    const floor = await this.firstChatHistSeq(reader, first);
+    const last = await this.openChatHistStep(reader, { deliver_policy: DeliverPolicy.Last });
+    const ceiling = last.pending > 0 ? await this.firstChatHistSeq(reader, last) : floor;
+    let span = Math.ceil((ceiling - floor + 1) * Math.min(1, (2 * (limit + 1)) / total));
+    for (;;) {
+      const start = ceiling - span + 1;
+      const window = await this.openChatHistStep(reader, start <= floor
+        ? { deliver_policy: DeliverPolicy.All }
+        : { deliver_policy: DeliverPolicy.StartSequence, opt_start_seq: start });
+      const out = await this.drainChatHistStep(reader, window, limit);
+      if (out.length > limit || start <= floor) return { items: out.slice(-limit), complete: out.length <= limit };
+      span *= 4;
+    }
+  }
+
+
+  /** Create this lifecycle's `chathist_` consumer for one step of a {@link channelHistoryPage} read,
+   *  with how long the successful create took. */
+  private async openChatHistStep(r: ChatHistRead, policy: Partial<ConsumerConfig>): Promise<ChatHistStep> {
     const marker = randomUUID();
     let created: ConsumerInfo;
+    let rttMs: number;
     for (;;) {
-      signal.throwIfAborted();
+      r.signal.throwIfAborted();
       try {
         // The pinned client's add is CREATE-only. A unique description makes even an otherwise
         // identical occupied config conflict. Never bind/update it or pre-delete by shared name.
-        created = await jsm.consumers.add(stream, {
-          name, description: marker, filter_subject: subject,
-          ack_policy: AckPolicy.None, deliver_policy: DeliverPolicy.All,
-          mem_storage: true, inactive_threshold: nanos(250),
+        const sent = performance.now();
+        created = await r.jsm.consumers.add(r.stream, {
+          name: r.name, description: marker, filter_subject: r.subject,
+          ack_policy: AckPolicy.None, deliver_policy: DeliverPolicy.All, ...policy,
+          mem_storage: true, inactive_threshold: nanos(r.inactiveMs),
         });
+        rttMs = performance.now() - sent;
         break;
       } catch (e) {
         if (!(e instanceof JetStreamApiError) || e.code !== 10148) throw e; // consumer already exists
-        await delay(50, undefined, { signal });
+        await delay(50, undefined, { signal: r.signal });
       }
     }
-    signal.throwIfAborted();
+    r.signal.throwIfAborted();
     const owns = (info: ConsumerInfo) => info.created === created.created &&
-      info.config.description === marker && info.config.filter_subject === subject;
+      info.config.description === marker && info.config.filter_subject === r.subject;
     if (!owns(created)) throw new Error("channelHistoryPage: consumer ownership was not established");
-    const consumer = await this.conn.js.consumers.get(stream, name);
-    const pending = created.num_pending;
+    // Bound from the create's own reply. A lookup would spend a round trip the broker does not count
+    // as activity, before the first pull.
+    return { consumer: r.js.consumers.getConsumerFromInfo(created), pending: created.num_pending, rttMs, owns };
+  }
+
+
+  /** Deliver every message one step's consumer holds, keep the newest `limit + 1` that decode, and
+   *  confirm the consumer is still this read's own. */
+  private async drainChatHistStep(r: ChatHistRead, step: ChatHistStep, limit: number): Promise<CotalMessage[]> {
+    const { consumer, pending } = step;
+    const signal = r.signal;
     const out: CotalMessage[] = [];
     let delivered = 0;
     if (pending > 0) {
-      const iter = await consumer.consume({ max_messages: Math.min(pending, 32) });
+      const iter = await consumer.consume({ max_messages: Math.min(pending, CHAT_HIST_PULL) });
       const stop = () => iter.stop(abortReason(signal));
       signal.addEventListener("abort", stop, { once: true });
       try {
         signal.throwIfAborted();
         for await (const m of iter) {
           signal.throwIfAborted();
-          if (!subjectMatches(subject, m.subject))
+          if (!subjectMatches(r.subject, m.subject))
             throw new Error("channelHistoryPage: consumer delivered another channel; ownership was lost");
           delivered++;
           const msg = this.deps.decodeHistory(m);
@@ -256,11 +338,37 @@ export class EndpointHistory {
     signal.throwIfAborted();
     // A legacy join/recall reader can delete/recreate this fixed name. A final ownership check
     // makes that interference loud. It is detection, not a fence against those legacy readers.
-    if (!owns(await consumer.info())) throw new Error("channelHistoryPage: consumer ownership was lost");
+    if (!step.owns(await consumer.info())) throw new Error("channelHistoryPage: consumer ownership was lost");
     signal.throwIfAborted();
     // No DELETE, even after abort: a delayed owner could otherwise delete its successor between
     // INFO and DELETE. Native inactivity reaps this transient reader without that TOCTOU race.
-    return { items: out.slice(-limit), complete: out.length <= limit };
+    return out;
+  }
+
+
+  /** The stream sequence of the first message one step's consumer delivers, once the consumer is
+   *  confirmed as this read's own. */
+  private async firstChatHistSeq(r: ChatHistRead, step: ChatHistStep): Promise<number> {
+    const iter = await step.consumer.fetch({ max_messages: 1, expires: 5_000 });
+    const stop = () => iter.stop(abortReason(r.signal));
+    r.signal.addEventListener("abort", stop, { once: true });
+    let seq: number | undefined;
+    try {
+      r.signal.throwIfAborted();
+      for await (const m of iter) {
+        if (!subjectMatches(r.subject, m.subject))
+          throw new Error("channelHistoryPage: consumer delivered another channel; ownership was lost");
+        seq = m.seq;
+        break;
+      }
+    } finally {
+      r.signal.removeEventListener("abort", stop);
+      iter.stop();
+    }
+    r.signal.throwIfAborted();
+    if (seq === undefined) throw new Error("channelHistoryPage: the broker reported messages but delivered none; the read was cut short, not empty");
+    if (!step.owns(await step.consumer.info())) throw new Error("channelHistoryPage: consumer ownership was lost");
+    return seq;
   }
 
 

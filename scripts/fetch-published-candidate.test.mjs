@@ -16,7 +16,7 @@ async function fixture(t, failure) {
   t.after(() => rmSync(base, { recursive: true, force: true }));
   const root = join(base, 'source'), output = join(base, 'A');
   mkdirSync(root); writeFileSync(join(root, 'install.sh'), 'source installer\n');
-  const responses = new Map(), archives = new Map(), calls = [];
+  const responses = new Map(), archives = new Map(), calls = [], delays = [];
   for (const [index, name] of names.entries()) {
     const dir = join(base, String(index));
     mkdirSync(join(dir, 'package/dist'), { recursive: true });
@@ -52,7 +52,8 @@ async function fixture(t, failure) {
     if (args[0] === 'status') return failure === 'dirty' ? ' M file' : '';
     return failure === 'source' ? 'b'.repeat(40) : source;
   };
-  return { base, root, output, archives, calls, options: { source, version, sourceRoot: root, output, fetch: request, exec } };
+  const delay = async ms => { delays.push(ms); };
+  return { base, root, output, archives, calls, delays, options: { source, version, sourceRoot: root, output, fetch: request, exec, delay } };
 }
 
 test('synthetic public URL responses preserve every fixed-group TGZ fixture byte and file identity without rebuilding', async t => {
@@ -81,3 +82,73 @@ for (const failure of ['name', 'private', 'sha1', 'sri', 'dependency', 'runtime-
     assert(!readdirSync(f.base).some(name => name.startsWith('.A-')));
   });
 }
+
+const metadataUrl = `https://registry.npmjs.org/${encodeURIComponent(names[0])}/${version}`;
+const tarballUrl = 'https://registry.npmjs.org/fixture/-/0.tgz';
+function inject(f, target, ...faults) {
+  const inner = f.options.fetch, seen = [];
+  f.options.fetch = async (url, options) => {
+    if (url !== target) return inner(url, options);
+    seen.push(url);
+    const fault = faults[seen.length - 1];
+    if (fault === undefined) return inner(url, options);
+    if (fault instanceof Error) throw fault;
+    return new Response('registry fault', { status: fault });
+  };
+  return seen;
+}
+const fetchBaseline = f => fetchPublishedCandidate({ ...f.options, output: join(f.base, 'baseline') });
+
+for (const [label, target] of [['metadata', metadataUrl], ['tarball', tarballUrl]]) {
+  test(`a ${label} request answered 502 once is asked again and gives the same result`, async t => {
+    const f = await fixture(t);
+    const expected = await fetchBaseline(f);
+    const seen = inject(f, target, 502);
+    assert.deepEqual(await fetchPublishedCandidate(f.options), expected);
+    assert.equal(seen.length, 2);
+    assert.deepEqual(f.delays, [2000]);
+  });
+}
+
+test('a request that fails with a network error once is asked again and gives the same result', async t => {
+  const f = await fixture(t);
+  const expected = await fetchBaseline(f);
+  const seen = inject(f, metadataUrl, new TypeError('fetch failed'));
+  assert.deepEqual(await fetchPublishedCandidate(f.options), expected);
+  assert.equal(seen.length, 2);
+  assert.deepEqual(f.delays, [2000]);
+});
+
+test('a 404 fails after one request', async t => {
+  const f = await fixture(t);
+  const seen = inject(f, metadataUrl, 404);
+  await assert.rejects(fetchPublishedCandidate(f.options), new RegExp(`npm request failed: ${metadataUrl}: 404`));
+  assert.equal(seen.length, 1);
+  assert.deepEqual(f.delays, []);
+  assert(!existsSync(f.output));
+});
+
+test('a 502 on every try fails after four tries and names the URL and the last status', async t => {
+  const f = await fixture(t);
+  const seen = inject(f, metadataUrl, 502, 503, 504, 503, 502, 502);
+  await assert.rejects(fetchPublishedCandidate(f.options), new RegExp(`npm request failed: ${metadataUrl}: 503`));
+  assert.equal(seen.length, 4);
+  assert.deepEqual(f.delays, [2000, 5000, 10000]);
+  assert(!existsSync(f.output));
+});
+
+test('a wrong sha512 after a retried tarball still fails with the mismatch message', async t => {
+  const f = await fixture(t, 'sri');
+  const seen = inject(f, tarballUrl, 502);
+  await assert.rejects(fetchPublishedCandidate(f.options), /npm tarball SRI mismatch/);
+  assert.equal(seen.length, 2);
+  assert(!existsSync(f.output));
+});
+
+test('a wrong sha512 with no server error fails with the mismatch message after one request', async t => {
+  const f = await fixture(t, 'sri');
+  const seen = inject(f, tarballUrl);
+  await assert.rejects(fetchPublishedCandidate(f.options), /npm tarball SRI mismatch/);
+  assert.equal(seen.length, 1);
+  assert(!existsSync(f.output));
+});

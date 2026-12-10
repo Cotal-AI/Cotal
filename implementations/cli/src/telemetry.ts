@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { homedir, release } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -19,6 +19,7 @@ import {
   loadExtensionsManifest,
   markTelemetryNoticeShown,
   readMeshRegistry,
+  spaceFromSegment,
   type ErrorCode,
   type Outcome,
   type TelemetryLevel,
@@ -50,6 +51,12 @@ const QUOTED = /(["'`])(?:(?!\1)[^\n]){0,400}\1/g;
 const URL = /\b[a-z][a-z0-9+.-]*:\/\/[^\s'"`)]+/gi;
 const EMAIL = /[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g;
 const IPV4 = /\b\d{1,3}(?:\.\d{1,3}){3}\b/g;
+// The CLI writes a channel as `#name`, and a channel name or filter is dot-separated segments of
+// `[A-Za-z0-9_-]`, `*` or `>`, so this matches each channel a message names.
+const CHANNEL = /#[\w*>-]+(?:\.[\w*>-]+)*/g;
+// An invalid team channel card is named by its declaration path, `channels.<name>.<field>: <reason>`.
+// The field is the last segment before the colon, so the channel name is everything before it.
+const CARD_PATH = /\bchannels\.[\w-]+(?:\.[\w-]+)*?\.(\w+): /g;
 // After `~` or a drive letter one segment is a path, such as `~/notes` or `C:\project`.
 const PATH = /(?:~|[A-Za-z]:)(?:[\\/][^\s\\/'"`:)]+)+|(?:[\\/][^\s\\/'"`:)]+){2,}/g;
 const TOKEN = /[A-Za-z0-9_-]{32,}/g;
@@ -68,6 +75,8 @@ export function scrubErrorText(text: string, max = MAX_MESSAGE): string {
     .replace(URL, "<url>")
     .replace(EMAIL, "<email>")
     .replace(IPV4, "<ip>")
+    .replace(CHANNEL, "#<channel>")
+    .replace(CARD_PATH, "channels.<name>.$1: ")
     .replace(PATH, "<path>")
     .replace(TOKEN, "<token>")
     .replace(LIFECYCLE_ID, "<id>")
@@ -110,6 +119,30 @@ function maskManifestLocations(message: string, target: unknown): string {
     message = message.replaceAll(` (at ${path.join(".")})`, ` (at ${masked.join(".")})`);
   }
   return message;
+}
+
+/** The spaces this home records by name: its mesh registrations and the spaces its daemon hosts.
+ *  `undefined` when either cannot be read, so no diagnostic is sent that could still name one. */
+function recordedSpaceNames(): string[] | undefined {
+  try {
+    let hosted: string[] = [];
+    try { hosted = readdirSync(join(homeCotalDir(), "daemon")).flatMap((name) => spaceFromSegment(name) ?? []); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    return [...readMeshRegistry().entries.map((entry) => entry.space), ...hosted];
+  } catch {
+    return undefined;
+  }
+}
+
+/** Each recorded space name as `<space>`. A hosted Manager's status, refusal and update waiting
+ *  lines name its space in plain text, and a space name has no shape a pattern could find. A name
+ *  is masked only as a whole token, longest first, so a word that contains it stays. */
+function maskSpaceNames(text: string, names: readonly string[]): string {
+  for (const name of [...new Set(names)].sort((a, b) => b.length - a.length)) {
+    const literal = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    text = text.replace(new RegExp(`(?<![\\p{L}\\p{N}])${literal}(?![\\p{L}\\p{N}])`, "gu"), "<space>");
+  }
+  return text;
 }
 
 export function telemetryErrorText(command: string, error: unknown, flags: readonly string[] = [], subcommand: string | null = null): ErrorText {
@@ -173,14 +206,18 @@ export function telemetryErrorText(command: string, error: unknown, flags: reado
   if (isCommandFailure(error) && (error.code === "TARGET_NOT_FOUND" || error.code === "TARGET_UNAVAILABLE") &&
       error.target !== null && typeof error.target === "object" && "requestedManagerInstance" in error.target &&
       typeof error.target.requestedManagerInstance === "string") return { message: null, stack: null };
+  // A hosted Manager's active-seats refusal lists seat names, which can be any text, after its count.
+  const seats = / holds (\d+) active seat\(s\): /.exec(error instanceof Error ? error.message : String(error));
+  if (seats) return { message: `a hosted Manager holds ${seats[1]} active seat(s)`, stack: null };
+  const spaces = recordedSpaceNames();
   if (error instanceof Error) {
     // The structured target knows the whole project path, including characters that stop a path regex.
     const target = isConnectRefusal(error) || isCommandFailure(error) ? error.target : undefined;
     const root = target !== null && typeof target === "object" && "root" in target ? target.root : undefined;
     const message = maskManifestLocations(typeof root === "string" && root.length > 0 ? error.message.replaceAll(root, "<path>") : error.message, target);
-    return { message: scrubErrorText(message), stack: error.stack ? scrubStack(error.stack) : null };
+    return { message: spaces ? scrubErrorText(maskSpaceNames(message, spaces)) : null, stack: error.stack ? scrubStack(error.stack) : null };
   }
-  return { message: scrubErrorText(String(error)), stack: null };
+  return { message: spaces ? scrubErrorText(maskSpaceNames(String(error), spaces)) : null, stack: null };
 }
 
 /** The intake: the public one, or `COTAL_TELEMETRY_URL` for a self-hosted intake. Throws the typed

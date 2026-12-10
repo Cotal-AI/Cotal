@@ -1,7 +1,7 @@
 /** How often a refused account read is asked again, and when a refusal is final. */
 
 import type { AuthSpaceCatalogAccount } from "@cotal-ai/core";
-import { fetchIdpJwt, IdpSessionRejectedError, loadIdpSession, requestAccountMachine } from "@cotal-ai/auth";
+import { fetchIdpJwt, IdpSessionRejectedError, IdpUnreachableError, loadIdpSession, requestAccountMachine } from "@cotal-ai/auth";
 import { validateCatalogSnapshot, type SpaceCatalogSnapshot } from "@cotal-ai/cli/space-catalog";
 import { accountRecordDir } from "./account-identity.js";
 import type { AccountComputerStatus } from "./account-state.js";
@@ -21,6 +21,21 @@ export interface AccountCloud {
   reason?: AccountCloudReason;
   /** The one sentence window, pill and tray show while this retry is due. Absent during the quiet minute. */
   notice?: string;
+}
+
+/** The request a retry follows: the route's template, never the host, query or this computer's id, and the status, or the error's class name when the host did not answer. */
+export type AccountReadFailure = { method: "PUT" | "GET"; status: number } | { method: "PUT" | "GET"; error: string };
+
+/** The last request of a poll: its method, and its status once the host answered. */
+export interface AccountRead { method: "PUT" | "GET"; status?: number }
+
+const ACCOUNT_ROUTES = { PUT: "/api/cli/machines/<machine>", GET: "/api/cli/machines/<machine>/spaces" } as const;
+
+/** What a poll that threw says about its request. A local failure, or an answer that was not a refusal, names none. */
+export function accountReadFailure(read: AccountRead | undefined, error: unknown): AccountReadFailure | undefined {
+  if (!read) return undefined;
+  if (error instanceof IdpUnreachableError) return { method: read.method, error: error.constructor.name };
+  return read.status !== undefined && read.status >= 300 && read.status !== 304 ? { method: read.method, status: read.status } : undefined;
 }
 
 type AccountReadOutcome =
@@ -64,13 +79,13 @@ export function accountCloudNotice(cloud: AccountCloud | undefined, now: number,
 }
 
 /** Remember that a read is being asked again. The first failure waits a random time up to 5 seconds. */
-export function noteAccountRetry(cloud: AccountCloud | undefined, failures: number, now: number, reason: AccountCloudReason, agentsRunning: boolean, retryAfterMs?: number): { cloud: AccountCloud; failures: number; retryAt: number; logged: string } {
+export function noteAccountRetry(cloud: AccountCloud | undefined, failures: number, now: number, reason: AccountCloudReason, agentsRunning: boolean, retryAfterMs?: number, failure?: AccountReadFailure): { cloud: AccountCloud; failures: number; retryAt: number; logged: string } {
   const since = cloud?.state === "retrying" && cloud.since ? cloud.since : new Date(now).toISOString();
   const count = failures + 1;
   const next: AccountCloud = { state: "retrying", since, reason };
   next.notice = accountCloudNotice(next, now, agentsRunning);
   const elapsed = Math.max(0, now - Date.parse(since));
-  return { cloud: next, failures: count, retryAt: now + accountRetryDelayMs(count, retryAfterMs, elapsed), logged: `read is retrying (${reason})` };
+  return { cloud: next, failures: count, retryAt: now + accountRetryDelayMs(count, retryAfterMs, elapsed), logged: `read is retrying (${reason})${failure ? ` ${failure.method} ${ACCOUNT_ROUTES[failure.method]} ${"status" in failure ? failure.status : failure.error}` : ""}` };
 }
 
 /** A successful read drops the retry. The caller logs only when one was running. */
@@ -90,6 +105,7 @@ interface AccountPollContext {
   etag?: string;
   intentGeneration?: number;
   lastHeartbeat: number;
+  sentName?: string;
   sentHosting?: string;
   sentAck?: string;
   snapshot?: SpaceCatalogSnapshot;
@@ -99,10 +115,11 @@ interface AccountPollContext {
   cloud?: AccountCloud;
   failures: number;
   retryAt: number;
+  reading?: AccountRead;
 }
 
 interface AccountPollHooks {
-  beginRetry: (context: AccountPollContext, reason: AccountCloudReason, retryAfterMs?: number) => void;
+  beginRetry: (context: AccountPollContext, reason: AccountCloudReason, retryAfterMs?: number, failure?: AccountReadFailure) => void;
   finishRetry: (context: AccountPollContext) => void;
   requireSignIn: (context: AccountPollContext, reason?: "computer-removed") => void;
 }
@@ -128,6 +145,7 @@ function repairMetadata(repair: CloudRepair | undefined, ack: ReturnType<CloudRe
 /** One registration and one desired-spaces read. A refusal retries or asks for a sign-in, and never empties the desired set. */
 export async function pollAccountComputer(home: string, account: AuthSpaceCatalogAccount, machineId: string, name: string, version: string, vitals: { sampledAt: string } | undefined, vitalsError: string | undefined, reconciler: ReturnType<typeof createAccountReconciler>, context: AccountPollContext, signal: AbortSignal, hooks: AccountPollHooks, repair?: CloudRepair): Promise<{ transient: boolean }> {
   const state = context.state;
+  context.reading = undefined;
   // The host can name a Manager after this computer only when the computer says which ones it hosts.
   const spaces = context.snapshot?.spaces ?? [];
   const managers = reconciler.hostedManagers(spaces);
@@ -136,28 +154,33 @@ export async function pollAccountComputer(home: string, account: AuthSpaceCatalo
   const hostedKey = JSON.stringify(hosting);
   const repairAccount = { key: account.ownerKey, dir: accountRecordDir(home, account) }, ack = repair?.ack(repairAccount), ackKey = JSON.stringify(ack ?? null);
   const sampled = vitals;
-  const call = (method: "PUT" | "GET") => requestAccountMachine({ dir: home, idpUrl: account.idpUrl, machineId, method, signal: AbortSignal.any([signal, context.abort.signal]),
-    ...(method === "GET" ? { etag: context.etag } : { metadata: { name, platform: process.platform as "linux" | "darwin" | "win32", daemonVersion: version, ...hosting, ...(sampled && !vitalsError ? { vitals: sampled as never } : {}), ...repairMetadata(repair, ack) } }) });
-  const settle = async (result: { status: number; body?: unknown; retryAfterMs?: number }): Promise<AccountReadOutcome> => {
+  const call = async (method: "PUT" | "GET") => {
+    const reading: AccountRead = { method };
+    context.reading = reading;
+    const result = await requestAccountMachine({ dir: home, idpUrl: account.idpUrl, machineId, method, signal: AbortSignal.any([signal, context.abort.signal]),
+      ...(method === "GET" ? { etag: context.etag } : { metadata: { name, platform: process.platform as "linux" | "darwin" | "win32", daemonVersion: version, ...hosting, ...(sampled && !vitalsError ? { vitals: sampled as never } : {}), ...repairMetadata(repair, ack) } }) });
+    reading.status = result.status;
+    return result;
+  };
+  const settle = async (method: "PUT" | "GET", result: { status: number; body?: unknown; retryAfterMs?: number }): Promise<AccountReadOutcome> => {
     const bareRefusal = result.status === 401 || result.status === 403;
     const rejected = bareRefusal && await accountSessionRejected(home, account.idpUrl, AbortSignal.any([signal, context.abort.signal]));
     const outcome = classifyAccountRead(result.status, result.body, rejected, result.retryAfterMs);
     if (outcome.kind === "sign-in") { hooks.requireSignIn(context, outcome.reason); return outcome; }
-    if (outcome.kind === "transient") hooks.beginRetry(context, outcome.reason, outcome.retryAfterMs);
+    if (outcome.kind === "transient") hooks.beginRetry(context, outcome.reason, outcome.retryAfterMs, { method, status: result.status });
     return outcome;
   };
   // A new repair ack goes out on this poll, not at the next minute's heartbeat.
-  if (Date.now() - context.lastHeartbeat >= 60_000 || hostedKey !== context.sentHosting || (repair && ackKey !== context.sentAck)) {
+  if (Date.now() - context.lastHeartbeat >= 60_000 || name !== context.sentName || hostedKey !== context.sentHosting || (repair && ackKey !== context.sentAck)) {
     context.abort.signal.throwIfAborted();
-    const sentName = name;
     const result = await call("PUT");
-    const outcome = await settle(result);
+    const outcome = await settle("PUT", result);
     if (outcome.kind !== "answered") return { transient: outcome.kind === "transient" };
     if (result.status === 404) { state.mode = "per-space"; state.hostSupport = "unsupported"; state.message = "account computers unsupported; existing per-space connections remain local"; hooks.finishRetry(context); return { transient: false }; }
     if (result.status !== 200 && result.status !== 201) throw new Error("computer registration unavailable");
     const body = result.body as { v?: unknown; machine?: { id?: unknown; lastSeenAt?: unknown } } | undefined;
     if (body?.v !== 1 || body.machine?.id !== machineId || typeof body.machine.lastSeenAt !== "string" || !Number.isFinite(Date.parse(body.machine.lastSeenAt))) throw new Error("invalid computer registration response");
-    context.lastHeartbeat = sentName === name ? Date.now() : 0; context.sentHosting = hostedKey; context.sentAck = ackKey; state.lastRegistration = body.machine.lastSeenAt; state.hostSupport = "supported";
+    context.lastHeartbeat = Date.now(); context.sentName = name; context.sentHosting = hostedKey; context.sentAck = ackKey; state.lastRegistration = body.machine.lastSeenAt; state.hostSupport = "supported";
   }
   context.abort.signal.throwIfAborted();
   const generation = context.intentGeneration;
@@ -174,7 +197,7 @@ export async function pollAccountComputer(home: string, account: AuthSpaceCatalo
     delete state.message;
     return { transient: false };
   }
-  const outcome = await settle(result);
+  const outcome = await settle("GET", result);
   if (outcome.kind !== "answered") return { transient: outcome.kind === "transient" };
   if (result.status !== 200) throw new Error("computer desired spaces unavailable");
   const snapshot = bodyOf(result.body);

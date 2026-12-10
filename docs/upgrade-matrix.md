@@ -248,6 +248,21 @@ capture on macOS has a 15-second deadline to allow for slow CLI startup on a bus
 artifact records the start and finish times. A timeout still fails the independent final-state check.
 Missing, unreadable, timed-out or truncated observations remain explicit. Diagnostics never turn an
 update failure into a pass.
+
+When a recorded call prints `waiting for another cotal command (pid <id>) to finish changing this
+installation`, or is five seconds from its timeout, the cell also records who holds the closure
+lock while the call is still running. On Linux the call's `lockHolder` entry holds the named
+process and its parents up to pid 1, each with its parent pid, start time and command line, and
+one extra daemon snapshot named `during-wait-<n>` or `at-timeout-<n>` that includes
+`.update-closure.lock` and the daemon log as they are at that moment. A command line is recorded
+by shape: program and path arguments by file name, flag names without their values, short
+lowercase words that do not follow a flag, and `<arg>` for anything else. No environment or working
+directory is recorded. On macOS and Windows the record says that nothing was captured on that
+platform. A part that cannot be read is recorded as a failed capture, with the reason. The capture
+never changes a call's result, exit code, timeout or elapsed time. After the call ends the cell
+waits at most five seconds for a capture, and a part that has not finished by then is recorded as
+failed next to the parts that did.
+
 The daemon-hosted consent failure tracked in [#6822](https://github.com/Cotal-AI/Cotal/issues/6822)
 is a product failure, not a known refusal.
 The standalone cell starts with `up --detach` and records its
@@ -280,10 +295,21 @@ Both public latest resolutions must match the frozen target. The published next-
 explicit paired synthetic target while retaining the public source bytes. If a newer release supersedes
 the frozen public target, the cell fails rather than certifying the wrong version.
 
-Each cell runs in a fresh disposable hosted runner. The release matrix admits up to 56 required
-product cells concurrently. GitHub runner availability still controls when a job starts. The six native builders
-retain their separate concurrency limit. Artifact timestamps record actual durations; neither the
-workflow limit nor the per-job timeout is a publication-time guarantee.
+Each cell runs in a fresh disposable hosted runner. The release matrix has 56 required product
+cells in two jobs with the same steps. The cells that run on an arm64 Mac form their own job, which
+runs at most four at a time, because hosted arm64 Mac machines are short and the release's own
+Mac jobs need two of them as well. The other 38 cells are admitted concurrently. The summary job
+waits for both jobs and requires every cell. GitHub runner availability still controls when a job
+starts. The five native builders off arm64 Mac retain their separate concurrency limit. The arm64 Mac
+builder is a job of its own, because the host sometimes gives it no machine and ends it after about 15
+minutes with no step run. Its first step records that it got a machine. When that record is missing,
+and the run was not cancelled, one retry runs on the same label with the same steps in the same run.
+The candidate is packed from whichever of the two succeeded. A builder that ran and failed is not
+retried. The summary records what both jobs reported. After a retry that succeeded, the run's
+conclusion still reads cancelled or failure, because the first builder stays a cancelled job. Read the
+result of the `release-summary` job and its census of required, passed and failed cells instead.
+Artifact timestamps record
+actual durations; neither the workflow limit nor the per-job timeout is a publication-time guarantee.
 
 ## Exclusions
 

@@ -56,7 +56,7 @@ function spawnWithState(bin, args, state) {
   }
 }
 
-export async function runPool(commands, { jobs, runMarker, indices, onStart }) {
+export async function runPool(commands, { jobs, runMarker, indices, onStart, keepGoing = false }) {
   const root = mkdtempSync(join(tmpdir(), "csp-"));
   // Corepack otherwise changes its cache when HOME/XDG_CACHE_HOME changes for a suite.
   const corepackHome = process.env.COREPACK_HOME ?? join(
@@ -67,6 +67,8 @@ export async function runPool(commands, { jobs, runMarker, indices, onStart }) {
   let next = 0;
   let printed = 0;
   let failure;
+  const failures = [];
+  const fail = (found) => { if (keepGoing) failures.push(found); else failure ??= found; };
   let interrupted;
   const stop = (entry, reason) => {
     entry.stopped ??= reason;
@@ -123,8 +125,9 @@ export async function runPool(commands, { jobs, runMarker, indices, onStart }) {
       if (bytes > OUTPUT_LIMIT) return;
       bytes += chunk.length;
       if (bytes > OUTPUT_LIMIT) {
-        failure ??= { cmd, reason: "output exceeded 32 MiB", status: 1 };
-        stopOthers(`failure of ${cmd}`);
+        fail({ cmd, reason: "output exceeded 32 MiB", status: 1 });
+        if (keepGoing) stop(entry, "output exceeded 32 MiB");
+        else stopOthers(`failure of ${cmd}`);
       } else chunks.push(chunk);
     };
     child.stdout.on("data", take);
@@ -142,7 +145,7 @@ export async function runPool(commands, { jobs, runMarker, indices, onStart }) {
         r.cells = sentinel?.cells ?? 0;
         r.skipped = sentinel?.kind === "skipped" ? sentinel.reason : undefined;
         const reason = r.status !== 0 ? `exit ${r.status}` : !sentinel ? "no sentinel" : hasPostTallyAssertions(out) ? "assertion results after final tally" : sentinel.kind !== "skipped" && sentinel.cells === 0 ? "zero cells" : undefined;
-        if (!r.stopped && reason) failure ??= { cmd, reason, status: r.status || 1 };
+        if (!r.stopped && reason) fail({ cmd, reason, status: r.status || 1 });
         if (r.stopped) r.status = r.status || 1;
         // Reap and record attributable leaks before sweeping the remaining process group.
         killGroup(child, "SIGKILL");
@@ -175,7 +178,7 @@ export async function runPool(commands, { jobs, runMarker, indices, onStart }) {
     const workers = await Promise.allSettled(Array.from({ length: jobs }, worker));
     const failed = workers.find((r) => r.status === "rejected");
     if (failed) throw failed.reason;
-    return { results: results.filter(Boolean), failure, interrupted };
+    return { results: results.filter(Boolean), failure, failures, interrupted };
   } finally {
     clearInterval(heartbeat);
     onExit();

@@ -113,6 +113,38 @@ function launchLog(file: string, header: Buffer) {
   };
 }
 
+/** The time a stamped line starts with: UTC, ISO form, milliseconds. */
+export const logTimePrefix = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z /;
+
+/** Lines that stay as written, with no time in front. An app of an older version can read a service
+ *  log that a newer install wrote, and it matches these lines whole. The launch line is written
+ *  before any output and is not stamped either. */
+const unstampedLines = ["daemon startup refused:", "daemon startup refusal code:"];
+
+/** Puts the time a line began in front of each complete line. A partial line waits for its end. */
+function lineStamper() {
+  let partial = "";
+  let began = "";
+  const stamp = (line: string): string => {
+    const time = began;
+    partial = "";
+    began = "";
+    return unstampedLines.some(prefix => line.startsWith(prefix)) ? `${line}\n` : `${time} ${line}\n`;
+  };
+  return {
+    push(text: string): string {
+      const now = new Date().toISOString();
+      const pieces = text.split("\n");
+      const rest = pieces.pop()!;
+      let stamped = "";
+      for (const piece of pieces) { began ||= now; stamped += stamp(partial + piece); }
+      if (rest) { began ||= now; partial += rest; }
+      return stamped;
+    },
+    flush: (): string => { if (!partial) return ""; return stamp(partial); },
+  };
+}
+
 /** Start a fresh private log for this launch. Keep stdout/stderr behavior for manual diagnosis. */
 export function captureNativeDaemonOutput(state: string): void {
   if (capturing) return;
@@ -122,16 +154,23 @@ export function captureNativeDaemonOutput(state: string): void {
   writeSecretFile(file, header);
   const log = launchLog(file, header);
   capturing = true;
+  const tails: (() => string)[] = [];
   for (const stream of [process.stdout, process.stderr]) {
     const original = stream.write.bind(stream);
+    const stamper = lineStamper();
+    tails.push(stamper.flush);
     stream.write = ((chunk: string | Uint8Array, ...args: unknown[]) => {
       const text = (typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"))
         .replace(/eyJ[A-Za-z0-9_.-]*/g, "<redacted>");
-      log.write(Buffer.from(text));
+      const stamped = stamper.push(text);
+      if (stamped) log.write(Buffer.from(stamped));
       return Reflect.apply(original, stream, [chunk, ...args]);
     }) as typeof stream.write;
   }
-  process.once("exit", () => log.close());
+  process.once("exit", () => {
+    for (const tail of tails) { const text = tail(); if (text) log.write(Buffer.from(text)); }
+    log.close();
+  });
   if (!archived) process.stderr.write("daemon: could not save the previous service log\n");
 }
 

@@ -14,7 +14,8 @@
  *  3. After `up`, the broker refuses the revoked credential, and the refusal names the revocation and
  *     a new key with the file's grants, for `who` and `send`; `whoami --creds` reports when the key
  *     was revoked. Another minted credential still reads, and the channel history is kept. `auth mint
- *     --identity` refuses the revoked key, CONFLICT, and a fresh mint works. A post that fresh file
+ *     --identity` refuses the revoked key, CONFLICT, and a fresh mint works; it also refuses a key recorded
+ *     single-use, as a daemon's serve key is. A post that fresh file
  *     may not make names its post grant, read from the file. A label's own revoked standing file is a
  *     revoked finding in doctor auth, whose repair is --replace with its grants, and --replace gives
  *     the label a new key that posts.
@@ -29,7 +30,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import { accountRevocations, createSpaceAuth, mintCreds, mintLifecycleUid, newIdentity } from "@cotal-ai/core";
 import { assertSmokeSandboxDown, createSuite, freePort, recordSmokeSandbox, type SmokeSandboxAnchor } from "@cotal-ai/smoke-kit";
 
@@ -42,8 +43,8 @@ const configDir = join(home, "xdg");
 // suite; they get only the private home and the values set below.
 for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
 process.env.COTAL_HOME = home;
-const env = { ...process.env, COTAL_HOME: home, XDG_CONFIG_HOME: configDir, COTAL_SKIP_CONNECTOR_SEED: "1" };
-const { codeSpan, getSpaceAuth, shellPath, workspaceSecretStore } = await import("@cotal-ai/workspace");
+const env: NodeJS.ProcessEnv = { ...process.env, COTAL_HOME: home, XDG_CONFIG_HOME: configDir, COTAL_SKIP_CONNECTOR_SEED: "1" };
+const { codeSpan, getSpaceAuth, recordSingleUseKey, shellPath, workspaceSecretStore } = await import("@cotal-ai/workspace");
 
 const { check, finish } = createSuite();
 const anchors = new Map<string, SmokeSandboxAnchor>();
@@ -73,6 +74,10 @@ const folder = (name: string) => {
   roots.push(root);
   return root;
 };
+// A remedy printed for another folder names the `cotal` on PATH, else this process's own node and loader, so the children run with a launcher first on PATH.
+const launcher = folder("launcher");
+writeFileSync(join(launcher, "cotal"), `#!/bin/sh\nexec ${shellPath(process.execPath)} --import ${shellPath(TSX_IMPORT)} ${shellPath(CLI)} "$@"\n`, { mode: 0o700 });
+env.PATH = `${launcher}${delimiter}${process.env.PATH ?? ""}`;
 
 process.on("exit", () => { for (const path of [home, ...roots]) rmSync(path, { recursive: true, force: true }); });
 
@@ -221,6 +226,12 @@ try {
       reuse.status === 2 && reuse.env?.error?.code === "CONFLICT" && reuse.env.error.message.includes(`${key} was revoked at`) && reuse.env.error.remedy === "mint a fresh key: run auth mint without --identity", shown(reuse));
     const fresh = cli(root, "auth", "mint", "fresh", "--out", join(creds, "fresh.creds"), "--json");
     check("a fresh mint works", fresh.status === 0 && fresh.env?.result?.identity !== key, shown(fresh));
+    // A key recorded single-use, as a daemon records each serve key it mints, is never signed a second time.
+    const freshKey = String(fresh.env?.result?.identity ?? "");
+    await recordSingleUseKey(workspaceSecretStore(root), space, freshKey, Math.floor(Date.now() / 1000) + 3600);
+    const second = cli(root, "auth", "mint", "twice", "--identity", join(creds, "fresh.creds"), "--out", join(creds, "twice.creds"), "--json");
+    check("auth mint --identity refuses a key recorded single-use, CONFLICT, and writes nothing",
+      second.status === 2 && second.env?.error?.code === "CONFLICT" && second.env.error.message.includes(`${freshKey} is a serve key that signs exactly one JWT`) && !existsSync(join(creds, "twice.creds")), shown(second));
     // A --creds agent file holds its own post grant, so a refused post names it.
     const unposted = cli(root, "send", "-c", "general", "no post grant", "--json", "--creds", join(creds, "fresh.creds"), "--space", space, "--server", server);
     check("a post the fresh file may not make names its post grant, read from the file",

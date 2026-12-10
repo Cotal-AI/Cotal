@@ -307,6 +307,14 @@ try {
     addNative(join(root, "prebuilds", platformNative));
     addNative(join(root, "build", "Release", platformNative));
   }
+  // The runtime host reads the retained workflow worker from disk instead of importing it, so the load hook
+  // never logs it. Any other file a module reads this way needs the same explicit entry.
+  for (const root of nativePackages) {
+    if ((JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { name?: unknown }).name !== "@cotal-ai/lang") continue;
+    const worker = join(root, "dist", "engine", "worker-entry.retained.js");
+    if (!existsSync(worker)) throw new Error(`the language package has no retained workflow worker at ${worker}; build it first`);
+    closure.add(realpathSync(worker));
+  }
   for (const file of [...closure]) {
     let directory = dirname(file);
     while (directory.startsWith(workspace)) {

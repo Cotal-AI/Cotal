@@ -1053,19 +1053,23 @@ export async function mintClaimsUpdaterCreds(sys: { pub: string; signingSeed: st
 /** Re-sign `accountJwt` (an account claim this broker's operator signed) with each `{ key, at }` added to
  *  its revocations where the key is not already revoked; an existing entry is kept as it stands, unless the
  *  entry is marked `raise`, which advances an earlier entry to `at` and never lowers it (a key no JWT is
- *  signed on again, SPEC 13.1). Every other claim field is carried over, including the claim's own expiry.
- *  `at` must be a positive whole number of seconds. */
-export async function addAccountRevocations(operatorSeed: string, accountJwt: string, keys: readonly { key: string; at: number; raise?: true }[]): Promise<string> {
+ *  signed on again, SPEC 13.1). Each `prune` entry is removed only where the claim still revokes that key at
+ *  that same `at` and `keys` does not name it. A key named twice in `keys` refuses. Every other claim field
+ *  is carried over, including the claim's own expiry. Every `at` must be a positive whole number of seconds. */
+export async function addAccountRevocations(operatorSeed: string, accountJwt: string, keys: readonly { key: string; at: number; raise?: true }[], prune: readonly { key: string; at: number }[] = []): Promise<string> {
   if (!operatorSeed) throw new Error("addAccountRevocations: the broker operator seed is required - a stripped broker cannot re-sign the space account");
-  for (const { key, at } of keys) {
+  for (const { key, at } of [...keys, ...prune]) {
     if (!isUserNkey(key)) throw new Error("addAccountRevocations: not a user public key");
     if (!Number.isSafeInteger(at) || at <= 0) throw new Error("addAccountRevocations: at must be a positive whole number of seconds");
   }
+  if (new Set(keys.map((k) => k.key)).size !== keys.length) throw new Error("addAccountRevocations: a key is named more than once");
   const claims = decode<Account>(accountJwt);
   const okp = fromSeed(new TextEncoder().encode(operatorSeed));
   if (claims.iss !== okp.getPublicKey() || !isAccountNkey(claims.sub ?? ""))
     throw new Error("addAccountRevocations: the account was not signed by this broker's operator - refusing to re-sign it");
   const revocations = { ...(claims.nats.revocations ?? {}) };
+  for (const { key, at } of prune)
+    if (revocations[key] === at && !keys.some((k) => k.key === key)) delete revocations[key];
   for (const { key, at, raise } of keys)
     if (revocations[key] === undefined || (raise && revocations[key]! < at)) revocations[key] = at;
   return encodeAccount(claims.name, claims.sub!, { ...claims.nats, revocations }, {

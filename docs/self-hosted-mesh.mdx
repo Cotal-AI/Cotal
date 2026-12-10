@@ -95,7 +95,7 @@ On the connecting computer, ask the operator for the space name and the broker a
 cotal space add --file ./connection.json --root .
 ```
 
-Run `cotal login --idp <url>` with your own account. The operator must also grant your account access to the space.
+Run `cotal login --idp <url>` with your own account. The operator must also grant your account access to the space. For a space in Cotal Cloud, [connect the computer](headless-cli.mdx) instead.
 
 For static auth, use `cotal space add <name> --server <url> --root <dir> --mode auth`. The local folder must already hold the space's trust files under `.cotal/auth`. A signing key grants authority over the entire space. If the computer should have less access, ask for a scoped credential instead. Use it with `--creds` and `--server` on commands that accept those flags.
 

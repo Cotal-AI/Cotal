@@ -1,7 +1,7 @@
 /** Repair moves the background service from another Cotal installation to this one and keeps every
  *  record: sign-in, this computer's identity and each space's service records. A failed start of
  *  this installation's service puts the other one back. Uninstall still erases the same records. */
-import assert from "node:assert/strict";
+import assertBase from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, constants, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
@@ -10,9 +10,12 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
-import { killAndAwaitExit, skipSuite } from "@cotal-ai/smoke-kit";
+import { countedAssert, emitSentinel, killAndAwaitExit, skipSuite } from "@cotal-ai/smoke-kit";
 import { daemonPaths } from "../daemon/endpoint.js";
 import { queryDaemon } from "../daemon/client.js";
+
+const counted = countedAssert(assertBase);
+const assert: typeof assertBase = counted.assert;
 
 if (process.platform !== "linux") skipSuite("daemon repair takeover: recording Linux supervisor required");
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -262,3 +265,4 @@ process.exit(0)
     console.log(`Retained ${mode} takeover fixture: ${root}`);
   }
 }
+emitSentinel({ passed: counted.cells(), failed: 0 });

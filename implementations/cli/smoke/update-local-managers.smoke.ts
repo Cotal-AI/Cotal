@@ -1,5 +1,6 @@
 import { once } from "node:events";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { closeSync, openSync, readdirSync as listFds, readFileSync as readProc, readlinkSync as readFdLink } from "node:fs";
 import { createServer } from "node:http";
 import strictAssert from "node:assert/strict";
 import { isReachable } from "@cotal-ai/core";
@@ -11,6 +12,7 @@ import { SEED_BUILTINS } from "../src/seed/paths.js";
 const counted = countedAssert(strictAssert);
 const assert: typeof strictAssert = counted.assert as typeof strictAssert;
 const bindAliasCount = { passed: 0, skipped: 0 };
+const goneReds: string[] = [];
 const recoveryNotice = (instance: string) => `Check the connection to Manager ${instance} because update could not read its custody and is keeping its loaded connectors.`;
 const seen: Record<string, unknown>[] = [];
 const ownProcess = identityRecord(process.pid);
@@ -323,7 +325,13 @@ async function checkRenamedManagerInstall(): Promise<void> {
       ] as const) {
         // The plain cell's unanswered-custody check takes down this broker and owns its replacement.
         // Reuse the live broker for the deleted service before the plain cell starts its Manager.
-        if (mode === "plain") await checkDeletedServiceManagerUpdate({ entry: own.entry, launch: stage("deleted-service"), root, env, server });
+        if (mode === "plain") {
+          await checkDeletedServiceManagerUpdate({ entry: own.entry, launch: stage("deleted-service"), root, env, server });
+          await checkDeletedDaemonManagerUpdate({ entry: own.entry, launch: stage("deleted-daemon"), root, env, server });
+          await checkGoneDaemonVariants({ own, stage, root, env, server });
+          await checkGoneDaemonPcShapes({ own, stage, root, env, server });
+          await checkGoneDaemonHandover({ stage, root, env, server });
+        }
         const childEnv = mode === "node-options" ? { ...env, NODE_OPTIONS: "--no-warnings" } : env;
         const child = spawn(process.execPath, [entry, "supervise", "--space", space, "--server", server], { cwd: project, env: childEnv, stdio: ["ignore", "pipe", "pipe"] });
         const releaseChild = teardownOnSignal(child);
@@ -429,6 +437,922 @@ async function checkRenamedManagerInstall(): Promise<void> {
     else process.env.XDG_CONFIG_HOME = priorConfig;
     rmSync(root, { recursive: true, force: true });
   }
+}
+
+interface GoneLaunch { entry: string; prefix: string; mapping: string }
+interface GoneDaemonOptions {
+  name: string; launch: GoneLaunch; root: string; env: NodeJS.ProcessEnv; server: string;
+  node?: string; listenPort?: number; addon?: boolean; unit?: boolean; scope?: boolean;
+  /** Node arguments between the program and the entry, as a source run through a loader has them. */
+  preload?: string[];
+  extraEnv?: NodeJS.ProcessEnv;
+}
+/** What the fixture host is told to hold, read from its control file on every tick. */
+interface GoneWant { child?: boolean; listen?: string; connect?: boolean; churn?: boolean }
+interface GoneDaemon {
+  pid: number; proc: string; space: string; home: string; peerEnv: NodeJS.ProcessEnv; heldReference: string;
+  addon?: { dir: string; file: string }; goneLaunch(): void; goneHome(): void; control(want: GoneWant): void;
+}
+
+// Function declarations: the top-level await above runs these cells before a later `const` is initialized.
+function goneCell(text: string): void { console.log(`update custody: gone-home daemon ${text}`); }
+function skipGone(cells: string, why = "needs a plain scope; this runner is inside a service unit"): void { console.log(`SKIP gone-home daemon ${cells}: ${why}`); }
+function serviceLeaf(part: string): boolean { return part.endsWith(".service") && !/^user@\d+\.service$/.test(part); }
+function inServiceUnit(): boolean {
+  return readFileSync("/proc/self/cgroup", "utf8").split("\n").some(line => line.split(":").slice(2).join(":").split("/").some(serviceLeaf));
+}
+function systemdRun(args: string[]) { return spawnSync("systemd-run", ["--user", "--quiet", ...args], { encoding: "utf8", timeout: 20_000 }); }
+
+/** Assert the shape a cell is about, a `user@<digits>.service` component and a last component with
+ *  `suffix`, and return the host's cgroup path with digits masked and its own unit name hidden. */
+function cgroupLayout(proc: string, suffix: ".scope" | ".service"): string {
+  const lines = readFileSync(`${proc}/cgroup`, "utf8").split("\n").filter(Boolean);
+  const line = lines.find(row => /^\d+:(?:name=systemd)?:/.test(row));
+  assert.ok(line, `the host has a systemd cgroup path: ${lines.join(" | ")}`);
+  const parts = line!.split(":").slice(2).join(":").split("/").filter(Boolean);
+  assert.ok(parts.some(part => /^user@\d+\.service$/.test(part)), `the host's cgroup path has a user@<digits>.service component: ${line}`);
+  assert.ok(parts.at(-1)!.endsWith(suffix), `the host's cgroup leaf ends in ${suffix}: ${line}`);
+  return parts.map((part, index) => index === parts.length - 1 ? part.replace(/^.*(\.[a-z]+)$/, "<unit>$1") : part.replace(/\d+/g, "N")).join("/");
+}
+
+/** How a host in a plain scope can be started: directly when this runner is in one, else through
+ *  a transient user scope; undefined when neither is available. */
+function plainScope(): "direct" | "scope" | undefined {
+  if (!inServiceUnit()) return "direct";
+  return systemdRun(["--scope", "--", "true"]).status === 0 ? "scope" : undefined;
+}
+
+async function waitUntil(cell: string, done: () => boolean | Promise<boolean>, ms = 5_000): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (!await done()) {
+    assert.ok(Date.now() < deadline, cell);
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+}
+
+/** A unit is started without `--pipe`: the systemd-run client would otherwise stay alive with the
+ *  host's own argv and the census would meet it first. The unit logs to `log`, and its process is
+ *  found through the unit's MainPID. */
+function daemonLaunchCommand(command: string[], peerEnv: NodeJS.ProcessEnv, mode: "direct" | "scope" | "unit", prefix: string, unit: string, log: string) {
+  if (mode === "direct") return { file: command[0]!, args: command.slice(1), env: peerEnv };
+  const pairs = Object.entries(peerEnv).flatMap(([key, value]) => value === undefined ? [] : [`${key}=${value}`]);
+  if (mode === "scope") return { file: "systemd-run", args: ["--user", "--scope", "--quiet", "--", "/usr/bin/env", "-i", ...pairs, ...command], env: process.env };
+  return { file: "systemd-run", args: ["--user", "--quiet", "--collect", `--unit=${unit}`, `--working-directory=${prefix}`,
+    `--property=StandardOutput=append:${log}`, `--property=StandardError=append:${log}`,
+    ...pairs.map(pair => `--setenv=${pair}`), "--", ...command], env: process.env };
+}
+
+function daemonFixtureSource(o: { held: string; control: string; temp: string; addon?: string; listenPort?: number }): string {
+  const q = (value: string) => JSON.stringify(value);
+  return `\nimport { existsSync as fixtureExists, openSync as fixtureOpen, closeSync as fixtureClose, unlinkSync as fixtureUnlink, readFileSync as fixtureRead } from "node:fs";
+import { createServer as fixtureServer, connect as fixtureConnect } from "node:net";
+import { spawn as fixtureSpawn } from "node:child_process";
+let fixtureHeld, fixtureChild, fixtureListener, fixtureListenPath, fixtureClient, fixtureChurn = false, fixtureLast, fixtureSerial = 0, fixtureWant = {};
+${o.addon ? `process.dlopen({ exports: {} }, ${q(o.addon)});` : ""}
+for (const name of ["a", "b"]) { const path = ${q(o.temp)} + "/fixture-" + name + "-" + process.pid; fixtureOpen(path, "w+"); fixtureUnlink(path); }
+${o.listenPort ? `fixtureServer().on("error", () => {}).listen(${o.listenPort}, "127.0.0.1");` : ""}
+function fixtureSpin() {
+  if (!fixtureChurn) { if (fixtureLast !== undefined) fixtureClose(fixtureLast); fixtureLast = undefined; return; }
+  const next = ${q(o.temp)} + "/churn-" + process.pid + "-" + fixtureSerial++;
+  const fd = fixtureOpen(next, "w+");
+  fixtureUnlink(next);
+  if (fixtureLast !== undefined) fixtureClose(fixtureLast);
+  fixtureLast = fd;
+  setImmediate(fixtureSpin);
+}
+function fixtureListening(path) {
+  fixtureClient?.destroy();
+  fixtureClient = undefined;
+  fixtureListener?.close();
+  fixtureListenPath = path;
+  fixtureListener = path ? fixtureServer(socket => { socket.on("error", () => {}); }).on("error", () => {}) : undefined;
+  fixtureListener?.listen(path);
+}
+setInterval(() => {
+  try { fixtureWant = JSON.parse(fixtureRead(${q(o.control)}, "utf8")); } catch {}
+  const want = fixtureWant;
+  if (fixtureExists(${q(o.held)})) fixtureHeld ??= fixtureOpen(${q(o.held)}, "r");
+  else if (fixtureHeld !== undefined) { fixtureClose(fixtureHeld); fixtureHeld = undefined; }
+  if (want.child && !fixtureChild) {
+    fixtureChild = fixtureSpawn("sleep", ["60"], { stdio: "ignore" });
+    fixtureChild.on("exit", () => { fixtureChild = undefined; });
+  } else if (!want.child && fixtureChild) fixtureChild.kill();
+  if (want.listen !== fixtureListenPath) fixtureListening(want.listen);
+  if (want.connect && want.listen && !fixtureClient) fixtureClient = fixtureConnect(want.listen).on("error", () => {});
+  else if (!want.connect && fixtureClient) { fixtureClient.destroy(); fixtureClient = undefined; }
+  if (!!want.churn !== fixtureChurn) { fixtureChurn = !!want.churn; fixtureSpin(); }
+}, 25).unref();\n`;
+}
+
+async function withGoneDaemon(o: GoneDaemonOptions, body: (daemon: GoneDaemon) => Promise<void>): Promise<void> {
+  const { appendFileSync, copyFileSync, renameSync } = await import("node:fs");
+  const repo = join(import.meta.dirname, "../../..");
+  const mode = o.unit ? "unit" : o.scope ? "scope" : plainScope();
+  assert.ok(mode, "the caller checks for a plain scope before starting a host");
+  const home = join(o.root, `${o.name}-home`), real = home;
+  const space = `${o.name}-${process.pid}`, peerEnv = { ...o.env, ...o.extraEnv, COTAL_HOME: home };
+  const heldReference = join(o.root, `${o.name}-update`, "state", "held-reference"), control = join(o.root, `${o.name}-control.json`);
+  const unit = `cotal-gone-${o.name}-${process.pid}`;
+  mkdirSync(real, { mode: 0o700 });
+  mkdirSync(join(o.launch.prefix, ".cotal"), { recursive: true, mode: 0o700 });
+  const previousHome = process.env.COTAL_HOME;
+  process.env.COTAL_HOME = real;
+  try { recordMesh({ space, server: o.server, root: o.launch.prefix, mode: "open", origin: "manual", ts: new Date().toISOString() }); }
+  finally { if (previousHome === undefined) delete process.env.COTAL_HOME; else process.env.COTAL_HOME = previousHome; }
+  let addon: GoneDaemon["addon"];
+  if (o.addon) {
+    // A tree that is neither a temp folder nor an install prefix.
+    mkdirSync(join(repo, "node_modules/.cache"), { recursive: true });
+    const dir = mkdtempSync(join(repo, "node_modules/.cache/cotal-gone-addon-"));
+    addon = { dir, file: join(dir, "pty.node") };
+    copyFileSync(o.launch.mapping, addon.file);
+  }
+  appendFileSync(o.launch.entry, daemonFixtureSource({ held: heldReference, control, temp: o.env.TMPDIR!, addon: addon?.file, listenPort: o.listenPort }));
+  const run = daemonLaunchCommand([o.node ?? process.execPath, ...(o.preload ?? []), o.launch.entry, "__daemon-manager", "--space", space, "--server", o.server,
+    "--runtime", "pty", "--console-port", "0"], peerEnv, mode, o.launch.prefix, unit, join(o.root, `${o.name}-host.log`));
+  // A detached host logs to a file, as startManagerDetached arranges. Piped stdio would hand it
+  // connected unix sockets, which no leftover host has.
+  const logPath = join(o.root, `${o.name}-host.log`), log = openSync(logPath, "a", 0o600);
+  const child = spawn(run.file, run.args, { cwd: o.launch.prefix, env: run.env, stdio: ["ignore", log, log] });
+  closeSync(log);
+  const release = teardownOnSignal(child);
+  const stopUnit = () => { if (o.unit) spawnSync("systemctl", ["--user", "stop", `${unit}.service`], { timeout: 20_000 }); };
+  if (o.unit) process.once("exit", stopUnit);
+  const output = () => readFileSync(logPath, "utf8");
+  try {
+    await once(child, "spawn");
+    const deadline = Date.now() + 30_000;
+    // A unit's systemd-run client exits once the unit starts; the host itself keeps running.
+    while (!output().includes("manager up") && (o.unit || child.exitCode === null) && Date.now() < deadline)
+      await new Promise(resolve => setTimeout(resolve, 25));
+    assert.ok(output().includes("manager up"), output());
+    const pid = o.unit ? Number(spawnSync("systemctl", ["--user", "show", "--property=MainPID", "--value", `${unit}.service`], { encoding: "utf8" }).stdout.trim()) : child.pid!;
+    assert.ok(pid > 0, "the host has a pid");
+    if (o.unit) assert.notEqual(pid, child.pid, "the unit reports its own main process, not the systemd-run client");
+    const proc = `/proc/${pid}`, cgroup = readFileSync(`${proc}/cgroup`, "utf8");
+    assert.ok(readFileSync(`${proc}/cmdline`, "utf8").split("\0").includes("__daemon-manager"));
+    assert.equal(readFileSync(`${proc}/task/${pid}/children`, "utf8").trim(), "", "standalone Manager has no children");
+    if (o.unit) assert.match(cgroup, new RegExp(`/${unit}\\.service\\n?$`), "the host runs in its own service unit");
+    else assert.ok(!cgroup.split("\n").some(line => line.split(":").slice(2).join(":").split("/").some(serviceLeaf)), "the fixture host is not in a service unit");
+    await body({ pid, proc, space, home, peerEnv, heldReference, addon,
+      goneLaunch: () => rmSync(o.launch.prefix, { recursive: true }),
+      goneHome: () => rmSync(real, { recursive: true }),
+      // Renamed into place so the host never reads a truncated file and drops what it holds.
+      control: want => { writeFileSync(`${control}.next`, JSON.stringify(want)); renameSync(`${control}.next`, control); } });
+  } finally {
+    stopUnit();
+    await killAndAwaitExit(child);
+    release();
+    rmSync(control, { force: true });
+    rmSync(logPath, { force: true });
+    if (addon) rmSync(addon.dir, { recursive: true, force: true });
+  }
+}
+
+async function checkDeletedDaemonManagerUpdate({ entry, launch, root, env, server }: {
+  entry: string; launch: GoneLaunch; root: string; env: NodeJS.ProcessEnv; server: string;
+}): Promise<void> {
+  if (!plainScope()) return skipGone("positive shape, listener, shared node executable and deleted mapped file cells");
+  const { existsSync, readdirSync, readlinkSync, realpathSync } = await import("node:fs");
+  const { dirname } = await import("node:path");
+  const { canonicalLocalProcessPath, identityPinPath, MANAGER_PIDFILE, spaceSegment, writePidPair } = await import("@cotal-ai/workspace");
+  const updateRoot = join(root, "deleted-daemon-update");
+  const listenPort = await freePort();
+  const previousHome = process.env.COTAL_HOME;
+  await withGoneDaemon({ name: "deleted-daemon", launch, root, env, server, listenPort, addon: true }, async daemon => {
+    const { pid, proc, space, home, peerEnv, heldReference } = daemon;
+    await checkUnrelatedManagerUpdate(entry, join(root, "existing-daemon-update"), peerEnv, space, pid, undefined, true);
+    daemon.goneHome();
+    daemon.goneLaunch();
+    rmSync(daemon.addon!.dir, { recursive: true });
+    assert.equal(existsSync(home), false);
+    assert.equal(existsSync(launch.entry), false);
+    assert.equal(readlinkSync(`${proc}/cwd`), `${launch.prefix} (deleted)`);
+    assert.ok(readFileSync(`${proc}/maps`, "utf8").includes(`${daemon.addon!.file} (deleted)`), "a native addon is mapped from a deleted tree");
+    await checkUnrelatedManagerUpdate(entry, updateRoot, peerEnv, space, pid, async fixture => {
+      const { updater, assertRefused } = fixture;
+      // The same-home refusal may have initialized its missing home before admission.
+      rmSync(home, { recursive: true, force: true });
+      fixture.assertAdmitted("the plain gone-home daemon");
+      goneCell("positive shape admits");
+      const heldNow = () => readdirSync(`${proc}/fd`).some(fd => {
+        try { return readlinkSync(`${proc}/fd/${fd}`) === heldReference; }
+        catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
+      });
+      writeFileSync(heldReference, "");
+      try { await waitUntil("fixture Manager did not hold its file reference", heldNow); assertRefused("gone-home daemon holds updated home state"); }
+      finally { rmSync(heldReference); await waitUntil("fixture Manager did not release its file reference", () => !heldNow()); }
+      const record = (name: string, address: string) => {
+        process.env.COTAL_HOME = updater.COTAL_HOME;
+        try { recordMesh({ space: name, server: address, root: updateRoot, mode: "open", origin: "manual", ts: new Date().toISOString() }); }
+        finally { if (previousHome === undefined) delete process.env.COTAL_HOME; else process.env.COTAL_HOME = previousHome; }
+      };
+      const portSpace = `${space}-port`;
+      record(portSpace, `nats://127.0.0.1:${listenPort}`);
+      try { assertRefused("a listener on a port the updated home records"); }
+      finally { rmSync(join(updater.COTAL_HOME!, "meshes", `${spaceSegment(portSpace)}.json`)); }
+      goneCell("listener on a port the updated home records refuses");
+      record(space, server);
+      const pidfile = canonicalLocalProcessPath(MANAGER_PIDFILE, { root: updateRoot, space });
+      mkdirSync(dirname(pidfile), { recursive: true, mode: 0o700 });
+      writePidPair(pidfile, pid);
+      try { assertRefused("updated home records this gone-home daemon lifetime"); }
+      finally {
+        rmSync(join(updater.COTAL_HOME!, "meshes", `${spaceSegment(space)}.json`));
+        rmSync(pidfile);
+        rmSync(identityPinPath(pidfile));
+      }
+      assert.equal(existsSync(home), false, "the positive cell still has no foreign home records");
+      await checkGoneDaemonUnixSockets(daemon, root, fixture);
+      await checkGoneDaemonKernelVetoes(entry, pid, updater);
+    });
+    const hex = listenPort.toString(16).toUpperCase().padStart(4, "0");
+    assert.ok(readFileSync(`${proc}/net/tcp`, "utf8").split("\n").some(line => {
+      const field = line.trim().split(/\s+/);
+      return field[3] === "0A" && field[1] === `0100007F:${hex}`;
+    }), "the daemon listens on an unrecorded loopback port");
+    assert.equal(readlinkSync(`${proc}/exe`), realpathSync(process.execPath), "the daemon shares only the node executable");
+    goneCell("loopback TCP listener on an unrecorded port admits");
+    goneCell("shares only the node executable admits");
+    goneCell("deleted mapped file outside every updated root admits");
+  });
+}
+
+async function checkGoneDaemonUnixSockets(daemon: GoneDaemon, root: string, fixture: UpdateFixture): Promise<void> {
+  const { readdirSync, readlinkSync } = await import("node:fs");
+  const bound = (path: string) => readFileSync(`${daemon.proc}/net/unix`, "utf8").includes(path);
+  const outside = join(root, "g-out.sock"), inside = join(fixture.updater.COTAL_HOME!, "g-in.sock");
+  daemon.control({ listen: outside });
+  await waitUntil("fixture host did not bind its socket", () => bound(outside));
+  fixture.assertAdmitted("a listening unix socket bound outside every updated root");
+  goneCell("unix socket bound outside the updated roots admits");
+  daemon.control({ listen: inside });
+  await waitUntil("fixture host did not bind its socket under the updated home", () => bound(inside));
+  fixture.assertRefused("a unix socket bound under the updated home");
+  goneCell("unix socket bound under an updated root refuses");
+  daemon.control({ listen: outside, connect: true });
+  const connected = () => {
+    const held = new Set(readdirSync(`${daemon.proc}/fd`).flatMap(fd => {
+      try { return /^socket:\[(\d+)\]$/.exec(readlinkSync(join(daemon.proc, "fd", fd)))?.[1] ?? []; }
+      catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
+    }));
+    return readFileSync(`${daemon.proc}/net/unix`, "utf8").split("\n").some(line => {
+      const field = line.trim().split(/\s+/);
+      return field[5] === "03" && held.has(field[6]!);
+    });
+  };
+  await waitUntil("fixture host did not connect its socket", connected);
+  fixture.assertRefused("a connected unix socket");
+  goneCell("connected unix socket refuses");
+  daemon.control({});
+  await waitUntil("fixture host did not close its sockets", () => !bound(outside) && !bound(inside));
+}
+
+async function checkGoneDaemonKernelVetoes(entry: string, pid: number, env: NodeJS.ProcessEnv): Promise<void> {
+  const { default: fs } = await import("node:fs");
+  const { syncBuiltinESMExports } = await import("node:module");
+  const { localUpdateManagers } = await import("../src/lib/update-managers.js");
+  const pin = identityRecord(pid), proc = `/proc/${pid}`, read = fs.readFileSync, list = fs.readdirSync;
+  const refused = new RegExp(`Manager pid ${pid}, user ${process.getuid!()}, verb __daemon-manager has no proven CLI entry`);
+  const denied = () => { throw Object.assign(new Error("fixture permission denied"), { code: "EACCES" }); };
+  const census = () => localUpdateManagers({}, entry);
+  const cwd = process.cwd();
+  const keys = ["HOME", "COTAL_HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "COTAL_SEAT_ROOT"] as const;
+  const previous = keys.map(key => process.env[key]);
+  const patch = (reading: (path: string, real: () => unknown) => unknown, listing?: (path: string) => void) => {
+    fs.readFileSync = ((path: Parameters<typeof read>[0], ...args: unknown[]) =>
+      typeof path === "string" ? reading(path, () => Reflect.apply(read, fs, [path, ...args])) : Reflect.apply(read, fs, [path, ...args])) as typeof read;
+    fs.readdirSync = ((path: Parameters<typeof list>[0], ...args: unknown[]) => {
+      if (typeof path === "string") listing?.(path);
+      return Reflect.apply(list, fs, [path, ...args]);
+    }) as typeof list;
+    syncBuiltinESMExports();
+  };
+  const unpatch = () => { fs.readFileSync = read; fs.readdirSync = list; syncBuiltinESMExports(); };
+  const refuse = (cell: string) => {
+    try { assert.throws(census, refused, cell); } finally { unpatch(); }
+    assert.deepEqual(identityRecord(pid), pin, `${cell} leaves the original Manager lifetime in place`);
+    assert.equal(process.kill(pid, 0), true, `${cell} leaves the Manager running`);
+  };
+  try {
+    process.chdir(env.HOME!);
+    for (const key of keys) {
+      if (env[key] === undefined) delete process.env[key]; else process.env[key] = env[key];
+    }
+    assert.ok(!census().some(manager => manager.pid === pid), "the unpatched census admits the gone-home daemon");
+    for (const [cell, file] of [["maps", "maps"], ["children", `task/${pid}/children`], ["socket table", "net/tcp"], ["cgroup", "cgroup"]] as const) {
+      patch((path, real) => path === `${proc}/${file}` ? denied() : real());
+      refuse(`unreadable ${cell}`);
+    }
+    for (const dir of ["fd", "task"]) {
+      patch((_path, real) => real(), path => { if (path === `${proc}/${dir}`) denied(); });
+      refuse(`unreadable ${dir} list`);
+    }
+    goneCell("unreadable evidence refuses");
+  } finally {
+    unpatch();
+    process.chdir(cwd);
+    keys.forEach((key, index) => {
+      const value = previous[index];
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    });
+  }
+}
+
+async function checkGoneDaemonVariants({ own, stage, root, env, server }: {
+  own: { entry: string; prefix: string; mapping: string }; stage: (name: string) => GoneLaunch;
+  root: string; env: NodeJS.ProcessEnv; server: string;
+}): Promise<void> {
+  const { cpSync, existsSync, lstatSync, linkSync, copyFileSync, readdirSync, readlinkSync, symlinkSync, unlinkSync } = await import("node:fs");
+  const { dirname } = await import("node:path");
+  const installed = dirname(dirname(own.entry));
+  const run = async (name: string, options: Partial<GoneDaemonOptions>, body: (daemon: GoneDaemon, update: UpdateFixture) => Promise<void>) =>
+    withGoneDaemon({ name, launch: options.launch ?? stage(name), root, env, server, ...options }, daemon =>
+      body(daemon, updateFixture(own.entry, join(root, `${name}-update`), daemon.peerEnv, daemon.space, daemon.pid)));
+  const unitProbe = systemdRun(["--wait", "--collect", "--", "true"]);
+  if (unitProbe.status === 0) {
+    await run("gone-service-unit", { unit: true }, async (daemon, update) => {
+      daemon.goneLaunch();
+      daemon.goneHome();
+      const leaves = readFileSync(`${daemon.proc}/cgroup`, "utf8").split("\n").flatMap(line => line.split(":").slice(2).join(":").split("/").filter(serviceLeaf));
+      assert.ok(leaves.length > 0, `the refused pid ${daemon.pid} runs in a service unit: ${readFileSync(`${daemon.proc}/cgroup`, "utf8").trim()}`);
+      // The unit is the only difference from the plain host: same mount namespace, no child, files for stdio.
+      assert.equal(readlinkSync(`${daemon.proc}/ns/mnt`), readlinkSync("/proc/self/ns/mnt"), "the unit host shares this mount namespace");
+      const layout = cgroupLayout(daemon.proc, ".service");
+      update.assertRefused(`a host whose cgroup leaf ends in .service (${leaves.at(-1)})`);
+      goneCell(`host inside a service unit refuses (${layout})`);
+    });
+  } else skipGone("host inside a service unit refuses", `needs a transient user service (systemd-run --user failed: ${unitProbe.error?.message ?? (unitProbe.stderr.trim() || unitProbe.status)})`);
+  const scopeProbe = systemdRun(["--scope", "--", "true"]);
+  if (scopeProbe.status === 0) {
+    await run("gone-user-scope", { scope: true }, async (daemon, update) => {
+      daemon.goneLaunch();
+      daemon.goneHome();
+      const layout = cgroupLayout(daemon.proc, ".scope");
+      update.assertAdmitted("a scope under the user manager");
+      goneCell(`in a scope under the user manager admits (${layout})`);
+    });
+  } else skipGone("in a scope under the user manager admits", `systemd-run --user --scope cannot start (${scopeProbe.error?.message ?? (scopeProbe.stderr.trim() || scopeProbe.status)})`);
+  if (!plainScope()) return skipGone("variant cells (home exists, dangling home, live child, entry and node under the installation, churn)");
+
+  await run("gone-home-exists", {}, async (daemon, update) => {
+    daemon.goneLaunch();
+    update.assertRefused("a home that exists");
+    goneCell("home exists refuses");
+    daemon.goneHome();
+    update.assertAdmitted("the same daemon once its home is gone");
+  });
+  await run("gone-home-dangling", {}, async (daemon, update) => {
+    daemon.goneLaunch();
+    daemon.goneHome();
+    // The host started with a physical home; the link takes its place afterwards.
+    symlinkSync(join(root, "gone-dangling-target"), daemon.home);
+    assert.ok(lstatSync(daemon.home).isSymbolicLink() && !existsSync(daemon.home), "the claimed home is a dangling link");
+    update.assertRefused("a dangling link as the claimed home");
+    goneCell("dangling-link home refuses");
+    unlinkSync(daemon.home);
+    update.assertAdmitted("the same daemon once the link is gone");
+  });
+  await run("gone-live-child", {}, async (daemon, update) => {
+    daemon.goneLaunch();
+    daemon.goneHome();
+    const children = () => readFileSync(`${daemon.proc}/task/${daemon.pid}/children`, "utf8").trim();
+    daemon.control({ child: true });
+    await waitUntil("fixture daemon did not start a child", () => children() !== "");
+    update.assertRefused("a live child");
+    goneCell("live child refuses");
+    daemon.control({});
+    await waitUntil("fixture child did not exit", () => children() === "");
+    update.assertAdmitted("the same daemon once its child exited");
+  });
+  await run("gone-churn", {}, async (daemon, update) => {
+    daemon.goneLaunch();
+    daemon.goneHome();
+    const references = () => readdirSync(`${daemon.proc}/fd`).flatMap(fd => {
+      try { return [readlinkSync(join(daemon.proc, "fd", fd))]; }
+      catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
+    }).sort().join("\n");
+    daemon.control({ churn: true });
+    const first = references();
+    await waitUntil("the churning host did not change its references", () => references() !== first);
+    update.assertRefused("a reference that appears between the two reads");
+    goneCell("a reference that appears between the two reads refuses");
+    daemon.control({});
+    let last = "";
+    await waitUntil("the host kept changing its references", () => { const now = references(); const same = now === last; last = now; return same; });
+    update.assertAdmitted("the same daemon once its references are stable");
+  });
+  // A copy of the entry inside the updated installation folder, resolving its modules from that folder.
+  const inside = join(installed, "gone-copy");
+  cpSync(join(installed, "dist"), join(inside, "dist"), { recursive: true, verbatimSymlinks: true });
+  copyFileSync(join(installed, "package.json"), join(inside, "package.json"));
+  try {
+    await run("gone-entry-in-install", { launch: { prefix: inside, entry: join(inside, "dist/cotal.js"), mapping: own.mapping } }, async (daemon, update) => {
+      daemon.goneLaunch();
+      daemon.goneHome();
+      update.assertRefused("a launch entry deleted in place under the updated installation");
+      goneCell("entry deleted in place under the updated installation prefix refuses");
+    });
+  } finally { rmSync(inside, { recursive: true, force: true }); }
+  const node = join(installed, "runtime-node");
+  try { linkSync(process.execPath, node); } catch { copyFileSync(process.execPath, node); }
+  try {
+    await run("gone-node-in-install", { node }, async (daemon, update) => {
+      daemon.goneLaunch();
+      daemon.goneHome();
+      assert.equal(readlinkSync(`${daemon.proc}/exe`), node, "the daemon runs the node executable under the updated installation");
+      update.assertRefused("a node executable under the updated installation");
+      goneCell("node executable under the updated installation refuses");
+    });
+  } finally { unlinkSync(node); }
+}
+
+/** The line of a refusal that names what refused, for a red cell. */
+function refusalLine(error: unknown): string {
+  const lines = String((error as Error)?.message ?? error).split("\n");
+  return (lines.find(line => line.includes("continuity cannot be established")) ?? lines[0] ?? "").slice(0, 300);
+}
+
+/** A cell that must admit. A failure is recorded under the cell's own name and the run goes on, so one
+ *  run shows every cell that is still red; the suite ends non-zero while any is. */
+async function goneRed(cell: string, reason: string, admit: () => void | Promise<void>, detail?: () => string): Promise<void> {
+  try { await admit(); goneCell(`${cell} admits`); }
+  catch (error) {
+    goneReds.push(`${cell}: ${reason}`);
+    console.log(`RED gone-home daemon ${cell} (${reason}): ${refusalLine(error)}${detail ? ` | host TCP: ${detail()}` : ""}`);
+  }
+}
+
+/** The state and ports of each TCP socket a host holds, with no address, for a red line to name the
+ *  connection. A state is the kernel's hex code (01 established, 0A listening). */
+function describeHostTcp(pid: number): string {
+  const rows = new Map<string, string>();
+  for (const table of ["tcp", "tcp6"]) {
+    let text: string;
+    try { text = readProc(`/proc/${pid}/net/${table}`, "utf8"); } catch { continue; }
+    for (const line of text.split("\n").slice(1)) {
+      const field = line.trim().split(/\s+/);
+      if (field.length >= 10) rows.set(field[9]!, `state ${field[3]} local ${parseInt(field[1]!.split(":")[1]!, 16)} peer ${parseInt(field[2]!.split(":")[1]!, 16)}`);
+    }
+  }
+  try {
+    const held = listFds(`/proc/${pid}/fd`).flatMap(fd => { try { return /^socket:\[(\d+)\]$/.exec(readFdLink(`/proc/${pid}/fd/${fd}`))?.[1] ?? []; } catch { return []; } });
+    const found = held.flatMap(inode => rows.get(inode) ?? []);
+    return found.length ? found.join("; ") : "none";
+  } catch (error) { return `unreadable (${(error as NodeJS.ErrnoException).code})`; }
+}
+
+/** A cell that must refuse with today's sentence. A miss is recorded under the cell's name with the
+ *  host's TCP rows and the run goes on. */
+function goneRefuses(cell: string, update: UpdateFixture, pid: number): void {
+  try { update.refused(cell); goneCell(`${cell} refuses`); }
+  catch (error) {
+    goneReds.push(`${cell}: it did not keep today's refusal`);
+    console.log(`RED gone-home daemon ${cell} (it did not keep today's refusal): ${refusalLine(error)} | host TCP: ${describeHostTcp(pid)}`);
+  }
+}
+
+/** What the suite does not drive, named so a run shows it. */
+function notCovered(): void {
+  console.log("NOT COVERED gone-home daemon the in-place route (`update --self` outside a staged layout) and the installed child that sets COTAL_UPDATE_PARENT: no cell drives either");
+  console.log("NOT COVERED handover note for update-managers.ts:269 (\"user unavailable\"): it needs a live same-user process whose /proc status cannot be read, which no ordinary process gives and a stand-in would only imitate");
+  console.log("NOT COVERED handover note for update-managers.ts:286 (\"verb supervise\"): it needs a live Manager whose command line, working folder or environment cannot be read; the only process the suite has for that is the dumpability stand-in binary, which is not a Manager");
+  console.log("NOT COVERED gone-home daemon the \"(process {pid})\" form: it needs a start that cannot be read, and a real host always has a readable start token, so only a hand-built pin could produce it");
+}
+
+type GoneCause = "source" | "loader" | "path" | "sourcePath" | "loaderPath";
+
+function causeText(kind: GoneCause): string {
+  return {
+    source: "it was started from source code",
+    loader: "it was started with a custom code loader",
+    path: "it was started with its own module search path (NODE_PATH)",
+    sourcePath: "it was started from source code and with its own module search path (NODE_PATH)",
+    loaderPath: "it was started with a custom code loader and its own module search path (NODE_PATH)",
+  }[kind];
+}
+
+/** The refusal an otherwise admissible leftover gets for the one thing the update cannot bound. A
+ *  function, never a module-level value: the cells run before the module reaches a later `const`. */
+function causeRefusal(pid: number, kind: GoneCause): RegExp {
+  const cause = causeText(kind).replace(/[()]/g, "\\$&");
+  return new RegExp(`An agent host is still running on this computer \\(process ${pid}, started [^)]+ ago\\)\\. ` +
+    `The Cotal folder it was started with no longer exists and ${cause}, so this update cannot tell which files it uses\\. ` +
+    `If you no longer need that process, stop it with kill -TERM ${pid}, then run the update again\\.`);
+}
+
+/** A cell that must refuse with the sentence for its cause. Any other refusal, or the old sentence, is
+ *  recorded red under the cell's name; admitting is a hard failure. */
+function pinnedCause(cell: string, update: UpdateFixture, pid: number, kind: GoneCause): void {
+  const stderr = update.refusedRaw(cell);
+  if (causeRefusal(pid, kind).test(stderr) && !stderr.includes("has no proven CLI entry")) return goneCell(`${cell} refuses with its cause sentence`);
+  goneReds.push(`${cell}: the refusal is not the ${kind} sentence`);
+  console.log(`RED gone-home daemon ${cell} (the refusal is not the ${kind} sentence): ${refusalLine(stderr)}`);
+}
+
+/** A cell that must keep today's sentence byte for byte although a loader or NODE_PATH is also present. */
+function pinnedUnchanged(cell: string, update: UpdateFixture): void {
+  assert.doesNotMatch(update.refused(cell), /An agent host is still running/, `${cell}: another refusal does not print a cause sentence`);
+  goneCell(`${cell} keeps today's sentence`);
+}
+
+/** Cells arranged like the reported leftover, driven through plain `cotal update`. The staged
+ *  `update --self` parent is driven by checkGoneDaemonHandover; the in-place route is not driven. */
+async function checkGoneDaemonPcShapes({ own, stage, root, env, server }: {
+  own: { entry: string; prefix: string; mapping: string }; stage: (name: string) => GoneLaunch;
+  root: string; env: NodeJS.ProcessEnv; server: string;
+}): Promise<void> {
+  if (!plainScope()) return skipGone("PC-shaped cells (node under the update's home, loader arguments, NODE_PATH)");
+  notCovered();
+  const { copyFileSync, existsSync, linkSync, readlinkSync } = await import("node:fs");
+  const { dirname } = await import("node:path");
+  const { pathToFileURL } = await import("node:url");
+  const { spaceSegment } = await import("@cotal-ai/workspace");
+  const updateRoot = (name: string) => join(root, `${name}-update`);
+  const run = (name: string, options: Partial<GoneDaemonOptions>, body: (daemon: GoneDaemon, update: UpdateFixture) => Promise<void>) =>
+    withGoneDaemon({ name, launch: options.launch ?? stage(name), root, env, server, ...options }, daemon => {
+      // The updater keeps the runner's environment; only the host carries NODE_PATH.
+      const { NODE_PATH: _hostOnly, ...updaterEnv } = daemon.peerEnv;
+      return body(daemon, updateFixture(own.entry, updateRoot(name), updaterEnv, daemon.space, daemon.pid));
+    });
+  const argvOf = (daemon: GoneDaemon) => readFileSync(`${daemon.proc}/cmdline`, "utf8").split("\0").filter(Boolean);
+  const environOf = (daemon: GoneDaemon) => readFileSync(`${daemon.proc}/environ`, "utf8").split("\0");
+  const nodeUnder = (home: string): string => {
+    const node = join(home, ".local/share/cotal/runtime/node/bin/node");
+    mkdirSync(dirname(node), { recursive: true });
+    try { linkSync(process.execPath, node); } catch { copyFileSync(process.execPath, node); }
+    return node;
+  };
+  // The PC's three arguments: the one allowed flag, one loader-family flag with no value attached, its file URL.
+  const loaderArgs = (file: string) => ["--max-semi-space-size=1", "--import", pathToFileURL(file).href];
+  const sourceLaunch = (prefix: string) => {
+    mkdirSync(join(prefix, "bin"), { recursive: true });
+    mkdirSync(join(prefix, "loader"), { recursive: true });
+    writeFileSync(join(prefix, "package.json"), JSON.stringify({ type: "module" }));
+    writeFileSync(join(prefix, "bin/cotal.ts"), `console.log("manager up");\nsetInterval(() => {}, 1_000_000);\n`);
+    const loader = join(prefix, "loader/loader.mjs");
+    writeFileSync(loader, "export {};\n");
+    return { launch: { prefix, entry: join(prefix, "bin/cotal.ts"), mapping: own.mapping } as GoneLaunch, loader, preload: loaderArgs(loader) };
+  };
+  const installedLoader = (name: string) => {
+    const dir = join(root, `${name}-loader`), file = join(dir, "loader.mjs");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(file, "export {};\n");
+    return { dir, preload: loaderArgs(file) };
+  };
+  const assertLoader = (daemon: GoneDaemon, entryName: string, files: string[]) => {
+    const argv = argvOf(daemon);
+    assert.ok(argv[1] === "--max-semi-space-size=1" && argv[2] === "--import" && argv[3]?.startsWith("file://") && argv[4]?.endsWith(entryName) && argv[5] === "__daemon-manager",
+      `three arguments sit between the program and the ${entryName} entry: ${argv.slice(0, 6).join(" ")}`);
+    assert.ok(files.every(file => !existsSync(file)), "the entry and the loader file no longer exist");
+  };
+  const assertNodePath = (daemon: GoneDaemon, entries: string[]) => assert.ok(environOf(daemon).includes(`NODE_PATH=${entries.join(":")}`), "the host has NODE_PATH set");
+  const typescript = Boolean((process.features as { typescript?: unknown }).typescript);
+  const missingUnder = (home: string) => ["node_modules", ".local/lib/node_modules", "lib/node"].map(path => join(home, path));
+
+  // (a) The update is typed in a home that holds .cotal and node is installed under it. A project root counts
+  // as written only in its .cotal, so each layout must admit; both are red until it does.
+  const homeA = updateRoot("gone-pc-home"), nodeA = nodeUnder(homeA);
+  await run("gone-pc-home", { node: nodeA }, async (daemon, update) => {
+    daemon.goneLaunch();
+    daemon.goneHome();
+    assert.equal(readlinkSync(`${daemon.proc}/exe`), nodeA, "the host runs the node installed under the update's home");
+    await goneRed("update typed in a home with no stack holding .cotal with node installed under it", "the project root counts as written in full", () => update.assertAdmitted("a node under a home with no stack"), () => describeHostTcp(daemon.pid));
+  });
+  const homeB = updateRoot("gone-pc-stack"), nodeB = nodeUnder(homeB);
+  await run("gone-pc-stack", { node: nodeB }, async (daemon, update) => {
+    daemon.goneLaunch();
+    daemon.goneHome();
+    // The home is registered as a stack's root with the broker address given. A registered address is a
+    // port the updated home records, so one the leftover is connected to refuses, whatever the roots are.
+    const stackSpace = `${daemon.space}-stack`;
+    const registered = (address: string) => {
+      const previous = process.env.COTAL_HOME;
+      process.env.COTAL_HOME = update.updater.COTAL_HOME;
+      try { recordMesh({ space: stackSpace, server: address, root: homeB, mode: "open", origin: "up", ts: new Date().toISOString() }); }
+      finally { if (previous === undefined) delete process.env.COTAL_HOME; else process.env.COTAL_HOME = previous; }
+      return () => rmSync(join(update.updater.COTAL_HOME!, "meshes", `${spaceSegment(stackSpace)}.json`), { force: true });
+    };
+    const unused = `nats://127.0.0.1:${await freePort()}`;
+    const forget = registered(unused);
+    try {
+      await goneRed("update typed in a home holding a legacy stack with node installed under it", "the project root counts as written in full", () => update.assertAdmitted("a node under a home holding a stack"), () => describeHostTcp(daemon.pid));
+    } finally { forget(); }
+    const forgetShared = registered(server);
+    try { goneRefuses("a registered home whose broker is the one the leftover is connected to", update, daemon.pid); }
+    finally { forgetShared(); }
+  });
+
+  // (b) A loader flag. From source code only with the source entry; a custom code loader before an installed entry.
+  if (!typescript) skipGone("source-entry loader cell", "needs a Node that runs .ts files (process.features.typescript is off)");
+  else {
+    const source = sourceLaunch(join(root, "gone-loader-src"));
+    await run("gone-loader-source", { launch: source.launch, preload: source.preload }, async (daemon, update) => {
+      daemon.goneLaunch();
+      daemon.goneHome();
+      assertLoader(daemon, "/bin/cotal.ts", [source.launch.entry, source.loader]);
+      pinnedCause("started from source code through a loader whose file no longer exists", update, daemon.pid, "source");
+    });
+  }
+  const installed = installedLoader("gone-loader-installed");
+  await run("gone-loader-installed", { preload: installed.preload }, async (daemon, update) => {
+    daemon.goneLaunch();
+    daemon.goneHome();
+    rmSync(installed.dir, { recursive: true });
+    assertLoader(daemon, "/dist/cotal.js", [join(installed.dir, "loader.mjs")]);
+    pinnedCause("an installed entry behind a loader flag", update, daemon.pid, "loader");
+  });
+
+  // (c) NODE_PATH alone, with an installed entry: a missing folder, an existing folder outside every write root,
+  // three missing folders under the folder the update is typed in. A folder inside a write root is an overlap.
+  const existing = join(root, "gone-node-path-existing"), inside = join(updateRoot("gone-node-path-inside"), "config", "cotal", "node-path");
+  mkdirSync(existing, { recursive: true });
+  mkdirSync(inside, { recursive: true });
+  for (const [name, entries, cell] of [
+    ["gone-node-path-missing", [join(root, "gone-node-path-absent")], "NODE_PATH naming a folder that no longer exists"],
+    ["gone-node-path-existing", [existing], "NODE_PATH naming a folder outside every write root"],
+    ["gone-node-path-home", missingUnder(updateRoot("gone-node-path-home")), "NODE_PATH naming three missing folders under the folder the update is typed in"],
+  ] as const) {
+    await run(name, { extraEnv: { NODE_PATH: entries.join(":") } }, async (daemon, update) => {
+      daemon.goneLaunch();
+      daemon.goneHome();
+      assertNodePath(daemon, [...entries]);
+      pinnedCause(cell, update, daemon.pid, "path");
+    });
+  }
+  await run("gone-node-path-inside", { extraEnv: { NODE_PATH: inside } }, async (daemon, update) => {
+    daemon.goneLaunch();
+    daemon.goneHome();
+    assertNodePath(daemon, [inside]);
+    pinnedUnchanged("NODE_PATH naming a folder inside a write root", update);
+  });
+
+  // (d) Both causes together: the sentence names each that is present.
+  const both = installedLoader("gone-both-installed"), bothPath = [join(root, "gone-both-path-absent")];
+  await run("gone-both-installed", { preload: both.preload, extraEnv: { NODE_PATH: bothPath.join(":") } }, async (daemon, update) => {
+    daemon.goneLaunch();
+    daemon.goneHome();
+    rmSync(both.dir, { recursive: true });
+    assertLoader(daemon, "/dist/cotal.js", [join(both.dir, "loader.mjs")]);
+    assertNodePath(daemon, bothPath);
+    pinnedCause("a custom code loader and NODE_PATH together", update, daemon.pid, "loaderPath");
+  });
+  if (!typescript) return skipGone("source-entry cells with both causes and the PC-shaped cell", "needs a Node that runs .ts files (process.features.typescript is off)");
+  const sourceBoth = sourceLaunch(join(root, "gone-both-src")), sourceBothPath = [join(root, "gone-both-src-path-absent")];
+  await run("gone-both-source", { launch: sourceBoth.launch, preload: sourceBoth.preload, extraEnv: { NODE_PATH: sourceBothPath.join(":") } }, async (daemon, update) => {
+    daemon.goneLaunch();
+    daemon.goneHome();
+    assertLoader(daemon, "/bin/cotal.ts", [sourceBoth.launch.entry, sourceBoth.loader]);
+    assertNodePath(daemon, sourceBothPath);
+    pinnedCause("source code and NODE_PATH together", update, daemon.pid, "sourcePath");
+  });
+  // The PC's shape: node, the bin/cotal.ts entry, the loader file and three missing NODE_PATH folders, all under the home the update is typed in.
+  const homeC = updateRoot("gone-pc-combined"), nodeC = nodeUnder(homeC), pc = sourceLaunch(join(homeC, "pc-src")), pcPath = missingUnder(homeC);
+  await run("gone-pc-combined", { launch: pc.launch, node: nodeC, preload: pc.preload, extraEnv: { NODE_PATH: pcPath.join(":") } }, async (daemon, update) => {
+    daemon.goneLaunch();
+    daemon.goneHome();
+    assert.equal(readlinkSync(`${daemon.proc}/exe`), nodeC, "the host runs the node installed under the update's home");
+    assertLoader(daemon, "/bin/cotal.ts", [pc.launch.entry, pc.loader]);
+    assertNodePath(daemon, pcPath);
+    assert.ok(pcPath.every(path => !existsSync(path)), "every NODE_PATH folder is missing");
+    pinnedCause("the reported leftover's shape: node, entry, loader and NODE_PATH under the home the update is typed in", update, daemon.pid, "sourcePath");
+  });
+
+  // (e) Another refusal keeps today's sentence byte for byte although a loader and NODE_PATH are also present.
+  const extra = (name: string) => ({ preload: installedLoader(name).preload, extraEnv: { NODE_PATH: join(root, `${name}-path-absent`) } });
+  await run("gone-other-home", extra("gone-other-home"), async (daemon, update) => {
+    daemon.goneLaunch();
+    pinnedUnchanged("a home that exists, with a loader and NODE_PATH also present", update);
+  });
+  await run("gone-other-child", extra("gone-other-child"), async (daemon, update) => {
+    daemon.goneLaunch();
+    daemon.goneHome();
+    const children = () => readFileSync(`${daemon.proc}/task/${daemon.pid}/children`, "utf8").trim();
+    daemon.control({ child: true });
+    await waitUntil("fixture daemon did not start a child", () => children() !== "");
+    pinnedUnchanged("a live child, with a loader and NODE_PATH also present", update);
+  });
+  await run("gone-other-overlap", extra("gone-other-overlap"), async (daemon, update) => {
+    daemon.goneLaunch();
+    daemon.goneHome();
+    const held = () => listFds(`${daemon.proc}/fd`).some(fd => { try { return readFdLink(`${daemon.proc}/fd/${fd}`) === daemon.heldReference; } catch { return false; } });
+    writeFileSync(daemon.heldReference, "");
+    try {
+      await waitUntil("fixture host did not hold the updated home's file", held);
+      pinnedUnchanged("an open file in the updated home's state, with a loader and NODE_PATH also present", update);
+    } finally { rmSync(daemon.heldReference, { force: true }); }
+  });
+}
+
+type HandoverHost = { kind: "unbounded"; cause: GoneCause } | { kind: "unproven" } | { kind: "record"; path: string };
+interface HandoverRun { output: string; code: number | null; signal: NodeJS.Signals | null; requests: string[]; stray: string[] }
+
+/** One named line per check, so a red run says which of them the note fails. */
+function handoverCheck(cell: string, check: string, ok: boolean, detail: string): void {
+  if (ok) return goneCell(`${cell}: ${check}`);
+  goneReds.push(`${cell}: ${check}`);
+  console.log(`RED gone-home daemon ${cell} (${check}): ${detail}`);
+}
+
+/** What the staged `update --self` run printed around the retained-Manager note, then each check on the note. */
+function checkHandoverNote(cell: string, run: HandoverRun, host: HandoverHost, pid: number): void {
+  const lines = run.output.split("\n");
+  const at = lines.findIndex(line => line.startsWith("Managers outside the machine daemon were not all read ("));
+  const note = at >= 0 ? lines[at]! : undefined;
+  console.log(`OBSERVED gone-home daemon ${cell}: exit=${run.code ?? `signal ${run.signal}`} note=${note === undefined ? "none printed" : JSON.stringify(note)}`);
+  if (note === undefined) console.log(`OBSERVED gone-home daemon ${cell}: whole output=${JSON.stringify(run.output)}`);
+  else console.log(`OBSERVED gone-home daemon ${cell}: lines before=${JSON.stringify(lines.slice(Math.max(0, at - 4), at))} lines after=${JSON.stringify(lines.slice(at + 1, at + 5))}`);
+  console.log(`OBSERVED gone-home daemon ${cell}: registry requests=${JSON.stringify(run.requests)}`);
+  const refusing = lines.find(line => /✗|refused|cannot be established/.test(line));
+  handoverCheck(cell, "the note is printed", note !== undefined, `the run printed no note; first refusing line: ${JSON.stringify(refusing)}`);
+  handoverCheck(cell, "the update carried on: exit code 0", run.code === 0, `exit=${run.code} signal=${run.signal}`);
+  const next = lines.findIndex((line, index) => at >= 0 && index > at && line.includes("new version installed and verified"));
+  handoverCheck(cell, "the update carried on: the next step's line follows the note", next > at && at >= 0, "no \"new version installed and verified\" line after the note");
+  handoverCheck(cell, "only the fixture registry was used", run.stray.length === 0 && !/npmjs\.org/.test(run.output), `requests the fixture does not serve: ${JSON.stringify(run.stray)}`);
+  if (note === undefined) return;
+  for (const text of ["kill -TERM", "run the update again", "retry once it exits", "confirm this is still the named process", "No package or connector was installed or replaced",
+    "stop it through its original host", "inspect the named local process", "restore its identity record", "before retrying"])
+    handoverCheck(cell, `the note does not carry "${text}"`, !note.includes(text), "the note carries it");
+  const frame = "Managers outside the machine daemon were not all read (";
+  if (host.kind === "record") {
+    const wanted = `${frame}local Manager continuity cannot be established: unresolved process record ${host.path}); each keeps running the version it loaded`;
+    return handoverCheck(cell, "the note names the cause only", note === wanted, `wanted ${JSON.stringify(wanted)}`);
+  }
+  if (host.kind === "unproven") {
+    const wanted = new RegExp(`^${frame.replace("(", "\\(")}local Manager continuity cannot be established: Manager pid ${pid}, user ${process.getuid!()}, verb __daemon-manager has no proven CLI entry and may hold this installation's state; started [^;]+\\)\\); each keeps running the version it loaded$`);
+    return handoverCheck(cell, "the note ends at the start time", wanted.test(note), "the note is not the unproven host's cause cut before the advice");
+  }
+  const age = /process \d+, started ([^)]+) ago\)/.exec(note)?.[1];
+  const wanted = age === undefined ? undefined : `${frame}an agent host is still running (process ${pid}, started ${age} ago); the Cotal folder it was started with no longer exists and ${causeText(host.cause)}, so this update cannot tell which files it uses); each keeps running the version it loaded`;
+  handoverCheck(cell, "the note names the cause only", note === wanted, `wanted ${JSON.stringify(wanted)}`);
+}
+
+/** A registry on loopback that serves one release above the installed one, whose staged copy declares a
+ *  pre-install check that reports no daemon, so the real `update --self` parent reaches its Manager step.
+ *  It answers nothing else and lists what it was asked, so a request anywhere else is visible. */
+async function startHandoverRegistry(root: string, name: string, version: string) {
+  const { createHash } = await import("node:crypto");
+  const dir = join(root, `${name}-target`), pkg = join(dir, "package"), archive = join(root, `${name}-target.tgz`);
+  mkdirSync(join(pkg, "dist"), { recursive: true });
+  const entry = `#!/usr/bin/env node\nconsole.log('cotal-ai ${version}');\n`;
+  writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: "cotal-ai", version, bin: { cotal: "dist/cotal.js" }, cotalPreinstall: { v: 1, entry: "dist/preinstall.js" } }));
+  writeFileSync(join(pkg, "dist/cotal.js"), entry, { mode: 0o755 });
+  writeFileSync(join(pkg, "dist/cotal-program.js"), entry.replace(/^#!.*\n/, ""));
+  writeFileSync(join(pkg, "dist/preinstall.js"), `const { nonce, installedEntry } = JSON.parse(process.argv[2]); console.log('COTAL_PREINSTALL_RESULT ' + JSON.stringify({ v: 1, nonce, installedEntry, hostedSpaces: [], occupied: 0, admission: { disposition: 'restart-empty', occupied: 0, hostedSpaces: [] } }));\n`);
+  const packed = spawnSync("tar", ["-czf", archive, "-C", dir, "package"], { encoding: "utf8", timeout: 20_000 });
+  assert.equal(packed.status, 0, packed.stderr);
+  const bytes = readFileSync(archive), requests: string[] = [], stray: string[] = [];
+  let origin = "";
+  const server = createServer((request, response) => {
+    const path = decodeURIComponent((request.url ?? "").split("?")[0]!);
+    requests.push(`${request.method} ${path}`);
+    if (path === `/${version}.tgz`) return void response.end(bytes);
+    if (path !== "/cotal-ai") { stray.push(`${request.method} ${path}`); return void response.writeHead(404).end("not served by the fixture"); }
+    response.setHeader("Content-Type", "application/json");
+    response.end(JSON.stringify({ name: "cotal-ai", "dist-tags": { latest: version }, time: { [version]: new Date().toISOString() }, versions: { [version]: {
+      name: "cotal-ai", version, bin: { cotal: "dist/cotal.js" }, cotalPreinstall: { v: 1, entry: "dist/preinstall.js" },
+      dist: { tarball: `${origin}/${version}.tgz`, integrity: `sha512-${createHash("sha512").update(bytes).digest("base64")}` } } } }));
+  }).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  const close = async () => {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(archive, { force: true });
+  };
+  return { origin, requests, stray, close };
+}
+
+/** The staged `update --self` parent is the one process that prints the note about Managers outside the
+ *  machine daemon: it reads the census after it has installed the new version beside the running one and
+ *  before it switches to it. The cells run it for real, in an installed layout beside a leftover host,
+ *  against a loopback registry. */
+async function checkGoneDaemonHandover({ stage, root, env, server }: {
+  stage: (name: string) => GoneLaunch; root: string; env: NodeJS.ProcessEnv; server: string;
+}): Promise<void> {
+  if (!plainScope()) return skipGone("handover cells (loader, NODE_PATH, unproven host)");
+  const { copyFileSync, cpSync, existsSync, realpathSync, symlinkSync } = await import("node:fs");
+  const { dirname } = await import("node:path");
+  const { pathToFileURL } = await import("node:url");
+  const repo = join(import.meta.dirname, "../../..");
+  const installedVersion = JSON.parse(readFileSync(join(repo, "bin/package.json"), "utf8")).version as string;
+  const parts = /^(\d+)\.(\d+)\.(\d+)$/.exec(installedVersion);
+  assert.ok(parts, `the installed version ${installedVersion} is a plain release number`);
+  const target = `${parts[1]}.${parts[2]}.${Number(parts[3]) + 1}`;
+  const install = (name: string) => {
+    const prefix = join(root, `${name}-installed`), pkg = join(prefix, "lib/node_modules/cotal-ai");
+    cpSync(join(repo, "bin/dist"), join(pkg, "dist"), { recursive: true });
+    copyFileSync(join(repo, "bin/package.json"), join(pkg, "package.json"));
+    symlinkSync(join(repo, "bin/node_modules"), join(pkg, "node_modules"));
+    mkdirSync(join(prefix, "bin"));
+    symlinkSync("../lib/node_modules/cotal-ai/dist/cotal.js", join(prefix, "bin/cotal"));
+    return { prefix, entry: realpathSync(join(pkg, "dist/cotal.js")) };
+  };
+  const loaderFiles = (name: string) => {
+    const dir = join(root, `${name}-loader`), file = join(dir, "loader.mjs");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(file, "export {};\n");
+    return { dir, preload: ["--max-semi-space-size=1", "--import", pathToFileURL(file).href] };
+  };
+  const cell = async (name: string, label: string, host: HandoverHost, options: Partial<GoneDaemonOptions>,
+    arrange: (daemon: GoneDaemon) => Promise<void>, plainControl = false) => withGoneDaemon({ name, launch: stage(name), root, env, server, ...options }, async daemon => {
+    daemon.goneLaunch();
+    daemon.goneHome();
+    await arrange(daemon);
+    const { NODE_PATH: _hostOnly, ...updaterEnv } = daemon.peerEnv;
+    const installed = install(name), updateRoot = join(root, `${name}-update`);
+    const fixture = updateFixture(installed.entry, updateRoot, updaterEnv, daemon.space, daemon.pid);
+    if (plainControl && host.kind === "unbounded") {
+      plainRouteControl(label, fixture, daemon.pid, host.cause);
+      installerReconcileControl(label, fixture, installed.entry, daemon.pid, host.cause);
+    }
+    await handover(name, label, host, daemon.pid, installed, updateRoot, fixture, () => fixture.assertManagerStillRunning(label));
+  });
+  const handover = async (name: string, label: string, host: HandoverHost, pid: number, installed: { prefix: string; entry: string },
+    updateRoot: string, fixture: UpdateFixture, after: () => void) => {
+    const registry = await startHandoverRegistry(root, name, target);
+    const childEnv: NodeJS.ProcessEnv = { ...Object.fromEntries(Object.entries(fixture.updater).filter(([key]) => !/^npm_config_|^(?:https?_proxy|all_proxy|no_proxy)$/i.test(key))),
+      PATH: env.PATH, npm_config_registry: registry.origin, npm_config_cache: join(root, `${name}-npm-cache`), npm_config_prefix: installed.prefix,
+      npm_config_userconfig: join(root, `${name}-userconfig`), npm_config_globalconfig: join(root, `${name}-globalconfig`),
+      npm_config_update_notifier: "false", npm_config_audit: "false", npm_config_fund: "false",
+      HTTP_PROXY: "http://127.0.0.1:1", HTTPS_PROXY: "http://127.0.0.1:1", NO_PROXY: "127.0.0.1" };
+    const child = spawn(process.execPath, [installed.entry, "update", "--self", "--plain"], { cwd: updateRoot, env: childEnv, stdio: ["ignore", "pipe", "pipe"], detached: true });
+    const cleanup = ownUpdateGroup(child, 240_000);
+    let output = "";
+    for (const pipe of [child.stdout, child.stderr]) pipe.on("data", chunk => { output += chunk; });
+    try {
+      const [code, signal] = await once(child, "close") as [number | null, NodeJS.Signals | null];
+      checkHandoverNote(label, { output, code, signal, requests: registry.requests, stray: registry.stray }, host, pid);
+      after();
+    } finally {
+      await cleanup();
+      await registry.close();
+      for (const path of [installed.prefix, join(root, `${name}-npm-cache`)]) rmSync(path, { recursive: true, force: true });
+    }
+  };
+  const loader = loaderFiles("gone-handover-loader");
+  await cell("gone-handover-loader", "handover, a custom code loader", { kind: "unbounded", cause: "loader" }, { preload: loader.preload }, async daemon => {
+    rmSync(loader.dir, { recursive: true });
+    assert.ok(readFileSync(`${daemon.proc}/cmdline`, "utf8").split("\0").includes("--import") && !existsSync(loader.dir), "the host runs behind a loader whose file no longer exists");
+  }, true);
+  const absent = join(root, "gone-handover-path-absent");
+  await cell("gone-handover-path", "handover, NODE_PATH", { kind: "unbounded", cause: "path" }, { extraEnv: { NODE_PATH: absent } }, async daemon => {
+    assert.ok(readFileSync(`${daemon.proc}/environ`, "utf8").split("\0").includes(`NODE_PATH=${absent}`), "the host has NODE_PATH set");
+  });
+  await cell("gone-handover-unproven", "handover, an unproven host", { kind: "unproven" }, {}, async daemon => {
+    const children = () => readFileSync(`${daemon.proc}/task/${daemon.pid}/children`, "utf8").trim();
+    daemon.control({ child: true });
+    await waitUntil("fixture daemon did not start a child", () => children() !== "");
+  });
+  // A registered space whose Manager record holds no process number: the census cannot resolve it
+  // (update-managers.ts blocked()). No host is involved; the record is the whole arrangement.
+  const { canonicalLocalProcessPath, MANAGER_PIDFILE } = await import("@cotal-ai/workspace");
+  const name = "gone-handover-record", project = join(root, `${name}-project`), space = `${name}-${process.pid}`;
+  mkdirSync(join(project, ".cotal"), { recursive: true, mode: 0o700 });
+  const pidfile = canonicalLocalProcessPath(MANAGER_PIDFILE, { root: project, space });
+  mkdirSync(dirname(pidfile), { recursive: true, mode: 0o700 });
+  writeFileSync(pidfile, "not-a-process-number\n", { mode: 0o600 });
+  const installed = install(name), updateRoot = join(root, `${name}-update`);
+  const fixture = updateFixture(installed.entry, updateRoot, env, space, process.pid);
+  const previousHome = process.env.COTAL_HOME;
+  process.env.COTAL_HOME = fixture.updater.COTAL_HOME;
+  try { recordMesh({ space, server, root: project, mode: "open", origin: "manual", ts: new Date().toISOString() }); }
+  finally { if (previousHome === undefined) delete process.env.COTAL_HOME; else process.env.COTAL_HOME = previousHome; }
+  await handover(name, "handover, an unresolved Manager record", { kind: "record", path: pidfile }, process.pid, installed, updateRoot, fixture, () => {});
+}
+
+/** The refusal for a leftover the update cannot bound: three sentences, none about what was installed. */
+function unboundedSentence(pid: number, age: string, cause: GoneCause): string {
+  return `An agent host is still running on this computer (process ${pid}, started ${age} ago). The Cotal folder it was started with no longer exists and ${causeText(cause)}, ` +
+    `so this update cannot tell which files it uses. If you no longer need that process, stop it with kill -TERM ${pid}, then run the update again.`;
+}
+
+/** Prints a refusing route's stderr, then checks it is the three-sentence text exactly and says nothing about what was installed. */
+function checkLeftoverRefusal(label: string, stderr: string, pid: number, cause: GoneCause): void {
+  console.log(`OBSERVED gone-home daemon ${label}: refusal=${JSON.stringify(stderr)}`);
+  const age = new RegExp(`An agent host is still running on this computer \\(process ${pid}, started ([^)]+) ago\\)\\. `).exec(stderr)?.[1];
+  const whole = age === undefined ? undefined : unboundedSentence(pid, age, cause);
+  handoverCheck(label, "the refusal is the three-sentence text exactly", whole !== undefined && stderr.includes(whole), `wanted ${JSON.stringify(whole)}`);
+  handoverCheck(label, "the refusal does not carry \"No package or connector was installed or replaced\"", !stderr.includes("No package or connector was installed or replaced"), "the refusal carries it");
+}
+
+/** The same leftover on the plain route still refuses, with the three-sentence text. */
+function plainRouteControl(label: string, fixture: UpdateFixture, pid: number, cause: GoneCause): void {
+  let stderr: string;
+  try { stderr = fixture.refusedRaw(`${label} on the plain route`); }
+  catch (error) { return handoverCheck(`${label}, plain route`, "the plain route still refuses", false, refusalLine(error)); }
+  checkLeftoverRefusal(`${label}, plain route`, stderr, pid, cause);
+}
+
+/** The command install.sh runs after it installs the package (install.sh:1668), run here directly. It is the
+ *  installer's reconcile command, not the installer: no package is installed and install.sh is not driven. */
+function installerReconcileControl(label: string, fixture: UpdateFixture, entry: string, pid: number, cause: GoneCause): void {
+  const result = spawnSync(process.execPath, [entry, "update"], { cwd: fixture.updater.HOME, encoding: "utf8", timeout: 60_000, env: { ...fixture.updater, COTAL_INSTALL_RECONCILE: "1" } });
+  const name = `${label}, the installer's reconcile command (COTAL_INSTALL_RECONCILE=1 cotal update), not install.sh`;
+  if (result.error || result.status !== 1) return handoverCheck(name, "the command refuses with exit 1", false, `status=${result.status} signal=${result.signal} error=${result.error?.message} output=${JSON.stringify(result.stdout + result.stderr)}`);
+  checkLeftoverRefusal(name, result.stderr, pid, cause);
+  fixture.assertManagerStillRunning(name);
 }
 
 async function checkDeletedServiceManagerUpdate({ entry, launch, root, env, server }: {
@@ -662,8 +1586,33 @@ interface UnrelatedUpdateFixture {
   assertRefused(cell: string, extra?: NodeJS.ProcessEnv): void;
 }
 
-async function checkUnrelatedManagerUpdate(entry: string, root: string, env: NodeJS.ProcessEnv, space: string, pid: number,
-  vetoes?: (fixture: UnrelatedUpdateFixture) => Promise<void>): Promise<void> {
+interface UpdateFixture extends UnrelatedUpdateFixture {
+  update(extra?: NodeJS.ProcessEnv): ReturnType<typeof spawnSync>;
+  /** assertRefused, returning the refusal's text. */
+  refused(cell: string, extra?: NodeJS.ProcessEnv): string;
+  /** A refusal's stderr with only the exit status and the live process asserted, for a sentence the cell checks itself. */
+  refusedRaw(cell: string, extra?: NodeJS.ProcessEnv): string;
+  assertAdmitted(cell: string): void;
+  assertManagerStillRunning(cell: string): void;
+}
+
+/** The kind and kernel state of each descriptor a host holds, with no paths, for a failure message. */
+function describeHostFds(pid: number): string {
+  const rows = (table: string) => { try { return readProc(`/proc/${pid}/net/${table}`, "utf8").split("\n").map(line => line.trim().split(/\s+/)); } catch { return []; } };
+  const unix = new Map(rows("unix").map(field => [field[6], `unix state ${field[5]}${field[7]?.startsWith("/") ? " bound" : ""}`] as const));
+  const tcp = new Map([...rows("tcp"), ...rows("tcp6")].map(field => [field[9], `tcp state ${field[3]}`] as const));
+  try {
+    return listFds(`/proc/${pid}/fd`).sort((a, b) => Number(a) - Number(b)).map(fd => {
+      let link: string;
+      try { link = readFdLink(`/proc/${pid}/fd/${fd}`); } catch { return `${fd}:gone`; }
+      const inode = /^socket:\[(\d+)\]$/.exec(link)?.[1];
+      if (inode) return `${fd}:${unix.get(inode) ?? tcp.get(inode) ?? "socket of unknown kind"}`;
+      return `${fd}:${link.startsWith("/") ? (link.endsWith(" (deleted)") ? "deleted file" : "file") : link.replace(/\[\d+\]/, "")}`;
+    }).join(", ");
+  } catch (error) { return `unreadable (${(error as NodeJS.ErrnoException).code})`; }
+}
+
+function updateFixture(entry: string, root: string, env: NodeJS.ProcessEnv, space: string, pid: number): UpdateFixture {
   const version = JSON.parse(readFileSync(join(entry, "../../package.json"), "utf8")).version as string;
   const seed = join(root, "config/cotal/seed");
   mkdirSync(seed, { recursive: true, mode: 0o700 });
@@ -692,22 +1641,47 @@ esac
   const update = (extra: NodeJS.ProcessEnv = {}) => spawnSync(process.execPath, [entry, "update", "--plain"], {
     cwd: root, encoding: "utf8", timeout: 30_000, env: { ...updater, ...extra },
   });
-  const assertRefused = (cell: string, extra?: NodeJS.ProcessEnv) => {
+  const refusedRaw = (cell: string, extra?: NodeJS.ProcessEnv): string => {
     const result = update(extra);
     assertManagerStillRunning(cell);
     assert.ifError(result.error);
     assert.equal(result.status, 1, `${cell}: ${result.stdout}${result.stderr}`);
-    assert.match(result.stderr, new RegExp(`installed connector reconciliation admission:.*Manager pid ${pid}.*has no proven CLI entry`), cell);
-    assert.ok(result.stderr.includes(`kill -TERM ${pid}`), result.stderr);
+    return result.stderr;
   };
-  assertRefused("the same-home update", { COTAL_HOME: env.COTAL_HOME });
-  await vetoes?.({ updater, assertRefused });
-  const result = update();
-  assertManagerStillRunning("the separate-home update");
-  assert.ifError(result.error);
-  assert.equal(result.status, 0, `${result.stdout}${result.stderr}`);
-  assert.match(result.stdout, /connector integrations refreshed/);
-  assert.ok(readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").includes(space));
+  const refused = (cell: string, extra?: NodeJS.ProcessEnv): string => {
+    const result = update(extra);
+    assertManagerStillRunning(cell);
+    assert.ifError(result.error);
+    assert.equal(result.status, 1, `${cell}: ${result.stdout}${result.stderr}`);
+    assert.match(result.stderr, new RegExp(`installed connector reconciliation admission:.*Manager pid ${pid}, user ${process.getuid!()}, verb \\S+ has no proven CLI entry and may hold this installation's state;`), cell);
+    assert.ok(result.stderr.includes(`kill -TERM ${pid}`), result.stderr);
+    return result.stderr;
+  };
+  const assertRefused = (cell: string, extra?: NodeJS.ProcessEnv): void => { refused(cell, extra); };
+  const assertAdmitted = (cell: string) => {
+    const result = update();
+    assertManagerStillRunning(cell);
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, `${cell}: ${result.stdout}${result.stderr}\nhost descriptors: ${describeHostFds(pid)}`);
+    assert.match(result.stdout, /connector integrations refreshed/);
+    assert.ok(readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").includes(space));
+  };
+  return { updater, update, assertRefused, refused, refusedRaw, assertAdmitted, assertManagerStillRunning };
+}
+
+async function checkUnrelatedManagerUpdate(entry: string, root: string, env: NodeJS.ProcessEnv, space: string, pid: number,
+  vetoes?: (fixture: UpdateFixture) => Promise<void>, observeOnly = false): Promise<void> {
+  const fixture = updateFixture(entry, root, env, space, pid);
+  if (observeOnly) {
+    const result = fixture.update();
+    assert.ifError(result.error);
+    fixture.assertManagerStillRunning("existing-home standalone Manager observation");
+    console.log(`OBSERVED existing-home standalone Manager: exit=${result.status} stdout=${JSON.stringify(result.stdout)} stderr=${JSON.stringify(result.stderr)}`);
+    return;
+  }
+  fixture.assertRefused("the same-home update", { COTAL_HOME: env.COTAL_HOME });
+  await vetoes?.(fixture);
+  fixture.assertAdmitted("the separate-home update");
   console.log("update custody: unrelated Manager with a deleted launch entry stays live");
 }
 
@@ -1039,4 +2013,5 @@ async function checkCoordinatesRace(): Promise<void> {
 }
 
 console.log(`update custody bind alias: passed=${bindAliasCount.passed} skipped=${bindAliasCount.skipped}`);
+if (goneReds.length) throw new Error(`gone-home daemon cells still refusing:\n  ${goneReds.join("\n  ")}`);
 emitSentinel({ passed: counted.cells(), failed: 0 });

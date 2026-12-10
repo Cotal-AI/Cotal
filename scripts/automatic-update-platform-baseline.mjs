@@ -10,6 +10,7 @@ import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isMainEntry } from './main-entry.mjs';
+import { watchLockHolder } from './lock-holder-capture.mjs';
 import { observeMacHandoff, handoffEvidence } from './mac-transition-observer.mjs';
 import { foreignStackEnded } from './foreign-stack-cleanup.mjs';
 import { createPreResultKill } from './mac-pre-result-kill.mjs';
@@ -592,23 +593,35 @@ export async function matrixCell(options) {
       report.daemonDiagnostics[stage] = { state: 'unreadable', error: error.message, observedAt: new Date().toISOString() };
     }
   }
+  let lockHolderCaptures = 0;
+  // A capture made while a step waits on the closure lock reuses the stage snapshot, under a name
+  // of its own so that two waits in one cell cannot meet in the same artifact files.
+  async function holderDiagnostics(stage) {
+    if (!installedService) return { state: 'not-captured', note: 'no native service is installed in this cell' };
+    const name = `${stage}-${++lockHolderCaptures}`;
+    await captureServiceEvidence(name);
+    const taken = report.daemonDiagnostics?.[name];
+    return taken?.state === 'unreadable' ? { state: 'failed', note: `capture failed: ${taken.error}` } : { state: 'archived', stage: name, where: 'daemonDiagnostics' };
+  }
   async function call(label, file, argv, timeout = callTimeout(label), scope) {
     if (/install|seed|upgrade under test|candidate second hop under test|candidate follow-on|manual npm/.test(label)) {
       const disk = statfsSync(root);
       assert(disk.bavail * disk.bsize >= 20 * 1024 ** 3, 'STOP: less than 20 GiB free before installation action');
     }
     const startedAt = new Date().toISOString();
+    const watch = watchLockHolder({ timeoutMs: timeout, diagnostics: holderDiagnostics });
     const result = await new Promise(resolveCall => {
       const child = spawn(file, argv, { cwd: scope?.cwd ?? project, env: scope?.env ?? bootstrapEnvironment ?? env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
       let stdout = '', stderr = '', timeoutHit = false;
       const timer = setTimeout(() => { timeoutHit = true; child.kill(); }, timeout);
       child.stdout.on('data', bytes => { stdout += bytes; });
-      child.stderr.on('data', bytes => { stderr += bytes; });
-      child.once('error', error => { clearTimeout(timer); resolveCall({ exit: null, stdout, stderr, error: error.message }); });
-      child.once('close', (exit, signal) => { clearTimeout(timer); resolveCall({ exit, signal, stdout, stderr, timeout: timeoutHit }); });
+      child.stderr.on('data', bytes => { stderr += bytes; watch.onStderr(stderr); });
+      child.once('error', error => { clearTimeout(timer); watch.stop(); resolveCall({ exit: null, stdout, stderr, error: error.message }); });
+      child.once('close', (exit, signal) => { clearTimeout(timer); watch.stop(); resolveCall({ exit, signal, stdout, stderr, timeout: timeoutHit }); });
     });
     const finishedAt = new Date().toISOString();
-    const entry = { label, file, argv, ...(scope ? { home: scope.env.HOME, cwd: scope.cwd } : {}), startedAt, finishedAt, elapsedMs: Date.parse(finishedAt) - Date.parse(startedAt), npmBefore: (bootstrapEnvironment ?? env).npm_config_before ?? null, ...result };
+    const lockHolder = await watch.settled(LOCK_HOLDER_SETTLE_MS);
+    const entry = { label, file, argv, ...(scope ? { home: scope.env.HOME, cwd: scope.cwd } : {}), startedAt, finishedAt, elapsedMs: Date.parse(finishedAt) - Date.parse(startedAt), npmBefore: (bootstrapEnvironment ?? env).npm_config_before ?? null, ...(lockHolder.length ? { lockHolder } : {}), ...result };
     report.calls.push(entry);
     if (argv.includes('update') && argv.includes('--self')) {
       try { console.log(`UPDATE-TIMING label=${label} wallMs=${entry.elapsedMs} exit=${result.exit} record=${JSON.stringify(json(join((scope?.env ?? bootstrapEnvironment ?? env).COTAL_HOME ?? cotalHome, 'update-attempt.json')).lastAttemptTiming ?? null)}`); }
@@ -1884,6 +1897,7 @@ export async function candidateRegistry(directory, direction, upstream) {
     close: async () => { save(join(directory, `registry-requests-${process.pid}.json`), requests); await new Promise(done => server.close(done)); return requests; } };
 }
 
+const LOCK_HOLDER_SETTLE_MS = 5000;
 export const callTimeout = (label, platform = process.platform) => ['upgrade under test', 'candidate second hop under test'].includes(label) ? (platform === 'win32' ? 480000 : 300000) : 180000;
 
 export function updateCallDuration(report) {

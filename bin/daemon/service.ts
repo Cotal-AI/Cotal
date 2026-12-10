@@ -52,7 +52,8 @@ import { observeAsyncWrite, observeWrite, writeDirectory, type ObserveWrite } fr
 /** Map registration outcomes consistently for setup and service status. */
 export function fromRegister(r: RegisterResult): ServiceConnectionState {
   switch (r.outcome) {
-    case "approval-required": case "pending": return "approval-pending";
+    case "approval-required": return "approval-pending";
+    case "pending": return "registering";
     case "refused": return "reason" in r ? "refused" : "unavailable";
     case "not-signed-in": return "not-signed-in";
     case "not-registered": return "not-registered";
@@ -71,7 +72,8 @@ const SENTENCE: Record<ServiceConnectionState, string> = {
   "not-registered": "this space is not registered on this machine; add it with `cotal meshes add`",
   "not-signed-in": "this machine is not signed in to the space's provider",
   unsupported: "the space's auth service does not host service endpoints, so the daemon cannot connect to it",
-  "approval-pending": "the space owner has not approved this daemon yet, or the space is still registering it; nothing is connected",
+  "approval-pending": "the space owner has not approved this daemon yet; nothing is connected",
+  registering: "the space owner approved this daemon and the space is registering it; nothing is connected yet",
   refused: "the space refused this daemon's registration; nothing is connected",
   "account-mismatch": ACCOUNT_MISMATCH_MESSAGE,
   conflict: "this daemon's registration does not match what the space holds; nothing is connected",

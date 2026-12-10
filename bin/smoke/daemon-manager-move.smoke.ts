@@ -1,12 +1,16 @@
 /** A kept older Manager moves to the installed version only when it provably hosts nothing. */
-import assert from "node:assert/strict";
+import assertBase from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { awaitMove, createIdleMover, singleFlight, hostsNothing, movePreflight, moveIdleManager, moveNote, MOVE_NEXT, MOVE_QUIET_MS, MOVE_REASON, MOVE_WAIT_MS, quietPeriod, readSleepers, type MoverDeps, type MoveSteps, type Occupancy } from "../daemon/manager-move.js";
 import { ManagerUnit } from "../daemon/manager-unit.js";
 import { refusedBeforeSend } from "./fixtures/move-refusals.js";
 import type { Live } from "../daemon/manager.js";
+
+const counted = countedAssert(assertBase);
+const assert: typeof assertBase = counted.assert;
 
 // The status read is itself counted in lifecycleInFlight while it runs (serveObservation), so an idle Manager reports exactly 1. Every build that can be a kept Manager counts it.
 const impact = (over: Record<string, unknown> = {}) => ({
@@ -543,3 +547,4 @@ console.log("PASS a move that finds the Manager held or closed at the fence send
   assert.equal(flight.statusFlight, undefined, "the entry of a request that finished after another began is not left behind");
   console.log("PASS one status request at a time to one Manager: callers join it, it ends when it settles, a failure reaches every joiner");
 }
+emitSentinel({ passed: counted.cells(), failed: 0 });

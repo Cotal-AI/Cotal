@@ -68,6 +68,13 @@ Manual reconnect, terminal-close recovery, and retry triggers share one serializ
 Concurrent triggers join that rebuild instead of opening parallel connections.
 A failed post-connect bind closes its partial transport before another attempt begins.
 Unacknowledged durable messages remain eligible for redelivery after the endpoint rebinds.
+A copy delivered before a manual reconnect is acknowledged, declined or renewed on the new
+connection once its bind has finished and found the same consumer. The endpoint compares the
+consumer's creation time as the rebind read it. If that time changed, or no connection has finished
+binding while the endpoint is alive, the call throws and the copy stays unacknowledged and is
+eligible for redelivery under the broker's policy. After the endpoint stopped, an answer is dropped without an error, as before. A consumer
+replaced after the rebind read its creation time, or restored with the same creation time, is not
+detected.
 `cotal_reconnect` requests this recovery manually.
 
 `CotalEndpoint.reconnect()` stops admitting work on the old connection immediately. It disables

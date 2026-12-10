@@ -45,6 +45,14 @@ export interface ConnectionState {
   /** Whether the current connection has a binding to report: the last `transport` edge, cleared
    *  when a reconnect is requested on it. Read by {@link nativeConnections}. */
   nativeBound: boolean;
+  /** The durable consumers the current connection bound, by stream and name: the broker's creation
+   *  time of each and the connection that bound it. A copy is answered only for a consumer recorded
+   *  here on the connection the answer goes out on. */
+  boundConsumers: Map<string, { created: string; nc: NatsConnection }>;
+  /** The connection whose bind completed: set where the endpoint announces the connection bound, and
+   *  cleared with the rest of the connection's state, so a bind that failed or is still running never
+   *  has it. */
+  bound?: NatsConnection;
 }
 
 /** A state with no connection: every handle unset and every collection empty. */
@@ -56,5 +64,6 @@ export function newConnectionState(): ConnectionState {
     requestsAwaitingReply: new Map(),
     pluginChannelsEnabled: false,
     nativeBound: false,
+    boundConsumers: new Map(),
   };
 }

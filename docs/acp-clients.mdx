@@ -22,9 +22,22 @@ To add it yourself, run this on the machine where the client runs its agents:
 cotal ext add @cotal-ai/acp
 ```
 
-After `npm i -g cotal-ai` upgrades Cotal, the extension stays at the older version until `cotal update --self` brings it to Cotal's version.
-Until then the client sees an agent that offers only **Sign in to Cotal**, and each new thread fails with the reason.
-That sign-in runs `cotal update --self` in a terminal, then signs in.
+After `npm i -g cotal-ai` or an app update replaces Cotal, the extension can be older than it.
+The first `cotal acp` after that brings it to Cotal's version before it starts, with the reconcile that any other command runs first, and says nothing on standard output while it does.
+That start takes as long as the reconcile any other command runs after an update, and a second start at the same time waits for the first and finds nothing left to do.
+It never stops or restarts anything and never moves an extension to an older release.
+The Cotal app on Windows does not do this yet. There `cotal acp` leaves the extension as it is and refuses with `<package> is <old> and this Cotal app runs <new>. This command does not update extensions, so it cannot start.`
+A dry run also leaves the extension as it is. On the app, a dry run says so and names what to do.
+
+When that reconcile cannot bring the extension up, `cotal acp` leaves it as it was, and the next start tries again.
+When it could not, as with no network, the refusal says `<package> is <old> and this cotal is <new>. Cotal tried to bring <package> up to <new> and could not (see the line above). Run the command again once that is fixed.`
+On the desktop app's runtime it says `this Cotal app runs` where it says `this cotal is`.
+The line above it is the reconcile's own warning, which names the cause.
+When the reconcile was stopped, as while a Cotal update is still running, the refusal ends with that reason instead: `Cotal tried to bring <package> up to <new> and was stopped: <reason>`.
+A start behind a running update waits up to two minutes for it, and for 2 seconds while the update is restoring.
+The client then sees an agent that offers only **Sign in to Cotal**, and each new thread fails with the reason.
+Run the command again once the cause is fixed.
+An extension that is newer than Cotal is not changed: `cotal acp` refuses with the text it always had.
 
 When the extension is not installed at all, a client that runs `cotal acp` gets the same agent. Its reason is that Cotal's ACP extension is not installed on this computer, and its sign-in adds the extension with `cotal ext add @cotal-ai/acp`, at Cotal's own version, then signs in.
 If the add fails, the sign-in stops with that command's error.

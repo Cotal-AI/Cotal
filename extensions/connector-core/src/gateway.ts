@@ -28,6 +28,7 @@ import { cotalToolSpecs, orientationCard, parseToolArgs, PATTERN_SEND_HELP, type
 import { connectionNotReadyWarning, stalledInboxNotice } from "./tool-specs-inbox.js";
 import { hostedOverview, OVERVIEW, type OverviewPresence } from "./tool-overview.js";
 import { briefing } from "./briefing.js";
+import { annotate, leftOut, renderLeftOut, type LeftOut } from "./connect-shortfall.js";
 import type { MeshAgent, NativeTurnParticipationLease } from "./agent.js";
 import type { AgentConfig } from "./config.js";
 import { renderInboxPreview, type RenderedInboxPreview } from "./framing.js";
@@ -67,6 +68,16 @@ export interface GatewayConnection {
   /** The tools this connection may call. Defaults to {@link GATEWAY_TOOLS}.
    *  Only tools the embedder registers count (see {@link GatewayOptions.tools}). */
   readonly tools?: ReadonlySet<string>;
+  /** What the host reports about the request it opened this connection for. Display only: the
+   *  connect result shows it beside what the call asked for and what the configuration holds, and it
+   *  cannot add, hide or change either. `approved` is the selection the host reports approved, with
+   *  an empty selection meaning nothing approved. Each reason names a requested item by kind and name,
+   *  and its `code` is one of `outside-access` or `not-approved`; stock words it and never prints the
+   *  code or any text a host supplies. */
+  readonly outcome?: {
+    readonly approved?: ConversationSelection;
+    readonly reasons?: readonly { readonly kind: LeftOut["kind"]; readonly name: string; readonly code: string }[];
+  };
 }
 
 /** What the embedding service supplies. Every method receives the authenticated account, never a
@@ -692,8 +703,9 @@ export function registerCotalGatewayTools(
               // is where it is handed its bearings: the orientation card, then the shared briefing.
               const tools = toolsOf(c);
               const card = await orientationCard(c.agent, c.config, source, undefined, tools);
+              const missing = leftOut(selection, c.config);
               return toContent({
-                text: `Connected as ${c.config.name}${renamed}.\nconnection_id: ${c.id}\nPass this connection_id on connection-scoped cotal_* calls in this conversation.\n${accessLine(c.config)}${listening}\n\n${card}\n\n${briefing(c.config, "gateway", tools)}`,
+                text: `Connected as ${c.config.name}${renamed}.\nconnection_id: ${c.id}\nPass this connection_id on connection-scoped cotal_* calls in this conversation.\n${accessLine(c.config)}${renderLeftOut(missing, annotate(missing, selection, c.outcome))}${listening}\n\n${card}\n\n${briefing(c.config, "gateway", tools)}`,
               });
             } catch (e) {
               if (!(e instanceof ApprovalRequired)) throw e;

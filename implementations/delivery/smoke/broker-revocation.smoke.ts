@@ -25,7 +25,10 @@
  *  - recovery on a root needs its records to pin a live replacement of the owned broker process the push went to:
  *    records still naming the old process, pinning a dead one, pinning a live process that is not what listens at
  *    the broker address, a registry entry naming another root, and a note with no process pin each refuse; an injected composition recovers only with its own replacement proof;
- *  - an account with no live connection still has its single server proven.
+ *  - an account with no live connection still has its single server proven;
+ *  - pruning: a key recorded single-use whose one JWT is past its expiry by the broker's clock is neither added
+ *    nor kept, and a later step prunes its entry; unrecorded and raised entries are kept; an unreadable record
+ *    refuses.
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -37,13 +40,13 @@ import {
   mintMembershipObserverCreds, newIdentity, serverConfig, standaloneConnectOpts, stripSpaceAuth, type SecretStore, type SpaceAuth,
 } from "@cotal-ai/core";
 import {
-  BROKER_AUTH_KEY, NATS_PIDFILE, authDir, brokerRevocationForDaemonEndpoint, getSpaceAuth, identityRecord, putSpaceAuth, recordMesh, retainSystemSigningSeed, revokeUserKeysAtBroker, spaceSegment, systemSigningSeedKey,
-  workspaceSecretStore, writePidPair,
+  BROKER_AUTH_KEY, NATS_PIDFILE, REVOCATION_PRUNE_MARGIN_SEC, authDir, brokerRevocationForDaemonEndpoint, getSpaceAuth, identityRecord, putSpaceAuth, recordMesh,
+  recordSingleUseKey, retainSystemSigningSeed, revokeUserKeysAtBroker, singleUseKeyKey, spaceSegment, systemSigningSeedKey, workspaceSecretStore, writePidPair,
 } from "@cotal-ai/workspace";
 import { createSuite, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { pickFreePort } from "./_free-port.js";
 
-const EXPECTED_CELLS = 47;
+const EXPECTED_CELLS = 51;
 const { check, finish, passed, failed } = createSuite();
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const refusal = (p: Promise<unknown>): Promise<string> => p.then(() => "ok", (e: Error) => e.message);
@@ -389,6 +392,48 @@ for (const kind of ["memory", "full"] as const) {
     check("the refusal cells ran to completion", false, (e as Error).stack ?? String(e));
   } finally {
     for (const c of conns) await c.close().catch(() => {});
+    await s.cleanup();
+  }
+}
+
+// Pruning: a key recorded single-use is spent once its one JWT is past its expiry by the broker's clock. A
+// spent key is neither added nor kept; every other entry is kept.
+{
+  const s = await stack("memory", "n");
+  try {
+    const now = () => Math.floor(Date.now() / 1000);
+    const past = now() - REVOCATION_PRUNE_MARGIN_SEC - 60, later = now() + 3600;
+    const [kSpent, kLive, kPlain, kRaise, kOld, kNew] = Array.from({ length: 6 }, () => newIdentity().id);
+    const revoked = async () => accountRevocations((await getSpaceAuth(s.store, s.space))!.account.jwt);
+    await recordSingleUseKey(s.store, s.space, kSpent, past);
+    await recordSingleUseKey(s.store, s.space, kLive, later);
+    await recordSingleUseKey(s.store, s.space, kOld, later);
+    const first = await refusal(revokeUserKeysAtBroker(s.target, [
+      { key: kSpent, at: now() }, { key: kLive, at: later }, { key: kPlain, at: past }, { key: kRaise, at: past, raise: true }, { key: kOld, at: now() },
+    ]));
+    const one = await revoked();
+    check("a spent single-use key is not added; a live one, an unrecorded one and a raised one are",
+      first === "ok" && one[kSpent] === undefined && one[kLive] === later && one[kPlain] === past && one[kRaise] === past && one[kOld] !== undefined, { first, one });
+    // Time passes for kOld's one JWT; the next step, as a takeover replanning every historical key, names it again.
+    await recordSingleUseKey(s.store, s.space, kOld, past);
+    const lines: string[] = [];
+    const second = await refusal(revokeUserKeysAtBroker({ ...s.target, log: (l: string) => lines.push(l) }, [{ key: kOld, at: now() }, { key: kNew, at: now() }]));
+    const two = await revoked();
+    check("a later step prunes the spent entry, does not add it back, and keeps every other entry",
+      second === "ok" && two[kOld] === undefined && two[kNew] !== undefined && two[kLive] === later && two[kPlain] === past && two[kRaise] === past
+        && lines.some((l) => /1 spent entry pruned/.test(l)), { second, two, lines });
+    // Keys are checked before any is set aside as spent: a spent key named twice still refuses.
+    const twice = await refusal(revokeUserKeysAtBroker(s.target, [{ key: kSpent, at: now() }, { key: kSpent, at: now() }]));
+    check("a key named twice refuses before anything is set aside as spent", /distinct user key/.test(twice), twice);
+    // A record that does not read refuses, and the claim is not touched.
+    const before = (await getSpaceAuth(s.store, s.space))!.account.jwt;
+    await s.store.put(singleUseKeyKey(s.space, kLive), "{not json");
+    const corrupt = await refusal(revokeUserKeysAtBroker(s.target, [{ key: newIdentity().id, at: now() }]));
+    check("an unreadable single-use record refuses and leaves the claim as it was",
+      /not well formed/.test(corrupt) && (await getSpaceAuth(s.store, s.space))!.account.jwt === before, corrupt);
+  } catch (e) {
+    check("the pruning cells ran to completion", false, (e as Error).stack ?? String(e));
+  } finally {
     await s.cleanup();
   }
 }

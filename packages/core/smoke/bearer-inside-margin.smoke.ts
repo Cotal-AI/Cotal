@@ -228,10 +228,12 @@ const retries: number[] = [];
 for (let i = 0; i < 4; i++) retries.push(...(await refreshAt(flaky.internals, Date.now())));
 c("a run of four failed renewals is reported once", flaky.warnings.length === 1 && /exchange down/.test(flaky.warnings[0]!.message), flaky.warnings.map((e) => e.message));
 c(
-  "its retries grow from 2.5-5s through 5-10s, 10-20s and 20-40s",
-  retries.length === 4 && [[2_500, 5_000], [5_000, 10_000], [10_000, 20_000], [20_000, 40_000]].every(([lo, hi], i) => retries[i]! >= lo! && retries[i]! <= hi!),
+  "its retries grow from 2.5-5s to 5-10s and then stay there for the first five minutes of the run",
+  retries.length === 4 && [[2_500, 5_000], [5_000, 10_000], [5_000, 10_000], [5_000, 10_000]].every(([lo, hi], i) => retries[i]! >= lo! && retries[i]! <= hi!),
   retries,
 );
+const [afterWindow] = await refreshAt(flaky.internals, Date.now() + 301_000);
+c("a run that has failed for over five minutes retries after 30-60s", afterWindow! >= 30_000 && afterWindow! <= 60_000, afterWindow);
 down = false;
 await flaky.internals.credentials.refreshBearer();
 down = true;

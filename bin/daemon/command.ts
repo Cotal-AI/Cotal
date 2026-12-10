@@ -36,12 +36,13 @@ import { waitForLockHolder } from "./lock-wait.js";
 import { loginFailure, loginFromCli } from "./cli-login.js";
 import { connectCheckViaDaemon, daemonConnectionLost, isDaemonConnectBusy, queryDaemon, registerViaDaemon, serviceViaDaemon } from "./client.js";
 import { confirmStart, watchStartExit } from "./start-confirmation.js";
+import { holdStopRequests } from "./stop-requests.js";
 import { admitWindowsNativeDaemon, applyInstall, applyUninstall, daemonServeArgv, linuxAutostartUnverified, linuxAutostartWarning, observeDaemonOwnedService, personStopped, type DaemonOwnershipObservation, planInstall, planUninstall, recordedUnit, repairMissingInstalledProgram, resumeInterruptedServiceChange, startInstalled, stopInstalled } from "./install.js";
 import { verifyStartingLinuxServiceNode } from "./install-service-node.js";
 import { isDarwinNativeDaemon } from "./install-darwin.js";
 import { exchangeDesktopRequest, runDesktopBridge } from "./desktop.js";
 import { installedUnitForSetup, listSavedSetupAccounts, runAccountSetup, runSetup } from "./setup.js";
-import { applyRepair, planRepair, REPAIR_CONSENTS } from "./repair.js";
+import { applyRepair, planRepair, REPAIR_CONSENTS, waitsOnManagers } from "./repair.js";
 import { daemonCommandCopy, daemonEndpointFailure, daemonServiceRequirement, missingSpaceRemedy, otherRuntimeRefusal, serviceHomeMismatch, unhostedManagerStatusRefusal, windowsDaemonFirstStart, windowsDaemonHomeAccess, windowsDaemonRemedy } from "./guidance.js";
 import { forgetHostedManagerIntents } from "./manager.js";
 import { automaticUpdates } from "./auto-update.js";
@@ -497,7 +498,7 @@ async function serviceCommand(args: ParsedArgs, op: "service-connect" | "service
       : r.state === "not-signed-in" ? "AUTH_REQUIRED"
       : r.state === "refused" || r.state === "ended" || r.state === "credential-not-yet-valid" ? "PERMISSION_DENIED"
       : r.state === "account-mismatch" || r.state === "conflict" || r.state === "local-state-error" ? "CONFLICT"
-      : r.state === "approval-pending" || r.state === "connecting" || r.state === "credential-expired" ? "LIFECYCLE_BLOCKED"
+      : r.state === "approval-pending" || r.state === "registering" || r.state === "connecting" || r.state === "credential-expired" ? "LIFECYCLE_BLOCKED"
       : r.state === "disconnected" ? "TARGET_UNAVAILABLE"
       : "DEPENDENCY_UNAVAILABLE";
     const remedy = r.state === "not-registered" && !r.manager ? missingSpaceRemedy(home, presentation) : r.remedy ?? r.manager?.next;
@@ -577,6 +578,8 @@ async function unitCommand(args: ParsedArgs, op: "install" | "uninstall"): Promi
   ] }));
 }
 
+const waitingNext = (home: string | undefined): string => `Run ${codeSpan(daemonCommandCopy("status", home))}; when every space answers, run ${codeSpan(daemonCommandCopy("repair", home))} again.`;
+
 /** `cotal daemon repair`: show what Repair would fix, or run that exact plan with --apply. */
 async function repairCommand(args: ParsedArgs): Promise<void> {
   const presentation = presentationOf(args.values);
@@ -587,7 +590,13 @@ async function repairCommand(args: ParsedArgs): Promise<void> {
     const plan = await planRepair(opts);
     writeResult(presentation, { command: "daemon repair", target: null, result: plan }, () => ({ sections: [
       { title: "Repair", blocks: [{ kind: "fields", rows: plan.steps.map((step): [string, string] => [step.step, step.outcome === "fix" ? `${step.found} ${step.change}` : step.found]) }] },
-      ...(plan.steps.some(step => step.outcome === "fix") ? [{ title: "Next", blocks: [{ kind: "lines" as const, lines: [`Run ${codeSpan(daemonCommandCopy("repair", home, [["--apply", plan.digest], ...(plan.steps.some(step => step.consent) ? ["--yes" as const] : [])]))} to fix this.`] }] }] : []),
+      ...(() => {
+        const next = [
+          ...(plan.steps.some(step => step.outcome === "fix") ? [`Run ${codeSpan(daemonCommandCopy("repair", home, [["--apply", plan.digest], ...(plan.steps.some(step => step.consent) ? ["--yes" as const] : [])]))} to fix this.`] : []),
+          ...(waitsOnManagers(plan.steps) ? [waitingNext(home)] : []),
+        ];
+        return next.length ? [{ title: "Next", blocks: [{ kind: "lines" as const, lines: next }] }] : [];
+      })(),
     ] }));
     return;
   }
@@ -595,6 +604,7 @@ async function repairCommand(args: ParsedArgs): Promise<void> {
   const result = await applyRepair({ ...opts, digest: values.apply, consent: values.yes === true ? [...REPAIR_CONSENTS] : [], throwOnFailure: true });
   writeResult(presentation, { command: "daemon repair", target: null, result }, () => ({ sections: [
     { title: result.repaired ? "Repaired" : "Repaired in part", blocks: [{ kind: "fields", rows: result.steps.map((step): [string, string] => [step.step, step.changed ?? step.found]) }] },
+    ...(result.waiting ? [{ title: "Next", blocks: [{ kind: "lines" as const, lines: [waitingNext(home)] }] }] : []),
   ] }));
 }
 
@@ -810,15 +820,14 @@ async function serveWorkerOwner(running: Awaited<ReturnType<typeof serveDaemon>>
     throw error;
   }
   recordWorkerStartup(paths);
-  if (!notifySystemd("--ready", "--status=Daemon worker is ready")) { await running.close(true); throw new Error("could not notify systemd that the daemon owner is ready"); }
+  const stopRequests = holdStopRequests();
+  if (!notifySystemd("--ready", "--status=Daemon worker is ready")) { stopRequests.release(); await running.close(true); throw new Error("could not notify systemd that the daemon owner is ready"); }
   process.stdout.write(`daemon ready at ${running.paths.socket}\n`);
-  await confirmStart(running.paths);
+  await confirmStart(running.paths, stopRequests);
   void observe();
-  const stop = () => { abort(); void running.close(); };
-  process.once("SIGTERM", stop);
-  process.once("SIGINT", stop);
+  stopRequests.take(() => { abort(); void running.close(); });
   try { await running.stopped; }
-  finally { process.off("SIGTERM", stop); process.off("SIGINT", stop); }
+  finally { stopRequests.release(); }
 }
 
 async function serve(args: ParsedArgs): Promise<void> {
@@ -889,18 +898,20 @@ async function serve(args: ParsedArgs): Promise<void> {
     throw asFailure(otherRuntimeRefusal(e, paths, home), home);
   }
   if (running.workerReady) return serveWorkerOwner(running, paths, observe, () => provenance.abort());
+  const stopRequests = holdStopRequests();
   const workflowWait = async () => {
     try { await running.generationSeats(); }
     catch (error) { if (error instanceof HostedWorkflowsActive) return error.message; throw error; }
   };
   updates = automaticUpdates({ version: binVersion(), eligible: () => home === undefined && (owned || (ownershipPending ? "pending" : false)), prepare: async () => { if (running.status().hostedHandoff && !isWaitingRestore(readUpdateRecovery())) return; const seats = await running.generationSeats(); if (seats.some(row => row.seats > 0)) throw new Error("running agents remain"); }, workflowWait, abort: async () => {}, report: line => process.stderr.write(`${line}\n`) }, running.observeDiskFull);
   if (!notifySystemd("--ready")) {
+    stopRequests.release();
     await updates.close();
     await running.close(true);
     throw new Error("could not notify systemd that the daemon is ready");
   }
   process.stdout.write(`daemon ready at ${running.paths.socket}\n`);
-  await confirmStart(running.paths);
+  await confirmStart(running.paths, stopRequests);
   const ownership = observe();
   await new Promise<void>((resolve, reject) => {
     let closed = false;
@@ -959,8 +970,7 @@ async function serve(args: ParsedArgs): Promise<void> {
     });
     const stop = () => { closed = true; clearInterval(recoveryTimer); provenance.abort(); stopWatching(); void updates!.close().then(() => running.close(nativeLaunchd)).then(resolve, reject); };
     void running.stopped.then(stop, reject);
-    process.once("SIGTERM", stop);
-    process.once("SIGINT", stop);
+    stopRequests.take(stop);
   });
 }
 

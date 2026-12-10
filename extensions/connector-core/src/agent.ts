@@ -100,6 +100,7 @@ export class MeshAgent extends EventEmitter {
     endpoint: () => this.ep,
     config: () => this.config,
     transportConnected: () => this._transportConnected,
+    connected: () => this._connected,
     emit: (event, item) => this.emit(event, item),
     warning: (error) => this.handleEndpointWarning(error),
     noteDirected: (item) => this.noteDirected(item),
@@ -293,7 +294,10 @@ export class MeshAgent extends EventEmitter {
         this.endpointNoticeLog.clear();
       }
       this.emit("connection", e);
-      if (e.connected) this.turns.onReconnect();
+      if (e.connected) {
+        this.inboxState.onBound();
+        this.turns.onReconnect();
+      }
     });
   }
 

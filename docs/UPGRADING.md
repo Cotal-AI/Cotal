@@ -2,8 +2,8 @@
 
 ## Why a connector serves no prompts
 
-The Manager cluster advances to revision 64. Every `status.connectors` row whose `prompts` is false
-now carries `promptsReason`, and the closed status schema of revision 63 rejects the field, so update
+The Manager cluster advances to revision 65. Every `status.connectors` row whose `prompts` is false
+now carries `promptsReason`, and the closed status schema of revision 64 rejects the field, so update
 Managers and their callers together.
 
 ## Display labels for channels

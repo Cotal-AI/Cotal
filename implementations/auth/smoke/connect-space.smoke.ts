@@ -1,7 +1,8 @@
 /** Native `cotal_connect` space selection through the real stdio gateway and app-identity plumbing.
  * Two signed-in meshes share one authority. A project `.cotal` and the selected mesh name the first.
- * An explicit space must join the second, a blank or unknown name must refuse before any request,
- * and a live connection must not be replaced by another space until it is disconnected. No hosted
+ * An explicit space must join the second, a blank name must refuse before any request, an unknown
+ * name must refuse after only the account's space list is read and before any approval or exchange
+ * request, and a live connection must not be replaced by another space until it is disconnected. No hosted
  * acceptance is claimed. */
 import assert from "node:assert/strict";
 import { createSuite, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
@@ -60,7 +61,20 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
   const authority = await startApprovalAuthority({ home, human });
   const childEnv = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), HOME: home, COTAL_HOME: home, XDG_CONFIG_HOME: join(home, "xdg"), NODE_EXTRA_CA_CERTS: authority.caFile };
   const jwks = JSON.stringify({ keys: [generateKeyPairSync("ed25519").publicKey.export({ format: "jwk" })] });
-  const idp = createServer((_req, res) => { res.writeHead(200, { "content-type": "application/json" }); res.end(jwks); });
+  const humanSub = "connect-space-human";
+  const idpHits: string[] = [];
+  // Every path serves the key set, as before. The token read answers as a signed-in account does: a
+  // token naming the cached session's subject, with no catalog link, so the account has no catalog.
+  const idp = createServer((req, res) => {
+    const path = new URL(req.url!, "http://127.0.0.1").pathname;
+    idpHits.push(`${req.method} ${path}`);
+    res.writeHead(200, { "content-type": "application/json" });
+    if (req.method === "GET" && path === "/auth/token") {
+      const claims = Buffer.from(JSON.stringify({ iss: `http://${req.headers.host}`, sub: humanSub, exp: Math.floor(Date.now() / 1000) + 900 })).toString("base64url");
+      return res.end(JSON.stringify({ token: `eyJhbGciOiJub25lIn0.${claims}.` }));
+    }
+    res.end(jwks);
+  });
   await new Promise<void>((resolve) => idp.listen(0, "127.0.0.1", resolve));
   const idpUrl = `http://127.0.0.1:${(idp.address() as import("node:net").AddressInfo).port}/auth`;
   let broker: Child | undefined;
@@ -155,7 +169,7 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
     await until(async () => broker!.exitCode === null && explicitBroker!.exitCode === null && await isReachable(servers) && await isReachable(explicitServers), "owned user-auth brokers did not bind");
     await setupSpaceStreams({ space: projectSpace, servers, creds: await mintCreds(auth, newIdentity(), "provisioner") });
     await setupSpaceStreams({ space: explicitSpace, servers: explicitServers, creds: await mintCreds(explicitAuth, newIdentity(), "provisioner") });
-    saveIdpSession(home, idpUrl, { token: human, sub: "connect-space-human", expiresAt: Math.floor(Date.now() / 1000) + 900 });
+    saveIdpSession(home, idpUrl, { token: human, sub: humanSub, expiresAt: Math.floor(Date.now() / 1000) + 900 });
     const owner = await cotalAuthProvider.ownerForLogin({ store, dir: stateDir, space: projectSpace });
     const explicitOwner = await cotalAuthProvider.ownerForLogin({ store: explicitStore, dir: explicitState, space: explicitSpace });
     grantActor(stateDir, { owner, actor: "cli", scope: ["admin"], allowSubscribe: [">"], allowPublish: [">"], label: "isolated fixture operator" });
@@ -192,11 +206,27 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
     const keys = Object.keys((await g.tools()).find((tool) => tool.name === "cotal_connect")?.inputSchema?.properties ?? {});
     check("the native gateway schema offers space", keys.includes("space") && keys.includes("name") && keys.includes("context"), keys);
 
+    const idpAtBlank = idpHits.length, authorityAtBlank = authority.seen.length;
     const blank = await g.call("cotal_connect", { name: "ada", context: session, space: "   " });
     check("a blank space is refused before any identity request", blank.error && /not a space name/.test(blank.text) && authority.counts.posts === 0, blank.text);
+    // The gateway refuses a blank name in its own argument check (connector-core gateway.ts), before
+    // host.open, so no CLI starts and nothing is sent anywhere.
+    check("a blank space sends nothing to the identity provider or the authority", idpHits.length === idpAtBlank && authority.seen.length === authorityAtBlank,
+      { idp: idpHits.slice(idpAtBlank), authority: authority.seen.slice(authorityAtBlank) });
+    const idpBefore = idpHits.length, authorityBefore = authority.seen.length;
     const unknown = await g.call("cotal_connect", { name: "ada", context: session, space: `missing-${pid}` });
-    check("an unknown registered space is refused before any identity request", unknown.error && /no space named/.test(unknown.text) && authority.counts.posts === 0 &&
-      record(session, explicitSpace) === undefined && record(session, projectSpace) === undefined, unknown.text);
+    // Derived from the code path of this one call. The gateway makes one `app-identity provision`
+    // child. Its target lookup misses, so it asks for one forced catalog read of the signed-in
+    // account (sync.ts prepareCatalogCommand). The cached session already has its subject, and no
+    // account state exists yet, so the read does one advertisement discovery: one GET of the token
+    // path (login.ts discoverAdvertisement). That answer has no catalog link, so no catalog URL is
+    // read and the target lookup misses again. The child makes no other identity-provider request,
+    // and no request of any kind reaches the authority, so none names the unknown space.
+    const idpSeen = idpHits.slice(idpBefore), authoritySeen = authority.seen.slice(authorityBefore);
+    check("the account's space list is read, then an unknown space is refused before any approval or exchange request",
+      unknown.error && /no space named/.test(unknown.text) && authority.counts.posts === 0 &&
+      JSON.stringify(idpSeen) === JSON.stringify(["GET /auth/token"]) && authoritySeen.length === 0 &&
+      record(session, explicitSpace) === undefined && record(session, projectSpace) === undefined, { text: unknown.text, idp: idpSeen, authority: authoritySeen });
 
     const explicitPending = await g.call("cotal_connect", { name: "ada", context: session, space: explicitSpace });
     let explicitAsk = pendingOf(explicitPending.text);

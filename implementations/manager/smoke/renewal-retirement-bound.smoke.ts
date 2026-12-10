@@ -7,7 +7,7 @@
  * Broker -D stderr and JSONL observations are retained under the printed evidence directory.
  * Never use -V here: protocol traces can contain credential payloads.
  */
-import assert from "node:assert/strict";
+import assertBase from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { appendFileSync, closeSync, mkdtempSync, openSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -22,7 +22,7 @@ import {
   type AgentHandle, type EpCaller, type Identity, type RemoteManagerAuthorityMaterial,
   type RemoteManagerAuthorityRequest,
 } from "@cotal-ai/core";
-import { SMOKE_BROKER_TOKEN, awaitBrokerReady, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { SMOKE_BROKER_TOKEN, awaitBrokerReady, countedAssert, emitSentinel, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { authorizeRemoteManagerRenewal, issueRemoteManagerAuthority } from "../../auth/src/manager-authority.js";
 import { remoteManagerCurrentRegistrationProof } from "../../auth/src/retained-manager-validation.js";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
@@ -30,6 +30,9 @@ import { Manager } from "../src/manager.js";
 import { MANAGER_CONTRACTS, MANAGER_ENDPOINT } from "../src/manager-service-contract.js";
 import { remoteManagerRenewalCredentials } from "../src/remote-authority.js";
 import { registerRemoteManagerAuthority } from "../src/remote-register.js";
+
+const counted = countedAssert(assertBase);
+const assert: typeof assertBase = counted.assert;
 
 const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 const TTL = 120;
@@ -375,6 +378,7 @@ try {
   await Promise.race([manager.stop({ withAgents: true }), wait(5000).then(() => { throw new Error("Manager stop did not complete after broker recovery"); })]);
   manager = undefined;
   console.log("PASS: bounded real serve retirement, replacement retained, Manager stop completed");
+  emitSentinel({ passed: counted.cells(), failed: 0 });
 } finally {
   broker.kill("SIGCONT");
   record("cleanup", { setupComplete, renewals });

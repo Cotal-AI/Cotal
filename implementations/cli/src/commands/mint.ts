@@ -12,7 +12,7 @@ import {
   protectedCredentialReference, protectedLocalDirectory, readLocalRecordSource,
   validateCredentialMintArguments, workspaceErrorParts,
   writeResult, type MeshTarget, type OutputWarning, type Report,
-  recordOperationSpace, agentGrants, grantMintFlags, type AgentGrants,
+  recordOperationSpace, agentGrants, grantMintFlags, singleUseKeyKey, type AgentGrants,
 } from "@cotal-ai/workspace";
 
 import { staticMintAuthority } from "../lib/credential-authority.js";
@@ -161,6 +161,9 @@ export async function mint(args: ParsedArgs): Promise<void> {
       const revokedAt = accountRevocations(auth.account.jwt)[identity.id];
       if (revokedAt !== undefined)
         throw new CommandFailure("refused", "CONFLICT", `the --identity key ${identity.id} was revoked at ${new Date(revokedAt * 1000).toISOString()} with auth revoke-credential, and a revoked key is not signed again; nothing was minted`, { target: { ...target, identity: identity.id }, remedy: "mint a fresh key: run auth mint without --identity" });
+      // A single-use serve key signs one JWT; its revocation is dropped once that JWT expires, so a second would outlive it.
+      if ((await store.get(singleUseKeyKey(space, identity.id))) !== undefined)
+        throw new CommandFailure("refused", "CONFLICT", `the --identity key ${identity.id} is a serve key that signs exactly one JWT, and it is not signed again; nothing was minted`, { target: { ...target, identity: identity.id }, remedy: "mint a fresh key: run auth mint without --identity" });
     }
     const requestedIdentity = identity;
     const key = agentCredsKey(space, name, { injected: false, root });

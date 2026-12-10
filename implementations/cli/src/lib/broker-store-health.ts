@@ -53,6 +53,14 @@ export function storeRefusedWrite(error: unknown): boolean {
   return false;
 }
 
+/** The broker's timeout behind a control credential that could not be prepared: the refused
+ *  TARGET_UNAVAILABLE the workspace raises with that timeout as its cause. Undefined for every other
+ *  error, so a manager's own answer is never read as one. */
+export function preparationTimeout(error: unknown): Error | undefined {
+  if (!isCommandFailure(error) || error.outcome !== "refused" || error.code !== "TARGET_UNAVAILABLE") return undefined;
+  return error.cause instanceof Error && error.cause.name === "TimeoutError" ? error.cause : undefined;
+}
+
 /** JetStream's stream-store failure, whose message is the native write error. */
 export function storeWriteError(error: unknown): error is JetStreamApiError {
   return error instanceof JetStreamApiError && error.code === 10077;

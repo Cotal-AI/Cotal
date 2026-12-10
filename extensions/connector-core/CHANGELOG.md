@@ -1,5 +1,57 @@
 # @cotal-ai/connector-core
 
+## 0.202.8
+
+No changes in this release.
+
+## 0.202.7
+
+### Patch Changes
+
+- d97014d: A Claude Code seat no longer restarts its event emitter at the start of a session, and a watcher no longer sees a turn with no end. Two callers in one process that asked for the same principal's event lock at the same moment were refused by the process's own lock file, as if another emitter held it.
+  
+  An acquire of the event lock now joins the acquire of the same path that is still running, and the Claude journal's open does the same, so the lock and the journal path are asked for once. A lock held by another process is still refused and a lock left by a process that is gone is still reclaimed. A turn end that an earlier run already dropped is not sent again.
+- ab00803: The connect result's line for a requested item that the host left out with the reason `outside-access` now reads "The host reports: outside the approver's access; the host does not say when it checked." A host may read the approver's access when the person approves or when the connection is issued, and the code does not say which, so the line no longer reads as a statement about the moment of approval.
+
+## 0.202.6
+
+### Patch Changes
+
+- 1d05ce5: A manual reconnect does not make the acknowledgement of a message an agent holds fail. The acknowledgement, decline or in-progress signal of a durable copy goes out on the endpoint's current connection once that connection has finished its bind and found the same consumer that delivered the copy, judged by the consumer's creation time as the rebind read it. It throws, as before, when that time changed or while the endpoint is alive and no connection has finished binding, and the copy then stays unacknowledged and is eligible for redelivery under the broker's policy. After the endpoint stopped, an answer is dropped without an error, as before. A consumer replaced after the rebind read its creation time, or restored with the same creation time, is not detected. Before, the answer went out on the connection that delivered the copy, which a manual reconnect fences, so every one of them failed, and that failure is what delivered the message a second time. Delivery is still at-least-once: a copy whose ack wait runs out for another reason is delivered again.
+  
+  The announcement of held role requests that a rebuild triggers now waits for the rebind to finish, instead of firing when the transport comes back, so a host that reads the moment the transport returns keeps its held request. Other wakes are unchanged: the take retry timer can still announce a held request before the bind has finished. A transport blip that the client redials without a rebuild announces held requests as before.
+  
+  The chat session's acknowledgement of a message it showed treats a refused acknowledgement as not acknowledged and does not throw, so a connection that is down at that moment does not end the session. An empty message id is not recognised when the copy is delivered again.
+  
+  `cotal join` treats a refused acknowledgement the same way: the copy is delivered again and acknowledged without a second print, and an empty message id is printed again.
+
+## 0.202.5
+
+No changes in this release.
+
+## 0.202.4
+
+No changes in this release.
+
+## 0.202.3
+
+No changes in this release.
+
+## 0.202.2
+
+### Patch Changes
+
+- 94539fa: A hosted `cotal_connect` result can now say what the host reports about a partial grant. A host may set the optional `GatewayConnection.outcome` with the selection it reports approved and a reason code for requested items it left out, and the result words each one beside what the call asked for and what the connection holds. The field is display only: the gateway still compares the call with the opened configuration, prints no text a host supplies, and ignores an unknown, conflicting or oversized report.
+- eb889eb: A hosted `cotal_connect` result now names each channel, lower channel access, capability or role the call asked for that the opened connection does not hold. The gateway compares the call's selection with the connection's configuration and prints one line per item after the access line, and nothing when everything asked was granted or nothing was asked.
+
+## 0.202.1
+
+No changes in this release.
+
+## 0.202.0
+
+No changes in this release.
+
 ## 0.201.1
 
 No changes in this release.

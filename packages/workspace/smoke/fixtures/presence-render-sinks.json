@@ -1,10 +1,10 @@
 {
   "expected": {
-    "total": 1249,
+    "total": 1255,
     "honest-text": 77,
     "presence-only-glyph/count": 143,
     "command-ack": 25,
-    "non-render/control": 1004
+    "non-render/control": 1010
   },
   "classRationales": {
     "non-render/control": "This candidate handles presence state without making a human work-progress claim. Status tokens, routing, component inputs and presentation metadata are control data; exceptions that report a different kind of status carry an entry-specific reason."
@@ -1534,6 +1534,48 @@
       "anchor": "`reconciliation exited ${child.status ?? child.signal ?? \"without a result\"}`",
       "class": "non-render/control",
       "rationale": "The recovery error reports the reconciliation child's exit status or signal, not peer presence."
+    },
+    {
+      "path": "implementations/cli/src/lib/update-manager-service-linux.ts",
+      "kind": "derived-output",
+      "anchor": "protectedLocalDirectory(project)",
+      "class": "non-render/control",
+      "rationale": "Checks that the foreign mesh's project folder is protected before the updater reads it; a filesystem check on a registry path, never rendered and not peer presence."
+    },
+    {
+      "path": "implementations/cli/src/lib/update-manager-service-linux.ts",
+      "kind": "derived-output",
+      "anchor": "protectedLocalDirectory(join(project, \".cotal\"));\n\n    reading = \"forei",
+      "class": "non-render/control",
+      "rationale": "Checks that the foreign project's .cotal folder is protected; a path join for a filesystem check, never rendered and not peer presence."
+    },
+    {
+      "path": "implementations/cli/src/lib/update-manager-service-linux.ts",
+      "kind": "derived-output",
+      "anchor": "ct PID claim\";\n    if (!protectedPidClaim(project, launch.space, pin)) return notProven(readi",
+      "class": "non-render/control",
+      "rationale": "Reads the foreign project's manager PID claim to compare process identity; the answer is a boolean, never rendered and not peer presence."
+    },
+    {
+      "path": "implementations/cli/src/lib/update-manager-service-linux.ts",
+      "kind": "derived-output",
+      "anchor": "    if ([home, project, join(project, \".cotal\"), stateDirectory, join(e",
+      "class": "non-render/control",
+      "rationale": "Builds the path list the updater compares against its own write roots to prove the foreign Manager's state is separate; paths for an overlap test, never rendered and not peer presence."
+    },
+    {
+      "path": "implementations/cli/src/lib/update-manager-service-linux.ts",
+      "kind": "derived-output",
+      "anchor": "JSON.stringify(mesh)",
+      "class": "non-render/control",
+      "rationale": "Compares two reads of the foreign mesh registry record to detect a change during inspection; the stringified record is only compared, never rendered and not peer presence."
+    },
+    {
+      "path": "implementations/cli/src/lib/update-manager-service-linux.ts",
+      "kind": "derived-output",
+      "anchor": "ify(projects) ||\n      !protectedPidClaim(project, launch.space, pin) || localCustody(pin, en",
+      "class": "non-render/control",
+      "rationale": "Rechecks the foreign project's manager PID claim at the end of the inspection; the answer is a boolean, never rendered and not peer presence."
     },
     {
       "path": "implementations/cli/src/console/app.tsx",

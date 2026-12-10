@@ -2,8 +2,19 @@ import { JetStreamApiCodes, jetstreamManager } from "@nats-io/jetstream";
 import type { NatsConnection } from "@nats-io/transport-node";
 import { channelBucket } from "./subjects.js";
 import { isJetStreamMissing } from "./jetstream-missing.js";
+import { publishViolation } from "./endpoint-publish-denial.js";
 
 export const PLUGIN_CHANNEL_PROJECTION_KEY = "=plugin-channel-space";
+
+/** The broker refused the read of the channel registry's routing key that an authenticated agent
+ *  endpoint makes when it connects. The bind stays closed: nothing downgrades to the legacy route. */
+export class ChannelRegistryReadRefusedError extends Error {
+  readonly code = "channel-registry-read-refused" as const;
+  constructor(readonly subject: string, cause: unknown) {
+    super(`channel-registry-read-refused: the broker refused the read of the channel registry's routing key that an agent endpoint makes when it connects. Allow publish on "${subject}" in this credential. The stock auth callout grants it.`, { cause });
+    this.name = "ChannelRegistryReadRefusedError";
+  }
+}
 
 export interface PluginChannelRouteProjection {
   readonly enabled: boolean;
@@ -18,6 +29,8 @@ export async function readPluginChannelRouteProjection(nc: NatsConnection, space
   const jsm = await jetstreamManager(nc, { checkAPI: false });
   const row = await jsm.streams.getMessage(`KV_${bucket}`, { last_by_subj: subject }).catch((error: unknown) => {
     if (isJetStreamMissing(error, JetStreamApiCodes.NoMessageFound)) return undefined;
+    const readSubject = `$JS.API.STREAM.MSG.GET.KV_${bucket}`;
+    if (publishViolation(error)?.subject === readSubject) throw new ChannelRegistryReadRefusedError(readSubject, error);
     throw error;
   });
   if (!row) return { enabled: false, epoch: 0 };

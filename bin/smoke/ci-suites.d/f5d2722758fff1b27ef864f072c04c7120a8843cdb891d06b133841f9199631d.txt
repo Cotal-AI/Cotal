@@ -1,0 +1,3 @@
+# cotal history with an agent credential reads the newest page of a busy channel through a proxy that adds 50 ms each way,
+# with the channel's retained count and the link's round trip measured by the suite.
+smoke:history-slow-link

@@ -21,7 +21,7 @@ import { MANAGER_STATUS_CONTRACT, managerShippedSurface, type ManagerConnectorSt
 const { check, finish } = createSuite();
 
 const shipped = managerShippedSurface();
-check("the Manager contract retains the prompts fact at revision 64", shipped.revision === 64, shipped);
+check("the Manager contract retains the prompts fact at revision 65", shipped.revision === 65, shipped);
 
 const base = {
   instanceId: "a".repeat(26), execution: "runtime", runtime: "pty", custody: "legacy", runHosting: false,
@@ -32,7 +32,7 @@ const valid = (status: unknown) => MANAGER_STATUS_CONTRACT.output.validate(statu
 check("status accepts prompts true, and false with its reason, on a connector row", valid(row({ prompts: true })) && valid(row({ prompts: false, promptsReason: "why" })));
 check("status requires an explicit prompts fact, so a revision-51 row is refused", !valid(row({})));
 check("status keeps prompts typed as a boolean", !valid(row({ prompts: "yes" })));
-check("status refuses prompts false without a reason, so a revision-63 row is refused", !valid(row({ prompts: false })));
+check("status refuses prompts false without a reason, so a revision-64 row is refused", !valid(row({ prompts: false })));
 check("status refuses an empty reason, and a reason beside prompts true", !valid(row({ prompts: false, promptsReason: "" })) && !valid(row({ prompts: true, promptsReason: "why" })));
 
 /** Take the inventory as boot does, with `installed` choosing the declared-inventory path. */

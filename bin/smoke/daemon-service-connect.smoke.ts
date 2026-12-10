@@ -63,6 +63,7 @@
  * Account startup intent: --hosting-only --account-only --account-restart-repro, optionally
  * --account-hosted. Uses power cuts, a held initial account reply, and offline/legacy controls.
  * Closed account proposal: --hosting-only --account-only --account-closed-proposal.
+ * Approved machine service still registering: --hosting-only --account-only --account-registering.
  * Hosted identity recovery: --hosting-only --account-only --account-hosted --manager-identity-recovery,
  * optionally with --manager-identity-repair or --manager-identity-first-crash.
  * Service identity loss after registration: --status-only --service-identity-recovery.
@@ -506,6 +507,8 @@ let catalog: unknown;
 const accountTargets = new Map<string, string>();
 const declinedProposal = process.argv.includes("--account-declined-proposal");
 const closedProposal = declinedProposal || process.argv.includes("--account-closed-proposal");
+const registeringApart = process.argv.includes("--account-registering");
+let registeringHeld = false;
 const accountRegisters: { requestId: string; status: number; proposalId?: string; reason?: string }[] = [];
 let catalogSpace: string | undefined;
 let catalogTarget: string | undefined;
@@ -681,6 +684,14 @@ const idpRequest = async (req: IncomingMessage, res: ServerResponse) => {
       if (request?.operation === "register") {
         const { proposalId, reason } = await answer.clone().json() as { proposalId?: string; reason?: string };
         accountRegisters.push({ requestId: request.requestId, status: answer.status, proposalId, reason });
+      }
+    }
+    if (registeringHeld && req.method === "POST" && req.url.endsWith("/service-endpoint-authority")) {
+      const { request } = JSON.parse(Buffer.concat(chunks).toString());
+      if (request?.operation === "register" && answer.status === 200 && (await answer.clone().json() as { state?: string }).state === "registered") {
+        const { v, kind, operation, requestId, space, accountPublicKey, endpoint, instanceId } = request;
+        res.writeHead(202, { "content-type": "application/json" });
+        return void res.end(JSON.stringify({ v, kind, operation, requestId, space, accountPublicKey, endpoint, instanceId, state: "pending", operationId: "fixture-registering", phase: "approved-unregistered" }));
       }
     }
     res.writeHead(answer.status);
@@ -3897,6 +3908,20 @@ process.stdin.once('data', () => {
               assert.equal(removed.ok, true);
               await waitAccount(s => !s.account?.spaces?.some((r: any) => r.space === ON && r.observed === "connected"), "Remove disconnects the space");
 
+              return;
+            }
+            if (registeringApart) {
+              registeringHeld = true;
+              await approve(host, ON, fixture.owner);
+              const asked = resultOf(await ask(paths.socket, { op: "register", space: ON }));
+              check("A0b an approved instance the space is still registering answers pending", asked.outcome === "pending", asked);
+              await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.observed === "connected" && r.lastRefusal === undefined && r.machineService === "registering"), "A0b a registering machine service reads apart from one waiting for the owner");
+              const service = await cli("service-status", "--space", ON);
+              check("A0b service status reports registering, not an approval wait", service.doc.result?.state === "registering", service);
+              registeringHeld = false;
+              await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.observed === "connected" && r.machineService === undefined), "A0b the registration completes and the row clears");
+              const removed = await ask(paths.socket, { op: "service-disconnect", space: ON }, 100_000);
+              assert.equal(removed.ok, true);
               return;
             }
             if (!hostedShape) await approve(host, ON, fixture.owner);

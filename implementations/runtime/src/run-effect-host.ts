@@ -1,5 +1,6 @@
 import type { RunHostPlanes, RunAdmissionView } from "@cotal-ai/core";
 import { digest, type EffectContext, type EffectHandler, type JournalEntry } from "@cotal-ai/lang";
+import { loopLag, servedDespiteStarvation } from "./host-starvation.js";
 import { EpfSettleWatcher, MeshHandler, type MeshHandlerBinding } from "./mesh-handler.js";
 import { createRunPauseHost } from "./run-pause-host.js";
 import { createRunWaitHost } from "./run-wait-host.js";
@@ -30,7 +31,11 @@ export function createRunEffectHost(
     const request = structuredClone(req);
     const key = structuredClone(ctx.key);
     const captured = { ...ctx, key };
-    const entry = await authority.effect(kind, captured);
+    // A read and a comparison, nothing written, so reading again is safe. A reply that is merely
+    // late is read again rather than recorded as the effect's failure, and the effect has not been
+    // handed to a handler yet.
+    const entry = await servedDespiteStarvation(
+      () => authority.effect(kind, captured), loopLag(), `reading the run's journal before ${kind}`);
     const held = isHold(kind, entry, captured);
     // Before the hold's first bind, end the pause the held step's first dispatch armed, so the hold
     // is the step's only open pause. A crash before the bind leaves `hold` unset and claims again.
@@ -41,7 +46,10 @@ export function createRunEffectHost(
       async bind(external) {
         const snapshot = structuredClone(external);
         await ctx.bind(snapshot);
-        const recorded = await authority.effect(kind, captured);
+        // The binding is already appended, and this is a read that writes nothing: a late reply is
+        // read again, and the append above is never repeated.
+        const recorded = await servedDespiteStarvation(
+          () => authority.effect(kind, captured), loopLag(), `reading the run's journal back after binding ${kind}`);
         if (digest((held ? recorded.hold : recorded.external) ?? null) !== digest(snapshot))
           throw new Error(`run ${pinned.runId} did not persist the binding for ${captured.requestId}`);
       },

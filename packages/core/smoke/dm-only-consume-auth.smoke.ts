@@ -29,6 +29,9 @@
  *        handler settles; reconnect while a handler is held makes that handler's ack throw and
  *        the copy redeliver on the new connection. The second copy is the extra pull a missed
  *        idle heartbeat issues, driven here without waiting out the heartbeat.
+ *   B    an authenticated agent endpoint bound with the stock agent table minus only the routing
+ *        projection read: the bind fails closed and the refusal names the subject to allow and that
+ *        it is a read of the channel registry; the unedited table binds as its control.
  *   custody  every endpoint, connection and the broker are proven closed or exited.
  * Output is cell names, PASS/FAIL and safe classes or counts. No error text, keys or creds.
  */
@@ -42,7 +45,7 @@ import { jetstream, jetstreamManager, type JetStreamManager } from "@nats-io/jet
 import { encodeUser, fmtCreds } from "@nats-io/jwt";
 import { fromPublic, fromSeed } from "@nats-io/nkeys";
 import {
-  CotalEndpoint, createSpaceAuth, serverConfig, mintCreds, newIdentity, isReachable,
+  CotalEndpoint, createSpaceAuth, serverConfig, mintCreds, permissionsFor, newIdentity, isReachable,
   setupSpaceStreams, provisionAgent, mintLifecycleUid, dmStream, dmDurable, principalKey,
   unicastSubject, presenceBucket, channelBucket, DEV_OWNER, DmDurableMissingError, DmBindRefusedError, isConsumerNotFound,
   type CotalMessage, type Delivery, type EndpointOptions, type Identity,
@@ -569,6 +572,39 @@ try {
     check("F.reconnect.control-ack: without reconnect the held handler's ack succeeds", !ackThrew);
     check("F.reconnect.control-drained: without reconnect the copy is fully acked", quietAfter.pending === 0 && quietAfter.ackPending === 0, quietAfter);
     await quiet.stop();
+  }
+
+  // ---- B: an authenticated agent bind with a table that lacks only the registry routing read ------
+  {
+    const B = await recipient();
+    const registryRead = `$JS.API.STREAM.MSG.GET.KV_${channelBucket(space)}`;
+    const stock = permissionsFor("agent", space, { owner: DEV_OWNER, actor: B.id.id, connId: B.id.id, lifecycleUid: B.uid },
+      { allowSubscribe: [], lifecycleUid: B.uid }) as { pub: { allow: string[] } };
+    const lacking = { ...stock, pub: { ...stock.pub, allow: stock.pub.allow.filter((row) => row !== registryRead) } };
+    const credsOf = async (table: Record<string, unknown>) => {
+      const jwt = await encodeUser("agent-table", fromPublic(B.id.id), fromPublic(auth.account.pub), table,
+        { signer: fromSeed(enc(auth.account.signingSeed)) });
+      return new TextDecoder().decode(fmtCreds(jwt, fromSeed(enc(B.id.seed))));
+    };
+    const bindWith = (creds: string, name: string) => own(new CotalEndpoint({
+      space, servers: SERVERS, creds, lifecycleUid: B.uid, channels: [], consume: true,
+      watchPresence: false, registerPresence: false, watchChannels: false, card: { id: B.id.id, name, kind: "agent" },
+    }));
+    check("B.table: the stock agent table holds the row and the edited table holds nothing else less",
+      stock.pub.allow.includes(registryRead) && lacking.pub.allow.length === stock.pub.allow.length - 1);
+
+    const withRow = bindWith(await credsOf(stock), "with-row");
+    const bound = await within(withRow.start().then(() => "started", (e) => errClass(e)), 15000);
+    check("B.control: the same table with the row binds", bound === "started", { bound });
+    await withRow.stop().catch(() => {});
+
+    const without = bindWith(await credsOf(lacking), "without-row");
+    const refused = await within(without.start().then(() => "started", (e) => e), 15000);
+    const text = refused instanceof Error ? refused.message : "";
+    check("B.fail-closed: the table without the row does not bind", refused instanceof Error, { outcome: refused instanceof Error ? "rejected" : String(refused) });
+    check("B.names-subject: the refusal names the subject to allow", text.includes(registryRead));
+    check("B.names-purpose: the refusal says it is a read of the channel registry", /read/i.test(text) && /channel registry/i.test(text));
+    await without.stop().catch(() => {});
   }
 
   // ---- option refusals, each paired with the accepted shape -------------------------------------

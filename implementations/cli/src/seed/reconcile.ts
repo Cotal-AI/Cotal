@@ -125,8 +125,8 @@ export class SeedChildFailure extends Error {
 }
 
 /** Auto reconcile for the boot gate: silent no-op when the stamp is current and healthy. */
-export async function reconcileSeededConnectors(resumeFirstSeed = false, retryFailed = false, localLaunch?: () => boolean): Promise<void> {
-  await reconcile("auto", true, resumeFirstSeed, false, retryFailed, localLaunch);
+export async function reconcileSeededConnectors(resumeFirstSeed = false, retryFailed = false, localLaunch?: () => boolean): Promise<ReconcileResult> {
+  return reconcile("auto", true, resumeFirstSeed, false, retryFailed, localLaunch);
 }
 
 /** Whether the seed journal, authority, installed built-in payloads and shared peers need no repair. */

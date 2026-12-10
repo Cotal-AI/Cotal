@@ -37,7 +37,7 @@ async function runManager(servers: string, workspaceRoot: string): Promise<void>
     const started = performance.now();
     const report = setTimeout(() => console.error(`Manager fixture still waiting for ${stage} after ${Math.round(performance.now() - started)} ms`), 4_000);
     try {
-      await manager.stop();
+      await manager.stop({ withAgents: true });
       stage = "the shutdown acknowledgement";
       // Acknowledge Manager.stop() separately from process exit and stdio close.
       if (process.connected) await new Promise<void>((resolve, reject) => {

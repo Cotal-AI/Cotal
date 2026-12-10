@@ -10,7 +10,7 @@ import type { EndpointIdentity } from "./endpoint-identity.js";
 import type { EndpointParts } from "./endpoint-parts.js";
 import { withDeadline } from "./deadline.js";
 import { endpointChannelRoute, isRoutedPluginChannel } from "./endpoint-channel-route.js";
-import { ackWaitOf, durableDelivery, isRecord } from "./endpoint-inbound.js";
+import { ackWaitOf, durableDelivery, isRecord, recordBound } from "./endpoint-inbound.js";
 import { authenticatedMessage, kindFromParsed, isUsableMessageId, isFromSubjectSender, dmOnlyDelivery } from "./endpoint-messages.js";
 import { hasStoredOrigin } from "./endpoint-provenance.js";
 import { DmDurableMissingError, type DmOnlyOptions, DmBindRefusedError } from "./endpoint-options.js";
@@ -237,6 +237,7 @@ export class EndpointConsumers {
       ? await this.conn.js.consumers.get(stream, durable)
       : await this.bindTaskConsumer(stream, durable);
     const ackWaitMs = await ackWaitOf(consumer);
+    const bound = await recordBound(this.conn, nc, consumer);
     const msgs = await consumer.consume();
     this.delivery.streamMsgs.push(msgs);
     if (opts.inbox) this.watchInbox(msgs, stream, durable);
@@ -246,14 +247,14 @@ export class EndpointConsumers {
         const authed = this.authenticateStreamMsg(m);
         if (!authed) continue;
         const { msg, parsed } = authed;
-        const delivery = durableDelivery(m, ackWaitMs);
+        const delivery = durableDelivery(m, ackWaitMs, this.conn, bound, nc, () => this.lifecycle.stopped);
         // On an auth mesh a role request carries its take: the holder records it with the delivery
         // daemon before showing the request, so its sender can cancel it until then (SPEC §8.1).
         // The copy carries the creation time of the stream it came from, read at bind.
         const role = opts.takeRole;
         if (role !== undefined) {
           const epoch = this.taskEpoch!;
-          delivery.take = () => this.parts.anycastRail.takeAnycast(role, m.seq, msg.id, m.info.deliveryCount, epoch, () => m.nak());
+          delivery.take = () => this.parts.anycastRail.takeAnycast(role, m.seq, msg.id, m.info.deliveryCount, epoch, delivery.nak);
         }
         this.emit("message", authenticatedMessage(msg, parsed), delivery, {
           historical: false,

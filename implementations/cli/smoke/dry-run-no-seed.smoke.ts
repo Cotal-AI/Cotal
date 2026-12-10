@@ -415,7 +415,15 @@ function cotal(args: string[]): { status: number; stdout: string; stderr: string
   // `ext --help` arms it and keeps the whole surface. Both run in one home against a local intake.
   const intake = await openTelemetryIntake();
   const watched = home(version);
-  const env: Record<string, string | undefined> = { ...HOST_ENV, COTAL_HOME: join(watched.root, "home"), XDG_CONFIG_HOME: watched.cfg, COTAL_ALLOW_CHECKOUT_SEED: "1", COTAL_TELEMETRY_URL: intake.url };
+  // The telemetry settings, with the day's install claim and its lock, live under the OS user's own home,
+  // which COTAL_HOME does not redirect. Without a home of its own, any other cotal process of the day that
+  // claimed the install event first, or holds the settings lock at exit, leaves this run with the command event only.
+  const userHome = join(watched.root, "user");
+  mkdirSync(userHome, { recursive: true, mode: 0o700 });
+  const env: Record<string, string | undefined> = {
+    ...HOST_ENV, HOME: userHome, USERPROFILE: userHome, LOCALAPPDATA: join(userHome, "AppData"),
+    COTAL_HOME: join(watched.root, "home"), XDG_CONFIG_HOME: watched.cfg, COTAL_ALLOW_CHECKOUT_SEED: "1", COTAL_TELEMETRY_URL: intake.url,
+  };
   for (const name of ["DO_NOT_TRACK", "CI"]) delete env[name];
   const sent = () => intake.received.length;
   spawnSync("node", [BIN, "ext", "--help"], { cwd: watched.root, env, encoding: "utf8" });

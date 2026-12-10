@@ -370,7 +370,7 @@ function writerCells(cell: CellFn, sources: readonly Parsed[]): void {
   const grants = usesOf(sources, ["backupProfilePermissions", "restoreProfilePermissions"]).filter((u) => u.kind === "call").map((u) => `${u.file} :: ${u.inside.replace("function ", "")}`);
   const reads = propertyReads(sources, "opts", ["backup", "restore"]).map((r) => r.split(" :: ")[0]!);
   const renderers = objectsWithKeys(sources, ["allow_responses"]);
-  const pinnedCallers = ["implementations/cli/src/commands/up-broker-auth.ts :: authSetup", "implementations/cli/src/commands/up-broker-auth.ts :: writeOpenBrokerConf"];
+  const pinnedCallers = ["implementations/cli/src/commands/up-broker-auth.ts :: authSetupUnderClaimLock", "implementations/cli/src/commands/up-broker-auth.ts :: writeOpenBrokerConf"];
   const pinnedGrants = ["implementations/cli/src/lib/isolated-broker.ts :: loginPermissions", "implementations/cli/src/lib/isolated-broker.ts :: loginPermissions", "packages/core/src/provision-permissions.ts :: profilePermissions", "packages/core/src/provision-permissions.ts :: profilePermissions"];
   const diffCallers = listDiff(callers, pinnedCallers), diffGrants = listDiff(grants, pinnedGrants);
   cell(`no serving listener writes a restore or backup login: serverConfig and openServerConfig (${callers.length} calls, both in up-broker-auth.ts) render no per-user block and their files name none of the permission builders, IsolatedBroker or addLogin; the scoped builders are called ${grants.length} times, by the isolated broker and by permissionsFor, which reads opts.backup and opts.restore ${reads.length} times and only there; the only code that renders a user's permissions into a configuration is isolated-broker.ts`,

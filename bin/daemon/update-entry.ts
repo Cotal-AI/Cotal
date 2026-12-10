@@ -22,7 +22,7 @@ import { reportIndependentUpdateService } from "./update-service-owner.js";
 import type { ExecutionPreinstallReceipt } from "./execution-preinstall-client.js";
 import { independentServiceAdmissionReason } from "./execution-preinstall.js";
 import { connectorConfigDir, findMesh, isWorkflowUpdateWait, logicalExecutionEntry, pruneRetainedConnectorConfig, retainConnectorConfig, shellPath, spaceFromSegment } from "@cotal-ai/workspace";
-import { hasUnreadMappedUpdateManager, reportRunningManagers } from "@cotal-ai/cli/update";
+import { hasUnreadMappedUpdateManager, reportRunningManagers, UpdateCensusRefusal } from "@cotal-ai/cli/update";
 import { adoptAutomaticUpdateChild } from "./update-scope.js";
 import { boundedLinuxUpdater, recheckLinuxUpdate } from "./update-linux.js";
 import { legacyStopConsentHint, linuxUpdateStopConsent, releaseWatcherActivation, usesHostedGenerationWatcher, waitForLegacySeats } from "./update-watcher-admission.js";
@@ -623,7 +623,8 @@ const composed: Command = { ...command, async run(args) {
         await readUpdateManagerContinuity(manager, flags, retainedReads, { retainGraph: true });
       }
     } catch (error) {
-      console.log(`Managers outside the machine daemon were not all read (${error instanceof Error ? error.message : String(error)}); each keeps running the version it loaded`);
+      const cause = error instanceof UpdateCensusRefusal ? error.what : error instanceof Error ? error.message : String(error);
+      console.log(`Managers outside the machine daemon were not all read (${cause}); each keeps running the version it loaded`);
     }
   };
   try {

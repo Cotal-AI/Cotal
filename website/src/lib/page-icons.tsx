@@ -42,6 +42,7 @@ const hugeIcons: Record<string, IconSvgElement> = {
   'workflows': Task01Icon,
   'connect-apps': Plug01Icon,
   'connect-more-apps': McpServerIcon,
+  'connect-other-chat-apps': McpServerIcon,
   'connect-mcp': McpServerIcon,
   'acp-clients': PuzzleIcon,
   'integrations': PuzzleIcon,

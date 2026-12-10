@@ -778,6 +778,17 @@ Each space's `manager-status` reply carries `hostingIntent`, and a refused Manag
 result; a space that stays stopped fails the step with cause `SPACE_NOT_STARTED` and what its agent
 host said.
 
+A hosted Manager that is starting, stopping or restarting, or that is not running in a space this computer still
+hosts, is not a fix. The spaces step prints one line for each such space and never reports that every space is
+running while one of them is in that state. Each line is a step with the outcome `unchecked` and the Manager's
+`managerState` in the JSON form. Repair does not start, stop or signal those Managers. The background service
+handles them itself, the exit code stays 0, and the plan digest does not change when one of them changes state.
+When there is such a line, Repair adds a Next line that points to
+`cotal daemon status` and to running `cotal daemon repair` again. A space being disconnected has no hosting
+intent and gets no line. After
+`--apply`, these lines are not listed as repaired, and the same Next line is printed when the new check still finds
+such a Manager. The JSON result then carries `waiting: true`. An account's repair report names at most 8 of them.
+
 Every step that changes the service (set-up, start, restart, move, space start and old-registration
 removal) runs while Repair holds the agent-app admission lock (`agent-app.lock`), so no agent-app
 install, sign-in or pickup runs across it. A held lock fails the first such step with
@@ -1123,7 +1134,10 @@ account launch agent applications on this computer. While the service is startin
 Manager, the space reads `starting`, whatever the machine status service's registration says. A space
 with no Manager being started keeps reading that registration's state. On a space that also hosts service endpoints,
 the daemon's machine status service needs the space owner's approval. Until then the row carries
-`machineService: approval-pending` and status adds that it waits for the owner. The wait refuses
+`machineService: approval-pending` and status adds that it waits for the owner. Once the owner has
+approved and the space is still registering the machine, the row carries `machineService: registering`
+instead and status does not mention the owner. A reader that does not know `registering` should treat
+it as a passing state. The wait refuses
 nothing and the daemon asks again every 30 seconds. If the space reports that the proposal expired
 or the owner refused it, the daemon stops replaying it on account polls during that run. The row
 keeps `machineService: refused` and reports `proposal-expired` or `proposal-refused` in `lastRefusal`.
@@ -1383,7 +1397,8 @@ A successful pinned Manager status probe clears a superseded `lastRefusal` from 
 a failure with an observed code or signal and recent stderr, and disappearance without an exit status.
 During startup, status includes elapsed seconds and the last startup line. The background service
 waits while startup work progresses. After 90 seconds without progress it stops the Manager and
-records the reason and last evidence in status and `manager.log`.
+records the reason and last evidence in status and `manager.log`. It then starts the Manager again
+by itself. An update that is waiting for that Manager renews its wait for the stop.
 During registration and goal recovery, startup lines report completed artifact checks, credential
 revocation and verified eviction, and predecessor goals examined.
 A Manager's `reason` never holds a command or a web address:
@@ -1552,6 +1567,19 @@ log, in the background while the daemon keeps answering requests and appending t
 takes longer than 5 seconds the replacement fails and the saved log stays. It saves the preceding
 launch in `daemon.previous.log`. The
 Background service log in Settings shows up to 8 KiB from each launch, with the current launch last.
+
+On Linux and Windows, every line the service writes there starts with the UTC time it began, in ISO
+form, for example `2026-01-31T09:30:00.000Z`. Three kinds of line have no time: the launch line and the two startup
+refusal lines, `daemon startup refused:` and `daemon startup refusal code:`. An app of an older
+version can read a log that a newer install wrote, and it matches those lines whole. A read of the
+account computer that fails or is retried names the method, the route and the HTTP status. It names
+the error's class instead of a status when the host did not answer. The route is written with
+`<machine>` in place of this computer's id. A line never carries a host, a query string, a
+credential, a header or a body. A retry that repeats the same method, route and status is logged once.
+
+```text
+2026-01-31T09:30:00.000Z daemon: account computer read is retrying (refused) GET /api/cli/machines/<machine>/spaces 503
+```
 
 On macOS it is a LaunchAgent. It writes a plist to `~/Library/LaunchAgents`, then loads it into the
 user's GUI domain with `launchctl enable` and `launchctl bootstrap`. launchd starts the daemon when
@@ -2013,7 +2041,7 @@ Every other answer is a refusal and nothing is connected. An unregistered space 
 For a registered static-auth or open space, `service-connect` refuses `UNSUPPORTED` and points to
 `cotal up` in the folder that hosts the space. The local stack runs its Manager.
 Not yet approved is `LIFECYCLE_BLOCKED`
-(`APPROVAL_PENDING`). A refused registration is `PERMISSION_DENIED`, and so is a space that ended the
+(`APPROVAL_PENDING`), and so is an approved registration the space is still processing (`REGISTERING`). A refused registration is `PERMISSION_DENIED`, and so is a space that ended the
 daemon's authority, with its code as the native code, such as `APPROVAL_REVOKED`; connecting again
 does not reconnect it. A space or broker that cannot be reached is `DEPENDENCY_UNAVAILABLE`, and
 connecting again retries the same requests. A user-auth space without a register request reports
@@ -2055,7 +2083,8 @@ refusal for that space without stopping its local stack or recommending setup ag
 A saved request alone reports `disconnected`;
 it does not prove approval or a connection. A registration
 awaiting approval reports `approval-pending` for the rest of that daemon process, until another
-registration or connection attempt updates it or an explicit disconnect clears it. Registration
+registration or connection attempt updates it or an explicit disconnect clears it. An approved
+registration that the space is still processing reports `registering` in the same way. Registration
 alone never claims a connection and does not replace a live connection's state. `service-disconnect`
 drains the responder and closes the connection, then removes that space's resume intent, renewal
 credentials, ready records, registration request and service identity. It lists the removed records
