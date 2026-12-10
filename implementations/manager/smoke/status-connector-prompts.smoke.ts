@@ -13,7 +13,7 @@
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { registry, type Connector } from "@cotal-ai/core";
+import { connectorLimitProblem, registry, type Connector } from "@cotal-ai/core";
 import { cacheConnector, extensionsDir, saveExtensionsManifest, type CachedConnector } from "@cotal-ai/workspace";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { ConnectorInventory, servedConnectorStatuses } from "../src/connector-inventory.js";
@@ -53,7 +53,23 @@ check("status refuses a limit keyed by anything but a capability flag", !valid(l
 check("status refuses a limit with any field but cause, or with none",
   !valid(limited({ prompts: { cause: "harness", detail: "why" } })) && !valid(limited({ prompts: { reason: "why" } })) && !valid(limited({ prompts: {} })));
 check("status refuses limits and entries that are not objects", !valid(limited("harness")) && !valid(limited({ prompts: "harness" })) && !valid(limited([])));
-check("status no longer takes promptsReason", !valid(row({ prompts: false, promptsReason: "why" })));
+check("status refuses promptsReason", !valid(row({ prompts: false, promptsReason: "why" })));
+{
+  // The schema states the grammar in two patterns, the core check in two regexes: hold both to the
+  // grammar's one expression over every string of up to six characters from a mixed alphabet.
+  const GRAMMAR = /^(?:harness|cotal)$|^[a-z0-9-]+(\.[a-z0-9-]+)+$/;
+  const corpus = ["harness", "cotal", "harness.x", "cotal.", "xcotal", "harnesss", LONGEST, `${LONGEST}c`];
+  const grow = (prefix: string, depth: number): void => {
+    if (!depth) return;
+    for (const c of ["a", "z", "0", "-", ".", "A", "_"]) { corpus.push(prefix + c); grow(prefix + c, depth - 1); }
+  };
+  grow("", 6);
+  const disagree = corpus.filter((cause) => {
+    const expected = GRAMMAR.test(cause) && cause.length <= 64;
+    return valid(limited({ prompts: { cause } })) !== expected || (connectorLimitProblem({ cause }) === undefined) !== expected;
+  });
+  check(`the served schema and the core check both follow the cause grammar on ${corpus.length} strings`, disagree.length === 0, disagree.slice(0, 5));
+}
 
 /** Take the inventory as boot does, with `installed` choosing the declared-inventory path. */
 async function inspect(installed: boolean): Promise<ManagerConnectorStatus[]> {
@@ -70,7 +86,13 @@ const json = (value: unknown) => JSON.stringify(value);
 
 const connector = (name: string, prompts?: unknown): Connector =>
   ({ kind: "connector", name, requires: [], buildLaunch: () => ({ command: "true", args: [] }), ...(prompts === undefined ? {} : { prompts }) }) as Connector;
-const MALFORMED: unknown[] = [false, "yes", [], { cause: "Bad" }, { reason: "Probe sessions raise no requests." }, { cause: "harness", detail: "why" }, { cause: "a..b" }];
+/** A cause behind a getter that answers `harness` once and `Bad` after, so a check that reads it twice
+ *  passes one value and copies another. */
+function flipping(): object {
+  let reads = 0;
+  return { get cause() { return reads++ ? "Bad" : "harness"; } };
+}
+const MALFORMED: unknown[] = [false, null, "yes", new String("harness"), [], {}, { cause: "Bad" }, { reason: "Probe sessions raise no requests." }, { cause: "harness", detail: "why" }, { cause: "a..b" }, flipping()];
 const asks = connector("prompt-probe-asks", true);
 const silent = connector("prompt-probe-silent");
 const harness = connector("prompt-probe-harness", { cause: "harness" });
@@ -120,6 +142,8 @@ try {
     try { cacheConnector(connector("cached-malformed", prompts)); return false; } catch (error) { return String(error).includes("connector cached-malformed declares prompts"); }
   });
   check(`the extension cache refuses every malformed declaration (${MALFORMED.length}), so cotal ext add fails`, refused.length === MALFORMED.length, MALFORMED.filter((p) => !refused.includes(p)));
+  check("the declaration check reads a cause once, and refuses one behind a getter",
+    (() => { try { cacheConnector(connector("cached-getter", flipping())); return false; } catch { return true; } })());
   check("the extension cache refuses a limit whose cause is only inherited",
     (() => { try { cacheConnector(connector("cached-inherited", Object.create({ cause: "harness" }))); return false; } catch { return true; } })());
 

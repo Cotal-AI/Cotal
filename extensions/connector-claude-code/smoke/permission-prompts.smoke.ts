@@ -589,6 +589,7 @@ const here = fileURLToPath(new URL(".", import.meta.url));
 const hookEntry = join(here, "..", "src", "hook.ts");
 const tsx = pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href;
 const AS_WINDOWS = 'data:text/javascript,Object.defineProperty(process,"platform",{value:"win32"})';
+const AS_LINUX = 'data:text/javascript,Object.defineProperty(process,"platform",{value:"linux"})';
 
 function runHook(env: Record<string, string>, event: HookEvent, preload: string[] = []) {
   const clean = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("COTAL_")));
@@ -669,7 +670,7 @@ try {
       ["--import", tsx, ...preload.flatMap((p) => ["--import", p]), "--input-type=module", "-e",
         `const { claudeConnector } = await import(${JSON.stringify(pathToFileURL(join(here, "..", "src", "extension.ts")).href)}); process.stdout.write(JSON.stringify(claudeConnector.prompts ?? null));`],
       { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
-    check("the Claude connector declares prompts off Windows", declared([]) === "true");
+    check("the Claude connector declares prompts off Windows", declared([AS_LINUX]) === "true");
     const windows = declared([AS_WINDOWS]);
     check("H3, Windows: the Claude connector declares the cotal limit instead of prompts, so the Manager fact is false with that cause",
       windows === JSON.stringify({ cause: "cotal" }), windows);

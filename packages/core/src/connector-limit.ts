@@ -21,24 +21,40 @@ const CAUSE_MAX = 64;
 const CAUSE = new RegExp(CAUSE_PATTERN, "u");
 const DOUBLE_DOT = new RegExp(DOUBLE_DOT_PATTERN, "u");
 
-/** The closed JSON Schema of one {@link ConnectorLimit}. */
-export const CONNECTOR_LIMIT_SCHEMA = {
+/** The closed JSON Schema of one {@link ConnectorLimit}, frozen because served contracts embed it. */
+export const CONNECTOR_LIMIT_SCHEMA = deepFreeze({
   type: "object",
   additionalProperties: false,
   required: ["cause"],
   properties: {
     cause: { type: "string", minLength: 1, maxLength: CAUSE_MAX, pattern: CAUSE_PATTERN, not: { pattern: DOUBLE_DOT_PATTERN } },
   },
-} as const;
+} as const);
+
+function deepFreeze<T>(value: T): T {
+  if (value !== null && typeof value === "object") {
+    for (const child of Object.values(value as Record<string, unknown>)) deepFreeze(child);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+/** `raw` as a frozen copy of a {@link ConnectorLimit}, or what is wrong with it. `cause` must be an
+ *  own data property, so it is read once and no getter runs. */
+function checkedLimit(raw: unknown): ConnectorLimit | string {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return "it is not an object";
+  if (Object.keys(raw).some((key) => key !== "cause")) return "it has a field other than cause";
+  const own = Object.getOwnPropertyDescriptor(raw, "cause");
+  const cause: unknown = own && "value" in own ? own.value : undefined;
+  if (typeof cause !== "string" || cause.length > CAUSE_MAX || !CAUSE.test(cause) || DOUBLE_DOT.test(cause))
+    return "its cause must be harness, cotal, or a lower-case reverse-DNS token of at most 64 characters";
+  return Object.freeze({ cause: cause as ConnectorLimitCause });
+}
 
 /** What is wrong with `raw` as a {@link ConnectorLimit}, or undefined when it is one. */
 export function connectorLimitProblem(raw: unknown): string | undefined {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return "it is not an object";
-  if (Object.keys(raw).some((key) => key !== "cause")) return "it has a field other than cause";
-  const cause = Object.hasOwn(raw, "cause") ? (raw as { cause: unknown }).cause : undefined;
-  if (typeof cause !== "string" || cause.length > CAUSE_MAX || !CAUSE.test(cause) || DOUBLE_DOT.test(cause))
-    return "its cause must be harness, cotal, or a lower-case reverse-DNS token of at most 64 characters";
-  return undefined;
+  const checked = checkedLimit(raw);
+  return typeof checked === "string" ? checked : undefined;
 }
 
 /** A connector's `prompts` declaration, checked: whether its sessions serve their harness's tool
@@ -49,7 +65,7 @@ export function connectorPrompts(connector: Pick<Connector, "name" | "prompts">)
   const declared: unknown = connector.prompts;
   if (declared === undefined) return { prompts: false };
   if (declared === true) return { prompts: true };
-  const problem = connectorLimitProblem(declared);
-  if (problem) throw new Error(`connector ${connector.name} declares prompts as neither true nor a valid limit: ${problem}`);
-  return { prompts: false, limit: Object.freeze({ cause: (declared as ConnectorLimit).cause }) };
+  const limit = checkedLimit(declared);
+  if (typeof limit === "string") throw new Error(`connector ${connector.name} declares prompts as neither true nor a valid limit: ${limit}`);
+  return { prompts: false, limit };
 }

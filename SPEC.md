@@ -4626,11 +4626,12 @@ Cotal ships changes that; `cotal`, Cotal's connector does not provide it here, a
 or a reverse-DNS token that a third-party connector defines under a domain it controls: two or more
 labels of lower-case ASCII letters, digits and `-`, joined by single dots, at most 64 characters in
 all. A flag is the fact and a limit is an explanation: a client MUST decide from the flag, MUST NOT
-read a limit as a grant, and MUST ignore a limit beside a true flag. A connector declares a prompts
-limit in place of `prompts: true`, and the installed extension inventory caches it. The reference
-Manager writes only `limits.prompts`, and only from that declaration. What a client says is the
-client's own. It owns the sentence for each cause, for a false flag with no limit, and for a cause it
-does not know.
+read a limit as a grant, and MUST ignore a limit beside a true flag. A client matches a cause as a
+whole token. A connector declares a prompts limit as its `prompts` value, where it would otherwise
+declare `true` or nothing, and the installed extension inventory caches it. The reference Manager
+writes only `limits.prompts`, and only from that declaration. What a client says is the client's
+own. It owns the sentence for each cause, for a false flag with no limit, and for a cause it does not
+know.
 
 **Manager opt-in launch fields.** The reference manager's `spawn` input takes two optional booleans.
 `askPermissions` launches the harness in its mode that asks before it uses a tool, so its permission
