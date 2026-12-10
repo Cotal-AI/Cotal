@@ -438,6 +438,7 @@
     "smoke:history-mention:live": "tsx extensions/connector-core/smoke/history-mention-live.smoke.ts",
     "smoke:reconnect-history:live": "tsx extensions/connector-core/smoke/reconnect-history.smoke.ts",
     "smoke:reconnect-held-delivery": "tsx extensions/connector-core/smoke/reconnect-held-delivery.smoke.ts",
+    "smoke:continuity-probe": "tsx extensions/connector-core/smoke/continuity-probe.smoke.ts",
     "smoke:empty-id-ingest": "tsx extensions/connector-core/smoke/empty-id-ingest.smoke.ts",
     "smoke:inbox-window": "tsx extensions/connector-core/smoke/inbox-window.smoke.ts",
     "smoke:inbox-ahead-blank": "tsx extensions/connector-core/smoke/ahead-blank-name.smoke.ts",

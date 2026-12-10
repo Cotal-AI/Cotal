@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { channelInAllow, isConcreteChannel, partsToText, type AnycastTakeOutcome, type AttentionMode, type ChannelMode, type CotalEndpoint, type CotalMessage, type Delivery, type MessageMeta } from "@cotal-ai/core";
 import type { AgentConfig } from "./config.js";
-import { CHANNEL_CATCHUP_AGE_MS, afterRecallMark, MAX_INBOX, TAKE_WAIT_MS, TAKE_RETRY_MS, MAX_IN_FLIGHT, MAX_AHEAD, CLASSIFICATION_CAP, FOCUS_EXCLUSION_CAP, IDLESS_READS, PROTECTED_DISPOSITION_CAP, handOver, idlessDigest, ingestDedupKey } from "./agent-inbox-model.js";
+import { CHANNEL_CATCHUP_AGE_MS, afterRecallMark, MAX_INBOX, TAKE_WAIT_MS, TAKE_RETRY_MS, MAX_IN_FLIGHT, MAX_AHEAD, CLASSIFICATION_CAP, FOCUS_EXCLUSION_CAP, IDLESS_READS, PROTECTED_DISPOSITION_CAP, handOver, holdsCopy, idlessDigest, ingestDedupKey } from "./agent-inbox-model.js";
 import type { AgentInboxDeps, InboxItem, InboxSnapshot, Pending, IdlessTally, IdlessCopy, RecallMark, InboxScope, ExactDrainResult, DeliveryNotice } from "./agent-inbox-model.js";
 export { deliveryNoticeOf, afterRecallMark, MAX_INBOX } from "./agent-inbox-model.js";
 export type { InboxItem, InboxSnapshot, InboxScope, ExactDrainResult, RecallMark, DeliveryNotice } from "./agent-inbox-model.js";
@@ -35,6 +35,7 @@ export class AgentInbox {
    *  its transport edge, so a host is not asked about a held request before the bind can answer for it.
    *  Other wakes are unchanged, such as the take retry timer. */
   onBound(): void {
+    if (!this.stopped) this.retryDeferredAcks();
     if (this.mayAskTakes()) this.announceHeld();
   }
 
@@ -51,6 +52,8 @@ export class AgentInbox {
   }
 
   stop(): void {
+    this.stopped = true;
+    this.deferredAcks.clear();
     for (const key of [...this.renewals.keys()]) this.stopRenewal(key);
     clearTimeout(this.takeRetry);
     this.takeRetry = undefined;
@@ -89,6 +92,12 @@ export class AgentInbox {
   private handledIds = new Set<string>();
   private handledIdsPrev = new Set<string>();
   private failedAckIds = new Set<string>();
+  /** Surfaced copies whose ack threw while a rebuild had the endpoint unbound, by receive key. They
+   *  are not handled yet: {@link onBound} acks them, and stop drops them unacked. A copy the new
+   *  connection delivered acks on it directly, so only copies of the closed connection wait here: at
+   *  most what the inbox and the held set (MAX_INBOX each) held when it closed. */
+  private deferredAcks = new Map<string, Pending>();
+  private stopped = false;
   /** Receive-time classes for the most recently evicted ambient channel IDs. */
   private evictedClassifications = new Map<string, boolean>();
   /** Surfaced to the host but not yet committed or abandoned, counted per holding frame because
@@ -270,6 +279,7 @@ export class AgentInbox {
       if (delivery.durable) delivery.ack();
       return;
     }
+    if (key !== undefined && this.absorbIntoDeferredAck(key, delivery)) return;
     // Duplicate id still PENDING — keep ONE entry. Take the freshest ack handle, but NEVER downgrade a
     // durable (committing) ack to a live no-op. Two cases produce a duplicate: same-path JetStream
     // redelivery (always durable → upgrade to the fresh handle), and the cross-path live/durable
@@ -981,7 +991,7 @@ export class AgentInbox {
       // markHandled already refuses, so skipping it here is the same at-least-once stance rather
       // than a new one. Recording the minted key itself would pollute handledIds with a string a
       // future REAL id could legitimately equal, arming the exact suppression this change removes.
-      if (present.has(id) || unshown.has(id)) continue;
+      if (present.has(id) || unshown.has(id) || this.deferredAcks.has(id)) continue;
       if (this.failedAckIds.has(id)) {
         failedAckKeys.push(id);
       } else if (!id.startsWith(`${this.recvKeySecret}.`)) {
@@ -991,7 +1001,7 @@ export class AgentInbox {
     }
     return {
       items,
-      missingKeys: requested.filter((key) => !present.has(key) && !unshown.has(key) && !this.failedAckIds.has(key)),
+      missingKeys: requested.filter((key) => !present.has(key) && !unshown.has(key) && !this.failedAckIds.has(key) && !this.deferredAcks.has(key)),
       ...(failedAckKeys.length ? { failedAckKeys } : {}),
     };
   }
@@ -999,22 +1009,62 @@ export class AgentInbox {
   private commitPending(taken: Pending[]): string[] {
     const failedAckKeys: string[] = [];
     for (const p of taken) {
-      if (!this.safeAck(p.ack)) {
+      if (this.safeAck(p.ack)) this.committed(p);
+      else if (this.ackMayWait(p)) this.deferredAcks.set(p.item.recvKey, p);
+      else {
         failedAckKeys.push(p.item.recvKey);
-        // Another frame may commit the same key after this drain removed it. Keep that missing
-        // completion from marking the message handled while JetStream still owns its next delivery.
-        if (p.item.id !== "") {
-          this.failedAckIds.add(p.item.id);
-          if (this.failedAckIds.size > PROTECTED_DISPOSITION_CAP)
-            this.failedAckIds.delete(this.failedAckIds.values().next().value!);
-        }
-        continue;
+        this.ackFailed(p);
       }
-      this.failedAckIds.delete(p.item.id);
-      this.markHandled(p.item.id, p.pullOnly);
-      this.evictedClassifications.delete(p.item.id);
     }
     return failedAckKeys;
+  }
+
+  private committed(p: Pending): void {
+    this.failedAckIds.delete(p.item.id);
+    this.markHandled(p.item.id, p.pullOnly);
+    this.evictedClassifications.delete(p.item.id);
+  }
+
+  private ackFailed(p: Pending): void {
+    // Another frame may commit the same key after this drain removed it. Keep that missing
+    // completion from marking the message handled while JetStream still owns its next delivery.
+    if (p.item.id === "") return;
+    this.failedAckIds.add(p.item.id);
+    if (this.failedAckIds.size > PROTECTED_DISPOSITION_CAP)
+      this.failedAckIds.delete(this.failedAckIds.values().next().value!);
+  }
+
+  /** A rebuild drops the connection for a moment, and an ack then throws although the consumer that
+   *  delivered the copy is still there. It waits for the bind while this reader holds the copy. The
+   *  rebuild reports the transport down before the endpoint unbound and a host can drain between the
+   *  two, so either edge qualifies. Every such loss ends in a bind ({@link onBound}) or in stop. */
+  private ackMayWait(p: Pending): boolean {
+    const bound = this.deps.connected() && this._transportConnected;
+    return !this.stopped && !bound && holdsCopy(p);
+  }
+
+  /** A copy of a surfaced message whose ack waits for the bind is not shown again. A durable copy
+   *  becomes the one that ack answers. */
+  private absorbIntoDeferredAck(key: string, delivery: Delivery): boolean {
+    const waiting = this.deferredAcks.get(key);
+    if (!waiting) return false;
+    if (delivery.durable) {
+      waiting.ack = delivery.ack;
+      this.own(waiting, delivery.redelivery);
+    }
+    return true;
+  }
+
+  /** The bind is done. The handle acks only on the consumer incarnation that delivered the copy, so a
+   *  consumer created again in the meantime refuses it, and so does a copy whose ack wait has run out.
+   *  Either is a failed ack, as one made while bound is. */
+  private retryDeferredAcks(): void {
+    const waiting = [...this.deferredAcks.values()];
+    this.deferredAcks.clear();
+    for (const p of waiting) {
+      if (holdsCopy(p) && this.safeAck(p.ack)) this.committed(p);
+      else this.ackFailed(p);
+    }
   }
 
   /** A handle whose connection has closed can throw before the ack reaches JetStream. */
