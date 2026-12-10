@@ -34,12 +34,13 @@ import { createSuite } from "@cotal-ai/smoke-kit";
 // The built lane, so its `CommandRefused` is the class the dispatcher throws.
 import { createCommandLane, servedCommands } from "../../connector-core/dist/agent-commands.js";
 import { createSentStore } from "../../connector-core/dist/sent-store.js";
+import { SteerLane } from "../../connector-core/dist/steer-lane.js";
 import { createModelLane } from "../../connector-core/dist/agent-model.js";
 import { commandSocketPath, openCommandFeed, type CommandFeed } from "../src/command-feed.js";
 import { claudeCommands, commandTurns } from "../src/commands.js";
 import { createClaudeHandle } from "../src/hooks.js";
 
-const EXPECTED_CELLS = 72;
+const EXPECTED_CELLS = 82;
 const READER = join(dirname(fileURLToPath(import.meta.url)), "..", "dist", "command-reader.cjs");
 const scratch = mkdtempSync(join(tmpdir(), "cmd-disp-"));
 process.env.TMPDIR = scratch;
@@ -280,11 +281,21 @@ async function steering(): Promise<void> {
   open = { threadId: "s1", runId: "r1", promptId: "p1" };
   check("a steer naming another run or another session is refused",
     target({ threadId: "s1", runId: "r0" }) === "refused: the run open now is another one" && target({ threadId: "s0", runId: "r1" }) === "refused: the run open now is another one");
+  // A steer the mod answered `queued` resolves with the words pending, and the seat then asks the mod to
+  // settle them. The mod this suite plays reads that request and answers it, so it never stays parked
+  // in front of the next request.
   const outcome = async (mod: Record<string, unknown>): Promise<{ seen?: Request; result: unknown }> => {
-    const handing = steer.steer(steer.steerTarget({ threadId: "s1", runId: "r1" }), { id: "st1", text: "use tabs" }).then(() => "queued", (e: unknown) => e);
+    const handing = steer.steer(steer.steerTarget({ threadId: "s1", runId: "r1" }), { id: "st1", text: "use tabs" }).then((v) => v as unknown, (e: unknown) => e);
     const seen = await reader?.next();
     if (seen) await answer(seen, mod);
-    return { seen, result: await handing };
+    const result = await handing;
+    const held = (result as { pending?: Promise<string> } | undefined)?.pending;
+    if (!held) return { seen, result };
+    held.catch(() => {});
+    const asked = await reader?.next();
+    if (asked) await answer(asked, { op: "settle", outcome: "appended" });
+    await Promise.race([held, wait(3_000)]);
+    return { seen, result: "queued" };
   };
   const queued = await outcome({ op: "steer", outcome: "queued" });
   check("the mod is asked to steer with the words and the prompt the open run began with", queued.seen?.op === "steer" && queued.seen.text === "use tabs" && queued.seen.prompt === "p1", queued.seen);
@@ -295,6 +306,91 @@ async function steering(): Promise<void> {
   const failedMod = await outcome({ op: "error", reason: "$.session.info threw" });
   check("a mod that failed leaves the outcome unknown, never a refusal",
     failedMod.result instanceof Error && !(failedMod.result instanceof SteerRefused) && /\$\.session\.info threw/.test(failedMod.result.message), failedMod.result);
+}
+
+/** After the mod answered a steer `queued`, the seat asks it to settle the words (`settle`), and `steer`
+ *  resolves with that answer as `pending`: the mod holds the words in its own list until it stores them
+ *  in the turn or the turn ends without them. The last two cells are the reproduction of the defect,
+ *  through the shipped lane: the words are accepted, the turn is stopped before any tool call, and
+ *  neither the first answer nor the repeat may read delivered. */
+async function settling(): Promise<void> {
+  const OPEN = { threadId: "s1", runId: "r1", promptId: "p1" };
+  const RUN = { threadId: "s1", runId: "r1" };
+  const dispatch = claudeCommands({ feed: () => feed, interrupting: () => undefined, warn: () => {}, steer: { armed: () => true, openTurn: () => OPEN } }).steer!;
+  check("a steer on the plugin seat names how its words reach the turn: at the next tool boundary, as the owner's note",
+    (dispatch as unknown as { reach?: string }).reach === "tool-boundary" && (dispatch as unknown as { as?: string }).as === "note", dispatch);
+  let n = 0;
+  type Pending = { pending?: Promise<string> } | undefined;
+  const queue = async (text: string): Promise<{ req?: Request; handed: unknown }> => {
+    const handing = dispatch.steer(dispatch.steerTarget(RUN), { id: `st${++n}`, text }).then((v) => v as unknown as Pending, (e: unknown) => e);
+    const req = await reader?.next();
+    if (req) await answer(req, { op: "steer", outcome: "queued" });
+    const handed = await handing;
+    // A settle the mod answers `unknown` rejects `pending` before the cell reads it, which Node ends the
+    // process for unless a handler is already attached; the cell still reads the rejection through it.
+    (handed as Pending)?.pending?.catch(() => {});
+    return { req, handed };
+  };
+  const pendingOf = (handed: unknown): Promise<string> | undefined => (handed as Pending)?.pending;
+  const outcomeOf = (p: Promise<string> | undefined): Promise<unknown> => (p ? p.then((v) => v, (e: unknown) => e) : Promise.resolve("no pending"));
+  const settle = async (outcome: string, text: string): Promise<{ asked?: Request; req?: Request; result: unknown }> => {
+    const a = await queue(text);
+    const asked = await reader?.next();
+    if (asked) await answer(asked, { op: "settle", outcome });
+    return { asked, req: a.req, result: await Promise.race([outcomeOf(pendingOf(a.handed)), wait(3_000).then(() => "still parked")]) };
+  };
+
+  const a = await queue("use tabs");
+  const asked = await reader?.next();
+  check("once the mod queued the words, the seat asks it to settle them, naming the steer's own request", asked?.op === "settle" && asked.steer === a.req?.id, asked);
+  const parked = outcomeOf(pendingOf(a.handed));
+  let done = false;
+  void parked.then(() => { done = true; });
+  await wait(100);
+  check("steer resolves at once with its words pending, and nothing has settled", typeof pendingOf(a.handed)?.then === "function" && !done, a.handed);
+  if (asked) await answer(asked, { op: "settle", outcome: "appended" });
+  check("the mod's appended settles the words as appended", (await Promise.race([parked, wait(3_000).then(() => "still parked")])) === "appended");
+
+  const dropped = await settle("dropped", "no semicolons");
+  check("the mod's dropped settles the words as dropped", dropped.result === "dropped", dropped.result);
+  const foreign = await settle("unknown", "tabs again");
+  check("a mod that does not hold the steer leaves the words unknown, never appended and never a refusal",
+    foreign.result instanceof Error && !(foreign.result instanceof SteerRefused), foreign.result);
+
+  const first = await queue("held words");
+  const askedFirst = await reader?.next();
+  const second = await queue("second words");
+  const askedSecond = await reader?.next();
+  if (askedSecond) await answer(askedSecond, { op: "settle", outcome: "appended" });
+  if (askedFirst) await answer(askedFirst, { op: "settle", outcome: "dropped" });
+  const both = await Promise.race([Promise.all([outcomeOf(pendingOf(first.handed)), outcomeOf(pendingOf(second.handed))]), wait(3_000).then(() => "still parked")]);
+  check("two steers parked at once settle each under its own request, whichever the mod answers first",
+    askedFirst?.steer === first.req?.id && askedSecond?.steer === second.req?.id && JSON.stringify(both) === JSON.stringify(["dropped", "appended"]), { both, askedFirst, askedSecond });
+
+  const left = await queue("lost with the reader");
+  const askedLeft = await reader?.next();
+  const leaving = outcomeOf(pendingOf(left.handed));
+  reader!.child.kill("SIGTERM");
+  await until(() => feed.unsupported() !== undefined);
+  const gone = await Promise.race([leaving, wait(3_000).then(() => "still parked")]);
+  check("the reader leaving with a settle parked reads unknown, never appended", askedLeft?.op === "settle" && gone instanceof Error && !(gone instanceof SteerRefused) && /reader disconnected/.test(gone.message), gone);
+  reader = startReader("2.1.330");
+  await until(() => feed.unsupported() === undefined);
+
+  const lane = new SteerLane<unknown>({ warn: () => {} }).attach(dispatch as never);
+  const key = "plugin-steer-key-0001";
+  const asking = (envelopeId: string) => lane.steer({ key, text: "use tabs", run: RUN, envelopeId }, { deadlineMs: 25_000, receivedAt: performance.now() });
+  const accepted = asking("env-1");
+  const hand = await reader?.next();
+  if (hand) await answer(hand, { op: "steer", outcome: "queued" });
+  const firstAnswer = await Promise.race([accepted, wait(3_000).then(() => undefined)]);
+  const stopped = await reader?.next();
+  if (stopped) await answer(stopped, { op: "settle", outcome: "dropped" });
+  await wait(100);
+  const repeat = await Promise.race([asking("env-2"), wait(3_000).then(() => undefined)]);
+  const verdict = (a: Awaited<typeof accepted> | undefined): string => (a === undefined ? "no answer" : a.ok ? `ok/${a.delivered}` : `${a.code}/${a.outcome}/${(a.detail as { state?: string } | undefined)?.state}`);
+  check("reproduction: words accepted by the mod and the turn stopped before any tool call: the first answer is pending, never delivered", verdict(firstAnswer) === "unavailable/unknown/pending", verdict(firstAnswer));
+  check("reproduction: ...and the repeat under the key reads refused, failed-precondition, not executed: the words were dropped", verdict(repeat) === "failed-precondition/not-executed/refused", verdict(repeat));
 }
 
 async function usageReading(): Promise<void> {
@@ -508,6 +604,7 @@ try {
   await running();
   await turning();
   await steering();
+  await settling();
   await published();
   await usageReading();
   await switching();

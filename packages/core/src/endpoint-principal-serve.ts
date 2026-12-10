@@ -29,6 +29,11 @@ const promptsSeqs = new Map<string, number>();
  *  counter for one `runtime.id`. Lives as long as the process, as {@link promptsSeqs} does. */
 const sentSeqs = new Map<string, number>();
 
+/** The words `agentEndpoint.steerReach` and `agentEndpoint.steerAs` may take (SPEC §6). A writer shows
+ *  one of them or none; a reader keeps a word it does not know. */
+const STEER_REACH: readonly string[] = ["next-request", "tool-boundary"];
+const STEER_AS: readonly string[] = ["user", "note"];
+
 /** The principal endpoint each `{space, runtime id, endpoint}` is served by in this process. Two
  *  would subscribe the same subject and both answer one request (SPEC 13.21). */
 const principalServers = new Map<string, PrincipalServeIntent>();
@@ -255,12 +260,16 @@ export class EndpointPrincipalServe {
       if (served[k] !== undefined && typeof served[k] !== "boolean") throw new TypeError(`agentEndpoint.${k} must be a boolean`);
     if (!this.delivery.principalServes.has(AGENT_ENDPOINT))
       throw new Error(`the agentEndpoint presence field belongs to a served "${AGENT_ENDPOINT}" endpoint: call servePrincipal first (SPEC §6)`);
+    if (served.steerReach !== undefined && !STEER_REACH.includes(served.steerReach)) throw new TypeError(`agentEndpoint.steerReach must be one of ${STEER_REACH.join(", ")}`);
+    if (served.steerAs !== undefined && !STEER_AS.includes(served.steerAs)) throw new TypeError(`agentEndpoint.steerAs must be one of ${STEER_AS.join(", ")}`);
     const was = this.agentEndpointPresence;
-    const next = { interrupt: served.interrupt, turn: served.turn, images: served.images, usage: served.usage, setModel: served.setModel ?? false, sent: served.sent ?? false, steer: served.steer ?? false, options: served.options ?? false, setOption: served.setOption ?? false,
-      nativeControls: served.nativeControls ?? false, nativeActions: served.nativeActions ?? false };
+    const next: PresenceAgentEndpoint = { interrupt: served.interrupt, turn: served.turn, images: served.images, usage: served.usage, setModel: served.setModel ?? false, sent: served.sent ?? false, steer: served.steer ?? false, options: served.options ?? false, setOption: served.setOption ?? false,
+      nativeControls: served.nativeControls ?? false, nativeActions: served.nativeActions ?? false,
+      ...(served.steerReach !== undefined ? { steerReach: served.steerReach } : {}),
+      ...(served.steerAs !== undefined ? { steerAs: served.steerAs } : {}) };
     if (native !== undefined && native !== null && (!Number.isSafeInteger(native?.seq) || native.seq < 0)) throw new TypeError("nativeControls.seq must be a non-negative safe integer");
     const nativeNext = native === undefined ? this.nativePresence : native === null ? undefined : { seq: native.seq };
-    const sameFlags = was && (Object.keys(next) as (keyof PresenceAgentEndpoint)[]).every((k) => was[k] === next[k]);
+    const sameFlags = was && [...new Set([...Object.keys(next), ...Object.keys(was)])].every((k) => was[k as keyof PresenceAgentEndpoint] === next[k as keyof PresenceAgentEndpoint]);
     if (sameFlags && this.nativePresence?.seq === nativeNext?.seq) return;
     this.agentEndpointPresence = next;
     this.nativePresence = nativeNext;

@@ -613,6 +613,94 @@ describe('steer', () => {
   })
 })
 
+// The settle request: the seat asks, after a steer answered `queued`, what became of its words. The mod
+// parks the request and answers once the row is stored or the turn ended without storing it.
+describe('steer settle', () => {
+  const STOP = { session_id: 'sdk-session', transcript_path: '/work/session.jsonl', cwd: '/work', hook_event_name: 'Stop' as const, stop_hook_active: false }
+  const pause = () => new Promise<void>((resolve) => setTimeout(resolve, 20))
+  const watch = (answer: Promise<Frame>) => {
+    const seen = { done: false }
+    void answer.then(() => { seen.done = true })
+    return seen
+  }
+  test('words not yet stored: the settle parks, and answers appended once the row is stored', async ($, on) => {
+    const { ask } = seat(on)
+    await start($)
+    await $.turn.start({ text: 'hi', turnId: 't1' })
+    expect(await ask({ op: 'steer', text: 'use tabs', prompt: 'p1' })).toEqual({ id: 'r1', op: 'steer', outcome: 'queued' })
+    const parked = ask({ op: 'settle', steer: 'r1' })
+    const seen = watch(parked)
+    await pause()
+    expect(seen.done).toBe(false)
+    await $.tool.call({ tool: 'Read', file_path: '/work/a' })
+    expect(await parked).toEqual({ id: 'r2', op: 'settle', outcome: 'appended' })
+  })
+  test('words stored already: the settle answers appended at once', async ($, on) => {
+    const { ask } = seat(on)
+    await start($)
+    await $.turn.start({ text: 'hi', turnId: 't1' })
+    await ask({ op: 'steer', text: 'use tabs', prompt: 'p1' })
+    await $.tool.call({ tool: 'Read', file_path: '/work/a' })
+    expect(await ask({ op: 'settle', steer: 'r1' })).toEqual({ id: 'r2', op: 'settle', outcome: 'appended' })
+  })
+  test('words held at the turn\'s end: the settle answers appended when the end stores them', async ($, on) => {
+    const { ask } = seat(on)
+    await start($)
+    await $.turn.start({ text: 'hi', turnId: 't1' })
+    await ask({ op: 'steer', text: 'use tabs', prompt: 'p1' })
+    const parked = ask({ op: 'settle', steer: 'r1' })
+    expect(await $.classic.Stop(STOP)).toEqual({ block: STEER_AT_END })
+    expect(await parked).toEqual({ id: 'r2', op: 'settle', outcome: 'appended' })
+  })
+  test('the turn is stopped before the words are stored: the parked settle answers dropped', async ($, on) => {
+    const { ask, record } = seat(on)
+    await start($)
+    await $.turn.start({ text: 'hi', turnId: 't1' })
+    await ask({ op: 'steer', text: 'use tabs', prompt: 'p1' })
+    const parked = ask({ op: 'settle', steer: 'r1' })
+    await $.turn.complete({ turnId: 't1', answer: '', durationMs: 5, isAborted: true, reason: 'aborted' })
+    expect(await parked).toEqual({ id: 'r2', op: 'settle', outcome: 'dropped' })
+    expect(record.rows).toHaveLength(0)
+  })
+  test('a settle asked after the turn was stopped answers dropped at once', async ($, on) => {
+    const { ask } = seat(on)
+    await start($)
+    await $.turn.start({ text: 'hi', turnId: 't1' })
+    await ask({ op: 'steer', text: 'use tabs', prompt: 'p1' })
+    await $.turn.complete({ turnId: 't1', answer: '', durationMs: 5, isAborted: true, reason: 'aborted' })
+    expect(await ask({ op: 'settle', steer: 'r1' })).toEqual({ id: 'r2', op: 'settle', outcome: 'dropped' })
+  })
+  test('a row Claude refuses: the words are dropped, not stored, and the settle says so', async ($, on) => {
+    const { ask } = seat(on, { appendDenied: 'a policy refuses plugin rows' })
+    await start($)
+    await $.turn.start({ text: 'hi', turnId: 't1' })
+    await ask({ op: 'steer', text: 'use tabs', prompt: 'p1' })
+    const parked = ask({ op: 'settle', steer: 'r1' })
+    await $.tool.call({ tool: 'Read', file_path: '/work/a' })
+    expect(await $.classic.Stop(STOP)).toEqual({})
+    await $.turn.complete({ turnId: 't1', answer: 'done', durationMs: 5, isAborted: false, reason: 'answer' })
+    expect(await parked).toEqual({ id: 'r2', op: 'settle', outcome: 'dropped' })
+  })
+  test('two steers parked at once settle each under its own id, in the order they came', async ($, on) => {
+    const { ask, record } = seat(on)
+    await start($)
+    await $.turn.start({ text: 'hi', turnId: 't1' })
+    await ask({ op: 'steer', text: 'use tabs', prompt: 'p1' })
+    await ask({ op: 'steer', text: 'no semicolons', prompt: 'p1' })
+    const second = ask({ op: 'settle', steer: 'r2' })
+    const first = ask({ op: 'settle', steer: 'r1' })
+    await $.tool.call({ tool: 'Read', file_path: '/work/a' })
+    expect(await first).toMatchObject({ op: 'settle', outcome: 'appended' })
+    expect(await second).toMatchObject({ op: 'settle', outcome: 'appended' })
+    expect(record.rows.map((r) => (r as { data: { text: string } }).data.text)).toEqual(['use tabs', 'no semicolons'])
+  })
+  test('a steer the mod does not hold answers unknown, never appended', async ($, on) => {
+    const { ask } = seat(on)
+    await start($)
+    expect(await ask({ op: 'settle', steer: 'zzzzzzzzzzzzzzzzzzzzzzzzzz' })).toEqual({ id: 'r1', op: 'settle', outcome: 'unknown' })
+  })
+})
+
 describe('usage', () => {
   test('reports the window, the tokens over it and the cost', async ($, on) => {
     const { ask } = seat(on, { usage: { context: { tokens: 1234, window: 200000 }, cost: { usd: 0.5 } } })

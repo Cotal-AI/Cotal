@@ -32,7 +32,14 @@ import { STEER_STATE_DETAIL, SteerKeys, steerKey, steerState, type SteerRun } fr
 import { CallRefused, type ProcessPin, type SeatPresence, type SessionTransport } from "./transport.js";
 
 /** What the seat serves now, from its presence. All false while it serves no `agent` endpoint. */
-export type Serves = Required<PresenceAgentEndpoint> & { readonly prompts: boolean; readonly endpoint: boolean };
+export type Serves = Required<Omit<PresenceAgentEndpoint, "steerReach" | "steerAs">> & {
+  readonly prompts: boolean;
+  readonly endpoint: boolean;
+  /** Where a steer reaches the turn on this seat, and how its words show in the harness's own record.
+   *  Present only while the seat serves steer and says so: a page draws its control from these. */
+  readonly steerReach?: "next-request" | "tool-boundary";
+  readonly steerAs?: "user" | "note";
+};
 
 const NOTHING: Serves = { endpoint: false, interrupt: false, turn: false, images: false, usage: false, setModel: false, sent: false, steer: false, options: false, setOption: false, nativeControls: false, nativeActions: false, prompts: false };
 
@@ -97,7 +104,9 @@ export class NotServed extends Error {
 export function servesOf(p: SeatPresence | undefined): Serves {
   const e = p?.agentEndpoint;
   if (!e || !p?.runtime) return NOTHING;
-  return { endpoint: true, interrupt: e.interrupt, turn: e.turn, images: e.images, usage: e.usage, setModel: e.setModel === true, sent: e.sent === true, steer: e.steer === true, options: e.options === true, setOption: e.setOption === true, nativeControls: e.nativeControls === true, nativeActions: e.nativeActions === true, prompts: p.prompts !== undefined };
+  return { endpoint: true, interrupt: e.interrupt, turn: e.turn, images: e.images, usage: e.usage, setModel: e.setModel === true, sent: e.sent === true, steer: e.steer === true, options: e.options === true, setOption: e.setOption === true, nativeControls: e.nativeControls === true, nativeActions: e.nativeActions === true, prompts: p.prompts !== undefined,
+    ...(e.steer === true && (e.steerReach === "next-request" || e.steerReach === "tool-boundary") ? { steerReach: e.steerReach } : {}),
+    ...(e.steer === true && (e.steerAs === "user" || e.steerAs === "note") ? { steerAs: e.steerAs } : {}) };
 }
 
 const pinOf = (p: SeatPresence | undefined): ProcessPin | undefined =>

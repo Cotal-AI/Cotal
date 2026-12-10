@@ -91,6 +91,13 @@ const completions = new Map();
 // the turn it was admitted for. They join after that turn's next tool call, or at its end, which
 // they hold open.
 const steers = [];
+// What became of each steer's words, by the request that queued them (`steer`'s id): `outcome` is
+// 'appended' once Claude Code accepted the row for the turn's next request (it does not say a request
+// carried it), 'dropped' once the turn ended without Claude Code accepting it, and the
+// resolvers of the `settle` requests parked on it wait until then. The oldest settled ones go past the
+// bound; one with a settle parked never does.
+const settles = new Map();
+const SETTLES_MAX = 256;
 let handing = false;
 // The main turn whose end went to the hooks beneath with no words waiting. It takes no more.
 let ending;
@@ -236,14 +243,36 @@ async function prompt($, { text }) {
 // waits for the turn to end), so they join as this plugin's note: after the turn's next tool call,
 // or at the turn's end, which they hold open (see `classic.Stop` below). `prompt` is the id of the
 // prompt the caller's run began with: the turn guard.
-async function steer($, { text, prompt }) {
+async function steer($, { id, text, prompt }) {
   const { promptId } = await $.session.info();
   // Read after the await: the turn may have ended while the session answered.
   if (turnId === undefined) return { op: 'steer', outcome: 'refused', reason: 'no turn is running' };
   if (promptId !== prompt) return { op: 'steer', outcome: 'refused', reason: 'the turn running now began with another prompt' };
   if (ending === turnId) return { op: 'steer', outcome: 'refused', reason: 'the turn is ending' };
-  steers.push({ text, turn: turnId });
+  steers.push({ text, turn: turnId, id });
+  settles.set(id, { outcome: undefined, waiters: [] });
+  for (const [key, record] of settles) {
+    if (settles.size <= SETTLES_MAX) break;
+    if (record.outcome !== undefined && record.waiters.length === 0) settles.delete(key);
+  }
   return { op: 'steer', outcome: 'queued' };
+}
+
+// Record what became of the words queued under `id`, and answer each settle parked on them.
+function settled(id, outcome) {
+  const record = settles.get(id);
+  if (!record || record.outcome !== undefined) return;
+  record.outcome = outcome;
+  for (const resolve of record.waiters.splice(0)) resolve({ op: 'settle', outcome });
+}
+
+// What became of the words a `steer` request queued: at once when that is known, else when it is.
+// A steer this mod does not hold, one a restarted mod forgot included, is `unknown`, never `appended`.
+function settle(_$, { steer: id }) {
+  const record = settles.get(id);
+  if (!record) return { op: 'settle', outcome: 'unknown' };
+  if (record.outcome !== undefined) return { op: 'settle', outcome: record.outcome };
+  return new Promise((resolve) => record.waiters.push(resolve));
 }
 
 // Hands the running turn its waiting words and answers how many it stored. A row that is not stored
@@ -254,12 +283,13 @@ async function handOver($) {
   let stored = 0;
   try {
     while (steers.length > 0 && steers[0].turn === turnId) {
-      const { text } = steers[0];
+      const { text, id } = steers[0];
       const row = await $.session.append({
         message: { type: 'user', name: 'cotal.steer', data: { text }, content: [{ type: 'text', text: `${STEER_NOTE}\n\n${text}` }] },
       }).catch(() => undefined);
       if (!row?.uuid) break;
       steers.shift();
+      settled(id, 'appended');
       stored += 1;
     }
   } finally {
@@ -299,6 +329,7 @@ async function answerFor($, request) {
     if (request.op === 'interrupt') return await interrupt($);
     if (request.op === 'prompt') return await prompt($, request);
     if (request.op === 'steer') return await steer($, request);
+    if (request.op === 'settle') return await settle($, request);
     if (request.op === 'usage') return await usage($);
     if (request.op === 'model') return await switchModel($, request);
     if (request.op === 'state') return await state($);
@@ -412,9 +443,11 @@ export function register(on) {
       completions.get(e.turnId)?.();
       // An interrupt or an error ended the turn before it took these. A steer never starts a turn
       // (SPEC 13.22), so they go no further, and the seat says so.
-      const left = steers.filter((s) => s.turn === e.turnId).length;
+      const dropped = steers.filter((s) => s.turn === e.turnId);
+      const left = dropped.length;
       if (left > 0) {
         steers.splice(0, steers.length, ...steers.filter((s) => s.turn !== e.turnId));
+        for (const { id } of dropped) settled(id, 'dropped');
         $.ui.log(`Cotal: this turn ended before it took ${left} message${left === 1 ? '' : 's'} its owner sent into it`);
       }
     }

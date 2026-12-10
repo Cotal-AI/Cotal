@@ -16,6 +16,10 @@ export type CommandAsk =
   /** The owner's words for the turn that is running (SPEC 13.22 `steer`). `prompt` is the id of the
    *  prompt the displayed run began with, which the mod checks against the prompt the session is on. */
   | { op: "steer"; text: string; prompt: string }
+  /** What became of the words an earlier `steer` request (`steer`, its request id) was answered
+   *  `queued` for. The mod parks it and answers once Claude Code accepted the words as a row for the
+   *  turn's next request or the turn ended without accepting them, and at once when that already happened. */
+  | { op: "settle"; steer: RequestId }
   | { op: "usage" }
   /** The owner's model switch: `model` absent keeps the model in force, and `effort` absent leaves
    *  the session's own effort. */
@@ -50,6 +54,10 @@ export type ModAnswer =
    *  call, or they become the next turn's prompt. `refused`: it holds nothing. */
   | { id: RequestId; op: "steer"; outcome: "queued" }
   | { id: RequestId; op: "steer"; outcome: "refused"; reason: string }
+  /** `appended`: Claude Code accepted the words as a row for the turn's next request; it does not say a
+   *  request carried it. `dropped`: the turn ended, or Claude Code refused the row, before it accepted
+   *  them. `unknown`: the mod holds no such steer. */
+  | { id: RequestId; op: "settle"; outcome: "appended" | "dropped" | "unknown" }
   /** Claude Code's own figures: the context window, the input tokens of the last response over it,
    *  and the session's cost in US dollars. */
   | { id: RequestId; op: "usage"; window: number; tokens?: number; usd?: number }
@@ -172,6 +180,11 @@ const FRAMES: Record<ModFrame["op"], (f: Fields) => void> = {
       text(f.reason, "reason", 1, MAX_REASON);
     }
     matches(f.id, ID, "id");
+  },
+  settle(f) {
+    only(f, ["id", "op", "outcome"]);
+    matches(f.id, ID, "id");
+    oneOf(f.outcome, ["appended", "dropped", "unknown"], "outcome");
   },
   usage(f) {
     only(f, ["id", "op", "window", "tokens", "usd"]);
