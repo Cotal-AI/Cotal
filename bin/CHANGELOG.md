@@ -1,5 +1,25 @@
 # cotal-ai
 
+## 0.202.6
+
+### Patch Changes
+
+- Updated dependencies [56f5c24]
+- Updated dependencies [1d05ce5]
+- Updated dependencies [6c315c6]
+- Updated dependencies [51579bb]
+  - @cotal-ai/cli@0.202.6
+  - @cotal-ai/manager@0.202.6
+  - @cotal-ai/core@0.202.6
+  - @cotal-ai/connector-core@0.202.6
+  - @cotal-ai/workspace@0.202.6
+  - @cotal-ai/auth@0.202.6
+  - @cotal-ai/delivery@0.202.6
+  - @cotal-ai/registry@0.202.6
+  - @cotal-ai/runtime@0.202.6
+  - @cotal-ai/owner-session@0.202.6
+  - @cotal-ai/seat@0.202.6
+
 ## 0.202.5
 
 ### Patch Changes
