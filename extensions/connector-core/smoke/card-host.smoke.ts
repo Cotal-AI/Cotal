@@ -145,6 +145,8 @@ try {
   check("an agent file cannot spoof meta.cwd", seen?.cwd !== "definitely-not-this-directory", seen?.cwd);
   check("connector-owned meta survives alongside location", seen?.connector === "claude" && seen?.model === "opus", seen);
   check("agent-file meta the connector does not own is preserved", seen?.custom === "kept", seen);
+  const versionKeys = peer.getRoster().flatMap((p) => Object.keys(p.card.meta ?? {})).filter((key) => /version/i.test(key));
+  check("no card meta key names a version, so presence readers cannot read the connector release", versionKeys.length === 0, versionKeys);
 
   const eventsOf = async (name: string): Promise<unknown> => {
     for (let i = 0; i < 50; i++) {

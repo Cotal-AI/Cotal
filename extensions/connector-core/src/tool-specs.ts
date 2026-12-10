@@ -16,6 +16,7 @@ import { attributionSafe, fmtFrom } from "./framing.js";
 import { isAuthed, type AgentConfig } from "./config.js";
 import { buildOrientation, presenceLiveness, renderOrientation, type OrientationTool } from "./orientation.js";
 import { runDocs } from "./docs.js";
+import { connectorVersion } from "./connector-version.js";
 import { ok, err, type CotalToolInput, type CotalToolSpec, type CotalToolSpecDecl, type ToolResult } from "./tool-specs-shared.js";
 import { inboxToolSpecs } from "./tool-specs-inbox.js";
 import { overviewToolSpec } from "./tool-overview.js";
@@ -432,7 +433,8 @@ export function cotalToolSpecs(
         "`lastConnectionIssue` on a stopped session, where it is a post-mortem rather than a live " +
         "problem. Also reports how many automatic (connector-managed) deliveries are still queued, " +
         "the local receive time of the oldest of those, and how long that queue has gone without " +
-        "committing anything, so a seat that cannot be steered can say so. Read-only and local: it " +
+        "committing anything, so a seat that cannot be steered can say so. Also reports " +
+        "`connectorVersion`, the version of the connector this session runs. Read-only and local: it " +
         "reads this session's MeshAgent directly and does not call the manager or the broker.",
       run(agent) {
         const state = agent.connectionState;
@@ -479,6 +481,7 @@ export function cotalToolSpecs(
           JSON.stringify(
             {
               state,
+              connectorVersion: connectorVersion(),
               // The facts the state is derived from, so a caller that reads the combination
               // differently is not stuck with our reading of it.
               connected: agent.connected,
