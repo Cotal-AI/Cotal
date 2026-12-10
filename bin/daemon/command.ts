@@ -36,6 +36,7 @@ import { waitForLockHolder } from "./lock-wait.js";
 import { loginFailure, loginFromCli } from "./cli-login.js";
 import { connectCheckViaDaemon, daemonConnectionLost, isDaemonConnectBusy, queryDaemon, registerViaDaemon, serviceViaDaemon } from "./client.js";
 import { confirmStart, watchStartExit } from "./start-confirmation.js";
+import { holdStopRequests } from "./stop-requests.js";
 import { admitWindowsNativeDaemon, applyInstall, applyUninstall, daemonServeArgv, linuxAutostartUnverified, linuxAutostartWarning, observeDaemonOwnedService, personStopped, type DaemonOwnershipObservation, planInstall, planUninstall, recordedUnit, repairMissingInstalledProgram, resumeInterruptedServiceChange, startInstalled, stopInstalled } from "./install.js";
 import { verifyStartingLinuxServiceNode } from "./install-service-node.js";
 import { isDarwinNativeDaemon } from "./install-darwin.js";
@@ -819,15 +820,14 @@ async function serveWorkerOwner(running: Awaited<ReturnType<typeof serveDaemon>>
     throw error;
   }
   recordWorkerStartup(paths);
-  if (!notifySystemd("--ready", "--status=Daemon worker is ready")) { await running.close(true); throw new Error("could not notify systemd that the daemon owner is ready"); }
+  const stopRequests = holdStopRequests();
+  if (!notifySystemd("--ready", "--status=Daemon worker is ready")) { stopRequests.release(); await running.close(true); throw new Error("could not notify systemd that the daemon owner is ready"); }
   process.stdout.write(`daemon ready at ${running.paths.socket}\n`);
-  await confirmStart(running.paths);
+  await confirmStart(running.paths, stopRequests);
   void observe();
-  const stop = () => { abort(); void running.close(); };
-  process.once("SIGTERM", stop);
-  process.once("SIGINT", stop);
+  stopRequests.take(() => { abort(); void running.close(); });
   try { await running.stopped; }
-  finally { process.off("SIGTERM", stop); process.off("SIGINT", stop); }
+  finally { stopRequests.release(); }
 }
 
 async function serve(args: ParsedArgs): Promise<void> {
@@ -898,18 +898,20 @@ async function serve(args: ParsedArgs): Promise<void> {
     throw asFailure(otherRuntimeRefusal(e, paths, home), home);
   }
   if (running.workerReady) return serveWorkerOwner(running, paths, observe, () => provenance.abort());
+  const stopRequests = holdStopRequests();
   const workflowWait = async () => {
     try { await running.generationSeats(); }
     catch (error) { if (error instanceof HostedWorkflowsActive) return error.message; throw error; }
   };
   updates = automaticUpdates({ version: binVersion(), eligible: () => home === undefined && (owned || (ownershipPending ? "pending" : false)), prepare: async () => { if (running.status().hostedHandoff && !isWaitingRestore(readUpdateRecovery())) return; const seats = await running.generationSeats(); if (seats.some(row => row.seats > 0)) throw new Error("running agents remain"); }, workflowWait, abort: async () => {}, report: line => process.stderr.write(`${line}\n`) }, running.observeDiskFull);
   if (!notifySystemd("--ready")) {
+    stopRequests.release();
     await updates.close();
     await running.close(true);
     throw new Error("could not notify systemd that the daemon is ready");
   }
   process.stdout.write(`daemon ready at ${running.paths.socket}\n`);
-  await confirmStart(running.paths);
+  await confirmStart(running.paths, stopRequests);
   const ownership = observe();
   await new Promise<void>((resolve, reject) => {
     let closed = false;
@@ -968,8 +970,7 @@ async function serve(args: ParsedArgs): Promise<void> {
     });
     const stop = () => { closed = true; clearInterval(recoveryTimer); provenance.abort(); stopWatching(); void updates!.close().then(() => running.close(nativeLaunchd)).then(resolve, reject); };
     void running.stopped.then(stop, reject);
-    process.once("SIGTERM", stop);
-    process.once("SIGINT", stop);
+    stopRequests.take(stop);
   });
 }
 
