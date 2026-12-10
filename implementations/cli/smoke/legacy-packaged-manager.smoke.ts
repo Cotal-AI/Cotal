@@ -219,14 +219,25 @@ try {
     });
     const cloneManifestPath = join(clone, "package.json");
     const cloneManifest = JSON.parse(readFileSync(cloneManifestPath, "utf8")) as {
-      version: string;
       dependencies?: Record<string, string>;
       devDependencies?: Record<string, string>;
     };
     delete cloneManifest.devDependencies;
-    if (cloneManifest.dependencies?.["@cotal-ai/core"]?.startsWith("workspace:")) {
-      cloneManifest.dependencies["@cotal-ai/core"] = cloneManifest.version;
+    // The clone sits outside the workspace with no node_modules, so pnpm cannot resolve a `workspace:`
+    // entry. Each one is pinned to the version its own manifest declares, as the real pack does.
+    for (const [dep, spec] of Object.entries(cloneManifest.dependencies ?? {})) {
+      const depDir = workspacePackages.get(dep);
+      if (!spec.startsWith("workspace:") || depDir === undefined) continue;
+      const { version } = JSON.parse(readFileSync(join(repo, depDir, "package.json"), "utf8")) as { version: string };
+      cloneManifest.dependencies![dep] = version;
     }
+    const unresolvable = Object.entries(cloneManifest.dependencies ?? {})
+      .filter(([, spec]) => spec.startsWith("workspace:"));
+    assert.equal(
+      unresolvable.length,
+      0,
+      `clone manifest keeps ${unresolvable.length} workspace: dependency the clone cannot resolve: ${unresolvable.map(([name]) => name).join(", ")}`,
+    );
     writeFileSync(cloneManifestPath, `${JSON.stringify(cloneManifest, null, 2)}\n`);
     const sdk = JSON.parse(readFileSync(join(clone, "native", "node-sdk.json"), "utf8")) as {
       version: string;
@@ -400,8 +411,9 @@ setInterval(() => {}, 1000);
   const output = `${update.stdout ?? ""}${update.stderr ?? ""}`;
   assert.notEqual(update.status, 0, output);
   assert.match(output, /legacy manager custody: PTY continuity is impossible; this update is not a hot update/, output);
-  // Jcode supports fork-resume into a private seat home, not exact-session continuation.
-  for (const [name, continuity] of [["pi_seat", "exact"], ["claude_seat", "fork"], ["open_seat", "fresh"], ["jcode_seat", "fork"]]) assert.match(output, new RegExp(`${name}: ${continuity}`), output);
+  // Jcode supports fork-resume into a private seat home, not exact-session continuation. OpenCode
+  // reopens its recorded session, so it declares exact-session continuation like Pi.
+  for (const [name, continuity] of [["pi_seat", "exact"], ["claude_seat", "fork"], ["open_seat", "exact"], ["jcode_seat", "fork"]]) assert.match(output, new RegExp(`${name}: ${continuity}`), output);
   assert.ok(alive(ids.managerPid) && alive(ids.childPid), "legacy report killed neither the old manager nor its counter child");
   console.log("LEGACY PACKAGED MANAGER: 1 checks passed");
   assert.deepEqual(

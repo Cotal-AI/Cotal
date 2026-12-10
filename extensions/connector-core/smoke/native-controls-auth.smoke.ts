@@ -375,7 +375,12 @@ try {
   // ── old clients and old seats ──
   console.log("\nolder revisions");
   {
-    const rev10 = AGENT_COMMANDS.filter((c) => !NATIVE.includes(c.name as (typeof NATIVE)[number]));
+    // The names a revision 10 caller pins. A later revision that adds a command must not enter this set.
+    const REVISION_10: readonly string[] = [
+      "prompts", "prompt", "prompt-answer", "commands", "command", "command-cancel", "command-state", "interrupt", "set-name",
+      "turn", "usage", "set-model", "set-label", "sent", "sent-item", "steer", "options", "set-option",
+    ];
+    const rev10 = AGENT_COMMANDS.filter((c) => REVISION_10.includes(c.name));
     const doc10 = buildClusterDocument("ai.cotal.agent", 10, rev10);
     check("the revision 10 commands keep their digests: every command a revision 10 caller pins is unchanged",
       doc10.commands.every((c) => { const now = AGENT_CLUSTER.commands.find((x) => x.name === c.name); return now?.inputDigest === c.inputDigest && now.outputDigest === c.outputDigest; }) && doc10.commands.length === 18);
