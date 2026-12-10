@@ -1,5 +1,14 @@
 # @cotal-ai/connector-core
 
+## 0.202.7
+
+### Patch Changes
+
+- d97014d: A Claude Code seat no longer restarts its event emitter at the start of a session, and a watcher no longer sees a turn with no end. Two callers in one process that asked for the same principal's event lock at the same moment were refused by the process's own lock file, as if another emitter held it.
+  
+  An acquire of the event lock now joins the acquire of the same path that is still running, and the Claude journal's open does the same, so the lock and the journal path are asked for once. A lock held by another process is still refused and a lock left by a process that is gone is still reclaimed. A turn end that an earlier run already dropped is not sent again.
+- ab00803: The connect result's line for a requested item that the host left out with the reason `outside-access` now reads "The host reports: outside the approver's access; the host does not say when it checked." A host may read the approver's access when the person approves or when the connection is issued, and the code does not say which, so the line no longer reads as a statement about the moment of approval.
+
 ## 0.202.6
 
 ### Patch Changes
