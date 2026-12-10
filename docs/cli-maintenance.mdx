@@ -185,6 +185,12 @@ cursor is harmless because its old gate revision cannot authorize a later freeze
 release after the reopen is cleanup in the same way: a slot it fails to release does not fail the
 repair, because the reopened gate is already past the slot's generation.
 
+On a delivery-daemon endpoint such as `artifacts`, a freeze that records its registration's executor
+is repaired the way the Manager's renewal repairs it (see [Artifacts](artifacts.mdx)): only after that
+executor's credential has expired by the broker's clock, and only when nothing still uses it. The
+command reopens the gate and issues no credential; the next renewal does that. A freeze without that
+record takes the holder check above.
+
 **It refuses far more often than it acts, on purpose**, and always says which check stopped it:
 
 | Refusal | What it means | What to do |
@@ -197,6 +203,8 @@ repair, because the reopened gate is already past the slot's generation.
 | `eviction-unverified` | The holder looked gone but eviction could not be verified | The gate is left frozen, unchanged. Investigate the broker before retrying |
 | `broker-revocation-refused` | On a delivery-daemon endpoint such as `artifacts`, or on the `manager` endpoint, the repair could not revoke the superseded credentials at the broker. The refusal names why: an unproven single-server broker, no operator seed, no retained system seed, an earlier push the broker never answered, or a pre-upgrade credential nothing binds | The gate stays frozen. Fix the named cause and run the command again, or restart the stack with `cotal down` then `cotal up` |
 | `raced` | A newer manager moved the gate mid-repair, and nothing was reopened | Run the command again, which reads the gate afresh |
+| `not-yet-eligible` | The frozen registration's executor credential has not yet expired by the broker's clock. Nothing was written | Run the command again after the time the refusal and its remedy name |
+| `attribution-mismatch` | The freeze and the repair disagree on whether the registration recorded its executor. Nothing was written | Follow the step the refusal names, such as `cotal down` then `cotal up` |
 
 
 ### How a Manager restart revokes its predecessor [#manager-broker-revocation]
@@ -304,6 +312,7 @@ A pre-effect native guard refusal returns exit 2. Its error names the guard's co
 the guard's own sentence as its native cause, which names the freeze-holder and the next step.
 A failure after the repair may have submitted
 work returns exit 3, without replaying mutations or hiding possible revocation/eviction progress.
+On a delivery-daemon endpoint that failure also keeps the repair's own sentence as its native cause.
 Re-observe that gate and its operation-bound durable cursor before another explicit repair.
 The final receipt reports the native operation and before/after coordinates, not a running-manager
 verdict. A reopened gate with retained cursor cleanup returns exit 4.
