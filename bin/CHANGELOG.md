@@ -1,5 +1,24 @@
 # cotal-ai
 
+## 0.202.5
+
+### Patch Changes
+
+- 329b13f: `cotal acp` now brings an official extension that is older than the CLI up to date before it starts, instead of refusing until another command happens to reconcile it. This covers a CLI replaced by `npm i -g cotal-ai` or by the desktop app's updater. An extension ahead of the CLI is still refused and never downgraded.
+- 726c2f1: A computer renamed while its registration is being sent now registers the new name right after that request, instead of at the next minute's heartbeat.
+- Updated dependencies [329b13f]
+  - @cotal-ai/cli@0.202.5
+  - @cotal-ai/connector-core@0.202.5
+  - @cotal-ai/auth@0.202.5
+  - @cotal-ai/delivery@0.202.5
+  - @cotal-ai/manager@0.202.5
+  - @cotal-ai/registry@0.202.5
+  - @cotal-ai/runtime@0.202.5
+  - @cotal-ai/core@0.202.5
+  - @cotal-ai/owner-session@0.202.5
+  - @cotal-ai/seat@0.202.5
+  - @cotal-ai/workspace@0.202.5
+
 ## 0.202.4
 
 ### Patch Changes
