@@ -209,6 +209,7 @@ export {
   pluginChannelFilter,
   pluginChannelStream,
 } from "./plugin-channel-route.js";
+export { ChannelRegistryReadRefusedError } from "./plugin-channel-projection.js";
 export {
   initializePluginChannelSpaceState,
   readPluginChannelSpaceState,
