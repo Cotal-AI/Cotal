@@ -173,7 +173,9 @@ names that refusal as a warning when the space holds more than the recorded cap.
 nats-server disables JetStream when its store refuses a write for permission or for space, and
 only a restart brings it back. While the broker's log on this machine shows that, the manager's
 stop cannot record its credential either, so `down`, `service stop stack-manager` and `restart`
-refuse `DEPENDENCY_UNAVAILABLE`, exit 2, before any stop, and name the logged failure. `up` refuses
+refuse `DEPENDENCY_UNAVAILABLE`, exit 2, before any stop, and name the logged failure. They do so
+also when preparing that credential times out first, instead of printing the generic
+`TARGET_UNAVAILABLE` access timeout. `up` refuses
 the same way, because it cannot check the space's streams on that broker. A dry run names the
 refusal as a warning. Each names the way out: end the manager on the stack's host with
 `kill -TERM <pid>`, which stops every agent it runs by its default policy, then run `cotal down`,
@@ -181,7 +183,8 @@ fix the logged cause, and run `cotal up`. Fixing the cause alone does not bring 
 
 Other store write failures, such as a file-size limit, leave JetStream enabled, and the broker
 refuses each later write to the stream that failed. When that stream holds credential issuance
-records, the manager's stop may receive that write error or wait out its request deadline. `down`
+records, the manager's stop may receive that write error, wait out its request deadline, or time out
+while the CLI prepares the stop's credential, before any request is sent. `down`
 then refuses `DEPENDENCY_UNAVAILABLE`, exit 2, names the native failure or unanswered stop and the
 failure the broker logged, and stops no member. It names the same way out: `kill -TERM <pid>` for the manager on the stack's host,
 then `cotal down`, then fix the logged cause and run `cotal up`. A dry run cannot predict this
