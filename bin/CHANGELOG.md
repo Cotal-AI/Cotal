@@ -1,5 +1,28 @@
 # cotal-ai
 
+## 0.202.4
+
+### Patch Changes
+
+- f4e096b: After Repair runs in the desktop app, its result no longer says "Nothing needed to change." while the background service is still starting a space. It now says "Some spaces on this computer are still starting."
+- 84be147: `cotal daemon repair` no longer says every space is running while a hosted Manager is starting, stopping, restarting or not running.
+  
+  The spaces step prints one line for each such space and changes nothing for it, because the background service handles those Managers itself. Each line is an informational step with the outcome `unchecked` and the Manager's `managerState` in the JSON form. When the service is acting on every such Manager, the plan ends with a Next line that points to `cotal daemon status` and to running Repair again. The exit code and the plan digest do not change, and a refused or answering Manager is reported as before. When a space is started again and its Manager replies that it is starting, Repair now says it is starting again instead of started again.
+- Updated dependencies [892f704]
+- Updated dependencies [bb14cb5]
+- Updated dependencies [76998d2]
+  - @cotal-ai/core@0.202.4
+  - @cotal-ai/connector-core@0.202.4
+  - @cotal-ai/auth@0.202.4
+  - @cotal-ai/cli@0.202.4
+  - @cotal-ai/delivery@0.202.4
+  - @cotal-ai/manager@0.202.4
+  - @cotal-ai/registry@0.202.4
+  - @cotal-ai/runtime@0.202.4
+  - @cotal-ai/owner-session@0.202.4
+  - @cotal-ai/workspace@0.202.4
+  - @cotal-ai/seat@0.202.4
+
 ## 0.202.3
 
 ### Patch Changes
