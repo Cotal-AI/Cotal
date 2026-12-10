@@ -16,8 +16,36 @@ function publicUrl(value) {
   return url.href;
 }
 
+const retryStatuses = new Set([502, 503, 504]);
+const retryNetworkErrors = new Set(['TypeError', 'TimeoutError', 'AbortError']);
+const retryPauses = [2000, 5000, 10000];
+const sleep = ms => new Promise(done => setTimeout(done, ms));
+
+// Only a registry server error or a lost connection is asked again; any other answer fails at once.
+// With redirect 'error', fetch rejects a redirect with a TypeError whose cause names it: that is an answer, not a lost connection.
+async function getWithRetry(request, delay, url) {
+  const target = publicUrl(url);
+  for (let tries = 1; ; tries++) {
+    let response, status;
+    try {
+      response = await request(target, { redirect: 'error', signal: AbortSignal.timeout(60000) });
+      status = response.status;
+    } catch (error) {
+      if (!retryNetworkErrors.has(error?.name) || /redirect/i.test(error.cause?.message ?? '')) throw error;
+      status = error.message;
+    }
+    if (response?.ok) {
+      if (response.url) publicUrl(response.url);
+      return response;
+    }
+    if ((response && !retryStatuses.has(status)) || tries > retryPauses.length) assert.fail(`npm request failed: ${url}: ${status}`);
+    await response?.body?.cancel();
+    await delay(retryPauses[tries - 1]);
+  }
+}
+
 /** Fetch published bytes, not a Git attestation of npm's contents. The caller binds release H. */
-export async function fetchPublishedCandidate({ version, source, sourceRoot, output, fetch: request = globalThis.fetch, exec = execFileSync } = {}) {
+export async function fetchPublishedCandidate({ version, source, sourceRoot, output, fetch: request = globalThis.fetch, exec = execFileSync, delay = sleep } = {}) {
   assert.match(version ?? '', /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/, 'stable version required');
   assert.match(source ?? '', /^[a-f0-9]{40}$/, 'immutable source H required');
   assert(sourceRoot && output, 'sourceRoot and output required');
@@ -32,12 +60,7 @@ export async function fetchPublishedCandidate({ version, source, sourceRoot, out
   assert.equal(new Set(expected).size, expected.length, 'a fixed-group package is listed twice');
   const staging = mkdtempSync(join(dirname(output), `.${basename(output)}-`));
   const save = (name, value) => writeFileSync(join(staging, name), JSON.stringify(value, null, 2) + '\n', { flag: 'wx' });
-  const get = async url => {
-    const response = await request(publicUrl(url), { redirect: 'error', signal: AbortSignal.timeout(60000) });
-    assert(response.ok, `npm request failed: ${url}: ${response.status}`);
-    if (response.url) publicUrl(response.url);
-    return response;
-  };
+  const get = url => getWithRetry(request, delay, url);
   try {
     const manifest = { source, packages: [] };
     for (const [index, name] of expected.entries()) {
