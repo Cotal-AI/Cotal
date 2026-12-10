@@ -15,7 +15,7 @@ import { startupRecoveryParkedReceiptFile } from "./startup-recovery.js";
 import { holdServiceAgents, manageDesktopService, runningAgentNames, type ServiceLine } from "./service-manage.js";
 import { otherRuntimeRefusal } from "./guidance.js";
 import { canFixOwnedEntryModeOnPlatform, runStoppedDaemonLogout, type LogoutErrorEnvelope, type LogoutLocalStateDetail, type LogoutLocalStateFile } from "./logout-computer.js";
-import { nativeDaemonLog, nativeDaemonLogBytes, previousNativeDaemonLog } from "./native-log.js";
+import { logTimePrefix, nativeDaemonLog, nativeDaemonLogBytes, previousNativeDaemonLog } from "./native-log.js";
 import { DAEMON_MANAGER_START_READ_TIMEOUT_MS, encode, isAgentLifecycleUid, isDaemonSpaceName, type AgentRowRequest, type DaemonResponse } from "./protocol.js";
 import { runSetup } from "./setup.js";
 import { applyRepair, planRepair, REPAIR_CONSENTS, type RepairConsent, type RepairHandover } from "./repair.js";
@@ -211,7 +211,8 @@ function attemptStartupRefusal(state: string, attemptStartedAt: number): { messa
   if (launchIndex < 0) return undefined;
   let refusal: { message: string; reason?: "SOCKET_IN_USE" } | undefined;
   for (let i = launchIndex + 1; i < lines.length; i++) {
-    const line = lines[i]!;
+    // One log holds lines written before and after an update, so a line is read with or without its time.
+    const line = lines[i]!.replace(logTimePrefix, "");
     if (refusal && line === "daemon startup refusal code: SOCKET_IN_USE") refusal.reason = "SOCKET_IN_USE";
     if (!line.startsWith("daemon startup refused:")) continue;
     const reason = line.slice("daemon startup refused:".length).trim().slice(0, 500);

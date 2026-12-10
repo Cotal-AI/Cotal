@@ -1565,6 +1565,19 @@ takes longer than 5 seconds the replacement fails and the saved log stays. It sa
 launch in `daemon.previous.log`. The
 Background service log in Settings shows up to 8 KiB from each launch, with the current launch last.
 
+On Linux and Windows, every line the service writes there starts with the UTC time it began, in ISO
+form, for example `2026-01-31T09:30:00.000Z`. Three kinds of line have no time: the launch line and the two startup
+refusal lines, `daemon startup refused:` and `daemon startup refusal code:`. An app of an older
+version can read a log that a newer install wrote, and it matches those lines whole. A read of the
+account computer that fails or is retried names the method, the route and the HTTP status. It names
+the error's class instead of a status when the host did not answer. The route is written with
+`<machine>` in place of this computer's id. A line never carries a host, a query string, a
+credential, a header or a body. A retry that repeats the same method, route and status is logged once.
+
+```text
+2026-01-31T09:30:00.000Z daemon: account computer read is retrying (refused) GET /api/cli/machines/<machine>/spaces 503
+```
+
 On macOS it is a LaunchAgent. It writes a plist to `~/Library/LaunchAgents`, then loads it into the
 user's GUI domain with `launchctl enable` and `launchctl bootstrap`. launchd starts the daemon when
 the job loads and at each login, and starts it again whenever it exits. Its output goes to
