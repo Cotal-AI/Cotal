@@ -278,7 +278,7 @@ check(
   );
   check(
     "the connector declares askPermissions where it serves prompts, and reasoningEvents",
-    claudeConnector.supportsAskPermissions === (process.platform !== "win32") && claudeConnector.prompts === claudeConnector.supportsAskPermissions && claudeConnector.supportsReasoningEvents === true,
+    (claudeConnector.supportsAskPermissions === true) === (process.platform !== "win32") && (claudeConnector.prompts === true) === (claudeConnector.supportsAskPermissions === true) && claudeConnector.supportsReasoningEvents === true,
   );
   // The command mod serves agent commands and set-model, and these turn mods off.
   const modsOff = (args: string[]) => args.includes("--bare") || args.includes("--safe-mode") || settings(args).some((v) => v.includes("disableAllHooks"));

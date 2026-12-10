@@ -69,7 +69,7 @@ Jcode requires Node 22.13 or later; Node 23 requires 23.4 or later.
 All managed connectors also use connector-core's local control endpoint, authenticated by the [control exchange](authoring-a-connector.mdx#control-exchange).
 The Manager reports event support in `status.connectors[].eventPlane`. A connector without event support cannot launch in a space requiring events.
 It reports in `status.connectors[].prompts` whether the connector's sessions serve their harness's tool permissions on the agent endpoint. That is true for a connector that declares it, on every mesh mode. Claude Code declares it on every platform but Windows. Codex, Hermes, OpenCode and pi declare it on every supported platform. The fact does not promise that a given session's endpoint opens.
-A row whose `prompts` is false carries `promptsReason`, one sentence saying why, for a client to show where it would offer the choice of how the agent asks. Jcode's says that its bridge raises no tool permission requests and that a Jcode seat approves any it raises, so the seat runs its tools without asking. A connector that gives no reason gets `<agent> seats serve no tool permission prompts`, with its own name.
+A row whose `prompts` is false may carry `limits.prompts`, whose `cause` says what would change it. Jcode's is `harness`: its bridge raises no tool permission requests. Claude Code's on Windows is `cotal`: the connector does not serve them there yet. A row with no limit is unexplained. The flag decides what a client offers, and the client words each cause itself.
 
 ### Opt-in launch fields [#opt-in-launch-fields]
 

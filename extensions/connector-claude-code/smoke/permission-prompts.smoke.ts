@@ -670,9 +670,9 @@ try {
         `const { claudeConnector } = await import(${JSON.stringify(pathToFileURL(join(here, "..", "src", "extension.ts")).href)}); process.stdout.write(JSON.stringify(claudeConnector.prompts ?? null));`],
       { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
     check("the Claude connector declares prompts off Windows", declared([]) === "true");
-    const windows = JSON.parse(declared([AS_WINDOWS])) as unknown;
-    check("H3, Windows: the Claude connector declares a reason instead of prompts, so the Manager fact is false and the row says why",
-      typeof windows === "object" && windows !== null && typeof (windows as { reason?: unknown }).reason === "string" && (windows as { reason: string }).reason.trim() !== "", windows);
+    const windows = declared([AS_WINDOWS]);
+    check("H3, Windows: the Claude connector declares the cotal limit instead of prompts, so the Manager fact is false with that cause",
+      windows === JSON.stringify({ cause: "cotal" }), windows);
   }
 } finally {
   await new Promise<void>((resolve) => server.close(() => resolve()));

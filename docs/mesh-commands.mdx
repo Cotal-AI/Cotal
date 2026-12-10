@@ -213,7 +213,7 @@ Registered declaration:
   "targeted": false,
   "capability": "manager.read",
   "inputDigest": "sha256:1db0472aaee8e6b9d8d3d430ee021a1b6efc559ab7c0b99186898c972c53dd2d",
-  "outputDigest": "sha256:7e71ebd3e4ae2259daa70c74c7c9911e9f3c87db1e4527d7ecf7be878dc16c33"
+  "outputDigest": "sha256:bdf39b6905ceba897c1a5b6b915836cdf8ca955d473f66c67f2e02a05d519f5a"
 }
 ```
 
@@ -350,10 +350,6 @@ Output schema:
           "prompts": {
             "type": "boolean"
           },
-          "promptsReason": {
-            "type": "string",
-            "minLength": 1
-          },
           "askPermissions": {
             "type": "boolean"
           },
@@ -362,27 +358,157 @@ Output schema:
           },
           "reason": {
             "type": "string"
-          }
-        },
-        "if": {
-          "properties": {
-            "prompts": {
-              "const": false
+          },
+          "limits": {
+            "type": "object",
+            "additionalProperties": false,
+            "minProperties": 1,
+            "properties": {
+              "prompts": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "cause"
+                ],
+                "properties": {
+                  "cause": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "pattern": "^(?:harness|cotal)$|^[a-z0-9-]+\\.[a-z0-9.-]*[a-z0-9-]$",
+                    "not": {
+                      "pattern": "^.*\\.\\."
+                    }
+                  }
+                }
+              },
+              "askPermissions": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "cause"
+                ],
+                "properties": {
+                  "cause": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "pattern": "^(?:harness|cotal)$|^[a-z0-9-]+\\.[a-z0-9.-]*[a-z0-9-]$",
+                    "not": {
+                      "pattern": "^.*\\.\\."
+                    }
+                  }
+                }
+              },
+              "reasoningEvents": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "cause"
+                ],
+                "properties": {
+                  "cause": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "pattern": "^(?:harness|cotal)$|^[a-z0-9-]+\\.[a-z0-9.-]*[a-z0-9-]$",
+                    "not": {
+                      "pattern": "^.*\\.\\."
+                    }
+                  }
+                }
+              },
+              "eventPlane": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "cause"
+                ],
+                "properties": {
+                  "cause": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "pattern": "^(?:harness|cotal)$|^[a-z0-9-]+\\.[a-z0-9.-]*[a-z0-9-]$",
+                    "not": {
+                      "pattern": "^.*\\.\\."
+                    }
+                  }
+                }
+              }
             }
           }
         },
-        "then": {
-          "required": [
-            "promptsReason"
-          ]
-        },
-        "else": {
-          "not": {
-            "required": [
-              "promptsReason"
-            ]
+        "allOf": [
+          {
+            "not": {
+              "required": [
+                "limits"
+              ],
+              "properties": {
+                "prompts": {
+                  "const": true
+                },
+                "limits": {
+                  "required": [
+                    "prompts"
+                  ]
+                }
+              }
+            }
+          },
+          {
+            "not": {
+              "required": [
+                "limits"
+              ],
+              "properties": {
+                "askPermissions": {
+                  "const": true
+                },
+                "limits": {
+                  "required": [
+                    "askPermissions"
+                  ]
+                }
+              }
+            }
+          },
+          {
+            "not": {
+              "required": [
+                "limits"
+              ],
+              "properties": {
+                "reasoningEvents": {
+                  "const": true
+                },
+                "limits": {
+                  "required": [
+                    "reasoningEvents"
+                  ]
+                }
+              }
+            }
+          },
+          {
+            "not": {
+              "required": [
+                "limits"
+              ],
+              "properties": {
+                "eventPlane": {
+                  "const": true
+                },
+                "limits": {
+                  "required": [
+                    "eventPlane"
+                  ]
+                }
+              }
+            }
           }
-        }
+        ]
       }
     },
     "stopImpact": {

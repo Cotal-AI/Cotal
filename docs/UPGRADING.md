@@ -2,9 +2,10 @@
 
 ## Why a connector serves no prompts
 
-The Manager cluster advances to revision 65. Every `status.connectors` row whose `prompts` is false
-now carries `promptsReason`, and the closed status schema of revision 64 rejects the field, so update
-Managers and their callers together.
+The Manager cluster advances to revision 65. A `status.connectors` row may now carry `limits`, the
+cause of a capability its flags report false, such as `limits.prompts.cause` `harness` for Jcode. The
+closed status schema of revision 64 refuses the field, so update Managers and their callers
+together.
 
 ## Display labels for channels
 

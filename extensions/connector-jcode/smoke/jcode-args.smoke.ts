@@ -3,7 +3,7 @@ import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { LAUNCH_MATERIAL_ENV, readLaunchMaterial, registry } from "@cotal-ai/core";
+import { connectorPrompts, LAUNCH_MATERIAL_ENV, readLaunchMaterial, registry } from "@cotal-ai/core";
 import { configFromEnv, controlFromEnv, cotalToolSpecs, DeltaMergedSource, EventWal } from "@cotal-ai/connector-core";
 import { z } from "zod";
 import { jcodeConnector, listJcodeModels, JCODE_READINESS_TIMEOUT_MS } from "../src/index.js";
@@ -61,6 +61,8 @@ try {
     { command: base.command, args: base.args },
   );
   check("requires the jcode binary", jcodeConnector.requires?.join(",") === "jcode");
+  check("declares the harness limit in place of prompts, which the Manager reads as prompts false with that cause",
+    JSON.stringify(jcodeConnector.prompts) === JSON.stringify({ cause: "harness" }) && JSON.stringify(connectorPrompts(jcodeConnector)) === JSON.stringify({ prompts: false, limit: { cause: "harness" } }), jcodeConnector.prompts);
   check("declares a bounded three-minute bootstrap window", jcodeConnector.readinessTimeoutMs === JCODE_READINESS_TIMEOUT_MS && JCODE_READINESS_TIMEOUT_MS === 180_000, jcodeConnector.readinessTimeoutMs);
   const here = dirname(fileURLToPath(import.meta.url));
   const extensionSrc = readFileSync(join(here, "../src/extension.ts"), "utf8");
