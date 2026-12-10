@@ -56,6 +56,8 @@ After bare npm replacement, read commands use the validated previous retained co
 
 When startup reconciliation loads an extension that also supplies the requested command, Cotal uses that command's argument definitions on the same invocation.
 
+An extension command that only reads, such as `cotal acp`, skips that startup reconciliation. When its extension is older than the CLI, the command runs the same reconciliation once before it loads the extension, and refuses only if the extension is still older afterwards. An extension newer than the CLI is never reconciled or downgraded by this, and the command refuses.
+
 If npm cannot fetch a newer version of an optional first-party extension, commands that do not need it can continue. The warning names the pending extension and tells you to run `cotal update` when the registry is reachable. Cotal does not load the stale extension. The next command that reconciles extensions retries without waiting for the one-minute delay used for missing packages already recorded at the current release.
 If the registry is unreachable and Cotal cannot reconcile required connectors, restore registry access and follow the retry command in the refusal.
 

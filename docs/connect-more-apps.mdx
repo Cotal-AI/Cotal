@@ -117,7 +117,7 @@ Set the arguments to `acp`, `--space`, and your space name. For example, use `ac
 
 On a signed-in space, use **Sign in to Cotal** in the client if offered. You can also run `cotal acp --auth --space main` in a terminal, with your space name in place of `main`. Your sign-in lets you open your own agents. Starting one requires permission to launch agents.
 
-After `npm i -g cotal-ai` upgrades Cotal, the ACP extension stays at the older version until `cotal update --self` brings it to Cotal's version. Until then the client shows an agent that offers only **Sign in to Cotal**, and each new thread fails with the reason. That sign-in runs `cotal update --self` in a terminal, then signs in.
+After `npm i -g cotal-ai` or an app update replaces Cotal, the first `cotal acp` brings the ACP extension to Cotal's version before it starts. If that cannot finish, as with no network, the client shows an agent that offers only **Sign in to Cotal**, and each new thread fails with the reason, which says what was tried and to run the command again once the cause is fixed. The next start tries again.
 
 See [ACP clients](acp-clients.mdx) for `npx` startup, how threads map to agents, slash commands and limits.
 
