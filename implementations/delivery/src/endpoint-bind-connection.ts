@@ -107,7 +107,7 @@ export function watchServeConnection(
 
 /** The credential the binder holds, as `serveState` reports it beside the connection. */
 export interface HeldCredential {
-  fingerprint: string;
+  credentialFingerprint: string;
   epoch: number;
   adoptionOpId: string;
 }
@@ -126,7 +126,7 @@ export function serveStateReply<S extends { credentialFingerprint: string; epoch
   unbound: string,
 ): ServeStateReply<S> {
   if (!held) return { bound: false, cause: unbound };
-  const credential = { fingerprint: held.state.credentialFingerprint, epoch: held.state.epoch, adoptionOpId: held.state.adoptionOpId };
+  const credential = { credentialFingerprint: held.state.credentialFingerprint, epoch: held.state.epoch, adoptionOpId: held.state.adoptionOpId };
   const c = held.connection;
   if (c.connection === "serving") return { bound: true, state: held.state, connection: "serving", credential };
   if (c.connection === "closed") return { bound: false, cause: `${endpoint}: the serve connection is closed`, connection: "closed", credential };
