@@ -33,11 +33,12 @@ async function terminalLosesToControl(broker: HostedAuthFixture, account: Hosted
     assert.deepEqual(await f.read(), after, "read from the broker: the marker and the other append only; the terminal did not land");
     assert.equal(after.head.registrations[original.key]?.terminal, undefined);
     f.restoreHistory();
-    assert.equal(await recoverChannelTagEntries(f.authority.store, f.abandoned[0]!), "reconciled");
+    // Changed: recovery no longer initiates a new cleanup append (no supported acceptance-bound proof in this revision); the earlier healthy dispatch remains historical evidence for the pre-dispatch guard.
+    assert.equal(await recoverChannelTagEntries(f.authority.store, f.abandoned[0]!), "owed");
     const kinds = (await retained(f, before.position + 1)).map(message => message.header?.get(eventHeader)?.split(":", 1)[0]);
-    assert.deepEqual(kinds, ["prepare", "control", "recovery", "terminal", "cleanup"]);
+    assert.deepEqual(kinds, ["prepare", "control", "recovery", "terminal"]);
     const terminal = { kind: "stop", phase: "before-target", reason: "A", at: before.head.now, predecessor: before.position + 3, revision };
-    assert.deepEqual(await f.read(), { position: before.position + 5, head: { ...after.head, fence: after.head.fence + 1,
+    assert.deepEqual(await f.read(), { position: before.position + 4, head: { ...after.head, fence: after.head.fence + 1,
       registrations: { [original.key]: { ...before.head.registrations[original.key], terminal } } } });
   } finally { await f.close(); }
 }
@@ -64,9 +65,10 @@ async function terminalNeverSeen(broker: HostedAuthFixture, account: HostedAuthA
     assert.deepEqual(await f.read(), prepared);
     // STAND-IN: the drain certificate attests that the unseen terminal cannot arrive.
     f.placementAuthority.witness.certifyDrained(prepared.position + 1, f.placementAuthority.read()!.epoch);
-    assert.equal(await recoverChannelTagEntries(f.authority.store, f.abandoned[0]!), "reconciled");
+    // Changed: recovery no longer initiates a new cleanup append (no supported acceptance-bound proof in this revision); the earlier healthy dispatch remains historical evidence for the pre-dispatch guard.
+    assert.equal(await recoverChannelTagEntries(f.authority.store, f.abandoned[0]!), "owed");
     const kinds = (await retained(f, prepared.position)).map(message => message.header?.get(eventHeader)?.split(":", 1)[0]);
-    assert.deepEqual(kinds, ["prepare", "recovery", "terminal", "cleanup"]);
+    assert.deepEqual(kinds, ["prepare", "recovery", "terminal"]);
   } finally { await f.close(); }
 }
 

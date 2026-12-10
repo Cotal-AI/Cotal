@@ -20,7 +20,7 @@ const entries = async (f: Fixture, from: number) => (await retained(f, from)).ma
   return { kind, ref };
 });
 const kinds = async (f: Fixture, from: number) => (await entries(f, from)).map(({ kind }) => kind);
-const closedLog = ["recovery", "terminal", "cleanup"];
+const closedLog = ["recovery", "terminal", "cleanup"], abortedLog = ["recovery", "terminal"];
 const silentUnresolved = { kind: "unresolved", application: { kind: "silent" } } as const;
 
 // Stand-in: the fixture's installed-control Map answers who holds each control of the attempt.
@@ -132,9 +132,11 @@ async function unavailable(broker: HostedAuthFixture, account: HostedAuthAccount
     assert.deepEqual(await f.read(), stored);
     assert.equal(refused.answer, "owed");
     const readable = await recoverOnce(duty, closedLog);
-    assert.deepEqual(readable.retired, controls.map(label), "once the store is readable the same ticket settles");
-    assert.deepEqual(readable.logged, closedLog);
-    assert.equal(readable.answer, "reconciled");
+    // Changed: recovery no longer initiates a new cleanup append (no supported acceptance-bound proof in this revision); the earlier healthy dispatch remains historical evidence for the pre-dispatch guard.
+    assert.deepEqual(readable.retired, [], "once the store is readable the same ticket still retires nothing");
+    assert.deepEqual(readable.logged, abortedLog);
+    assert.deepEqual(readable.owners, controls.map(() => operation), "stand-in: every control is still held for this operation");
+    assert.equal(readable.answer, "owed");
   } finally { await f.close(); }
 }
 
@@ -143,7 +145,8 @@ async function assertRefused(duty: Duty, operation: unknown, seen: Awaited<Retur
   const index = duty.controls.findIndex(control => label(control) === "hold:mediated");
   assert.equal(index, 2);
   const observed = { retiredTheHold: seen.retired.includes("hold:mediated"), holder: seen.owners[index], logged: seen.logged, answer: seen.answer };
-  const required = { retiredTheHold: false, holder: operation, logged: closedLog, answer: "owed" };
+  // Changed: recovery no longer initiates a new cleanup append (no supported acceptance-bound proof in this revision); the earlier healthy dispatch remains historical evidence for the pre-dispatch guard.
+  const required = { retiredTheHold: false, holder: operation, logged: abortedLog, answer: "owed" };
   assert.deepEqual(observed, required, `retire entries: ${JSON.stringify(seen.retired)}; answer: ${seen.answer}`);
 }
 
@@ -179,7 +182,8 @@ async function unknownOwner(broker: HostedAuthFixture, account: HostedAuthAccoun
     const seen = await recoverOnce(duty, closedLog);
     assert.equal(seen.retired.includes("hold:mediated"), false, `retire entries: ${JSON.stringify(seen.retired)}`);
     assert.equal(seen.owners[2], null, "stand-in: the hold with the unknown owner is untouched");
-    assert.deepEqual(seen.logged, closedLog, "read from the broker: the log's own debt is settled");
+    // Changed: recovery no longer initiates a new cleanup append (no supported acceptance-bound proof in this revision); the earlier healthy dispatch remains historical evidence for the pre-dispatch guard.
+    assert.deepEqual(seen.logged, abortedLog, "read from the broker: the abort terminal landed and no cleanup record follows it");
     assert.equal(seen.answer, "owed");
   } finally { await duty.f.close(); }
 }

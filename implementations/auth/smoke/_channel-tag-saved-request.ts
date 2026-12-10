@@ -312,10 +312,11 @@ async function quietSave(broker: HostedAuthFixture, account: HostedAuthAccount) 
       // STAND-IN: only the intact-prefix drain certificate makes this attempt eligible for fenced A.
       f.placementAuthority.witness.certifyDrained(prepared.position + 1, f.placementAuthority.read()!.epoch);
       const reopened = await policyModule.openChannelTagPolicyStore(options);
-      assert.equal(await recoverChannelTagEntries(reopened, f.abandoned[0]!), "reconciled");
+      // Changed: recovery no longer initiates a new cleanup append (no supported acceptance-bound proof in this revision); the earlier healthy dispatch remains historical evidence for the pre-dispatch guard.
+      assert.equal(await recoverChannelTagEntries(reopened, f.abandoned[0]!), "owed");
       const terminal = { kind: "stop", reason: "A", phase: "before-target", revision: "7",
         at: before.head.now, predecessor: prepared.position + 1 };
-      assert.deepEqual(await f.read(), { position: prepared.position + 3, head: { ...before.head, fence: before.head.fence + 1,
+      assert.deepEqual(await f.read(), { position: prepared.position + 2, head: { ...before.head, fence: before.head.fence + 1,
         registrations: { [original.key]: { ...before.head.registrations[original.key], terminal } },
       } });
     } finally { await replacement.nc.close(); }

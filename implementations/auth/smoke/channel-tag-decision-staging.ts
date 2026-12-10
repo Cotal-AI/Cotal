@@ -580,7 +580,7 @@ async function recovery(broker: HostedAuthFixture, account: HostedAuthAccount) {
       const outside = variant === "outside-terminal";
       const terminal = { kind: "stop", revision: "7", at: before.head.now, predecessor: before.position + Number(!outside),
         ...(variant === "owner" ? { phase: "before-target", reason: "A" } : { phase: "projected", ceiling: "cap-2", reason: "K" }) };
-      const decided = { position: before.position + (variant === "owner" ? 3 : outside ? 1 : 2), head: { ...before.head, fence: before.head.fence + 1,
+      const decided = { position: before.position + (outside ? 1 : 2), head: { ...before.head, fence: before.head.fence + 1,
         ...(variant === "earlier-terminal" ? { lastTime: before.head.now } : {}), registrations: {
           [original.key]: { ...before.head.registrations[original.key], terminal },
         } } };
@@ -604,12 +604,13 @@ async function recovery(broker: HostedAuthFixture, account: HostedAuthAccount) {
       f.restoreHistory();
       const recover = decisionModule?.recoverStagedChannelTagWrite;
       assert(recover, "abandoned staged controls need C7 recovery");
-      assert.equal(await recover(basis!, f.abandoned[0]!), variant === "ack" ? "owed" : "reconciled");
+      // Changed: recovery no longer initiates a new cleanup append (no supported acceptance-bound proof in this revision); the earlier healthy dispatch remains historical evidence for the pre-dispatch guard.
+      assert.equal(await recover(basis!, f.abandoned[0]!), "owed");
       assert.deepEqual(await f.read(), decided);
       assert.deepEqual(await f.call(alice, "observe", "recovered", undefined, "7"), reply("recovered", variant === "ack" ? "K" : "A"));
-      assert.deepEqual(trace, [...selected, ["intents"], ...controls.map((intent) => ["inspect", intent]),
-        ...(variant === "ack" ? controls.slice(0, 2) : controls).map((intent) => ["retire", intent, operation])]);
-      await assertNoEdit(f, before, variant === "owner" ? 3 : 2);
+      assert.deepEqual(trace, variant === "owner" ? selected : [...selected, ["intents"], ...controls.map((intent) => ["inspect", intent]),
+        ...controls.slice(0, 2).map((intent) => ["retire", intent, operation])]);
+      await assertNoEdit(f, before, 2);
     } finally { await f.close(); }
   }
   assert.equal(failures.length, 0, `variants that failed:\n${failures.join("\n")}`);

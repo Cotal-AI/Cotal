@@ -113,16 +113,18 @@ async function boundedAbort(broker: HostedAuthFixture, account: HostedAuthAccoun
     f.loseOwner();
     assert.deepEqual(await decide(f, original, await pin(f)), { kind: "unresolved", application: reply(original.transportId, "U") });
     assert.deepEqual(await f.read(), before);
-    assert.equal(await recoverChannelTagEntries(f.authority.store, f.abandoned[0]!), "reconciled");
+    // Changed: recovery no longer initiates a new cleanup append (no supported acceptance-bound proof in this revision); the earlier healthy dispatch remains historical evidence for the pre-dispatch guard.
+    assert.equal(await recoverChannelTagEntries(f.authority.store, f.abandoned[0]!), "owed");
     const [fence, terminal, cleanup] = await retained(f, before.position + 1);
     assert.deepEqual([fence, terminal, cleanup].map(message => message?.header?.get(eventHeader)?.split(":", 1)[0]),
-      ["recovery", "terminal", "cleanup"]);
-    const after = { position: before.position + 3, head: { ...before.head, fence: before.head.fence + 1, registrations: {
+      ["recovery", "terminal", undefined]);
+    const after = { position: before.position + 2, head: { ...before.head, fence: before.head.fence + 1, registrations: {
       [original.key]: { ...before.head.registrations[original.key], terminal: { kind: "stop", phase: "before-target", reason: "A",
         at: before.head.now, predecessor: before.position + 1, revision } },
     } } };
     assert.deepEqual(await f.read(), after);
-    assert.equal(await recoverChannelTagEntries(f.authority.store, f.abandoned[0]!), "reconciled");
+    // Changed: recovery no longer initiates a new cleanup append (no supported acceptance-bound proof in this revision); the earlier healthy dispatch remains historical evidence for the pre-dispatch guard.
+    assert.equal(await recoverChannelTagEntries(f.authority.store, f.abandoned[0]!), "owed");
     assert.deepEqual(await f.read(), after);
   } finally { await f.close(); }
   const expired = await fixture(broker, account);
@@ -172,8 +174,9 @@ async function afterMarkerAuthority(broker: HostedAuthFixture, account: HostedAu
         // STAND-IN: the independent proof attests no publish escaped this sealed acceptance cut.
         const { epoch } = f.placementAuthority.read()!;
         f.placementAuthority.witness.certifyDrained(prepared.position + 1, epoch);
-        assert.equal(await recoverChannelTagEntries(f.authority.store, f.abandoned[0]!), "reconciled");
-        const final = { position: prepared.position + 3, head: { ...before.head, fence: before.head.fence + 1, registrations: {
+        // Changed: recovery no longer initiates a new cleanup append (no supported acceptance-bound proof in this revision); the earlier healthy dispatch remains historical evidence for the pre-dispatch guard.
+        assert.equal(await recoverChannelTagEntries(f.authority.store, f.abandoned[0]!), "owed");
+        const final = { position: prepared.position + 2, head: { ...before.head, fence: before.head.fence + 1, registrations: {
           [original.key]: { ...before.head.registrations[original.key], terminal: { kind: "stop", phase: "before-target", reason: "A",
             at: before.head.now, predecessor: prepared.position + 1, revision } },
         } } };
@@ -226,7 +229,8 @@ async function copiedHandoff(broker: HostedAuthFixture, account: HostedAuthAccou
     const basis = await pin(abandoned);
     abandoned.loseOwner();
     assert.deepEqual(await decide(abandoned, original, basis), { kind: "unresolved", application: reply(original.transportId, "U") });
-    assert.equal(await recoverChannelTagEntries(abandoned.authority.store, abandoned.abandoned[0]!), "reconciled");
+    // Changed: recovery no longer initiates a new cleanup append (no supported acceptance-bound proof in this revision); the earlier healthy dispatch remains historical evidence for the pre-dispatch guard.
+    assert.equal(await recoverChannelTagEntries(abandoned.authority.store, abandoned.abandoned[0]!), "owed");
     const settled = await abandoned.read();
     assert.deepEqual(await continueOriginalChannelTagEntry(abandoned.authority, { ...original }), { kind: "silent" });
     original.transportId = "substituted-transport";
@@ -363,29 +367,26 @@ async function recoveryAck(broker: HostedAuthFixture, account: HostedAuthAccount
       f.loseOwner();
       assert.deepEqual(await decide(f, original, await pin(f)), { kind: "unresolved", application: reply(original.transportId, "U") });
       const nc = f.writer.nc, request = nc.request;
-      let lost = 0;
+      let cleanupSends = 0;
       nc.request = async function(subject, data, options) {
-        const ack = await request.call(this, subject, data, options);
-        if (subject === f.subject && options?.headers?.get(eventHeader)?.startsWith("cleanup:")) {
-          assert.equal(ack.json<{ seq: number }>().seq, before.position + 3);
-          lost++;
-          throw new Error("fixture withheld the actual cleanup acknowledgement");
-        }
-        return ack;
+        if (subject === f.subject && options?.headers?.get(eventHeader)?.startsWith("cleanup:")) cleanupSends++;
+        return request.call(this, subject, data, options);
       };
-      try { assert.equal(await recoverChannelTagEntries(f.authority.store, f.abandoned[0]!), "reconciled"); }
+      // Changed: recovery no longer initiates a new cleanup append (no supported acceptance-bound proof in this revision); the earlier healthy dispatch remains historical evidence for the pre-dispatch guard.
+      try { assert.equal(await recoverChannelTagEntries(f.authority.store, f.abandoned[0]!), "owed"); }
       finally { nc.request = request; }
-      assert.equal(lost, 1);
+      assert.equal(cleanupSends, 0);
       const after = await f.read();
-      assert.deepEqual(after, { position: before.position + 3, head: { ...before.head, fence: before.head.fence + 1,
+      assert.deepEqual(after, { position: before.position + 2, head: { ...before.head, fence: before.head.fence + 1,
         registrations: { [original.key]: { ...before.head.registrations[original.key], terminal: {
           kind: "stop", phase: "before-target", reason: "A", at: before.head.now, predecessor: before.position + 1, revision,
         } } },
       } });
       const [fence, terminal, cleanup] = await retained(f, before.position + 1);
       assert.deepEqual([fence, terminal, cleanup].map(message => message?.header?.get(eventHeader)?.split(":", 1)[0]),
-        ["recovery", "terminal", "cleanup"]);
-      assert.equal(await recoverChannelTagEntries(f.authority.store, f.abandoned[0]!), "reconciled");
+        ["recovery", "terminal", undefined]);
+      assert.equal(await recoverChannelTagEntries(f.authority.store, f.abandoned[0]!), "owed");
+      assert.equal(cleanupSends, 0);
       assert.deepEqual(await f.read(), after);
     } finally { await f.close(); }
   }
@@ -518,7 +519,7 @@ async function main() {
       ["J09 native contenders compete for one retained-count or retained-byte reservation", async () => {
         for (const bytes of [false, true]) for (const sameKey of [false, true]) await collisionAndReserve(broker, account, sameKey, bytes);
       }],
-      ["J10 full admission still owes bounded recovery, including lost cleanup acknowledgment", () => recoveryAck(broker, account)],
+      ["J10 full admission still owes bounded recovery, which sends no cleanup and stays owed", () => recoveryAck(broker, account)],
       ["J14 missing proof, stale epoch and, through the STAND-IN witness, a restored possible suffix fail closed", async () => {
         await missingProof(broker, account);
         await restoredCheckpoint();

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import type { DecisionCut } from "../src/channel-tag-gates.js";
+import { appendRequestLog, openRequestLog, readRequestLog } from "../src/channel-tag-log-broker.js";
 import { logDigest } from "../src/channel-tag-log-records.js";
 import { verifiedTagTerminal } from "../src/channel-tag-terminal.js";
 import { decide, decisionModule, pin, reply, type Fixture } from "./_channel-tag-decision-fixture.js";
@@ -148,6 +149,17 @@ async function proofNow(s: Staged) {
 const loseProof = (s: Staged) => () => { s.f.placementAuthority.witness.refuseReads = true; s.f.withholdHistory(); };
 const restoreProof = (s: Staged) => { s.f.placementAuthority.witness.refuseReads = false; s.f.restoreHistory(); };
 
+// The exact cleanup record of the attempt, appended by the fixture through the shipped append function with the arguments recovery used to pass
+// (kind cleanup, this epoch, the attempt as reference, the registration row, the history whose last point is the abort terminal), proof present.
+// STAND-IN: the cleanup is appended by the fixture through the shipped append function, standing for one an earlier revision's recovery dispatched.
+export async function landCleanupByFixture(f: Fixture, attempt: string) {
+  const bound = await openRequestLog({ ...f.openOptions, ...f.inspector });
+  const history = await readRequestLog(bound), head = history.snapshot!.head;
+  const row = Object.values(head.registrations).find(candidate => candidate.attempt === attempt);
+  assert(row?.terminal, "read from the broker: the attempt has its abort terminal before the cleanup");
+  assert.equal(await appendRequestLog(bound, history, head, { kind: "cleanup", epoch: bound.epoch, ref: attempt }, undefined, row), "landed");
+}
+
 // The abort terminal lands, its acknowledgement is lost and every proof is gone: the two later calls each make no publish attempt of any kind
 // (counted at the writer's request) and leave no new stored record and no retire entry. The losing call is the setup; its attempts are only reported.
 async function lostWithoutProof(broker: HostedAuthFixture, account: HostedAuthAccount) {
@@ -164,7 +176,7 @@ async function lostWithoutProof(broker: HostedAuthFixture, account: HostedAuthAc
 }
 
 // The same loss, then the proof returns: the landed terminal is verified as the reserved pair of the recovery marker (read from the broker)
-// and the settling call makes one cleanup attempt and no marker, terminal or Save attempt; the call after it attempts nothing.
+// and neither later call makes any publish attempt: recovery initiates no cleanup, so the debt stays owed and every control stays held.
 async function lostWithProof(broker: HostedAuthFixture, account: HostedAuthAccount) {
   const s = await staged(broker, account);
   try {
@@ -172,11 +184,12 @@ async function lostWithProof(broker: HostedAuthFixture, account: HostedAuthAccou
     restoreProof(s);
     const proof = { ...await proofNow(s), pair: await reservedPair(s.f, s.base + 1, s.key, s.attempt, { marker: "recovery", terminal: "terminal" }) };
     const first = await recoverCounted(s), second = await recoverCounted(s);
-    const closed = required(s, ["recovery", "terminal", "cleanup"], "reconciled", [], 0);
+    const owed = required(s, ["recovery", "terminal"], "owed", [], s.controls.length);
     const observed = { loss, proof, first, second };
-    assert.deepEqual(observed, { loss: { lost: 1, ...required(s, ["recovery", "terminal"], "owed", [], s.controls.length), attempts: loss.attempts },
+    // Changed: recovery no longer initiates a new cleanup append (no supported acceptance-bound proof in this revision); the earlier healthy dispatch remains historical evidence for the pre-dispatch guard.
+    assert.deepEqual(observed, { loss: { lost: 1, ...owed, attempts: loss.attempts },
       proof: { attested: true, attempt: true, terminal: "stop:A", pair: { adjacent: true, idMatches: true, digestMatches: true, predecessorIsMarker: true } },
-      first: { ...closed, retired: s.controls.map(label), attempts: { cleanup: 1 } }, second: { ...closed, attempts: {} } }, say(observed));
+      first: { ...owed, attempts: {} }, second: { ...owed, attempts: {} } }, say(observed));
   } finally { await s.f.close(); }
 }
 
@@ -195,8 +208,8 @@ async function markerOnly(broker: HostedAuthFixture, account: HostedAuthAccount)
   } finally { await s.f.close(); }
 }
 
-// The attestation is withheld by the fixture's own hook that fires inside the one recovery call, after the abort terminal landed and before
-// the cleanup record is appended. Then it is restored and recovery is called again.
+// The fixture's hook would withhold the attestation at the acceptance of a cleanup record, after the abort terminal landed. Recovery reaches no such
+// acceptance, so the hook never fires; after the attestation is withheld and restored around the calls, recovery is called again and stays owed.
 async function lostBeforeCleanup(broker: HostedAuthFixture, account: HostedAuthAccount) {
   const s = await staged(broker, account);
   try {
@@ -209,11 +222,10 @@ async function lostBeforeCleanup(broker: HostedAuthFixture, account: HostedAuthA
     const first = await recoverOnce(s).finally(() => { s.f.placementAuthority.beforeAccept = undefined; });
     s.f.restoreHistory();
     const second = await recoverOnce(s), third = await recoverOnce(s);
-    const closed = required(s, ["recovery", "terminal", "cleanup"], "reconciled", [], 0);
+    const owed = required(s, ["recovery", "terminal"], "owed", [], s.controls.length);
     const observed = { atCleanup, first, second, third };
-    assert.deepEqual(observed, { atCleanup: ["recovery", "terminal"],
-      first: required(s, ["recovery", "terminal"], "owed", [], s.controls.length),
-      second: { ...closed, retired: s.controls.map(label) }, third: closed }, say(observed));
+    // Changed: recovery no longer initiates a new cleanup append (no supported acceptance-bound proof in this revision); the earlier healthy dispatch remains historical evidence for the pre-dispatch guard.
+    assert.deepEqual(observed, { atCleanup: undefined, first: owed, second: owed, third: owed }, say(observed));
   } finally { await s.f.close(); }
 }
 
@@ -229,60 +241,43 @@ async function cleanupRecord(s: Staged) {
     predecessorIsTerminal: !!cleanup && !!terminal && cleanup.header?.get("Nats-Expected-Last-Msg-Id") === terminal.header?.get("Nats-Msg-Id") };
 }
 
-// One recovery call in which the cleanup record reaches the broker and its acknowledgement is withheld, as `recoverLosing` does for the other kinds.
-// STAND-IN: the withheld acknowledgement is the cell's wrapper around the writer's request.
-async function recoverLosingCleanup(s: Staged) {
-  const nc = s.f.writer.nc, request = nc.request;
-  let lost = 0;
-  nc.request = async function(subject, data, options) {
-    const ack = await request.call(this, subject, data, options);
-    if (subject === s.f.subject && options?.headers?.get(eventHeader)?.startsWith("cleanup:")) {
-      lost++;
-      throw new Error("fixture withheld the actual cleanup acknowledgement");
-    }
-    return ack;
-  };
-  try {
-    const round = await recoverCounted(s);
-    return { lost, ...round };
-  } finally { nc.request = request; }
-}
-
-// The cleanup record lands and its acknowledgement is lost, with the proof present throughout. Setup A: the retry reconciles from the stored record and
-// sends nothing. Setup B: the same, but the witness refuses its reads before the retry, so continuity is not proved and the retry stays owed.
-// STAND-IN: the withheld acknowledgement, the attempt counter and the witness's refusal switch.
-async function lostCleanupAck(broker: HostedAuthFixture, account: HostedAuthAccount) {
+// POSITIVE CONTROL. Recovery lands the abort terminal and owes the cleanup; the fixture then appends the exact cleanup record through the shipped append
+// function. Setup A: the next recovery reconciles from the stored record, makes no publish attempt of any kind, and leaves exactly one cleanup record;
+// the controls are retired by the duties recovery checks itself, and the call after it does nothing. Setup B: the same stored cleanup, but the witness
+// refuses its reads before the retry, so continuity is not proved and the retry stays owed with nothing retired.
+// STAND-IN: the stored cleanup is the fixture's append, the attempt counter and the witness's refusal switch.
+async function storedCleanup(broker: HostedAuthFixture, account: HostedAuthAccount) {
   const closed = ["recovery", "terminal", "cleanup"], exact = { count: 1, afterTerminal: true, predecessorIsTerminal: true };
   const a = await staged(broker, account);
   try {
-    const loss = await recoverLosingCleanup(a);
+    const first = await recoverCounted(a);
+    assert.deepEqual(await cleanupRecord(a), { count: 0, afterTerminal: false, predecessorIsTerminal: false }, say(first));
+    await landCleanupByFixture(a.f, a.attempt);
     const cleanup = await cleanupRecord(a);
-    const retry = await recoverCounted(a), after = await cleanupRecord(a);
-    const observed = { loss, cleanup, retry, after };
-    console.log(`OBSERVED L5: ${JSON.stringify({ lossAnswer: loss.answer, lossRetired: loss.retired, lossHeld: loss.held, retryAnswer: retry.answer, retryRetired: retry.retired, retryHeld: retry.held })}`);
-    assert.equal(loss.lost, 1, say(observed));
+    const retry = await recoverCounted(a), again = await recoverCounted(a), after = await cleanupRecord(a);
+    const observed = { first, cleanup, retry, again, after };
+    console.log(`OBSERVED L5: ${JSON.stringify({ firstAnswer: first.answer, firstRetired: first.retired, retryAnswer: retry.answer, retryAttempts: retry.attempts, retryRetired: retry.retired, retryHeld: retry.held })}`);
     assert.deepEqual(cleanup, exact, say(observed));
+    assert.deepEqual({ answer: first.answer, retired: first.retired, held: first.held, attempts: first.attempts.cleanup ?? 0 }, { answer: "owed", retired: [], held: a.controls.length, attempts: 0 }, say(observed));
     assert.deepEqual(retry.attempts, {}, say(observed));
-    assert.equal(retry.answer, "reconciled", say(observed));
-    assert.deepEqual([retry.logged, retry.stored], [loss.logged, loss.stored], say(observed));
-    assert.deepEqual(loss.logged, closed, say(observed));
-    assert.equal((loss.attempts.cleanup ?? 0) + (retry.attempts.cleanup ?? 0), 1, say(observed));
-    assert.equal((loss.attempts.save ?? 0) + (retry.attempts.save ?? 0), 0, say(observed));
+    const { attempts: retryAttempts, ...retryRound } = retry, { attempts: againAttempts, ...againRound } = again;
+    assert.deepEqual(retryRound, required(a, closed, "reconciled", a.controls.map(label), 0), say(observed));
+    assert.deepEqual([againRound, againAttempts], [required(a, closed, "reconciled", [], 0), {}], say(observed));
     assert.deepEqual(after, exact, say(observed));
-    for (const round of [loss, retry]) if (round.answer === "owed") assert.deepEqual(round.retired, [], say(observed));
   } finally { await a.f.close(); }
   const b = await staged(broker, account);
   try {
-    const loss = await recoverLosingCleanup(b);
+    await recoverCounted(b);
+    await landCleanupByFixture(b.f, b.attempt);
     b.f.placementAuthority.witness.refuseReads = true;
     let retry;
     try { retry = await recoverCounted(b); } finally { b.f.placementAuthority.witness.refuseReads = false; }
-    const observed = { loss, retry };
-    assert.equal(loss.lost, 1, say(observed));
+    const observed = { retry };
     assert.equal(retry.answer, "owed", say(observed));
     assert.deepEqual(retry.attempts, {}, say(observed));
     assert.deepEqual(retry.retired, [], say(observed));
-    assert.deepEqual([retry.logged, retry.stored], [loss.logged, loss.stored], say(observed));
+    assert.deepEqual(retry.logged, closed, say(observed));
+    assert.equal(retry.held, b.controls.length, say(observed));
     assert.deepEqual(await cleanupRecord(b), exact, say(observed));
   } finally { b.f.placementAuthority.witness.refuseReads = false; await b.f.close(); }
 }
@@ -334,9 +329,9 @@ async function noNewCleanup(broker: HostedAuthFixture, account: HostedAuthAccoun
 
 export const joinedLostAckCells = (broker: HostedAuthFixture, account: HostedAuthAccount) => [
   ["L1 a lost acknowledgement without proof stays owed", () => lostWithoutProof(broker, account)],
-  ["L2 a lost acknowledgement with a verified landed terminal reconciles once", () => lostWithProof(broker, account)],
+  ["L2 a lost acknowledgement with a verified landed terminal is verified and leaves the cleanup owed", () => lostWithProof(broker, account)],
   ["L3 a marker without a terminal and without sufficient proof stays owed", () => markerOnly(broker, account)],
   ["F1 proof lost between the abort terminal and cleanup leaves the cleanup undone", () => lostBeforeCleanup(broker, account)],
-  ["L5 a cleanup whose acknowledgement is lost after it landed is reconciled from the exact stored record and never sent again", () => lostCleanupAck(broker, account)],
+  ["L5 a cleanup already stored (appended by the fixture) is reconciled from the exact stored record and never sent again", () => storedCleanup(broker, account)],
   ["U1 with no supported acceptance-bound proof, recovery initiates no new cleanup append: debt stays owed and slots stay held", () => noNewCleanup(broker, account)],
 ] as const;

@@ -50,8 +50,9 @@ async function recoveryNeedsHistory(broker: HostedAuthFixture, account: HostedAu
     assert.equal(await recoverChannelTagEntries(f.authority.store, f.abandoned[0]!), "owed");
     assert.deepEqual(await f.read(), before, "recovery without proved history appends nothing");
     f.restoreHistory();
-    assert.equal(await recoverChannelTagEntries(f.authority.store, f.abandoned[0]!), "reconciled");
-    assert.equal((await f.read()).position, before.position + 3);
+    // Changed: recovery no longer initiates a new cleanup append (no supported acceptance-bound proof in this revision); the earlier healthy dispatch remains historical evidence for the pre-dispatch guard.
+    assert.equal(await recoverChannelTagEntries(f.authority.store, f.abandoned[0]!), "owed");
+    assert.equal((await f.read()).position, before.position + 2);
   } finally { await f.close(); }
 }
 

@@ -55,7 +55,8 @@ async function inspectResults(broker: HostedAuthFixture, account: HostedAuthAcco
       const ticket = f.abandoned[0]!;
       assert.equal(await binding.inspectSaveAttempt(ticket), "unresolved", "a landed marker with no successor proves nothing");
       assert.deepEqual(await f.read(), prepared);
-      assert.equal(await recoverChannelTagEntries(reopened, ticket), "reconciled");
+      // Changed: recovery no longer initiates a new cleanup append (no supported acceptance-bound proof in this revision); the earlier healthy dispatch remains historical evidence for the pre-dispatch guard.
+      assert.equal(await recoverChannelTagEntries(reopened, ticket), "owed");
       assert.equal(await binding.inspectSaveAttempt(ticket), "excluded", "a recovered abort is a different verified successor");
     } finally { await replacement.nc.close(); }
   } finally { await f.close(); }
@@ -331,11 +332,12 @@ async function lostRecoveryAck(broker: HostedAuthFixture, account: HostedAuthAcc
         assert.deepEqual(middle, { position: before.position + 1, head: fenced });
         assert.deepEqual(await kinds(f, before.position + 1), ["recovery"]);
       } else {
-        assert.deepEqual([first, second], ["reconciled", "reconciled"]);
-        assert.deepEqual(middle, { position: before.position + 3, head: { ...fenced, registrations: { [original.key]: {
+        // Changed: recovery no longer initiates a new cleanup append (no supported acceptance-bound proof in this revision); the earlier healthy dispatch remains historical evidence for the pre-dispatch guard.
+        assert.deepEqual([first, second], ["owed", "owed"]);
+        assert.deepEqual(middle, { position: before.position + 2, head: { ...fenced, registrations: { [original.key]: {
           ...before.head.registrations[original.key], terminal: { kind: "stop", phase: "before-target", reason: "A", at: before.head.now,
             predecessor: before.position + 1, revision } } } } });
-        assert.deepEqual(await kinds(f, before.position + 1), ["recovery", "terminal", "cleanup"]);
+        assert.deepEqual(await kinds(f, before.position + 1), ["recovery", "terminal"]);
       }
       assert.deepEqual(await f.read(), middle, "the second recovery appends nothing");
     } finally { await f.close(); }
@@ -366,9 +368,10 @@ async function sharedBerth(broker: HostedAuthFixture, account: HostedAuthAccount
       assert.deepEqual(await f.read(), before);
     } else {
       assert.deepEqual(await f.read(), before);
-      assert.equal(await recoverChannelTagEntries(f.authority.store, f.abandoned[0]!), "reconciled");
-      assert.deepEqual(await kinds(f, registered.position + 1), ["control", "recovery", "terminal", "cleanup"]);
-      assert.equal((await f.read()).position, before.position + 3);
+      // Changed: recovery no longer initiates a new cleanup append (no supported acceptance-bound proof in this revision); the earlier healthy dispatch remains historical evidence for the pre-dispatch guard.
+      assert.equal(await recoverChannelTagEntries(f.authority.store, f.abandoned[0]!), "owed");
+      assert.deepEqual(await kinds(f, registered.position + 1), ["control", "recovery", "terminal"]);
+      assert.equal((await f.read()).position, before.position + 2);
     }
   } finally { await f.close(); }
 }
@@ -382,7 +385,7 @@ export function joinedRestoreCells(broker: HostedAuthFixture, account: HostedAut
     }],
     ["P2 STAND-IN witness and its call site in the shipped open: a recovery marker whose acknowledgement was lost is a possible suffix after the broker is restored to before it", () => lostRecoveryMarkerRestored()],
     ["P2 STAND-IN witness and its call site in the shipped open: an outside record missing after the broker is restored to before it is a possible suffix", () => outsideSuffixRestored()],
-    ["P4 a lost recovery marker acknowledgement leaves the abort owed; a lost recovery terminal acknowledgement reconciles (current behaviour)", async () => {
+    ["P4 a lost recovery marker acknowledgement leaves the abort owed; a lost recovery terminal acknowledgement leaves the cleanup owed (current behaviour)", async () => {
       await lostRecoveryAck(broker, account, "recovery");
       await lostRecoveryAck(broker, account, "terminal");
     }],

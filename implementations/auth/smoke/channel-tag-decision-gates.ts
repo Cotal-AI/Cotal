@@ -130,8 +130,9 @@ async function targetProjection(broker: HostedAuthFixture, account: HostedAuthAc
     assert.deepEqual(await decide(f, original, await pin(f)), { kind: "unresolved", application: reply(originalId, "U") });
     assert.deepEqual(await f.read(), before);
     assert.deepEqual(f.relinquished, [original.attempt]);
-    assert.equal(await recoverChannelTagEntries(f.authority.store, f.abandoned[0]!), "reconciled");
-    assert.deepEqual(await f.read(), { position: before.position + 3, head: { ...before.head, fence: before.head.fence + 1,
+    // Changed: recovery no longer initiates a new cleanup append (no supported acceptance-bound proof in this revision); the earlier healthy dispatch remains historical evidence for the pre-dispatch guard.
+    assert.equal(await recoverChannelTagEntries(f.authority.store, f.abandoned[0]!), "owed");
+    assert.deepEqual(await f.read(), { position: before.position + 2, head: { ...before.head, fence: before.head.fence + 1,
       registrations: { [original.key]: { ...before.head.registrations[original.key], terminal: { kind: "stop", reason: "A",
         phase: "before-target", at: before.head.now, predecessor: before.position + 1, revision } } } } });
     assert.deepEqual(await f.call(person, "observe", "recover"), reply("recover", "A"));
@@ -301,8 +302,9 @@ async function decisionAck(broker: HostedAuthFixture, account: HostedAuthAccount
     assert.deepEqual(await decide(f, first, await pin(f)), { kind: "unresolved", application: reply("a", "U") });
     assert.deepEqual(await f.read(), before);
     assert.equal(f.terminalSends(), 0);
-    assert.equal(await recoverChannelTagEntries(f.authority.store, f.abandoned[0]!), "reconciled");
-    assert.deepEqual(await f.read(), { position: before.position + 3, head: { ...before.head, fence: before.head.fence + 1,
+    // Changed: recovery no longer initiates a new cleanup append (no supported acceptance-bound proof in this revision); the earlier healthy dispatch remains historical evidence for the pre-dispatch guard.
+    assert.equal(await recoverChannelTagEntries(f.authority.store, f.abandoned[0]!), "owed");
+    assert.deepEqual(await f.read(), { position: before.position + 2, head: { ...before.head, fence: before.head.fence + 1,
       registrations: { [first.key]: { ...before.head.registrations[first.key], terminal: { kind: "stop", reason: "A",
         phase: "before-target", at: before.head.now, predecessor: before.position + 1, revision } } } } });
   });

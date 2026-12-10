@@ -26,16 +26,17 @@ async function spentMarkerAtBound(broker: HostedAuthFixture, account: HostedAuth
       assert.deepEqual(await f.read(), prepared);
       // STAND-IN: the drain certificate attests that no terminal escaped the sealed acceptance.
       f.placementAuthority.witness.certifyDrained(prepared.position + 1, f.placementAuthority.read()!.epoch);
-      assert.equal(await recoverChannelTagEntries(f.authority.store, f.abandoned[0]!), "reconciled");
+      // Changed: recovery no longer initiates a new cleanup append (no supported acceptance-bound proof in this revision); the earlier healthy dispatch remains historical evidence for the pre-dispatch guard.
+      assert.equal(await recoverChannelTagEntries(f.authority.store, f.abandoned[0]!), "owed");
       const kinds = (await retained(f, prepared.position)).map(message => message.header?.get(eventHeader)?.split(":", 1)[0]);
-      assert.deepEqual(kinds, ["prepare", "recovery", "terminal", "cleanup"]);
+      assert.deepEqual(kinds, ["prepare", "recovery", "terminal"]);
       const terminal = { kind: "stop", phase: "before-target", reason: "A", at: before.head.now, predecessor: prepared.position + 1, revision };
-      assert.deepEqual(await f.read(), { position: prepared.position + 3, head: { ...before.head, fence: before.head.fence + 1,
+      assert.deepEqual(await f.read(), { position: prepared.position + 2, head: { ...before.head, fence: before.head.fence + 1,
         registrations: { [original.key]: { ...before.head.registrations[original.key], terminal } } } });
     } finally { await f.close(); }
   }
 }
 
 export const joinedFullBoundCells = (broker: HostedAuthFixture, account: HostedAuthAccount) => [
-  ["R4 a spent normal marker with a lost acknowledgement still reconciles within the full bound", () => spentMarkerAtBound(broker, account)],
+  ["R4 a spent normal marker with a lost acknowledgement still reaches its abort terminal within the full bound and leaves the cleanup owed", () => spentMarkerAtBound(broker, account)],
 ] as const;
