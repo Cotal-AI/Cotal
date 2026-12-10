@@ -1,4 +1,4 @@
-import assert from "node:assert/strict";
+import nodeAssert from "node:assert/strict";
 import { link, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,6 +9,10 @@ import { structuredNative } from "../src/structured-native.js";
 import { structuredExtensions } from "../src/structured-extensions.js";
 import { structuredTasks } from "../src/structured-tasks.js";
 import { structuredModelChoices } from "../src/structured-commands.js";
+import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
+
+const counted = countedAssert(nodeAssert);
+const assert: typeof nodeAssert = counted.assert;
 
 const hidden = "fixture-secret-value";
 const accountKey = { apiKey: hidden };
@@ -337,3 +341,4 @@ if (process.platform === "linux") {
   }
 }
 console.log(`structured-native.smoke: 8 groups passed (catalog, paging and privacy, settings, refusal, policy, extensions, live task projection, history projection); Linux snapshot custody ${process.platform === "linux" ? "passed" : "skipped"}`);
+emitSentinel({ passed: counted.cells(), failed: 0 });
