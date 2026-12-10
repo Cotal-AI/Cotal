@@ -17,7 +17,7 @@
 import { createHash } from "node:crypto";
 import {
   authorizeServeGrant, contractArtifactCanonicalBytes, contractStoreContext,
-  DEV_OWNER, endpointRegistrationBarrier, epgateKey, GateReconcileRefused, mintCreds, mintLifecycleUid, newIdentity, parseEndpointGate, reconcileEndpointGate,
+  DEV_OWNER, endpointRegistrationBarrier, epgateKey, GateReconcileRefused, mintCreds, mintLifecycleUid, newIdentity, parseEndpointGate, reconcileAttributedFreeze, reconcileEndpointGate,
   principalKey, provisionEndpointGateOpen, publishContractArtifact, readEndpointGateGeneration,
   registerServiceInstance, serveIssuanceGateKv, SERVICE_READY, withEndpointServeExecutorSession,
   writeServiceStatus, jwtFromCreds, credentialIdOf, credsClaims, type EpServeLedgerRow, type SecretStore,
@@ -301,7 +301,7 @@ async function healInSession(t: DaemonEndpointTarget, endpoint: string, s: Execu
   if (!t.store || !isRootStore(t.store))
     throw new Error(`${endpoint}/${t.instanceId}: an attributed freeze is healed only on a root on disk, whose claim lock excludes another push; nothing was written`);
   const step = await brokerRevocationForDaemonEndpoint(t, t.store, endpoint);
-  const report = await reconcileEndpointGate({
+  const report = await reconcileAttributedFreeze({
     kv: s.authKv, recordsKv: s.recordsKv, space: t.space, endpoint, instanceId: t.instanceId,
     probeHolder: async () => ({ state: "unestablishable", detail: "an attributed freeze is never repaired on the holder's absence" }),
     evictHolders: makeManagerEndpointHolderEvictor({ space: t.space, servers: t.servers, auth: t.auth, tlsRequired: t.tls, log: t.log, unreachableWaitMs: DELIVERY_ADMIN_BOOT_WAIT_MS }),

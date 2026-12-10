@@ -324,6 +324,13 @@ export async function loadEndpointRepairCursor(
   return { cursor: parseEndpointRepairCursor(entry.value, key), revision: entry.revision };
 }
 
+/** The repair cursor's CAS was lost: another writer created or moved the cursor since this repair read it. */
+export class RepairCursorConflict extends EpEnvelopeError {
+  constructor(message: string) {
+    super("conflict", message);
+  }
+}
+
 /** Create-or-CAS the repair cursor. `expectedRevision` null means create-only (or identical retry).
  *  A CAS loss is loud: the caller leaves the gate frozen rather than skipping on uncommitted progress. */
 export async function saveEndpointRepairCursor(
@@ -344,7 +351,7 @@ export async function saveEndpointRepairCursor(
         throw new EpEnvelopeError("unavailable", `creating the repair cursor ${key} is ambiguous; the repair stays frozen (SPEC 13.1): ${(e as Error)?.message ?? String(e)}`);
       const existing = await kv.get(key);
       if (!existing || existing.operation !== "PUT" || dec.decode(existing.value) !== JSON.stringify(cursor))
-        throw new EpEnvelopeError("conflict", `the repair cursor ${key} exists with FOREIGN content; refusing to reuse another repair's progress`);
+        throw new RepairCursorConflict(`the repair cursor ${key} exists with FOREIGN content; refusing to reuse another repair's progress`);
       return existing.revision;
     }
   }
@@ -352,7 +359,7 @@ export async function saveEndpointRepairCursor(
     return await kv.update(key, bytes, expectedRevision);
   } catch (e) {
     if (isRawCasLoss(e))
-      throw new EpEnvelopeError("conflict", `the repair cursor ${key} lost its CAS; re-observe before skipping any holder`);
+      throw new RepairCursorConflict(`the repair cursor ${key} lost its CAS; re-observe before skipping any holder`);
     throw new EpEnvelopeError("unavailable", `writing the repair cursor ${key} is ambiguous; the repair stays frozen (SPEC 13.1): ${(e as Error)?.message ?? String(e)}`);
   }
 }

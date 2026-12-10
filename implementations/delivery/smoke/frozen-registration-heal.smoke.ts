@@ -16,6 +16,7 @@
  *    revoked; the healing renewal's own key is not revoked;
  *  - 4u: a connection on the executor's key under another principal, and one with no principal tag, refuse;
  *  - 4p: a second holder connection on a key outside the revoked set refuses naming it;
+ *  - 4s: a holder connection on a planned key whose revocation is spent refuses naming it;
  *  - 4r: the executor credential dialed twice reads live until both close; after exp a third dial is refused;
  *  - 4b / 4g: no commit: the repair fences the spec (or an absent spec with a tagged delete marker) and
  *    abort-reopens at the fenced revision with the value unchanged; a renewal then serves;
@@ -24,6 +25,8 @@
  *  - 4e: a crash after the fence, then a second repair, the resuming registration and the original's
  *    read-back each find the fence and none completes;
  *  - 4f: an advanced spec with another value refuses;
+ *  - 4x / 4y: a fence that loses its pin restarts from a fresh read while the repair's claim stands, and
+ *    stops at once, writing nothing more, under another repair's claim;
  *  - 4i / 4j: a repair claim makes the original's reopen lose; a stalled repair is re-claimed only after its
  *    executor is proven finished;
  *  - 4q: a cursor that recorded keys still refuses a no-step attempt across a claim and a re-claim;
@@ -42,16 +45,16 @@ import { jetstream, jetstreamManager } from "@nats-io/jetstream";
 import {
   ARTIFACTS_ENDPOINT, DEV_OWNER, KEYED_CURSOR_WITHOUT_STEP, RECORD_KINDS, REGISTRATION_OP_HEADER, REPAIR_FENCE_HEADER, accountRevocations, claimFrozenRegistration,
   credsClaims, endpointRegistrationBarrier, epAuthBucket, idFromCreds, mintCreds, mintLifecycleUid, newIdentity, observeAccountLivenessWithCreds, opMark,
-  completeFrozenRegistrationFromSpec, principalKey, provisionEndpointGateOpen, reconcileEndpointGate, recordSpecKey, recordStatusKey, epgateKey, recordsBucket, saveEndpointRepairCursor, specIntentDigest,
+  completeFrozenRegistrationFromSpec, principalKey, provisionEndpointGateOpen, reconcileAttributedFreeze, reconcileEndpointGate, recordSpecKey, recordStatusKey, epgateKey, recordsBucket, saveEndpointRepairCursor, specIntentDigest, type SpecStream,
 } from "@cotal-ai/core";
 import {
   DAEMON_ENDPOINT_INSTANCE_KIND, DAEMON_ENDPOINT_SERVE_CREDS_KIND, HealNotYetEligible, PostReopenFailure, ReadyWriteFailed, bootstrapDaemonEndpoint, brokerRevocationForDaemonEndpoint, daemonEndpointKey,
-  authDir, makeManagerEndpointHolderEvictor, readDaemonEndpointServeId, renewDaemonEndpoint, spaceSegment, spentUserKeys,
+  authDir, makeManagerEndpointHolderEvictor, readDaemonEndpointServeId, recordSingleUseKey, renewDaemonEndpoint, REVOCATION_PRUNE_MARGIN_SEC, singleUseKeyKey, spaceSegment, spentUserKeys,
 } from "@cotal-ai/workspace";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { freezeByS6, holdNextAdoption, refusal, spec, stack, wait, type Stack } from "./_frozen-registration.js";
 
-const EXPECTED_CELLS = 35;
+const EXPECTED_CELLS = 38;
 // The executor lifetime: longer than a registration's own work plus the 5 s margin inside which an
 // executor publishes nothing, so a registration that is not held completes its broker step.
 const TTL = 30;
@@ -113,7 +116,7 @@ async function liveExecutor(s: Stack): Promise<void> {
   check("3b: once it closes, the renewal proceeds", healed === "ok" && (await s.gate())?.row.state === "open", healed);
 }
 
-/** Cells 4u and 4p: the key binding and the holder check. */
+/** Cells 4u, 4p and 4s: the key binding and the holder check. */
 async function keyBindings(s: Stack): Promise<void> {
   await freezeByS6(s);
   const exec = (await s.gate())!.row.op!.executor!;
@@ -126,12 +129,12 @@ async function keyBindings(s: Stack): Promise<void> {
   };
   const kv = await s.authKv();
   const recordsKv = await s.recordsKv();
-  const repairUnder = async (row: { principal?: string; userNkey?: string }) => refusal(reconcileEndpointGate({
+  const repairUnder = async (row: { principal?: string; userNkey?: string }, spentKeys: (keys: readonly string[], now: number) => Promise<Set<string>> = async () => new Set()) => refusal(reconcileEndpointGate({
     kv, recordsKv, space: s.space, endpoint: ARTIFACTS_ENDPOINT, instanceId: await s.instanceId(),
     probeHolder: async () => ({ state: "unestablishable", detail: "attributed" }), evictHolders: async (h) => h.map(() => false),
     revokeAtBroker: async () => {}, log: () => {},
     attributedRepair: { executor: { principal: principalKey(DEV_OWNER, "eprep_x").key, key: newIdentity().id, exp: 1 }, repairId: mintLifecycleUid(),
-      sweep: sweepWith(row), spentKeys: async () => new Set(), stream: await s.recordsStream() },
+      sweep: sweepWith(row), spentKeys, stream: await s.recordsStream() },
   }));
   const other = await repairUnder({ principal: "local.someoneelse", userNkey: exec.key });
   const none = await repairUnder({ userNkey: exec.key });
@@ -143,6 +146,16 @@ async function keyBindings(s: Stack): Promise<void> {
   check("4p: a holder connection on a key outside the revoked set refuses naming it", /did not revoke/.test(holder) && holder.includes(stray), holder);
   const keyless = await repairUnder({ principal: "local.anything" });
   check("4u: a sweep row with no readable key refuses", /cannot read/.test(keyless), keyless);
+  // 4s: the daemon's own connection is on a planned key whose single-use record is spent by the broker's
+  // clock, so the push would not carry it: the repair refuses naming it. The record is removed after.
+  const sweep = await observeAccountLivenessWithCreds({ servers: s.servers, observerCreds: await s.observerCreds(), accountId: s.auth.account.pub });
+  const liveKey = sweep.conns.find((c) => c.principal === servePrincipal)?.userNkey;
+  if (!liveKey) throw new Error("the daemon holds no connection on its serving principal");
+  await recordSingleUseKey(s.store, s.space, liveKey, Math.floor(Date.now() / 1000) - 3 * REVOCATION_PRUNE_MARGIN_SEC);
+  const spent = await repairUnder({ principal: servePrincipal, userNkey: liveKey }, (keys, now) => spentUserKeys(s.store, s.space, keys, now));
+  await s.store.delete(singleUseKeyKey(s.space, liveKey));
+  check("4s: a holder connection on a planned key whose revocation is spent refuses naming it; gate frozen",
+    /whose revocation is spent/.test(spent) && spent.includes(liveKey) && (await s.gate())?.row.state === "frozen", spent);
   const healed = await refusal(renewDaemonEndpoint(s.target("heal"), spec()));
   check("4p: with the daemon's connection only on the revoked key, the repair proceeds and reopens", healed === "ok", healed);
 }
@@ -222,7 +235,7 @@ async function attributedFreeze(s: Stack, ttl = TTL) {
 }
 
 /** The guarded repair as the renewal's heal runs it, in a fresh `eprep_` executor, on this stack. */
-async function repair(s: Stack, opts: { revokeAtBroker?: boolean } = {}) {
+async function repair(s: Stack, opts: { revokeAtBroker?: boolean; wrapStream?: (stream: SpecStream) => SpecStream; log?: (line: string) => void } = {}) {
   const iid = await s.instanceId();
   const repairId = mintLifecycleUid();
   const id = newIdentity();
@@ -232,16 +245,17 @@ async function repair(s: Stack, opts: { revokeAtBroker?: boolean } = {}) {
     const kv = await new Kvm(nc).open(epAuthBucket(s.space));
     const recordsKv = await new Kvm(nc).open(recordsBucket(s.space));
     const step = opts.revokeAtBroker === false ? {} : await brokerRevocationForDaemonEndpoint({ space: s.space, servers: s.servers, auth: s.auth, log: () => {} }, s.store, ARTIFACTS_ENDPOINT);
-    return await refusal(reconcileEndpointGate({
+    const stream: SpecStream = { jsm: await jetstreamManager(nc), bucket: recordsBucket(s.space) };
+    return await refusal(reconcileAttributedFreeze({
       kv, recordsKv, space: s.space, endpoint: ARTIFACTS_ENDPOINT, instanceId: iid,
       probeHolder: async () => ({ state: "unestablishable", detail: "attributed" }),
       evictHolders: makeManagerEndpointHolderEvictor({ space: s.space, servers: s.servers, auth: s.auth, log: () => {} }),
-      ...step, log: () => {},
+      ...step, log: opts.log ?? (() => {}),
       attributedRepair: {
         executor: { principal: principalKey(DEV_OWNER, `eprep_${repairId}`).key, key: id.id, exp: credsClaims(creds).exp! }, repairId,
         sweep: async () => observeAccountLivenessWithCreds({ servers: s.servers, observerCreds: await s.observerCreds(), accountId: s.auth.account.pub }),
         spentKeys: (keys, now) => spentUserKeys(s.store, s.space, keys, now),
-        stream: { jsm: await jetstreamManager(nc), bucket: recordsBucket(s.space) },
+        stream: opts.wrapStream ? opts.wrapStream(stream) : stream,
       },
     }));
   } finally {
@@ -249,7 +263,26 @@ async function repair(s: Stack, opts: { revokeAtBroker?: boolean } = {}) {
   }
 }
 
-/** Cells 4b, 4g, 4c, 4l, 4f and 4e: the fence and the outcome. */
+/** The records stream with `before` run once, just ahead of the repair's first fenced write: a test-only
+ *  view of the stream the repair is handed, so a write can land between its decision read and its fence. */
+function beforeFirstFence(stream: SpecStream, before: () => Promise<void>): SpecStream {
+  let done = false;
+  const bind = (o: object, v: unknown) => (typeof v === "function" ? (v as (...a: unknown[]) => unknown).bind(o) : v);
+  const js = stream.jsm.jetstream();
+  const fencing = new Proxy(js, {
+    get(t, p, r) {
+      if (p !== "publish") return bind(t, Reflect.get(t, p, r));
+      return async (...a: Parameters<typeof js.publish>) => {
+        if (!done && a[2]?.headers?.get(REPAIR_FENCE_HEADER)) { done = true; await before(); }
+        return t.publish(...a);
+      };
+    },
+  });
+  const jsm = new Proxy(stream.jsm, { get: (t, p, r) => (p === "jetstream" ? () => fencing : bind(t, Reflect.get(t, p, r))) });
+  return { ...stream, jsm };
+}
+
+/** Cells 4b, 4g, 4c, 4l, 4f, 4e, 4x and 4y: the fence and the outcome. */
 async function fenceOutcomes(s: Stack): Promise<void> {
   // A fresh stream handle per read: the harness re-dials its executor connection when the instance id moves.
   const leaderHeader = async (key: string, name: string) => {
@@ -333,6 +366,37 @@ async function fenceOutcomes(s: Stack): Promise<void> {
   check("4e: a fence left by a crashed repair is recognised by the resuming completer and the next repair, which aborts at the fenced revision",
     !resumedSees.completed && resumedSees.fenced?.outcome === "fenced" && r === "ok" && after.row.state === "open"
       && after.row.registrationRevision === fencedRev && after.row.processEpoch === gateBefore.row.processEpoch, { r, resumedSees, after: after.row, fencedRev });
+
+  // 4x: the op's own spec write lands between the repair's decision read and its fence. The fence loses its
+  // pin; the repair's claim is still the gate's, so it restarts from a fresh read, finds the commit and
+  // completes it.
+  f = await attributedFreeze(s);
+  await wait((f.executor.exp + 62) * 1000 - Date.now());
+  const lines: string[] = [];
+  const landed = f;
+  r = await repair(s, { log: (l) => lines.push(l), wrapStream: (st) => beforeFirstFence(st, async () => { await writeSpec(landed, landed.value, [REGISTRATION_OP_HEADER, opMark(landed.opId, landed.freezeToken)]); }) });
+  after = await gateOf();
+  check("4x: a lost spec-fence pin with this repair's claim current restarts from a fresh read and completes the op",
+    r === "ok" && after.row.state === "open" && lines.some((l) => /attempt 1 lost a pin .*restarting from a fresh read, attempt 2 of 3/.test(l)), { r, after: after.row, lines });
+
+  // 4y: the same lost pin, and meanwhile another repair claimed the gate: the repair stops at once and
+  // writes nothing more, so the spec stays at the op's write and the gate stays frozen under the other claim.
+  f = await attributedFreeze(s);
+  await wait((f.executor.exp + 62) * 1000 - Date.now());
+  const other = mintLifecycleUid();
+  const raced = f;
+  let specRevAfterOp = 0;
+  r = await repair(s, { wrapStream: (st) => beforeFirstFence(st, async () => {
+    specRevAfterOp = await writeSpec(raced, raced.value, [REGISTRATION_OP_HEADER, opMark(raced.opId, raced.freezeToken)]);
+    const g = await gateOf();
+    await claimFrozenRegistration(raced.kv, { endpoint: ARTIFACTS_ENDPOINT, instanceId: raced.iid, expectedRevision: g.revision,
+      claim: { repairId: other, freezeToken: raced.freezeToken, executor: { principal: principalKey(DEV_OWNER, `eprep_${other}`).key, key: newIdentity().id, exp: Math.floor(Date.now() / 1000) + 600 } } });
+  }) });
+  after = await gateOf();
+  check("4y: a lost pin under another repair's newer claim stops at once, raced, and writes nothing more",
+    /no longer claimed by repair .* stops without re-claiming/.test(r) && after.row.state === "frozen" && after.row.op?.repairClaim?.repairId === other
+      && (await f.recordsKv.get(f.specKey))?.revision === specRevAfterOp, { r, after: after.row, specRevAfterOp });
+  await reopenForNextCase(f);
 
   // 4g: absent spec, as a first registration that froze before its spec write leaves it: the persisted
   // instance id moves to one with an open gate and no spec, and the attributed freeze is written there.
