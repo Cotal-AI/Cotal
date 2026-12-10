@@ -87,6 +87,11 @@ export interface LogicPort {
     setCardMeta(changes: CardMetaChanges): Promise<void>;
     setAttention(attention: AttentionMode): Promise<void>;
     setChannelModes(modes: Record<string, ChannelMode>): Promise<void>;
+    /** Hold every presence write, heartbeats included, until released. The hold is the owner's: a
+     *  newer port keeps it, and only the current port can release it. */
+    hold(held: boolean): void;
+    /** Write this agent's presence once now, whether or not it is held. */
+    republish(): Promise<void>;
   };
 
   readonly read: {

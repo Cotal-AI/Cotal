@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { channelInAllow, isConcreteChannel, partsToText, type AnycastTakeOutcome, type AttentionMode, type ChannelMode, type CotalEndpoint, type CotalMessage, type Delivery, type MessageMeta } from "@cotal-ai/core";
+import { channelInAllow, isConcreteChannel, partsToText, type AnycastTakeOutcome, type AttentionMode, type ChannelMode, type CotalMessage, type Delivery, type MessageMeta } from "@cotal-ai/core";
 import type { AgentConfig } from "./config.js";
+import type { LogicPort } from "./agent-port.js";
 import { CHANNEL_CATCHUP_AGE_MS, afterRecallMark, MAX_INBOX, TAKE_WAIT_MS, TAKE_RETRY_MS, MAX_IN_FLIGHT, MAX_AHEAD, CLASSIFICATION_CAP, FOCUS_EXCLUSION_CAP, IDLESS_READS, PROTECTED_DISPOSITION_CAP, handOver, idlessDigest, ingestDedupKey } from "./agent-inbox-model.js";
 import { InboxCommits, safeAck } from "./agent-inbox-commits.js";
 import type { AgentInboxDeps, InboxItem, InboxSnapshot, Pending, IdlessTally, IdlessCopy, RecallMark, InboxScope, ExactDrainResult, DeliveryNotice } from "./agent-inbox-model.js";
@@ -10,7 +11,7 @@ export type { InboxItem, InboxSnapshot, InboxScope, ExactDrainResult, RecallMark
 /** Session-local inbox, delivery ownership, attention policy and focus recall. */
 export class AgentInbox {
   constructor(private readonly deps: AgentInboxDeps) {}
-  private get ep(): CotalEndpoint { return this.deps.endpoint(); }
+  private get port(): LogicPort { return this.deps.port(); }
   private get config(): AgentConfig { return this.deps.config(); }
   private get _transportConnected(): boolean { return this.deps.transportConnected(); }
   private emit(event: "incoming" | "mention-wake", item: InboxItem): void { this.deps.emit(event, item); }
@@ -257,7 +258,7 @@ export class AgentInbox {
   /** A DM shaped as a delivery daemon's notice is one only when its authenticated sender holds the
    *  space's delivery lease. Any other sender's copy is an ordinary DM. */
   async ingestNotice(m: CotalMessage, delivery: Delivery, meta: MessageMeta, notice: DeliveryNotice): Promise<void> {
-    const holder = await this.ep.deliveryLeaseHolder(0);
+    const holder = await this.port.read.deliveryLeaseHolder(0);
     this.ingest(m, delivery, meta, holder !== undefined && holder === m.from.id ? notice : undefined);
   }
 
@@ -525,7 +526,7 @@ export class AgentInbox {
       if (episode === this.focusIdless) this.focusRecallUnsafeChannels.add(tally.channel);
     };
     const copy: IdlessCopy = { epoch: this.idlessEpoch, ready: Promise.resolve() };
-    copy.ready = this.ep.chatFrontier().then((frontier) => {
+    copy.ready = this.port.read.chatFrontier().then((frontier) => {
       if (drops === this.transportDrops) copy.frontier = frontier;
       else unbounded();
     }, unbounded);
@@ -638,7 +639,7 @@ export class AgentInbox {
       channel: m.channel,
       service: m.toService,
       mentions: m.mentions,
-      mentionsMe: m.mentions?.includes(this.ep.card.name.toLowerCase()) ?? false,
+      mentionsMe: m.mentions?.includes(this.port.read.card().name.toLowerCase()) ?? false,
       historical,
       text,
       ...(m.parts.some((p) => p.kind !== "text") ? {
@@ -1248,7 +1249,7 @@ export class AgentInbox {
         this.channelModes.set(channel, mode);
         this.lowerBuffered(channel, mode === "muted");
       }
-      return this.ep.setChannelModes(this.channelModeEntries());
+      return this.port.presence.setChannelModes(this.channelModeEntries());
     });
   }
 
@@ -1287,7 +1288,7 @@ export class AgentInbox {
       this.focusRecallUnsafeChannels.clear();
       this.enteringFocus = this._attention !== "focus";
       try {
-        this.focusSince = await this.ep.chatFrontier();
+        this.focusSince = await this.port.read.chatFrontier();
       } catch (error) {
         this.enteringFocus = false;
         this.focusExcludedIds.clear();
@@ -1310,7 +1311,7 @@ export class AgentInbox {
     this._attention = mode;
     // Mirror to presence (advisory observability — peers can see "they're in focus"). Best-effort:
     // a no-op until the KV is bound, and never read back into delivery.
-    await this.ep.setAttention(mode);
+    await this.port.presence.setAttention(mode);
     });
   }
 
@@ -1337,7 +1338,7 @@ export class AgentInbox {
       return { items: [], droppedChannels: [] };
     const items: InboxItem[] = [];
     const droppedChannels: string[] = [];
-    for (const channel of this.ep.joinedChannels()) {
+    for (const channel of this.port.read.joinedChannels()) {
       if (!isConcreteChannel(channel)) {
         droppedChannels.push(channel);
         continue;
@@ -1348,7 +1349,7 @@ export class AgentInbox {
       }
       const tallies = this.focusIdless;
       let epoch = 0;
-      let read!: Awaited<ReturnType<CotalEndpoint["recallChannel"]>>;
+      let read!: Awaited<ReturnType<LogicPort["read"]["recallChannel"]>>;
       // #662: a copy settled while a read runs may or may not be in it, so the read is retried with
       // that copy settled first, a bounded number of times.
       for (let attempt = 1; attempt <= IDLESS_READS; attempt++) {
@@ -1356,7 +1357,7 @@ export class AgentInbox {
         // The read starts after every copy settled before it knows its frontier, so a copy it
         // cannot bind is behind the focus start or out of retention.
         await this.idlessReady(tallies, channel);
-        read = await this.ep.recallChannel(channel, this.focusSince);
+        read = await this.port.read.recallChannel(channel, this.focusSince);
         if (read.unanswered) break;
         await this.idlessReady(tallies, channel); // copies settled during the read
         const unsure = read.messages.some(

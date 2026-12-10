@@ -440,6 +440,7 @@
     "smoke:reconnect-held-delivery": "tsx extensions/connector-core/smoke/reconnect-held-delivery.smoke.ts",
     "smoke:owner-port": "tsx extensions/connector-core/smoke/owner-port.smoke.ts",
     "smoke:owner-receipt": "tsx extensions/connector-core/smoke/owner-receipt.smoke.ts",
+    "smoke:owner-presence": "tsx extensions/connector-core/smoke/owner-presence.smoke.ts",
     "smoke:continuity-probe": "tsx extensions/connector-core/smoke/continuity-probe.smoke.ts",
     "smoke:empty-id-ingest": "tsx extensions/connector-core/smoke/empty-id-ingest.smoke.ts",
     "smoke:inbox-window": "tsx extensions/connector-core/smoke/inbox-window.smoke.ts",

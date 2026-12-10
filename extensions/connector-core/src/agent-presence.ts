@@ -3,6 +3,7 @@
  *  keeps the status it reports and one forwarder per member called from outside the family. */
 import { AGENT_MODEL_SET_META_KEY, type PresenceCondition, type PresenceStatus } from "@cotal-ai/core";
 import type { MeshAgent } from "./agent.js";
+import type { LogicPort } from "./agent-port.js";
 
 
 /** What {@link AgentPresence} reads from the MeshAgent. Every entry is read at use, so a field the handler
@@ -14,7 +15,8 @@ export interface AgentPresenceDeps {
   quiesced: () => boolean;
   activeTurns: () => MeshAgent["activeTurns"];
   config: () => MeshAgent["config"];
-  ep: () => MeshAgent["ep"];
+  /** The presence members of the agent logic's port. */
+  presence: () => LogicPort["presence"];
   log: (...args: Parameters<MeshAgent["log"]>) => ReturnType<MeshAgent["log"]>;
   requireConnected: (...args: Parameters<MeshAgent["requireConnected"]>) => ReturnType<MeshAgent["requireConnected"]>;
   yieldTurn: (...args: Parameters<MeshAgent["yieldTurn"]>) => ReturnType<MeshAgent["yieldTurn"]>;
@@ -33,7 +35,7 @@ export class AgentPresence {
   private get quiesced() { return this.deps.quiesced(); }
   private get activeTurns() { return this.deps.activeTurns(); }
   private get config() { return this.deps.config(); }
-  private get ep() { return this.deps.ep(); }
+  private get ep() { return this.deps.presence(); }
   private log(...args: Parameters<MeshAgent["log"]>): ReturnType<MeshAgent["log"]> { return this.deps.log(...args); }
   private requireConnected(...args: Parameters<MeshAgent["requireConnected"]>): ReturnType<MeshAgent["requireConnected"]> { return this.deps.requireConnected(...args); }
   private yieldTurn(...args: Parameters<MeshAgent["yieldTurn"]>): ReturnType<MeshAgent["yieldTurn"]> { return this.deps.yieldTurn(...args); }
