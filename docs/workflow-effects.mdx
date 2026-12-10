@@ -244,6 +244,17 @@ abandoned turn. A cleanup failure reports both errors without replacing L4025 or
 L4000. Withdrawal must finish before the failure returns and can wait until the relay's
 deadline if the manager is unreachable.
 
+For every effect kind, the host reads the run's journal before it hands the effect to its handler,
+and reads it again after the handler records a binding, to check that the binding landed. A
+NATS client timeout on either read is retried the same way: with bounded backoff, six unanswered
+attempts fail the step with L4026, six attempts affected by measured host starvation fail it with
+L4025, and the two counters are separate. Other errors from that read are not retried. The fetch
+that reads the journal's records ends with a client timeout 20 seconds after it starts, which is the
+broker's 15 second expiry plus 5 seconds, so a broker link that drops during the fetch is reported
+after at most that time. The other requests in the read keep their 5 second client timeout. A step
+that fails on the read after its binding fails with the work already submitted, so a spawn that fails
+this way can leave its seat up.
+
 
 ## Reply waits [#reply-waits]
 
