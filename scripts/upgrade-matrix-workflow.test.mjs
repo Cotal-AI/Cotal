@@ -62,8 +62,8 @@ test('both cell jobs run the same steps, every required cell is in exactly one m
     assert.deepEqual([...ids].sort(), [...plan.expectedIDs].sort(), 'every required cell is in exactly one matrix');
   }
   const needs = workflow.jobs['release-summary'].needs;
-  for (const name of ['select', 'release-native', 'release-pack', 'release-next', 'release-cells', 'release-cells-arm-mac']) assert(needs.includes(name), `release-summary must need ${name}`);
-  assert.equal(needs.length, 6);
+  for (const name of ['select', 'release-native', 'release-native-arm-mac', 'release-native-arm-mac-retry', 'release-pack', 'release-next', 'release-cells', 'release-cells-arm-mac']) assert(needs.includes(name), `release-summary must need ${name}`);
+  assert.equal(needs.length, 8);
   for (const [name, job] of Object.entries(workflow.jobs)) {
     if (name === 'release-summary') continue;
     const dependencies = [job.needs ?? []].flat();
@@ -87,6 +87,79 @@ test('no darwin arm64 cell can land in the uncapped job, and no other cell in th
       for (const cell of plan.cells.filter(cell => cell.required && cell.runner === 'macos-15')) assert(armMac.include.some(row => row.id === cell.id), `${cell.id} is not in the capped job`);
     }
   }
+});
+test('the arm64 Mac builder is retried once in the same run, only when it got no machine', () => {
+  const native = workflow.jobs['release-native'];
+  const first = workflow.jobs['release-native-arm-mac'];
+  const retry = workflow.jobs['release-native-arm-mac-retry'];
+  const arm = { platform: 'darwin', arch: 'arm64', runner: 'macos-15' };
+  assert(!native.strategy.matrix.include.some(row => row.runner === 'macos-15'), 'the arm64 Mac builder is in the shared matrix');
+  assert.equal(native.strategy.matrix.include.length, 5);
+  for (const job of [first, retry]) {
+    assert.deepEqual(job.strategy.matrix.include, [arm]);
+    assert.equal(job['runs-on'], native['runs-on']);
+    assert.equal(job['timeout-minutes'], native['timeout-minutes']);
+    assert.deepEqual(job.steps, native.steps, 'every builder runs the same steps');
+    assert.equal(job.permissions, undefined);
+    assert.equal(job.environment, undefined);
+  }
+  assert.equal(text.match(/^    steps: &native-steps$/gm)?.length, 1);
+  assert.equal(text.match(/^    steps: \*native-steps$/gm)?.length, 2);
+  assert.equal(native.steps[0].id, 'acquired');
+  assert.equal(native.steps[0].run, 'echo "acquired=true" >> "$GITHUB_OUTPUT"');
+  assert.equal(native.steps[0].if, undefined, 'the marker must be the first step and always run');
+  assert.equal(first.outputs.acquired, '${{ steps.acquired.outputs.acquired }}');
+  assert.equal(first.needs, 'select');
+  assert.equal(first.if, native.if);
+  assert.deepEqual(retry.needs, ['select', 'release-native-arm-mac']);
+  assert.equal(retry.if, "${{ !cancelled() && needs.select.result == 'success' && needs.select.outputs.applicable == 'true' && needs.release-native-arm-mac.outputs.acquired != 'true' }}");
+  assert(!retry.if.includes("'cancelled'"), 'the result of a job the host gave no machine is not documented');
+  const uploads = native.steps.filter(step => step.uses?.startsWith('actions/upload-artifact@'));
+  for (const step of uploads) {
+    assert.equal(step.with['if-no-files-found'], 'error');
+    assert.equal(step.with.overwrite, undefined, 'a retry must not replace an upload');
+  }
+  const waiting = Object.entries(workflow.jobs).filter(([, job]) => [job.needs ?? []].flat().includes('release-native-arm-mac')).map(([name]) => name);
+  assert.deepEqual(waiting.sort(), ['release-native-arm-mac-retry', 'release-pack', 'release-summary']);
+});
+test('the pack runs on either arm64 Mac builder and never after a cancel, and nothing after it is skipped by the unused one', () => {
+  const pack = workflow.jobs['release-pack'];
+  assert.deepEqual(pack.needs, ['select', 'release-native', 'release-native-arm-mac', 'release-native-arm-mac-retry']);
+  assert.equal(pack.if, "${{ !cancelled() && needs.select.result == 'success' && needs.select.outputs.applicable == 'true' && needs.release-native.result == 'success' && (needs.release-native-arm-mac.result == 'success' || needs.release-native-arm-mac-retry.result == 'success') }}");
+  const next = workflow.jobs['release-next'];
+  assert.deepEqual(next.needs, ['select', 'release-native', 'release-pack']);
+  assert(next.if.startsWith("${{ !cancelled() && needs.select.result == 'success' && needs.select.outputs.applicable == 'true' && needs.release-native.result == 'success' && needs.release-pack.result == 'success' && "));
+  assert(next.if.endsWith(" }}"));
+  for (const job of [pack, next]) {
+    const assemble = job.steps.find(step => step.name === 'Assemble and guard the complete source-matched native closure');
+    assert(assemble.run.includes('node scripts/seat-assemble-natives.mjs'));
+    assert(assemble.run.includes('node scripts/workspace-assemble-natives.mjs'));
+    assert.equal(assemble.env.SEAT_NATIVE_DARWIN_ARM64, '${{ runner.temp }}/release-natives/release-seat-darwin-arm64/peercred.node');
+    assert.equal(assemble.env.WORKSPACE_NATIVE_DARWIN_ARM64, '${{ runner.temp }}/release-natives/release-workspace-darwin-arm64');
+    assert.equal(job.steps.find(step => step.with?.pattern === 'release-*')?.uses.startsWith('actions/download-artifact@'), true);
+  }
+  const record = workflow.jobs['release-summary'].steps.find(step => step.name === 'Record the arm64 Mac builder and its retry');
+  assert.equal(record.if, 'always()');
+  // The host refuses a workflow that calls a status function outside an `if:`.
+  for (const [name, job] of Object.entries(workflow.jobs)) {
+    for (const part of [job.env, job.outputs, ...(job.steps ?? []).flatMap(step => [step.env, step.with, step.run])]) {
+      assert(!/\b(?:cancelled|success|failure|always)\(\)/.test(JSON.stringify(part ?? '')), `${name} calls a status function outside an if`);
+    }
+  }
+  assert.equal(record.env.FIRST_RESULT, '${{ needs.release-native-arm-mac.result }}');
+  assert.equal(record.env.FIRST_ACQUIRED, '${{ needs.release-native-arm-mac.outputs.acquired }}');
+  assert.equal(record.env.RETRY_RESULT, '${{ needs.release-native-arm-mac-retry.result }}');
+  const notice = "The first builder stays a cancelled job, so this run's conclusion reads cancelled or failure even when every cell passed. Read this job's result and the coordinate census below instead.";
+  const lines = record.run.split('\n');
+  const at = lines.findIndex(line => line.includes(notice));
+  assert(at > 0, 'the summary must say how to read a run whose arm64 Mac builder was retried');
+  assert.equal(lines.filter(line => line.includes(notice)).length, 1);
+  const opened = lines.slice(0, at).findLastIndex(line => line.trim().startsWith('if '));
+  assert.equal(lines[opened].trim(), 'if [ "$RETRY_RESULT" = success ]; then', 'the notice is written only after a retry that succeeded');
+  assert(!lines.slice(opened + 1, at).some(line => /^\s*(fi|else|elif)\b/.test(line)), 'the notice must sit inside that condition');
+  assert(lines.slice(at + 1).some(line => line.trim() === 'fi'));
+  const census = workflow.jobs['release-summary'].steps;
+  assert(census.indexOf(record) < census.findIndex(step => step.name === 'Verify expected coordinate census and assertion contract'), 'the census the notice points to comes after it');
 });
 test('paired next-hop builders are explicit in both phases and stamp B and C before building', () => {
   assert(!workflow.jobs['release-native'].if.includes("phase == 'candidate'"));
@@ -168,7 +241,13 @@ test('durable events run without privileged PR execution, and only a replaced pu
   assert.deepEqual(workflow.permissions, { contents: 'read', actions: 'read' });
   const select = workflow.jobs.select.steps.find(s => s.id === 'plan').with.script;
   for (const token of ['changeset-release/main', 'upgrade-publication', 'publication.sourceSHA', 'publication.runId', "actual.path, '.github/workflows/changesets.yml'"]) assert(select.includes(token), token);
-  assert(workflow.jobs['release-native'].steps[0].with.ref.includes('needs.select.outputs.source'));
+  for (const name of ['release-native', 'release-native-arm-mac', 'release-native-arm-mac-retry']) {
+    const steps = workflow.jobs[name].steps;
+    assert.equal(steps[0].id, 'acquired', `${name} must record that it got a machine before anything else`);
+    assert.equal(steps[0].uses, undefined);
+    assert(steps[1].uses.startsWith('actions/checkout@'), `${name} must check out right after the marker`);
+    assert(steps[1].with.ref.includes('needs.select.outputs.source'));
+  }
   assert(workflow.jobs['release-pack'].steps.some(s => s.with?.path === 'product' && s.with.ref.includes('needs.select.outputs.source')));
   assert(workflow.jobs['release-summary'].if.includes('always()'));
   assert.equal(workflow.jobs['release-cells'].strategy['fail-fast'], false);

@@ -9,7 +9,7 @@ const names = ['transition-native', 'transition-pack', 'transition-mac-proof'];
 const [native, pack, proof] = names.map(name => workflow.jobs[name]);
 const uses = (job, action) => job.steps.filter(step => step.uses?.startsWith(`${action}@`));
 const commands = job => job.steps.map(step => step.run ?? '').join('\n');
-const durableNames = ['select', 'release-native', 'release-pack', 'release-cells', 'release-cells-arm-mac', 'release-summary'];
+const durableNames = ['select', 'release-native', 'release-native-arm-mac', 'release-native-arm-mac-retry', 'release-pack', 'release-cells', 'release-cells-arm-mac', 'release-summary'];
 
 test('job-only push admits one Windows2022 falsifier and no other job', () => {
   const job = workflow.jobs['windows-job-facts'];

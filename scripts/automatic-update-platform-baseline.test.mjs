@@ -562,7 +562,7 @@ test('workflow bounds diagnostics and cancels only the replaced head of a pull r
   assert.equal(workflow.jobs['scheduler-proof'].strategy, undefined, 'narrow proof is one runner, not a matrix');
   assert(workflow.jobs['scheduler-proof'].steps.some(step => step.run?.includes('--source 0.160.7 --layout installer --state daemon --method scheduler')));
   for (const [name, job] of Object.entries(workflow.jobs)) {
-    if (['select', 'release-native', 'release-pack', 'release-cells', 'release-cells-arm-mac', 'release-summary'].includes(name)) continue;
+    if (['select', 'release-native', 'release-native-arm-mac', 'release-native-arm-mac-retry', 'release-pack', 'release-cells', 'release-cells-arm-mac', 'release-summary'].includes(name)) continue;
     if (name === 'next-release-macos') { assert(job.if.includes("github.event_name == 'release'")); continue; }
     if (name !== 'scheduler-proof') assert(job.if.includes("!contains(github.event.head_commit.message, '[scheduler-only]')"), `${name} could run during scheduler proof`);
     if (name !== 'installer-proof') assert(job.if.includes("!contains(github.event.head_commit.message, '[installer-only]')"), `${name} could run during installer proof`);

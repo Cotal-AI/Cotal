@@ -172,12 +172,17 @@ jobs:
           - { platform: linux, arch: x64, runner: ubuntu-24.04 }
           - { platform: linux, arch: arm64, runner: ubuntu-24.04-arm }
           - { platform: darwin, arch: x64, runner: macos-15-intel }
-          - { platform: darwin, arch: arm64, runner: macos-15 }
           - { platform: win32, arch: x64, runner: windows-latest }
           - { platform: win32, arch: arm64, runner: windows-11-arm }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
-    steps:
+    steps: &native-steps
+      # A job the host never gives a machine runs no step, so it has no `acquired` output. The arm64 Mac
+      # builder's retry keys on this output, since the result such a job reports is not documented.
+      - name: Record that this job got a machine
+        id: acquired
+        shell: bash
+        run: echo "acquired=true" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ needs.select.outputs.source }}
@@ -218,9 +223,37 @@ jobs:
           name: release-workspace-${{ matrix.platform }}-${{ matrix.arch }}
           path: packages/workspace/build/Release/${{ matrix.platform }}-${{ matrix.arch }}
           if-no-files-found: error
+  # Hosted arm64 Mac machines are sometimes not given at all: the host ends the job after about 15 minutes
+  # with no step run. The arm64 Mac builder is its own job so that one retry in the same run can follow it.
+  release-native-arm-mac:
+    needs: select
+    if: needs.select.outputs.applicable == 'true'
+    strategy:
+      max-parallel: 1
+      matrix:
+        include:
+          - { platform: darwin, arch: arm64, runner: macos-15 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    outputs:
+      acquired: ${{ steps.acquired.outputs.acquired }}
+    steps: *native-steps
+  # Runs only when the first arm64 Mac builder ran no step. A builder that ran and failed is not retried, and a
+  # cancelled run starts no retry. The first job uploaded nothing, so the artifact names are free.
+  release-native-arm-mac-retry:
+    needs: [select, release-native-arm-mac]
+    if: ${{ !cancelled() && needs.select.result == 'success' && needs.select.outputs.applicable == 'true' && needs.release-native-arm-mac.outputs.acquired != 'true' }}
+    strategy:
+      max-parallel: 1
+      matrix:
+        include:
+          - { platform: darwin, arch: arm64, runner: macos-15 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps: *native-steps
   release-pack:
-    needs: [select, release-native]
-    if: needs.select.outputs.applicable == 'true' && needs.release-native.result == 'success'
+    needs: [select, release-native, release-native-arm-mac, release-native-arm-mac-retry]
+    if: ${{ !cancelled() && needs.select.result == 'success' && needs.select.outputs.applicable == 'true' && needs.release-native.result == 'success' && (needs.release-native-arm-mac.result == 'success' || needs.release-native-arm-mac-retry.result == 'success') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     outputs:
@@ -301,7 +334,7 @@ jobs:
           if-no-files-found: error
   release-next:
     needs: [select, release-native, release-pack]
-    if: needs.select.outputs.applicable == 'true' && needs.release-native.result == 'success' && needs.release-pack.result == 'success' && !contains(github.event.head_commit.message, '[windows-job-only]') && !contains(github.event.head_commit.message, '[windows-baseline-only]') && !contains(github.event.head_commit.message, '[mac-controls-only]') && !contains(github.event.head_commit.message, '[mac-transition-only]') && !contains(github.event.head_commit.message, '[scheduler-only]') && !contains(github.event.head_commit.message, '[installer-only]')
+    if: ${{ !cancelled() && needs.select.result == 'success' && needs.select.outputs.applicable == 'true' && needs.release-native.result == 'success' && needs.release-pack.result == 'success' && !contains(github.event.head_commit.message, '[windows-job-only]') && !contains(github.event.head_commit.message, '[windows-baseline-only]') && !contains(github.event.head_commit.message, '[mac-controls-only]') && !contains(github.event.head_commit.message, '[mac-transition-only]') && !contains(github.event.head_commit.message, '[scheduler-only]') && !contains(github.event.head_commit.message, '[installer-only]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     outputs:
@@ -710,11 +743,29 @@ jobs:
           path: ${{ runner.temp }}/corepack-node-fallback.log
           if-no-files-found: error
   release-summary:
-    needs: [select, release-native, release-pack, release-next, release-cells, release-cells-arm-mac]
+    needs: [select, release-native, release-native-arm-mac, release-native-arm-mac-retry, release-pack, release-next, release-cells, release-cells-arm-mac]
     if: always() && needs.select.outputs.applicable == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
+      # What the host reports for a job it gave no machine is not documented, so the summary records it.
+      - name: Record the arm64 Mac builder and its retry
+        if: always()
+        shell: bash
+        env:
+          FIRST_RESULT: ${{ needs.release-native-arm-mac.result }}
+          FIRST_ACQUIRED: ${{ needs.release-native-arm-mac.outputs.acquired }}
+          RETRY_RESULT: ${{ needs.release-native-arm-mac-retry.result }}
+        run: |
+          {
+            echo "## arm64 Mac native builder"
+            echo
+            echo "First job: result ${FIRST_RESULT:-none}, got a machine: ${FIRST_ACQUIRED:-no}. Retry: result ${RETRY_RESULT:-none}."
+            if [ "$RETRY_RESULT" = success ]; then
+              echo
+              echo "The retry built the arm64 Mac binaries. The first builder stays a cancelled job, so this run's conclusion reads cancelled or failure even when every cell passed. Read this job's result and the coordinate census below instead."
+            fi
+          } | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ github.sha }}
