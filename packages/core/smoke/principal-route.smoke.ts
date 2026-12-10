@@ -551,9 +551,10 @@ const sentCounts = (schema.definitions.PresenceSent as { properties?: Record<str
 check("spec/cotal.schema.json gives sent.waiting and sent.seq as non-negative integers",
   ["waiting", "seq"].every((k) => sentCounts?.[k]?.type === "integer" && sentCounts[k].minimum === 0), sentCounts);
 const served = schema.definitions.PresenceAgentEndpoint as { properties: Record<string, { type?: string }>; required?: string[] } | undefined;
-check("spec/cotal.schema.json gives the presence agentEndpoint field four required booleans and optional setModel, sent, steer, options, setOption, nativeControls, nativeActions and turnNow booleans",
+check("spec/cotal.schema.json gives the presence agentEndpoint field four required booleans, optional setModel, sent, steer, options, setOption, nativeControls, nativeActions and turnNow booleans, and optional steerReach and steerAs strings",
   ["interrupt", "turn", "images", "usage"].every((k) => served?.properties[k]?.type === "boolean" && served.required?.includes(k))
-  && ["setModel", "sent", "steer", "options", "setOption", "nativeControls", "nativeActions", "turnNow"].every((k) => served?.properties[k]?.type === "boolean" && !served.required?.includes(k)) && Object.keys(served?.properties ?? {}).length === 12, served);
+  && ["setModel", "sent", "steer", "options", "setOption", "nativeControls", "nativeActions", "turnNow"].every((k) => served?.properties[k]?.type === "boolean" && !served.required?.includes(k))
+  && ["steerReach", "steerAs"].every((k) => served?.properties[k]?.type === "string" && !served.required?.includes(k)) && Object.keys(served?.properties ?? {}).length === 14, served);
 const optionsCounter = (schema.definitions as Record<string, { properties: Record<string, { type?: string; minimum?: number }>; required?: string[] }>).PresenceOptions;
 check("spec/cotal.schema.json gives presence options.seq as a required non-negative integer",
   optionsCounter?.properties.seq?.type === "integer" && optionsCounter.properties.seq.minimum === 0 && optionsCounter.required?.includes("seq") === true, optionsCounter);

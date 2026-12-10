@@ -579,6 +579,22 @@
         "steer": {
           "type": "boolean"
         },
+        "steerAs": {
+          "description": "How a `steer`'s words show in the harness's own record: the owner's own message, or a note. Present only while `steer` is true and the connector can say.",
+          "enum": [
+            "user",
+            "note"
+          ],
+          "type": "string"
+        },
+        "steerReach": {
+          "description": "Where a `steer` reaches the turn on this seat. Present only while `steer` is true and the connector can say; a reader that does not know the word reads it as absent.",
+          "enum": [
+            "next-request",
+            "tool-boundary"
+          ],
+          "type": "string"
+        },
         "turn": {
           "type": "boolean"
         },

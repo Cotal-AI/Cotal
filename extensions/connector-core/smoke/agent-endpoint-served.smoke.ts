@@ -182,6 +182,44 @@ console.log("\nopenAgentEndpoint serves steer through the runtime's lane, fenced
   check("after close, a request still draining is refused, nothing handed over", !e.ok && e.code === "unavailable" && calls.length === 2, { e, calls });
 }
 
+console.log("\nhow a steer reaches the turn is shown beside the steer flag");
+{
+  const shown: PresenceAgentEndpoint[] = [];
+  const fakeEp = (into: PresenceAgentEndpoint[]) => ({
+    maxPayload: 1 << 20, on() {}, off() {}, nextPromptsSeq: () => 0,
+    setPromptsPresence: async () => {}, setSentPresence: async () => {}, setOptionsPresence: async () => {}, setNativeControlsPresence: async () => {},
+    nextSentSeqStart: () => 0, noteSentSeq: () => {},
+    setAgentEndpointPresence: async (v: PresenceAgentEndpoint) => void into.push(v),
+    runtimeId: "rt-reach-1",
+    servePrincipal: () => ({ ready: Promise.resolve(), failed: new Promise<Error>(() => {}), stop: async () => {} }),
+  });
+  const steering = (extra: Record<string, unknown>): CommandDispatcher => ({
+    ...dispatcher(PI_LIKE),
+    steer: { steerTarget: (r) => r.runId, steer: async () => {}, ...extra } as CommandDispatcher["steer"],
+  });
+  type Shown = { steer?: boolean; steerReach?: string; steerAs?: string };
+  const last = (rows: PresenceAgentEndpoint[]): Shown => rows.at(-1) as unknown as Shown;
+  const note = await openAgentEndpoint(fakeEp(shown) as never, { warn: () => {}, dispatcher: steering({ reach: "tool-boundary", as: "note" }) });
+  check("a seat that serves steer and names how the words reach the turn shows steerReach and steerAs",
+    last(shown).steer === true && last(shown).steerReach === "tool-boundary" && last(shown).steerAs === "note", shown.at(-1));
+  await note.close();
+  const bare: PresenceAgentEndpoint[] = [];
+  const unsaid = await openAgentEndpoint(fakeEp(bare) as never, { warn: () => {}, dispatcher: steering({}) });
+  check("a seat that serves steer and names neither shows neither: absent, not a guess",
+    last(bare).steer === true && !("steerReach" in last(bare)) && !("steerAs" in last(bare)), bare.at(-1));
+  await unsaid.close();
+  const none: PresenceAgentEndpoint[] = [];
+  const noSteer = await openAgentEndpoint(fakeEp(none) as never, { warn: () => {}, dispatcher: { ...dispatcher(PI_LIKE), steer: undefined } });
+  check("a seat that serves no steer shows neither member",
+    last(none).steer === false && !("steerReach" in last(none)) && !("steerAs" in last(none)), none.at(-1));
+  await noSteer.close();
+  const cause: PresenceAgentEndpoint[] = [];
+  const stopped = await openAgentEndpoint(fakeEp(cause) as never, { warn: () => {}, dispatcher: steering({ reach: "tool-boundary", as: "note", unsupported: () => "the command mod is not running" }) });
+  check("a steer the connector cannot serve now shows steer false and neither member",
+    last(cause).steer === false && !("steerReach" in last(cause)) && !("steerAs" in last(cause)), cause.at(-1));
+  await stopped.close();
+}
+
 console.log("\nopenAgentEndpoint and the settings lane (R10 cold read)");
 {
   type Handler = { command: string; handler: (ctx: unknown) => Promise<unknown> };

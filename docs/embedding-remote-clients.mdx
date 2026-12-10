@@ -397,7 +397,11 @@ takes a host's `SessionTransport` for one seat and gives one state a UI subscrib
 - Calls are pinned to the process presence shows, and a sent item is read back from the process
   that queued it. A host's refusal is a `CallRefused` with its outcome. A turn, command or steer
   whose effect is `executed` or `unknown`, or whose reply names no usable id, stays in `sent` as
-  `lost` and is never sent again. A steer keeps its key. Asking again with it is a lookup only once
+  `lost` and is never sent again. A steer whose words wait in the connector's own list is refused
+  with the steer's own state `pending`, which the session records as `taken`. It moves to `started`
+  or `refused` when the seat's `sent` counter moves, and the session reads the list again, so the
+  page needs no second request. `Serves` carries `steerReach` and `steerAs` while the seat serves
+  steer and says so. A steer keeps its key. Asking again with it is a lookup only once
   the agent has answered for that key, with the steer's item or its own state: the agent binds a key
   when it hands the words over, and then answers what it answered first without handing them over
   twice. A steer whose first request got no such answer is not sent again under its key, since that

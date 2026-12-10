@@ -211,6 +211,12 @@ export interface PresenceAgentEndpoint {
   sent?: boolean;
   steer?: boolean;
   turnNow?: boolean;
+  /** Where a `steer` reaches the turn on this seat. Present only while `steer` is true and the
+   *  connector can say; a reader that does not know the word reads it as absent. */
+  steerReach?: "next-request" | "tool-boundary";
+  /** How a `steer`'s words show in the harness's own record: the owner's own message, or a note.
+   *  Present only while `steer` is true and the connector can say. */
+  steerAs?: "user" | "note";
   options?: boolean;
   setOption?: boolean;
   nativeControls?: boolean;
