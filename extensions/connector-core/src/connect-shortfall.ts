@@ -29,7 +29,7 @@ export function leftOut(asked: ConversationSelection | undefined, config: AgentC
 
 /** The only reasons stock words itself. Any other code, and any code that conflicts, prints the neutral sentence. */
 const REASONS: ReadonlyMap<string, string> = new Map([
-  ["outside-access", "outside the approver's access"],
+  ["outside-access", "outside the approver's access; the host does not say when it checked"],
   ["not-approved", "not approved"],
 ]);
 const NEUTRAL = "The host gave no reason that can be shown.";
