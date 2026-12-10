@@ -27,6 +27,8 @@ export interface AgentOwnerOptions {
   /** Whether the endpoint has finished its bind and its transport is up, as the agent tracks it.
    *  Defaults to the endpoint's own `transport` and `connection` edges. */
   bound?: () => boolean;
+  /** The endpoint the port's members call, read at each call. Defaults to the one given. */
+  endpoint?: () => CotalEndpoint;
 }
 
 export class AgentOwner {
@@ -45,20 +47,39 @@ export class AgentOwner {
   private connected = false;
   private transportConnected = false;
   private readonly bound: () => boolean;
+  private readonly endpoint: () => CotalEndpoint;
+  /** Whether the logic holds this agent's presence writes. */
+  private presenceHeld = false;
+  private readonly rawPublishPresence: () => Promise<void>;
   private stopped = false;
   private issued = 0;
   private current?: number;
   private readonly log: (message: string) => void;
 
-  constructor(private readonly ep: CotalEndpoint, opts: AgentOwnerOptions = {}) {
+  constructor(ep: CotalEndpoint, opts: AgentOwnerOptions = {}) {
     this.log = opts.log ?? ((message) => process.stderr.write(`[cotal-connector] ${message}\n`));
     this.bound = opts.bound ?? (() => this.connected && this.transportConnected);
+    this.endpoint = opts.endpoint ?? (() => ep);
+    this.rawPublishPresence = this.gatePresence(ep);
     ep.on("message", (m: CotalMessage, d: Delivery, meta?: MessageMeta) => this.deliver(m, d, meta));
     ep.on("transport", (e: TransportState) => { this.transportConnected = e.connected; });
     ep.on("connection", (e: { connected: boolean }) => {
       this.connected = e.connected;
       if (e.connected) this.retryWaiting();
     });
+  }
+
+  /** Route every presence write of `ep`, the heartbeat's included, through the hold. Returns the
+   *  write itself, for a republish that does not wait for the hold. */
+  private gatePresence(ep: CotalEndpoint): () => Promise<void> {
+    const presence = (ep as unknown as { presence?: { publishPresence?: () => Promise<void> } }).presence;
+    if (!presence || typeof presence.publishPresence !== "function") return async () => {};
+    const raw = presence.publishPresence.bind(presence);
+    presence.publishPresence = async () => {
+      if (this.presenceHeld) return;
+      await raw();
+    };
+    return raw;
   }
 
   /** Terminal: drop every acknowledgement still waiting for a bind, unsent. */
@@ -227,55 +248,57 @@ export class AgentOwner {
   }
 
   private members(generation: number): LogicPort {
-    const ep = this.ep;
+    const ep = () => this.endpoint();
     return {
       onMessage: (handler) => { this.onMessage.set(generation, handler); },
       onSettled: (handler) => { this.onSettled.set(generation, handler); },
       receipt: (ref, kind) => this.receipt(generation, ref, kind),
       take: (ref) => this.take(generation, ref),
       publish: {
-        multicast: (text, opts) => ep.multicast(text, opts),
-        unicast: (to, text, opts) => ep.unicastAttributed(to, text, opts),
-        anycast: (role, text, opts) => ep.anycastAttributed(role, text, opts),
-        anycastStatus: (seq, id) => ep.anycastStatus(seq, id),
-        cancelAnycast: (seq, id) => ep.cancelAnycast(seq, id),
+        multicast: (text, opts) => ep().multicast(text, opts),
+        unicast: (to, text, opts) => ep().unicastAttributed(to, text, opts),
+        anycast: (role, text, opts) => ep().anycastAttributed(role, text, opts),
+        anycastStatus: (seq, id) => ep().anycastStatus(seq, id),
+        cancelAnycast: (seq, id) => ep().cancelAnycast(seq, id),
       },
       presence: {
-        setStatus: (status, activity) => ep.setStatus(status, activity),
-        setActivity: (activity) => ep.setActivity(activity),
-        setCondition: (condition) => ep.setCondition(condition),
-        noteActivity: (at) => ep.noteActivity(at),
-        setCardModel: (model, variant, provider) => ep.setCardModel(model, variant, provider),
-        setCardCwd: (cwd) => ep.setCardCwd(cwd),
-        setCardMeta: (changes) => ep.setCardMeta(changes),
-        setAttention: (attention) => ep.setAttention(attention),
-        setChannelModes: (modes) => ep.setChannelModes(modes),
+        setStatus: (status, activity) => ep().setStatus(status, activity),
+        setActivity: (activity) => ep().setActivity(activity),
+        setCondition: (condition) => ep().setCondition(condition),
+        noteActivity: (at) => ep().noteActivity(at),
+        setCardModel: (model, variant, provider) => ep().setCardModel(model, variant, provider),
+        setCardCwd: (cwd) => ep().setCardCwd(cwd),
+        setCardMeta: (changes) => ep().setCardMeta(changes),
+        setAttention: (attention) => ep().setAttention(attention),
+        setChannelModes: (modes) => ep().setChannelModes(modes),
+        hold: (held) => { this.presenceHeld = held; },
+        republish: () => this.rawPublishPresence(),
       },
       read: {
-        principal: () => ep.principal,
-        card: () => ep.card,
-        roster: () => ep.getRoster(),
-        readRoster: () => ep.readPresence(),
-        joinedChannels: () => ep.joinedChannels(),
-        pendingDurableLeaves: () => ep.pendingDurableLeaves(),
-        channelConfig: (channel) => ep.getChannelConfig(channel),
-        channelReplay: (channel) => ep.channelReplay(channel),
-        channelDeliveryClass: (channel) => ep.channelDeliveryClass(channel),
-        refreshChannels: () => ep.readChannels(),
-        listChannels: () => ep.listChannels(),
-        memberships: (channel) => ep.fetchMemberships(channel),
-        deliveryLease: (shard) => ep.readDeliveryLease(shard),
-        deliveryLeaseHolder: (shard) => ep.deliveryLeaseHolder(shard),
-        chatFrontier: () => ep.chatFrontier(),
-        recallChannel: (channel, sinceSeq) => ep.recallChannel(channel, sinceSeq),
+        principal: () => ep().principal,
+        card: () => ep().card,
+        roster: () => ep().getRoster(),
+        readRoster: () => ep().readPresence(),
+        joinedChannels: () => ep().joinedChannels(),
+        pendingDurableLeaves: () => ep().pendingDurableLeaves(),
+        channelConfig: (channel) => ep().getChannelConfig(channel),
+        channelReplay: (channel) => ep().channelReplay(channel),
+        channelDeliveryClass: (channel) => ep().channelDeliveryClass(channel),
+        refreshChannels: () => ep().readChannels(),
+        listChannels: () => ep().listChannels(),
+        memberships: (channel) => ep().fetchMemberships(channel),
+        deliveryLease: (shard) => ep().readDeliveryLease(shard),
+        deliveryLeaseHolder: (shard) => ep().deliveryLeaseHolder(shard),
+        chatFrontier: () => ep().chatFrontier(),
+        recallChannel: (channel, sinceSeq) => ep().recallChannel(channel, sinceSeq),
       },
       call: {
-        joinChannel: (channel) => ep.joinChannel(channel),
-        leaveChannel: (channel, legacy) => ep.leaveChannel(channel, legacy),
-        invokeService: (endpoint, command, args, opts) => ep.invokeService(endpoint, command, args, opts),
-        followServiceGoal: (endpoint, submit, deadlineMs, opts) => ep.followServiceGoal(endpoint, submit, deadlineMs, opts),
-        serviceRailCaller: () => ep.serviceRailCaller(),
-        tap: (handler, subject) => ep.tap(handler, { subject }),
+        joinChannel: (channel) => ep().joinChannel(channel),
+        leaveChannel: (channel, legacy) => ep().leaveChannel(channel, legacy),
+        invokeService: (endpoint, command, args, opts) => ep().invokeService(endpoint, command, args, opts),
+        followServiceGoal: (endpoint, submit, deadlineMs, opts) => ep().followServiceGoal(endpoint, submit, deadlineMs, opts),
+        serviceRailCaller: () => ep().serviceRailCaller(),
+        tap: (handler, subject) => ep().tap(handler, { subject }),
       },
     };
   }
@@ -290,7 +313,7 @@ const ASYNC_MEMBERS = new Set([
   "take",
   "publish.multicast", "publish.unicast", "publish.anycast", "publish.anycastStatus", "publish.cancelAnycast",
   "presence.setStatus", "presence.setActivity", "presence.setCondition", "presence.setCardModel", "presence.setCardCwd",
-  "presence.setCardMeta", "presence.setAttention", "presence.setChannelModes",
+  "presence.setCardMeta", "presence.setAttention", "presence.setChannelModes", "presence.republish",
   "read.readRoster", "read.refreshChannels", "read.listChannels", "read.memberships", "read.deliveryLease",
   "read.deliveryLeaseHolder", "read.chatFrontier", "read.recallChannel",
   "call.joinChannel", "call.leaveChannel", "call.invokeService", "call.followServiceGoal",

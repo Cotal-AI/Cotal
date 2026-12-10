@@ -49,7 +49,7 @@ import { AgentTurns, type ActiveTurn, type SettledTurn } from "./agent-turns.js"
 import { AgentPresence } from "./agent-presence.js";
 import { AgentQuiesce } from "./agent-quiesce.js";
 import { AgentOwner } from "./agent-owner.js";
-import { receiveThrough } from "./agent-port.js";
+import { receiveThrough, type LogicPort } from "./agent-port.js";
 import {
   AUTOMATIC_QUEUE_STALL_MS,
   buildMeta,
@@ -99,7 +99,7 @@ export class MeshAgent extends EventEmitter {
   private readonly managerCalls: AgentManagerCalls;
   private readonly options: MeshAgentOptions;
   private readonly inboxState = new AgentInbox({
-    endpoint: () => this.ep,
+    port: () => this.logicPort,
     config: () => this.config,
     transportConnected: () => this._transportConnected,
     connected: () => this._connected,
@@ -152,6 +152,8 @@ export class MeshAgent extends EventEmitter {
   private _stopping = false;
   /** Holds the endpoint's delivered copies; the inbox settles them only through its port. */
   private readonly owner: AgentOwner;
+  /** The only way the agent's logic reaches the mesh. */
+  private logicPort!: LogicPort;
   /** Labelling from the first message, while the seat's launch asked for it and its connector can. */
   private readonly naming?: AutoNaming;
   private readonly quiesceGate: AgentQuiesce;
@@ -245,7 +247,7 @@ export class MeshAgent extends EventEmitter {
     else if (config.autoName)
       this.log(`COTAL_AUTO_NAME is set, but ${config.connector ? `the ${config.connector}` : "this"} connector cannot ask its model for a label, so the seat shows no label`);
     this.quiesceGate = new AgentQuiesce({
-      ep: () => this.ep,
+      presence: () => this.logicPort.presence,
       connected: () => this._connected,
       transportConnected: () => this._transportConnected,
       stopping: () => this._stopping,
@@ -263,8 +265,8 @@ export class MeshAgent extends EventEmitter {
         if (this.pendingWake() > 0) this.requestWake();
       },
     });
-    this.owner = new AgentOwner(this.ep, { log: (msg) => this.log(msg), bound: () => this._connected && this._transportConnected });
-    receiveThrough(this.owner.port(), { message: (m, d, meta) => this.receive(m, d, meta), settled: (ack, outcome) => this.inboxState.settled(ack, outcome) });
+    this.owner = new AgentOwner(this.ep, { log: (msg) => this.log(msg), bound: () => this._connected && this._transportConnected, endpoint: () => this.ep });
+    receiveThrough(this.logicPort = this.owner.port(), { message: (m, d, meta) => this.receive(m, d, meta), settled: (ack, outcome) => this.inboxState.settled(ack, outcome) });
     this.ep.on("error", (e: Error) => this.handleEndpointError(e));
     // A warning is a condition the endpoint is already surviving. Log it through the same bounded
     // operator sink, but never turn it into connectionIssue: readiness is still true.
@@ -1463,7 +1465,7 @@ export class MeshAgent extends EventEmitter {
     quiesced: () => this.quiesced,
     activeTurns: () => this.activeTurns,
     config: () => this.config,
-    ep: () => this.ep,
+    presence: () => this.logicPort.presence,
     log: (...args) => this.log(...args),
     requireConnected: (...args) => this.requireConnected(...args),
     yieldTurn: (...args) => this.yieldTurn(...args),

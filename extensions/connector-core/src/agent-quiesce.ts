@@ -2,11 +2,12 @@
  * Seat-side quiesce gate for `MeshAgent`: holds incoming deliveries unacked, blocks presence
  * publication across heartbeats and reconnects, and restores both on `unquiesce`.
  */
-import type { CotalEndpoint, CotalMessage, Delivery, MessageMeta } from "@cotal-ai/core";
+import type { CotalMessage, Delivery, MessageMeta } from "@cotal-ai/core";
+import type { LogicPort } from "./agent-port.js";
 import { MAX_INBOX, ingestDedupKey } from "./agent-inbox-model.js";
 
 export interface AgentQuiesceDeps {
-  ep: () => CotalEndpoint;
+  presence: () => LogicPort["presence"];
   connected: () => boolean;
   transportConnected: () => boolean;
   stopping: () => boolean;
@@ -26,21 +27,8 @@ interface HeldDelivery {
 export class AgentQuiesce {
   private _quiesced = false;
   private readonly heldDeliveries: HeldDelivery[] = [];
-  private readonly rawPublishPresence: () => Promise<void>;
 
-  constructor(private readonly deps: AgentQuiesceDeps) {
-    const epPresence = (deps.ep() as unknown as { presence?: { publishPresence?: () => Promise<void> } }).presence;
-    if (epPresence && typeof epPresence.publishPresence === "function") {
-      const raw = epPresence.publishPresence.bind(epPresence);
-      this.rawPublishPresence = raw;
-      epPresence.publishPresence = async () => {
-        if (this._quiesced) return;
-        await raw();
-      };
-    } else {
-      this.rawPublishPresence = async () => {};
-    }
-  }
+  constructor(private readonly deps: AgentQuiesceDeps) {}
 
   get quiesced(): boolean {
     return this._quiesced;
@@ -69,6 +57,7 @@ export class AgentQuiesce {
   quiesce(): void {
     if (this._quiesced) return;
     this._quiesced = true;
+    this.deps.presence().hold(true);
     this.deps.cancelTurnRetry();
   }
 
@@ -77,6 +66,7 @@ export class AgentQuiesce {
     if (!this._quiesced) return;
     if (this.deps.stopping()) {
       this._quiesced = false;
+      this.deps.presence().hold(false);
       this.heldDeliveries.length = 0;
       return;
     }
@@ -87,8 +77,9 @@ export class AgentQuiesce {
       }
     }
     this._quiesced = false;
+    this.deps.presence().hold(false);
     if (this.deps.connected() && this.deps.transportConnected() && !this.deps.stopping()) {
-      await this.deps.inOrder(() => this.rawPublishPresence()).catch(() => {});
+      await this.deps.inOrder(() => this.deps.presence().republish()).catch(() => {});
     }
     this.deps.onResume();
   }
