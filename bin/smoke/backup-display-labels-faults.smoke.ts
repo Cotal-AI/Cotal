@@ -189,7 +189,8 @@ const configDir = join(home, "xdg");
 const sandbox = recordSmokeSandbox({ root, cotalHome: home, xdgConfigHome: configDir });
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith("COTAL_")));
 Object.assign(env, { COTAL_HOME: home, XDG_CONFIG_HOME: configDir, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1" });
-Object.assign(process.env, { COTAL_HOME: home, XDG_CONFIG_HOME: configDir });
+process.env.COTAL_HOME = home;
+process.env.XDG_CONFIG_HOME = configDir;
 const server = `nats://127.0.0.1:${await freePort()}`;
 
 const detail = (stdout: string): string => JSON.stringify((JSON.parse(stdout || "{}") as { error?: { cause?: unknown } }).error?.cause);

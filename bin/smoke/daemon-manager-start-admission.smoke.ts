@@ -5,6 +5,7 @@ import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mock } from "node:test";
+import { emitSentinel } from "@cotal-ai/smoke-kit";
 import { readLine } from "../daemon/client.js";
 import { createDiskFullState } from "../daemon/disk-state.js";
 import { DAEMON_PROTOCOL_VERSION } from "../daemon/endpoint.js";
@@ -93,6 +94,8 @@ async function fixture(home: string, version: number) {
   } };
 }
 
+let cellsRun = 0;
+
 async function cell(runCell: (run: Awaited<ReturnType<typeof fixture>>) => Promise<void>, version = MANAGER_START_ADMISSION_PROTOCOL, mockTimeouts = true): Promise<void> {
   const home = mkdtempSync(join(tmpdir(), "manager-start-admission-"));
   const previousHome = process.env.COTAL_HOME;
@@ -100,7 +103,7 @@ async function cell(runCell: (run: Awaited<ReturnType<typeof fixture>>) => Promi
   if (mockTimeouts) mock.timers.enable({ apis: ["setTimeout"] });
   try {
     const run = await fixture(home, version);
-    try { await runCell(run); } finally { await run.close(); }
+    try { await runCell(run); cellsRun++; } finally { await run.close(); }
   } finally {
     if (mockTimeouts) mock.timers.reset();
     if (previousHome === undefined) delete process.env.COTAL_HOME;
@@ -314,3 +317,4 @@ if (process.platform !== "win32") {
 }
 
 console.log("PASS Manager start admission and operation deadlines");
+emitSentinel({ passed: cellsRun, failed: 0 });
