@@ -70,6 +70,8 @@ export async function reconcileSessionConnections(opts: {
   jsm: JetStreamManager; kv: KV; space: string; secret: string; seq: number; maxRows: number; releaseWindowMs: number; signal: AbortSignal;
   log?: (line: string) => void;
   transient?: () => void;
+  /** Called for each receipt row (not each purge marker) the walk reads. */
+  onRow?: () => void;
   retryLogged?: Set<string>;
   retries?: Map<string, { nextAt: number; delayMs: number }>;
   evict(principal: string, connections: KickTarget[]): Promise<EvictionResult>;
@@ -116,6 +118,7 @@ export async function reconcileSessionConnections(opts: {
       seq = message.seq + 1;
       const key = message.subject.slice(prefix.length);
       if (message.header?.get("KV-Operation")) { forget(key); continue; }
+      opts.onRow?.();
       if ((opts.retries?.get(key)?.nextAt ?? 0) > Date.now()) continue;
       let row: SessionConnection;
       try {
@@ -185,7 +188,20 @@ export async function reconcileSessionConnections(opts: {
   }
 }
 
-/** Run bounded passes until the authority stops, with one in-flight pass to drain. */
+/**
+ * Run bounded passes until the authority stops, with one in-flight pass to drain. A pass reads the
+ * auth stream's position (creation time and last sequence) first and walks the receipts only when
+ * something may have changed: the position moved, the walk of this cycle met a receipt or has not
+ * reached the end, a retry is pending, or the position could not be read. Every receipt is a write
+ * to that stream, so a receipt written after the last walk's position read moves the position.
+ *
+ * A cycle is the walk from sequence 1 to the end of one stream incarnation, over as many passes as
+ * the row cap needs. Only an empty cycle that began at sequence 1 of the incarnation whose position
+ * the pass read lets later passes skip the walk. A replaced stream, a sequence that went backwards
+ * drop the cursor and the proof, and the walk restarts at sequence 1. Writes inside one incarnation
+ * never restart a cycle. An unreadable position proves nothing and is reported once; the bounded
+ * walk goes on without it and the next readable position is compared with the last one read.
+ */
 export function startSessionConnectionSweep(opts: Pick<Parameters<typeof reconcileSessionConnections>[0], "jsm" | "kv" | "space" | "secret" | "releaseWindowMs" | "evict"> & {
   canSweep(): boolean;
   log(line: string): void;
@@ -193,15 +209,41 @@ export function startSessionConnectionSweep(opts: Pick<Parameters<typeof reconci
   const abort = new AbortController();
   const retryLogged = new Set<string>();
   const retries = new Map<string, { nextAt: number; delayMs: number }>();
-  let seq = 1, delayMs = 1000, failureLogged = false;
+  let seq = 1, delayMs = 1000, failureLogged = false, positionFailureLogged = false;
+  let cycle: { created: string; lastSeq: number; rows: number } | undefined, emptyAt: string | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let flight: Promise<void> = Promise.resolve();
+  const readPosition = async (): Promise<{ created: string; lastSeq: number } | undefined> => {
+    try {
+      const info = await opts.jsm.streams.info(`KV_${epAuthBucket(opts.space)}`);
+      positionFailureLogged = false;
+      return { created: info.created, lastSeq: info.state.last_seq };
+    } catch (e) {
+      if (!abort.signal.aborted && !positionFailureLogged) {
+        opts.log(`auth-plane: session connection sweep could not read the auth stream position: ${e instanceof Error ? e.message : String(e)}; walking without it`);
+        positionFailureLogged = true;
+      }
+      return undefined;
+    }
+  };
+  const pass = async (): Promise<void> => {
+    const position = await readPosition();
+    const at = position && `${position.created}:${position.lastSeq}`;
+    if (!position) emptyAt = undefined;
+    else if (!cycle || cycle.created !== position.created || position.lastSeq < cycle.lastSeq) { seq = 1; cycle = { ...position, rows: 0 }; emptyAt = undefined; }
+    else cycle.lastSeq = position.lastSeq;
+    if (at !== undefined && at === emptyAt && retries.size === 0) return;
+    emptyAt = undefined;
+    if (cycle && seq === 1) cycle.rows = 0;
+    const run = cycle;
+    seq = (await reconcileSessionConnections({ ...opts, seq, maxRows: 64, signal: abort.signal, retryLogged, retries, onRow: () => { if (run) run.rows++; } })) ?? 1;
+    if (run && run.rows === 0 && seq === 1) emptyAt = at;
+  };
   const schedule = (): void => {
     if (abort.signal.aborted || !opts.canSweep()) return;
     timer = setTimeout(() => {
       if (abort.signal.aborted || !opts.canSweep()) return;
-      flight = reconcileSessionConnections({ ...opts, seq, maxRows: 64, signal: abort.signal, retryLogged, retries }).then((next) => {
-        seq = next ?? 1;
+      flight = pass().then(() => {
         delayMs = 1000;
         failureLogged = false;
       }, (e: unknown) => {
