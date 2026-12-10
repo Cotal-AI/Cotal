@@ -287,10 +287,56 @@ async function lostCleanupAck(broker: HostedAuthFixture, account: HostedAuthAcco
   } finally { b.f.placementAuthority.witness.refuseReads = false; await b.f.close(); }
 }
 
+// A healthy retry: the proof is present through the preflight, the abort terminal lands, and the recovery call reaches the cleanup record.
+// STAND-IN: the fixture controls the window between the pre-dispatch read and the broker's acceptance; the proof's change in that window is the fixture's, not a real authority's.
+// The wrapper withdraws the proof before it forwards a cleanup record to the broker and returns the broker's answer unchanged; the witness wrapper only counts `begin`.
+async function recoverWithdrawingAtCleanup(s: Staged) {
+  const nc = s.f.writer.nc, request = nc.request, witness = s.f.placementAuthority.witness, begin = witness.begin;
+  let withdrawn = 0;
+  const begun: number[] = [];
+  witness.begin = function(previous, point) { begun.push(point.seq); return begin.call(this, previous, point); };
+  nc.request = async function(subject, data, options) {
+    if (subject === s.f.subject && options?.headers?.get(eventHeader)?.startsWith("cleanup:")) {
+      withdrawn++;
+      loseProof(s)();
+    }
+    return request.call(this, subject, data, options);
+  };
+  try {
+    const round = await recoverCounted(s);
+    return { withdrawn, begun, ...round };
+  } finally { nc.request = request; witness.begin = begin; restoreProof(s); }
+}
+
+// With no supported acceptance-bound proof, a recovery that has landed the abort terminal initiates no cleanup append: no attempt of kind cleanup,
+// no cleanup record in the stream, the answer owed, no retire entry, no witness intent for a cleanup position, and the controls the attempt holds stay held.
+async function noNewCleanup(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const s = await staged(broker, account);
+  try {
+    assert.deepEqual(await logOf(s), [], "read from the broker: no record of the attempt before the call");
+    const call = await recoverWithdrawingAtCleanup(s);
+    const stored = await cleanupRecord(s);
+    const cleanupAttempts = call.attempts.cleanup ?? 0;
+    const observed = { call, stored };
+    console.log(`OBSERVED U1: attempts ${JSON.stringify(call.attempts)}, cleanup stored ${stored.count > 0 ? "yes" : "no"}, answer ${call.answer}, retire entries ${JSON.stringify(call.retired)}`
+      + (stored.count > 0 ? "; stored after the fixture withdrew the proof before the broker's acceptance (fixture-controlled)" : ""));
+    assert.equal(cleanupAttempts, 0, say(observed));
+    assert.equal(stored.count, 0, say(observed));
+    assert.deepEqual(call.begun.filter(seq => seq === s.base + 3), [], say(observed));
+    const owed = required(s, ["recovery", "terminal"], "owed", [], s.controls.length);
+    const { attempts, begun, withdrawn, ...round } = call;
+    assert.deepEqual(round, owed, say(observed));
+    assert.equal(attempts.save ?? 0, 0, say(observed));
+    assert.equal(begun.length, 2, say(observed));
+    assert.equal(withdrawn, 0, say(observed));
+  } finally { await s.f.close(); }
+}
+
 export const joinedLostAckCells = (broker: HostedAuthFixture, account: HostedAuthAccount) => [
   ["L1 a lost acknowledgement without proof stays owed", () => lostWithoutProof(broker, account)],
   ["L2 a lost acknowledgement with a verified landed terminal reconciles once", () => lostWithProof(broker, account)],
   ["L3 a marker without a terminal and without sufficient proof stays owed", () => markerOnly(broker, account)],
   ["F1 proof lost between the abort terminal and cleanup leaves the cleanup undone", () => lostBeforeCleanup(broker, account)],
   ["L5 a cleanup whose acknowledgement is lost after it landed is reconciled from the exact stored record and never sent again", () => lostCleanupAck(broker, account)],
+  ["U1 with no supported acceptance-bound proof, recovery initiates no new cleanup append: debt stays owed and slots stay held", () => noNewCleanup(broker, account)],
 ] as const;

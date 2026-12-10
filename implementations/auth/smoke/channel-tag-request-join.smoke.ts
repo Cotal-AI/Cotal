@@ -543,7 +543,7 @@ async function main() {
       try { await run(); suite.check(name, true); }
       catch (error) { suite.check(name, false, error instanceof Error ? error.stack : String(error)); }
     }
-    suite.check("cell count: 83 behavior cells plus this count check", suite.passed() + suite.failed() === 83);
+    suite.check("cell count: 84 behavior cells plus this count check", suite.passed() + suite.failed() === 84);
   } finally {
     await broker.close();
     suite.finish();
