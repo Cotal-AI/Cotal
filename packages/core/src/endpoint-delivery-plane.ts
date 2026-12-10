@@ -11,7 +11,7 @@ import { aclRetired, readAcl } from "./acls.js";
 import { ANYCAST_CANCEL_OP, ANYCAST_STATUS_OP, ANYCAST_TAKES_OP } from "./anycast-requests.js";
 import { DELIVERY_LIMIT_HEADER, HISTORY_NO_COUNT } from "./backup-config.js";
 import { isRestoredConsumer, validatePersistentConsumer } from "./backup.js";
-import { ackWaitOf, authenticatedChannelMessage, durableDelivery, isRecord } from "./endpoint-inbound.js";
+import { ackWaitOf, authenticatedChannelMessage, durableDelivery, isRecord, recordBound } from "./endpoint-inbound.js";
 import { isPlane3DeliveryFrame, type Plane3DeliveryFrame } from "./endpoint-delivery-frame.js";
 import { channelSubjectInSpace, isRoutedPluginChannel, PLUGIN_CHANNEL_CATCHUP_AGE_MS } from "./endpoint-channel-route.js";
 import { isFromSubjectSender } from "./endpoint-messages.js";
@@ -1383,6 +1383,7 @@ export class EndpointDeliveryPlane {
    *  list declared on a credential that cannot fetch the durable refuses. */
   async pumpDlv(): Promise<void> {
     if (!this.conn.js) return;
+    const boundOn = this.conn.nc;
     if (!this.identity.ownLifecycleUid) return; // no lifecycle uid — never provisioned for Plane-3 (its durable is lifecycle-keyed)
     if (this.identity.allowSubscribe?.length === 0) return; // known channel-less grant: no DLV durable or bind rows exist
     const durable = dlvDurable(this.identity.owner, this.identity.actor, this.identity.ownLifecycleUid);
@@ -1414,6 +1415,7 @@ export class EndpointDeliveryPlane {
       `delivery durable "${durable}" for space "${this.identity.space}" bound while the plane this connection reaches has no ready delivery lease, so the durable delivers nothing until a delivery daemon serves this plane. If a daemon serves this space on another plane, reconnect against it, which re-binds the durable there.`,
     ));
     const ackWaitMs = await ackWaitOf(consumer);
+    const bound = await recordBound(this.conn, boundOn, consumer);
     const msgs = await consumer.consume();
     this.delivery.streamMsgs.push(msgs);
     void (async () => {
@@ -1449,7 +1451,7 @@ export class EndpointDeliveryPlane {
         if (isRoutedPluginChannel(this.conn.pluginChannelsEnabled, raw.channel)) { m.ack(); continue; }
         const msg = authenticatedChannelMessage(raw.msg, raw.channel);
         if (msg.from?.id === this.identity.card.id) { m.ack(); continue; } // own echo (defensive)
-        this.emit("message", msg, durableDelivery(m, ackWaitMs), { historical: false, kind: "channel" } satisfies MessageMeta);
+        this.emit("message", msg, durableDelivery(m, ackWaitMs, this.conn, bound, boundOn, () => this.lifecycle.stopped), { historical: false, kind: "channel" } satisfies MessageMeta);
       }
     })().catch((e) => { if (!this.lifecycle.stopped) this.emit("error", e as Error); });
   }

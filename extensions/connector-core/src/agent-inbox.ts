@@ -28,10 +28,26 @@ export class AgentInbox {
       this.transportDrops++;
       for (const p of this.inbox.filter((x) => x.take && !this.inFlightIds.has(x.item.recvKey))) this.regate(p);
     }
-    if (connected && this.mayAskTakes()) {
-      this.dropLapsedTakes();
-      for (const p of this.gated) if (p.taking === undefined) this.emit("incoming", p.item);
-    }
+    if (connected && this.mayAskTakes()) this.announceHeld();
+  }
+
+  /** The endpoint finished binding. The announcement a rebuild triggers comes from here and not from
+   *  its transport edge, so a host is not asked about a held request before the bind can answer for it.
+   *  Other wakes are unchanged, such as the take retry timer. */
+  onBound(): void {
+    if (this.mayAskTakes()) this.announceHeld();
+  }
+
+  private announceHeld(): void {
+    this.dropLapsedTakes();
+    for (const p of this.gated) if (p.taking === undefined) this.emit("incoming", p.item);
+  }
+
+  /** A held request that arrives or is delivered again while the endpoint is binding is not announced
+   *  here: {@link onBound} announces it once the bind has finished. This holds back the announcement a
+   *  rebuild triggers and no other wake. The take retry timer can still announce before the bind. */
+  private announcedAtBind(p: Pending): boolean {
+    return !this.deps.connected() && this.gated.includes(p);
   }
 
   stop(): void {
@@ -273,7 +289,7 @@ export class AgentInbox {
         // A role request taken for an earlier copy and not yet shown needs a take of this one: the
         // broker redelivered it, so the earlier take may have lost it to another holder.
         else if (existing.take && existing.takenCount !== existing.item.deliveryCount) this.regate(existing);
-        if (existing.item.kind !== "channel" || (delivery.redelivery?.deliveryCount ?? 1) > 1) this.emit("incoming", existing.item);
+        if (!this.announcedAtBind(existing) && (existing.item.kind !== "channel" || (delivery.redelivery?.deliveryCount ?? 1) > 1)) this.emit("incoming", existing.item);
       }
       return;
     }
@@ -384,7 +400,7 @@ export class AgentInbox {
       pending.take = delivery.take;
       this.gated.push(pending);
       if (this.gated.length > MAX_INBOX) this.gated.shift();
-      this.emit("incoming", item);
+      if (!this.announcedAtBind(pending)) this.emit("incoming", item);
       return;
     }
     this.admit(pending);
@@ -692,7 +708,7 @@ export class AgentInbox {
   /** Whether a held role request may be asked about now: the link is up, and no take nobody could
    *  decide is being waited out ({@link heldTake}). */
   private mayAskTakes(): boolean {
-    return this._transportConnected && (!this.heldTake || Date.now() >= this.heldTake.retryAt);
+    return this._transportConnected && this.deps.connected() && (!this.heldTake || Date.now() >= this.heldTake.retryAt);
   }
 
   /** Whether a read may be offered a held role request now: the link is up and its take is out
@@ -895,7 +911,7 @@ export class AgentInbox {
    *  down throws, which is the same lost ownership. */
   private renewOwned(p: Pending): boolean {
     if (!p.redelivery || p.ownedUntil === undefined || Date.now() >= p.ownedUntil) return false;
-    if (!this._transportConnected) return true;
+    if (!this._transportConnected || !this.deps.connected()) return true;
     try {
       p.redelivery.working();
     } catch {

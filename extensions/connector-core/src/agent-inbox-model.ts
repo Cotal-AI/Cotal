@@ -13,6 +13,9 @@ export interface AgentInboxDeps {
   endpoint: () => CotalEndpoint;
   config: () => AgentConfig;
   transportConnected: () => boolean;
+  /** Whether the endpoint finished its bind. It stays true across a transport blip the client redials
+   *  itself, and is false from a rebuild's start until its bind completes. */
+  connected: () => boolean;
   emit: (event: "incoming" | "mention-wake", item: InboxItem) => void;
   warning: (error: Error) => void;
   noteDirected: (item: InboxItem) => void;
