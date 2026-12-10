@@ -83,6 +83,10 @@ is marked `not acted on`: its step was in a branch that lost a race, or its paus
 was then cancelled, as a losing branch's pause is. `--json` carries the race's `winner` and, on each
 step of a losing branch, the `lostRace` it lost.
 
+A step that acted on agents carries them in `--json` as `agents`, each as `name#lifecycleUid`: the
+agent a `spawn` made, the agent a `turn`, `ask` or `monitor` addressed, and the agents a `notify`
+told. A step a host recorded before it bound its agent has none.
+
 A settled step is never answered twice, so a participant who changes their mind uses `amend`. It
 files a new answer beside the accepted one, naming the answer it supersedes, and `show` prints
 each amendment under the step as an `amended` line, in the order the store committed them. The last

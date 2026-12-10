@@ -1162,9 +1162,12 @@ export const MANAGER_STATUS_CONTRACT: { input: CompiledContract; output: Compile
  *  `outlineUnreadable` when this host refuses to parse it. Both schemas are closed, so a
  *  revision-62 contract rejects the request and the reply.
  *
- *  64 = `show-persona` reports the template's pinned variant when it has one. */
+ *  64 = `show-persona` reports the template's pinned variant when it has one.
+ *
+ *  65 = a `run-status` step row names the agents the step produced or addressed (`agents`). The
+ *  journal item schema is closed, so a revision-64 contract rejects a reply that carries it. */
 export function managerClusterDocument(): ClusterDocument {
-  return buildClusterDocument(MANAGER_CLUSTER_URN, 64, ROWS);
+  return buildClusterDocument(MANAGER_CLUSTER_URN, 65, ROWS);
 }
 
 /** Revision, count, and names from the shipped cluster document. Reached smokes derive surface pins from this. */

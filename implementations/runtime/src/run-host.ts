@@ -97,6 +97,31 @@ export function journalOutcomeOf(e: JournalEntry): string {
 
 type StepJournalRow = Extract<RunJournalRow, { readonly kind: "step" }>;
 
+/** The agents a step produced or addressed, as `name#lifecycleUid`, from what the entry already
+ *  records: a settled `spawn` or `participant` result's handle, the seat a `turn` was accepted for,
+ *  the agent an `ask` or `monitor` bound, and the agents a `notify` bound. Empty for every other
+ *  step, and for one that has not bound its agent yet or was recorded before it bound one. */
+function stepAgents(e: JournalEntry): string[] {
+  const external = e.external as { agent?: unknown; agents?: unknown; name?: unknown; uid?: unknown } | undefined;
+  switch (e.kind) {
+    case "spawn":
+    case "participant": {
+      const settled = e.state === "settled" && e.result !== null && typeof e.result === "object" ? (e.result as { agent?: unknown }).agent : undefined;
+      if (typeof settled === "string") return [settled];
+      return e.kind === "participant" && typeof external?.name === "string" && typeof external.uid === "string" ? [`${external.name}#${external.uid}`] : [];
+    }
+    case "turn":
+      return typeof external?.name === "string" && typeof external.uid === "string" ? [`${external.name}#${external.uid}`] : [];
+    case "ask":
+    case "monitor":
+      return typeof external?.agent === "string" ? [external.agent] : [];
+    case "notify":
+      return Array.isArray(external?.agents) ? external.agents.filter((a): a is string => typeof a === "string") : [];
+    default:
+      return [];
+  }
+}
+
 /** Build the one step-row view used by both hosted status reads and the local journal command. */
 export function journalStepRow(n: number, e: JournalEntry): StepJournalRow {
   const outcome = journalOutcomeOf(e);
@@ -120,6 +145,7 @@ export function journalStepRow(n: number, e: JournalEntry): StepJournalRow {
         ...(typeof result.at === "number" ? { at: result.at } : {}),
       }
     : undefined;
+  const agents = stepAgents(e);
   // A race that took a branch's value settles `{ branches, value: { index, value } }`, where
   // `index` names that branch.
   const winner = e.kind === "race" && e.status === "ok" && result?.value !== null && typeof result?.value === "object"
@@ -139,6 +165,7 @@ export function journalStepRow(n: number, e: JournalEntry): StepJournalRow {
     startedAt: e.startedAt,
     ...(e.endedAt !== undefined ? { endedAt: e.endedAt } : {}),
     ...(typeof winner === "string" ? { winner } : {}),
+    ...(agents.length > 0 ? { agents } : {}),
     ...(typeof external?.asks === "string" ? { asks: external.asks } : {}),
     ...(external?.schema !== undefined ? { schema: external.schema } : {}),
     ...(typeof external?.addressee === "string" ? { addressee: external.addressee } : {}),
