@@ -285,7 +285,15 @@ cells in two jobs with the same steps. The cells that run on an arm64 Mac form t
 runs at most four at a time, because hosted arm64 Mac machines are short and the release's own
 Mac jobs need two of them as well. The other 38 cells are admitted concurrently. The summary job
 waits for both jobs and requires every cell. GitHub runner availability still controls when a job
-starts. The six native builders retain their separate concurrency limit. Artifact timestamps record
+starts. The five native builders off arm64 Mac retain their separate concurrency limit. The arm64 Mac
+builder is a job of its own, because the host sometimes gives it no machine and ends it after about 15
+minutes with no step run. Its first step records that it got a machine. When that record is missing,
+and the run was not cancelled, one retry runs on the same label with the same steps in the same run.
+The candidate is packed from whichever of the two succeeded. A builder that ran and failed is not
+retried. The summary records what both jobs reported. After a retry that succeeded, the run's
+conclusion still reads cancelled or failure, because the first builder stays a cancelled job. Read the
+result of the `release-summary` job and its census of required, passed and failed cells instead.
+Artifact timestamps record
 actual durations; neither the workflow limit nor the per-job timeout is a publication-time guarantee.
 
 ## Exclusions
