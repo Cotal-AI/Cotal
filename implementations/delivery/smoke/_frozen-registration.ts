@@ -101,6 +101,9 @@ export interface Stack {
 export async function stack(label: string, ttl: number): Promise<Stack> {
   const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), `${SMOKE_BROKER_TOKEN}frh-`));
   mkdirSync(join(root, ".cotal"), { recursive: true, mode: 0o700 });
+  // The machine registry this stack writes is its own, under its root, so it is removed with the root.
+  process.env.COTAL_HOME = join(root, "home");
+  mkdirSync(process.env.COTAL_HOME, { recursive: true, mode: 0o700 });
   const port = await pickFreePort();
   const servers = `nats://127.0.0.1:${port}`;
   const broker = await createBrokerAuth(`frh-${label}`);

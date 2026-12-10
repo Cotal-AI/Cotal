@@ -33,8 +33,7 @@
  * Cells 2, 6, 7, 7a and 8 (the binder) are in frozen-registration-binder.smoke.ts; cell 0 is
  * attributed-freeze.smoke.ts; cells 4m and 7c are the existing artifacts-endpoint and gate-reconcile suites.
  */
-import { existsSync, mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { connect, credsAuthenticator, headers } from "@nats-io/transport-node";
 import { Kvm } from "@nats-io/kv";
@@ -56,9 +55,6 @@ const EXPECTED_CELLS = 34;
 // executor publishes nothing, so a registration that is not held completes its broker step.
 const TTL = 30;
 const { check, finish, passed, failed } = createSuite();
-
-// The machine registry this suite writes is its own, never the operator's.
-process.env.COTAL_HOME = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "frhhome-"));
 
 const servedKey = async (s: Stack): Promise<string> => credsClaims((await s.store.get(daemonEndpointKey(s.space, ARTIFACTS_ENDPOINT, DAEMON_ENDPOINT_SERVE_CREDS_KIND)))!).sub!;
 const revokedAt = async (s: Stack, key: string): Promise<number | undefined> => accountRevocations((await s.savedAuth()).account.jwt)[key];

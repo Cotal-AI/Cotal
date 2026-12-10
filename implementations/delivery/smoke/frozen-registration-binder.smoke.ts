@@ -15,8 +15,7 @@
  *  - 7: the same eviction kicks the connection, which reconnects on the same key; nothing retires;
  *  - 8: a short-lived serve credential with no renewal: at `exp` the binder unbinds with the expiry cause.
  */
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ARTIFACTS_ENDPOINT, credsClaims } from "@cotal-ai/core";
 import { DAEMON_ENDPOINT_SERVE_CREDS_KIND, daemonEndpointKey, renewDaemonEndpoint } from "@cotal-ai/workspace";
@@ -25,8 +24,6 @@ import { freezeByS6, spec, stack, wait, type Stack } from "./_frozen-registratio
 
 const EXPECTED_CELLS = 8;
 const { check, finish, passed, failed } = createSuite();
-
-process.env.COTAL_HOME = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "frbhome-"));
 
 /** Poll serveState until `ok` holds or `ms` passes; returns the last answer and when it held. */
 async function until(s: Stack, ok: (st: Record<string, unknown>) => boolean, ms: number): Promise<{ state: Record<string, unknown> | string; atMs?: number }> {
