@@ -667,10 +667,12 @@ try {
     // The launch fact a Manager reports comes from this declaration.
     const declared = (preload: string[]) => execFileSync(process.execPath,
       ["--import", tsx, ...preload.flatMap((p) => ["--import", p]), "--input-type=module", "-e",
-        `const { claudeConnector } = await import(${JSON.stringify(pathToFileURL(join(here, "..", "src", "extension.ts")).href)}); process.stdout.write(String(claudeConnector.prompts));`],
+        `const { claudeConnector } = await import(${JSON.stringify(pathToFileURL(join(here, "..", "src", "extension.ts")).href)}); process.stdout.write(JSON.stringify(claudeConnector.prompts ?? null));`],
       { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
     check("the Claude connector declares prompts off Windows", declared([]) === "true");
-    check("H3, Windows: the Claude connector does not declare prompts, so the Manager fact is false", declared([AS_WINDOWS]) === "undefined");
+    const windows = JSON.parse(declared([AS_WINDOWS])) as unknown;
+    check("H3, Windows: the Claude connector declares a reason instead of prompts, so the Manager fact is false and the row says why",
+      typeof windows === "object" && windows !== null && typeof (windows as { reason?: unknown }).reason === "string" && (windows as { reason: string }).reason.trim() !== "", windows);
   }
 } finally {
   await new Promise<void>((resolve) => server.close(() => resolve()));
