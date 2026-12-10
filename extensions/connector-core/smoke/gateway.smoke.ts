@@ -360,7 +360,7 @@ async function checkHostOutcome(client: Client): Promise<void> {
   outcome("outcome_reason", { reasons: [{ kind: "channel", name: "incidents", code: "outside-access" }, { kind: "capability", name: "artifacts", code: "not-approved" }] });
   const reason = await connectWith(client, "outcome_reason", { channels: ASKED, capabilities: ["artifacts"] });
   check("a recognized reason prints stock wording beside the left-out channel",
-    reason.head.includes(`${INCIDENTS_LINE} The host reports: outside the approver's access.`), reason.head);
+    reason.head.includes(`${INCIDENTS_LINE} The host reports: outside the approver's access; the host does not say when it checked.`), reason.head);
   check("a not-approved report prints stock wording beside the left-out capability",
     reason.head.includes("Requested the artifacts capability. Not granted. The host reports: not approved."), reason.head);
 
