@@ -11,7 +11,11 @@
  *  - a copy held by an endpoint that was stopped stays unacknowledged with no error, as it always has
  *    (the drain throws nothing and the broker still counts the copy as pending);
  *  - a host that holds the copy inside the transport up edge of the reconnect, before the bind has
- *    finished, still gets it renewed once the bind has, and is not delivered it again while it holds it.
+ *    finished, still gets it renewed once the bind has, and is not delivered it again while it holds it;
+ *  - a copy a host surfaces while the reconnect has no connection is acknowledged once the bind has
+ *    finished: the drain reports no failed acknowledgement and the broker does not deliver it again;
+ *  - the same drain on a consumer that was deleted and created again before the rebind is never
+ *    acknowledged on the new consumer: a later drain of it still reports it failed.
  *
  * Run: pnpm smoke:reconnect-held-delivery   (needs `nats-server` on PATH; local-only)
  */
@@ -215,6 +219,69 @@ try {
     "5d once released it is shown once and its acknowledgement is accepted",
     drainedEdge.items.length === 1 && (drainedEdge.failedAckKeys ?? []).length === 0,
     { items: drainedEdge.items.length, failedAckKeys: drainedEdge.failedAckKeys },
+  );
+
+  // ── 6. an acknowledgement made while the reconnect has no connection ────────────────────────
+  console.log("[6] a copy surfaced while the reconnect has no connection is acknowledged once it is bound");
+  const gap = new MeshAgent({ ...holderConfig, name: "Gap", id: "gap_held", lifecycleUid: mintLifecycleUid() });
+  gap.on("error", () => {});
+  extra.push(gap);
+  const gapIncoming: InboxItem[] = [];
+  gap.on("incoming", (item) => gapIncoming.push({ ...item }));
+  await gap.start();
+  const textGap = "delivered, then surfaced while the reconnect had no connection";
+  await sender.unicast(gap.id, textGap);
+  check("6a the agent has the message", await until(() => gap.peekInbox().some((i) => i.text === textGap)));
+  const keyGap = gap.peekInbox().find((i) => i.text === textGap)?.recvKey ?? "";
+  let drainedGap: { items: unknown[]; failedAckKeys?: string[] } | undefined;
+  const drainInGap = (e: { connected: boolean }) => { if (!e.connected && drainedGap === undefined) drainedGap = gap.drainInboxDeliveries([keyGap]); };
+  gap.on("transport", drainInGap);
+  const reconnectGap = await gap.reconnect();
+  gap.off("transport", drainInGap);
+  check(
+    "6b the drain inside the outage returned the copy and reported no failed acknowledgement",
+    reconnectGap.ok === true && drainedGap?.items.length === 1 && (drainedGap.failedAckKeys ?? []).length === 0,
+    { reconnect: reconnectGap, items: drainedGap?.items.length, failedAckKeys: drainedGap?.failedAckKeys },
+  );
+  await sleep(ACK_WAIT_MS + 1_500);
+  check(
+    "6c once its ack wait has passed the message is not delivered again",
+    !gap.peekInbox().some((i) => i.text === textGap) && gapIncoming.filter((i) => i.text === textGap).length === 1,
+    { announced: gapIncoming.filter((i) => i.text === textGap).length },
+  );
+
+  // ── 7. the same, on a consumer replaced before the rebind ───────────────────────────────────
+  console.log("[7] a copy surfaced in the outage is not acknowledged on a consumer created again before the rebind");
+  const swapUid = mintLifecycleUid();
+  const swap = new MeshAgent({ ...holderConfig, name: "Swap", id: "swap_held", lifecycleUid: swapUid });
+  swap.on("error", () => {});
+  extra.push(swap);
+  await swap.start();
+  const textSwap = "delivered, surfaced in the outage, and its consumer was replaced";
+  await sender.unicast(swap.id, textSwap);
+  check("7a the agent has the message", await until(() => swap.peekInbox().some((i) => i.text === textSwap)));
+  const keySwap = swap.peekInbox().find((i) => i.text === textSwap)?.recvKey ?? "";
+  admin ??= await connect({ servers });
+  const jsmSwap = await jetstreamManager(admin);
+  const durableSwap = dmDurable(DEV_OWNER, "swap_held", swapUid);
+  const createdSwap = (await jsmSwap.consumers.info(dmStream(space), durableSwap)).created;
+  await jsmSwap.consumers.delete(dmStream(space), durableSwap);
+  let drainedSwap: { items: unknown[] } | undefined;
+  const drainSwap = (e: { connected: boolean }) => { if (!e.connected && drainedSwap === undefined) drainedSwap = swap.drainInboxDeliveries([keySwap]); };
+  swap.on("transport", drainSwap);
+  const reconnectSwap = await swap.reconnect();
+  swap.off("transport", drainSwap);
+  const recreatedSwap = (await jsmSwap.consumers.info(dmStream(space), durableSwap)).created;
+  check(
+    "7b the drain inside the outage returned the copy and the consumer was created again",
+    reconnectSwap.ok === true && drainedSwap?.items.length === 1 && recreatedSwap !== createdSwap,
+    { reconnect: reconnectSwap, items: drainedSwap?.items.length, createdSwap, recreatedSwap },
+  );
+  const laterSwap = swap.drainInboxDeliveries([keySwap]);
+  check(
+    "7c after the bind a drain of that copy still reports it failed, so it was never marked handled",
+    (laterSwap.failedAckKeys ?? []).includes(keySwap),
+    { later: laterSwap },
   );
 } catch (e) {
   check(`scenario threw: ${(e as Error).stack ?? (e as Error).message}`, false);

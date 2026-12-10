@@ -228,6 +228,12 @@ export function idlessDigest(m: CotalMessage): string {
   return createHash("sha256").update(JSON.stringify(m)).digest("base64url");
 }
 
+/** Whether this reader can still vouch that it holds the entry's current durable copy: its ack wait,
+ *  as last restarted here, has not run out. A live copy is never held. */
+export function holdsCopy(p: Pending): boolean {
+  return p.ownedUntil !== undefined && Date.now() < p.ownedUntil;
+}
+
 /** Record that this session handed the item's current copy to its host: a take for showing, or a
  *  hold for a frame. Only the first handoff is kept, so a frame built before or after its own hold
  *  reads the same record, and a later copy reads an earlier handoff that was never confirmed. */
