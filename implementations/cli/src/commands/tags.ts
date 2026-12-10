@@ -24,9 +24,9 @@ const subcommands = [
 
 function parse(args: ParsedArgs) {
   const [action, raw, tag, ...extra] = args.positionals;
-  const usage = (message: string): never => { throw new CommandFailure("refused", "USAGE_INVALID", message, { remedy: "run cotal help tags" }); };
+  const usage = (message: string): never => { throw new CommandFailure("refused", "USAGE_INVALID", message, { remedy: "run `cotal help tags`" }); };
   if (!action || !Object.hasOwn(DISPLAY_LABEL_COMMANDS, action) || !raw || extra.length || (action === "list" ? tag !== undefined : tag === undefined))
-    return usage("Use cotal tags list|add|remove|set <channel> [tag].");
+    return usage("Use `cotal tags list|add|remove|set <channel> [tag]`.");
   const channel = raw.replace(/^#/, "");
   try { assertValidChannel(channel); } catch { return usage("Display labels require one concrete channel name."); }
   if (!isConcreteChannel(channel)) return usage("Display labels require one concrete channel name.");
@@ -119,6 +119,11 @@ export const tagsCommand: Command = {
   kind: "command", name: "tags", group: "Messaging", summary: "list and edit channel display labels as a signed-in person",
   usage: "cotal tags list|add|remove|set <channel> [tag] [options]", positionals: "list|add|remove|set <channel> [tag]",
   flags, outputs: ["json", "plain"], subcommands, prepareMeshTarget: false,
+  examples: [
+    { command: "cotal tags list general", note: "list a channel's display labels" },
+    { command: "cotal tags add general triage", note: "add a display label to a channel" },
+    { command: "cotal tags set general status:ready", note: "replace the values of one label category" },
+  ],
   validate: (args) => { parse(args); }, run,
   complete: (argv) => ({ directive: "nofiles", items: !completingFlagValue(argv, flags) && positionalsForCompletion(argv, flags).length <= 1
     ? subcommands.map(({ name, summary }) => ({ value: name, description: summary })) : [] }),

@@ -31,8 +31,8 @@ export const artifactsSubcommands = [
     outputs: ["json", "plain"],
     prepareMeshTarget: false,
     subcommands: [
-      { name: "show", flagNames: ["space", "json", "plain"], summary: "the binding, the stored settings, the last bind proof, and what the delivery daemon reports", usage: "cotal artifacts store show [--space <name>] [--json|--plain]", outputs: ["json", "plain"], reads: true, prepareMeshTarget: false },
-      { name: "unbind", flagNames: ["space", "yes", "json", "plain"], summary: "bind the space back to the default store, jetstream", usage: "cotal artifacts store unbind [--space <name>] [-y|--yes] [--json|--plain]", outputs: ["json", "plain"], prepareMeshTarget: false },
+      { name: "show", flagNames: ["space", "json", "plain"], summary: "the binding, the stored settings, the last bind proof, and what the delivery daemon reports", usage: "cotal artifacts store show [--space <name>] [--json|--plain]", examples: [{ command: "cotal artifacts store show", note: "show where the space's artifacts are stored" }, { command: "cotal artifacts store show --space <name>", note: "show the binding of one space" }, { command: "cotal artifacts store show --json", note: "print the binding as one JSON document" }], outputs: ["json", "plain"], reads: true, prepareMeshTarget: false },
+      { name: "unbind", flagNames: ["space", "yes", "json", "plain"], summary: "bind the space back to the default store, jetstream", usage: "cotal artifacts store unbind [--space <name>] [-y|--yes] [--json|--plain]", examples: [{ command: "cotal artifacts store unbind", note: "go back to the default store" }, { command: "cotal artifacts store unbind --yes", note: "go back without the confirmation question" }, { command: "cotal artifacts store unbind --space <name>", note: "go back to the default store for one space" }], outputs: ["json", "plain"], prepareMeshTarget: false },
     ],
     examples: [
       { command: "cotal artifacts store", note: "show the binding and its last bind proof" },
