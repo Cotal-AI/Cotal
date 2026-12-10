@@ -1,5 +1,5 @@
 /**
- * The node-free half of the `agent` endpoint, revision 11 (SPEC 13.22): its command names, bounds,
+ * The node-free half of the `agent` endpoint, revision 13 (SPEC 13.22): its command names, bounds,
  * types, closed schemas as data and command rows, and the Web Crypto prompt digest. A browser loads
  * this module through `@cotal-ai/core/agent-contract`, so it imports nothing that needs Node, and it
  * computes no digest when it loads. `agent-endpoint.ts` re-exports all of it beside the compiled
@@ -21,7 +21,7 @@ export * from "./agent-native-schema.js";
 
 export const AGENT_ENDPOINT = "agent";
 export const AGENT_CLUSTER_URN = "ai.cotal.agent";
-export const AGENT_CLUSTER_REVISION = 12;
+export const AGENT_CLUSTER_REVISION = 13;
 
 export const AGENT_CMD_PROMPTS = "prompts";
 export const AGENT_CMD_PROMPT = "prompt";
@@ -45,6 +45,7 @@ export const AGENT_CMD_NATIVE_CONTROLS = "native-controls";
 export const AGENT_CMD_NATIVE_ACTION = "native-action";
 export const AGENT_CMD_NATIVE_ACTION_STATE = "native-action-state";
 export const AGENT_CMD_MODEL_CHOICES = "model-choices";
+export const AGENT_CMD_TURN_NOW = "turn-now";
 
 /** An `options` reply lists at most this many settings, and a select offers at most this many choices. */
 export const AGENT_OPTIONS_MAX = 16;
@@ -73,6 +74,9 @@ export const AGENT_COMMAND_MESSAGE_MAX = 2048;
 export const AGENT_TURN_TEXT_MAX = 262144;
 /** A `turn` carries at most this many images. */
 export const AGENT_TURN_IMAGES_MAX = 16;
+/** A `turn-now` answer counts at most this many items ahead: earlier `turn-now` items and a running
+ *  turn the stop did not end, within the queue's bound of 8. */
+export const AGENT_TURN_NOW_AHEAD_MAX = 8;
 /** A `set-model` model id is at most this many characters. */
 export const AGENT_MODEL_ID_MAX = 256;
 /** A `set-model` variant is at most this many characters. */
@@ -402,6 +406,30 @@ export interface SteerInput {
   run: { threadId: string; runId: string };
   key: string;
 }
+
+/** What `turn-now` takes: the words and images as `turn` takes them, and a key the caller makes for
+ *  this one request. */
+export interface TurnNowInput {
+  text: string;
+  images?: TurnImage[];
+  key: string;
+}
+
+/** What `turn-now` answers once the stop answered: the item's id; what happened to the running turn,
+ *  `interrupted`, `idle` when none ran, `refused` when the harness did not accept the stop and nothing
+ *  changed, or `unknown` when it failed and the turn may have stopped; where the words are; how many
+ *  items start before them while they are queued; and whether the harness takes them as the owner's
+ *  own message or as a note. */
+export interface TurnNowOutput {
+  id: string;
+  stopped: "interrupted" | "idle" | "refused" | "unknown";
+  where: "started" | "taken" | "queued";
+  ahead?: number;
+  as: "user" | "note";
+}
+
+/** The detail kind of a `turn-now` refused because its key already names other words. */
+export const AGENT_TURN_NOW_KEY_CONFLICT_DETAIL = "ai.cotal.agent.turn-now-key-conflict";
 
 /** What `steer` answers once the harness enqueued the words into that turn. */
 export interface SteerOutput {
@@ -777,6 +805,22 @@ export const AGENT_STEER_INPUT_SCHEMA = deepFreeze(closed(["text", "run", "key"]
   key: { type: "string", pattern: "^[A-Za-z0-9_-]{16,64}$" },
 }));
 export const AGENT_STEER_OUTPUT_SCHEMA = deepFreeze(closed(["id", "delivered"], { id: COMMAND_ID, delivered: { const: "running-turn" } }));
+export const AGENT_TURN_NOW_INPUT_SCHEMA = deepFreeze(closed(["text", "key"], {
+  text: { type: "string", maxLength: AGENT_TURN_TEXT_MAX },
+  images: { type: "array", minItems: 1, maxItems: AGENT_TURN_IMAGES_MAX, items: IMAGE },
+  key: { type: "string", pattern: "^[A-Za-z0-9_-]{16,64}$" },
+}));
+export const AGENT_TURN_NOW_OUTPUT_SCHEMA = deepFreeze(closed(["id", "stopped", "where", "as"], {
+  id: COMMAND_ID,
+  stopped: { enum: ["interrupted", "idle", "refused", "unknown"] },
+  where: { enum: ["started", "taken", "queued"] },
+  ahead: { type: "integer", minimum: 0, maximum: AGENT_TURN_NOW_AHEAD_MAX },
+  as: { enum: ["user", "note"] },
+}, { allOf: [
+  // `ahead` comes with a queued item only.
+  { if: { required: ["ahead"] }, then: { properties: { where: { const: "queued" } } } },
+  { if: { properties: { where: { const: "queued" } } }, then: { required: ["ahead"] } },
+] }));
 
 // Revision 10's settings. A select carries 1 to 16 choices; a boolean carries none. `pending` exists
 // only with `applies: "next-turn"`. `unsettled` and `unlisted` are the agent's own overlays: a value it
@@ -810,7 +854,7 @@ export const AGENT_SET_OPTION_OUTPUT_SCHEMA = deepFreeze(closed(["runtime", "seq
   runtime: RUNTIME, seq: uint, written: SETTING_ID, options: OPTION_LIST, unlisted: UNLISTED,
 }));
 
-/** The command rows of revision 12. Every command is untargeted. Only the prompt commands admit
+/** The command rows of revision 13. Every command is untargeted. Only the prompt commands admit
  *  both authority words. All other commands are for the owner's interactive session. */
 export const AGENT_COMMANDS = deepFreeze([
   { name: AGENT_CMD_PROMPTS, capability: "agent.prompts.read", authorities: ["owner", "grant"], input: AGENT_PROMPTS_INPUT_SCHEMA, output: AGENT_PROMPTS_OUTPUT_SCHEMA },
@@ -835,4 +879,5 @@ export const AGENT_COMMANDS = deepFreeze([
   { name: AGENT_CMD_NATIVE_ACTION, capability: "agent.native.write", authorities: ["owner"], input: AGENT_NATIVE_ACTION_INPUT_SCHEMA, output: AGENT_NATIVE_ACTION_OUTPUT_SCHEMA },
   { name: AGENT_CMD_NATIVE_ACTION_STATE, capability: "agent.native.read", authorities: ["owner"], input: AGENT_NATIVE_ACTION_STATE_INPUT_SCHEMA, output: AGENT_NATIVE_ACTION_STATE_OUTPUT_SCHEMA },
   { name: AGENT_CMD_MODEL_CHOICES, capability: "agent.model.read", authorities: ["owner"], input: AGENT_MODEL_CHOICES_INPUT_SCHEMA, output: AGENT_MODEL_CHOICES_OUTPUT_SCHEMA },
+  { name: AGENT_CMD_TURN_NOW, capability: "agent.turn.now", authorities: ["owner"], input: AGENT_TURN_NOW_INPUT_SCHEMA, output: AGENT_TURN_NOW_OUTPUT_SCHEMA },
 ].map((row) => ({ ...row, targeted: false, authorities: row.authorities as PrincipalAuthority[] })));

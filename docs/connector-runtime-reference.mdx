@@ -283,6 +283,7 @@ The agent's owner can list an agent's own harness commands and skills and queue 
 It cancels a queued command with `command-cancel` and reads how far a command got with `command-state`.
 It stops the agent's running turn with `interrupt`, so a command queued behind a turn that hangs can run.
 It gives the agent a turn on the owner's own words, images included, with `turn`, and reads what the harness reports of its context window and cost with `usage`.
+It stops the running turn and gives the agent a turn on the owner's words ahead of everything queued with `turn-now`.
 It switches the model and variant the harness runs from its next turn with `set-model`.
 No one else can call them: the broker refuses a sibling agent of the same owner, any other owner, and every grant.
 The agent cannot run a command on itself, give itself a turn or switch its own model: `command`, `turn` and `set-model` from the agent's own identity are `permission-denied`.
@@ -292,7 +293,8 @@ A connector hands `MeshAgent` a dispatcher as the `commands` option:
 - `targets` names what it runs: `command`, `skill`, both, or neither. With neither, `commands` answers `{ supported: false }`.
 - `list()` returns every command and skill the harness runs now as `{ name, target, description?, inputHint? }`, each named as `dispatch` names it. A rejection reaches the caller as `unavailable`, never as an empty list.
 - `dispatch({ target, name, args })` starts one and resolves once the harness accepted it. A command that runs the model runs as a turn of its own, and some, such as OpenCode's `goal clear`, run no turn. It throws `CommandRefused` with `not-found` or `failed-precondition` when the harness refused it and nothing started. Any other throw leaves the outcome unknown.
-- `interrupt()`, optional, stops the turn the harness is running and resolves `interrupted`, or `idle` when none ran. The connector then ends that turn as one its user stopped, so the next queued command starts. Without it, `interrupt` is `unimplemented`. A throw reaches the caller as `internal` with the outcome unknown.
+- `interrupt(handle?)`, optional, stops the turn the harness is running and resolves `interrupted`, or `idle` when none ran. The connector then ends that turn as one its user stopped, so the next queued command starts. Without it, `interrupt` is `unimplemented`. A throw reaches the caller as `internal` with the outcome unknown. With `handle`, from `running()`, it stops that turn only, resolves `idle` when another turn or none runs, and throws `CommandRefused` when the harness refused the stop and nothing changed.
+- `running()`, optional, returns the connector's handle of the turn the harness runs now, or undefined when none runs. With it, `interrupt()` and `turn()`, the agent serves `turn-now`.
 - `unsupported()`, optional, names why the harness runs no commands now, or returns undefined while it does. While it names a cause, `commands` and `usage` answer `{ supported: false }`, and `command`, `turn`, `interrupt` and `set-model` are `unimplemented` with that cause. Claude Code uses it while no command mod serves the session.
 - `watch(changed)`, optional, is called once when the endpoint opens. The dispatcher calls `changed` each time `unsupported()` may answer differently, and the agent then republishes what its presence says it serves.
 - `turn({ text, images })`, optional, hands the owner's words to the harness as its user's own message and resolves once the harness accepted it. It throws `CommandRefused` with `failed-precondition` when the harness refused it and nothing started. Without it, `turn` is `unimplemented`.
@@ -310,7 +312,7 @@ Pi's also takes `turn` with images and answers `usage`, on every Pi version, and
 Jcode's, Codex's and OpenCode's also take `turn` with images and answer `usage`.
 Codex's, OpenCode's, Jcode's, pi's from 0.84.3 and Claude Code's while its mod runs also switch the model, and so does Hermes's on a managed profile.
 
-The agent's presence carries `agentEndpoint: { interrupt, turn, images, usage, setModel, sent, steer, options, setOption, nativeControls, nativeActions }` while it serves the endpoint, so a caller can pick its path before it sends anything.
+The agent's presence carries `agentEndpoint: { interrupt, turn, images, usage, setModel, sent, steer, options, setOption, nativeControls, nativeActions, turnNow }` while it serves the endpoint, so a caller can pick its path before it sends anything.
 `MeshAgent` derives it from the dispatcher, and a connector declares nothing:
 
 - `interrupt` is true when the dispatcher has `interrupt()` and `unsupported()` names no cause.
@@ -318,6 +320,7 @@ The agent's presence carries `agentEndpoint: { interrupt, turn, images, usage, s
 - `images` is true with `turn` when it sets `images`.
 - `usage` is true when it has `usage()` and `unsupported()` names no cause.
 - `setModel` is true when it has `setModel()` and `unsupported()` names no cause.
+- `turnNow` is shown, and true, when `interrupt` and `turn` are true and it has `running()`.
 
 Without a dispatcher, all five are false. The field never claims a call the endpoint would refuse.
 
@@ -327,6 +330,17 @@ At most 8 commands and turns are queued. A queued command has no time bound: it 
 `command-state` reads `queued` while the command waits and `taken` while the harness is being asked to start it. It then reads `started`, `cancelled`, `refused` or `unknown`, and that state is final.
 Stopping the agent moves every queued command to `refused` with `unavailable`. A command the harness is still being asked to start stays `taken`, and its outcome leaves with the process.
 The agent remembers the last 32 commands to end, and an older id is `not-found`.
+
+`turn-now` takes `{ text, images?, key }` and answers `{ id, stopped, where, ahead?, as }`.
+In one step the agent puts the words at the front of the queue, behind earlier `turn-now` words, takes the connector's handle of the running turn, and asks the harness to stop that turn only.
+Until the stop answers, the agent starts nothing, these words included. A stop that names no turn can therefore at worst find the turn already ended and stop nothing, and it never reaches the owner's new words.
+`stopped` is `interrupted`, `idle` when no turn ran, `refused` when the harness did not accept the stop, or `unknown` when it failed.
+After `refused` or `unknown` the words stay queued and start when that turn ends; `command-cancel` with the `id` removes them like any queued turn.
+`where` is `started`, `taken` or `queued`, and `ahead`, only while queued, counts what starts first.
+`as` says how the harness takes the words: `user` on every connector in this release.
+The agent waits at most 10 seconds for the stop and then answers, so a caller sets a deadline of at least 11 seconds. Under 11 seconds left, the call is refused `unavailable` before anything changes. The owner session's 20-second calls fit.
+`key` is 16 to 64 characters of `[A-Za-z0-9_-]` that the caller makes for this one request. A repeat with the same key and words, or a second delivery of the same request, answers the first answer and queues nothing. The same key with other words is `bad-request`.
+[Claude Code](claude-connector-reference.mdx#agent-commands) structured seats and plugin seats with an event plane serve it, and so does [Codex](codex-connector-reference.mdx#agent-commands).
 The states, codes and outcomes are in [SPEC §13.22](../SPEC.md#1322-the-agent-endpoint).
 
 ## Native controls [#native-controls]

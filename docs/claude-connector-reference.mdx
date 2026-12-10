@@ -894,6 +894,10 @@ next turn, so the seat runs what Claude Code shows them. The seat's card keeps s
 since Claude tells the connector of neither. A Manager that restarts the seat launches it on the
 switched model and effort, so Claude Code's own view shows them too.
 
+`turn-now` is served on a seat that publishes its activity: the run the event plane shows open names
+the turn by the prompt it began with, and the mod stops that prompt's turn only. Another turn, or
+none, answers `idle`. The owner's words then start as a `turn`.
+
 The seat's presence shows `interrupt`, `turn`, `images`, `usage` and `setModel` served only while a
 mod serves the session, and it changes as the mod's reader connects or leaves. A client such as an
 ACP thread picks the endpoint or the Manager's interrupt key and `input` from it.

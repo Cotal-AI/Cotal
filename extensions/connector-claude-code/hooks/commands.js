@@ -202,8 +202,11 @@ function completion($, id) {
   });
 }
 
-async function interrupt($) {
-  if (turnId === undefined) return { op: 'interrupt', outcome: 'idle' };
+// With `prompt`, the id of the prompt the caller's turn began with, only that turn is stopped: another
+// turn, or none, is `idle`. The check and the abort run in one step after the session answers.
+async function interrupt($, { prompt } = {}) {
+  const promptId = prompt === undefined ? undefined : (await $.session.info()).promptId;
+  if (turnId === undefined || (prompt !== undefined && promptId !== prompt)) return { op: 'interrupt', outcome: 'idle' };
   const stopping = turnId;
   const from = since;
   // Claude records the tool results an abort moved to the background after the abort resolves, so
@@ -296,7 +299,7 @@ async function answerFor($, request) {
   try {
     if (request.op === 'list') return await list($);
     if (request.op === 'run') return await run($, request);
-    if (request.op === 'interrupt') return await interrupt($);
+    if (request.op === 'interrupt') return await interrupt($, request);
     if (request.op === 'prompt') return await prompt($, request);
     if (request.op === 'steer') return await steer($, request);
     if (request.op === 'usage') return await usage($);

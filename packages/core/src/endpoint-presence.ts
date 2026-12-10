@@ -1025,5 +1025,6 @@ function sameMetaValue(a: unknown, b: unknown): boolean {
 
 function sameAgentEndpoint(a: PresenceAgentEndpoint | undefined, b: PresenceAgentEndpoint | undefined): boolean {
   return a?.interrupt === b?.interrupt && a?.turn === b?.turn && a?.images === b?.images && a?.usage === b?.usage && a?.setModel === b?.setModel && a?.sent === b?.sent && a?.steer === b?.steer && a?.options === b?.options && a?.setOption === b?.setOption
-    && a?.nativeControls === b?.nativeControls && a?.nativeActions === b?.nativeActions;
+    && a?.nativeControls === b?.nativeControls && a?.nativeActions === b?.nativeActions
+    && a?.turnNow === b?.turnNow;
 }

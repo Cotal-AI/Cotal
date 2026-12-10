@@ -72,7 +72,7 @@ const settingsNow = () => ({
 function seen(msg) {
   if (msg.method === "turn/start")
     return { input: msg.params?.input, model: msg.params?.model, effort: msg.params?.effort, runs: { model: msg.params?.model ?? thread.model, effort: msg.params?.effort ?? thread.effort, mode: thread.mode } };
-  if (["thread/resume", "thread/settings/update", "model/list"].includes(msg.method)) return { params: msg.params };
+  if (["thread/resume", "thread/settings/update", "model/list", "turn/interrupt"].includes(msg.method)) return { params: msg.params };
   return {};
 }
 

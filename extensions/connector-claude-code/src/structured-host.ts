@@ -28,7 +28,9 @@ function dispatcherFor(read: () => StructuredSeat, canSwitchMode: boolean, nativ
     list: () => read().list(),
     dispatch: (command: AgentCommand) => read().dispatch(command),
     turn: (turn: AgentTurn) => read().turn(turn),
-    interrupt: () => read().interrupt(),
+    interrupt: (handle) => read().interrupt(handle),
+    // Before the seat opens no turn runs.
+    running: () => read()?.running(),
     usage: () => read().usage(),
     setModel: (model, variant) => read().setModel(model, variant),
     listModelChoices: signal => read().listModelChoices(signal),
