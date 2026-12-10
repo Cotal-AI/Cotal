@@ -468,6 +468,7 @@ export function brokerAuthPath(dir: string): string {
 export {
   identityOf,
   loadManagerInstanceIdentity,
+  loadManagerSiblingIdentities,
   createManagerInstanceIdentity,
   claimManagerSiblingIdentities,
   loadAuthInstanceIdentity,
