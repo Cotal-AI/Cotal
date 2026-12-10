@@ -890,8 +890,9 @@ export class AppServerDriver extends EventEmitter {
   /** Stop the turn running on the thread, ours or one started from the attached TUI. Codex answers
    *  `{}` and ends the turn `interrupted`, or refuses with "no active turn to interrupt" when the
    *  turn ended first (measured on codex-cli 0.170.0). */
-  async interruptTurn(): Promise<"interrupted" | "idle"> {
-    const turnId = this.currentTurnId;
+  async interruptTurn(handle?: string): Promise<"interrupted" | "idle"> {
+    // With `handle`, Codex's own `turnId` check stops that turn only: another or none is refused.
+    const turnId = handle ?? this.currentTurnId;
     if (!this.threadId || !turnId) return "idle";
     try {
       await this.request("turn/interrupt", { threadId: this.threadId, turnId });

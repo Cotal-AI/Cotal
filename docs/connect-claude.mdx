@@ -339,7 +339,7 @@ cotal spawn --harness claude --detach --opt seat-mode=structured
 
 Trust the working directory in Claude Code and configure the provider on that machine before you launch. The structured seat does not answer setup dialogs or switch to the interactive mode if it cannot start.
 
-Send text and images, stop a running turn, or answer an approval through the agent's session controls. A structured seat has no terminal, so `cotal attach` and Manager `input` are unavailable. It does not support steering a running turn, resuming a saved conversation, or starting with a kickoff prompt, first command, or once task.
+Send text and images, stop a running turn, send words now in place of the running turn with `turn-now`, or answer an approval through the agent's session controls. A structured seat has no terminal, so `cotal attach` and Manager `input` are unavailable. It does not support steering a running turn, resuming a saved conversation, or starting with a kickoff prompt, first command, or once task.
 
 The owner can search the model aliases and effort levels that the running structured session reported at initialization with `model-choices`. Searching does not switch the model or start a turn. Launch policies that lock model switching also lock this search. Change the model or effort between turns. Leaving effort out of a model switch lets Claude Code choose the level.
 

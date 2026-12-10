@@ -212,7 +212,7 @@ function commandTurns(agent: MeshAgent, drive: () => Promise<void>, flags: Comma
     /** Whether this drive starts a command instead of taking the inbox. Every drive past the loop's
      *  guard asks once. */
     due(override: string | undefined, paused: (item: InboxItem) => boolean): boolean {
-      const due = !override && agent.queuedCommands > 0 && !(lastTurnWasCommand && agent.pendingWake(paused) > 0);
+      const due = !override && agent.queuedCommands > 0 && (agent.ownerFirst || !(lastTurnWasCommand && agent.pendingWake(paused) > 0));
       lastTurnWasCommand = false;
       return due;
     },

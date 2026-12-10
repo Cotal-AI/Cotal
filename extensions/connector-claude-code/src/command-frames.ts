@@ -11,7 +11,8 @@ export type RequestId = string;
 export type CommandAsk =
   | { op: "list" }
   | { op: "run"; command: string; args: string }
-  | { op: "interrupt" }
+  /** With `prompt`, the id of the prompt the turn to stop began with: the mod stops that turn only. */
+  | { op: "interrupt"; prompt?: string }
   | { op: "prompt"; text: string }
   /** The owner's words for the turn that is running (SPEC 13.22 `steer`). `prompt` is the id of the
    *  prompt the displayed run began with, which the mod checks against the prompt the session is on. */

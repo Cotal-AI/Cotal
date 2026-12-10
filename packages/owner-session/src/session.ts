@@ -34,7 +34,8 @@ import { CallRefused, type ProcessPin, type SeatPresence, type SessionTransport 
 /** What the seat serves now, from its presence. All false while it serves no `agent` endpoint. */
 export type Serves = Required<PresenceAgentEndpoint> & { readonly prompts: boolean; readonly endpoint: boolean };
 
-const NOTHING: Serves = { endpoint: false, interrupt: false, turn: false, images: false, usage: false, setModel: false, sent: false, steer: false, options: false, setOption: false, nativeControls: false, nativeActions: false, prompts: false };
+const NOTHING: Serves = { endpoint: false, interrupt: false, turn: false, images: false, usage: false, setModel: false, sent: false, steer: false, options: false, setOption: false, nativeControls: false, nativeActions: false,
+  turnNow: false, prompts: false };
 
 /** One open prompt as the list shows it. */
 export interface OpenPrompt {
@@ -97,7 +98,8 @@ export class NotServed extends Error {
 export function servesOf(p: SeatPresence | undefined): Serves {
   const e = p?.agentEndpoint;
   if (!e || !p?.runtime) return NOTHING;
-  return { endpoint: true, interrupt: e.interrupt, turn: e.turn, images: e.images, usage: e.usage, setModel: e.setModel === true, sent: e.sent === true, steer: e.steer === true, options: e.options === true, setOption: e.setOption === true, nativeControls: e.nativeControls === true, nativeActions: e.nativeActions === true, prompts: p.prompts !== undefined };
+  return { endpoint: true, interrupt: e.interrupt, turn: e.turn, images: e.images, usage: e.usage, setModel: e.setModel === true, sent: e.sent === true, steer: e.steer === true, options: e.options === true, setOption: e.setOption === true, nativeControls: e.nativeControls === true, nativeActions: e.nativeActions === true,
+    turnNow: e.turnNow === true, prompts: p.prompts !== undefined };
 }
 
 const pinOf = (p: SeatPresence | undefined): ProcessPin | undefined =>

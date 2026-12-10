@@ -12,7 +12,8 @@
  * `not-found` and starts no turn. A skill queued behind a turn that never ends stays queued until the
  * owner's `interrupt`, which answers `interrupted`; the stopped turn frees the thread and the skill
  * runs. With no turn running, `interrupt` answers `idle`, and so does one Codex refuses because the
- * turn ended while it was on its way (fake only). The owner's `turn` runs their words, and a PNG
+ * turn ended while it was on its way (fake only). `turn-now` (fake only) stops the running turn by
+ * its id, and the owner's words are the next turn, ahead of a queued skill and a waiting message. The owner's `turn` runs their words, and a PNG
  * they attach, as a turn of its own on the same thread: `turn/start` carries the text and the image as
  * a data URL, and live Codex puts both into the model request. `usage` answers no context until
  * Codex reports token usage, then the last call's total tokens in the model's window. Presence says
@@ -257,8 +258,8 @@ try {
   const presence = webEp.getRoster().find((p) => p.card.id === `${A}.cody`);
   if (presence?.runtime) cody = { owner: A, actor: "cody", uid: W.cody.uid, runtimeId: presence.runtime.id };
   check(`the host came online${live ? " on the installed codex" : ""}`, served && cody !== undefined, served ? undefined : hostOut.join("").slice(-3000));
-  check("presence says the agent serves interrupt, turn, images, usage, set-model, sent, options, set-option, native controls and native actions",
-    same(presence?.agentEndpoint, { interrupt: true, turn: true, images: true, usage: true, setModel: true, sent: true, steer: false, options: true, setOption: true, nativeControls: true, nativeActions: true }), presence?.agentEndpoint);
+  check("presence says the agent serves interrupt, turn, images, usage, set-model, sent, options, set-option, native controls, native actions and turn-now",
+    same(presence?.agentEndpoint, { interrupt: true, turn: true, images: true, usage: true, setModel: true, sent: true, steer: false, options: true, setOption: true, nativeControls: true, nativeActions: true, turnNow: true }), presence?.agentEndpoint);
   const fresh = await call("usage");
   // Revision 11 over the shipped principal route: the catalog, one kind's rows, an unserved kind, and
   // an action the seat does not carry out.
@@ -363,6 +364,26 @@ try {
     const late = await call("interrupt");
     check("an interrupt that reaches Codex after the turn ended answers idle",
       late.ok && late.value.ok && same(late.value.data, { state: "idle" }), late.ok ? late.value : verdict(late));
+
+    // turn-now: the stop names the running turn's id, and the owner's words start next, ahead of a
+    // queued skill and of a waiting message.
+    await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.status === "idle"));
+    const heldAt = turnCount();
+    await webEp.unicast(`${A}.cody`, "HOLD-OPEN for turn-now");
+    await until(() => turnCount() > heldAt);
+    const heldId = `turn_${turnCount()}`;
+    const waitingSkill = await queue({ target: "skill", name: "smoke-echo" });
+    await webEp.unicast(`${A}.cody`, "PEER-WAITING");
+    const nowReply = await call("turn-now", { text: "NOW-WORDS", key: "codex-turn-now-key-1" });
+    const nowData = nowReply.ok && nowReply.value.ok ? nowReply.value.data as { id: string; stopped: string; as: string } : undefined;
+    check("turn-now stops the running turn and answers interrupted, as user", nowData?.stopped === "interrupted" && nowData.as === "user", nowReply.ok ? nowReply.value : verdict(nowReply));
+    const stopsSent = fakeEntries().filter((e) => e.method === "turn/interrupt").map((e) => e.params?.turnId);
+    check("the stop names the running turn's id", stopsSent.at(-1) === heldId, stopsSent);
+    await settle(nowData?.id);
+    await until(() => turnCount() > heldAt + 1);
+    check("the owner's words are the next turn, before the queued skill and the waiting message",
+      JSON.stringify(fakeTurns()[heldAt + 1]?.input ?? []).includes("NOW-WORDS"), fakeTurns().slice(heldAt).map((t) => t.input));
+    await settle(waitingSkill.id);
 
     // set-model: checked against model/list, then thread/settings/update, from the next turn on.
     await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.status === "idle"));
