@@ -106,6 +106,19 @@ const connections: Awaited<ReturnType<typeof connect>>[] = [];
 let keyedHostCalls = 0, legacyHostAdmissions = 0;
 let outageStart = Infinity;
 const outageMs = 20_000;
+const beforeSleepMs = 8_000;
+const maxCredentialAgeMs = 30_000;
+/** Time allowed for the driver to arm its pause between the parked row and the broker cut. It is a
+ * delay, not a check that the pause is armed: nothing the suite can read says so. The driver appends
+ * the row, then replays its journal and arms the pause, and a cut that lands inside that replay leaves
+ * it waiting with no deadline. In the logs of three suite runs the first pause read began 14 to 77 ms
+ * after the row; this is twenty times that. */
+const armWindowMs = 1_500;
+/** What the cell needs between the cut and the first sleep settling. The cut is the next statements
+ * after the arm window (a flag and the socket destroys, no await between), so the margin only has to
+ * cover a late timer or a slow turn of the event loop. Two seconds is about twenty times the few
+ * milliseconds those statements take, and a settle that comes late only helps. */
+const minSleepLeftAtCutMs = 2_000;
 const standingRequests: { at: number; status: number }[] = [];
 const brokerSockets = new Set<Socket>();
 let brokerCut = false;
@@ -271,6 +284,77 @@ async function untilBroker<T>(description: string, observe: () => Promise<T | un
   }
 }
 
+/** Starts a cell with fresh standing credentials: the Manager's held supervisor credential, which
+ * stands for the family adopted with it, is at most thirty seconds old. It claims nothing about where
+ * the cut ends. A cut can last up to the 90 s release wait, and a renewal that falls inside it fails
+ * and is retried when the link returns; cells passed that way in the logs. What a cell cannot survive
+ * is the credential expiring, and thirty seconds of age leaves 98 s of a 128 s life for setup and the
+ * cut. Reads the current Manager, because the restart cell replaces it. */
+async function awaitFreshStandingFamily() {
+  const read = () => {
+    const held = inspectCredHealth((remote!.manager as unknown as { credentialRenewal: { remoteSupervisorCreds?: string } }).credentialRenewal.remoteSupervisorCreds ?? "");
+    assert.ok(held.iat !== undefined && held.exp !== undefined, `the held supervisor credential has no readable lifetime (${held.state})`);
+    return { lifeMs: (held.exp! - held.iat!) * 1000, leftMs: held.exp! * 1000 - Date.now() };
+  };
+  const end = Date.now() + read().lifeMs;
+  for (;;) {
+    const { lifeMs, leftMs } = read();
+    if (leftMs >= lifeMs - maxCredentialAgeMs) {
+      console.log(`standing credentials: ${Math.round(leftMs / 1000)}s left of a ${Math.round(lifeMs / 1000)}s life`);
+      return;
+    }
+    assert.ok(Date.now() < end, `the standing credentials were not renewed within one life (${Math.round(leftMs / 1000)}s left of ${Math.round(lifeMs / 1000)}s)`);
+    await wait(500);
+  }
+}
+
+type JournalRow = RunStatusView["journal"][number];
+const isParkedSleep = (row: JournalRow): row is Extract<JournalRow, { kind: "step" }> =>
+  row.kind === "step" && row.step === "/sleep:before#0" && row.state === "pending";
+
+/** Starts `count` runs and returns them once each is parked in its first sleep and has been given
+ * {@link armWindowMs} to arm its pause, with at least {@link minSleepLeftAtCutMs} of the sleep still
+ * left after that time, so the broker cut lands before the sleep settles. A run that is too late at
+ * either check is let finish and replaced, up to three attempts, and the standing credentials are
+ * checked again before each retry. */
+async function startParked(
+  count: number,
+  start: () => Promise<string>,
+  show: (runId: string) => Promise<RunStatusView>,
+  describe: (runId: string) => string,
+) {
+  for (let attempt = 1; ; attempt++) {
+    if (attempt > 1) await awaitFreshStandingFamily();
+    const runIds: string[] = [];
+    for (let n = 0; n < count; n++) runIds.push(await start());
+    const parked: RunStatusView[] = [];
+    for (const runId of runIds) {
+      parked.push(await until(describe(runId), async () => {
+        const view = await show(runId);
+        return view?.journal.some(isParkedSleep) ? view : undefined;
+      }, 10_000));
+    }
+    const sleepLeft = () => Math.min(...parked.map((view) => view.journal.find(isParkedSleep)!.startedAt + beforeSleepMs - Date.now()));
+    let left = sleepLeft();
+    console.log(`${count} run(s) parked with ${left}ms of the ${beforeSleepMs}ms sleep left (attempt ${attempt})`);
+    let tooLate: string | undefined;
+    if (left < armWindowMs + minSleepLeftAtCutMs) {
+      tooLate = `it parked with ${left}ms of the sleep left, under the ${armWindowMs + minSleepLeftAtCutMs}ms that the ${armWindowMs}ms allowed for arming and the ${minSleepLeftAtCutMs}ms needed at the cut add up to`;
+    } else {
+      await wait(armWindowMs);
+      left = sleepLeft();
+      console.log(`${count} run(s) given ${armWindowMs}ms to arm; ${left}ms of the sleep left at the cut`);
+      if (left >= minSleepLeftAtCutMs) return runIds.map((runId, i) => ({ runId, parked: parked[i]! }));
+      tooLate = `only ${left}ms of the sleep were left after the ${armWindowMs}ms allowed for arming, under the ${minSleepLeftAtCutMs}ms needed at the cut`;
+    }
+    assert.ok(attempt < 3, `a run did not keep ${minSleepLeftAtCutMs}ms of its ${beforeSleepMs}ms sleep for the cut on each of three attempts; on the last, ${tooLate}`);
+    for (const runId of runIds) {
+      await until(`run ${runId} did not finish its sleep before the next attempt`, async () =>
+        (await show(runId))?.status?.state === "completed" ? true : undefined, 30_000);
+    }
+  }
+}
+
 async function recoverInterruptedRun(
   start: () => Promise<string>,
   show: (runId: string) => Promise<RunStatusView>,
@@ -278,16 +362,13 @@ async function recoverInterruptedRun(
   bootAgain?: () => Promise<void>,
   onWait?: (readResumed?: () => boolean) => Promise<void>,
 ) {
+  await awaitFreshStandingFamily();
   recoveryFailures.length = 0;
   recoveryRetryNoted = false;
   idpRateNotedAt = undefined;
   let resumedAt: number | undefined;
   saveIdpSession(homeCotalDir(), `${origin}/api/auth`, { token: "fixture-session", expiresAt: Math.floor(Date.now() / 1000) + 600, sub: "keyed-human" });
-  const runId = await start();
-  const parked = await until("run did not park before the outage", async () => {
-    const view = await show(runId);
-    return view?.journal.some(row => row.kind === "step" && row.step === "/sleep:before#0" && row.state === "pending") ? view : undefined;
-  }, 10_000);
+  const { runId, parked } = (await startParked(1, start, show, () => "run did not park before the outage"))[0]!;
   assert.equal(parked.status?.epoch, 1);
   const log = console.error;
   let releasePending = false;
@@ -485,6 +566,7 @@ async function recoverTwoRateLimitWaits(
   show: (runId: string) => Promise<RunStatusView>,
   cancel: (runId: string) => Promise<void>,
 ) {
+  await awaitFreshStandingFamily();
   recoveryFailures.length = 0;
   pairRunIds.clear();
   saveIdpSession(homeCotalDir(), `${origin}/api/auth`, { token: "fixture-session", expiresAt: Math.floor(Date.now() / 1000) + 600, sub: "keyed-human" });
@@ -500,15 +582,9 @@ async function recoverTwoRateLimitWaits(
     || line.includes("released - JournalAppendRejected")));
   const notes = () => readInterruptedRunRecovery(interruptedRunRecoveryDir(recoveryRoot, a.space)).notes.map((item) => item.runId);
   try {
-    const earlier = await start();
-    const later = await start();
-    for (const runId of [earlier, later]) {
-      const parked = await until(`run ${runId} did not park before the outage`, async () => {
-        const view = await show(runId);
-        return view?.journal.some(row => row.kind === "step" && row.step === "/sleep:before#0" && row.state === "pending") ? view : undefined;
-      }, 10_000);
-      assert.equal(parked.status?.epoch, 1);
-    }
+    const started = await startParked(2, start, show, (runId) => `run ${runId} did not park before the outage`);
+    const [earlier, later] = started.map((row) => row.runId) as [string, string];
+    for (const { parked } of started) assert.equal(parked.status?.epoch, 1);
     pairRunIds.add(earlier);
     pairRunIds.add(later);
     brokerCut = true;
