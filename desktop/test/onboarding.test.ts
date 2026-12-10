@@ -2952,6 +2952,22 @@ test("a space whose agent host exited at start twice in a row says so on its row
   }
 });
 
+test("a space whose machine service is still registering does not ask the space owner for anything on its row", async () => {
+  const account = { mode: "account", hostSupport: "supported", spaces: [
+    { space: "team", desired: true, observed: "starting", machineService: "registering" },
+    { space: "wait", desired: true, observed: "starting", machineService: "approval-pending" },
+  ] };
+  const a = await app({ installed: true, account }, [{ space: "team", state: "restarting", restarts: 1, hostingIntent: true, exitsInARow: 0 }, { space: "wait", state: "restarting", restarts: 1, hostingIntent: true, exitsInARow: 0 }]);
+  try {
+    const registering = a.doc.querySelector('#connected-spaces [data-space="team"]');
+    const waiting = a.doc.querySelector('#connected-spaces [data-space="wait"]');
+    assert.ok(registering && waiting);
+    assert.doesNotMatch(registering.textContent ?? "", /approv|space owner/i);
+    assert.match(registering.textContent ?? "", /Starting/);
+    assert.match(waiting.textContent ?? "", /Approval requested\. Waiting for the space owner to approve this computer\./);
+  } finally { a.dom.window.close(); }
+});
+
 test("the agent list says a starting space shows its agents once it has started and counts what was read so far", async () => {
   const account = { mode: "account", hostSupport: "supported", spaces: [{ space: "team", desired: true, observed: "starting" }, { space: "slow", desired: true, observed: "starting" }] };
   const agents = [{ space: "team", state: "read", agents: [{ name: "writer", application: "codex", cwd: "/work", startedAt: "2026-12-01T00:00:00Z", state: "running" }] }, { space: "slow", state: "unreadable", starting: true }];

@@ -498,7 +498,7 @@ async function serviceCommand(args: ParsedArgs, op: "service-connect" | "service
       : r.state === "not-signed-in" ? "AUTH_REQUIRED"
       : r.state === "refused" || r.state === "ended" || r.state === "credential-not-yet-valid" ? "PERMISSION_DENIED"
       : r.state === "account-mismatch" || r.state === "conflict" || r.state === "local-state-error" ? "CONFLICT"
-      : r.state === "approval-pending" || r.state === "connecting" || r.state === "credential-expired" ? "LIFECYCLE_BLOCKED"
+      : r.state === "approval-pending" || r.state === "registering" || r.state === "connecting" || r.state === "credential-expired" ? "LIFECYCLE_BLOCKED"
       : r.state === "disconnected" ? "TARGET_UNAVAILABLE"
       : "DEPENDENCY_UNAVAILABLE";
     const remedy = r.state === "not-registered" && !r.manager ? missingSpaceRemedy(home, presentation) : r.remedy ?? r.manager?.next;

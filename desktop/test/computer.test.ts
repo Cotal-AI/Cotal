@@ -132,14 +132,32 @@ test("every space state the daemon can report has a decided label", () => {
   const service = members(/export type ServiceConnectionState =([^;]+);/);
   const manager = members(/export interface HostedManager \{[\s\S]*?\n  readonly state: ([^;]+);/);
   const connection = members(/export interface ManagerConnection \{[\s\S]*?\n  readonly state: ([^;]+);/);
-  assert.equal(service.length, 17);
+  assert.equal(service.length, 18);
   assert.equal(manager.length, 6);
   assert.deepEqual(connection, ["offline", "unreachable"]);
   // The daemon reports an answering Manager as connected, and a lost connection by its kind.
   const reported = [...new Set([...service, ...manager.filter(state => state !== "answering"), ...connection])];
-  assert.equal(reported.length, 23);
+  assert.equal(reported.length, 24);
   assert.deepEqual(reported.filter(state => !spaceStateKnown(state)), []);
   assert.equal(spaceStateKnown("a state added later"), false);
+});
+
+test("a machine service that is registering is not shown as waiting for the space owner", () => {
+  const APPROVAL = "Approval requested. Waiting for the space owner to approve this computer.";
+  assert.equal(spaceStateKnown("registering"), true);
+  const rows = [
+    { space: "mine", desired: true, observed: "connected", machineService: "registering" },
+    { space: "mine", desired: true, observed: "starting", machineService: "registering" },
+    { space: "mine", desired: true, observed: "registering" },
+  ];
+  for (const row of rows) {
+    assert.doesNotMatch(computerSpaceState(row), /approv|space owner/i, JSON.stringify(row));
+    assert.doesNotMatch(computerSpaceState(row, true), /approv|space owner/i, JSON.stringify(row));
+  }
+  assert.equal(computerSpaceState(rows[1]!), "Starting");
+  assert.equal(computerSpaceState(rows[2]!), "Starting");
+  assert.equal(computerSpaceState({ ...rows[1]!, machineService: "approval-pending" }), APPROVAL);
+  assert.equal(computerSpaceState({ ...rows[0]!, machineService: "approval-pending" }, true), `Your agents in this space keep running. ${APPROVAL}`);
 });
 
 test("the headline leaves a starting space out and counts the refused ones (#12689)", () => {

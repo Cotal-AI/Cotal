@@ -63,6 +63,7 @@ const PASSING_SPACE_STATE: Record<string, string> = {
   "not-requested": "Starting",
   connecting: "Starting",
   starting: "Starting",
+  registering: "Starting",
   restarting: "Starting",
   stopping: "Stopping",
 };
