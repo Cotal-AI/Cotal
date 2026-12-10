@@ -118,6 +118,7 @@ async function liveExecutor(s: Stack): Promise<void> {
 
 /** Cells 4u, 4p and 4s: the key binding and the holder check. */
 async function keyBindings(s: Stack): Promise<void> {
+  const adoptedBefore = await servedKey(s);
   await freezeByS6(s);
   const exec = (await s.gate())!.row.op!.executor!;
   await untilEligible(s);
@@ -146,16 +147,15 @@ async function keyBindings(s: Stack): Promise<void> {
   check("4p: a holder connection on a key outside the revoked set refuses naming it", /did not revoke/.test(holder) && holder.includes(stray), holder);
   const keyless = await repairUnder({ principal: "local.anything" });
   check("4u: a sweep row with no readable key refuses", /cannot read/.test(keyless), keyless);
-  // 4s: the daemon's own connection is on a planned key whose single-use record is spent by the broker's
-  // clock, so the push would not carry it: the repair refuses naming it. The record is removed after.
-  const sweep = await observeAccountLivenessWithCreds({ servers: s.servers, observerCreds: await s.observerCreds(), accountId: s.auth.account.pub });
-  const liveKey = sweep.conns.find((c) => c.principal === servePrincipal)?.userNkey;
-  if (!liveKey) throw new Error("the daemon holds no connection on its serving principal");
-  await recordSingleUseKey(s.store, s.space, liveKey, Math.floor(Date.now() / 1000) - 3 * REVOCATION_PRUNE_MARGIN_SEC);
-  const spent = await repairUnder({ principal: servePrincipal, userNkey: liveKey }, (keys, now) => spentUserKeys(s.store, s.space, keys, now));
-  await s.store.delete(singleUseKeyKey(s.space, liveKey));
+  // 4s: a holder connection on a planned key whose single-use record is spent by the broker's clock, so the
+  // push would not carry it: the repair refuses naming it. The daemon's key adopted before the freeze is in
+  // the plan (cell 4t); S6 revoked it, so its connection is reported through the sweep as above. The record
+  // is removed after.
+  await recordSingleUseKey(s.store, s.space, adoptedBefore, Math.floor(Date.now() / 1000) - 3 * REVOCATION_PRUNE_MARGIN_SEC);
+  const spent = await repairUnder({ principal: servePrincipal, userNkey: adoptedBefore }, (keys, now) => spentUserKeys(s.store, s.space, keys, now));
+  await s.store.delete(singleUseKeyKey(s.space, adoptedBefore));
   check("4s: a holder connection on a planned key whose revocation is spent refuses naming it; gate frozen",
-    /whose revocation is spent/.test(spent) && spent.includes(liveKey) && (await s.gate())?.row.state === "frozen", spent);
+    /whose revocation is spent/.test(spent) && spent.includes(adoptedBefore) && (await s.gate())?.row.state === "frozen", spent);
   const healed = await refusal(renewDaemonEndpoint(s.target("heal"), spec()));
   check("4p: with the daemon's connection only on the revoked key, the repair proceeds and reopens", healed === "ok", healed);
 }
@@ -300,6 +300,15 @@ async function fenceOutcomes(s: Stack): Promise<void> {
       return (await jetstream(nc).publish(`$KV.${recordsBucket(s.space)}.${f.specKey}`, new TextEncoder().encode(JSON.stringify(value)), { headers: h, expect: { lastSubjectSequence: cur?.revision ?? 0 } })).seq;
     } finally { await nc.close(); }
   };
+  /** The op's signed spec write, landed after its executor's bound (so its own credential is expired): written
+   *  on the harness's executor connection with the op's header, pinned to the current revision. */
+  const landOpWrite = async (f: Awaited<ReturnType<typeof attributedFreeze>>) => {
+    const stream = await s.recordsStream();
+    const h = headers();
+    h.set(REGISTRATION_OP_HEADER, opMark(f.opId, f.freezeToken));
+    const cur = await f.recordsKv.get(f.specKey);
+    return (await stream.jsm.jetstream().publish(`$KV.${stream.bucket}.${f.specKey}`, new TextEncoder().encode(JSON.stringify(f.value)), { headers: h, expect: { lastSubjectSequence: cur?.revision ?? 0 } })).seq;
+  };
   const gateOf = async () => (await s.gate())!;
   // A refusing case leaves the gate frozen under its op and the repair's claim, so the next case could not
   // freeze it. The test holds that op's barrier and reopens at the gate's current revision, with the
@@ -374,7 +383,7 @@ async function fenceOutcomes(s: Stack): Promise<void> {
   await wait((f.executor.exp + 62) * 1000 - Date.now());
   const lines: string[] = [];
   const landed = f;
-  r = await repair(s, { log: (l) => lines.push(l), wrapStream: (st) => beforeFirstFence(st, async () => { await writeSpec(landed, landed.value, [REGISTRATION_OP_HEADER, opMark(landed.opId, landed.freezeToken)]); }) });
+  r = await repair(s, { log: (l) => lines.push(l), wrapStream: (st) => beforeFirstFence(st, async () => { await landOpWrite(landed); }) });
   after = await gateOf();
   check("4x: a lost spec-fence pin with this repair's claim current restarts from a fresh read and completes the op",
     r === "ok" && after.row.state === "open" && lines.some((l) => /attempt 1 lost a pin .*restarting from a fresh read, attempt 2 of 3/.test(l)), { r, after: after.row, lines });
@@ -387,7 +396,7 @@ async function fenceOutcomes(s: Stack): Promise<void> {
   const raced = f;
   let specRevAfterOp = 0;
   r = await repair(s, { wrapStream: (st) => beforeFirstFence(st, async () => {
-    specRevAfterOp = await writeSpec(raced, raced.value, [REGISTRATION_OP_HEADER, opMark(raced.opId, raced.freezeToken)]);
+    specRevAfterOp = await landOpWrite(raced);
     const g = await gateOf();
     await claimFrozenRegistration(raced.kv, { endpoint: ARTIFACTS_ENDPOINT, instanceId: raced.iid, expectedRevision: g.revision,
       claim: { repairId: other, freezeToken: raced.freezeToken, executor: { principal: principalKey(DEV_OWNER, `eprep_${other}`).key, key: newIdentity().id, exp: Math.floor(Date.now() / 1000) + 600 } } });
