@@ -90,6 +90,7 @@ interface AccountPollContext {
   etag?: string;
   intentGeneration?: number;
   lastHeartbeat: number;
+  sentName?: string;
   sentHosting?: string;
   sentAck?: string;
   snapshot?: SpaceCatalogSnapshot;
@@ -147,9 +148,8 @@ export async function pollAccountComputer(home: string, account: AuthSpaceCatalo
     return outcome;
   };
   // A new repair ack goes out on this poll, not at the next minute's heartbeat.
-  if (Date.now() - context.lastHeartbeat >= 60_000 || hostedKey !== context.sentHosting || (repair && ackKey !== context.sentAck)) {
+  if (Date.now() - context.lastHeartbeat >= 60_000 || name !== context.sentName || hostedKey !== context.sentHosting || (repair && ackKey !== context.sentAck)) {
     context.abort.signal.throwIfAborted();
-    const sentName = name;
     const result = await call("PUT");
     const outcome = await settle(result);
     if (outcome.kind !== "answered") return { transient: outcome.kind === "transient" };
@@ -157,7 +157,7 @@ export async function pollAccountComputer(home: string, account: AuthSpaceCatalo
     if (result.status !== 200 && result.status !== 201) throw new Error("computer registration unavailable");
     const body = result.body as { v?: unknown; machine?: { id?: unknown; lastSeenAt?: unknown } } | undefined;
     if (body?.v !== 1 || body.machine?.id !== machineId || typeof body.machine.lastSeenAt !== "string" || !Number.isFinite(Date.parse(body.machine.lastSeenAt))) throw new Error("invalid computer registration response");
-    context.lastHeartbeat = sentName === name ? Date.now() : 0; context.sentHosting = hostedKey; context.sentAck = ackKey; state.lastRegistration = body.machine.lastSeenAt; state.hostSupport = "supported";
+    context.lastHeartbeat = Date.now(); context.sentName = name; context.sentHosting = hostedKey; context.sentAck = ackKey; state.lastRegistration = body.machine.lastSeenAt; state.hostSupport = "supported";
   }
   context.abort.signal.throwIfAborted();
   const generation = context.intentGeneration;
