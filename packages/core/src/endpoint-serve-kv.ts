@@ -419,6 +419,33 @@ export async function provisionEndpointGateOpen(
   await createRowByteIdempotent(kv, key, row);
 }
 
+/** Reconstruct the EpServeLedgerRow the barrier consumers need: revoke keys by credentialId,
+ *  evict by holderPrincipal, the revoke loop reads state. The gate-coordinate fields and the
+ *  ordinary holder nkey are not persisted. Service rows retain their authenticated user
+ *  nkey in serviceConnection. Gate coordinates below are placeholders, not fresh authority;
+ *  the barrier revokes by credentialId and evicts by holderPrincipal. */
+function barrierRowOf(led: CredentialLedgerRow, endpoint: string, instanceId: string): EpServeLedgerRow {
+  return {
+    credentialId: led.credentialId, credentialKey: led.credentialKey ?? led.serviceConnection?.userNkey ?? "", holderPrincipal: led.holderPrincipal,
+    ...(led.iat !== undefined ? { iat: led.iat } : {}),
+    ...(led.serviceConnection ? { serviceConnection: led.serviceConnection } : {}),
+    endpoint, lifecycleUid: instanceId, sourceChain: led.sourceChain, state: led.state, exp: led.exp,
+    generation: 0, processEpoch: 0, registrationRevision: 0, nameAuthorityRevision: 0,
+  };
+}
+
+/** The barrier's optional broker step, repair-cursor mode, log and attribution, each present only when given. */
+function barrierSteps(args: Parameters<typeof endpointRegistrationBarrier>[2]) {
+  return {
+    ...(args.revokeAtBroker ? { revokeAtBroker: args.revokeAtBroker } : {}),
+    ...(args.recoverLegacyKey ? { recoverLegacyKey: args.recoverLegacyKey } : {}),
+    ...(args.brokerPlan ? { brokerPlan: args.brokerPlan } : {}),
+    ...(args.cursorMode ? { cursorMode: args.cursorMode } : {}),
+    ...(args.log ? { log: args.log } : {}),
+    ...(args.attribution ? { attribution: args.attribution } : {}),
+  };
+}
+
 /** The §13.1 endpoint-registration ISSUANCE BARRIER over a bound KV — the production barrier a
  *  `registerServiceInstance` drives (observe -> freeze -> enumerate -> revoke -> [evict] -> reopen),
  *  freezing this instance's `epgate.<endpoint>.<instanceId>` so no serve mint can win against the
@@ -513,19 +540,7 @@ export function endpointRegistrationBarrier(
       // credential. The shared scanner collapses revisions/tombstones and refuses partial reads.
       for (const entry of await liveKvEntries(kv, `${prefix}>`)) {
         if (!entry.key.startsWith(prefix)) continue;
-        const led = parseLedgerRow(entry.value, entry.key);
-        // Reconstruct the EpServeLedgerRow the barrier consumers need: revoke keys by credentialId,
-        // evict by holderPrincipal, the revoke loop reads state. The gate-coordinate fields and the
-        // ordinary holder nkey are not persisted. Service rows retain their authenticated user
-        // nkey in serviceConnection. Gate coordinates below are placeholders, not fresh authority;
-        // the barrier revokes by credentialId and evicts by holderPrincipal.
-        rows.push({
-          credentialId: led.credentialId, credentialKey: led.credentialKey ?? led.serviceConnection?.userNkey ?? "", holderPrincipal: led.holderPrincipal,
-          ...(led.iat !== undefined ? { iat: led.iat } : {}),
-          ...(led.serviceConnection ? { serviceConnection: led.serviceConnection } : {}),
-          endpoint, lifecycleUid: instanceId, sourceChain: led.sourceChain, state: led.state, exp: led.exp,
-          generation: 0, processEpoch: 0, registrationRevision: 0, nameAuthorityRevision: 0,
-        });
+        rows.push(barrierRowOf(parseLedgerRow(entry.value, entry.key), endpoint, instanceId));
       }
       return rows;
     },
@@ -536,12 +551,7 @@ export function endpointRegistrationBarrier(
       await recordLedgerRowKey(kv, epcredRowKey(endpoint, instanceId, credentialId), credentialKey, iat);
     },
     evict: async (holderPrincipals: readonly string[], userKeys?: readonly string[]) => evict(holderPrincipals, userKeys),
-    ...(args.revokeAtBroker ? { revokeAtBroker: args.revokeAtBroker } : {}),
-    ...(args.recoverLegacyKey ? { recoverLegacyKey: args.recoverLegacyKey } : {}),
-    ...(args.brokerPlan ? { brokerPlan: args.brokerPlan } : {}),
-    ...(args.cursorMode ? { cursorMode: args.cursorMode } : {}),
-    ...(args.log ? { log: args.log } : {}),
-    ...(args.attribution ? { attribution: args.attribution } : {}),
+    ...barrierSteps(args),
     reopen: async (token: number, successor) => {
       const cur = await observed();
       // Token-pinned: only THIS barrier (still holding its freeze at `token`) reopens; a reconciler
