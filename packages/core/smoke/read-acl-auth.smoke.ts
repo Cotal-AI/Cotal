@@ -458,9 +458,12 @@ try {
       let atInfo!: () => void, resumeInfo!: () => void;
       const infoReached = new Promise<void>((resolve) => { atInfo = resolve; });
       const infoRelease = new Promise<void>((resolve) => { resumeInfo = resolve; });
-      const originalGet = internals.conn.js.consumers.get.bind(internals.conn.js.consumers);
-      internals.conn.js.consumers.get = async (...args) => {
-        const consumer = await originalGet(...args);
+      // A read step binds its consumer from the create reply, so the bind is where the reader's own
+      // consumer object is made. The five rows fit one page, so this read is a single whole-channel step
+      // and the only INFO on that consumer is the final ownership check after its last delivery.
+      const originalBind = internals.conn.js.consumers.getConsumerFromInfo;
+      internals.conn.js.consumers.getConsumerFromInfo = function (...args: Parameters<typeof originalBind>) {
+        const consumer = originalBind.apply(this, args);
         const info = consumer.info.bind(consumer);
         consumer.info = async (...infoArgs) => { atInfo(); await infoRelease; return info(...infoArgs); };
         return consumer;
@@ -469,7 +472,7 @@ try {
       const reachedInfo = await Promise.race([infoReached.then(() => true), stale.then(() => false)]);
       if (!reachedInfo) {
         check("J5: a delayed old reader detects replacement and leaves the successor intact", false, "reader skipped its final ownership check");
-        internals.conn.js.consumers.get = originalGet;
+        internals.conn.js.consumers.getConsumerFromInfo = originalBind;
         return;
       }
       const successor = await occupy("successor");
@@ -479,15 +482,15 @@ try {
       check("J5: a delayed old reader detects replacement and leaves the successor intact",
         /ownership was lost/.test(staleResult) && surviving.created === successor.created && surviving.config.description === "successor",
         { staleResult, surviving: surviving.config.description });
-      internals.conn.js.consumers.get = originalGet;
+      internals.conn.js.consumers.getConsumerFromInfo = originalBind;
       await api.consumers.delete(CHAT, chatHistD); // fixture-owned successor only
       const reread = await one.channelHistoryPage("allowed");
       check("J6: a successful reread retains all own messages after interference", reread.complete && reread.items.length === 5, reread);
 
       // End a real broker-backed pull after one delivery through the client's native stop API.
       // A clean iterator end must not masquerade as a complete five-row snapshot.
-      internals.conn.js.consumers.get = async (...args) => {
-        const consumer = await originalGet(...args);
+      internals.conn.js.consumers.getConsumerFromInfo = function (...args: Parameters<typeof originalBind>) {
+        const consumer = originalBind.apply(this, args);
         const consume = consumer.consume.bind(consumer);
         consumer.consume = async (...consumeArgs) => {
           const iter = await consume(...consumeArgs);
@@ -501,7 +504,7 @@ try {
       };
       const short = await one.channelHistoryPage("allowed").then(() => "succeeded", (e: Error) => e.message);
       check("J7: a pull ending before its captured pending count is a cut-short error, never a page", /window was cut short/.test(short), short);
-      internals.conn.js.consumers.get = originalGet;
+      internals.conn.js.consumers.getConsumerFromInfo = originalBind;
       const [whole, empty] = await Promise.all([one.channelHistoryPage("allowed"), two.channelHistoryPage("other")]);
       check("J8: independent same-lifecycle readers serialize on the broker without cross-feeding channels",
         whole.complete && whole.items.length === 5 && whole.items.every((m) => m.channel === "allowed") && empty.complete && empty.items.length === 0,
