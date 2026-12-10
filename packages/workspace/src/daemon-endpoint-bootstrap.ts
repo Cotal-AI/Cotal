@@ -32,7 +32,7 @@ import {
   healDaemonEndpointGate, healDaemonEndpointServe, observeDaemonEndpointGate, registerDaemonEndpoint, remintDaemonEndpointServe, writeDaemonEndpointReady,
   type DaemonEndpointContract, type DaemonEndpointTarget,
 } from "./daemon-endpoint-registration.js";
-import { eligibleAtMs, HealNotYetEligible, LEGACY_FREEZE_REFUSAL, PostReopenFailure } from "./daemon-endpoint-heal.js";
+import { eligibleAtMs, HealNotYetEligible, LEGACY_FREEZE_REFUSAL, PostReopenFailure, ReadyWriteFailed } from "./daemon-endpoint-heal.js";
 import { DELIVERY_ADMIN_BOOT_WAIT_MS, isUnansweredDeliveryAdmin, untilDeliveryAdminAnswers, withScopedEndpoint } from "./endpoint-evict.js";
 
 /** A store credential a served endpoint needs beside its serve credential: the profile it is minted
@@ -150,6 +150,7 @@ async function handOver(
   try {
     return await adoptMinted(target, endpoint, reg, minted, healed ? "healed" : "renewed");
   } catch (e) {
+    if (e instanceof ReadyWriteFailed) throw e;
     throw new PostReopenFailure(name, healed, minted.grant.epoch, (e as { step?: string }).step ?? "the daemon's adoption", e);
   }
 }
@@ -225,7 +226,11 @@ async function adoptMinted(
     await store.put(daemonEndpointKey(space, name, DAEMON_ENDPOINT_SERVE_CREDS_KIND), minted.creds);
   });
   const s = await step("the daemon's adoption", () => adoptAndConfirm(target, name, reg.instanceId));
-  await writeDaemonEndpointReady(reg, name, minted, { epoch: s.epoch, credentialFingerprint: s.credentialFingerprint });
+  try {
+    await writeDaemonEndpointReady(reg, name, minted, { epoch: s.epoch, credentialFingerprint: s.credentialFingerprint });
+  } catch (e) {
+    throw new ReadyWriteFailed(name, s.epoch, e);
+  }
   log(`✓ ${name}: ${verb}, bound by the delivery daemon at epoch ${s.epoch}, ready`);
   return { epoch: s.epoch, instanceId: reg.instanceId };
 }

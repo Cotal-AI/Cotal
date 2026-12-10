@@ -89,6 +89,16 @@ export class PostReopenFailure extends Error {
   }
 }
 
+/** The ready write failed after the daemon reported the credential bound. The endpoint serves at
+ *  `epoch`; only its `ready` status is stale. Nothing is retried for it: a re-mint would replace a
+ *  credential that works, and the next renewal pass writes `ready` again. */
+export class ReadyWriteFailed extends Error {
+  constructor(readonly endpoint: string, readonly epoch: number, cause: unknown) {
+    super(`${endpoint}: bound and serving at epoch ${epoch}; only its ready status is stale: ${(cause as Error)?.message ?? String(cause)}`);
+    this.name = "ReadyWriteFailed";
+  }
+}
+
 /** A renewal refused because the frozen registration's executor is not yet past its bound. */
 export class HealNotYetEligible extends Error {
   constructor(readonly eligibleAt: number, message: string) {

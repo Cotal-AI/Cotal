@@ -28,6 +28,7 @@
  *    executor is proven finished;
  *  - 4q: a cursor that recorded keys still refuses a no-step attempt across a claim and a re-claim;
  *  - 4o: a registration whose executor has ended publishes nothing;
+ *  - 4w: a ready write failing after a good adoption names the stale status, not the adoption;
  *  - 9: a legacy freeze refuses the renewal naming `cotal down` then `cotal up`;
  *  - 10: eligibility is the broker's clock, so nothing is written before the bound.
  * Cells 2, 6, 7, 7a and 8 (the binder) are in frozen-registration-binder.smoke.ts; cell 0 is
@@ -41,16 +42,16 @@ import { jetstream, jetstreamManager } from "@nats-io/jetstream";
 import {
   ARTIFACTS_ENDPOINT, DEV_OWNER, KEYED_CURSOR_WITHOUT_STEP, RECORD_KINDS, REGISTRATION_OP_HEADER, REPAIR_FENCE_HEADER, accountRevocations, claimFrozenRegistration,
   credsClaims, endpointRegistrationBarrier, epAuthBucket, idFromCreds, mintCreds, mintLifecycleUid, newIdentity, observeAccountLivenessWithCreds, opMark,
-  completeFrozenRegistrationFromSpec, principalKey, provisionEndpointGateOpen, reconcileEndpointGate, recordSpecKey, epgateKey, recordsBucket, saveEndpointRepairCursor, specIntentDigest,
+  completeFrozenRegistrationFromSpec, principalKey, provisionEndpointGateOpen, reconcileEndpointGate, recordSpecKey, recordStatusKey, epgateKey, recordsBucket, saveEndpointRepairCursor, specIntentDigest,
 } from "@cotal-ai/core";
 import {
-  DAEMON_ENDPOINT_INSTANCE_KIND, DAEMON_ENDPOINT_SERVE_CREDS_KIND, HealNotYetEligible, PostReopenFailure, bootstrapDaemonEndpoint, brokerRevocationForDaemonEndpoint, daemonEndpointKey,
+  DAEMON_ENDPOINT_INSTANCE_KIND, DAEMON_ENDPOINT_SERVE_CREDS_KIND, HealNotYetEligible, PostReopenFailure, ReadyWriteFailed, bootstrapDaemonEndpoint, brokerRevocationForDaemonEndpoint, daemonEndpointKey,
   authDir, makeManagerEndpointHolderEvictor, readDaemonEndpointServeId, renewDaemonEndpoint, spaceSegment, spentUserKeys,
 } from "@cotal-ai/workspace";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { freezeByS6, holdNextAdoption, refusal, spec, stack, wait, type Stack } from "./_frozen-registration.js";
 
-const EXPECTED_CELLS = 34;
+const EXPECTED_CELLS = 35;
 // The executor lifetime: longer than a registration's own work plus the 5 s margin inside which an
 // executor publishes nothing, so a registration that is not held completes its broker step.
 const TTL = 30;
@@ -418,9 +419,32 @@ async function endedExecutor(s: Stack): Promise<void> {
       && claimAfter === claimBefore && (await s.gate())?.row.state === "frozen", { reg, pushed, claimChanged: claimAfter !== claimBefore });
 }
 
+/** Cell 4w: a ready write that fails after a good adoption names the stale status, not the adoption. */
+async function readyWriteFails(s: Stack): Promise<void> {
+  // The adoption is held while the test stores a status at a later epoch, so the renewal's own ready write
+  // is refused as below the stored epoch after the daemon has bound the new credential.
+  const kv = await s.recordsKv();
+  const key = recordStatusKey(RECORD_KINDS.svc, [ARTIFACTS_ENDPOINT, await s.instanceId()]);
+  const stored = (await kv.get(key))!;
+  const value = JSON.parse(new TextDecoder().decode(stored.value)) as { epoch: number };
+  await s.admin.requestDeliveryAdmin("artifactHolders", { endpoint: ARTIFACTS_ENDPOINT }, 120_000).catch(() => undefined);
+  const release = holdNextAdoption(s);
+  const hold = s.holds[s.holds.length - 1]!;
+  let err: unknown;
+  const renewal = renewDaemonEndpoint(s.target("ready"), spec()).catch((e) => { err = e; });
+  await hold.reached;
+  await kv.put(key, new TextEncoder().encode(JSON.stringify({ ...value, epoch: value.epoch + 1_000 })));
+  release();
+  await renewal;
+  const state = await s.serveState();
+  check("4w: a ready write failing after a good adoption says the endpoint is bound and serving and only its status is stale",
+    err instanceof ReadyWriteFailed && !(err instanceof PostReopenFailure) && /bound and serving at epoch \d+; only its ready status is stale/.test((err as Error).message)
+      && typeof state === "object" && state.bound === true && state.connection === "serving", { err: (err as Error | undefined)?.message, state });
+}
+
 const RUNS: [string, (s: Stack) => Promise<void>][] = [
   ["a", healAfterBound], ["b", liveExecutor], ["c", keyBindings], ["d", healWhileRailHeld], ["e", bootstrapWaits],
-  ["f", fenceOutcomes], ["j", claims], ["g", legacyFreeze], ["h", brokerClock], ["i", endedExecutor],
+  ["f", fenceOutcomes], ["j", claims], ["g", legacyFreeze], ["h", brokerClock], ["i", endedExecutor], ["k", readyWriteFails],
 ];
 for (const [label, run] of RUNS) {
   let s: Stack | undefined;
