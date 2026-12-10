@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { discardSeatArtifacts } from "./artifacts.js";
 import { assertSeatId, capabilityToken, exitPath, processStartToken, processStatFields, recordPath, seatId, socketPath, writePrivate, type SeatRecord, readRecord } from "./record.js";
 import { unattendedMs, assertSocketPathFits, unsupportedTransport } from "./protocol.js";
+import { assignmentOf } from "./controller-fence.js";
 
 export interface SeatLaunchSpec {
   command: string;
@@ -28,6 +29,10 @@ export interface LaunchSeatOpts {
    *  before its processes do. Omitted mints one here, as before. It names a directory under
    *  `root`, so it must carry the seat-id shape and must not already hold a record. */
   id?: string;
+  /** The space and Manager instance this seat is launched for, both or neither. A custodian
+   *  launched without them serves only a protocol v1 controller. */
+  space?: string;
+  managerInstanceId?: string;
 }
 
 function packageRoot(): string {
@@ -170,6 +175,7 @@ export function launchSeat(opts: LaunchSeatOpts): SeatRecord {
 /** Every refusal a launch can make, then the custodian's spawn. A throw here means no process exists. */
 function startCustodian(opts: LaunchSeatOpts, artifactRoot: string) {
   if (process.platform !== "linux") throw unsupportedTransport();
+  const assignment = assignmentOf(opts);
   mkdirSync(opts.root, { recursive: true, mode: 0o700 });
   const id = assertSeatId(opts.id ?? seatId());
   const token = capabilityToken();
@@ -198,6 +204,7 @@ function startCustodian(opts: LaunchSeatOpts, artifactRoot: string) {
     confirmBlockers: opts.spec.confirmBlockers,
     ...(opts.spec.artifacts?.length ? { artifacts: opts.spec.artifacts, artifactRoot } : {}),
     run,
+    ...assignment,
     // Resolved HERE, not in the custodian: the custodian's environment is scrubbed to `PATH` plus the
     // run marker, so it cannot read an override the caller set.
     unattendedMs: unattendedMs(),

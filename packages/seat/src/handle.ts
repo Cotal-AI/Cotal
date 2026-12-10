@@ -21,7 +21,12 @@ export interface SeatHandle {
   status(): "running" | "exited";
   exitInfo(): SeatExit | undefined;
   stop(opts?: { graceful?: boolean }): void;
+  /** Gives the seat up on a clean stop, so the next Manager can claim it. */
   release(): void;
+  /** The protocol and generation this handle holds the seat under (see `SeatClient.custody`). */
+  custody(): Promise<{ protocol: number; gen?: number }>;
+  /** Called once if another controller takes the seat; the handle then refuses every operation. */
+  onSuperseded(fn: () => void): () => void;
   waitForExit(): Promise<void>;
   interrupt(): void;
   write(data: string): Promise<number>;
@@ -58,16 +63,13 @@ export function adoptSeatSync(record: SeatRecord): SeatHandle {
       .catch(() => undefined);
   };
 
-  later((c) => {
-    c.onExit(() => {
-      status = "exited";
-    });
-  });
+  later((c) => c.onExit(() => (status = "exited")));
 
-  const close = (): void => {
+  const close = (release = false): void => {
     for (const u of liveUnsubs) u();
     liveUnsubs.clear();
-    client.close();
+    if (release) client.release();
+    else client.close();
   };
 
   return {
@@ -81,7 +83,9 @@ export function adoptSeatSync(record: SeatRecord): SeatHandle {
     stop: (opts) => {
       later((c) => c.stop(opts?.graceful === false ? "hard" : "graceful"));
     },
-    release: close,
+    release: () => close(true),
+    custody: async () => (await whenReady()).custody(),
+    onSuperseded: (fn) => client.onSuperseded(fn),
     waitForExit: async () => {
       try {
         const c = await whenReady();
@@ -176,7 +180,7 @@ export function adoptSeatSync(record: SeatRecord): SeatHandle {
         },
       };
     },
-    close,
+    close: () => close(),
   };
 }
 

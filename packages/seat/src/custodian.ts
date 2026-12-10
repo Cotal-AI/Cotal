@@ -5,6 +5,7 @@ import * as pty from "@lydell/node-pty";
 import Headless from "@xterm/headless";
 import { SerializeAddon } from "@xterm/addon-serialize";
 import { discardSeatArtifacts } from "./artifacts.js";
+import { ControllerFence, assignmentOf } from "./controller-fence.js";
 import { peerCredentials } from "./peercred.js";
 import { preferSeatForOomKill } from "./oom.js";
 import {
@@ -52,6 +53,9 @@ export interface CustodianLaunch {
   artifacts?: string[];
   /** The launcher's temp dir, which every entry of `artifacts` must sit directly under. */
   artifactRoot?: string;
+  /** The space and Manager instance this seat serves, both or neither (see `SeatAssignment`). */
+  space?: string;
+  managerInstanceId?: string;
 }
 
 function send(sock: Socket, msg: ServerMessage): void {
@@ -63,6 +67,7 @@ export async function runCustodian(launch: CustodianLaunch): Promise<void> {
   if (process.platform !== "linux") {
     throw new Error(`custody transport unsupported on ${process.platform}`);
   }
+  const assignment = assignmentOf(launch);
 
   mkdirSync(dirname(launch.socket), { recursive: true, mode: 0o700 });
   try {
@@ -416,7 +421,11 @@ export async function runCustodian(launch: CustodianLaunch): Promise<void> {
     // reboot on disk, so without this a survivor could match an innocent process on the next boot.
     ...(bootId === undefined ? {} : { bootId }),
     ...(launch.artifacts?.length ? { artifacts: launch.artifacts, artifactRoot: launch.artifactRoot } : {}),
+    ...assignment,
   };
+  const fence = new ControllerFence(launch.id, launch.token, assignment, {
+    clients, controllers, dataSubs, waiters, attended: disarmUnattended, unattended: armUnattended,
+  });
 
   server = createServer((sock) => {
     const reader = new FrameReader();
@@ -486,18 +495,14 @@ export async function runCustodian(launch: CustodianLaunch): Promise<void> {
       sock.destroy();
       return;
     }
-    if (req.op !== "hello" && !session.authed()) {
-      send(sock, { id: req.id, ok: false, error: "not authenticated" });
+    const refusal = fence.admit(sock, req, session.authed());
+    if (refusal) {
+      send(sock, { id: req.id, ok: false, error: refusal });
       sock.destroy();
       return;
     }
     switch (req.op) {
       case "hello": {
-        if (req.token !== launch.token) {
-          send(sock, { id: req.id, ok: false, error: "capability token mismatch" });
-          sock.destroy();
-          return;
-        }
         session.setAuthed(true);
         seenClient = true;
         // Join the controller set BEFORE anything below can settle. `markExited` runs the settle,
@@ -520,8 +525,16 @@ export async function runCustodian(launch: CustodianLaunch): Promise<void> {
           rows,
           status: alive ? "running" : "exited",
           ...(exit ? { exit } : {}),
+          ...fence.greeted(sock, req),
         });
         if (!alive) send(sock, { event: "exit", ...(exit ? { exit } : {}) });
+        return;
+      }
+      case "claim":
+      case "release": {
+        if (req.op === "claim") fence.claim(sock, req.gen);
+        else fence.release(sock);
+        send(sock, req.op === "claim" ? { id: req.id, ok: true, op: "claim", gen: req.gen } : { id: req.id, ok: true, op: "release", gen: req.gen });
         return;
       }
       case "snapshot": {
