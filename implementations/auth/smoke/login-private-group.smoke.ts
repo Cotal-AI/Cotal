@@ -1,12 +1,15 @@
 /** Real public logout with physical service ancestors. No OS services or network. */
-import "@cotal-ai/smoke-kit";
-import assert from "node:assert/strict";
+import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
+import assertBase from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { privateGroupGap, shellPath, spaceKey } from "@cotal-ai/workspace";
 import { saveIdpSession, loadIdpSession } from "../src/login.js";
+
+const counted = countedAssert(assertBase);
+const assert: typeof assertBase = counted.assert;
 
 const root = mkdtempSync(join(realpathSync.native(tmpdir()), "login-group-"));
 const home = join(root, "home's space"), operator = join(home, ".cotal"), store = join(root, "private");
@@ -52,4 +55,5 @@ try {
     if (gap === undefined && (acl.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") assert.match(output, /install acl/, "unavailable fallback ACL proof names the acl package");
     console.log("PASS real CLI unavailable private-group proof safely skips with actionable remedy");
   }
+  emitSentinel({ passed: counted.cells(), failed: 0 });
 } finally { rmSync(root, { recursive: true, force: true }); }
