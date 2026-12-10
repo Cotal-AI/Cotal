@@ -64,7 +64,7 @@ async function releasedParser(): Promise<(raw: Uint8Array, key: string) => unkno
   }
   // The extracted tree resolves its dependencies through the repo's own package.
   writeFileSync(join(out, "packages/core/package.json"), JSON.stringify({ type: "module" }));
-  symlinkSync(join(repo, "packages/core/node_modules"), join(out, "packages/core/node_modules"));
+  symlinkSync(join(repo, "packages/core/node_modules"), join(out, "packages/core/node_modules"), "junction");
   const mod = await import(pathToFileURL(join(out, "packages/core/src/lifecycle-state.ts")).href) as { parseEndpointGate: (raw: Uint8Array, key: string) => unknown };
   return mod.parseEndpointGate;
 }
