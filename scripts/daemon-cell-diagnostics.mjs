@@ -191,7 +191,7 @@ async function capture(options) {
   };
   await add('roots', () => {
     assert.match(options.id, /^[A-Za-z0-9_.-]{1,160}$/);
-    assert.match(options.stage, /^[a-z][a-z-]{0,40}$/);
+    assert.match(options.stage, /^[a-z][a-z0-9-]{0,40}$/);
     outputStat = directory(options.output);
     for (const key of ['home', 'cotalHome', 'daemonHome', 'config', 'pkg']) directory(options[key]);
     return { state: 'observed' };
@@ -220,7 +220,7 @@ async function capture(options) {
   // Fixed names only. No service receipt, environment, credential tree, plist, or agent inventory.
   for (const name of ['daemon.log', 'daemon.log.1', 'daemon.log.2']) await file(name, options.daemonHome, join(options.daemonHome ?? '', name), false);
   await file('daemon.lock', options.daemonHome, join(options.daemonHome ?? '', 'daemon.lock'));
-  for (const name of ['update-settings.json', 'update-recovery.json', 'update-recovery-observed.json', 'update-attempt.json', 'update-check.json', 'update-check.lock', 'update-launchd.json', 'update-launchd-result.json']) await file(name, options.cotalHome, join(options.cotalHome ?? '', name));
+  for (const name of ['update-settings.json', 'update-recovery.json', 'update-recovery-observed.json', 'update-attempt.json', 'update-check.json', 'update-check.lock', 'update-launchd.json', 'update-launchd-result.json', '.update-closure.lock']) await file(name, options.cotalHome, join(options.cotalHome ?? '', name));
   await file('update-attempt.log', options.cotalHome, join(options.cotalHome ?? '', 'update-attempt.log'), false);
   for (const name of ['.extensions.lock', '.extensions.lock.update', '.extensions.lock.npm-child']) await file(name, options.config, join(options.config ?? '', name));
   if (options.plan?.globalRoot) for (const name of ['.cotal-update.lock', '.cotal-update-child']) await file(name, options.plan.globalRoot, join(options.plan.globalRoot, name));

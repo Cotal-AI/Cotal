@@ -62,6 +62,17 @@ test('pretty JSON sensitive sections suppress nested values and retain following
   assert.equal(f.children.size, 0);
 });
 
+test('the closure lock is archived with its owner and without its nonce', async t => {
+  const f = fixture(t);
+  writeFileSync(join(f.cotalHome, '.update-closure.lock'), JSON.stringify({ pid: process.pid, start: '1', nonce: 'CANARY_NONCE', ts: 1, label: 'a closure writer' }), { mode: 0o600 });
+  const report = await captureDaemonDiagnostics({ ...f.options, stage: 'during-wait' });
+  const lock = row(report, '.update-closure.lock');
+  assert.equal(lock?.state, 'archived');
+  const text = readFileSync(join(f.output, lock.artifact), 'utf8');
+  assert(text.includes(`"pid": ${process.pid}`));
+  assert(!text.includes('CANARY_NONCE'));
+});
+
 test('socket metadata uses recorded generation without making a connection', async t => {
   const f = fixture(t), socket = join(f.home, 'daemon.sock');
   let connections = 0;
