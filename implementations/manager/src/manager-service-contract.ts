@@ -1185,8 +1185,8 @@ export const MANAGER_STATUS_CONTRACT: { input: CompiledContract; output: Compile
  *  64 = `show-persona` reports the template's pinned variant when it has one.
  *
  *  65 = a `status.connectors` row may carry `limits`, the cause of each capability its flags report
- *  false that the connector explains. The status output schema is closed, so a revision-64 contract
- *  rejects a reply that carries it. */
+ *  false that the connector explains. The status output digest changes, so a revision-64 caller
+ *  refuses a revision-65 Manager. */
 export function managerClusterDocument(): ClusterDocument {
   return buildClusterDocument(MANAGER_CLUSTER_URN, 65, ROWS);
 }

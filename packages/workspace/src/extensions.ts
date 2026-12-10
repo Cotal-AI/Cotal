@@ -66,8 +66,8 @@ export interface CachedConnector {
    *  menu offers prompts on a guess. */
   readonly prompts?: boolean;
   /** Why the connector's sessions serve no prompts, when it declares a limit in place of `true`.
-   *  Absent when they serve them, when it declares nothing, and in a manifest written before this
-   *  was cached: each reads as unexplained. */
+   *  Absent when they serve them. Also absent when it declares nothing and in a manifest written
+   *  before this was cached, which both read as unexplained. */
   readonly promptsLimit?: ConnectorLimit;
   /** Whether the connector honors `askPermissions` and `reasoningEvents` at launch. Absent in a
    *  manifest written before these were cached, which reads as false. */

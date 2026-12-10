@@ -1465,9 +1465,9 @@ fields to `run-status`. It changes no other command or grant.
 Revision 64 adds the optional `variant` to the closed `show-persona` output. It is the stored
 template's variant, not the connector's default. The Manager MUST omit it if the template has no
 variant. The command keeps its existing visibility rules, and `list-personas` is unchanged.
-Revision 65 adds the optional `limits` to each `status.connectors` row (§13.7). The status output
-schema is closed, so a caller that holds revision 64 refuses a reply that carries it: Managers and
-their callers move together.
+Revision 65 adds the optional `limits` to each `status.connectors` row (§13.7). The closed status
+schema of revision 64 refuses the field, and the `status` output digest changes, so Managers and their
+callers move together.
 
 On such a runtime, a caller-supplied persona `config` override MUST be refused before resolving,
 checking or reading its host path. Every path shape MUST receive `failed-precondition` and the
