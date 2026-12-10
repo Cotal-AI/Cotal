@@ -116,6 +116,7 @@ const files = [
   "store-gc.smoke.ts",
   "operator-pinned.smoke.ts",
   "offline-optional.smoke.ts",
+  "acp-heal.smoke.ts",
   "forged-environment.smoke.ts",
   "ambiguous-marker.smoke.ts",
   "parallel-boots.smoke.ts",
@@ -138,6 +139,8 @@ if (process.platform === "win32") {
   excluded["config-modes.smoke.ts"] = "POSIX folder modes; Windows has no group write to repair";
   files.splice(files.indexOf("offline-optional.smoke.ts"), 1);
   excluded["offline-optional.smoke.ts"] = "a failed Windows npm intermediary does not prove its descendants stopped";
+  files.splice(files.indexOf("acp-heal.smoke.ts"), 1);
+  excluded["acp-heal.smoke.ts"] = "its no-network leg relies on a failed npm run stopping its descendants, which a Windows npm intermediary does not prove";
 }
 
 const scratch = mkdtempSync(join(tmpdir(), "seed-run-"));
@@ -167,7 +170,7 @@ try {
     const passed = unit.passed + result.results.reduce((sum, row) => sum + row.cells, 0);
     // Manifest repair, partial-tear repair, and store cleanup test permissions only as non-root.
     const permissionChecks = process.getuid && process.getuid() !== 0 ? 6 : 0;
-    const expected = (process.platform === "win32" ? 139 : process.platform === "linux" ? 236 : 230) + permissionChecks;
+    const expected = (process.platform === "win32" ? 139 : process.platform === "linux" ? 268 : 262) + permissionChecks;
     if (passed !== expected) throw new Error(`seed smoke: expected ${expected} checks, observed ${passed}`);
     console.log(`seed smoke: ${passed} passed, 0 failed`);
     emitSentinel({ passed, failed: 0 });

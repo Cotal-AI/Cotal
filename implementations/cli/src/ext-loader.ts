@@ -221,25 +221,90 @@ export class ExtensionVersionSkew extends Error {
   }
 }
 
+/** What this start did to bring an older extension up. `stopped` is the reconcile's own message when it threw.
+ *  Otherwise it returned without bringing the extension up, and `warned` says whether it printed a line that names why. */
+type Attempt = { readonly stopped: string } | { readonly warned: boolean };
+
+/** One full stop ends a stop message. A message that already ends a sentence keeps its own mark. */
+function endSentence(text: string): string {
+  const one = text.replace(/\s+/g, " ").trim();
+  return /[.!?]$/.test(one) ? one : `${one}.`;
+}
+
+/** The refusal for an official extension at another release than this binary. `older` is set when it is strictly lower,
+ *  and `attempt` when this start ran the reconcile for it. `dryRun` says that a dry run, which could be run for real, is
+ *  why it did not. An extension ahead keeps its text and its fix as they were. */
+function versionSkew(ext: InstalledExtension, older: boolean, attempt?: Attempt, dryRun = false): ExtensionVersionSkew {
+  const seeded = Object.values(SEEDED_EXTENSIONS).some((item) => item.pkg === ext.pkg);
+  const app = !seeded && isBundledDesktopRuntime();
+  const is = `${ext.pkg} is ${ext.version} and ${app ? "this Cotal app runs" : "this cotal is"} ${cliVersion()}`;
+  if (older && attempt) {
+    const tried = `${is}. Cotal tried to bring ${ext.pkg} up to ${cliVersion()} and`;
+    if ("stopped" in attempt) return new ExtensionVersionSkew(`${tried} was stopped: ${endSentence(attempt.stopped)}`);
+    return new ExtensionVersionSkew(`${tried} could not${attempt.warned ? " (see the line above)" : ""}. Run the command again once that is fixed.`);
+  }
+  // Older, and this start did not run the reconcile: a dry run, the gate's skip by environment, a command that is not a
+  // read, or the Windows app. The plain layout keeps its text and fix; the app layout says that this command does not update.
+  if (older && app) return new ExtensionVersionSkew(dryRun
+    ? `${is}. A dry run does not update extensions; run it without the dry run to bring ${ext.pkg} up to ${cliVersion()}.`
+    : `${is}. This command does not update extensions, so it cannot start.`);
+  if (!seeded && app)
+    return new ExtensionVersionSkew(`this Cotal app runs ${cliVersion()}, and another Cotal install on this account moved the shared extension ${ext.pkg} to ${ext.version}`);
+  return new ExtensionVersionSkew(
+    `${ext.pkg} is ${ext.version} and this cotal is ${cliVersion()} - run \`${seeded ? "cotal ext seed" : "cotal update --self"}\` to ${seeded ? "bring it to this version" : "reconcile this installation"}`,
+    seeded ? ["ext", "seed"] : ["update", "--self"],
+  );
+}
+
+async function isBehind(version: string): Promise<boolean> {
+  const { compareSemver } = await import("./seed/reconcile.js");
+  try { return compareSemver(version, cliVersion()) < 0; } catch { return false; } // a version that does not order keeps the refusal
+}
+
+/** A command that declares `reads` skips the start gate, so an official extension left behind this binary by a package
+ *  replacement that ran no reconcile would refuse for good. Run the gate's own reconcile once for it, and read the
+ *  manifest again. Only a strictly lower version reaches this. The gate's own skip by environment is honoured, and then
+ *  nothing was tried. A reconcile that throws is reported as stopped, with its own message.
+ *  `warned` is true only for the return that is certain to have printed its reason first: the reconcile ran and did not
+ *  list this package among those it brought up, which is `reconcileOperators` returning false after one of its four
+ *  failure warnings (reconcile.ts, the `operators.length` branch). A no-op return is not claimed: several of them print
+ *  nothing. A built-in's own name is not this package, so none is claimed for it. */
+async function healBehind(ext: InstalledExtension): Promise<{ ext: InstalledExtension; attempt?: Attempt }> {
+  if (process.env.COTAL_SKIP_CONNECTOR_SEED === "1") return { ext };
+  const { reconcileSeededConnectors } = await import("./seed/reconcile.js");
+  let result;
+  try {
+    result = await reconcileSeededConnectors();
+  } catch (error) {
+    return { ext, attempt: { stopped: error instanceof Error ? error.message : String(error) } };
+  }
+  const read = loadExtensionsManifest().extensions.find((e) => e.pkg === ext.pkg);
+  if (!read) throw new Error(`extension ${ext.pkg} vanished from the manifest - \`cotal ext add\` it again`);
+  const seeded = Object.values(SEEDED_EXTENSIONS).some((item) => item.pkg === ext.pkg);
+  return { ext: read, attempt: { warned: !seeded && !result.noop && !result.refreshed.includes(ext.pkg) } };
+}
+
 /** Swap an extension STUB for its live command: verify the version pin, import the package (it
  *  self-registers), and return the freshly-registered command. Every failure is loud and names
  *  the package. */
-export async function materializeExtensionCommand(stub: Command): Promise<Command> {
+export async function materializeExtensionCommand(stub: Command, words: readonly string[] = []): Promise<Command> {
   const pkg = (stub as Command & { extension?: string }).extension;
   if (!pkg) return stub; // not a stub — already live
-  const ext = loadExtensionsManifest().extensions.find((e) => e.pkg === pkg);
+  let ext = loadExtensionsManifest().extensions.find((e) => e.pkg === pkg);
   if (!ext) throw new Error(`extension ${pkg} vanished from the manifest - \`cotal ext add\` it again`);
   if (isReleaseExtension(ext) && ext.version !== cliVersion()) {
-    const seeded = Object.values(SEEDED_EXTENSIONS).some((item) => item.pkg === ext.pkg);
-    if (!seeded && isBundledDesktopRuntime()) {
-      throw new ExtensionVersionSkew(`this Cotal app runs ${cliVersion()}, and another Cotal install on this account moved the shared extension ${ext.pkg} to ${ext.version}`);
-    }
-    throw new ExtensionVersionSkew(
-      `${ext.pkg} is ${ext.version} and this cotal is ${cliVersion()} - run \`${seeded ? "cotal ext seed" : "cotal update --self"}\` to ${seeded ? "bring it to this version" : "reconcile this installation"}`,
-      seeded ? ["ext", "seed"] : ["update", "--self"],
-    );
+    const older = await isBehind(ext.version);
+    let attempt: Attempt | undefined;
+    // The app's runtime on Windows is left out until it has been run there: a held file or a loaded native module cannot be
+    // replaced, so a reconcile under a running Manager could stop partway and leave a mixed shared folder. Lift this after one
+    // run on Windows with a hosted Manager running and the extension behind, that leaves agents running and no folder mixed.
+    const windowsApp = process.platform === "win32" && isBundledDesktopRuntime();
+    const dryRun = words.includes("--dry-run") && !windowsApp;
+    // Only a command that reads skipped the start gate, and a dry run never changes the installation, as at the gate.
+    if (older && stub.reads === true && !dryRun && !windowsApp) ({ ext, attempt } = await healBehind(ext));
+    if (ext.version !== cliVersion()) throw versionSkew(ext, older, attempt, dryRun);
   }
-  // The dispatch seed gate already had its chance to reconcile. Pin before import, then verify the
+  // The dispatch seed gate, or the heal above for a command that reads, already had its chance to reconcile. Pin before import, then verify the
   // same manifest entry still holds so a publication racing this check can't change the package.
   pinConnectorConfig();
   const pinned = loadExtensionsManifest().extensions.find((entry) => entry.pkg === pkg);

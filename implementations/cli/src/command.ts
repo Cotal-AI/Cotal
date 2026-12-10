@@ -1205,7 +1205,7 @@ async function dispatchCli(registry: Registry, argv: string[], opts: RunCliOptio
   // (self-registers), and parse with the live specs. The cache never drives run's input.
   if (cmd && isExtensionStub(cmd)) {
     try {
-      cmd = await materializeExtensionCommand(cmd);
+      cmd = await materializeExtensionCommand(cmd, rest);
     } catch (e) {
       return refuseExtensionLoad(cmd, e, rest);
     }
