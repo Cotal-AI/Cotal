@@ -7,13 +7,14 @@
  *  - the cadence: every minute while not healthy, every 10 minutes when open;
  *  - 2b2 (scheduling): a failure after the reopen arms a retry one minute out, repeated until a renewal
  *    succeeds;
- *  - stop and lease loss clear every timer, and nothing fires after.
+ *  - stop and lease loss clear every timer, and nothing fires after;
+ *  - a schedule started again when the lease is gained polls and renews within its first minute.
  * The live end to end of 3c and 2b2 on the real daemon is frozen-registration-heal.smoke.ts.
  */
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { DaemonEndpointHealSchedule } from "../src/daemon-endpoint-heal-schedule.js";
 
-const EXPECTED_CELLS = 6;
+const EXPECTED_CELLS = 7;
 const { check, finish, passed, failed } = createSuite();
 
 class NotYet extends Error { constructor(readonly eligibleAt: number) { super("not yet eligible"); } }
@@ -98,6 +99,17 @@ try {
   renewals.length = 0;
   await advance(30 * 60_000);
   check("stop and lease loss clear every timer, and nothing fires after", pending === 0 && renewals.length === 0, { pending, renewals });
+
+  // The lease is gained again between passes: starting the schedule polls within a minute, sees the frozen
+  // gate and renews, without waiting for the next renewal pass.
+  owns = true;
+  outcome = () => { gate = "open"; };
+  const regainedAt = Date.now();
+  schedule.start();
+  await advance(2 * 60_000);
+  check("a schedule started when the lease is gained polls again and renews a frozen gate within its first minute",
+    renewals.length >= 1 && renewals[0]! - regainedAt <= 60_000 + 5_000 && gateNow() === "open", renewals.map((r) => r - regainedAt));
+  schedule.stop();
 } catch (e) {
   check("the schedule cells ran to completion", false, (e as Error).stack ?? String(e));
 } finally {

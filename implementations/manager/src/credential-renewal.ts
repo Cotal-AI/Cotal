@@ -289,7 +289,9 @@ export class CredentialRenewal {
       if (this.daemonRenewalOwner && !held)
         console.error(`! daemon credential renewal for space "${this.config.space}" passed to another manager (this one lost the renewal lease) - it keeps serving its seats`);
       this.daemonRenewalOwner = held;
-      if (!held) this.healSchedule.stop();
+      // A manager that gains the lease between passes polls served gates from now, not at its next pass.
+      if (held) this.healSchedule.start();
+      else this.healSchedule.stop();
     } catch (e) {
       console.error(`! could not refresh the daemon renewal lease: ${rejectionText(e)} - ownership is re-decided on the next pass`);
     }
