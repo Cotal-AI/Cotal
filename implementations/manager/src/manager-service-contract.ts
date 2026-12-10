@@ -242,7 +242,9 @@ const STATUS_OUTPUT_SCHEMA = {
           reasoningEvents: { type: "boolean" },
           reason: { type: "string" },
           /** Why a capability whose flag is false is unavailable here, when the connector says. An
-           *  explanation, never a grant: a reader decides from the flag. */
+           *  explanation, never a grant: a reader decides from the flag. The Manager never writes
+           *  one beside a true flag, and the schema adds no rule across the two, so the row stays
+           *  revision 64's plus this one optional property. */
           limits: {
             type: "object",
             additionalProperties: false,
@@ -250,8 +252,6 @@ const STATUS_OUTPUT_SCHEMA = {
             properties: Object.fromEntries(LIMITED_FLAGS.map((flag) => [flag, CONNECTOR_LIMIT_SCHEMA])),
           },
         },
-        /** A row never carries a limit beside its true flag. */
-        allOf: LIMITED_FLAGS.map((flag) => ({ not: { required: ["limits"], properties: { [flag]: { const: true }, limits: { required: [flag] } } } })),
       },
     },
     /** Caller-scoped native seat policy as observed now, not a stop reservation or cleanup receipt. */

@@ -213,7 +213,7 @@ Registered declaration:
   "targeted": false,
   "capability": "manager.read",
   "inputDigest": "sha256:1db0472aaee8e6b9d8d3d430ee021a1b6efc559ab7c0b99186898c972c53dd2d",
-  "outputDigest": "sha256:bdf39b6905ceba897c1a5b6b915836cdf8ca955d473f66c67f2e02a05d519f5a"
+  "outputDigest": "sha256:ca4ce820a9777e0fdcbbf563e72ccc5f2997bcaca733f1d467dccfd91d623ab1"
 }
 ```
 
@@ -438,77 +438,7 @@ Output schema:
               }
             }
           }
-        },
-        "allOf": [
-          {
-            "not": {
-              "required": [
-                "limits"
-              ],
-              "properties": {
-                "prompts": {
-                  "const": true
-                },
-                "limits": {
-                  "required": [
-                    "prompts"
-                  ]
-                }
-              }
-            }
-          },
-          {
-            "not": {
-              "required": [
-                "limits"
-              ],
-              "properties": {
-                "askPermissions": {
-                  "const": true
-                },
-                "limits": {
-                  "required": [
-                    "askPermissions"
-                  ]
-                }
-              }
-            }
-          },
-          {
-            "not": {
-              "required": [
-                "limits"
-              ],
-              "properties": {
-                "reasoningEvents": {
-                  "const": true
-                },
-                "limits": {
-                  "required": [
-                    "reasoningEvents"
-                  ]
-                }
-              }
-            }
-          },
-          {
-            "not": {
-              "required": [
-                "limits"
-              ],
-              "properties": {
-                "eventPlane": {
-                  "const": true
-                },
-                "limits": {
-                  "required": [
-                    "eventPlane"
-                  ]
-                }
-              }
-            }
-          }
-        ]
+        }
       }
     },
     "stopImpact": {

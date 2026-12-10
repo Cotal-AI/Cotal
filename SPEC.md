@@ -1465,9 +1465,9 @@ fields to `run-status`. It changes no other command or grant.
 Revision 64 adds the optional `variant` to the closed `show-persona` output. It is the stored
 template's variant, not the connector's default. The Manager MUST omit it if the template has no
 variant. The command keeps its existing visibility rules, and `list-personas` is unchanged.
-Revision 65 adds the optional `limits` to each `status.connectors` row (§13.7). The closed status
-schema of revision 64 refuses the field, and the `status` output digest changes, so Managers and their
-callers move together.
+Revision 65 adds the optional `limits` to each `status.connectors` row (§13.7) and changes nothing
+else in the status output. The closed status schema of revision 64 refuses the field, and the
+`status` output digest changes, so Managers and their callers move together.
 
 On such a runtime, a caller-supplied persona `config` override MUST be refused before resolving,
 checking or reading its host path. Every path shape MUST receive `failed-precondition` and the
@@ -4620,7 +4620,7 @@ endpoint will open. A reader learns that from the session's presence (§6) and f
 **Manager connector limits.** A row MAY carry `limits`, one entry for each capability its flags
 report false and this Manager can explain. Its keys are the row's flags `prompts`, `askPermissions`,
 `reasoningEvents` and `eventPlane`, and it holds at least one entry. A Manager MUST NOT send an entry
-for a flag that is true, and the status output schema refuses such a row. An entry is `{ cause }`.
+for a flag that is true. An entry is `{ cause }`.
 `cause` says what would change it: `harness`, the application has no such capability, and nothing
 Cotal ships changes that; `cotal`, Cotal's connector does not provide it here, and a Cotal update may;
 or a reverse-DNS token that a third-party connector defines under a domain it controls: two or more
