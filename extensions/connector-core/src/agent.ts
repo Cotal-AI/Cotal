@@ -1355,7 +1355,7 @@ export class MeshAgent extends EventEmitter {
   private readonly channels = new AgentChannels({
     channelMode: (...args) => this.channelMode(...args),
     config: () => this.config,
-    ep: () => this.ep,
+    port: () => this.logicPort,
     inboxState: () => this.inboxState,
     joinedChannels: (...args) => this.joinedChannels(...args),
     requireConnected: (...args) => this.requireConnected(...args),
@@ -1385,7 +1385,7 @@ export class MeshAgent extends EventEmitter {
   private readonly messaging = new AgentMessaging({
     addressAuthority: () => this.options.ownDmAddress,
     config: () => this.config,
-    ep: () => this.ep,
+    port: () => this.logicPort,
     id: () => this.id,
     readRoster: (...args) => this.readRoster(...args),
     requireConnected: (...args) => this.requireConnected(...args),
