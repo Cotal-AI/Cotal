@@ -1462,6 +1462,9 @@ Revision 62 adds an optional live `source` pin to `harness-sessions`. It changes
 or grant.
 Revision 63 adds the optional `outline` request and the `outline` and `outlineUnreadable` reply
 fields to `run-status`. It changes no other command or grant.
+Revision 64 adds the optional `variant` to the closed `show-persona` output. It is the stored
+template's variant, not the connector's default. The Manager MUST omit it if the template has no
+variant. The command keeps its existing visibility rules, and `list-personas` is unchanged.
 
 On such a runtime, a caller-supplied persona `config` override MUST be refused before resolving,
 checking or reading its host path. Every path shape MUST receive `failed-precondition` and the
