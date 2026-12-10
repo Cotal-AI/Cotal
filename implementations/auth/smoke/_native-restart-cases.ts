@@ -123,7 +123,7 @@ async function observeRenewal(o: Observation, native: Native, signal: Shutdown, 
   const whileAway = childRenewals.refused ?? "issued";
   if (child.mode === "logout") {
     assert(!proofBeforeExit && savedOnExit && grantOnExit && whileAway === "issued", "the proofless approval and child must survive before sign-out");
-    const result = await o.signOut(true);
+    const result = await o.signOut();
     assert(!result.includes("unconfirmedConversations"), result);
     assert(!await o.granted(granted.actor), "sign-out must remove the original proofless grant");
     assert(!o.record(session), "confirmed sign-out must remove the saved record");
@@ -171,7 +171,12 @@ async function observeRenewal(o: Observation, native: Native, signal: Shutdown, 
   if (fixed && !proofBeforeExit) {
     assert(reply.error && !id && !o.pendingOf(reply.text) && reply.text.includes("has no resume proof. Connect with another name"), reply.text);
     assert(savedOnExit && grantOnExit && whileAway === "issued" && await o.granted(granted.actor));
+    const login = loadIdpSession(o.home, o.idpUrl)!;
     await o.signOut(true);
+    assert(!loadIdpSession(o.home, o.idpUrl) && await o.granted(granted.actor) && !!o.record(session),
+      "sign-out with --local leaves saved conversations at their space authorities");
+    saveIdpSession(o.home, o.idpUrl, login);
+    await o.signOut();
     assert(!await o.granted(granted.actor));
   }
   if (id) {

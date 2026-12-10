@@ -55,7 +55,6 @@ const SPARE_COVERAGE = new Set([
  * change its teardown to `{ withAgents: true }` and delete the stale entry.
  */
 const FROZEN_DROPPED = [
-  "bin/smoke/readiness-window-live.smoke.ts",
   "bin/smoke/spawn-detach-live.smoke.ts",
   "implementations/cli/smoke/scatter-pinned-probe.smoke.ts",
   "implementations/manager/smoke/boot-self-heal-gate.smoke.ts",

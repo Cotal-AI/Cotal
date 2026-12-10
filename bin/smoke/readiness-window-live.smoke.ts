@@ -546,7 +546,7 @@ try {
       }
       console.log(`class attempts where describe was answered by the second Manager (a split): ${JSON.stringify(splitAttempts)} of 4`);
     } finally { await caller.stop(); }
-    await otherManager.stop();
+    await otherManager.stop({ withAgents: true });
     otherManager = undefined;
   }
 
@@ -573,8 +573,8 @@ try {
 } finally {
   await ep?.stop().catch(() => {});
   await driver?.stop().catch(() => {});
-  await otherManager?.stop().catch(() => {});
-  await mgr?.stop().catch(() => {});
+  await otherManager?.stop({ withAgents: true }).catch(() => {});
+  await mgr?.stop({ withAgents: true }).catch(() => {});
   await Promise.all(kids.map((k) => {
     k.kill("SIGKILL");
     return awaitExit(k);

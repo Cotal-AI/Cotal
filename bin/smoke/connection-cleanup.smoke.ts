@@ -32,6 +32,7 @@ writeFileSync(conf, serverConfig(auth, [auth], { port, storeDir: join(dir, "stor
 const broker = spawn("nats-server", ["-c", conf], { stdio: "ignore" });
 const release = teardownOnSignal(broker, dir);
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+const CHILD_LIMIT_MS = 10_000;
 
 async function relay(mode: "forward" | "withhold", channelReadOnly = false) {
   const sockets = new Set<Socket>();
@@ -87,6 +88,18 @@ async function relay(mode: "forward" | "withhold", channelReadOnly = false) {
       await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
     },
   };
+}
+
+// A --json refusal goes to stdout, so stderr alone does not say why the child exited non-zero.
+function childFailure(err: string, out: string, sinceMint: number): string {
+  let reason: string;
+  try {
+    const { outcome, error } = JSON.parse(out) as { outcome?: unknown; error?: { code?: unknown; message?: unknown } };
+    reason = `outcome ${String(outcome)}, error ${String(error?.code)}: ${String(error?.message)}`;
+  } catch {
+    reason = `stdout is not JSON: ${out.slice(0, 300)}`;
+  }
+  return `${err}\n${reason}\n${sinceMint} ms from credential mint to child exit`;
 }
 
 async function until(check: () => boolean, ms = 2_000) {
@@ -152,6 +165,7 @@ try {
   for (const mode of ["forward", "withhold"] as const) {
     const link = await relay(mode, true);
     const creds = await mintCreds(auth, newIdentity(), "operator", { expiresInSeconds: mode === "withhold" ? 3 : 300 });
+    const minted = Date.now();
     const credsPath = join(dir, `cli-${mode}.creds`);
     writeFileSync(credsPath, creds, { mode: 0o600 });
     const child = spawn(process.execPath, [fileURLToPath(new URL("../dist/cotal.js", import.meta.url)), "channel", "--space", space, "--server", link.servers, "--creds", credsPath, "--json"], {
@@ -164,11 +178,13 @@ try {
     child.stdout.on("data", (bytes: Buffer) => { out += bytes.toString(); });
     child.stderr.on("data", (bytes: Buffer) => { err += bytes.toString(); });
     const exited = once(child, "close");
-    const watchdog = setTimeout(() => child.kill("SIGKILL"), 10_000);
+    let watchdogFired = false;
+    const watchdog = setTimeout(() => { watchdogFired = true; child.kill("SIGKILL"); }, CHILD_LIMIT_MS);
     try {
       const [code, signal] = await exited;
-      assert.equal(signal, null, err);
-      assert.equal(code, 0, err);
+      const sinceMint = Date.now() - minted;
+      assert.equal(signal, null, signal === null ? err : `${err}\nchild ended by ${String(signal)}, ${watchdogFired ? `after the suite's own ${CHILD_LIMIT_MS} ms limit on the child` : "not by the suite's own limit on the child"}\n${sinceMint} ms from credential mint to child exit`);
+      assert.equal(code, 0, code === 0 ? err : childFailure(err, out, sinceMint));
       const result = JSON.parse(out);
       assert.equal(result.outcome, "ok");
       assert.equal(result.result.registry.channels.general.description, "General coordination");

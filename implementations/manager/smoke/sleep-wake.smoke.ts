@@ -1559,7 +1559,7 @@ async function wakeCrashHost(): Promise<void> {
   };
   const result = await manager.wake("crash-seat");
   process.send!({ result });
-  await manager.stop();
+  await manager.stop({ withAgents: true });
 }
 
 if (process.send && process.env.COTAL_SLEEP_SMOKE_CRASH_HOST === "1") {
