@@ -38,7 +38,7 @@ import {
   ConfirmationRequired, findMesh, folderSpace, folderSpaceHeld, getCurrent, targetErrorCode, targetErrorSpace, workspaceErrorParts, type MeshEntry, type MeshTargetError, type SeatCap,
   deprecatedDaemonEntry, DEPRECATED_MANAGER_ENTRY, loadRoster, migrateProjectTrust,
   managerMaxAgentsFlag, parseManagerMaxAgentsFlag, inspectManagerMaxAgents, recordManagerMaxAgents,
-  brokerRevocationForDaemonEndpoint, DAEMON_ENDPOINT_BOOTSTRAPS,
+  brokerRevocationForDaemonEndpoint, DAEMON_ENDPOINT_BOOTSTRAPS, reconcileAttributedDaemonGate,
 } from "@cotal-ai/workspace";
 import { Manager } from "./manager.js";
 import { parentGenerationHandler } from "./parent-generation.js";
@@ -1026,6 +1026,17 @@ async function confirmMaintenance(args: ParsedArgs, target: unknown, review: Rep
   return false;
 }
 
+const daemonEndpointOf = (endpoint: string): boolean => Object.hasOwn(DAEMON_ENDPOINT_BOOTSTRAPS, endpoint);
+
+/** The next step for a refusal that came before any write. */
+function preEffectRemedy(error: GateReconcileRefused): string {
+  if (error.condition === "not-yet-eligible")
+    return `the frozen registration's executor is not yet past its bound; run the repair again after ${error.eligibleAt !== undefined ? new Date(error.eligibleAt).toISOString() : "the time named above"}`;
+  if (error.condition === "attribution-mismatch") return "follow the step the refusal names; this freeze is not repaired by this path";
+  if (error.condition === "raced") return "another repair moved the gate first; re-observe the gate before another explicit repair";
+  return "inspect the selected gate and the delivery liveness oracle; a timeout is not proof that its holder is gone";
+}
+
 /**
  * `cotal manager reconcile` — the guarded exit from an issuance gate left FROZEN by a crashed
  * re-registration whose freeze-holder is dead (#391).
@@ -1067,13 +1078,18 @@ async function runReconcileGate(args: ParsedArgs): Promise<void> {
   try {
     const kv = await new Kvm(nc).open(epAuthBucket(space));
     const recordsKv = await new Kvm(nc).open(recordsBucket(space));
-    const native = await reconcileEndpointGate({
+    const daemonEndpoint = daemonEndpointOf(endpoint);
+    // An attributed daemon-endpoint freeze is repaired by its executor's proof, as the renewal heals it.
+    const attributed = daemonEndpoint
+      ? await reconcileAttributedDaemonGate({ auth, servers: selected.server, space, tls: selected.tlsRequired, instanceId, store: workspaceSecretStore(root), log: (line) => console.error(line) }, endpoint)
+      : undefined;
+    const native = attributed ?? await reconcileEndpointGate({
       kv, space, endpoint, instanceId, recordsKv,
       probeHolder: makeManagerHolderLivenessProbe({ space, servers: selected.server, tlsRequired: selected.tlsRequired, auth, log: () => {} }),
       evictHolders: makeManagerEndpointHolderEvictor({ space, servers: selected.server, tlsRequired: selected.tlsRequired, auth, log: () => {} }),
       // A delivery-daemon endpoint's registrations revoke at the broker (SPEC 13.1); its repair runs the same
       // step, and refuses with the step's reason when it cannot. Every other endpoint repairs as before.
-      ...(Object.hasOwn(DAEMON_ENDPOINT_BOOTSTRAPS, endpoint)
+      ...(daemonEndpoint
         ? await brokerRevocationForDaemonEndpoint({ space, servers: selected.server, tls: selected.tlsRequired, auth, log: (line) => console.error(line) }, workspaceSecretStore(root), endpoint)
         : endpoint === MANAGER_ENDPOINT
           ? await managerRepairStep({ space, workspaceRoot: root, secrets: workspaceSecretStore(root) }, auth, instanceId, selected.server, selected.tlsRequired)
@@ -1084,15 +1100,16 @@ async function runReconcileGate(args: ParsedArgs): Promise<void> {
     writeResult(presentation, { command: "manager", target, result, ...(native.repairCursorCleanup === "retained" ? { completeness: "partial" as const, partial: { message: "The native gate reopened, but its freeze-bound repair cursor was retained. No cursor cleanup success was inferred." } } : {}) }, (row): Report => ({ sections: [{ title: "Issuance gate reopened", blocks: [{ kind: "fields", rows: [["Space", space], ["Endpoint", endpoint], ["Full instance", instanceId], ["Native operation", row.opId], ["Holder", row.holderPrincipal], ["Liveness", row.liveness], ["Gate generation", String(row.reopenedAtGeneration)], ["Process epoch", String(row.after.processEpoch)], ["Registration revision", String(row.after.registrationRevision)], ["Revoked this attempt", String(row.revokedCredentialIds.length)], ["Verified this attempt", String(row.holdersVerifiedThisAttempt.length)], ["Already verified", String(row.holdersVerifiedBeforeAttempt.length)], ["Unverified holders", String(row.holdersRemaining.length)], ["Repair cursor", row.repairCursorCleanup], ["Manager", "not started"]] }, { kind: "lines", lines: ["This receipt describes the native gate repair. It does not establish that a manager is now running or serving."] }] }] }));
   } catch (error) {
     if (isCommandFailure(error)) throw error;
-    const beforeEffects = error instanceof GateReconcileRefused && ["no-gate", "not-frozen", "wrong-op-kind", "holder-alive", "holder-unknown", "liveness-unestablishable"].includes(error.condition);
+    const beforeEffects = error instanceof GateReconcileRefused && (["no-gate", "not-frozen", "wrong-op-kind", "holder-alive", "holder-unknown", "liveness-unestablishable", "not-yet-eligible", "attribution-mismatch"].includes(error.condition)
+      || (error.condition === "raced" && error.nothingWritten === true));
     // An open gate, or no gate, is a healthy coordinate: there is nothing to repair there.
     const nothing = error instanceof GateReconcileRefused && (error.condition === "not-frozen" || error.condition === "no-gate");
     if (nothing) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `${error.condition === "not-frozen" ? `the ${endpoint} gate for instance ${instanceId} is open` : `there is no ${endpoint} gate for instance ${instanceId}`}, so there is nothing to repair`, { target: { ...target, condition: error.condition }, native: { code: error.condition, detail: error.message }, remedy: "nothing to do; if you meant another gate, name it with --endpoint and --instance" });
     // The guard's own sentence names the freeze-holder and the next step for this condition.
-    if (beforeEffects) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `the native gate-repair guard refused (${error.condition}); the repair did not pass its pre-effect guard`, { target: { ...target, condition: error.condition }, native: { code: error.condition, detail: error.message }, remedy: "inspect the selected gate and the delivery liveness oracle; a timeout is not proof that its holder is gone" });
+    if (beforeEffects) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `the native gate-repair guard refused (${error.condition}); the repair did not pass its pre-effect guard`, { target: { ...target, condition: error.condition }, native: { code: error.condition, detail: error.message }, remedy: preEffectRemedy(error) });
     if (error instanceof GateReconcileRefused && error.condition === "broker-revocation-refused")
       throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `the ${endpoint} gate stays frozen: its superseded credentials could not be revoked at the broker, so the gate was not reopened (${error.message})`, { target: { ...target, condition: error.condition }, native: { code: error.condition, detail: error.message }, remedy: "clear the cause named above, then run the repair again; or restart the stack with cotal down then cotal up, which re-runs the registration with the same step" });
-    throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the native gate repair did not confirm completion; revocation, eviction or reopen work may have occurred. No mutation was retried", { target: { ...target, ...(error instanceof GateReconcileRefused ? { condition: error.condition } : {}) }, remedy: "re-observe this gate and its operation-bound native repair cursor before another explicit repair" });
+    throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the native gate repair did not confirm completion; revocation, eviction or reopen work may have occurred. No mutation was retried", { target: { ...target, ...(error instanceof GateReconcileRefused ? { condition: error.condition } : {}) }, ...(daemonEndpointOf(endpoint) ? { native: { ...(error instanceof GateReconcileRefused ? { code: error.condition } : {}), detail: (error as Error)?.message ?? String(error) } } : {}), remedy: "re-observe this gate and its operation-bound native repair cursor before another explicit repair" });
   } finally { await drainAndClose(nc); }
 }
 

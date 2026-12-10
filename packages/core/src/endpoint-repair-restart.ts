@@ -32,7 +32,8 @@ export async function reconcileAttributedFreeze(opts: ReconcileOptions & { attri
     try {
       return await reconcileEndpointGate(opts);
     } catch (e) {
-      if (!restartable(e)) throw e;
+      // A later attempt follows an earlier one's writes, so its refusal cannot say nothing was written.
+      if (!restartable(e)) throw attempt > 1 && e instanceof GateReconcileRefused && e.nothingWritten ? new GateReconcileRefused(e.condition, e.message, e.eligibleAt) : e;
       const cause = (e as Error).message;
       const entry = await kv.get(key);
       const row = entry && entry.operation === "PUT" ? parseEndpointGate(entry.value, key) : undefined;

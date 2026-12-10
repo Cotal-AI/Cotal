@@ -33,12 +33,14 @@ export type GateReconcileCondition =
   | "pin-lost";
 
 /** A refusal, carrying the condition as DATA rather than only as prose. `eligibleAt` (Unix ms) is set
- *  when the refusal clears on its own at a known time. */
+ *  when the refusal clears on its own at a known time. `nothingWritten` marks a refusal of a condition
+ *  that can also come after a write (`raced`) where this one came before any. */
 export class GateReconcileRefused extends Error {
   constructor(
     readonly condition: GateReconcileCondition,
     message: string,
     readonly eligibleAt?: number,
+    readonly nothingWritten?: true,
   ) {
     super(message);
     this.name = "GateReconcileRefused";

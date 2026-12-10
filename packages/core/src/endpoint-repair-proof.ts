@@ -151,7 +151,7 @@ export async function claimAttributedFreeze(
     const latest = await kv.get(key);
     if (latest?.operation === "PUT" && parseEndpointGate(latest.value, key).state === "open")
       throw new GateReconcileRefused("not-frozen", `the gate at ${key} reopened before this repair could claim it; nothing to repair`);
-    throw new GateReconcileRefused("raced", `another repair claimed the gate at ${key} first; nothing was written`);
+    throw new GateReconcileRefused("raced", `another repair claimed the gate at ${key} first; nothing was written`, undefined, true);
   }
   args.log(`attributed freeze: claimed by repair ${repair.repairId} at gate revision ${gateToken}`);
   return { opToken, gateToken };

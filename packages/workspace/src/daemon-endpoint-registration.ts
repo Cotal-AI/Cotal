@@ -22,7 +22,7 @@ import {
   registerServiceInstance, serveIssuanceGateKv, SERVICE_READY, withEndpointServeExecutorSession,
   writeServiceStatus, jwtFromCreds, credentialIdOf, credsClaims, type EpServeLedgerRow, type SecretStore,
   type ClusterDocument, type ContractClosureManifest, type EpServeGrant, type Identity,
-  type ServiceNameAuthority, type SpaceAuth, type GateOpExecutor, type RecoveredLegacyKey,
+  type ServiceNameAuthority, type SpaceAuth, type GateOpExecutor, type GateReconcileReport, type RecoveredLegacyKey,
 } from "@cotal-ai/core";
 import { DELIVERY_ADMIN_BOOT_WAIT_MS, makeManagerEndpointHolderEvictor } from "./endpoint-evict.js";
 import { makeManagerHolderLivenessProbe } from "./holder-liveness.js";
@@ -72,7 +72,10 @@ export function credentialFingerprint(creds: string): string {
 }
 
 /** The executor session arguments for this endpoint instance. */
-const sessionArgs = (t: DaemonEndpointTarget) => ({ auth: t.auth, servers: t.servers, space: t.space, tls: t.tls === true });
+/** What a repair of the gate needs: the target without the serve identity, which only a mint uses. */
+export type RepairTarget = Omit<DaemonEndpointTarget, "serveIdentity">;
+
+const sessionArgs = (t: RepairTarget) => ({ auth: t.auth, servers: t.servers, space: t.space, tls: t.tls === true });
 
 /** The core-name authority: the signer holder authorizes exactly this endpoint for exactly
  *  DEV_OWNER, never a general authority (the `manager` rule). */
@@ -282,7 +285,7 @@ export interface ObservedFreeze {
 
 /** Read the gate once in a short read-only executor session: open, an observed freeze, or something
  *  a renewal does not repair (another op kind, retired, absent). */
-export async function observeDaemonEndpointGate(t: DaemonEndpointTarget, endpoint: string): Promise<{ state: "open" } | { state: "frozen"; freeze: ObservedFreeze } | { state: "other"; detail: string }> {
+export async function observeDaemonEndpointGate(t: RepairTarget, endpoint: string): Promise<{ state: "open" } | { state: "frozen"; freeze: ObservedFreeze } | { state: "other"; detail: string }> {
   return withEndpointServeExecutorSession(sessionArgs(t), { endpoint, instanceId: t.instanceId }, async ({ authKv }) => {
     const key = epgateKey(endpoint, t.instanceId);
     const entry = await authKv.get(key);
@@ -297,7 +300,7 @@ export async function observeDaemonEndpointGate(t: DaemonEndpointTarget, endpoin
 
 /** Repair an observed attributed freeze in this `eprep_` session (SPEC 13.1): the guarded reconcile,
  *  pinned to the observed op, with this session's executor proving and claiming it. */
-async function healInSession(t: DaemonEndpointTarget, endpoint: string, s: ExecutorSession, observed: ObservedFreeze, repairId: string): Promise<void> {
+async function healInSession(t: RepairTarget, endpoint: string, s: ExecutorSession, observed: ObservedFreeze, repairId: string): Promise<GateReconcileReport> {
   if (!t.store || !isRootStore(t.store))
     throw new Error(`${endpoint}/${t.instanceId}: an attributed freeze is healed only on a root on disk, whose claim lock excludes another push; nothing was written`);
   const step = await brokerRevocationForDaemonEndpoint(t, t.store, endpoint);
@@ -311,6 +314,7 @@ async function healInSession(t: DaemonEndpointTarget, endpoint: string, s: Execu
     log: t.log,
   });
   t.log(`✓ ${endpoint}/${t.instanceId}: the frozen registration was settled by repair ${repairId}; the gate reopened at generation ${report.reopenedAtGeneration}, epoch ${report.after.processEpoch}`);
+  return report;
 }
 
 /** Heal an observed attributed freeze and re-mint at the reopened gate, in one `eprep_` session. */
@@ -322,6 +326,17 @@ export async function healDaemonEndpointServe(t: DaemonEndpointTarget, contract:
 export async function healDaemonEndpointGate(t: DaemonEndpointTarget, endpoint: string, observed: ObservedFreeze): Promise<void> {
   const { repairId, opts } = repairSession(t);
   await withEndpointServeExecutorSession(sessionArgs(t), { endpoint, instanceId: t.instanceId }, (s) => healInSession(t, endpoint, s, observed, repairId), opts);
+}
+
+/** `cotal manager reconcile-gate` on a daemon endpoint: an attributed freeze is repaired as the renewal
+ *  heals it, in a fresh `eprep_` session with the daemon TTL. It reopens the gate only; it mints and adopts
+ *  nothing, and the next renewal does. `undefined` when the gate is not under an attributed freeze, which
+ *  leaves the freeze-holder-gone repair to the caller. */
+export async function reconcileAttributedDaemonGate(t: RepairTarget, endpoint: string): Promise<GateReconcileReport | undefined> {
+  const gate = await observeDaemonEndpointGate(t, endpoint);
+  if (gate.state !== "frozen" || !gate.freeze.executor) return undefined;
+  const { repairId, opts } = repairSession(t);
+  return withEndpointServeExecutorSession(sessionArgs(t), { endpoint, instanceId: t.instanceId }, (s) => healInSession(t, endpoint, s, gate.freeze, repairId), opts);
 }
 
 /** Write `ready` for the instance only when the daemon reported the credential minted here as bound

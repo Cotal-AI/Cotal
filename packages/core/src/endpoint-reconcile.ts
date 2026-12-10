@@ -372,7 +372,7 @@ export async function reconcileEndpointGate(opts: {
     throw new GateReconcileRefused("wrong-op-kind", `the gate at ${key} is frozen under a "${row.op.kind}" op, not a registration — this completes a crashed REGISTRATION's §13.1 obligation only; refusing to reinterpret another op's intent`);
   const opId = row.op.opId;
   if (opts.expectedFreeze && (opts.expectedFreeze.opId !== opId || opts.expectedFreeze.opToken !== freezeToken))
-    throw new GateReconcileRefused("raced", `the gate at ${key} is frozen under op ${opId} at ${freezeToken}, not the freeze this repair observed; nothing was written`);
+    throw new GateReconcileRefused("raced", `the gate at ${key} is frozen under op ${opId} at ${freezeToken}, not the freeze this repair observed; nothing was written`, undefined, true);
   const barrier = endpointRegistrationBarrier(kv, space, { endpoint, instanceId, opId });
   if (row.serviceAuthority) await barrier.enumerate();
 
