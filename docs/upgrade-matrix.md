@@ -248,6 +248,21 @@ capture on macOS has a 15-second deadline to allow for slow CLI startup on a bus
 artifact records the start and finish times. A timeout still fails the independent final-state check.
 Missing, unreadable, timed-out or truncated observations remain explicit. Diagnostics never turn an
 update failure into a pass.
+
+When a recorded call prints `waiting for another cotal command (pid <id>) to finish changing this
+installation`, or is five seconds from its timeout, the cell also records who holds the closure
+lock while the call is still running. On Linux the call's `lockHolder` entry holds the named
+process and its parents up to pid 1, each with its parent pid, start time and command line, and
+one extra daemon snapshot named `during-wait-<n>` or `at-timeout-<n>` that includes
+`.update-closure.lock` and the daemon log as they are at that moment. A command line is recorded
+by shape: program and path arguments by file name, flag names without their values, short
+lowercase words that do not follow a flag, and `<arg>` for anything else. No environment or working
+directory is recorded. On macOS and Windows the record says that nothing was captured on that
+platform. A part that cannot be read is recorded as a failed capture, with the reason. The capture
+never changes a call's result, exit code, timeout or elapsed time. After the call ends the cell
+waits at most five seconds for a capture, and a part that has not finished by then is recorded as
+failed next to the parts that did.
+
 The daemon-hosted consent failure tracked in [#6822](https://github.com/Cotal-AI/Cotal/issues/6822)
 is a product failure, not a known refusal.
 The standalone cell starts with `up --detach` and records its
