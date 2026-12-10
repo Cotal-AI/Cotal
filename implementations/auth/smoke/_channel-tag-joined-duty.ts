@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
+import { isDeepStrictEqual } from "node:util";
 import type { DecisionCut } from "../src/channel-tag-gates.js";
 import { decide, decisionModule, person, pin, reply, type Fixture } from "./_channel-tag-decision-fixture.js";
 import { alice, effectFixture } from "./channel-tag-decision-effects.js";
 import { emptyGuarantee, mixedInventory, pathAuthority } from "./channel-tag-decision-staging.js";
-import { reservedPair } from "./_channel-tag-joined-lostack.js";
+import { landCleanupByFixture, reservedPair } from "./_channel-tag-joined-lostack.js";
 import { eventHeader, retained } from "./_channel-tag-saved-request.js";
 import { neutralSave } from "./_channel-tag-save-process.js";
 import type { HostedAuthAccount, HostedAuthFixture } from "./_hosted-auth-fixture.js";
@@ -66,7 +67,9 @@ async function recoverOnce(duty: Duty, closed?: readonly string[]) {
   assert(recover);
   const mark = duty.trace.length;
   const answer = await recover(duty.basis!, duty.f.abandoned[0]!);
-  const retired = duty.trace.slice(mark).filter(([step]) => step === "retire").map(([, intent]) => label(intent!));
+  const ran = duty.trace.slice(mark);
+  const retired = ran.filter(([step]) => step === "retire").map(([, intent]) => label(intent!));
+  const inspected = ran.filter(([step]) => step === "inspect").map(([, intent]) => label(intent!));
   const owners = await holders(duty), logged = await kinds(duty.f, duty.from);
   duty.controls.forEach((control, index) => assert.equal(owners[index] === "absent", retired.includes(label(control)),
     `stand-in: ${label(control)} is released exactly when a retire entry names it`));
@@ -75,7 +78,7 @@ async function recoverOnce(duty: Duty, closed?: readonly string[]) {
     assert(held === 0, `reconciled with ${held} controls held`);
     if (closed) assert.deepEqual(logged, closed, "reconciled with another set of log records");
   }
-  return { answer, retired, owners, logged };
+  return { answer, retired, inspected, owners, logged };
 }
 
 // A ticket proves which attempt, not that anything may be cleaned up.
@@ -188,10 +191,51 @@ async function unknownOwner(broker: HostedAuthFixture, account: HostedAuthAccoun
   } finally { await duty.f.close(); }
 }
 
+const ownerName = (owner: unknown, operation: unknown) => owner === null ? "unknown" : owner === "absent" ? "absent"
+  : isDeepStrictEqual(owner, operation) ? "the operation" : "another";
+
+// The disputed mediated hold, set up as the cell `id`'s old counterpart sets it up. Recovery lands the abort terminal and answers owed; the fixture then
+// stores the exact cleanup; the next recovery reconciles the log from that record and reaches the per-hold decision, which must inspect the disputed
+// hold once, retire nothing for it, leave its holder as it was, and leave the attempt owed.
+// Read from the broker or the store: the record kinds and the stored head. Fixture stand-ins: the Map that answers who holds each control, its trace,
+// the premise option, and the cleanup record appended by the fixture.
+async function afterStoredCleanup(broker: HostedAuthFixture, account: HostedAuthAccount, id: string, premise: { options?: Options; unproved?: string; owner: "unknown" | "the operation" }) {
+  const { duty, operation } = await staged(broker, account, premise.options, premise.unproved);
+  const { f } = duty;
+  try {
+    const index = duty.controls.findIndex(control => label(control) === "hold:mediated");
+    assert.equal(index, 2);
+    const first = await recoverOnce(duty);
+    assert.deepEqual({ answer: first.answer, retired: first.retired, inspected: first.inspected, logged: first.logged },
+      { answer: "owed", retired: [], inspected: [], logged: abortedLog }, "recovery lands the abort terminal, owes the cleanup and reaches no hold");
+    // STAND-IN: the cleanup is appended by the fixture through the shipped append function, standing for one an earlier revision's recovery dispatched.
+    await landCleanupByFixture(f, operation.attempt);
+    const ownerBefore = (await holders(duty))[index], recordsBefore = await kinds(f, duty.from), stored = await f.read();
+    assert.equal(ownerName(ownerBefore, operation), premise.owner, "stand-in: the disputed hold's holder before the second recovery");
+    assert.deepEqual(recordsBefore, closedLog, "read from the broker: exactly one cleanup record before the second recovery");
+    const seen = await recoverOnce(duty);
+    const inspections = seen.inspected.filter(entry => entry === "hold:mediated").length;
+    console.log(`OBSERVED ${id}: inspected ${inspections}, retired ${JSON.stringify(seen.retired)}, owner before ${ownerName(ownerBefore, operation)} after ${ownerName(seen.owners[index], operation)}, `
+      + `answer ${seen.answer}, cleanup records before ${recordsBefore.filter(kind => kind === "cleanup").length} after ${seen.logged.filter(kind => kind === "cleanup").length}`);
+    assert.equal(inspections, 1, `the trace shows the disputed hold inspected once; inspected: ${JSON.stringify(seen.inspected)}`);
+    assert.equal(seen.retired.includes("hold:mediated"), false, `retire entries: ${JSON.stringify(seen.retired)}`);
+    assert.deepEqual(seen.owners[index], ownerBefore, "stand-in: the disputed hold's holder is unchanged");
+    assert.equal(seen.answer, "owed");
+    assert.deepEqual(seen.logged, closedLog, "read from the broker: one cleanup record, and recovery added none");
+    assert.deepEqual(await f.read(), stored, "read from the broker: recovery changed nothing in the store");
+  } finally { await f.close(); }
+}
+
 export const joinedDutyCells = (broker: HostedAuthFixture, account: HostedAuthAccount) => [
   ["D1 a ticket that only names an attempt retires nothing", () => ticketOnly(broker, account)],
   ["D2 an unavailable store answers owed and touches nothing", () => unavailable(broker, account)],
   ["D3 a control whose generation changed is not retired", () => changedGeneration(broker, account)],
   ["D4 a hold whose owner reads as unknown is not retired", () => unknownOwner(broker, account)],
   ["D5 a control whose generation is unproved is not retired", () => unprovedGeneration(broker, account)],
+  ["O1 after a stored cleanup, a hold whose owner reads as unknown: recovery inspects the disputed hold and does not retire it",
+    () => afterStoredCleanup(broker, account, "O1", { options: { hidden: "mediated" }, owner: "unknown" })],
+  ["O2 after a stored cleanup, a control whose generation changed: recovery inspects the disputed hold and does not retire it",
+    () => afterStoredCleanup(broker, account, "O2", { options: { changed: "mediated" }, owner: "the operation" })],
+  ["O3 after a stored cleanup, a control whose generation is unproved: recovery inspects the disputed hold and does not retire it",
+    () => afterStoredCleanup(broker, account, "O3", { unproved: "mediated", owner: "the operation" })],
 ] as const;
