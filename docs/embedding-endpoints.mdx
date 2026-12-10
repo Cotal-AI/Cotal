@@ -90,6 +90,8 @@ A failed read leaves a last-known roster. A DM or mention with a name that the f
 
 A consuming endpoint that reads presence on demand reads the channel registry on demand too. It reads once at connect, and `listChannels()`, `joinChannel()` and `leaveChannel()` read again first. Call `CotalEndpoint.readChannels()` before `getChannelConfig()` or `channelReplay()` when the answer must be current. It needs `$JS.API.DIRECT.GET.KV_cotal_channels_<space>`, which issuers mint from 0.116.0; an older credential is refused with the grant named.
 
+An authenticated agent endpoint also reads the channel registry's routing key once each time it connects, and a credential built from your own permission table needs publish on `$JS.API.STREAM.MSG.GET.KV_cotal_channels_<space>` for it. The stock auth callout grants this row. Without it the connect fails with `channel-registry-read-refused`, which names the subject to allow. A timeout or a missing bucket is not reported this way.
+
 ## Presence diagnosis [#presence-view-and-write-diagnosis]
 
 `presenceView()` reports the trust state of this endpoint's local presence watch.
