@@ -1,5 +1,24 @@
 # cotal-ai
 
+## 0.202.8
+
+### Patch Changes
+
+- f593b5a: A machine daemon that is stopped right after it reports ready now closes and exits cleanly, instead of being killed by the signal before it cleans up. The daemon installed its stop handling only after it had printed its ready line and waited for its start confirmation, so a stop in that gap left the endpoint and lifetime lock behind. The handling now starts before the ready notice, and a stop during the confirmation ends the wait without confirming that start. The start is not counted as a failed one, so the next launch does not go back to the previous release.
+- 51848a0: On Linux and Windows, the background service's log now starts every line with the UTC time it was written, and a retried read of the account computer names the route and the HTTP status, or the network error's name when the host did not answer. The service log is `daemon.log`. The launch line and the two startup refusal lines keep their text, with no time in front, because an app of an older version matches them whole, and the app now reads those two lines with or without a time. The route is written as a template with no host, query string or computer id, and a retry that repeats the same method, route and status is still logged once.
+- Updated dependencies [3132fa1]
+  - @cotal-ai/core@0.202.8
+  - @cotal-ai/runtime@0.202.8
+  - @cotal-ai/connector-core@0.202.8
+  - @cotal-ai/auth@0.202.8
+  - @cotal-ai/cli@0.202.8
+  - @cotal-ai/delivery@0.202.8
+  - @cotal-ai/manager@0.202.8
+  - @cotal-ai/registry@0.202.8
+  - @cotal-ai/owner-session@0.202.8
+  - @cotal-ai/workspace@0.202.8
+  - @cotal-ai/seat@0.202.8
+
 ## 0.202.7
 
 ### Patch Changes

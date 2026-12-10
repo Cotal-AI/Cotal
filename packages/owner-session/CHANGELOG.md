@@ -1,5 +1,12 @@
 # @cotal-ai/owner-session
 
+## 0.202.8
+
+### Patch Changes
+
+- Updated dependencies [3132fa1]
+  - @cotal-ai/core@0.202.8
+
 ## 0.202.7
 
 ### Patch Changes
