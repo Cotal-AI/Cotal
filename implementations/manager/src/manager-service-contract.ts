@@ -1160,7 +1160,7 @@ export const MANAGER_STATUS_CONTRACT: { input: CompiledContract; output: Compile
  *
  *  63 = `run-status` accepts `outline` and answers with the recorded program's `outline`, or
  *  `outlineUnreadable` when this host refuses to parse it. Both schemas are closed, so a
- * *  revision-62 contract rejects the request and the reply.
+ *  revision-62 contract rejects the request and the reply.
  *
  *  64 = `show-persona` reports the template's pinned variant when it has one. */
 export function managerClusterDocument(): ClusterDocument {
