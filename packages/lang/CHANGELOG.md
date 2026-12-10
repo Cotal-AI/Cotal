@@ -1,5 +1,69 @@
 # @cotal-ai/lang
 
+## 0.202.4
+
+No changes in this release.
+
+## 0.202.3
+
+No changes in this release.
+
+## 0.202.2
+
+No changes in this release.
+
+## 0.202.1
+
+No changes in this release.
+
+## 0.202.0
+
+No changes in this release.
+
+## 0.201.1
+
+No changes in this release.
+
+## 0.201.0
+
+### Minor Changes
+
+- 19f1411: `outline(source)` lists every effect and scope a program's source writes, nested the way step keys nest, with nothing run. A viewer can draw a whole program before its run reaches it and place each journalled step on it. The outline marks what the source cannot say: a branch on a value and a loop are listed as such, a fan-out's and a `waitUntil`'s branch keys are the run's, and a computed persona has no name.
+
+## 0.200.0
+
+No changes in this release.
+
+## 0.199.7
+
+### Patch Changes
+
+- 859632f: When a workflow passes a bare channel name to `message()`, the wait error now shows how to wrap the name in `channel()`.
+
+## 0.199.6
+
+No changes in this release.
+
+## 0.199.5
+
+No changes in this release.
+
+## 0.199.4
+
+No changes in this release.
+
+## 0.199.3
+
+No changes in this release.
+
+## 0.199.2
+
+No changes in this release.
+
+## 0.199.1
+
+No changes in this release.
+
 ## 0.199.0
 
 No changes in this release.

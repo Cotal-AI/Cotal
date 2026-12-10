@@ -17,6 +17,9 @@ if (process.argv[2] === "agent-bearer") {
   process.exit(0);
 }
 if (process.argv[2] === "worker") {
+  // Loading the smoke kit above set DO_NOT_TRACK in this worker. A telemetry cell launches the worker
+  // without it and names its local intake, so restore that choice before the CLI runs in process.
+  if (process.env.COTAL_TELEMETRY_URL !== undefined) delete process.env.DO_NOT_TRACK;
   await import("../src/index.js");
   const { runCli } = await import("../src/command.js");
   const { registry, eventChannel, AGENT_LIFECYCLE_HELD, agentLifecycleHeld, EpEnvelopeError, writeLaunchArtifact } = await import("@cotal-ai/core");

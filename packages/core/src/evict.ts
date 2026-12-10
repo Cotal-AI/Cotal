@@ -48,6 +48,8 @@ interface LiveConn extends KickTarget {
   cid: number;
   serverId: string;
   principal: string;
+  /** The user key it authenticated with, when CONNZ reports one (a static credential's `authorized_user`). */
+  userNkey?: string;
 }
 
 interface ConnzConn {
@@ -98,6 +100,10 @@ export interface EvictionResult {
 export interface EvictOptions {
   /** Restrict eviction to these broker-authenticated connection coordinates, in addition to principal. */
   connections?: readonly KickTarget[];
+  /** Restrict eviction to connections authenticated with one of these user keys, in addition to
+   *  principal. A superseded credential and its successor share a principal; only the key tells them
+   *  apart, so a takeover evicts by key and leaves the successor connected (SPEC 13.1). */
+  userKeys?: readonly string[];
   /** How many verify re-scans to attempt before reporting `remaining` (default 3). */
   maxVerifyRounds?: number;
   /** Per-CONNZ-round settle window in ms after the last reply (default 250). */
@@ -155,7 +161,7 @@ async function scanLive(
           malformed = true;
           continue;
         }
-        conns.push({ cid: c.cid, serverId, principal });
+        conns.push({ cid: c.cid, serverId, principal, ...(isUserNkey(c.authorized_user) ? { userNkey: c.authorized_user } : {}) });
       }
       // Same progress rule as `livenessSweep`: answering is not delivering (see there).
       if (connections.length > 0 || offset >= total) deliveredThisRound.add(serverId);
@@ -313,6 +319,8 @@ export async function evictDeniedPrincipals(
   if (options.connections !== undefined && (options.connections.length === 0 || options.connections.length > 256 ||
     options.connections.some((t) => !t || !/^N[A-Z2-7]{55}$/.test(t.serverId) || !Number.isSafeInteger(t.cid) || t.cid <= 0)))
     throw new Error("evictDeniedPrincipals: exact connections must be non-empty serverId and positive cid pairs");
+  if (options.userKeys !== undefined && (options.userKeys.length === 0 || options.userKeys.length > 256 || options.userKeys.some((k) => !isUserNkey(k))))
+    throw new Error("evictDeniedPrincipals: userKeys must be a non-empty list of user public keys");
   const opts = {
     maxVerifyRounds: options.maxVerifyRounds ?? 3,
     settleMs: options.settleMs ?? 250,
@@ -328,6 +336,7 @@ export async function evictDeniedPrincipals(
     const m = new Map<string, LiveConn[]>([...among].map((p) => [p, []]));
     for (const c of conns) {
       if (options.connections !== undefined && !options.connections.some((t) => t.serverId === c.serverId && t.cid === c.cid)) continue;
+      if (options.userKeys !== undefined && (c.userNkey === undefined || !options.userKeys.includes(c.userNkey))) continue;
       m.get(c.principal)?.push(c);
     }
     return m;
@@ -516,7 +525,16 @@ export interface LivenessSweep {
   singleServerProven: boolean;
   clusterDeclared: boolean;
   repliers: number;
+  /** The one replying server's id, present exactly when {@link singleServerProven} is true. It comes from
+   *  the reply envelope, so an account with no live connection still names its server. */
+  provenServerId?: string;
+  /** That server's own clock in Unix seconds, the earliest its reply envelopes read; present only with
+   *  {@link provenServerId} and when every reply carried a readable time. */
+  provenServerNow?: number;
 }
+
+/** A server envelope's `time`: an RFC 3339 date-time with a zone, as nats-server writes it. */
+const ISO_DATE_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
 
 /**
  * The read-only CONNZ sweep both liveness verdicts are drawn from — ONE fail-closed observation,
@@ -550,6 +568,7 @@ async function livenessSweep(
   // must not read that silence as the end of the data (see `lostPage`).
   let owed = new Set<string>();
   let lostPage = false;
+  let serverNow: number | null | undefined;
   for (let page = 0; page < MAX_PAGES; page++) {
     const offset = page * opts.pageLimit;
     const replies = await connzRound(observerConn, accountId, offset, opts, sweep, seq++);
@@ -575,6 +594,9 @@ async function livenessSweep(
       }
       const serverId = envId;
       repliers.add(serverId);
+      const rawTime = (r.server as { time?: unknown } | undefined)?.time;
+      const time = typeof rawTime === "string" && ISO_DATE_TIME.test(rawTime) ? Date.parse(rawTime) : Number.NaN;
+      serverNow = Number.isFinite(time) && time > 0 && serverNow !== null ? Math.min(serverNow ?? Infinity, Math.floor(time / 1000)) : null;
       if (typeof cluster === "string") clusterDeclared = true;
       const cs = r.data.connections as PlaneConnzConn[];
       for (const c of cs) {
@@ -612,9 +634,11 @@ async function livenessSweep(
     if (page === MAX_PAGES - 1) truncated = true;
   }
   const sweepComplete = gotAnyReply && !truncated && !malformed && !lostPage;
+  const singleServerProven = sweepComplete && !clusterDeclared && repliers.size === 1;
   return {
-    conns, gotAnyReply, truncated, sweepComplete, clusterDeclared, repliers: repliers.size,
-    singleServerProven: sweepComplete && !clusterDeclared && repliers.size === 1,
+    conns, gotAnyReply, truncated, sweepComplete, clusterDeclared, repliers: repliers.size, singleServerProven,
+    ...(singleServerProven ? { provenServerId: [...repliers][0]! } : {}),
+    ...(singleServerProven && typeof serverNow === "number" ? { provenServerNow: serverNow } : {}),
   };
 }
 
@@ -697,11 +721,14 @@ export async function observeAccountLivenessWithCreds(opts: {
   observerCreds: string;
   accountId: string;
   options?: EvictOptions;
+  /** Require TLS on the observer dial, as every other dial to this broker does. */
+  tls?: boolean;
 }): Promise<LivenessSweep> {
   if (!isAccountNkey(opts.accountId))
     throw new Error("account liveness requires one account public key");
   const observer = await dialerFor(opts.servers)({
     servers: opts.servers,
+    ...standaloneConnectOpts({ tls: opts.tls === true }),
     authenticator: credsAuthenticator(enc(opts.observerCreds)),
     inboxPrefix: MEMBERSHIP_INBOX_PREFIX,
     maxReconnectAttempts: 0,

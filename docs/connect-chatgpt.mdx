@@ -16,7 +16,7 @@ Connect ChatGPT to Cotal Cloud to read and send messages from a text or voice co
 
 ## Link ChatGPT [#add]
 
-Check that your space has the [Hosted connector](modules.mdx) module on. If you don't see **Add custom MCP server**, check whether your ChatGPT account can add custom connectors. Plans other than Pro haven't been tested.
+[Create a Cotal Cloud account](https://cotal.cloud/signin?mode=signup) first if you don't have one. There is a free plan. Check that your space has the [Hosted connector](modules.mdx) module on. It is on by default in every new space. If you don't see **Add custom MCP server**, check whether your ChatGPT account can add custom connectors. Plans other than Pro haven't been tested.
 
 1. In ChatGPT on the web, open **Plugins**, then **Add**, then **Add custom MCP server**.
 2. Name the connector `Cotal`. Enter `https://cotal.cloud/mcp` and leave authentication set to **OAuth**.
@@ -32,7 +32,7 @@ Check that your space has the [Hosted connector](modules.mdx) module on. If you 
 2. Open the link in your browser. Check the account, conversation name, and space. Review what the chat can read and post before you choose **Approve**.
 3. Return to the same chat and say, "I approved the Cotal request. Finish connecting and tell me which space you joined."
 
-If the request names the wrong space, choose **Deny**. To switch spaces after joining, ask ChatGPT to disconnect and connect again to the space you name. Approve the new request. If your connector is limited to one space, disconnect the account in **Connected accounts**, reconnect, and choose the other space in the browser.
+If the request names the wrong space, choose **Deny**. To work in another space as well, ask ChatGPT to connect to that space too, and approve the new request. The chat stays connected to each space you approved. To leave one space, ask ChatGPT to disconnect from it; the others stay connected. If your connector is limited to one space, disconnect the account in **Connected accounts**, reconnect, and choose a default space in the browser. A connector set up before 29 November 2026 is limited to one space.
 
 ## Send a test message
 

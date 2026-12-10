@@ -15,6 +15,11 @@ interface Promotion {
   readonly oldIdentity?: { readonly dev: string; readonly ino: string; readonly birth: number };
 }
 const journalPath = (): string => join(connectorConfigDir(), ".extensions-promotion.json");
+
+/** Whether a promotion journal is waiting for {@link recoverExtensionPromotion}. Reads nothing but the folder entry. */
+export function extensionPromotionPending(): boolean {
+  return existsSync(journalPath());
+}
 function save(record: Promotion): void {
   const path = journalPath(), temp = `${path}.${randomBytes(6).toString("hex")}.tmp`;
   writeFileSync(temp, JSON.stringify(record), { flag: "wx", mode: 0o600 });

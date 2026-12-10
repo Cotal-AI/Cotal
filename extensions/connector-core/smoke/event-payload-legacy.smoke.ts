@@ -6,7 +6,7 @@ import { connect } from "@nats-io/transport-node";
 import { createRequire } from "node:module";
 import { nativeNkeySigner } from "../../../packages/core/src/nkey-signer.js";
 import { jetstreamManager } from "@nats-io/jetstream";
-import { createSpaceAuth, mintCreds, mintLifecycleUid, newIdentity, CotalEndpoint, eventPayloadStream, standaloneConnectOpts, spaceMessageStreamConfigs, permissionsFor } from "@cotal-ai/core";
+import { createSpaceAuth, mintCreds, mintLifecycleUid, newIdentity, CotalEndpoint, eventPayloadStream, standaloneConnectOpts, spaceMessageStreamConfigs, spaceRegistryStreamConfigs, permissionsFor } from "@cotal-ai/core";
 import { memorySubjectFrontier } from "@cotal-ai/smoke-kit";
 import { bootBroker } from "../../../implementations/manager/smoke/_boot-broker.js";
 import { AguiEmitter } from "../src/agui-emitter.js";
@@ -29,7 +29,7 @@ try {
   const nc = await connect({ servers: broker.servers, ...standaloneConnectOpts({ creds, tls: false }) });
   try {
     const jsm = await jetstreamManager(nc);
-    for (const config of spaceMessageStreamConfigs(space))
+    for (const config of [...spaceMessageStreamConfigs(space), ...spaceRegistryStreamConfigs(space)])
       if (config.name !== eventPayloadStream(space)) await jsm.streams.add(config);
   } finally { await nc.close(); }
   const identity = newIdentity();

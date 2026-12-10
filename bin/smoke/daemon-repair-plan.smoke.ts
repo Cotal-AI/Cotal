@@ -1,8 +1,14 @@
 /** Repair's plan asks before anything that stops or starts what the person may be using, never
  *  downgrades the service, acts only on what the plan named, and reports a step that fails partway. */
+import "@cotal-ai/smoke-kit";
 import assert from "node:assert/strict";
 import { dirname, join, sep } from "node:path";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import ts from "typescript";
 import { parseDesktopRequest } from "../daemon/desktop.js";
 import { repairStaleCleanup } from "../daemon/manager-stale-cleanup.js";
 import { failedCopy, pickupOutcome, planFrom, probeFailure, runSteps, startSpaces, type RepairProbe, type RepairStep } from "../daemon/repair.js";
@@ -47,6 +53,36 @@ await cell("finding 4: a stopped service needs the start-stopped consent", () =>
   const stopped = step({ status: undefined, statusUnknown: false, service: { kind: "this" } }, "service-running");
   assert.equal(stopped.outcome, "fix");
   assert.equal(stopped.consent, "start-stopped", "starting a stopped service asks first");
+});
+
+await cell("only an explicit start caller opts into Windows registration recovery", () => {
+  function calls(file: string, name: string): string[][] {
+    const source = ts.createSourceFile(file, readFileSync(new URL(`../daemon/${file}`, import.meta.url), "utf8"), ts.ScriptTarget.Latest, true);
+    const found: string[][] = [];
+    function visit(node: ts.Node): void {
+      if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === name) {
+        found.push(node.arguments.map(arg => arg.getText(source)));
+      }
+      ts.forEachChild(node, visit);
+    }
+    visit(source);
+    return found;
+  }
+  const repairStarts = calls("repair.ts", "startInstalled");
+  assert.equal(repairStarts.length, 2);
+  assert.equal(repairStarts[0]!.length, 3, "automatic start after interrupted removal does not opt in");
+  assert.equal(repairStarts[1]![7], 'step.consent === "start-stopped"');
+  assert.deepEqual(calls("desktop.ts", "startInstalled").map(args => args[7]), ["true", undefined]);
+  assert.deepEqual(calls("command.ts", "startInstalled").map(args => args[7]), ["true"]);
+  assert.deepEqual(calls("setup.ts", "startInstalled").map(args => args[7]), [undefined]);
+  const restart = calls("install.ts", "restartWindowsInstalled");
+  assert.equal(restart.length, 1);
+  assert.equal(restart[0]!.length, 4, "the update/version restart cannot restore registration");
+  assert.deepEqual(calls("service-stop.ts", "restartWindowsInstalled").map(args => args[6]), ["restoreRegistration"]);
+  assert.deepEqual(calls("service-manage.ts", "restartWindowsInstalled").map(args => args.length), [6], "Settings Restart does not opt in");
+  assert.equal(calls("repair.ts", "restartInstalled").length, 1, "version mismatch uses the restart entry");
+  assert.equal(calls("update-entry.ts", "restartInstalled").length, 2, "updates use the restart entry");
+  assert.equal(calls("update-deferred-activation.ts", "restartInstalled").length, 1);
 });
 
 await cell("finding 5: a move refuses a newer service and allows an older or equal one", () => {
@@ -379,6 +415,15 @@ await cell("apply refuses with its own code while the hand-over is pending, and 
   assert.equal(guard.handoverRefusal(waiting({ status: undefined })), "HANDOVER_PENDING");
   assert.equal(guard.handoverRefusal({ status: undefined, statusUnknown: false, service: { kind: "this" } }), undefined);
 });
+await cell("pending hand-over supersedes ownership diagnostics in the app plan and refuses apply", () => {
+  const digest = "a".repeat(64);
+  const services: RepairProbe["service"][] = [other("2.3.0"), other("2.5.0"), { kind: "none" }, { kind: "record", digest }, { kind: "source-edit", digest }, { kind: "lifetime", digest }, { kind: "service-removal", digest }, { kind: "service-install", digest }, { kind: "socket-in-use" }, { kind: "unverified" }];
+  for (const service of services) {
+    const probe = waiting({ service });
+    assert.deepEqual(planFrom(probe, VERSION, true).steps, [{ step: "service-running", outcome: "unchecked", found: PENDING_WORDS }]);
+    assert.equal(guard.handoverRefusal(probe), "HANDOVER_PENDING");
+  }
+});
 await cell("the app's request may carry the hand-over fact on the plan and the apply, and nothing else with it", () => {
   const fact = { target: "2.4.0", until: NOW };
   assert.deepEqual((parseDesktopRequest({ op: "repair-plan", handover: fact }) as { handover?: unknown }).handover, fact);
@@ -389,5 +434,209 @@ await cell("the app's request may carry the hand-over fact on the plan and the a
   }
 });
 
-const CELLS = 25;
+await cell("CLI Repair leaves a pending desktop hand-over alone, but not an expired one", () => {
+  if (process.platform !== "linux") return;
+  const root = mkdtempSync(join(tmpdir(), "repair-handover-"));
+  const home = join(root, "home"), config = join(root, "config"), runtime = join(root, "rt"), native = join(root, "native");
+  const effects = join(root, "effects");
+  const entry = fileURLToPath(new URL("../dist/cotal.js", import.meta.url));
+  const version = JSON.parse(readFileSync(new URL("../../implementations/cli/package.json", import.meta.url), "utf8")).version;
+  try {
+    for (const dir of [home, config, runtime, native, join(home, "daemon"), join(config, "systemd/user"), join(config, "ai.cotal.desktop")]) mkdirSync(dir, { recursive: true, mode: 0o700 });
+    writeFileSync(effects, "");
+    writeFileSync(join(native, "systemctl"), `#!/bin/sh\nif [ "$*" = '--user show-environment' ]; then echo "XDG_CONFIG_HOME=$XDG_CONFIG_HOME"; exit 0; fi\nprintf '%s\\n' "$*" >> '${effects}'\nexit 1\n`, { mode: 0o700 });
+    const unitPath = join(config, "systemd/user/cotal-daemon.service");
+    const source = `[Service]\nEnvironment=COTAL_DAEMON_NATIVE_SERVICE=1\nExecStart="${process.execPath}" "${entry}" daemon serve\nRestart=always\n`;
+    writeFileSync(unitPath, source, { mode: 0o600 });
+    writeFileSync(join(home, "daemon/service-unit.json"), JSON.stringify({ v: 1, unit: "cotal-daemon.service", unitPath, unitSha256: createHash("sha256").update(source).digest("hex"), installedAt: new Date().toISOString() }), { mode: 0o600 });
+    const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), HOME: home, COTAL_HOME: home, XDG_CONFIG_HOME: config, XDG_RUNTIME_DIR: runtime, PATH: `${native}:${process.env.PATH}`, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", COTAL_TELEMETRY: "off" };
+    const run = (...args: string[]) => spawnSync(process.execPath, [entry, "daemon", "repair", ...args, "--json"], { env, cwd: root, encoding: "utf8", timeout: 30_000 });
+    const plan = () => { const result = run(); assert.equal(result.status, 0, result.stderr || result.stdout); return JSON.parse(result.stdout).result; };
+    const before = plan();
+    assert.ok(before.steps.some((step: RepairStep) => step.consent === "start-stopped"));
+    const receipt = join(config, "ai.cotal.desktop/desktop-apply.json");
+    writeFileSync(receipt, JSON.stringify({ schema: 1, from: "0.0.1", target: version, phase: "installed", reopen: true, relaunchPending: true, reason: null }), { mode: 0o600 });
+    const applied = run("--apply", before.digest, "--yes");
+    assert.equal(readFileSync(effects, "utf8"), "", "no native service mutation was attempted");
+    assert.notEqual(applied.status, 0);
+    const refusal = JSON.parse(applied.stdout);
+    assert.equal(refusal.error?.code, "LIFECYCLE_BLOCKED", applied.stdout);
+    assert.equal(refusal.error?.cause?.code, "HANDOVER_PENDING", applied.stdout);
+    assert.equal(refusal.error?.message, `${repairModule.HANDOVER_PENDING_WORDS} Nothing was changed.`, applied.stdout);
+    assert.deepEqual(plan().steps, [{ step: "service-running", outcome: "unchecked", found: repairModule.HANDOVER_PENDING_WORDS }]);
+    const consumed = join(config, "ai.cotal.desktop/desktop-handover.json");
+    renameSync(receipt, consumed);
+    assert.deepEqual(plan().steps, [{ step: "service-running", outcome: "unchecked", found: repairModule.HANDOVER_PENDING_WORDS }], "taking the app session receipt does not end the hand-over");
+    const cleanup = join(home, "daemon/sign-out-cleanup");
+    mkdirSync(cleanup, { mode: 0o700 });
+    const item = { idp: "https://example.invalid", sub: "fixture" };
+    const key = createHash("sha256").update(JSON.stringify([item.idp, item.sub])).digest("hex");
+    writeFileSync(join(cleanup, `${key}.json`), JSON.stringify(item), { mode: 0o600 });
+    assert.deepEqual(plan().steps, [{ step: "service-running", outcome: "unchecked", found: PENDING_WORDS }]);
+    const plain = spawnSync(process.execPath, [entry, "daemon", "repair", "--plain"], { env, cwd: root, encoding: "utf8", timeout: 30_000 });
+    assert.equal(plain.status, 0, plain.stderr || plain.stdout);
+    assert.ok(plain.stdout.includes(PENDING_WORDS));
+    assert.doesNotMatch(plain.stdout, /--apply/);
+    const expired = new Date(Date.now() - 120_000);
+    utimesSync(consumed, expired, expired);
+    assert.ok(plan().steps.some((step: RepairStep) => step.step === "sign-out-cleanup" && step.outcome === "fix"));
+    rmSync(join(cleanup, `${key}.json`));
+    assert.equal(plan().digest, before.digest, "expired hand-over does not prevent ordinary repair");
+    const otherSource = source.replace(entry, join(root, "missing-install/dist/cotal.js"));
+    writeFileSync(unitPath, otherSource);
+    writeFileSync(join(home, "daemon/service-unit.json"), JSON.stringify({ v: 1, unit: "cotal-daemon.service", unitPath, unitSha256: createHash("sha256").update(otherSource).digest("hex"), installedAt: new Date().toISOString() }));
+    const now = new Date();
+    utimesSync(consumed, now, now);
+    const takeover = plan();
+    assert.deepEqual(takeover.steps, [{ step: "service-running", outcome: "unchecked", found: PENDING_WORDS }], "pending hand-over suppresses the takeover offer");
+    const blocked = run("--apply", takeover.digest, "--yes");
+    assert.notEqual(blocked.status, 0);
+    assert.equal(JSON.parse(blocked.stdout).error?.cause?.code, "HANDOVER_PENDING", blocked.stdout);
+    assert.equal(readFileSync(effects, "utf8"), "", "no takeover was attempted");
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+const ALL_RUNNING = "Every space on this computer is running.";
+const hosted = (space: string, state: HostedManager["state"], hostingIntent = true): HostedManager => ({ space, state, restarts: 0, hostingIntent });
+const answering = (space: string): HostedManager => ({ ...hosted(space, "answering"), pid: 7, connectors: [{ agent: "claude", state: "available" }] });
+const here = (managers: HostedManager[]) => planFrom({ status: status({ managers }), statusUnknown: false, service: { kind: "this" } }, VERSION);
+const spaceRows = (managers: HostedManager[]) => here(managers).steps.filter(item => item.step === "spaces");
+
+const LINE = {
+  starting: (space: string) => `${space} is still starting. The background service is waiting for it to answer.`,
+  restarted: (space: string) => `${space} is being restarted by the background service.`,
+  loop: (space: string, count: string) => `${space} stopped ${count} in a row while starting. The background service is starting it again.`,
+  stopped: (space: string) => `${space} is waiting for the background service to start it.`,
+};
+const withExits = (space: string, exitsInARow: number): HostedManager => ({ ...hosted(space, "restarting"), exitsInARow });
+
+await cell("N1 (built by hand, not live): each not-ready state prints its own line, naming the space, as an informational row", () => {
+  const cases: [HostedManager, string][] = [
+    [hosted("alpha", "starting"), LINE.starting("alpha")],
+    [hosted("alpha", "stopping"), LINE.restarted("alpha")],
+    [hosted("alpha", "restarting"), LINE.restarted("alpha")],
+    [withExits("alpha", 0), LINE.restarted("alpha")],
+    [withExits("alpha", 1), LINE.loop("alpha", "1 time")],
+    [withExits("alpha", 2), LINE.loop("alpha", "2 times")],
+    [hosted("alpha", "stopped"), LINE.stopped("alpha")],
+  ];
+  for (const [manager, line] of cases) {
+    const rows = spaceRows([manager]);
+    assert.equal(rows.length, 1, `${manager.state}`);
+    assert.equal(rows[0]!.found, line, `${manager.state}`);
+    assert.equal(rows[0]!.outcome, "unchecked", `${manager.state} is informational: repair changes nothing for it`);
+    assert.equal(rows[0]!.change, undefined, `${manager.state}`);
+    assert.equal(rows[0]!.managerState, manager.state, "the JSON form carries the state the daemon reported");
+    assert.notEqual(rows[0]!.found, ALL_RUNNING, `${manager.state}`);
+  }
+});
+
+await cell("N2 (built by hand, not live): one line per not-ready space, ready spaces are not listed, and no all-running line", () => {
+  const rows = spaceRows([answering("ok"), hosted("alpha", "starting"), hosted("beta", "stopping")]);
+  assert.deepEqual(rows.map(item => item.found), [LINE.starting("alpha"), LINE.restarted("beta")]);
+});
+
+await cell("N3 (built by hand, not live): a space being disconnected, with no hosting intent, gets no line when stopping or stopped; a start or a restart loop always does", () => {
+  assert.deepEqual(spaceRows([hosted("left", "stopped", false), hosted("going", "stopping", false)]), [{ step: "spaces", outcome: "ok", found: ALL_RUNNING }]);
+  assert.equal(spaceRows([hosted("new", "starting", false)])[0]!.found, LINE.starting("new"), "a first start has no intent file yet");
+  assert.equal(spaceRows([{ ...withExits("crash", 2), hostingIntent: false }])[0]!.found, LINE.loop("crash", "2 times"));
+});
+
+await cell("N4 (built by hand, not live): answering, empty and refused plans are byte for byte what they were", () => {
+  assert.deepEqual(spaceRows([answering("alpha")]), [{ step: "spaces", outcome: "ok", found: ALL_RUNNING }]);
+  assert.deepEqual(spaceRows([]), [{ step: "spaces", outcome: "ok", found: ALL_RUNNING }]);
+  assert.deepEqual(spaceRows([refused("alpha")]), [{ step: "spaces", outcome: "fix", spaces: ["alpha"], found: "1 space has stopped on this computer.", change: "Start those spaces again." }]);
+  assert.deepEqual(spaceRows([refused("beta", STALE)]), [{ step: "spaces", outcome: "ok", found: ALL_RUNNING }], "a refused space repair leaves alone is as before");
+});
+
+await cell("N5 (built by hand, not live): a refused space and a starting one give the fix row and the line, and the fix names only the refused one", () => {
+  const rows = spaceRows([refused("alpha"), hosted("beta", "starting")]);
+  assert.deepEqual(rows.map(item => [item.outcome, item.space, item.spaces]), [["fix", undefined, ["alpha"]], ["unchecked", "beta", undefined]]);
+});
+
+await cell("N6 (built by hand, not live): the digest does not change when a Manager moves between states, so a plan is not refused as changed", () => {
+  const settled = here([answering("alpha")]).digest;
+  for (const state of ["starting", "stopping", "restarting", "stopped"] as const) assert.equal(here([hosted("alpha", state)]).digest, settled, state);
+  assert.notEqual(here([refused("alpha")]).digest, settled, "a fix still changes the digest");
+});
+
+await cell("N7 (built by hand, not live): applying runs nothing for a not-ready space and starts none", async () => {
+  const steps = here([hosted("alpha", "starting"), hosted("beta", "stopping")]).steps;
+  let calls = 0;
+  const done = await runSteps(steps, async () => { calls++; return "x"; });
+  assert.equal(calls, 0, "no step ran");
+  assert.ok(done.every(item => item.changed === undefined && item.failed === undefined));
+  const started: string[] = [];
+  const said = await startSpaces({ step: "spaces", outcome: "fix", found: "", spaces: ["alpha", "beta"] }, async () => status({ managers: [hosted("alpha", "starting"), hosted("beta", "stopping")] }), async space => { started.push(space); return { space, state: "answering", restarts: 0 }; });
+  assert.deepEqual(started, [], "startSpaces never signals a Manager the service is handling");
+  assert.equal(said, "Nothing needed to start.");
+});
+
+await cell("N8 (built by hand, not live): a plan for one account lists only its own not-ready spaces", () => {
+  const plan = here([hosted("alpha", "starting"), hosted("beta", "restarting"), refused("gamma")]);
+  const own = (...names: string[]) => repairModule.scopePlan(plan, { spaces: new Set(names) }).steps.filter(item => item.step === "spaces");
+  assert.deepEqual(own("alpha").map(item => [item.outcome, item.space]), [["unchecked", "alpha"]]);
+  assert.deepEqual(own("alpha", "gamma").map(item => [item.outcome, item.space, item.spaces]), [["fix", undefined, ["gamma"]], ["unchecked", "alpha", undefined]]);
+  assert.deepEqual(own("other"), [{ step: "spaces", outcome: "ok", found: ALL_RUNNING }]);
+  assert.equal(repairModule.scopePlan(plan, { spaces: new Set(["alpha"]) }).digest, repairModule.scopePlan(here([answering("alpha"), hosted("beta", "restarting"), refused("gamma")]), { spaces: new Set(["alpha"]) }).digest);
+});
+
+await cell("N9 (built by hand, not live): the account's copy of a not-ready row has its own sentence, no space name and no start-again change", async () => {
+  const { ackStep } = await import("../daemon/cloud-repair.js");
+  const sent = ackStep(spaceRows([hosted("alpha", "starting")])[0]!, slug => slug);
+  assert.deepEqual([sent.outcome, sent.found, sent.change], ["unchecked", "Some spaces on this computer are still starting.", undefined]);
+  for (const state of ["stopping", "restarting", "stopped"] as const) {
+    const row = ackStep(spaceRows([hosted("alpha", state)])[0]!, slug => slug);
+    assert.deepEqual([row.found, row.change], ["Some spaces on this computer are still starting.", undefined], state);
+  }
+});
+
+await cell("N10 (built by hand, not live): the waiting Next applies only when every not-ready line is a waiting one", () => {
+  const waits = (managers: HostedManager[]) => repairModule.waitsOnManagers(here(managers).steps);
+  assert.equal(waits([hosted("a", "starting")]), true);
+  assert.equal(waits([hosted("a", "stopping"), withExits("b", 2)]), true);
+  assert.equal(waits([hosted("a", "stopped")]), true, "a stopped Manager with a hosting intent waits for the service too");
+  assert.equal(waits([hosted("a", "starting"), hosted("b", "stopped")]), true);
+  assert.equal(waits([hosted("left", "stopped", false)]), false, "a space being disconnected has no line, so no Next");
+  assert.equal(waits([answering("a")]), false);
+  assert.equal(waits([refused("a")]), false);
+});
+
+await cell("N11 (built by hand, not live): startSpaces words an answering start and a starting one apart, answering first", async () => {
+  const status3 = status({ managers: [refused("a"), refused("b"), refused("c")] });
+  const run = (replies: Record<string, HostedManager["state"]>) => startSpaces({ step: "spaces", outcome: "fix", found: "", spaces: ["a", "b", "c"] }, async () => status3, async space => ({ space, state: replies[space]!, restarts: 0 }));
+  assert.equal(await run({ a: "answering", b: "answering", c: "answering" }), "a, b, and c were started again.");
+  assert.equal(await run({ a: "starting", b: "starting", c: "starting" }), "a, b, and c are starting again.");
+  assert.equal(await run({ a: "starting", b: "answering", c: "answering" }), "b and c were started again. a is starting again.");
+  assert.equal(await run({ a: "answering", b: "starting", c: "starting" }), "a was started again. b and c are starting again.");
+});
+
+await cell("N12 (built by hand, not live): an apply result leaves state rows out of what was done and carries the waiting flag from the new check", () => {
+  const before = here([refused("alpha"), hosted("beta", "starting")]).steps;
+  const done = before.map(item => item.outcome === "fix" ? { ...item, changed: "alpha is starting again." } : item);
+  const after = here([hosted("alpha", "starting"), hosted("beta", "starting")]).steps;
+  const result = repairModule.resultOf(done, after, false);
+  assert.equal(done.filter(item => item.step === "spaces").length, 2, "the plan had the fix row and the state row");
+  assert.deepEqual(result.steps.filter(item => item.step === "spaces").map(item => [item.outcome, item.changed]), [["fix", "alpha is starting again."]], "the state row is not under what was done");
+  assert.equal(result.repaired, true, "a Manager still starting is not left to fix");
+  assert.equal(result.waiting, true, "the new check finds Managers still starting");
+  assert.equal(repairModule.resultOf(done, here([answering("alpha")]).steps, false).waiting, undefined, "every space answers: no waiting flag");
+  assert.equal(repairModule.resultOf(done, here([hosted("alpha", "stopped")]).steps, false).waiting, true, "a stopped Manager with a hosting intent waits for the service too");
+  assert.equal(repairModule.resultOf(done, here([hosted("left", "stopped", false)]).steps, false).waiting, undefined, "a space being disconnected has no line");
+  assert.equal(repairModule.resultOf(done, undefined, false).waiting, undefined, "a new check that could not be read says nothing");
+  assert.equal(repairModule.resultOf(done, after, true).repaired, false);
+});
+
+await cell("N13 (built by hand, not live): the account's ack carries state rows for the first 8 spaces by name; the ninth is left out", async () => {
+  const { stateRowsCapped, ACK_MAX_STATE_ROWS } = await import("../daemon/cloud-repair.js");
+  assert.equal(ACK_MAX_STATE_ROWS, 8);
+  const names = ["i", "h", "g", "f", "e", "d", "c", "b", "a"];
+  const rows = here([...names.map(space => hosted(space, "starting")), refused("zed")]).steps;
+  const kept = stateRowsCapped(rows);
+  assert.deepEqual(kept.filter(item => item.managerState !== undefined).map(item => item.space).sort(), ["a", "b", "c", "d", "e", "f", "g", "h"], "the ninth by name, i, is left out");
+  assert.equal(kept.filter(item => item.outcome === "fix").length, 1, "a fix row is never capped");
+  assert.equal(stateRowsCapped(rows.slice(0, 3)).length, rows.slice(0, 3).length, "a few rows are all kept");
+});
+
+const CELLS = 40;
 if (failed.length) { console.log(`${failed.length} of ${CELLS} cells failed`); process.exit(1); }

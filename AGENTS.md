@@ -45,6 +45,7 @@ pnpm cotal <cmd>   # run the CLI via tsx bin/cotal.ts (base + manager commands)
 pnpm smoke         # core smoke test
 pnpm smoke:ci      # security/protocol smoke suite (the CI gate); needs nats-server on PATH
 pnpm smoke:ci:offline # the gate minus the suites that start a stack or drive real processes; prints what it excluded, and is not the gate
+# to read every red suite of a shard in one pass: node bin/smoke/shard.mjs 0 1 --keep-going (exit 20 if any failed; not the gate)
 pnpm typecheck     # tsc --noEmit across all packages
 pnpm build         # tsc build across all packages
 pnpm check         # every local check, :live suites included; runs every step and lists each failure at the end

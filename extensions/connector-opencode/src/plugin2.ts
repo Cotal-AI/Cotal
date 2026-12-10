@@ -36,7 +36,7 @@ import {
 } from "@cotal-ai/connector-core";
 import { modelRefusalSentence, SurfacedBatch, settleWithin } from "./plugin.js";
 import type { OpenCode2Context, OpenCode2Event } from "./opencode2-types.js";
-import { OpenCode2SessionSource, type OpenCode2MessagePage, type OpenCode2Record } from "./agui-source2.js";
+import { OpenCode2SessionSource, stuckPositionLine, type OpenCode2MessagePage, type OpenCode2Record } from "./agui-source2.js";
 import { createOpenCode2Mapper, type OpenCode2Mapper } from "./agui-map2.js";
 import { OwnerMessages, withUserRunOpened } from "./sent-runs.js";
 import { OpenCode2DeltaStream } from "./stream2.js";
@@ -267,6 +267,7 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
           30_000,
         ),
       onVanished: (cursor) => log(`AG-UI: the resume cursor was removed from the session (revert): ${cursor}`),
+      onStuck: (cursor) => log(stuckPositionLine(cursor)),
     });
 
   /** This principal's event WAL lock, held from the emitter's first start until teardown. */

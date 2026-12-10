@@ -187,8 +187,8 @@ export function makeManagerEndpointEvictionEvidence(opts: {
  *  {@link EVICT_PRINCIPALS_MAX} holders. Answers `verifiedGone` per holder in input order. A daemon
  *  that does not serve the batch verb, or any unreachable or unusable reply, throws naming the cure:
  *  nothing is reported verified. */
-export function makeManagerEndpointHolderEvictor(opts: Parameters<typeof makeManagerEndpointEvictionEvidence>[0]): (holderPrincipals: readonly string[]) => Promise<boolean[]> {
-  return async (principals) => {
+export function makeManagerEndpointHolderEvictor(opts: Parameters<typeof makeManagerEndpointEvictionEvidence>[0]): (holderPrincipals: readonly string[], userKeys?: readonly string[]) => Promise<boolean[]> {
+  return async (principals, userKeys) => {
     try {
       const verified: boolean[] = [];
       for (let i = 0; i < principals.length; i += EVICT_PRINCIPALS_MAX) {
@@ -197,7 +197,7 @@ export function makeManagerEndpointHolderEvictor(opts: Parameters<typeof makeMan
         // request riding a credential that expired during the wait.
         const ask = (requestMs: (capMs: number) => number): Promise<ControlReply> =>
           withScopedEndpoint(opts, "endpoint-evictor", "manager-endpoint-evict", (ep) =>
-            ep.requestDeliveryAdmin("evictPrincipals", { principals: chunk }, requestMs(15_000)));
+            ep.requestDeliveryAdmin("evictPrincipals", { principals: chunk, ...(userKeys?.length ? { userKeys: [...userKeys] } : {}) }, requestMs(15_000)));
         const r = await untilDeliveryAdminAnswers(opts.unreachableWaitMs ?? 0, ask, (reason, delayMs) =>
           opts.log(`manager-endpoint-evict: the ctl.delivery-admin rail did not answer (${reason}); retrying in ${delayMs / 1000}s`));
         if (!r.ok) {

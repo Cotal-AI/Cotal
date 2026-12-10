@@ -34,6 +34,7 @@ import type { DaemonStatus, HostedManager } from "./protocol.js";
 import { withAppMutation } from "./agent-app-admission.js";
 import { StaleCleanupRefusal, type StaleCleanupOutcome, type StaleCleanupReason } from "./manager-stale-cleanup.js";
 import { finishLogoutCleanup, pendingLogoutCleanups } from "./logout-cleanup.js";
+import { readDesktopHandover } from "./desktop-handover.js";
 
 /** Which Cotal copy runs the background service. Only its kind is public, never its path. */
 export type ServiceOwner = ReturnType<typeof installationOwner>;
@@ -54,6 +55,8 @@ export interface RepairStep {
   readonly consent?: RepairConsent;
   /** The space a per-space step acts on. */
   readonly space?: string;
+  /** The state the daemon reported for the hosted Manager of `space`, on a spaces row that only reports it. */
+  readonly managerState?: HostedManager["state"];
   /** Agents the change stops, by space, name and agent app. */
   readonly agents?: readonly { readonly space: string; readonly name: string; readonly application: string }[];
   /** The agents could not be read, so `agents` may be incomplete: any agent the service runs stops. */
@@ -92,6 +95,8 @@ export interface RepairResult {
   readonly repaired: boolean;
   /** What a new check finds still needs fixing, when it could be read. */
   readonly remaining?: readonly RepairStep[];
+  /** The new check finds hosted Managers the background service is still starting: see `waitsOnManagers`. */
+  readonly waiting?: true;
 }
 
 export interface RepairOptions {
@@ -184,7 +189,9 @@ export async function probeRepair(opts: RepairOptions): Promise<RepairProbe> {
   let probe: RepairProbe;
   try { probe = await readProbe(opts); }
   catch (error) { const failure = probeFailure(error); if (!failure) throw error; probe = failure; }
-  return handoverPending(opts.handover, opts.version, probe.status, Date.now()) ? { ...probe, handoverPending: true } : probe;
+  const now = Date.now();
+  const disk = opts.daemonHome === undefined ? readDesktopHandover(now) : undefined;
+  return [opts.handover, disk].some(fact => handoverPending(fact, opts.version, probe.status, now)) ? { ...probe, handoverPending: true } : probe;
 }
 
 async function readProbe(opts: RepairOptions): Promise<RepairProbe> {
@@ -348,11 +355,37 @@ function restartable(manager: HostedManager, account: DaemonStatus["account"]): 
   return account?.spaces.some(row => row.space === manager.space && row.desired && row.observed !== "removed on this computer") === true;
 }
 
-function spacesStep(status: DaemonStatus | undefined): RepairStep {
-  if (!status) return unchecked("spaces", "Not checked yet: the background service must be running first.");
-  const refused = (status.managers ?? []).filter(manager => restartable(manager, status.account));
-  if (refused.length) return { step: "spaces", outcome: "fix", spaces: refused.map(manager => manager.space), found: `${refused.length === 1 ? "1 space has" : `${refused.length} spaces have`} stopped on this computer.`, change: "Start those spaces again." };
-  return { step: "spaces", outcome: "ok", found: "Every space on this computer is running." };
+/** The row for a space whose Manager has not answered yet. Repair changes nothing for it: the background service handles it. */
+const stateRow = (step: RepairStep): boolean => step.step === "spaces" && step.outcome === "unchecked" && step.managerState !== undefined;
+
+/** The plan has a row that reports a Manager's state, so asking again once the spaces answer is the way forward. */
+export const waitsOnManagers = (steps: readonly RepairStep[]): boolean => steps.some(stateRow);
+
+/** What Repair says of a hosted Manager that has not answered, or undefined for one it has nothing to say about.
+ *  A stopping or stopped Manager counts only while this computer still means to host the space: a disconnect removes
+ *  that intent before it stops the Manager, and the space is then leaving. */
+function notAnswering(manager: HostedManager): string | undefined {
+  const { space, state } = manager;
+  const times = (count: number) => `${count} ${count === 1 ? "time" : "times"}`;
+  if (state === "starting") return `${space} is still starting. The background service is waiting for it to answer.`;
+  if (state === "restarting" && (manager.exitsInARow ?? 0) >= 1) return `${space} stopped ${times(manager.exitsInARow!)} in a row while starting. The background service is starting it again.`;
+  if (state === "restarting") return `${space} is being restarted by the background service.`;
+  if (manager.hostingIntent !== true) return undefined;
+  if (state === "stopping") return `${space} is being restarted by the background service.`;
+  if (state === "stopped") return `${space} is waiting for the background service to start it.`;
+  return undefined;
+}
+
+function spacesStep(status: DaemonStatus | undefined): RepairStep[] {
+  if (!status) return [unchecked("spaces", "Not checked yet: the background service must be running first.")];
+  const managers = status.managers ?? [];
+  const refused = managers.filter(manager => restartable(manager, status.account));
+  const waiting = managers.flatMap((manager): RepairStep[] => {
+    const found = notAnswering(manager);
+    return found === undefined ? [] : [{ step: "spaces", outcome: "unchecked", space: manager.space, managerState: manager.state, found }];
+  });
+  if (refused.length) return [{ step: "spaces", outcome: "fix", spaces: refused.map(manager => manager.space), found: `${refused.length === 1 ? "1 space has" : `${refused.length} spaces have`} stopped on this computer.`, change: "Start those spaces again." }, ...waiting];
+  return waiting.length ? waiting : [{ step: "spaces", outcome: "ok", found: "Every space on this computer is running." }];
 }
 
 /** Disconnect's refusal when the cleanup record names an older instance than the current one. */
@@ -408,12 +441,31 @@ export function accountSteps(status: DaemonStatus | undefined): RepairStep[] {
   });
 }
 
+/** A Manager's state moves by itself and nothing is applied for it, so its rows stand in the digest as the all-running row:
+ *  a plan is not refused as changed because a Manager finished starting. */
+function digestRows(steps: readonly RepairStep[]): readonly RepairStep[] {
+  const rows = steps.filter(step => !stateRow(step));
+  if (rows.length === steps.length || rows.some(step => step.step === "spaces")) return rows;
+  const at = steps.findIndex(stateRow);
+  return [...rows.slice(0, at), { step: "spaces", outcome: "ok", found: "" }, ...rows.slice(at)];
+}
+
 function digestOf(steps: readonly RepairStep[], recordDigest?: string): string {
-  return createHash("sha256").update(JSON.stringify(steps.map(({ step, outcome, consent, owner, agents, agentsUnknown, space, spaces, disconnected, ownFailure, finishDisconnect, damagedServiceIdentity }) => ({ step, outcome, consent, owner, agents, agentsUnknown, space, spaces, disconnected, ownFailure, finishDisconnect, damagedServiceIdentity })))).update(recordDigest ?? "").digest("hex");
+  return createHash("sha256").update(JSON.stringify(digestRows(steps).map(({ step, outcome, consent, owner, agents, agentsUnknown, space, spaces, disconnected, ownFailure, finishDisconnect, damagedServiceIdentity }) => ({ step, outcome, consent, owner, agents, agentsUnknown, space, spaces, disconnected, ownFailure, finishDisconnect, damagedServiceIdentity })))).update(recordDigest ?? "").digest("hex");
 }
 
 /** The spaces and the account one request may act on. */
 export interface RepairScope { readonly spaces: ReadonlySet<string>; readonly idpUrl?: string }
+
+/** The spaces rows of a plan that carries a stopped or not-answering space, narrowed to the scope's own spaces. */
+function scopeSpaces(all: readonly RepairStep[], scope: RepairScope): RepairStep[] {
+  const fix = all.find(step => step.step === "spaces" && step.spaces);
+  const own = fix?.spaces?.filter(space => scope.spaces.has(space)) ?? [];
+  const waiting = all.filter(step => stateRow(step) && scope.spaces.has(step.space!));
+  const headline: RepairStep[] = own.length ? [{ ...fix!, spaces: own, found: `${own.length === 1 ? "1 space has" : `${own.length} spaces have`} stopped on this computer.` }]
+    : waiting.length ? [] : [{ step: "spaces", outcome: "ok", found: "Every space on this computer is running." }];
+  return [...headline, ...waiting];
+}
 
 /** The plan narrowed to one account: its own spaces and its own sign-in. Steps about the service
  *  itself stay, since there is one service for every account on this computer. The connectors step is the
@@ -421,12 +473,10 @@ export interface RepairScope { readonly spaces: ReadonlySet<string>; readonly id
  *  hold it back: a connector repair writes a new copy beside the one they run from. */
 export function scopePlan(plan: RepairPlan, scope: RepairScope): RepairPlan {
   const failed = connectorFailures.get(plan);
-  const steps = plan.steps.flatMap((step): RepairStep[] => {
+  const firstSpaces = plan.steps.findIndex(step => step.step === "spaces" && (step.spaces || stateRow(step)));
+  const steps = plan.steps.flatMap((step, index): RepairStep[] => {
     if (step.step === "service-registration" || step.step === "sign-out-cleanup") return [];
-    if (step.step === "spaces" && step.spaces) {
-      const own = step.spaces.filter(space => scope.spaces.has(space));
-      return [own.length ? { ...step, spaces: own, found: `${own.length === 1 ? "1 space has" : `${own.length} spaces have`} stopped on this computer.` } : { step: "spaces", outcome: "ok", found: "Every space on this computer is running." }];
-    }
+    if (step.step === "spaces" && (step.spaces || stateRow(step))) return index === firstSpaces ? scopeSpaces(plan.steps, scope) : [];
     if (step.step === "stale-registration" || step.step === "space-reconnect") return step.space !== undefined && scope.spaces.has(step.space) ? [step] : [];
     if (step.step === "account") return step.space === scope.idpUrl ? [step] : [];
     if (step.step === "connectors" && step.outcome === "fix") {
@@ -440,6 +490,10 @@ export function scopePlan(plan: RepairPlan, scope: RepairScope): RepairPlan {
 
 /** The plan for what `probeRepair` read, for `version`, this installation's version. */
 export function planFrom(probe: RepairProbe, version: string, onlyHostedRegistrations = false): RepairPlan {
+  if (probe.handoverPending) {
+    const waiting: RepairStep = { step: "service-running", outcome: "unchecked", found: HANDOVER_PENDING_WORDS };
+    return { digest: digestOf([waiting]), steps: [waiting] };
+  }
   const { status } = probe;
   const owner = ownerStep(probe, version);
   if (probe.service.kind === "record" || probe.service.kind === "source-edit" || probe.service.kind === "lifetime" || probe.service.kind === "service-removal" || probe.service.kind === "service-install") return { digest: digestOf([owner], probe.service.digest), steps: [owner] };
@@ -448,11 +502,7 @@ export function planFrom(probe: RepairProbe, version: string, onlyHostedRegistra
     step: "space-reconnect", outcome: "fix", space,
     found: "This space won't reconnect by itself after a restart, because Cotal couldn't save that.", change: "Make this space reconnect after a restart.",
   }));
-  if (probe.handoverPending && owner.outcome === "ok") {
-    const waiting: RepairStep = { step: "service-running", outcome: "unchecked", found: HANDOVER_PENDING_WORDS };
-    return { digest: digestOf([waiting]), steps: [waiting] };
-  }
-  const steps = [owner, runningStep(status, version, owner), appsStep(status), connectorsStep(status), spacesStep(status), ...staleCleanupSteps(status, onlyHostedRegistrations), ...reconnect, ...accountSteps(status)];
+  const steps = [owner, runningStep(status, version, owner), appsStep(status), connectorsStep(status), ...spacesStep(status), ...staleCleanupSteps(status, onlyHostedRegistrations), ...reconnect, ...accountSteps(status)];
   for (const { space, damaged } of owner.consent === "takeover" ? [] : status?.serviceIdentityRepair ?? []) {
     if (status?.account?.spaces.some(row => row.space === space && (row.observed === "removed on this computer" || (!row.desired && status.account?.mode === "account")))) continue;
     steps.push({ step: "service-registration", outcome: "fix", consent: "replace-service-registration", space,
@@ -470,6 +520,7 @@ export async function planRepair(opts: RepairOptions): Promise<RepairPlan> {
 
 function repairPlanFor(opts: RepairOptions, probe: RepairProbe): RepairPlan {
   const plan = planFrom(probe, opts.version, opts.onlyHostedRegistrations);
+  if (probe.handoverPending) return plan;
   if (opts.repairSpace === undefined) {
     const cleanup = pendingLogoutCleanups(opts.daemonHome ?? homeCotalDir()).map((space): RepairStep => ({
       step: "sign-out-cleanup", outcome: "fix", space,
@@ -543,14 +594,18 @@ export async function runSteps(steps: readonly RepairStep[], fix: (step: RepairS
 export async function startSpaces(step: RepairStep, read: () => Promise<DaemonStatus | undefined>, start: (space: string) => Promise<HostedManager | DaemonStatus>): Promise<string> {
   const status = await read();
   const named = new Set(step.spaces ?? []);
-  const started: string[] = [], stopped: { space: string; reason: string }[] = [];
+  const started: string[] = [], starting: string[] = [], stopped: { space: string; reason: string }[] = [];
   for (const manager of (status?.managers ?? []).filter(item => named.has(item.space) && restartable(item, status?.account))) {
     const view = await start(manager.space) as HostedManager;
-    if (view.state === "answering" || view.state === "starting") started.push(manager.space);
+    if (view.state === "answering") started.push(manager.space);
+    else if (view.state === "starting") starting.push(manager.space);
     else stopped.push({ space: manager.space, reason: view.reason ?? view.lastRefusal ?? "it did not answer" });
   }
   const list = (items: readonly string[]) => new Intl.ListFormat("en", { type: "conjunction" }).format(items);
-  const done = started.length ? `${list(started)} ${started.length === 1 ? "was" : "were"} started again.` : "";
+  const done = [
+    started.length ? `${list(started)} ${started.length === 1 ? "was" : "were"} started again.` : "",
+    starting.length ? `${list(starting)} ${starting.length === 1 ? "is" : "are"} starting again.` : "",
+  ].filter(Boolean).join(" ");
   if (!stopped.length) return done || "Nothing needed to start.";
   const failure = new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `${done ? `${done} ` : ""}${list(stopped.map(item => item.space))} did not start: ${stopped.map(item => item.reason).join("; ")}`.slice(0, 1500), { native: { code: "SPACE_NOT_STARTED", detail: { spaces: stopped.map(item => item.space) } } });
   throw failure;
@@ -582,9 +637,19 @@ export async function applyRepair(opts: RepairOptions & { readonly digest: strin
   // The command line reports a failed step as its refusal; the window reads the partial result.
   if (failure !== undefined) opts.onFailure?.(failure);
   if (failure !== undefined && opts.throwOnFailure) throw failure;
-  let remaining: RepairStep[] | undefined;
-  try { remaining = scoped(await planRepair(opts)).steps.filter(step => step.outcome !== "ok"); } catch { remaining = undefined; }
-  return { steps: done, repaired: failure === undefined && remaining?.length === 0, ...(remaining ? { remaining } : {}) };
+  let fresh: readonly RepairStep[] | undefined;
+  try { fresh = scoped(await planRepair(opts)).steps; } catch { fresh = undefined; }
+  return resultOf(done, fresh, failure !== undefined);
+}
+
+/** The result of an apply, from the steps it ran and the steps of a new check of the computer, when it could be read.
+ *  A row that only reports a Manager's state was not repaired: it is not among what was done and not left to fix. */
+export function resultOf(done: readonly AppliedStep[], fresh: readonly RepairStep[] | undefined, failed: boolean): RepairResult {
+  const remaining = fresh?.filter(step => step.outcome !== "ok" && !stateRow(step));
+  return {
+    steps: done.filter(step => !stateRow(step)), repaired: !failed && remaining?.length === 0,
+    ...(remaining ? { remaining } : {}), ...(fresh && waitsOnManagers(fresh) ? { waiting: true as const } : {}),
+  };
 }
 
 /** What the agent-apps pickup answered, in plain words. A reply that does not confirm the service
@@ -647,7 +712,7 @@ async function fix(opts: RepairOptions, step: RepairStep, service: RepairProbe["
     lstatSync(unitReceiptFile(opts.paths));
     const { status } = await readStatus(opts);
     if (!status) {
-      await startInstalled(opts.paths, opts.daemonHome, opts.version, line => opts.report?.(line), step.consent === "start-stopped");
+      await startInstalled(opts.paths, opts.daemonHome, opts.version, line => opts.report?.(line), step.consent === "start-stopped", undefined, undefined, step.consent === "start-stopped");
       await answeringAt(opts.paths, opts.version, 60_000);
       return "The background service was started.";
     }

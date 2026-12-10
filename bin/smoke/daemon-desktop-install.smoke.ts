@@ -544,9 +544,10 @@ try {
   assert.equal(ready.result?.status.pid, daemon.pid);
   checkInstallation(control);
   const before = operations(control.calls);
-  // The preceding status searches for a receipt-less source. Install searches again, then plans
-  // the new unit. Each lookup resolves the user manager's directory before any service effect.
-  assert.deepEqual(before, ["directory-read", "directory-read", "directory-read", "linger-read", "daemon-reload", "enable", "start"]);
+  // The preceding status reads only the local record, so it asks the service manager nothing.
+  // Install searches for a receipt-less source, then plans the new unit. Each lookup resolves the
+  // user manager's directory before any service effect.
+  assert.deepEqual(before, ["directory-read", "directory-read", "linger-read", "daemon-reload", "enable", "start"]);
   const alreadyRunning = await request(control, "install");
   assert.equal(alreadyRunning.ok, true);
   // An answering daemon only needs recorded-service validation, not a new install plan.
@@ -571,8 +572,8 @@ assert.equal(stopped.error?.code, "NOT_RUNNING");
 assert.equal(stopped.error?.message, "The background service is installed but stopped. Choose Start service to start it.");
 // The app shows Start service for this one, and stays quiet before the first sign-in for the one above.
 assert.deepEqual(stopped.error?.detail, { installed: true });
-// Status validates the recorded source without planning or starting a service.
-assert.deepEqual(operations(control.calls).slice(beforeStatus.length), ["directory-read"], "a status request reads the installation and starts nothing");
+// Status answers from the local record. It asks the service manager nothing.
+assert.deepEqual(operations(control.calls).slice(beforeStatus.length), [], "a status request asks the service manager nothing");
 console.log("installed and stopped: status names the stopped service, not a missing installation");
 
 // Produce a real earlier-launch daemon.log on `control` before the install request starts, so its

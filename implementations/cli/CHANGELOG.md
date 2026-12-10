@@ -1,5 +1,211 @@
 # @cotal-ai/cli
 
+## 0.202.4
+
+### Patch Changes
+
+- Updated dependencies [892f704]
+- Updated dependencies [bb14cb5]
+- Updated dependencies [76998d2]
+  - @cotal-ai/core@0.202.4
+  - @cotal-ai/owner-session@0.202.4
+  - @cotal-ai/workspace@0.202.4
+  - @cotal-ai/seat@0.202.4
+
+## 0.202.3
+
+### Patch Changes
+
+- 6e4f3ae: Usage telemetry now sends a channel the CLI writes as `#name` as `#<channel>`, and an invalid team channel card's path as `channels.<name>.<field>`. Before, `cotal team`, `cotal channel` and `cotal send` refusals that name channels sent those names in the error text. The text shown on screen is unchanged.
+- @cotal-ai/core@0.202.3
+  - @cotal-ai/owner-session@0.202.3
+  - @cotal-ai/seat@0.202.3
+  - @cotal-ai/workspace@0.202.3
+
+## 0.202.2
+
+### Patch Changes
+
+- 639ebbc: Usage telemetry now sends a space this computer records as `<space>`. A hosted Manager's refusal for active seats is now sent as its seat count alone. Before, `cotal update` and `cotal daemon` failures about a hosted Manager sent its space name, and up to eight seat names, in the error text. The text shown on screen is unchanged.
+- @cotal-ai/core@0.202.2
+  - @cotal-ai/owner-session@0.202.2
+  - @cotal-ai/seat@0.202.2
+  - @cotal-ai/workspace@0.202.2
+
+## 0.202.1
+
+### Patch Changes
+
+- 0e09cb7: On Linux, `cotal update` could refuse when a leftover agent host of another Cotal home was still running after its home and launch folders were deleted; it now continues once it observes that the host holds nothing the update writes, and it says why when a loader or module path stops it from telling.
+- ebe7144: A daemon endpoint's takeovers no longer grow the space's account claim without bound. The daemon records each serve key it mints, and each of those keys signs one JWT. Once that JWT is more than 10 minutes past its expiry by the broker's own clock, a takeover's broker revocation neither adds the key's entry nor keeps it. Operator revocations, raised entries for recovered pre-upgrade keys, and any key no mint recorded are never dropped, and nothing is dropped when the broker's clock cannot be read.
+  
+  `addAccountRevocations` takes an optional list of entries to prune, and removes an entry only where the claim still holds that key at that `at`. A broker liveness sweep that proves a single server now also reports that server's clock (`provenServerNow`).
+  
+  `cotal auth mint --identity` refuses a key recorded single-use, so a serve key never signs a second JWT.
+- b1dc268: When `cotal update` carries on past Managers it could not read, its note now gives only the reason, without advice to stop a process or retry.
+- Updated dependencies [ebe7144]
+  - @cotal-ai/core@0.202.1
+  - @cotal-ai/workspace@0.202.1
+  - @cotal-ai/owner-session@0.202.1
+  - @cotal-ai/seat@0.202.1
+
+## 0.202.0
+
+### Patch Changes
+
+- 697bde4: On Linux, `cotal update` could refuse when an agent host from another Cotal home was still running after its launch folder was deleted; it now continues once it verifies the host uses separate state.
+- 5699a4b: When the `artifacts` endpoint is registered again, as at every daemon restart, the broker now refuses every serving credential issued before. Before, the old credentials were revoked only in the ledger, so a copy of one could still connect and serve beside the new one until it expired. Each serving credential is now issued on its own key, and before the new one is issued the old keys are added to the space account's revocations and pushed to the broker, which closes their connections. A renewal between two registrations revokes nothing, as before. This works on a single-server broker that `cotal up` started. If the broker does not confirm the push, registration stops, and later revocations wait until the broker is restarted with `cotal down` then `cotal up`.
+  
+  `cotal manager reconcile` on a delivery-daemon endpoint such as `artifacts` now revokes the superseded credentials at the broker before it reopens the gate. If it cannot, it refuses with `broker-revocation-refused` and the reason, and the gate stays frozen. Repairs of other endpoints are unchanged.
+  
+  On the first registration after upgrading, the old serving key is revoked through the expiry of its last credential, even if `auth revoke-credential` had revoked it earlier and the stack had run again since.
+  
+  `auth revoke-credential` now writes only the space's account record, and waits for any revocation the delivery daemon is making in the same space.
+  
+  For integrators, `@cotal-ai/core` adds an optional broker revocation step to the endpoint barrier and reconciler (`revokeAtBroker`, `recoverLegacyKey`), optional `credentialKey` and `iat` on serve ledger rows, optional key fields on the repair cursor, a `userKeys` filter for eviction, and `mintClaimsUpdaterCreds` and `addAccountRevocations`. `@cotal-ai/workspace` adds `revokeUserKeysAtBroker` and `withAccountClaimLock`. `@cotal-ai/workspace` also exports `brokerRevocationForDaemonEndpoint`, and the reconciler adds the `broker-revocation-refused` condition. A caller that passes no step behaves as before.
+- 29d38fa: Telemetry no longer sends manifest agent and channel names. When `team` or `up -f` refused a manifest, each problem's location, such as `(at agents.reviewer)`, reached telemetry with the agent, channel or launch option name in it. Those names are now sent as `<name>`. The local message is unchanged.
+- Updated dependencies [13a4a64]
+- Updated dependencies [697bde4]
+- Updated dependencies [5699a4b]
+- Updated dependencies [454dbb0]
+- Updated dependencies [6ca5463]
+  - @cotal-ai/core@0.202.0
+  - @cotal-ai/workspace@0.202.0
+  - @cotal-ai/owner-session@0.202.0
+  - @cotal-ai/seat@0.202.0
+
+## 0.201.1
+
+### Patch Changes
+
+- @cotal-ai/core@0.201.1
+  - @cotal-ai/owner-session@0.201.1
+  - @cotal-ai/seat@0.201.1
+  - @cotal-ai/workspace@0.201.1
+
+## 0.201.0
+
+### Patch Changes
+
+- Updated dependencies [19f1411]
+  - @cotal-ai/core@0.201.0
+  - @cotal-ai/owner-session@0.201.0
+  - @cotal-ai/workspace@0.201.0
+  - @cotal-ai/seat@0.201.0
+
+## 0.200.0
+
+### Minor Changes
+
+- 4116e42: Full space backups now preserve display label history at the same cut as channel settings. Restore seals the display label store in the broker and reports the snapshot cut when the backup recorded one. A registry-only restore or a full restore without a label snapshot starts with empty label history. This release reads earlier backup formats; an older release cannot read a backup written by this one. An interrupted restore from an earlier release is finished by plain `cotal up` on this version and ends with display label history starting empty, which loses nothing because an earlier release could not back up or restore a space that had labels. A maintenance journal that keeps a previous store only because it may hold display label history is written as journal version 2, so an earlier release refuses it instead of cleaning that store; running an earlier release on a journal this release wrote is not supported. When that restore's stopped target holds a display label stream that is not an empty one that `cotal up` accepts (sealed, or left unsealed and empty by a crash), `cotal backup recover <attempt> --yes` removes that one stream so that `cotal up` can create and seal it empty.
+- 4116e42: Add shared display labels for channels on user-auth meshes. People can list and edit labels from their own signed-in web or terminal sessions. Started agents and connected chats cannot yet use these commands.
+  
+  A signed-in browser can call the auth endpoint's label commands with its own session and build-time validators.
+  After a restore, signed-in readers see the restored labels and their recorded cut when available. The restored label store is read-only.
+  Channel purge checks the signed-in caller's purge right and clears labels before removing history or metadata. A restored space refuses purges of channels with saved labels.
+  A channel-purger credentials file minted by an earlier release must be minted again only when the purge is run without the space's signing material at hand.
+  While plain `cotal up` serves the live listener of a restore that an earlier release began, display labels are off for that space and refuse reads, edits and purges by name until the mesh is stopped and started once.
+  An embedder that calls the channel clear on a user-auth space must now pass the signed-in session bearer as `labelDiscoveryBearer`: a purge with only the channel-purger bearer refuses by name before anything is removed.
+  `cotal actor grant --full` now includes `tags` for people, existing rows keep their scope, and the default persona is unchanged.
+  A channel purge of a name that never existed on a user-auth space writes no label row: the command line refuses it as an unknown channel, the dashboard's delete answers that there were no labels to clear, and the console's delete answers success with no messages purged.
+
+### Patch Changes
+
+- f8cefdd: A foreground `cotal manager start --foreground` that ends without its own stop no longer leaves a Manager that nothing can start again. This covers a crash and a SIGTERM sent to its whole process group, which the Manager acts on itself. The instance is now recorded as `failed` with its exit code or signal, and the next `cotal manager start` relaunches it, as it already did after a background Manager crashed. Before, every later `manager start`, `manager stop` and `service remove` refused with "terminal stop was not confirmed". After a group SIGTERM, the foreground command also no longer prints a refusal saying the Manager "is running but did not answer its endpoint" with a `kill -KILL` hint for a process that had already exited.
+- 4116e42: Restore cleanup refuses, and deletes nothing, while the restore's display label store is not sealed yet, and a restore receipt keeps the warning codes it always printed beside the display label code.
+  The cleanup commands name the order to follow: start the space once, then clean up again. A previous store whose display label stream was found to have been written to is said to have a display label stream that was written to and may hold the only copy of its display label history.
+- Updated dependencies [4116e42]
+- Updated dependencies [4116e42]
+- Updated dependencies [4116e42]
+  - @cotal-ai/core@0.200.0
+  - @cotal-ai/workspace@0.200.0
+  - @cotal-ai/owner-session@0.200.0
+  - @cotal-ai/seat@0.200.0
+
+## 0.199.7
+
+### Patch Changes
+
+- 185e230: `cotal ext add` and `cotal ext remove` now start the npm call that looks up npm's global configuration under the same umask as the rest of their npm calls, with group and other write removed, instead of under the shell's own umask. The lookup ran before the install, so a shell umask of 002 reached it.
+- Updated dependencies [a368b45]
+  - @cotal-ai/workspace@0.199.7
+  - @cotal-ai/core@0.199.7
+  - @cotal-ai/owner-session@0.199.7
+  - @cotal-ai/seat@0.199.7
+
+## 0.199.6
+
+### Patch Changes
+
+- 5af2e10: `cotal ext seed` at an unchanged version answers without loading the manager, delivery, workflow, auth, daemon, mcp, docs and renderer surfaces it does not use. Every other `ext` command, and a seed that has work to do, still loads the whole surface first, so `ext add` keeps refusing a name a built-in already holds.
+- Updated dependencies [5af2e10]
+- Updated dependencies [b6152ec]
+  - @cotal-ai/workspace@0.199.6
+  - @cotal-ai/core@0.199.6
+  - @cotal-ai/owner-session@0.199.6
+  - @cotal-ai/seat@0.199.6
+
+## 0.199.5
+
+### Patch Changes
+
+- Updated dependencies [57e13bb]
+- Updated dependencies [dd49032]
+- Updated dependencies [c6c41ed]
+  - @cotal-ai/workspace@0.199.5
+  - @cotal-ai/core@0.199.5
+  - @cotal-ai/owner-session@0.199.5
+  - @cotal-ai/seat@0.199.5
+
+## 0.199.4
+
+### Patch Changes
+
+- @cotal-ai/core@0.199.4
+  - @cotal-ai/owner-session@0.199.4
+  - @cotal-ai/seat@0.199.4
+  - @cotal-ai/workspace@0.199.4
+
+## 0.199.3
+
+### Patch Changes
+
+- @cotal-ai/core@0.199.3
+  - @cotal-ai/owner-session@0.199.3
+  - @cotal-ai/seat@0.199.3
+  - @cotal-ai/workspace@0.199.3
+
+## 0.199.2
+
+### Patch Changes
+
+- 72caf00: `cotal sync` and other commands with a JSON output, such as `cotal ps` and `cotal history`, now refuse with `DEPENDENCY_UNAVAILABLE` (exit 2) before they do anything when another process holds the space catalog sync for more than 30 seconds. They used to exit 3 with `OPERATION_UNKNOWN`. With `--json` the refusal is a `refused` envelope. Other commands, such as `cotal chat`, still exit 1. Their line now says what is in the way, and the next step follows on its own line.
+  
+  The next step depends on what holds the lock. When the process in the way still has the start token its lock record holds, the step is to retry once it finishes, or, if it is wedged, to stop it first and then remove the lock file only if it remains. When the token cannot be read or does not match, as is always the case on Windows, no process is named to stop. For a process that is clearing a stale lock, the file to remove is its `.reclaim` file. A `.reclaim` file left by an interrupted reclaim, which no running process holds, now stops these commands the same way. It used to exit 3 too.
+  
+  Telemetry records `DEPENDENCY_UNAVAILABLE` for these stops, with fixed text and no stack, for both kinds of command. The process ID and the lock file stay local. `cotal app-identity` keeps its previous error text, and `cotal login` and the daemon are unchanged.
+  
+  `@cotal-ai/core` exports two new error classes from its main entry and from `@cotal-ai/core/advisory-lock`. A lock wait that runs out throws `LockTimeoutError`, and an interrupted reclaim throws `LockReclaimError`. Their messages are unchanged, their `name` stays `Error`, and their fields are not enumerable, so they print and serialize as before.
+- Updated dependencies [72caf00]
+  - @cotal-ai/core@0.199.2
+  - @cotal-ai/owner-session@0.199.2
+  - @cotal-ai/workspace@0.199.2
+  - @cotal-ai/seat@0.199.2
+
+## 0.199.1
+
+### Patch Changes
+
+- 793e9cf: `cotal channel members`, `channel set`, `channel remove` and `channel defaults` on a user-auth space now report a refused, signed-out or unanswered view exchange as a classified refusal (`PERMISSION_DENIED`, `AUTH_REQUIRED` or `DEPENDENCY_UNAVAILABLE`). The exit code changes from 1 to 2. With `--json`, stdout now carries the failure envelope. Without it, stderr shows the standard failure report, with the same sentence, its code and the space, in place of the single `✗` line. Telemetry records the code. Before, the command printed the sentence and exited 1 with no code, unless `channel members` ran with `--follow --json`. When a space's user-auth service refuses a credential exchange, telemetry now sends a fixed diagnostic in its existing `errorMessage` field in place of the service's reason, which can name the owner and print the whole grant row.
+- e6bc222: `cotal history` refusals for a channel the credential or identity may not read now send regular telemetry fixed text instead of the space, channel and grant names. The local refusal and its code are unchanged.
+- b484e95: Regular telemetry now masks a Manager instance ID, or any other lifecycle ID, in error text as `<id>`. Before, `models --on`, `attach --on`, `run start` and other commands sent the full ID when a pinned Manager did not answer or was refused. The local message keeps the ID.
+- 34b3971: `cotal up` refusals and degraded starts that exit 1 now give regular telemetry a typed code and fixed text instead of an error with no code. Exit codes and printed output are unchanged.
+- 0c00634: On Linux and macOS, `cotal update --self` refuses the release archive check if an npm call exceeds 60 seconds for a package's metadata or 10 minutes for a group of archives, leaves the installation unchanged and asks you to run the update again. Cotal also stops checking the release being left if the target's check refuses or defers. On Windows the check can still wait without end.
+- @cotal-ai/core@0.199.1
+  - @cotal-ai/owner-session@0.199.1
+  - @cotal-ai/seat@0.199.1
+  - @cotal-ai/workspace@0.199.1
+
 ## 0.199.0
 
 ### Minor Changes

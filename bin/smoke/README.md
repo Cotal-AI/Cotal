@@ -162,6 +162,11 @@ separate `platform-suites.txt` inventory through the same runner. Those steps do
 `pnpm smoke:ci:offline` keeps its existing live-suite exclusions and reports them. It is
 not the full gate or a replacement name for a smaller testing tier.
 
+`node bin/smoke/shard.mjs <i> <n> --keep-going` runs every planned suite of the shard even after a
+red one, then prints one block listing each failed suite with its reason, and the totals. The
+banner says KEEP-GOING and the exit status is 20 when any suite failed, so a run that read the
+whole list is never mistaken for the stop-at-first-red gate. It combines with `--offline`.
+
 ## Workspace commands
 
 `pnpm smoke:presence-render-census` puts each synthetic probe in a fresh private temporary

@@ -41,7 +41,7 @@ import { verifyStartingLinuxServiceNode } from "./install-service-node.js";
 import { isDarwinNativeDaemon } from "./install-darwin.js";
 import { exchangeDesktopRequest, runDesktopBridge } from "./desktop.js";
 import { installedUnitForSetup, listSavedSetupAccounts, runAccountSetup, runSetup } from "./setup.js";
-import { applyRepair, planRepair, REPAIR_CONSENTS } from "./repair.js";
+import { applyRepair, planRepair, REPAIR_CONSENTS, waitsOnManagers } from "./repair.js";
 import { daemonCommandCopy, daemonEndpointFailure, daemonServiceRequirement, missingSpaceRemedy, otherRuntimeRefusal, serviceHomeMismatch, unhostedManagerStatusRefusal, windowsDaemonFirstStart, windowsDaemonHomeAccess, windowsDaemonRemedy } from "./guidance.js";
 import { forgetHostedManagerIntents } from "./manager.js";
 import { automaticUpdates } from "./auto-update.js";
@@ -301,7 +301,7 @@ async function status(args: ParsedArgs): Promise<void> {
       });
       throw new CommandFailure("refused", "TARGET_UNAVAILABLE", e.message, {
         remedy: recorded
-          ? `if the recorded task is still registered, start it with ${windowsDaemonRemedy("start", home)}. Read ${nativeDaemonLog(paths.state)} for its last launch output. If no log was created, inspect the task's state and last result in Task Scheduler`
+          ? `start the recorded service with ${windowsDaemonRemedy("start", home)}. Read ${nativeDaemonLog(paths.state)} for its last launch output. If no log was created, inspect the task's state and last result in Task Scheduler`
           : `no scheduled task installation is recorded for this daemon. To start it, ${windowsDaemonFirstStart(home)}`,
         native: { code: e.code },
       });
@@ -577,6 +577,8 @@ async function unitCommand(args: ParsedArgs, op: "install" | "uninstall"): Promi
   ] }));
 }
 
+const waitingNext = (home: string | undefined): string => `Run ${codeSpan(daemonCommandCopy("status", home))}; when every space answers, run ${codeSpan(daemonCommandCopy("repair", home))} again.`;
+
 /** `cotal daemon repair`: show what Repair would fix, or run that exact plan with --apply. */
 async function repairCommand(args: ParsedArgs): Promise<void> {
   const presentation = presentationOf(args.values);
@@ -587,7 +589,13 @@ async function repairCommand(args: ParsedArgs): Promise<void> {
     const plan = await planRepair(opts);
     writeResult(presentation, { command: "daemon repair", target: null, result: plan }, () => ({ sections: [
       { title: "Repair", blocks: [{ kind: "fields", rows: plan.steps.map((step): [string, string] => [step.step, step.outcome === "fix" ? `${step.found} ${step.change}` : step.found]) }] },
-      ...(plan.steps.some(step => step.outcome === "fix") ? [{ title: "Next", blocks: [{ kind: "lines" as const, lines: [`Run ${codeSpan(daemonCommandCopy("repair", home, [["--apply", plan.digest], ...(plan.steps.some(step => step.consent) ? ["--yes" as const] : [])]))} to fix this.`] }] }] : []),
+      ...(() => {
+        const next = [
+          ...(plan.steps.some(step => step.outcome === "fix") ? [`Run ${codeSpan(daemonCommandCopy("repair", home, [["--apply", plan.digest], ...(plan.steps.some(step => step.consent) ? ["--yes" as const] : [])]))} to fix this.`] : []),
+          ...(waitsOnManagers(plan.steps) ? [waitingNext(home)] : []),
+        ];
+        return next.length ? [{ title: "Next", blocks: [{ kind: "lines" as const, lines: next }] }] : [];
+      })(),
     ] }));
     return;
   }
@@ -595,6 +603,7 @@ async function repairCommand(args: ParsedArgs): Promise<void> {
   const result = await applyRepair({ ...opts, digest: values.apply, consent: values.yes === true ? [...REPAIR_CONSENTS] : [], throwOnFailure: true });
   writeResult(presentation, { command: "daemon repair", target: null, result }, () => ({ sections: [
     { title: result.repaired ? "Repaired" : "Repaired in part", blocks: [{ kind: "fields", rows: result.steps.map((step): [string, string] => [step.step, step.changed ?? step.found]) }] },
+    ...(result.waiting ? [{ title: "Next", blocks: [{ kind: "lines" as const, lines: [waitingNext(home)] }] }] : []),
   ] }));
 }
 
@@ -1017,7 +1026,7 @@ async function run(args: ParsedArgs): Promise<void> {
   }
   if (mode === "start") {
     const { paths, home } = resolveTarget(args);
-    const result = await startInstalled(paths, home, undefined, undefined, true);
+    const result = await startInstalled(paths, home, undefined, undefined, true, undefined, undefined, true);
     writeResult(presentationOf(args.values), { command: "daemon start", target: { unit: result.unit }, result }, () => ({ sections: [
       { title: "Start requested", blocks: [{ kind: "lines", lines: [{ text: `The background service is set to start on its own again, and it received the start request. Check ${codeSpan(daemonCommandCopy("status", home))} for readiness; no connection is assumed.`, tone: "hint" }] }] },
     ] }));

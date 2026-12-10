@@ -55,6 +55,8 @@ export interface ApprovalAuthority {
   /** Trust it in a child process with `NODE_EXTRA_CA_CERTS`. */
   readonly caFile: string;
   readonly requests: ReadonlyMap<string, FixtureRequest>;
+  /** Every request the authority received, in order, as `METHOD /path`. Paths only: no header or body. */
+  readonly seen: string[];
   readonly counts: { posts: number; issues: number; deletes: number; foreignDeletes: number; resumeProbes: number; retirementAttempts: number };
   readonly childRenewals: { issued: number; refused?: string };
   readonly resumeObservation: { onReply?: (status: number) => void };
@@ -96,6 +98,7 @@ export async function startApprovalAuthority(o: { home: string; human: string; r
   const meshes = new Map<string, Mesh>();
   const requests = new Map<string, FixtureRequest>();
   const refusedNames = new Map<string, { space: string; digest: string }>();
+  const seen: string[] = [];
   const counts = { posts: 0, issues: 0, deletes: 0, foreignDeletes: 0, resumeProbes: 0, retirementAttempts: 0 };
   const childRenewals: ApprovalAuthority["childRenewals"] = { issued: 0 };
   const resumeObservation: ApprovalAuthority["resumeObservation"] = {};
@@ -162,6 +165,7 @@ export async function startApprovalAuthority(o: { home: string; human: string; r
     const send = (status: number, value: unknown) => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(value)); };
     void (async () => {
       const url = new URL(req.url!, base);
+      seen.push(`${req.method} ${url.pathname}`);
       const discovery = /^\/s\/([^/]+)\/\.well-known\/cotal-mesh$/.exec(url.pathname);
       if (req.method === "GET" && discovery && meshes.has(discovery[1]!)) {
         const bundle = meshes.get(discovery[1]!)!.bundle;
@@ -251,7 +255,7 @@ export async function startApprovalAuthority(o: { home: string; human: string; r
   base = `https://127.0.0.1:${(server.address() as AddressInfo).port}`;
 
   return {
-    base, caFile, requests, counts, childRenewals, resumeObservation, retirement, availability,
+    base, caFile, requests, seen, counts, childRenewals, resumeObservation, retirement, availability,
     addMesh(m) {
       const userAuth = { ...m.userAuth, endpoints: { url: `${base}/s/${m.space}` } };
       meshes.set(m.space, { owner: m.owner, exchange: m.exchange, local: m.local, bundle: {

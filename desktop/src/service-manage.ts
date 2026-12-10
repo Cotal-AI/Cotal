@@ -1,5 +1,5 @@
 /** Settings copy for what the background service is running, and for Restart and Remove.
- *  A failure is one sentence and one button. */
+ *  A failure has one sentence and a button when there is a step to take. */
 import { DaemonRefusal, forTerminal, type Request } from "./model";
 import { progressCopy } from "./action-progress";
 
@@ -82,7 +82,8 @@ export function servicePortraitCopy(portrait: ServicePortrait): { line: string; 
   return { line, agents: portrait.agents.length ? "Agents running now:" : "No agents are running.", names: portrait.agents, fix: null };
 }
 
-export function serviceFix(native: string | undefined): { label: string; fix: ServiceFix } {
+export function serviceFix(native: string | undefined): { label: string; fix: ServiceFix | null } {
+  if (native === "RESTART_ADMISSION_UNSUPPORTED") return { label: "", fix: null };
   if (native === "AGENTS_UNREADABLE" || native === "LIFECYCLE_BLOCKED") return { label: "Check again", fix: "check" };
   if (native === "RESTART_STOPPED") return { label: "Start service", fix: "start" };
   if (native === "SERVICE_ABSENT") return { label: "Set up again", fix: "setup" };
@@ -119,7 +120,7 @@ function shownLines(current: ServicePortrait): ServiceLine[] {
 }
 
 type Deps = {
-  request: (body: Request) => Promise<Record<string, unknown>>;
+  request: (body: Request, background?: boolean) => Promise<Record<string, unknown>>;
   action: (message: string, fn: () => Promise<void>) => Promise<void>;
   busy: () => boolean;
   start: () => Promise<void>;
@@ -134,6 +135,7 @@ let deps: Deps | undefined;
 let portrait: ServicePortrait | undefined;
 let review: { op: "restart" | "remove-service"; lines: ServiceLine[] } | undefined;
 let outcome: { sentence: string; label: string; fix: ServiceFix | null } | undefined;
+let stopSentence: string | undefined;
 let loading = false;
 let shown = false;
 let agentRechecked = false;
@@ -148,6 +150,7 @@ const node = <T extends HTMLElement>(id: string): T => {
 
 /** The button this row shows is the button its click runs. Busy and still restarting stay Check again. */
 function offeredFix(): ServiceFix | null {
+  if (stopSentence !== undefined) return null;
   if (outcome) return outcome.fix;
   if (review || !portrait) return null;
   return portraitFix(servicePortraitCopy(portrait), agentRechecked);
@@ -156,16 +159,17 @@ function offeredFix(): ServiceFix | null {
 function paint(): void {
   const copy = portrait ? servicePortraitCopy(portrait) : { line: loading ? "Checking the background service\u2026" : "", agents: null, names: [] as readonly string[], fix: null as ServiceFix | null };
   const fix = offeredFix();
-  const label = outcome ? outcome.label : fix === "setup" ? "Set up again" : fix === "check" ? "Check again" : fix === "repair" ? "Repair" : "";
-  node("service-portrait").textContent = outcome?.sentence || copy.line;
+  const showingOutcome = stopSentence !== undefined || outcome !== undefined;
+  const label = stopSentence !== undefined ? "" : outcome ? outcome.label : fix === "setup" ? "Set up again" : fix === "check" ? "Check again" : fix === "repair" ? "Repair" : "";
+  node("service-portrait").textContent = stopSentence ?? (outcome?.sentence || copy.line);
   const location = node("service-location");
   location.textContent = portrait?.location ? `Runs from ${portrait.location}` : "";
   location.hidden = !location.textContent;
-  node("service-agents").textContent = outcome || review ? "" : copy.agents ?? "";
+  node("service-agents").textContent = showingOutcome || review ? "" : copy.agents ?? "";
   node("service-agents").hidden = !node("service-agents").textContent;
   const names = node("service-agent-names");
-  names.replaceChildren(...(outcome || review ? [] : copy.names).map((name) => Object.assign(document.createElement("li"), { textContent: name })));
-  const asking = review !== undefined && !outcome;
+  names.replaceChildren(...(showingOutcome || review ? [] : copy.names).map((name) => Object.assign(document.createElement("li"), { textContent: name })));
+  const asking = review !== undefined && !showingOutcome;
   node("service-manage-confirmation").hidden = !asking;
   if (review) {
     const ask = ASK[review.op];
@@ -176,8 +180,8 @@ function paint(): void {
     listed.replaceChildren(...review.lines.map((line) => Object.assign(document.createElement("li"), { textContent: line.label })));
   }
   const busy = deps?.busy() === true;
-  node<HTMLButtonElement>("restart-service").hidden = asking || fix !== null;
-  node<HTMLButtonElement>("remove-service").hidden = asking || fix !== null;
+  node<HTMLButtonElement>("restart-service").hidden = asking || showingOutcome || fix !== null;
+  node<HTMLButtonElement>("remove-service").hidden = asking || showingOutcome || fix !== null;
   node<HTMLButtonElement>("restart-service").disabled = busy;
   node<HTMLButtonElement>("remove-service").disabled = busy;
   const action = node<HTMLButtonElement>("service-manage-action");
@@ -192,7 +196,8 @@ function paint(): void {
 
 /** Stop and Start for this panel. Undefined until the portrait has been read. */
 export function servicePowerShown(): { stop: boolean; start: boolean } | undefined {
-  if (!portrait || review || offeredFix()) return portrait ? { stop: false, start: false } : undefined;
+  if (stopSentence !== undefined) return { stop: false, start: false };
+  if (!portrait || review || outcome || offeredFix()) return portrait ? { stop: false, start: false } : undefined;
   const manageable = portrait.own && portrait.kind !== null && portrait.identityKnown !== false && (portrait.availability === "running" || portrait.availability === "stopped");
   return { stop: manageable && portrait.availability === "running", start: manageable && portrait.availability === "stopped" };
 }
@@ -209,12 +214,12 @@ function syncPowerButtons(): void {
   start.hidden = unknown || retrying || !shown.start;
 }
 
-async function load(): Promise<void> {
+async function load(background = false): Promise<void> {
   if (!deps || loading) return;
   loading = true;
   paint();
   try {
-    portrait = readPortrait(await deps.request({ op: "service" }));
+    portrait = readPortrait(await deps.request({ op: "service" }, background));
     if (portrait.agents !== null || portrait.busy === true) agentRechecked = false;
     shown = true;
   } catch (error) {
@@ -222,7 +227,7 @@ async function load(): Promise<void> {
     outcome = { sentence: serviceSentence(error, "The background service could not be read."), label: "Repair", fix: "repair" };
   } finally {
     loading = false;
-    if (reloadInventory) { reloadInventory = false; void load(); }
+    if (reloadInventory) { reloadInventory = false; void load(true); }
     else paint();
   }
 }
@@ -284,9 +289,14 @@ export function clearServiceReview(): void {
   if (document.getElementById("service-portrait")) paint();
 }
 
-export function renderServiceManagement(settingsOpen: boolean, status?: Record<string, unknown>): void {
+export function renderServiceManagement(settingsOpen: boolean, status?: Record<string, unknown>, skipLoad = false, stopRefusal?: string): void {
   if (!document.getElementById("service-portrait")) return;
-  if (!settingsOpen) { shown = false; review = undefined; inventorySnapshot = undefined; reloadInventory = false; return; }
+  stopSentence = settingsOpen ? stopRefusal : undefined;
+  if (!settingsOpen) {
+    if (outcome?.fix === null) outcome = undefined;
+    shown = false; review = undefined; inventorySnapshot = undefined; reloadInventory = false;
+    return;
+  }
   const snapshot = serviceInventorySnapshot(status);
   if (inventorySnapshot !== undefined && inventorySnapshot !== snapshot) {
     shown = false;
@@ -294,7 +304,7 @@ export function renderServiceManagement(settingsOpen: boolean, status?: Record<s
   }
   inventorySnapshot = snapshot;
   paint();
-  if (!shown && !loading) void load();
+  if (!shown && !loading && !skipLoad) void load(true);
 }
 
 /** Ignore timestamps and other observations that cannot change the service's running list. */

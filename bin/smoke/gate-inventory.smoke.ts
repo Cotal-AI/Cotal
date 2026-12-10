@@ -100,7 +100,10 @@ const EXPECTED_EXEMPTIONS = 34;
 const standing = (reason: string): UngatedExemption => ({ reason, recheckBy: "2027-01-15" });
 /** An entry whose stated reason this review could not confirm, on a short date: it is run by then and
  *  either gated through a `ci-suites.d` fragment or given a reason that was measured. */
-const rerunOwed = (reason: string): UngatedExemption => ({ reason, recheckBy: "2026-12-08" });
+// Reviewed 2026-12-08, the date these fell due. `smoke:down-manifest-usermode:live` was run with a
+// Claude Code CLI on PATH and is red, so it moved to a BROKEN entry of its own. `smoke:seed-tarball:live`
+// was not rerun: it needs a machine with no other Manager visible, and none was free that day.
+const rerunOwed = (reason: string): UngatedExemption => ({ reason, recheckBy: "2026-12-15" });
 
 const UNGATED: Record<string, UngatedExemption> = {
   // Need external tooling no CI runner has.
@@ -119,10 +122,10 @@ const UNGATED: Record<string, UngatedExemption> = {
   "smoke:jcode-live-fork-host": standing("drives two real jcode seats (COTAL_JCODE_FORK_BIN) on a local broker with a mock provider; the fixture arm is gated as smoke:jcode-live-fork"),
   "smoke:jcode-saved-sessions-live": standing("drives an installed jcode (COTAL_JCODE_FORK_BIN) against a mock model; the fixture arm is gated as smoke:jcode-saved-sessions"),
   "smoke:pi-live-fork-host": standing("drives two real pi seats (COTAL_PI_FORK_BIN) in terminals on a local broker with a mock provider; the fixture arm is gated as smoke:pi-live-fork"),
-  "smoke:down-manifest-usermode:live": rerunOwed("boots a real claude connector child, so a claude CLI must be on PATH; the CI live job puts Claude Code 2.1.326, not signed in, on PATH for its smoke:claude-presence:live step only; this suite has not been run with one"),
+  "smoke:down-manifest-usermode:live": { reason: BROKEN + " run on 2026-12-08 with Claude Code 2.1.332 on PATH, not signed in: `spawn --detach` is refused because the fixture declares no cotal server in Claude's configuration, and the steps after it fail with it (#12657); it boots a real claude connector child, so a claude CLI must be on PATH, which the CI live job supplies for its smoke:claude-presence:live step only", recheckBy: "2026-12-22" },
   "smoke:claude-plugin-refresh:live": standing("drives the real claude CLI on PATH against a scratch Claude config"),
   "smoke:claude-registration-home:live": standing("drives the real claude CLI against isolated profiles and Cotal homes"),
-  "smoke:claude-command-mod": { reason: "needs Claude Code 2.1.330 on PATH for `claude plugin test`; its CI step waits on a token with the workflow scope", recheckBy: "2026-12-07" },
+  "smoke:claude-command-mod": { reason: BROKEN + " run on 2026-12-08 with Claude Code 2.1.330 and with 2.1.332 on PATH: 80 of 83 cells pass and three steer cells fail (#12656); it needs a Claude Code CLI on PATH for `claude plugin test`, which no CI job installs for it", recheckBy: "2026-12-22" },
   "smoke:first-command:live": standing("drives the real claude, opencode, pi and codex CLIs on PATH with the operator's own logins; the broker-free arms are gated as smoke:first-command and smoke:command-catalogs"),
   "smoke:live-conformance:live": standing("drives every installed harness CLI (codex, opencode, pi, hermes, claude, jcode) through real seats; run by packages/workspace/smoke/live-conformance/run.sh on a machine that has them"),
   "smoke:claude-permission-prompts:live": standing("drives a real claude CLI under a PTY with the operator's Claude login and a model; the offline arm is gated as smoke:claude-permission-prompts"),

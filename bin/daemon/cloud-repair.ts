@@ -137,8 +137,11 @@ const CHANGE: Record<string, string> = {
   connectors: "Set up the agent app connections again.",
 };
 
+/** A spaces row that only reports a hosted Manager's state. It carries no space name. */
+const STARTING = "Some spaces on this computer are still starting.";
+
 function foundWords(step: RepairStep): string {
-  if (step.outcome === "unchecked") return UNCHECKED;
+  if (step.outcome === "unchecked") return step.step === "spaces" && step.managerState !== undefined ? STARTING : UNCHECKED;
   const words = FOUND[step.step];
   if (!words) return HERE;
   if (step.step === "spaces" && step.outcome === "fix" && step.spaces?.length) return `${step.spaces.length === 1 ? "1 space has" : `${step.spaces.length} spaces have`} stopped on this computer.`;
@@ -162,6 +165,15 @@ export function ackStep(step: RepairStep | AppliedStep, spaceId: (slug: string) 
     ...(applied.changed !== undefined ? { changed: true as const } : {}),
     ...(applied.failed !== undefined ? { failed: true as const } : {}),
   };
+}
+
+/** The most rows that only report a Manager's state one ack carries, so many starting spaces cannot take its share of steps. */
+export const ACK_MAX_STATE_ROWS = 8;
+
+/** The steps with the state rows of all but the first `ACK_MAX_STATE_ROWS` spaces by name left out. */
+export function stateRowsCapped<T extends RepairStep>(items: readonly T[]): T[] {
+  const kept = new Set(items.flatMap(item => item.managerState !== undefined && item.space !== undefined ? [item.space] : []).sort().slice(0, ACK_MAX_STATE_ROWS));
+  return items.filter(item => item.managerState === undefined || (item.space !== undefined && kept.has(item.space)));
 }
 
 /** Keep the ack within its share of the heartbeat: at most 32 steps, then no change words, then fewer steps. */
@@ -275,7 +287,7 @@ export function createCloudRepair(runner: CloudRepairRunner, opts: {
   };
   const ackSteps = (key: string, items: readonly (RepairStep | AppliedStep)[]) => {
     const scope = opts.scope(key);
-    return items.map(step => ackStep(step, slug => scope.spaces.has(slug) ? scope.spaceId(slug) : undefined));
+    return stateRowsCapped(items).map(step => ackStep(step, slug => scope.spaces.has(slug) ? scope.spaceId(slug) : undefined));
   };
 
   async function applyOnce(runs: readonly (readonly [string, number])[], digest: string, consent: readonly RepairConsent[]): Promise<Outcome> {

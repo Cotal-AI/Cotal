@@ -6,7 +6,7 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -294,6 +294,37 @@ console.log("✓ 6 — the built docs module serves every page in docs/ at the s
     // a working tree the generator succeeds on; otherwise they would pass on a broken fixture.
     execFileSync("node", [copied, "--out", join(dir, "copy.ts")], { stdio: ["ignore", "pipe", "pipe"] });
 
+    // AN UNCHANGED TREE KEEPS ITS FILES. The generator runs at the start of every `build` and
+    // `typecheck`; a rewrite with identical bytes would make a built package look older than its
+    // sources to every mtime comparison. The four files are pushed far into the past, so a rewrite
+    // cannot hide behind a clock tick and nothing has to sleep.
+    const stable = join(dir, "stable");
+    mkdirSync(stable);
+    const generated = ["out.ts", "version.generated.ts", "docs-bundle.bin", "docs-index.bin"].map((name) => join(stable, name));
+    const generate = (): void => { execFileSync("node", [copied, "--out", generated[0]!], { stdio: ["ignore", "pipe", "pipe"] }); };
+    const past = new Date("2001-01-01T00:00:00Z");
+    const aged = (): void => { for (const file of generated) utimesSync(file, past, past); };
+    const untouched = (): boolean[] => generated.map((file) => statSync(file).mtimeMs === past.getTime());
+    generate();
+    aged();
+    generate();
+    assert.deepEqual(untouched(), [true, true, true, true], "a second run over an unchanged tree leaves all four generated files as they were");
+
+    // A CHANGED PAGE REWRITES WHAT DEPENDS ON IT, and only that: the version stamp has not moved.
+    const page = join(tree, "docs", "architecture.mdx");
+    writeFileSync(page, `${readFileSync(page, "utf8")}\nGenerated-file freshness probe paragraph.\n`);
+    generate();
+    assert.deepEqual(untouched(), [false, true, false, false], "a changed page rewrites the module, the corpus and the index, not the version stamp");
+    cpSync(join(repoRoot, "docs", "architecture.mdx"), page);
+
+    // A MISSING FILE IS WRITTEN AGAIN.
+    generate();
+    aged();
+    rmSync(generated[3]!);
+    generate();
+    assert.deepEqual(untouched(), [true, true, true, false], "a missing generated file is written back and the others are left alone");
+    assert.equal(readFileSync(generated[3]!).equals(readFileSync(join(dir, "docs-index.bin"))), true, "the file written back holds the index of the unchanged sources");
+
     // WHICH GUARD REFUSED, not merely that something threw. Measured while proving these cells:
     // with the emptiness guard removed, an empty page STILL throws — one line later, from the H1
     // title check — so a bare `assert.throws` is green either way and grades nothing. Both
@@ -329,7 +360,7 @@ console.log("✓ 6 — the built docs module serves every page in docs/ at the s
     rmSync(dir, { recursive: true, force: true });
   }
 }
-console.log("✓ 7 — the generator refuses a hollow source, naming which one");
+console.log("✓ 7 — the generator keeps unchanged files as they were and refuses a hollow source, naming which one");
 
 assert.equal(networkCalls, 0, "page, index and search calls use no network");
 globalThis.fetch = originalFetch;

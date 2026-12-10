@@ -45,7 +45,7 @@ import { MeshAgent } from "../src/agent.js";
 import type { AgentConfig } from "../src/config.js";
 import { formatInjection } from "../src/control.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { ApprovalRequired, GATEWAY_INSTRUCTIONS, GATEWAY_TOOLS, NameTaken, WAIT_REPORT_NOW, handleGatewayRequest, registerCotalGatewayTools, serveGatewayStdio, type GatewayConnection, type GatewayHost } from "../src/gateway.js";
+import { ApprovalRequired, GATEWAY_ENDPOINT_TOOLS, GATEWAY_INSTRUCTIONS, GATEWAY_TOOLS, NameTaken, WAIT_REPORT_NOW, handleGatewayRequest, registerCotalGatewayTools, serveGatewayStdio, type GatewayConnection, type GatewayHost } from "../src/gateway.js";
 import { DOCS_VERSION } from "../src/docs.js";
 import { REPLY_ETIQUETTE } from "../src/briefing.js";
 import { pickFreePort } from "./_free-port.js";
@@ -86,7 +86,7 @@ const configFor = (name: string): AgentConfig => {
   servers: name.startsWith("severed") ? severedServers : servers,
   subscribe: [channel],
   allowSubscribe: [channel],
-  allowPublish: [channel],
+  allowPublish: name === "read_only_grant" ? [] : [channel],
   kind: "agent",
   tls: false,
   id: `${name}_${randomUUID().slice(0, 8)}`,
@@ -102,8 +102,12 @@ const live = new Map<string, { account: string; conn: GatewayConnection }>();
 const opened: string[] = [];
 const spaceAttempts: { account: string; name: string; space: string; approvalId: string | undefined }[] = [];
 const selections = new Map<string, unknown>();
+// A host can hand over anything at runtime, so the cells feed values the declared type forbids.
+const outcomes = new Map<string, never>();
+const outcome = (name: string, value: unknown): void => { outcomes.set(name, value as never); };
 const reserved = new Set<string>();
 const managerTools = new Set([...GATEWAY_TOOLS, "cotal_spawn"]);
+const endpointTools = new Set([...GATEWAY_TOOLS, ...GATEWAY_ENDPOINT_TOOLS]);
 const pendingApproval = { requestId: "approval-request-0123456789012345", proposed: null,
   approval: { id: "a".repeat(26), url: `https://authority.example/approve/${"a".repeat(26)}`, expiresAt: "2099-01-01T00:00:00.000Z" } };
 const resumedApprovals: string[] = [];
@@ -150,7 +154,7 @@ const host: GatewayHost = {
       reserved.delete(key);
       throw new Error(`${name} did not connect`);
     }
-    const conn = { id: randomUUID(), agent, config, ...(name === "http_manager_allowed" ? { tools: managerTools } : {}) };
+    const conn = { id: randomUUID(), agent, config, ...(outcomes.has(name) ? { outcome: outcomes.get(name) } : {}), ...(name === "http_manager_allowed" ? { tools: managerTools } : name === "http_endpoint_allowed" ? { tools: endpointTools } : {}) };
     live.set(conn.id, { account, conn });
     return conn;
   },
@@ -198,7 +202,7 @@ const http = createServer(async (req, res) => {
     req, res, body: req.method === "POST" ? await readBody(req) : undefined,
     waitSeconds: WAIT, approvalHoldSeconds: 3, approvalResume: true, selection,
     ...(req.url === "/mcp-space" ? { space: true } : {}),
-    ...(req.url === "/mcp-manager" ? { tools: managerTools } : {}), ...(auth ? { auth } : {}),
+    ...(req.url === "/mcp-manager" ? { tools: managerTools } : req.url === "/mcp-endpoints" ? { tools: endpointTools } : {}), ...(auth ? { auth } : {}),
   });
 });
 const httpPort = await new Promise<number>((resolve) => http.listen(0, "127.0.0.1", () => resolve((http.address() as { port: number }).port)));
@@ -297,6 +301,140 @@ async function checkReplyToOwnMessage(client: Client, sender: string, peer: stri
     roleReply.text.includes(`reply_to=${JSON.stringify(request.id)}] Role request reference`), roleReply);
 }
 
+// The fake host never reads the selection. "partial_grant" opens with #lobby only and no capability,
+// "read_only_grant" opens #lobby without posting: what a host returns when its approval page dropped
+// an item or lowered an access. The head of a connect result is the lines before the orientation card.
+const connectHead = (r: CallResult): string[] => r.text.split("\n\n")[0]!.split("\n");
+
+async function checkPartialGrant(client: Client): Promise<void> {
+  const before = opened.length;
+  const result = await call(client, "cotal_connect", { name: "partial_grant",
+    channels: [{ channel: "lobby", access: "read-post" }, { channel: "incidents", access: "read-post" }], capabilities: ["artifacts"] });
+  const id = idOf(result);
+  const asked = JSON.stringify(selections.get("acct_a/partial_grant"));
+  check("the host was asked for both channels and the capability, and opened one connection",
+    asked === JSON.stringify({ v: 1, channels: [{ channel: "incidents", access: "read-post" }, { channel: "lobby", access: "read-post" }], role: null, capabilities: ["artifacts"], endpoints: [] }) &&
+      opened.length === before + 1 && id !== "", { asked, opened: opened.slice(before) });
+  const granted = live.get(id)?.conn.config;
+  check("the host's connection holds #lobby and no capability, and not #incidents",
+    JSON.stringify([granted?.allowSubscribe, granted?.allowPublish, granted?.capabilities ?? []]) === JSON.stringify([["lobby"], ["lobby"], []]), granted);
+  check("a partial grant still connects and states what was granted",
+    !result.isError && result.text.startsWith("Connected as partial_grant.") &&
+      connectHead(result).includes("Reads #lobby; may join #lobby; may post to #lobby."), result);
+  const head = connectHead(result);
+  check("the connect result names #incidents as requested and not granted",
+    head.some((line) => line.includes("#incidents") && /not granted/i.test(line)), head);
+  check("the connect result names the artifacts capability as requested and not granted",
+    head.some((line) => line.includes("artifacts") && /not granted/i.test(line)), head);
+  check("the connect result does not say #lobby was not granted",
+    !head.some((line) => line.includes("#lobby") && /not granted/i.test(line)), head);
+  await call(client, "cotal_disconnect", { connection_id: id });
+}
+
+async function checkLowerAccess(client: Client): Promise<void> {
+  const result = await call(client, "cotal_connect", { name: "read_only_grant", channels: [{ channel: "lobby", access: "read-post" }] });
+  const id = idOf(result);
+  const head = connectHead(result);
+  check("a connection opened with read where read-post was asked still connects and states its access",
+    !result.isError && id !== "" && head.includes("Reads #lobby; may join #lobby; may post to none."), result);
+  check("the connect result says #lobby was asked as read-post and granted as read",
+    head.some((line) => line.includes("#lobby") && line.includes("read-post") && /not granted/i.test(line)), head);
+  await call(client, "cotal_disconnect", { connection_id: id });
+}
+
+const ASKED = [{ channel: "incidents", access: "read-post" }, { channel: "lobby", access: "read-post" }];
+const approvedOf = (channels: { channel: string; access: string }[]) => ({ v: 1, channels, role: null, capabilities: [], endpoints: [] });
+const INCIDENTS_LINE = "Requested #incidents with read-post. Not granted.";
+
+// The same connect as a model sees it: the text and every other part of the reply, then disconnected.
+async function connectWith(client: Client, name: string, args: Record<string, unknown> = { channels: ASKED }) {
+  const raw = await client.callTool({ name: "cotal_connect", arguments: { name, ...args } });
+  const content = (raw as { content?: { text?: string }[] }).content ?? [];
+  const result: CallResult = { text: content.map((c) => c.text ?? "").join("\n"), isError: (raw as { isError?: boolean }).isError === true };
+  const id = idOf(result);
+  if (id) await call(client, "cotal_disconnect", { connection_id: id });
+  return { result, id, head: connectHead(result), whole: JSON.stringify(raw) };
+}
+
+async function checkHostOutcome(client: Client): Promise<void> {
+  outcome("outcome_reason", { reasons: [{ kind: "channel", name: "incidents", code: "outside-access" }, { kind: "capability", name: "artifacts", code: "not-approved" }] });
+  const reason = await connectWith(client, "outcome_reason", { channels: ASKED, capabilities: ["artifacts"] });
+  check("a recognized reason prints stock wording beside the left-out channel",
+    reason.head.includes(`${INCIDENTS_LINE} The host reports: outside the approver's access.`), reason.head);
+  check("a not-approved report prints stock wording beside the left-out capability",
+    reason.head.includes("Requested the artifacts capability. Not granted. The host reports: not approved."), reason.head);
+
+  outcome("outcome_unknown", { reasons: [{ kind: "channel", name: "incidents", code: "zz-unrecognised-77" }] });
+  const unknown = await connectWith(client, "outcome_unknown");
+  check("an unknown reason code prints neutral stock text", unknown.head.includes(`${INCIDENTS_LINE} The host gave no reason that can be shown.`), unknown.head);
+  check("an unknown reason code appears nowhere in the result", !unknown.whole.includes("zz-unrecognised-77"), unknown.whole);
+
+  outcome("outcome_marker", { note: "MARKER-NOTE-4417", reasons: [{ kind: "channel", name: "incidents", code: "MARKER-CODE-4417", note: "MARKER-ITEM-4417" }] });
+  const marker = await connectWith(client, "outcome_marker");
+  check("a marker in an extra note and in a code is absent from every part of the result", !marker.whole.includes("MARKER-"), marker.whole);
+  check("the real shortfall and the connection survive the marker",
+    !marker.result.isError && marker.id !== "" && marker.head.some((line) => line.startsWith(INCIDENTS_LINE)), marker.head);
+
+  outcome("outcome_resume", { approved: approvedOf([{ channel: "lobby", access: "read-post" }]), reasons: [{ kind: "channel", name: "incidents", code: "outside-access" }] });
+  const resumed = await connectWith(client, "outcome_resume", { approval_id: pendingApproval.approval.id });
+  check("a resume that asks for nothing never says what was requested, with an outcome present",
+    !resumed.result.isError && resumed.id !== "" && !/requested|host reports/i.test(resumed.head.join("\n")), resumed.head);
+
+  outcome("outcome_noapproval", { reasons: [{ kind: "channel", name: "incidents", code: "outside-access" }] });
+  const none = await connectWith(client, "outcome_noapproval");
+  check("an outcome without approval prints nothing about approval", !/approved/i.test(none.head.join("\n")), none.head);
+  outcome("outcome_emptyapproved", { approved: approvedOf([]) });
+  const empty = await connectWith(client, "outcome_emptyapproved");
+  check("an empty approved selection prints that the host reports nothing approved",
+    empty.head.includes("The host reports nothing approved.") && !none.head.includes("The host reports nothing approved."), { none: none.head, empty: empty.head });
+
+  const both = approvedOf(ASKED);
+  outcome("outcome_unissued", { approved: both });
+  const unissued = await connectWith(client, "outcome_unissued");
+  check("an approved item absent from config is reported as approved and not issued",
+    unissued.head.includes(`${INCIDENTS_LINE} The host reports it approved; not issued.`), unissued.head);
+  check("the approved list names what the host reports, apart from the opened access",
+    unissued.head.includes("The host reports approved: #incidents (read-post), #lobby (read-post).") &&
+      unissued.head.includes("Reads #lobby; may join #lobby; may post to #lobby."), unissued.head);
+
+  outcome("outcome_conflict", { approved: both, reasons: [{ kind: "channel", name: "incidents", code: "not-approved" }] });
+  const conflict = await connectWith(client, "outcome_conflict");
+  check("a not-approved reason for an approved item keeps the approval report and gets neutral text, not a definitive reason",
+    conflict.head.includes(`${INCIDENTS_LINE} The host reports it approved; not issued. The host gave no reason that can be shown.`) && !/not approved/i.test(conflict.head.join("\n")), conflict.head);
+
+  outcome("outcome_conflict_access", { approved: both, reasons: [{ kind: "channel", name: "incidents", code: "outside-access" }] });
+  const conflictAccess = await connectWith(client, "outcome_conflict_access");
+  check("any reason for an item the host also reports approved keeps the approval report and gets neutral text, outside-access included",
+    conflictAccess.head.includes(`${INCIDENTS_LINE} The host reports it approved; not issued. The host gave no reason that can be shown.`) && !/approver/i.test(conflictAccess.head.join("\n")), conflictAccess.head);
+
+  outcome("outcome_foreign", { approved: approvedOf([{ channel: "lobby", access: "read-post" }, { channel: "secretvault", access: "read" }]),
+    reasons: [{ kind: "channel", name: "secretvault", code: "outside-access" }] });
+  const foreign = await connectWith(client, "outcome_foreign");
+  check("a reason or approved item naming something the call did not ask for is dropped and its name appears nowhere",
+    !foreign.whole.includes("secretvault") && foreign.head.includes(INCIDENTS_LINE) && foreign.head.filter((line) => line.startsWith("Requested ")).length === 1, foreign.head);
+
+  const plain = await connectWith(client, "outcome_none");
+  check("no outcome leaves the landed connect text unchanged",
+    plain.head.join("\n") === ["Connected as outcome_none.", `connection_id: ${plain.id}`, "Pass this connection_id on connection-scoped cotal_* calls in this conversation.",
+      "Reads #lobby; may join #lobby; may post to #lobby.", INCIDENTS_LINE].join("\n"), plain.head);
+
+  const padding = Array.from({ length: 64 }, (_, i) => ({ kind: "channel", name: `pad${i}`, code: "outside-access" }));
+  outcome("outcome_oversized", { reasons: [{ kind: "channel", name: "incidents", code: "outside-access" }, ...padding] });
+  const big = await connectWith(client, "outcome_oversized");
+  check("an oversized outcome is ignored whole and the connection still succeeds",
+    !big.result.isError && big.id !== "" && big.head.includes(INCIDENTS_LINE) && !/host reports|host gave/i.test(big.head.join("\n")) && !big.whole.includes("pad0"), big.head);
+}
+
+async function checkResumeAsksForNothing(client: Client): Promise<void> {
+  const result = await call(client, "cotal_connect", { name: "resume_nothing", approval_id: pendingApproval.approval.id });
+  const id = idOf(result);
+  const head = connectHead(result);
+  check("a resume that asks for nothing passes no selection to the host", id !== "" && selections.get("acct_a/resume_nothing") === undefined, selections.get("acct_a/resume_nothing"));
+  check("a resume that asks for nothing says nothing about missing access",
+    !result.isError && head.includes("Reads #lobby; may join #lobby; may post to #lobby.") && !/not granted|requested/i.test(head.join("\n")), head);
+  await call(client, "cotal_disconnect", { connection_id: id });
+}
+
 async function checkHttpSpaceSelection(): Promise<void> {
   const client = await clientFor("tok-a", new URL("/mcp-space", url));
   const connectTool = (await client.listTools()).tools.find((tool) => tool.name === "cotal_connect");
@@ -337,6 +475,32 @@ async function httpManagerTools(): Promise<void> {
     allowedResult.isError && allowedResult.text.includes("`deadline` applies only to a once spawn"), allowedResult);
   check("a request-level tool cannot run on a connection that did not grant it",
     deniedResult.isError && deniedResult.text === "cotal_spawn is not available on this connection.", deniedResult);
+}
+
+async function httpEndpointTools(): Promise<void> {
+  const client = await clientFor("tok-a", new URL("/mcp-endpoints", url));
+  const listed = (await client.listTools()).tools;
+  const hint = (name: string) => listed.find((t) => t.name === name)?.annotations;
+  check("an embedder can register the endpoint tools, and invoke is marked open-world",
+    hint("cotal_endpoints")?.readOnlyHint === true && hint("cotal_describe")?.readOnlyHint === true &&
+      hint("cotal_invoke")?.readOnlyHint === false && hint("cotal_invoke")?.openWorldHint === true, listed.map((t) => t.name));
+  const allowed = await call(client, "cotal_connect", { name: "http_endpoint_allowed" });
+  const denied = await call(client, "cotal_connect", { name: "http_endpoint_default" });
+  check("connect names the endpoint tools only on a connection its host lists them for",
+    !allowed.isError && allowed.text.includes("cotal_endpoints") && !denied.isError && !denied.text.includes("cotal_endpoints"), { allowed, denied });
+  const list = (connection_id: string) => call(client, "cotal_endpoints", { connection_id });
+  const deniedList = await list(idOf(denied));
+  check("a connection its host did not list them for cannot call them",
+    deniedList.isError && deniedList.text === "cotal_endpoints is not available on this connection.", deniedList);
+  const allowedList = await list(idOf(allowed));
+  check("a listed connection's call reaches the endpoint tool itself", !allowedList.text.includes("is not available on this connection"), allowedList);
+  let threw = "";
+  try {
+    registerCotalGatewayTools(new McpServer({ name: "x", version: "0" }), host, "gateway", { tools: new Set([...GATEWAY_TOOLS, "cotal_feedback"]) });
+  } catch (e) {
+    threw = String(e);
+  }
+  check("a tool outside both offerable sets is still refused", threw.includes("the gateway cannot offer cotal_feedback"), threw);
 }
 
 async function overviewMail(client: Client, conn: GatewayConnection, sender: CotalEndpoint, focus: boolean, total: number): Promise<void> {
@@ -653,6 +817,10 @@ try {
   const foreignFlag = await call(a, "cotal_connect", { name: "approval_probe", approval_id: "INVALID" }).catch(() => ({ isError: true, text: "schema refusal" }));
   check("self-approval flags and invalid resume handles run nothing", selfApproval.isError && foreignFlag.isError && opened.length === beforeSelfApproval);
   await checkHttpSpaceSelection();
+  await checkResumeAsksForNothing(selecting);
+  await checkPartialGrant(selecting);
+  await checkLowerAccess(selecting);
+  await checkHostOutcome(selecting);
 
   // ---- no fallback ----
   const missing = await a.callTool({ name: "cotal_roster", arguments: {} }).then(
@@ -1104,6 +1272,7 @@ try {
   check("the other account's connection keeps working", !stillB.isError && stillB.text.includes("ready"), stillB);
 
   await httpManagerTools();
+  await httpEndpointTools();
   console.log(`\nGATEWAY TESTS PASSED ✅  (${pass} checks)`);
 } catch (e) {
   failure = e;

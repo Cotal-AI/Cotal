@@ -28,6 +28,7 @@ import { cotalToolSpecs, orientationCard, parseToolArgs, PATTERN_SEND_HELP, type
 import { connectionNotReadyWarning, stalledInboxNotice } from "./tool-specs-inbox.js";
 import { hostedOverview, OVERVIEW, type OverviewPresence } from "./tool-overview.js";
 import { briefing } from "./briefing.js";
+import { annotate, leftOut, renderLeftOut, type LeftOut } from "./connect-shortfall.js";
 import type { MeshAgent, NativeTurnParticipationLease } from "./agent.js";
 import type { AgentConfig } from "./config.js";
 import { renderInboxPreview, type RenderedInboxPreview } from "./framing.js";
@@ -67,6 +68,16 @@ export interface GatewayConnection {
   /** The tools this connection may call. Defaults to {@link GATEWAY_TOOLS}.
    *  Only tools the embedder registers count (see {@link GatewayOptions.tools}). */
   readonly tools?: ReadonlySet<string>;
+  /** What the host reports about the request it opened this connection for. Display only: the
+   *  connect result shows it beside what the call asked for and what the configuration holds, and it
+   *  cannot add, hide or change either. `approved` is the selection the host reports approved, with
+   *  an empty selection meaning nothing approved. Each reason names a requested item by kind and name,
+   *  and its `code` is one of `outside-access` or `not-approved`; stock words it and never prints the
+   *  code or any text a host supplies. */
+  readonly outcome?: {
+    readonly approved?: ConversationSelection;
+    readonly reasons?: readonly { readonly kind: LeftOut["kind"]; readonly name: string; readonly code: string }[];
+  };
 }
 
 /** What the embedding service supplies. Every method receives the authenticated account, never a
@@ -146,9 +157,18 @@ export const NATIVE_GATEWAY_TOOLS: ReadonlySet<string> = new Set([
   "cotal_reconnect",
 ]);
 
+/** The service endpoint tools an embedder may also register: list, describe and invoke the endpoints
+ *  a connection's own identity may call. Registering or listing them grants nothing: the endpoint
+ *  decides each call from its caller grant for that identity, as it does for any agent. They are not
+ *  in {@link NATIVE_GATEWAY_TOOLS}, so a host that registers that set offers no endpoint tool unless it
+ *  adds these too. */
+export const GATEWAY_ENDPOINT_TOOLS: ReadonlySet<string> = new Set(["cotal_endpoints", "cotal_describe", "cotal_invoke"]);
+
 const READ_ONLY = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
 const ADDITIVE = { readOnlyHint: false, destructiveHint: false, openWorldHint: false };
 const UPDATING = { readOnlyHint: false, destructiveHint: true, openWorldHint: false };
+/** An invoke runs another service's command, which can change things outside the mesh. */
+const EXTERNAL = { readOnlyHint: false, destructiveHint: true, openWorldHint: true };
 
 // Inbox and wait consume messages, and anycast can cancel a request. Status can change attention,
 // and disconnect, leave and channel mode can remove a connection or subscription. None of those are
@@ -179,6 +199,9 @@ const GATEWAY_ANNOTATIONS: Readonly<Record<string, ToolAnnotations>> = {
   cotal_turn_participate: UPDATING,
   cotal_yield: UPDATING,
   cotal_reconnect: ADDITIVE,
+  cotal_endpoints: READ_ONLY,
+  cotal_describe: READ_ONLY,
+  cotal_invoke: EXTERNAL,
 };
 
 function gatewayAnnotations(name: string): ToolAnnotations {
@@ -237,7 +260,7 @@ export interface GatewayOptions {
   /** A native embedder binds the connect call to a host-observed conversation. The value is only
    * a routing key, never authentication; the host must validate its own binding before issue. */
   connectContext?: boolean;
-  /** The tools to register, within {@link NATIVE_GATEWAY_TOOLS}. Defaults to {@link GATEWAY_TOOLS}.
+  /** The tools to register, within {@link NATIVE_GATEWAY_TOOLS} and {@link GATEWAY_ENDPOINT_TOOLS}. Defaults to {@link GATEWAY_TOOLS}.
    *  Registering a tool offers it to no connection by itself: see {@link GatewayConnection.tools}. */
   tools?: ReadonlySet<string>;
   /** `cotal_connect` takes the channels, role and capabilities a connection requests
@@ -358,7 +381,7 @@ export function appIdentityDiagnostic(stderr: string, upgrade?: string): string 
   if (/Unknown option ['"]--(?:require-approval|name|space|session|events|selection)['"]|unknown command:\s*app-identity\b/i.test(plain))
     return upgrade ?? "The installed Cotal CLI is too old for this connection. Update Cotal with `cotal update --self`, then try again. No connection was started.";
   return plain.trim().split(/\r?\n/).at(-1)
-    ?.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, "").trim().replace(/^✗\s+/, "").slice(0, 500) || undefined;
+    ?.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, "").trim().replace(/^\u2717\s+/, "").slice(0, 500) || undefined;
 }
 
 /** Focus @mentions per agent since a gateway read last cleared them. In `focus` an @mention is
@@ -533,7 +556,8 @@ export function registerCotalGatewayTools(
     throw new Error(`approvalHoldSeconds must be a whole number of seconds, 0 or more; got ${approvalHoldSeconds}`);
   }
   const offered = options.tools ?? GATEWAY_TOOLS;
-  for (const name of offered) if (!NATIVE_GATEWAY_TOOLS.has(name)) throw new Error(`the gateway cannot offer ${name}`);
+  for (const name of offered)
+    if (!NATIVE_GATEWAY_TOOLS.has(name) && !GATEWAY_ENDPOINT_TOOLS.has(name)) throw new Error(`the gateway cannot offer ${name}`);
   // What one connection may call: what is registered and what its host granted it.
   const toolsOf = (c: GatewayConnection) => new Set([...offered].filter((name) => (c.tools ?? GATEWAY_TOOLS).has(name)));
   const wake = options.wake;
@@ -679,8 +703,9 @@ export function registerCotalGatewayTools(
               // is where it is handed its bearings: the orientation card, then the shared briefing.
               const tools = toolsOf(c);
               const card = await orientationCard(c.agent, c.config, source, undefined, tools);
+              const missing = leftOut(selection, c.config);
               return toContent({
-                text: `Connected as ${c.config.name}${renamed}.\nconnection_id: ${c.id}\nPass this connection_id on connection-scoped cotal_* calls in this conversation.\n${accessLine(c.config)}${listening}\n\n${card}\n\n${briefing(c.config, "gateway", tools)}`,
+                text: `Connected as ${c.config.name}${renamed}.\nconnection_id: ${c.id}\nPass this connection_id on connection-scoped cotal_* calls in this conversation.\n${accessLine(c.config)}${renderLeftOut(missing, annotate(missing, selection, c.outcome))}${listening}\n\n${card}\n\n${briefing(c.config, "gateway", tools)}`,
               });
             } catch (e) {
               if (!(e instanceof ApprovalRequired)) throw e;

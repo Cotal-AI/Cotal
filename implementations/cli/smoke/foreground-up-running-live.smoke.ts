@@ -2,8 +2,9 @@
  * starts nothing in this terminal, so it cannot keep the stack's lifetime here. It used to print
  * `✓ already running` and exit 0, and a service unit that relies on `--foreground` then treated
  * that exit as the stack ending. When another project requests the same address, the refusal
- * names its local registration. Uses a private home/root and an allocated loopback port,
- * starts no agents, and retains the sandbox and logs.
+ * names its local registration. Refusals over a running stack keep exit 1, and their telemetry,
+ * sent only to a local sink, carries a typed refusal. Uses a private home/root and an allocated
+ * loopback port, starts no agents, and retains the sandbox and logs.
  * Run: pnpm smoke:foreground-up-running:live */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -201,6 +202,57 @@ if (process.platform !== "win32") {
       }
     }
   } finally { await new Promise<void>(resolve => intake.server.close(() => resolve())); }
+}
+
+// A refusal over a running stack still exits 1 and prints what it did, and its telemetry event
+// carries a typed refusal with a fixed message instead of an error with no code.
+if (process.platform !== "win32") {
+  const intake = await openTelemetryIntake();
+  const project = mkdtempSync(join(base, "refresh-refusal-root-")), other = mkdtempSync(join(base, "refresh-refusal-other-"));
+  mkdirSync(join(other, ".cotal"), { recursive: true, mode: 0o700 });
+  const scope = recordSmokeSandbox({ root: project, cotalHome: env.COTAL_HOME, xdgConfigHome: env.XDG_CONFIG_HOME });
+  const selected = "refresh-refusals", listener = await freePort(), broker = `nats://127.0.0.1:${listener}`;
+  const telemetryEnv = { ...env, DO_NOT_TRACK: "0", COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url };
+  try {
+    logs.refusalStart = await foregroundCliProbe(cliEntry, tsx, project, env, ["up", "--detach", "--open", "--no-manager", "--server", broker, "--space", selected]);
+    assert.equal(logs.refusalStart.code, 0, logs.refusalStart.err); passed++;
+    const cells = [
+      { name: "rotate-sys", cwd: project, args: ["up", "--detach", "--rotate-sys"], printed: /can't rotate its system account/,
+        code: "LIFECYCLE_BLOCKED", message: "a running broker cannot rotate its system account" },
+      { name: "max-file-store", cwd: project, args: ["up", "--detach", "--max-file-store", "1073741824"], printed: /can't change --max-file-store/,
+        code: "LIFECYCLE_BLOCKED", message: "a running broker cannot change its file store limit" },
+      { name: "max-payload", cwd: project, args: ["up", "--detach", "--max-payload", "2097152"], printed: /can't change --max-payload/,
+        code: "LIFECYCLE_BLOCKED", message: "a running broker cannot change its maximum payload" },
+      { name: "occupied", cwd: other, args: ["up", "--foreground", "--server", broker], printed: /already in use \(address registered to mesh/,
+        code: "CONFLICT", message: "the requested broker address is already in use" },
+    ] as const;
+    for (const cell of cells) {
+      const offset = intake.received.length;
+      const run = logs[`refusal-${cell.name}`] = await foregroundCliProbe(cliEntry, tsx, cell.cwd, telemetryEnv, [...cell.args]);
+      assert.equal(run.code, 1, `the ${cell.name} refusal keeps exit 1: ${run.err}`);
+      assert.match(run.err, cell.printed, `the ${cell.name} refusal prints its reason`);
+      await intake.waitForCommand(offset);
+      const events = intake.received.slice(offset).filter(event => event.event === "command");
+      assert.equal(events.length, 1, `the ${cell.name} refusal sends one command event`);
+      const [event] = events;
+      assert(event?.command === "up" && event.outcome === "refused" && event.exitCode === 1 && event.errorCode === cell.code &&
+        event.errorMessage === cell.message && event.errorStack === null, `the ${cell.name} refusal records ${cell.code}: ${JSON.stringify(event)}`);
+      assert(![selected, project, other, broker, String(listener)].some(value => JSON.stringify(event).includes(value)), "the space, roots and address stay local");
+      assert.equal(await portOpen(listener), true, `the ${cell.name} refusal leaves the running broker alone`);
+      console.log(`PASS up refusal telemetry: ${cell.name}`); passed++;
+    }
+  } finally {
+    try {
+      if (await portOpen(listener)) {
+        assertSmokeSandboxDown(scope, ["down", "--yes"], { cwd: project, env });
+        const stopped = await foregroundCliProbe(cliEntry, tsx, project, env, ["down", "--yes"]);
+        assert.equal(stopped.code, 0, "fixture cleanup stopped the refusal stack");
+      }
+    } finally {
+      await new Promise<void>(resolve => intake.server.close(() => resolve()));
+      for (const [name, log] of Object.entries(logs)) if (name.startsWith("refusal")) writeFileSync(join(base, `${name}.json`), JSON.stringify(log), { mode: 0o600 });
+    }
+  }
 }
 console.log(`foreground-up-running: ${passed} passed, 0 failed`);
 emitSentinel({ cells: passed, passed, failed: 0 });

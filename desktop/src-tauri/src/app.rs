@@ -34,8 +34,23 @@ mod bridge_job {
     use std::sync::OnceLock;
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK};
-    use windows::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
+    use windows::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject, TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK};
+    use windows::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
+
+    pub(super) struct Process(HANDLE);
+    unsafe impl Send for Process {}
+    impl Drop for Process {
+        fn drop(&mut self) { unsafe { let _ = CloseHandle(self.0); } }
+    }
+    impl Process {
+        pub(super) fn open(pid: u32) -> Option<Self> {
+            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok().map(Self) }
+        }
+        pub(super) fn exited(&self) -> bool {
+            let mut code = 0;
+            unsafe { GetExitCodeProcess(self.0, &mut code).is_ok() && code != 259 /* STILL_ACTIVE */ }
+        }
+    }
 
     pub(super) struct Job(HANDLE);
     impl Drop for Job {
@@ -43,6 +58,18 @@ mod bridge_job {
     }
     unsafe impl Send for Job {}
     unsafe impl Sync for Job {}
+
+    impl crate::app_activity::ReadJob for Job {
+        fn terminate(&self) -> bool { unsafe { TerminateJobObject(self.0, 1).is_ok() } }
+        fn empty(&self) -> bool {
+            let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+            unsafe {
+                QueryInformationJobObject(Some(self.0), JobObjectBasicAccountingInformation,
+                    (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                    std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32, None).is_ok() && info.ActiveProcesses == 0
+            }
+        }
+    }
 
     fn new_job(allow_breakaway: bool) -> Option<Job> {
         unsafe {
@@ -102,8 +129,13 @@ async fn daemon_request(
     request: DesktopRequest,
     on_event: Channel<Value>,
 ) -> Result<Value, String> {
-    let _activity = request_activity(&app.state::<crate::app_activity::Activity>(), &request)?;
-    run_request(&app, &slots, request, Some(on_event)).await
+    let activity = request_activity(&app.state::<crate::app_activity::Activity>(), &request);
+    #[cfg(windows)]
+    if crate::app_activity::cancellable_read(&request) && activity.as_ref().is_err_and(|error| error == crate::app_activity::REPLACING) {
+        return Ok(cancelled_read());
+    }
+    let activity = activity?;
+    run_request_with(&app, &slots, request, Some(on_event), false, activity).await
 }
 
 /// What a request is refused with when every slot is taken. Nothing was sent to the service.
@@ -112,15 +144,15 @@ pub(crate) const SLOTS_BUSY: &str = "Too many app requests are running. Wait for
 const SLOT_WAIT: Duration = Duration::from_secs(10);
 
 pub(crate) async fn run_request(app: &AppHandle, slots: &RequestSlots, request: DesktopRequest, on_event: Option<Channel<Value>>) -> Result<Value, String> {
-    run_request_with(app, slots, request, on_event, false).await
+    run_request_with(app, slots, request, on_event, false, None).await
 }
 
 /// Like `run_request`, but waits for a slot instead of being refused for lack of one.
 pub(crate) async fn run_request_waiting(app: &AppHandle, slots: &RequestSlots, request: DesktopRequest) -> Result<Value, String> {
-    run_request_with(app, slots, request, None, true).await
+    run_request_with(app, slots, request, None, true, None).await
 }
 
-async fn run_request_with(app: &AppHandle, slots: &RequestSlots, request: DesktopRequest, on_event: Option<Channel<Value>>, wait: bool) -> Result<Value, String> {
+async fn run_request_with(app: &AppHandle, slots: &RequestSlots, request: DesktopRequest, on_event: Option<Channel<Value>>, wait: bool, _activity: Option<crate::app_activity::Request>) -> Result<Value, String> {
     let is_watch = request.is_watch();
     let _permit = if is_watch || request.is_ownership_observation() {
         None
@@ -164,13 +196,30 @@ async fn run_request_with(app: &AppHandle, slots: &RequestSlots, request: Deskto
     let env = std::env::vars().filter(|(key, value)| {
         daemon_env_key(key) && (!key.eq_ignore_ascii_case("CODEX_HOME") || std::path::Path::new(value.trim()).is_absolute())
     });
+    #[cfg(all(windows, feature = "updater-e2e"))]
+    let hold_listing = if matches!(request, DesktopRequest::AgentApps { refresh: None | Some(false) }) {
+        app.path().app_config_dir().ok().filter(|dir| {
+            std::fs::rename(dir.join("desktop-hold-listing"), dir.join("desktop-listing-armed")).is_ok()
+        })
+    } else { None };
+    #[cfg(all(windows, feature = "updater-e2e"))]
+    let hold_service = if matches!(request, DesktopRequest::Service {}) {
+        app.path().app_config_dir().ok().filter(|dir| {
+            std::fs::rename(dir.join("desktop-hold-service"), dir.join("desktop-service-armed")).is_ok()
+        })
+    } else { None };
     let command = app
         .shell()
         .sidecar(NODE_SIDECAR)
         .map_err(|_| "The packaged Node runtime is unavailable.")?
         .env_clear()
         .envs(env)
-        .env("DO_NOT_TRACK", "1")
+        .env("DO_NOT_TRACK", "1");
+    #[cfg(all(windows, feature = "updater-e2e"))]
+    let command = if hold_listing.is_some() {
+        command.args(["--import", "data:text/javascript,setTimeout(()%3D%3E%7B%7D%2C150000)"])
+    } else { command };
+    let command = command
         .args([entry.to_string_lossy().as_ref(), "daemon", "desktop"])
         .kill_on_drop(true)
         .set_process_group(false);
@@ -178,6 +227,45 @@ async fn run_request_with(app: &AppHandle, slots: &RequestSlots, request: Deskto
         .spawn()
         .map_err(|_| "The packaged daemon client could not start.")?;
     let watch_pid = child.pid();
+    #[cfg(windows)]
+    let mut activity = _activity;
+    #[cfg(windows)]
+    let (read, cancelled) = {
+        let listing = matches!(request, DesktopRequest::AgentApps { refresh: None | Some(false) });
+        if activity.is_some() && crate::app_activity::cancellable_read(&request) {
+            let tracker = app.state::<crate::app_activity::Activity>();
+            let process = bridge_job::Process::open(watch_pid);
+            let Some(job) = bridge_job::installer(watch_pid) else {
+                let _ = child.kill();
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                let confirmed = loop {
+                    if process.as_ref().is_some_and(bridge_job::Process::exited) { break true; }
+                    if tokio::time::Instant::now() >= deadline { break false; }
+                    if matches!(tokio::time::timeout(Duration::from_millis(25), events.recv()).await, Ok(Some(CommandEvent::Terminated(_)))) { break true; }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                };
+                if !confirmed {
+                    tracker.track_unconfirmed_read_exit(move || process.as_ref().is_some_and(bridge_job::Process::exited));
+                }
+                return Err("The daemon client could not be tied to the app's lifetime.".into());
+            };
+            let (send, receive) = tokio::sync::oneshot::channel();
+            let read = match tracker.promote_read(Box::new(job), Box::new(move || { let _ = send.send(()); }), listing) {
+                Ok(read) => read,
+                Err(job) => {
+                    let _ = job.terminate();
+                    if tokio::time::timeout(Duration::from_secs(5), async {
+                        while !job.empty() { tokio::time::sleep(Duration::from_millis(25)).await; }
+                    }).await.is_err() {
+                        tracker.track_unconfirmed_read_exit(move || job.empty());
+                    }
+                    return Ok(cancelled_read());
+                }
+            };
+            drop(activity.take());
+            (Some(read), Some(receive))
+        } else { (None, None) }
+    };
     #[cfg(windows)]
     let _installer_job = {
         let replacing = matches!(&request, DesktopRequest::AgentAppInstall { replace: Some(true), .. });
@@ -192,22 +280,21 @@ async fn run_request_with(app: &AppHandle, slots: &RequestSlots, request: Deskto
             };
             Some(job)
         } else {
-            if !request.is_ownership_observation() { bridge_job::adopt(watch_pid); }
+            if read.is_none() { bridge_job::adopt(watch_pid); }
             None
         }
     };
-    #[cfg(windows)]
-    let _ownership_job = if request.is_ownership_observation() {
-        let Some(job) = bridge_job::installer(watch_pid) else {
-            let _ = child.kill();
-            return Err("The daemon client could not be tied to the app's lifetime.".into());
-        };
-        Some(job)
-    } else { None };
     let mut input =
         serde_json::to_vec(&request).map_err(|_| "The request could not be encoded.")?;
     input.push(b'\n');
-    if child.write(&input).is_err() {
+    #[cfg(windows)]
+    let wrote = if let Some(read) = &read {
+        let Some(result) = read.while_live(|| child.write(&input)) else { return Ok(cancelled_read()); };
+        result
+    } else { child.write(&input) };
+    #[cfg(not(windows))]
+    let wrote = child.write(&input);
+    if wrote.is_err() {
         let _ = child.kill();
         return Err("The daemon client input closed.".into());
     }
@@ -239,13 +326,39 @@ async fn run_request_with(app: &AppHandle, slots: &RequestSlots, request: Deskto
                         Some("status") if is_watch => {
                             if agent_terminal.is_none() { agent_terminal = Some(terminal_available().await); }
                             frame["result"]["agentTerminal"] = Value::Bool(agent_terminal.unwrap_or(false));
-                            write_tray(app, &frame)?;
-                            if let Err(message) = native_presence::observe(app, "status", &frame) {
-                                app.emit("desktop-presence-error", message).map_err(|e| e.to_string())?;
-                            }
-                            on_event.as_ref().ok_or("Unexpected status stream without an event channel.")?.send(frame).map_err(|_| "The application closed its status view.")?;
+                            let publish = || -> Result<(), String> {
+                                write_tray(app, &frame)?;
+                                if let Err(message) = native_presence::observe(app, "status", &frame) {
+                                    app.emit("desktop-presence-error", message).map_err(|e| e.to_string())?;
+                                }
+                                on_event.as_ref().ok_or("Unexpected status stream without an event channel.")?.send(frame).map_err(|_| "The application closed its status view.".to_string())
+                            };
+                            #[cfg(windows)]
+                            if let Some(read) = &read {
+                                let Some(result) = read.while_live(publish) else { return Ok(cancelled_read()); };
+                                result?;
+                            } else { publish()?; }
+                            #[cfg(not(windows))]
+                            publish()?;
                         }
-                        Some("result") if result.is_none() => result = Some(frame),
+                        Some("result") if result.is_none() => {
+                            #[cfg(all(windows, feature = "updater-e2e"))]
+                            if let Some(dir) = &hold_service {
+                                let _ = std::fs::write(dir.join("desktop-service-held"), []);
+                                tokio::time::sleep(Duration::from_secs(12)).await;
+                                let _ = std::fs::write(dir.join("desktop-service-released"), []);
+                            }
+                            #[cfg(all(windows, feature = "updater-e2e"))]
+                            if let Some(dir) = &hold_listing {
+                                let route = match frame["result"]["management"].as_str() {
+                                    Some(route @ ("service" | "local" | "other-copy" | "checking" | "foreground" | "unrecorded-service" | "no-user-services" | "version-conflict" | "older-service")) => route,
+                                    _ => "no-inventory-result",
+                                };
+                                let _ = std::fs::write(dir.join("desktop-listing-held"), route);
+                                std::future::pending::<()>().await;
+                            }
+                            result = Some(frame);
+                        }
                         _ => return Err("The daemon client returned an unexpected frame.".into()),
                     }
                 }
@@ -284,13 +397,28 @@ async fn run_request_with(app: &AppHandle, slots: &RequestSlots, request: Deskto
         }
         Err("The daemon client closed without an exit receipt.".into())
     };
-    let frame = if is_watch {
-        read_events.await
-    } else {
-        tokio::time::timeout(Duration::from_secs(seconds), read_events)
-            .await
-            .map_err(|_| "The daemon client timed out. The operation outcome is unknown; check status before retrying.".to_string())?
+    let receive = async {
+        if is_watch {
+            read_events.await
+        } else {
+            tokio::time::timeout(Duration::from_secs(seconds), read_events)
+                .await
+                .map_err(|_| "The daemon client timed out. The operation outcome is unknown; check status before retrying.".to_string())?
+        }
     };
+    #[cfg(windows)]
+    let frame = if let Some(cancelled) = cancelled {
+        // Poll cancellation and bridge events together without detaching either future.
+        let mut receive = std::pin::pin!(receive);
+        let mut cancelled = std::pin::pin!(cancelled);
+        std::future::poll_fn(|cx| {
+            use std::{future::Future, task::Poll};
+            if cancelled.as_mut().poll(cx).is_ready() { return Poll::Ready(Ok(cancelled_read())); }
+            receive.as_mut().poll(cx)
+        }).await
+    } else { receive.await };
+    #[cfg(not(windows))]
+    let frame = receive.await;
     if let Some(c) = child.take() {
         let _ = c.kill();
     } else if is_watch {
@@ -302,6 +430,8 @@ async fn run_request_with(app: &AppHandle, slots: &RequestSlots, request: Deskto
             }
         }
     }
+    #[cfg(windows)]
+    if read.as_ref().is_some_and(|read| read.while_live(|| ()).is_none()) { return Ok(cancelled_read()); }
     let mut frame = frame?;
     if frame.get("ok").and_then(Value::as_bool) == Some(true) {
         if operation == "agent-terminal" { return launch_agent_terminal(&mut frame).await; }
@@ -320,6 +450,9 @@ async fn run_request_with(app: &AppHandle, slots: &RequestSlots, request: Deskto
     }
     Ok(frame)
 }
+
+#[cfg(windows)]
+fn cancelled_read() -> Value { serde_json::json!({"v":1,"event":"result","ok":false,"error":{"code":"APP_READ_CANCELLED"}}) }
 
 async fn terminal_available() -> bool {
     tauri::async_runtime::spawn_blocking(crate::terminal::available).await.unwrap_or(false)

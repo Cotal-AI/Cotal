@@ -8,10 +8,14 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
-import { skipSuite } from "@cotal-ai/smoke-kit";
+import { skipSuite, smokeTelemetryOff } from "@cotal-ai/smoke-kit";
 import { releaseWatcherActivation, waitForLegacySeats } from "../daemon/update-watcher-admission.js";
 
 const args = process.argv.slice(2);
+const overlap = args.find(arg => arg.startsWith("--update-service-overlap-"));
+const stagedOwnerCase = args.find(arg => arg.startsWith("--staged-owner="))?.slice("--staged-owner=".length);
+const stagedOwner = args.includes("--staged-owner-repros") || stagedOwnerCase !== undefined;
+if (overlap) console.log(`${overlap}: two synthetic versions from this workspace; no released binaries`);
 const connectorsOnly = args.includes("--retained-app-connectors-only");
 if (process.platform !== "linux" && !(process.platform === "darwin" && connectorsOnly)) skipSuite("daemon-generation-live: Linux only outside the retained app connector cell");
 const repo = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -20,6 +24,8 @@ const repo = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const root = realpathSync(mkdtempSync(join(tmpdir(), "daemon-generation-ci-")));
 const fixture = join(root, "packages");
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_")));
+if (overlap || stagedOwner) Object.assign(env, smokeTelemetryOff);
+if (stagedOwner) Object.assign(env, { npm_config_offline: "true", npm_config_registry: "http://127.0.0.1:1" });
 async function run(args: string[], childEnv = env, cpuQuota?: string): Promise<void> {
   const child = cpuQuota
     ? spawn("systemd-run", ["--user", "--scope", "--quiet", "-p", `CPUQuota=${cpuQuota}`, process.execPath, ...args], { cwd: repo, env: childEnv, stdio: "inherit" })
@@ -266,6 +272,18 @@ if (args.length === 0 || args.includes("--retain-hosted-repro") || args.includes
 }
 await run([join(repo, "bin/smoke/build-daemon-upgrade-fixture.mjs"), fixture, "--workspace-source"],
   args.includes("--retained-incompatible-worker") ? { ...env, COTAL_SMOKE_INCOMPATIBLE_WORKER: "1" } : env);
+if (stagedOwner) {
+  const command = [join(repo, "node_modules/tsx/dist/cli.mjs"), join(repo, "bin/smoke/daemon-update-path.smoke.ts")];
+  const failures: unknown[] = [];
+  try {
+    for (const owner of stagedOwnerCase ? [stagedOwnerCase] : ["app", "cli", "unrecorded", "app-status-unavailable", "app-current-service"]) {
+      try { await run([...command, `--staged-owner=${owner}`], { ...env, COTAL_DAEMON_UPGRADE_FIXTURE: fixture }); }
+      catch (error) { failures.push(new Error(`${owner}: ${String(error)}`)); }
+    }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+  if (failures.length) throw new AggregateError(failures, "staged update owner acceptance failed");
+  process.exit(0);
+}
 if (args.includes("--cold-reconcile") || args.includes("--cold-reconcile-quota")) {
   const home = join(root, "cold-home");
   await run(["--input-type=module", "-e", `

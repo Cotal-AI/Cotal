@@ -21,6 +21,7 @@ const compact = (text: string): string => text.replace(/\s+/g, "");
 const occurrences = (text: string, needle: string): number => text.split(needle).length - 1;
 const BUNDLED_MESH_AGENT_ARTIFACTS = [
   "extensions/connector-claude-code/dist/mcp.cjs",
+  "extensions/connector-claude-code/dist/structured-host.cjs",
   "extensions/connector-codex/dist/host.js",
   "extensions/connector-codex/dist/personal.js",
   "extensions/connector-hermes/dist/launch.js",
@@ -126,17 +127,6 @@ const sites: Site[] = [
     distNeedle: 'attempt.on("warning",(e)=>{if(opened)report("warning",e);elseheld.push(["warning",e]);});',
     proof: "structural",
     limit: "the shipped registration is proven; individual send/endpoints/personas commands are not spawned",
-  },
-  {
-    cell: "transient stream probe deliberately ignores recoverable side-channel warnings",
-    consumer: "CLI transient stream probe",
-    disposition: "ignore",
-    source: "implementations/cli/src/lib/transient.ts",
-    dist: "implementations/cli/dist/lib/transient.js",
-    sourceNeedle: 'probe.on("warning", () => {});',
-    distNeedle: 'probe.on("warning",()=>{});',
-    proof: "structural",
-    limit: "the explicit ignore is proven; the awaited stream-info result owns the probe verdict",
   },
   {
     cell: "broker store probe deliberately ignores recoverable side-channel warnings",

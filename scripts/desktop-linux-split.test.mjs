@@ -1,0 +1,465 @@
+// The Linux desktop leg is several jobs, and the release job decides from the jobs list when Linux is finished.
+// These checks run the release job's own attach loop against a stand-in gh, and read the workflow graph.
+// They need bash, jq and node, and run on POSIX only.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import test from 'node:test';
+import { parse } from 'yaml';
+
+const workflow = parse(readFileSync(new URL('../.github/workflows/desktop.yml', import.meta.url), 'utf8'));
+const posix = process.platform !== 'win32';
+
+const PROOFS = ['linux-daemon', 'linux-systemd-installed', 'linux-systemd-hosted', 'linux-desktop-unit', 'linux-rpm-files', 'linux-rpm-command', 'linux-deb'];
+const LINUX = ['linux-package', ...PROOFS, 'linux-stage'];
+const MAC_PROOFS = ['mac-proofs (macos-15)', 'mac-proofs (macos-15-intel)'];
+const MAC_STAGES = ['mac-stage (ARM64)', 'mac-stage (X64)'];
+const MAC = ['mac-proofs', 'mac-stage'];
+const attachStep = workflow.jobs.release.steps.find(step => step.name === "Attach each platform's installers as soon as they are staged");
+const ARTIFACTS = ['desktop-release-Linux-X64', 'desktop-release-Windows-X64', 'desktop-release-macOS-X64', 'desktop-release-macOS-ARM64'];
+
+const stepsOf = name => workflow.jobs[name]?.steps ?? [];
+const textOf = name => stepsOf(name).map(step => `${step.name ?? ''}\n${step.run ?? ''}\n${step.uses ?? ''}`).join('\n');
+
+// ---------------------------------------------------------------------------------------------------------
+// The attach loop. A scenario is a list of states; the loop moves to the next state each time it sleeps.
+// A state lists the jobs the run shows and the artifacts that exist. The stand-in applies the loop's own jq
+// filters to that JSON, so the filters under test are the real ones.
+const ghStandIn = `#!/usr/bin/env node
+const fs = require('node:fs');
+const { spawnSync } = require('node:child_process');
+const root = process.env.STUB_ROOT;
+const args = process.argv.slice(2);
+const scenario = JSON.parse(fs.readFileSync(root + '/scenario.json', 'utf8'));
+const tick = fs.existsSync(root + '/sleeps') ? fs.readFileSync(root + '/sleeps', 'utf8').split('\\n').filter(Boolean).length : 0;
+const state = scenario[Math.min(tick, scenario.length - 1)];
+const filter = () => args[args.indexOf('-q') + 1];
+const jq = json => { const r = spawnSync('jq', ['-r', filter()], { input: JSON.stringify(json), encoding: 'utf8' }); process.stdout.write(r.stdout); process.stderr.write(r.stderr); process.exit(r.status); };
+if (args[0] === 'release' && (args[1] === 'view' || args[1] === 'create')) process.exit(0);
+if (args[0] === 'release' && args[1] === 'upload') {
+  fs.appendFileSync(root + '/uploads', args.slice(4).map(file => require('node:path').basename(file)).join('\\n') + '\\n');
+  process.exit(0);
+}
+if (args[0] === 'api' && /\\/attempts\\/\\d+\\/jobs$/.test(args[1])) jq({ jobs: state.jobs.map(([name, status, conclusion]) => ({ name, status, conclusion: conclusion ?? null })) });
+else if (args[0] === 'api' && args[1].includes('/artifacts?name=')) {
+  const name = decodeURIComponent(args[1].split('name=')[1]);
+  jq({ artifacts: state.artifacts.includes(name) ? [{ id: 100 + ${JSON.stringify(ARTIFACTS)}.indexOf(name), expired: false, created_at: '2026-01-01T00:00:00Z' }] : [] });
+} else { process.stderr.write('unexpected gh call: ' + args.join(' ') + '\\n'); process.exit(2); }
+`;
+
+function runLoop(scenario) {
+  const root = mkdtempSync(join(tmpdir(), 'desktop-loop-'));
+  try {
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    const put = (name, text) => { writeFileSync(join(bin, name), text); chmodSync(join(bin, name), 0o755); };
+    put('gh', ghStandIn);
+    put('sleep', '#!/usr/bin/env bash\necho "$*" >> "$STUB_ROOT/sleeps"\nif [ "$(wc -l < "$STUB_ROOT/sleeps")" -gt 200 ]; then echo "the loop never ended" >&2; exit 99; fi\n');
+    put('curl', '#!/usr/bin/env bash\nwhile [ "$#" -gt 0 ]; do if [ "$1" = -o ]; then printf zip > "$2"; exit 0; fi; shift; done\nexit 2\n');
+    put('unzip', '#!/usr/bin/env bash\nzip=$2; dir=$4; name=$(basename "$zip" .zip); mkdir -p "$dir"; printf pkg > "$dir/$name.pkg"\n');
+    writeFileSync(join(root, 'scenario.json'), JSON.stringify(scenario));
+    const result = spawnSync('bash', ['--noprofile', '--norc', '-c', attachStep.run], {
+      cwd: root, encoding: 'utf8', timeout: 60_000,
+      env: { PATH: `${bin}:${dirname(process.execPath)}:/usr/bin:/bin`, HOME: root, STUB_ROOT: root, GH_TOKEN: 'token-for-the-stand-in', GH_REPO: 'owner/repo', TAG: 'v1.2.3', RUN_ID: '7', RUN_ATTEMPT: '1' },
+    });
+    const lines = file => existsSync(join(root, file)) ? readFileSync(join(root, file), 'utf8').split('\n').filter(Boolean) : [];
+    return { status: result.status, out: result.stdout + result.stderr, sleeps: lines('sleeps').length, uploads: lines('uploads') };
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}
+
+const done = 'completed';
+const macJobs = (overrides = {}, withStage = true) => [...MAC_PROOFS, ...(withStage ? MAC_STAGES : [])].map(name => overrides[name] ?? [name, done, 'success']);
+const nativeDone = [['native-build (macos-15, app,dmg)', done, 'success'], ['native-build (macos-15-intel, app,dmg)', done, 'success'], ['native-build (windows-2022, nsis,msi)', done, 'success'], ...macJobs()];
+const nativeRunning = [['native-build (macos-15, app,dmg)', done, 'success'], ['native-build (macos-15-intel, app,dmg)', done, 'success'], ['native-build (windows-2022, nsis,msi)', 'in_progress'], ...macJobs()];
+const linuxJobs = (overrides = {}, withStage = true) => LINUX.filter(name => withStage || name !== 'linux-stage')
+  .map(name => overrides[name] ?? [name, done, 'success']);
+const others = ['desktop-release-Windows-X64', 'desktop-release-macOS-X64', 'desktop-release-macOS-ARM64'];
+const withoutMac = ['desktop-release-Linux-X64', 'desktop-release-Windows-X64'];
+const macSentence = /::error::Builds ended without installers for: desktop-release-macOS-X64 desktop-release-macOS-ARM64/;
+const fullSentence = /::error::Builds ended without installers for: desktop-release-Linux-X64/;
+
+test('the release job attaches all four platforms and leaves when each one is staged', { skip: !posix }, () => {
+  const run = runLoop([{ jobs: [...nativeDone, ...linuxJobs()], artifacts: ARTIFACTS }]);
+  assert.equal(run.status, 0, run.out);
+  assert.match(run.out, /All 4 platforms attached\./);
+  assert.equal(run.uploads.length, 4);
+  assert.equal(run.sleeps, 0);
+});
+
+test('Windows and macOS finishing while the Linux proofs still run does not end the wait', { skip: !posix }, () => {
+  const proofsRunning = linuxJobs({ 'linux-daemon': ['linux-daemon', 'in_progress'], 'linux-stage': ['linux-stage', 'queued'] });
+  const finished = { jobs: [...nativeDone, ...linuxJobs()], artifacts: ARTIFACTS };
+  const run = runLoop([{ jobs: [...nativeDone, ...proofsRunning], artifacts: others }, { jobs: [...nativeDone, ...proofsRunning], artifacts: others }, finished]);
+  assert.equal(run.status, 0, run.out);
+  assert.equal(run.sleeps, 2, 'it waited for the Linux stage job');
+  assert.equal(run.uploads.at(-1), 'desktop-release-Linux-X64.pkg');
+});
+
+test('the gap before the stage job is created is not the end of Linux', { skip: !posix }, () => {
+  const gap = { jobs: [...nativeDone, ...linuxJobs({}, false)], artifacts: others };
+  const finished = { jobs: [...nativeDone, ...linuxJobs()], artifacts: ARTIFACTS };
+  const run = runLoop([gap, gap, finished]);
+  assert.equal(run.status, 0, run.out);
+  assert.equal(run.sleeps, 2);
+  assert.equal(run.uploads.length, 4);
+});
+
+test('a skipped stage job ends the wait with the existing sentence', { skip: !posix }, () => {
+  const run = runLoop([{ jobs: [...nativeDone, ...linuxJobs({ 'linux-stage': ['linux-stage', done, 'skipped'] })], artifacts: others }]);
+  assert.equal(run.status, 1, run.out);
+  assert.match(run.out, fullSentence);
+  assert.equal(run.sleeps, 0);
+});
+
+test('a Linux job that completed with any conclusion but success ends the wait without waiting for the stage job', { skip: !posix }, () => {
+  for (const conclusion of ['failure', 'cancelled', 'timed_out', 'skipped', 'neutral', 'action_required', 'stale']) {
+    const run = runLoop([{ jobs: [...nativeDone, ...linuxJobs({ 'linux-daemon': ['linux-daemon', done, conclusion] }, false)], artifacts: others }]);
+    assert.equal(run.status, 1, `${conclusion}: ${run.out}`);
+    assert.match(run.out, fullSentence, conclusion);
+    assert.equal(run.sleeps, 0, conclusion);
+  }
+});
+
+test('a Linux job that is still running, or that succeeded, does not end the wait by itself', { skip: !posix }, () => {
+  const running = linuxJobs({ 'linux-deb': ['linux-deb', 'in_progress'] }, false);
+  const finished = { jobs: [...nativeDone, ...linuxJobs()], artifacts: ARTIFACTS };
+  const run = runLoop([{ jobs: [...nativeDone, ...running], artifacts: others }, finished]);
+  assert.equal(run.status, 0, run.out);
+  assert.equal(run.sleeps, 1);
+});
+
+test('on a tag run none of the Linux jobs is skipped by its own condition, and only a tag run reads the loop', () => {
+  // A dispatch mode that builds only part of the platforms skips jobs by their `if`. The attach loop runs only in a tag
+  // push, where every input is empty, so none of the nine can be skipped there and a skipped job cannot end a wait wrongly.
+  const tagRun = "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')";
+  assert.equal(workflow.jobs.release.if, tagRun);
+  for (const name of LINUX) {
+    const condition = workflow.jobs[name].if;
+    const holds = condition === tagRun || new Function('inputs', `return (${condition.replaceAll('github.event_name', 'push')});`)({}) === true;
+    assert.ok(holds, `${name} runs on a tag push`);
+  }
+});
+
+test('Windows and macOS still running keeps the wait even when Linux is staged', { skip: !posix }, () => {
+  const early = { jobs: [...nativeRunning, ...linuxJobs()], artifacts: ['desktop-release-Linux-X64', 'desktop-release-macOS-X64', 'desktop-release-macOS-ARM64'] };
+  const finished = { jobs: [...nativeDone, ...linuxJobs()], artifacts: ARTIFACTS };
+  const run = runLoop([early, finished]);
+  assert.equal(run.status, 0, run.out);
+  assert.equal(run.sleeps, 1);
+  assert.equal(run.uploads.length, 4);
+});
+
+// ---------------------------------------------------------------------------------------------------------
+// The graph.
+test('the Linux leg is its own jobs and the native build keeps only macOS and Windows', () => {
+  for (const name of Object.keys(workflow.jobs).filter(name => name.startsWith('linux-')))
+    assert.equal(workflow.jobs[name].uses, undefined, `${name} calls no reusable workflow, so the jobs list names it by its key`);
+  for (const name of LINUX) assert.ok(workflow.jobs[name], `job ${name}`);
+  assert.deepEqual(Object.keys(workflow.jobs).filter(name => name.startsWith('linux-')).sort(), [...LINUX].sort());
+  const matrix = workflow.jobs['native-build'].strategy.matrix.include;
+  assert.ok(!String(matrix).includes('ubuntu'), 'no Linux row is left in the native build matrix');
+  for (const name of Object.keys(workflow.jobs).filter(name => name.startsWith('linux-')))
+    assert.equal(workflow.jobs[name]['runs-on'], 'ubuntu-24.04', name);
+});
+
+test('every Linux proof still runs, once, in a job the stage job waits for, and none is optional', () => {
+  const where = [
+    ['pnpm smoke:daemon-transport', 'linux-daemon'], ['pnpm smoke:daemon-install-native', 'linux-daemon'], ['pnpm smoke:daemon-repair-takeover', 'linux-daemon'],
+    ['--runtime-copy-only', 'linux-daemon'], ['--runtime-owner-only', 'linux-daemon'], ['daemon-pnpm-runtime.smoke.ts', 'linux-daemon'], ['pnpm smoke:daemon-desktop-agent-apps', 'linux-systemd-hosted'],
+    ['pnpm --dir desktop test', 'linux-desktop-unit'], ['cargo test --locked', 'linux-desktop-unit'],
+    ['smoke:daemon-installed-systemd', 'linux-systemd-installed'],
+    ['daemon-manager-exit.smoke.ts', 'linux-systemd-hosted'], ['daemon-user-environment-size.smoke.ts', 'linux-systemd-hosted'], ['daemon-manager-progress.smoke.ts', 'linux-systemd-hosted'],
+    ['daemon-worker-start-progress.smoke.ts', 'linux-systemd-hosted'], ['daemon-systemd-start-observer.smoke.ts', 'linux-systemd-hosted'], ['daemon-install-real.smoke.mjs', 'linux-systemd-hosted'],
+    ['pnpm --dir desktop check:runtime', 'linux-package'], ['check-notarization.ps1', 'linux-package'], ['Build desktop packages', 'linux-package'], ['check-updater-release.mjs', 'linux-package'],
+    ['Verify installed Linux RPM files and bundled CLI', 'linux-rpm-files'], ['Verify Linux launcher packaging', 'linux-deb'],
+    ['Verify the cotal command from the Linux deb', 'linux-deb'], ['Verify the cotal command from the Linux rpm', 'linux-rpm-command'],
+  ];
+  for (const [needle, job] of where) {
+    const holders = LINUX.filter(name => textOf(name).includes(needle));
+    assert.deepEqual(holders, [job], `${needle} runs once, in ${job}`);
+  }
+  for (const job of ['linux-systemd-installed', 'linux-systemd-hosted'])
+    assert.ok(textOf(job).includes('Prepare the disposable Linux user manager'), `${job} has its own user manager`);
+  const stage = workflow.jobs['linux-stage'];
+  assert.deepEqual([...stage.needs].sort(), LINUX.filter(name => name !== 'linux-stage').sort(), 'the stage job waits for every other Linux job');
+  for (const name of LINUX) assert.ok(!JSON.stringify(workflow.jobs[name]).includes('continue-on-error'), `${name} has no optional step`);
+});
+
+test('the stage job uploads the packages that were built and the proofs saw, and nothing else', () => {
+  const stage = workflow.jobs['linux-stage'];
+  assert.equal(stage.if, "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')");
+  const text = JSON.stringify(stage);
+  for (const absent of ['actions/checkout', 'pnpm ', 'cargo ', 'tauri build', 'secrets.']) assert.ok(!text.includes(absent), `no ${absent} in the stage job`);
+  const upload = stage.steps.find(step => step.uses?.startsWith('actions/upload-artifact@'));
+  assert.equal(upload.with.name, 'desktop-release-${{ runner.os }}-${{ runner.arch }}');
+  assert.equal(stage.steps.at(-1), upload, 'the upload is the last step');
+  const download = stage.steps.find(step => step.uses?.startsWith('actions/download-artifact@'));
+  assert.equal(download.with.name, 'desktop-validation-Linux-X64');
+  const package_ = workflow.jobs['linux-package'];
+  const validation = package_.steps.find(step => step.uses?.startsWith('actions/upload-artifact@') && step.with.name === 'desktop-validation-${{ runner.os }}-${{ runner.arch }}');
+  assert.ok(validation, 'the package job keeps the validation artifact name');
+  for (const name of ['linux-stage', 'linux-rpm-files', 'linux-rpm-command', 'linux-deb']) {
+    assert.ok(workflow.jobs[name].needs.includes('linux-package') || [].concat(workflow.jobs[name].needs).includes('linux-package'), `${name} needs the package job`);
+    assert.match(textOf(name), /sha256sum/, `${name} checks the digest of what it downloaded`);
+  }
+  assert.match(JSON.stringify(package_.outputs), /packages/, 'the package job publishes the digest the others check');
+});
+
+test('no Linux job holds a secret or can write', () => {
+  // The Linux packages are never signed, so no Linux job needs a credential. The macOS and Windows build keeps the
+  // signing steps and their secrets as they are.
+  for (const name of LINUX) {
+    const text = JSON.stringify(workflow.jobs[name]);
+    assert.ok(!text.includes('secrets.'), `${name} holds no secret`);
+    assert.ok(!/contents:\s*write|"contents":"write"/.test(text), `${name} has no write permission`);
+    assert.equal(workflow.jobs[name].permissions, undefined, `${name} asks for no permission of its own`);
+  }
+  assert.deepEqual(workflow.permissions, { contents: 'read' });
+});
+
+test('the Linux build passes its bundle list as an argument array, as the build step it came from did', () => {
+  const build = stepsOf('linux-package').find(step => step.name === 'Build desktop packages');
+  assert.match(build.run, /\$args = @\('--dir', 'desktop', 'exec', 'tauri', 'build', '--bundles', 'deb,rpm'\)\s+& pnpm @args/);
+  assert.ok(!/--bundles deb,rpm/.test(build.run), 'no bare comma list on a native command line');
+});
+
+test('promotion waits for every Linux job, and the macOS and Windows build keeps its signing steps', () => {
+  assert.deepEqual([...workflow.jobs['promote-release'].needs].sort(), ['native-build', 'release', ...MAC, ...LINUX].sort());
+  const native = stepsOf('native-build').map(step => step.name);
+  for (const name of ['Prepare release signing', 'Build desktop packages', 'Remove temporary signing material', 'Check notarization credential selection', 'Notarize and staple the macOS disk image', 'Verify compiled updater release inputs'])
+    assert.ok(native.includes(name), `native-build keeps ${name}`);
+  // check-notarization.ps1 reads the workflow and requires each of these lines exactly once.
+  const text = readFileSync(new URL('../.github/workflows/desktop.yml', import.meta.url), 'utf8');
+  for (const line of ["throw 'Configure one complete notarization credential set.'", 'Get-ChildItem Env:APPLE_* | Where-Object { -not $_.Value } | Remove-Item'])
+    assert.equal(text.split('\n').filter(row => row.includes(line)).length, 1, line);
+  const names = stepsOf('linux-package').map(step => step.name);
+  assert.equal(names[0], 'Refuse a version tag whose commit is not on main', 'the tag check still comes before anything is checked out');
+  assert.ok(names.indexOf('Build desktop packages') > names.indexOf('Check notarization credential selection'));
+});
+
+// ---------------------------------------------------------------------------------------------------------
+// The macOS leg: its source proofs run in jobs of their own beside the package build, and a stage job uploads the
+// installers once the build and every proof have passed. The release job waits for that stage job as it does for
+// Linux's.
+const TAG = "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')";
+
+test('macOS staging still running keeps the wait even when every build and the Linux leg is done', { skip: !posix }, () => {
+  const running = macJobs({ 'mac-stage (X64)': ['mac-stage (X64)', 'in_progress'] });
+  const finished = { jobs: [...nativeDone, ...linuxJobs()], artifacts: ARTIFACTS };
+  const run = runLoop([{ jobs: [...nativeDone.filter(job => !job[0].startsWith('mac-')), ...running, ...linuxJobs()], artifacts: withoutMac }, finished]);
+  assert.equal(run.status, 0, run.out);
+  assert.equal(run.sleeps, 1, 'it waited for the macOS stage jobs');
+  assert.equal(run.uploads.length, 4);
+});
+
+test('the gap before the macOS stage jobs are created is not the end of macOS', { skip: !posix }, () => {
+  const gap = { jobs: [...nativeDone.filter(job => !job[0].startsWith('mac-')), ...macJobs({}, false), ...linuxJobs()], artifacts: withoutMac };
+  const finished = { jobs: [...nativeDone, ...linuxJobs()], artifacts: ARTIFACTS };
+  const run = runLoop([gap, finished]);
+  assert.equal(run.status, 0, run.out);
+  assert.equal(run.sleeps, 1);
+  assert.equal(run.uploads.length, 4);
+});
+
+test('one macOS stage job done and the other still running does not end the wait', { skip: !posix }, () => {
+  const half = macJobs({ 'mac-stage (ARM64)': ['mac-stage (ARM64)', 'queued'] });
+  const finished = { jobs: [...nativeDone, ...linuxJobs()], artifacts: ARTIFACTS };
+  const run = runLoop([{ jobs: [...nativeDone.filter(job => !job[0].startsWith('mac-')), ...half, ...linuxJobs()], artifacts: withoutMac }, finished]);
+  assert.equal(run.status, 0, run.out);
+  assert.equal(run.sleeps, 1);
+});
+
+test('a macOS job that ends without success ends the wait with the existing sentence', { skip: !posix }, () => {
+  for (const name of ['mac-proofs (macos-15-intel)', 'mac-stage (X64)']) {
+    for (const conclusion of ['failure', 'cancelled', 'timed_out', 'skipped']) {
+      const run = runLoop([{ jobs: [...nativeDone.filter(job => !job[0].startsWith('mac-')), ...macJobs({ [name]: [name, done, conclusion] }), ...linuxJobs()], artifacts: withoutMac }]);
+      assert.equal(run.status, 1, `${name} ${conclusion}: ${run.out}`);
+      assert.match(run.out, macSentence, `${name} ${conclusion}`);
+      assert.equal(run.sleeps, 0, `${name} ${conclusion}`);
+    }
+  }
+});
+
+test('a build job named with its bundle list still counts as that platform: running keeps the wait, a failure ends it', { skip: !posix }, () => {
+  // The matrix names the jobs "native-build (macos-15-intel, app,dmg)", with the bundle list inside the brackets.
+  const intel = 'native-build (macos-15-intel, app,dmg)';
+  const settled = nativeDone.filter(job => job[0] !== intel);
+  const running = runLoop([{ jobs: [...settled, [intel, 'in_progress'], ...linuxJobs()], artifacts: others }, { jobs: [...nativeDone, ...linuxJobs()], artifacts: ARTIFACTS }]);
+  assert.equal(running.status, 0, running.out);
+  assert.equal(running.sleeps, 1, 'every other job has ended and the wait still holds for this one');
+  const failed = runLoop([{ jobs: [...settled.filter(job => !job[0].startsWith('mac-')), [intel, done, 'failure'], ...linuxJobs()], artifacts: withoutMac }]);
+  assert.equal(failed.status, 1, failed.out);
+  assert.match(failed.out, macSentence);
+  assert.equal(failed.sleeps, 0);
+});
+
+test('on a tag run none of the macOS jobs is skipped by its own condition', () => {
+  for (const name of MAC) {
+    const condition = workflow.jobs[name].if;
+    const holds = condition === TAG || new Function('inputs', `return (${condition.replaceAll('github.event_name', 'push')});`)({}) === true;
+    assert.ok(holds, `${name} runs on a tag push`);
+  }
+});
+
+test('the macOS source proofs run in their own job on both Macs, and none is optional', () => {
+  const job = workflow.jobs['mac-proofs'];
+  assert.ok(job, 'job mac-proofs');
+  assert.deepEqual(job.strategy.matrix.os, ['macos-15', 'macos-15-intel']);
+  assert.equal(job['runs-on'], '${{ matrix.os }}');
+  assert.equal(job.needs, undefined, 'the proofs start with the package build');
+  // Each row: the command, and whether Windows keeps it in the native build.
+  const proofs = [['pnpm smoke:daemon-transport', true], ['pnpm --dir desktop test', true], ['cargo test --locked', true], ['pnpm smoke:daemon-install-native', true], ['pnpm smoke:daemon-repair-takeover', true],
+    ['--retained-app-connectors-only', false], ['pnpm smoke:daemon-desktop-agent-apps', false], ['cargo check --locked', false]];
+  for (const [needle, windows] of proofs) {
+    assert.equal(stepsOf('mac-proofs').filter(step => (step.run ?? '').includes(needle)).length, 1, `${needle} runs once in mac-proofs`);
+    const native = stepsOf('native-build').filter(step => (step.run ?? '').includes(needle));
+    if (windows) {
+      assert.equal(native.length, 1, `${needle} stays in the native build for Windows`);
+      assert.equal(native[0].if, "runner.os == 'Windows'", `${needle} no longer runs on the Macs in the native build`);
+    } else assert.equal(native.length, 0, `${needle} left the native build`);
+  }
+  assert.ok(!JSON.stringify(job).includes('continue-on-error'), 'no optional step');
+  const text = JSON.stringify(job);
+  assert.ok(!text.includes('secrets.'), 'mac-proofs holds no secret');
+  assert.ok(!/contents:\s*write|"contents":"write"/.test(text) && job.permissions === undefined, 'mac-proofs can not write');
+});
+
+test('the type check of the macOS updater branch runs on a runtime prepared in the proof job, unsigned', () => {
+  const steps = stepsOf('mac-proofs');
+  const at = needle => steps.findIndex(step => (step.run ?? '').includes(needle));
+  assert.ok(at('seeded-connectors') >= 0 && at('prepare:runtime') > at('seeded-connectors') && at('cargo check --locked') > at('prepare:runtime'), 'seeded connectors, then the runtime, then the type check');
+  assert.ok(!JSON.stringify(steps).includes('COTAL_RUNTIME_SIGNING'), 'the proof job signs nothing');
+  assert.ok(!steps.some(step => (step.run ?? '').includes('check:runtime')), 'check:runtime stays where the packaged runtime is');
+});
+
+test('the native build keeps the packaging and stages only Windows, and records the digest of the macOS files right after the validation upload', () => {
+  const steps = stepsOf('native-build');
+  const names = steps.map(step => step.name);
+  const upload = names.indexOf('Upload built desktop packages');
+  assert.ok(upload >= 0);
+  assert.equal(names[upload + 1], 'Record the digest of the built macOS files', 'the digest comes right after the validation upload');
+  assert.equal(names[upload + 2], 'Upload the digest of the built macOS files');
+  const digestUpload = steps[upload + 2];
+  assert.equal(digestUpload.with.name, 'desktop-digest-${{ runner.os }}-${{ runner.arch }}');
+  assert.equal(digestUpload.with['if-no-files-found'], 'error');
+  for (const step of steps.slice(upload + 1, upload + 3)) assert.match(step.if, /runner\.os == 'macOS'/);
+  const stage = steps.find(step => step.name === 'Stage release installers');
+  assert.equal(stage.if, `runner.os == 'Windows' && ${TAG}`, 'the native build stages Windows only');
+  for (const name of ['Prepare release signing', 'Build desktop packages', 'Notarize and staple the macOS disk image', 'Verify compiled updater release inputs', 'Verify the macOS bundle signature seals the whole app', 'Verify macOS window-scoped Dock presence, focus and reopen', 'Verify the cotal command from the macOS disk image', 'Remove temporary signing material'])
+    assert.ok(names.includes(name), `native-build keeps ${name}`);
+  assert.ok(names.indexOf('Verify macOS window-scoped Dock presence, focus and reopen') > upload && names.indexOf('Verify the cotal command from the macOS disk image') > upload, 'the two disk-image proofs stay in the job that stages');
+});
+
+test('the digest of the macOS files is recorded and uploaded only where an update bundle is built, the same condition that renames it', () => {
+  // createUpdaterArtifacts is set only in the release branch of the build step, so the update bundle and its signature
+  // exist on a tag build and nowhere else. A pull request, a candidate dispatch and the weekly run build neither.
+  const steps = stepsOf('native-build');
+  const rename = steps.find(step => step.name === 'Name the macOS update bundle after its disk image');
+  const wanted = "runner.os == 'macOS' && steps.build.outputs.updater == 'true'";
+  assert.equal(rename.if, wanted, 'the rename step is the condition to copy');
+  for (const name of ['Record the digest of the built macOS files', 'Upload the digest of the built macOS files'])
+    assert.equal(steps.find(step => step.name === name).if, wanted, `${name} runs only where the update bundle is built`);
+});
+
+test('the record step needs the update bundle and its signature, which is why it must not run where none is built', { skip: !posix || spawnSync('shasum', ['--version']).error }, () => {
+  const steps = stepsOf('native-build');
+  const record = steps.find(step => step.name === 'Record the digest of the built macOS files');
+  const root = mkdtempSync(join(tmpdir(), 'desktop-digest-'));
+  try {
+    const bundle = join(root, 'desktop/src-tauri/target/release/bundle');
+    mkdirSync(join(bundle, 'dmg'), { recursive: true });
+    writeFileSync(join(bundle, 'dmg/Cotal_1.0.0_aarch64.dmg'), 'disk image');
+    const run = spawnSync('bash', ['--noprofile', '--norc', '-e', '-c', record.run], { cwd: root, encoding: 'utf8', env: { PATH: process.env.PATH, RUNNER_TEMP: join(root, 'tmp') } });
+    assert.notEqual(run.status, 0, 'without an update bundle the record step fails, so it must not run off a tag');
+    mkdirSync(join(bundle, 'macos'), { recursive: true });
+    writeFileSync(join(bundle, 'macos/Cotal_1.0.0_aarch64.app.tar.gz'), 'update bundle');
+    writeFileSync(join(bundle, 'macos/Cotal_1.0.0_aarch64.app.tar.gz.sig'), 'signature');
+    const built = spawnSync('bash', ['--noprofile', '--norc', '-e', '-c', record.run], { cwd: root, encoding: 'utf8', env: { PATH: process.env.PATH, RUNNER_TEMP: join(root, 'tmp') } });
+    assert.equal(built.status, 0, `with the update bundle it records: ${built.stdout}${built.stderr}`);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('off a tag no job that stages or checks installers runs, so nothing waits for files only a tag build makes', () => {
+  assert.equal(workflow.jobs['mac-stage'].if, TAG);
+  assert.equal(workflow.jobs['linux-stage'].if, TAG);
+  const steps = stepsOf('native-build');
+  for (const name of ['Stage release installers', 'Name the macOS update bundle after its disk image', 'Record the digest of the built macOS files', 'Upload the digest of the built macOS files']) {
+    const condition = steps.find(step => step.name === name).if;
+    const offTag = new Function('runner', 'steps', 'push', `return (${condition.replaceAll('github.event_name', 'push').replace(/startsWith\([^)]*\)/g, 'false')});`);
+    for (const os of ['macOS', 'Windows']) assert.equal(offTag({ os }, { build: { outputs: { updater: 'false' } } }, 'pull_request'), false, `${name} is skipped off a tag on ${os}`);
+  }
+});
+
+test('the macOS stage job uploads the installers last, from the files that were built and checked', () => {
+  const stage = workflow.jobs['mac-stage'];
+  assert.ok(stage, 'job mac-stage');
+  assert.deepEqual([...stage.needs].sort(), ['mac-proofs', 'native-build'], 'it waits for every macOS and Windows build and for every macOS proof');
+  assert.equal(stage.if, TAG);
+  assert.equal(stage['runs-on'], 'ubuntu-24.04');
+  assert.deepEqual(stage.strategy.matrix.include.map(row => row.arch).sort(), ['ARM64', 'X64']);
+  const text = JSON.stringify(stage);
+  for (const absent of ['actions/checkout', 'pnpm ', 'cargo ', 'tauri build', 'secrets.', 'continue-on-error', 'contents: write']) assert.ok(!text.includes(absent), `no ${absent} in the stage job`);
+  assert.equal(stage.permissions, undefined);
+  const downloads = stage.steps.filter(step => step.uses?.startsWith('actions/download-artifact@')).map(step => step.with.name).sort();
+  assert.deepEqual(downloads, ['desktop-digest-macOS-${{ matrix.arch }}', 'desktop-validation-macOS-${{ matrix.arch }}']);
+  const upload = stage.steps.find(step => step.uses?.startsWith('actions/upload-artifact@'));
+  assert.equal(upload.with.name, 'desktop-release-macOS-${{ matrix.arch }}');
+  assert.equal(stage.steps.at(-1), upload, 'the upload is the last step');
+  const check = stage.steps.findIndex(step => step.name === 'Check these are the files that were built');
+  assert.ok(check > stage.steps.findIndex(step => step.uses?.startsWith('actions/download-artifact@')) && check < stage.steps.indexOf(upload), 'the check comes after the downloads and before the upload');
+});
+
+test('the digest records, and the stage job checks, the same selection of files that the stage upload would pick', () => {
+  const selection = text => /find \. -type f (\\\([^)]*\\\))/.exec(text)?.[1];
+  const record = stepsOf('native-build').find(step => step.name === 'Record the digest of the built macOS files');
+  const check = stepsOf('mac-stage').find(step => step.name === 'Check these are the files that were built');
+  const upload = stepsOf('mac-stage').find(step => step.uses?.startsWith('actions/upload-artifact@'));
+  assert.ok(selection(record?.run) && selection(record.run) === selection(check?.run), 'both use one find expression');
+  for (const kind of ['*.dmg', '*.deb', '*.rpm', '*.msi', '*.exe', '*.app.tar.gz', '*.app.tar.gz.sig', '*-setup.exe.sig'])
+    assert.ok(selection(check.run).includes(`'${kind}'`) && String(upload.with.path).includes(`/${kind}`), `${kind} is checked and uploaded`);
+});
+
+test('the stage job checks the digest: it passes the files that were built and refuses everything else', { skip: !posix || spawnSync('sha256sum', ['--version']).error }, () => {
+  const check = stepsOf('mac-stage').find(step => step.name === 'Check these are the files that were built');
+  assert.ok(check?.run, 'the check step');
+  const files = { 'dmg/Cotal_1.0.0_aarch64.dmg': 'disk image', 'macos/Cotal_1.0.0_aarch64.app.tar.gz': 'update bundle', 'macos/Cotal_1.0.0_aarch64.app.tar.gz.sig': 'signature' };
+  const scenario = mutate => {
+    const root = mkdtempSync(join(tmpdir(), 'desktop-stage-'));
+    try {
+      const bundle = join(root, 'desktop/src-tauri/target/release/bundle');
+      for (const [file, text] of Object.entries(files)) { mkdirSync(dirname(join(bundle, file)), { recursive: true }); writeFileSync(join(bundle, file), text); }
+      mkdirSync(join(root, 'tmp/digest'), { recursive: true });
+      const digest = join(root, 'tmp/digest/desktop-digest.txt');
+      const made = spawnSync('bash', ['-c', `cd "${bundle}" && find . -type f \\( -name '*.dmg' -o -name '*.app.tar.gz' -o -name '*.app.tar.gz.sig' \\) | LC_ALL=C sort | xargs sha256sum > "${digest}"`]);
+      assert.equal(made.status, 0, String(made.stderr));
+      mutate({ bundle, digest, root });
+      const result = spawnSync('bash', ['--noprofile', '--norc', '-e', '-c', check.run], { cwd: root, encoding: 'utf8', timeout: 30_000, env: { PATH: process.env.PATH, RUNNER_TEMP: join(root, 'tmp') } });
+      return { status: result.status, out: result.stdout + result.stderr };
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  };
+  const ok = scenario(() => {});
+  assert.equal(ok.status, 0, ok.out);
+  const refused = {
+    'a missing digest file': ({ digest }) => rmSync(digest),
+    'an empty digest file': ({ digest }) => writeFileSync(digest, ''),
+    'a missing entry': ({ digest }) => writeFileSync(digest, readFileSync(digest, 'utf8').split('\n').filter(Boolean).slice(1).join('\n') + '\n'),
+    'an entry for a file that is not there': ({ digest }) => writeFileSync(digest, readFileSync(digest, 'utf8').replace('Cotal_1.0.0_aarch64.dmg', 'Cotal_1.0.0_gone.dmg')),
+    'a changed file': ({ bundle }) => writeFileSync(join(bundle, 'macos/Cotal_1.0.0_aarch64.app.tar.gz'), 'replaced'),
+    'a changed signature': ({ bundle }) => writeFileSync(join(bundle, 'macos/Cotal_1.0.0_aarch64.app.tar.gz.sig'), 'replaced'),
+    'a second disk image the digest does not list': ({ bundle }) => writeFileSync(join(bundle, 'dmg/Cotal_1.0.0_x64.dmg'), 'another'),
+    'an installer of another kind': ({ bundle }) => writeFileSync(join(bundle, 'dmg/Cotal_1.0.0_x64-setup.exe'), 'not a mac file'),
+  };
+  for (const [label, mutate] of Object.entries(refused)) {
+    const run = scenario(mutate);
+    assert.notEqual(run.status, 0, `${label} is refused`);
+    assert.match(run.out, /::error::/, `${label}: the refusal says why`);
+  }
+});
+
+test('promotion waits for the macOS jobs as well as every Linux job', () => {
+  const needs = [...workflow.jobs['promote-release'].needs];
+  for (const name of ['native-build', 'release', ...MAC, ...LINUX]) assert.ok(needs.includes(name), `promote-release needs ${name}`);
+  assert.equal(workflow.jobs.release.needs, undefined, 'the release job waits by its own loop, not by needs');
+});

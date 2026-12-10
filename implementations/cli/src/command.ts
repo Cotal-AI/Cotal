@@ -76,8 +76,10 @@ import { isAuthenticSeedChild, readCursor, reconcileLockActive, recoveryPending,
 import { printHelpPath, printEntry } from "./help.js";
 import { historySetupFailureRecords, membershipSetupFailureRecords, watchSetupFailureRecords } from "./lib/stream-setup-failure.js";
 import { HISTORY_LIMIT_FLAGS } from "./commands/history-limit.js";
-import { CatalogPreparationError, prepareCatalogCommand } from "./commands/sync.js";
+import { CatalogLockRefusal, CatalogPreparationError, prepareCatalogCommand } from "./commands/sync.js";
 import { keepStartupNotice, type StartupNotice } from "./lib/interrupt-notice.js";
+import { completeSurface, setSurfaceCompletion } from "./lib/surface-completion.js";
+import { seedMayWrite } from "./lib/seed-pending.js";
 import { metadataPositionals, parserOptions } from "./lib/command-path.js";
 import { chooseMeshTarget, spaceChoiceRemedy } from "./lib/choose-target.js";
 import { registryFailure } from "./lib/registry-errors.js";
@@ -462,6 +464,8 @@ export interface RunCliOptions {
    *  command's work begins, or kept for a command that declares `keepsStartupNotice`, whose own
    *  notice takes it over. */
   startupNotice?: StartupNotice;
+  /** @internal Imports the surfaces the binary entry left out, for a command that turns out to need them. */
+  completeSurface?: () => Promise<void>;
 }
 
 /** A usage refusal on stderr, then, when a command is given, the help `--help` prints for the same
@@ -1006,6 +1010,7 @@ function repeatedInvocationExit(repeated: string, cmd: Command | undefined, rest
  * come from importing a package the seed keeps current.
  */
 export function runCli(registry: Registry, argv: string[], opts: RunCliOptions = {}): Promise<void> {
+  setSurfaceCompletion(opts.completeSurface);
   const scope: OperationScope = {};
   return runOperation(scope, () => dispatchCli(registry, argv, opts, scope));
 }
@@ -1076,6 +1081,7 @@ async function dispatchCli(registry: Registry, argv: string[], opts: RunCliOptio
     return [...words];
   };
   const duplicate = (cmd: Command | undefined) => repeatedLeading ?? (takesWordsRaw(cmd) ? undefined : globals.repeated);
+  if (builtin?.name === "ext" && (!extSeedSubcommand(builtin, words) || duplicate(builtin) || seedMayWrite(words))) await completeSurface();
   if (repeatedLeading && (word === undefined || takesWordsRaw(builtin))) return repeatedGlobalFlag(repeatedLeading, undefined, []);
   if (output.length && word === undefined) usageExit(`${output[0]} needs a command after it - run \`cotal help\` to list commands`);
   if (output.length && takesWordsRaw(builtin))
@@ -1119,6 +1125,7 @@ async function dispatchCli(registry: Registry, argv: string[], opts: RunCliOptio
       }
     }
   }
+  if (builtin?.name === "ext") await completeSurface();
   let commands = surface(pendingWarnings);
   let cmd = findCommand(commands, word);
   let rest = ownWords(cmd);
@@ -1413,10 +1420,12 @@ async function executeDispatchedCommand(
     // contract is "denied, not absent", not a crash. The full stack stays available under
     // COTAL_DEBUG for diagnosis.
     const msg = e instanceof Error ? e.message : String(e);
+    // A catalog sync another process held keeps this exit 1; telemetry still records its code.
+    if (e instanceof CatalogLockRefusal) recordTelemetryFailure("refused", e.code);
     stderrLine("✗ ", msg, c.red);
     // Known failure signatures get a one-line operator hint (e.g. a stale-store durable
     // collision names the `cotal clean` reset) - the error itself stays verbatim.
-    const hint = staleStoreHint(msg);
+    const hint = e instanceof CatalogLockRefusal ? e.remedy : staleStoreHint(msg);
     if (hint) stderrLine("  ↳ ", hint, c.dim);
     if (debugFlag("COTAL_DEBUG") && e instanceof Error && e.stack) console.error(c.dim(e.stack));
     process.exit(1);

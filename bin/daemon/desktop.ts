@@ -272,24 +272,24 @@ function observeDesktopOwnership({ paths, home }: ReturnType<DesktopBridgeOption
  */
 async function servicePower(req: Extract<DesktopRequest, { op: "stop" | "start" }>, paths: QueryOptions["paths"], home: string | undefined, opts: Pick<DesktopBridgeOptions, "peerUid" | "peerPid">) {
   if (req.op === "start") {
-    const started = await startInstalled(paths, home, undefined, undefined, true);
+    const started = await startInstalled(paths, home, undefined, undefined, true, undefined, undefined, true);
     return { state: "start-requested", unit: started.unit };
   }
   const asked = await runningAgentNames(paths, opts, home);
   if (asked === undefined) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the running agents could not be read, so the background service was not stopped");
-  const ids = asked.map(line => line.id);
+  const ids = asked.lines.map(line => line.id);
   const named = req.agents;
   const same = named !== undefined && named.length === ids.length && named.every((id, index) => id === ids[index]);
-  if (req.confirm !== true || !same) return confirmLines(asked);
+  if (req.confirm !== true || !same) return confirmLines(asked.lines);
   const fresh = await runningAgentNames(paths, opts, home);
   if (fresh === undefined) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the running agents could not be read again, so the background service was not stopped");
-  const freshIds = fresh.map(line => line.id);
+  const freshIds = fresh.lines.map(line => line.id);
   const unchanged = freshIds.length === ids.length && freshIds.every((id, index) => id === ids[index]);
-  if (!unchanged) return confirmLines(fresh);
+  if (!unchanged) return confirmLines(fresh.lines);
   let held: Awaited<ReturnType<typeof holdServiceAgents>> | undefined;
   try {
     const stopped = await withAppMutation(paths, () => stopInstalled(paths, home, freshIds, async () => {
-      held = await holdServiceAgents(paths, opts, home);
+      held = await holdServiceAgents(paths, opts, home, { verb: "stop", runningVersion: fresh.runningVersion });
       return held.lines.map(line => line.id);
     }));
     return { state: "stopped", unit: stopped.unit, agents: stopped.agents };
@@ -585,7 +585,7 @@ function desktopActivation(status: import("./protocol.js").DaemonStatus, version
 function servicePowerRefusal(op: "stop" | "start", code: string, error: unknown) {
   if (!(error instanceof CommandFailure)) return { code };
   const native = error.native ? { code: error.native.code } : undefined;
-  const safeText = op === "stop" && native?.code === "AGENTS_UNREADABLE" ? error.message : op === "stop" && code === "TARGET_UNAVAILABLE" && (
+  const safeText = op === "stop" && (native?.code === "AGENTS_UNREADABLE" || native?.code === "RESTART_ADMISSION_UNSUPPORTED") ? error.message : op === "stop" && code === "TARGET_UNAVAILABLE" && (
     error.message === "the running agents could not be read, so the background service was not stopped" ||
     error.message === "the running agents could not be read again, so the background service was not stopped"
   ) ? error.message : op === "stop" && native?.code === "STOP_NOT_SENT" ? stopNotSentText(error.message)

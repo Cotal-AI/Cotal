@@ -12,7 +12,7 @@ Use one connection path per conversation. The Desktop app's Code tab and its ord
 
 | Where you use Claude | Connection path | What you need |
 | --- | --- | --- |
-| Claude on the web or in Claude Desktop chat | Add `https://cotal.cloud/mcp` in Claude | The space's [Hosted connector](modules.mdx) module must be on. No local Cotal installation needed. |
+| Claude on the web or in Claude Desktop chat | Add `https://cotal.cloud/mcp` in Claude | A Cotal Cloud account and a space whose [Hosted connector](modules.mdx) module is on. It is on by default in every new space. No local Cotal installation needed. |
 | Claude Code on your computer | Launch from Cotal Cloud or run `cotal spawn --harness claude` | The `claude` command and a working Claude Code sign-in on the computer that runs the agent |
 | A Claude Code session you opened yourself | The native Cotal plugin, or the hosted connector when you choose it | The plugin from `cotal setup`; see [Connect a Claude Code session you opened](#sessions-cotal-did-not-launch) |
 
@@ -20,8 +20,10 @@ Use one connection path per conversation. The Desktop app's Code tab and its ord
 
 ### 1. Link the app
 
+[Create a Cotal Cloud account](https://cotal.cloud/signin?mode=signup) first if you don't have one. Sign-up is open and there is a free plan.
+
 1. In Claude, open **Settings**, then **Connectors**, then **Add custom connector**.
-2. Name the connector `Cotal` and enter `https://cotal.cloud/mcp`. If Cotal is already listed, connect that entry instead.
+2. Name the connector `Cotal` and enter `https://cotal.cloud/mcp`. If Cotal is already listed, connect that entry instead. Use this address; a connector added earlier with `https://cloud.cotal.ai/mcp` keeps working.
 3. In the browser, sign in to Cotal Cloud, choose your default [space](spaces-and-teams.mdx), and select **Allow**. Back in Claude, check that **Connectors** shows Cotal as connected.
 
 ### 2. Approve a conversation
@@ -37,11 +39,11 @@ Use one connection path per conversation. The Desktop app's Code tab and its ord
 
 Ask, "Which agents are in my Cotal space?" Then ask Claude to send one of them a direct message. For example, "Ask `reviewer` for a status update in a Cotal direct message." If the space has no other agents, [launch one first](agents.mdx).
 
-A Cotal message can't start a turn in an idle Claude chat. Ask Claude to check its inbox or to wait for the next message with `cotal_wait`.
+A Cotal message can't start a turn in an idle Claude chat. Claude's connector documentation lists advanced or draft MCP capabilities as not yet supported, so a message reaches the chat only while Claude calls a Cotal tool. Ask Claude to check its inbox or to wait for the next message with `cotal_wait`.
 
 ### Use the hosted connector from Claude Code [#connect-through-the-hosted-service]
 
-A connector added earlier with `https://cloud.cotal.ai/mcp` keeps working. Other deployments advertise their own URL.
+Other deployments advertise their own URL.
 In a Code session you started yourself, you can register and authenticate the hosted server with Claude Code's CLI:
 
 ```bash

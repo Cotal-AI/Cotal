@@ -72,8 +72,11 @@ setInterval(() => {}, 60_000);
     for (const [harness, flags, diagnostic] of invalid) {
       for (const preview of [true, false]) {
         const result = cli("spawn", "-H", harness, ...flags, ...(preview ? ["--dry-run", "--json"] : []));
+        const expectedDiagnostic = preview && harness === "opencode"
+          ? /"message":\s*"opencode connector: approved fork source does not match this launch"/
+          : diagnostic;
         check(`${[harness, ...flags].join(" ")} ${preview ? "preview" : "foreground"} refuses before credentials or a child`,
-          result.status === 1 && diagnostic.test(result.out) && (preview ? /"code":\s*"USAGE_INVALID"/.test(result.stdout) : /^✗ /m.test(result.stderr))
+          result.status === 1 && expectedDiagnostic.test(result.out) && (preview ? /"code":\s*"USAGE_INVALID"/.test(result.stdout) : /^✗ /m.test(result.stderr))
           && !/wrote creds|retired creds|spawning .* on the mesh|OPERATION_UNKNOWN/.test(result.out) && creds() === initialCreds, result.out);
       }
     }

@@ -1,5 +1,6 @@
 /** Service inventory preserves recorded failure states independently of process observations.
  * Run: pnpm smoke:service-list-state. Isolated state is retained and owned processes are stopped. */
+import "@cotal-ai/smoke-kit";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";

@@ -327,6 +327,12 @@ test("Stop again is only for a stop that was not sent, a service that could not 
   for (const code of ["CONFLICT", "TARGET_NOT_FOUND", "PERMISSION_DENIED", "PEER_UID_MISMATCH"]) assert.equal(again(code, undefined, "The background service was not stopped."), undefined, code);
 });
 
+test("an older service Stop refusal shows its sentence and has no button", () => {
+  const description = "The background service is on an older version (0.189.0) that this app can't stop. Nothing was changed, and its agents keep running.";
+  const refusal = new DaemonRefusal("LIFECYCLE_BLOCKED", description, "RESTART_ADMISSION_UNSUPPORTED");
+  assert.deepEqual(stopOutcomeView(refusal), { description, action: "none", label: "" });
+});
+
 test("another user's background service says why it can't be stopped and offers no button", () => {
   assert.deepEqual(refusalView("PEER_UID_MISMATCH"), {
     title: "The background service on this computer belongs to another user account, so this app can't stop it.",

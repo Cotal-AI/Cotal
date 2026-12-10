@@ -9,7 +9,8 @@ import { headers, PermissionViolationError, TimeoutError } from "@nats-io/transp
 import { JetStreamApiCodes } from "@nats-io/jetstream";
 import { eventPayloadSubject, eventPayloadStream } from "./event-payloads.js";
 import { assertIdToken } from "./endpoint-subjects.js";
-import { isCasLoss } from "./endpoint-records.js";
+import { casLossSubjectTip, isCasLoss } from "./endpoint-records.js";
+import { endpointChannelRoute } from "./endpoint-channel-route.js";
 import { isJetStreamMissing } from "./jetstream-missing.js";
 import {
   anycastSubject,
@@ -86,7 +87,8 @@ export class EndpointMessaging {
       replyTo: opts?.replyTo,
       contextId: opts?.contextId,
     };
-    const ack = await this.publishMsg(chatSubject(this.identity.space, this.identity.owner, this.identity.actor, channel), msg);
+    const route = endpointChannelRoute(this.identity.space, this.conn.pluginChannelsEnabled, channel);
+    const ack = await this.publishMsg(route.subject(this.identity.owner, this.identity.actor), msg, route.kind === "chat" ? undefined : route.stream);
     return { msg, seq: ack.seq, duplicate: ack.duplicate };
   }
 
@@ -214,6 +216,8 @@ export class EndpointMessaging {
     // would have been refused before it ever reached the wire.
     if (!isConcreteChannel(opts.channel))
       throw new Error(`cannot publish to wildcard channel "${opts.channel}" - pick a concrete sub-channel`);
+    if (endpointChannelRoute(this.identity.space, this.conn.pluginChannelsEnabled, opts.channel).kind !== "chat")
+      throw new Error("serialized appends require a chat channel");
     assertIdToken(opts.id, "publish id");
     if (!Number.isSafeInteger(opts.expectedLastSubjectSeq) || opts.expectedLastSubjectSeq < 0)
       throw new Error(
@@ -276,6 +280,8 @@ export class EndpointMessaging {
     if (!this.conn.js) throw new Error(this.notLiveMsg());
     if (!isConcreteChannel(opts.channel))
       throw new Error(`cannot publish to wildcard channel "${opts.channel}" - pick a concrete sub-channel`);
+    if (endpointChannelRoute(this.identity.space, this.conn.pluginChannelsEnabled, opts.channel).kind !== "chat")
+      throw new Error("serialized appends require a chat channel");
     // Reuse the existing id grammar rather than mint a second one: [A-Za-z0-9_-]{1,64} admits a
     // UUID and rejects every character that could break a wire header (CR, LF, space, colon).
     assertIdToken(opts.id, "publish id");
@@ -315,9 +321,9 @@ export class EndpointMessaging {
         { msgID: opts.id, expect: { lastSubjectSequence: opts.expectedLastSubjectSeq } });
       return { ack: { seq: ack.seq, duplicate: ack.duplicate === true } };
     } catch (error) {
-      if (!retry || !isCasLoss(error) || !(error instanceof Error)) throw error;
-      const tip = Number(/^wrong last sequence: (\d+)$/.exec(error.message)?.[1]);
-      if (!Number.isSafeInteger(tip) || tip <= opts.expectedLastSubjectSeq) throw error;
+      if (!retry) throw error;
+      const tip = casLossSubjectTip(error);
+      if (tip === undefined || tip <= opts.expectedLastSubjectSeq) throw error;
       const rows = await this.parts.history.streamHistory(eventPayloadStream(this.identity.space), [subject], 1,
         undefined, AbortSignal.timeout(5000)).catch(() => []);
       const row = rows.at(-1);
@@ -465,12 +471,12 @@ export class EndpointMessaging {
     return { msg, ack: { seq: ack.seq, duplicate: ack.duplicate === true } };
   }
 
-  private async publishMsg(subject: string, msg: CotalMessage): Promise<{ seq: number; duplicate: boolean }> {
+  private async publishMsg(subject: string, msg: CotalMessage, stream?: string): Promise<{ seq: number; duplicate: boolean }> {
     if (!this.conn.js) throw new Error(this.notLiveMsg());
     assertPartsSerializable(msg.parts);
     // msgID = message id → free server-side dedup across JetStream redelivery.
     try {
-      const ack = await this.conn.js.publish(subject, JSON.stringify(msg), { msgID: msg.id });
+      const ack = await this.conn.js.publish(subject, JSON.stringify(msg), { msgID: msg.id, ...(stream ? { expect: { streamName: stream } } : {}) });
       return { seq: ack.seq, duplicate: ack.duplicate === true };
     } catch (error) {
       if (error instanceof TimeoutError)

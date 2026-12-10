@@ -8,8 +8,9 @@
  *   P1   the stock agent profile receives one authenticated DM and publishes one.
  *   N0   the narrow credential reads and acks its own `dm_` natively, and is denied DM publish,
  *        `$JS.API.INFO` and presence STREAM.INFO, each paired with the agent credential allowed.
- *   P2c  stock consume:true with the narrow credential still fails start on `$JS.API.INFO` before
- *        any `dm_` request (the base behaviour this mode exists for).
+ *   P2c  stock consume:true with the narrow credential still fails start before any `dm_` request
+ *        (the base behaviour this mode exists for). The first refused request is the routing
+ *        projection read, or `$JS.API.INFO` / the registry STREAM.INFO on a build without it.
  * Mode cells:
  *   P2   dmOnly with the same credential starts, handles that DM, acks it.
  *   U1   start + handle + ack + renewal through a creds source + stop resolves after close.
@@ -211,11 +212,15 @@ try {
       },
     }));
     const outcome = await within(ep.start().then(() => "started", () => "rejected"), 15000);
-    const known: Record<string, string> = { "$JS.API.INFO": "jsm-account-info", [`$JS.API.STREAM.INFO.KV_${channelBucket(space)}`]: "registry-stream-info" };
+    const known: Record<string, string> = {
+      "$JS.API.INFO": "jsm-account-info",
+      [`$JS.API.STREAM.INFO.KV_${channelBucket(space)}`]: "registry-stream-info",
+      [`$JS.API.STREAM.MSG.GET.KV_${channelBucket(space)}`]: "routing-projection-read",
+    };
     const cls = firstDenial === undefined ? "none" : (known[firstDenial] ?? "unexpected-subject");
     const before = sent.slice(0, firstDenial === undefined ? sent.length : sent.indexOf(firstDenial));
     check("P2c.stock-blocked: stock consume:true still refuses the narrow credential before any dm_ request",
-      outcome === "rejected" && (cls === "jsm-account-info" || cls === "registry-stream-info") && !before.some((s) => s.includes(R.durable)),
+      outcome === "rejected" && (cls === "jsm-account-info" || cls === "registry-stream-info" || cls === "routing-projection-read") && !before.some((s) => s.includes(R.durable)),
       { outcome, firstDenial: cls });
     await ep.stop().catch(() => {});
   }

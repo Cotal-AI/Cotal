@@ -778,6 +778,17 @@ Each space's `manager-status` reply carries `hostingIntent`, and a refused Manag
 result; a space that stays stopped fails the step with cause `SPACE_NOT_STARTED` and what its agent
 host said.
 
+A hosted Manager that is starting, stopping or restarting, or that is not running in a space this computer still
+hosts, is not a fix. The spaces step prints one line for each such space and never reports that every space is
+running while one of them is in that state. Each line is a step with the outcome `unchecked` and the Manager's
+`managerState` in the JSON form. Repair does not start, stop or signal those Managers. The background service
+handles them itself, the exit code stays 0, and the plan digest does not change when one of them changes state.
+When there is such a line, Repair adds a Next line that points to
+`cotal daemon status` and to running `cotal daemon repair` again. A space being disconnected has no hosting
+intent and gets no line. After
+`--apply`, these lines are not listed as repaired, and the same Next line is printed when the new check still finds
+such a Manager. The JSON result then carries `waiting: true`. An account's repair report names at most 8 of them.
+
 Every step that changes the service (set-up, start, restart, move, space start and old-registration
 removal) runs while Repair holds the agent-app admission lock (`agent-app.lock`), so no agent-app
 install, sign-in or pickup runs across it. A held lock fails the first such step with
@@ -1119,7 +1130,9 @@ applies share one run, and each account gets its own ack.
 `daemon status` and its JSON `account` section separate desired spaces from observed connection
 state, with computer identity, host support, last registration, desired revision and refusals.
 A desired space reads `connected` once its hosted Manager answers, because that is what lets the
-account launch agent applications on this computer. On a space that also hosts service endpoints,
+account launch agent applications on this computer. While the service is starting or restarting that
+Manager, the space reads `starting`, whatever the machine status service's registration says. A space
+with no Manager being started keeps reading that registration's state. On a space that also hosts service endpoints,
 the daemon's machine status service needs the space owner's approval. Until then the row carries
 `machineService: approval-pending` and status adds that it waits for the owner. The wait refuses
 nothing and the daemon asks again every 30 seconds. If the space reports that the proposal expired
@@ -1172,7 +1185,7 @@ when a successor Manager answers or registration removal is confirmed.
 An explicit `service-disconnect` closes the machine service and forgets its connection intent
 even when Manager registration cleanup refuses. The cleanup refusal remains visible in status.
 
-Daemon status includes `agents`, a per-space local inventory read from each hosted Manager over its parent IPC channel. A `read` observation contains agent name, application, optional pinned model, folder, start time and running or exited state. An `unreadable` observation means the Manager did not answer, changed during the read or exceeded the response bound. It never means no agents. Text and JSON show the same observation. The read changes no seat or admission state and carries no prompts, credentials or console links.
+Daemon status includes `agents`, a per-space local inventory read from each hosted Manager over its parent IPC channel. A `read` observation contains agent name, application, optional pinned model, folder, start time and running or exited state. An `unreadable` observation means the Manager did not answer, changed during the read or exceeded the response bound. It never means no agents. While the service is starting a Manager, its `unreadable` observation also carries `starting: true`: the Manager is not running yet, so there is nothing to read. A running Manager that did not answer has no `starting`. Text and JSON show the same observation. The read changes no seat or admission state and carries no prompts, credentials or console links.
 
 When the daemon observes a write failure because a filesystem is out of space or over quota,
 status includes `diskFull: true` and the text output adds a Disk row. Status requests and a
@@ -1381,7 +1394,8 @@ A successful pinned Manager status probe clears a superseded `lastRefusal` from 
 a failure with an observed code or signal and recent stderr, and disappearance without an exit status.
 During startup, status includes elapsed seconds and the last startup line. The background service
 waits while startup work progresses. After 90 seconds without progress it stops the Manager and
-records the reason and last evidence in status and `manager.log`.
+records the reason and last evidence in status and `manager.log`. It then starts the Manager again
+by itself. An update that is waiting for that Manager renews its wait for the stop.
 During registration and goal recovery, startup lines report completed artifact checks, credential
 revocation and verified eviction, and predecessor goals examined.
 A Manager's `reason` never holds a command or a web address:
@@ -1559,7 +1573,8 @@ GUI domain that does not answer refuses `TARGET_UNAVAILABLE`, and so does runnin
 `uninstall` boots the job out and removes the plist.
 Each hosted Manager runs in a separate LaunchAgent in that GUI domain. When the daemon updates or
 launchd restarts it after a crash, the replacement verifies and adopts the running Manager. The
-Manager keeps its agent processes and mesh connection. Stop, Remove and sign-out can also reach the
+Manager keeps its agent processes and mesh connection. An adopted Manager on an older version moves
+to the installed version once it has hosted nothing for 60 seconds, as on Linux and Windows. Stop, Remove and sign-out can also reach the
 owned Manager while the daemon is down. Sign-out applies only to Managers for the selected account.
 
 On Windows it is a scheduled task. Installation waits up to 60 seconds for Task Scheduler to
@@ -1597,7 +1612,8 @@ publishing. Uninstall holds that same lock through its final endpoint check and 
 the source and receipt, so a delayed updated native child cannot publish after removal.
 
 When the daemon does not answer on Windows and a scheduled task installation is recorded,
-`status` shows how to run `cotal daemon start` if the task is still registered. It names the log and
+`status` shows how to run `cotal daemon start`. If the task registration is missing, an explicit
+start restores it from the unchanged recorded definition before starting the service. It names the log and
 directs you to Task Scheduler for the task's state and last result if no log was created. Without
 an installation record, `status` and `start` direct you to `cotal daemon install` for a scheduled task or
 `cotal daemon serve` to run in a terminal. These remedies keep the selected `--daemon-home` and
@@ -1684,6 +1700,10 @@ success line is plain text; `--json` shapes its refusals. `status` prints the
 state, version, protocol, process ID, start time and uptime. It also lists each hosted Manager's last
 observed state, instance, PID, restart count, last refusal and Next. The status read does not wait for
 the space. The daemon reports a detected connection loss separately from the Manager's state.
+The restart count includes every restart since the service started. While a Manager is starting or
+restarting, its status reply also carries `exitsInARow`, how many times in a row it exited at start
+since it last answered. It carries `startupFailure` then only when every one of those exits had the same
+cause, so a reason never describes an exit it does not belong to.
 `--space <s>` selects one hosted space from the same observation, including a hosted Manager that is
 stopped or refused. When the background service does not host a Manager for `<s>`,
 `status` refuses with exit 2 instead of reporting a stopped Manager. The refusal lists the spaces

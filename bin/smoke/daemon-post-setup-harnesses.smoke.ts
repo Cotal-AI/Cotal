@@ -295,7 +295,10 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 const out = execFileSync(process.env.LATE_HARNESS_BIN, ["--version"], { encoding: "utf8" }).trim();
 const command = JSON.parse(process.env.COTAL_BEARER_CMD);
-const bearer = () => new Promise((resolve, reject) => execFile(command[0], command.slice(1), { env: { ...process.env, ...${JSON.stringify(smokeTelemetryOff)} }, windowsHide: true }, (err, stdout) => err ? reject(err) : resolve(stdout.trim())));
+const bearerEnv = { ...process.env };
+for (const key of Object.keys(bearerEnv)) if (key.startsWith("COTAL_")) delete bearerEnv[key];
+Object.assign(bearerEnv, ${JSON.stringify(smokeTelemetryOff)});
+const bearer = () => new Promise((resolve, reject) => execFile(command[0], command.slice(1), { env: bearerEnv, windowsHide: true }, (err, stdout) => err ? reject(err) : resolve(stdout.trim())));
 const ep = new CotalEndpoint({
   space: process.env.COTAL_SPACE,
   servers: process.env.COTAL_SERVERS,

@@ -218,7 +218,7 @@ try {
       }),
     one,
   );
-  check("on 1.x the catalog is returned synchronously as before", one.returned !== undefined && !(one.returned instanceof Promise));
+  check("on 1.x the catalog is read asynchronously", one.returned instanceof Promise);
   await list(v1, { refresh: true });
   check("on 1.x --refresh is passed through as before", argv(v1) === "models --pure --verbose\nmodels --pure --verbose --refresh", argv(v1));
 

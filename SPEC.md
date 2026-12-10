@@ -240,6 +240,7 @@ The **sender** of every delivery is a principal (§2), carried as **two adjacent
 | Purpose | Subject | Sender tokens | Delivery |
 | --- | --- | --- | --- |
 | Multicast | `cotal.<space>.chat.<owner>.<actor>.<channel...>` | 3–4 | §4 multicast |
+| Plugin channel | `cotal.<space>.ext.<owner>.<actor>.<plugin>.<resource...>` | 3–4 | §7.1 plugin channels |
 | Unicast | `cotal.<space>.inst.<recipOwner>.<recipActor>.<sndOwner>.<sndActor>` | 5–6 | §4 unicast |
 | Anycast | `cotal.<space>.svc.<role>.<owner>.<actor>` | 4–5 | §4 anycast |
 | Anycast take | `cotal.<space>.take.<role>.<owner>.<actor>` | 4-5 | §8.1 request/reply |
@@ -255,6 +256,10 @@ Token indexing is zero-based on `subject.split(".")`: `cotal` = 0, `<space>` = 1
 
 - `chat`: sender owner at token 3, actor at token 4; the channel is everything after, tokens 5+,
   so it may be hierarchical (`team.backend`).
+- `ext`: sender owner at token 3 and actor at token 4, as for `chat`. The channel is `ext.` followed
+  by tokens 5 and later: a literal plugin id and a resource path of at least one token, so the
+  subject has at least 7 tokens. A reader of this kind checks the owner and actor tokens and
+  requires the plugin id and the resource, and a subject that fails is treated as having no sender.
 - `svc`: route target at token 3; sender owner at token 4, actor at token 5. The `take` rail
   (§8.1) has the same layout, with the role at token 3.
 - `ep`: per-mode arities with the caller as the trailing identity tokens; §13.2 defines them.
@@ -264,8 +269,8 @@ The two-token sender is what lets a native publish grant **forge-lock** the send
 `inst.*.*.<myOwner>.<myActor>` permits a DM to anyone but only *as me*), so the broker enforces
 sender authenticity and a receiver need not re-verify a payload claim. A subject that does not match
 one of these shapes (wrong prefix or wrong per-kind arity) MUST be treated as having no sender and
-MUST NOT be read as a delivery. `parseSubject` **splits only**: it recovers the tokens but does not
-validate that `<owner>` is a well-formed owner token; trust comes from the broker's forge-locked
+MUST NOT be read as a delivery. `parseSubject` **splits only** for every kind but `ext`: it recovers
+the tokens but does not validate that `<owner>` is a well-formed owner token; trust comes from the broker's forge-locked
 grant, and a reader that surfaces content additionally rejects a non-principal owner token at the
 surfacing boundary (§9). Reference implementation: `parseSubject` in
 `packages/core/src/subjects.ts`.
@@ -334,7 +339,8 @@ covers the channel), so an authorized but offline target still receives it; an `
 deliver channel content to a target outside its read ACL. Durable mention routing resolves each
 lowercased name to a unique current instance id from presence at publish time; an ambiguous
 (multiple live matches) or unresolvable name yields no durable copy, and authorization is checked
-against the resolved id's current `allowSubscribe`. A
+against the resolved id's current `allowSubscribe`. On a plugin channel (§7.1) a mention writes no
+durable copy; a readable target gets the plugin mention notice below instead. A
 target authorized for a channel is **mention-reachable** there whether or not it is currently joined; this is intentional (an `@mention` can pull an authorized peer in) and is distinct
 from membership; a client SHOULD distinguish "joined" (actively subscribed) from "readable /
 mention-reachable" (in `allowSubscribe`) so an unjoined channel is not treated as "cannot reach me
@@ -344,10 +350,32 @@ here."
 whose `allowSubscribe` does not cover the channel, the delivery daemon sends the post's sender a DM
 from its own principal that names those targets. The message has a text part and a data part
 `{ "cotalMentionNotice": { channel, message, names } }`, where `message` is the post's `id`. Its
-`id`, which is also its JetStream message id, is `mention.<seq>.<id>` for the post's CHAT stream
-sequence and `id`, so a fan-out redelivered after a crash sends a duplicate the DM stream drops. A
+`id`, which is also its JetStream message id, is `mention.<seq>.<id>` for the post's stream
+sequence and `id`, so a fan-out redelivered after a crash sends a duplicate the DM stream drops. The
+stream is CHAT, or EXT for a plugin channel post (§7.1). A
 receiver MUST treat it as a notice only under the delivery lease check an anycast notice uses
 (§8.1). A notice is not a question and needs no answer.
+
+**Plugin mention notice.** When a post on a plugin channel (§7.1) mentions a target, the delivery
+daemon sends that target a DM from its own principal, on the unicast subject (§3) with the daemon as
+sender. A mention is resolved as above, and a name that matches none or several present agents yields no
+notice, as does a mention of the post's own sender. A notice goes only to a target whose live
+`allowSubscribe` and issued read list (the list its credential was minted with) both cover the
+channel. A mention of a target they do not cover is named in the mention notice to the sender
+instead. The daemon reads the target's ACL row again when it builds the notice and sends none if
+the row is gone or either list does not cover the channel. It also sends none when the post's
+`ts` is not a finite number or is more than five minutes old. The message has `to` set to the
+target's principal `<owner>.<actor>`, the post's `ts`, and no text part and no channel content. It
+has one data part:
+
+`{ "cotalPluginMention": { channel, message, seq } }`
+
+where `channel` is the plugin channel, `message` is the post's `id` and `seq` is the post's EXT
+stream sequence. Its `id`, which is also its JetStream message id, is
+`plugin-mention.<seq>.<id>.<principal>.<lifecycleUid>`, with `<principal>` the target's
+`<owner>.<actor>` and `<lifecycleUid>` the target's lifecycle from the ACL row, so a fan-out
+redelivered after a crash sends a duplicate the DM stream drops. The notice carries no authority:
+`readPluginMentionHistory` (§7.1) authorizes the caller again before it returns the post.
 
 A message delivered both live and durable is **one logical delivery**: receivers MUST deduplicate
 by `id` across classes (§8); the durable copy owns ack/commit; and a previously seen `id` MUST NOT
@@ -686,6 +714,9 @@ token.
 Space-wide defaults (`ChannelDefaults`: `replay?`, `replayWindow?`, `deliveryClass?`) live under
 the reserved key `=defaults`. Effective replay is `channel.replay ?? defaults.replay ?? true`.
 Effective delivery class is `channel.deliveryClass ?? defaults.deliveryClass ?? "durable"`.
+A plugin channel (§7.1) ignores a per-channel `ChannelConfig` entry: only the space defaults apply
+to its replay, and a post on it is never stored as a per-member copy, whatever the effective
+delivery class.
 `defaults.deliveryClass` MUST be written at space creation from the deployment profile
 (local/self-hosted ⇒ `durable`, persistence on by default; public/web-scale ⇒ `live`, durability
 opt-in per channel), so the effective default is always discoverable on the wire, never inferred
@@ -792,6 +823,134 @@ backstop re-check accepts the copy while any of its covering rows' intervals con
 subscription with `*` or the root `>` takes no durable membership: it is joined live only, and the
 client MUST say so.
 
+### 7.1 Plugin channels
+
+A space can route channels named `ext` or beginning `ext.` to a plugin rail instead of CHAT. A plugin
+channel is `ext.<plugin>.<resource...>`: a literal plugin id, with no `*` and no `>`, and a resource
+path of at least one token. Its posts are published on the `ext` subject (§3) and retained in
+`EXT_<space>` (§8).
+
+**Routing key.** An authenticated client chooses its route from the value at the key
+`=plugin-channel-space` in the channel registry bucket `cotal_channels_<space>`, which it reads from
+the stream leader on each connection. A client that is not authenticated, or that is DM-only, does
+not read it, and neither does a client whose card kind is `endpoint`. Such a client routes every
+channel on CHAT. The value is a JSON object with two fields and no others:
+`enabled` (boolean) and `epoch` (a non-negative safe integer). A key that is absent means the legacy
+route: every channel, including one named `ext`, is on CHAT. A deletion marker, a value that is not
+JSON, or a value with other fields is invalid, and a reader refuses it. `enabled: true` selects the
+plugin rail. The key is not channel configuration, and a reader of the registry skips it.
+
+**Join.** A plugin channel has no durable membership. After the read ACL check, a `durableJoin` for
+one replies `{ durable: false }` and writes no row. A client's join result for a plugin channel has
+`durable: false` and the `reason` `plugin channel posts are retained in channel history, not stored as
+individual copies`.
+
+**`readPluginMentionHistory`.** A target reads the post named by a plugin mention notice (§4) with the
+`readPluginMentionHistory` op of the `delivery` control service. The caller is the authenticated
+subject sender. The arguments are `{ channel, message, seq }`: `channel` is a concrete channel,
+`message` is the post's `id`, a non-empty string, and `seq` is a positive safe integer, the post's EXT
+stream sequence. The reply `data` is `{ item }`, where `item` is the post as a `CotalMessage`, or
+`null`.
+
+The daemon reads the caller's ACL row and requires that both its live `allowSubscribe` and its issued
+read list cover the channel. It then reads the post at `seq` on `EXT_<space>` under the channel's
+filter. `item` is that post when its `id` is `message`, its `channel` is `channel` and its `space` is
+the space; when the post at `seq` is absent or differs in any of these, `item` is `null`. A read never
+moves to a later post. After the read the daemon reads the ACL row again. The reply is the
+`access or delivery binding could not be verified` refusal below when there is no ACL row, when
+either list does not cover the channel, when the second row belongs to another lifecycle than the
+first, and when the daemon's binding to the space's plugin channel route cannot be verified before the
+read or after the second ACL read.
+
+The refusals are replies with `ok: false` and this `error`:
+
+- `readPluginMentionHistory: channel must be a non-blank string`.
+- The channel grammar's own refusal for an invalid channel, without the op name.
+- `readPluginMentionHistory: "<channel>" must be a concrete channel (durable membership is
+  per-concrete-channel, not wildcard)`.
+- `readPluginMentionHistory: expected a concrete channel, message ID and positive safe sequence`,
+  also for a `channel` that has leading or trailing white space.
+- `readPluginMentionHistory: channel is not on the isolated plugin rail`.
+- `readPluginMentionHistory: access or delivery binding could not be verified`.
+- `readPluginMentionHistory: message exceeds broker reply budget`.
+- `readPluginMentionHistory: ` followed by the message of an error raised by the ACL lookup (such as
+  two live rows for the caller) or by the read.
+
+The client reads `ok` first and, when it is false, raises the reply's `error`, or
+`readPluginMentionHistory failed` when there is none. It accepts a reply only when `data` is an object
+with its own `item` field. It maps `null` to no post. It accepts a post only when the post's `id` is
+the requested `message`, its `channel` is the requested channel, its `space` is its own space and its
+`parts` is an array, and otherwise raises `invalid plugin mention history reply`, which it also
+raises for a `data` without `item`.
+
+**Read access.** In a space whose route is enabled, a read ACL entry covers a channel only when the
+entry and the channel are on the same rail. A chat entry, including a pattern with `*` and the root
+`>`, covers no plugin channel, and a plugin entry covers no chat channel. A plugin entry covers a plugin
+channel only when both name the same literal plugin id, so `ext.slack.>` covers `ext.slack.team` and
+not `ext.other.team`. An entry that is not a plugin channel pattern, such as `ext`, `ext.>` or
+`ext.*.x`, which lack a literal plugin id, covers nothing. A family join (§7) must lie within one entry by
+the same rule. In a space whose route is not
+enabled, §7's rule applies unchanged.
+
+On a plugin channel, a `durableJoin`, a plugin mention notice (§4), `readHistory` and
+`readPluginMentionHistory` each require that both the caller's live `allowSubscribe` and its issued read
+list cover the channel. The issued read list is the list the caller's credential was minted with, and a
+plain ACL write cannot raise it.
+
+**Live delivery and history.** A client joins a plugin channel by a native core subscription to
+`cotal.<space>.ext.*.*.<plugin>.<resource...>`. That delivery is at-most-once: the copy has no ack and
+`durable: false`. A client drops its own posts. The delivery daemon writes no per-member copy of a plugin
+channel post, so a client that was not subscribed when a post was published receives it only from history
+(§8). The daemon binds one durable, `fanout`, on `EXT_<space>`, with explicit acks. It creates it to start
+at stream sequence 1, and it also accepts an existing `fanout` durable that was restored or that starts
+at the live frontier. For a plugin channel post its only effects are the mention notice to the sender
+and the plugin mention notices to the targets (§4). A stored copy addressed to a plugin channel is
+acknowledged and dropped, by the daemon's reader and by a client.
+
+The order of a join differs from §7's steps 1 and 2. The client subscribes and waits until the broker has
+accepted the subscription, then reads the last sequence of the channel's filter on `EXT_<space>` as the
+join frontier. If the effective replay (§7, from the space defaults only) is on, it reads retained posts up
+to that frontier, from the start of the retained window or from the `replayWindow` before now, and surfaces
+them with `MessageMeta.historical = true`. A later reconnect on the same route epoch reads from the
+sequence the client last reached up to the new frontier, and a reconnect with no such sequence runs the join
+replay again, whose posts are all `historical`. A post read from the last reached sequence is `historical`
+only when its `ts` is more than five minutes old; five minutes is this client's value, not a wire rule.
+
+A client deduplicates a plugin channel post by its subject and `id`, across live delivery and history,
+and an empty `id` is never coalesced (§4). The reference client keeps the most recent 8192 per channel
+and starts the set again when the route epoch changes. 8192 is this client's value, not a wire rule.
+
+**`readHistory`.** The `readHistory` op of the `delivery` control service reads `EXT_<space>` for a plugin
+channel, under the read access above. It has two refusals that carry no part of the request:
+
+- `readHistory: plugin channel authority is unavailable`, for a channel named `ext` or beginning `ext.`
+  when the daemon has not established the space's route, because it does not know it or because the space
+  is enabled and the daemon's `fanout` durable on `EXT_<space>` is not yet bound. The daemon checks this
+  before the read and also after a read on CHAT of such a name, when the route has since become the plugin
+  rail or unproven.
+- `readHistory: delivery binding could not be verified`, for a plugin channel when the daemon cannot
+  confirm, before the read or after it, that it still serves the shard on the same connection and, when
+  it validates the route, under the same admitted route.
+
+**A route the daemon has not established.** While the daemon has not established the space's route, a
+`durableJoin` for a channel named `ext` or beginning `ext.` is refused with
+`durableJoin: channel "<channel>" is not available yet. Retry the join.`, and a `listMemberships` reply
+omits the rows of such channels. For a plugin channel the daemon makes the same refusal when it cannot
+confirm its binding after reading the caller's ACL row.
+
+**The CHAT subject.** In a space whose route is enabled, a post on a CHAT subject whose channel is `ext`
+or begins `ext.` is not delivered. A client drops it, and the daemon acknowledges its CHAT fan-out entry
+without delivering it, or holds it for redelivery while the daemon has not established the route.
+
+**A changed route.** A client that has bound with a route reads the routing key again on each native
+reconnect. When `enabled` or `epoch` differs from the value it bound with, it raises
+`plugin channel routing changed; a full endpoint bind is required`. On that error, or any other failure
+to read or confirm the route at reconnect, the client closes the connection without a library reconnect
+instead of reusing its subscriptions. The delivery
+daemon raises `delivery plugin channel authority changed; a full endpoint bind is required` when the space's
+plugin channel state it reads from the leader has an `epoch` or `enabled` value that differs from the one it
+bound with, and it withholds the channels above until a full bind.
+
 ---
 
 ## 8. NATS + JetStream binding
@@ -804,6 +963,7 @@ mode.
 | `CHAT_<space>` | `cotal.<space>.chat.>` | Limits | file storage, `max_age` and `max_msgs_per_subject` from the chat history limit below, `discard=Old`, `allow_msg_ttl=false`, `allow_direct=true` |
 | `DM_<space>` | `cotal.<space>.inst.>` | Limits | file storage, `max_age` and `max_msgs_per_subject` from the DM history limit below, no Direct Get |
 | `TASK_<space>` | `cotal.<space>.svc.>` | WorkQueue | file storage, no Direct Get |
+| `EXT_<space>` | `cotal.<space>.ext.*.*.*.>` | Limits | file storage, `max_age` 30 days and `max_msgs_per_subject` 1000 in a new stream, `discard=Old`, no Direct Get; retains plugin channel posts (§7.1) |
 
 **History limits.** A space has one history limit for `CHAT_<space>` and one for `DM_<space>`. Each
 keeps an entry until the limit's count (`max_msgs_per_subject`) of newer entries share its subject,
@@ -846,7 +1006,7 @@ Durable consumers. Per-instance durables are keyed on the principal's **dash-for
 
 | Durable | Stream | Filter | Policy |
 | --- | --- | --- | --- |
-| `chathist_<owner>-<actor>-<uid>` | CHAT | one `cotal.<space>.chat.*.*.<channel>` per read | transient single-filter consumer for history reads (join-backfill / focus-recall); created per read scoped to one channel in `allowSubscribe`, then deleted; `AckNone`. History is ACL-bounded by the pinned filter, not membership-gated (§7, §9) |
+| `chathist_<owner>-<actor>-<uid>` | CHAT, or EXT for a plugin channel (§7.1) | one `cotal.<space>.chat.*.*.<channel>` per read, or on EXT one `cotal.<space>.ext.*.*.<plugin>.<resource...>` | transient single-filter consumer for history reads (join-backfill / focus-recall); created per read scoped to one channel in `allowSubscribe`, then deleted; `AckNone`. History is ACL-bounded by the pinned filter, not membership-gated (§7, §9) |
 | `dm_<owner>-<actor>-<uid>` | DM | `cotal.<space>.inst.<owner>.<actor>.>` | provisioner-created in auth mode at lifecycle activation; bind only; `DeliverPolicy.ByStartSequence` with `OptStartSeq = activationFrontier + 1`, where the **activation frontier** is the DM-stream's last sequence captured at activation (`0` on an empty stream, so the start is `1`): `ByStartSequence` is inclusive and the lifecycle interval is half-open, so the consumer starts strictly AFTER the frontier, never `All`, which would replay a recycled alias's history and the inactive-gap backlog; `AckExplicit`; `ack_wait=60000ms` |
 | `svc_<role>` | TASK | `cotal.<space>.svc.<role>.>` | provisioner-created in auth mode; bind only; `AckExplicit`; `ack_wait=60000ms`. **Intentionally role-shared, not lifecycle-scoped**: anycast work belongs to the role, and successive holders draining one pool is the contract |
 
@@ -900,7 +1060,8 @@ not confirm delivery; a missing acknowledgement leaves the outcome unknown.
 **Durable backstop (§4).** The per-subscriber durable copy is a delivery contract, not a pinned
 layout: each member has a private durable store, written on publish for a `durable` channel's current
 members and, for an `@mention` on a `live` channel, for each mentioned target authorized to read that
-channel (its `allowSubscribe` covers it), so an authorized but offline target still receives it. The
+channel (its `allowSubscribe` covers it), so an authorized but offline target still receives it. A
+plugin channel (§7.1) writes no such copy. The
 agent holds **no content-bearing read** on this mixed store. A **trusted reader** (the server-side
 delivery daemon) pulls each pending entry, re-authorizes `(instance, channel, message)` against the
 member's **current read ACL** and, for `durable`-channel fan-out entries, its **membership interval**
@@ -1299,7 +1460,9 @@ Every revision 58 command keeps its schemas, digests and capability. `spawn`'s s
 its `resume` MAY name an `ncs1_` handle, and its `launchOptions` MAY carry `seat-mode`.
 Revision 62 adds an optional live `source` pin to `harness-sessions`. It changes no other command
 or grant.
-Revision 63 adds the optional `variant` to the closed `show-persona` output. It is the stored
+Revision 63 adds the optional `outline` request and the `outline` and `outlineUnreadable` reply
+fields to `run-status`. It changes no other command or grant.
+Revision 64 adds the optional `variant` to the closed `show-persona` output. It is the stored
 template's variant, not the connector's default. The Manager MUST omit it if the template has no
 variant. The command keeps its existing visibility rules, and `list-personas` is unchanged.
 
@@ -1703,7 +1866,7 @@ Test vectors use these sample principals (`<owner>.<actor>`); `<ownerA>` = `u_aa
 - Bob: `<ownerB>.bob`
 - Reviewer role: `reviewer`
 
-Subject parsing. `parseSubject` **splits only** (§3): it recovers tokens by prefix and per-kind arity
+Subject parsing. `parseSubject` **splits only** (§3, except `ext`): it recovers tokens by prefix and per-kind arity
 but does NOT validate the owner token: a well-formed *split* is necessary, not sufficient, for a
 subject to be surfaced as a delivery. The last row shows an old-shape alias that split-parses yet MUST
 be dropped at the surfacing boundary (§9):
@@ -2047,6 +2210,72 @@ liveness precondition, MAY skip only holders in a cursor whose complete binding 
 restart from empty progress on any mismatch, and MUST reopen only after every current holder
 verifies. Cleanup occurs after reopen; a cursor that
 cannot be deleted cannot authorize a later freeze because that freeze has a different gate revision.
+
+**Broker-enforced revocation of a superseded serve family.** A ledger revoke denies new issuance;
+it does not stop the broker accepting a static JWT already issued. A composition MAY inject a
+broker revocation step into the endpoint barrier and reconciler; when it does:
+- Each serve JWT is minted on a fresh user key, and its `epcred` row records the key as
+  `credentialKey` together with the JWT's `iat`. The two are present together or not at all.
+- After the ledger revoke and before any eviction, the step adds every superseded key to the
+  space account's `revocations` with `at = max(now, row.exp)`. NATS refuses every JWT on the key
+  with `iat <= at`, and no JWT on a superseded key is minted again, so the entry cannot refuse a
+  successor. The barrier returns from the step only after the broker answered the update.
+- A row without `credentialKey` (written before keys were recorded) contributes the key bound to
+  that exact row by retained evidence (a credential whose digest is the row's `credentialId`). A
+  key is never derived from `holderPrincipal`. A row expired more than 60 s ago is skipped; any
+  other unbound row refuses, the gate stays frozen, and the refusal names when the last such row
+  expires. Once the broker has answered the update that revokes a recovered key, the step records
+  that key and its JWT's `iat` on the row, so a later takeover reads a keyed row whose key is
+  already revoked. A row that already records another key refuses and is not overwritten.
+- Eviction and its verification key on the user key (CONNZ `authorized_user`), not the
+  principal, because a successor shares the principal. The repair cursor then also binds the
+  sorted superseded key set (`userKeys`) and records `revokedKeys`, `verifiedKeys` and any
+  `recoveredCredentialId`; these fields are absent when no step is injected.
+- The self-hosted step is the only writer of the account claim besides `auth revoke-credential`;
+  both take the space's claim lock and write only the space's account record. It publishes to
+  one proven standalone server (§13.13) and refuses otherwise. It pushes as a `$SYS` user signed
+  with the broker's system-account seed. A root takes that seed from its space's trust record or
+  its spaces' retained records, since every space on a root shares the system account; an
+  unreadable account record, or a seed that names another account or does not derive it, refuses
+  before anything is written. A root none of whose spaces retained the seed composes no step for a
+  daemon-served endpoint: its takeovers evict the superseded family as before this step existed,
+  without refusing it at the broker, and the daemon logs the reason once, with the rotation that
+  would retain a seed where one is open to that root. Composing no step never settles what an
+  earlier step started, and never stands in for a root that can run it. A space with an
+  unanswered publication note, a space with no trust record, and a stripped signer, which never
+  hosts the broker, each compose the step, which refuses on that cause once it has keys to
+  revoke; an op whose repair cursor already recorded keys for the step refuses an attempt that
+  composes none. One update is in flight per
+  account. Before a push is sent, a durable note records it unconfirmed with the broker run's
+  `server_id`; only "jwt updated" clears the note. While the note names the current run, every
+  later publication refuses. Only a proven replacement of the same controlled broker clears it: the
+  same address and a new `server_id`, and on a root its own records pin the broker process the push
+  went to (kept in the note, only when that process held the address's listening socket) as exited,
+  and now pin a different, running process that holds that listening socket. Where the listener's
+  holder cannot be read (anything but a loopback address on Linux) a root never recovers by itself,
+  and the refusal names the note to remove once the broker run is known to be over. An injected
+  composition must supply its own proof of replacement, and without one never clears the note.
+- Every repair of a family whose registrations run the step runs it too (the reconciler and the
+  operator's gate repair), and refuses with the step's reason rather than reopen on the ledger
+  revoke alone.
+- A recovered pre-upgrade key may already carry an entry an operator wrote before its last JWT
+  was minted; that one entry is raised to the row's `max(now, exp)` and never lowered. Every other
+  existing entry stands.
+- Pruning. An entry protects every JWT on its key whose `iat` is at or before its `at`, so it can
+  be dropped only once every such JWT has expired. A daemon-served endpoint mints each serve JWT
+  on a fresh key, and records that key and the JWT's expiry where it mints it. No other key is
+  recorded, and `auth mint --identity` refuses to sign a recorded key again. A recorded key is spent once its expiry is more than 600 seconds past by the proven
+  broker's own clock, read from that server's replies to the topology proof. In each claim write,
+  under the claim lock, the step neither adds a spent key's entry nor keeps one, so the entries of
+  a family's retained historical rows do not pile up. Every other entry is kept: an operator's
+  entry, a raised entry for a recovered pre-upgrade key, and any key no mint recorded. Nothing is
+  spent when the broker's clock cannot be read, or reads as anything but an RFC 3339 date-time.
+  A record that does not read refuses the step, as does a key named twice.
+- Boundary: a broker that `cotal up` started is restarted by `cotal up`, which renders its
+  configuration from the saved claims. An external reload of a MEMORY-resolver broker re-reads
+  the configuration last rendered and re-admits keys revoked since, until the next `up`.
+- A caller that injects no step keeps the ledger revoke plus principal-keyed verified eviction
+  above.
 
 A standalone user-authorized service gate adds `authorityFamily: "service"` and a required
 `serviceAuthority` value. Its closed fields are `v: 1`, `assignmentDigest`, native
@@ -3041,8 +3270,8 @@ A responder MAY distribute its scatter and instance rails within a queue group n
 forms, one more token, the caller's issued `<generation>` (32 lowercase hex characters), placed
 between `<uid>` and `<nonce>` on every request and reply form. The legacy `ep.` rail and the
 `ep.v1.` rail are disjoint subject spaces at the broker: an issued credential holds rows on the
-versioned rail only, a legacy credential holds rows on the legacy rail only, and an endpoint
-serves both. A responder derives the reply subject from the authenticated request subject on
+versioned rail only, a legacy credential holds rows on the legacy rail except for the listing
+generation grants in §13.15, and an endpoint serves both. A responder derives the reply subject from the authenticated request subject on
 whichever rail it arrived, generation included. `v1` versions the rail encoding, not the
 protocol.
 
@@ -6071,8 +6300,8 @@ issuance never retries on the legacy rail. The `agent` profile and every other v
 apart from a listing generation's rows (below).
 
 **Listing issuance.** A credential on the legacy rail MAY carry one **listing generation**. It lets
-the credential ask the registry's `endpoints` question (§13.20) and nothing else on the versioned
-rail. The issuer adds three rows: the request publish for `registry` `endpoints` on the `one` route
+the credential ask the registry's `endpoints` question (§13.20) on the versioned rail. The issuer
+adds three baseline rows: the request publish for `registry` `endpoints` on the `one` route
 of `ep.v1` under the listing generation, the reply subscribe on that caller's own `ep.v1` reply rail,
 and the per-key `DIRECT.GET` of the listing's accepted row. That row's token is the first 32
 lowercase hex characters of SHA-256 over `"cotal.listing.v1\0"`, the connection id, `"\0"`, and the
@@ -6091,6 +6320,14 @@ credential MAY instead carry the `endpoints` request row on its own generation. 
 fixed at its first issuance, so a renewal of a credential issued without it stays byte-identical.
 An issued credential without that row has no listing generation either. A client reports any
 credential whose `endpoints` request publish the broker refuses as having no listing binding.
+
+For channel display labels (§13.24), a user-auth credential that has a ledger row and holds `tags`
+also holds the five `auth` request rows of `label-add`, `label-remove`, `label-set`, `label-list` and
+`label-list-many` on that listing generation. A principal with no ledger row, such as a chat session,
+receives none of these rows. A credential of an interactive grant with `admin` also holds the sixth
+row, `label-purge`, and the `channel-purger` view holds that one row and no other label row. The generation binds the exact actor
+grant and root credential. Reuse requires matching sources as well as an identical ceiling.
+Static credentials and elevated user-auth views other than `channel-purger` do not receive the label request rows.
 
 **Platform-owned user supervisor.** A trusted host composition MAY issue the closed manager-service
 registration material for one ordinary derived owner without that owner's IdP proof. This is an
@@ -8155,6 +8392,92 @@ bind proof record names, by a digest over the exact stored bytes; a mismatch ref
 
 ---
 
+### 13.24 Channel display labels
+
+Display labels are shared metadata for one concrete channel name in one user-auth space. They
+are stored separately from access policy. No access rule reads a display label. Open and static
+credential spaces do not serve display labels.
+
+Revision 5 of `ai.cotal.auth` serves six untargeted, ephemeral display label commands with a reply expected:
+
+| Command | Input | Success data |
+| --- | --- | --- |
+| `label-add` | `{channel, tag}` | `{channel, labelVersion, status}` |
+| `label-remove` | `{channel, tag}` | `{channel, labelVersion, status}` |
+| `label-set` | `{channel, tag}` | `{channel, labelVersion, status}` |
+| `label-list` | `{channel}` | `{channel, labelVersion, labels, restore?}` |
+| `label-list-many` | `{channels}` | `{channels: [{channel, labelVersion, labels}], restore?}` |
+| `label-purge` | `{channel}` | `{channel, result}` |
+
+The shapes are closed. A tag is `name` or `name:value`. Each component matches
+`[a-z0-9][a-z0-9_-]{0,63}`. `label-set` requires the valued form and replaces all valued labels
+with the same name. A bare label of that name remains independent. `label-list` returns distinct
+labels in lexical order and refuses an absent channel. A label record alone does not make a
+channel exist.
+
+`label-list-many` takes 1 to 50 unique concrete channel names. It returns only channels the caller
+may read and ordinary channel discovery shows to exist, in request order. The service checks the
+live caller and `tags` before discovery. It checks current and issued read authority for each name
+before looking up that name. Absent and unreadable names are omitted without a count or a reason.
+Unconfirmed authority or storage evidence fails the call without identifying the affected channel.
+The service rechecks the full returned set for the same issued caller before sending the reply.
+If the visible reply exceeds the broker limit, the entire call is refused as `resource-exhausted`
+with detail `ai.cotal.tags.channel-label-batch-limit`. The client can request fewer names.
+An unavailable discovery or label-store read returns `unavailable` with detail
+`ai.cotal.tags.channel-label-read-failed`.
+
+In a restored space, a successful list or batch returns `restore` once at the top level, even
+when the batch contains no rows. The closed member is `{restored: true, readOnly: true, history,
+cut}`. `history` is `snapshot` or `empty`; `cut` is the recorded UTC time with milliseconds or
+`null` when the cut was not recorded or history started empty. These values are current in the
+restored space. Never-restored spaces omit `restore`. Unproved stream state fails the read.
+After the ordinary edit checks, a broker-sealed restored store refuses edits with
+`failed-precondition`, outcome `not-executed`, detail `ai.cotal.tags.channel-label-restored-read-only`,
+and “Display labels are read-only in this restored space.” While `cotal up` still serves the live listener of a
+restore that an earlier release began and owes the label seal, every label command is refused with
+`failed-precondition`, outcome `not-executed`, detail `ai.cotal.tags.channel-label-seal-owed`, and a sentence that
+says labels are off for the space until the mesh is stopped and started once.
+
+`labelVersion` starts at zero. It changes when a channel's tags change and when a purge writes its fence, including for an empty set. A mutation
+reports `stored` or `unchanged`. Adding an existing label and removing an absent label are
+unchanged. A channel can hold up to 64 labels; a write over the byte bound is refused as a display
+label limit. Display label records do not expire. A channel removed without purge and created
+again under the same name shows its labels. On a user-auth space, the Auth service checks the
+signed-in caller's live `admin` purge right, clears labels before history or registry removal and clears them again after both, except that `cotal channel remove --purge` skips the second clearing when the channel was absent at discovery and the purge purged and removed nothing. The web dashboard and the console do no discovery, so they always clear twice.
+The channel-purger credential the Auth service mints has no label-store permission. A channel-purger credential minted from the space's signing material holds one `STREAM.INFO` row on the label stream and no row access. The purge writes a fence, including
+for a writable empty set, so an earlier admitted edit cannot restore labels after the purge. The
+audit records the purge and the proved endpoint caller. A restore refuses the purge of a non-empty
+label set before any removal; an empty or absent set can proceed without a label write. The success
+reply member `result` is `cleared`, `restored-empty` or `lost`. `lost` is answered, as not executed with no label write, when the broker reports lost messages in the label stream and the channel's own row is absent or holds no labels; the caller then removes history and registry and reports the labels as not cleared. When the label store holds no row for the name and the Auth service finds no card and no retained history for it, the purge is answered `not-found`, as not executed, and the service writes nothing and creates no store. A space without Auth runs a read-only preflight of
+the native store before any deletion, then purges the history, deletes the registry entry and clears the labels once; it follows
+the same restored rules. The preflight refuses, as not executed, every case it can know in advance, including a label row whose
+version cannot advance. A clear that fails after the deletions is reported as partial. One clear is enough there because a static
+space has no label service and static credentials hold no label request rows. If label clearing is
+unconfirmed before the removal, a user-auth purge MUST leave history and registry alone and report the uncertainty. If the final clearing is unconfirmed, the purge reports that history and registry were removed.
+Neither operation modifies access assignments.
+Deleting a space removes its display label store, including its purge fences.
+
+The ordinary user-auth callout grants the five request subjects of `label-add`, `label-remove`,
+`label-set`, `label-list` and `label-list-many` on the credential's issued
+listing generation (§13.15) when the principal has a ledger row and its signed scope includes `tags`.
+It grants the sixth, `label-purge`,
+when the credential belongs to an interactive grant whose signed scope includes `admin`; the
+`channel-purger` view holds only that one. The handler checks that the
+broker-authenticated caller is a proved interactive delegation root with a live user-auth grant and `tags`.
+A person may use these commands from their own signed-in web or terminal session. Started agents
+and connected chats cannot use these commands in this release, even if granted `tags`.
+It checks channel read against
+both the current grant and issued subscribe permissions. It checks all three before an admission
+and again before the reply. Revocation blocks new admissions; an edit already admitted may still commit afterward.
+If the final check refuses, a committed label and its audit entry remain.
+
+Each edit and its audit entry commit together. The audit identifies the credential's verified
+person and issued generation; callers cannot supply attribution. These commands have no
+operation ID and no replay. Clients MUST NOT rerun a mutation whose outcome is unknown. They can
+request a fresh list under current authority.
+
+---
+
 ## 14. Workflow runs (v0.5)
 
 ### Keyed submission prerequisite
@@ -8686,6 +9009,13 @@ program record alone. It is absent when the run has no recorded program. A progr
 cannot be read or parsed MUST be reported as `programUnreadable: string`, with no `programHash`,
 and never as a hash or as an absent program.
 
+A `run-status` request MAY carry `outline: true`. The view then also carries `outline`, the
+language's outline of the recorded program: every effect and scope its source writes, nested as
+step keys nest, with nothing run. A view MUST NOT carry `outline` unless the request asked for it.
+It is absent when the run has no readable recorded program. A recorded program that the answering
+host reads but refuses to parse MUST be reported as `outlineUnreadable: string` beside its
+`programHash`, with no `outline`, and never as an empty outline.
+
 An open checkpoint's journal step row MAY carry `schema`, the uninterpreted value recorded with
 its question. A status reader MUST preserve a recorded schema, including an empty record or
 `null`, and MUST NOT infer one from the program when the entry recorded none. This field provides
@@ -8877,7 +9207,9 @@ Grouped placeholders such as `<CHAT|DM|TASK>` mean one concrete subject per list
   profile hold no principal-route row; the static `agent-caller` profile (below) holds the caller rows
 - with a listing generation `<g>` (§13.15): `P.ep.v1.one.registry.endpoints.<owner>.<actor>.<uid>.<g>.*`
   and `$JS.API.DIRECT.GET.KV_cotal_accepted_<space>.$KV.cotal_accepted_<space>.accepted.v1.<token>`,
-  the listing's own accepted row and no other
+  the listing's own accepted row and no other; with scope `tags` on a user-auth mint, also the five
+  `P.ep.v1.one.auth.<label-add|label-remove|label-set|label-list|label-list-many>.<owner>.<actor>.<uid>.<g>.*`
+  rows, and from an interactive grant with `admin` the sixth, `label-purge` (§13.24)
 - endpoint request forms per minted capability (§13.9): every agent gets the baseline set
   (`describe` on all endpoints; the delivery endpoint's durable join/leave/list commands;
   self-targeted manager commands with authz-mode `self`, including `run-answer`, which the manager
@@ -9284,6 +9616,8 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-12-09 | **The plugin channel rail is written down (§7.1), additive.** In a space whose route is enabled, read ACL entries cover a channel only on their own rail and, for a plugin channel, only for the same literal plugin id. Plugin channel joins, mention notices and history reads need both the live and the issued read list. The section states live delivery, replay and deduplication on a plugin channel, the two new `readHistory` refusals, the withheld `durableJoin`, the drop of `ext` names on CHAT, and the refusals on a changed route. |
+| 2026-12-09 | **Plugin channel mention notices and mention history (§3, §4, §7, §7.1, §8), additive.** The delivery daemon sends a target of a mention on a plugin channel a `cotalPluginMention` DM that carries the channel, the post's `id` and its EXT stream sequence and no content, and the `readPluginMentionHistory` op of the `delivery` control service returns that post after authorizing the caller again. The `ext` subject kind, the `EXT_<space>` stream, the `=plugin-channel-space` routing key, history reads on EXT, and the cases where a plugin channel differs from a CHAT channel (no durable copy, per-channel config ignored, the mention notice's stream sequence) are written down. |
 | 2026-12-01 | **Saved-session handles bind the native store, and replies keep native details on the host (§13.22), clarification.** A connector's `sessions.list` names the store it read and each record's revision. A handle binds both, and `spawn` refuses one whose store or revision changed. A request claims a handle before the Manager reads the store again and checks claim and expiry after, so two requests at once launch one seat. Connector rejection text, its `supported: false` reason, titles that show native details and filesystem diagnostics stay off the wire. A cursor is checked before its `cwd`, and a full table refuses `resource-exhausted` instead of dropping a live handle or cursor. A preserved-Manager resume rechecks the seat mode before each launch. Only a connector that implements `Connector.sessions` lists sessions. Revision 59's schemas and digests are unchanged. |
 | 2026-12-01 | **The owner lists a harness's saved sessions before launch (§13.6, §13.21, §13.22, Appendix B), additive.** The Manager cluster advances to revision 59 with `harness-sessions`, capability `manager.sessions.read`, minted only into an interactive ledger row's `manager-caller` view that holds `spawn` and answered only for the owner the Manager is registered for. It lists a directory's saved sessions under opaque `ncs1_` handles, newest first, at most 32 a page with a cursor, and the connector's `launchOptions["seat-mode"]` values. A `spawn` whose `resume` names a handle resolves it before anything is provisioned, for the same caller, connector and directory, within 120 s, and refuses a stale, foreign or retaken handle without falling back. A `spawn` naming a seat mode the connector does not list, or a non-default one on a runtime other than the local `pty` child, is refused before provisioning. Earlier commands and their digests are unchanged; a plain `resume` still names a session id and forks. |
 | 2026-11-30 | **A setting that widens is writable only to what its launch names (§13.22), additive.** `set-option` on an approval policy, a sandbox or another setting that widens what the harness may do without asking takes only the values the launch's `fixedOptions` names; any other setting and any other value stays `locked` and is refused `failed-precondition`. The map rides the launch material file only, the Manager writes it fresh from its launch record on every relaunch, a delegated runtime refuses it, and a launch whose own start value lies outside its set is refused. No public launch field names the map yet. A harness client the seat does not control can still widen: the seat detects it afterwards, writes the allowed value back and interrupts a turn outside the set, and the harness's managed requirements remain the boundary. No cluster revision or digest changes. |
@@ -9337,7 +9671,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 | 2026-10-30 | **`spawn` takes an inline persona (§13.7).** An agent defines its helper on the spawn itself: the persona body, role, model, channels and capabilities, bounded as a catalog file is. The manager keeps the record in a private per-lifecycle snapshot written after the grant, refuses a restart once the snapshot changed, and removes it at retirement. `save: true` writes a create-only catalog copy of the checked grant under the requested name, owned as `define-persona` would own it for the spawner, or by the run's starter for a run's spawn. `define-persona` takes `capabilities`, bounded against the definer before the write. A run's spawn names its run (`runId`), so a static manager that does not host the run bounds it by the run's admission. The manager cluster advances to revision 45. Additive. |
 | 2026-10-30 | **A static spawn is bounded against the spawner's issued evidence (§13.15), breaking.** A caller that could spawn on a static space could hand its helper any channel or capability, because nothing compared the grant with what the caller held. The manager now resolves the caller's issued authority and refuses, by name, every channel and capability token the evidence does not cover, measured at the caller's own coordinate. A caller with no resolvable authority hands on no grant. Operator instruments and admin spawners are exempt. The helper's role and a workflow run's spawns are outside the bound in this revision. The user-auth ledger's own scope rule learns that `run` carries `spawn`. No wire change. |
 | 2026-10-30 | **The chat stream's history limit is configurable per space (§4, §7, §8).** `CHAT_<space>` keeps a post until it is older than the space's age or its sender has posted the space's count of newer ones on that channel, whichever comes first. A new space starts at 30 days and 1000 per sender. A stream with no age and any count, as every stream before this change was created, stays valid. The durable guarantee is bounded by this limit, and `replayWindow` is a read horizon that removes nothing. The reference implementation moves a stream still on no age and 1000 per sender to the default when `cotal up` starts its broker, which deletes posts older than 30 days. |
-| 2026-10-30 | **A registry lists the endpoints a caller can call (§13.15, §13.20), additive.** A space MAY run a registry, a registered endpoint named `registry` whose `endpoints` command lists the registered endpoints the caller holds a command on, with the request forms its recorded ceiling covers. It leaves out every endpoint the ceiling covers nothing of. On a space with a permission system the question rides `ep.v1`, and a credential on the legacy rail MAY carry a listing generation for it: three rows that reach only `registry` `endpoints` and the listing's own accepted row, with evidence recording the credential's complete ceiling. An issued credential MAY carry the same request row on its own generation, fixed at its first issuance. The registry reads that ceiling with a disclosure read that checks no source liveness and admits no effect. |
+| 2026-10-30 | **A registry lists the endpoints a caller can call (§13.15, §13.20), additive.** A space MAY run a registry, a registered endpoint named `registry` whose `endpoints` command lists the registered endpoints the caller holds a command on, with the request forms its recorded ceiling covers. It leaves out every endpoint the ceiling covers nothing of. On a space with a permission system the question rides `ep.v1`, and a credential on the legacy rail MAY carry a listing generation for it: three baseline rows that reach only `registry` `endpoints` and the listing's own accepted row, with evidence recording the credential's complete ceiling. A user-auth credential with `tags` also holds the `auth` display label request rows on that generation (§13.24). An issued credential MAY carry the same request row on its own generation, fixed at its first issuance. The registry reads that ceiling with a disclosure read that checks no source liveness and admits no effect. |
 | 2026-10-29 | **Manager connector status declares event-plane support (§13.7), additive.** Every `status.connectors` row now requires `eventPlane: boolean`, including rows built from the declared extension inventory before its package is imported. The fact is true only when the connector declares its event channel; it is never defaulted to true. The reference Manager cluster advances to revision 42. |
 | 2026-10-29 | **The Manager persona catalog has a typed removal command (§13.7), additive.** `remove-persona` rides the same `manager.persona` capability as `define-persona`, removes only the machine-local definition, refuses an unknown name, and accepts a safe filename stem even when it exceeds the current spawn-name limit. The reference Manager cluster advances to revision 41. |
 | 2026-10-28 | **A retiring lifecycle's fence is its ACL row (Appendix B).** The fence of the next entry lived only in one daemon's memory and was checked before a join wrote its row, so a join whose ACL lookup outlived the fence, a join from a still-connected seat after a daemon restart, or a join a quiesced predecessor finished after its successor's inventory each kept one row of a retired lifecycle. The manager now narrows the lifecycle's ACL row to an empty `allowSubscribe` before it asks for the inventory. The daemon re-reads that exact row before and after the write that creates a membership row, and removes the row and refuses the join when the channel is no longer within it. Other membership writes only update the revision they read. The daemon's own refusal and its wait for running writes stay, for a manager that does not narrow, as on a hosted daemon serving older managers. No wire change. |

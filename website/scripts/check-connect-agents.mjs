@@ -9,6 +9,7 @@ const guides = [
   'connect-apps',
   'connect-claude',
   'connect-chatgpt',
+  'connect-other-chat-apps',
   'connect-codex',
   'connect-opencode',
   'connect-more-apps',

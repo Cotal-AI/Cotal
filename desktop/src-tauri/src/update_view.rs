@@ -25,6 +25,8 @@ pub struct UpdateView {
 pub(crate) enum UpdateReasonCode {
     #[cfg_attr(not(any(test, all(cotal_updater, target_os = "windows"))), allow(dead_code))]
     StatusTimeout,
+    #[cfg(any(test, all(cotal_updater, target_os = "windows")))]
+    AgentsRunning,
 }
 
 impl UpdateView {
@@ -60,14 +62,16 @@ impl Cache {
 
 #[cfg(test)]
 #[test]
-fn status_timeout_code_does_not_change_base_cache_bytes() {
+fn reason_codes_do_not_change_base_cache_bytes() {
     let mut view = UpdateView {
         phase: "failed", checked_at: Some(123), reason: Some("fixture".into()), ..UpdateView::disabled()
     };
     let release = Some(serde_json::json!({"version":"0.165.0"}));
     let base = br#"{"v":2,"checked_at":123,"phase":"failed","reason":"fixture","release":{"version":"0.165.0"}}"#;
     assert_eq!(serde_json::to_vec(&Cache::from_view(&view, release.clone())).unwrap().as_slice(), base);
-    view.reason_code = Some(UpdateReasonCode::StatusTimeout);
-    assert_eq!(serde_json::to_value(&view).unwrap()["reasonCode"], "status-timeout");
-    assert_eq!(serde_json::to_vec(&Cache::from_view(&view, release)).unwrap().as_slice(), base);
+    for (code, wire) in [(UpdateReasonCode::StatusTimeout, "status-timeout"), (UpdateReasonCode::AgentsRunning, "agents-running")] {
+        view.reason_code = Some(code);
+        assert_eq!(serde_json::to_value(&view).unwrap()["reasonCode"], wire);
+        assert_eq!(serde_json::to_vec(&Cache::from_view(&view, release.clone())).unwrap().as_slice(), base);
+    }
 }

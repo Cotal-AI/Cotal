@@ -111,19 +111,36 @@ pub fn take_session(path: &Path) -> Result<Option<Receipt>, String> {
                 .and_then(|time| time.duration_since(UNIX_EPOCH).ok()).map(|elapsed| elapsed.as_millis() as u64);
             let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
             receipt.handover_until = if receipt.phase == "failed" { None } else { handover_until(modified, now) };
-            fs::remove_file(path).map_err(|error| format!("Desktop update result could not be cleared: {error}"))?;
+            // Preserve the original file time for CLI Repair after the one-shot app receipt is taken.
+            let handover = path.with_file_name("desktop-handover.json");
+            if receipt.phase == "installed" {
+                fs::rename(path, handover).map_err(|error| format!("Desktop update result could not be cleared: {error}"))?;
+            } else {
+                // A failed or unfinished update supersedes any previous hand-over.
+                clear_handover(path)?;
+                fs::remove_file(path).map_err(|error| format!("Desktop update result could not be cleared: {error}"))?;
+            }
             Ok(Some(receipt))
         }
         Ok(None) => Ok(None),
         Err(reason) => {
+            clear_handover(path)?;
             fs::rename(path, path.with_extension(format!("{}.invalid", unique())))
                 .map_err(|error| format!("{reason} Could not move it aside: {error}"))?;
             Err(reason)
         }
     }
 }
+fn clear_handover(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path.with_file_name("desktop-handover.json")) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("Desktop update result could not be cleared: {error}")),
+    }
+}
 pub fn clear_failed(path: &Path) -> Result<(), String> {
     if read(path)?.is_some_and(|receipt| receipt.phase == "failed" && !stopped_partway(&receipt)) {
+        clear_handover(path)?;
         fs::remove_file(path).map_err(|error| error.to_string())?;
     }
     Ok(())
@@ -199,10 +216,16 @@ fn read_setup_fields(receipt: &mut Receipt, result: &serde_json::Value) {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum AgentInventoryWait {
+    Unreadable(&'static str),
+    Occupied(String),
+}
+
 /// Checks the daemon's own status frame for held seats before an automatic Windows update handoff.
 /// `status.agents` projects `Manager.hostedAgents()` (`[...this.agents.values()]`), the same `this.agents`
 /// map counted by `Manager.hostedSeatCount()` (`this.agents.size`) in `managers-prepare-restart`.
-pub fn active_agents_reason(frame: &serde_json::Value) -> Result<Option<String>, String> {
+pub fn active_agents_reason(frame: &serde_json::Value) -> Result<Option<AgentInventoryWait>, String> {
     if frame["ok"].as_bool() == Some(false) {
         if frame["error"]["code"].as_str() == Some("NOT_RUNNING") { return Ok(None); }
         return Err(frame["error"]["message"].as_str().unwrap_or("The background service status could not be read.").to_string());
@@ -214,7 +237,7 @@ pub fn active_agents_reason(frame: &serde_json::Value) -> Result<Option<String>,
     let mut names = Vec::new();
     for row in rows {
         if row["state"].as_str() != Some("read") {
-            return Ok(Some("This update is waiting because Cotal couldn't check which agents are running. Nothing is stopped.".into()));
+            return Ok(Some(AgentInventoryWait::Unreadable("This update is waiting because Cotal couldn't check which agents are running. Nothing is stopped.")));
         }
         let agents = row["agents"].as_array().ok_or("The background service agent list is invalid.")?;
         for agent in agents {
@@ -225,11 +248,11 @@ pub fn active_agents_reason(frame: &serde_json::Value) -> Result<Option<String>,
     if names.is_empty() {
         Ok(None)
     } else {
-        Ok(Some(if names.len() == 1 {
+        Ok(Some(AgentInventoryWait::Occupied(if names.len() == 1 {
             format!("{} still uses files that this update replaces, so the update installs when it finishes. Nothing is stopped.", names[0])
         } else {
             format!("{} agents ({}) still use files that this update replaces, so the update installs when they finish. Nothing is stopped.", names.len(), names.join(", "))
-        }))
+        })))
     }
 }
 pub fn write(path: &Path, receipt: &Receipt) -> Result<(), String> {
@@ -396,10 +419,30 @@ mod tests {
         let path = root.join("desktop-apply.json");
         let receipt = Receipt { schema: 1, from: "0.164.8".into(), target: "0.164.9".into(), phase: "installed".into(), reopen: true, relaunch_pending: true, reason: None, code: None, outcome: None, blocking: None, continuity: None, handover_until: None };
         write(&path, &receipt).unwrap();
+        let original_time = fs::metadata(&path).unwrap().modified().unwrap();
         assert_eq!(take_session(&path).unwrap().unwrap().target, "0.164.9");
         assert!(take_session(&path).unwrap().is_none());
+        let handover = path.with_file_name("desktop-handover.json");
+        assert_eq!(read(&handover).unwrap().unwrap().target, "0.164.9");
+        assert_eq!(fs::metadata(&handover).unwrap().modified().unwrap(), original_time);
+        assert!(take_session(&path).unwrap().is_none(), "the retained hand-over is never a second app session receipt");
+        for phase in ["installing", "failed"] {
+            write(&path, &receipt).unwrap();
+            take_session(&path).unwrap();
+            let mut unsuccessful = receipt.clone();
+            unsuccessful.phase = phase.into();
+            unsuccessful.reason = Some("test process name and pid".into());
+            write(&path, &unsuccessful).unwrap();
+            assert_eq!(take_session(&path).unwrap().unwrap().phase, phase);
+            assert!(!path.exists());
+            assert!(!handover.exists());
+            assert!(take_session(&path).unwrap().is_none());
+        }
+        write(&path, &receipt).unwrap();
+        take_session(&path).unwrap();
         fs::write(&path, r#"{"schema":999,"future":true}"#).unwrap();
         assert!(take_session(&path).is_err());
+        assert!(!handover.exists(), "an invalid newer receipt supersedes the old hand-over");
         assert!(take_session(&path).unwrap().is_none());
         assert_eq!(fs::read_dir(&root).unwrap().filter(|file| file.as_ref().unwrap().path().extension().unwrap() == "invalid").count(), 1);
         fs::remove_dir_all(root).unwrap();
@@ -410,7 +453,14 @@ mod tests {
         fs::create_dir(&root).unwrap();
         let path = root.join("desktop-apply.json");
         let mut receipt = Receipt { schema: 1, from: "0.164.8".into(), target: "0.164.9".into(), phase: "failed".into(), reopen: false, relaunch_pending: false, reason: Some("test".into()), code: None, outcome: None, blocking: None, continuity: None, handover_until: None };
+        receipt.phase = "installed".into();
+        write(&path, &receipt).unwrap();
+        take_session(&path).unwrap();
+        let handover = path.with_file_name("desktop-handover.json");
+        assert!(handover.exists());
+        receipt.phase = "failed".into();
         write(&path, &receipt).unwrap(); clear_failed(&path).unwrap(); assert!(!path.exists());
+        assert!(!handover.exists(), "clearing a newer failure cannot revive the old hand-over");
         receipt.phase = "installed".into(); write(&path, &receipt).unwrap(); clear_failed(&path).unwrap(); assert!(path.exists());
         fs::remove_dir_all(root).unwrap();
     }
@@ -480,10 +530,10 @@ mod tests {
         let idle = serde_json::json!({"ok":true,"result":{"agents":[{"space":"team","state":"read","agents":[]}]}});
         assert_eq!(active_agents_reason(&idle).unwrap(), None);
         let exited_still_held = serde_json::json!({"ok":true,"result":{"agents":[{"space":"team","state":"read","agents":[{"name":"held_seat","state":"exited"}]}]}});
-        assert_eq!(active_agents_reason(&exited_still_held).unwrap().as_deref(), Some("held_seat still uses files that this update replaces, so the update installs when it finishes. Nothing is stopped."));
+        assert_eq!(active_agents_reason(&exited_still_held).unwrap(), Some(AgentInventoryWait::Occupied("held_seat still uses files that this update replaces, so the update installs when it finishes. Nothing is stopped.".into())));
         let busy = serde_json::json!({"ok":true,"result":{"agents":[{"space":"team","state":"read","agents":[{"name":"upgrade_fixture","state":"running"}]}]}});
-        assert_eq!(active_agents_reason(&busy).unwrap().as_deref(), Some("upgrade_fixture still uses files that this update replaces, so the update installs when it finishes. Nothing is stopped."));
+        assert_eq!(active_agents_reason(&busy).unwrap(), Some(AgentInventoryWait::Occupied("upgrade_fixture still uses files that this update replaces, so the update installs when it finishes. Nothing is stopped.".into())));
         let unreadable = serde_json::json!({"ok":true,"result":{"agents":[{"space":"team","state":"unreadable"}]}});
-        assert_eq!(active_agents_reason(&unreadable).unwrap().as_deref(), Some("This update is waiting because Cotal couldn't check which agents are running. Nothing is stopped."));
+        assert_eq!(active_agents_reason(&unreadable).unwrap(), Some(AgentInventoryWait::Unreadable("This update is waiting because Cotal couldn't check which agents are running. Nothing is stopped.")));
     }
 }

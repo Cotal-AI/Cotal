@@ -56,8 +56,11 @@ lists every service you can name here with its state and the one command that mo
 built-in services (the presets), whether started or not, and the ones you added. For saved services,
 State shows the instance's recorded state, as `service status` does. If several instances have
 different recorded states, it lists each distinct state. An HTTP readiness deadline leaves `unknown`,
-even when the process is still running, and an exit before readiness leaves `failed`. These are recorded
-outcomes, not fresh readiness checks. The instance table shows the separate process observation.
+even when the process is still running, and an exit before readiness leaves `failed`. A foreground
+instance with a native stop, such as the manager, whose process exits without that stop also leaves
+`failed` with its exit code or signal. That happens after a crash, or after a SIGTERM sent to its
+whole process group, which the process acts on itself. The next `start` relaunches it, as it does
+after a background instance crashes. These are recorded outcomes, not fresh readiness checks. The instance table shows the separate process observation.
 For a stopped stack member, the suggested start command names the stack’s project folder and space so it works from another project.
 Next still names `status` while any instance's process is running, so a failed start that left a
 process does not suggest starting another. Nothing starts a

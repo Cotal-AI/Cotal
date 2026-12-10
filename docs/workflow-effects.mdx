@@ -259,8 +259,9 @@ cancellation, a refused handoff) is never a reply, whatever the seat yields to t
 
 ## Message waits [#message-waits]
 
-`wait(message(channel, { from, matches }))` resolves with the first message posted on the channel
-after the wait opens that passes its filters. A message whose `from.id` differs from the sender its
+`wait(message(channel("name")))` resolves with the first message posted on the channel after the
+wait opens that passes its filters. The first argument to `message` is a channel handle. Pass
+`from` and `matches` in an optional second argument. A message whose `from.id` differs from the sender its
 subject names never matches, whether or not the wait sets `from`
 ([SPEC §5](../SPEC.md#5-envelopes)). `from` matches only messages whose subject sender is the
 principal this run recorded for the handle when it spawned the seat or bound the participant. The

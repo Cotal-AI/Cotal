@@ -11,6 +11,7 @@
  *   - `cotal ext --help` advertises the `root` subcommand (the `ext list` footer points users at it).
  * Runs the built binary. Run: pnpm smoke:ext-seed-help
  */
+import "@cotal-ai/smoke-kit";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";

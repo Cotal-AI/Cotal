@@ -34,6 +34,7 @@ import { trust, trustFlags, validateTrustArguments } from "./commands/trust.js";
 import { mint } from "./commands/mint.js";
 import { revokeCredential } from "./commands/revoke-credential.js";
 import { channels, channelArguments, channelComplete, channelFlags } from "./commands/channels.js";
+import { tagsCommand } from "./commands/tags.js";
 import { history, historyComplete, historyFlags, historySubcommands, validateHistoryArguments } from "./commands/history.js";
 import { artifacts, artifactsFlags, artifactsSubcommands, validateArtifactsArguments } from "./commands/artifacts-store.js";
 import { clean, cleanComplete, validateCleanArguments } from "./commands/clean.js";
@@ -592,6 +593,7 @@ const baseCommands: Command[] = [
     run: channels,
     complete: channelComplete,
   },
+  tagsCommand,
   {
     kind: "command",
     name: "history",

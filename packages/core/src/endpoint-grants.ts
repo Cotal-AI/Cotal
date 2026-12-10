@@ -367,6 +367,8 @@ export function baselineCallerCapabilities(): EpCapability[] {
  *  by default is not decided here. */
 export const ARTIFACTS_CAPABILITY = "artifacts";
 
+export { TAGS_CAPABILITY, DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_LIST_MANY, DISPLAY_LABEL_PURGE, DISPLAY_LABEL_PURGE_SCOPE } from "./display-label-commands.js";
+
 /** The `artifacts` capability's rows: one untargeted class-rail request row per served command. The
  *  commands authorize each call against the caller's live read rule and possession; the row only
  *  lets the request be sent. */
