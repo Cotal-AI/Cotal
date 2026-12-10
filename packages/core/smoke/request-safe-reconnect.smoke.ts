@@ -1,13 +1,16 @@
 /** Live native requests admitted immediately after credential reconnect starts. */
-import assert from "node:assert/strict";
+import assertBase from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect, type NatsConnection } from "@nats-io/transport-node";
 import { CotalEndpoint, createSpaceAuth, mintCreds, newIdentity, requestSafeReconnect, mintLifecycleUid, setupSpaceStreams, standaloneConnectOpts, controlServiceSubject, DEV_OWNER } from "@cotal-ai/core";
-import { SMOKE_BROKER_TOKEN, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { SMOKE_BROKER_TOKEN, countedAssert, emitSentinel, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { pickFreePort } from "./_free-port.js";
+
+const counted = countedAssert(assertBase);
+const assert: typeof assertBase = counted.assert;
 
 const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 const binary = process.env.NATS_SERVER_BIN ?? "nats-server";
@@ -167,6 +170,7 @@ try {
   assert.equal((await pausedClient.request("race", "after-resume", { timeout: 3000 })).string(), "after-resume");
   assert.equal(counts.get("after-resume"), 1);
   console.log("resumed broker: expired request stays unsent, subsequent native request replies once");
+  emitSentinel({ passed: counted.cells(), failed: 0 });
 } finally {
   await endpoint?.stop();
   await Promise.all(connections.map((nc) => nc.close()));

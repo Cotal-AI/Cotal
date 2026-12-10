@@ -1,10 +1,14 @@
-import assert from "node:assert/strict";
+import assertBase from "node:assert/strict";
 import { mkdtempSync, chmodSync } from "node:fs";
+import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
 import "../daemon/command.js";
 import { registry, type Command } from "@cotal-ai/core";
 import { parseRequest } from "../daemon/protocol.js";
 import { DAEMON_PROTOCOL_VERSION } from "../daemon/endpoint.js";
 import { createLoginCoordinator } from "../daemon/login.js";
+
+const counted = countedAssert(assertBase);
+const assert: typeof assertBase = counted.assert;
 
 const pins = { url: "https://native.example/api/auth", issuer: "https://issuer.example", audience: "resource" };
 const request = { v: DAEMON_PROTOCOL_VERSION, id: "probe", op: "login-start", idp: pins.url };
@@ -39,3 +43,4 @@ try {
   }
 } finally { globalThis.fetch = original; }
 console.log("PASS daemon discovery selection and staged login pin propagation");
+emitSentinel({ passed: counted.cells(), failed: 0 });

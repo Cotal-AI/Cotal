@@ -1,5 +1,5 @@
 /** A login committed while real HTTP revocation waits must survive the older logout. */
-import assert from "node:assert/strict";
+import assertBase from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
@@ -7,6 +7,10 @@ import { join } from "node:path";
 import { renderLogoutResult } from "../src/commands.js";
 import { loadIdpSession, saveIdpSession, type IdpSession } from "../src/login.js";
 import { conversationLogoutWarnings, signOutIdpSession } from "../src/logout.js";
+import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
+
+const counted = countedAssert(assertBase);
+const assert: typeof assertBase = counted.assert;
 
 const root = mkdtempSync(join(tmpdir(), "logout-session-race-"));
 const originalEnv = { ...process.env };
@@ -62,6 +66,7 @@ try {
   assert.match(text, /Local login:\s+kept/);
   assert.doesNotMatch(text, /Signed out|Sign in again/);
   console.log("PASS replacement login survives held HTTP revocation and is reported as kept");
+  emitSentinel({ passed: counted.cells(), failed: 0 });
 } finally {
   held?.end();
   await logout?.catch(() => {});

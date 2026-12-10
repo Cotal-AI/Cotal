@@ -1,10 +1,14 @@
 /** Check the desktop fixture's registry home with real broker/auth services, without a daemon. */
-import assert from 'node:assert/strict';
+import assertBase from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { countedAssert, emitSentinel } from '@cotal-ai/smoke-kit';
 import { findMesh, homeCotalDir } from '@cotal-ai/workspace';
 import { createFixtureSpace } from './_fixture-space.mjs';
+
+const counted = countedAssert(assertBase);
+const assert = counted.assert;
 
 const root = mkdtempSync(join(tmpdir(), 'fixture-space-home-'));
 const paths = { HOME: join(root, 'home'), XDG_CONFIG_HOME: join(root, 'config'), XDG_RUNTIME_DIR: join(root, 'run'), LOCALAPPDATA: join(root, 'local') };
@@ -27,6 +31,7 @@ try {
     } finally { await fixture.close(); }
     console.log(`PASS fixture-space-home: ${mode} home records the real fixture and rejects a mismatch before writes`);
   }
+  emitSentinel({ passed: counted.cells(), failed: 0 });
 } finally {
   for (const key of keys) {
     if (prior[key] === undefined) delete process.env[key];

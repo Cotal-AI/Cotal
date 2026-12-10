@@ -1,5 +1,5 @@
 /** The real update entrypoint must not forget a daemon receipt when runtime discovery fails. */
-import assert from "node:assert/strict";
+import assertBase from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
@@ -8,8 +8,11 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { skipSuite } from "@cotal-ai/smoke-kit";
+import { countedAssert, emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
 import { openTelemetryIntake } from "../../implementations/cli/smoke/_telemetry-intake.js";
+
+const counted = countedAssert(assertBase);
+const assert: typeof assertBase = counted.assert as typeof assertBase;
 
 if (process.platform !== "linux") skipSuite("daemon receipt without runtime: Linux runtime discovery only");
 const repo = join(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -131,6 +134,7 @@ console.log(${JSON.stringify(`XDG_CONFIG_HOME=${join(directory, "config")}`)});\
     console.log(`PASS real update without runtime: ${kind} receipt`);
   }
   await bootstrapGuards();
+  emitSentinel({ passed: counted.cells(), failed: 0 });
 } finally {
   await new Promise<void>(resolve => intake.server.close(() => resolve()));
   await new Promise<void>((resolve, reject) => registry.close(error => error ? reject(error) : resolve()));
