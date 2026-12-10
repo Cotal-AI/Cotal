@@ -225,7 +225,7 @@ try {
   console.log("\n2c. command handles and the full describe surface use separate caches");
   const client = new CotalEndpoint({
     space, servers: SERVERS, creds, lifecycleUid: uid,
-    card: { id: id.id, name: "cache-probe", kind: "agent" }, channels: [],
+    card: { id: id.id, name: "cache-probe", kind: "endpoint" }, channels: [],
     consume: false, watchPresence: false, watchChannels: false, registerPresence: false,
   });
   await client.start();
