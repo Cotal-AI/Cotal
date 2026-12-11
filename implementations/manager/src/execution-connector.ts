@@ -22,11 +22,12 @@ export interface ConnectorExecution {
 export class ConnectorNotInstalled extends Error {}
 
 /** A library uses its composition root's registry. An installed Manager checks membership and
- * pins the provider to the executing release before it loads any connector code. */
-export async function resolveExecutionConnector(name: string, installed: boolean, version: string): Promise<Connector> {
+ * pins the provider to the executing release before it loads any connector code. `localLaunch` is
+ * set only for the load of a local seat launch. */
+export async function resolveExecutionConnector(name: string, installed: boolean, version: string, localLaunch = false): Promise<Connector> {
   if (!installed) return registry.resolve<Connector>("connector", name);
   if (!manifestExtensionNames("connector").includes(name)) throw new ConnectorNotInstalled(connectorInstallHint(name));
-  return materializeFromManifest<Connector>({ kind: "connector", name }, { hint: ref => connectorInstallHint(ref.name), expectedGeneration: version });
+  return materializeFromManifest<Connector>({ kind: "connector", name }, { hint: ref => connectorInstallHint(ref.name), expectedGeneration: version, localLaunch });
 }
 
 export async function prepareExecutionConnector(connector: ExecutionConnector, version: string, cotal: string[], resolvedBinaries: Readonly<Record<string, string>>): Promise<void> {

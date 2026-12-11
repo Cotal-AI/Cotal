@@ -1,7 +1,7 @@
 /** Updates skip retained legacy configurations without claiming continuity and prove stopped controllers cold. */
 import "./update-isolation.js";
 import nodeAssert from "node:assert/strict";
-import { assertSmokeSandboxDown, countedAssert, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
+import { assertSmokeSandboxDown, countedAssert, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
@@ -12,7 +12,7 @@ import { dirname, join, resolve } from "node:path";
 import { createSpaceAuth } from "@cotal-ai/core";
 import type { MeshTarget } from "@cotal-ai/workspace";
 import { isStoppedLocalMesh, readManagerContinuity } from "../src/commands/update.js";
-import { assertRecordIdentity, authDir, clearCurrent, clearUpdateRecovery, findPreparedSpace, localProcessPath, MANAGER_PIDFILE, meshFile, parsePid, readCurrent, recordMesh, recordPreparedSpace, removeMesh, saveSpaceAuth, setCurrent, spaceKey, writeUpdateRecovery } from "@cotal-ai/workspace";
+import { assertRecordIdentity, authDir, clearCurrent, clearUpdateRecovery, findPreparedSpace, localProcessPath, MANAGER_PIDFILE, meshFile, parsePid, processStartToken, readCurrent, recordMesh, recordPreparedSpace, removeMesh, saveSpaceAuth, setCurrent, spaceKey, writeUpdateRecovery } from "@cotal-ai/workspace";
 import { writeStackJournal, STACK_ROLES, type StackJournal } from "../src/lib/stack-journal.js";
 import { serviceInstances, serviceInstanceStore, processServiceHost, requireProcessIdentity } from "../src/lib/service-instances.js";
 import { SEED_BUILTINS } from "../src/seed/paths.js";
@@ -20,9 +20,38 @@ import { SEED_BUILTINS } from "../src/seed/paths.js";
 const counted = countedAssert(nodeAssert);
 const assert: typeof nodeAssert = counted.assert;
 
-function checkForeignLaunch(bin: string, cwd: string, space: string, version: string, env: NodeJS.ProcessEnv & { XDG_CONFIG_HOME: string }): void {
+/** An installed connector whose seat is a real mesh endpoint, so a launch it serves joins presence. */
+const FOREIGN_CONNECTOR = `import { fileURLToPath } from "node:url";
+import { registry } from "@cotal-ai/core";
+const coreDist = fileURLToPath(import.meta.resolve("@cotal-ai/core"));
+const CHILD = [
+  "const fs=require('node:fs');const{pathToFileURL}=require('node:url');",
+  "import(pathToFileURL(process.env.CORE_DIST).href).then(async({CotalEndpoint})=>{",
+  "const ep=new CotalEndpoint({space:process.env.COTAL_SPACE,servers:process.env.COTAL_SERVERS,",
+  "creds:process.env.COTAL_CREDS?fs.readFileSync(process.env.COTAL_CREDS,'utf8'):undefined,",
+  "lifecycleUid:process.env.COTAL_LIFECYCLE_UID||undefined,channels:[],consume:false,registerPresence:true,watchPresence:false,",
+  "card:{id:process.env.COTAL_ID||undefined,name:process.env.COTAL_NAME,kind:'agent',meta:{'ai.cotal.manager.instance':process.env.COTAL_MANAGER_INSTANCE}}});",
+  "ep.on('error',()=>{});await ep.start();setInterval(()=>{},1000);});",
+].join("");
+registry.register({
+  kind: "connector", name: "foreign-e2e", requires: ["node"],
+  buildLaunch: (o) => ({
+    command: "node", args: ["-e", CHILD],
+    env: { PATH: process.env.PATH ?? "", CORE_DIST: coreDist, COTAL_SPACE: o.space, COTAL_SERVERS: o.servers ?? "", COTAL_ID: o.id ?? "", COTAL_CREDS: o.creds ?? "", COTAL_LIFECYCLE_UID: o.lifecycleUid ?? "", COTAL_NAME: o.name },
+  }),
+});
+`;
+
+/** Another installation's interrupted update, recorded in a shared Cotal home, must not stop this
+ *  installation's local launch: neither at the CLI's dispatch nor at its Manager, which loads the
+ *  launch's connector before it reserves the seat. Installation `a` runs its own space from its own
+ *  project folder, with a connector installed in `a`'s own connector set, so the load is real and `a`
+ *  can prove the record belongs to `b`. Everything that is not that proof still refuses. */
+function checkForeignLaunch(bin: string, cwd: string, version: string, server: string, env: NodeJS.ProcessEnv & { XDG_CONFIG_HOME: string }): void {
   if (process.platform !== "linux" && process.platform !== "darwin") return;
   const scratch = realpathSync.native(mkdtempSync(join(cwd, "foreign-launch-")));
+  const project = join(scratch, "project"), space = `foreign-${randomUUID()}`;
+  const sandbox = recordSmokeSandbox({ root: project, cotalHome: env.COTAL_HOME!, xdgConfigHome: env.XDG_CONFIG_HOME });
   const base = join(env.XDG_CONFIG_HOME, "cotal");
   const target = "9.8.7", id = "a".repeat(32);
   const metadata = { name: "cotal-ai", type: "module", version, bin: { cotal: "./dist/cotal.js" } };
@@ -49,9 +78,27 @@ function checkForeignLaunch(bin: string, cwd: string, space: string, version: st
     return { entry, execution, snapshot };
   }
   const a = prefix("a"), b = prefix("b");
-  const launch = (entry: string) => spawnSync(process.execPath, [entry, "spawn", "default", "--space", space, "--detach", "--plain"], {
-    cwd, env: { ...env, COTAL_SKIP_CONNECTOR_SEED: "0" }, encoding: "utf8", timeout: 45_000,
+  const run = (entry: string, args: string[]) => {
+    const options = { cwd: project, env, encoding: "utf8" as const, timeout: 120_000 };
+    assertSmokeSandboxDown(sandbox, args, options);
+    return spawnSync(process.execPath, [entry, ...args], options);
+  };
+  const launch = (entry: string, name = "foreign-seat") => spawnSync(process.execPath, [entry, "spawn", "default", "--agent", "foreign-e2e", "--name", name, "--no-events", "--space", space, "--detach", "--plain"], {
+    cwd: project, env: { ...env, COTAL_SKIP_CONNECTOR_SEED: "0" }, encoding: "utf8", timeout: 45_000,
   });
+  const ok = (label: string, result: ReturnType<typeof run>) => assert.equal(result.status, 0, `${label}\n${result.stdout}\n${result.stderr}`);
+  const fixture = join(scratch, "foreign-connector");
+  mkdirSync(fixture, { mode: 0o700 });
+  writeFileSync(join(fixture, "package.json"), JSON.stringify({ name: "cotal-ext-foreign-connector", version: "1.0.0", type: "module", main: "index.js", peerDependencies: { "@cotal-ai/core": "*" } }));
+  writeFileSync(join(fixture, "index.js"), FOREIGN_CONNECTOR);
+  // Installation `a` serves a space of its own beside the checkout's, with the connector in its own set.
+  let started = false;
+  try {
+  ok("installation a installs the fixture connector in its own connector set", run(a.entry, ["ext", "add", fixture]));
+  ok("installation a prepares its own space", run(a.entry, ["space", "create", space]));
+  const up = run(a.entry, ["up", "--detach", "--server", server]);
+  started = up.status === 0;
+  ok("installation a starts its space's stack", up);
   const noRecovery = /an interrupted update needs restoration/;
   const abandoned = { previous: version, installed: version, target, phase: "replacing" as const, reason: "interrupted update",
     owner: { pid: 2147483647, start: "dead-start", nonce: "old-owner" }, execution: b.execution, snapshot: b.snapshot };
@@ -68,14 +115,28 @@ function checkForeignLaunch(bin: string, cwd: string, space: string, version: st
     const recovery = join(env.COTAL_HOME!, "update-recovery.json"), before = readFileSync(recovery);
     const allowed = launch(a.entry), output = allowed.stdout + allowed.stderr;
     assert.match(output, /Managed launch/, output);
-    assert.match(output, /not found|unavailable|Original request|Agent started/i, output);
-    assert.doesNotMatch(output, noRecovery);
-    assert.deepEqual(readFileSync(recovery), before, "dispatch leaves the foreign record unchanged");
+    assert.doesNotMatch(output, noRecovery, "the Manager loads the launch's connector beside another installation's interrupted update");
+    assert.equal(allowed.status, 0, `the launch beside another installation's interrupted update starts its seat\n${output}`);
+    assert.deepEqual(readFileSync(recovery), before, "the launch leaves the foreign record unchanged");
+    // A connector load that is not a launch keeps the strict rule beside the same record.
+    const models = run(a.entry, ["models", "--harness", "foreign-e2e", "--space", space, "--plain"]);
+    assert.notEqual(models.status, 0, `a models read is not a launch\n${models.stdout}\n${models.stderr}`);
+    assert.match(models.stdout + models.stderr, noRecovery, "a models read still refuses another installation's interrupted update");
+    assert.deepEqual(readFileSync(recovery), before, "the refused read leaves the foreign record unchanged");
     refuse(b.entry, abandoned, "the owning installation still blocks");
+    refuse(a.entry, { ...abandoned, execution: a.execution, snapshot: a.snapshot }, "an interrupted update of this same installation blocks");
+    refuse(a.entry, { ...abandoned, owner: { pid: process.pid, start: processStartToken(process.pid) ?? "", nonce: "live-owner" } }, "a live recorded updater blocks");
     refuse(a.entry, { ...abandoned, execution: join(scratch, "absent") }, "missing journal blocks");
     refuse(a.entry, { ...abandoned, snapshot: a.snapshot }, "disagreeing owners block");
     refuse(a.entry, { ...abandoned, snapshot: join(base, ".update-snapshot-legacy") }, "unscoped snapshot blocks");
   } finally { clearUpdateRecovery(); }
+  ok("installation a stops the launched seat", run(a.entry, ["stop", "foreign-seat", "--space", space]));
+  } finally {
+    // Leave the home as the rest of the suite expects even when a cell above failed.
+    if (started) ok("installation a stops its space's stack", run(a.entry, ["down", "--yes"]));
+    ok("installation a forgets its space", run(a.entry, ["space", "forget", space]));
+    ok("installation a removes the fixture connector", run(a.entry, ["ext", "remove", "cotal-ext-foreign-connector"]));
+  }
 }
 
 function offlineUpdateFixture(bin: string, cwd: string, version: string, env: NodeJS.ProcessEnv) {
@@ -477,7 +538,7 @@ try {
     assert.equal(up.status, 0, `${up.stdout}\n${up.stderr}`);
     checkInaccessibleUpdate(bin, other, controllerProject, controllerSpace, version, env);
     checkDeniedManagerUpdate(bin, other, controllerProject, controllerSpace, version, env, "static");
-    checkForeignLaunch(bin, controllerProject, controllerSpace, version, env);
+    checkForeignLaunch(bin, controllerProject, version, `nats://127.0.0.1:${await freePort()}`, env);
     expectSuccess(["send", "-c", "general", "broker still running after update"]);
     expectSuccess(["down", "--yes"]);
     started = false;

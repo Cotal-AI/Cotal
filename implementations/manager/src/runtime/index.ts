@@ -34,9 +34,9 @@ export interface RuntimeExecution {
   loadRuntime(kind: string): Promise<ExecutionRuntime>;
 }
 
-export async function materializeSeatRuntime(asked: string, version: string): Promise<void> {
+export async function materializeSeatRuntime(asked: string, version: string, localLaunch = false): Promise<void> {
   if (!manifestExtensionNames("runtime").includes(asked)) throw new Error(runtimeInstallHint(asked));
-  await materializeFromManifest<RuntimeProvider>({ kind: "runtime", name: asked }, { hint: ref => runtimeInstallHint(ref.name), expectedGeneration: version });
+  await materializeFromManifest<RuntimeProvider>({ kind: "runtime", name: asked }, { hint: ref => runtimeInstallHint(ref.name), expectedGeneration: version, localLaunch });
 }
 
 /** Adopt a durable handle, or refuse by name when this runtime has no adopt method. */

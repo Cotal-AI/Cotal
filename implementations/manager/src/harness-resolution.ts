@@ -116,8 +116,8 @@ export class HarnessResolution {
   // is the one that runs.
   private get installedExtensions() { return this.deps.installedExtensions(); }
 
-  resolveConnector(name: string): Promise<ExecutionConnector> {
-    return resolveExecutionConnector(name, this.installedExtensions, this.config.expectedConnectorGeneration);
+  resolveConnector(name: string, localLaunch = false): Promise<ExecutionConnector> {
+    return resolveExecutionConnector(name, this.installedExtensions, this.config.expectedConnectorGeneration, localLaunch);
   }
 
   /** The harness binaries a managed launch runs, or the refusal naming what is missing. Spawn, resume,

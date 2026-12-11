@@ -48,12 +48,75 @@ const abandoned={previous,target,installed:previous,phase:'replacing',reason:'in
 workspace.writeUpdateRecovery(abandoned);
 assert.equal(foreignUpdateInstallation(workspace.readUpdateRecovery()),true,'two protected paths identify B');
 await assert.rejects(retainConnectorSeat('manager','ordinary'),/interrupted update needs restoration/,'non-launch access still blocks');
+// The load a local launch makes passes the lock as its seat reservation does, and reaches the manifest,
+// which names no such connector. Any other load refuses the same record before it reads the manifest.
+const probe={kind:'connector',name:'foreign-probe'};
+const passed=/no installed extension provides connector "foreign-probe"/, refused=/interrupted update needs restoration/;
+await assert.rejects(workspace.materializeFromManifest(probe,{localLaunch:true}),passed,'a local launch loads its connector beside a proven foreign record');
+await assert.rejects(workspace.materializeFromManifest(probe),refused,'a load that is not a launch still refuses a foreign record');
+// A provider a launch already loaded stays registered for the process. A later load that is not a
+// launch makes its own strict claim and refuses; the registered provider does not answer for it.
+const {registry}=await import(${JSON.stringify(import.meta.resolve("@cotal-ai/core"))});
+registry.register({kind:'connector',name:'foreign-probe',buildLaunch:()=>({command:'true',args:[]})});
+assert.equal(registry.has('connector','foreign-probe'),true,'the provider is registered in this process');
+await assert.rejects(workspace.materializeFromManifest(probe),refused,'a load that is not a launch refuses even when the provider is already registered');
+// A local-launch load that passed the foreign record holds the installation lock while its provider
+// imports. The fixture's import parks on a latch, so the claims below overlap that hold with no sleep.
+// An independent strict claimant in this process must refuse the record, not share the launch's hold;
+// a claim made inside the same load, and another local launch, still share it.
+const closure=await import(${JSON.stringify(pathToFileURL(join(import.meta.dirname, "../src/update-closure.ts")).href)});
+const latched={kind:'connector',name:'latched-probe'}, latchedPkg='cotal-ext-latched-probe';
+workspace.saveExtensionsManifest({extensions:[{pkg:latchedPkg,version:'1.0.0',commands:[],provides:[latched]}]});
+const latchedDir=workspace.extensionPackageDir(latchedPkg);
+mkdirSync(latchedDir,{recursive:true,mode:0o700});
+writeFileSync(join(latchedDir,'package.json'),JSON.stringify({name:latchedPkg,version:'1.0.0',type:'module',main:'index.js'}));
+writeFileSync(join(latchedDir,'index.js'),[
+  "globalThis.__latchedRegistry.register({kind:'connector',name:'latched-probe',buildLaunch:()=>({command:'true',args:[]})});",
+  "try{const release=globalThis.__claimNested();release();globalThis.__nested='shared';}catch(e){globalThis.__nested=e.message;}",
+  "globalThis.__entered();",
+  "await globalThis.__latch;",
+].join(''));
+globalThis.__latchedRegistry=registry;
+globalThis.__claimNested=()=>workspace.claimUpdateClosureAccess();
+let open;
+globalThis.__latch=new Promise(resolve=>{open=resolve;});
+const entered=new Promise(resolve=>{globalThis.__entered=resolve;});
+const loading=workspace.materializeFromManifest(latched,{localLaunch:true});
+const first=await Promise.race([entered.then(()=>'entered'),loading.then(()=>'finished')]);
+assert.equal(first,'entered','the launch load is held open inside its import');
+const outcome=(claim)=>claim.then(result=>{if(typeof result==='function')result();else result.ended();return 'shared';},error=>error.message);
+const asyncStrict=await outcome(closure.claimUpdateClosureAccessAsync());
+let syncStrict;
+try{const release=workspace.claimUpdateClosureAccess();release();syncStrict='shared';}catch(error){syncStrict=error.message;}
+const seatStrict=await outcome(retainConnectorSeat('manager','overlap-strict'));
+const seatLaunch=await outcome(retainConnectorSeat('manager','overlap-launch',true));
+open();
+await loading;
+assert.equal(globalThis.__nested,'shared','a claim made inside the launch load shares its hold');
+assert.match(asyncStrict,refused,'an independent async strict claim during a launch load refuses the foreign record');
+assert.match(syncStrict,refused,'an independent sync strict claim during a launch load refuses the foreign record');
+assert.match(seatStrict,refused,'a strict seat reservation during a launch load refuses the foreign record');
+assert.equal(seatLaunch,'shared','another local-launch reservation during the load shares the hold');
+assert.equal(registry.has('connector','latched-probe'),true,'the launch load registered its real provider');
+await assert.rejects(workspace.materializeFromManifest(latched),refused,'after a launch loaded a real provider, a load of the same connector that is not a launch refuses');
 const holder=await retainConnectorSeat('manager','accepted',true);
 assert.equal(holder.active,true,'A reserves its own connector holder');
 holder.ended();
 assert.equal(workspace.updateActivationBlocked(),true,'hosted activation stays blocked');
 workspace.writeUpdateRecovery({...abandoned,owner:{pid:process.pid,start:workspace.processStartToken(process.pid),nonce:'live-owner'}});
 await assert.rejects(retainConnectorSeat('manager','active',true),/interrupted update needs restoration/,'a live recorded updater is not abandoned');
+await assert.rejects(workspace.materializeFromManifest(probe,{localLaunch:true}),refused,'a launch load refuses while the recorded updater is alive');
+workspace.writeUpdateRecovery({...abandoned,execution:join(transaction,'absent.json')});
+await assert.rejects(workspace.materializeFromManifest(probe,{localLaunch:true}),refused,'a launch load refuses when the record names a missing journal');
+workspace.writeUpdateRecovery({...abandoned,snapshot:mkdtempSync(join(own,'.update-snapshot-'))});
+await assert.rejects(workspace.materializeFromManifest(probe,{localLaunch:true}),refused,'a launch load refuses when the snapshot is not the journal installation');
+const ownLib=dirname(dirname(dirname(dirname(entry)))), ownTransaction=join(ownLib,'.cotal-generations','.transaction-own');
+mkdirSync(ownTransaction,{recursive:true,mode:0o700});
+const ownExecution=join(ownTransaction,'execution.json');
+writeFileSync(ownExecution,JSON.stringify({...journal,installed:dirname(dirname(entry)),launchEntry:entry,target:{...journal.target,root:join(ownLib,'.cotal-generations',id,'cotal-ai')}}),{mode:0o600});
+workspace.writeUpdateRecovery({...abandoned,execution:ownExecution,snapshot:mkdtempSync(join(own,'.update-snapshot-'))});
+assert.equal(foreignUpdateInstallation(workspace.readUpdateRecovery()),false,'this installation update is never foreign');
+await assert.rejects(workspace.materializeFromManifest(probe,{localLaunch:true}),refused,'a launch load refuses an interrupted update of this same installation');
 workspace.writeUpdateRecovery(abandoned);
 assert.equal(foreignUpdateInstallation({...abandoned,snapshot:join(own,'.update-snapshot-wrong')}),false,'wrong installation is not proof');
 chmodSync(execution,0o644);

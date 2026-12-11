@@ -957,10 +957,10 @@ export class Manager {
   }
 
   /** Check installed runtime membership before resolving a backend for a new seat. */
-  protected async loadSeatRuntime(kind: string | undefined): Promise<void> {
+  protected async loadSeatRuntime(kind: string | undefined, localLaunch = false): Promise<void> {
     const asked = kind?.trim();
     if (!this.installedExtensions || this.execution === "none" || !asked || asked === "auto" || asked === "pty" || asked === this.runtime.kind) return;
-    await materializeSeatRuntime(asked, this.config.expectedConnectorGeneration);
+    await materializeSeatRuntime(asked, this.config.expectedConnectorGeneration, localLaunch);
   }
 
   /** The backend one seat launches, restarts, and is reaped through. An omitted or blank choice is
