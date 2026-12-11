@@ -1,0 +1,3 @@
+# an agent launched with no folder on the daemon-hosted Manager works in a folder of its own,
+# outside the Manager's private state, and an empty one is removed at retirement.
+smoke:manager-agent-folder
