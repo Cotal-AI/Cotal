@@ -1,0 +1,2 @@
+# Seat custody: the three answers to whether a launcher runs inside a systemd user service.
+smoke:seat-user-service

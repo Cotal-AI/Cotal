@@ -9,6 +9,7 @@ import { MANAGER_STATUS_CONTRACT } from "../src/manager-service-contract.js";
 import { LegacyPtyRuntime } from "../src/runtime/pty.js";
 import { CustodialPtyRuntime } from "../src/runtime/custodial-pty.js";
 import { ScopedPtyRuntime } from "../src/runtime/scoped-pty.js";
+import * as scopedPty from "../src/runtime/scoped-pty.js";
 import { launchSeat, readRecord } from "@cotal-ai/seat";
 import type { Runtime } from "@cotal-ai/core";
 
@@ -99,6 +100,29 @@ const file = (path: string): string => {
     threw === `custody transport unsupported on ${process.platform}`,
     threw,
   );
+}
+
+{
+  // Finding 7: where a new terminal seat goes, from the user-service read and whether this Manager is a
+  // supervised hosted unit. Reached by name so the suite compiles before the decision exists.
+  type Topology = { state: "inside"; unit: string } | { state: "outside" } | { state: "unknown"; reason: string };
+  type Placement = { place: "scoped" } | { place: "in-process" } | { place: "refused"; reason: string };
+  const decide = (scopedPty as unknown as { terminalPlacement?: (t: Topology, supervised: boolean) => Placement }).terminalPlacement;
+  const at = (t: Topology, supervised: boolean): Placement | undefined => {
+    try {
+      return decide?.(t, supervised);
+    } catch {
+      return undefined;
+    }
+  };
+  const inside = { state: "inside", unit: "cotal-manager-x.service" } as const;
+  const unknown = { state: "unknown", reason: "the cgroup file could not be read" } as const;
+  check("placement: inside a user service, a terminal seat is scoped", at(inside, true)?.place === "scoped" && at(inside, false)?.place === "scoped", [at(inside, true), at(inside, false)]);
+  check("placement: proved outside and not supervised, a terminal seat stays in-process as today", at({ state: "outside" }, false)?.place === "in-process", at({ state: "outside" }, false));
+  check("placement: cannot tell and not supervised, a terminal seat stays in-process as today", at(unknown, false)?.place === "in-process", at(unknown, false));
+  const refused = at(unknown, true);
+  check("placement: cannot tell on a supervised hosted unit, that terminal launch is refused with the reason", refused?.place === "refused" && /could not tell|cannot tell/.test(refused.reason), refused);
+  check("placement: cannot tell is never treated as scoped", at(unknown, true)?.place !== "scoped" && at(unknown, false)?.place !== "scoped");
 }
 
 const drop = (target: unknown): void => {

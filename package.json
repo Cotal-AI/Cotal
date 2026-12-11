@@ -996,6 +996,7 @@
     "smoke:seat-controller-client": "pnpm --filter @cotal-ai/seat build && tsx packages/seat/smoke/controller-client.smoke.ts",
     "smoke:seat-startup-outcome": "pnpm --filter @cotal-ai/seat build && tsx packages/seat/smoke/startup-outcome.smoke.ts",
     "smoke:seat-scope-occurrence": "tsx packages/seat/smoke/scope-occurrence.smoke.ts",
+    "smoke:seat-user-service": "tsx packages/seat/smoke/user-service.smoke.ts",
     "smoke:ep-serve:auth": "tsx packages/core/smoke/endpoint-serve-auth.smoke.ts",
     "smoke:ep-serve:guest": "tsx packages/core/smoke/endpoint-serve-guest.smoke.ts",
     "smoke:scatter-liveness": "tsx packages/core/smoke/scatter-liveness.smoke.ts",
