@@ -164,16 +164,18 @@ export function dropInitialActivation(): void {
   writeUpdateRecovery(rest);
 }
 
-/** Take the initial-activation marker, if the record is still in its first replacement; it is removed from the
- *  record in the same write, so a retry, resume, repair or watcher child never sees it. */
+/** Take the initial-activation marker, if it is this transaction's and the record has not moved to a restore; it is
+ *  removed from the record in the same write, so a retry, resume, repair or watcher child never sees it. */
 export function takeInitialActivation(): { id: string; cut: unknown } | undefined {
   const record = readUpdateRecovery();
   const marker = record?.initialActivation;
   if (!record || !marker) return undefined;
   const { initialActivation: _taken, ...rest } = record;
   writeUpdateRecovery(rest);
-  // Only the transaction that wrote it, still in its first replacement, may use it; any other reader just removes it.
-  if (record.phase !== "replacing" || !marker.owner || marker.owner !== record.owner?.nonce) return undefined;
+  // Only the transaction that wrote it may use it, before any restore: its own bound child writes the verified
+  // revision just before its wait. A resume rewrites the owner; a restore moves the phase on. Any other reader just
+  // removes it.
+  if ((record.phase !== "replacing" && record.phase !== "verified-ready") || !marker.owner || marker.owner !== record.owner?.nonce) return undefined;
   return { id: marker.id, cut: marker.cut };
 }
 
