@@ -9,6 +9,7 @@ import {
   type StopMode,
 } from "./protocol.js";
 import type { SeatRecord } from "./record.js";
+import type { StartupOutcome } from "./startup-confirm.js";
 
 export interface HelloInfo {
   name: string;
@@ -43,11 +44,43 @@ export class SeatClient {
   /** Set once another controller holds the seat. Every later operation rejects with it. */
   private lost: Error | undefined;
   private supersededFns = new Set<() => void>();
+  /** Only what the custodian said: a custodian that never sends an outcome stays `pending`. */
+  private startup: StartupOutcome = "pending";
 
   constructor(private readonly record: SeatRecord) {}
 
   async connect(): Promise<HelloInfo> {
     if (this.helloInfo) return this.helloInfo;
+    await this.open();
+    const { space, managerInstanceId } = this.record;
+    const assigned = space !== undefined && managerInstanceId !== undefined;
+    const reply = await this.request(
+      assigned ? { op: "hello", token: this.record.token, seat: this.record.id, space, managerInstanceId } : { op: "hello", token: this.record.token },
+    );
+    if (!reply.ok || reply.op !== "hello") throw new Error(reply.ok ? "unexpected hello reply" : reply.error);
+    if (reply.startup !== undefined && this.startup === "pending") this.startup = reply.startup;
+    // A hello reply without a generation comes from a protocol 1 custodian, which has nothing to claim.
+    if (assigned && reply.gen !== undefined) await this.claim(reply.gen + 1);
+    this.helloInfo = {
+      name: reply.name,
+      pid: reply.pid,
+      cols: reply.cols,
+      rows: reply.rows,
+      status: this.pendingExit ? "exited" : reply.status,
+      ...((reply.exit ?? this.pendingExitInfo) ? { exit: reply.exit ?? this.pendingExitInfo } : {}),
+    };
+    return this.helloInfo;
+  }
+
+  /** Says `hello` and nothing else, so the seat's controller is unchanged. */
+  private async greet(hello: Omit<Extract<ClientRequest, { op: "hello" }>, "id">): Promise<Extract<ServerReply, { op: "hello" }>> {
+    await this.open();
+    const reply = await this.request(hello);
+    if (!reply.ok || reply.op !== "hello") throw new Error(reply.ok ? "unexpected hello reply" : reply.error);
+    return reply;
+  }
+
+  private async open(): Promise<void> {
     if (this.closed) throw new Error("seat client is closed");
     const sock = await new Promise<Socket>((resolve, reject) => {
       const s = connect(this.record.socket);
@@ -74,23 +107,6 @@ export class SeatClient {
       if (this.closed && (err as NodeJS.ErrnoException).code === "ECONNRESET") return;
       this.failAll(err);
     });
-    const { space, managerInstanceId } = this.record;
-    const assigned = space !== undefined && managerInstanceId !== undefined;
-    const reply = await this.request(
-      assigned ? { op: "hello", token: this.record.token, seat: this.record.id, space, managerInstanceId } : { op: "hello", token: this.record.token },
-    );
-    if (!reply.ok || reply.op !== "hello") throw new Error(reply.ok ? "unexpected hello reply" : reply.error);
-    // A hello reply without a generation comes from a protocol 1 custodian, which has nothing to claim.
-    if (assigned && reply.gen !== undefined) await this.claim(reply.gen + 1);
-    this.helloInfo = {
-      name: reply.name,
-      pid: reply.pid,
-      cols: reply.cols,
-      rows: reply.rows,
-      status: this.pendingExit ? "exited" : reply.status,
-      ...((reply.exit ?? this.pendingExitInfo) ? { exit: reply.exit ?? this.pendingExitInfo } : {}),
-    };
-    return this.helloInfo;
   }
 
   /** Which protocol this client holds the seat under, and its generation under protocol 2. A seat held
@@ -111,6 +127,11 @@ export class SeatClient {
     return () => {
       this.supersededFns.delete(fn);
     };
+  }
+
+  /** How the custodian's startup watch ended, as the custodian reported it. */
+  startupOutcome(): StartupOutcome {
+    return this.startup;
   }
 
   info(): HelloInfo {
@@ -194,6 +215,53 @@ export class SeatClient {
     return { pid: reply.pid, status: reply.status, protocol: reply.protocol };
   }
 
+  /**
+   * Hands the seat over: releases the generation this client holds and resolves with it only after the
+   * custodian acknowledged. The client is marked lost first, so every later request rejects with an
+   * error starting `superseded` and no frame sent after this call reaches the custodian. A refusal
+   * rejects. A lost reply is not a release: one fresh read-only hello learns whether the custodian
+   * recorded the release at that generation, and anything else rejects as not released or unknown.
+   */
+  async handOver(): Promise<number> {
+    const sock = this.sock, gen = this.gen;
+    if (!sock || this.closed || this.lost || gen === undefined) throw new Error("this seat client holds no generation to hand over");
+    const id = this.nextId++;
+    const reply = new Promise<ServerReply | undefined>((resolve) => {
+      this.pending.set(id, { op: "release", resolve, reject: () => resolve(undefined) });
+      sock.write(encodeFrame({ id, op: "release", gen }));
+    });
+    this.lost = new Error(`superseded: generation ${gen} was handed over`);
+    const answer = await reply;
+    this.closed = true;
+    this.sock = undefined;
+    sock.destroy();
+    if (answer?.ok && answer.op === "release" && answer.gen === gen) return gen;
+    if (answer && !answer.ok) throw new Error(`the custodian refused the handover of generation ${gen}: ${answer.error}`);
+    return this.releasedAt(gen);
+  }
+
+  /** Whether the custodian recorded generation `gen` as released, read over a fresh connection that
+   *  claims nothing. Only a report of that same generation answers: `released: true`, or an explicit
+   *  `released: false` for still held. A missing field (a custodian that does not report it), a later
+   *  generation (another holder claimed since, which happens after a release too), or a read that
+   *  fails all leave the outcome unknown. */
+  private async releasedAt(gen: number): Promise<number> {
+    const { space, managerInstanceId } = this.record;
+    const probe = new SeatClient(this.record);
+    let greeting: Extract<ServerReply, { op: "hello" }>;
+    try {
+      greeting = await probe.greet({ op: "hello", token: this.record.token, seat: this.record.id, space, managerInstanceId });
+    } catch (e) {
+      throw new Error(`the handover of generation ${gen} has an unknown outcome: ${(e as Error).message}`);
+    } finally {
+      probe.close();
+    }
+    if (greeting.gen === gen && greeting.released === true) return gen;
+    if (greeting.gen === gen && greeting.released === false) throw new Error(`generation ${gen} was not released: the custodian reports generation ${gen} held`);
+    const seen = greeting.gen !== gen ? `the custodian now reports generation ${greeting.gen ?? "none"}` : `the custodian reports generation ${gen} without saying whether it was released`;
+    throw new Error(`the handover of generation ${gen} has an unknown outcome: ${seen}`);
+  }
+
   /** Gives the seat up on a clean stop: the custodian keeps the child running for the next claim. */
   release(): void {
     const sock = this.sock;
@@ -217,6 +285,7 @@ export class SeatClient {
     const reply = await this.request({ op: "claim", gen });
     if (reply.ok && reply.op === "claim") {
       this.gen = reply.gen;
+      if (reply.startup !== undefined && this.startup === "pending") this.startup = reply.startup;
       return;
     }
     const err = new Error(reply.ok ? "unexpected claim reply" : reply.error);
@@ -258,6 +327,10 @@ export class SeatClient {
       if (msg.event === "output") {
         const fn = this.output.get(msg.sub) ?? this.pendingSubscribe;
         if (fn) fn(Buffer.from(msg.data, "base64"));
+        return;
+      }
+      if (msg.event === "startup") {
+        if (this.startup === "pending") this.startup = msg.outcome;
         return;
       }
       if (msg.event === "superseded") {

@@ -854,6 +854,7 @@ records under `COTAL_SEAT_ROOT` (default `~/.cotal/seats`), one line per seat:
 | `childless` | The agent has exited, or the record comes from an earlier boot. `--drain` retires the seat |
 | `drained` | `--drain` proved the custodian and the agent gone and removed the record |
 | `refused` | The record cannot be read, carries no start or boot identity, this host publishes no boot identity, or the reap could not prove the processes gone. The record stays on disk |
+| `marker-cleared` | `--drain` removed a failed-launch marker, which a launch that failed after its scope may have existed leaves in place of a record. Its scope was no longer loaded under that occurrence and no custody record was observed. It says nothing about any process. In `--json` this entry also carries `detail` |
 
 If the store cannot be listed, the refusal names its path, includes the native read error,
 and gives a next step. Check that `COTAL_SEAT_ROOT` names the intended readable directory

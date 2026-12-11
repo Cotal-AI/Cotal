@@ -1,0 +1,2 @@
+# A seat scope is never stopped by name alone: an unproved occurrence is left and custody kept.
+smoke:seat-scope-retirement

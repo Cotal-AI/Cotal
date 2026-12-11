@@ -127,7 +127,6 @@
     "spawn(launch.command, launch.args)": "Generated seat launcher must inherit its runtime terminal."
   },
   "packages/seat/src/launcher.ts": {
-    "spawn(process.execPath, [custodianEntry(), RUN_MARKER_FLAG, run])": "Linux-only seat custodian bootstrap.",
     "spawnSync(\"sleep\", [\"0.025\"])": "Linux-only seat custodian wait."
   },
   "packages/workspace/src/connector-holder-identity.ts": {

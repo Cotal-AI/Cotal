@@ -43,10 +43,10 @@ try {
   else console.log(`SKIP custody: Linux-only seat transport (host: ${process.platform})`);
   if (tmuxAvailable()) runtimes.push(["tmux", new TmuxRuntime(session)]);
   else console.log("SKIP tmux: tmux is not installed; pane startup is not exercised");
-  // The notice modes declare Claude's registration notice. The custodial runtime reports no
-  // outcome and spawns no new seat, so it is not given them.
+  // The notice modes declare Claude's registration notice. Every runtime here is given them: the
+  // custodial runtime carries the notice to its custodian's gate and reports the gate's outcome.
   const NOTICE_MODES = ["notice", "notice-early", "silent", "ready-notice"];
-  const cases = runtimes.flatMap(([runtimeName, runtime]) => ["normal", "trusted", "missing", "ready", "ready-trusted", "unknown", ...(runtimeName === "custody" ? [] : NOTICE_MODES)].map((mode) => {
+  const cases = runtimes.flatMap(([runtimeName, runtime]) => ["normal", "trusted", "missing", "ready", "ready-trusted", "unknown", ...NOTICE_MODES].map((mode) => {
     if (runtimeName === "tmux" && !ownsTmux) {
       assert.throws(() => execFileSync("tmux", ["has-session", ...sessionTarget], { stdio: "ignore" }));
       ownsTmux = true;
@@ -101,8 +101,7 @@ try {
       }
       // A runtime that declares it reports the outcome reports the one from the read that ended the watch.
       const outcome = test.handle.startupOutcome?.();
-      if (test.name.startsWith("custody-")) assert.equal(outcome, undefined, `${test.name}: the custodial runtime claims no outcome`);
-      else assert.equal(outcome, {
+      assert.equal(outcome, {
         normal: "confirmed", trusted: "confirmed", missing: "failed", ready: "ready", "ready-trusted": "ready", unknown: "failed",
         notice: "confirmed", "notice-early": "confirmed", silent: "failed", "ready-notice": "ready",
       }[test.mode], `${test.name}: the startup outcome`);

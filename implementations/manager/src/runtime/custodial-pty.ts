@@ -21,6 +21,7 @@ export class CustodialPtyRuntime implements CustodialRuntime {
   readonly kind = "pty" as const;
   readonly streamsTerminal = true;
   readonly supportsRelease = true;
+  readonly reportsStartupOutcome = true;
   readonly sleepPolicy = "stop" as const;
   /**
    * Private cache of active SeatRecords keyed by custody reference id, populated on spawn and adopt
@@ -63,7 +64,7 @@ export class CustodialPtyRuntime implements CustodialRuntime {
     const rec = launchSeat({
       root: this.root,
       name,
-      spec: { command: spec.command, args: spec.args, env: spec.env ?? {}, confirm: spec.confirm, confirmBefore: spec.confirmBefore, confirmReady: spec.confirmReady, confirmBlockers: spec.confirmBlockers, artifacts: spec.artifacts },
+      spec: { command: spec.command, args: spec.args, env: spec.env ?? {}, confirm: spec.confirm, confirmBefore: spec.confirmBefore, confirmReady: spec.confirmReady, confirmBlockers: spec.confirmBlockers, confirmNotice: spec.confirmNotice, artifacts: spec.artifacts },
       cwd,
       ...(reference ? { id: reference.id } : {}),
       ...this.assignment,
@@ -102,7 +103,8 @@ export class CustodialPtyRuntime implements CustodialRuntime {
     if (evidence.outcome === "reaped") {
       this.records.delete(reference.id);
     }
-    return evidence.outcome === "absent" ? { outcome: "absent" } : { outcome: "reaped", detail: evidence.detail };
+    // A cleared failed-launch marker proves no process gone: no custody record was observed.
+    return evidence.outcome === "reaped" ? { outcome: "reaped", detail: evidence.detail } : { outcome: "absent" };
   }
 }
 

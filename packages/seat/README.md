@@ -122,7 +122,8 @@ no screen. It then sends `claim { gen }` with the next generation. The claim is 
 current holder's process still runs and has not sent `release { gen }`. Once a claim is granted,
 every other socket gets a final `superseded` event and is closed, and every operation from a socket
 that does not hold the current generation is refused with `superseded`. A `hello` without a seat id
-(protocol 1) still gets every operation until the first claim, and is refused after it. A protocol 2
+(protocol 1) is served only by a seat launched without an assignment, which in turn refuses protocol
+2; a seat launched with one refuses protocol 1 at every generation. A protocol 2
 socket that has not claimed within five seconds of its `hello` is closed.
 
 `adoptSeat` and `SeatClient` speak protocol 2 when the seat record carries an assignment: they say
@@ -131,5 +132,38 @@ generation comes from a protocol 1 custodian; the client then claims nothing, an
 protocol 1, which a caller treats as not proven survivable. A refused claim or a `superseded` event
 ends the client at once: `onSuperseded` fires once, every later request is refused, and the client
 never claims again. `release()` sends `release` for the held generation and keeps the child running.
+
+The custodian reports how its startup watch ended (`pending`, `confirmed`, `ready`, `failed` or
+`exited`). On a seat launched with an assignment it tells only its claimant: in the claim reply as
+`startup`, and once as a `startup` event to the holder when the watch ends. A seat without an
+assignment puts it in the protocol 1 `hello` reply and sends the event to its controllers.
+`startupOutcome()` on the client and the handle returns what the custodian reported, so a successor
+that claims the seat reads the settled outcome from its claim reply at once. A
+custodian of an earlier release sends none, and the client then reports `pending`, never a positive
+outcome. `launchSeat` carries the spec's `confirmNotice` to the custodian's watch.
+
+A launch made from inside a systemd user service (the launcher's cgroup runs through
+`user@<uid>.service` and sits at or below a `.service` group) starts its custodian in a transient user scope of its
+own, `cotal-seat-<seat id>.scope`, through `systemd-run --user --scope`. Stopping the launching
+service then leaves the seat running. The scope is named on the seat record and ends when its last
+process exits. If the user manager does not answer, the launch is refused before any process
+starts. A launch made anywhere else (a terminal session, a system service, a CI runner) starts the
+custodian as a plain detached process, as before. A caller that chose a scope passes the user
+service it placed the launch by as `userService`, and the launch is refused before any process
+starts unless the launcher still runs in that service.
+
+A seat scope is never stopped by its name, because a name does not bind one occurrence of the unit.
+When a launch fails after its scope may exist, the launcher kills its own `systemd-run` helper and
+waits for the scope it proved it created to unload by itself. Any other unit under that name, or one
+still loaded, is left running, and the launch's error names the scope and says why it was left. The
+launch also leaves a failed-launch marker, `failed-launch.json` beside the seat's record path,
+naming the scope and no process. It is only ever created, never written over a record, because a
+custodian may still publish its real record after the launcher gave up, and a real record always
+takes precedence. A drain lists the marker, and a reap or a drain clears it once that occurrence
+is gone and no custody record is observed. Clearing it removes only the marker and never reaps a
+process: a record that appears beside it is left for the next pass. It is reported as
+`marker-cleared`, never as a seat ended; adoption refuses it. A
+reap that finds the seat's processes gone but a unit still loaded under its scope name leaves that
+unit running, keeps the record and refuses, naming the scope.
 
 The crash journal and manager-worker activation are later milestones.

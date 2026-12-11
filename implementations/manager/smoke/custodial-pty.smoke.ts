@@ -8,6 +8,9 @@ import { createRuntime, requireRuntimeAdopt } from "../src/index.js";
 import { MANAGER_STATUS_CONTRACT } from "../src/manager-service-contract.js";
 import { LegacyPtyRuntime } from "../src/runtime/pty.js";
 import { CustodialPtyRuntime } from "../src/runtime/custodial-pty.js";
+import { ScopedPtyRuntime } from "../src/runtime/scoped-pty.js";
+import * as scopedPty from "../src/runtime/scoped-pty.js";
+import { launchSeat, readRecord } from "@cotal-ai/seat";
 import type { Runtime } from "@cotal-ai/core";
 
 let pass = 0;
@@ -99,6 +102,29 @@ const file = (path: string): string => {
   );
 }
 
+{
+  // Finding 7: where a new terminal seat goes, from the user-service read and whether this Manager is a
+  // supervised hosted unit. Reached by name so the suite compiles before the decision exists.
+  type Topology = { state: "inside"; unit: string } | { state: "outside" } | { state: "unknown"; reason: string };
+  type Placement = { place: "scoped" } | { place: "in-process" } | { place: "refused"; reason: string };
+  const decide = (scopedPty as unknown as { terminalPlacement?: (t: Topology, supervised: boolean) => Placement }).terminalPlacement;
+  const at = (t: Topology, supervised: boolean): Placement | undefined => {
+    try {
+      return decide?.(t, supervised);
+    } catch {
+      return undefined;
+    }
+  };
+  const inside = { state: "inside", unit: "cotal-manager-x.service" } as const;
+  const unknown = { state: "unknown", reason: "the cgroup file could not be read" } as const;
+  check("placement: inside a user service, a terminal seat is scoped", at(inside, true)?.place === "scoped" && at(inside, false)?.place === "scoped", [at(inside, true), at(inside, false)]);
+  check("placement: proved outside and not supervised, a terminal seat stays in-process as today", at({ state: "outside" }, false)?.place === "in-process", at({ state: "outside" }, false));
+  check("placement: cannot tell and not supervised, a terminal seat stays in-process as today", at(unknown, false)?.place === "in-process", at(unknown, false));
+  const refused = at(unknown, true);
+  check("placement: cannot tell on a supervised hosted unit, that terminal launch is refused with the reason", refused?.place === "refused" && /could not tell|cannot tell/.test(refused.reason), refused);
+  check("placement: cannot tell is never treated as scoped", at(unknown, true)?.place !== "scoped" && at(unknown, false)?.place !== "scoped");
+}
+
 const drop = (target: unknown): void => {
   (target as { close?: () => void }).close?.();
 };
@@ -162,6 +188,54 @@ if (process.platform !== "linux") {
     seat.stop({ graceful: false });
     await seat.waitForExit?.();
     drop(seat);
+  }
+
+  {
+    // Finding 5: a successor adopts only a seat assigned to its own space and instance.
+    const sink = join(root, "foreign.sink");
+    const rec = launchSeat({
+      root,
+      name: "foreign-assigned",
+      spec: { command: process.execPath, args: ["-e", "process.stdin.setRawMode(true);process.stdin.on('data',d=>require('node:fs').appendFileSync(process.env.SINK,d));setInterval(()=>{},1000)"], env: { PATH: process.env.PATH ?? "", SINK: sink } },
+      cwd: process.cwd(),
+      space: "space-under-test",
+      managerInstanceId: "the-launching-manager",
+    });
+    const other = new ScopedPtyRuntime(() => ({ space: "space-under-test", managerInstanceId: "another-manager" }), root);
+    let refused = "";
+    let handle: ReturnType<typeof other.adopt> | undefined;
+    try {
+      handle = other.adopt({ kind: "pty", id: rec.id });
+      await (handle as unknown as { custody(): Promise<unknown> }).custody();
+    } catch (e) {
+      refused = (e as Error).message;
+    }
+    await wait(300);
+    const custody = readRecord(join(root, rec.id, "record.json"));
+    check("assignment: a Manager whose instance differs from the record's assignment refuses to adopt the seat", refused !== "" && /assign/.test(refused), refused || "adopted");
+    const probeOwner = new ScopedPtyRuntime(() => ({ space: "space-under-test", managerInstanceId: "the-launching-manager" }), root);
+    const probe = probeOwner.adopt({ kind: "pty", id: rec.id });
+    const gen = await (probe as unknown as { custody(): Promise<{ gen?: number }> }).custody().then((c) => c.gen, (e: Error) => e.message);
+    check("assignment: the refused adoption made no claim: the launching Manager's own adoption takes generation 1", gen === 1, { gen, record: custody.managerInstanceId });
+    // Item 9: the Manager's default stop releases any handle that offers release. A scoped seat a
+    // successor adopted must be stopped by a plain stop, as a launched one is.
+    check("adopt: a scoped seat adopted by the runtime comes back with no release, like a launched one", typeof probe.release !== "function", typeof probe.release);
+    // Item 10: the handover half of the runtime, reached by name so this compiles before it exists.
+    type Handover = { handoverRefusal(r: { kind: "pty"; id: string }): Promise<string | undefined>; handover(r: { kind: "pty"; id: string }): Promise<{ id: string; gen: number }> };
+    const owner = new ScopedPtyRuntime(() => ({ space: "space-under-test", managerInstanceId: "the-launching-manager" }), root) as unknown as Partial<Handover>;
+    const unknownRef = { kind: "pty" as const, id: "0".repeat(32) };
+    const why = await Promise.resolve().then(() => owner.handoverRefusal?.(unknownRef)).catch((e: Error) => `threw: ${e.message}`);
+    check("handover: a reference this runtime did not launch or adopt is refused, read-only", typeof why === "string" && why.length > 0 && !why.startsWith("threw"), why);
+    const probeRuntime = probeOwner as unknown as Partial<Handover>;
+    const noScope = await Promise.resolve().then(() => probeRuntime.handoverRefusal?.({ kind: "pty", id: rec.id })).catch((e: Error) => `threw: ${e.message}`);
+    check("handover: a seat whose record names no scope is refused (it would not survive the Manager's stop)", typeof noScope === "string" && /scope/.test(noScope), noScope);
+    const tried = await Promise.resolve().then(() => probeRuntime.handover?.({ kind: "pty", id: rec.id })).then(() => "released", (e: Error) => e.message);
+    const stillHeld = await (probe as unknown as { write(d: string): Promise<number> }).write("STILL-HELD").then(() => true, () => false);
+    check("handover: a refused handover releases nothing; the holder's handle still writes", typeof tried === "string" && tried !== "released" && stillHeld, { tried, stillHeld });
+    probe.stop({ graceful: false });
+    await probe.waitForExit?.();
+    drop(probe);
+    if (handle) drop(handle);
   }
 
   const fixture = join(root, "confirm-child.mjs");

@@ -1,0 +1,2 @@
+# Seat custody: the custodian reports its startup watch outcome to the client, the handle and a successor.
+smoke:seat-startup-outcome

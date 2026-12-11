@@ -37,6 +37,9 @@ export interface SeatRecord {
    *  them refuses a protocol v2 `hello`. */
   space?: string;
   managerInstanceId?: string;
+  /** The transient systemd user scope the custodian and child run in, when the launch came from inside
+   *  a user service. Absent for a launch made anywhere else, and on records written before scopes. */
+  scope?: string;
 }
 
 export function seatId(): string {
@@ -66,6 +69,57 @@ export function capabilityToken(): string {
 
 export function recordPath(root: string, id: string): string {
   return join(root, assertSeatId(id), "record.json");
+}
+
+/** A launch that failed while its seat scope may have existed. It lives beside the custody record,
+ *  never in it, because a custodian may still publish its real record after the launcher gave up;
+ *  that record always takes precedence. It names no process. */
+export interface FailedLaunchMarker {
+  v: 1;
+  id: string;
+  scope: string;
+  at: string;
+  /** The scope's InvocationID, when the launch proved it created that occurrence. */
+  invocation?: string;
+}
+
+/** Where a failed launch's marker lives, beside the custody record of the same seat id. */
+export function failedLaunchPath(root: string, id: string): string {
+  return join(root, assertSeatId(id), "failed-launch.json");
+}
+
+/** The marker at `path`, or undefined when there is none. Throws when one exists and does not parse. */
+export function readFailedLaunch(path: string, id: string): FailedLaunchMarker | undefined {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(readFileSync(path, "utf8"));
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw new Error(`failed-launch marker ${path} is unreadable: ${(e as Error).message}`);
+  }
+  const m = raw as Record<string, unknown> | null;
+  if (m === null || typeof m !== "object" || Array.isArray(m) || Object.keys(m).some((k) => !["v", "id", "scope", "at", "invocation"].includes(k)) ||
+      m.v !== 1 || m.id !== id || typeof m.scope !== "string" || !/^cotal-seat-[0-9a-f]{32}\.scope$/.test(m.scope) || typeof m.at !== "string" ||
+      (m.invocation !== undefined && (typeof m.invocation !== "string" || !/^[0-9a-f]{32}$/.test(m.invocation))))
+    throw new Error(`failed-launch marker ${path} does not validate`);
+  return { v: 1, id, scope: m.scope, at: m.at, ...(m.invocation !== undefined ? { invocation: m.invocation as string } : {}) };
+}
+
+/** Creates the marker, never replacing a file: an existing marker is kept as it is. */
+export function writeFailedLaunch(path: string, marker: FailedLaunchMarker): void {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  let fd: number;
+  try {
+    fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "EEXIST") return;
+    throw e;
+  }
+  try {
+    writeFileSync(fd, `${JSON.stringify(marker)}\n`);
+  } finally {
+    closeSync(fd);
+  }
 }
 
 /** Where a custodian records how its child ended, beside the custody record it names. */
@@ -209,6 +263,7 @@ export function readRecord(path: string): SeatRecord {
   if (raw.artifactRoot !== undefined && (typeof raw.artifactRoot !== "string" || raw.artifactRoot.length === 0))
     throw new Error("seat record artifactRoot is not a path");
   if ((raw.space === undefined) !== (raw.managerInstanceId === undefined)) throw new Error("seat record carries half an assignment");
+  if (raw.scope !== undefined && (typeof raw.scope !== "string" || !/^cotal-seat-[0-9a-f]{32}\.scope$/.test(raw.scope))) throw new Error("seat record scope is not a seat scope name");
   if (raw.space !== undefined && (typeof raw.space !== "string" || raw.space.length === 0)) throw new Error("seat record space is not a name");
   if (raw.managerInstanceId !== undefined && (typeof raw.managerInstanceId !== "string" || raw.managerInstanceId.length === 0))
     throw new Error("seat record managerInstanceId is not an instance id");
@@ -228,5 +283,6 @@ export function readRecord(path: string): SeatRecord {
     ...(raw.artifacts !== undefined ? { artifacts: raw.artifacts } : {}),
     ...(raw.artifactRoot !== undefined ? { artifactRoot: raw.artifactRoot } : {}),
     ...(raw.space !== undefined && raw.managerInstanceId !== undefined ? { space: raw.space, managerInstanceId: raw.managerInstanceId } : {}),
+    ...(raw.scope !== undefined ? { scope: raw.scope } : {}),
   };
 }

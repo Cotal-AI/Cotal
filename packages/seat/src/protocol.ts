@@ -1,3 +1,5 @@
+import type { StartupOutcome } from "./startup-confirm.js";
+
 /** Protocol version this process speaks. v2 adds the claim generation (one controller per custodian);
  *  a v1 `hello` is still served until the first claim. */
 export const PROTOCOL_VERSION = 2;
@@ -114,7 +116,10 @@ export type ServerEvent =
   // event itself rather than only from a later hello or wait-exit round trip.
   | { event: "exit"; sub?: number; exit?: SeatExit }
   // Sent once to every other socket when a claim takes the seat, before the custodian closes it.
-  | { event: "superseded"; gen: number };
+  | { event: "superseded"; gen: number }
+  // Sent once when the startup watch ends: on an assigned seat to the holder only, otherwise to every
+  // controller.
+  | { event: "startup"; outcome: StartupOutcome };
 
 export type ServerReply =
   | {
@@ -130,8 +135,14 @@ export type ServerReply =
       /** Present on a v2 hello only. */
       gen?: number;
       protocol?: number;
+      /** On a v2 hello: whether the holder of `gen` released it. A read-only fact, so a caller whose
+       *  release reply was lost can learn what happened without changing the seat's controller. */
+      released?: boolean;
+      /** How the startup watch stands, on a protocol 1 hello only; an assigned seat tells it to its
+       *  claimant in the claim reply. Absent from a custodian of an earlier release. */
+      startup?: StartupOutcome;
     }
-  | { id: number; ok: true; op: "claim"; gen: number }
+  | { id: number; ok: true; op: "claim"; gen: number; startup?: StartupOutcome }
   | { id: number; ok: true; op: "release"; gen: number }
   | { id: number; ok: true; op: "snapshot"; data: string; cols: number; rows: number }
   | { id: number; ok: true; op: "subscribe-output"; sub: number }

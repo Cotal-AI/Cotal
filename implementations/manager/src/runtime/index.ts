@@ -15,7 +15,8 @@ import {
 } from "@cotal-ai/core";
 import { CustodialPtyRuntime } from "./custodial-pty.js";
 import { LegacyPtyRuntime } from "./pty.js";
-import { unsupportedTransport } from "@cotal-ai/seat";
+import { ScopedPtyRuntime, type SeatAssignmentSource } from "./scoped-pty.js";
+import { unsupportedTransport, userServiceTopology } from "@cotal-ai/seat";
 import { manifestExtensionNames, materializeFromManifest, runtimeInstallHint } from "@cotal-ai/workspace";
 
 export type { Runtime, RuntimeKind, AgentHandle, AttachSession } from "@cotal-ai/core";
@@ -152,11 +153,20 @@ class PtyRuntime extends LegacyPtyRuntime {
  *  the integration from the registry and fails loud if it isn't imported. No fallbacks. */
 export type RuntimeMode = RuntimeKind | "auto";
 
+/** How a Manager may place scoped seats: their assignment, and whether it is a supervised hosted unit. */
+export type SeatPlacementSource = { assignment: SeatAssignmentSource; supervised: boolean };
+
+/** A pooled Manager gets no placement source, so it keeps the in-process pty runtime: its seats never
+ *  sit under a local custodian. */
+export function seatAssignment(config: { pooled: boolean; space: string; supervised: boolean }, instance: () => string): SeatPlacementSource | undefined {
+  return config.pooled ? undefined : { assignment: () => ({ space: config.space, managerInstanceId: instance() }), supervised: config.supervised };
+}
+
 /** Build the runtime a manager will spawn through. `pty` ships with the manager and is what `auto`
  *  resolves to. Every other name resolves a self-registered {@link RuntimeProvider}; an explicit
  *  provider that is absent or unreachable throws, never a silent fallback to pty. */
-export function createRuntime(mode: RuntimeMode, session: string): Runtime {
-  return ownLaunchArtifacts(createBackend(mode, session));
+export function createRuntime(mode: RuntimeMode, session: string, seats?: SeatPlacementSource): Runtime {
+  return ownLaunchArtifacts(createBackend(mode, session, seats));
 }
 
 /** The bundled Linux node-pty can import on musl but crash the manager on its first spawn. */
@@ -174,7 +184,7 @@ export function ptyPlatformRefusal(): string | undefined {
   return "Cotal's built-in PTY runtime requires glibc on Linux. Alpine and other musl distributions cannot start this runtime. Use a glibc distribution or container such as Debian, Ubuntu, or Fedora.";
 }
 
-function createBackend(mode: RuntimeMode, session: string): Runtime {
+function createBackend(mode: RuntimeMode, session: string, seats?: SeatPlacementSource): Runtime {
   const kind: RuntimeKind = mode === "auto" ? "pty" : mode;
   if (kind === "pty") {
     // node-pty's native spawn-helper hangs before exec under Bun — it never becomes the child, so
@@ -188,6 +198,15 @@ function createBackend(mode: RuntimeMode, session: string): Runtime {
       );
     const refusal = ptyPlatformRefusal();
     if (refusal) throw new Error(refusal);
+    // Inside a user service (a hosted Manager unit) a stop of that service would end an in-process
+    // terminal seat, so terminal seats go under a scoped custodian there; a supervised unit decides
+    // per launch, so a read that cannot tell refuses only a new terminal seat. Anywhere else, as before.
+    if (seats && process.platform === "linux") {
+      const topology = userServiceTopology();
+      if (topology.state === "unknown")
+        console.error(`! seat placement: could not tell whether this Manager runs inside a systemd user service (${topology.reason}); ${seats.supervised ? "new terminal seats are refused until it can" : "terminal seats stay in this process, as before"}`);
+      if (seats.supervised || topology.state === "inside") return new ScopedPtyRuntime(seats.assignment, undefined, seats.supervised);
+    }
     return new PtyRuntime();
   }
   let provider: RuntimeProvider;

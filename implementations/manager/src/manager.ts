@@ -12,6 +12,7 @@ import {
   isCustodialRuntime,
   materializeSeatRuntime,
   requireRuntimeAdopt,
+  seatAssignment,
   type AgentHandle,
   type ExecutionRuntime,
   type Runtime,
@@ -119,6 +120,8 @@ export interface ManagerOptions {
   name?: string;
   /** Spawn backend. `auto` (default) → pty; external runtimes are explicit-only. */
   runtime?: RuntimeMode;
+  /** This Manager runs as a hosted unit its daemon supervises; see `terminalPlacement`. */
+  supervised?: boolean;
   workspaceRoot?: string;
   /** Trusted embedding hook after native identity selection, before endpoint construction.
    *  It receives no key, credential or readiness claim. A rejection aborts this start. */
@@ -856,7 +859,7 @@ export class Manager {
     this.installedExtensions = opts.installedExtensions ?? false;
     config.expectedConnectorGeneration = MANAGER_VERSION;
     config.machineSetupCommand = opts.machineSetupCommand;
-    config.pooled = opts.pooled === true;
+    config.pooled = opts.pooled === true; config.supervised = opts.supervised === true;
     config.execution = opts.execution === "none" ? "none" : "runtime";
     if (!this.config.remoteAuthority) {
       // A fresh root has no execution record, so construction does not read the identity. Records
@@ -872,7 +875,7 @@ export class Manager {
         }
       }
     }
-    if (this.config.execution === "runtime") this.runtime = createRuntime(opts.runtime ?? "auto", `cotal-${this.config.space}`);
+    if (this.config.execution === "runtime") this.runtime = createRuntime(opts.runtime ?? "auto", `cotal-${this.config.space}`, seatAssignment(this.config, () => this.managerInstanceId));
     if (opts.pooled && this.config.execution === "runtime" && isCustodialRuntime(this.requiredRuntime))
       throw new Error(`pooled control refuses custodial runtime "${this.requiredRuntime.kind}" before starting agents`);
     config.preserveStopTimeoutMs = opts.preserveStopTimeoutMs ?? PRESERVE_STOP_TIMEOUT_MS;
@@ -977,7 +980,7 @@ export class Manager {
     if (asked === this.runtime.kind) return this.runtime;
     const cached = this.runtimes.get(asked);
     if (cached) return cached;
-    const runtime = createRuntime(asked, `cotal-${this.config.space}`);
+    const runtime = createRuntime(asked, `cotal-${this.config.space}`, seatAssignment(this.config, () => this.managerInstanceId));
     if (this.config.pooled && isCustodialRuntime(runtime))
       throw new Error(`pooled control refuses custodial runtime "${runtime.kind}" before starting agents`);
     this.runtimes.set(runtime.kind, runtime);

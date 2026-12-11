@@ -1,9 +1,10 @@
-import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmdirSync, rmSync } from "node:fs";
 import { dirname } from "node:path";
 import { discardSeatArtifacts } from "./artifacts.js";
-import { bootToken, exitPath, isSeatId, processStartToken, processStatFields, readRecord, recordPath, type SeatRecord } from "./record.js";
+import { bootToken, exitPath, failedLaunchPath, isSeatId, processStartToken, processStatFields, readFailedLaunch, readRecord, recordPath, type FailedLaunchMarker, type SeatRecord } from "./record.js";
 import { RUN_MARKER_FLAG } from "./launcher.js";
 import { unsupportedTransport, type SeatExit } from "./protocol.js";
+import { loadedInvocation, scopeLoaded, seatScopeName } from "./scope.js";
 
 /** What a reap proved. `absent`: no custody record exists for that seat id, so there is no process
  *  this package can address. `reaped`: every process the record names was either signalled and
@@ -11,6 +12,9 @@ import { unsupportedTransport, type SeatExit } from "./protocol.js";
  *  identity, or recorded on an earlier boot, each of which is proof the recorded one exited). */
 export type SeatReapEvidence =
   | { outcome: "absent" }
+  /** Only a failed launch's marker was found and its scope occurrence is gone, so the marker was
+   *  removed. No custody record was observed, and it proves nothing about any process. */
+  | { outcome: "marker-cleared"; detail: string }
   | { outcome: "reaped"; custodian: "signalled" | "gone"; child: "signalled" | "gone"; group: number; exit?: SeatExit; detail: string };
 
 /** How the child ended, as its custodian recorded it; why a record that exists cannot be read; or
@@ -138,6 +142,10 @@ function unprovedIdentity(id: string, rec: SeatRecord, boot: string | undefined)
     return `seat ${id} record carries no boot identity; refusing to signal pid ${rec.custodianPid}/${rec.childPid} (its start tokens cannot be compared across a reboot)`;
   if (boot === undefined)
     return `seat ${id}: this host publishes no boot identity; refusing to compare start tokens for pid ${rec.custodianPid}/${rec.childPid} (record boot ${rec.bootId} cannot be tied to this boot)`;
+  // The scope is derived from the requested id, never taken from the record: a record naming any
+  // other unit would have the reap stop something it has not proved is this seat's.
+  if (rec.scope !== undefined && rec.scope !== seatScopeName(id))
+    return `seat ${id} record names unit ${rec.scope}, not its own scope ${seatScopeName(id)}; refusing to signal or stop anything`;
   return undefined;
 }
 
@@ -175,7 +183,7 @@ export async function reapSeat(root: string, id: string, opts: { graceMs?: numbe
       if (opts.pinnedRecord && opts.pinnedRecord.id === id) {
         rec = opts.pinnedRecord;
       } else {
-        return { outcome: "absent" };
+        return readFailedLaunch(failedLaunchPath(root, id), id) ? clearFailedLaunch(root, id) : { outcome: "absent" };
       }
     } else {
       throw new Error(`seat ${id} record at ${path} is unreadable: ${(e as Error).message}`);
@@ -241,6 +249,7 @@ export async function reapSeat(root: string, id: string, opts: { graceMs?: numbe
   } catch (e) {
     throw new Error(`seat ${id}: exit proved, but ${(e as Error).message}; custody record kept so a later reap retries`);
   }
+  if (rec.scope) await endSeatScope(id, rec.scope, graceMs);
   const hadPath = existsSync(path);
   const dir = dirname(path);
   if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
@@ -267,10 +276,12 @@ export async function reapSeat(root: string, id: string, opts: { graceMs?: numbe
  *  recorded start identity, so the seat is a running agent and is never signalled. `childless`: the
  *  child is gone, so a drain would retire the seat. `drained`: a drain proved the seat gone and
  *  removed its record. `refused`: the record could not be read, carries no start or boot identity,
- *  this host publishes no boot identity, or the reap did not prove exit; the record stays on disk. */
+ *  this host publishes no boot identity, or the reap did not prove exit; the record stays on disk.
+ *  `marker-cleared`: a drain removed a stale failed-launch marker and observed no custody record;
+ *  it says nothing about any process. */
 export interface SeatInventoryEntry {
   id: string;
-  state: "live-child" | "childless" | "drained" | "refused";
+  state: "live-child" | "childless" | "drained" | "refused" | "marker-cleared";
   name?: string;
   custodianPid?: number;
   childPid?: number;
@@ -301,6 +312,14 @@ export async function drainSeats(root: string, opts: { drain?: boolean; graceMs?
   const boot = bootToken();
   const out: SeatInventoryEntry[] = [];
   for (const id of ids) {
+    // A real record always decides; a failed-launch marker is listed only for a seat id with none.
+    if (!existsSync(recordPath(root, id))) {
+      const entry = failedLaunchEntry(root, id);
+      if (entry) {
+        out.push(entry.state === "childless" && opts.drain ? drainFailedLaunch(root, id) : entry);
+        continue;
+      }
+    }
     let rec: SeatRecord;
     try {
       rec = readRecord(recordPath(root, id));
@@ -336,4 +355,88 @@ export async function drainSeats(root: string, opts: { drain?: boolean; graceMs?
     }
   }
   return out;
+}
+
+/**
+ * Why a failed launch's marker must stay, or undefined once the occurrence it names is gone: no unit
+ * loaded under the name, or a unit with another invocation than the one the launch proved it created.
+ * A marker names no process, so nothing is signalled for it and nothing is ever stopped.
+ */
+function failedLaunchState(id: string, marker: FailedLaunchMarker): string | undefined {
+  const scope = marker.scope;
+  if (scope !== seatScopeName(id)) return `seat ${id} launch failed, and its marker names unit ${scope}, not its own scope ${seatScopeName(id)}; it was left as it is`;
+  const loaded = loadedInvocation(scope);
+  if (loaded === undefined) return undefined;
+  if (marker.invocation !== undefined && loaded !== "" && loaded !== marker.invocation) return undefined;
+  return `seat ${id} launch failed, and a unit is still loaded under its scope name ${scope}${marker.invocation === undefined ? ", which its marker cannot tell from a later occurrence" : ""}; it was left running and the failed-launch marker kept`;
+}
+
+/**
+ * Removes a stale failed-launch marker, and only that: it never reaps a process. At action time it
+ * reads the marker and its scope again, then checks that no custody record exists. A record that
+ * arrived meanwhile is left with the marker, untouched, for normal classification on a later pass.
+ * The seat directory is removed only once it is empty.
+ */
+function clearStaleMarker(root: string, id: string): { cleared: true; detail: string } | { cleared: false; detail: string } {
+  const path = failedLaunchPath(root, id);
+  const marker = readFailedLaunch(path, id);
+  if (!marker) return { cleared: false, detail: `seat ${id}: its failed-launch marker is no longer there; nothing was removed` };
+  const kept = failedLaunchState(id, marker);
+  if (kept !== undefined) return { cleared: false, detail: kept };
+  if (existsSync(recordPath(root, id)))
+    return { cleared: false, detail: `seat ${id}: a custody record appeared beside its failed-launch marker; both were left as they are, and the record is classified on the next pass` };
+  rmSync(path, { force: true });
+  try {
+    rmdirSync(dirname(path));
+  } catch {
+    /* not empty: something arrived after the check; it is left for the next pass */
+  }
+  return { cleared: true, detail: `seat ${id}: a failed-launch marker was removed; its scope ${marker.scope} is not loaded under that occurrence, and no custody record was observed` };
+}
+
+function clearFailedLaunch(root: string, id: string): SeatReapEvidence {
+  const result = clearStaleMarker(root, id);
+  if (!result.cleared) throw new Error(result.detail);
+  return { outcome: "marker-cleared", detail: result.detail };
+}
+
+/** A drain clears a stale marker with the marker-only removal, never through a process reap. */
+function drainFailedLaunch(root: string, id: string): SeatInventoryEntry {
+  try {
+    const result = clearStaleMarker(root, id);
+    return { id, state: result.cleared ? "marker-cleared" : "refused", detail: result.detail };
+  } catch (e) {
+    return { id, state: "refused", detail: (e as Error).message };
+  }
+}
+
+function failedLaunchEntry(root: string, id: string): SeatInventoryEntry | undefined {
+  let marker: FailedLaunchMarker | undefined;
+  try {
+    marker = readFailedLaunch(failedLaunchPath(root, id), id);
+  } catch (e) {
+    return { id, state: "refused", detail: (e as Error).message };
+  }
+  if (!marker) return undefined;
+  let kept: string | undefined;
+  try {
+    kept = failedLaunchState(id, marker);
+  } catch (e) {
+    kept = `seat ${id} launch failed; whether its scope ${marker.scope} is still loaded could not be read: ${(e as Error).message}`;
+  }
+  return kept === undefined
+    ? { id, state: "childless", detail: `seat ${id} launch failed; its scope ${marker.scope} is gone, so a drain clears the stale failed-launch marker` }
+    : { id, state: "refused", detail: kept };
+}
+
+/**
+ * A seat scope lives while any process is in it. Once the custodian, the child and its group are
+ * proved gone it should unload by itself. A unit still loaded under that name is never stopped: the
+ * name does not bind an invocation, so the unit may be a later occurrence rather than this seat's,
+ * or hold processes the record never named. It is left running, the record is kept, and the reap is
+ * refused, so it is never reported as a clean retirement.
+ */
+async function endSeatScope(id: string, scope: string, graceMs: number): Promise<void> {
+  if (await until(() => !scopeLoaded(scope), Math.min(graceMs, 2_000))) return;
+  throw new Error(`seat ${id}: a unit is still loaded under its scope name ${scope}, which may be a later occurrence of that name or hold processes the custody record does not name; it was left running and the custody record kept`);
 }
