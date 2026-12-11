@@ -941,6 +941,7 @@
     "smoke:manager-refusal-code": "tsx implementations/manager/smoke/refusal-code.smoke.ts",
     "smoke:manager-supervise-restart": "tsx implementations/manager/smoke/supervise-restart.smoke.ts",
     "smoke:manager-agent-folder": "tsx implementations/manager/smoke/agent-folder.smoke.ts",
+    "smoke:daemon-agent-folder": "tsx bin/smoke/daemon-service-connect.smoke.ts --hosting-only --agent-folder-repro",
     "smoke:manager-supervise-crash": "tsx implementations/manager/smoke/supervise-manager-crash.smoke.ts",
     "smoke:supervise-crash-late-join": "tsx implementations/manager/smoke/supervise-crash-late-join.smoke.ts",
     "smoke:manager-tmux-adopt": "tsx implementations/manager/smoke/tmux-adopt-manager-crash.smoke.ts",

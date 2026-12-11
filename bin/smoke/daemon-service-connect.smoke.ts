@@ -85,6 +85,8 @@
  * Both seed modes supply a stand-in pi executable without starting a seat.
  * Claude Code host setup: --hosting-only --claude-wake-only (stock connector, stand-in executable).
  * Late Claude Code install: --hosting-only --claude-wake-late-repro.
+ * Agent folders: --hosting-only --agent-folder-repro launches Home-shaped seats with no folder and
+ * requires each to work outside the hosted Manager's root, in a folder retirement removes only when empty.
  * Add --hosting-only --updater-ownership-repro for two living updater clients' restart admission ownership.
  * Add --hosting-only --exchange-retry-repro for shipped updater outage and denial controls.
  * Add --hosting-only --exchange-budget-repro for the updater's exchange budget across a stalled sign-in proof,
@@ -111,7 +113,7 @@ import { createServer as createHttpsServer } from "node:https";
 import { connect as netConnect, createServer as createNetServer, type AddressInfo, type Server as NetServer, type Socket } from "node:net";
 import { cpSync, mkdtempSync, chmodSync, mkdirSync, rmSync, existsSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, dirname } from "node:path";
+import { join, dirname, relative } from "node:path";
 import { execFile, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { promisify } from "node:util";
 import { createRequire } from "node:module";
@@ -6394,6 +6396,32 @@ process.exit(result.status ?? 93);
             console.log("  3A stock default parity", JSON.stringify({ hosted, stock: fresh, stockInstance: selected.auth.managerInstanceId }));
             check("3A stock manager-start and hosted default have the same owner readability", hosted.code === 2 && fresh.code === hosted.code && hosted.output.includes("TARGET_NOT_FOUND") && fresh.output.includes("TARGET_NOT_FOUND"), { hosted, fresh });
           } finally { await killAndAwaitExit(stock, "SIGTERM"); }
+          return;
+        }
+        if (process.argv.includes("--agent-folder-repro")) {
+          // A launch from Home names no folder. Its seat must not work in the hosted Manager's root,
+          // which holds that Manager's private state.
+          const managerRoot = daemonManagerRoot(ON, home);
+          const selected = await resolveControlTarget({ space: ON }, "control-caller-privileged", manager.instanceId, { onRefusal: "throw", readOnly: true });
+          const manage = (op: string, args: Record<string, unknown>) => askManager({ versionSkew: (s: string) => s, roster: async () => [] }, ON, selected.server, op, args, selected.auth, "owner", 40_000, { instanceId: manager.instanceId });
+          const persona = { prompt: "Owned folder test", subscribe: [], allowSubscribe: [], allowPublish: [], capabilities: [] };
+          for (const name of ["folder_empty", "folder_kept"]) {
+            const launched = await manage("start", { name, agent: "daemon-smoke", events: false, persona });
+            check(`F0 ${name} launched with no folder starts`, launched.ok, launched.error);
+          }
+          const inventory = resultOf(await ask(paths.socket, { op: "status" }, 25_000)).agents?.find((row: any) => row.space === ON);
+          const folders = new Map<string, string>(inventory?.agents?.map((a: any) => [a.name, a.cwd]) ?? []);
+          const empty = folders.get("folder_empty"), kept = folders.get("folder_kept");
+          console.log("  F1 hosted seat folders", JSON.stringify({ managerRoot, empty, kept }));
+          const outside = (dir?: string) => dir !== undefined && relative(managerRoot, dir).startsWith("..");
+          check("F1 no seat works in the hosted Manager's root or below it", outside(empty) && outside(kept), { managerRoot, empty, kept });
+          check("F1 each seat has a folder of its own with no Manager state in it", empty !== kept && [empty, kept].every((dir) => dir !== undefined && !existsSync(join(dir, ".cotal"))), { empty, kept });
+          if (kept) writeFileSync(join(kept, "notes.md"), "work the agent left\n");
+          for (const name of ["folder_empty", "folder_kept"]) await manage("stop", { name });
+          let gone = false;
+          for (let i = 0; i < 80 && !gone; i++) { gone = empty !== undefined && !existsSync(empty); if (!gone) await sleep(250); }
+          check("F2 an empty folder is gone after its seat retires", gone, empty);
+          check("F2 a folder with a file in it survives its seat's retirement", kept !== undefined && existsSync(join(kept, "notes.md")), kept);
           return;
         }
         if (process.argv.includes("--dashboard-shape-repro")) {
