@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { unansweredUpdateExchange, withIdpSessionDir } from "@cotal-ai/auth";
+import { answeredUpdateExchange, unansweredUpdateExchange, withIdpSessionDir } from "@cotal-ai/auth";
 import { homeCotalDir, resolveControlTarget, type UpdateAdmission } from "@cotal-ai/workspace";
 import { askManager } from "@cotal-ai/workspace/control";
 import { pendingHostedWorkflow, queryDaemon } from "./client.js";
@@ -21,14 +21,18 @@ export interface ExecutionPreinstallRequest {
 }
 
 /** The refusal for a Manager whose custody read got no usable reply, or undefined for every other failure.
- *  Not defined yet. */
-export function unknownCustodyRefusal(_error: unknown, _manager: { readonly space: string; readonly instanceId: string }): string | undefined {
-  return undefined;
+ *  Released updaters read the v1 receipt's integer count, so no receipt can carry this unknown count safely. */
+export function unknownCustodyRefusal(error: unknown, manager: { readonly space: string; readonly instanceId: string }): string | undefined {
+  if (unansweredUpdateExchange(error) === undefined && answeredUpdateExchange(error) === undefined) return undefined;
+  return `Custody could not be verified for Manager ${manager.instanceId} in ${manager.space}. This updater cannot safely continue.`;
 }
+
+class UnknownCustody extends Error {}
 
 export const independentServiceAdmissionReason = "the running daemon belongs to another installation or has no recorded service; it and its Managers were left running";
 
-/** Read-only target policy. Unknown custody permits software publication, never a destructive restart. */
+/** Read-only target policy. A Manager whose custody read got no usable reply refuses the update before publication;
+ *  other unknown custody permits software publication, never a destructive restart. */
 export async function readExecutionPreinstall(request: ExecutionPreinstallRequest) {
   const daemon = await observeUpdateDaemon();
   let admission: UpdateAdmission;
@@ -86,6 +90,9 @@ export async function readExecutionPreinstall(request: ExecutionPreinstallReques
           const agents = rows.data as { name: string; id: string; lifecycleUid: string }[];
           if (!rows.ok || !Array.isArray(agents) || agents.length !== count || agents.some(agent => !agent || [agent.name, agent.id, agent.lifecycleUid].some(value => typeof value !== "string" || !value))) throw new Error(`Manager ${manager.space} exact work inventory is unavailable`);
           inventory.push({ space: manager.space, instanceId, agents: agents.map(({ name, id, lifecycleUid }) => ({ name, id, lifecycleUid })) });
+        }).catch((error: unknown) => {
+          const refusal = unknownCustodyRefusal(error, { space: manager.space, instanceId });
+          throw refusal ? new UnknownCustody(refusal) : error;
         });
       }
       admission = occupied === 0 ? { disposition: "restart-empty", occupied: 0, hostedSpaces }
@@ -93,11 +100,8 @@ export async function readExecutionPreinstall(request: ExecutionPreinstallReques
         : { disposition: "consent-stop", occupied, hostedSpaces, inventory };
     }
   } catch (error) {
-    // A Manager whose exchange host or sign-in service gave no response is left to the generation watcher,
-    // which counts its seats locally before any restart; the reconcile child releases this reason
-    // (update-watcher-admission.ts). Every other failure keeps custody unchecked.
-    admission = usesHostedGenerationWatcher() && unansweredUpdateExchange(error) !== undefined ? deferred(waitForLegacySeats)
-      : deferred(`machine daemon custody could not be checked: ${error instanceof Error ? error.message : String(error)}`);
+    if (error instanceof UnknownCustody) throw error;
+    admission = deferred(`machine daemon custody could not be checked: ${error instanceof Error ? error.message : String(error)}`);
   }
   if (!sameUpdateDaemon(daemon, await observeUpdateDaemon())) throw new Error("machine daemon lifetime changed during target admission");
   // Released updaters (0.165.4 to 0.168.0) refuse a receipt whose `occupied` is not a non-negative
