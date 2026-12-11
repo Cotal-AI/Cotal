@@ -3,7 +3,7 @@ import strictAssert from "node:assert/strict";
 import { countedAssert, emitSentinel } from "./sentinel.mjs";
 const counted = countedAssert(strictAssert);
 const assert: typeof strictAssert = counted.assert as typeof strictAssert;
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { automaticUpdates } from "../daemon/auto-update.js";
@@ -94,14 +94,19 @@ try {
  clearUpdateRecovery();
  {
   // The retained decision is not a failed update: the service status says the versions and the update's line.
+  // A usable record: its snapshot exists in this configuration and its owner process is gone, so the record is
+  // the paused retained decision and not an unusable one to retire.
   const line = "Cotal 2.0.0 is installed and its service is running. Manager m1 is running locally. Its mesh status could not be verified.";
+  mkdirSync(join(process.env.XDG_CONFIG_HOME!, "cotal"), { recursive: true, mode: 0o700 });
+  const snapshot = mkdtempSync(join(process.env.XDG_CONFIG_HOME!, "cotal", ".update-snapshot-"));
   writeFileSync(join(home, "update-recovery.json"), JSON.stringify({ v: 1, previous: "1.0.0", target: "2.0.0", installed: "2.0.0", phase: "paused", reason: "the retained Managers settled on local proof only",
-    recordedAt: new Date().toISOString(), owner: { pid: 4848, start: "gone-start", nonce: "gone-nonce" },
+    recordedAt: new Date().toISOString(), owner: { pid: 999_999_999, start: "gone-start", nonce: "gone-nonce" }, snapshot,
     retainedPending: { id: "b".repeat(32), transaction: "gone-nonce", installation: "/prefix/lib/node_modules/cotal-ai", target: "2.0.0", cut: {}, pin: {}, line } }));
   const result = updater.status().lastResult;
   assert.ok(result.includes(line), `the service status prints the update's own line: ${result}`);
-  assert.doesNotMatch(result, /needs repair|paused|restore|cotal update/i, `it names no repair, pause, restore or rerun: ${result}`);
+  assert.doesNotMatch(result, /needs repair|paused|can resume|restore|cotal update/i, `it names no repair, pause, restore or rerun: ${result}`);
   clearUpdateRecovery();
+  rmSync(snapshot, { recursive: true, force: true });
  }
  if (process.platform === "linux" && process.env.COTAL_NO_UPDATE_CHECK !== "1") {
    eligible = false;

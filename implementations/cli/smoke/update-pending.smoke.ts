@@ -1,7 +1,7 @@
 import "./update-isolation.js";
 import strictAssert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cachedUpdateSummary, extensionsManifestPath, homeCotalDir } from "@cotal-ai/workspace";
 import { countedAssert, emitSentinel } from "../../../bin/smoke/sentinel.mjs";
@@ -60,14 +60,17 @@ if (unreadable.kind === "unreadable") {
 // A paused record that carries the retained decision is an installed release whose service runs, with Managers
 // verified only locally: both notices say the versions and the update's own line, and none of them says it needs
 // repair, is paused, is pending reconciliation, or tells the person to restore or rerun anything.
+// A usable record: its snapshot exists in this configuration and its owner process is gone, so the record is
+// the paused retained decision and not an unusable one to retire.
 const retainedLine = "Cotal 0.164.0 is installed and its service is running. Manager m1 is running locally. Its mesh status could not be verified.";
+const retainedSnapshot = mkdtempSync(join(process.env.XDG_CONFIG_HOME!, "cotal", ".update-snapshot-"));
 writeFileSync(receipt, JSON.stringify({ ...recovery, previous: "0.161.1", installed: "0.164.0", phase: "paused", reason: "the retained Managers settled on local proof only",
-  owner: { pid: 4747, start: "gone-start", nonce: "gone-nonce" },
+  owner: { pid: 999_999_999, start: "gone-start", nonce: "gone-nonce" }, snapshot: retainedSnapshot,
   retainedPending: { id: "a".repeat(32), transaction: "gone-nonce", installation: "/prefix/lib/node_modules/cotal-ai", target: "0.164.0", cut: {}, pin: {}, line: retainedLine } }));
 const retained = readUpdatePending("0.164.0");
 const summary = cachedUpdateSummary("0.164.0");
 for (const [where, text] of [["cotal status", retained.kind === "receipt" ? retained.instruction : JSON.stringify(retained)], ["the update summary", summary]] as const) {
   assert.ok(text.includes(retainedLine), `${where} prints the update's own line: ${text}`);
-  assert.doesNotMatch(text, /needs repair|paused|Reconciliation pending|restore|cotal update/i, `${where} names no repair, pause, restore or rerun: ${text}`);
+  assert.doesNotMatch(text, /needs repair|paused|can resume|Reconciliation pending|restore|cotal update/i, `${where} names no repair, pause, restore or rerun: ${text}`);
 }
 emitSentinel({ passed: counted.cells(), failed: 0 });
