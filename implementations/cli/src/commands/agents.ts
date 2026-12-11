@@ -205,7 +205,9 @@ export async function stop(args: ParsedArgs): Promise<void> {
   } else {
     name = managedTarget(args, "stop");
     refuseControlCreds(v.creds, v.space);
-    const refusal = { onRefusal: v.json ? "throw" as const : undefined };
+    // An unreachable mesh refuses through the command's output in every mode, as ps does, so plain
+    // and JSON callers get the same TARGET_UNAVAILABLE exit and telemetry keeps the code.
+    const refusal = { onRefusal: "throw" as const };
     pin = await pinForTarget({ ...v, name } as never, "cotal stop", stopRetryWords(v), refusal);
     on = pin.instanceId;
     // A typed pin the registry does not list is refused at once, as spawn refuses it. Stop's admin
