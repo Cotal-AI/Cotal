@@ -8,6 +8,7 @@
  *  nothing. The generation belongs to the port object, never to anything the caller passes. */
 import type { CotalEndpoint, CotalMessage, Delivery, MessageMeta, TransportState } from "@cotal-ai/core";
 import type { DeliveryRef, Inbound, LogicPort, ReceiptKind, ReceiptResult } from "./agent-port.js";
+import { OwnerCalls } from "./agent-owner-calls.js";
 
 /** One copy as the owner tracks it: the broker's handle, the port generation it was issued on, and
  *  how long this reader can still vouch that it holds the copy (its ack wait as last restarted). */
@@ -37,6 +38,8 @@ export class AgentOwner {
    *  and the broker delivers its copy again. */
   private readonly issuedRefs = new WeakMap<DeliveryRef, Issued>();
   private readonly generations = new WeakMap<LogicPort, number>();
+  /** Every call the logic made through a port, from admission until it settles. */
+  private readonly calls = new OwnerCalls();
   private readonly onMessage = new Map<number, (inbound: Inbound) => void>();
   private readonly onSettled = new Map<number, Settled>();
   /** Surfaced copies whose ack threw while a reconnect had the endpoint unbound. A copy the new
@@ -106,10 +109,25 @@ export class AgentOwner {
     handler({ message, delivery: this.issue(delivery, message.id), meta });
   }
 
-  /** Stop admitting `port`. A port that is not current is left as it is. */
-  retire(port: LogicPort): void {
+  /** Stop admitting `port`. Its calls already admitted still answer their callers; with `drainMs`,
+   *  each still open after it is answered as unknown. In production no port is retired. */
+  retire(port: LogicPort, opts: { drainMs?: number } = {}): void {
     const generation = this.generations.get(port);
-    if (generation !== undefined && generation === this.current) this.current = undefined;
+    if (generation === undefined) return;
+    if (generation === this.current) this.current = undefined;
+    this.calls.retire(generation, opts.drainMs);
+  }
+
+  /** Calls made through `port` that have not settled. */
+  inFlight(port: LogicPort): number {
+    const generation = this.generations.get(port);
+    return generation === undefined ? 0 : this.calls.open(generation);
+  }
+
+  /** Resolves once `port` is retired and every call made through it has settled. */
+  drained(port: LogicPort): Promise<void> {
+    const generation = this.generations.get(port);
+    return generation === undefined ? Promise.resolve() : this.calls.drained(generation);
   }
 
   /** The single admission point: a use of a port of `generation`, named `use`, may reach the
@@ -216,6 +234,7 @@ export class AgentOwner {
   /** A new port for the agent's logic, which becomes the current one and retires any earlier port.
    *  Every member is admitted when it is called and then reads the endpoint. */
   port(): LogicPort {
+    if (this.current !== undefined) this.calls.retire(this.current);
     const generation = ++this.issued;
     this.current = generation;
     const port = this.admitted(generation, this.members(generation));
@@ -238,7 +257,8 @@ export class AgentOwner {
               if (ASYNC_MEMBERS.has(use)) return Promise.reject(e);
               throw e;
             }
-            return (member as (...a: unknown[]) => unknown)(...args);
+            const result = (member as (...a: unknown[]) => unknown)(...args);
+            return result instanceof Promise ? this.calls.track(generation, use, result) : result;
           }
           : wrap(member as object, `${use}.`);
       }

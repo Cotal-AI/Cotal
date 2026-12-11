@@ -21,6 +21,7 @@ import {
   stopOnceHandoffTimer,
 } from "./once.js";
 import type { MeshAgent, NativeTurnParticipationLease } from "./agent.js";
+import type { LogicPort } from "./agent-port.js";
 
 /** How many settled turns one session remembers. The manager serves a seat one turn at a time, so
  *  a short memory covers every late yield. */
@@ -127,7 +128,8 @@ export interface AgentTurnsDeps {
   activeTurns: () => MeshAgent["activeTurns"];
   claimTurns: (...args: Parameters<MeshAgent["claimTurns"]>) => ReturnType<MeshAgent["claimTurns"]>;
   config: () => MeshAgent["config"];
-  ep: () => MeshAgent["ep"];
+  /** The agent logic's port: every mesh read, call and tap goes through it. */
+  port: () => LogicPort;
   hasTurnRelay: (...args: Parameters<MeshAgent["hasTurnRelay"]>) => ReturnType<MeshAgent["hasTurnRelay"]>;
   legacyTurnPoll: () => MeshAgent["legacyTurnPoll"];
   setLegacyTurnPoll: (value: MeshAgent["legacyTurnPoll"]) => void;
@@ -160,7 +162,7 @@ export class AgentTurns {
   private get activeTurns() { return this.deps.activeTurns(); }
   private claimTurns(...args: Parameters<MeshAgent["claimTurns"]>): ReturnType<MeshAgent["claimTurns"]> { return this.deps.claimTurns(...args); }
   private get config() { return this.deps.config(); }
-  private get ep() { return this.deps.ep(); }
+  private get port() { return this.deps.port(); }
   private hasTurnRelay(...args: Parameters<MeshAgent["hasTurnRelay"]>): ReturnType<MeshAgent["hasTurnRelay"]> { return this.deps.hasTurnRelay(...args); }
   private get legacyTurnPoll() { return this.deps.legacyTurnPoll(); }
   private set legacyTurnPoll(value: MeshAgent["legacyTurnPoll"]) { this.deps.setLegacyTurnPoll(value); }
@@ -194,10 +196,10 @@ export class AgentTurns {
   /** Arm or renew native personal participation. This grants only the existing self-addressed turn
    * pull/yield path. It does not make the connection a managed seat or grant stop/attach custody. */
   authorizeNativeTurnParticipation(lease: NativeTurnParticipationLease): void {
-    const principal = this.ep.principal;
+    const principal = this.port.read.principal();
     const lifecycleUid = this.config.lifecycleUid;
     if (lease.owner !== principal.owner || lease.actor !== principal.actor || lease.lifecycleUid !== lifecycleUid ||
-        lease.name !== this.ep.card.name)
+        lease.name !== this.port.read.card().name)
       throw new Error("the participation lease does not bind this connection's exact owner, actor, lifecycle and name");
     const managerInstanceId = assertLifecycleToken(lease.managerInstanceId, "participation manager instance");
     if (!Number.isFinite(lease.expiresAt) || lease.expiresAt <= Date.now())
@@ -282,9 +284,9 @@ export class AgentTurns {
     });
     if (!this.turnNoticeArmed) {
       let caller: EpCaller;
-      try { caller = this.ep.serviceRailCaller(); }
+      try { caller = this.port.call.serviceRailCaller(); }
       catch (e) { this.log(`the run-turn relay cannot name this seat's reply rail (${(e as Error).message}); no turn will reach this seat`); return; }
-      this.ep.tap(() => this.requestTurnPull(), { subject: turnNoticeFilter(this.config.space, this.config.managerInstanceId!, caller) });
+      this.port.call.tap(() => this.requestTurnPull(), turnNoticeFilter(this.config.space, this.config.managerInstanceId!, caller));
       this.turnNoticeArmed = true;
     }
     this.requestTurnPull();
