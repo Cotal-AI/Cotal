@@ -1185,7 +1185,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
   if (latestNotAvailable(installed, targetVersion)) {
     // npm resolves the requested version before reifying the global tree. This refusal
     // did not replace packages, so neither rollback nor a failed-attempt charge applies.
-    if (!ownsUpdateRecovery()) return leaveForeignJournal();
+    if (!ownsUpdateRecovery(updateClosureOwner().nonce)) return leaveForeignJournal();
     snapshot.discard();
     clearUpdateRecovery();
     const reason = `cotal-ai@${targetVersion} is not available yet. The release is still arriving; the next update check will try it again. No packages were replaced.`;
@@ -1244,7 +1244,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
   // Local proof alone completes nothing: the snapshot and the journal stay for the next update to finish once
   // the retained Managers answer, and nothing is reported as reconciled.
   if (retainedLocal) return interrupted;
-  if (!ownsUpdateRecovery()) return leaveForeignJournal();
+  if (!ownsUpdateRecovery(updateClosureOwner().nonce)) return leaveForeignJournal();
   updateStep("cleanup"); rt.out("Removing completed update recovery snapshot");
   snapshot.discard();
   clearUpdateRecovery();
@@ -1295,7 +1295,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
       rt.err(c.yellow("Retrying reconciliation of the installed generation before rollback."));
       try {
         if (await reconcileVersion(targetVersion)) {
-          if (!ownsUpdateRecovery()) return leaveForeignJournal();
+          if (!ownsUpdateRecovery(updateClosureOwner().nonce)) return leaveForeignJournal();
           snapshot.discard();
           clearUpdateRecovery();
           recordUpdateCompletion(targetVersion, `repaired and updated to ${targetVersion}`, true);
@@ -1330,7 +1330,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
       writeUpdateRecovery({ ...restoredRecovery, preparedRestart: rt.preparedRestart?.() ?? false });
       if (hangup) return 129;
       if (!await reconcileVersion(current)) throw new Error("previous generation reconciliation failed");
-      if (!ownsUpdateRecovery()) return leaveForeignJournal();
+      if (!ownsUpdateRecovery(updateClosureOwner().nonce)) return leaveForeignJournal();
       snapshot.discard();
       clearUpdateRecovery();
       recordUpdateCompletion(targetVersion, `update failed; restored and reconciled ${current}`, false);
