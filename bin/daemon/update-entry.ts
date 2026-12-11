@@ -7,7 +7,7 @@ import { globalConfigDir, registry, type Command } from "@cotal-ai/core";
 import { claimGlobalNpmUpdateLock } from "@cotal-ai/workspace";
 import { submitSystemdUnitControl } from "@cotal-ai/cli";
 import { update, updateRuntime, installedCliVersion, localUpdateManagers, readManagerContinuity, readUpdateManagerContinuity, updateManagerPin, repairInstallModes, verifyGlobalEntry } from "@cotal-ai/cli/update";
-import { unansweredUpdateExchange, withIdpSessionDir, withRemoteExchangeRetry } from "@cotal-ai/auth";
+import { answeredUpdateExchange, unansweredUpdateExchange, withIdpSessionDir, withRemoteExchangeRetry } from "@cotal-ai/auth";
 import { brokerAddressKey, assertRecordIdentity, CommandFailure, homeCotalDir, isWaitingRestore, readUpdateRecovery, claimUpdateClosureAccess, recordUpdateActivation, writeUpdateRecovery, resolveControlTarget, type UpdateAdmission } from "@cotal-ai/workspace";
 import { askManager } from "@cotal-ai/workspace/control";
 import { daemonPaths, daemonUserServiceEnv, EndpointRefusal, type DaemonPaths } from "./endpoint.js";
@@ -589,6 +589,8 @@ const composed: Command = { ...command, async run(args) {
   // Set when the census left a hosted Manager unread. The deferral keeps every later step from restarting
   // or replacing anything on the strength of that missing answer; it is not reported as a state of the update.
   let unreadManagers: string | undefined;
+  // Set when an unread Manager shares the one connector prefix, so this reconcile wrote no connector.
+  let unreadPublishOnly = false;
   const staged = Boolean(logicalExecutionEntry() && !updateRuntime.checkout() && (process.platform === "linux" || process.platform === "darwin"));
   const standaloneReconcile = args.values.self !== true && !process.env.COTAL_UPDATE_PARENT;
   const recoveryAdmission = readUpdateRecovery(), inheritedAdmission = journaledAdmission(recoveryAdmission, updateRuntime.version());
@@ -635,6 +637,21 @@ const composed: Command = { ...command, async run(args) {
   const retainedReads = (flags: Record<string, unknown>) => readManagerContinuity(flags, { readOnly: true, retainGraph: true, installedEntry: logicalExecutionEntry() });
   const reconcileCustody = { retainGraph: true };
   const retainedReport = (flags: Record<string, unknown>) => reportRunningManagers(flags, retainedReads, selected => localUpdateManagers(selected, logicalExecutionEntry()), reconcileCustody);
+  /** An unread Manager never stops the install, and it never admits a write either. The service switch is
+   *  deferred so nothing restarts under it. Connectors are written only where this release's own set is
+   *  provably separate from the one the Manager runs from; with one shared prefix nothing is reconciled.
+   *  Old connector sets are not collected while a Manager is unread. */
+  const admitPastUnread = (unread: readonly string[]): "none" => {
+    unreadManagers = unread.join("\n");
+    deferActivation(unreadManagers);
+    connectorSetsCollected = true;
+    // A parent that has not installed yet goes on to install; its reconcile child repeats this census.
+    if (connectorConfigDir() !== globalConfigDir() || args.values.self === true && !staged && !process.env.COTAL_UPDATE_PARENT) return "none";
+    // One shared prefix: nothing proves the unread Manager's connectors are apart from this reconcile, so
+    // it ends here with nothing written (admitReconciliation stops on this code and succeeds).
+    unreadPublishOnly = true;
+    throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "Connector reconciliation: pending.", { native: { code: "GENERATION_PENDING" }, remedy: "Connector reconciliation: pending." });
+  };
   /** Target admission covers the daemon and the Managers it hosts. Every other local Manager keeps
    *  the generation it loaded, so it is named here and a failed read never refuses the update. */
   const nameRetainedManagers = async (flags: Record<string, unknown>): Promise<void> => {
@@ -969,8 +986,11 @@ const composed: Command = { ...command, async run(args) {
         return hostedUpdateStatus(await askManager({ versionSkew: (text: string) => text, roster: async () => [] }, manager.space, target.server, "managerStatus", undefined, target.auth, "owner", 3000, { instanceId: manager.instanceId }));
       });
       const status = await readCustody().catch(async error => {
-        const url = unansweredUpdateExchange(error);
-        if (url) { unread.push(`hosted Manager ${manager.space}: ${url} did not answer, so this update did not read it; its agents keep running`); return undefined; }
+        const url = unansweredUpdateExchange(error), answered = answeredUpdateExchange(error);
+        if (url || answered) {
+          unread.push(`Manager ${manager.instanceId} in ${manager.space}: custody was not verified. Agent count is unknown. ${answered ? `${answered.url} answered HTTP ${answered.status}.` : `${url} did not answer.`}`);
+          return undefined;
+        }
         if (!reconcileDaemonObserved) throw error;
         const fresh = await readHostedUpdateStatus(true, true);
         if (!fresh) throw error;
@@ -997,9 +1017,7 @@ const composed: Command = { ...command, async run(args) {
     }
     const localVerdict = await readLocalUpdateManagers(flags, active, reconcileDaemonObserved, reportsRetainedExecution() ? { read: retainedReads, custody: reconcileCustody } : undefined);
     if (localVerdict === "legacy" || (packageCheck === "offline" && reportOfflineHostedAgents(blockedAgents))) return "legacy";
-    // An unread Manager never stops the install: every path records the deferral and goes on, so the
-    // release is installed and reconciled and nothing restarts or replaces what could not be read.
-    if (unread.length) { unreadManagers = unread.join("\n"); deferActivation(unreadManagers); return "none"; }
+    if (unread.length) return admitPastUnread(unread);
     if (blockedAgents.length) {
       if (usesHostedGenerationWatcher()) return deferForWorkflow(waitForLegacySeats, standaloneReconcile, deferActivation);
       const summary = blockedAgents.map(row => `${row.space}: ${row.describe}`).join("; ");
@@ -1039,7 +1057,7 @@ const composed: Command = { ...command, async run(args) {
       && await reportIndependentUpdateService(logicalExecutionEntry()!, replacementVersion, targetReceipt.daemon)) return;
     if (unreadManagers !== undefined && admission.reason === unreadManagers.slice(0, 2000)) {
       // A non-staged parent relays its reconcile child's output, and that child read the same Managers.
-      if (!(args.values.self === true && !staged && !process.env.COTAL_UPDATE_PARENT)) console.log(`${unreadManagers}\nsoftware update finished`);
+      if (!(args.values.self === true && !staged && !process.env.COTAL_UPDATE_PARENT)) console.log(`${unreadManagers}\nService activation: pending.${unreadPublishOnly ? "" : "\nConnector reconciliation: completed for this release's own connector set."}`);
       return;
     }
     if (recoveryAdmission?.phase !== "restoring") finishDeferredUpdate(admission.reason, args.values["stop-agents"], systemdActivationDeferred());
