@@ -87,6 +87,8 @@
  * Late Claude Code install: --hosting-only --claude-wake-late-repro.
  * Add --hosting-only --updater-ownership-repro for two living updater clients' restart admission ownership.
  * Add --hosting-only --exchange-retry-repro for shipped updater outage and denial controls.
+ * Add --hosting-only --exchange-budget-repro for the updater's exchange budget across a stalled sign-in proof,
+ * a silent exchange host and a slow census of five hosted Managers (about eight minutes of real waiting).
  * Sleep and wake: --hosting-only --sleep-wake-repro freezes the service and its hosted Manager past
  * a 40 s standing credential, then requires the same Manager answering within 30 s, renewed, unrestarted.
  * Manual empty-legacy admission: --hosting-only --update-repro --manual-admission-race-repro.
@@ -734,6 +736,8 @@ const droppedAt = new Map<string, number[]>();
 const authorityGates = new Map<string, () => Promise<void>>();
 const readyGates = new Map<string, () => Promise<void>>();
 const connectGates = new Map<string, (operation: string, res: ServerResponse) => Promise<void>>();
+let relayExchangeDelayMs = 0;
+let relayExchanges = 0;
 const withoutIssuer = new Set<string>();
 async function relay(space: string, target: string): Promise<string> {
   const s = createHttpServer(async (req, res) => {
@@ -749,6 +753,11 @@ async function relay(space: string, target: string): Promise<string> {
     if (req.url === "/service-endpoint-authority") {
       const operation = req.method === "GET" ? "info" : String(JSON.parse(Buffer.concat(chunks).toString()).request?.operation);
       await connectGates.get(space)?.(operation, res);
+      if (res.destroyed) return;
+    }
+    if (req.url === "/exchange") {
+      relayExchanges++;
+      if (relayExchangeDelayMs) await sleep(relayExchangeDelayMs);
       if (res.destroyed) return;
     }
     const hit = { space, method: req.method ?? "", path: new URL(req.url!, "http://x").pathname,
@@ -5491,7 +5500,29 @@ process.stdin.once('data', () => {
           const seatIdentity = (rows: unknown) => (rows as { pid: number; lifecycleUid: string }[]).map(({ pid, lifecycleUid }) => [pid, lifecycleUid]);
           const started = await call("start", { name: "idle_update_seat", agent: "daemon-smoke", events: false, persona: { prompt: "Owned updater regression, no model.", subscribe: [], allowSubscribe: [], allowPublish: [], capabilities: [] } });
           assert.equal(started.ok, true, started.error);
-          const metadata = createHttpServer((_req, res) => res.end(JSON.stringify({ name: "cotal-ai", "dist-tags": { latest: fixtureVersion }, versions: { [fixtureVersion]: { name: "cotal-ai", version: fixtureVersion } } })));
+          // The pending operator extension is installed from this registry, so it serves the checkout's own build.
+          // Shaped as published: the built dist and a manifest without workspace-only fields.
+          const tmuxSource = join(repo, "extensions/tmux");
+          assert.ok(existsSync(join(tmuxSource, "dist/index.js")), "build @cotal-ai/tmux before --current-update-repro");
+          const { devDependencies: _dev, scripts: _scripts, ...tmuxManifest } = JSON.parse(readFileSync(join(tmuxSource, "package.json"), "utf8")) as Record<string, unknown>;
+          const tmuxStage = join(root, "current-update-tmux", "package");
+          mkdirSync(tmuxStage, { recursive: true });
+          cpSync(join(tmuxSource, "dist"), join(tmuxStage, "dist"), { recursive: true });
+          writeFileSync(join(tmuxStage, "package.json"), JSON.stringify(tmuxManifest));
+          const tmuxArchive = join(root, "current-update-tmux.tgz");
+          const packed = spawnSync("tar", ["-czf", tmuxArchive, "-C", dirname(tmuxStage), "package"]);
+          assert.equal(packed.status, 0, String(packed.stderr));
+          const tmuxBytes = readFileSync(tmuxArchive);
+          const metadata = createHttpServer((req, res) => {
+            const name = decodeURIComponent((req.url ?? "").slice(1).split("?")[0]!);
+            if (name === "current-update-tmux.tgz") { res.end(tmuxBytes); return; }
+            if (name === "@cotal-ai/tmux") {
+              const dist = { tarball: `http://127.0.0.1:${(metadata.address() as AddressInfo).port}/current-update-tmux.tgz`, integrity: `sha512-${createHash("sha512").update(tmuxBytes).digest("base64")}` };
+              res.end(JSON.stringify({ name, "dist-tags": { latest: tmuxManifest.version }, versions: { [String(tmuxManifest.version)]: { ...tmuxManifest, dist } } }));
+              return;
+            }
+            res.end(JSON.stringify({ name: "cotal-ai", "dist-tags": { latest: fixtureVersion }, versions: { [fixtureVersion]: { name: "cotal-ai", version: fixtureVersion } } }));
+          });
           await new Promise<void>(resolve => metadata.listen(0, "127.0.0.1", resolve));
           try {
             const status = await call("managerStatus");
@@ -5502,13 +5533,27 @@ process.stdin.once('data', () => {
             assert.equal(seatIdentity(before.data).length, 1);
             const updateEnv = { ...Object.fromEntries(Object.entries(env).filter(([key]) => !key.startsWith("COTAL_"))), COTAL_HOME: home,
               COTAL_ALLOW_CHECKOUT_SEED: "1", npm_config_registry: `http://127.0.0.1:${(metadata.address() as AddressInfo).port}` };
+            const { legacyStopConsentHint } = await import("../daemon/update-watcher-admission.js");
+            const seatPid = (before.data as { pid: number }[])[0]!.pid;
+            const seatStart = processBirth(seatPid);
+            assert.ok(seatStart, "the seat's process start must be readable");
             for (const mode of ["self", "plain", "nonterminal", "seed-pending", "pending"] as const) {
               const seedStamp = join(root, "config", "cotal", "seed", "stamp.json");
-              const pending = mode === "pending" || mode === "seed-pending";
+              // Pending seed or extension work no longer asks: on Linux a legacy seat defers activation, and
+              // connectors are written beside the copy the running seat uses, so the update reconciles it and exits 0.
+              const pending = mode === "pending";
+              const seedPending = mode === "seed-pending";
+              const reconciles = pending || seedPending;
               const nonterminal = mode === "nonterminal";
               if (nonterminal) rmSync(unitReceiptFile(paths));
               if (mode === "seed-pending") writeFileSync(seedStamp, JSON.stringify({ generation: "0.0.1" }));
               if (mode === "pending") {
+                // A real installation records each operator extension as a prefix dependency, so npm keeps it
+                // while it reinstalls a sibling. Record the hand-placed fixture connector the same way.
+                const connectorSource = join(root, "current-update-connector");
+                cpSync(join(prefix, "node_modules", "daemon-smoke-connector"), connectorSource, { recursive: true });
+                const added = spawnSync(process.execPath, [cliEntry, "ext", "add", connectorSource], { cwd: root, env, encoding: "utf8", timeout: 60_000 });
+                assert.equal(added.status, 0, `fixture connector ext add exited ${added.status}: ${(added.stdout + added.stderr).slice(-600)}`);
                 const inventory = join(prefix, "extensions.json");
                 const manifest = JSON.parse(readFileSync(inventory, "utf8"));
                 manifest.extensions.push({ pkg: "@cotal-ai/tmux", version: "0.161.1", spec: "@cotal-ai/tmux@0.161.1", provides: [], commands: [], connectors: [] });
@@ -5523,18 +5568,24 @@ process.stdin.once('data', () => {
               updating.stdout.on("data", chunk => { text += String(chunk); if (!declined && text.includes("[y/N]")) { declined = true; updating.stdin?.write("N\n"); } });
               updating.stderr.on("data", chunk => { text += String(chunk); });
               const code = await new Promise<number | null>((resolve, reject) => { updating.once("error", reject); updating.once("close", resolve); });
-              assert.equal(code, pending ? 1 : 0, text);
-              assert.equal(declined, pending, text);
+              // The cell cuts its failure message, so name the exit code and keep the end of the output.
+              if (code !== 0 || declined) console.log(`CURRENT_UPDATE ${mode} exit ${code}${declined ? " after a prompt" : ""}`, text.slice(-600));
+              assert.equal(code, 0, `update (${mode}) exited ${code}: ${text.slice(-600)}`);
+              assert.equal(declined, false, `update (${mode}) prompted: ${text.slice(-600)}`);
               assert.match(text, /no newer latest tag/);
-              assert.match(text, pending ? /cannot preserve running agents/ : mode === "self" ? /installed package closure is current/ : /connector integrations refreshed/);
+              assert.match(text, mode === "self" ? /installed package closure is current/ : reconciles ? /connectors reconciled/ : /connector integrations refreshed/);
               if (nonterminal) assert.match(text, /no recorded user service, left running/);
-              if (mode === "seed-pending") {
-                assert.equal(JSON.parse(readFileSync(seedStamp, "utf8")).generation, "0.0.1", "declining leaves pending seed work untouched");
-                writeFileSync(seedStamp, JSON.stringify({ generation: fixtureVersion }));
+              if (reconciles) assert.ok(text.includes(legacyStopConsentHint), text);
+              if (seedPending) assert.equal(JSON.parse(readFileSync(seedStamp, "utf8")).generation, fixtureVersion, "the update reconciles pending seed work");
+              if (pending) {
+                assert.ok(text.includes(`Reconciling extension @cotal-ai/tmux@${fixtureVersion}`), text);
+                const recorded = (JSON.parse(readFileSync(join(prefix, "extensions.json"), "utf8")).extensions as { pkg: string; version: string }[]).find(entry => entry.pkg === "@cotal-ai/tmux");
+                assert.equal(recorded?.version, fixtureVersion, "the update reconciles the pending operator extension");
               }
               const after = await call("ps");
               assert.equal(after.ok, true, after.error);
               assert.deepEqual(seatIdentity(after.data), seatIdentity(before.data));
+              assert.equal(processBirth(seatPid), seatStart, "the seat's process is the one that started before the update");
               const daemonAfter = resultOf(await ask(paths.socket, { op: "status" }));
               assert.equal(daemonAfter.pid, child.pid);
               assert.equal(daemonAfter.managers.find((row: any) => row.instanceId === manager.instanceId)?.pid, manager.pid);
@@ -5933,12 +5984,112 @@ process.exit(result.status ?? 93);
           }
           return;
         }
+        if (process.argv.includes("--exchange-budget-repro")) {
+          const metadata = createHttpServer((_req, res) => res.end(JSON.stringify({ name: "cotal-ai", "dist-tags": { latest: fixtureVersion }, versions: { [fixtureVersion]: { name: "cotal-ai", version: fixtureVersion } } })));
+          await new Promise<void>(resolve => metadata.listen(0, "127.0.0.1", resolve));
+          const exchangeUrl = `${idpOrigin}/space/${ON}/exchange`;
+          const hostSentence = "did not answer the continuity exchange";
+          const seedStamp = join(root, "config", "cotal", "seed", "stamp.json");
+          const deliveries: Awaited<ReturnType<typeof startDeliveryService>>[] = [];
+          // A pending seed generation keeps the plain update off its current-installation shortcut,
+          // so it reads every hosted Manager's custody under the updater's exchange budget.
+          const runUpdate = async (label: string, extra: Record<string, string> = {}) => {
+            writeFileSync(seedStamp, JSON.stringify({ generation: "0.0.1" }));
+            exchangeReads.length = 0;
+            relayExchanges = 0;
+            const started = Date.now();
+            const updating = spawn(process.execPath, [cliEntry, "update"], { cwd: root, env: { ...env, ...extra, COTAL_ALLOW_CHECKOUT_SEED: "1", npm_config_registry: `http://127.0.0.1:${(metadata.address() as AddressInfo).port}` }, stdio: ["ignore", "pipe", "pipe"] });
+            let text = "";
+            updating.stdout.on("data", chunk => { text += String(chunk); });
+            updating.stderr.on("data", chunk => { text += String(chunk); });
+            try {
+              const code = await new Promise<number | null>((resolve, reject) => { updating.once("error", reject); updating.once("close", resolve); });
+              const result = { label, code, elapsed: Date.now() - started, requests: exchangeReads.length + relayExchanges, text };
+              console.log("EXCHANGE_BUDGET", JSON.stringify(result));
+              return result;
+            } finally {
+              if (updating.exitCode === null && updating.signalCode === null) await killAndAwaitExit(updating, "SIGTERM");
+              // The daemon's own connector reconciliation refuses a pending stamp from a source checkout.
+              writeFileSync(seedStamp, JSON.stringify({ generation: fixtureVersion }));
+            }
+          };
+          try {
+            // Control first: with a healthy host the custody census sends exchange requests.
+            const healthy = await runUpdate("healthy host");
+            const censused = healthy.code === 0 && healthy.requests >= 2 && healthy.text.includes(`instance ${manager.instanceId} answered`);
+            check("setup: a healthy update reads hosted custody through the exchange", censused, healthy);
+            assert.ok(censused, "the update did not reach the hosted custody census; the cells below would not test the budget");
+
+            // (b) The sign-in service takes the proof read and never answers. The exchange host is healthy.
+            // The documented IdP timeout is raised past the budget so that the budget, not that timeout, ends the read.
+            let stalled = 0;
+            tokenGate = async (res) => { stalled++; await new Promise(resolve => res.once("close", resolve)); };
+            const proof = await runUpdate("stalled sign-in proof", { COTAL_IDP_TIMEOUT_MS: "200000" });
+            tokenGate = undefined;
+            const proofEvidence = { ...proof, stalled };
+            check("(b) stalled proof: the update fails without any exchange request", proof.code === 1 && proof.requests === 0 && stalled > 0, proofEvidence);
+            check("(b) stalled proof: the message does not name the exchange host", !proof.text.includes(hostSentence) && !proof.text.includes(exchangeUrl), proofEvidence);
+            check("(b) stalled proof: the message names the sign-in service", proof.text.includes(idpUrl), proofEvidence);
+
+            // (c) Control: an exchange host that takes requests and never answers.
+            exchangeGate = async (_view, res) => { await new Promise(resolve => res.once("close", resolve)); return true; };
+            const silent = await runUpdate("silent exchange host");
+            exchangeGate = undefined;
+            check("(c) silent host: fails after the bounded retries, with requests sent", silent.code === 1 && silent.requests >= 2 && silent.elapsed >= 119_000 && silent.elapsed < 200_000, silent);
+            check("(c) silent host: the message names the exchange host and the retry was shown", silent.text.includes(hostSentence) && silent.text.includes(exchangeUrl) && silent.text.includes("is not answering the continuity exchange; retrying") && silent.text.includes("run `cotal update` again"), silent);
+
+            // (a) Every other fixture space gets its own hosted Manager, so the census reads five.
+            for (const [i, space] of spaces.entries()) {
+              if (space === ON) continue;
+              const other = ctx[i]!;
+              grantActor(other.stateDir, { owner: deriveOwnerForIdpSubject((await loadOwnerSecret(other.store, space))!, idpOrigin, "machine-owner"), actor: "cli", scope: ["supervise", "spawn"], allowSubscribe: [], allowPublish: [] });
+              const store = new MemoryStore({ kind: "injected", coordinate: `memory:budget-delivery:${space}` });
+              const composition = { injected: true } as const;
+              await store.put(deliveryCredsKey(space, composition), await mintCreds(other.auth, newIdentity(), "delivery"));
+              await store.put(membershipRwCredsKey(space, composition), await mintCreds(other.auth, newIdentity(), "membership-rw"));
+              await store.put(membershipObserverCredsKey(space, composition), await mintMembershipObserverCreds(other.auth, newIdentity()));
+              await store.put(connectionEvictorCredsKey(space, composition), await mintConnectionEvictorCreds(other.auth, newIdentity()));
+              deliveries.push(await startDeliveryService({ context: { accountPublicKey: other.auth.account.pub, lifecycleUid: mintLifecycleUid() }, space, servers, store, storeIdentity: store.identity, stateDir: join(root, `budget-delivery-${i}`) }));
+              const entry = findMesh(space)!;
+              recordMesh({ ...entry, tlsRequired: false, policyCheckedAt: new Date(Date.now() + 3600_000).toISOString() });
+              const hosted = resultOf(await ask(paths.socket, { op: "manager-start", space }, 100_000));
+              assert.equal(hosted.state, "answering", `setup: the hosted Manager for fixture space ${i} did not answer: ${JSON.stringify(hosted)}`);
+            }
+            const fleet = resultOf(await ask(paths.socket, { op: "status" }, 25_000));
+            const answering = (fleet.managers ?? []).filter((row: any) => row.state === "answering" && row.pid !== undefined).length;
+            check("setup: five hosted Managers answer", answering === spaces.length, fleet.managers);
+            // Every exchange answers after 14 s, inside the 15 s each attempt allows, so the host answers each request.
+            // Five Managers with two exchanges each take about 140 s.
+            relayExchangeDelayMs = 14_000;
+            exchangeGate = async () => { await sleep(14_000); return false; };
+            const census = await runUpdate("slow healthy census");
+            relayExchangeDelayMs = 0;
+            exchangeGate = undefined;
+            check("(a) long census on a healthy host: the census took longer than the old budget", census.elapsed >= 120_000, census);
+            check("(a) long census on a healthy host: the update finishes", census.code === 0, census);
+            check("(a) long census on a healthy host: no claim that the exchange host did not answer", !census.text.includes(hostSentence), census);
+            check("(a) long census on a healthy host: no retry was needed", !census.text.includes("is not answering the continuity exchange; retrying"), census);
+            check("(a) long census on a healthy host: every hosted Manager is read", spaces.every(space => census.text.includes(`hosted Manager ${space}: instance`)), census);
+          } finally {
+            tokenGate = undefined;
+            exchangeGate = undefined;
+            relayExchangeDelayMs = 0;
+            writeFileSync(seedStamp, JSON.stringify({ generation: fixtureVersion }));
+            for (const delivery of deliveries) await delivery.close();
+            await new Promise<void>(resolve => metadata.close(() => resolve()));
+          }
+          return;
+        }
         if (process.argv.includes("--exchange-retry-repro")) {
           const initial = resultOf(await ask(paths.socket, { op: "status" }, 25_000));
           check("Exchange fixture explicitly admits per-space hosting on an unsupported account host", unsupportedComputerReads > 0 && initial.account?.mode === "per-space" && initial.account?.hostSupport === "unsupported", initial.account);
           const metadata = createHttpServer((_req, res) => res.end(JSON.stringify({ name: "cotal-ai", "dist-tags": { latest: fixtureVersion }, versions: { [fixtureVersion]: { name: "cotal-ai", version: fixtureVersion } } })));
           await new Promise<void>(resolve => metadata.listen(0, "127.0.0.1", resolve));
+          const seedStamp = join(root, "config", "cotal", "seed", "stamp.json");
+          // A current installation with answering hosted Managers skips the custody read, so no
+          // exchange would be made. Pending seed work keeps that read, as it does for a person.
           const runUpdate = async (label: string, expected: number) => {
+            writeFileSync(seedStamp, JSON.stringify({ generation: "0.0.1" }));
             exchangeReads.length = 0;
             const started = Date.now();
             const updating = spawn(process.execPath, [cliEntry, "update", "--space", ON], { cwd: root, env: { ...env, COTAL_ALLOW_CHECKOUT_SEED: "1", npm_config_registry: `http://127.0.0.1:${(metadata.address() as AddressInfo).port}` }, stdio: ["ignore", "pipe", "pipe"] });
@@ -5953,7 +6104,11 @@ process.exit(result.status ?? 93);
               check(`${label}: every Manager view stays instance-pinned`, exchangeReads.filter(row => row.view === "manager-caller").every(row => row.managerInstanceId === manager.instanceId), exchangeReads);
               if (expected === 0) check(`${label}: fresh custody answer before reconciliation`, text.indexOf(`instance ${manager.instanceId} answered; 0 seat(s)`) >= 0 && text.indexOf("answered; 0 seat(s)") < text.indexOf("Built-in connectors"), text);
               return { text, elapsed, requests: exchangeReads.length };
-            } finally { if (updating.exitCode === null && updating.signalCode === null) await killAndAwaitExit(updating, "SIGTERM"); }
+            } finally {
+              if (updating.exitCode === null && updating.signalCode === null) await killAndAwaitExit(updating, "SIGTERM");
+              // The daemon's own connector reconciliation refuses a pending stamp from a source checkout.
+              writeFileSync(seedStamp, JSON.stringify({ generation: fixtureVersion }));
+            }
           };
           try {
             for (const mode of ["timeout", "502", "view-503"] as const) {
@@ -5963,19 +6118,23 @@ process.exit(result.status ?? 93);
                 // The view-only case proves recovery after the base bearer has already succeeded.
                 if (mode === "view-503" && view !== "manager-caller") return false;
                 outageStarted ||= Date.now();
-                if (Date.now() - outageStarted >= 20_000) return false;
+                // A timed-out attempt takes 15 s and the pause 5 s, so a 20 s window would end exactly
+                // when the second attempt arrives. Thirty seconds holds two timed-out attempts.
+                if (Date.now() - outageStarted >= (mode === "timeout" ? 30_000 : 20_000)) return false;
                 failures++;
                 if (mode === "timeout") await sleep(16_500);
                 if (!res.destroyed) res.writeHead(mode === "view-503" ? 503 : 502).end("<html>host restarting</html>");
                 return true;
               };
-              const result = await runUpdate(`20s ${mode} outage`, 0);
+              const result = await runUpdate(`${mode === "timeout" ? 30 : 20}s ${mode} outage`, 0);
               check(`${mode}: retried unavailable host visibly`, failures >= 2 && result.text.includes("is not answering the continuity exchange; retrying"), result);
             }
             for (const status of [400, 401, 403, 404, 429]) {
               exchangeGate = async (_view, res) => { res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify({ error: "fixture credential refused" })); return true; };
               const result = await runUpdate(`HTTP ${status} denial`, 1);
-              check(`HTTP ${status}: no retry or installation repair`, result.requests === 2 && result.elapsed < 15_000 && !result.text.includes("retrying"), result);
+              // The refused base exchange ends the update. The count of one stands for three properties:
+              // one base exchange, no manager-caller view requested after it, and no retry line.
+              check(`HTTP ${status}: no retry or installation repair`, result.requests === 1 && result.elapsed < 15_000 && !result.text.includes("retrying"), result);
             }
             exchangeGate = async (_view, res) => { res.writeHead(502).end("host unavailable"); return true; };
             const exhausted = await runUpdate("persistent HTTP 502", 1);
@@ -6007,11 +6166,16 @@ process.exit(result.status ?? 93);
             const metadata = createHttpServer((_req, res) => res.end(JSON.stringify({ name: "cotal-ai", "dist-tags": { latest: fixtureVersion }, versions: { [fixtureVersion]: { name: "cotal-ai", version: fixtureVersion } } })));
             await new Promise<void>(resolve => metadata.listen(0, "127.0.0.1", resolve));
             try {
-              const updating = spawn(process.execPath, [cliEntry, "update", "--space", ON], { cwd: root, env: { ...env, npm_config_registry: `http://127.0.0.1:${(metadata.address() as AddressInfo).port}` }, stdio: ["ignore", "pipe", "pipe"] });
+              // A current installation with answering hosted Managers skips the custody read this cell
+              // proves. Pending seed work keeps that read, and the update then reconciles it from this checkout.
+              const seedStamp = join(root, "config", "cotal", "seed", "stamp.json");
+              writeFileSync(seedStamp, JSON.stringify({ generation: "0.0.1" }));
+              const updating = spawn(process.execPath, [cliEntry, "update", "--space", ON], { cwd: root, env: { ...env, COTAL_ALLOW_CHECKOUT_SEED: "1", npm_config_registry: `http://127.0.0.1:${(metadata.address() as AddressInfo).port}` }, stdio: ["ignore", "pipe", "pipe"] });
               let text = "";
               updating.stdout.on("data", chunk => { text += String(chunk); });
               updating.stderr.on("data", chunk => { text += String(chunk); });
-              await new Promise<void>(resolve => updating.once("exit", () => resolve()));
+              try { await new Promise<void>(resolve => updating.once("exit", () => resolve())); }
+              finally { writeFileSync(seedStamp, JSON.stringify({ generation: fixtureVersion })); }
               console.log("6270 update continuity", text.slice(0, 2000));
               check("6270 updater reaches reconciliation after fresh pinned custody on delayed broker", text.includes("answered; 0 seat(s)") && text.includes("Built-in connectors") && !text.includes("running manager continuity check:"), text);
             } finally { await new Promise<void>(resolve => metadata.close(() => resolve())); }

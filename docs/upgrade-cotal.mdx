@@ -420,8 +420,17 @@ curl -fsSL https://get.cotal.ai | sh -s -- --no-setup --no-modify-path
 ```
 
 Then run `cotal version` and `cotal status` with the installer's launcher at `~/.local/bin/cotal`.
-Remote credential exchanges that time out or return HTTP 5xx retry for up to 120 seconds during
-that check. Credential denials and other HTTP 4xx responses still fail without retry.
+During that check, each remote credential exchange that times out or returns HTTP 5xx retries for
+up to 120 seconds of its own. Time spent elsewhere in the update, such as reading other Managers or
+answering a prompt, does not count against it.
+Credential denials and other HTTP 4xx responses still fail without retry.
+The update prints `checking <n> hosted Manager(s)` before it reads them, one line for each
+Manager it reads, and `stopping <agent> in <space>` before each agent it stops with your consent.
+A hosted Manager whose process ended during the update is reported as
+`hosted Manager <space>: instance <id> stopped during the update; not checked`.
+When the sign-in service does not hand out the login proof in that time, the check names it:
+`the sign-in service at <idp-url> did not answer for space "<space>" within 120 seconds`.
+No request reached the exchange host in that case.
 If it refuses, follow the reported remedy instead of removing credentials or reinstalling an unrelated copy.
 
 `cotal update --check` reports registry availability, recorded extension versions and whether an
