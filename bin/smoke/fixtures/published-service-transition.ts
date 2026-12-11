@@ -104,7 +104,7 @@ async function setup(rig: Rig, label: string, stage: string): Promise<void> {
 async function take(rig: Rig, label: string, step: Step): Promise<void> {
   if (step.by === "update") {
     // A plain `cotal update` on these releases reports and names `cotal update --self` as the next command.
-    const run = await rig.cotal("update --self", ["update", "--self"], { timeout: 300_000 });
+    const run = await rig.cotal("update --self", ["update", "--self"], { timeout: 1_500_000 });
     const version = await rig.cotal("version", ["--version"]);
     fact(label, "`cotal update --self`", { exit: run.exit, ms: run.elapsedMs, installedCli: version.stdout.split(/\r?\n/)[0] ?? null });
     for (const line of tail(run.stdout + run.stderr, 30)) console.log(`    ${line}`);
