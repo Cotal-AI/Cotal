@@ -686,7 +686,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
   };
   const probeOnce = async (l: Live, selected: string) => {
     const child = l.child;
-    if (!child) return { ok: false as const, error: "the hosted Manager is not running" };
+    if (!child) return { ok: false as const, class: "unclassified" as const, error: "the hosted Manager is not running" };
     let session = l.probeSession;
     if (session && (session.child !== child || session.instanceId !== selected || session.nc.isClosed() || Date.now() + 30_000 >= session.expiresAtMs)) {
       closeProbeSession(l, session);
@@ -700,7 +700,8 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       const r = await invokeRepairingSplit(session.nc, l.view.space, service, "status", undefined, { deadlineMs: 3000, id: randomUUID() });
       if (r.reply.ok !== true) {
         closeProbeSession(l, session);
-        return { ok: false as const, error: controlReplyFrom(r.reply).error ?? "the hosted Manager did not answer status" };
+        // The Manager answered and refused: an answer, never "unavailable".
+        return { ok: false as const, class: "unclassified" as const, error: controlReplyFrom(r.reply).error ?? "the hosted Manager did not answer status" };
       }
       return { ok: true as const, data: r.reply.data };
     } catch (error) {
@@ -711,7 +712,9 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       }
       const brokerStatusDenied = error instanceof EpEnvelopeError && error.code === "permission-denied" && error.outcome === "not-executed"
         && error.message.startsWith("the call for manager.status was REFUSED BY THE BROKER,");
-      return { ok: false as const, brokerStatusDenied, error: epRailFailure(controlClient, error, { instanceId: selected }).error ?? (error instanceof Error ? error.message : String(error)) };
+      // Classified from the error's type only: the broker's refusal is a denial, and no reply attributed to the request is "unavailable".
+      const probeClass = brokerStatusDenied ? "denied" as const : unansweredRequest(error) ? "unavailable" as const : "unclassified" as const;
+      return { ok: false as const, class: probeClass, brokerStatusDenied, error: epRailFailure(controlClient, error, { instanceId: selected }).error ?? (error instanceof Error ? error.message : String(error)) };
     }
   };
   /** Every status request this daemon sends one Manager goes through here, one at a time: the poll of the account, a start request and the idle mover share one request instead of counting twice at the Manager. */
