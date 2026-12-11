@@ -333,15 +333,24 @@ export function nextCell(shape: Extract<Shape, "checkout" | "npm">, mode: Exchan
   };
 }
 
+/** Every connector set version on disk for any installation, under the account's config folder. */
+function installedConnectorSets(): string[] {
+  const installs = join(windows ? join(process.env.LOCALAPPDATA ?? homedir(), "Cotal") : join(homedir(), ".config", "cotal"), "installs");
+  if (!existsSync(installs)) return [];
+  return readdirSync(installs, { withFileTypes: true }).filter(entry => entry.isDirectory())
+    .flatMap(entry => existsSync(join(installs, entry.name, "sets")) ? readdirSync(join(installs, entry.name, "sets")) : []);
+}
+
 /** The control for accepting the service's own hosted Managers in the local census: a
  *  `__machine-manager` process the hosted census did not read, carrying this home as its session
- *  directory, must still be refused by name. Only Linux lists the process table; macOS and Windows
+ *  directory, is named by its pid. What happens today: `update --self` names it on one line, keeps every
+ *  connector set it may run from and completes; that Manager keeps the version it loaded. Only Linux lists the process table; macOS and Windows
  *  read recorded Managers (implementations/cli/src/lib/update-managers.ts:211), so a stand-in process
  *  is invisible there and the control would prove nothing. */
 export function unreadManagerCell(shape: Extract<Shape, "checkout" | "npm">): Cell {
   const label = `N ${shape} control`;
   return {
-    name: `${label}: a __machine-manager process the hosted census did not read is still refused`,
+    name: `${label}: a __machine-manager process the hosted census did not read is named, and the update completes (today)`,
     skip: process.platform === "linux" ? undefined : "only Linux reads the process table for Managers; the stand-in process is invisible to the recorded census here",
     async run(_work, target) {
       const pair = target as unknown as Pair;
@@ -350,16 +359,22 @@ export function unreadManagerCell(shape: Extract<Shape, "checkout" | "npm">): Ce
       const standIn = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", "__machine-manager", "--space", rig.space, "--session-directory", join(rig.home, ".cotal")],
         { cwd: rig.root, env: { PATH: process.env.PATH ?? "" }, stdio: "ignore" });
       try {
-        assert(standIn.pid, "the stand-in Manager process started");
+        const unread = standIn.pid;
+        assert(unread, "the stand-in Manager process started");
         pair.activateTarget();
         const update = await rig.cotal("cotal update --self with an unread Manager process", ["update", "--self"], { timeout: 600_000, answer: { when: promptLine, with: "n\n", afterMs: 0 } });
         const text = update.stdout + update.stderr;
         const service = await rig.cotal("daemon status", ["daemon", "status", "--json"]);
         const hosted = ((jsonLine(service.stdout)?.result?.managers ?? []) as Array<{ pid?: number }>).map(row => row.pid).filter(pid => pid !== undefined);
-        console.log(`  ${label}: ${JSON.stringify({ exit: update.exit, standIn: standIn.pid, hosted })}`);
-        check(`${label}: the update refuses the unread __machine-manager process by its pid`,
-          update.exit !== 0 && text.includes(`pid ${standIn.pid}`) && !hosted.some(pid => text.includes(`Manager pid ${pid},`)), { exit: update.exit, tail: text.slice(-1200) });
-        check(`${label}: both agents still run as the same processes`, rig.sameAgents(await rig.seats("agents after the refused update")));
+        // A line names a pid when it carries it as the number after "PID" or "pid", not as part of a longer number.
+        const naming = (pid: number) => text.split(/\r?\n/).filter(line => new RegExp(`\\b[Pp][Ii][Dd] ${pid}\\b`).test(line));
+        const sets = installedConnectorSets();
+        console.log(`  ${label}: ${JSON.stringify({ exit: update.exit, standIn: unread, hosted, naming: naming(unread), sets })}`);
+        check(`${label}: today the update completes past an unread Manager process`, update.exit === 0, { exit: update.exit, tail: text.slice(-1200) });
+        check(`${label}: exactly one line names the unread Manager process by its pid`, naming(unread).length === 1, naming(unread));
+        check(`${label}: no line names a Manager the service hosts that way`, hosted.every(pid => naming(pid).length === 0), Object.fromEntries(hosted.map(pid => [pid, naming(pid)])));
+        check(`${label}: the connector set the unread Manager may run from is still on disk`, sets.includes(pair.source), { sets });
+        check(`${label}: both agents still run as the same processes`, rig.sameAgents(await rig.seats("agents after the update")));
       } finally {
         standIn.kill("SIGKILL");
         try { restore(); } finally { await rig.close(); }
