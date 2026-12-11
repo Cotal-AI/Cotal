@@ -134,17 +134,27 @@ watchdog.unref();
 
 const managerUnitEntry = new URL("../dist/daemon/manager-unit.js", import.meta.url).href;
 const runtimeEntry = new URL("../../implementations/manager/dist/runtime/custodial-pty.js", import.meta.url).href;
+const managerEntry = new URL("../../implementations/manager/dist/runtime/index.js", import.meta.url).href;
+const HEADLESS = "setInterval(()=>{},1000)";
 const CHILD = "const fs=require('node:fs');process.stdin.setRawMode(true);process.stdin.on('data',(d)=>fs.appendFileSync(process.env.SINK,d));setInterval(()=>{},1000)";
 /** The unit's main. Arguments carry paths only; the fake value is read from a private file. */
 const FIXTURE = `
 import { readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
 import { serveManagerUnit } from ${JSON.stringify(managerUnitEntry)};
 import { CustodialPtyRuntime } from ${JSON.stringify(runtimeEntry)};
+import { createRuntime } from ${JSON.stringify(managerEntry)};
 const [mode, space, seatRoot, out, fakeFile] = process.argv.slice(2, 7);
 let seat;
+const hosted = [];
 process.on("SIGTERM", () => {
   try { seat?.release?.(); } catch {}
-  setTimeout(() => process.exit(0), 200);
+  // The Manager's default stop: a handle with release is released, any other is stopped and awaited.
+  void Promise.all(hosted.map(async (h) => {
+    if (typeof h.release === "function") return h.release();
+    h.stop({ graceful: false });
+    await Promise.race([h.waitForExit(), new Promise((r) => setTimeout(r, 5000))]);
+  })).finally(() => process.exit(0));
+  if (!hosted.length) setTimeout(() => process.exit(0), 200);
 });
 setInterval(() => {}, 1000);
 const children = (pid) => {
@@ -159,27 +169,36 @@ const children = (pid) => {
   return found;
 };
 await serveManagerUnit(${JSON.stringify(home)}, space, ${JSON.stringify(paths)}, ${JSON.stringify(VERSION)}, process.argv.at(-1));
-const rt = new CustodialPtyRuntime(seatRoot, { space, managerInstanceId: ${JSON.stringify(MANAGER)} });
-const reference = rt.reserve();
 const env = { PATH: process.env.PATH ?? "", SINK: seatRoot + "/" + mode + ".sink", FAKE_PROVIDER_KEY: readFileSync(fakeFile, "utf8").trim() };
 if (mode === "nobus") { delete process.env.DBUS_SESSION_BUS_ADDRESS; delete process.env.XDG_RUNTIME_DIR; }
 let result;
-try {
-  seat = rt.spawn("seat-" + mode, { command: process.execPath, args: ["-e", ${JSON.stringify(CHILD)}], env }, seatRoot, reference);
-  result = { id: reference.id, spawned: true };
-} catch (e) {
-  result = { id: reference.id, spawned: false };
+if (mode === "hosted") {
+  process.env.COTAL_SEAT_ROOT = seatRoot;
+  const rt = createRuntime("auto", "cotal-" + space, () => ({ space, managerInstanceId: ${JSON.stringify(MANAGER)} }));
+  const terminal = rt.spawn("seat-hosted", { command: process.execPath, args: ["-e", ${JSON.stringify(CHILD)}], env }, seatRoot);
+  const headless = rt.spawn("seat-headless", { command: process.execPath, args: ["-e", ${JSON.stringify(HEADLESS)}], env: { PATH: env.PATH }, headless: true }, seatRoot);
+  hosted.push(terminal, headless);
+  result = { id: terminal.reference?.id, spawned: true, release: typeof terminal.release === "function", headlessPid: headless.pid, headlessInProcess: headless.headless === true };
+} else {
+  const rt = new CustodialPtyRuntime(seatRoot, { space, managerInstanceId: ${JSON.stringify(MANAGER)} });
+  const reference = rt.reserve();
+  try {
+    seat = rt.spawn("seat-" + mode, { command: process.execPath, args: ["-e", ${JSON.stringify(CHILD)}], env }, seatRoot, reference);
+    result = { id: reference.id, spawned: true };
+  } catch (e) {
+    result = { id: reference.id, spawned: false };
+  }
 }
 result.children = children(process.pid);
 writeFileSync(out + ".tmp", JSON.stringify(result));
 renameSync(out + ".tmp", out);
 `;
 
-type FixtureResult = { id: string; spawned: boolean; children: number[] };
+type FixtureResult = { id?: string; spawned: boolean; children: number[]; release?: boolean; headlessPid?: number; headlessInProcess?: boolean };
 type Launched = { unit: ManagerUnit; name: string; where: ManagerLocation; ticket: ManagerTicket; result: FixtureResult };
 
 /** Launches one hosted Manager unit and records its name as soon as the product has written it. */
-async function launch(space: string, mode: "seat" | "nobus"): Promise<Launched> {
+async function launch(space: string, mode: "seat" | "nobus" | "hosted"): Promise<Launched> {
   const fixture = join(home, "unit.mjs");
   if (!existsSync(fixture)) writeFileSync(fixture, FIXTURE, { mode: 0o600 });
   const out = join(home, `${space}.json`);
@@ -214,7 +233,8 @@ async function launch(space: string, mode: "seat" | "nobus"): Promise<Launched> 
 }
 
 /** Records the seat's processes and, as soon as the custodian exists, the scope it runs in. */
-function adoptRecord(id: string): SeatRecord | undefined {
+function adoptRecord(id: string | undefined): SeatRecord | undefined {
+  if (id === undefined) return undefined;
   const path = recordPath(seatRoot, id);
   if (!existsSync(path)) return undefined;
   const rec = readRecord(path);
@@ -333,6 +353,33 @@ async function negativeLaunch(): Promise<void> {
   unit.release();
 }
 
+/** A plain stop of a hosted Manager keeps today's result: its seats stop with it. */
+async function plainHostedStop(): Promise<void> {
+  const { unit, name, where, ticket, result } = await launch(`seat-hosted-${run}`, "hosted");
+  const rec = adoptRecord(result.id);
+  if (result.headlessPid) recordPid(result.headlessPid);
+  const unitGroup = prop(name, "ControlGroup");
+  const scope = rec ? (cgroupOf(rec.custodianPid) ?? "").split("/").at(-1) ?? "" : "";
+  check("H1 inside the hosted unit, the Manager's pty runtime starts a terminal seat under a custodian in its own scope",
+    rec !== undefined && scope === `cotal-seat-${rec.id}.scope` && units.has(scope), { record: rec !== undefined, scope });
+  check("H2 the terminal seat's handle has no release, so the default stop stops it", result.release === false, { release: result.release });
+  const headlessGroup = result.headlessPid ? cgroupOf(result.headlessPid) : undefined;
+  check("H3 a headless seat runs in the Manager's process, as today: in-process, in the unit's cgroup",
+    result.headlessInProcess === true && headlessGroup === unitGroup, { inProcess: result.headlessInProcess, sameGroup: headlessGroup === unitGroup });
+  const custodianStart = rec ? pids.get(rec.custodianPid) : undefined;
+  const childStart = rec ? pids.get(rec.childPid) : undefined;
+  const headlessStart = result.headlessPid ? pids.get(result.headlessPid) : undefined;
+  await unit.stopUnit(await unit.verifyNative());
+  const inactive = await linuxManagerHost.inactive(where, ticket);
+  unit.release();
+  const seatGone = rec !== undefined && (await until(() => !sameStart(rec.custodianPid, custodianStart) && !sameStart(rec.childPid, childStart), 5_000));
+  const scopeGone = scope.endsWith(".scope") && (await until(() => /^LoadState=not-found$/m.test(ctl("show", "--property=LoadState", scope)), 5_000));
+  const headlessGone = result.headlessPid !== undefined && !sameStart(result.headlessPid, headlessStart);
+  const unitGone = await until(() => /^LoadState=not-found$/m.test(ctl("show", "--property=LoadState", name)), 5_000);
+  check("H4 a plain stop of the hosted unit ends the terminal seat and its scope and the headless seat, and leaves no unit loaded",
+    inactive && seatGone && scopeGone && headlessGone && unitGone, { inactive, seatGone, scopeGone, headlessGone, unitGone });
+}
+
 let failedEarly: unknown;
 try {
   mkdirSync(paths.state, { recursive: true, mode: 0o700 });
@@ -341,6 +388,7 @@ try {
   lifetime = holdLifetime(paths.lock);
   await survival();
   await negativeLaunch();
+  await plainHostedStop();
 } catch (e) {
   failedEarly = e;
   fail++;
