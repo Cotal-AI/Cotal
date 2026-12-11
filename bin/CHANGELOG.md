@@ -1,5 +1,25 @@
 # cotal-ai
 
+## 0.203.4
+
+### Patch Changes
+
+- 060783a: On Linux, a hosted Manager unit now takes stop and lifecycle requests only from the background service that runs it. Other processes on the computer can still read its status.
+- Updated dependencies [1a0f8f3]
+- Updated dependencies [e4f71bc]
+- Updated dependencies [9e47591]
+  - @cotal-ai/auth@0.203.4
+  - @cotal-ai/core@0.203.4
+  - @cotal-ai/manager@0.203.4
+  - @cotal-ai/cli@0.203.4
+  - @cotal-ai/seat@0.203.4
+  - @cotal-ai/connector-core@0.203.4
+  - @cotal-ai/delivery@0.203.4
+  - @cotal-ai/registry@0.203.4
+  - @cotal-ai/runtime@0.203.4
+  - @cotal-ai/owner-session@0.203.4
+  - @cotal-ai/workspace@0.203.4
+
 ## 0.203.3
 
 ### Patch Changes
