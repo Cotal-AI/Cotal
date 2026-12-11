@@ -80,6 +80,7 @@
   "implementations/cli/smoke/channel-delete-owed-seal.smoke.ts": 2,
   "implementations/cli/smoke/channel-members-live.smoke.ts": 1,
   "implementations/cli/smoke/channel-purge-static-creds.smoke.ts": 1,
+  "implementations/cli/smoke/chat-issuance-after-wake.smoke.ts": 1,
   "implementations/cli/smoke/down-refused-restart-live.smoke.ts": 1,
   "implementations/cli/smoke/foreground-issuance-live.smoke.ts": 2,
   "implementations/cli/smoke/history-limit.smoke.ts": 1,

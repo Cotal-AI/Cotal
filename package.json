@@ -395,6 +395,8 @@
     "smoke:chat-shared-blank": "tsx implementations/cli/smoke/chat-shared-blank.smoke.ts",
     "smoke:chat-stand-in": "tsx implementations/cli/smoke/chat-stand-in.smoke.ts",
     "smoke:chat-static:live": "tsx implementations/cli/smoke/chat-static-live.smoke.ts",
+    "smoke:chat-open-after-wake": "pnpm --filter cotal-ai... build && tsx implementations/cli/smoke/chat-open-after-wake.smoke.ts",
+    "smoke:chat-issuance-after-wake": "pnpm --filter cotal-ai... build && tsx implementations/cli/smoke/chat-issuance-after-wake.smoke.ts",
     "smoke:chat-install-lock-wait": "pnpm --filter cotal-ai... build && tsx implementations/cli/smoke/chat-install-lock-wait.smoke.ts",
     "smoke:chat-catalog-sync-wait": "pnpm --filter cotal-ai... build && tsx implementations/cli/smoke/chat-catalog-sync-wait.smoke.ts",
     "smoke:chat-recipient:live": "tsx implementations/cli/smoke/chat-recipient-live.smoke.ts",
