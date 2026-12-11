@@ -90,6 +90,7 @@ export class ManagerUnit extends EventEmitter {
   }
 
   get pid(): number { return this.id.pid; }
+  get birth(): string { return this.id.birth; }
   get version(): string { return this.ticket.version; }
   get stdout(): undefined { return undefined; }
   get stderr(): undefined { return undefined; }

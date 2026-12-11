@@ -77,18 +77,26 @@ export const LOCAL_ONLY_SENTENCE = (instanceId: string): string => `Manager ${in
 
 export const connectors = (data: unknown): HostedManager["connectors"] => (data as { connectors?: HostedManager["connectors"] } | undefined)?.connectors;
 
+/** The unit's native check and a local hello, both for this observation. */
+async function provenLocally(unit: ManagerUnit): Promise<boolean> {
+  try { await unit.verifyNative(); await unit.observations(); return true; }
+  catch { return false; }
+}
+
 export async function observeAdoptedManager(l: Live, instanceId: string, probe: (l: Live, instanceId: string) => Promise<ProbeReply>, closed: () => boolean, refusalFile: (space: string) => string, observe: (l: Live) => void): Promise<void> {
   const selected = l.child;
-  const reply = await probe(l, instanceId);
+  const unit = selected instanceof ManagerUnit ? selected : undefined;
+  const [reply, local] = await Promise.all([probe(l, instanceId), unit ? provenLocally(unit) : Promise.resolve(false)]);
   // An answer counts only for the instance this occurrence was adopted as.
   if (l.child !== selected || l.stopping || closed() || l.view.instanceId !== instanceId) return;
+  if (unit) l.view = { ...l.view, unitBirth: unit.birth, localProof: local, probeClass: reply.ok ? "answering" : reply.class };
   if (reply.ok) {
     rmSync(refusalFile(l.view.space), { force: true });
     l.startupFailure = undefined; l.exits = undefined;
     l.view = { ...l.view, state: "answering", connectors: connectors(reply.data), reason: undefined, lastRefusal: undefined, next: undefined, observedAt: new Date().toISOString() };
   } else if (!reply.ok && reply.class === "unavailable") {
     // Adopted by local proof alone: no answering state and no seat inventory. Its last answer stays as observedAt.
-    l.view = { ...l.view, state: "starting", reason: LOCAL_ONLY_SENTENCE(instanceId), next: undefined };
+    l.view = { ...l.view, state: "starting", reason: local ? LOCAL_ONLY_SENTENCE(instanceId) : reply.error, next: undefined };
   }
   observe(l);
 }
