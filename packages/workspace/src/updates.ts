@@ -138,19 +138,31 @@ export function readUpdateRecovery(): UpdateRecovery | undefined {
   if (record.reconcileWithoutSnapshot !== undefined && typeof record.reconcileWithoutSnapshot !== "boolean") throw new Error("invalid update snapshot reconciliation mode");
   if (record.execution !== undefined && typeof record.execution !== "string") throw new Error("invalid update execution journal path");
   if (record.renames !== undefined && (!Array.isArray(record.renames) || record.renames.some(entry => !entry || typeof entry.from !== "string" || typeof entry.to !== "string" || typeof entry.done !== "boolean"))) throw new Error("invalid update rename journal");
+  if (record.initialActivation !== undefined && (!record.initialActivation || typeof record.initialActivation.id !== "string" || !/^[a-f0-9]{32}$/.test(record.initialActivation.id)))
+    throw new Error("invalid initial-activation marker");
   if (record.owner && !recoveryOwner(record) && !recoverySnapshotProblem(record)) throw new Error("invalid update transaction owner");
   return record;
 }
 
-/** Hand the next reconcile child the initial-activation marker, bound to this transaction. Not defined yet. */
-export function markInitialActivation(_cut: unknown): string | undefined {
-  return undefined;
+/** Hand the next reconcile child the initial-activation marker, bound to this transaction: only a record still in
+ *  its first replacement ("replacing") is marked. Callers hold the update closure. */
+export function markInitialActivation(cut: unknown): string | undefined {
+  const record = readUpdateRecovery();
+  if (!record || record.phase !== "replacing") return undefined;
+  const id = randomBytes(16).toString("hex");
+  writeUpdateRecovery({ ...record, initialActivation: { id, cut } });
+  return id;
 }
 
-/** Take the initial-activation marker, if this record carries one for the current transaction; it is removed from
- *  the record in the same write. Not defined yet. */
+/** Take the initial-activation marker, if the record is still in its first replacement; it is removed from the
+ *  record in the same write, so a retry, resume, repair or watcher child never sees it. */
 export function takeInitialActivation(): { id: string; cut: unknown } | undefined {
-  return undefined;
+  const record = readUpdateRecovery();
+  const marker = record?.initialActivation;
+  if (!record || !marker || record.phase !== "replacing") return undefined;
+  const { initialActivation: _taken, ...rest } = record;
+  writeUpdateRecovery(rest);
+  return { id: marker.id, cut: marker.cut };
 }
 
 /** The last recovery record this process wrote, as written. */
