@@ -2625,6 +2625,20 @@ function writeForeignRecovery(record: Record<string, unknown>): void {
     }
   }
   {
+    // An older release's plain update rewrites the record's owner and reason (rig: "interrupted update restore
+    // failed: …") and leaves it paused with the retained decision. The finisher identifies the transaction by the
+    // decision, not by the record's owner, so it still finishes that record.
+    const { snapshot, record } = leave();
+    writeForeignRecovery({ ...record, owner: { pid: 5151, start: "older-start", nonce: "older-nonce" }, reason: "interrupted update restore failed: execution recovery journal is outside this installation" });
+    const rewritten = finisher(async () => undefined);
+    const error = await run(rewritten);
+    const evidence = { error: error ?? null, after: readUpdateRecovery() ?? null, snapshot: existsSync(snapshot), ran: rewritten.ran };
+    assert.ok(error === undefined && readUpdateRecovery() === undefined && !existsSync(snapshot), `a record an older plain update rewrote is still finished: ${JSON.stringify(evidence)}`);
+    assert.ok(!rewritten.events.some(event => event.startsWith("global:install:")), `nothing is rolled back: ${JSON.stringify(evidence)}`);
+    rmSync(snapshot, { recursive: true, force: true });
+    clearUpdateRecovery();
+  }
+  {
     // A second finisher that finds the closure held by another process waits a bounded time, then leaves: it
     // returns while the other holder still has the closure, with the record and snapshot as they were and no
     // effect run. The holder is another process, as a concurrent update or finisher is.

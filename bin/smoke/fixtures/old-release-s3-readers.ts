@@ -389,7 +389,7 @@ process.stdout.write(JSON.stringify({ owner, snapshot, journal, generation }) + 
 /** The installed package, the selection the bootstrap reads and the version the installed CLI reports. */
 function installedIdentity(prefix: string, cli: string, env: NodeJS.ProcessEnv): Record<string, unknown> {
   const root = join(prefix, "lib/node_modules/cotal-ai");
-  const store = join(prefix, "lib/node_modules/.cotal-generations");
+  const store = join(prefix, "lib/.cotal-generations");
   const descriptor = existsSync(root) ? join(store, `.active-${createHash("sha256").update(realpathSync.native(root)).digest("hex")}.json`) : undefined;
   let selected: unknown = null;
   try { if (descriptor && existsSync(descriptor)) { const value = JSON.parse(readFileSync(descriptor, "utf8")); selected = { generation: value.generation ?? null, binding: value.binding?.version ?? null }; } }
