@@ -224,10 +224,11 @@ export async function startRig(opts: { source: string; shape: Shape; label: stri
     }
     const seats = async (label: string): Promise<Seat[]> => {
       const ps = ok(await cotal(label, ["ps", "--on", manager.instanceId, "--space", space, "--json"]), label);
-      const items = (JSON.parse(ps.stdout).result.items ?? []) as Array<{ identity?: { name?: string }; execution?: { pid?: number | null } }>;
+      // A seat row names its agent and its process at the top level (manager-contract.ts).
+      const items = (JSON.parse(ps.stdout).result.items ?? []) as Array<{ name?: string; pid?: number | null }>;
       return items.map(item => {
-        const pid = item.execution?.pid ?? null;
-        return { name: item.identity?.name ?? "", pid, start: pid ? processBirth(pid) ?? null : null };
+        const pid = item.pid ?? null;
+        return { name: item.name ?? "", pid, start: pid ? processBirth(pid) ?? null : null };
       });
     };
     const before = await seats("agents before the update");
