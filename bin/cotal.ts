@@ -291,6 +291,7 @@ function executionProgram(root: string, verifyInventory: boolean, warn?: (messag
         }
         throw error;
       }
+      // A route removed and recreated within one filesystem timestamp step on a reused inode matches all four fields.
       if (currentLaunch.entry !== launch.entry || currentLaunch.path !== launch.path || currentLaunch.dev !== launch.dev ||
           currentLaunch.ino !== launch.ino || currentLaunch.birth !== launch.birth) return superseded("its recorded launch route changed");
       // ctime can change on an unchanged npm manifest. Keep it for the symlinked launch route.
