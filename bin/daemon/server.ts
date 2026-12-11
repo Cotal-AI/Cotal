@@ -20,7 +20,7 @@ import { createServer, type Server, type Socket } from "node:net";
 import { localPeerCredentials, listenPipe, windowsUserSid, type PipeListener, type PipePeer, type PipeRefused } from "@cotal-ai/seat";
 import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES, EndpointRefusal, adoptPipe, assertSocketPathFits, assertSupportedPlatform, checkDir, checkSocket, defaultPeerUid, ensureDir, ensureStateDir, type DaemonPaths, type PeerUid } from "./endpoint.js";
 import { generationOf, holdLifetime, holdSocketEndpoint, processBirth, reclaimSocket, type DaemonPeerLifetime, type HeldLifetime } from "./lifetime.js";
-import { encode, parseRequest, type DaemonResponse, type DaemonStatus } from "./protocol.js";
+import { encode, parseRequest, publicDaemonStatus, type DaemonResponse, type DaemonStatus } from "./protocol.js";
 import type { LoginCoordinator } from "./login.js";
 import { createServiceConnections, type ServiceConnections } from "./service.js";
 import { homeCotalDir } from "@cotal-ai/workspace";
@@ -217,7 +217,7 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
             if (w.sock.destroyed || !w.sock.writable) { watchers.delete(w); return; }
             if (w.lastKey === key) return;
             w.lastKey = key;
-            await w.write({ v: DAEMON_PROTOCOL_VERSION, id: w.id, ok: true, event: "status", result: snap });
+            await w.write({ v: DAEMON_PROTOCOL_VERSION, id: w.id, ok: true, event: "status", result: publicDaemonStatus(snap) });
           }));
         } while (watchNotifyQueued && watchers.size > 0);
       } catch {
@@ -362,7 +362,7 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
         replyTask(snapshotStatus(true).then((initial) => {
           if (!watchers.has(watcher)) return;
           watcher.lastKey = statusWatchKey(initial);
-          return write({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: true, event: "status", result: initial });
+          return write({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: true, event: "status", result: publicDaemonStatus(initial) });
         }).catch(() => { watchers.delete(watcher); }));
         return;
       }
