@@ -1,6 +1,7 @@
 /** @module index */
 export { ReconnectBusyError, requestSafeReconnect } from "./request-safe-reconnect.js";
 export * from "./types.js";
+export { DELIVERY_REASON_HEADER, MENTION_TARGETS_MAX, MentionTargetError, type DeliveryReason } from "./endpoint-mentions.js";
 export { decodeNatsJwt, nativeNkeySigner } from "./nkey-signer.js";
 export { nativeCredsAuthenticator } from "./creds-authenticator.js";
 export { retryAfterSeconds } from "./deadline.js";

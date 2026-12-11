@@ -118,6 +118,9 @@ export interface LivenessAnswer {
    *  answer cannot report a split. It makes a split OBSERVABLE across repeated probes, where before
    *  it was not observable at all. */
   instance?: string;
+  /** Delivery plane only: 1 when the bound daemon routes `mentionIds` and writes
+   *  `Cotal-Delivery-Reason`. Absent from older daemons. */
+  principalMentionsVersion?: 1;
 }
 
 /** Classify a lease record into responder state — #1594's pure classifier, moved here so the CLI
@@ -203,11 +206,21 @@ export function responderFromProbe(outcome: ProbeOutcome, answered?: ResponderSt
  *  readable: it is an answer from a responder that predates the field. */
 export function parseLivenessAnswer(body: unknown, expectPlane: LivenessPlane): LivenessAnswer | undefined {
   if (typeof body !== "object" || body === null) return undefined;
-  const { plane, responder, instance } = body as { plane?: unknown; responder?: unknown; instance?: unknown };
+  const { plane, responder, instance, principalMentionsVersion } = body as {
+    plane?: unknown;
+    responder?: unknown;
+    instance?: unknown;
+    principalMentionsVersion?: unknown;
+  };
   if (typeof plane !== "string" || !isLivenessPlane(plane) || plane !== expectPlane) return undefined;
   if (responder !== "bound" && responder !== "unbound" && responder !== "stale" && responder !== "unknown") return undefined;
   if (instance !== undefined && (typeof instance !== "string" || instance === "")) return undefined;
-  return instance === undefined ? { plane, responder } : { plane, responder, instance };
+  return {
+    plane,
+    responder,
+    ...(instance === undefined ? {} : { instance }),
+    ...(plane === "delivery" && principalMentionsVersion === 1 ? { principalMentionsVersion } : {}),
+  };
 }
 
 /** The consequence of an unbound responder, in the operator's terms rather than the daemon's — per

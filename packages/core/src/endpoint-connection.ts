@@ -902,6 +902,7 @@ export class EndpointConnection {
     this.delivery.chatSubDenied.clear();
     this.ownWatchDeletePrefixes.clear();
     this.parts.presence.resetConnection();
+    this.parts.liveness.resetConnection();
     this.channelRegistry.channelConfigs.clear();
     this.channelRegistry.channelDefaults = {};
     // A read in flight on the old connection must not land in the new connection's cache.
@@ -1096,9 +1097,12 @@ export class EndpointConnection {
     // DM-only: the pull above is stopped, so no new copy reaches the handler. Let a running handler
     // settle while the connection is still open, so its ack can reach the broker; close either way.
     let dmOnlyUnsettled = false;
-    if (this.identity.dmOnly && this.delivery.dmOnlyInFlight) {
+    const dmOnlyFlights = [this.delivery.dmOnlyInFlight, this.delivery.dmOnlyMentionsInFlight].filter(
+      (p): p is Promise<void> => p !== undefined,
+    );
+    if (this.identity.dmOnly && dmOnlyFlights.length > 0) {
       const settleMs = this.identity.dmOnly.settleTimeoutMs ?? 30_000;
-      dmOnlyUnsettled = await withDeadline(this.delivery.dmOnlyInFlight.then(() => false), settleMs, () => new Error("unsettled"))
+      dmOnlyUnsettled = await withDeadline(Promise.all(dmOnlyFlights).then(() => false), settleMs, () => new Error("unsettled"))
         .catch(() => true);
     }
     await this.parts.credentials.closeWithoutLibraryReconnect(this.conn.nc);
