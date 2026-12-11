@@ -139,6 +139,35 @@ try {
     assert.equal(moved, false, "an unanswered status never proves the Manager hosts nothing");
     console.log("PASS a failed poll does not let the idle mover move the Manager");
   });
+  // What the service records for the update's retain-hosted wait, on each observation of an adopted unit:
+  // the unit's boot-scoped birth, whether the local proof (native check and local hello) held this time,
+  // and the class of the status probe.
+  await group("internal fields: unavailable with local proof", async () => {
+    const u = unit(); writeUnit(u);
+    const { l } = await attach(u, async () => ({ ok: false, class: "unavailable", error: "no response" }));
+    assert.equal(l?.view.unitBirth, "birth-1", "the unit's birth is recorded");
+    assert.equal(l?.view.localProof, true, "the local proof held");
+    assert.equal(l?.view.probeClass, "unavailable", "the probe class is recorded");
+  });
+  await group("internal fields: answering", async () => {
+    const u = unit(); writeUnit(u);
+    const { l } = await attach(u, async () => ({ ok: true, data: {} }));
+    assert.equal(l?.view.probeClass, "answering", "an answer is recorded as answering");
+    assert.equal(l?.view.localProof, true, "the local proof held");
+  });
+  for (const kind of ["denied", "mismatch", "unclassified"] as const) await group(`internal fields: ${kind}`, async () => {
+    const u = unit(); writeUnit(u);
+    const { l } = await attach(u, async () => ({ ok: false, class: kind, error: kind }));
+    assert.equal(l?.view.probeClass, kind, `${kind} is recorded as itself`);
+  });
+  await group("internal fields: a later observation whose native check fails has no local proof", async () => {
+    const u = unit(); writeUnit(u);
+    const { l } = await attach(u, async () => ({ ok: false, class: "unavailable", error: "no response" }));
+    u.native = "changed";
+    await observeAdoptedManager(l!, INSTANCE, async () => ({ ok: false, class: "unavailable", error: "no response" }), () => false, () => join(spaceDir, "r.json"), () => {});
+    assert.equal(l!.view.localProof, false, "the failed native check is recorded as no local proof");
+    assert.notEqual(l!.view.reason, LOCAL_ONLY_SENTENCE(INSTANCE), "without local proof the Manager is not reported as running locally");
+  });
   // The internal fields never reach a command's output: `daemon status --json` and the desktop status print
   // publicDaemonStatus, which keeps every other field as it is.
   await group("internal Manager fields stay out of command output", async () => {
