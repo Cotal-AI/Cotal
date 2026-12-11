@@ -1,0 +1,2 @@
+# A hosted Manager unit takes control frames only from the supervisor its service manager attests.
+smoke:manager-unit-supervisor

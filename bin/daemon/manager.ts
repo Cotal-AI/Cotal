@@ -2,6 +2,8 @@
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { launchManagerUnit, ManagerUnit, ManagerUnitIdentityTimeout, type ManagerChild, type ManagerControl } from "./manager-unit.js";
+import { launchPinned, supervisorLaunchArgs } from "./manager-supervisor.js";
+import { linuxSupervisorPins } from "./manager-host-linux.js";
 import { ManagerStartProgress, managerStartupSilenceMs } from "./manager-start-progress.js";
 import { retainedManagerRuntime } from "./manager-runtime-node.js";
 import { attachHostedManagerUnit, attachHostedManagerUnits } from "./manager-adoption.js";
@@ -905,6 +907,8 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     const identity = executionIdentity();
     const source = dirname(dirname(identity?.loadedEntry ?? argv.at(-1)!));
     const appRuntime = existsSync(join(source, "desktop-runtime.json"));
+    // Read beside the rest of the start, so a slow service manager is not in front of it.
+    const pins = independentUnits && process.platform === "linux" ? linuxSupervisorPins(daemonHome).then(supervisorLaunchArgs) : Promise.resolve([]);
     const repair = repairMismatch();
     if (repair) {
       l.view = { ...l.view, state: "starting", lastRefusal: undefined, reason: undefined, next: undefined, startupPhase: { kind: "connector-repair", startedAt: new Date().toISOString() } };
@@ -936,15 +940,14 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     const savedBinding = login ? readSavedSpaces(join(home, "daemon", "account-spaces.json")).spaces[space] : undefined;
     const binding = login && { ...login, id: entry.catalogId ?? space, revision: savedBinding?.owner === login.owner ? savedBinding.revision : 0 };
     if (closed || generationPending || l.stopping) return l.view;
-    const releaseAdmission = acquireManagerAdmission(home, daemonHome);
-    if (!releaseAdmission) { schedule(l); return l.view; }
-    let child: ManagerChild;
-    try {
+    const launched = await launchPinned(pins, () => closed || generationPending || l.stopping ? undefined : acquireManagerAdmission(home, daemonHome), (pinArgs): ManagerChild | Promise<ManagerChild> => {
       if (independentUnits) writeSecretFileAtomic(daemonManagerIntentFile(space, home), JSON.stringify({ v: 1, space }));
-      child = independentUnits ? await launchManagerUnit(home, space, independentUnits, version, node!, [...args, ...(daemonHome !== undefined ? ["--explicit-daemon-home"] : [])], root, { ...env, COTAL_SKIP_CONNECTOR_SEED: "1" }, binding, undefined, control) : spawn(node!, args, {
+      return independentUnits ? launchManagerUnit(home, space, independentUnits, version, node!, [...args, ...(daemonHome !== undefined ? ["--explicit-daemon-home"] : []), ...pinArgs], root, { ...env, COTAL_SKIP_CONNECTOR_SEED: "1" }, binding, undefined, control) : spawn(node!, args, {
         cwd: root, env: { ...env, COTAL_SKIP_CONNECTOR_SEED: "1" }, windowsHide: true, stdio: ["ignore", "pipe", "pipe", "ipc"],
       });
-    } finally { releaseAdmission(); }
+    });
+    if (!launched) { if (!(closed || generationPending || l.stopping)) schedule(l); return l.view; }
+    const child: ManagerChild = launched;
     l.child = child;
     const startup = l.startup = new ManagerStartProgress();
     const startupLine = (line: string) => { const clean = managerStartupLine(line); if (clean && startup.line(clean)) notify(); };
