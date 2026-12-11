@@ -1,30 +1,32 @@
-/** What released 0.192.0 code does beside a "paused" recovery record that carries `retainedPending` (the
- *  proposed S3 state), on a single-process service. Three cells, each from a plain npm install of 0.192.0
- *  with a daemon-hosted Manager and two agents:
+/** What released code does beside a "paused" recovery record that carries `retainedPending` (the proposed S3
+ *  state). Each cell starts from a plain npm install with a daemon-hosted Manager and two agents:
  *
- *  T, the pre-armed timer: a stand-in updater holds the update closure and writes a replacing record; the
- *  service restarts while it lives, so 0.192.0 arms its observed-updater timer; the record becomes S3 (the
- *  cut) and the stand-in is killed (owner death), which fires the timer.
- *  F, a start under the finisher: the S3 record's owner is dead and a stand-in finisher holds the closure
- *  for HOLD_MS while the service restarts.
- *  P, a released plain update: `cotal update` from 0.192.0 on a valid S3 record whose owner is dead.
+ *  T, the pre-armed timer, on a 0.192.0 service: a stand-in updater holds the update closure and writes a
+ *  replacing record; the service restarts while it lives, so 0.192.0 arms its observed-updater timer; the record
+ *  becomes S3 (the cut) and the stand-in is killed (owner death), which fires the timer.
+ *  F, a 0.192.0 service start while a stand-in finisher holds the closure over an S3 record whose owner is dead.
+ *  P, a released plain update on a real target: 0.203.0 is installed and publishes the published 0.203.1 with its
+ *  own staged-execution primitives, so the record carries a real execution journal, the transaction's snapshot and
+ *  the retained decision. Then a second, older installation (0.192.0, run by its path against the same Cotal home)
+ *  runs a plain `cotal update`, once with two agents running and once with none.
  *
- *  Each cell prints what it saw as named facts and fails only when the rig could not set its case up. The
- *  record names a target that is not installed: the rig shows what old code does with the record, not an
- *  update. Test-only. */
+ *  Each cell prints what it saw as named facts and fails only when the rig could not set its case up. Test-only. */
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { randomBytes, randomUUID } from "node:crypto";
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { existsSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { processBirth } from "../../daemon/lifetime.js";
 import { check, startRig, type Cell, type Rig } from "./old-release-update.js";
 
 export const SOURCE = "0.192.0";
-/** A version the record names as installed. It is never installed: the cells read old code's reaction. */
+/** The version T and F's record names as installed. It is never installed there: those cells read old code's reaction. */
 const TARGET = "0.204.0";
+/** P's installation: the published release that publishes the target, and the published target itself. */
+const STAGED_PREVIOUS = "0.203.0";
+const STAGED_TARGET = "0.203.1";
 const HOLD_MS = 30_000;
 const cotalHome = join(homedir(), ".cotal");
 const recordFile = join(cotalHome, "update-recovery.json");
@@ -106,8 +108,8 @@ function restartService(): void {
   assert.equal(run.status, 0, `restart the service: ${run.stderr}`);
 }
 
-async function daemonStatus(rig: Rig): Promise<any> {
-  const reply = await rig.cotal("daemon status", ["daemon", "status", "--json"], { timeout: 60_000 });
+async function daemonStatus(rig: Rig, timeout = 60_000): Promise<any> {
+  const reply = await rig.cotal("daemon status", ["daemon", "status", "--json"], { timeout });
   return reply.exit === 0 ? jsonLine(reply.stdout)?.result : undefined;
 }
 
@@ -132,7 +134,7 @@ function rawRecord(): unknown {
  *  answer, so each fact also reads these processes directly by pid and start time. */
 type Baseline = { manager: { instanceId: string; pid: number; birth: string } | null; agents: Array<{ name: string; pid: number; birth: string }> };
 
-async function baseline(rig: Rig, label: string): Promise<Baseline> {
+async function baseline(rig: Rig, label: string, agents = 2): Promise<Baseline> {
   const status = await daemonStatus(rig);
   const row = ((status?.managers ?? []) as Array<Record<string, any>>).find(m => m.space === rig.space);
   const birth = row?.pid ? processBirth(row.pid) : undefined;
@@ -142,11 +144,34 @@ async function baseline(rig: Rig, label: string): Promise<Baseline> {
     agents: seats.filter(seat => seat.pid && seat.start).map(seat => ({ name: seat.name, pid: seat.pid!, birth: seat.start! })),
   };
   console.log(`  fact ${label} baseline: ${JSON.stringify(base)}`);
-  check(`${label}: rig: the Manager and both agents are read before the closure is taken`, base.manager !== null && base.agents.length === 2, base);
+  check(`${label}: rig: the Manager and its ${agents} agent(s) are read before the closure is taken`, base.manager !== null && base.agents.length === agents && seats.length === agents, base);
   return base;
 }
 
 const alive = (pid: number, birth: string) => processBirth(pid) === birth;
+
+/** How many times the native service manager has restarted the service: systemd's NRestarts, launchd's runs. */
+function nativeRestarts(): number | string {
+  const run = process.platform === "darwin"
+    ? spawnSync("launchctl", ["print", `gui/${process.getuid!()}/ai.cotal.daemon`], { encoding: "utf8" })
+    : spawnSync("systemctl", ["--user", "show", "-p", "NRestarts", "--value", "cotal-daemon.service"], { encoding: "utf8" });
+  if (run.status !== 0) return `unread: ${run.stderr.trim().slice(0, 120)}`;
+  const value = process.platform === "darwin" ? /^\s*runs = (\d+)$/m.exec(run.stdout)?.[1] : run.stdout.trim();
+  return value !== undefined && /^\d+$/.test(value) ? Number(value) : `unread: ${run.stdout.slice(0, 120)}`;
+}
+
+/** A harmless read during a window: whether the baseline processes are alive, and whether the service answered a
+ *  status read within five seconds and with which Manager row. */
+async function continuity(rig: Rig, base: Baseline): Promise<Record<string, unknown>> {
+  const started = Date.now();
+  const status = await daemonStatus(rig, 5000);
+  const row = ((status?.managers ?? []) as Array<Record<string, any>>).find(m => m.space === rig.space);
+  return {
+    at: new Date().toISOString(), serviceAnswered: status !== undefined, answerMs: Date.now() - started, servicePid: status?.pid ?? null, managerState: row?.state ?? null,
+    prepared: status?.update?.restartEvidence?.prepared ?? null,
+    managerAlive: base.manager ? alive(base.manager.pid, base.manager.birth) : null, agentsAlive: base.agents.filter(agent => alive(agent.pid, agent.birth)).length,
+  };
+}
 
 /** One named fact line: the record, the snapshot, the service, the Manager and its agents. */
 async function facts(rig: Rig, label: string, stage: string, snapshot: string | undefined, base?: Baseline): Promise<void> {
@@ -175,6 +200,7 @@ async function facts(rig: Rig, label: string, stage: string, snapshot: string | 
       agents: base.agents.map(agent => ({ name: agent.name, pid: agent.pid, alive: alive(agent.pid, agent.birth) })),
     } : null,
     installedCli: version.stdout.split(/\r?\n/)[0] ?? null,
+    nativeRestarts: nativeRestarts(),
   };
   console.log(`  fact ${label} ${stage}: ${JSON.stringify(fact)}`);
 }
@@ -195,16 +221,19 @@ function serviceLog(label: string): void {
 }
 
 /** The S3 record: paused, the target installed, the transaction's snapshot, and the retained decision. */
-async function s3Record(rig: Rig, owner: Owner, snapshot: string, extra: Record<string, unknown> = {}, base?: Baseline) {
+async function s3Record(rig: Rig, owner: Owner, snapshot: string, extra: Record<string, unknown> = {}, base?: Baseline,
+  versions: { previous: string; target: string } = { previous: SOURCE, target: TARGET }) {
+  const { previous, target } = versions;
   const status = await daemonStatus(rig);
   const row = base?.manager ? { pid: base.manager.pid, instanceId: base.manager.instanceId } : ((status?.managers ?? []) as Array<Record<string, any>>).find(m => m.space === rig.space);
   const occurrence = { owner: { pid: status?.pid ?? 0, birth: status?.pid ? processBirth(status.pid) ?? "" : "" } };
   return {
-    previous: SOURCE, target: TARGET, installed: TARGET, phase: "paused", reason: "the retained Managers settled on local proof only; reconciliation pending",
+    previous, target, installed: target, phase: "paused", reason: "the retained Managers settled on local proof only; reconciliation pending",
     owner, snapshot,
     retainedPending: {
-      id: randomBytes(16).toString("hex"), transaction: owner.nonce, installation: join(rig.prefix, "lib/node_modules/cotal-ai"), target: TARGET,
-      cut: { version: TARGET, attempt: randomUUID(), cutAt: Date.now(), managers: row?.pid ? [{ space: rig.space, instanceId: row.instanceId, pid: row.pid, birth: processBirth(row.pid) ?? "" }] : [], occurrence },
+      id: randomBytes(16).toString("hex"), transaction: owner.nonce, installation: join(rig.prefix, "lib/node_modules/cotal-ai"), target,
+      line: `Cotal ${target} is installed and its service is running.${row?.instanceId ? ` Manager ${row.instanceId} is running locally. Its mesh status could not be verified.` : ""}`,
+      cut: { version: target, attempt: randomUUID(), cutAt: Date.now(), managers: row?.pid ? [{ space: rig.space, instanceId: row.instanceId, pid: row.pid, birth: processBirth(row.pid) ?? "" }] : [], occurrence },
       pin: occurrence, ...extra,
     },
   };
@@ -249,16 +278,22 @@ export function preArmedTimerCell(): Cell {
         const before = await daemonStatus(rig);
         check(`${label}: rig: the service answers before the restart`, typeof before?.pid === "number", before ?? null);
         if (typeof before?.pid !== "number") return;
+        const restartsBefore = nativeRestarts();
         restartService();
         const next = await nextDaemon(rig, before.pid, 120_000);
+        console.log(`  fact ${label} restart: ${JSON.stringify({ readyAfterMs: next?.elapsedMs ?? null, nativeRestarts: { before: restartsBefore, after: nativeRestarts() } })}`);
         check(`${label}: rig: the service restarted while the updater held the closure`, next !== undefined, null);
         if (!next) { await facts(rig, label, "no service after the restart", snapshot, base); serviceLog(label); return; }
         await facts(rig, label, "armed, before the cut", snapshot, base);
         await updater.ask("write", await s3Record(rig, owner, snapshot, {}, base));
         await facts(rig, label, "after the cut", snapshot, base);
         await updater.kill();
+        // Back-to-back reads right after the owner died, so a prepare and abort of the restart fence shows.
+        const died = Date.now();
+        while (Date.now() - died < 8000) console.log(`  fact ${label} window ${Date.now() - died} ms after the owner died: ${JSON.stringify(await continuity(rig, base))}`);
         for (const seconds of [2, 5, 15]) {
           await delay(seconds === 2 ? 2000 : seconds === 5 ? 3000 : 10_000);
+          console.log(`  fact ${label} continuity ${seconds} s after the owner died: ${JSON.stringify(await continuity(rig, base))}`);
           await facts(rig, label, `${seconds} s after the owner died`, snapshot, base);
         }
         serviceLog(label);
@@ -290,14 +325,17 @@ export function startUnderFinisherCell(): Cell {
         const before = await daemonStatus(rig);
         check(`${label}: rig: the service answers before the restart`, typeof before?.pid === "number", before ?? null);
         if (typeof before?.pid !== "number") return;
+        const restartsBefore = nativeRestarts();
         const held = Date.now();
         restartService();
         const during = await nextDaemon(rig, before.pid, HOLD_MS - 5000);
         console.log(`  fact ${label} start while held: ${JSON.stringify(during ? { answeredAfterMs: during.elapsedMs } : { answered: false, withinMs: HOLD_MS - 5000 })}`);
-        await delay(Math.max(0, HOLD_MS - (Date.now() - held)));
+        while (Date.now() - held < HOLD_MS) console.log(`  fact ${label} during the hold: ${JSON.stringify(await continuity(rig, base))}`);
         await finisher.ask("release");
+        const released = Date.now();
         const after = during ?? await nextDaemon(rig, before.pid, 120_000);
-        console.log(`  fact ${label} start after release: ${JSON.stringify(after ? { answeredAfterMs: Date.now() - held } : { answered: false })}`);
+        console.log(`  fact ${label} start after release: ${JSON.stringify(after ? { lockWaitMs: released - held, readyAfterReleaseMs: Date.now() - released, readyAfterRestartMs: Date.now() - held } : { answered: false })}`);
+        console.log(`  fact ${label} native restarts: ${JSON.stringify({ before: restartsBefore, after: nativeRestarts() })}`);
         await facts(rig, label, "after the finisher released", snapshot, base);
         serviceLog(label);
       } finally {
@@ -309,23 +347,99 @@ export function startUnderFinisherCell(): Cell {
   };
 }
 
-export function plainUpdateCell(): Cell {
-  const label = "P";
+/** The stand-in for a published update's transaction, run with the installed 0.203.0's own staged-execution
+ *  primitives: it stages and retains the published 0.203.1, journals and publishes it under the update closure,
+ *  and leaves the record this change writes when the retained Managers settle on local proof only. */
+const STAGED_HELPER = `
+import { spawnSync } from "node:child_process";
+import { chmodSync, cpSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+const installed = process.argv[1];
+const [prefix, target, s3] = JSON.parse(process.env.COTAL_RIG_STAGE);
+const load = path => import(pathToFileURL(join(installed, path)).href);
+const ws = await load("node_modules/@cotal-ai/workspace/dist/index.js");
+const store = await load("dist/execution-store.js");
+const transaction = await load("dist/execution-transaction.js");
+const staging = transaction.executionStagingPrefix(installed);
+let generation;
+try {
+  const npm = spawnSync("npm", ["install", "-g", "--prefix", staging, "cotal-ai@" + target, "--ignore-scripts", "--no-audit", "--no-fund"], { encoding: "utf8" });
+  if (npm.status !== 0) throw new Error("staging the target failed: " + (npm.stderr || npm.stdout).slice(-800));
+  generation = store.retainExecutionGeneration(installed, join(staging, "lib/node_modules/cotal-ai"));
+} finally { rmSync(staging, { recursive: true, force: true }); }
+const release = ws.claimUpdateClosureAccess(true);
+const owner = ws.updateClosureOwner();
+const config = join(homedir(), ".config", "cotal");
+const snapshot = mkdtempSync(join(config, ".update-snapshot-"));
+chmodSync(snapshot, 0o700);
+for (const name of ["seed", "extensions"]) if (existsSync(join(config, name)))
+  cpSync(join(config, name), join(snapshot, name), { recursive: true, verbatimSymlinks: true, filter: p => !p.split(/[\\\\/]/).at(-1).startsWith("reconcile.lock") });
+const journal = transaction.journalExecutionTransaction(installed, generation, join(prefix, "bin", "cotal"));
+const previous = JSON.parse(readFileSync(join(installed, "package.json"), "utf8")).version;
+ws.writeUpdateRecovery({ previous, target, installed: previous, phase: "replacing", reason: "global replacement in progress", owner, snapshot, execution: journal });
+transaction.publishExecutionTransaction(installed, journal);
+ws.writeUpdateRecovery({ ...s3, previous, target, installed: target, owner, snapshot, execution: journal,
+  retainedPending: { ...s3.retainedPending, transaction: owner.nonce } });
+release();
+process.stdout.write(JSON.stringify({ owner, snapshot, journal, generation }) + "\\n");
+`;
+
+/** The installed package, the selection the bootstrap reads and the version the installed CLI reports. */
+function installedIdentity(prefix: string, cli: string, env: NodeJS.ProcessEnv): Record<string, unknown> {
+  const root = join(prefix, "lib/node_modules/cotal-ai");
+  const store = join(prefix, "lib/node_modules/.cotal-generations");
+  const descriptor = existsSync(root) ? join(store, `.active-${createHash("sha256").update(realpathSync.native(root)).digest("hex")}.json`) : undefined;
+  let selected: unknown = null;
+  try { if (descriptor && existsSync(descriptor)) { const value = JSON.parse(readFileSync(descriptor, "utf8")); selected = { generation: value.generation ?? null, binding: value.binding?.version ?? null }; } }
+  catch (error) { selected = `unreadable: ${(error as Error).message}`; }
+  const version = spawnSync(cli, ["--version"], { env, encoding: "utf8", timeout: 120_000 });
   return {
-    name: `${label}: a released ${SOURCE} \`cotal update\` on a valid S3 record`, skip,
+    package: existsSync(root) ? JSON.parse(readFileSync(join(root, "package.json"), "utf8")).version : null,
+    selected, cli: version.stdout.split(/\r?\n/)[0] ?? null,
+  };
+}
+
+/** P on a real target: 0.203.0 publishes the published 0.203.1 and leaves the paused retained decision; then a
+ *  second, older installation (0.192.0, by its path, on the same Cotal home) runs a plain `cotal update`. */
+export function plainUpdateCell(agents: 2 | 0): Cell {
+  const label = agents ? "P occupied" : "P empty";
+  return {
+    name: `${label}: an older installation's plain \`cotal update\` on the record a published ${STAGED_PREVIOUS} -> ${STAGED_TARGET} update leaves, with ${agents} agent(s) running`, skip,
     async run() {
-      const rig = await startRig({ source: SOURCE, shape: "npm", label: "s3-plain" });
+      const rig = await startRig({ source: STAGED_PREVIOUS, shape: "npm", label: agents ? "s3-plain-a" : "s3-plain-e" });
       let snapshot: string | undefined;
       try {
-        const base = await baseline(rig, label);
-        const left = await deadOwnerS3(rig);
+        if (!agents) for (const name of ["research", "research_2"]) {
+          const stopped = await rig.cotal(`stop ${name}`, ["stop", name, "--on", rig.manager, "--space", rig.space]);
+          check(`${label}: rig: ${name} stopped`, stopped.exit === 0, stopped.stdout + stopped.stderr);
+        }
+        const base = await baseline(rig, label, agents);
+        const cli = join(rig.prefix, "bin/cotal");
+        const older = join(rig.root, "older");
+        const olderEnv = { ...rig.env, npm_config_prefix: older, PATH: [join(older, "bin"), rig.env.PATH].join(delimiter) };
+        const install = spawnSync("npm", ["install", "-g", "--prefix", older, `cotal-ai@${SOURCE}`, "--no-audit", "--no-fund"], { env: olderEnv, encoding: "utf8", timeout: 600_000 });
+        check(`${label}: rig: ${SOURCE} installed as a second installation`, install.status === 0, (install.stderr || install.stdout).slice(-800));
+        if (install.status !== 0) return;
+        console.log(`  fact ${label} installed before the update: ${JSON.stringify({ current: installedIdentity(rig.prefix, cli, rig.env), older: installedIdentity(older, join(older, "bin/cotal"), olderEnv) })}`);
+        const s3 = await s3Record(rig, { pid: 0, start: "", nonce: "" }, "", {}, base, { previous: STAGED_PREVIOUS, target: STAGED_TARGET });
+        const installedRoot = realpathSync.native(join(rig.prefix, "lib/node_modules/cotal-ai"));
+        const staged = spawnSync(process.execPath, ["--input-type=module", "-e", STAGED_HELPER, installedRoot],
+          { env: { ...rig.env, COTAL_RIG_STAGE: JSON.stringify([rig.prefix, STAGED_TARGET, s3]) }, encoding: "utf8", timeout: 600_000 });
+        const left = staged.status === 0 ? jsonLine(staged.stdout) as { snapshot: string; journal: string } | null : null;
+        check(`${label}: rig: the published ${STAGED_TARGET} was staged, published and left the paused record`, !!left, (staged.stderr || staged.stdout).slice(-1500));
+        if (!left) return;
         snapshot = left.snapshot;
-        await facts(rig, label, "before the plain update", snapshot, base);
-        const update = await rig.cotal("cotal update", ["update"], { timeout: 600_000, answer: { when: "[y/N]", with: "n\n", afterMs: 0 } });
-        const text = update.stdout + update.stderr;
-        console.log(`  fact ${label} plain update: ${JSON.stringify({ exit: update.exit, elapsedMs: update.elapsedMs, prompted: text.includes("[y/N]") })}`);
+        console.log(`  fact ${label} installed after the update: ${JSON.stringify({ current: installedIdentity(rig.prefix, cli, rig.env), journal: left.journal })}`);
+        await facts(rig, label, "before the older plain update", snapshot, base);
+        const started = Date.now();
+        const update = spawnSync(join(older, "bin/cotal"), ["update"], { cwd: rig.root, env: olderEnv, encoding: "utf8", timeout: 600_000 });
+        const text = `${update.stdout}${update.stderr}`;
+        console.log(`  fact ${label} older plain update: ${JSON.stringify({ exit: update.status, signal: update.signal, elapsedMs: Date.now() - started })}`);
         for (const line of text.split(/\r?\n/).filter(line => line.trim() && !LOG_SECRET.test(line)).slice(-30)) console.log(`    ${line.slice(0, 400)}`);
-        await facts(rig, label, "after the plain update", snapshot, base);
+        console.log(`  fact ${label} installed after the older plain update: ${JSON.stringify({ current: installedIdentity(rig.prefix, cli, rig.env), older: installedIdentity(older, join(older, "bin/cotal"), olderEnv) })}`);
+        await facts(rig, label, "after the older plain update", snapshot, base);
         serviceLog(label);
       } finally {
         clearRig(snapshot);
