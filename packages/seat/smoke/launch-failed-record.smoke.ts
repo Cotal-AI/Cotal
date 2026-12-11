@@ -228,8 +228,8 @@ try {
     setState({ [seatScopeName(id)]: { loaded: false } });
     resetCalls();
     const r = await reapInChild(root, id);
-    check("LF11 clearing a marker alone is reported as clearing a stale failed-launch marker, never as custodian or child gone, and never as outcome reaped",
-      r.ok && r.evidence?.outcome !== "reaped" && /stale failed-launch marker/.test(r.evidence?.detail ?? "") && !/custodian|child/.test(r.evidence?.detail ?? "") && !existsSync(markerPath(id)), r);
+    check("LF11 clearing a marker alone is reported as a failed-launch marker removed, never as custodian or child gone, and never as outcome reaped",
+      r.ok && r.evidence?.outcome !== "reaped" && /failed-launch marker was removed/.test(r.evidence?.detail ?? "") && !/custodian|child|reaped/.test(r.evidence?.detail ?? "") && !existsSync(markerPath(id)), r);
   }
   {
     const id = seatId();
