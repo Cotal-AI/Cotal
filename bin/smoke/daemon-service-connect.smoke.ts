@@ -5989,6 +5989,13 @@ process.exit(result.status ?? 93);
           await new Promise<void>(resolve => metadata.listen(0, "127.0.0.1", resolve));
           const exchangeUrl = `${idpOrigin}/space/${ON}/exchange`;
           const hostSentence = "did not answer the continuity exchange";
+          // A Manager the update could not read is left as it is: the same process, nothing restarted.
+          const birth = processBirth(manager.pid);
+          const unreadLine = (text: string, url: string) => text.split(/\r?\n/).some(line => line.includes(ON) && line.includes(url) && /agents keep running/i.test(line));
+          const sameManager = async () => {
+            const row = (resultOf(await ask(paths.socket, { op: "status" }, 25_000)).managers ?? []).find((m: { space: string }) => m.space === ON);
+            return { same: row?.pid === manager.pid && row?.instanceId === manager.instanceId && processBirth(manager.pid) === birth, row: row ? { pid: row.pid, instanceId: row.instanceId, state: row.state, restarts: row.restarts } : null };
+          };
           const seedStamp = join(root, "config", "cotal", "seed", "stamp.json");
           const deliveries: Awaited<ReturnType<typeof startDeliveryService>>[] = [];
           // A pending seed generation keeps the plain update off its current-installation shortcut,
@@ -6027,16 +6034,23 @@ process.exit(result.status ?? 93);
             const proof = await runUpdate("stalled sign-in proof", { COTAL_IDP_TIMEOUT_MS: "200000" });
             tokenGate = undefined;
             const proofEvidence = { ...proof, stalled };
-            check("(b) stalled proof: the update fails without any exchange request", proof.code === 1 && proof.requests === 0 && stalled > 0, proofEvidence);
+            // The earlier change made this failure honest; the update now finishes past the unread Manager.
+            check("(b) stalled proof: the update finishes without any exchange request", proof.code === 0 && proof.requests === 0 && stalled > 0, proofEvidence);
             check("(b) stalled proof: the message does not name the exchange host", !proof.text.includes(hostSentence) && !proof.text.includes(exchangeUrl), proofEvidence);
-            check("(b) stalled proof: the message names the sign-in service", proof.text.includes(idpUrl), proofEvidence);
+            check("(b) stalled proof: one line names the space, the sign-in service and that its agents keep running", unreadLine(proof.text, idpUrl), proofEvidence);
+            check("(b) stalled proof: no line tells the person to run the update again", !proof.text.includes("run `cotal update` again"), proofEvidence);
+            const afterProof = await sameManager();
+            check("(b) stalled proof: the unread Manager is the same process and was not restarted", afterProof.same, afterProof);
 
             // (c) Control: an exchange host that takes requests and never answers.
             exchangeGate = async (_view, res) => { await new Promise(resolve => res.once("close", resolve)); return true; };
             const silent = await runUpdate("silent exchange host");
             exchangeGate = undefined;
-            check("(c) silent host: fails after the bounded retries, with requests sent", silent.code === 1 && silent.requests >= 2 && silent.elapsed >= 119_000 && silent.elapsed < 200_000, silent);
-            check("(c) silent host: the message names the exchange host and the retry was shown", silent.text.includes(hostSentence) && silent.text.includes(exchangeUrl) && silent.text.includes("is not answering the continuity exchange; retrying") && silent.text.includes("run `cotal update` again"), silent);
+            check("(c) silent host: finishes after the bounded retries, with requests sent", silent.code === 0 && silent.requests >= 2 && silent.elapsed >= 119_000 && silent.elapsed < 200_000, silent);
+            check("(c) silent host: the retry was shown and one line names the space, the exchange host and that its agents keep running", silent.text.includes("is not answering the continuity exchange; retrying") && unreadLine(silent.text, exchangeUrl), silent);
+            check("(c) silent host: no line tells the person to run the update again", !silent.text.includes("run `cotal update` again"), silent);
+            const afterSilent = await sameManager();
+            check("(c) silent host: the unread Manager is the same process and was not restarted", afterSilent.same, afterSilent);
 
             // (a) Every other fixture space gets its own hosted Manager, so the census reads five.
             for (const [i, space] of spaces.entries()) {
@@ -6088,7 +6102,7 @@ process.exit(result.status ?? 93);
           const seedStamp = join(root, "config", "cotal", "seed", "stamp.json");
           // A current installation with answering hosted Managers skips the custody read, so no
           // exchange would be made. Pending seed work keeps that read, as it does for a person.
-          const runUpdate = async (label: string, expected: number) => {
+          const runUpdate = async (label: string, expected: number, unread = false) => {
             writeFileSync(seedStamp, JSON.stringify({ generation: "0.0.1" }));
             exchangeReads.length = 0;
             const started = Date.now();
@@ -6102,7 +6116,7 @@ process.exit(result.status ?? 93);
               console.log("exchange retry", JSON.stringify({ label, code, elapsed, requests: exchangeReads.length, text }));
               check(`${label}: expected exit and reconciliation admission`, code === expected && text.includes("Built-in connectors") === (expected === 0), text);
               check(`${label}: every Manager view stays instance-pinned`, exchangeReads.filter(row => row.view === "manager-caller").every(row => row.managerInstanceId === manager.instanceId), exchangeReads);
-              if (expected === 0) check(`${label}: fresh custody answer before reconciliation`, text.indexOf(`instance ${manager.instanceId} answered; 0 seat(s)`) >= 0 && text.indexOf("answered; 0 seat(s)") < text.indexOf("Built-in connectors"), text);
+              if (expected === 0 && !unread) check(`${label}: fresh custody answer before reconciliation`, text.indexOf(`instance ${manager.instanceId} answered; 0 seat(s)`) >= 0 && text.indexOf("answered; 0 seat(s)") < text.indexOf("Built-in connectors"), text);
               return { text, elapsed, requests: exchangeReads.length };
             } finally {
               if (updating.exitCode === null && updating.signalCode === null) await killAndAwaitExit(updating, "SIGTERM");
@@ -6137,8 +6151,9 @@ process.exit(result.status ?? 93);
               check(`HTTP ${status}: no retry or installation repair`, result.requests === 1 && result.elapsed < 15_000 && !result.text.includes("retrying"), result);
             }
             exchangeGate = async (_view, res) => { res.writeHead(502).end("host unavailable"); return true; };
-            const exhausted = await runUpdate("persistent HTTP 502", 1);
-            check("persistent outage: one bounded budget and host recovery guidance", exhausted.elapsed >= 119_000 && exhausted.elapsed < 140_000 && exhausted.text.includes("within 120 seconds") && exhausted.text.includes("run `cotal update` again") && !exhausted.text.includes("re-register"), exhausted);
+            // The earlier change made this failure honest; the update now finishes past the unread Manager.
+            const exhausted = await runUpdate("persistent HTTP 502", 0, true);
+            check("persistent outage: one bounded budget, then the update finishes past the unread Manager", exhausted.elapsed >= 119_000 && exhausted.elapsed < 140_000 && exhausted.text.split(/\r?\n/).some(line => line.includes(ON) && /agents keep running/i.test(line)) && !exhausted.text.includes("run `cotal update` again") && !exhausted.text.includes("re-register"), exhausted);
             exchangeGate = undefined;
             await runUpdate("healthy exchange after refusal without re-registration", 0);
           } finally {
