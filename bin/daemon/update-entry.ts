@@ -686,7 +686,8 @@ const composed: Command = { ...command, async run(args) {
     // One shared prefix: nothing proves the unread Manager's connectors are apart from this reconcile, so
     // it ends here with nothing written (admitReconciliation stops on this code and succeeds).
     unreadPublishOnly = true;
-    throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "Connector reconciliation: pending.", { native: { code: "GENERATION_PENDING" }, remedy: "Connector reconciliation: pending." });
+    const said = `${unreadManagers}\nService activation: pending.\nConnector reconciliation: pending.`;
+    throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", said, { native: { code: "GENERATION_PENDING" }, remedy: said });
   };
   /** Target admission covers the daemon and the Managers it hosts. Every other local Manager keeps
    *  the generation it loaded, so it is named here and a failed read never refuses the update. */
