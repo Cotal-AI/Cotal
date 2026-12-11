@@ -226,6 +226,7 @@ export class SeatClient {
     const reply = await this.request({ op: "claim", gen });
     if (reply.ok && reply.op === "claim") {
       this.gen = reply.gen;
+      if (reply.startup !== undefined && this.startup === "pending") this.startup = reply.startup;
       return;
     }
     const err = new Error(reply.ok ? "unexpected claim reply" : reply.error);

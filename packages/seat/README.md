@@ -122,7 +122,8 @@ no screen. It then sends `claim { gen }` with the next generation. The claim is 
 current holder's process still runs and has not sent `release { gen }`. Once a claim is granted,
 every other socket gets a final `superseded` event and is closed, and every operation from a socket
 that does not hold the current generation is refused with `superseded`. A `hello` without a seat id
-(protocol 1) still gets every operation until the first claim, and is refused after it. A protocol 2
+(protocol 1) is served only by a seat launched without an assignment, which in turn refuses protocol
+2; a seat launched with one refuses protocol 1 at every generation. A protocol 2
 socket that has not claimed within five seconds of its `hello` is closed.
 
 `adoptSeat` and `SeatClient` speak protocol 2 when the seat record carries an assignment: they say
@@ -133,9 +134,11 @@ ends the client at once: `onSuperseded` fires once, every later request is refus
 never claims again. `release()` sends `release` for the held generation and keeps the child running.
 
 The custodian reports how its startup watch ended (`pending`, `confirmed`, `ready`, `failed` or
-`exited`): in the `hello` reply as `startup`, and once as a `startup` event to the attached
-controller when the watch ends. `startupOutcome()` on the client and the handle returns what the
-custodian reported, so a successor that adopts the seat reads the settled outcome at once. A
+`exited`). On a seat launched with an assignment it tells only its claimant: in the claim reply as
+`startup`, and once as a `startup` event to the holder when the watch ends. A seat without an
+assignment puts it in the protocol 1 `hello` reply and sends the event to its controllers.
+`startupOutcome()` on the client and the handle returns what the custodian reported, so a successor
+that claims the seat reads the settled outcome from its claim reply at once. A
 custodian of an earlier release sends none, and the client then reports `pending`, never a positive
 outcome. `launchSeat` carries the spec's `confirmNotice` to the custodian's watch.
 

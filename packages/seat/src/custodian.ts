@@ -536,9 +536,8 @@ export async function runCustodian(launch: CustodianLaunch): Promise<void> {
       }
       case "claim":
       case "release": {
-        if (req.op === "claim") fence.claim(sock, req.gen);
-        else fence.release(sock);
-        send(sock, req.op === "claim" ? { id: req.id, ok: true, op: "claim", gen: req.gen } : { id: req.id, ok: true, op: "release", gen: req.gen });
+        if (req.op === "release") fence.release(sock);
+        send(sock, req.op === "claim" ? { id: req.id, ok: true, op: "claim", gen: req.gen, startup: fence.claim(sock, req.gen) } : { id: req.id, ok: true, op: "release", gen: req.gen });
         return;
       }
       case "snapshot": {
