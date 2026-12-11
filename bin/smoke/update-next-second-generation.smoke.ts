@@ -7,9 +7,12 @@
  *      socket, and hosts a Manager of the space; the old unit, its process (pid and start) and both
  *      agents (pid and start) are untouched
  *  1c  plain `cotal daemon status` still reaches the old service, on 0.192.0
- *  1d  while both services serve the space, `cotal ps` without --on lists both agents with no refusal
- *  1e  ending the last agent leaves the default unit on the candidate, hosting the space, and the second
- *      generation folded into it and gone
+ *  1d  while both services serve the space, `cotal ps` without --on lists both agents with no refusal,
+ *      and `cotal spawn --detach` without --on refuses and starts no agent on either: a new agent needs an
+ *      explicit target while two Managers are eligible
+ *  1e  ending the last agent restarts the default unit on the candidate through its own supervisor, and
+ *      the second service still runs, untouched: two services on the candidate, and nothing moved,
+ *      retired or removed. Converging them is a later step with its own authority.
  *  1f  every line the update and `cotal status` print passes the owner's rule (REFUSED_WORDING)
  *
  *  On Windows a released CLI never runs the candidate's pre-install check before its own census, so this
@@ -25,7 +28,6 @@ import { defaultUnitPid, expectedUnit, secondServices, serviceRow, type SecondSe
 
 const source = "0.192.0";
 const windows = process.platform === "win32";
-const delay = (ms: number) => new Promise(done => setTimeout(done, ms));
 const several = /live remote manager candidates|exactly one is required|name one with --on/i;
 
 const cell: Cell = {
@@ -83,21 +85,35 @@ const cell: Cell = {
         !!newManager && ps.exit === 0 && rig.before.every(seat => names.includes(seat.name)) && !several.test(psText),
         { twoServing: !!newManager, exit: ps.exit, names, tail: psText.slice(-800) });
 
+      // 1d: a new agent with two eligible Managers and no explicit target is refused, not placed.
+      const spawn = await rig.cotal("spawn --detach without --on", ["spawn", "--agent", "upgrade-standin", "--name", "research_3", "--detach", "--no-events", "--space", rig.space, "--no-input"]);
+      const oldSeats = await rig.seats("old Manager seats after the unpinned spawn");
+      const newSeats = second && newManager?.instanceId ? await rig.cotal("second Manager seats after the unpinned spawn", ["ps", "--on", newManager.instanceId, "--space", rig.space, "--json"]) : undefined;
+      const placed = oldSeats.some(seat => seat.name === "research_3") || (newSeats?.stdout ?? "").includes("research_3");
+      check("1d: `cotal spawn --detach` without --on refuses while two Managers are eligible, and starts no agent on either",
+        !!newManager && spawn.exit !== 0 && spawn.exit !== null && !placed,
+        { twoServing: !!newManager, exit: spawn.exit, placed, tail: (spawn.stdout + spawn.stderr).slice(-800) });
+      // A wrongly placed agent is stopped through its own Manager, so 1e still reads the old service's last agent ending.
+      if (oldSeats.some(seat => seat.name === "research_3")) await rig.cotal("stop the wrongly placed agent", ["stop", "research_3", "--on", rig.manager, "--space", rig.space]);
+
       // 1f: every printed line.
       const status = await rig.cotal("cotal status while agents run", ["status"]);
       const printed = [text, status.stdout, status.stderr].join("\n");
       check("1f: every line the update and `cotal status` print passes the owner's rule", refusedWording(printed).length === 0, refusedWording(printed));
 
-      // 1e: the last agent ends; one service remains, at the default home.
+      // 1e: the last agent ends; the default unit restarts on the candidate, and the second service stays.
       const switched = await serviceVersionAfterAgentsEnd(rig, version);
-      let remaining = secondServices();
-      for (let i = 0; i < 60 && remaining.length; i++) { await delay(2_000); remaining = secondServices(); }
       const settled = await serviceRow(rig, "default service after the agents end");
-      const hosted = settled.row?.managers.find(manager => manager.space === rig.space && manager.pid !== undefined);
-      console.log(`  G after the agents end: ${JSON.stringify({ switched, remaining, settled: settled.row ?? null })}`);
-      check(`1e: the default unit runs ${version} and hosts ${rig.space}`, switched === version && settled.row?.version === version && hosted?.state === "answering", { switched, settled: settled.row ?? settled.text.slice(-800) });
-      check("1e: the second generation folded into the default service and is gone (unit and home)",
-        !!second && remaining.length === 0 && !existsSync(second.home), { second: second ?? null, remaining, homeLeft: second ? existsSync(second.home) : null });
+      const stayed = second ? await serviceRow(rig, "second service after the agents end", second.home) : undefined;
+      const remaining = secondServices();
+      console.log(`  G after the agents end: ${JSON.stringify({ switched, remaining, settled: settled.row ?? null, second: stayed?.row ?? null })}`);
+      check(`1e: the default unit restarts on ${version} through its own supervisor, a new process`,
+        switched === version && settled.row?.version === version && settled.row.alive && settled.row.pid !== old.pid, { switched, settled: settled.row ?? settled.text.slice(-800) });
+      check(`1e: the second service still runs ${version} as the same process, with its unit, home and Manager of ${rig.space}: nothing moved, retired or removed`,
+        !!second && !!fresh?.row && stayed?.row?.pid === fresh.row.pid && stayed.row.start === fresh.row.start && stayed.row.version === version
+          && remaining.some(service => service.unit === second.unit) && existsSync(second.home)
+          && stayed.row.managers.some(manager => manager.instanceId === newManager?.instanceId && manager.pid !== undefined),
+        { second: second ?? null, remaining, stayed: stayed?.row ?? null });
     } finally { await rig.close(); }
   },
 };
