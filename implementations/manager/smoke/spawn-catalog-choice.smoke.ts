@@ -124,6 +124,11 @@ check("modes on a connector without supportsModes are refused before its catalog
   refused(noModesConnector, /cat-nomodes connector does not support modes \(modes\)/) && reads["cat-nomodes"] === undefined, { noModesConnector, reads });
 const ghost = await spawn("cat", { model: "ghost", variant: "high" });
 check("a variant on a model the catalog does not list is refused", refused(ghost, /does not list model "ghost", so its variant cannot be checked/), ghost);
+const ghostAlone = await spawn("cat", { model: "ghost" });
+check("a model the catalog does not list is refused with no variant or modes chosen, and nothing launches",
+  refused(ghostAlone, /cat's catalog does not list model "ghost"; `cotal models -H cat` lists the models \(model\)/), ghostAlone);
+const plainAlone = await spawn("cat", { model: "plain" });
+check("a model the catalog lists launches with no variant or modes chosen", plainAlone.ok && launched[0]?.model === "plain", plainAlone);
 const plain = await spawn("cat", { model: "plain", variant: "high" });
 check("a variant on a model that lists none is refused", refused(plain, /cat lists no variants for model "plain", not "high" \(variant\)/), plain);
 const noDefault = await spawn("cat-nodefault", { variant: "high" });
@@ -171,6 +176,13 @@ const blind = await spawn("cat-blind", { variant: "high" });
 check("a variant on a connector that lists no catalog is refused", refused(blind, /cat-blind connector lists no model catalog/), blind);
 const blindBare = await spawn("cat-blind", {});
 check("a launch that chooses neither a variant nor modes needs no catalog", blindBare.ok, blindBare);
+const blindModel = await spawn("cat-blind", { model: "anything" });
+check("a model on a connector that lists no catalog launches, as its harness decides", blindModel.ok && launched[0]?.model === "anything", blindModel);
+const unavailableModel = await spawn("cat-unavailable", { model: "anything" });
+check("a model on a host whose catalog reports none launches, as the connector says what to pass instead",
+  unavailableModel.ok && launched[0]?.model === "anything", unavailableModel);
+const malformedModel = await spawn("cat-malformed", { model: "deep" });
+check("a model whose catalog cannot be read launches, as its harness decides", malformedModel.ok && launched[0]?.model === "deep", malformedModel);
 
 // The catalog read runs the harness with the project's spawn.env names, so a project folder that is
 // not trusted refuses before the harness is read, and a trusted one reads it with the names its launch gets.
