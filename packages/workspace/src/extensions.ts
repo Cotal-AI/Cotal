@@ -5,7 +5,7 @@ import { shellPath } from "./local-record-source.js";
 import { codeSpan, windowsShellWord } from "./text-wrap.js";
 import { CommandFailure } from "./output.js";
 import { fileURLToPath } from "node:url";
-import { oneLine, type Command, type CommandExample, type Connector, type Extension, type ExtensionRef, type FlagSpec, type HarnessInstall, type OutputMode, type Subcommand } from "@cotal-ai/core";
+import { connectorLimitProblem, connectorPrompts, oneLine, type Command, type CommandExample, type Connector, type ConnectorLimit, type Extension, type ExtensionRef, type FlagSpec, type HarnessInstall, type OutputMode, type Subcommand } from "@cotal-ai/core";
 import { checkedHarnessInstall } from "./harness-install.js";
 import { connectorConfigDir } from "./connector-retention.js";
 import { inspectLock } from "./advisory-lock.js";
@@ -65,6 +65,10 @@ export interface CachedConnector {
    *  endpoint. Absent in a manifest written before this was cached, which reads as false: no launch
    *  menu offers prompts on a guess. */
   readonly prompts?: boolean;
+  /** Why the connector's sessions serve no prompts, when it declares a limit as its `prompts` value.
+   *  Absent when they serve them. Also absent when it declares nothing and in a manifest written
+   *  before this was cached, which both read as unexplained. */
+  readonly promptsLimit?: ConnectorLimit;
   /** Whether the connector honors `askPermissions` and `reasoningEvents` at launch. Absent in a
    *  manifest written before these were cached, which reads as false. */
   readonly askPermissions?: boolean;
@@ -299,12 +303,16 @@ export function cacheCommand(cmd: Command): CachedCommand {
   };
 }
 
+/** A connector's boot metadata for the extensions manifest. Throws on a malformed `prompts`
+ *  declaration, so `cotal ext add` fails rather than caching it. */
 export function cacheConnector(connector: Connector): CachedConnector {
+  const { prompts, limit } = connectorPrompts(connector);
   return {
     name: connector.name,
     requires: [...(connector.requires ?? [])],
     eventPlane: connector.eventChannel !== undefined,
-    prompts: connector.prompts === true,
+    prompts,
+    ...(limit ? { promptsLimit: limit } : {}),
     askPermissions: connector.supportsAskPermissions === true,
     reasoningEvents: connector.supportsReasoningEvents === true,
     setup: connector.setup ? { kind: connector.setup.kind, name: connector.setup.name } : null,
@@ -333,9 +341,14 @@ export function extensionConnectors(ext: InstalledExtension): readonly CachedCon
   for (const ref of advertised)
     if (!ext.connectors.some((connector) => connector.name === ref.name))
       throw new Error(`installed extension ${ext.pkg}@${ext.version} advertises connector ${ref.name} without cached requirements - re-run \`cotal ext add ${ext.pkg}\``);
-  for (const connector of ext.connectors)
+  for (const connector of ext.connectors) {
     if (typeof connector.eventPlane !== "boolean")
       throw new Error(`installed extension ${ext.pkg}@${ext.version} connector ${connector.name} has no cached event-plane fact - re-run \`cotal ext add ${ext.pkg}\``);
+    const limitProblem = connector.promptsLimit === undefined ? undefined
+      : connector.prompts !== false ? "it is cached without prompts false" : connectorLimitProblem(connector.promptsLimit);
+    if (limitProblem)
+      throw new Error(`installed extension ${ext.pkg}@${ext.version} connector ${connector.name} has an invalid cached prompts limit: ${limitProblem} - re-run \`cotal ext add ${ext.pkg}\``);
+  }
   return ext.connectors;
 }
 

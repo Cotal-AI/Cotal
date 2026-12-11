@@ -6,6 +6,7 @@ import type { PersonaEndpoint } from "./persona-endpoints.js";
 import type { CommandTarget } from "./agent-endpoint.js";
 import type { CommandCatalog, FirstCommand } from "./agent-command-list.js";
 import type { FixedOptions } from "./fixed-options.js";
+import type { ConnectorLimit } from "./connector-limit.js";
 
 /** User-mode launch identity shared by the manager, connector and launch-material carrier. The
  *  sentinel is a file path, and the bearer command is argv. The material reader checks its rebuilt
@@ -551,10 +552,11 @@ export interface Connector extends Extension {
    *  `eventChannel`, so the grant the manager mints here and the subject the session publishes to
    *  are the same derivation and cannot drift. */
   eventChannel?(principal: { owner: string; actor: string }): string;
-  /** A session this connector launches serves its harness's tool permissions on the agent's
-   *  `agent` endpoint (SPEC 13.22) when the mesh is user-auth. A launch capability and nothing more:
-   *  it does not say a given session's endpoint will open. */
-  readonly prompts?: true;
+  /** `true`: a session this connector launches serves its harness's tool permissions on the agent's
+   *  `agent` endpoint (SPEC 13.22). A launch capability and nothing more: it does not say a given
+   *  session's endpoint will open. A {@link ConnectorLimit}: its sessions serve none here, and its
+   *  cause says what would change that. Absent: they serve none, unexplained. */
+  readonly prompts?: true | ConnectorLimit;
   /** External executables this connector invokes beyond `LaunchSpec.command` (e.g. the
    *  `claude` / `opencode` CLI). A preflight PATH hint, not a full environment validator: the
    *  manager resolves each at boot, passes the absolute path through {@link LaunchOpts.resolvedBinaries},

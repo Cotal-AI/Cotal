@@ -589,6 +589,7 @@ const here = fileURLToPath(new URL(".", import.meta.url));
 const hookEntry = join(here, "..", "src", "hook.ts");
 const tsx = pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href;
 const AS_WINDOWS = 'data:text/javascript,Object.defineProperty(process,"platform",{value:"win32"})';
+const AS_LINUX = 'data:text/javascript,Object.defineProperty(process,"platform",{value:"linux"})';
 
 function runHook(env: Record<string, string>, event: HookEvent, preload: string[] = []) {
   const clean = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("COTAL_")));
@@ -667,10 +668,12 @@ try {
     // The launch fact a Manager reports comes from this declaration.
     const declared = (preload: string[]) => execFileSync(process.execPath,
       ["--import", tsx, ...preload.flatMap((p) => ["--import", p]), "--input-type=module", "-e",
-        `const { claudeConnector } = await import(${JSON.stringify(pathToFileURL(join(here, "..", "src", "extension.ts")).href)}); process.stdout.write(String(claudeConnector.prompts));`],
+        `const { claudeConnector } = await import(${JSON.stringify(pathToFileURL(join(here, "..", "src", "extension.ts")).href)}); process.stdout.write(JSON.stringify(claudeConnector.prompts ?? null));`],
       { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
-    check("the Claude connector declares prompts off Windows", declared([]) === "true");
-    check("H3, Windows: the Claude connector does not declare prompts, so the Manager fact is false", declared([AS_WINDOWS]) === "undefined");
+    check("the Claude connector declares prompts off Windows", declared([AS_LINUX]) === "true");
+    const windows = declared([AS_WINDOWS]);
+    check("H3, Windows: the Claude connector declares the cotal limit instead of prompts, so the Manager fact is false with that cause",
+      windows === JSON.stringify({ cause: "cotal" }), windows);
   }
 } finally {
   await new Promise<void>((resolve) => server.close(() => resolve()));

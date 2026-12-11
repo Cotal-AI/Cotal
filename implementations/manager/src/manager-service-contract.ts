@@ -60,6 +60,7 @@ import { ATTEMPT_INPUT_SCHEMA, FINALIZE_INPUT_SCHEMA, PRESERVATION_PREPARE_INPUT
 import {
   AGENT_COMMAND_ENTRY_SCHEMA,
   AGENT_COMMAND_LIST_MAX,
+  CONNECTOR_LIMIT_SCHEMA,
   buildClusterArtifacts,
   buildClusterDocument,
   serviceContractTable,
@@ -78,6 +79,7 @@ import {
   VOID_SCHEMA,
   type ClusterDocument,
   type CompiledContract,
+  type ConnectorLimit,
   type ContractClosureManifest,
   type EpAuthzMode,
   type EpCommandDef,
@@ -175,6 +177,9 @@ const VITALS_OUTPUT_SCHEMA = {
   },
 } as const;
 
+/** The connector row's capability flags, the only keys its `limits` takes. */
+const LIMITED_FLAGS = ["prompts", "askPermissions", "reasoningEvents", "eventPlane"] as const;
+
 /** Read-only manager health and caller-scoped seat policy. Neither reserves or authorizes a stop. */
 const STATUS_OUTPUT_SCHEMA = {
   type: "object",
@@ -228,14 +233,24 @@ const STATUS_OUTPUT_SCHEMA = {
            *  client must never read an absent fact as true. */
           eventPlane: { type: "boolean" },
           /** Whether a session this connector launches here serves its harness's tool permissions on
-           *  the agent endpoint: the connector declares it and the mesh is user-auth. A launch
-           *  capability, not a promise that a given session's endpoint opens. */
+           *  the agent endpoint: the connector declares it. A launch capability, not a promise that a
+           *  given session's endpoint opens. */
           prompts: { type: "boolean" },
           /** Whether this connector takes `askPermissions` and `reasoningEvents` on `spawn`. A
            *  launch that asks for one the row reports false is refused before provisioning. */
           askPermissions: { type: "boolean" },
           reasoningEvents: { type: "boolean" },
           reason: { type: "string" },
+          /** Why a capability whose flag is false is unavailable here, when the connector says. An
+           *  explanation, never a grant: a reader decides from the flag. The Manager never writes
+           *  one beside a true flag, and the schema adds no rule across the two, so the row stays
+           *  revision 65's plus this one optional property. */
+          limits: {
+            type: "object",
+            additionalProperties: false,
+            minProperties: 1,
+            properties: Object.fromEntries(LIMITED_FLAGS.map((flag) => [flag, CONNECTOR_LIMIT_SCHEMA])),
+          },
         },
       },
     },
@@ -379,7 +394,12 @@ export interface ManagerConnectorStatus {
   askPermissions: boolean;
   reasoningEvents: boolean;
   reason?: string;
+  /** Never beside a true flag. */
+  limits?: ManagerConnectorLimits;
 }
+
+/** Why each capability the row reports false is unavailable, for those the connector explains. */
+export type ManagerConnectorLimits = Partial<Record<(typeof LIMITED_FLAGS)[number], ConnectorLimit>>;
 
 const PS_OUTPUT_SCHEMA = { type: "array", items: AGENT_ROW_SCHEMA } as const;
 
@@ -1165,9 +1185,13 @@ export const MANAGER_STATUS_CONTRACT: { input: CompiledContract; output: Compile
  *  64 = `show-persona` reports the template's pinned variant when it has one.
  *
  *  65 = a `run-status` step row names the agents the step produced or addressed (`agents`). The
- *  journal item schema is closed, so a revision-64 contract rejects a reply that carries it. */
+ *  journal item schema is closed, so a revision-64 contract rejects a reply that carries it.
+ *
+ *  66 = a `status.connectors` row may carry `limits`, the cause of each capability its flags report
+ *  false that the connector explains. The status output digest changes, so a revision-65 caller
+ *  refuses a revision-66 Manager. */
 export function managerClusterDocument(): ClusterDocument {
-  return buildClusterDocument(MANAGER_CLUSTER_URN, 65, ROWS);
+  return buildClusterDocument(MANAGER_CLUSTER_URN, 66, ROWS);
 }
 
 /** Revision, count, and names from the shipped cluster document. Reached smokes derive surface pins from this. */

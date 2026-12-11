@@ -1471,6 +1471,9 @@ Revision 65 adds the optional `agents` field to a `run-status` step row: the han
 once its handler has bound it, and a `notify` names every agent it told. The field is read from
 what the run already records, so a step recorded before its handler bound an agent has none. It
 changes no other command or grant, and no one who may read a run.
+Revision 66 adds the optional `limits` to each `status.connectors` row (§13.7) and changes nothing
+else in the status output. The closed status schema of revision 65 refuses the field, and the
+`status` output digest changes, so Managers and their callers move together.
 
 On such a runtime, a caller-supplied persona `config` override MUST be refused before resolving,
 checking or reading its host path. Every path shape MUST receive `failed-precondition` and the
@@ -4619,6 +4622,22 @@ launches serves its harness's prompts on the `agent` endpoint (§13.22). A sessi
 endpoint on every mesh mode (§13.21), so the row is the same on each. The fact MUST be present on rows built from declared extension inventory, and a missing
 declaration MUST be read as false. It is a launch capability: it does not say that a given session's
 endpoint will open. A reader learns that from the session's presence (§6) and from a call.
+
+**Manager connector limits.** A row MAY carry `limits`, one entry for each capability its flags
+report false and this Manager can explain. Its keys are the row's flags `prompts`, `askPermissions`,
+`reasoningEvents` and `eventPlane`, and it holds at least one entry. A Manager MUST NOT send an entry
+for a flag that is true. An entry is `{ cause }`.
+`cause` says what would change it: `harness`, the application has no such capability, and nothing
+Cotal ships changes that; `cotal`, Cotal's connector does not provide it here, and a Cotal update may;
+or a reverse-DNS token that a third-party connector defines under a domain it controls: two or more
+labels of lower-case ASCII letters, digits and `-`, joined by single dots, at most 64 characters in
+all. A flag is the fact and a limit is an explanation: a client MUST decide from the flag, MUST NOT
+read a limit as a grant, and MUST ignore a limit beside a true flag. A client matches a cause as a
+whole token. A connector declares a prompts limit as its `prompts` value, where it would otherwise
+declare `true` or nothing, and the installed extension inventory caches it. The reference Manager
+writes only `limits.prompts`, and only from that declaration. What a client says is the client's
+own. It owns the sentence for each cause, for a false flag with no limit, and for a cause it does not
+know.
 
 **Manager opt-in launch fields.** The reference manager's `spawn` input takes two optional booleans.
 `askPermissions` launches the harness in its mode that asks before it uses a tool, so its permission
@@ -9622,6 +9641,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-12-11 | **The Manager says why a connector serves no prompts (§13.7).** The Manager cluster advances to revision 66. A `status.connectors` row MAY carry `limits`, a closed map from a capability flag that is false to `{ cause }`: `harness`, `cotal`, or a third-party connector's reverse-DNS token. The flag stays the fact, a limit grants nothing, and a client owns every sentence it shows. A connector declares a limit as its `prompts` value, where it would otherwise declare `true` or nothing: Jcode declares `harness`, and Claude Code on Windows declares `cotal`. The closed status schema of revision 65 refuses the field, so Managers and their callers move together. No subject changes. |
 | 2026-12-09 | **The plugin channel rail is written down (§7.1), additive.** In a space whose route is enabled, read ACL entries cover a channel only on their own rail and, for a plugin channel, only for the same literal plugin id. Plugin channel joins, mention notices and history reads need both the live and the issued read list. The section states live delivery, replay and deduplication on a plugin channel, the two new `readHistory` refusals, the withheld `durableJoin`, the drop of `ext` names on CHAT, and the refusals on a changed route. |
 | 2026-12-09 | **Plugin channel mention notices and mention history (§3, §4, §7, §7.1, §8), additive.** The delivery daemon sends a target of a mention on a plugin channel a `cotalPluginMention` DM that carries the channel, the post's `id` and its EXT stream sequence and no content, and the `readPluginMentionHistory` op of the `delivery` control service returns that post after authorizing the caller again. The `ext` subject kind, the `EXT_<space>` stream, the `=plugin-channel-space` routing key, history reads on EXT, and the cases where a plugin channel differs from a CHAT channel (no durable copy, per-channel config ignored, the mention notice's stream sequence) are written down. |
 | 2026-12-01 | **Saved-session handles bind the native store, and replies keep native details on the host (§13.22), clarification.** A connector's `sessions.list` names the store it read and each record's revision. A handle binds both, and `spawn` refuses one whose store or revision changed. A request claims a handle before the Manager reads the store again and checks claim and expiry after, so two requests at once launch one seat. Connector rejection text, its `supported: false` reason, titles that show native details and filesystem diagnostics stay off the wire. A cursor is checked before its `cwd`, and a full table refuses `resource-exhausted` instead of dropping a live handle or cursor. A preserved-Manager resume rechecks the seat mode before each launch. Only a connector that implements `Connector.sessions` lists sessions. Revision 59's schemas and digests are unchanged. |

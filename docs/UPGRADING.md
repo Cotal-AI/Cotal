@@ -1,5 +1,12 @@
 # Upgrading a running deployment
 
+## Why a connector serves no prompts
+
+The Manager cluster advances to revision 66. A `status.connectors` row may now carry `limits`, the
+cause of a capability its flags report false, such as `limits.prompts.cause` `harness` for Jcode. The
+closed status schema of revision 65 refuses the field, so update Managers and their callers
+together.
+
 ## Display labels for channels
 
 Update the auth service before the clients. Until then `cotal channel remove --purge`, and the console and web delete, refuse with a new client and remove nothing. One machine with `cotal up` moves both together.

@@ -1,6 +1,6 @@
 import { delimiter, isAbsolute } from "node:path";
-import { oneLine, registry, rejectionText } from "@cotal-ai/core";
-import type { Connector } from "@cotal-ai/core";
+import { connectorPrompts, oneLine, registry, rejectionText } from "@cotal-ai/core";
+import type { Connector, ConnectorLimit } from "@cotal-ai/core";
 import { extensionConnectors, loadExtensionsManifest, logicalExecutionEntry, OFFICIAL_CONNECTORS } from "@cotal-ai/workspace";
 import { prepareExecutionConnector } from "./execution-connector.js";
 import { resolveHarness } from "./harness-resolution.js";
@@ -58,7 +58,7 @@ export class ConnectorInventory {
     if (this.settings.execution === "none") { this.connectorStatuses = []; return; }
     await this.readApplicationPath();
     const rows: ManagerConnectorStatus[] = [];
-    let declared: Array<{ name: string; requires: readonly string[]; eventPlane: boolean; prompts?: boolean; askPermissions?: boolean; reasoningEvents?: boolean; pkg?: string }>;
+    let declared: Array<{ name: string; requires: readonly string[]; eventPlane: boolean; prompts?: boolean; promptsLimit?: ConnectorLimit; askPermissions?: boolean; reasoningEvents?: boolean; pkg?: string }>;
     if (this.settings.installedExtensions) {
       try {
         declared = loadExtensionsManifest().extensions.flatMap((ext) => extensionConnectors(ext).map((connector) => ({ ...connector, pkg: ext.pkg })));
@@ -70,22 +70,26 @@ export class ConnectorInventory {
         return;
       }
     } else {
-      declared = registry.all<Connector>("connector").map((connector) => ({
-        name: connector.name,
-        requires: connector.requires ?? [],
-        eventPlane: connector.eventChannel !== undefined,
-        prompts: connector.prompts === true,
-        askPermissions: connector.supportsAskPermissions === true,
-        reasoningEvents: connector.supportsReasoningEvents === true,
-      }));
+      declared = registry.all<Connector>("connector").map((connector) => {
+        const { prompts, limit } = connectorPrompts(connector);
+        return {
+          name: connector.name,
+          requires: connector.requires ?? [],
+          eventPlane: connector.eventChannel !== undefined,
+          prompts,
+          ...(limit ? { promptsLimit: limit } : {}),
+          askPermissions: connector.supportsAskPermissions === true,
+          reasoningEvents: connector.supportsReasoningEvents === true,
+        };
+      });
     }
     this.connectorRequirements = new Map(declared.map(({ name, requires, pkg }) => [name, {
       requires, needsClaudeWake: !!this.settings.machineSetupCommand && name === "claude" && pkg === OFFICIAL_CONNECTORS.claude,
     }]));
-    for (const { name, requires, eventPlane, prompts = false, askPermissions = false, reasoningEvents = false } of declared) {
+    for (const { name, requires, eventPlane, prompts = false, promptsLimit, askPermissions = false, reasoningEvents = false } of declared) {
       const { binaries, reason: missing, selectedCodex } = this.resolveApplication(name, requires, undefined, this.applicationEnv());
       const reason = missing ?? (this.connectorRequirements.get(name)?.needsClaudeWake ? await this.prepareClaudeWake(binaries) : undefined);
-      const facts = { binaries, eventPlane, prompts, askPermissions, reasoningEvents };
+      const facts = { binaries, eventPlane, prompts, askPermissions, reasoningEvents, ...(!prompts && promptsLimit ? { limits: { prompts: { cause: promptsLimit.cause } } } : {}) };
       if (reason) {
         rows.push({ agent: name, state: "unavailable", ...facts, reason });
         this.bootNotes.push(`! manager boot: connector ${name} unavailable - ${reason}`);
@@ -228,5 +232,5 @@ export class ConnectorInventory {
  *  `prompts` is the connector's declaration on every mesh mode, since a session serves its `agent`
  *  endpoint on each (SPEC 13.21). */
 export function servedConnectorStatuses(rows: readonly ManagerConnectorStatus[]): ManagerConnectorStatus[] {
-  return rows.map((row) => ({ ...row, binaries: { ...row.binaries } }));
+  return rows.map((row) => ({ ...row, binaries: { ...row.binaries }, ...(row.limits ? { limits: structuredClone(row.limits) } : {}) }));
 }
