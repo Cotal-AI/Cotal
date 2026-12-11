@@ -3,14 +3,16 @@
  *  is left as it is.
  *
  *  Run: pnpm smoke:update-recovery-clear */
-import { mkdtempSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { createSuite } from "@cotal-ai/smoke-kit";
 
 const home = mkdtempSync(join(tmpdir(), "recovery-clear-"));
 process.env.COTAL_HOME = home;
-const { clearOwnUpdateRecovery, dropInitialActivation, markInitialActivation, ownsUpdateRecovery, readUpdateRecovery, recordRetainedPending, takeInitialActivation, writeUpdateRecovery } = await import("../src/updates.js");
+const { clearOwnUpdateRecovery, dropInitialActivation, markInitialActivation, ownsUpdateRecovery, readUpdateRecovery, recordRetainedPending, replaceUpdateRecovery, takeInitialActivation, writeUpdateRecovery } = await import("../src/updates.js");
 const { updateActivationBlocked, waitForUpdateClosure } = await import("../src/update-closure.js");
 const { check, finish } = createSuite();
 
@@ -120,6 +122,44 @@ try {
   let refusal: string | undefined;
   try { waitForUpdateClosure(); } catch (error) { refusal = (error as Error).message; }
   check("a command waiting for the installation is never told to restore or rerun an update", refusal === undefined || !/restor|cotal update/i.test(refusal), { refusal: refusal ?? null });
+  // (i) Replacing a standing decision with its B to C successor is one guarded record write: the successor stands
+  // only over the exact standing record, and a process that dies at any point of the replace leaves either the
+  // standing record whole or the successor whole, never no record.
+  const standingOwner = { pid: 999_999_999, start: "gone", nonce: "gone-nonce" };
+  writeUpdateRecovery({ ...base, installed: "2.0.0", phase: "paused", owner: standingOwner, snapshot: "/config/.update-snapshot-a", retainedPending: decision });
+  const standing = readUpdateRecovery()!;
+  const successor = { previous: "2.0.0", target: "3.0.0", installed: "2.0.0", phase: "replacing" as const, reason: "global replacement in progress", owner, snapshot: "/config/.update-snapshot-b" };
+  check("the successor replaces the exact standing record", replaceUpdateRecovery("nonce-1", standing, successor) && readUpdateRecovery()?.target === "3.0.0" && readUpdateRecovery()?.retainedPending === undefined, { record: readUpdateRecovery() ?? null });
+  check("a successor written under no closure is refused", (() => { writeUpdateRecovery({ ...standing }); const now = readUpdateRecovery()!; return !replaceUpdateRecovery(undefined, now, successor) && readUpdateRecovery()?.target === "2.0.0"; })());
+  // (ii) A replacer that meets a record it did not read (another finisher or update changed it) writes nothing.
+  writeUpdateRecovery({ ...standing });
+  const seen = readUpdateRecovery()!;
+  writeUpdateRecovery({ ...seen, reason: "another process rewrote it" });
+  const rewrittenByOther = readUpdateRecovery();
+  check("a record changed since it was read is not replaced", !replaceUpdateRecovery("nonce-1", seen, successor) && JSON.stringify(readUpdateRecovery()) === JSON.stringify(rewrittenByOther), { record: readUpdateRecovery() ?? null });
+  // The crash points: a child does the replace and is killed at each step of the write; the record it leaves is read
+  // back by a fresh process.
+  const updates = pathToFileURL(join(import.meta.dirname, "../src/updates.ts")).href;
+  for (const step of ["before-write", "after-temp", "after-rename"] as const) {
+    writeUpdateRecovery({ ...standing });
+    const before = readUpdateRecovery()!;
+    const child = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+      import fs from "node:fs"; import { syncBuiltinESMExports } from "node:module";
+      const step = ${JSON.stringify(step)};
+      const rename = fs.renameSync, write = fs.writeFileSync;
+      if (step === "before-write") fs.writeFileSync = (...a) => { if (String(a[0]).includes("update-recovery.json")) process.exit(9); return write(...a); };
+      if (step === "after-temp") fs.renameSync = (...a) => { if (String(a[1]).endsWith("update-recovery.json")) process.exit(9); return rename(...a); };
+      if (step === "after-rename") fs.renameSync = (...a) => { const r = rename(...a); if (String(a[1]).endsWith("update-recovery.json")) process.exit(9); return r; };
+      syncBuiltinESMExports();
+      const { readUpdateRecovery, replaceUpdateRecovery } = await import(${JSON.stringify(updates)});
+      replaceUpdateRecovery("nonce-1", readUpdateRecovery(), ${JSON.stringify(successor)});
+      process.exit(0);`], { env: { ...process.env, COTAL_HOME: home }, encoding: "utf8" });
+    let after: unknown;
+    try { after = readUpdateRecovery(); } catch (error) { after = `unreadable: ${(error as Error).message}`; }
+    const whole = after !== undefined && typeof after === "object" && (JSON.stringify(after) === JSON.stringify(before) || (after as { target?: string }).target === "3.0.0");
+    check(`a replace killed ${step} leaves the standing record or the successor whole, never none`, whole, { step, exit: child.status, stderr: child.stderr.slice(-400), after: after ?? null });
+    for (const name of readdirSync(home)) if (name.startsWith("update-recovery.json.") && name.endsWith(".tmp")) rmSync(join(home, name), { force: true });
+  }
   writeUpdateRecovery(base);
   clearOwnUpdateRecovery(readUpdateRecovery()!);
 } finally {
