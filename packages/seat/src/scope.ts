@@ -62,8 +62,10 @@ export function spawnInScope(scope: string, argv: readonly string[], stdio: Stdi
 
 /** What a read of `scope` says about whether this launch's own helper created it. */
 export type ScopeOccurrence =
-  | { owned: string }
-  | { owned?: undefined; state: "not-yet" | "foreign" | "unreadable"; detail?: string };
+  | { state: "owned"; invocation: string }
+  | { state: "not-yet" }
+  | { state: "foreign" }
+  | { state: "unreadable"; detail: string };
 
 /**
  * Whether the unit named `scope` is the one this launch's `systemd-run` helper created, and if so
@@ -103,7 +105,7 @@ export function classifyOccurrence(shown: string | undefined, procs: string | Er
   if (!invocation || procs === undefined) return { state: "not-yet" };
   // The scope can empty and unload between the two reads; that is not a membership answer either.
   if (procs instanceof Error) return { state: "unreadable", detail: `its cgroup.procs could not be read (${(procs as NodeJS.ErrnoException).code ?? "error"})` };
-  return procs.split("\n").includes(String(helperPid)) ? { owned: invocation } : { state: "foreign" };
+  return procs.split("\n").includes(String(helperPid)) ? { state: "owned", invocation } : { state: "foreign" };
 }
 
 /** Stops `scope` only while it is still the occurrence `invocation` names, which this launch proved

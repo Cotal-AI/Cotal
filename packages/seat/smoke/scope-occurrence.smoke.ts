@@ -23,25 +23,25 @@ const missing = "LoadState=not-found\nControlGroup=\nInvocationID=\n";
 const gone = Object.assign(new Error("ENOENT"), { code: "ENOENT" });
 
 const owned = classifyOccurrence(loaded, `17\n${HELPER}\n`, HELPER);
-check("O1 the helper's pid is listed in the scope's cgroup.procs: owned, with that occurrence's invocation id", owned.owned === INVOCATION, owned);
+check("O1 the helper's pid is listed in the scope's cgroup.procs: owned, with that occurrence's invocation id", owned.state === "owned" && owned.invocation === INVOCATION, owned);
 
 const notYet = classifyOccurrence(missing, undefined, HELPER);
-check("O2 the unit is not loaded: not-yet, nothing of this launch exists under that name", notYet.state === "not-yet" && notYet.owned === undefined, notYet);
+check("O2 the unit is not loaded: not-yet, nothing of this launch exists under that name", notYet.state === "not-yet", notYet);
 
 const foreign = classifyOccurrence(loaded, "17\n18\n", HELPER);
-check("O3 the unit is loaded and the helper's pid is not a member: foreign", foreign.state === "foreign" && foreign.owned === undefined, foreign);
+check("O3 the unit is loaded and the helper's pid is not a member: foreign", foreign.state === "foreign", foreign);
 
 const prefix = classifyOccurrence(loaded, `${HELPER}0\n1${HELPER}\n`, HELPER);
 check("O4 a pid that only contains the helper's digits is not a member", prefix.state === "foreign", prefix);
 
 const noManager = classifyOccurrence(undefined, undefined, HELPER);
-check("O5 the user manager did not answer: unreadable, and not owned", noManager.state === "unreadable" && noManager.owned === undefined, noManager);
+check("O5 the user manager did not answer: unreadable, and not owned", noManager.state === "unreadable", noManager);
 
 const noProcs = classifyOccurrence(loaded, gone, HELPER);
-check("O6 cgroup.procs could not be read: unreadable, and not owned", noProcs.state === "unreadable" && noProcs.owned === undefined, noProcs);
+check("O6 cgroup.procs could not be read: unreadable, and not owned", noProcs.state === "unreadable", noProcs);
 
 const noInvocation = classifyOccurrence("LoadState=loaded\nControlGroup=/x.scope\nInvocationID=\n", `${HELPER}\n`, HELPER);
-check("O7 a loaded unit with no invocation id yet is not counted as owned", noInvocation.owned === undefined, noInvocation);
+check("O7 a loaded unit with no invocation id yet is not counted as owned", noInvocation.state === "not-yet", noInvocation);
 
 console.log(`\nSEAT SCOPE OCCURRENCE ${fail === 0 ? "OK" : "FAILED"} (${pass} passed, ${fail} failed)`);
 process.exit(fail === 0 ? 0 : 1);

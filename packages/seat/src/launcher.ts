@@ -155,7 +155,7 @@ export function launchSeat(opts: LaunchSeatOpts): SeatRecord {
   let occurrence: ScopeOccurrence | undefined;
   const deadline = Date.now() + 10_000;
   while (Date.now() < deadline) {
-    if (scope && child.pid !== undefined && !occurrence?.owned && pidLive(child.pid)) occurrence = scopeOccurrence(scope, child.pid);
+    if (scope && child.pid !== undefined && occurrence?.state !== "owned" && pidLive(child.pid)) occurrence = scopeOccurrence(scope, child.pid);
     try {
       const rec = readRecord(recPath);
       if (rec.custodianPid > 0 && rec.childPid > 0) {
@@ -181,7 +181,7 @@ export function launchSeat(opts: LaunchSeatOpts): SeatRecord {
   // it can never exec a second custodian afterwards. A launch without a scope keeps today's behaviour.
   let retained = "";
   if (scope) {
-    if (child.pid !== undefined && !occurrence?.owned) occurrence = scopeOccurrence(scope, child.pid);
+    if (child.pid !== undefined && occurrence?.state !== "owned") occurrence = scopeOccurrence(scope, child.pid);
     child.kill("SIGKILL");
     retained = abandonScope(scope, occurrence);
   }
@@ -191,18 +191,23 @@ export function launchSeat(opts: LaunchSeatOpts): SeatRecord {
 /** Ends the scope of an abandoned launch only when this launch proved it created that occurrence.
  *  Otherwise the unit is left as it is, and the returned text says why for the launch's error. */
 function abandonScope(scope: string, occurrence: ScopeOccurrence | undefined): string {
-  if (occurrence?.owned) {
-    try {
-      stopOwnedScope(scope, occurrence.owned);
-      return "";
-    } catch (e) {
-      return `; ${(e as Error).message}`;
-    }
+  const kept = (why: string): string => `; seat scope ${scope} was not stopped, because ${why}`;
+  if (occurrence === undefined) return kept("this launch never saw its helper in that unit");
+  switch (occurrence.state) {
+    case "owned":
+      try {
+        stopOwnedScope(scope, occurrence.invocation);
+        return "";
+      } catch (e) {
+        return `; ${(e as Error).message}`;
+      }
+    case "foreign":
+      return kept("another unit already holds that name");
+    case "unreadable":
+      return kept(`its ownership could not be read: ${occurrence.detail}`);
+    case "not-yet":
+      return kept("this launch never saw its helper in that unit");
   }
-  const why = occurrence === undefined || occurrence.state === "not-yet" ? "this launch never saw its helper in that unit"
-    : occurrence.state === "foreign" ? "another unit already holds that name"
-    : `its ownership could not be read: ${occurrence.detail}`;
-  return `; seat scope ${scope} was not stopped, because ${why}`;
 }
 
 /** Every refusal a launch can make, then the custodian's spawn. A throw here means no process exists. */
