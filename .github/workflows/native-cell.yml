@@ -101,7 +101,7 @@ jobs:
     if: ${{ !cancelled() && (needs.pack.result == 'success' || needs.pack.result == 'skipped') }}
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ inputs.suite == 'bin/smoke/desktop-command-line-order.smoke.ts' && 60 || 20 }}
+    timeout-minutes: ${{ inputs.suite == 'bin/smoke/desktop-command-line-order.smoke.ts' && 60 || startsWith(inputs.suite, 'bin/smoke/update-next-') && 40 || 20 }}
     strategy:
       fail-fast: false
       matrix:

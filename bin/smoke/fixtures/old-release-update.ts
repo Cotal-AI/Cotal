@@ -146,7 +146,9 @@ export async function startRig(opts: { source: string; shape: Shape; label: stri
   const cleanup: Array<() => Promise<unknown> | unknown> = [];
   const unwind = async () => {
     for (const step of cleanup.reverse()) {
+      const started = Date.now();
       try { await step(); } catch (error) { console.log(`  cleanup: ${(error as Error).message}`); }
+      if (Date.now() - started > 10_000) console.log(`  cleanup step took ${Math.round((Date.now() - started) / 1000)} s`);
     }
     rmSync(root, { recursive: true, force: true });
   };
@@ -357,9 +359,22 @@ export async function runSuite(suite: string, cells: Cell[], provide: (work: str
       catch (error) { check(`${cell.name}: the cell ran to its checks`, false, (error as Error).stack ?? String(error)); }
       console.log(`  ${cell.name}: ${Math.round((Date.now() - started) / 1000)} s`);
     }
-  } finally { await target.close(); }
-  rmSync(work, { recursive: true, force: true });
+  } finally { await bounded("close the candidate registry", () => target.close()); }
+  await bounded("remove the suite's work directory", () => rmSync(work, { recursive: true, force: true }));
   return finish();
+}
+
+/** Teardown never holds the job open: a registry whose clients keep connections alive does not finish
+ *  closing, so each step gets 30 s and its outcome is printed. finish() then exits the process. */
+async function bounded(step: string, run: () => unknown): Promise<void> {
+  const started = Date.now();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const outcome = await Promise.race([
+    Promise.resolve().then(run).then(() => "done", (error: Error) => `failed: ${error.message}`),
+    new Promise<string>(done => { timer = setTimeout(() => done("still running after 30 s; left to the process exit"), 30_000); }),
+  ]);
+  clearTimeout(timer);
+  console.log(`teardown: ${step}: ${outcome} (${Math.round((Date.now() - started) / 1000)} s)`);
 }
 
 /** Point npm at the candidate registry for this rig's account, for the update under test. */
