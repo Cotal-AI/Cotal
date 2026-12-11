@@ -14,7 +14,7 @@
 import { MeshAgent } from "@cotal-ai/connector-core";
 import type { AgentConfig, HookEvent } from "@cotal-ai/connector-core";
 import { mintLifecycleUid } from "@cotal-ai/core";
-import { HOOK_CONTEXT_CHARS, createClaudeHandle } from "../src/hooks.js";
+import { HOOK_CONTEXT_CHARS, createClaudeHandle, createWakePolicy } from "../src/hooks.js";
 
 let pass = 0, fail = 0;
 const check = (name: string, cond: boolean, extra?: unknown) => {
@@ -24,7 +24,7 @@ const check = (name: string, cond: boolean, extra?: unknown) => {
 const tick = () => new Promise((r) => setTimeout(r, 25));
 
 /** One seat holding one once task, over a scripted endpoint that records its reports. */
-const seat = async (prompt = "write the summary", queuedDm?: string) => {
+const seat = async (prompt = "write the summary", queuedDm?: string, beforePull?: (agent: MeshAgent) => void) => {
   const uid = mintLifecycleUid();
   const cfg: AgentConfig = {
     space: "smoke", name: "seat", servers: "nats://127.0.0.1:1", kind: "agent", tls: false,
@@ -65,6 +65,7 @@ const seat = async (prompt = "write the summary", queuedDm?: string) => {
     },
   };
   (agent as unknown as { _connected: boolean })._connected = true;
+  beforePull?.(agent);
   await (agent as unknown as { pollTurns(): Promise<void> }).pollTurns();
   // The handoff state, read from the process registry every copy of connector-core shares.
   const state = () => (globalThis as unknown as Record<symbol, { handoffs: Map<string, { state: string }> } | undefined>)[Symbol.for("cotal.once-handoff")]
@@ -235,7 +236,25 @@ console.log("\n5. a main-agent tool can carry the once task without a prompt hoo
   check("Stop yields done once for the confirmed task", s.yields.length === 1 && yielded?.goalId === "o1" && yielded.status === "done", s.yields);
 }
 
-const EXPECTED_CELLS = 27;
+console.log("\n6. the wake: a task pulled into a live channel is announced as a task, and a wake with nothing waiting sends nothing");
+{
+  const notices: string[] = [];
+  const s = await seat(undefined, undefined, (agent) => {
+    createWakePolicy(agent, async ({ content }) => { notices.push(content); }).setChannelActive(true);
+  });
+  await tick();
+  check("the pulled task wakes the session with one notice that names one task", notices.length === 1 && notices[0]!.includes("1 Cotal task waiting"), notices);
+  const claude = createClaudeHandle();
+  const ev = frame("UserPromptSubmit");
+  const text = contextOf(await claude.handle(s.agent, ev));
+  claude.onReply(ev, true, true);
+  await tick();
+  s.agent.requestWake();
+  await tick();
+  check("...and once the frame carried it, a wake with nothing waiting sends no notice", TASK.test(text) && s.state() === "confirmed" && notices.length === 1, notices);
+}
+
+const EXPECTED_CELLS = 29;
 const ran = pass + fail;
 console.log(`\nonce-frames.smoke: ${pass} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {
