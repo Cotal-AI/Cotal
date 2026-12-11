@@ -35,14 +35,14 @@ export async function attachHostedManagerUnit(deps: Adoption, space: string, exi
   if (live.get(space)?.child) { unit.release(); return true; }
   const l: Live = existing ?? { view: { space, state: "starting", restarts: 0 }, stopping: false, failures: 0 };
   l.child = unit;
-  l.view = { ...l.view, state: "starting", pid: unit.pid, managerVersion: unit.version, retained: unit.version !== version };
+  l.view = { ...withoutObservation(l.view), state: "starting", pid: unit.pid, managerVersion: unit.version, retained: unit.version !== version };
   live.set(space, l);
   l.exited = new Promise(resolve => unit.once("exit", (code: number | null, signal: NodeJS.Signals | null, stderr: string) => {
     resolve();
     if (l.child !== unit) return;
     const reason = managerExitReason(code, signal);
     const lastExit = l.stopping && code === 0 ? undefined : code !== 0 && stderr ? `${reason}: ${stderr}` : reason;
-    l.view = { ...l.view, pid: undefined, connection: undefined, reason, lastExit };
+    l.view = { ...withoutObservation(l.view), pid: undefined, connection: undefined, reason, lastExit };
     exited(l);
   }));
   l.view = { ...l.view, instanceId };
@@ -83,8 +83,8 @@ async function provenLocally(unit: ManagerUnit): Promise<boolean> {
   catch { return false; }
 }
 
-/** A view with no recorded observation: what holds when its Manager process changes. Not defined yet. */
-export function withoutObservation(view: HostedManager): HostedManager {
+/** A view with no recorded observation: what holds when its Manager process changes. */
+export function withoutObservation({ unitBirth: _b, localProof: _l, probeClass: _p, ...view }: HostedManager): HostedManager {
   return view;
 }
 

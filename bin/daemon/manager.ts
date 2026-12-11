@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import { launchManagerUnit, ManagerUnit, ManagerUnitIdentityTimeout, type ManagerChild, type ManagerControl } from "./manager-unit.js";
 import { ManagerStartProgress, managerStartupSilenceMs } from "./manager-start-progress.js";
 import { retainedManagerRuntime } from "./manager-runtime-node.js";
-import { attachHostedManagerUnit, attachHostedManagerUnits, connectors, observationFields, observeAdoptedManager, type ProbeReply } from "./manager-adoption.js";
+import { attachHostedManagerUnit, attachHostedManagerUnits, connectors, observationFields, observeAdoptedManager, withoutObservation, type ProbeReply } from "./manager-adoption.js";
 import { hostedAgentInventory, preparedEvidence, prepareHostedHandoff, prepareHostedManagerCleanup, prepareHostedManagerRoot, recoverHostedManagerCleanup, repairHostedManagerCleanup, refreshHostedConnectors, retainedManagerSpaces, retryHostedManagerAdoption } from "./manager-hosted-ops.js";
 import { daemonManagerIntentFile, managerLogin, writeManagerWithdrawal, withdrawalFile } from "./manager-withdrawal.js";
 import { readSavedSpaces } from "./account-reconcile.js";
@@ -960,7 +960,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     l.child = child;
     const startup = l.startup = new ManagerStartProgress();
     const startupLine = (line: string) => { const clean = managerStartupLine(line); if (clean && startup.line(clean)) notify(); };
-    l.view = { ...l.view, pid: child.pid, retained: undefined, managerVersion: child instanceof ManagerUnit ? child.version : undefined };
+    l.view = { ...withoutObservation(l.view), pid: child.pid, retained: undefined, managerVersion: child instanceof ManagerUnit ? child.version : undefined };
     let instanceId: string | undefined;
     let ready = false;
     const report = (message: unknown) => {
@@ -1006,7 +1006,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         const exitReason = managerExitReason(code, signal);
         l.unboundSamples = 0;
         const lastExit = l.stopping && code === 0 ? undefined : tail ? `${exitReason}: ${tail}` : exitReason;
-        l.view = { ...l.view, pid: undefined, connection: undefined, lastExit };
+        l.view = { ...withoutObservation(l.view), pid: undefined, connection: undefined, lastExit };
         if (!nativeReason) nativeReason = exitReason;
         if (!l.stopping && !closed && (l.view.state === "answering" || (l.view.state === "starting" && !l.starting))) {
           l.view = { ...l.view, reason: exitReason };
