@@ -1,5 +1,19 @@
 # @cotal-ai/runtime
 
+## 0.203.0
+
+### Minor Changes
+
+- 0c14c06: A `run-status` step row names the agents the step produced or addressed, as `agents`. A settled `spawn` or `participant` names the agent it made, a `turn`, `ask` or `monitor` the agent it addressed, and a `notify` every agent it told. An `ask` and a `notify` now record that agent with the step. This changes the Manager browser contract to revision 65 without changing who can read a run.
+
+### Patch Changes
+
+- Updated dependencies [a4a0469]
+- Updated dependencies [0c14c06]
+  - @cotal-ai/workspace@0.203.0
+  - @cotal-ai/core@0.203.0
+  - @cotal-ai/lang@0.203.0
+
 ## 0.202.8
 
 ### Patch Changes

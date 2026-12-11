@@ -1,5 +1,16 @@
 # @cotal-ai/auth
 
+## 0.203.0
+
+### Patch Changes
+
+- fb83f4f: `cotal update` no longer fails with a false "did not answer the continuity exchange" message when the check of hosted Managers, or a stop-agents prompt, takes more than two minutes. Each credential exchange now gets its own two-minute retry budget, so time spent reading other Managers or answering a prompt no longer counts against it. When the sign-in service does not hand out its login proof in time, the update now names the sign-in service instead of blaming the exchange host, which never received a request. The update also prints how many hosted Managers it is checking and each agent it stops.
+- Updated dependencies [a4a0469]
+- Updated dependencies [0c14c06]
+  - @cotal-ai/workspace@0.203.0
+  - @cotal-ai/core@0.203.0
+  - @cotal-ai/lang@0.203.0
+
 ## 0.202.8
 
 ### Patch Changes

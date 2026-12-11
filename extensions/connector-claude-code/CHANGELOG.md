@@ -1,5 +1,9 @@
 # @cotal-ai/connector-claude-code
 
+## 0.203.0
+
+No changes in this release.
+
 ## 0.202.8
 
 No changes in this release.

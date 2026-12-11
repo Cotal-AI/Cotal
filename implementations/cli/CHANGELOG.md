@@ -1,5 +1,19 @@
 # @cotal-ai/cli
 
+## 0.203.0
+
+### Patch Changes
+
+- bbe2a71: A chat, a send, a join or an invoke no longer waits while another Cotal command is changing the installation. `cotal chat`, `send`, `join` and `invoke` skip the automatic connector reconcile before they start, because none of them installs, launches or loads a connector. Commands that do, such as `spawn`, `setup` and `up`, still reconcile first, and `cotal update` still reconciles every connector and extension or fails.
+- Updated dependencies [a4a0469]
+- Updated dependencies [0c14c06]
+- Updated dependencies [818f7d0]
+- Updated dependencies [818f7d0]
+  - @cotal-ai/workspace@0.203.0
+  - @cotal-ai/core@0.203.0
+  - @cotal-ai/seat@0.203.0
+  - @cotal-ai/owner-session@0.203.0
+
 ## 0.202.8
 
 ### Patch Changes

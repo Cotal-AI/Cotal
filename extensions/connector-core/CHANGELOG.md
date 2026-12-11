@@ -1,5 +1,13 @@
 # @cotal-ai/connector-core
 
+## 0.203.0
+
+### Patch Changes
+
+- 678ebe4: A reconnect no longer makes an agent see the same message twice. A message the agent took in while its connection was being rebuilt is now acknowledged once the new connection is ready, instead of failing and being delivered again a minute later. An acknowledgement that still cannot be made, because the inbox was replaced or the wait ran out, is reported as before.
+- c72772b: A running agent now reports the version of the connector it runs. `cotal_connection_status` returns it as `connectorVersion`, and the authenticated control socket answers a new `version` op. Both read the release stamped into the build through one function, `connectorVersion()`, so a controller can read which release a running agent loaded. The presence card does not carry the version.
+- 86ac04d: A repeated copy of a message that arrives while an agent is reconnecting is now acknowledged once the connection is back, instead of failing at that moment.
+
 ## 0.202.8
 
 No changes in this release.
