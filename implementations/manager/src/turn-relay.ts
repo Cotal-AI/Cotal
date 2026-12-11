@@ -1014,9 +1014,22 @@ export class TurnRelay {
     }
     this.maybeStopTurnSweep();
   }
+  /** The latest {@link commitOnceCancel} call per task, by {@link goalKey}. */
+  private readonly onceCancels = new Map<string, Promise<void>>();
   /** Cancel a once task with `reason`, naming who is behind a deliberate stop of its seat, unless it
-   *  already has a terminal. */
-  async commitOnceCancel(ref: GoalRef, reason: string, stoppedBy?: OnceStopper): Promise<void> {
+   *  already has a terminal. Calls for one task run one after another: a failed spawn and its seat's
+   *  exit both cancel the task, and two overlapping calls would both read a status short of
+   *  `cancelling` and both try to move it there. */
+  commitOnceCancel(ref: GoalRef, reason: string, stoppedBy?: OnceStopper): Promise<void> {
+    const key = goalKey(ref);
+    const prior = this.onceCancels.get(key);
+    const call = (prior ?? Promise.resolve()).catch(() => {}).then(() => this.cancelOnce(ref, reason, stoppedBy));
+    this.onceCancels.set(key, call);
+    const forget = () => { if (this.onceCancels.get(key) === call) this.onceCancels.delete(key); };
+    call.then(forget, forget);
+    return call;
+  }
+  private async cancelOnce(ref: GoalRef, reason: string, stoppedBy?: OnceStopper): Promise<void> {
     const gw = this.goalWriter!;
     if ((await readGoalResult(gw.ctx, ref)) !== undefined) return;
     const epoch = this.serviceServe?.grant.epoch ?? 0;

@@ -3,7 +3,8 @@
  * reads it and continues those retries. The note is this process's own bookkeeping, not a run record.
  * It lives under the space's own directory, so another space on the same root never reads it.
  */
-import { createPrivateRecord, mkSecretDir } from "@cotal-ai/core";
+import { createPrivateRecord, inspectLock, mkSecretDir, processStartToken, WaitBudget } from "@cotal-ai/core";
+import { randomBytes } from "node:crypto";
 import { closeSync, constants, existsSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -100,17 +101,23 @@ export async function updateInterruptedRunRecovery(dir: string, change: (read: I
   }
 }
 
-/** An exclusive create, so a second process waits. The file names its holder, and a release deletes
- *  it only while that name is still there. A file left by a dead holder is replaced after a few
- *  seconds, which is long enough for the rewrite itself. */
+/** How long a lock file this process cannot attribute to a live holder is left alone: long enough for
+ *  its writer to finish writing its record. */
+const UNATTRIBUTED_GRACE_MS = 5_000;
+const LOCK_POLL_MS = 20;
+
+/** An exclusive create, so a second process waits. The file records its holder's pid and process start
+ *  token, and a release deletes it only while that record is still there. A waiter removes the file only
+ *  when that process has exited, never because of the file's age: a clock that jumped while the
+ *  computer slept makes a live holder's file look old. The wait counts only the time it spent waiting. */
 async function lockInterruptedRunRecovery(dir: string): Promise<() => void> {
   const path = join(dir, "interrupted-run-recovery.lock");
-  const token = `${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}`;
-  const deadline = Date.now() + 5_000;
+  const record = JSON.stringify({ pid: process.pid, start: processStartToken(process.pid), nonce: randomBytes(12).toString("hex") });
+  const budget = new WaitBudget(5_000, LOCK_POLL_MS);
   for (;;) {
     try {
       const fd = openSync(path, constants.O_CREAT | constants.O_EXCL | constants.O_RDWR, 0o600);
-      try { writeFileSync(fd, token); }
+      try { writeFileSync(fd, record); }
       catch (error) {
         closeSync(fd);
         try { unlinkSync(path); } catch { /* the create is this attempt's to undo */ }
@@ -118,17 +125,39 @@ async function lockInterruptedRunRecovery(dir: string): Promise<() => void> {
       }
       closeSync(fd);
       return () => {
-        try { if (readFileSync(path, "utf8") === token) unlinkSync(path); }
+        try { if (readFileSync(path, "utf8") === record) unlinkSync(path); }
         catch { /* already released */ }
       };
     } catch (error) {
       if ((error as { code?: string }).code !== "EEXIST") throw error;
-      try { if (Date.now() - statSync(path).mtimeMs > 5_000) unlinkSync(path); }
+      try { if (holderGone(path)) unlinkSync(path); }
       catch { /* the holder released it between the check and the removal */ }
-      if (Date.now() >= deadline) throw error;
-      await delay(20);
+      if (budget.remaining() <= 0) throw error;
+      const started = Date.now();
+      await delay(LOCK_POLL_MS);
+      budget.charge(LOCK_POLL_MS, started, Date.now());
     }
   }
+}
+
+/** Whether the lock file at `path` belongs to a holder that has exited. A record this module wrote
+ *  names its holder's pid and start token; an older Manager's file names only its pid, at the front of
+ *  `pid.time.random`. A file that names a running pid is never removed. One that names no pid, or a
+ *  pid without a start token, is removed only once its writer has had the grace to finish it. */
+function holderGone(path: string): boolean {
+  const content = readFileSync(path, "utf8");
+  let parsed: unknown;
+  try { parsed = JSON.parse(content); } catch { parsed = undefined; }
+  if (parsed !== null && typeof parsed === "object" && typeof (parsed as { nonce?: unknown }).nonce === "string")
+    return inspectLock(path).state === "stale";
+  const pid = /^(\d+)\./.exec(content)?.[1];
+  if (pid !== undefined && processRuns(Number(pid))) return false;
+  return Date.now() - statSync(path).mtimeMs > UNATTRIBUTED_GRACE_MS;
+}
+
+function processRuns(pid: number): boolean {
+  try { process.kill(pid, 0); return true; }
+  catch (error) { return (error as NodeJS.ErrnoException).code === "EPERM"; }
 }
 
 /** The HTTP status a refusal carries. A rate-limit error can name it without a response body. */

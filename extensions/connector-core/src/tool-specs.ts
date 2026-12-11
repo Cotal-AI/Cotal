@@ -14,6 +14,7 @@ import type { MeshAgent, InboxItem } from "./agent.js";
 // the auto-injected block, and are used here rather than restated. See that file for the rule.
 import { attributionSafe, fmtFrom } from "./framing.js";
 import { isAuthed, type AgentConfig } from "./config.js";
+import { logicPortOf } from "./agent-port-held.js";
 import { buildOrientation, presenceLiveness, renderOrientation, type OrientationTool } from "./orientation.js";
 import { runDocs } from "./docs.js";
 import { connectorVersion } from "./connector-version.js";
@@ -683,7 +684,7 @@ export function cotalToolSpecs(
           }
           if (payloadRefused(e)) {
             let limit: number | undefined;
-            try { limit = agent.ep.maxPayload; } catch { /* the connection can close after the refusal */ }
+            try { limit = logicPortOf(agent).read.maxPayload(); } catch { /* the connection can close after the refusal */ }
             const ceiling = limit === undefined ? "message limit" : `${limit}-byte message limit`;
             return err(`Couldn't DM: the message with its envelope exceeds this broker's ${ceiling}. Nothing was sent. Shorten the message or split it across several DMs.`);
           }
@@ -994,7 +995,7 @@ export function cotalToolSpecs(
         const label = view === "manager" ? "the manager-call credential" : "this session";
         try {
           const input = { ...(after !== undefined ? { after } : {}), ...(limit !== undefined ? { limit } : {}) };
-          const r = view === "manager" ? await agent.listManagerEndpoints(input, instance) : await agent.ep.listEndpoints(input);
+          const r = view === "manager" ? await agent.listManagerEndpoints(input, instance) : await logicPortOf(agent).call.listEndpoints(input);
           if ("none" in r) return err(`There is no manager view: ${r.none}.`);
           if (r.unbound)
             return err(`The credential of ${label} has no listing binding, so the registry cannot list what it may call. A credential issued before the listing existed, or one with no expiry, has none; a new credential does.`);
@@ -1025,7 +1026,7 @@ export function cotalToolSpecs(
       async run(agent, config, { endpoint, instance, refresh }: { endpoint: string; instance?: string; refresh?: boolean }) {
         try {
           const instanceId = instance ?? (endpoint === "manager" && !isAuthed(config) ? config.managerInstanceId : undefined);
-          const svc = await agent.ep.describeService(endpoint, { refresh, ...(instanceId !== undefined ? { instanceId } : {}) });
+          const svc = await logicPortOf(agent).call.describeService(endpoint, { refresh, ...(instanceId !== undefined ? { instanceId } : {}) });
           const commands = [...svc.commands.values()]
             .sort((a, b) => a.command.localeCompare(b.command))
             .map((c) => ({

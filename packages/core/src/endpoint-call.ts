@@ -451,7 +451,10 @@ export async function epCall(
   const args = validatedArgs(op);
   const req = buildValidatedRequest(space, route, op, { replyExpected: true, deadlineMs }, args);
   const expect = route.mode === "inst" ? { instanceId: route.instanceId, epoch: route.epoch } : undefined;
-  const started = Date.now();
+  // Timed on the clock the exchange's own deadline timer runs on, so the time left below agrees with
+  // that timer: a reply the timer let through was answered within the budget. The wall clock does not
+  // agree after the computer slept, jumping by the whole sleep while the timer did not fire.
+  const started = performance.now();
   // A no-responders reply-to that lands on THIS caller's OWN rail (within its §13.9 read grant, no
   // inbox prefix needed): responders answer on the DERIVED rail, so this sentinel only ever carries
   // the broker's no-responders 503, which our rail subscription observes and disposes with everything
@@ -510,7 +513,7 @@ export async function epCall(
     // deliberate disposition: a VALID reply that lands with no budget left to verify currency is
     // `deadline-exceeded`, not the reply — the operation could not complete-and-verify within its
     // budget. Recorded for the panel's §13.5 reconciliation (dedicated one-rail currency budget?).
-    const remaining = deadlineMs - (Date.now() - started);
+    const remaining = deadlineMs - (performance.now() - started);
     if (remaining <= 0) throw new EpEnvelopeError("deadline-exceeded", `no budget left to verify the \`one\` responder's currency within ${deadlineMs}ms (SPEC 13.5)`);
     // The hook is an untrusted caller-supplied boundary (same class as scatter's reconcile): its
     // own throw is normalized into the documented catalog, and its VALUE is runtime-fenced — a

@@ -335,6 +335,16 @@ function connect(open: () => Promise<Mesh>, terminal = true, canSignIn = async (
 const errorOf = async (p: Promise<unknown>): Promise<{ code?: number; message?: string; data?: unknown } | undefined> => {
   try { await p; return undefined; } catch (e) { return e as { code?: number; message?: string; data?: unknown }; }
 };
+const finish = (): never => {
+  rmSync(dir, { recursive: true, force: true });
+  console.log(`\n${pass} passed, ${fail} failed`);
+  process.exit(fail ? 1 : 0);
+};
+
+if (process.argv.includes("--thread-titles")) {
+  await threadTitles();
+  finish();
+}
 
 // initialize and sign-in
 {
@@ -1877,13 +1887,15 @@ check("a thread's agent name is a valid user-mode actor token", (() => { try { r
 }
 
 // The client's thread server: a stand-in for T3 Code's `t3-code`, listed in session/new.
-{
+async function threadTitles() {
   const space = new FakeMesh();
   const c = connect(async () => space);
   await c.init;
   const at = (name: string) => join(dir, name);
   const state = at("thread.json");
-  const setThread = (t: { title: string; failRead?: string }, file = state, threadId = "t3-thread-1") => writeFileSync(file, JSON.stringify({ threadId, ...t }));
+  type ThreadState = { threadId: string; title: string; active?: boolean; failRead?: string; failWrite?: string };
+  const setThread = (t: Omit<ThreadState, "threadId">, file = state, threadId = "t3-thread-1") => writeFileSync(file, JSON.stringify({ threadId, ...t }));
+  const thread = (file = state): ThreadState => JSON.parse(readFileSync(file, "utf8")) as ThreadState;
   setThread({ title: "New thread" });
   const fixture = fileURLToPath(new URL("./fake-thread-server.mjs", import.meta.url));
   const server = (name: string, env: Record<string, string>, tools?: string): McpServerStdio =>
@@ -1892,7 +1904,7 @@ check("a thread's agent name is a valid user-mode actor token", (() => { try { r
   const newThread = (mcpServers: McpServerStdio[]) => c.agent.request(methods.agent.session.new, { cwd: dir, mcpServers }) as Promise<NewSessionResponse>;
   const servers = (calls: string, file = state) =>
     [server("other", { THREAD_STATE: file, THREAD_CALLS: at("other-calls.jsonl") }, "t3_thread_read"), server("t3-code", { THREAD_STATE: file, THREAD_CALLS: calls })];
-  type Event = { start?: string[]; list?: true; tool?: string; args?: { title?: string } };
+  type Event = { start?: string[]; list?: true; tool?: string; args?: { title?: string }; active?: boolean };
   const events = (file: string): Event[] => {
     try {
       return readFileSync(file, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Event);
@@ -1901,8 +1913,9 @@ check("a thread's agent name is a valid user-mode actor token", (() => { try { r
     }
   };
   const kinds = (file: string) => events(file).map((e) => (e.start ? "start" : e.list ? "list" : e.tool));
-  const title = (file = state) => (JSON.parse(readFileSync(file, "utf8")) as { title: string }).title;
-  const writes = (file: string) => events(file).filter((e) => e.tool === "t3_thread_update").map((e) => e.args?.title);
+  const renames = (file: string) => events(file).filter((e) => e.tool === "t3_thread_update");
+  const title = (file = state) => thread(file).title;
+  const writes = (file: string) => renames(file).map((e) => e.args?.title);
   const until = async (done: () => boolean, ms = 10_000) => {
     for (const end = Date.now() + ms; !done() && Date.now() < end; ) await tick(50);
     return done();
@@ -1910,15 +1923,27 @@ check("a thread's agent name is a valid user-mode actor token", (() => { try { r
   const calls = at("thread-calls.jsonl");
   const s = await newThread(servers(calls));
   const said = (): string => c.updates.filter((u) => u.sessionId === s.sessionId && u.update.sessionUpdate === "agent_message_chunk").map((u) => (u.update as { content: { text: string } }).content.text).join("\n");
-  space.script = { before: [[{ type: "RUN_STARTED", runId: "r1" }]], after: [[{ type: "RUN_FINISHED", runId: "r1" }]] };
-  await within(c.agent.request(methods.agent.session.prompt, { sessionId: s.sessionId, prompt: [{ type: "text", text: "go" }] }));
-  await until(() => title() === "acp-s1");
+  const prompt = async (text: string, sessionId = s.sessionId, file = state, bridge = c) => {
+    writeFileSync(file, JSON.stringify({ ...thread(file), active: true }));
+    try {
+      return await within(bridge.agent.request(methods.agent.session.prompt, { sessionId, prompt: [{ type: "text", text }] }));
+    } finally {
+      writeFileSync(file, JSON.stringify({ ...thread(file), active: false }));
+    }
+  };
+  const startSeat = async (sessionId: string, file: string) => {
+    space.script = { before: [[{ type: "RUN_STARTED", runId: "r1" }]], after: [] };
+    const go = prompt("go", sessionId, file);
+    await until(() => title(file) === sessionId, 2500);
+    space.emit({ name: sessionId, owner: "local", actor: `actor-${sessionId}`, lifecycleUid: `life-${sessionId}` }, [{ type: "RUN_FINISHED", runId: "r1" }]);
+    return go;
+  };
+  await startSeat(s.sessionId, state);
   check("once the agent starts, the client's thread server titles the thread with its name", title() === "acp-s1" && JSON.stringify(writes(calls)) === '["acp-s1"]', { title: title(), writes: writes(calls) });
   check("the bridge starts the thread server with only the variables the client gave it", JSON.stringify(events(calls)[0]?.start) === '["THREAD_CALLS","THREAD_STATE"]', events(calls)[0]);
   check("a listed server without the thread tools is started and listed once, and never called", JSON.stringify(kinds(at("other-calls.jsonl"))) === '["start","list"]', kinds(at("other-calls.jsonl")));
   let labelledAtInput = -1;
   space.onInput = (seat) => { labelledAtInput = space.relabelled.length; space.present.set(seat.actor, "working"); setTimeout(() => space.present.set(seat.actor, "idle"), 20); };
-  const prompt = (text: string, sessionId = s.sessionId) => within(c.agent.request(methods.agent.session.prompt, { sessionId, prompt: [{ type: "text", text }] }));
   setThread({ title: "Login work" });
   space.present.set("actor-acp-s1", "asleep");
   const callsBeforeSleep = events(calls).length;
@@ -1931,12 +1956,19 @@ check("a thread's agent name is a valid user-mode actor token", (() => { try { r
     JSON.stringify(space.relabelled) === '[{"seat":"acp-s1","label":"Login work"}]' && space.renamed.length === 0 && labelledAtInput === 1 && space.typed.at(-1)?.text === "next",
     { relabelled: space.relabelled, renamed: space.renamed, labelledAtInput, typed: space.typed.at(-1) });
   check("and is not written back to the client", !writes(calls).includes("Login work"), writes(calls));
-  space.show("actor-acp-s1", "Fixing login");
-  await until(() => title() === "Fixing login");
-  await prompt("again");
-  check("a name the agent shows is written to the client, and is not read back as a rename",
-    title() === "Fixing login" && JSON.stringify(writes(calls)) === '["acp-s1","Fixing login"]' && space.relabelled.length === 1 && space.typed.at(-1)?.text === "again",
-    { title: title(), writes: writes(calls), relabelled: space.relabelled });
+  const notActive = '{"_tag":"OrchestratorMcpFailure","code":"parent_not_active","message":"The calling provider no longer owns an active thread run."}';
+  const refusedWrite = `Could not set this thread's title in the client: t3_thread_update failed: ${notActive}`;
+  const notes = () => said().split("\n").filter((line) => line.startsWith("Could not set this thread's title in the client:"));
+  const actor = "actor-acp-s1";
+  space.show(actor, "Login draft");
+  space.show(actor, "Fixing login");
+  await until(() => notes().length > 0, 250);
+  const between = { title: title(), writes: writes(calls) };
+  const again = await prompt("again");
+  check("an idle rename makes no client write or note and the next prompt applies the newest title once",
+    between.title === "Login work" && JSON.stringify(between.writes) === '["acp-s1"]' && notes().length === 0 && title() === "Fixing login" &&
+      JSON.stringify(writes(calls)) === '["acp-s1","Fixing login"]' && renames(calls).every((e) => e.active) && space.relabelled.length === 1 && again?.stopReason === "end_turn",
+    { between, title: title(), writes: renames(calls), notes: notes(), relabelled: space.relabelled, again });
   setThread({ title: "Fixing login", failRead: "the thread store is down" });
   c.updates.length = 0;
   await prompt("still");
@@ -1958,11 +1990,35 @@ check("a thread's agent name is a valid user-mode actor token", (() => { try { r
   setThread({ title: "New thread" }, state2, "t3-thread-2");
   const calls2 = at("thread-calls-2.jsonl");
   const s2 = await newThread(servers(calls2, state2));
-  await prompt("go", s2.sessionId);
-  await until(() => title(state2) === "acp-s2");
+  await startSeat(s2.sessionId, state2);
   check("a second session starts the thread server with its own variables, and the bridge lists no server again",
     title(state2) === "acp-s2" && title() === "Fixing login" && kinds(calls2)[0] === "start" && !kinds(calls2).includes("list") && JSON.stringify(kinds(at("other-calls.jsonl"))) === '["start","list"]',
     { title: title(state2), calls: kinds(calls2), other: kinds(at("other-calls.jsonl")) });
+
+  const renameDuring = async (name: string, failWrite?: string) => {
+    setThread({ title: title(), failWrite });
+    c.updates.length = 0;
+    const before = renames(calls).length;
+    space.onInput = (seat) => { space.present.set(seat.actor, "working"); space.show(seat.actor, name); };
+    const turn = prompt(`go ${name}`);
+    let replied = false;
+    void turn.then(() => { replied = true; });
+    await until(() => failWrite ? notes().length > 0 : title() === name, 2500);
+    const result = { title: title(), writes: renames(calls).slice(before), notes: notes(), replied };
+    space.present.set(actor, "idle");
+    await turn;
+    return result;
+  };
+  const live = await renameDuring("Live title");
+  check("a mesh rename during a prompt is written once before the prompt replies",
+    live.title === "Live title" && live.writes.length === 1 && live.writes[0]?.active === true && live.writes[0].args?.title === "Live title" && live.notes.length === 0 && !live.replied, live);
+  const logsBefore = c.logs.length;
+  const refused = await renameDuring("Refused title", notActive);
+  check("a client refusal during an active prompt is reported once with its original error",
+    refused.title === "Live title" && refused.writes.length === 1 && refused.writes[0]?.active === true && refused.writes[0].args?.title === "Refused title" &&
+      JSON.stringify(refused.notes) === JSON.stringify([refusedWrite]) && !refused.replied && c.logs.slice(logsBefore).filter((line) => line.endsWith(refusedWrite)).length === 1, refused);
+  setThread({ title: "Live title" });
+  space.onInput = (seat) => { space.present.set(seat.actor, "working"); setTimeout(() => space.present.set(seat.actor, "idle"), 20); };
   c.conn.close();
   await tick(50);
 
@@ -1978,9 +2034,11 @@ check("a thread's agent name is a valid user-mode actor token", (() => { try { r
   const labels = space.relabelled.length;
   space.show("actor-acp-s1", "Login v2");
   const first = await loadIn(c.links.rows, at("load-1.jsonl"));
-  await until(() => title() === "Login v2");
-  check("a load in a new bridge titles the client's thread with the name the agent shows now, when the thread kept the title its link stored",
-    title() === "Login v2" && space.relabelled.length === labels, { title: title(), relabelled: space.relabelled });
+  await until(() => kinds(at("load-1.jsonl")).includes("t3_thread_read"));
+  const loadedTitle = title();
+  await prompt("after load", s.sessionId, state, first);
+  check("after a load in a new bridge, the next prompt writes the mesh name when the client kept the stored title",
+    loadedTitle === "Live title" && title() === "Login v2" && JSON.stringify(writes(at("load-1.jsonl"))) === '["Login v2"]' && space.relabelled.length === labels, { title: title(), relabelled: space.relabelled });
   first.conn.close();
   await tick(50);
   setThread({ title: "Signup flow" });
@@ -1994,11 +2052,12 @@ check("a thread's agent name is a valid user-mode actor token", (() => { try { r
   await tick(50);
   setThread({ title: "Picked elsewhere" });
   const third = await loadIn(c.links.rows.filter((r) => r.title === undefined), at("load-3.jsonl"));
-  await until(() => title() !== "Picked elsewhere");
-  check("with no title stored with the link, a load titles the client's thread with the name the agent shows",
+  await prompt("after load", s.sessionId, state, third);
+  check("with no title stored with the link, the next prompt after load writes the mesh name",
     title() === "Signup flow" && space.relabelled.length === labels + 1, { title: title(), relabelled: space.relabelled });
   third.conn.close();
 }
+await threadTitles();
 
 // A space whose persona catalog and channel list are longer than a client select shows.
 {
@@ -2158,6 +2217,4 @@ await Promise.all([
   })(),
 ]);
 
-rmSync(dir, { recursive: true, force: true });
-console.log(`\n${pass} passed, ${fail} failed`);
-process.exit(fail ? 1 : 0);
+finish();

@@ -55,7 +55,7 @@ const T = 1_795_500_000_000;
 function rig(session: string, reasoning = false, root = mkdtempSync(join(tmpdir(), "pi-events-stream-")), broker = new Broker()) {
   roots.push(root);
   process.env.COTAL_WORKSPACE_ROOT = root;
-  const mesh = { ep: broker, waitUntilConnected: async () => {} } as unknown as MeshAgent;
+  const mesh = { eventPlane: { principal: () => broker.principal, events: () => broker }, waitUntilConnected: async () => {} } as unknown as MeshAgent;
   const errors: string[] = [];
   const events = new PiEvents(mesh, "plane", (error) => errors.push(error.message), false, reasoning);
   const path = join(root, `${session}.jsonl`);

@@ -173,7 +173,7 @@ The bridge starts a server with the command, arguments and environment the clien
 
 - When a thread starts or loads its agent, and at the start of each prompt, the bridge reads the thread's title there.
 - A title that changed since the bridge last set or read it, and differs from the name the agent shows, becomes the agent's label before the prompt reaches it. The agent's name, which mentions and direct messages use, stays.
-- Otherwise the bridge sets the name the agent shows as the title there, and again each time it sends the thread's title.
+- Otherwise the bridge sets the name the agent shows as the title there while a prompt is running. Between prompts it keeps the latest name and writes it during the next prompt.
 - The bridge stores the last title it set or read with the thread's link. A load in a new bridge compares the title with it, so a title you gave the thread while no bridge ran becomes the label, and a name the agent took elsewhere becomes the title. A link with no title stored gives the agent's name.
 - A title the bridge set itself is never taken as a rename.
 - A label follows the rule for a label an agent takes from its first message: one line of at most 40 characters, no `/` or `\`, and single spaces between words. The agent refuses any other title.

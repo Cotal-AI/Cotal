@@ -1,5 +1,17 @@
 # @cotal-ai/auth
 
+## 0.203.1
+
+### Patch Changes
+
+- 40d5315: A command waiting for another process to finish refreshing the space catalog now says so. It prints `waiting for another cotal command (pid <id>) to finish refreshing the space catalog` once on stderr, then waits up to 30 seconds as before.
+- Updated dependencies [0a5a392]
+- Updated dependencies [397cb36]
+- Updated dependencies [c7bf595]
+  - @cotal-ai/core@0.203.1
+  - @cotal-ai/workspace@0.203.1
+  - @cotal-ai/lang@0.203.1
+
 ## 0.203.0
 
 ### Patch Changes

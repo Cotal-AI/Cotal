@@ -642,7 +642,7 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             app.handle().set_activation_policy(tauri::ActivationPolicy::Accessory)?;
             app.manage(native_presence::load(app.handle())?);
-            let status = MenuItem::with_id(app, "status", "Starting", false, None::<&str>)?;
+            let status = MenuItem::with_id(app, "status", "Reconnecting", false, None::<&str>)?;
             let settings = MenuItem::with_id(app, "settings", "Settings…", true, None::<&str>)?;
             let repair = MenuItem::with_id(app, "repair", "Repair…", true, None::<&str>)?;
             let stop = MenuItem::with_id(app, "stop-service", "Stop background service", false, None::<&str>)?;
@@ -668,7 +668,7 @@ pub fn run() {
             TrayIconBuilder::with_id("machine")
                 .icon(icon)
                 .menu(&menu)
-                .tooltip("Cotal: Starting")
+                .tooltip("Cotal: Reconnecting")
                 .show_menu_on_left_click(true)
                 .on_tray_icon_event(|tray, event| {
                     if matches!(

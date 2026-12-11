@@ -63,6 +63,10 @@
 #connected-spaces strong, .space-state { overflow-wrap: break-word; }
 .application-chip { color: var(--dim); font-size: 11px; }
 .space-kind { font-size: 12px; color: var(--dim); white-space: nowrap; }
+.space-word { font-size: 12px; font-weight: 600; white-space: nowrap; }
+.space-word[data-tone=ok] { color: var(--green); }
+.space-word[data-tone=waiting] { color: var(--amber); }
+.space-word[data-tone=problem] { color: var(--red); }
 @container (max-width: 340px) {
   #connected-spaces { grid-template-columns: minmax(0, 1fr) auto; row-gap: 2px; }
   #connected-spaces li > span { grid-column: 1 / -1; grid-row: 1; }
@@ -72,6 +76,7 @@
 .space-state { display: inline-flex; align-items: baseline; gap: 5px; min-width: 0; font-size: 12px; color: var(--dim); }
 .space-state:has(.connected) { color: var(--green); }
 .space-state:has(.error) { color: var(--red); }
+.space-state:has(.waiting) { color: var(--amber); }
 .space-state[data-testid=approval-pending] { color: var(--amber); }
 .space-state[data-testid=approval-pending] .dot { background: currentColor; }
 #connected-spaces li > .space-actions { justify-self: end; }

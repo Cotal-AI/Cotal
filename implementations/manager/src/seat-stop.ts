@@ -430,10 +430,10 @@ export class SeatStop {
     }
   }
 
-  /** Reap a parent's children on its exit (P4b). Every descendant remains managed until the runtime's
-   * authoritative wait proves exit; the wait participates in the lifecycle drain, so preservation can
-   * never omit a child that may still be alive. Recursive descendants are scheduled before their parent
-   * slot can disappear. */
+  /** Reap a parent's children when it leaves: on its exit, or at the stop that frees its slot
+   * (P4b). Every descendant remains managed until the runtime's authoritative wait proves exit; the
+   * wait participates in the lifecycle drain, so preservation can never omit a child that may still
+   * be alive. Recursive descendants are scheduled before their parent slot can disappear. */
   reapChildrenOf(parentId: string): void {
     for (const child of [...this.agents.values()]) {
       if (child.spawner !== parentId) continue;
@@ -522,6 +522,9 @@ export class SeatStop {
     const live = this.agents.get(a.name);
     if (!live || live.lifecycleUid !== a.lifecycleUid) return { ok: false, error: `no agent "${a.name}"` };
     a = live;
+    // The exit watcher reaps only a seat whose slot it still finds, and a stop frees the slot
+    // itself, so the stop reaps the seat's children.
+    this.reapChildrenOf(this.managedPrincipal(a));
     const cause = { kind: "stopped-requested", requester: caller } as const;
     const windows = process.platform === "win32" && a.handle.kind === "pty";
     if (windows || sleep.needsStopProof(a)) {

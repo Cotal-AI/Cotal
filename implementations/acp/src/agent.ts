@@ -202,6 +202,12 @@ export interface Session {
   clientTitle?: ClientTitle;
   /** The last sync of the thread's title with its agent's name, which the next one waits for. */
   titled?: Promise<void>;
+  /** The ACP prompt request is still open, including slash commands and initial seat binding. */
+  prompting?: boolean;
+  /** The latest title waiting to be written through the client's thread server. */
+  pendingTitle?: string;
+  /** The writer draining pending titles before the ACP prompt replies. */
+  writingTitle?: Promise<void>;
   /** A line the thread's next prompt turn shows first, such as that the thread started this machine's
    *  manager. A client may drop a line sent outside a turn, as T3 Code keeps one only in a loaded
    *  thread's history. */
@@ -425,7 +431,7 @@ function bridge(options: CotalAgentOptions): Bridge {
       session.turn.stop("cancelled");
     }
     if (session.seat) byPrincipal.delete(principal(session.seat));
-    session.seat = session.title = undefined;
+    session.seat = session.title = session.pendingTitle = undefined;
     session.mapper = new FrameMapper();
     session.open = new Map();
     session.prompts?.stop();
@@ -922,6 +928,15 @@ function threadHandlers(b: Bridge, offers: Offers, runTurn: ReturnType<typeof tu
     await send(session, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `${line}\n\n` } }).catch((e: Error) => options.log(`session ${session.id}: update not sent: ${e.message}`));
   };
   const noteFor = (session: Session) => (line: string): void => { session.notice = line; };
+  const duringPrompt = async (session: Session, run: (session: Session) => Promise<{ stopReason: StopReason }>) => {
+    if (session.prompting) throw RequestError.invalidRequest(undefined, "a prompt is already running in this session");
+    session.prompting = true;
+    try {
+      return await run(session);
+    } finally {
+      await b.titles.finishPrompt(session);
+    }
+  };
   return {
     newSession: async (params: NewSessionRequest, client: AgentContext) => {
       const m = await mesh();
@@ -977,9 +992,7 @@ function threadHandlers(b: Bridge, offers: Offers, runTurn: ReturnType<typeof tu
       session.selection = next;
       return { configOptions: shownOptions(session, b.client) };
     },
-    prompt: async (params: PromptRequest) => {
-      const session = sessionOf(params.sessionId);
-      if (session.turn) throw RequestError.invalidRequest(undefined, "a prompt is already running in this session");
+    prompt: (params: PromptRequest) => duringPrompt(sessionOf(params.sessionId), async (session) => {
       const { text, images } = promptParts(params.prompt);
       const m = await mesh();
       if (session.seat) {
@@ -1047,7 +1060,7 @@ function threadHandlers(b: Bridge, offers: Offers, runTurn: ReturnType<typeof tu
       if (session.seat) void announce(session).catch(() => {});
       await reportUsage(session, m);
       return { stopReason };
-    },
+    }),
   };
 }
 
