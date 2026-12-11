@@ -71,7 +71,7 @@ import { SeedChildFailure, deferredSeedRefusal, reconcileSeededConnectors, seedD
 import { readStamp } from "./seed/authority.js";
 import { seedGeneration } from "./seed/paths.js";
 import { deferSeedToLaunch } from "./seed/launch.js";
-import { isLocalManagedLaunch } from "./seed/local-launch.js";
+import { isLocalManagedLaunch, localUpLaunch } from "./seed/local-launch.js";
 import { isAuthenticSeedChild, readCursor, reconcileLockActive, recoveryPending, seedChildStatus } from "./seed/lock.js";
 import { printHelpPath, printEntry } from "./help.js";
 import { historySetupFailureRecords, membershipSetupFailureRecords, watchSetupFailureRecords } from "./lib/stream-setup-failure.js";
@@ -1179,7 +1179,7 @@ async function dispatchCli(registry: Registry, argv: string[], opts: RunCliOptio
   if (opts.extensions && !controlOnlyManager && !skipsSeed(cmd?.name ?? word, parsed ? parsed.positionals[0] : rest[0], rest, cmd, parsed)) {
     const deferred = cmd?.name === "up" || (cmd?.name === "backup" && parsed?.positionals[0] === "restore");
     try {
-      if (deferred) deferStartupSeed(parsed);
+      if (deferred) deferStartupSeed(parsed, cmd?.name === "up");
       else {
         const retryFailed = ["manager", "supervise", "__daemon-manager"].includes(cmd?.name ?? "");
         const launch = cmd?.name === "spawn" ? parsed?.values : undefined;
@@ -1288,7 +1288,7 @@ function prepareDispatchSurface(
   return { configFolder, configRead, surface, useExtensionOverlay, skipUnreadableConnectorOverlay };
 }
 
-function deferStartupSeed(parsed: ParsedArgs | undefined): void {
+function deferStartupSeed(parsed: ParsedArgs | undefined, up: boolean): void {
   // Startup checks seed compatibility here and reconciles at launch. A restore that refuses
   // before launch leaves the operator-global store as it found it.
   // Broker-only startup still checks the store generation. An explicit restore can start its
@@ -1296,7 +1296,7 @@ function deferStartupSeed(parsed: ParsedArgs | undefined): void {
   const brokerOnly = parsed?.values["no-manager"] === true && !parsed.values.restore;
   const refusal = brokerOnly ? seedDowngradeRefusal() : deferredSeedRefusal();
   if (refusal) throw refusal;
-  if (!brokerOnly) deferSeedToLaunch();
+  if (!brokerOnly) deferSeedToLaunch(up && parsed ? localUpLaunch(parsed.values) : undefined);
 }
 
 function dispatchSeedRefusal(e: unknown, cmd: Command | undefined, parsed: ParsedArgs | undefined, rest: string[]): never {

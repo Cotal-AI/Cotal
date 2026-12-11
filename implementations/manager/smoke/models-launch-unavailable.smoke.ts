@@ -5,7 +5,8 @@
  * reader can show the application, say why it cannot start, and tell the person what to do. A
  * connector without a catalog, or whose catalog cannot be read, reports its reason too, and one that
  * would launch carries none. A preflight that throws fails every spawn before launch, so its row
- * names that failure the same way and keeps its catalog.
+ * names that failure the same way and keeps its catalog. An application that is not installed and
+ * also refused keeps both: the PATH reason in `unavailable` and the refusal a spawn meets first.
  * Offline: a Manager that is never started; no broker or harness runs.
  *
  * Run: pnpm smoke:manager-models-launch-unavailable
@@ -33,13 +34,14 @@ writeFileSync(join(root, ".cotal", "agents", "worker.md"), "---\nname: worker\nr
 
 const REASON = "You are signed out of the fixture app. Run `fixture login`, then launch again.";
 const THROWN = "fixture preflight could not run";
+const ABSENT = "cotal-models-smoke-absent-program";
 const asked: (Pick<LaunchOpts, "cwd" | "resume"> | undefined)[] = [];
 let launched = 0;
 /** A connector whose launch preflight answers `refusal` (or throws it, given an Error), with a one-model
- *  catalog, none, or one whose read fails. */
-function fixture(name: string, refusal: string | Error | undefined, catalog: "listed" | "none" | "unreadable"): void {
+ *  catalog, none, or one whose read fails, needing the programs in `requires`. */
+function fixture(name: string, refusal: string | Error | undefined, catalog: "listed" | "none" | "unreadable", requires?: string[]): void {
   const connector: Connector = {
-    kind: "connector", name,
+    kind: "connector", name, ...(requires ? { requires } : {}),
     ...(catalog === "listed" ? { listModels: async () => ({ models: [{ id: "fixture-model" }] }) } : {}),
     ...(catalog === "unreadable" ? { listModels: async () => { throw new Error("fixture catalog is unreadable"); } } : {}),
     launchUnavailable: (opts) => {
@@ -56,6 +58,7 @@ fixture("signed-out-blind", REASON, "none");
 fixture("signed-out-unreadable", REASON, "unreadable");
 fixture("signed-in", undefined, "listed");
 fixture("preflight-throws", new Error(THROWN), "listed");
+fixture("signed-out-absent", REASON, "listed", [ABSENT]);
 
 const manager = new Manager({ space: "models-launch-smoke", runtime: "pty", workspaceRoot: root });
 type Reply = { ok: boolean; error?: string; data?: unknown };
@@ -72,6 +75,9 @@ try {
     (reply) => ({ reply }), (e: unknown) => ({ error: (e as Error).message }));
   check("a spawn on a connector whose preflight throws fails with that failure before launch",
     "error" in thrownSpawn && thrownSpawn.error === THROWN && launched === 0, { thrownSpawn, launched });
+  const absentSpawn = await manager.startAgent({ name: "worker", agent: "signed-out-absent", events: false }) as Reply;
+  check("a spawn on an application that is not installed and refused meets the refusal first, before launch",
+    !absentSpawn.ok && absentSpawn.error === REASON && launched === 0, { absentSpawn, launched });
 
   asked.length = 0;
   const all = await readModels({});
@@ -80,6 +86,7 @@ try {
   const unreadable = rowOf(all, "signed-out-unreadable");
   const ready = rowOf(all, "signed-in");
   const thrown = rowOf(all, "preflight-throws");
+  const absent = rowOf(all, "signed-out-absent");
   check("the all-catalog read answers", all.ok && Array.isArray(all.data), all);
   check("the signed-out row carries the reason a spawn is refused with", out?.launchUnavailable === REASON, out);
   check("the signed-out row still lists its models", out?.supported === true && out.models.some((m) => m.id === "fixture-model") && out.error === undefined, out);
@@ -89,8 +96,11 @@ try {
   check("a connector that would launch carries no launch refusal", ready !== undefined && !("launchUnavailable" in ready) && ready.models.length === 1, ready);
   check("a connector whose preflight throws keeps its catalog and names the failure as its launch refusal",
     thrown?.supported === true && thrown.models.length === 1 && thrown.launchUnavailable === THROWN && thrown.error === undefined, thrown);
+  check("an application that is not installed and refused keeps the PATH reason and the refusal side by side",
+    absent?.supported === false && absent.models.length === 0 && absent.unavailable?.includes(ABSENT) === true &&
+    absent.launchUnavailable === REASON && absent.error === undefined, absent);
   check("the read asks each connector as a supervised launch in this workspace, as a spawn does",
-    asked.length === 5 && asked.every((opts) => opts?.cwd === root && opts.resume === undefined), asked);
+    asked.length === 6 && asked.every((opts) => opts?.cwd === root && opts.resume === undefined), asked);
 
   const one = await readModels({ agent: "signed-out" });
   check("a one-application read carries the reason with the models", one.ok && (one.data as ConnectorModelCatalog).launchUnavailable === REASON && (one.data as ConnectorModelCatalog).models.length === 1, one);

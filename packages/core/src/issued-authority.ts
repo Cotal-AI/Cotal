@@ -71,6 +71,16 @@ export const STATIC_GENERATION_HORIZON_SEC = 30 * 24 * 60 * 60;
 
 const nowSec = (): number => Math.floor(Date.now() / 1000);
 
+/** The refusal of {@link IssuedStore.stage}'s entry check: the generation reached its horizon before
+ *  the stage read or wrote anything, so this stage recorded nothing. It is the same refusal on the wire
+ *  as every other horizon refusal; only an in-process caller can tell it apart, by its type. */
+export class GenerationExpiredBeforeStage extends EpEnvelopeError {
+  constructor(generation: string, horizon: number) {
+    super("permission-denied", `generation ${generation} expired at ${horizon} (SPEC 13.15)`);
+    this.name = "GenerationExpiredBeforeStage";
+  }
+}
+
 /** Refuse a generation at or past its horizon, before anything of it is read or written: its rows
  *  may already be gone, and a key re-created after that is never its evidence. */
 function liveHorizon(generation: string, now: number): number {
@@ -500,8 +510,9 @@ export function openIssuedStore(kv: KV, jsm: JetStreamManager, space: string): I
       const evidence = evidenceSnapshot(input);
       const key = own(evidence.ref);
       // A fresh generation only, before its horizon: an explicit read refuses first, the create-only
-      // CAS is the second line.
-      liveHorizon(evidence.ref.generation, nowSec());
+      // CAS is the second line. Nothing has been read or written yet, which the refusal's type says.
+      const horizon = issuedHorizon(evidence.ref.generation);
+      if (nowSec() >= horizon) throw new GenerationExpiredBeforeStage(evidence.ref.generation, horizon);
       if (await read(key, "first") !== undefined) throw new EpEnvelopeError("conflict", `generation ${evidence.ref.generation} already has issued evidence; a generation is never reused (SPEC 13.15)`);
       const digest = rawDigest(canonicalJson(evidence));
       await create(key, evidence.ref, evidence);

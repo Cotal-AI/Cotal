@@ -121,6 +121,10 @@ export interface OnceRetire {
   uid: string;
 }
 
+/** Who is behind a deliberate stop of a once seat: the principal that asked for its despawn, or the
+ *  parent whose exit reaped it. The task's cancel names it. */
+export type OnceStopper = { requester: string } | { parent: string };
+
 function retireOf(d: { seat: { name: string; uid: string }; retire?: string }): OnceRetire | undefined {
   return d.retire === undefined ? undefined : { connector: d.retire, name: d.seat.name, uid: d.seat.uid };
 }
@@ -243,7 +247,7 @@ export class TurnRelay {
   /** Once tasks whose ending is owed, by {@link goalKey}: the task can no longer run (its seat's
    *  exit is proved, or it was never served), so it is cancelled if it has no terminal and its index
    *  entry is dropped. A settle that fails stays here and the turn sweep retries it. */
-  private readonly onceSettles = new Map<string, { ref: GoalRef; reason: string; retire?: OnceRetire; flight?: Promise<void> }>();
+  private readonly onceSettles = new Map<string, { ref: GoalRef; reason: string; retire?: OnceRetire; stoppedBy?: OnceStopper; flight?: Promise<void> }>();
   /** Once tasks a predecessor accepted, by seat uid, until this incarnation binds the seat or
    *  proves it gone. `readinessMs` bounds how long a seat no reconcile here can account for is
    *  waited for. */
@@ -685,14 +689,15 @@ export class TurnRelay {
     }
     this.maybeStopTurnSweep();
   }
-  /** The reap hook: a pending turn addressed to the reaped INCARNATION is MARKED dead, never
+  /** The reap hook: a pending run turn addressed to the reaped INCARNATION is MARKED dead, never
    *  settled early - no honest terminal exists for it (a completion must prove the executor's
    *  live currency, and the hold is only expirable once due), so the entry rides to its deadline
    *  and the deny then records both facts. The addressee's own client observes the death from
-   *  presence long before that, which is the run's L4002. */
+   *  presence long before that, which is the run's L4002. A once task is left out: its seat's
+   *  proved exit cancels it, and this hook runs before that exit is proved. */
   failSeatTurns(name: string, uid: string): void {
     for (const p of this.pendingTurns.values()) {
-      if (p.seat.name !== name || p.seat.uid !== uid || p.seatDiedAt !== undefined) continue;
+      if (p.once !== undefined || p.seat.name !== name || p.seat.uid !== uid || p.seatDiedAt !== undefined) continue;
       p.seatDiedAt = Date.now();
       console.error(`turn ${p.goalId}: addressed seat ${name}/${uid} died before yielding; the deadline terminal will record it`);
     }
@@ -967,19 +972,19 @@ export class TurnRelay {
     this.deps.noticeSeatTurns(p.seat);
   }
   /** End a once task that can no longer run: once its connector, when it has a `retire` hook, proves
-   *  the seat's launched processes gone, cancel the task with `reason` if it has no terminal yet,
-   *  then drop its index entry. One flight per task; a failure keeps it in {@link onceSettles} and
-   *  the turn sweep retries it. */
-  settleOnceTurn(ref: GoalRef, reason: string, retire?: OnceRetire): Promise<void> {
+   *  the seat's launched processes gone, cancel the task with `reason` and `stoppedBy` if it has no
+   *  terminal yet, then drop its index entry. One flight per task; a failure keeps it in
+   *  {@link onceSettles} and the turn sweep retries it. */
+  settleOnceTurn(ref: GoalRef, reason: string, retire?: OnceRetire, stoppedBy?: OnceStopper): Promise<void> {
     const key = goalKey(ref);
-    const owed = this.onceSettles.get(key) ?? { ref, reason, ...(retire !== undefined ? { retire } : {}) };
+    const owed = this.onceSettles.get(key) ?? { ref, reason, ...(retire !== undefined ? { retire } : {}), ...(stoppedBy !== undefined ? { stoppedBy } : {}) };
     if (owed.flight) return owed.flight;
     this.onceSettles.set(key, owed);
     const flight = this.runOnceSettle(key, owed).finally(() => { owed.flight = undefined; });
     owed.flight = flight;
     return flight;
   }
-  private async runOnceSettle(key: string, owed: { ref: GoalRef; reason: string; retire?: OnceRetire }): Promise<void> {
+  private async runOnceSettle(key: string, owed: { ref: GoalRef; reason: string; retire?: OnceRetire; stoppedBy?: OnceStopper }): Promise<void> {
     const gw = this.goalWriter;
     if (!gw) return;
     // The pending entry is the latch the yield and the deadline race on; a task settled here is
@@ -998,7 +1003,7 @@ export class TurnRelay {
       // A seat whose exit is proved may have left processes of its own running the task: the task
       // is not recorded as ended, nor its debt cleared, before they are proved gone.
       const retired = owed.retire === undefined ? undefined : await this.deps.retireOnceSeat(owed.retire);
-      await this.commitOnceCancel(owed.ref, owed.reason);
+      await this.commitOnceCancel(owed.ref, owed.reason, owed.stoppedBy);
       await clearGoalIndex(gw.ctx, owed.ref);
       this.onceSettles.delete(key);
       this.deps.forgetOnceWatch(key);
@@ -1009,15 +1014,29 @@ export class TurnRelay {
     }
     this.maybeStopTurnSweep();
   }
-  /** Cancel a once task with `reason` unless it already has a terminal. */
-  async commitOnceCancel(ref: GoalRef, reason: string): Promise<void> {
+  /** The latest {@link commitOnceCancel} call per task, by {@link goalKey}. */
+  private readonly onceCancels = new Map<string, Promise<void>>();
+  /** Cancel a once task with `reason`, naming who is behind a deliberate stop of its seat, unless it
+   *  already has a terminal. Calls for one task run one after another: a failed spawn and its seat's
+   *  exit both cancel the task, and two overlapping calls would both read a status short of
+   *  `cancelling` and both try to move it there. */
+  commitOnceCancel(ref: GoalRef, reason: string, stoppedBy?: OnceStopper): Promise<void> {
+    const key = goalKey(ref);
+    const prior = this.onceCancels.get(key);
+    const call = (prior ?? Promise.resolve()).catch(() => {}).then(() => this.cancelOnce(ref, reason, stoppedBy));
+    this.onceCancels.set(key, call);
+    const forget = () => { if (this.onceCancels.get(key) === call) this.onceCancels.delete(key); };
+    call.then(forget, forget);
+    return call;
+  }
+  private async cancelOnce(ref: GoalRef, reason: string, stoppedBy?: OnceStopper): Promise<void> {
     const gw = this.goalWriter!;
     if ((await readGoalResult(gw.ctx, ref)) !== undefined) return;
     const epoch = this.serviceServe?.grant.epoch ?? 0;
     await this.deps.assertGoalWriterEpochCurrent(epoch);
     if ((await readGoalStatus(gw.ctx, ref))?.value.state !== "cancelling")
       await transitionGoal(gw.ctx, ref, "cancelling", { fields: { cancelMode: "terminate" } });
-    const { fact } = await commitGoalResult(gw.ctx, { ref, now: Date.now(), cause: "cancel", data: { cancelledBy: "manager", reason }, committer: { instanceId: this.deps.managerInstanceId(), epoch } });
+    const { fact } = await commitGoalResult(gw.ctx, { ref, now: Date.now(), cause: "cancel", data: { cancelledBy: "manager", reason, ...stoppedBy }, committer: { instanceId: this.deps.managerInstanceId(), epoch } });
     this.deps.emitGoalProgress(ref, epoch, { phase: "terminal", state: fact.state, ...(fact.data !== undefined ? { data: fact.data } : {}) });
     this.rememberSettledTurn(goalKey(ref), fact.state, Date.now());
   }

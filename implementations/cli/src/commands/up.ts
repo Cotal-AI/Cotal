@@ -90,7 +90,7 @@ import { NATS_DEFAULT_MAX_PAYLOAD, natsServerLabel, resolveNatsServer, unreadVer
 import { cotalPath, cotalRoot } from "../lib/paths.js";
 import { channelsReads, loadChannelsFile, readChannelsFile, readDefaultChannelsFile } from "../lib/channel-seed.js";
 import { controllerManifestRemedy, detachedNext, exitRecorded, recordDegraded, renderDetachedSummary } from "../lib/up-report.js";
-import { seedBeforeLaunch, seedMoveNote } from "../seed/launch.js";
+import { noteSelectedUpRoot, seedBeforeLaunch, seedMoveNote } from "../seed/launch.js";
 import { seedDir } from "../seed/paths.js";
 import { seedStoreMoved } from "../seed/reconcile.js";
 import { upSystemdSupervisionWarning } from "../lib/systemd-supervision.js";
@@ -414,7 +414,7 @@ export async function upCommand(args: ParsedArgs): Promise<void> {
   try {
     await up(args);
     // A run that started no process, such as one that found its stack running, still reconciles.
-    await seedBeforeLaunch();
+    await seedBeforeLaunch(true);
   } catch (error) {
     throw seedMovedFailure(error);
   }
@@ -483,6 +483,7 @@ export async function up(args: ParsedArgs, inheritedLock?: MaintenanceLock, fres
         restoreUpCwd(previousCwd);
         throw new CommandFailure("refused", "CONFLICT", "the selected --root changed before startup; no inherited workspace was used", { target: { root } });
       }
+      noteSelectedUpRoot(root);
     }
     try { return await withBrokerStartupDial(pin, () => runUp(invocation, previousCwd, inheritedLock, () => { adopted = true; }, freshTeamBoot, restoreSink, pin?.endpoint)); }
     catch (error) {
