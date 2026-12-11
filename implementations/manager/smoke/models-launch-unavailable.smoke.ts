@@ -4,7 +4,8 @@
  * catalog row carries the same reason as `launchUnavailable` and still lists its models, so a
  * reader can show the application, say why it cannot start, and tell the person what to do. A
  * connector without a catalog, or whose catalog cannot be read, reports its reason too, and one that
- * would launch carries none.
+ * would launch carries none. A preflight that throws fails every spawn before launch, so its row
+ * names that failure the same way and keeps its catalog.
  * Offline: a Manager that is never started; no broker or harness runs.
  *
  * Run: pnpm smoke:manager-models-launch-unavailable
@@ -31,15 +32,21 @@ process.env.XDG_CONFIG_HOME = join(root, "xdg");
 writeFileSync(join(root, ".cotal", "agents", "worker.md"), "---\nname: worker\nrole: worker\n---\nYou work.\n");
 
 const REASON = "You are signed out of the fixture app. Run `fixture login`, then launch again.";
+const THROWN = "fixture preflight could not run";
 const asked: (Pick<LaunchOpts, "cwd" | "resume"> | undefined)[] = [];
 let launched = 0;
-/** A connector whose launch preflight answers `refusal`, with a one-model catalog, none, or one whose read fails. */
-function fixture(name: string, refusal: string | undefined, catalog: "listed" | "none" | "unreadable"): void {
+/** A connector whose launch preflight answers `refusal` (or throws it, given an Error), with a one-model
+ *  catalog, none, or one whose read fails. */
+function fixture(name: string, refusal: string | Error | undefined, catalog: "listed" | "none" | "unreadable"): void {
   const connector: Connector = {
     kind: "connector", name,
     ...(catalog === "listed" ? { listModels: async () => ({ models: [{ id: "fixture-model" }] }) } : {}),
     ...(catalog === "unreadable" ? { listModels: async () => { throw new Error("fixture catalog is unreadable"); } } : {}),
-    launchUnavailable: (opts) => { asked.push(opts); return refusal; },
+    launchUnavailable: (opts) => {
+      asked.push(opts);
+      if (refusal instanceof Error) throw refusal;
+      return refusal;
+    },
     buildLaunch: () => { launched++; return { command: "true", args: [], env: {} }; },
   };
   registry.register(connector);
@@ -48,6 +55,7 @@ fixture("signed-out", REASON, "listed");
 fixture("signed-out-blind", REASON, "none");
 fixture("signed-out-unreadable", REASON, "unreadable");
 fixture("signed-in", undefined, "listed");
+fixture("preflight-throws", new Error(THROWN), "listed");
 
 const manager = new Manager({ space: "models-launch-smoke", runtime: "pty", workspaceRoot: root });
 type Reply = { ok: boolean; error?: string; data?: unknown };
@@ -60,6 +68,10 @@ try {
 
   const spawn = await manager.startAgent({ name: "worker", agent: "signed-out", events: false }) as Reply;
   check("a spawn on the signed-out connector is refused with its reason before launch", !spawn.ok && spawn.error === REASON && launched === 0, { spawn, launched });
+  const thrownSpawn = await manager.startAgent({ name: "worker", agent: "preflight-throws", events: false }).then(
+    (reply) => ({ reply }), (e: unknown) => ({ error: (e as Error).message }));
+  check("a spawn on a connector whose preflight throws fails with that failure before launch",
+    "error" in thrownSpawn && thrownSpawn.error === THROWN && launched === 0, { thrownSpawn, launched });
 
   asked.length = 0;
   const all = await readModels({});
@@ -67,6 +79,7 @@ try {
   const blind = rowOf(all, "signed-out-blind");
   const unreadable = rowOf(all, "signed-out-unreadable");
   const ready = rowOf(all, "signed-in");
+  const thrown = rowOf(all, "preflight-throws");
   check("the all-catalog read answers", all.ok && Array.isArray(all.data), all);
   check("the signed-out row carries the reason a spawn is refused with", out?.launchUnavailable === REASON, out);
   check("the signed-out row still lists its models", out?.supported === true && out.models.some((m) => m.id === "fixture-model") && out.error === undefined, out);
@@ -74,13 +87,18 @@ try {
   check("a connector whose catalog read fails keeps the reason beside the read's error",
     unreadable?.launchUnavailable === REASON && unreadable.error === "fixture catalog is unreadable" && unreadable.models.length === 0, unreadable);
   check("a connector that would launch carries no launch refusal", ready !== undefined && !("launchUnavailable" in ready) && ready.models.length === 1, ready);
+  check("a connector whose preflight throws keeps its catalog and names the failure as its launch refusal",
+    thrown?.supported === true && thrown.models.length === 1 && thrown.launchUnavailable === THROWN && thrown.error === undefined, thrown);
   check("the read asks each connector as a supervised launch in this workspace, as a spawn does",
-    asked.length === 4 && asked.every((opts) => opts?.cwd === root && opts.resume === undefined), asked);
+    asked.length === 5 && asked.every((opts) => opts?.cwd === root && opts.resume === undefined), asked);
 
   const one = await readModels({ agent: "signed-out" });
   check("a one-application read carries the reason with the models", one.ok && (one.data as ConnectorModelCatalog).launchUnavailable === REASON && (one.data as ConnectorModelCatalog).models.length === 1, one);
   const oneBlind = await readModels({ agent: "signed-out-blind" });
   check("a one-application read of a connector without a catalog carries the reason", oneBlind.ok && (oneBlind.data as ConnectorModelCatalog).launchUnavailable === REASON, oneBlind);
+  const oneThrown = await readModels({ agent: "preflight-throws" });
+  check("a one-application read of a connector whose preflight throws keeps its catalog and names the failure",
+    oneThrown.ok && (oneThrown.data as ConnectorModelCatalog).launchUnavailable === THROWN && (oneThrown.data as ConnectorModelCatalog).models.length === 1, oneThrown);
 
   const exhausted = await readModels({}, 1_000, performance.now());
   check("with no time left to read catalogs, the rows still name the reason a spawn is refused with",
