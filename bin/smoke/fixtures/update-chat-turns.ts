@@ -159,7 +159,15 @@ async function answered(turns: readonly Turn[], ms: number): Promise<boolean> {
 async function runUpdate(rig: Pick<ChatRig, "cotal">, label: string) {
   const startedAt = Date.now();
   const update = await rig.cotal(label, ["update", "--self"], { timeout: 3_600_000, ...(windows ? {} : { answer: { when: promptLine, with: "n\n", afterMs: 0 } }) });
-  return { startedAt, endedAt: Date.now(), exit: update.exit, signal: update.signal, tail: (update.stdout + update.stderr).slice(-1200) };
+  const text = update.stdout + update.stderr;
+  return { startedAt, endedAt: Date.now(), exit: update.exit, signal: update.signal, text, tail: text.slice(-1200) };
+}
+
+/** The lines that tell where an update spent time it charged to no step, each counted, and the whole output. */
+const UNCHARGED_LINES = ["Waiting for another updater to release npm's global root", "Another update installed cotal-ai@", "✓ release archives checked",
+  "waiting for a Cotal update to finish", "waiting for another cotal command"] as const;
+function unchargedLines(text: string): Record<string, number> {
+  return Object.fromEntries(UNCHARGED_LINES.map(line => [line, text.split(/\r?\n/).filter(row => row.includes(line)).length]));
 }
 
 /** Per session and agent: the turns stored, those never answered, those answered more than once, and whether answers came out of order. */
@@ -344,7 +352,9 @@ export function chatChurnCell(): Cell {
         }
         const opens = probes.flatMap(probe => probe.opened ? [probe.opened.at - probe.startedAt] : []).sort((a, b) => a - b);
         console.log(`  ${label} first update: ${JSON.stringify({ exit: update.exit, elapsedMs: update.endedAt - update.startedAt, tail: update.tail.slice(-400) })}`);
-        console.log(`  ${label} second update: ${JSON.stringify({ exit: second.exit, startedAfterMs: second.startedAt - update.startedAt, elapsedMs: second.endedAt - second.startedAt, tail: second.tail.slice(-400) })}`);
+        console.log(`  ${label} second update: ${JSON.stringify({ exit: second.exit, startedAfterMs: second.startedAt - update.startedAt, elapsedMs: second.endedAt - second.startedAt, lines: unchargedLines(second.text) })}`);
+        console.log(`  ${label} second update output:\n${second.text.split(/\r?\n/).map(line => `    | ${line}`).join("\n")}`);
+        console.log(`  ${label} first update lines: ${JSON.stringify(unchargedLines(update.text))}`);
         for (const [which, row] of [["first", timing], ["second", secondTiming]] as const) {
           const charged = Object.values(row?.stepsMs ?? {}).reduce((sum, ms) => sum + ms, 0);
           const total = row?.totalMs;
