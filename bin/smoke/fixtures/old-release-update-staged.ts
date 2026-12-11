@@ -1,5 +1,6 @@
 /** Cell D: the staged update from a plain npm install with two running agents. */
 import { check, exchangeSentence, promptLine, serviceVersionAfterAgentsEnd, startRig, useCandidate, type Cell, type ExchangeMode } from "./old-release-update.js";
+import { refusedWording } from "./old-release-update-next.js";
 
 export function stagedCell(source: string, mode: ExchangeMode): Cell {
   const name = `D ${mode}: update --self from a plain npm install of ${source}`;
@@ -27,6 +28,9 @@ export function stagedCell(source: string, mode: ExchangeMode): Cell {
         const waiting: unknown = service?.generation?.waiting;
         console.log(`  D ${mode} service record while agents run: ${JSON.stringify(service?.generation ?? null)}`);
         check(`D ${mode}: the service stays on ${source} while agents run, and \`daemon status\` says why`, service?.version === source && typeof waiting === "string" && waiting.length > 0, service?.generation ?? status.stderr);
+        // The release's own lines come from the old parent; the deferral reason and the pending record are this tree's.
+        const ours = [...text.split(/\r?\n/).filter(line => line.includes("activation deferred")), typeof waiting === "string" ? waiting : ""].join("\n");
+        check(`D ${mode}: the deferral reason and the pending record pass the owner's rule`, refusedWording(ours).length === 0, refusedWording(ours));
         const plain = await rig.cotal("cotal status while agents run", ["status", "--json"]);
         check(`D ${mode}: the next cotal command works`, plain.exit === 0, plain.stderr.slice(-800));
         const hints: string[] = plain.exit === 0 ? JSON.parse(plain.stdout.split(/\r?\n/).find(line => line.startsWith("{")) ?? "{}").result?.hints ?? [] : [];

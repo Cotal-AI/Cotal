@@ -1,0 +1,134 @@
+/** Step 1 cells: the update from this tree's candidate to a candidate+1 packed from the same tree, with
+ *  two running agents. Nothing can change what an already released parent prints before new code runs,
+ *  so these cells start from the first release that carries the change. Test-only.
+ *
+ *  The owner's rule, checked on every line the update and `cotal status` print: the update completes
+ *  while agents run; no line says it waits for agents or happens once none run, tells the person to
+ *  stop agents, restore anything or run the update again, or says it cannot update. */
+import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { check, promptLine, serviceVersionAfterAgentsEnd, startRig, type Cell, type ExchangeMode, type Rig, type Shape } from "./old-release-update.js";
+
+const repo = join(import.meta.dirname, "../../..");
+const windows = process.platform === "win32";
+
+/** Each phrase a line of this change may not contain, with the reason it is refused. */
+export const REFUSED_WORDING: ReadonlyArray<readonly [RegExp, string]> = [
+  [/wait(?:s|ing)? for (?:the )?(?:running |idle )?(?:agents|seats|managers)/i, "waits for agents"],
+  [/once (?:none|no agents?|it has no) /i, "happens once none run"],
+  [/after the running agents finish/i, "happens after the agents finish"],
+  [/when (?:they are |it is )?idle/i, "happens when idle"],
+  [/stop (?:these |the |its |your )?agents|--stop-agents/i, "tells the person to stop agents"],
+  [/cannot (?:survive|preserve|update)/i, "says the update cannot happen"],
+  [/run `?cotal update[^`]*`? again|then run `?cotal update/i, "tells the person to run the update again"],
+  [/\brestore (?:the|that|a|its)\b/i, "tells the person to restore something"],
+];
+
+export function refusedWording(text: string): Array<{ line: string; rule: string }> {
+  const found: Array<{ line: string; rule: string }> = [];
+  for (const line of text.split(/\r?\n/)) for (const [pattern, rule] of REFUSED_WORDING) if (pattern.test(line)) found.push({ line: line.trim().slice(0, 300), rule });
+  return found;
+}
+
+/** The candidate and the candidate+1 the Native cell pack job packed from this tree, served as one
+ *  registry whose `latest` is the candidate until the cell switches it. */
+export async function candidatePair() {
+  const source = process.env.PACKED_CANDIDATE_DIR, target = process.env.PACKED_CANDIDATE_NEXT_DIR;
+  assert(source && target, "the step 1 cells need the candidate and candidate+1 from the Native cell pack job (natives_run)");
+  const head = (await import("node:child_process")).spawnSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).stdout.trim();
+  for (const directory of [source, target]) assert.equal(JSON.parse(readFileSync(join(directory, "manifest.json"), "utf8")).source, head, "the packed pair comes from this tree");
+  const { candidatePairRegistry } = await import(pathToFileURL(join(repo, "scripts/candidate-pair-registry.mjs")).href);
+  const { configureCandidateRegistry } = await import(pathToFileURL(join(repo, "scripts/automatic-update-platform-baseline.mjs")).href);
+  const pair = await candidatePairRegistry(source, target, "https://registry.npmjs.org/");
+  return {
+    url: pair.url as string, source: pair.identity.sourceVersion as string, target: pair.identity.targetVersion as string,
+    version: `${pair.identity.sourceVersion} -> ${pair.identity.targetVersion}`,
+    activateTarget: () => pair.activateTarget(), close: () => pair.close(),
+    configure: configureCandidateRegistry as (home: string, url: string) => () => void,
+  };
+}
+export type Pair = Awaited<ReturnType<typeof candidatePair>>;
+
+function jsonLine(text: string): any {
+  try { return JSON.parse(text.split(/\r?\n/).find(line => line.startsWith("{")) ?? "null"); } catch { return null; }
+}
+
+async function pendingRecord(rig: Rig) {
+  const service = await rig.cotal("daemon status", ["daemon", "status", "--json"]);
+  const status = await rig.cotal("cotal status", ["status", "--json"]);
+  const daemon = service.exit === 0 ? jsonLine(service.stdout)?.result : undefined;
+  return { daemon, hints: (status.exit === 0 ? jsonLine(status.stdout)?.result?.hints : undefined) as string[] | undefined, statusExit: status.exit };
+}
+
+/** What a person is left with: no recovery record, nothing that says the install needs repair. */
+async function noRepairLeft(rig: Rig, label: string) {
+  const recoveryFile = join(windows ? join(process.env.LOCALAPPDATA ?? homedir(), "Cotal") : join(homedir(), ".cotal"), "update-recovery.json");
+  const version = await rig.cotal("version", ["--version"]);
+  const text = version.stdout + version.stderr;
+  check(`${label}: no recovery record and no repair line afterwards`, !existsSync(recoveryFile) && !/needs repair|Reconciliation pending|updates are paused/i.test(text),
+    { recovery: existsSync(recoveryFile) ? JSON.parse(readFileSync(recoveryFile, "utf8")) : null, version: text.slice(0, 600) });
+}
+
+/** One step 1 cell: `cotal update --self` from the candidate to candidate+1 with two running agents. */
+export function nextCell(shape: Extract<Shape, "checkout" | "npm">, mode: ExchangeMode): Cell {
+  const name = `N ${shape} ${mode}: update --self from the candidate to candidate+1 with two running agents`;
+  return {
+    name,
+    skip: windows && shape === "checkout" ? "the checkout shape stands in for the reported Mac; the plain-install cells cover Windows" : undefined,
+    async run(_work, target) {
+      const pair = target as unknown as Pair;
+      const label = `N ${shape} ${mode}`;
+      const rig = await startRig({ source: pair.source, shape, label: `next-${shape[0]}-${mode}`, registry: pair.url });
+      const restore = pair.configure(rig.home, pair.url);
+      try {
+        pair.activateTarget();
+        const exchange = rig.exchange(mode);
+        // A prompt is a failure of its own; it is declined so the cell reads what follows.
+        const update = await rig.cotal("cotal update --self", ["update", "--self"], { timeout: 600_000, ...(windows ? {} : { answer: { when: promptLine, with: "n\n", afterMs: 0 } }) });
+        rig.exchange("answering");
+        const text = update.stdout + update.stderr;
+        console.log(`  ${label} update: ${JSON.stringify({ exit: update.exit, elapsedMs: update.elapsedMs, exchanges: exchange.count() })}`);
+        check(`${label}: the update exits 0`, update.exit === 0, { exit: update.exit, tail: text.slice(-1500) });
+        check(`${label}: no prompt`, !text.includes(promptLine), text.slice(-1500));
+        check(`${label}: no line refused by the owner's rule`, refusedWording(text).length === 0, refusedWording(text));
+        if (mode === "stalled") check(`${label}: one line names ${rig.space}, its exchange host and that its agents keep running`,
+          text.split(/\r?\n/).some(line => line.includes(rig.space) && line.includes("/exchange") && /agents keep running/i.test(line)), text.slice(-1500));
+        check(`${label}: one line names ${rig.space} and what the background service does next`,
+          text.split(/\r?\n/).some(line => line.includes(rig.space) && line.includes(pair.target) && /background service/i.test(line)), text.slice(-1500));
+        check(`${label}: both agents still run as the same processes`, rig.sameAgents(await rig.seats("agents after the update")));
+        const version = await rig.cotal("version after the update", ["--version"]);
+        console.log(`  ${label} version: ${version.stdout.split(/\r?\n/)[0]}`);
+        const pending = await pendingRecord(rig);
+        const waiting: unknown = pending.daemon?.generation?.waiting;
+        console.log(`  ${label} while agents run: ${JSON.stringify({ daemon: pending.daemon ? { version: pending.daemon.version, generation: pending.daemon.generation ?? null } : null, hints: pending.hints })}`);
+        check(`${label}: \`daemon status\` names the pending switch`, typeof waiting === "string" && waiting.length > 0, pending.daemon?.generation ?? null);
+        check(`${label}: \`cotal status\` shows the pending switch`, (pending.hints ?? []).some(hint => (typeof waiting === "string" && hint.includes(waiting)) || (hint.includes(rig.space) && hint.includes(pair.target))), pending.hints);
+        const statusText = [typeof waiting === "string" ? waiting : "", ...(pending.hints ?? [])].join("\n");
+        check(`${label}: the pending record passes the owner's rule`, refusedWording(statusText).length === 0, refusedWording(statusText));
+        await noRepairLeft(rig, label);
+        const again = await rig.cotal("cotal update --self again", ["update", "--self"], { timeout: 600_000, ...(windows ? {} : { answer: { when: promptLine, with: "n\n", afterMs: 0 } }) });
+        const againText = again.stdout + again.stderr;
+        check(`${label}: a second update --self exits 0 without a prompt or a refused line`, again.exit === 0 && !againText.includes(promptLine) && refusedWording(againText).length === 0,
+          { exit: again.exit, refused: refusedWording(againText), tail: againText.slice(-1200) });
+        check(`${label}: both agents still run as the same processes after the second update`, rig.sameAgents(await rig.seats("agents after the second update")));
+        if (shape === "checkout") {
+          // The checkout's own service runs the checkout's code; whether it switches follows the
+          // owner's decision on `update --self` from a source checkout. Recorded, not asserted.
+          console.log(`  ${label} service after the second update: ${JSON.stringify((await pendingRecord(rig)).daemon ?? null)}`);
+          return;
+        }
+        const switched = await serviceVersionAfterAgentsEnd(rig, pair.target);
+        check(`${label}: once the test ends the agents, the service runs ${pair.target}`, switched === pair.target, { serviceVersion: switched });
+        const settled = await pendingRecord(rig);
+        check(`${label}: no pending record after the switch`, settled.daemon?.generation === undefined && !(settled.hints ?? []).some(hint => typeof waiting === "string" && hint.includes(waiting)),
+          { generation: settled.daemon?.generation ?? null, hints: settled.hints });
+        await noRepairLeft(rig, `${label} after the switch`);
+      } finally {
+        try { restore(); } finally { await rig.close(); }
+      }
+    },
+  };
+}

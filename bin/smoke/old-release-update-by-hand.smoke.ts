@@ -5,9 +5,11 @@
  *               processes, the next command working and `cotal update` exit 0.
  *  C stalled    the exchange host takes every exchange and never answers during `cotal update`. Pins exit 0
  *               and no claim that the update could not finish. Red until step 1.
+ *  Both check every line of `cotal update` against the owner's rule (old-release-update-next.ts).
  *
  *  Run: pnpm smoke:old-release-update-by-hand */
 import { check, exchangeSentence, runSuite, startRig, useCandidate, type Cell, type ExchangeMode } from "./fixtures/old-release-update.js";
+import { refusedWording } from "./fixtures/old-release-update-next.js";
 
 const source = "0.192.0";
 
@@ -30,7 +32,11 @@ const byHand = (mode: ExchangeMode): Cell => ({
       rig.exchange("answering");
       const text = update.stdout + update.stderr;
       console.log(`  C ${mode} update: ${JSON.stringify({ exit: update.exit, elapsedMs: update.elapsedMs, exchanges: exchange.count() })}`);
+      // On Windows the new code still refuses to restart a hosted Manager with running agents ("cannot
+      // preserve running agents … --stop-agents"). That belongs to moving Managers between releases, not
+      // to this change, so C answering stays red there for that reason.
       check(`C ${mode}: cotal update exits 0`, update.exit === 0, { exit: update.exit, tail: text.slice(-1500) });
+      check(`C ${mode}: no line refused by the owner's rule`, refusedWording(text).length === 0, refusedWording(text));
       if (mode === "stalled") check("C stalled: no claim that the update could not finish", !text.includes(exchangeSentence) && !text.includes("running manager continuity check"), text.slice(-1500));
       check(`C ${mode}: both agents still run as the same processes after cotal update`, rig.sameAgents(await rig.seats("agents after cotal update")));
     } finally { await rig.close(); }

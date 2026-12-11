@@ -124,7 +124,7 @@ export interface Rig {
 }
 interface CallOptions { timeout?: number; answer?: { when: string; with: string; afterMs: number }; env?: NodeJS.ProcessEnv }
 
-export async function startRig(opts: { source: string; shape: Shape; label: string }): Promise<Rig> {
+export async function startRig(opts: { source: string; shape: Shape; label: string; registry?: string }): Promise<Rig> {
   const home = homedir();
   // The native service reads the account's own config and Cotal homes; the CLI must use the same ones.
   const cotalHome = windows ? join(process.env.LOCALAPPDATA!, "Cotal") : join(home, ".cotal");
@@ -140,6 +140,8 @@ export async function startRig(opts: { source: string; shape: Shape; label: stri
     // which the release's service setup rightly refuses to record.
     PATH: (process.env.PATH ?? "").split(delimiter).filter(entry => entry !== "" && isAbsolute(entry)).join(delimiter),
     npm_config_prefix: prefix, npm_config_cache: join(root, "npm-cache"), DO_NOT_TRACK: "1", COTAL_TELEMETRY: "off", NO_COLOR: "1",
+    // A source that is not on the public registry is installed from the candidate registry.
+    ...(opts.registry ? { npm_config_registry: opts.registry } : {}),
   };
   const cleanup: Array<() => Promise<unknown> | unknown> = [];
   const unwind = async () => {
@@ -332,7 +334,10 @@ export interface Cell {
 }
 
 /** One Native cell suite: prepare the runner, pack the candidate once, run each cell in its own home. */
-export async function runSuite(suite: string, cells: Cell[]): Promise<never> {
+export async function runSuite(suite: string, cells: Cell[], provide: (work: string) => Promise<{ close(): Promise<unknown> | unknown; version: string }> = async work => {
+  const target = await candidate(work);
+  return Object.assign(target, { close: () => target.registry.close(), version: target.registry.identity.version as string });
+}): Promise<never> {
   requireDisposableRunner(suite);
   prepareRunner();
   const work = mkdtempSync(join(tmpdir(), "cotal-old-release-suite-"));
@@ -340,19 +345,19 @@ export async function runSuite(suite: string, cells: Cell[]): Promise<never> {
   for (const cell of cells) if (cell.skip) skip(cell.name, cell.skip);
   if (!runnable.length) skipSuite(`${suite}: every cell is skipped on ${process.platform}`);
   const packed = Date.now();
-  const target = await candidate(work);
+  const target = await provide(work);
   console.log(process.env.PACKED_CANDIDATE_DIR
-    ? `candidate ${target.registry.identity.version} from the pack job`
-    : `candidate ${target.registry.identity.version} packed in ${Math.round((Date.now() - packed) / 1000)} s`);
+    ? `candidate ${target.version} from the pack job`
+    : `candidate ${target.version} packed in ${Math.round((Date.now() - packed) / 1000)} s`);
   try {
     for (const cell of runnable) {
       console.log(`\n${cell.name}`);
       const started = Date.now();
-      try { await cell.run(work, target); }
+      try { await cell.run(work, target as never); }
       catch (error) { check(`${cell.name}: the cell ran to its checks`, false, (error as Error).stack ?? String(error)); }
       console.log(`  ${cell.name}: ${Math.round((Date.now() - started) / 1000)} s`);
     }
-  } finally { await target.registry.close(); }
+  } finally { await target.close(); }
   rmSync(work, { recursive: true, force: true });
   return finish();
 }
