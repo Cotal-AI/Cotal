@@ -16,7 +16,7 @@ import { measureChatTurns, processVersions, type ChatRig } from "./update-chat-t
 
 type Call = Awaited<ReturnType<Rig["cotal"]>>;
 
-/** The pid of the `supervise` process serving `space`, read from the process table, if exactly one runs. */
+/** The pid of the stack Manager serving `space` (a `__service-manager` process), read from the process table, if exactly one runs. */
 function supervisorPid(space: string): number | undefined {
   const rows = process.platform === "linux"
     ? spawnSync("ps", ["-eo", "pid=,args="], { encoding: "utf8" }).stdout
@@ -25,19 +25,27 @@ function supervisorPid(space: string): number | undefined {
     const match = /^\s*(\d+)\s+(.*)$/.exec(line);
     if (!match?.[1] || !match[2]) return [];
     const words = match[2].split(/\s+/);
-    return words.includes("supervise") && words.some((word, i) => word === "--space" && words[i + 1] === space || word === `--space=${space}`) ? [Number(match[1])] : [];
+    return words.includes("__service-manager") && words.some((word, i) => word === "--space" && words[i + 1] === space || word === `--space=${space}`) ? [Number(match[1])] : [];
   });
   return pids.length === 1 ? pids[0] : undefined;
 }
 
-/** The stack's Manager: its pid and birth from the process table, and the version it reports about itself. An
- *  npm install replaces files in place, so the package beside its entry names what is installed, not what it loaded. */
-async function managerOf(cotal: Rig["cotal"], space: string, what: string): Promise<{ pid: number; birth: string | null; reported?: string } | undefined> {
-  const pid = supervisorPid(space);
-  if (pid === undefined) return undefined;
-  let reported: string | undefined;
-  try { reported = JSON.parse((await cotal(`${what}: manager status`, ["manager", "status", "--space", space, "--json"], { timeout: 30_000 })).stdout).result?.version; } catch { /* not answering */ }
-  return { pid, birth: processBirth(pid) ?? null, reported };
+/** The stack's Manager: its pid and birth from the process table, and the version its own `status` command reports
+ *  (`endpoint invoke manager status`, whose reply data is the Manager's status). An npm install replaces files in
+ *  place, so the package beside its entry names what is installed, not what it loaded. When either read finds
+ *  nothing, what the commands returned is printed beside it. */
+async function managerOf(cotal: Rig["cotal"], space: string, what: string): Promise<{ pid: number | null; birth: string | null; reported?: string; instanceId?: string } | undefined> {
+  const pid = supervisorPid(space) ?? null;
+  const call = await cotal(`${what}: manager status`, ["endpoint", "invoke", "manager", "status", "--space", space, "--timeout", "10000", "--json"], { timeout: 60_000 });
+  let result: { data?: { version?: unknown; instanceId?: unknown }; responder?: { instanceId?: unknown } } | undefined;
+  try { result = JSON.parse(call.stdout.split(/\r?\n/).find(line => line.startsWith("{")) ?? "null")?.result; } catch { /* printed below */ }
+  const reported = typeof result?.data?.version === "string" ? result.data.version : undefined;
+  const instanceId = typeof result?.responder?.instanceId === "string" ? result.responder.instanceId : undefined;
+  if (pid === null || reported === undefined)
+    console.log(`  ${what} manager reads: ${JSON.stringify({ pid, status: { exit: call.exit, resultKeys: result ? Object.keys(result) : null, dataKeys: result?.data ? Object.keys(result.data) : null,
+      tail: (call.stdout + call.stderr).slice(-600) } })}`);
+  if (pid === null && reported === undefined) return undefined;
+  return { pid, birth: pid === null ? null : processBirth(pid) ?? null, reported, instanceId };
 }
 
 async function startStaticRig(pair: Pair, label: string): Promise<{ rig: ChatRig; close(): Promise<void> }> {
@@ -89,7 +97,7 @@ async function startStaticRig(pair: Pair, label: string): Promise<{ rig: ChatRig
     };
     const versions = async (what: string) => {
       const manager = await managerOf(cotal, space, what);
-      return processVersions({ seats }, what, manager && { pid: manager.pid, reported: manager.reported });
+      return processVersions({ seats }, what, manager && { pid: manager.pid ?? undefined, reported: manager.reported });
     };
     return { rig: { prefix, root, env, space, cotal, seats, versions }, close };
   } catch (error) {
