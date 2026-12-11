@@ -58,12 +58,16 @@ export class ScopedPtyRuntime extends LegacyPtyRuntime {
     const placement = terminalPlacement(this.lastTopology, this.supervised);
     if (placement.place === "refused") throw new SpawnRefused(placement.reason);
     if (placement.place === "in-process") return super.spawn(name, spec, cwd);
+    // terminalPlacement says scoped only for an inside read, which names the service the launch must run in.
+    if (this.lastTopology.state !== "inside") throw new SpawnRefused("a scoped terminal launch has no user service to require; the seat was not started");
+    const userService = this.lastTopology.unit;
     const rec = launchSeat({
       root: this.root,
       name,
       spec: { command: spec.command, args: spec.args, env: spec.env ?? {}, confirm: spec.confirm, confirmBefore: spec.confirmBefore, confirmReady: spec.confirmReady, confirmBlockers: spec.confirmBlockers, confirmNotice: spec.confirmNotice, artifacts: spec.artifacts },
       cwd,
       ...this.assignment(),
+      userService,
     });
     return this.hold(rec);
   }

@@ -143,12 +143,14 @@ custodian of an earlier release sends none, and the client then reports `pending
 outcome. `launchSeat` carries the spec's `confirmNotice` to the custodian's watch.
 
 A launch made from inside a systemd user service (the launcher's cgroup runs through
-`user@<uid>.service` and ends in a `.service`) starts its custodian in a transient user scope of its
+`user@<uid>.service` and sits at or below a `.service` group) starts its custodian in a transient user scope of its
 own, `cotal-seat-<seat id>.scope`, through `systemd-run --user --scope`. Stopping the launching
 service then leaves the seat running. The scope is named on the seat record and ends when its last
 process exits. If the user manager does not answer, the launch is refused before any process
 starts. A launch made anywhere else (a terminal session, a system service, a CI runner) starts the
-custodian as a plain detached process, as before.
+custodian as a plain detached process, as before. A caller that chose a scope passes the user
+service it placed the launch by as `userService`, and the launch is refused before any process
+starts unless the launcher still runs in that service.
 
 A seat scope is never stopped by its name, because a name does not bind one occurrence of the unit.
 When a launch fails after its scope may exist, the launcher kills its own `systemd-run` helper and

@@ -35,6 +35,11 @@ export interface LaunchSeatOpts {
    *  launched without them serves only a protocol v1 controller. */
   space?: string;
   managerInstanceId?: string;
+  /** The user service the caller placed this launch by, when it chose a scope for it. The launcher
+   *  reads its own placement again and refuses before any process exists unless it runs in that
+   *  service, so a launch chosen scoped never starts unscoped. Omitted keeps the launcher's own
+   *  choice. */
+  userService?: string;
 }
 
 function packageRoot(): string {
@@ -216,6 +221,8 @@ function startCustodian(opts: LaunchSeatOpts, artifactRoot: string) {
   if (process.platform !== "linux") throw unsupportedTransport();
   const assignment = assignmentOf(opts);
   const service = launchingUserService();
+  if (opts.userService !== undefined && service !== opts.userService)
+    throw new Error(`this launch was placed in a scope of its own for the user service ${opts.userService}, and the launcher ${service === undefined ? "could not confirm it runs in a user service" : `runs in ${service}`}; the seat was not started`);
   if (service) assertUserManager(service);
   mkdirSync(opts.root, { recursive: true, mode: 0o700 });
   const id = assertSeatId(opts.id ?? seatId());

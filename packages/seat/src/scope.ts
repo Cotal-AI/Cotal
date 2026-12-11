@@ -6,10 +6,11 @@ export type UserServiceTopology = { state: "inside"; unit: string } | { state: "
 
 /**
  * Whether a process whose `/proc/self/cgroup` holds `text` runs inside a systemd user SERVICE: its
- * cgroup sits under `user@<uid>.service` and its leaf is a `.service`. Stopping that service ends
- * every process in its cgroup, a custodian it spawned included, so a custodian launched from there
- * must start in a unit of its own.
- * - `inside`: such a service, named.
+ * cgroup sits under `user@<uid>.service`, at or below a `.service` group. Stopping that service ends
+ * every process in its cgroup and every group below it, a custodian it spawned included, so a
+ * custodian launched from there must start in a unit of its own.
+ * - `inside`: such a service, named: the first `.service` group below `user@<uid>.service`, which
+ *   may be the leaf or any ancestor of it.
  * - `outside`: proved not inside one: a login session, a scope, a system service, a CI runner. No
  *   user service stop owns a custodian launched there.
  * - `unknown`: the file could not be read, or is not the single unified (v2) line this reads. That is
@@ -19,8 +20,10 @@ export function classifyUserService(text: string | Error): UserServiceTopology {
   if (text instanceof Error) return { state: "unknown", reason: `the cgroup file could not be read (${(text as NodeJS.ErrnoException).code ?? "error"})` };
   const path = /^0::(\/[^\r\n]*)\n?$/.exec(text)?.[1];
   if (path === undefined) return { state: "unknown", reason: "the cgroup file is not a single unified (v2) hierarchy line" };
-  const leaf = path.split("/").at(-1) ?? "";
-  return /\/user@\d+\.service\//.test(path) && leaf.endsWith(".service") ? { state: "inside", unit: leaf } : { state: "outside" };
+  const parts = path.split("/");
+  const manager = parts.findIndex((p) => /^user@\d+\.service$/.test(p));
+  const unit = manager < 0 ? undefined : parts.slice(manager + 1).find((p) => p.endsWith(".service"));
+  return unit !== undefined ? { state: "inside", unit } : { state: "outside" };
 }
 
 /** {@link classifyUserService} for this process. */
