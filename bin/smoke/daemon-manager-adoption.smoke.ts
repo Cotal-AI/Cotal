@@ -257,6 +257,12 @@ try {
     await assert.rejects(waitForInstalledDaemonGeneration("1.0.0", { installed: () => true, quiet: true, timeoutMs: 1_500, retained: { ...cut, version: "1.0.0" },
       query: (async () => ({ ok: true, result: daemonStatus() })) as never }), /Cotal 1\.0\.0/);
   });
+  await group("retained wait: in a repair, local proof alone is not success", async () => {
+    await assert.rejects(waitForInstalledDaemonGeneration("1.0.0", { installed: () => true, quiet: true, timeoutMs: 1_500, retained: { ...cut, version: "1.0.0", repair: true },
+      query: (async () => ({ ok: true, result: daemonStatus({ version: "1.0.0" }) })) as never }), /mesh status could not be verified/);
+    await waitForInstalledDaemonGeneration("1.0.0", { installed: () => true, quiet: true, timeoutMs: 1_500, retained: { ...cut, version: "1.0.0", repair: true },
+      query: (async () => ({ ok: true, result: daemonStatus({ version: "1.0.0" }, [managerRow({ probeClass: "answering" })]) })) as never });
+  });
   console.log(`${failedGroups ? "FAIL" : "PASS"} retain-hosted wait groups done`);
 } finally {
   rmSync(root, { recursive: true, force: true });
