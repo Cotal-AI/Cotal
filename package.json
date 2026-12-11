@@ -1256,6 +1256,7 @@
     "smoke:daemon-fold-authority-route": "tsx bin/smoke/daemon-fold-authority-route.smoke.ts",
     "smoke:daemon-update-generation": "tsx bin/smoke/daemon-update-generation.smoke.ts",
     "smoke:daemon-update-convergence": "tsx bin/smoke/daemon-update-convergence.smoke.ts",
+    "smoke:daemon-status-watch-internal": "tsx bin/smoke/daemon-status-watch-internal.smoke.ts",
     "smoke:daemon-update-startup": "tsx bin/smoke/daemon-update-startup.smoke.ts",
     "smoke:daemon-setup-path-report": "pnpm --filter cotal-ai... build && tsx bin/smoke/daemon-setup-path-report.smoke.ts",
     "smoke:daemon-hidden-application": "tsx bin/smoke/daemon-hidden-application.smoke.ts",

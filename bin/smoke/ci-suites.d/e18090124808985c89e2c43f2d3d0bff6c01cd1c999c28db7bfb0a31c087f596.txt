@@ -1,0 +1,2 @@
+# The status-watch feed never carries the internal worker and hosted Manager fields. Real server, real subscriber.
+smoke:daemon-status-watch-internal
