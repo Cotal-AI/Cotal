@@ -1,5 +1,12 @@
 # @cotal-ai/connector-core
 
+## 0.203.1
+
+### Patch Changes
+
+- 8334ebe: Connectors reach their event plane through `MeshAgent.eventPlane` instead of the agent's endpoint. Its `principal()` and `events()` give the agent's principal and the event emitter's surface, each refused once the agent's logic port is retired, and the new `EventPlanePort` type names it.
+- 7e6a31d: The `cotal_spawn` result now names the harness the new agent runs on, such as `Started helper on #review (harness opencode, tmux)`, so the caller can confirm it got the harness it asked for, or see which one the manager chose when it asked for none. The manager already sent the harness in its spawn reply, as `agent`, and the tool dropped it. A spawn whose model pin could not be checked also names the harness, in its text and as `agent` in its structured result.
+
 ## 0.203.0
 
 ### Patch Changes

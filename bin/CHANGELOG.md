@@ -1,5 +1,31 @@
 # cotal-ai
 
+## 0.203.1
+
+### Patch Changes
+
+- 3ada6d9: The desktop app, its tray and its tooltip now show one word for the computer: Working, Reconnecting or Needs you. A drop to Reconnecting is shown only after 60 seconds, a manual check shows the current state at once, and an update in progress, including a background service older than the app, stays Working and asks nothing of you on the main screen. The line under "Cotal is updating" is the step that runs, and it says the agents keep running only where the update record says so. A background service that does not answer stays Reconnecting for 2 minutes and then needs you, with Repair. Reconnecting never shows a button on the computer card, and a space row in Reconnecting keeps only Remove. A start that lasts 90 seconds or more needs you unless the network is the reason, and a space the space owner has to allow needs you on its row and keeps Check again. Each space row gets its own word from the same three, and the main screen no longer says that an update waits for agents.
+- 397cb36: A command waiting for a lock, an update or the background service no longer gives up at once when the computer wakes from sleep. Lock waits, the wait for another command to finish changing the installation, the extension and update waits, and the background service's recovery waits now count only the time they spent waiting, so a computer that slept, a stopped process or a clock change no longer uses up the wait, and the command checks again before it reports that another process is in the way.
+- Updated dependencies [40d5315]
+- Updated dependencies [40d5315]
+- Updated dependencies [8334ebe]
+- Updated dependencies [0a5a392]
+- Updated dependencies [f705871]
+- Updated dependencies [397cb36]
+- Updated dependencies [c7bf595]
+- Updated dependencies [7e6a31d]
+  - @cotal-ai/auth@0.203.1
+  - @cotal-ai/cli@0.203.1
+  - @cotal-ai/connector-core@0.203.1
+  - @cotal-ai/core@0.203.1
+  - @cotal-ai/manager@0.203.1
+  - @cotal-ai/workspace@0.203.1
+  - @cotal-ai/delivery@0.203.1
+  - @cotal-ai/registry@0.203.1
+  - @cotal-ai/runtime@0.203.1
+  - @cotal-ai/owner-session@0.203.1
+  - @cotal-ai/seat@0.203.1
+
 ## 0.203.0
 
 ### Patch Changes
