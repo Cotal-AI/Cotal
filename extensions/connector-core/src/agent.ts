@@ -1317,8 +1317,8 @@ export class MeshAgent extends EventEmitter {
   /** The manager-facing commands: spawn, despawn, run, personas, history purge. Every dependency reads through at its use. */
   private readonly supervision = new AgentSupervision({
     config: () => this.config,
-    ep: () => this.ep,
-    managerCalls: () => this.managerCalls,
+    port: () => this.logicPort,
+    listManagerEndpoints: (input, instance) => this.managerCalls.listManagerEndpoints(input, instance),
     managerInvoke: (...args) => this.managerInvoke(...args),
     requireConnected: (...args) => this.requireConnected(...args),
     send: (...args) => this.send(...args),
@@ -1419,7 +1419,7 @@ export class MeshAgent extends EventEmitter {
     activeTurns: () => this.activeTurns,
     claimTurns: (...args) => this.claimTurns(...args),
     config: () => this.config,
-    ep: () => this.ep,
+    port: () => this.logicPort,
     hasTurnRelay: (...args) => this.hasTurnRelay(...args),
     legacyTurnPoll: () => this.legacyTurnPoll,
     setLegacyTurnPoll: (value) => { this.legacyTurnPoll = value; },

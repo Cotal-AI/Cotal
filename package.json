@@ -442,6 +442,7 @@
     "smoke:owner-receipt": "tsx extensions/connector-core/smoke/owner-receipt.smoke.ts",
     "smoke:owner-presence": "tsx extensions/connector-core/smoke/owner-presence.smoke.ts",
     "smoke:logic-port-boundary": "tsx extensions/connector-core/smoke/logic-port-boundary.smoke.ts",
+    "smoke:owner-calls": "tsx extensions/connector-core/smoke/owner-calls.smoke.ts",
     "smoke:continuity-probe": "tsx extensions/connector-core/smoke/continuity-probe.smoke.ts",
     "smoke:empty-id-ingest": "tsx extensions/connector-core/smoke/empty-id-ingest.smoke.ts",
     "smoke:inbox-window": "tsx extensions/connector-core/smoke/inbox-window.smoke.ts",
