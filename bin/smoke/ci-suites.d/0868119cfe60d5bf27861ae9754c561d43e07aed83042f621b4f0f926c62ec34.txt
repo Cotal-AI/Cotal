@@ -1,2 +1,0 @@
-# Where a hosted Manager unit's launch pins come from: the service manager, read by the launching process.
-smoke:manager-supervisor-pins

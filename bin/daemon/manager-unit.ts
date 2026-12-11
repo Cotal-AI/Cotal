@@ -10,7 +10,6 @@ import type { ManagerHost, ManagerIdentity as Identity, ManagerLocation, Manager
 import { platformManagerHost } from "./manager-host-platform.js";
 import { logManagerUnit } from "./manager-unit-log.js";
 import { ManagerStartProgress } from "./manager-start-progress.js";
-import { decodeExternalFrame, guardedFrame, supervisorGate, type SupervisorPins } from "./manager-supervisor.js";
 
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const managerIdentityWaitMs = 90_000;
@@ -240,10 +239,7 @@ export function relayManagerControl(home: string, paths: DaemonPaths): ManagerCo
   };
 }
 
-/** `pins` name the daemon service and invocation the unit was launched under. On Linux, without them,
- *  the unit refuses every state-changing frame; with pins the service manager does not confirm, it
- *  does not serve. */
-export async function serveManagerUnit(home: string, space: string, paths: DaemonPaths, version: string, unit: string, host = platformManagerHost, pins?: SupervisorPins) {
+export async function serveManagerUnit(home: string, space: string, paths: DaemonPaths, version: string, unit: string, host = platformManagerHost) {
   const ticket = readTicket(host, host.location(home, space, paths).file);
   const where = host.location(home, space, paths, ticket);
   const birth = processBirth(process.pid);
@@ -255,75 +251,31 @@ export async function serveManagerUnit(home: string, space: string, paths: Daemo
   const sockets = new Set<import("node:net").Socket>();
   let receive: ((frame: unknown) => void) | undefined;
   let parent: Pick<Identity, "pid" | "birth"> | undefined;
-  // On Linux a state-changing frame needs both the lifetime-record check and the supervisor systemd attests; reads keep the record check.
-  const attested = process.platform === "linux";
-  const gate = supervisorGate(host, paths.state === home ? home : undefined, attested ? pins : undefined);
-  const openedAt = new Map<import("node:net").Socket, ReturnType<typeof gate.opened>>();
-  // Visible to the daemon through hello: a unit with no binding serves reads and refuses every state change.
-  if (attested) void gate.unpinned.then(reason => { if (reason) observations.set("manager-supervisor", { kind: "manager-supervisor", state: "unpinned", reason }); });
   const answer = (socket: import("node:net").Socket, frame: object) => socket.end(`${JSON.stringify(frame)}\n`);
   const closeListener = await host.listen(where, (socket, readPeer) => {
     if (sockets.size >= 64) { socket.destroy(); return; }
     sockets.add(socket);
-    const opened = gate.opened();
-    openedAt.set(socket, opened);
-    socket.once("close", () => { sockets.delete(socket); openedAt.delete(socket); });
+    socket.once("close", () => sockets.delete(socket));
     socket.on("error", () => {});
     void (async () => {
       const peer = readPeer();
       if (!peer) return socket.destroy();
       const request = await readFrame(socket, 1000);
       if (request?.v !== 1 || request.nonce !== ticket.nonce || !request.frame || typeof request.frame !== "object") return socket.destroy();
-      // Only the frames the daemon sends are decoded; anything else, an internal notice included, ends here.
-      const frame = decodeExternalFrame(request.frame as Frame);
-      if (!frame) return socket.destroy();
-      // The peer occurrence this frame is decided for: its pid and the start token the listener read when
-      // it accepted the socket. Reads keep their contract and fall back to a token read now; a guarded
-      // Linux decision needs the token from acceptance, and without one it is refused.
-      const occurrence = peer.birth ?? processBirth(peer.pid);
-      const recordNames = (): { pid: number; start: string } | undefined => {
-        const owner = readLifetimeRecord(paths.lock);
-        return occurrence && owner?.start && peer.pid === owner.pid && owner.start === occurrence && (peer.birth === undefined || peer.birth === occurrence) && processBirth(peer.pid) === occurrence
-          ? { pid: owner.pid, start: owner.start } : undefined;
-      };
-      const owner = recordNames();
-      const daemon = owner !== undefined;
+      const frame = request.frame as Frame;
+      const owner = readLifetimeRecord(paths.lock);
+      const daemon = peer.pid === owner?.pid && owner.start && (peer.birth === undefined || peer.birth === owner.start) && processBirth(peer.pid) === owner.start;
       if (!daemon && frame.kind !== "machine-agents" && !(process.platform === "win32" && frame.kind === "stop")) return socket.destroy();
-      // Whether the frame can still be carried out: its connection is open and, for a forwarded frame, its attempt is new.
-      const admissible = () => !socket.destroyed && (frame.kind === "hello" || frame.kind === "stop" || (receive !== undefined && !pending.has(frame.attemptId)));
-      const deliver = () => {
-        if (frame.kind === "hello") return answer(socket, { v: 1, version, launch: launchId(ticket), observations: [...observations.values()] });
-        if (frame.kind === "stop") { answer(socket, { ok: true }); setImmediate(() => process.emit("SIGTERM", "SIGTERM")); return; }
-        const attemptId = frame.attemptId as string;
-        pending.set(attemptId, socket);
-        socket.once("close", () => { if (pending.get(attemptId) === socket) pending.delete(attemptId); });
-        receive!(frame);
-      };
-      if (attested && guardedFrame(frame)) {
-        if (!peer.birth) return socket.destroy();
-        const decision = await gate.admit({ pid: peer.pid, birth: occurrence }, opened, {
-          // The lifetime evidence is read again after the attestation read: it must still name this same occurrence.
-          admissible: () => admissible() && recordNames() !== undefined,
-          run: (changed) => {
-            if (changed) {
-              // Connections accepted under the previous supervisor, and any frame they still hold, end here.
-              for (const [other, at] of openedAt) if (other !== socket && gate.stale(at)) other.destroy();
-              // The notice goes to the Manager's receiver; a frame decided before the receiver is installed
-              // (a `stop`, the only guarded frame that needs none) changes the binding without one.
-              receive?.({ kind: "machine-supervisor-changed" });
-            }
-            deliver();
-          },
-        });
-        if (!decision.accepted) socket.destroy();
-        return;
-      }
-      if (!admissible()) return socket.destroy();
-      if (!attested && owner) {
+      if (daemon && owner?.start) {
         if (parent && (parent.pid !== owner.pid || parent.birth !== owner.start)) receive?.({ kind: "machine-supervisor-changed" });
         parent = { pid: owner.pid, birth: owner.start };
       }
-      deliver();
+      if (frame.kind === "hello") return answer(socket, { v: 1, version, launch: launchId(ticket), observations: [...observations.values()] });
+      if (frame.kind === "stop") { answer(socket, { ok: true }); setImmediate(() => process.emit("SIGTERM", "SIGTERM")); return; }
+      if (!receive || typeof frame.attemptId !== "string" || pending.has(frame.attemptId)) return socket.destroy();
+      pending.set(frame.attemptId, socket);
+      socket.once("close", () => { if (pending.get(frame.attemptId) === socket) pending.delete(frame.attemptId); });
+      receive(frame);
     })().catch(() => socket.destroy());
   });
   const identity = { ...native, pid: process.pid, birth, launch: launchId(ticket) };
