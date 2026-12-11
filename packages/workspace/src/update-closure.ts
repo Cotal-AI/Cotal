@@ -294,7 +294,8 @@ export function liveUpdateClosureOwner(record: UpdateRecovery, lookup = processS
 /** No generation may activate before reconciliation or restoration is verified. */
 export function updateActivationBlocked(): boolean {
   const record = readUpdateRecovery();
-  return linuxUpdateActivationFenced(record) || record !== undefined && record.phase !== "verified-ready";
+  // A paused retained decision is an installed target whose service runs: it activates as usual.
+  return linuxUpdateActivationFenced(record) || record !== undefined && record.phase !== "verified-ready" && record.retainedPending === undefined;
 }
 
 export function linuxUpdateActivationFenced(record = readUpdateRecovery()): boolean {
