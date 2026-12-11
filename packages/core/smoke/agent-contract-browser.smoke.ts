@@ -63,7 +63,7 @@ const digestInPage = runInContext("(json) => agentContract.agentPromptDigestAsyn
 check("the bundle loads with no process, require or Buffer", runInContext("typeof process + typeof require + typeof Buffer", page) === "undefinedundefinedundefined");
 check("loading the bundle computed no digest", digests === 0, digests);
 check("the bundle carries the command names, the cluster revision and the closed schemas as data",
-  browser.AGENT_CMD_TURN === "turn" && browser.AGENT_CMD_MODEL_CHOICES === "model-choices" && browser.AGENT_CLUSTER_REVISION === 12 && browser.AGENT_COMMANDS.length === AGENT_COMMANDS.length
+  browser.AGENT_CMD_TURN === "turn" && browser.AGENT_CMD_MODEL_CHOICES === "model-choices" && browser.AGENT_CLUSTER_REVISION === 13 && browser.AGENT_CMD_TURN_NOW === "turn-now" && browser.AGENT_COMMANDS.length === AGENT_COMMANDS.length
   && JSON.stringify(browser.AGENT_COMMANDS) === JSON.stringify(AGENT_COMMANDS) && Object.isFrozen(browser.AGENT_TURN_INPUT_SCHEMA));
 check("the bundle carries the AG-UI frame kind", browser.AGUI_FRAME_KIND === "ag-ui.frame" && browser.isAguiFramePart({ kind: "ag-ui.frame", data: {} }) === true);
 check("the bundle forms and recognises an event channel from the principal grammar",
@@ -136,10 +136,10 @@ check("both refuse a lone surrogate, with the same reason", syncRefuses && async
 
 // ── 4. the browser contract source for the agent cluster ──
 const source = agentBrowserContractSource();
-const previous = buildClusterArtifacts(buildClusterDocument(AGENT_CLUSTER.urn, 11, AGENT_COMMANDS.filter(c => c.name !== "model-choices")));
-check("removing the one additive command reproduces the full shipped revision 11 closure", previous.closureDigest === REVISION_11_CLOSURE, previous.closureDigest);
+const previous = buildClusterArtifacts(buildClusterDocument(AGENT_CLUSTER.urn, 11, AGENT_COMMANDS.filter(c => c.name !== "model-choices" && c.name !== "turn-now")));
+check("removing the two additive commands reproduces the full shipped revision 11 closure", previous.closureDigest === REVISION_11_CLOSURE, previous.closureDigest);
 check("the source names the current cluster's closure digest", source.clusterDigest === agentClusterArtifacts().closureDigest, source.clusterDigest);
-check("the source's document is the cluster document", JSON.stringify(source.document) === JSON.stringify(AGENT_CLUSTER) && source.label === "ai.cotal.agent@12");
+check("the source's document is the cluster document", JSON.stringify(source.document) === JSON.stringify(AGENT_CLUSTER) && source.label === "ai.cotal.agent@13");
 const generated = generateBrowserContracts([source]);
 const pinned = new Set(source.document.commands.flatMap((c) => [c.inputDigest, c.outputDigest]));
 check("the generator accepts the source: one cluster, one validator per distinct schema", generated.clusters === 1 && generated.closures === pinned.size, { clusters: generated.clusters, closures: generated.closures, distinct: pinned.size });

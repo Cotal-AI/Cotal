@@ -1,8 +1,8 @@
 /**
  * An agent's own harness commands and skills on its `agent` endpoint (SPEC 13.22): the `commands`,
- * `command`, `command-cancel`, `command-state`, `turn`, `interrupt` and `usage` handlers, the queue
- * between a `command` or `turn` request and the connector's next idle turn, and which of them the
- * agent's presence says it serves.
+ * `command`, `command-cancel`, `command-state`, `turn`, `turn-now`, `interrupt` and `usage` handlers,
+ * the queue between a `command` or `turn` request and the connector's next idle turn, and which of
+ * them the agent's presence says it serves.
  *
  * A command or turn starts only while no turn runs, which only the connector can see, so the
  * connector takes each queued one with {@link CommandQueue.dispatchNext}.
@@ -12,11 +12,12 @@ import type { SentAdmission } from "./sent-store.js";
 import type { SteerDispatcher } from "./steer-lane.js";
 import type { OptionDispatcher } from "./option-lane.js";
 import type { NativeDispatcher } from "./native-lane.js";
+import { TurnNowStep, type TurnNowLane } from "./turn-now-keys.js";
 import {
   AGENT_COMMAND_MESSAGE_MAX, AGENT_COMMAND_STATE_DETAIL, AGENT_CONTRACTS, EpEnvelopeError, fitCommandEntries,
   type CommandEntry, type CommandIdInput, type CommandInput, type CommandOutput, type CommandState, type CommandStateOutput, type CommandTarget,
   type CommandsOutput, type EpErrorCode, type EpPrincipalCommandDef, type EpPrincipalServeContext, type FirstCommand, type InterruptOutput,
-  type ModelChoice, type PresenceAgentEndpoint, type SetModelOutput, type TurnImage, type TurnInput, type UsageOutput,
+  type ModelChoice, type PresenceAgentEndpoint, type SetModelOutput, type TurnImage, type TurnInput, type TurnNowInput, type TurnNowOutput, type UsageOutput,
 } from "@cotal-ai/core";
 
 /** A `commands` or `usage` reply waits at most this long for the harness. */
@@ -79,8 +80,13 @@ export interface CommandDispatcher {
   /** Stop the turn the harness is running, resolving once the harness answered: `interrupted` when it
    *  stopped one, `idle` when none ran. The connector then ends that turn as it ends one its user
    *  stopped, so the next queued command can start. Without it, `interrupt` is `unimplemented`. A
-   *  throw leaves the outcome unknown. */
-  interrupt?(): Promise<InterruptOutput["state"]>;
+   *  throw leaves the outcome unknown. With `handle`, from {@link running}, it stops that turn only and
+   *  answers `idle` when another turn or none runs; {@link CommandRefused} then says the harness did
+   *  not accept the stop and nothing changed. */
+  interrupt?(handle?: unknown): Promise<InterruptOutput["state"]>;
+  /** The connector's handle of the turn the harness runs now, undefined when none runs. With it,
+   *  `interrupt` and `turn`, the agent serves `turn-now`. */
+  running?(): unknown;
   /** Start a turn on the owner's words, which the harness takes as its user's own message, resolving
    *  once the harness accepted it. Throw {@link CommandRefused} when the harness refused it and
    *  nothing started. Without it, `turn` is `unimplemented`. */
@@ -131,6 +137,8 @@ export type CommandDispatch = "empty" | "dispatched" | "failed" | "busy";
 export interface CommandQueue {
   /** How many commands are queued. */
   readonly queued: number;
+  /** The next one is the owner's `turn-now` words, which go before any waiting message too. */
+  readonly ownerFirst: boolean;
   /** Take the oldest queued command and hand it to the dispatcher. At most one is taken at a time. A
    *  call made while another call's take is in flight takes nothing: it answers when that take settles,
    *  `empty` if nothing is queued then, else `busy`, and the connector checks the harness is free
@@ -149,6 +157,8 @@ interface Entry {
   readonly id: string;
   readonly job: { readonly command: AgentCommand } | { readonly turn: AgentTurn };
   state: CommandState;
+  /** A `turn-now` item: it goes ahead of every other queued one. */
+  readonly now?: true;
 }
 
 const B32 = "abcdefghijklmnopqrstuvwxyz234567";
@@ -193,12 +203,18 @@ async function runEntry(e: Entry | undefined, dispatcher: CommandDispatcher | un
  * refused everything queued. The guard is set before `take` enters the dispatcher, so a dispatcher
  * that calls back from inside its own dispatch is an overlapping call too.
  */
-function takeGate(queuedCount: () => number, take: () => Promise<CommandDispatch>, closed: Promise<void>): () => Promise<CommandDispatch> {
+function takeGate(queuedCount: () => number, take: () => Promise<CommandDispatch>, closed: Promise<void>, stopping: () => Promise<void> | undefined): () => Promise<CommandDispatch> {
   // The take in flight, which resolves with the queue length at the moment the take settled.
   let inFlight: Promise<number> | undefined;
   let closedNow = false;
   void closed.then(() => { closedNow = true; });
   return async () => {
+    // A `turn-now` stop in flight: nothing starts until it answers, so it never stops what starts.
+    const stop = stopping();
+    if (stop) {
+      await Promise.race([stop, closed]);
+      return closedNow || queuedCount() === 0 ? "empty" : "busy";
+    }
     if (inFlight) {
       const atSettlement = await Promise.race([inFlight, closed.then(() => 0)]);
       return closedNow || atSettlement === 0 ? "empty" : "busy";
@@ -228,12 +244,14 @@ function within<T>(work: () => Promise<T>, ms: number): Promise<T> {
 export function servedCommands(dispatcher: CommandDispatcher | undefined): PresenceAgentEndpoint {
   const now = dispatcher !== undefined && dispatcher.unsupported?.() === undefined;
   const turn = now && typeof dispatcher.turn === "function";
+  const interrupt = now && typeof dispatcher.interrupt === "function";
   return {
-    interrupt: now && typeof dispatcher.interrupt === "function",
+    interrupt,
     turn,
     images: turn && dispatcher.images === true,
     usage: now && typeof dispatcher.usage === "function",
     setModel: now && typeof dispatcher.setModel === "function",
+    ...(turn && interrupt && typeof dispatcher.running === "function" ? { turnNow: true as const } : {}),
   };
 }
 
@@ -276,6 +294,37 @@ export interface LaneObserver {
   output?(id: string, output: string): void;
 }
 
+const frontFirst = (q: Entry[]): Entry[] => [...q.filter((e) => e.now), ...q.filter((e) => !e.now)];
+
+/** The `turn-now` step over this lane's dispatcher. */
+function turnNowStep(dispatcher: CommandDispatcher | undefined, enqueue: TurnNowLane["enqueue"], place: TurnNowLane["place"], answered: () => void): TurnNowStep {
+  return new TurnNowStep({
+    running: () => dispatcher!.running!(),
+    stop: (handle) => dispatcher!.interrupt!(handle),
+    isRefusal: (e) => e instanceof CommandRefused,
+    enqueue, place, answered,
+  });
+}
+
+/** Where a `turn-now` item stands, and how many `turn-now` items start before it while it is queued. */
+function placeOf(e: Entry | undefined, queued: Entry[]): { where: TurnNowOutput["where"]; ahead: number } {
+  const kind = e?.state.kind;
+  return { where: kind === "started" || kind === "taken" ? kind : "queued", ahead: e ? Math.max(0, queued.filter((x) => x.now).indexOf(e)) : 0 };
+}
+
+function turnNow(ctx: EpPrincipalServeContext, dispatcher: CommandDispatcher | undefined, closed: boolean, step: TurnNowStep): Promise<TurnNowOutput> {
+  notSelf(ctx, "gives itself a turn");
+  const input = ctx.request.args as unknown as TurnNowInput;
+  const cause = dispatcher?.unsupported?.();
+  if (!servedCommands(dispatcher).turnNow)
+    throw refused("unimplemented", `this agent's connector cannot stop its running turn for the owner's words now${cause !== undefined ? `: ${cause}` : ""}`);
+  const images = input.images ?? [];
+  if (images.length && !dispatcher!.images) throw refused("unimplemented", "this agent's harness takes no images");
+  if (input.text === "" && !images.length) throw refused("bad-request", "a turn needs text or an image");
+  if (closed) throw refused("unavailable", "this agent is stopping");
+  return step.take({ envelopeId: ctx.request.id, key: input.key, text: input.text, images, deadlineMs: ctx.request.deadlineMs, receivedAt: ctx.receivedAtMonotonicMs });
+}
+
 /** `first` is the command the launch handed this agent. It is queued before any other, under the
  *  id its spawn named, and waits until the harness runs commands. */
 export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQueued: () => void, first?: FirstCommand, observer?: LaneObserver): CommandLane {
@@ -287,7 +336,8 @@ export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQ
   // is not shown it until the harness runs commands.
   let held: Entry | undefined;
 
-  const queued = (): Entry[] => [...entries.values()].filter((e) => e.state.kind === "queued" && e !== held);
+  // `turn-now` items first, in the order they came, then the rest in theirs.
+  const queued = (): Entry[] => frontFirst([...entries.values()].filter((e) => e.state.kind === "queued" && e !== held));
   // What the cap counts: every entry waiting, the held first command included.
   const waiting = (): number => [...entries.values()].filter((e) => e.state.kind === "queued").length;
   const known = (id: string): Entry => {
@@ -333,7 +383,7 @@ export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQ
   }
   if (first) seed(first);
 
-  function enqueue(job: Entry["job"]): CommandOutput {
+  function enqueue(job: Entry["job"], now = false): CommandOutput {
     if (closed) throw refused("unavailable", "this agent is stopping");
     if (waiting() >= MAX_QUEUED_COMMANDS) throw refused("resource-exhausted", `${MAX_QUEUED_COMMANDS} commands and turns are already queued`);
     let id: string;
@@ -342,7 +392,7 @@ export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQ
     // heard about is still listed.
     if (observer && !observer.admit(admission(id, job)))
       throw refused("resource-exhausted", "this agent's read-back store has used its sequence numbers; it takes nothing more until it restarts");
-    entries.set(id, { id, job, state: { kind: "queued" } });
+    entries.set(id, { id, job, state: { kind: "queued" }, ...(now ? { now: true as const } : {}) });
     onQueued();
     return { id };
   }
@@ -369,6 +419,7 @@ export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQ
     return enqueue({ turn: { text: input.text, images } });
   }
 
+  const step = turnNowStep(dispatcher, (text, images) => enqueue({ turn: { text, images } }, true).id, (id) => placeOf(entries.get(id), queued()), onQueued);
   async function interrupt(ctx: EpPrincipalServeContext): Promise<InterruptOutput> {
     notSelf(ctx, "interrupts its own turn");
     if (!dispatcher?.interrupt) throw refused("unimplemented", "this agent's connector cannot interrupt a turn");
@@ -387,7 +438,7 @@ export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQ
   // Settles on close, so a call waiting on a take that never settles still answers.
   let closing!: () => void;
   const closed$ = new Promise<void>((resolve) => { closing = resolve; });
-  const gate = takeGate(() => queued().length, take, closed$);
+  const gate = takeGate(() => queued().length, take, closed$, () => step.stopping());
 
   function cancel({ id }: CommandIdInput): CommandStateOutput {
     const e = known(id);
@@ -405,11 +456,15 @@ export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQ
       { command: "command-cancel", contract: AGENT_CONTRACTS["command-cancel"], handler: (ctx) => cancel(ctx.request.args as unknown as CommandIdInput) },
       { command: "command-state", contract: AGENT_CONTRACTS["command-state"], handler: (ctx) => ({ state: known((ctx.request.args as unknown as CommandIdInput).id).state }) },
       { command: "turn", contract: AGENT_CONTRACTS.turn, handler: (ctx) => turn(ctx) },
+      { command: "turn-now", contract: AGENT_CONTRACTS["turn-now"], handler: (ctx) => turnNow(ctx, dispatcher, closed, step) },
       { command: "interrupt", contract: AGENT_CONTRACTS.interrupt, handler: (ctx) => interrupt(ctx) },
       { command: "usage", contract: AGENT_CONTRACTS.usage, handler: () => readUsage(dispatcher) },
     ],
     get queued() {
       return queued().length;
+    },
+    get ownerFirst() {
+      return queued()[0]?.now === true;
     },
     dispatchNext: gate,
     close() {

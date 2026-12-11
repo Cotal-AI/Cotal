@@ -45,6 +45,9 @@ interface ClaudeCommandsOptions {
   publishes?(): boolean;
   /** The event plane's view the steer lane reads (`steer.ts`). Without it the seat serves no steer. */
   steer?: Omit<ClaudeSteerHost, "feed">;
+  /** The event plane's open run, given only on a seat whose plane is armed: the prompt it began with
+   *  names the turn `turn-now` stops. Without it the seat serves no `turn-now`. */
+  openTurn?: ClaudeSteerHost["openTurn"];
   bounds?: typeof BOUNDS;
 }
 
@@ -116,11 +119,13 @@ export function claudeCommands(o: ClaudeCommandsOptions): CommandDispatcher {
       }),
     } : {}),
     ...(o.steer ? { steer: claudeSteer({ ...o.steer, feed: o.feed }) } : {}),
-    async interrupt() {
+    ...(o.openTurn ? { running: () => o.openTurn!()?.promptId } : {}),
+    async interrupt(handle?: unknown) {
       const feed = served();
       const stopped = o.interrupting();
       const late = `the command mod did not answer within ${bounds.interruptMs / 1000} s`;
-      const answer = expect(await within(feed.request({ op: "interrupt" }), bounds.interruptMs, late), "interrupt");
+      const ask = typeof handle === "string" ? { op: "interrupt" as const, prompt: handle } : { op: "interrupt" as const };
+      const answer = expect(await within(feed.request(ask), bounds.interruptMs, late), "interrupt");
       if (answer.reason) o.warn(`a remote interrupt stopped the turn, and ${answer.reason}`);
       if (answer.outcome === "interrupted") await stopped?.();
       return answer.outcome;

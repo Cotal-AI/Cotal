@@ -289,6 +289,7 @@ function testAgent(ep: CotalEndpoint, w: Who): TestAgent {
       handler: () => { throw new EpEnvelopeError("unimplemented", "this test agent has no settings", undefined, "not-executed"); } })),
     ...(["native-controls", "native-action", "native-action-state", "model-choices"] as const).map((command) => ({ command, contract: AGENT_CONTRACTS[command],
       handler: () => { throw new EpEnvelopeError("unimplemented", "this test agent has no native controls", undefined, "not-executed"); } })),
+    { command: "turn-now", contract: AGENT_CONTRACTS["turn-now"], handler: () => { throw new EpEnvelopeError("unimplemented", "this test agent cannot stop its turn", undefined, "not-executed"); } },
   ];
   agent.serve = ep.servePrincipal({ handlers });
   return agent;
@@ -387,7 +388,7 @@ try {
   check("cell 1: describe answers the fixed cluster inline, public, under the agent's owner",
     answer?.public === true && answer.descriptor.endpoint === "agent" && answer.descriptor.owner === A
     && answer.descriptor.clusters[0].digest === agentClusterArtifacts().closureDigest
-    && JSON.stringify(answer.descriptor.clusters[0].commands) === JSON.stringify(["prompts", "prompt", "prompt-answer", "commands", "command", "command-cancel", "command-state", "interrupt", "set-name", "turn", "usage", "set-model", "set-label", "sent", "sent-item", "steer", "options", "set-option", "native-controls", "native-action", "native-action-state", "model-choices"]), describe);
+    && JSON.stringify(answer.descriptor.clusters[0].commands) === JSON.stringify(["prompts", "prompt", "prompt-answer", "commands", "command", "command-cancel", "command-state", "interrupt", "set-name", "turn", "usage", "set-model", "set-label", "sent", "sent-item", "steer", "options", "set-option", "native-controls", "native-action", "native-action-state", "model-choices", "turn-now"]), describe);
   check("cell 1: the agent's handlers saw three requests, each under the owner word from alice.web's triple",
     coder.calls.length === 3 && coder.calls.every((c) => c.authority === "owner" && c.caller === `${A}.web.${W.web.uid}`), coder.calls);
   await until(() => webEp.getRoster().find((p) => p.card.id === `${A}.coder`)?.prompts?.seq === coder.seq, 8000);
@@ -898,7 +899,7 @@ try {
   }
 
   // ── cell 30: stopping the endpoint ends its principal serve ──
-  const stubHandlers = (prompts?: EpPrincipalCommandDef["handler"]): EpPrincipalCommandDef[] => (["prompts", "prompt", "prompt-answer", "commands", "command", "command-cancel", "command-state", "interrupt", "set-name", "turn", "usage", "set-model", "set-label", "sent", "sent-item", "steer", "options", "set-option", "native-controls", "native-action", "native-action-state", "model-choices"] as const).map((command) => ({
+  const stubHandlers = (prompts?: EpPrincipalCommandDef["handler"]): EpPrincipalCommandDef[] => (["prompts", "prompt", "prompt-answer", "commands", "command", "command-cancel", "command-state", "interrupt", "set-name", "turn", "usage", "set-model", "set-label", "sent", "sent-item", "steer", "options", "set-option", "native-controls", "native-action", "native-action-state", "model-choices", "turn-now"] as const).map((command) => ({
     command, contract: AGENT_CONTRACTS[command],
     handler: command === "prompts" && prompts ? prompts : (ctx) => ({ runtime: { id: ctx.principal.runtimeId, startedAt: 1 }, seq: 0, open: [], closed: [] }),
   }));

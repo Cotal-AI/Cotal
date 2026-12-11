@@ -1,0 +1,3 @@
+# turn-now on the structured Claude seat, with the shipped lane and this suite as Claude: the stop names the running turn's
+# replayed UUID, the words start first when it ends, an ended turn is never stopped, and a refused stop keeps them queued.
+smoke:claude-structured-turn-now

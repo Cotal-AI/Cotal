@@ -149,6 +149,9 @@ before it asks Codex. Right after a skill's turn, waiting messages go before the
 TUI, and answers `interrupted`. It answers `idle` when no turn runs, and when Codex refuses because
 the turn already ended. A stopped turn ends `interrupted`, which the host handles as an Escape in
 the TUI: the messages it carried count as delivered, and the next queued skill runs.
+`turn-now` sends `turn/interrupt` with the id of the turn running when it was asked, so Codex
+stops that turn only, and the owner's words are the next turn, before queued skills and waiting
+messages.
 
 `turn` runs the owner's words as a turn of its own on the same thread, again only while no other
 turn runs. `turn/start` carries the text, and each image as `{ type: "image", url }` with a `data:`

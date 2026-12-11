@@ -653,6 +653,11 @@ export class MeshAgent extends EventEmitter {
     return this.agentEndpoint?.commands.queued ?? 0;
   }
 
+  /** The next waiting command is the owner's `turn-now` words, which go before any waiting message. */
+  get ownerFirst(): boolean {
+    return this.agentEndpoint?.commands.ownerFirst ?? false;
+  }
+
   /** Hand the oldest waiting command to the connector's dispatcher. Call it only while no turn runs. */
   dispatchNextCommand(): Promise<CommandDispatch> {
     return this.agentEndpoint?.commands.dispatchNext() ?? Promise.resolve("empty");

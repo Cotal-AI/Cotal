@@ -14,7 +14,9 @@
  * no other turn opened since. A model switch reaches the mod only once claude's list names the model
  * and its effort; it answers what later turns run, keeping the launch effort when it names none, and
  * an unreadable list, an unlisted model or effort, a mod that took another switch and a silent mod
- * each map to their outcome. Presence shows the switch served only while a mod runs.
+ * each map to their outcome. Presence shows the switch served only while a mod runs. `turn-now` is
+ * served only with the plane's open run, which names the turn by its prompt, and its stop asks the
+ * mod for that prompt's turn only.
  *
  * Run: pnpm smoke:claude-command-dispatcher
  * Graded: node scripts/mutation-proof.mjs --config extensions/connector-claude-code/smoke/mutations/command-dispatcher.json
@@ -39,7 +41,7 @@ import { commandSocketPath, openCommandFeed, type CommandFeed } from "../src/com
 import { claudeCommands, commandTurns } from "../src/commands.js";
 import { createClaudeHandle } from "../src/hooks.js";
 
-const EXPECTED_CELLS = 72;
+const EXPECTED_CELLS = 79;
 const READER = join(dirname(fileURLToPath(import.meta.url)), "..", "dist", "command-reader.cjs");
 const scratch = mkdtempSync(join(tmpdir(), "cmd-disp-"));
 process.env.TMPDIR = scratch;
@@ -407,6 +409,29 @@ async function interrupting(): Promise<void> {
   check("an interrupt with no answer within its bound is internal, outcome unknown", /^internal\/unknown: .*did not answer within 0\.4 s/.test(refusal(silent)), refusal(silent));
 }
 
+/** `turn-now` on the plugin seat: the open run's prompt names the turn, and the mod is asked to stop
+ *  that prompt's turn only. */
+async function turningNow(): Promise<void> {
+  let open: { threadId: string; runId: string; promptId: string } | undefined = { threadId: "t", runId: "r1", promptId: "p1" };
+  const now = claudeCommands({ feed: () => feed, interrupting: () => async () => {}, warn: () => {}, bounds: BOUNDS, openTurn: () => open });
+  check("a seat given its plane's open run serves turn-now", servedCommands(now).turnNow === true, servedCommands(now));
+  check("a seat given no open run serves no turn-now", servedCommands(dispatcher).turnNow === undefined, servedCommands(dispatcher));
+  check("the running turn is named by the prompt its run began with", now.running?.() === "p1");
+  open = undefined;
+  check("with no run open, none is named", now.running?.() === undefined);
+  const p = settled(now.interrupt!("p1"));
+  const req = await reader!.next();
+  check("the stop asks the mod for that prompt's turn only", req?.op === "interrupt" && req.prompt === "p1", req);
+  if (req) await answer(req, { op: "interrupt", outcome: "idle" });
+  const r = await Promise.race([p, wait(3_000).then((): Reply => ({ ok: false, error: new Error("no reply within 3 s") }))]);
+  check("a mod that found another turn answers idle", r.ok && r.value === "idle", r);
+  const plain = settled(now.interrupt!());
+  const bare = await reader!.next();
+  check("a plain interrupt names no prompt", bare?.op === "interrupt" && !("prompt" in bare), bare);
+  if (bare) await answer(bare, { op: "interrupt", outcome: "idle" });
+  await plain;
+}
+
 async function readerLeaves(): Promise<void> {
   const { call, lane, run } = laneOver(dispatcher);
   const gone = await run("deploy", "", async () => { reader!.child.kill("SIGTERM"); });
@@ -512,6 +537,7 @@ try {
   await usageReading();
   await switching();
   await interrupting();
+  await turningNow();
   await readerLeaves();
   await queueing();
   await hookTurns();

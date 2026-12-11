@@ -21,7 +21,7 @@ import type { FixedPolicy } from "./fixed-options.js";
 import { codexSkillEntries, enabledSkills } from "./skills.js";
 import { codexSteer, type CodexSteerHost } from "./steer.js";
 
-type ThreadHost = Pick<AppServerDriver, "listSkills" | "startSkillTurn" | "startTurn" | "interruptTurn" | "contextUsage" | "model" | "listModels" | "qualifiedModelProvider" | "switchModel" | "thread" | "steerTurn" | "gen" | "isCurrent"> & SettingsHost & NativeHost;
+type ThreadHost = Pick<AppServerDriver, "listSkills" | "startSkillTurn" | "startTurn" | "interruptTurn" | "currentTurnId" | "contextUsage" | "model" | "listModels" | "qualifiedModelProvider" | "switchModel" | "thread" | "steerTurn" | "gen" | "isCurrent"> & SettingsHost & NativeHost;
 
 /** Start a turn. An error answer means Codex refused it; a request it never answered may have
  *  started one. Resolves with what `start` resolved with. */
@@ -56,7 +56,8 @@ export function codexCommands(host: () => ThreadHost, steer?: Omit<CodexSteerHos
       const found = skill;
       await started(() => host().startSkillTurn(found.name, found.path, args));
     },
-    interrupt: () => host().interruptTurn(),
+    interrupt: (handle) => host().interruptTurn(typeof handle === "string" ? handle : undefined),
+    running: () => host().currentTurnId,
     images: true,
     turn: async ({ text, images, id }) => {
       const turnId = await started(() => host().startTurn(text, images));
