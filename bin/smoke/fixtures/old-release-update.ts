@@ -83,8 +83,11 @@ export function prepareRunner(): void {
   const sums = readFileSync(join(work, "SHA256SUMS"), "utf8").split("\n").find(line => line.endsWith(` ${archive}.${ext}`))?.split(/\s+/)[0];
   const got = spawnSync(process.execPath, ["-e", `process.stdout.write(require('crypto').createHash('sha256').update(require('fs').readFileSync(${JSON.stringify(join(work, `nats.${ext}`))})).digest('hex'))`], { encoding: "utf8" }).stdout;
   assert.equal(got, sums, "nats-server archive checksum");
-  const unpack = windows ? spawnSync("tar", ["-xf", join(work, `nats.${ext}`), "-C", work]) : spawnSync("tar", ["-xzf", join(work, `nats.${ext}`), "-C", work]);
-  assert.equal(unpack.status, 0, "unpack nats-server");
+  // Under Git Bash, `tar` is GNU tar, which reads `C:\…` as a remote host; Windows' own bsdtar unpacks zip.
+  const unpack = windows
+    ? spawnSync(join(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe"), ["-xf", join(work, `nats.${ext}`), "-C", work])
+    : spawnSync("tar", ["-xzf", join(work, `nats.${ext}`), "-C", work]);
+  assert.equal(unpack.status, 0, `unpack nats-server: ${unpack.stderr}`);
   process.env.PATH = [join(work, archive), process.env.PATH].join(delimiter);
 }
 
