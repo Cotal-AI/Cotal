@@ -138,17 +138,11 @@ export async function admitReconciliation(current: string, rt: UpdateRuntime, ta
       return false;
     }
   } catch (e) {
-    if (rt.env.COTAL_AUTO_UPDATE === "1") recordUpdateDeferral(current, "waiting for agents to stop");
-    rt.err(c.red(`✗ running manager continuity check: ${refusal(e)}`));
-    if (isMeshRegistryError(e)) {
-      const { outcome, code } = registryFailure(e);
-      recordTelemetryFailure(outcome, code, "the mesh registry could not be read during the Manager continuity check");
-    } else if (isConnectRefusal(e)) {
-      recordTelemetryFailure("refused", e.code, "the Manager continuity check could not access its target");
-    } else if (isCommandFailure(e)) {
-      recordTelemetryFailure(e.outcome, e.code, "the Manager continuity check stopped the update");
-    }
-    return false;
+    // A deferred service switch is not a failed check: the reconcile goes on and the switch is left to
+    // the service, as the install path does (update-release.ts reportRestartAdmission).
+    if (!isCommandFailure(e) || e.native?.code !== "GENERATION_PENDING") return continuityRefused(e, current, rt);
+    recordUpdateDeferral(current, e.remedy ?? e.message);
+    rt.out(e.remedy ?? e.message);
   }
 
   reportUncheckedPreparedRecords(rt, target);
@@ -160,6 +154,20 @@ export async function admitReconciliation(current: string, rt: UpdateRuntime, ta
     return false;
   }
   return true;
+}
+
+function continuityRefused(e: unknown, current: string, rt: UpdateRuntime): false {
+  if (rt.env.COTAL_AUTO_UPDATE === "1") recordUpdateDeferral(current, "waiting for agents to stop");
+  rt.err(c.red(`✗ running manager continuity check: ${refusal(e)}`));
+  if (isMeshRegistryError(e)) {
+    const { outcome, code } = registryFailure(e);
+    recordTelemetryFailure(outcome, code, "the mesh registry could not be read during the Manager continuity check");
+  } else if (isConnectRefusal(e)) {
+    recordTelemetryFailure("refused", e.code, "the Manager continuity check could not access its target");
+  } else if (isCommandFailure(e)) {
+    recordTelemetryFailure(e.outcome, e.code, "the Manager continuity check stopped the update");
+  }
+  return false;
 }
 
 /** The running meshes an `ambiguous-target` named, or undefined when this refusal names none to act
