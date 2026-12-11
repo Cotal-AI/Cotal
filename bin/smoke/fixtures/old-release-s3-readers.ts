@@ -28,6 +28,8 @@ const TARGET = "0.204.0";
 /** P's installation: the published release that publishes the target, and the published target itself. */
 const STAGED_PREVIOUS = "0.203.0";
 const STAGED_TARGET = "0.203.1";
+/** The newer release a second update takes over a standing decision. */
+const STAGED_NEXT = "0.203.3";
 const HOLD_MS = 30_000;
 const cotalHome = join(homedir(), ".cotal");
 const recordFile = join(cotalHome, "update-recovery.json");
@@ -381,8 +383,10 @@ const journal = transaction.journalExecutionTransaction(installed, generation, j
 const previous = JSON.parse(readFileSync(join(installed, "package.json"), "utf8")).version;
 ws.writeUpdateRecovery({ previous, target, installed: previous, phase: "replacing", reason: "global replacement in progress", owner, snapshot, execution: journal });
 transaction.publishExecutionTransaction(installed, journal);
-ws.writeUpdateRecovery({ ...s3, previous, target, installed: target, owner, snapshot, execution: journal,
+// Without a decision the stand-in leaves the ordinary record of a transaction that published and then exited.
+if (s3) ws.writeUpdateRecovery({ ...s3, previous, target, installed: target, owner, snapshot, execution: journal,
   retainedPending: { ...s3.retainedPending, transaction: owner.nonce } });
+else ws.writeUpdateRecovery({ previous, target, installed: target, phase: "replacing", reason: "global replacement in progress", owner, snapshot, execution: journal });
 release();
 process.stdout.write(JSON.stringify({ owner, snapshot, journal, generation }) + "\\n");
 `;
@@ -444,6 +448,59 @@ export function plainUpdateCell(agents: 2 | 0): Cell {
         serviceLog(label);
       } finally {
         clearRig(snapshot);
+        await rig.close();
+      }
+    },
+  };
+}
+
+/** (iv) A second update over a standing decision: Managers of 0.203.0 keep their agents; 0.203.1 is published and
+ *  leaves the paused decision; then 0.203.3 is published over it and leaves the B to C record of a transaction that
+ *  exited. Then an older installation (0.192.0, by its path, on the same Cotal home) runs a plain `cotal update`. */
+export function chainCell(): Cell {
+  const label = "C chain";
+  return {
+    name: `${label}: an older installation's plain \`cotal update\` on the ${STAGED_TARGET} -> ${STAGED_NEXT} record that replaced a standing decision, with ${STAGED_PREVIOUS} Managers occupied`, skip,
+    async run() {
+      const rig = await startRig({ source: STAGED_PREVIOUS, shape: "npm", label: "s3-chain" });
+      const snapshots: string[] = [];
+      try {
+        const base = await baseline(rig, label);
+        const cli = join(rig.prefix, "bin/cotal");
+        const older = join(rig.root, "older");
+        const olderEnv = { ...rig.env, npm_config_prefix: older, PATH: [join(older, "bin"), rig.env.PATH].join(delimiter) };
+        const install = spawnSync("npm", ["install", "-g", "--prefix", older, `cotal-ai@${SOURCE}`, "--no-audit", "--no-fund"], { env: olderEnv, encoding: "utf8", timeout: 600_000 });
+        check(`${label}: rig: ${SOURCE} installed as a second installation`, install.status === 0, (install.stderr || install.stdout).slice(-800));
+        if (install.status !== 0) return;
+        const installedRoot = realpathSync.native(join(rig.prefix, "lib/node_modules/cotal-ai"));
+        const stage = (target: string, s3: unknown) => {
+          const staged = spawnSync(process.execPath, ["--input-type=module", "-e", STAGED_HELPER, installedRoot],
+            { env: { ...rig.env, COTAL_RIG_STAGE: JSON.stringify([rig.prefix, target, s3]) }, encoding: "utf8", timeout: 600_000 });
+          const left = staged.status === 0 ? jsonLine(staged.stdout) as { snapshot: string; journal: string } | null : null;
+          check(`${label}: rig: the published ${target} was staged and published`, !!left, (staged.stderr || staged.stdout).slice(-1500));
+          if (left) snapshots.push(left.snapshot);
+          return left;
+        };
+        const s3 = await s3Record(rig, { pid: 0, start: "", nonce: "" }, "", {}, base, { previous: STAGED_PREVIOUS, target: STAGED_TARGET });
+        const first = stage(STAGED_TARGET, s3);
+        if (!first) return;
+        console.log(`  fact ${label} after the first update: ${JSON.stringify({ current: installedIdentity(rig.prefix, cli, rig.env), journal: first.journal })}`);
+        await facts(rig, label, "with the standing decision", first.snapshot, base);
+        const second = stage(STAGED_NEXT, null);
+        if (!second) return;
+        console.log(`  fact ${label} after the second update: ${JSON.stringify({ current: installedIdentity(rig.prefix, cli, rig.env), journal: second.journal, firstSnapshotExists: existsSync(first.snapshot) })}`);
+        await facts(rig, label, "with the successor record", second.snapshot, base);
+        const started = Date.now();
+        const update = spawnSync(join(older, "bin/cotal"), ["update"], { cwd: rig.root, env: olderEnv, encoding: "utf8", timeout: 600_000 });
+        const text = `${update.stdout}${update.stderr}`;
+        console.log(`  fact ${label} older plain update: ${JSON.stringify({ exit: update.status, signal: update.signal, elapsedMs: Date.now() - started })}`);
+        for (const line of text.split(/\r?\n/).filter(line => line.trim() && !LOG_SECRET.test(line)).slice(-30)) console.log(`    ${line.slice(0, 400)}`);
+        console.log(`  fact ${label} after the older plain update: ${JSON.stringify({ current: installedIdentity(rig.prefix, cli, rig.env), older: installedIdentity(older, join(older, "bin/cotal"), olderEnv), snapshots: snapshots.map(path => existsSync(path)) })}`);
+        await facts(rig, label, "after the older plain update", second.snapshot, base);
+        serviceLog(label);
+      } finally {
+        for (const path of snapshots) rmSync(path, { recursive: true, force: true });
+        clearRig(undefined);
         await rig.close();
       }
     },

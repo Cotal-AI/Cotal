@@ -6,6 +6,6 @@
  *
  *  Run: pnpm smoke:old-release-s3-readers */
 import { runSuite } from "./fixtures/old-release-update.js";
-import { plainUpdateCell, preArmedTimerCell, SOURCE, startUnderFinisherCell } from "./fixtures/old-release-s3-readers.js";
+import { chainCell, plainUpdateCell, preArmedTimerCell, SOURCE, startUnderFinisherCell } from "./fixtures/old-release-s3-readers.js";
 
-await runSuite("old-release-s3-readers", [preArmedTimerCell(), startUnderFinisherCell(), plainUpdateCell(2), plainUpdateCell(0)], async () => ({ close() {}, version: `published ${SOURCE} and later` }));
+await runSuite("old-release-s3-readers", [preArmedTimerCell(), startUnderFinisherCell(), plainUpdateCell(2), plainUpdateCell(0), chainCell()], async () => ({ close() {}, version: `published ${SOURCE} and later` }));
