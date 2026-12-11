@@ -1,0 +1,3 @@
+# The target pre-install refuses a Manager whose custody read got no usable reply, with the reviewer's
+# sentence, and keeps every other failure as it was. Local servers only.
+smoke:execution-preinstall-custody
