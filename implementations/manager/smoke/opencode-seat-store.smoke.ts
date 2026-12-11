@@ -45,6 +45,9 @@ case "$1" in
 esac
 `, { mode: 0o700 });
 
+/** The boot log each launch named, by the database it was given. */
+const bootLogs = new Map<string, string>();
+
 /** Run one seat's launch until its server is up, then stop it as a stop or a sleep does. Returns the
  *  database the server was given. */
 async function runSeat(name: string, lifecycleUid: string, writer: string): Promise<string> {
@@ -66,6 +69,8 @@ async function runSeat(name: string, lifecycleUid: string, writer: string): Prom
     await exited;
     const db = /\[stub-db\] (\S+)/.exec(out)?.[1];
     if (!db || !/\[cotal-serve\]/.test(out)) throw new Error(`the seat did not come up: ${out}`);
+    const bootLog = /OpenCode boot log: (\S+)/.exec(out)?.[1];
+    if (bootLog) bootLogs.set(db, bootLog);
     return db;
   } finally {
     discardLaunchArtifacts(spec.artifacts);
@@ -137,6 +142,7 @@ try {
   const reply = await quiet(() => despawned.opStop({ name: "worker", graceful: true }, "u_lead.actor", false));
   check("a despawn retires the lifecycle and removes its database folder", reply.ok && !existsSync(dirname(dbA)), { reply, dir: dirname(dbA) });
   check("…and leaves the other lifecycle's database", existsSync(dbB), { dbB });
+  check("…and keeps the boot log the launch named, which a failed start is read from", existsSync(bootLogs.get(dbA) ?? ""), { bootLog: bootLogs.get(dbA) });
 
   const helper = mintLifecycleUid();
   const dbHelper = await runSeat("helper", helper, "run-once helper");
