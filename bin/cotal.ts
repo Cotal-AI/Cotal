@@ -57,7 +57,9 @@ export interface ExecutionDescriptor {
   binding: ExecutionBinding;
   bindings?: ExecutionBinding[];
   launch?: { entry: string; path: string; dev: string; ino: string; birth: string; ctime: string };
-  generation: { id: string; version: string; inventorySha256: string };
+  /** `platform`, `arch` and `abi` name the runtime the generation was retained on. They are information for a
+   *  loader of native code; selection does not read them, so a Node upgrade never stops a selected generation. */
+  generation: { id: string; version: string; inventorySha256: string; platform?: string; arch?: string; abi?: string };
   /** The retained generation this one replaced. Absent when it replaced the installed tree. */
   previous?: { id: string; version: string; inventorySha256: string };
 }
