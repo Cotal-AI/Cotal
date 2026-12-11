@@ -40,6 +40,8 @@ export interface ManagerConfig {
   /** Hosted pooled control, recorded so a later seat cannot add a custodial runtime the constructor
    *  already refused for the manager's own. */
   readonly pooled: boolean;
+  /** A hosted unit its daemon supervises, where a new terminal seat needs a known placement. */
+  readonly supervised: boolean;
   readonly endpointServeExecutorExpiresInSeconds?: number;
   /** This manager process's own incarnation uid (SPEC 13.1; minted once per supervisor process,
    *  never reused across restarts) — the endpoint's presence key AND the `managerInstance` audit

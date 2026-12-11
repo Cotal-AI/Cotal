@@ -812,7 +812,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
       ...(service?.idleExitSeconds !== undefined ? { idleExit: { afterMs: service.idleExitSeconds * 1000, onStop: () => shutdown("idle") } } : {}),
       installedExtensions: true,
       ...(readApplicationPath ? { readApplicationPath } : {}),
-      ...(control ? { machineSetupCommand: v["machine-setup-command"] } : {}),
+      ...(control ? { machineSetupCommand: v["machine-setup-command"], supervised: typeof v["supervised-linux-manager"] === "string" } : {}),
       ...(typeof v["expected-connector-generation"] === "string" ? { expectedConnectorGeneration: v["expected-connector-generation"] } : {}),
       resumeAttemptId: v["resume-attempt"],
       resumeDurableCommitToken,

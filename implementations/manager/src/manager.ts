@@ -120,6 +120,8 @@ export interface ManagerOptions {
   name?: string;
   /** Spawn backend. `auto` (default) → pty; external runtimes are explicit-only. */
   runtime?: RuntimeMode;
+  /** This Manager runs as a hosted unit its daemon supervises; see `terminalPlacement`. */
+  supervised?: boolean;
   workspaceRoot?: string;
   /** Trusted embedding hook after native identity selection, before endpoint construction.
    *  It receives no key, credential or readiness claim. A rejection aborts this start. */
@@ -857,7 +859,7 @@ export class Manager {
     this.installedExtensions = opts.installedExtensions ?? false;
     config.expectedConnectorGeneration = MANAGER_VERSION;
     config.machineSetupCommand = opts.machineSetupCommand;
-    config.pooled = opts.pooled === true;
+    config.pooled = opts.pooled === true; config.supervised = opts.supervised === true;
     config.execution = opts.execution === "none" ? "none" : "runtime";
     if (!this.config.remoteAuthority) {
       // A fresh root has no execution record, so construction does not read the identity. Records

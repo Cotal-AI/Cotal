@@ -18,7 +18,7 @@ export { SeatClient } from "./client.js";
 export { flockExclusiveNb, peerCredentials, type PeerCredentials } from "./peercred.js";
 export { connectPipe, darwinLaunchdJob, darwinUserCacheDir, execCurrentProcess, listenPipe, localPeerCredentials, lockExclusiveNb, processStartTime, windowsDirSecurity, windowsUserSid, type DarwinLaunchdJob, type DarwinLaunchdLookup, type PipeListener, type PipePeer, type PipeRefused, type WindowsAce, type WindowsDirSecurity } from "./host.js";
 export { runCustodian, type CustodianLaunch } from "./custodian.js";
-export { launchingUserService, seatScopeName } from "./scope.js";
+export { classifyUserService, launchingUserService, seatScopeName, userServiceTopology, type UserServiceTopology } from "./scope.js";
 export { SEAT_OOM_SCORE_ADJ, preferSeatForOomKill, type OomPreference } from "./oom.js";
 export { ConnectorDiagnosticReader } from "./diagnostic.js";
 export { StartupConfirmGate, StartupConfirmMatcher, StartupConfirmSequence, type StartupReply, type StartupBlocker, type StartupOutcome, type StartupWatchOutcome, normalizeConfirmText, unmatchedConfirmMessage } from "./startup-confirm.js";

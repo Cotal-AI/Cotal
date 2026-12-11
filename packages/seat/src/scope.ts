@@ -1,24 +1,43 @@
 import { spawn, spawnSync, type ChildProcess, type StdioOptions } from "node:child_process";
 import { readFileSync } from "node:fs";
 
+/** Where a launcher runs, as far as a stop of its unit is concerned. */
+export type UserServiceTopology = { state: "inside"; unit: string } | { state: "outside" } | { state: "unknown"; reason: string };
+
 /**
- * The systemd user unit a launcher runs in, when it runs inside a user SERVICE: its cgroup sits under
- * `user@<uid>.service` and its leaf is a `.service`. Stopping that service ends every process in its
- * cgroup, a custodian it spawned included, so a custodian launched from there must start in a unit
- * of its own. Undefined for a terminal session, a system service or a CI runner: no user service
- * stop owns a custodian launched there, and it starts as a plain detached process.
+ * Whether a process whose `/proc/self/cgroup` holds `text` runs inside a systemd user SERVICE: its
+ * cgroup sits under `user@<uid>.service` and its leaf is a `.service`. Stopping that service ends
+ * every process in its cgroup, a custodian it spawned included, so a custodian launched from there
+ * must start in a unit of its own.
+ * - `inside`: such a service, named.
+ * - `outside`: proved not inside one: a login session, a scope, a system service, a CI runner. No
+ *   user service stop owns a custodian launched there.
+ * - `unknown`: the file could not be read, or is not the single unified (v2) line this reads. That is
+ *   never taken as outside.
  */
-export function launchingUserService(): string | undefined {
-  let line: string | undefined;
-  try {
-    line = readFileSync("/proc/self/cgroup", "utf8").split("\n").find((l) => l.startsWith("0::"));
-  } catch {
-    return undefined;
-  }
-  const path = line?.slice(3) ?? "";
-  if (!/\/user@\d+\.service\//.test(path)) return undefined;
+export function classifyUserService(text: string | Error): UserServiceTopology {
+  if (text instanceof Error) return { state: "unknown", reason: `the cgroup file could not be read (${(text as NodeJS.ErrnoException).code ?? "error"})` };
+  const path = /^0::(\/[^\r\n]*)\n?$/.exec(text)?.[1];
+  if (path === undefined) return { state: "unknown", reason: "the cgroup file is not a single unified (v2) hierarchy line" };
   const leaf = path.split("/").at(-1) ?? "";
-  return leaf.endsWith(".service") ? leaf : undefined;
+  return /\/user@\d+\.service\//.test(path) && leaf.endsWith(".service") ? { state: "inside", unit: leaf } : { state: "outside" };
+}
+
+/** {@link classifyUserService} for this process. */
+export function userServiceTopology(): UserServiceTopology {
+  let text: string | Error;
+  try {
+    text = readFileSync("/proc/self/cgroup", "utf8");
+  } catch (e) {
+    text = e as Error;
+  }
+  return classifyUserService(text);
+}
+
+/** The user service this process runs in, when it is known to run in one. */
+export function launchingUserService(): string | undefined {
+  const topology = userServiceTopology();
+  return topology.state === "inside" ? topology.unit : undefined;
 }
 
 /** The transient scope a seat's custodian runs in: one per seat id, so its name addresses this seat only. */
