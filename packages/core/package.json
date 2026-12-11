@@ -72,6 +72,10 @@
       "types": "./dist/advisory-lock.d.ts",
       "import": "./dist/advisory-lock.js"
     },
+    "./seat-store": {
+      "types": "./dist/seat-store.d.ts",
+      "import": "./dist/seat-store.js"
+    },
     "./browser-control": {
       "types": "./dist/browser-control.d.ts",
       "import": "./dist/browser-control.js"

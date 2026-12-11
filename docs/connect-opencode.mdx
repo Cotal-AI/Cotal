@@ -85,7 +85,7 @@ Omit `--variant` if you want the default. The model list isn't a launch guarante
 
 Cold startup waits up to two minutes for the Cotal session, with five more seconds for the manager to receive a boot failure.
 On OpenCode 1.19.5, a model-catalog lookup on a fresh home can leave dependency-install locks that OpenCode recovers after about a minute.
-Each launch keeps its server boot output in `<workspace>/.cotal/opencode/<name>/boot.<token>.log`, including failed launches.
+Each launch keeps its server boot output in `<workspace>/.cotal/opencode-boot/<name>.<token>.log`, including failed launches.
 If OpenCode exits during startup, the launch failure includes its last output lines and names the retained boot log.
 If startup fails, read that log on the execution host, correct any setup error, then launch again.
 
@@ -100,7 +100,7 @@ The connector injects configuration through `OPENCODE_CONFIG_CONTENT` without wr
 This configuration merges with your existing settings, including MCP servers.
 OpenCode 2 seats require OpenCode 2.1.2 or later in the 2.x line. The connector disables idle location unloading for the seat's private server so it can receive messages while idle.
 If OpenCode unloads the Cotal plugin and does not reload it within a short grace period, the seat exits so the Manager can report the failure.
-Each managed agent stores its session database under `<workspace>/.cotal/opencode/<name>/`.
+Each agent stores its session database under `<workspace>/.cotal/seat-stores/<lifecycle>/`, which a restart or a wake reopens. The Manager removes it when the agent is stopped or retired, so a later agent with the same name starts with a database of its own.
 See the [OpenCode connector reference](opencode-connector-reference.mdx) for configuration, message delivery, and shutdown behavior.
 
 ## Watch structured events [#event-plane]
@@ -128,5 +128,5 @@ On a space that permits opting out, add `--no-events` to disable publication.
 - Cotal doesn't rewrite your OpenCode configuration. The launched agent inherits your configured MCP servers, so check which tools those servers make available before launch.
 - OpenCode runs tools without asking by default. In **Ask** mode, most tools prompt, including reads of `.env` files other than `.env.example`. You can answer in Cotal or the OpenCode terminal. The first reply wins.
 - **Allow always** lasts for the session on 1.x. On 2.x it saves a rule for the project, so use **Allow once** if you don't want that rule to persist.
-- OpenCode can take up to two minutes to start. If startup fails, open the `boot.<token>.log` path printed on the execution computer. A retry writes a new log instead of replacing the failed one.
+- OpenCode can take up to two minutes to start. If startup fails, open the `<name>.<token>.log` path printed on the execution computer. A retry writes a new log instead of replacing the failed one.
 - On 1.x, `/new` resets the context and keeps the Cotal identity. On 2.x, Cotal stays with the session it launched rather than following `/new`. Launch another agent if you want a separate Cotal conversation.
