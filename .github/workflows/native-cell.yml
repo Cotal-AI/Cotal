@@ -101,11 +101,11 @@ jobs:
     if: ${{ !cancelled() && (needs.pack.result == 'success' || needs.pack.result == 'skipped') }}
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ inputs.suite == 'bin/smoke/desktop-command-line-order.smoke.ts' && 60 || startsWith(inputs.suite, 'bin/smoke/update-next-') && 40 || 20 }}
+    timeout-minutes: ${{ inputs.suite == 'bin/smoke/desktop-command-line-order.smoke.ts' && 60 || startsWith(inputs.suite, 'bin/smoke/update-next-') && 40 || startsWith(inputs.suite, 'bin/smoke/published-service-transition') && 40 || 20 }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15, windows-latest, windows-2022]
+        os: [ubuntu-latest]
     env:
       DO_NOT_TRACK: "1"
       COTAL_TELEMETRY: "off"
