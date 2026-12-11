@@ -108,6 +108,10 @@ type UngatedExemption = { reason: string; recheckBy: string };
 // held out of the gate until those waits count only the time they spent waiting.
 // 38 → 35 on 2026-12-11: the three lock wake suites pass once every one of those waits counts only the
 // time it spent waiting, and are gated through `ci-suites.d` fragments.
+// 35 → 36 on 2026-12-11: the interrupted-run lock wake suite is a red reproduction, held out of the gate
+// until that lock judges its holder by whether the holder still runs, not by the age of its file.
+// 36 → 35 on 2026-12-11: the interrupted-run lock wake suite passes once that lock is removed only for a
+// holder that no longer runs, and is gated through a fragment.
 const EXPECTED_EXEMPTIONS = 35;
 // Reviewed 2026-12-01, when every date below fell due and reddened this gate. The entries written with
 // `standing` each name a tool, a login or an argument that no CI job supplies: the workflows install
