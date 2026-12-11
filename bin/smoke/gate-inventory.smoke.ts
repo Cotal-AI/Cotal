@@ -108,7 +108,9 @@ type UngatedExemption = { reason: string; recheckBy: string };
 // held out of the gate until those waits count only the time they spent waiting.
 // 38 → 35 on 2026-12-11: the three lock wake suites pass once every one of those waits counts only the
 // time it spent waiting, and are gated through `ci-suites.d` fragments.
-const EXPECTED_EXEMPTIONS = 35;
+// 35 → 39 on 2026-12-11: four suites update from a published release with a native user service under
+// the runner account's own home, so they run only through the Native cell workflow on a disposable runner.
+const EXPECTED_EXEMPTIONS = 39;
 // Reviewed 2026-12-01, when every date below fell due and reddened this gate. The entries written with
 // `standing` each name a tool, a login or an argument that no CI job supplies: the workflows install
 // no codex, pi, orca, jcode, opencode or hermes CLI and hold no model login, and none passes an
@@ -161,6 +163,10 @@ const UNGATED: Record<string, UngatedExemption> = {
   // TODAY's harness rather than a snapshot, so a new `origin.kind` shows up here as a throw before
   // it shows up in production; and it shares no assumption with the redactor, which itself encodes
   // a belief about which fields matter and could be wrong in the same direction as the mapper.
+  "smoke:old-release-update-reported": standing("installs a native user service and agents under the account's own home from a published release; refuses anywhere but a disposable GitHub-hosted runner and runs through the Native cell workflow"),
+  "smoke:old-release-update-by-hand": standing("installs a native user service and agents under the account's own home from a published release; refuses anywhere but a disposable GitHub-hosted runner and runs through the Native cell workflow"),
+  "smoke:old-release-update-staged": standing("installs a native user service and agents under the account's own home from a published release; refuses anywhere but a disposable GitHub-hosted runner and runs through the Native cell workflow"),
+  "smoke:old-release-update-staged-stalled": standing("installs a native user service and agents under the account's own home from a published release; refuses anywhere but a disposable GitHub-hosted runner and runs through the Native cell workflow"),
   "smoke:agui-map:real": standing("names an operator's own uncommittable session JSONL (COTAL_AGUI_SESSION); the fixture arm is gated as smoke:agui-map"),
   "smoke:update-unstarted": rerunOwed("had no script until 2026-12-10, so nothing ran it and its last recorded pass is by hand; it runs real built-CLI updates and a live stack, and is gated through a `ci-suites.d` fragment once it passes alone"),
   "smoke:seed-tarball:live": rerunOwed("failed in both runs alone in a private home: the first ran 2501 s and its `update --self` from published 0.183.0 hit the suite's 300 s limit while the machine was loaded, the second ran 1403 s and an `update` refused because another process's Manager was visible; every check before those passed"),
