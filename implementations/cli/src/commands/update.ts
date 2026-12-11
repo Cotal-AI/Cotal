@@ -145,6 +145,9 @@ export interface ExecutionReplacement {
   complete?(): void;
 }
 
+/** The target's retained Managers settled on local proof only: the line already printed for them. */
+export interface RetainedLocal { readonly retainedLocal: string }
+
 export interface UpdateRuntime {
   readonly env: NodeJS.ProcessEnv;
   readonly pid: number;
@@ -179,8 +182,9 @@ export interface UpdateRuntime {
   reportRunningManager(target: Record<string, unknown>): Promise<"none" | "legacy">;
   /** Authenticate and retain an installed same-version repair before its connector writes. */
   prepareReconciliation?(target: Record<string, unknown>): Promise<void>;
-  /** Wait for the replacement, or return why native daemon activation remains incomplete. */
-  waitForInstalledGeneration?(version: string, verifyOnly?: boolean): Promise<string | void>;
+  /** Wait for the replacement, or return why native daemon activation remains incomplete. A `retainedLocal`
+   *  result is the target's own retained Managers settled on local proof only. Not acted on yet. */
+  waitForInstalledGeneration?(version: string, verifyOnly?: boolean): Promise<string | void | RetainedLocal>;
   finishDeferredActivation?(version: string): void;
   /** Explain whether the machine daemon can act on the saved automatic-update preference. */
   automaticUpdateAdvice(): Promise<string | undefined>;
@@ -1200,7 +1204,8 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
     try {
       const recovery = readUpdateRecovery();
       if (recovery && recovery.phase !== "verified-ready") writeUpdateRecovery({ ...recovery, installed: targetVersion, phase: "verified-ready" });
-      activationDeferred = await rt.waitForInstalledGeneration?.(targetVersion);
+      const waited = await rt.waitForInstalledGeneration?.(targetVersion);
+      activationDeferred = typeof waited === "object" ? undefined : waited;
     } catch (error) {
       if (hangup) return 129;
       rt.err(c.red(`✗ installed daemon generation: ${refusal(error)}`));

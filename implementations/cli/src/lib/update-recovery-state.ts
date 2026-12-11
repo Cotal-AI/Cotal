@@ -32,7 +32,7 @@ export async function resumePublishedUpdate(rt: UpdateRuntime, record: UpdateRec
       }
       if (record.admission?.disposition !== "deferred") {
         const deferred = await rt.waitForInstalledGeneration?.(version);
-        if (deferred) throw new Error(deferred);
+        if (typeof deferred === "string" && deferred) throw new Error(deferred);
       }
       if (!execution.verifyPublished(version)) throw new Error("the selected execution generation changed during reconciliation");
       if (record.admission?.disposition === "deferred") rt.finishDeferredActivation?.(version);
