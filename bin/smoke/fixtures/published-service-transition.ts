@@ -18,14 +18,14 @@ export type Step = { by: "update"; to: string } | { by: "install-restart"; to: s
 const cotalHome = join(homedir(), ".cotal");
 const LOG_MATCH = /blocked|retained|manager-ready|handoff|activation|adopt|probe|exchange|unavailable|predecessor|supervisor|startup|refus|prepare|move|replac/i;
 const LOG_SECRET = /token|bearer|authorization|secret|key=/i;
-const fact = (label: string, name: string, value: unknown) => console.log(`  fact ${label} ${name}: ${JSON.stringify(value)}`);
+export const fact = (label: string, name: string, value: unknown) => console.log(`  fact ${label} ${name}: ${JSON.stringify(value)}`);
 
-function parse(text: string): any {
+export function parse(text: string): any {
   try { return JSON.parse(text); } catch { /* a notice line before the document */ }
   try { return JSON.parse(text.slice(text.indexOf("{"))); } catch { return null; }
 }
 
-const tail = (text: string, lines: number) => text.split(/\r?\n/).filter(line => line.trim() && !LOG_SECRET.test(line)).slice(-lines).map(line => line.slice(0, 300));
+export const tail = (text: string, lines: number) => text.split(/\r?\n/).filter(line => line.trim() && !LOG_SECRET.test(line)).slice(-lines).map(line => line.slice(0, 300));
 
 /** The native units that belong to Cotal, as the service manager lists them. Linux only. */
 function units(): string[] | string {
@@ -43,7 +43,7 @@ function restartService(): { ok: boolean; ms: number; error?: string } {
   return { ok: run.status === 0, ms: Date.now() - started, ...(run.status === 0 ? {} : { error: String(run.stderr).trim().slice(0, 300) }) };
 }
 
-function logs(label: string): void {
+export function logs(label: string): void {
   const files: string[] = [];
   const walk = (dir: string, depth: number) => {
     let entries: import("node:fs").Dirent[] = [];
@@ -63,10 +63,10 @@ function logs(label: string): void {
   }
 }
 
-type Sample = { serviceVersion: string | null; managerAnswers: boolean; managerPid: number | null; managerBirth: string | null };
+export type Sample = { serviceVersion: string | null; managerAnswers: boolean; managerPid: number | null; managerBirth: string | null };
 
 /** One read of the service, the Manager and the agents. Reads only: status and the agent list. */
-async function sample(rig: Rig, label: string, stage: string, first: { managerPid: number | null; managerBirth: string | null }): Promise<Sample> {
+export async function sample(rig: Rig, label: string, stage: string, first: { managerPid: number | null; managerBirth: string | null }): Promise<Sample> {
   const status = await rig.cotal(`${stage}: service status`, ["daemon", "status", "--json"], { timeout: 45_000 });
   const service = status.exit === 0 ? parse(status.stdout)?.result : undefined;
   const row = ((service?.managers ?? []) as Array<Record<string, any>>).find(m => m.space === rig.space);
