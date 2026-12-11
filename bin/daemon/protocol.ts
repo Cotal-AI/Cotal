@@ -193,7 +193,21 @@ export interface ManagerConnection {
   readonly reason: string;
 }
 
-export interface HostedManager {
+/** Fields the service reads internally and no command prints: the unit's boot-scoped start token, whether
+ *  the service proved the unit locally in this observation, and the class of its last status probe. */
+export const INTERNAL_MANAGER_FIELDS = ["unitBirth", "localProof", "probeClass"] as const;
+export type InternalManagerFields = {
+  readonly unitBirth?: string;
+  readonly localProof?: boolean;
+  readonly probeClass?: "answering" | "unavailable" | "denied" | "mismatch" | "unclassified";
+};
+
+/** A status as a command prints it: without the internal fields of its hosted Managers. Not defined yet. */
+export function publicDaemonStatus<T extends { managers?: readonly HostedManager[] }>(status: T): T {
+  return status;
+}
+
+export interface HostedManager extends InternalManagerFields {
   readonly retained?: boolean;
   readonly managerVersion?: string;
   readonly connectors?: readonly { readonly agent: string; readonly state: string; readonly reason?: string }[];
