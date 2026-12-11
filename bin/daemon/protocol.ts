@@ -204,10 +204,19 @@ export type InternalManagerFields = {
   readonly probeClass?: "answering" | "unavailable" | "denied" | "mismatch" | "unclassified";
 };
 
-/** A status as a command prints it: without the internal fields of its hosted Managers. */
-export function publicDaemonStatus<T extends { managers?: readonly HostedManager[] }>(status: T): T {
-  if (!status.managers) return status;
-  return { ...status, managers: status.managers.map(({ unitBirth: _b, localProof: _l, probeClass: _p, ...shown }) => shown) };
+/** A hosted Manager as a command prints it. */
+export type PublicHostedManager = Omit<HostedManager, keyof InternalManagerFields>;
+
+/** A status as a command prints it: without the owner-issued worker occurrence, and with each hosted Manager in its
+ *  public shape. */
+export type PublicDaemonStatus<T> = Omit<T, "workerOccurrence" | "managers"> & { readonly managers?: readonly PublicHostedManager[] };
+
+/** A status as a command prints it: without the owner-issued worker occurrence or the internal fields of its hosted Managers. */
+export function publicDaemonStatus<T extends { readonly managers?: readonly HostedManager[]; readonly workerOccurrence?: string }>(status: T): PublicDaemonStatus<T> {
+  const { workerOccurrence: _w, managers, ...rest } = status;
+  const shown: { readonly managers?: readonly PublicHostedManager[] } = managers
+    ? { managers: managers.map(({ unitBirth: _b, localProof: _l, probeClass: _p, ...manager }) => manager) } : {};
+  return { ...rest, ...shown };
 }
 
 export interface HostedManager extends InternalManagerFields {

@@ -50,6 +50,8 @@ type Peer = {
   pending: Map<number, Pending>;
   drained?: () => void;
   snapshot?: DaemonStatus;
+  /** Opaque, nonsecret, drawn when the owner authenticates this connection: one per worker process occurrence. */
+  occurrence: string;
 };
 
 type Options = {
@@ -101,11 +103,12 @@ function admitManagerStart(peer: Peer, id: number): void {
 
 /** A status reply as the owner sends it: the worker-supplied occurrence field discarded, and the owner's own id of
  *  the replying worker stamped only while that worker is still the active one. Not defined yet. */
-export function stampWorkerOccurrence(status: DaemonStatus, _replying: { occurrence: string } | undefined, _active: { occurrence: string } | undefined): DaemonStatus {
-  return status;
+export function stampWorkerOccurrence(status: DaemonStatus, replying: { occurrence: string } | undefined, active: { occurrence: string } | undefined): DaemonStatus {
+  const { workerOccurrence: _supplied, ...owned } = status;
+  return replying !== undefined && replying === active ? { ...owned, workerOccurrence: replying.occurrence } : owned;
 }
 
-export function receiveRequestFrame(peer: Peer, message: Extract<WorkerToOwner, { id: number }>, projectStatus: (status: DaemonStatus) => DaemonStatus): void {
+export function receiveRequestFrame(peer: Peer, message: Extract<WorkerToOwner, { id: number }>, projectStatus: (status: DaemonStatus, replying: Peer) => DaemonStatus): void {
   if (message.kind === "manager-start-at-head") { admitManagerStart(peer, message.id); return; }
   const pending = peer.pending.get(message.id);
   if (!pending) return;
@@ -114,7 +117,7 @@ export function receiveRequestFrame(peer: Peer, message: Extract<WorkerToOwner, 
     pending.replied ||= !("event" in message.frame) || message.frame.event === "login-result";
     const frame = message.frame;
     if (frame.ok && "result" in frame && "state" in frame.result && frame.result.state === "ready" && "protocol" in frame.result) {
-      void pending.connection.write({ ...frame, result: projectStatus(frame.result as DaemonStatus) });
+      void pending.connection.write({ ...frame, result: projectStatus(frame.result as DaemonStatus, peer) });
     } else void pending.connection.write(frame);
     if (pending.login && "event" in message.frame && message.frame.event === "login-result") finish(peer, message.id);
   } else if (message.kind === "login-started") {
@@ -233,7 +236,7 @@ function stageGeneration(options: Options, generations: Map<string, Generation>,
 }
 
 function acceptWorker(socket: Socket, readPeer: () => { pid: number } | undefined, options: Options, generations: Map<string, Generation>, onCall: (peer: Peer, method: string, args: unknown[]) => unknown,
-  onStatus: (peer: Peer, status: DaemonStatus) => void, onClose: (peer: Peer) => void, projectStatus: (status: DaemonStatus) => DaemonStatus): void {
+  onStatus: (peer: Peer, status: DaemonStatus) => void, onClose: (peer: Peer) => void, projectStatus: (status: DaemonStatus, replying: Peer) => DaemonStatus): void {
   let generation: Generation | undefined;
   let verified = false;
   let peer: Peer | undefined;
@@ -255,7 +258,7 @@ function acceptWorker(socket: Socket, readPeer: () => { pid: number } | undefine
     const version = negotiateDaemonWorkerProtocol(DAEMON_OWNER_PROTOCOLS, workerProtocolVersions(message.protocols));
     if (socket.destroyed || generation.current || !generations.has(message.unit)) throw new Error("Daemon worker authentication expired");
     const calls = workerCalls(channel.send, version);
-    peer = { calls, channel, version, generation, pending: new Map() };
+    peer = { calls, channel, version, generation, pending: new Map(), occurrence: randomBytes(16).toString("hex") };
     generation.current = peer;
     clearTimeout(timer);
     generation.authenticated?.();
@@ -471,7 +474,8 @@ export async function createWorkerOwner(options: Options): Promise<DaemonRequest
     version: opts.version, startedAt, uptimeMs: 0, hostedHandoff: true };
   let waiting: DaemonStatus["generation"];
   const sockets = new Set<Socket>();
-  const project = (snapshot: DaemonStatus) => ({ ...ownerStatus(snapshot, startedAt, waiting), ...serviceReconnectStatus(services) });
+  // A cached or disconnect reply is the owner's, not a worker's: it never carries a worker occurrence.
+  const project = (snapshot: DaemonStatus) => stampWorkerOccurrence({ ...ownerStatus(snapshot, startedAt, waiting), ...serviceReconnectStatus(services) }, undefined, undefined);
   const status = () => project(published);
   const publish = (peer: Peer, snapshot: DaemonStatus) => {
     peer.snapshot = snapshot;
@@ -561,7 +565,7 @@ export async function createWorkerOwner(options: Options): Promise<DaemonRequest
       if (peer !== active || closed) return;
       active = undefined;
       state(peer.generation.ticket.version, "worker exited; waiting for systemd to restart it");
-    }, project);
+    }, (snapshot, replying) => stampWorkerOccurrence(project(snapshot), replying, active));
   });
   return connectionWorker({ active: () => active, fenced: () => switchingWriter, ready: () => authoritative !== undefined,
     retiring, services, status, project, state, admissions, lifecycle: {
