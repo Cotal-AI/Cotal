@@ -452,7 +452,9 @@ await h.waitForExit();
       name: "dead-leader-grandchild",
       spec: {
         command: process.execPath,
-        args: ["-e", "const c = require('child_process').spawn(process.execPath, ['-e', 'process.on(\"SIGHUP\", ()=>{}); setInterval(()=>{},1000)'], { stdio: 'ignore' }); c.on('spawn', () => { setTimeout(() => process.exit(0), 100); });"],
+        // The leader exits only once the grandchild has said its SIGHUP handler is installed, so the
+        // hangup the leader's exit sends the session's group cannot arrive before the handler does.
+        args: ["-e", "const c = require('child_process').spawn(process.execPath, ['-e', 'process.on(\"SIGHUP\", ()=>{}); process.stdout.write(\"ready\"); setInterval(()=>{},1000)'], { stdio: ['ignore', 'pipe', 'ignore'] }); c.stdout.once('data', () => { c.stdout.destroy(); process.exit(0); });"],
         env: { PATH: process.env.PATH ?? "" },
       },
       cwd: process.cwd(),
