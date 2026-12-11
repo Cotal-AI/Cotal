@@ -51,6 +51,7 @@ import {
 } from "@cotal-ai/workspace";
 import { reportEarlierFallback } from "./update-fallback-notice.js";
 import { resumePublishedUpdate, retainUnusableRecovery } from "../lib/update-recovery-state.js";
+import { finishRetainedDecision, retainedDecision } from "../lib/update-retained-finish.js";
 import { keepRestorePending } from "../lib/update-restore-pending.js";
 export { RestoreAdmissionPending } from "../lib/update-restore-pending.js";
 import { readUpdatePending } from "../lib/update-pending.js";
@@ -472,6 +473,9 @@ export async function recoverInterruptedUpdate(rt: UpdateRuntime = updateRuntime
     // observe that live transaction here, never compete with it for restoration authority.
     if (liveUpdateClosureOwner(observed, rt.recoveryOwnerStart ?? recoveryProcessStartToken)) return;
   }
+  // A paused retained decision is finished, never restored.
+  const retained = retainedDecision(observed);
+  if (retained) return void await finishRetainedDecision(rt, retained, startup);
   const release = claimUpdateClosureAccess(true);
   try {
     const record = readUpdateRecovery();

@@ -48,7 +48,7 @@ export * from "./execution-identity.js";
 export {
   claimLocalLaunchClosure, claimUpdateClosureAccess, deferredUpdateActivation, heldUpdateClosureNonce, installationWriter,
   linuxUpdateActivationFenced, liveUpdateClosureOwner, recordUpdateActivation, updateActivationBlocked, updateClosureChildEnv,
-  updateClosureOwner, waitForLocalLaunchClosure, waitForUpdateClosure,
+  tryClaimUpdateClosure, updateClosureOwner, waitForLocalLaunchClosure, waitForUpdateClosure,
 } from "./update-closure.js";
 export * from "./update-check.js";
 export * from "./chat-name.js";

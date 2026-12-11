@@ -139,6 +139,19 @@ export function claimUpdateClosureAccess(recover = false): () => void {
   return claimClosure(recover);
 }
 
+/** Take the closure within `waitMs`, or return undefined while another process still holds it. A caller that
+ *  already holds or borrows it gets that hold. */
+export function tryClaimUpdateClosure(waitMs: number): (() => void) | undefined {
+  if (held || process.env[OWNER] !== undefined || process.env[NONCE] !== undefined) return claimClosure(true);
+  const timedOut = new Error();
+  const start = ownerStart(process.pid) ?? "";
+  let lock: HeldLock;
+  try { lock = acquireLock(lockPath(), { ...CLOSURE_LOCK_OPTIONS, waitMs, onTimeout: () => timedOut }); }
+  catch (error) { if (error === timedOut) return undefined; throw error; }
+  ownClosure(lock, start);
+  return referenceClosure();
+}
+
 /** Async barrier for extension materialization and Manager seat reservations. */
 export async function claimUpdateClosureAccessAsync(localLaunch = false): Promise<() => void> {
   const path = lockPath();
