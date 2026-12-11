@@ -17,6 +17,7 @@ import { SeatStart } from "./seat-start.js";
 import type { ManagedAgent, SpawnHooks, StartAgentOpts } from "./seat-types.js";
 import { onceTurnNote, turnHoldToken } from "./turn-relay.js";
 import type { ManagerConfig } from "./manager-config.js";
+import { isOutside, MANAGER_STATE_REFUSAL } from "./agent-folder.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 
 /** The goal index's bound on a relay note (core `GOAL_INDEX_NOTE_MAX`). A once task's note must
@@ -306,7 +307,9 @@ export class SeatLaunch {
 
   /** The realpath, directory and search-permission checks a placed spawn directory must pass on this manager's host,
    * shared by the served `resolve-cwd` command and the `spawn` admission check (#385 item 2): one
-   * function, so the two doors never drift. Creates nothing and never substitutes the workspace root. */
+   * function, so the two doors never drift. Creates nothing and never substitutes the workspace root.
+   * On a Manager with `agentFolders` the workspace root is the Manager's own state, so it and
+   * everything below it are refused. */
   checkSpawnCwd(resolved: string): { cwd: string; host: string } | { refusal: string } {
     let cwd = resolved;
     try {
@@ -320,6 +323,7 @@ export class SeatLaunch {
     } catch (error) {
       return { refusal: rejectionText(error) };
     }
+    if (this.config.agentFolders !== undefined && !isOutside(realpathSync(this.config.workspaceRoot), cwd)) return { refusal: MANAGER_STATE_REFUSAL };
     return { cwd, host: hostname() };
   }
 

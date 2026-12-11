@@ -1,7 +1,8 @@
-import { isAbsolute, relative, sep } from "node:path";
+import { isAbsolute } from "node:path";
 import type { SecretStore } from "@cotal-ai/core";
 import { DEFAULT_MANAGER_MAX_AGENTS, MAX_MANAGER_MAX_AGENTS, validManagerMaxAgents, type SeatCap } from "@cotal-ai/workspace";
 import type { ManagerOptions } from "./manager.js";
+import { isOutside } from "./agent-folder.js";
 
 export function normalizeManagerMaxAgents(value = DEFAULT_MANAGER_MAX_AGENTS): number {
   if (validManagerMaxAgents(value)) return value;
@@ -12,8 +13,7 @@ export function normalizeManagerMaxAgents(value = DEFAULT_MANAGER_MAX_AGENTS): n
  *  a folder inside it would put agents back in the Manager's state. */
 export function checkAgentFolders(workspaceRoot: string, root: string | undefined): string | undefined {
   if (root === undefined) return undefined;
-  const rel = relative(workspaceRoot, root);
-  if (!isAbsolute(root) || !(rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)))
+  if (!isAbsolute(root) || !isOutside(workspaceRoot, root))
     throw new Error(`agentFolders must be an absolute path outside the workspace root ${workspaceRoot}, not ${JSON.stringify(root)}`);
   return root;
 }

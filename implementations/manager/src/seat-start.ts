@@ -1,7 +1,7 @@
 import type { ExecutionConnector } from "./execution-connector.js";
 import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { hostname } from "node:os";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { agentFilePath, chatStream, checkEventStartup, controlReplyFromThrown, copyPersonaEndpoints, describeCleanupFailures, DEV_OWNER, EpEnvelopeError, eventChannelPrincipal, EventStateConflictError, grantOverreach, isPermissionDenied, lifecycleBlocked, loadCotalConfig, lowerPersonaEndpoints, managedRetirementOpId, mintAcceptedToken, mintGeneration, mintLifecycleUid, modelPolicyEnv, modelPolicyRefusal, newIdentity, parsePrincipalKey, principalKey, provisionAgent, rejectionText, renderLifecycleBlocked, resolveReadAcl, saveAgentFile, STANDING_RENEWABLE_TTL_SEC as MANAGED_STATIC_TTL_SEC, STATIC_GENERATION_HORIZON_SEC, type AgentDef, type CleanupFailure, type ControlReply, type CotalConfig, type CotalEndpoint, type EpCaller, type EpCapability, type GoalRef, type IssuedStore, type LaunchChoice, type LaunchOpts, type LaunchSpec, type LifecycleStateTransport, type PersonaEndpoint, type UserAuthLaunch } from "@cotal-ai/core";
 import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, isTrustedProject, materializeSecretToFile, mergeLaunchOptions, retainConnectorSeat } from "@cotal-ai/workspace";
 import type { KV } from "@nats-io/kv";
@@ -191,10 +191,13 @@ export class SeatStart {
    *  path this manager cannot realpath, or one that is not a directory, is refused here with the
    *  asked path, the reason and this host, so a misplaced spawn in a multi-manager space is
    *  diagnosable at the moment it happens (#385 item 2) instead of failing inside the pty launch.
-   *  `cwd` is undefined when the spawn names none. */
+   *  `cwd` is undefined when the spawn names none. On a Manager with `agentFolders` the workspace
+   *  root is the Manager's own state, so a relative `cwd` is refused before anything resolves it. */
   private placedCwd(opts: StartAgentOpts): { cwd: string | undefined } | { error: string } {
     if (typeof opts.cwd !== "string" || opts.cwd === "") return { cwd: undefined };
     const asked = opts.cwd;
+    if (this.config.agentFolders !== undefined && !isAbsolute(asked))
+      return { error: `spawn: cwd ${JSON.stringify(asked)} is relative, and this Manager has no project folder to resolve it against: pass an absolute folder, or leave cwd out for a folder of the agent's own; the seat was not launched` };
     const target = resolve(this.config.workspaceRoot, asked);
     const checked = this.checkSpawnCwd(target);
     if ("refusal" in checked)
