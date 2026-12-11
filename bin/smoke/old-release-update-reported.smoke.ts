@@ -8,7 +8,10 @@
  *  W  Windows, which is never staged: `cotal update --self --stop-agents` from a plain npm install.
  *     Records the census and its outcome.
  *  E  this tree as a source checkout: `cotal update --self` with two running agents. No line may claim
- *     a service switch that is not pending.
+ *     a service switch that is not pending. On macOS this cell stops before the update: `daemon setup`
+ *     from a pnpm source checkout refuses to start the hosted Manager with "execution inventory link
+ *     escapes its package", because the workspace links under `bin/node_modules` point outside `bin`.
+ *     Linux skips that step for this layout. The cell stays red on macOS until setup starts the Manager.
  *
  *  Run: pnpm smoke:old-release-update-reported */
 import { readFileSync } from "node:fs";
