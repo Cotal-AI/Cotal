@@ -160,24 +160,29 @@ export class StatusAndModels {
     };
     // The refusal a spawn on the connector meets now, from the preflight seat-start.ts asks outside
     // any probe budget. A row keeps its catalog beside it, so a reader can show an application that
-    // cannot start and say why.
+    // cannot start and say why. A preflight that throws fails every spawn before launch with that
+    // failure, so the row names it the same way.
     const refusalOf = async (connector: ExecutionConnector): Promise<{ launchUnavailable?: string }> => {
-      const launchUnavailable = await connector.launchUnavailable?.({ cwd: this.config.workspaceRoot });
+      let launchUnavailable: string | undefined;
+      try {
+        launchUnavailable = await connector.launchUnavailable?.({ cwd: this.config.workspaceRoot });
+      } catch (e) {
+        launchUnavailable = rejectionText(e) || `${connector.name} could not check whether it can launch`;
+      }
       return launchUnavailable ? { launchUnavailable } : {};
     };
 
     if (requested) {
       let connector: ExecutionConnector;
-      let refusal: { launchUnavailable?: string };
       try {
         connector = await this.resolveConnector(requested);
-        refusal = await refusalOf(connector);
       } catch (e) {
         if (e instanceof ConnectorNotInstalled)
           return { ok: false, code: "not-found", error: `On the machine running Manager ${this.managerInstanceId}: ${rejectionText(e)}` };
         if (e instanceof ExtensionLoadError) return { ok: false, code: "internal", error: e.message };
         return { ok: false, error: rejectionText(e) };
       }
+      const refusal = await refusalOf(connector);
       if (!connector.listModels) return { ok: true, data: { agent: connector.name, supported: false, models: [], ...refusal } };
       try {
         const result = await readWithinBudget(requested, () => one(connector));
@@ -195,11 +200,10 @@ export class StatusAndModels {
       this.parts.seatLaunch.connectorNames().map(async (name): Promise<ConnectorModelCatalog> => {
         // A probe timeout cannot determine whether an extension provides a model catalog.
         let connector: ExecutionConnector;
-        let refusal: { launchUnavailable?: string };
         try {
           connector = await this.resolveConnector(name);
-          refusal = await refusalOf(connector);
         } catch (e) { return { agent: name, supported: false, models: [], error: rejectionText(e) }; }
+        const refusal = await refusalOf(connector);
         if (!connector.listModels) return { agent: connector.name, supported: false, models: [], ...refusal };
         try {
           const result = await readWithinBudget(name, () => one(connector));

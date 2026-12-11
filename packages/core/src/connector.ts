@@ -467,7 +467,8 @@ export interface ConnectorModelCatalog extends ModelCatalog {
   supported: boolean;
   error?: string;
   /** Why the manager refuses a launch on this connector now: its {@link Connector.launchUnavailable}
-   *  answer for a supervised launch, which a spawn there is refused with. Absent when it would launch.
+   *  answer for a supervised launch, which a spawn there is refused with, or the text it threw, which
+   *  fails a spawn there too. Absent when it would launch.
    *  The row still lists the catalog, so a reader can show the application and the reason. */
   launchUnavailable?: string;
 }

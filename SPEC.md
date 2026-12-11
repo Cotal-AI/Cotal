@@ -1474,7 +1474,9 @@ changes no other command or grant, and no one who may read a run.
 Revision 66 adds the optional `launchUnavailable` to a `models` catalog row: a non-empty reason
 the connector cannot launch on this host now, which the Manager refuses a `spawn` there with before
 launch. The Manager MUST set it on every row whose connector gives such a reason, MUST omit it
-otherwise, and MUST still list the catalog beside it. The row stays open, so a revision 65 reader
+otherwise, and MUST still list the catalog beside it. A connector whose launch check throws instead
+of answering fails every `spawn` there before launch, so the Manager MUST set `launchUnavailable` to
+that failure's text and MUST still list the catalog. The row stays open, so a revision 65 reader
 accepts it. It changes no other command or grant.
 
 On such a runtime, a caller-supplied persona `config` override MUST be refused before resolving,
