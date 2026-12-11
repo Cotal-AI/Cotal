@@ -2,6 +2,7 @@ import type { ControlEndpoint, EpErrorCode, FirstCommand, FixedOptions, GoalRef,
 import type { AgentHandle } from "./runtime/index.js";
 import type { ContinuityAssignment } from "./launch.js";
 import type { FreeSlotCause, ForkProvenance, ManagerResumeAgent } from "./manager.js";
+import type { OnceStopper } from "./turn-relay.js";
 
 /** A spawn request, typed. The control-plane `start` op parses one of these out of an
  *  untyped request; roster boot constructs them directly. Both funnel into {@link Manager.startAgent}. */
@@ -249,9 +250,10 @@ export interface ManagedAgent {
      *  Absent on the pi path without a policy, which keeps SESSION_RESTART_LIMIT / WINDOW_MS. */
     policy?: { restarts: number; windowMs: number };
   };
-  /** Set on a `once` seat: the goal of its one task, and why this manager stopped the seat, if it
-   *  did. The task is cancelled with that reason when the seat's exit is proved before it ended. */
-  once?: { ref: GoalRef; stopReason?: string; retire?: string };
+  /** Set on a `once` seat: the goal of its one task, why this manager stopped the seat if it did,
+   *  and who is behind that stop when it was deliberate. The task is cancelled with both when the
+   *  seat's exit is proved before it ended. */
+  once?: { ref: GoalRef; stopReason?: string; stoppedBy?: OnceStopper; retire?: string };
   /** The connector's clause when this seat's startup ended `ready` on a connector whose idle wake
    *  needs a confirmed startup: mesh traffic does not wake the seat. On the spawn reply and the ps row. */
   startupNotice?: string;
