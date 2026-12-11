@@ -229,7 +229,12 @@ test("launch readiness, connector recovery and polling follow the selected space
     assert.equal(button("repair-apply").textContent, "Done");
     button("repair-apply").click(); await settle();
     assert.equal(button("connect").disabled, false, "an app replacement keeps stock setup available");
-    assert.equal(title(), "Cotal was updated");
+    // The service is older than the app: the main screen has no card and no button, and no space is confirmed here, so the normal
+    // rules decide its title. The card is in Settings.
+    assert.notEqual(title(), "Cotal was updated");
+    assert.equal(doc.getElementById("recovery-panel")!.hidden, true, "no card and no button on the main screen");
+    assert.equal(doc.getElementById("settings-service-row")!.hidden, false, "the card is in Settings");
+    assert.equal(doc.getElementById("settings-service-fix")!.textContent, "Restart background service");
   } finally { win.close(); }
 });
 
@@ -412,11 +417,18 @@ test("status-watch pushes updates without polling and VERSION_MISMATCH recovers 
       },
     };
     const settle = async () => { for (let i = 0; i < 30; i++) await new Promise<void>((resolve) => setImmediate(resolve)); };
+    // The app is newer than the running service: the main screen says Cotal is updating and offers no button.
+    const mainScreenSaysUpdating = () => {
+      assert.equal(doc.getElementById("sidebar-status-word")!.textContent, "Working");
+      assert.equal(doc.getElementById("connection-title")!.textContent, "Cotal is updating");
+      assert.equal(doc.getElementById("connection-description")!.textContent, "Your agents keep running.");
+      assert.equal(doc.getElementById("recovery-panel")!.hidden, true, "no card and no button on the main screen");
+    };
     try {
       win.eval(bundle.code);
       await settle();
       assert.equal(doc.documentElement.dataset.watchMode, "refused-unknown-op");
-      assert.equal(doc.getElementById("connection-title")!.textContent, "Cotal was updated");
+      mainScreenSaysUpdating();
       assert.equal(delays.at(-1), 60_000, "VERSION_MISMATCH schedules a 60 s status recheck");
 
       // First 60 s recheck while daemon is still 0.164.14 stays in VERSION_MISMATCH.
@@ -424,7 +436,7 @@ test("status-watch pushes updates without polling and VERSION_MISMATCH recovers 
       await tickFn!();
       await settle();
       assert.equal(calls.filter(c => c.op === "status").length, statusBeforeStillSkewed + 1);
-      assert.equal(doc.getElementById("connection-title")!.textContent, "Cotal was updated");
+      mainScreenSaysUpdating();
 
       // Another process updates the daemon to 0.164.15; next 60 s recheck notices and opens status-watch without a click.
       daemonUpgraded = true;
@@ -437,6 +449,72 @@ test("status-watch pushes updates without polling and VERSION_MISMATCH recovers 
       win.close();
     }
   }
+});
+
+test("an app newer than the running service has its card in Settings, with a Restart button", async () => {
+  const output = await build({ root: fileURLToPath(new URL("..", import.meta.url)), logLevel: "silent", build: { write: false } });
+  assert.ok(!Array.isArray(output) && "output" in output);
+  const bundle = output.output.find((file) => file.type === "chunk" && file.isEntry);
+  assert.ok(bundle && "code" in bundle);
+  const html = readFileSync(new URL("../index.html", import.meta.url), "utf8").replace(/<script\b[^>]*><\/script>/g, "");
+  const dom = new JSDOM(html, { url: "http://localhost/", pretendToBeVisual: true, runScripts: "outside-only" });
+  const win = dom.window;
+  const doc = win.document as Document;
+  win.HTMLImageElement.prototype.decode = () => Promise.resolve();
+  win.setTimeout = () => 1;
+  win.clearTimeout = () => {};
+  win.isTauri = true;
+  win.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
+  win.__TAURI_INTERNALS__ = {
+    transformCallback: () => 1,
+    unregisterCallback() {},
+    async invoke(cmd: string, args: { request?: Request } = {}) {
+      if (cmd === "first_paint") return true;
+      if (cmd === "plugin:event|listen") return 1;
+      if (cmd === "plugin:deep-link|get_current") return null;
+      if (cmd === "desktop_presence") return { loginEnabled: true, relocationOffer: false, pinOffer: false, pinMessage: "" };
+      if (cmd === "set_connection_state" || cmd === "set_update_notice") return;
+      if (cmd === "app_update_receipt") return undefined;
+      if (cmd === "prepare_command_line") return null;
+      if (cmd === "app_update_check" || cmd === "app_update_apply") return { phase: "unconfigured" };
+      assert.equal(cmd, "daemon_request");
+      const req = args.request!;
+      const status = {
+        state: "ready",
+        version: "0.164.14",
+        managers: [{ space: "first", state: "answering", instanceId: "m1", connectors: [{ agent: "claude", state: "available" }] }],
+        account: { mode: "account", hostSupport: "supported", spaces: [{ space: "first", desired: true, observed: "connected" }] },
+      };
+      if (req.op === "about") return { v: 1, event: "result", ok: true, result: { machine: "test", version: "0.164.15", platform: "win32", arch: "x64", memoryBytes: 0 } };
+      if (req.op === "status") return { v: 1, event: "result", ok: true, result: status };
+      if (req.op === "status-watch") {
+        return {
+          v: 1, event: "result", ok: false,
+          error: {
+            code: "VERSION_MISMATCH",
+            message: "The running daemon and this app have different versions. Update them together before making changes.",
+            native: { code: "UNKNOWN_OP", detail: { watchMode: "refused-unknown-op", appVersion: "0.164.15", daemonVersion: "0.164.14" } },
+          },
+          result: { status },
+        } satisfies Frame;
+      }
+      if (req.op === "spaces") return { v: 1, event: "result", ok: true, result: { signedInProviders: [], spaces: [] } };
+      throw new Error(`Unexpected request ${req.op}`);
+    },
+  };
+  const settle = async () => { for (let i = 0; i < 30; i++) await new Promise<void>((resolve) => setImmediate(resolve)); };
+  try {
+    win.eval(bundle.code);
+    await settle();
+    assert.equal(doc.documentElement.dataset.watchMode, "refused-unknown-op");
+    doc.getElementById("view-settings")!.click();
+    await settle();
+    assert.equal(doc.getElementById("settings-panel")!.hidden, false);
+    assert.equal(doc.getElementById("settings-service-row")!.hidden, false, "the card is in Settings");
+    assert.match(doc.getElementById("settings-service-copy")!.textContent ?? "", /Cotal was updated/);
+    assert.match(doc.getElementById("settings-service-copy")!.textContent ?? "", /Restart the background service to finish the update\./);
+    assert.equal(doc.getElementById("settings-service-fix")!.textContent, "Restart background service", "with its Restart button");
+  } finally { win.close(); }
 });
 
 test("a set-up computer that loses its network stays on its screen and never runs setup", async () => {
@@ -455,6 +533,8 @@ test("a set-up computer that loses its network stays on its screen and never run
   let pushStatus: ((status: Record<string, unknown>) => void) | undefined;
   const account = (observed: string) => ({ mode: "account", hostSupport: "supported", spaces: [{ space: "first", desired: true, observed }] });
   const statusFor = (observed: string) => ({ state: "ready", version: "0.164.15", managers: [{ space: "first", state: "answering", instanceId: "m1", connectors: [{ agent: "claude", state: "available" }], ...(observed === "connected" ? {} : { connection: { state: observed, reason: "this computer cannot look up cotal.cloud" } }) }], account: account(observed) });
+  let now = Date.now();
+  win.Date.now = () => now;
   win.setTimeout = () => 1;
   win.clearTimeout = () => {};
   win.isTauri = true;
@@ -488,12 +568,16 @@ test("a set-up computer that loses its network stays on its screen and never run
     assert.equal(doc.getElementById("connection-title")!.textContent, "This computer is connected");
     pushStatus!(statusFor("offline"));
     await settle();
+    assert.equal(doc.getElementById("sidebar-status-word")!.textContent, "Working", "a drop shorter than 60 seconds is not shown");
+    now += 61_000;
+    pushStatus!(statusFor("offline"));
+    await settle();
     assert.equal(doc.getElementById("connection-title")!.textContent, "No internet connection", "the window names the lost connection");
-    assert.equal(doc.getElementById("sidebar-status-word")!.textContent, "Offline", "the sidebar names the lost connection");
-    assert.equal(doc.getElementById("sidebar-status-dot")!.dataset.tone, "problem");
+    assert.equal(doc.getElementById("sidebar-status-word")!.textContent, "Reconnecting", "the sidebar says Reconnecting");
+    assert.equal(doc.getElementById("sidebar-status-dot")!.dataset.tone, "waiting");
     assert.equal(doc.querySelector("#journey")!.closest(".app") ? doc.querySelector(".app")!.classList.contains("later-open") : true, true, "the setup steps stay hidden");
     assert.equal(doc.getElementById("recovery-panel")!.hidden, true, "Try again is not offered for a lost connection");
-    assert.deepEqual(tray.at(-1), { connected: false, label: "Offline" }, "the tray tooltip uses the pill's words");
+    assert.deepEqual(tray.at(-1), { connected: false, label: "Reconnecting" }, "the tray tooltip uses the pill's words");
     assert.equal(calls.some(call => call.op === "setup"), false, "losing the network never runs setup");
   } finally { win.close(); }
 });

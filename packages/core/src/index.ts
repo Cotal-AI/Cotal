@@ -5,6 +5,7 @@ export { decodeNatsJwt, nativeNkeySigner } from "./nkey-signer.js";
 export { nativeCredsAuthenticator } from "./creds-authenticator.js";
 export { retryAfterSeconds } from "./deadline.js";
 export * from "./advisory-lock.js";
+export { WaitBudget } from "./wait-budget.js";
 export * from "./local-consumer-custody.js";
 export * from "./subjects.js";
 export * from "./dm-address-fence.js";

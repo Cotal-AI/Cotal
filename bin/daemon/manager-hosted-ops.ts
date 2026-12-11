@@ -34,7 +34,8 @@ export async function retainedManagerSpaces(login: { owner: string } | undefined
 }
 
 export async function prepareHostedHandoff(independentUnits: DaemonPaths | undefined, generationPending: () => boolean, begin: () => void, abort: () => void, live: Parameters<typeof verifyHostedHandoff>[0], blockedUnits: Parameters<typeof verifyHostedHandoff>[1]): Promise<boolean> {
-  if (!independentUnits || (await import("./runtime-layout.js")).linkedLinuxRuntime()) return false;
+  const layout = await import("./runtime-layout.js");
+  if (!independentUnits || layout.linkedLinuxRuntime() || layout.linkedCheckout()) return false;
   if (generationPending()) throw new Error("another generation transition is in progress");
   begin();
   try {

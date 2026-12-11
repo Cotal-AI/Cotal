@@ -1,5 +1,18 @@
 # @cotal-ai/manager
 
+## 0.203.1
+
+### Patch Changes
+
+- f705871: The Manager no longer loses a run from its list of runs to recover when the computer sleeps while two Managers update that list. A Manager waiting for the list's lock decided the other one had gone away by the age of its lock file on the wall clock, so after a sleep it deleted the lock of a Manager still writing, and one of the two changes was lost. It now removes the lock only when the process that holds it no longer runs, and its wait counts only the time it spent waiting.
+- c7bf595: A Manager no longer refuses a local launch because another Cotal installation's update was interrupted. When two installations share a Cotal home and the interrupted update record and snapshot prove the other installation owns it, the Manager now loads the connector and runtime of a local launch as it already reserved the seat. Any other connector load, an update of the Manager's own installation, a live updater, and a record whose journal or snapshot is missing or disagrees still refuse with "an interrupted update needs restoration".
+- Updated dependencies [0a5a392]
+- Updated dependencies [397cb36]
+- Updated dependencies [c7bf595]
+  - @cotal-ai/core@0.203.1
+  - @cotal-ai/workspace@0.203.1
+  - @cotal-ai/seat@0.203.1
+
 ## 0.203.0
 
 ### Minor Changes

@@ -50,7 +50,8 @@ export function createJcodeEventPlane(opts: {
           const expectedPath = jcodeJournalPath(socketHome.jcodeHome, threadId);
           if (resolve(journalPath) !== resolve(expectedPath))
             throw new Error(`jcode connector: event source ${journalPath} does not belong to session ${threadId}`);
-          const principal = principalKey(agent.ep.principal.owner, agent.ep.principal.actor).key;
+          const own = agent.eventPlane.principal();
+          const principal = principalKey(own.owner, own.actor).key;
           const { walPath, subjectPath, deltaJournalPath, lock } = await ensureEventWalDir({ workspaceRoot, space: config.space, principal, threadId });
           eventLock = lock;
           if (!merged) {
@@ -76,7 +77,7 @@ export function createJcodeEventPlane(opts: {
           const seed = await streamSeed(deltaJournalPath, wal.pending === null ? wal.frontier.sourceCursor : wal.pending.sourceCursor, resumeBrackets);
           mapper = createJcodeMapper({ threadId, mintRunId: () => randomUUID(), resumeRunId: resumeBrackets?.run, resumeTools: resumeBrackets?.tools, seed });
           return AguiEmitter.start<Merged<PositionedJcodeJournalRecord>>({
-            endpoint: agent.ep,
+            endpoint: agent.eventPlane.events(),
             withholdPayloads: config.eventPayloadsWithheld,
             wal,
             subjectFrontier,

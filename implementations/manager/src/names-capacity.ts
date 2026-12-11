@@ -219,7 +219,7 @@ export class NamesCapacity {
     // Fires once per agent on every free path (despawn / self-stop / reap / exit) via the `agents`
     // guard above; a no-op when no plane or no live session for the target.
     this.deps.endSessionsForTarget(a.name, a.lifecycleUid, typeof cause === "string" ? FREE_SLOT_ATTACH_END[cause] : "target-despawn");
-    // The turn relay's reap hook: every pending turn addressed to THIS incarnation is stamped
+    // The turn relay's reap hook: every pending run turn addressed to THIS incarnation is stamped
     // with the death, and its deadline terminal carries it as `agentDownAt`. The addressee is gone
     // and no successor may answer for it; the terminal is still the deadline's, not a new reason.
     this.deps.failSeatTurns(a.name, a.lifecycleUid);

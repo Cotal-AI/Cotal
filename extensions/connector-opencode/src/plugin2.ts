@@ -290,7 +290,8 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
       async (id: string) => {
         const session = (harness ??= sessionSource(id));
         await agent.whenConnected(20_000);
-        const principal = principalKey(agent.ep.principal.owner, agent.ep.principal.actor).key;
+        const own = agent.eventPlane.principal();
+        const principal = principalKey(own.owner, own.actor).key;
         const { walPath, subjectPath, deltaJournalPath, lock } = await ensureEventWalDir({
           workspaceRoot: resolveEventsStateRoot(process.env),
           space: config.space,
@@ -314,7 +315,7 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
         const seed = await streamSeed(deltaJournalPath, wal.pending === null ? wal.frontier.sourceCursor : wal.pending.sourceCursor, brackets);
         mapper = createOpenCode2Mapper({ threadId: id, mintRunId: () => randomUUID(), resumeRunId: brackets?.run, reasoning: config.reasoningEvents, seed });
         return AguiEmitter.start<Merged<OpenCode2Record>>({
-          endpoint: agent.ep,
+          endpoint: agent.eventPlane.events(),
           withholdPayloads: config.eventPayloadsWithheld,
           wal,
           subjectFrontier,

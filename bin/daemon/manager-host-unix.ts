@@ -4,6 +4,7 @@ import { connect, createServer, type Socket } from "node:net";
 import { dirname } from "node:path";
 import { localPeerCredentials } from "@cotal-ai/seat";
 import { checkDir, checkSocket } from "./endpoint.js";
+import { processBirth } from "./lifetime.js";
 
 export function readUnixManagerRecord(file: string, limit: number): unknown {
   checkDir(dirname(file));
@@ -36,13 +37,22 @@ export async function connectUnixManager(path: string, pid: number, alive: () =>
   finally { clearTimeout(timeout); }
 }
 
-export async function listenUnixManager(path: string, receive: (socket: Socket, peer: () => { pid: number } | undefined) => void): Promise<() => void> {
+/** Serves a Unix control socket. Each connection's peer is read when it is accepted, before anything
+ *  else runs for it: its pid, and that process's start token at that moment when it can be read. */
+export async function listenUnixManager(path: string, receive: (socket: Socket, peer: () => { pid: number; birth?: string } | undefined) => void): Promise<() => void> {
   checkDir(dirname(path));
   if (lstatSync(path, { throwIfNoEntry: false })) throw new Error("A hosted Manager already owns this control socket");
-  const server = createServer(socket => receive(socket, () => {
-    const peer = localPeerCredentials(socket);
-    return peer.uid === process.geteuid!() ? { pid: peer.pid } : undefined;
-  }));
+  const server = createServer(socket => {
+    let peer: { pid: number; birth?: string } | undefined;
+    try {
+      const credentials = localPeerCredentials(socket);
+      if (credentials.uid === process.geteuid!()) {
+        const birth = processBirth(credentials.pid);
+        peer = birth === undefined ? { pid: credentials.pid } : { pid: credentials.pid, birth };
+      }
+    } catch { peer = undefined; }
+    receive(socket, () => peer);
+  });
   try {
     server.listen(path);
     await once(server, "listening");

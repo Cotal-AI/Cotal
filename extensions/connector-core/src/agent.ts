@@ -50,6 +50,8 @@ import { AgentPresence } from "./agent-presence.js";
 import { AgentQuiesce } from "./agent-quiesce.js";
 import { AgentOwner } from "./agent-owner.js";
 import { receiveThrough, type LogicPort } from "./agent-port.js";
+import { holdLogicPort } from "./agent-port-held.js";
+import type { EventPlanePort } from "./agent-owner-events.js";
 import {
   AUTOMATIC_QUEUE_STALL_MS,
   buildMeta,
@@ -154,6 +156,12 @@ export class MeshAgent extends EventEmitter {
   private readonly owner: AgentOwner;
   /** The only way the agent's logic reaches the mesh. */
   private logicPort!: LogicPort;
+
+  /** What a connector's event plane needs: the principal and the emitter's surface, gated by the port. */
+  readonly eventPlane: EventPlanePort = Object.freeze({
+    principal: () => this.logicPort.read.principal(),
+    events: () => this.logicPort.events(),
+  });
   /** Labelling from the first message, while the seat's launch asked for it and its connector can. */
   private readonly naming?: AutoNaming;
   private readonly quiesceGate: AgentQuiesce;
@@ -234,7 +242,8 @@ export class MeshAgent extends EventEmitter {
       },
     });
     this.owner = new AgentOwner(this.ep, { log: (msg) => this.log(msg), bound: () => this._connected && this._transportConnected, endpoint: () => this.ep });
-    receiveThrough(this.logicPort = this.owner.port(), { message: (m, d, meta) => this.receive(m, d, meta), settled: (ack, outcome) => this.inboxState.settled(ack, outcome) });
+    holdLogicPort(this, this.logicPort = this.owner.port());
+    receiveThrough(this.logicPort, { message: (m, d, meta) => this.receive(m, d, meta), settled: (ack, outcome) => this.inboxState.settled(ack, outcome) });
     if (config.autoName && options.naming)
       this.naming = new AutoNaming({
         events: this,

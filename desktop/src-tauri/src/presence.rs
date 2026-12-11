@@ -218,8 +218,8 @@ fn account_connected(result: &serde_json::Value) -> Option<bool> {
 
 pub fn tray_word(label: &str) -> &str {
     match label {
-        "Connected" | "Starting" | "Offline" | "Can't connect" | "Sign in required" | "Service stopped" | "Updating" | "Not set up" | "Disk full" | "Repair needed" => label,
-        _ => "Starting",
+        "Working" | "Reconnecting" | "Needs you" => label,
+        _ => "Reconnecting",
     }
 }
 
@@ -323,20 +323,21 @@ mod tests {
     fn tray_counts_only_observed_running_agents() {
         use serde_json::json;
         let frame = |agents| json!({"ok": true, "result": {"agents": agents}});
-        assert_eq!(tray_menu("Connected", &agent_count(&frame(json!([])))), "Connected · 0 agents running");
-        assert_eq!(tray_menu("Connected", &agent_count(&frame(json!([{"state":"read","agents":[{"state":"running"},{"state":"exited"}]}])))), "Connected · 1 agent running");
-        assert_eq!(tray_menu("Connected", &agent_count(&frame(json!([{"state":"unreadable"}])))), "Connected · Agents unavailable");
+        assert_eq!(tray_menu("Working", &agent_count(&frame(json!([])))), "Working · 0 agents running");
+        assert_eq!(tray_menu("Working", &agent_count(&frame(json!([{"state":"read","agents":[{"state":"running"},{"state":"exited"}]}])))), "Working · 1 agent running");
+        assert_eq!(tray_menu("Working", &agent_count(&frame(json!([{"state":"unreadable"}])))), "Working · Agents unavailable");
     }
     #[test]
     fn tray_uses_the_window_word_even_when_the_poll_fails() {
         let failed = serde_json::json!({"ok":false,"error":{"code":"NOT_RUNNING"}});
-        for word in ["Connected", "Starting", "Offline", "Can't connect", "Sign in required", "Service stopped", "Updating", "Not set up", "Disk full", "Repair needed"] {
+        for word in ["Working", "Reconnecting", "Needs you"] {
             assert_eq!(tray_word(word), word);
             assert_eq!(tray_menu(word, &agent_count(&failed)), word);
             assert_eq!(tray_menu(word, "1 agent running"), format!("{word} · 1 agent running"));
         }
-        assert_eq!(tray_menu("Needs attention", ""), "Starting");
-        assert_eq!(tray_menu("", ""), "Starting");
+        for old in ["Connected", "Starting", "Offline", "Can't connect", "Sign in required", "Service stopped", "Updating", "Not set up", "Disk full", "Repair needed", "Needs attention", ""] {
+            assert_eq!(tray_menu(old, ""), "Reconnecting");
+        }
     }
 
     #[test]

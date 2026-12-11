@@ -102,7 +102,28 @@ type UngatedExemption = { reason: string; recheckBy: string };
 // until a chat to a local mesh stops waiting on the space catalog sync.
 // 36 → 35 on 2026-12-11: the chat catalog sync wait suite passes once a command aimed at a local mesh
 // skips the catalog refresh, and is gated through a fragment.
-const EXPECTED_EXEMPTIONS = 35;
+// 35 → 36 on 2026-12-11: the lock wake suite is a red reproduction, held out of the gate until a lock
+// wait no longer spends its budget while the computer sleeps.
+// 36 → 38 on 2026-12-11: the installation, extension and daemon lock wake suites are red reproductions,
+// held out of the gate until those waits count only the time they spent waiting.
+// 38 → 35 on 2026-12-11: the three lock wake suites pass once every one of those waits counts only the
+// time it spent waiting, and are gated through `ci-suites.d` fragments.
+// 35 → 36 on 2026-12-11: the interrupted-run lock wake suite is a red reproduction, held out of the gate
+// until that lock judges its holder by whether the holder still runs, not by the age of its file.
+// 36 → 35 on 2026-12-11: the interrupted-run lock wake suite passes once that lock is removed only for a
+// holder that no longer runs, and is gated through a fragment.
+// 35 → 36 on 2026-12-11: the hosted Manager supervisor suite starts a throwaway user service and real
+// transient Manager units under the runner's systemd user manager, which no CI job provides.
+// 36 → 37 on 2026-12-11: the chat open after wake suite is a red reproduction, held out of the gate
+// until a chat whose control instrument expired before it was sent issues one fresh instrument.
+// 37 → 36 on 2026-12-11: the chat open after wake suite passes once such an open issues one fresh
+// instrument and sends its request once, and is gated through a fragment.
+// 36 → 37 on 2026-12-11: the chat issuance after wake suite is a red reproduction, held out of the
+// gate until a chat open whose instrument issuance refused its generation before writing anything
+// issues one fresh instrument.
+// 37 → 36 on 2026-12-11: the chat issuance after wake suite passes once such an open issues one fresh
+// instrument within its shared budget, and is gated through a fragment.
+const EXPECTED_EXEMPTIONS = 36;
 // Reviewed 2026-12-01, when every date below fell due and reddened this gate. The entries written with
 // `standing` each name a tool, a login or an argument that no CI job supplies: the workflows install
 // no codex, pi, orca, jcode, opencode or hermes CLI and hold no model login, and none passes an
@@ -143,6 +164,7 @@ const UNGATED: Record<string, UngatedExemption> = {
   "smoke:auth-oracle-order:live": standing("takes an installed npm prefix and a new evidence directory as arguments"),
   "smoke:seed-child:live": standing("takes a source pack, a target pack and a new private root as arguments"),
   "smoke:retained-reads:live": standing("takes three normal packed closures and a new private root as arguments"),
+  "smoke:manager-unit-supervisor:live": standing("starts a throwaway systemd user service and real transient hosted Manager units, and needs a systemd user manager on cgroup v2 and python3, which no CI job provides"),
   "smoke:auto-update-linux-timeout": standing("starts real transient systemd user units and needs --real-systemd in a disposable account with a systemd user manager"),
   "smoke:deleted-manager-entry": standing("needs an installed cotal-ai directory and an approved nats-server (COTAL_DELETED_MANAGER_INSTALL, COTAL_DELETED_MANAGER_BROKER)"),
   "smoke:backup-restore:live": { reason: "passes every assertion it reaches but ran 3600 s alone in a private home without finishing, still in a scenario that starts a mesh in open mode; the CI smoke shards already carry 42 to 44 of their 60 minutes by their recorded costs", recheckBy: "2027-01-15" },

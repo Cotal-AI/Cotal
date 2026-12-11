@@ -68,6 +68,15 @@ function onceStopReason(cause: FreeSlotStopCause): string {
   }
 }
 
+/** Record why a stop of this kind ends a once seat's task, and who is behind it, unless an earlier
+ *  stop already recorded its own. */
+function noteOnceStop(once: NonNullable<ManagedAgent["once"]>, cause: FreeSlotStopCause): void {
+  if (once.stopReason !== undefined) return;
+  once.stopReason = onceStopReason(cause);
+  if (cause.kind === "stopped-requested") once.stoppedBy = { requester: cause.requester };
+  if (cause.kind === "stopped-reap") once.stoppedBy = { parent: cause.parent };
+}
+
 /** What {@link SeatStop} reads from the Manager. Every entry is read at use, so a field the Manager
  *  assigns after construction is always current, and a Manager method a test replaces is the one that runs. */
 export interface SeatStopDeps {
@@ -207,7 +216,7 @@ export class SeatStop {
   }
 
   private async stopWithExitProof(a: ManagedAgent, graceful: boolean, floor: boolean, cause: FreeSlotStopCause, refusal: string): Promise<void> {
-    if (a.once) a.once.stopReason ??= onceStopReason(cause);
+    if (a.once) noteOnceStop(a.once, cause);
     const failure = this.stopHandle(a, graceful, cause);
     this.lifecycleInFlight++;
     try {
@@ -239,7 +248,7 @@ export class SeatStop {
   trackStoppedHandle(a: ManagedAgent, floor: boolean, cause: FreeSlotCause, requireAuthoritativeExit = false): void {
     if (process.platform === "win32" && a.handle.kind === "pty") requireAuthoritativeExit = true;
     // What a once seat's task is cancelled with if this stop ends it before the task has a terminal.
-    if (a.once && typeof cause !== "string") a.once.stopReason ??= onceStopReason(cause);
+    if (a.once && typeof cause !== "string") noteOnceStop(a.once, cause);
     if (!a.handle.waitForExit) {
       // Preserve ordinary external-runtime stop behavior, but retain enough evidence for a later
       // maintenance prepare to fail if that runtime still cannot prove the surface disappeared.
@@ -421,10 +430,10 @@ export class SeatStop {
     }
   }
 
-  /** Reap a parent's children on its exit (P4b). Every descendant remains managed until the runtime's
-   * authoritative wait proves exit; the wait participates in the lifecycle drain, so preservation can
-   * never omit a child that may still be alive. Recursive descendants are scheduled before their parent
-   * slot can disappear. */
+  /** Reap a parent's children when it leaves: on its exit, or at the stop that frees its slot
+   * (P4b). Every descendant remains managed until the runtime's authoritative wait proves exit; the
+   * wait participates in the lifecycle drain, so preservation can never omit a child that may still
+   * be alive. Recursive descendants are scheduled before their parent slot can disappear. */
   reapChildrenOf(parentId: string): void {
     for (const child of [...this.agents.values()]) {
       if (child.spawner !== parentId) continue;
@@ -513,6 +522,9 @@ export class SeatStop {
     const live = this.agents.get(a.name);
     if (!live || live.lifecycleUid !== a.lifecycleUid) return { ok: false, error: `no agent "${a.name}"` };
     a = live;
+    // The exit watcher reaps only a seat whose slot it still finds, and a stop frees the slot
+    // itself, so the stop reaps the seat's children.
+    this.reapChildrenOf(this.managedPrincipal(a));
     const cause = { kind: "stopped-requested", requester: caller } as const;
     const windows = process.platform === "win32" && a.handle.kind === "pty";
     if (windows || sleep.needsStopProof(a)) {

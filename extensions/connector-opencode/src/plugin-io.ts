@@ -65,7 +65,8 @@ export function pluginIo(deps: PluginIoDeps): PluginIo {
       log(`${WAL_KEPT} ${threadId}: its drain spent the bound, so it may still be writing`);
       return;
     }
-    const principal = principalKey(agent.ep.principal.owner, agent.ep.principal.actor).key;
+    const own = agent.eventPlane.principal();
+    const principal = principalKey(own.owner, own.actor).key;
     const { threadDir, walPath, deltaJournalPath } = eventWalLocation({
       workspaceRoot: resolveEventsStateRoot(process.env),
       space: config.space,

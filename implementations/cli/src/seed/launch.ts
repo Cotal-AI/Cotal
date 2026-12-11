@@ -5,22 +5,33 @@ import { reconcileSeededConnectors, seedStoreMoved } from "./reconcile.js";
 
 /** `up` and `backup restore` defer connector reconciliation to startup, so refusals before launch
  *  leave the operator-global store as they found it. */
-let deferred = false;
+let deferred: { localLaunch?: (after?: { selected?: string }) => boolean } | undefined;
 let moveReported = false;
+let selectedRoot: string | undefined;
 
-/** Called by the dispatcher in place of the boot-gate reconcile for startup commands. */
-export function deferSeedToLaunch(): void {
-  deferred = true;
+/** `up` records the `--root` it changed into and verified, for the seed it runs once it has returned
+ *  to the invoking folder. */
+export function noteSelectedUpRoot(root: string): void {
+  selectedRoot = root;
+}
+
+/** Called by the dispatcher in place of the boot-gate reconcile for startup commands. `localLaunch`
+ *  says whether this run starts a local stack that may use connectors already reconciled beside
+ *  another installation's interrupted update, as a local `spawn --detach` may. */
+export function deferSeedToLaunch(localLaunch?: (after?: { selected?: string }) => boolean): void {
+  deferred = { localLaunch };
 }
 
 /** Reconcile the deferred seed once, before the first process this run starts. A no-op for every
  *  command the dispatcher already seeded. Once it moved the store, a run that then exits non-zero
- *  says so, also on the routes that print their own failure and exit. */
-export async function seedBeforeLaunch(): Promise<void> {
+ *  says so, also on the routes that print their own failure and exit. `returned` marks the call `up`
+ *  makes after it has returned to the invoking folder, which decides from the root `up` recorded. */
+export async function seedBeforeLaunch(returned = false): Promise<void> {
   if (!deferred) return;
-  deferred = false;
+  const { localLaunch } = deferred;
+  deferred = undefined;
   try {
-    await reconcileSeededConnectors();
+    await reconcileSeededConnectors(false, false, localLaunch && (() => localLaunch(returned ? { selected: selectedRoot } : undefined)));
   } catch (error) {
     throw new CommandFailure("failed", "OPERATION_FAILED", `the connector seed failed, so up started no further process: ${(error as Error).message}`, {
       cause: error,

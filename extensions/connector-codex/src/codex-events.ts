@@ -214,7 +214,8 @@ export class CodexEventBinding {
     // another's bytes.
     const threadId = (rolloutPath.match(/rollout-.*?-([0-9a-f-]{36})\.jsonl$/)?.[1]) ?? "";
     if (threadId === "") throw new Error(`cannot derive a thread id from rollout path ${rolloutPath}`);
-    const principal = principalKey(agent.ep.principal.owner, agent.ep.principal.actor).key;
+    const own = agent.eventPlane.principal();
+    const principal = principalKey(own.owner, own.actor).key;
     const { walPath, subjectPath, deltaJournalPath } = await ensureEventWalDir({ workspaceRoot, space: config.space, principal, threadId });
     const subjectFrontier = await FileSubjectFrontier.open(subjectPath, { space: config.space, principal });
     const wal = await EventWal.open(walPath, { space: config.space, threadId, principal, subjectMayExist: false });
@@ -236,7 +237,7 @@ export class CodexEventBinding {
     const source = new BoundStartSource<Merged<CodexRecord>>(merged, merged.start(this.startCursor));
     const em = await AguiEmitter.start<Merged<CodexRecord>>({
       withholdPayloads: config.eventPayloadsWithheld,
-      endpoint: agent.ep,
+      endpoint: agent.eventPlane.events(),
       wal,
       subjectFrontier,
       source,
