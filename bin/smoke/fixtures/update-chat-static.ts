@@ -30,6 +30,16 @@ function supervisorPid(space: string): number | undefined {
   return pids.length === 1 ? pids[0] : undefined;
 }
 
+/** The stack's Manager: its pid and birth from the process table, and the version it reports about itself. An
+ *  npm install replaces files in place, so the package beside its entry names what is installed, not what it loaded. */
+async function managerOf(cotal: Rig["cotal"], space: string, what: string): Promise<{ pid: number; birth: string | null; reported?: string } | undefined> {
+  const pid = supervisorPid(space);
+  if (pid === undefined) return undefined;
+  let reported: string | undefined;
+  try { reported = JSON.parse((await cotal(`${what}: manager status`, ["manager", "status", "--space", space, "--json"], { timeout: 30_000 })).stdout).result?.version; } catch { /* not answering */ }
+  return { pid, birth: processBirth(pid) ?? null, reported };
+}
+
 async function startStaticRig(pair: Pair, label: string): Promise<{ rig: ChatRig; close(): Promise<void> }> {
   const home = homedir();
   const cotalHome = join(home, ".cotal"), configRoot = join(home, ".config");
@@ -77,16 +87,45 @@ async function startStaticRig(pair: Pair, label: string): Promise<{ rig: ChatRig
       });
     };
     const versions = async (what: string) => {
-      const pid = supervisorPid(space);
-      let reported: string | undefined;
-      try { reported = JSON.parse((await cotal(`${what}: manager status`, ["manager", "status", "--space", space, "--json"], { timeout: 30_000 })).stdout).result?.version; } catch { /* not answering */ }
-      return processVersions({ seats }, what, pid === undefined ? undefined : { pid, reported });
+      const manager = await managerOf(cotal, space, what);
+      return processVersions({ seats }, what, manager && { pid: manager.pid, reported: manager.reported });
     };
     return { rig: { prefix, root, env, space, cotal, seats, versions }, close };
   } catch (error) {
     await close();
     throw error;
   }
+}
+
+/** The requirement, red today: after `update --self`, a Manager that runs outside the machine service, here a
+ *  project stack's own, also runs the target version, with both its agents still running. */
+export function stackManagerMovedCell(): Cell {
+  const label = "M stack";
+  return {
+    name: `${label}: after the update, a Manager outside the machine service runs the target version too`,
+    skip: process.platform === "win32" ? "the Manager's process is read from the process table on Linux and macOS only" : undefined,
+    async run(_work, target) {
+      const pair = target as unknown as Pair;
+      const restore = pair.configure(homedir(), pair.url);
+      try {
+        const { rig, close } = await startStaticRig(pair, label);
+        try {
+          const before = await managerOf(rig.cotal, rig.space, `${label} before`);
+          const agents = await rig.seats(`${label}: agents before the update`);
+          check(`${label}: rig: the stack's Manager runs and reports ${pair.source} before the update`, before?.reported === pair.source, before ?? null);
+          pair.activateTarget();
+          const update = await rig.cotal(`${label} cotal update --self`, ["update", "--self"], { timeout: 3_600_000 });
+          const after = await managerOf(rig.cotal, rig.space, `${label} after`);
+          const seats = await rig.seats(`${label}: agents after the update`);
+          const same = agents.length === 2 && agents.every(old => seats.some(row => row.name === old.name && row.pid === old.pid && row.start === old.start));
+          console.log(`  ${label}: ${JSON.stringify({ exit: update.exit, before: before ?? null, after: after ?? null, sameAgents: same, tail: (update.stdout + update.stderr).slice(-600) })}`);
+          check(`${label}: rig: the update exits 0`, update.exit === 0, (update.stdout + update.stderr).slice(-1200));
+          check(`${label}: the stack's Manager reports ${pair.target} after the update`, after?.reported === pair.target, after ?? null);
+          check(`${label}: both agents still run as the same processes`, same, { before: agents, after: seats });
+        } finally { await close(); }
+      } finally { restore(); }
+    },
+  };
 }
 
 /** The static-auth space: every chat session opens through the Manager's `chat-session-open`. */
