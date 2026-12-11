@@ -255,7 +255,7 @@ export async function runCell(options) {
       check(`D ${exchangeMode}: the service stays on the source while agents run, and says why`, service?.version === source && typeof service?.generation?.waiting === 'string', service);
       check(`D ${exchangeMode}: the next cotal command works`, (await cotal('next cotal command', ['status', '--json'])).exit === 0, report.calls.at(-1));
       // The service switches by itself once no agent runs.
-      for (const name of ['research', 'research_2']) ok(await cotal(`stop ${name}`, ['stop', name, '--on', manager.instanceId, '--space', space, '--yes']), `stop ${name}`);
+      for (const name of ['research', 'research_2']) ok(await cotal(`stop ${name}`, ['stop', name, '--on', manager.instanceId, '--space', space]), `stop ${name}`);
       let activated;
       for (let i = 0; i < 120 && !activated; i++) {
         const row = await cotal('service status after the agents end', ['daemon', 'status', '--json']);
