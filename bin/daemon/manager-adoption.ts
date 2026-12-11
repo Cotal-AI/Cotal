@@ -80,9 +80,9 @@ export const connectors = (data: unknown): HostedManager["connectors"] => (data 
 export async function observeAdoptedManager(l: Live, instanceId: string, probe: (l: Live, instanceId: string) => Promise<ProbeReply>, closed: () => boolean, refusalFile: (space: string) => string, observe: (l: Live) => void): Promise<void> {
   const selected = l.child;
   const reply = await probe(l, instanceId);
-  if (l.child !== selected || l.stopping || closed()) return;
-  // The session is pinned to this instance; an answer that names another one still does not count.
-  if (reply.ok && (reply.instanceId === undefined || reply.instanceId === instanceId)) {
+  // An answer counts only for the instance this occurrence was adopted as.
+  if (l.child !== selected || l.stopping || closed() || l.view.instanceId !== instanceId) return;
+  if (reply.ok) {
     rmSync(refusalFile(l.view.space), { force: true });
     l.startupFailure = undefined; l.exits = undefined;
     l.view = { ...l.view, state: "answering", connectors: connectors(reply.data), reason: undefined, lastRefusal: undefined, next: undefined, observedAt: new Date().toISOString() };
