@@ -17,7 +17,6 @@ import {
   parsePrincipalKey,
   principalKey,
   rejectionText,
-  removeSeatStore,
   resolveAuthProvider,
   type CleanupFailure,
   type ControlReply,
@@ -233,7 +232,6 @@ export async function retireFencedSleepingSeat(
   removeAsleepSeatRecord(config.workspaceRoot, config.space, name, state.managerInstanceId!, uid);
   m["turnRelay"].failSeatTurns(name, uid);
   const snapshotSettled = record.agent.launch.source.kind !== "inline" || m["dropInlineSnapshot"](name, uid);
-  removeSeatStore(config.workspaceRoot, uid);
   const target: TeardownTarget = {
     id: seatIdOf(record),
     name,

@@ -37,7 +37,6 @@ import {
   attemptCleanup,
   describeCleanupFailures,
   rejectionText,
-  removeSeatStore,
   type CleanupFailure,
 } from "@cotal-ai/core";
 import {
@@ -1036,8 +1035,6 @@ export async function spawn(args: ParsedArgs): Promise<void> {
       });
     });
     await retireProvision("agent exited");
-    // This agent's lifecycle ends with this process, so its harness store goes too (core seat-store).
-    removeSeatStore(launchOpts.workspaceRoot ?? process.cwd(), lifecycleUid);
     if (userCleanup) await userCleanup().catch((e) => stderrLine("✗ ", `cleaning up after ${name}: ${(e as Error).message}`, c.red));
     discardLaunchArtifacts(spec.artifacts);
   } finally {
