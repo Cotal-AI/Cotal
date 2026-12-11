@@ -145,13 +145,17 @@ export function nextCell(shape: Extract<Shape, "checkout" | "npm">, mode: Exchan
         const text = update.stdout + update.stderr;
         console.log(`  ${label} update: ${JSON.stringify({ exit: update.exit, elapsedMs: update.elapsedMs, exchanges })}`);
         check(`${label}: the update exits 0`, update.exit === 0, { exit: update.exit, tail: text.slice(-1500) });
+        if (mode === "answering" && shape === "npm") check(`${label}: a healthy retained Manager is not reported as unverified`, !text.includes("Its mesh status could not be verified."), text.slice(-800));
         if (mode === "stalled" && shape === "npm" && !windows) {
           // The service adopted the same Manager unit by local proof while its mesh status got no answer.
-          const sentence = `Manager ${rig.manager} is running locally. Its mesh status could not be verified.`;
+          const sentence = `Cotal ${pair.target} is installed and its service is running. Manager ${rig.manager} is running locally. Its mesh status could not be verified.`;
           const service = jsonLine((await rig.cotal("daemon status after the stalled update", ["daemon", "status", "--json"])).stdout)?.result;
           const row = ((service?.managers ?? []) as Array<{ space: string; state?: string; reason?: string; instanceId?: string }>).find(m => m.space === rig.space);
           check(`${label}: the update and daemon status say the Manager runs locally and its mesh status could not be verified`,
             text.includes(sentence) && row?.instanceId === rig.manager && row?.state !== "answering" && (row?.reason ?? "").includes("Its mesh status could not be verified."), { row: row ?? null, tail: text.slice(-800) });
+          check(`${label}: no claim that agents are working, survived or how many seats run`,
+            !/\bWorking\b|seat\(s\)|agents? (?:survived|are safe|keep running)/i.test(text.split(/\r?\n/).filter(line => line.includes(rig.manager) || line.includes("mesh status")).join("\n")), text.slice(-800));
+          check(`${label}: the update did not roll back for the unverified mesh status`, !/Restoring verified cotal-ai@|repair failed|Update stopped/.test(text), text.slice(-800));
         }
         check(`${label}: no prompt`, !text.includes(promptLine), text.slice(-1500));
         check(`${label}: no line refused by the owner's rule`, refusedWording(text).length === 0, refusedWording(text));
