@@ -102,6 +102,12 @@ type UngatedExemption = { reason: string; recheckBy: string };
 // until a chat to a local mesh stops waiting on the space catalog sync.
 // 36 → 35 on 2026-12-11: the chat catalog sync wait suite passes once a command aimed at a local mesh
 // skips the catalog refresh, and is gated through a fragment.
+// 35 → 36 on 2026-12-11: the lock wake suite is a red reproduction, held out of the gate until a lock
+// wait no longer spends its budget while the computer sleeps.
+// 36 → 38 on 2026-12-11: the installation, extension and daemon lock wake suites are red reproductions,
+// held out of the gate until those waits count only the time they spent waiting.
+// 38 → 35 on 2026-12-11: the three lock wake suites pass once every one of those waits counts only the
+// time it spent waiting, and are gated through `ci-suites.d` fragments.
 const EXPECTED_EXEMPTIONS = 35;
 // Reviewed 2026-12-01, when every date below fell due and reddened this gate. The entries written with
 // `standing` each name a tool, a login or an argument that no CI job supplies: the workflows install
