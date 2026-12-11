@@ -1,5 +1,6 @@
 import { existsSync, rmSync } from "node:fs";
 import type { DaemonPaths } from "./endpoint.js";
+import type { ManagerHost } from "./manager-host.js";
 import { readManagerCleanup } from "./manager-cleanup.js";
 import type { Live } from "./manager.js";
 import { assertManagerUserService, findManagerUnit, ManagerUnit, type ManagerControl } from "./manager-unit.js";
@@ -15,11 +16,13 @@ type Adoption = {
   intent: (space: string) => string;
   exited: (l: Live) => void;
   ready: (l: Live, instanceId: string) => Promise<void>;
+  /** The native host that finds and verifies the unit. Only an in-process caller sets it; the service passes none. */
+  host?: ManagerHost;
 };
 
 export async function attachHostedManagerUnit(deps: Adoption, space: string, existing?: Live): Promise<boolean> {
   const { home, version, paths, live, intent, exited, ready } = deps;
-  const unit = await findManagerUnit(home, space, paths, true, undefined, deps.control);
+  const unit = await findManagerUnit(home, space, paths, true, deps.host, deps.control);
   if (!unit) return false;
   let instanceId: string;
   try {
