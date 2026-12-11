@@ -325,6 +325,11 @@ try {
       stop.status === 2 && stop.stderr === "" && receipt?.command === "stop" && receipt.outcome === "refused"
       && receipt.error?.code === "TARGET_UNAVAILABLE" && receipt.error.remedy === "run `cotal up` there to restart",
       { status: stop.status, stdout: stop.stdout, stderr: stop.stderr });
+    const plain = cli("stop", "absent", "--plain", ...pin);
+    check(`plain stop ${pin.length ? "with" : "without"} a manager pin refuses TARGET_UNAVAILABLE with exit 2 after down`,
+      plain.status === 2 && plain.stdout === "" && /Code:\s+TARGET_UNAVAILABLE/.test(plain.stderr)
+      && plain.stderr.includes("run `cotal up` there to restart"),
+      { status: plain.status, stdout: plain.stdout, stderr: plain.stderr });
   }
   const stopped = await pty(["spawn", "default", "-d", "--on", on]);
   check("a launch on a stopped mesh is refused TARGET_UNAVAILABLE with no question asked",
