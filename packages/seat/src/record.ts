@@ -37,6 +37,9 @@ export interface SeatRecord {
    *  them refuses a protocol v2 `hello`. */
   space?: string;
   managerInstanceId?: string;
+  /** The transient systemd user scope the custodian and child run in, when the launch came from inside
+   *  a user service. Absent for a launch made anywhere else, and on records written before scopes. */
+  scope?: string;
 }
 
 export function seatId(): string {
@@ -209,6 +212,7 @@ export function readRecord(path: string): SeatRecord {
   if (raw.artifactRoot !== undefined && (typeof raw.artifactRoot !== "string" || raw.artifactRoot.length === 0))
     throw new Error("seat record artifactRoot is not a path");
   if ((raw.space === undefined) !== (raw.managerInstanceId === undefined)) throw new Error("seat record carries half an assignment");
+  if (raw.scope !== undefined && (typeof raw.scope !== "string" || !/^cotal-seat-[0-9a-f]{32}\.scope$/.test(raw.scope))) throw new Error("seat record scope is not a seat scope name");
   if (raw.space !== undefined && (typeof raw.space !== "string" || raw.space.length === 0)) throw new Error("seat record space is not a name");
   if (raw.managerInstanceId !== undefined && (typeof raw.managerInstanceId !== "string" || raw.managerInstanceId.length === 0))
     throw new Error("seat record managerInstanceId is not an instance id");
@@ -228,5 +232,6 @@ export function readRecord(path: string): SeatRecord {
     ...(raw.artifacts !== undefined ? { artifacts: raw.artifacts } : {}),
     ...(raw.artifactRoot !== undefined ? { artifactRoot: raw.artifactRoot } : {}),
     ...(raw.space !== undefined && raw.managerInstanceId !== undefined ? { space: raw.space, managerInstanceId: raw.managerInstanceId } : {}),
+    ...(raw.scope !== undefined ? { scope: raw.scope } : {}),
   };
 }

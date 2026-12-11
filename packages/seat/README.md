@@ -132,4 +132,14 @@ protocol 1, which a caller treats as not proven survivable. A refused claim or a
 ends the client at once: `onSuperseded` fires once, every later request is refused, and the client
 never claims again. `release()` sends `release` for the held generation and keeps the child running.
 
+A launch made from inside a systemd user service (the launcher's cgroup runs through
+`user@<uid>.service` and ends in a `.service`) starts its custodian in a transient user scope of its
+own, `cotal-seat-<seat id>.scope`, through `systemd-run --user --scope`. Stopping the launching
+service then leaves the seat running. The scope is named on the seat record and ends when its last
+process exits. If the user manager does not answer, the launch is refused before any process
+starts; if the scope cannot be created, the launch fails and stops that scope by name. A launch made
+anywhere else (a terminal session, a system service, a CI runner) starts the custodian as a plain
+detached process, as before. A reap that finds the seat's processes gone but its scope still loaded
+stops the scope and keeps the record, because something the record does not name was still in it.
+
 The crash journal and manager-worker activation are later milestones.

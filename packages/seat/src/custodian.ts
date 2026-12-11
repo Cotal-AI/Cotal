@@ -56,6 +56,8 @@ export interface CustodianLaunch {
   /** The space and Manager instance this seat serves, both or neither (see `SeatAssignment`). */
   space?: string;
   managerInstanceId?: string;
+  /** The scope the launcher started this custodian in, copied onto the seat record. */
+  scope?: string;
 }
 
 function send(sock: Socket, msg: ServerMessage): void {
@@ -421,7 +423,7 @@ export async function runCustodian(launch: CustodianLaunch): Promise<void> {
     // reboot on disk, so without this a survivor could match an innocent process on the next boot.
     ...(bootId === undefined ? {} : { bootId }),
     ...(launch.artifacts?.length ? { artifacts: launch.artifacts, artifactRoot: launch.artifactRoot } : {}),
-    ...assignment,
+    ...assignment, ...(launch.scope ? { scope: launch.scope } : {}),
   };
   const fence = new ControllerFence(launch.id, launch.token, assignment, {
     clients, controllers, dataSubs, waiters, attended: disarmUnattended, unattended: armUnattended,

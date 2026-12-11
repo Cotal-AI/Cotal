@@ -7,6 +7,7 @@ import { discardSeatArtifacts } from "./artifacts.js";
 import { assertSeatId, capabilityToken, exitPath, processStartToken, processStatFields, recordPath, seatId, socketPath, writePrivate, type SeatRecord, readRecord } from "./record.js";
 import { unattendedMs, assertSocketPathFits, unsupportedTransport } from "./protocol.js";
 import { assignmentOf } from "./controller-fence.js";
+import { assertUserManager, launchingUserService, seatScopeName, spawnInScope, stopScope } from "./scope.js";
 
 export interface SeatLaunchSpec {
   command: string;
@@ -140,7 +141,7 @@ export function launchSeat(opts: LaunchSeatOpts): SeatRecord {
   }
   // A throw from here on proves nothing about the child, which the custodian may have started. Its
   // files are the custodian's to remove once it sees that child exit.
-  const { child, launchFd, launchPath, recPath, logPath } = started;
+  const { child, launchFd, launchPath, recPath, logPath, scope } = started;
   closeSync(launchFd);
   try {
     unlinkSync(launchPath);
@@ -159,6 +160,8 @@ export function launchSeat(opts: LaunchSeatOpts): SeatRecord {
       /* record not written yet */
     }
     if (!pidLive(child.pid)) {
+      // A scope that systemd-run created before failing would otherwise stay until its members exit.
+      if (scope) stopScope(scope);
       let err = "";
       try {
         err = readFileSync(logPath, "utf8").trim();
@@ -169,6 +172,14 @@ export function launchSeat(opts: LaunchSeatOpts): SeatRecord {
     }
     spawnSync("sleep", ["0.025"], { stdio: "ignore" });
   }
+  // The launch is abandoned. With a scope, `systemd-run` may still be waiting on the user manager:
+  // it is this process's own unreaped child, so its pid is safe to signal, and killing it first means
+  // it can never exec a second custodian afterwards. Then the scope is ended by name, so nothing this
+  // launch started outlives the refusal. A launch without a scope keeps today's behaviour.
+  if (scope) {
+    child.kill("SIGKILL");
+    stopScope(scope);
+  }
   throw new Error(`custodian did not write a seat record at ${recPath}`);
 }
 
@@ -176,6 +187,8 @@ export function launchSeat(opts: LaunchSeatOpts): SeatRecord {
 function startCustodian(opts: LaunchSeatOpts, artifactRoot: string) {
   if (process.platform !== "linux") throw unsupportedTransport();
   const assignment = assignmentOf(opts);
+  const service = launchingUserService();
+  if (service) assertUserManager(service);
   mkdirSync(opts.root, { recursive: true, mode: 0o700 });
   const id = assertSeatId(opts.id ?? seatId());
   const token = capabilityToken();
@@ -187,6 +200,7 @@ function startCustodian(opts: LaunchSeatOpts, artifactRoot: string) {
   mkdirSync(dirname(recPath), { recursive: true, mode: 0o700 });
   const logPath = join(dirname(recPath), "custodian.log");
   const run = runMarker();
+  const scope = service ? seatScopeName(id) : undefined;
   const payload = JSON.stringify({
     id,
     name: opts.name,
@@ -205,6 +219,7 @@ function startCustodian(opts: LaunchSeatOpts, artifactRoot: string) {
     ...(opts.spec.artifacts?.length ? { artifacts: opts.spec.artifacts, artifactRoot } : {}),
     run,
     ...assignment,
+    ...(scope ? { scope } : {}),
     // Resolved HERE, not in the custodian: the custodian's environment is scrubbed to `PATH` plus the
     // run marker, so it cannot read an override the caller set.
     unattendedMs: unattendedMs(),
@@ -219,14 +234,22 @@ function startCustodian(opts: LaunchSeatOpts, artifactRoot: string) {
   const launchPath = join(dirname(recPath), "launch.json");
   writePrivate(launchPath, payload);
   const launchFd = openSync(launchPath, "r");
-  const child = spawn(process.execPath, [custodianEntry(), RUN_MARKER_FLAG, run], {
-    detached: true,
-    stdio: [launchFd, "ignore", "ignore"],
-    // COTAL_RUN is re-exported so a custodian's own descendants stay attributable to the same run,
-    // and so `/proc/<pid>/environ` answers the same question argv does for a reader who can read it.
-    env: { PATH: process.env.PATH ?? "", COTAL_RUN: run },
-  });
-  return { child, launchFd, launchPath, recPath, logPath };
+  const argv = [process.execPath, custodianEntry(), RUN_MARKER_FLAG, run];
+  // COTAL_RUN is re-exported so a custodian's own descendants stay attributable to the same run,
+  // and so `/proc/<pid>/environ` answers the same question argv does for a reader who can read it.
+  const env = { PATH: process.env.PATH ?? "", COTAL_RUN: run };
+  if (scope) {
+    // systemd-run's own refusal is said in the custodian log; it carries no payload value.
+    const errFd = openSync(logPath, "a", 0o600);
+    try {
+      const child = spawnInScope(scope, argv, [launchFd, "ignore", errFd], env);
+      return { child, launchFd, launchPath, recPath, logPath, scope };
+    } finally {
+      closeSync(errFd);
+    }
+  }
+  const child = spawn(argv[0]!, argv.slice(1), { detached: true, stdio: [launchFd, "ignore", "ignore"], env });
+  return { child, launchFd, launchPath, recPath, logPath, scope };
 }
 
 /** The record of a seat about to be adopted. Refuses a seat nobody can adopt: one whose custodian
