@@ -53,7 +53,7 @@ function installationRoot(rt: UpdateRuntime): string | undefined {
   return selected.status === 0 && isAbsolute(root) && !/[\r\n]/.test(root) ? root : undefined;
 }
 
-/** The snapshot is no longer referenced once the record is cleared: remove it only where the record placed it. */
+/** Remove the snapshot the cleared record named, only where that record placed it. */
 function reclaimSnapshot(path: string | undefined, config: string | undefined): void {
   if (!path || !config || dirname(resolve(path)) !== resolve(config) || !basename(path).startsWith(".update-snapshot-")) return;
   const info = lstatSync(path, { throwIfNoEntry: false });
