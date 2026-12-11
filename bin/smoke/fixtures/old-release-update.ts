@@ -8,12 +8,14 @@
  *    an empty `pnpm-workspace.yaml`, run as `node <dir>/bin/dist/cotal.js`. A stand-in for the CLI that printed
  *    the reported lines on a Mac, until that machine's own `cotal` is known.
  *  - "npm": a plain `npm i -g` install, run through its bin launcher. Staged on Linux and macOS.
- *  - "repo": this repository's own built CLI (`node bin/dist/cotal.js`), a real source checkout. */
+ *  - "repo": this repository's own built CLI (`node bin/dist/cotal.js`), a real source checkout. Packing in
+ *    the same checkout rebuilds packages under that built CLI, so a "repo" cell needs a checkout nothing
+ *    packed in: on the Native cell workflow the pack job packs, so set PACKED_CANDIDATE_DIR for a local run. */
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { delimiter, dirname, join, resolve } from "node:path";
+import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
@@ -131,9 +133,12 @@ export async function startRig(opts: { source: string; shape: Shape; label: stri
   const prefix = join(root, "prefix"), project = join(root, "project");
   for (const dir of [prefix, project, cotalHome, join(root, "tmp")]) mkdirSync(dir, { recursive: true, mode: 0o700 });
   const env: NodeJS.ProcessEnv = {
-    ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_") && key !== "XDG_CONFIG_HOME" && key.toLowerCase() !== "npm_config_prefix")),
+    ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_") && key !== "XDG_CONFIG_HOME" && !["npm_config_prefix", "path"].includes(key.toLowerCase()))),
     // No COTAL_HOME or XDG_CONFIG_HOME: the CLI resolves the same default homes as the native service.
     HOME: home, TMPDIR: join(root, "tmp"),
+    // A person's shell has only absolute PATH entries; `pnpm exec` adds a relative `node_modules/.bin`,
+    // which the release's service setup rightly refuses to record.
+    PATH: (process.env.PATH ?? "").split(delimiter).filter(entry => entry !== "" && isAbsolute(entry)).join(delimiter),
     npm_config_prefix: prefix, npm_config_cache: join(root, "npm-cache"), DO_NOT_TRACK: "1", COTAL_TELEMETRY: "off", NO_COLOR: "1",
   };
   const cleanup: Array<() => Promise<unknown> | unknown> = [];
