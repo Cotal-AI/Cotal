@@ -1,0 +1,2 @@
+# Seat custody: a handover releases a seat under its generation, with the custodian's acknowledgement only.
+smoke:seat-handover

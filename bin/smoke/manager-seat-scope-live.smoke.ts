@@ -172,7 +172,19 @@ await serveManagerUnit(${JSON.stringify(home)}, space, ${JSON.stringify(paths)},
 const env = { PATH: process.env.PATH ?? "", SINK: seatRoot + "/" + mode + ".sink", FAKE_PROVIDER_KEY: readFileSync(fakeFile, "utf8").trim() };
 if (mode === "nobus") { delete process.env.DBUS_SESSION_BUS_ADDRESS; delete process.env.XDG_RUNTIME_DIR; }
 let result;
-if (mode === "hosted") {
+if (mode === "handover") {
+  process.env.COTAL_SEAT_ROOT = seatRoot;
+  const rt = createRuntime("auto", "cotal-" + space, { assignment: () => ({ space, managerInstanceId: ${JSON.stringify(MANAGER)} }), supervised: true });
+  const terminal = rt.spawn("seat-handover", { command: process.execPath, args: ["-e", ${JSON.stringify(CHILD)}], env }, seatRoot);
+  hosted.push(terminal);
+  await terminal.write?.("BEFORE-HANDOVER");
+  let handover;
+  try { handover = await rt.handover({ kind: "pty", id: terminal.reference.id }); } catch (e) { handover = { error: String(e?.message ?? e).slice(0, 160) }; }
+  let late;
+  try { await terminal.write("LATE"); late = "accepted"; } catch (e) { late = String(e?.message ?? e).slice(0, 80); }
+  hosted.length = 0;
+  result = { id: terminal.reference?.id, spawned: true, handover, late };
+} else if (mode === "hosted") {
   process.env.COTAL_SEAT_ROOT = seatRoot;
   const rt = createRuntime("auto", "cotal-" + space, { assignment: () => ({ space, managerInstanceId: ${JSON.stringify(MANAGER)} }), supervised: true });
   const terminal = rt.spawn("seat-hosted", { command: process.execPath, args: ["-e", ${JSON.stringify(CHILD)}], env }, seatRoot);
@@ -195,11 +207,11 @@ writeFileSync(out + ".tmp", JSON.stringify(result));
 renameSync(out + ".tmp", out);
 `;
 
-type FixtureResult = { id?: string; spawned: boolean; children: number[]; release?: boolean; headlessPid?: number; headlessInProcess?: boolean };
+type FixtureResult = { id?: string; spawned: boolean; children: number[]; release?: boolean; headlessPid?: number; headlessInProcess?: boolean; handover?: { id?: string; gen?: number; error?: string }; late?: string };
 type Launched = { unit: ManagerUnit; name: string; where: ManagerLocation; ticket: ManagerTicket; result: FixtureResult };
 
 /** Launches one hosted Manager unit and records its name as soon as the product has written it. */
-async function launch(space: string, mode: "seat" | "nobus" | "hosted" | "collide"): Promise<Launched> {
+async function launch(space: string, mode: "seat" | "nobus" | "hosted" | "collide" | "handover"): Promise<Launched> {
   const fixture = join(home, "unit.mjs");
   if (!existsSync(fixture)) writeFileSync(fixture, FIXTURE, { mode: 0o600 });
   const out = join(home, `${space}.json`);
@@ -463,6 +475,36 @@ async function collidingLaunch(): Promise<void> {
   unit.release();
 }
 
+/** Item 10, runtime half: a hosted Manager hands a scoped seat over; its unit's stop leaves the seat. */
+async function handoverStop(): Promise<void> {
+  const { unit, result } = await launch(`seat-handover-${run}`, "handover");
+  const rec = adoptRecord(result.id);
+  check("V1 the runtime hands the seat over: generation 1, acknowledged", result.handover?.gen === 1 && result.handover.id === rec?.id, result.handover);
+  check("V2 a write on the handed-over handle is refused as superseded", typeof result.late === "string" && result.late.startsWith("superseded"), result.late);
+  const custodianStart = rec ? pids.get(rec.custodianPid) : undefined;
+  const childStart = rec ? pids.get(rec.childPid) : undefined;
+  await unit.stopUnit(await unit.verifyNative());
+  unit.release();
+  await wait(300);
+  check("V3 after the unit's stop the handed-over seat's custodian and child still run", rec !== undefined && sameStart(rec.custodianPid, custodianStart) && sameStart(rec.childPid, childStart));
+  if (!rec) return;
+  const successor = adoptSeatSync(readRecord(recordPath(seatRoot, rec.id)));
+  const custody = await successor.custody().catch(() => undefined);
+  await successor.write("SUCCESSOR-WRITE").catch(() => undefined);
+  const seen = await until(() => {
+    try {
+      return readFileSync(join(seatRoot, "handover.sink"), "utf8").includes("SUCCESSOR-WRITE");
+    } catch {
+      return false;
+    }
+  }, 2_000);
+  check("V4 the successor claims generation 2 and its write reaches the child", custody?.gen === 2 && seen, custody);
+  successor.stop({ graceful: false });
+  await Promise.race([successor.waitForExit(), wait(5_000)]);
+  successor.close();
+  await reapSeat(seatRoot, rec.id).catch(() => undefined);
+}
+
 let failedEarly: unknown;
 try {
   mkdirSync(paths.state, { recursive: true, mode: 0o700 });
@@ -474,6 +516,7 @@ try {
   await plainHostedStop();
   await foreignScopeReap();
   await collidingLaunch();
+  await handoverStop();
 } catch (e) {
   failedEarly = e;
   fail++;

@@ -213,12 +213,25 @@ if (process.platform !== "linux") {
     await wait(300);
     const custody = readRecord(join(root, rec.id, "record.json"));
     check("assignment: a Manager whose instance differs from the record's assignment refuses to adopt the seat", refused !== "" && /assign/.test(refused), refused || "adopted");
-    const probe = new ScopedPtyRuntime(() => ({ space: "space-under-test", managerInstanceId: "the-launching-manager" }), root).adopt({ kind: "pty", id: rec.id });
+    const probeOwner = new ScopedPtyRuntime(() => ({ space: "space-under-test", managerInstanceId: "the-launching-manager" }), root);
+    const probe = probeOwner.adopt({ kind: "pty", id: rec.id });
     const gen = await (probe as unknown as { custody(): Promise<{ gen?: number }> }).custody().then((c) => c.gen, (e: Error) => e.message);
     check("assignment: the refused adoption made no claim: the launching Manager's own adoption takes generation 1", gen === 1, { gen, record: custody.managerInstanceId });
     // Item 9: the Manager's default stop releases any handle that offers release. A scoped seat a
     // successor adopted must be stopped by a plain stop, as a launched one is.
     check("adopt: a scoped seat adopted by the runtime comes back with no release, like a launched one", typeof probe.release !== "function", typeof probe.release);
+    // Item 10: the handover half of the runtime, reached by name so this compiles before it exists.
+    type Handover = { handoverRefusal(r: { kind: "pty"; id: string }): Promise<string | undefined>; handover(r: { kind: "pty"; id: string }): Promise<{ id: string; gen: number }> };
+    const owner = new ScopedPtyRuntime(() => ({ space: "space-under-test", managerInstanceId: "the-launching-manager" }), root) as unknown as Partial<Handover>;
+    const unknownRef = { kind: "pty" as const, id: "0".repeat(32) };
+    const why = await Promise.resolve().then(() => owner.handoverRefusal?.(unknownRef)).catch((e: Error) => `threw: ${e.message}`);
+    check("handover: a reference this runtime did not launch or adopt is refused, read-only", typeof why === "string" && why.length > 0 && !why.startsWith("threw"), why);
+    const probeRuntime = probeOwner as unknown as Partial<Handover>;
+    const noScope = await Promise.resolve().then(() => probeRuntime.handoverRefusal?.({ kind: "pty", id: rec.id })).catch((e: Error) => `threw: ${e.message}`);
+    check("handover: a seat whose record names no scope is refused (it would not survive the Manager's stop)", typeof noScope === "string" && /scope/.test(noScope), noScope);
+    const tried = await Promise.resolve().then(() => probeRuntime.handover?.({ kind: "pty", id: rec.id })).then(() => "released", (e: Error) => e.message);
+    const stillHeld = await (probe as unknown as { write(d: string): Promise<number> }).write("STILL-HELD").then(() => true, () => false);
+    check("handover: a refused handover releases nothing; the holder's handle still writes", typeof tried === "string" && tried !== "released" && stillHeld, { tried, stillHeld });
     probe.stop({ graceful: false });
     await probe.waitForExit?.();
     drop(probe);
