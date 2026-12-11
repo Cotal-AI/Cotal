@@ -148,7 +148,11 @@ export async function startRig(opts: { source: string; shape: Shape; label: stri
     }
     rmSync(root, { recursive: true, force: true });
   };
-  const call = (label: string, file: string, argv: string[], o: CallOptions = {}) => new Promise<Call>(done => {
+  const call = async (label: string, file: string, argv: string[], o: CallOptions = {}): Promise<Call> => {
+    if (o.answer) await terminalWorks(project, o.env ?? env);
+    return run(label, file, argv, o);
+  };
+  const run = (label: string, file: string, argv: string[], o: CallOptions) => new Promise<Call>(done => {
     const started = Date.now();
     const child = o.answer ? spawnTerminal(file, argv, project, o.env ?? env) : spawn(file, argv, { cwd: project, env: o.env ?? env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
     let stdout = "", stderr = "", answered = false;
@@ -257,11 +261,27 @@ export async function startRig(opts: { source: string; shape: Shape; label: stri
 /** A prompt needs a terminal: 0.192.0 asks only when stdin and stdout are TTYs (update-entry.ts:727). */
 function spawnTerminal(file: string, argv: string[], cwd: string, env: NodeJS.ProcessEnv) {
   assert(!windows, "a terminal prompt is driven only on Linux and macOS");
-  // util-linux script takes the command with -c; BSD script on macOS takes it as trailing arguments.
-  const args = process.platform === "darwin"
-    ? ["-q", "/dev/null", file, ...argv]
-    : ["-q", "-e", "-c", [file, ...argv].map(value => `'${value.replaceAll("'", "'\\''")}'`).join(" "), "/dev/null"];
-  return spawn("script", args, { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
+  // BSD script on macOS needs a terminal on its own stdin, which a runner step does not have. Python's
+  // pty module gives the command one and copies the pipes through it. Linux keeps util-linux script.
+  if (process.platform === "darwin") return spawn("python3", ["-c", PTY_RUN, file, ...argv], { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
+  const command = [file, ...argv].map(value => `'${value.replaceAll("'", "'\\''")}'`).join(" ");
+  return spawn("script", ["-q", "-e", "-c", command, "/dev/null"], { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
+}
+
+const PTY_RUN = "import os, pty, sys; sys.exit(os.waitstatus_to_exitcode(pty.spawn(sys.argv[1:])))";
+
+let terminalProbe: Promise<void> | undefined;
+/** The prompt cells mean nothing without a terminal, so the first one proves the wrapper gives one. */
+function terminalWorks(cwd: string, env: NodeJS.ProcessEnv): Promise<void> {
+  return terminalProbe ??= new Promise<void>((done, fail) => {
+    const probe = spawnTerminal(process.execPath, ["-e", "process.stdout.write(`tty:${process.stdin.isTTY === true && process.stdout.isTTY === true}`)"], cwd, env);
+    let text = "";
+    probe.stdout!.on("data", bytes => { text += bytes; });
+    probe.stderr!.on("data", bytes => { text += bytes; });
+    probe.once("error", fail);
+    probe.once("close", exit => exit === 0 && text.includes("tty:true") ? done()
+      : fail(new Error(`the terminal wrapper gives the command no terminal on ${process.platform} (exit ${exit}): ${text.trim().slice(-400)}`)));
+  });
 }
 
 /** The lines of `text` that are `expected`, in that order, each after the one before. */
