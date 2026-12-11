@@ -1,5 +1,22 @@
 # cotal-ai
 
+## 0.203.3
+
+### Patch Changes
+
+- 04db6ef: Take back the 0.203.2 change that pinned a Linux hosted Manager to the background service process running it. After an update over a running service, the hosted Manager could stay at `starting` instead of answering. This release restores the 0.203.1 behaviour.
+- @cotal-ai/connector-core@0.203.3
+  - @cotal-ai/auth@0.203.3
+  - @cotal-ai/cli@0.203.3
+  - @cotal-ai/delivery@0.203.3
+  - @cotal-ai/manager@0.203.3
+  - @cotal-ai/registry@0.203.3
+  - @cotal-ai/runtime@0.203.3
+  - @cotal-ai/core@0.203.3
+  - @cotal-ai/owner-session@0.203.3
+  - @cotal-ai/seat@0.203.3
+  - @cotal-ai/workspace@0.203.3
+
 ## 0.203.2
 
 ### Patch Changes
