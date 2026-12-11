@@ -927,10 +927,13 @@ export class EndpointPresence {
    *  not show a stale `[focus]` or "locally muted #x" hint - SPEC: attention removed on offline sweep,
    *  channel modes reset on restart. `statusSince` goes too: it dated the live status, and an observer
    *  that derives offline from a stale heartbeat does not know when the peer left. `prompts` goes as
-   *  well, with `agentEndpoint` and `sent`: an offline process serves nothing. card/activity/ts are kept. */
+   *  well, with `agentEndpoint` and `sent`: an offline process serves nothing. So does an `approval` or
+   *  `input` condition: an offline process waits on no one, and a caller must not wait on it. Any other
+   *  condition, such as `auth`, can say why the peer left. card/activity/ts are kept. */
   private toOffline(p: Presence): Presence {
     const { sleep, ...row } = p;
-    return { ...row, status: "offline", statusSince: undefined, attention: undefined, channelModes: undefined, prompts: undefined, agentEndpoint: undefined, sent: undefined, options: undefined, nativeControls: undefined };
+    const waiting = p.condition?.code === "approval" || p.condition?.code === "input";
+    return { ...row, status: "offline", statusSince: undefined, condition: waiting ? undefined : p.condition, attention: undefined, channelModes: undefined, prompts: undefined, agentEndpoint: undefined, sent: undefined, options: undefined, nativeControls: undefined };
   }
 
   /** Mark a known peer offline (on KV delete/purge), keeping it in the roster. */
