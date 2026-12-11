@@ -12,8 +12,8 @@ import { loadedInvocation, scopeLoaded, seatScopeName } from "./scope.js";
  *  identity, or recorded on an earlier boot, each of which is proof the recorded one exited). */
 export type SeatReapEvidence =
   | { outcome: "absent" }
-  /** No custody record existed, only a failed launch's marker, and its scope occurrence is gone, so the
-   *  marker was removed. It proves nothing about any process: no seat record was ever written. */
+  /** Only a failed launch's marker was found and its scope occurrence is gone, so the marker was
+   *  removed. No custody record was observed, and it proves nothing about any process. */
   | { outcome: "marker-cleared"; detail: string }
   | { outcome: "reaped"; custodian: "signalled" | "gone"; child: "signalled" | "gone"; group: number; exit?: SeatExit; detail: string };
 

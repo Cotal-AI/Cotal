@@ -103,7 +103,7 @@ export class CustodialPtyRuntime implements CustodialRuntime {
     if (evidence.outcome === "reaped") {
       this.records.delete(reference.id);
     }
-    // A cleared failed-launch marker proves no process gone: no seat record was ever written.
+    // A cleared failed-launch marker proves no process gone: no custody record was observed.
     return evidence.outcome === "reaped" ? { outcome: "reaped", detail: evidence.detail } : { outcome: "absent" };
   }
 }
