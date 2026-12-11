@@ -16,6 +16,7 @@ import { retainedContinuity, type RetainedExpectation, type RetainedObservation 
 import { writeManagerCleanup } from "../daemon/manager-cleanup.js";
 import { hostsNothing } from "../daemon/manager-move.js";
 import type { ManagerHost } from "../daemon/manager-host.js";
+import { INTERNAL_MANAGER_FIELDS, publicDaemonStatus } from "../daemon/protocol.js";
 import type { Live } from "../daemon/manager.js";
 
 const counted = countedAssert(assertBase);
@@ -137,6 +138,15 @@ try {
     const moved = await hostsNothing({ status: async () => ({ ok: false }), inspect: async () => ({ seats: 0, workflowsActive: false }), sleepers: () => "none" });
     assert.equal(moved, false, "an unanswered status never proves the Manager hosts nothing");
     console.log("PASS a failed poll does not let the idle mover move the Manager");
+  });
+  // The internal fields never reach a command's output: `daemon status --json` and the desktop status print
+  // publicDaemonStatus, which keeps every other field as it is.
+  await group("internal Manager fields stay out of command output", async () => {
+    const row = { space: SPACE, state: "starting" as const, restarts: 0, instanceId: INSTANCE, pid: 4242, reason: LOCAL_ONLY_SENTENCE(INSTANCE), unitBirth: "birth-1", localProof: true, probeClass: "unavailable" as const };
+    const shown = publicDaemonStatus({ version: "2.0.0", managers: [row] });
+    for (const key of INTERNAL_MANAGER_FIELDS) assert.equal(key in (shown.managers?.[0] ?? {}), false, `${key} is not printed`);
+    assert.deepEqual(Object.keys(shown.managers?.[0] ?? {}).sort(), ["instanceId", "pid", "reason", "restarts", "space", "state"], "every other field is kept");
+    assert.equal(shown.version, "2.0.0", "the rest of the status is kept");
   });
   // The update's retain-hosted wait: the same predicate, fresh for the version it waits on.
   const expect: RetainedExpectation = { version: "2.0.0", attempt: "attempt-1", managers: [{ space: SPACE, instanceId: INSTANCE, pid: 4242, birth: "birth-1" }] };
