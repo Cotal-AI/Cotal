@@ -12,7 +12,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
 import { spaceSegment } from "@cotal-ai/workspace";
 import { attachHostedManagerUnit, observeAdoptedManager, LOCAL_ONLY_SENTENCE, type ProbeReply } from "../daemon/manager-adoption.js";
-import { retainedContinuity, type RetainedExpectation, type RetainedObservation } from "../daemon/update-retained.js";
+import { retainedContinuity, retainedObservations, type RetainedCut, type RetainedExpectation, type RetainedObservation } from "../daemon/update-retained.js";
+import { waitForInstalledDaemonGeneration } from "../daemon/update-generation.js";
 import { writeManagerCleanup } from "../daemon/manager-cleanup.js";
 import { hostsNothing } from "../daemon/manager-move.js";
 import type { ManagerHost } from "../daemon/manager-host.js";
@@ -28,6 +29,8 @@ const root = mkdtempSync(join(tmpdir(), "mgr-adopt-"));
 const home = join(root, "home");
 const paths = { dir: join(root, "run"), socket: join(root, "run", "d.sock"), state: join(home, "daemon"), lock: join(home, "daemon", "daemon.lock") } as never;
 mkdirSync(join(root, "run"), { recursive: true, mode: 0o700 });
+// The wait resolves the daemon endpoint before it reads the scripted status.
+if (process.platform === "linux") process.env.XDG_RUNTIME_DIR = mkdtempSync("/tmp/cotal-adopt-");
 const spaceDir = join(home, "daemon", spaceSegment(SPACE));
 const intentFile = join(spaceDir, "hosting-intent.json");
 
@@ -211,6 +214,48 @@ try {
   });
   await group("retain-hosted: an attestation from another attempt does not carry over", async () => {
     assert.equal(retainedContinuity(expect, [row({ attempt: "attempt-0" })]).state, "refused", "an attestation from another attempt does not carry over");
+  });
+  // The CLI side: a status read becomes observations only from a worker started after the cut, bound to
+  // that cut's attempt; the wait settles on full local proof and names the unverified mesh status.
+  const cutAt = Date.parse("2026-12-11T10:00:00.000Z");
+  const cut: RetainedCut = { ...expect, cutAt };
+  const managerRow = (over: Record<string, unknown> = {}) => ({ space: SPACE, state: "starting", restarts: 0, instanceId: INSTANCE, pid: 4242, unitBirth: "birth-1", localProof: true, probeClass: "unavailable", ...over });
+  const daemonStatus = (over: Record<string, unknown> = {}, rows = [managerRow()]) => ({ state: "ready", protocol: 1, version: "2.0.0", pid: 77, startedAt: "2026-12-11T10:00:05.000Z", uptimeMs: 1, managers: rows, ...over }) as never;
+  await group("retained reading: a post-cut worker's rows carry the cut's attempt", async () => {
+    const [seen] = retainedObservations(daemonStatus(), cut);
+    assert.deepEqual(seen, { space: SPACE, instanceId: INSTANCE, pid: 4242, birth: "birth-1", workerVersion: "2.0.0", attempt: "attempt-1", local: "proven", mesh: "unavailable" });
+  });
+  await group("retained reading: a worker started before the cut attests nothing for this attempt", async () => {
+    const [seen] = retainedObservations(daemonStatus({ startedAt: "2026-12-11T09:59:59.000Z" }), cut);
+    assert.notEqual(seen?.attempt, "attempt-1", "a pre-cut worker is not this attempt's attestation");
+    assert.equal(retainedContinuity(cut, retainedObservations(daemonStatus({ startedAt: "2026-12-11T09:59:59.000Z" }), cut)).state, "refused");
+  });
+  await group("retained reading: rows without the internal fields are unproven", async () => {
+    const [seen] = retainedObservations(daemonStatus({}, [managerRow({ unitBirth: undefined, localProof: undefined, probeClass: undefined })]), cut);
+    assert.equal(seen?.local, "unproven", "no recorded local proof is no local proof");
+  });
+  await group("retained wait: settles on local proof and prints the line", async () => {
+    const lines: string[] = [];
+    const log = console.log;
+    console.log = (line: string) => { lines.push(String(line)); };
+    try {
+      await waitForInstalledDaemonGeneration("2.0.0", { installed: () => true, quiet: true, timeoutMs: 5_000, retained: cut,
+        query: (async () => ({ ok: true, result: daemonStatus() })) as never });
+    } finally { console.log = log; }
+    assert.ok(lines.includes(`Cotal 2.0.0 is installed and its service is running. ${LOCAL_ONLY_SENTENCE(INSTANCE)}`), "the line is printed");
+    assert.ok(!lines.some(line => /Working|seat\(s\)|agents? (?:survived|keep running)/.test(line)), "no agent claim");
+  });
+  await group("retained wait: a denied probe does not settle", async () => {
+    await assert.rejects(waitForInstalledDaemonGeneration("2.0.0", { installed: () => true, quiet: true, timeoutMs: 1_500, retained: cut,
+      query: (async () => ({ ok: true, result: daemonStatus({}, [managerRow({ probeClass: "denied" })]) })) as never }), /status was denied/);
+  });
+  await group("retained wait: a replaced Manager does not settle", async () => {
+    await assert.rejects(waitForInstalledDaemonGeneration("2.0.0", { installed: () => true, quiet: true, timeoutMs: 1_500, retained: cut,
+      query: (async () => ({ ok: true, result: daemonStatus({}, [managerRow({ unitBirth: "birth-2" })]) })) as never }), /not the Manager this update retained/);
+  });
+  await group("retained wait: the repair rerun waits for the restored version", async () => {
+    await assert.rejects(waitForInstalledDaemonGeneration("1.0.0", { installed: () => true, quiet: true, timeoutMs: 1_500, retained: { ...cut, version: "1.0.0" },
+      query: (async () => ({ ok: true, result: daemonStatus() })) as never }), /Cotal 1\.0\.0/);
   });
   console.log(`${failedGroups ? "FAIL" : "PASS"} retain-hosted wait groups done`);
 } finally {
