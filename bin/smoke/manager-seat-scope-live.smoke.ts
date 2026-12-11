@@ -461,6 +461,25 @@ async function foreignScopeReap(): Promise<void> {
   check("K2 that reap leaves the named unit alone: still active, same invocation, its process alive", decoyIntact(name, decoy));
 }
 
+/** A reap must not stop a later occurrence of the seat's own scope name: it is left, custody kept. */
+async function laterOccurrenceReap(): Promise<void> {
+  const rec = launchSeat({ root: seatRoot, name: "later", spec: { command: process.execPath, args: ["-e", CHILD], env: { PATH: process.env.PATH ?? "", SINK: join(seatRoot, "later.sink") } }, cwd: seatRoot, space: "space-under-test", managerInstanceId: "manager-under-test" });
+  recordPid(rec.custodianPid);
+  recordPid(rec.childPid);
+  const name = `cotal-seat-${rec.id}.scope`;
+  const decoy = await decoyScope(name);
+  const path = recordPath(seatRoot, rec.id);
+  writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, "utf8")), scope: name }), { mode: 0o600 });
+  let refused = false;
+  try {
+    await reapSeat(seatRoot, rec.id, { graceMs: 3_000 });
+  } catch {
+    refused = true;
+  }
+  check("K5 a reap whose own scope name is held by a later occurrence leaves that unit active, same invocation, its process alive, and keeps custody",
+    decoyIntact(name, decoy) && refused && existsSync(path), { intact: decoyIntact(name, decoy), refused, kept: existsSync(path) });
+}
+
 /** A launch whose scope name is already held must fail without stopping the unit that holds it. */
 async function collidingLaunch(): Promise<void> {
   const id = seatId();
@@ -516,6 +535,7 @@ try {
   await plainHostedStop();
   await foreignScopeReap();
   await collidingLaunch();
+  await laterOccurrenceReap();
   await handoverStop();
 } catch (e) {
   failedEarly = e;
