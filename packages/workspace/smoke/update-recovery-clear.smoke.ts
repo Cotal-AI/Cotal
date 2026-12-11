@@ -10,7 +10,7 @@ import { createSuite } from "@cotal-ai/smoke-kit";
 
 const home = mkdtempSync(join(tmpdir(), "recovery-clear-"));
 process.env.COTAL_HOME = home;
-const { clearOwnUpdateRecovery, readUpdateRecovery, writeUpdateRecovery } = await import("../src/updates.js");
+const { clearOwnUpdateRecovery, markInitialActivation, readUpdateRecovery, takeInitialActivation, writeUpdateRecovery } = await import("../src/updates.js");
 const { check, finish } = createSuite();
 
 const owner = { pid: process.pid, start: "start-1", nonce: "nonce-1" };
@@ -38,6 +38,22 @@ try {
   await new Promise(resolve => setTimeout(resolve, 5));
   writeUpdateRecovery({ ...read });
   check("the same content rewritten later is a later revision", !clearOwnUpdateRecovery(read), { after: readUpdateRecovery() ?? null });
+  // The initial-activation marker: one child of one transaction takes it, once.
+  writeUpdateRecovery(base);
+  const id = markInitialActivation({ version: "2.0.0", managers: [] });
+  check("the parent marks the replacing record for one initial-activation child", typeof id === "string" && readUpdateRecovery()?.initialActivation?.id === id, { record: readUpdateRecovery() ?? null });
+  const taken = takeInitialActivation();
+  check("the first child takes it, with its cut", taken?.id === id && JSON.stringify(taken?.cut) === JSON.stringify({ version: "2.0.0", managers: [] }));
+  check("taking it removes it from the record", readUpdateRecovery()?.initialActivation === undefined, { record: readUpdateRecovery() ?? null });
+  check("a second child (target retry, resume) gets nothing", takeInitialActivation() === undefined);
+  writeUpdateRecovery({ ...base, phase: "restoring" });
+  check("a restoring record is never marked", markInitialActivation({}) === undefined && readUpdateRecovery()?.initialActivation === undefined);
+  writeUpdateRecovery({ ...base, phase: "verified-ready" });
+  check("a verified-ready record is never marked (a retry after activation)", markInitialActivation({}) === undefined);
+  writeUpdateRecovery({ ...base, initialActivation: { id: "planted", cut: {} } } as never);
+  writeUpdateRecovery({ ...readUpdateRecovery()!, phase: "restoring" });
+  check("a marker on a record that moved on is not taken", takeInitialActivation() === undefined);
+  clearOwnUpdateRecovery(readUpdateRecovery()!);
 } finally {
   rmSync(home, { recursive: true, force: true });
 }
