@@ -2410,6 +2410,32 @@ for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143], ["SIGHUP", 129]
   assert.equal(JSON.parse(out).result.latest, "0.13.2", "the check still reports the registry version");
 }
 
+// --- a target settled on local proof only completes nothing destructive ---------------------------
+// The target's retained Managers settled only on local proof: the release is installed, but the
+// transaction's recovery state stays (snapshot and journal on disk), no "reconciled" line is printed
+// and no completed-set collection runs. Asserted on effects, not on which predicate ran.
+{
+  const local = updateRuntime({
+    npm: (args) => args[0] === "view" ? { status: 0, stdout: '"0.13.2"' } : args[0] === "root" ? { status: 0, stdout: "/global/node_modules\n" } : { status: 0 },
+  });
+  let snapshotPath: string | undefined;
+  local.rt.waitForInstalledGeneration = async () => {
+    snapshotPath = readUpdateRecovery()?.snapshot;
+    return { retainedLocal: "Cotal 0.13.2 is installed and its service is running. Manager m1 is running locally. Its mesh status could not be verified." };
+  };
+  local.rt.collectCompletedConnectorSets = async () => void local.events.push("collect-connector-sets");
+  const code = await executeUpdate(true, local.rt);
+  const journal = readUpdateRecovery();
+  const evidence = { code, journal: journal ?? null, snapshot: snapshotPath ?? null, lines: local.events.filter(event => event.startsWith("out:") || event.startsWith("err:")).slice(-8) };
+  assert.ok(snapshotPath && existsSync(snapshotPath), `the rollback snapshot is kept: ${JSON.stringify(evidence)}`);
+  assert.ok(journal?.target === "0.13.2" && journal.phase === "verified-ready", `the transaction's journal is kept: ${JSON.stringify(evidence)}`);
+  assert.ok(!local.events.some(event => /reconciled/.test(event)), `no "reconciled" line: ${JSON.stringify(evidence)}`);
+  assert.ok(!local.events.includes("collect-connector-sets"), `no completed-set collection: ${JSON.stringify(evidence)}`);
+  assert.equal(code, 0, `the update completes (installed, service running): ${JSON.stringify(evidence)}`);
+  if (snapshotPath) rmSync(snapshotPath, { recursive: true, force: true });
+  clearUpdateRecovery();
+}
+
 // --- from a source checkout, the --self hint says it installs a separate global copy -------------
 {
   const npm = (args: string[]) => ({ status: 0, stdout: args[0] === "view" ? '"0.13.2"' : "" });
