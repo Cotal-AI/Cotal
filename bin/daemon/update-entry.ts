@@ -40,7 +40,7 @@ import { windowsActivationDeferred } from "./update-windows-result.js";
 import type { DaemonStatus } from "./protocol.js";
 import type { RetainedCut } from "./update-retained.js";
 import { hostedCoverage, type HostedCoverage } from "./update-hosted-coverage.js";
-import { isRetainedCut, recordRetainedLocal, type RetainedCut, type ServiceOccurrence } from "./update-retained.js";
+import { isRetainedCut, recordRetainedLocal, type ServiceOccurrence } from "./update-retained.js";
 import { daemonManagerIntentFile } from "./manager-withdrawal.js";
 
 /** A reconcile child of a parent that said it waits after the child and prints the line. A parent
