@@ -125,8 +125,15 @@ export function reportUncheckedPreparedRecords(rt: UpdateRuntime, target: Record
   }
 }
 
+/** Set by {@link admitReconciliation} when the Manager check deferred the service switch. The install
+ *  path stops there (update-release.ts reportRestartAdmission), and so does a reconcile: the deferral is
+ *  reported, nothing is written, and the command ends successfully. */
+let deferredAdmission = false;
+export function reconciliationDeferred(): boolean { return deferredAdmission; }
+
 /** Establish Manager continuity and installation ownership before writing the extension prefix. */
 export async function admitReconciliation(current: string, rt: UpdateRuntime, target: Record<string, unknown>): Promise<boolean> {
+  deferredAdmission = false;
   try { await rt.prepareReconciliation?.(target); }
   catch (error) {
     rt.err(c.red(`✗ installed connector reconciliation admission: ${refusal(error)}`));
@@ -138,11 +145,12 @@ export async function admitReconciliation(current: string, rt: UpdateRuntime, ta
       return false;
     }
   } catch (e) {
-    // A deferred service switch is not a failed check: the reconcile goes on and the switch is left to
-    // the service, as the install path does (update-release.ts reportRestartAdmission).
     if (!isCommandFailure(e) || e.native?.code !== "GENERATION_PENDING") return continuityRefused(e, current, rt);
+    // As the install path: report the deferral and stop, with no connector or integration write.
     recordUpdateDeferral(current, e.remedy ?? e.message);
     rt.out(e.remedy ?? e.message);
+    deferredAdmission = true;
+    return false;
   }
 
   reportUncheckedPreparedRecords(rt, target);
