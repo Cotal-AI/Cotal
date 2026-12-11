@@ -99,6 +99,12 @@ function admitManagerStart(peer: Peer, id: number): void {
   if (!peer.channel.send({ kind: "manager-start-admission", version: peer.version, id, granted })) peer.channel.close();
 }
 
+/** A status reply as the owner sends it: the worker-supplied occurrence field discarded, and the owner's own id of
+ *  the replying worker stamped only while that worker is still the active one. Not defined yet. */
+export function stampWorkerOccurrence(status: DaemonStatus, _replying: { occurrence: string } | undefined, _active: { occurrence: string } | undefined): DaemonStatus {
+  return status;
+}
+
 export function receiveRequestFrame(peer: Peer, message: Extract<WorkerToOwner, { id: number }>, projectStatus: (status: DaemonStatus) => DaemonStatus): void {
   if (message.kind === "manager-start-at-head") { admitManagerStart(peer, message.id); return; }
   const pending = peer.pending.get(message.id);

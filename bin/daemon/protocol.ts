@@ -139,6 +139,8 @@ export interface DaemonUpdateStatus {
 }
 
 export interface DaemonStatus {
+  /** Internal: the owner-issued id of the authenticated worker occurrence that produced this reply. Never printed. */
+  readonly workerOccurrence?: string;
   readonly logoutCleanupProgress?: true;
   readonly serviceIdentityRepair?: readonly { readonly space: string; readonly damaged?: true; readonly unconfirmed?: true }[];
   readonly hostedHandoff?: true;
