@@ -6189,13 +6189,24 @@ process.exit(result.status ?? 93);
               exchangeReads.length = 0;
               exchangeGate = async (_view, res) => { res.writeHead(403, { "content-type": "application/json" }).end(JSON.stringify({ error: "fixture credential refused" })); return true; };
               const request = { v: 1, nonce: randomUUID().replaceAll("-", ""), installedEntry: realpathSync(cliEntry), daemonArgv: [process.execPath, cliEntry, "daemon", "serve"], flags: {} };
-              const preinstall = spawnSync(process.execPath, [join(dirname(realpathSync(cliEntry)), "execution-preinstall.js"), JSON.stringify(request)], { cwd: root, env: { ...env, COTAL_SKIP_CONNECTOR_SEED: "1" }, encoding: "utf8", timeout: 120_000 });
+              // Asynchronous: the sign-in service and the exchange proxy answer from this process, so a blocking
+              // spawn would leave the pre-install's sign-in read unanswered.
+              const tokensBefore = jwtsIssued.length, started = Date.now();
+              const preinstall = await new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+                const child = spawn(process.execPath, [join(dirname(realpathSync(cliEntry)), "execution-preinstall.js"), JSON.stringify(request)], { cwd: root, env: { ...env, COTAL_SKIP_CONNECTOR_SEED: "1" }, stdio: ["ignore", "pipe", "pipe"] });
+                let stdout = "", stderr = "";
+                const timer = setTimeout(() => child.kill("SIGKILL"), 120_000);
+                child.stdout.on("data", chunk => { stdout += String(chunk); });
+                child.stderr.on("data", chunk => { stderr += String(chunk); });
+                child.once("error", error => { clearTimeout(timer); reject(error); });
+                child.once("close", status => { clearTimeout(timer); resolve({ status, stdout, stderr }); });
+              });
               exchangeGate = undefined;
               const line = preinstall.stdout.split("\n").find(row => row.startsWith("COTAL_PREINSTALL_RESULT "));
               const receipt = line ? JSON.parse(line.slice("COTAL_PREINSTALL_RESULT ".length)) : undefined;
               // The recorded unit must match the request, or the read never reaches custody (the admission then names
               // another installation); the first check catches that, with the admission in its evidence.
-              const evidence = { status: preinstall.status, requests: exchangeReads.length, admission: receipt?.admission ?? null, stderr: preinstall.stderr.slice(-800) };
+              const evidence = { status: preinstall.status, elapsedMs: Date.now() - started, signInTokensIssued: jwtsIssued.length - tokensBefore, requests: exchangeReads.length, admission: receipt?.admission ?? null, stderr: preinstall.stderr.slice(-800) };
               check("pre-install 403: the custody read reached the exchange", exchangeReads.length >= 1, evidence);
               check("pre-install 403: the provider's refusal is reported, as an unchecked custody", preinstall.status === 0 && receipt?.admission?.disposition === "deferred"
                 && String(receipt.admission.reason).startsWith("machine daemon custody could not be checked: ") && String(receipt.admission.reason).includes("was refused"), evidence);
