@@ -33,6 +33,18 @@ function readIdentity(host: ManagerHost, file: string, ticket: Ticket): Identity
 }
 
 const launchId = (ticket: Ticket) => createHash("sha256").update(ticket.nonce).digest("hex");
+
+/** A space's recorded unit process (pid and boot-scoped birth), read with the same checks the service applies,
+ *  or undefined when the space has no unit record. Throws when a record is present but unreadable or inconsistent. */
+export function recordedManagerUnitProcess(file: string, host: Pick<ManagerHost, "readRecord"> = platformManagerHost): { pid: number; birth: string } | undefined {
+  if (!lstatSync(file, { throwIfNoEntry: false })) {
+    if (lstatSync(`${file}.pid`, { throwIfNoEntry: false })) throw new Error("hosted Manager identity has no unit record");
+    return undefined;
+  }
+  const ticket = readTicket(host as ManagerHost, file);
+  const id = readIdentity(host as ManagerHost, `${file}.pid`, ticket);
+  return { pid: id.pid, birth: id.birth };
+}
 const exitFile = (where: ManagerLocation) => `${where.identity}.exit`;
 
 function readExit(host: ManagerHost, where: ManagerLocation, id: Identity) {
