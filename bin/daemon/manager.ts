@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import { launchManagerUnit, ManagerUnit, ManagerUnitIdentityTimeout, type ManagerChild, type ManagerControl } from "./manager-unit.js";
 import { ManagerStartProgress, managerStartupSilenceMs } from "./manager-start-progress.js";
 import { retainedManagerRuntime } from "./manager-runtime-node.js";
-import { attachHostedManagerUnit, attachHostedManagerUnits } from "./manager-adoption.js";
+import { attachHostedManagerUnit, attachHostedManagerUnits, connectors, observeAdoptedManager } from "./manager-adoption.js";
 import { hostedAgentInventory, preparedEvidence, prepareHostedHandoff, prepareHostedManagerCleanup, prepareHostedManagerRoot, recoverHostedManagerCleanup, repairHostedManagerCleanup, refreshHostedConnectors, retainedManagerSpaces, retryHostedManagerAdoption } from "./manager-hosted-ops.js";
 import { daemonManagerIntentFile, managerLogin, writeManagerWithdrawal, withdrawalFile } from "./manager-withdrawal.js";
 import { readSavedSpaces } from "./account-reconcile.js";
@@ -88,8 +88,6 @@ async function assertRestartIdle(live: Iterable<Live>, generationCall: ReturnTyp
       command(`check the seats through Manager ${l.view.instanceId} in space ${l.view.space}, then run \`cotal daemon setup --space ${l.view.space}\``), () => readHostedAgents(child));
   }
 }
-
-const connectors = (data: unknown): HostedManager["connectors"] => (data as { connectors?: HostedManager["connectors"] } | undefined)?.connectors;
 
 async function awaitRestartReadiness(l: Live, child: ManagerChild, deadline: number, probe: (l: Live, instance: string) => Promise<{ ok: boolean; data?: unknown; error?: string }>, closed: () => boolean, command: (text: string) => string): Promise<void> {
   const selected = l.view.instanceId, current = () => l.child === child && !closed() && !l.stopping;
@@ -494,18 +492,6 @@ function replacedGenerationNext(installed: string, space: string, home: string, 
     return `${evidence}, so this daemon cannot activate itself; run \`cotal daemon setup --space ${space}\` from the installed CLI to verify the recorded service and restart it`;
   }
   return `no recorded native service can activate this foreground daemon; explicitly stop the running foreground daemon, then run \`cotal daemon serve\` from the installed CLI`;
-}
-
-async function observeAdoptedManager(l: Live, instanceId: string, probe: (l: Live, instanceId: string) => Promise<{ ok: boolean; data?: unknown }>, closed: () => boolean, refusalFile: (space: string) => string, observe: (l: Live) => void): Promise<void> {
-  const selected = l.child;
-  const reply = await probe(l, instanceId);
-  if (l.child !== selected || l.stopping || closed()) return;
-  if (reply.ok) {
-    rmSync(refusalFile(l.view.space), { force: true });
-    l.startupFailure = undefined; l.exits = undefined;
-    l.view = { ...l.view, state: "answering", connectors: connectors(reply.data), reason: undefined, lastRefusal: undefined, next: undefined, observedAt: new Date().toISOString() };
-  }
-  observe(l);
 }
 
 function connectorMismatchRepair(version: string, writer: ConnectorWriter) {

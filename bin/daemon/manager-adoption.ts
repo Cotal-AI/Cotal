@@ -1,9 +1,10 @@
-import { existsSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 import type { DaemonPaths } from "./endpoint.js";
 import { readManagerCleanup } from "./manager-cleanup.js";
 import type { Live } from "./manager.js";
 import { assertManagerUserService, findManagerUnit, ManagerUnit, type ManagerControl } from "./manager-unit.js";
 import { managerExitReason } from "./manager-unit-log.js";
+import type { HostedManager } from "./protocol.js";
 
 type Adoption = {
   home: string;
@@ -61,4 +62,18 @@ export async function verifyHostedHandoff(live: Map<string, Live>, blocked: Map<
   if (!children.every(child => child instanceof ManagerUnit)) return false;
   await Promise.all(children.map(async child => { await child.verifyNative(); await child.observations(); }));
   return true;
+}
+
+export const connectors = (data: unknown): HostedManager["connectors"] => (data as { connectors?: HostedManager["connectors"] } | undefined)?.connectors;
+
+export async function observeAdoptedManager(l: Live, instanceId: string, probe: (l: Live, instanceId: string) => Promise<{ ok: boolean; data?: unknown }>, closed: () => boolean, refusalFile: (space: string) => string, observe: (l: Live) => void): Promise<void> {
+  const selected = l.child;
+  const reply = await probe(l, instanceId);
+  if (l.child !== selected || l.stopping || closed()) return;
+  if (reply.ok) {
+    rmSync(refusalFile(l.view.space), { force: true });
+    l.startupFailure = undefined; l.exits = undefined;
+    l.view = { ...l.view, state: "answering", connectors: connectors(reply.data), reason: undefined, lastRefusal: undefined, next: undefined, observedAt: new Date().toISOString() };
+  }
+  observe(l);
 }
