@@ -11,6 +11,7 @@ import { createSuite } from "@cotal-ai/smoke-kit";
 const home = mkdtempSync(join(tmpdir(), "recovery-clear-"));
 process.env.COTAL_HOME = home;
 const { clearOwnUpdateRecovery, dropInitialActivation, markInitialActivation, ownsUpdateRecovery, readUpdateRecovery, recordRetainedPending, takeInitialActivation, writeUpdateRecovery } = await import("../src/updates.js");
+const { updateActivationBlocked, waitForUpdateClosure } = await import("../src/update-closure.js");
 const { check, finish } = createSuite();
 
 const owner = { pid: process.pid, start: "start-1", nonce: "nonce-1" };
@@ -107,6 +108,18 @@ try {
   malformed = false;
   try { readUpdateRecovery(); } catch { malformed = true; }
   check("a retained decision on a record that is not paused is unreadable", malformed);
+  // While a paused retained decision stands, the target service runs: a new space's Manager may start and its
+  // connectors may be reconciled. Any other record that is not verified still blocks activation.
+  const decision = { id: "e".repeat(32), transaction: "gone-nonce", installation: "/prefix/lib/node_modules/cotal-ai", target: "2.0.0", cut: {}, pin: {}, line: "Cotal 2.0.0 is installed and its service is running." };
+  writeUpdateRecovery({ ...base, installed: "2.0.0", phase: "paused", owner: { pid: 999_999_999, start: "gone", nonce: "gone-nonce" }, snapshot: "/config/.update-snapshot-y", retainedPending: decision });
+  check("a paused retained decision does not block the target service's activation", !updateActivationBlocked(), { record: readUpdateRecovery() ?? null });
+  writeUpdateRecovery({ ...base, installed: "2.0.0", phase: "paused", reason: "repair failed" });
+  check("an ordinary paused record still blocks activation", updateActivationBlocked());
+  // While a paused retained decision stands, a command that waits for the installation is not told to restore it.
+  writeUpdateRecovery({ ...base, installed: "2.0.0", phase: "paused", owner: { pid: 999_999_999, start: "gone", nonce: "gone-nonce" }, snapshot: "/config/.update-snapshot-y", retainedPending: decision });
+  let refusal: string | undefined;
+  try { waitForUpdateClosure(); } catch (error) { refusal = (error as Error).message; }
+  check("a command waiting for the installation is never told to restore or rerun an update", refusal === undefined || !/restor|cotal update/i.test(refusal), { refusal: refusal ?? null });
   writeUpdateRecovery(base);
   clearOwnUpdateRecovery(readUpdateRecovery()!);
 } finally {
