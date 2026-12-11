@@ -161,13 +161,6 @@ function linuxDaemonRuntime(env: NodeJS.ProcessEnv): string {
   return linuxDaemonRuntimeChoice(env).dir;
 }
 
-/** `cotal-daemon.service`, or `cotal-daemon-<16 hex>.service` for an explicit daemon home, derived
- *  the same way its socket directory is so the two always agree. */
-export function daemonUnitName(daemonHome: string | undefined): string {
-  if (daemonHome === undefined) return "cotal-daemon.service";
-  return `cotal-daemon-${createHash("sha256").update(daemonHome).digest("hex").slice(0, 16)}.service`;
-}
-
 /** Resolve the current Linux runtime for one native command, leaving the caller's env unchanged. */
 export function daemonUserServiceEnv(): NodeJS.ProcessEnv {
   if (process.platform !== "linux") return process.env;

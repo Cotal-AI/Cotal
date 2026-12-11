@@ -4,14 +4,13 @@ import { mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { spaceSegment } from "@cotal-ai/workspace";
-import { assertSocketPathFits, checkDir, daemonUnitName, daemonUserServiceEnv, EndpointRefusal } from "./endpoint.js";
+import { assertSocketPathFits, checkDir, daemonUserServiceEnv, EndpointRefusal } from "./endpoint.js";
 import { processBirth } from "./lifetime.js";
 import { WorkerLaunchFailure } from "./worker-startup-report.js";
 import { ManagerStartupError } from "./manager-start-failure.js";
 import { retireSystemdEnvironment, systemdEnvironmentProperties, systemdEnvironmentUnits } from "./systemd-environment.js";
 import { acquireLockAsync } from "@cotal-ai/core";
-import type { DaemonWorkerHost, ManagerHost, ManagerIdentity, ManagerLaunch, SupervisorAttestation } from "./manager-host.js";
-import { supervisorLaunchPins, type ServiceRead } from "./manager-supervisor.js";
+import type { DaemonWorkerHost, ManagerHost, ManagerIdentity, ManagerLaunch } from "./manager-host.js";
 
 import { connectUnixManager, listenUnixManager, readUnixManagerRecord, reapUnixManagerSocket } from "./manager-host-unix.js";
 
@@ -186,36 +185,6 @@ async function nativeInvocation(unit: string, id: Pick<ManagerIdentity, "pid" | 
   return invocation;
 }
 
-/** The daemon service's main process, its start token and the service's invocation, as the user manager reports them. */
-async function daemonSupervisor(daemonHome: string | undefined): Promise<SupervisorAttestation> {
-  const unit = daemonUnitName(daemonHome);
-  const state = await native("systemctl", ["show", "--property=Id,LoadState,Transient,ActiveState,MainPID,ControlGroup,InvocationID,NotifyAccess", unit], undefined, 5000, "Could not read the daemon service from systemd");
-  const properties = new Map(state.split("\n").map(row => { const at = row.indexOf("="); return [row.slice(0, at), row.slice(at + 1)]; }));
-  const pid = Number(properties.get("MainPID"));
-  const invocation = properties.get("InvocationID") ?? "";
-  const group = properties.get("ControlGroup");
-  if (properties.get("Id") !== unit || properties.get("LoadState") !== "loaded" || properties.get("Transient") !== "no" ||
-      !["active", "activating", "reloading", "deactivating"].includes(properties.get("ActiveState") ?? "") || !Number.isSafeInteger(pid) || pid <= 0 ||
-      !/^[a-f0-9]{32}$/.test(invocation) || /^0+$/.test(invocation) || !group)
-    throw new Error("systemd did not attest the daemon service's main process");
-  const birth = processBirth(pid);
-  if (!birth || processGroup(pid) !== group || processBirth(pid) !== birth) throw new Error("the daemon service's main process changed while it was read");
-  return { unit, pid, birth, invocation, notifyAccess: properties.get("NotifyAccess") ?? "" };
-}
-
-async function readService(unit: string): Promise<ServiceRead> {
-  const state = await native("systemctl", ["show", "--property=Id,ActiveState,MainPID,ControlGroup,InvocationID,BindsTo", unit], undefined, 5000, "Could not read a daemon service from systemd");
-  const properties = new Map(state.split("\n").map(row => { const at = row.indexOf("="); return [row.slice(0, at), row.slice(at + 1)]; }));
-  return { unit: properties.get("Id") ?? "", mainPid: Number(properties.get("MainPID")) || 0, controlGroup: properties.get("ControlGroup") ?? "",
-    invocation: properties.get("InvocationID") ?? "", activeState: properties.get("ActiveState") ?? "", bindsTo: (properties.get("BindsTo") ?? "").split(/\s+/).filter(Boolean) };
-}
-
-/** The pins for a hosted Manager unit this daemon process launches, read from the user manager. */
-export function linuxSupervisorPins(daemonHome: string | undefined) {
-  return supervisorLaunchPins({ daemonUnit: daemonUnitName(daemonHome), env: process.env, pid: process.pid, ownGroup: () => processGroup(process.pid),
-    service: readService, pause: ms => new Promise(resolve => setTimeout(resolve, ms)) });
-}
-
 export const linuxDaemonWorkerHost: DaemonWorkerHost = {
   async launch(unit, ownerUnit, launch, folder) {
     if (!/^cotal-daemon-worker-[a-f0-9]+-[a-f0-9]+\.service$/.test(unit) || !/^[A-Za-z0-9_.@-]+\.service$/.test(ownerUnit)) throw new Error("Invalid daemon worker unit identity");
@@ -264,5 +233,4 @@ export const linuxManagerHost: ManagerHost = {
   connect(where, id) { return connectUnixManager(where.socket, id.pid, () => alive(id)); },
   listen(where, receive) { return listenUnixManager(where.socket, receive); },
   ownIdentity: () => ({ invocation: process.env.INVOCATION_ID }),
-  supervisor: daemonSupervisor,
 };

@@ -9,7 +9,6 @@ import { bindManagerCleanup, readManagerCleanup, STALE_MANAGER_CLEANUP } from ".
 import { daemonCommandCopy } from "./guidance.js";
 import { managerStartupCode } from "./manager-start-failure.js";
 import { serveManagerUnit } from "./manager-unit.js";
-import type { SupervisorPins } from "./manager-supervisor.js";
 import { matchesManagerInvocation, readManagerWithdrawal } from "./manager-withdrawal.js";
 
 // Reports are observational. Teardown still obtains authority directly after its parent leaves.
@@ -25,11 +24,6 @@ process.once("disconnect", () => {
   process.emit("SIGTERM", "SIGTERM");
 });
 
-const supervisorPins = (values: Record<string, unknown>): SupervisorPins | undefined => {
-  const unit = values["supervisor-unit"], invocation = values["supervisor-invocation"];
-  return typeof unit === "string" && typeof invocation === "string" ? { unit, invocation } : undefined;
-};
-
 const stock = registry.resolve<Command>("command", "__daemon-manager");
 const command: Command = {
   ...stock,
@@ -37,7 +31,7 @@ const command: Command = {
   // The daemon supplies a registered, pinned space. Start against its own authority so a catalog
   // outage does not prevent the child from reporting the cause through its parent channel.
   prepareMeshTarget: false,
-  flags: [...stock.flags ?? [], { name: "session-directory", type: "string", description: "the owning machine daemon's private sign-in directory" }, { name: "expected-connector-generation", type: "string", description: "the generation captured by the owning daemon" }, { name: "supervised-linux-manager", type: "string", description: "run under the named independent Linux Manager unit" }, { name: "supervised-launchd-manager", type: "string", description: "run under the named independent Manager LaunchAgent" }, { name: "supervised-windows-manager", type: "string", description: "run under the named independent Windows Manager task" }, { name: "explicit-daemon-home", type: "boolean", description: "use the explicit daemon home endpoint" }, { name: "supervisor-unit", type: "string", description: "the daemon service this hosted Manager is launched under" }, { name: "supervisor-invocation", type: "string", description: "that service's invocation at launch" }],
+  flags: [...stock.flags ?? [], { name: "session-directory", type: "string", description: "the owning machine daemon's private sign-in directory" }, { name: "expected-connector-generation", type: "string", description: "the generation captured by the owning daemon" }, { name: "supervised-linux-manager", type: "string", description: "run under the named independent Linux Manager unit" }, { name: "supervised-launchd-manager", type: "string", description: "run under the named independent Manager LaunchAgent" }, { name: "supervised-windows-manager", type: "string", description: "run under the named independent Windows Manager task" }, { name: "explicit-daemon-home", type: "boolean", description: "use the explicit daemon home endpoint" }],
   async run(args) {
     const home = args.values["session-directory"];
     const supervised = process.platform === "linux" ? args.values["supervised-linux-manager"]
@@ -52,7 +46,7 @@ const command: Command = {
     const authority = provider.managerServiceAuthority;
     if (!authority) throw new CommandFailure("refused", "UNSUPPORTED", "the auth provider does not support hosted Manager authority");
     const unit = typeof supervised === "string" && typeof args.values.space === "string" ? await serveManagerUnit(home, args.values.space,
-      args.values["explicit-daemon-home"] === true ? daemonPathsFor(home) : daemonPaths(process.env, home), expected, supervised, undefined, supervisorPins(args.values)) : undefined;
+      args.values["explicit-daemon-home"] === true ? daemonPathsFor(home) : daemonPaths(process.env, home), expected, supervised) : undefined;
     const channel = unit ?? { send: report, receive: (handler: (frame: unknown) => void) => { process.on("message", handler); } };
     const space = args.values.space;
     const control = { ...channel, beforeIdentityCreate: () => {

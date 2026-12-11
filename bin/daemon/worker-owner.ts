@@ -185,7 +185,7 @@ async function retainedWorkerLaunch(options: Options, generation: Generation, re
   await linuxDaemonWorkerHost.launch(generation.ticket.unit, ownerUnit, {
     node: `${dirname(entry)}/cotal-node`, root: dirname(entry),
     args: [entry, "daemon", "serve", ...(opts.sessionDir ? ["--daemon-home", opts.sessionDir] : [])],
-    env: { ...process.env, COTAL_DAEMON_NATIVE_SERVICE: undefined, COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_DAEMON_WORKER_UNIT: generation.ticket.unit, COTAL_DAEMON_WORKER_NONCE: generation.ticket.nonce, COTAL_DAEMON_SUPERVISOR_INVOCATION: process.env.INVOCATION_ID },
+    env: { ...process.env, COTAL_DAEMON_NATIVE_SERVICE: undefined, COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_DAEMON_WORKER_UNIT: generation.ticket.unit, COTAL_DAEMON_WORKER_NONCE: generation.ticket.nonce },
   }, workerEnvironmentFolder(opts.paths));
 }
 
