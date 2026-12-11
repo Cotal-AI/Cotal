@@ -12,7 +12,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
 import { spaceSegment } from "@cotal-ai/workspace";
 import { attachHostedManagerUnit, observationFields, observeAdoptedManager, withoutObservation, LOCAL_ONLY_SENTENCE, type ProbeReply } from "../daemon/manager-adoption.js";
-import { retainedContinuity, retainedObservations, type RetainedCut, type RetainedExpectation, type RetainedObservation } from "../daemon/update-retained.js";
+import { retainedContinuity, retainedObservations, retainedOccurrence, type RetainedCut, type RetainedExpectation, type RetainedObservation } from "../daemon/update-retained.js";
 import { waitForInstalledDaemonGeneration } from "../daemon/update-generation.js";
 import { writeManagerCleanup } from "../daemon/manager-cleanup.js";
 import { hostsNothing } from "../daemon/manager-move.js";
@@ -322,6 +322,32 @@ try {
   await group("repair wait: main's check: a starting row with local proof does not settle it", async () => {
     await assert.rejects(waitForInstalledDaemonGeneration("1.0.0", { installed: () => true, quiet: true, timeoutMs: 1_500, query: (async () => ({ ok: true,
       result: daemonStatus({ version: "1.0.0" }) })) as never }), /no convergence progress/);
+  });
+  // The occurrence fence: which service occurrence the retain step may read, and that it never re-pins.
+  const owner0 = { pid: 10, birth: "b10" }, owner1 = { pid: 11, birth: "b11" };
+  await group("fence: single process: a new occurrence is pinned on first sight", async () => {
+    const r = retainedOccurrence({ owner: owner0 }, undefined, { owner: owner1 }, false);
+    assert.deepEqual(r, { state: "pinned", pin: { owner: owner1 } });
+  });
+  await group("fence: single process: the occurrence at the cut is not the new service", async () => {
+    assert.equal(retainedOccurrence({ owner: owner0 }, undefined, { owner: owner0 }, false).state, "unknown");
+  });
+  await group("fence: single process: a second change after the pin is refused, not re-pinned", async () => {
+    assert.equal(retainedOccurrence({ owner: owner0 }, { owner: owner1 }, { owner: { pid: 12, birth: "b12" } }, false).state, "changed");
+  });
+  await group("fence: owner/worker: a reply without the owner's worker id is unknown", async () => {
+    assert.equal(retainedOccurrence({ owner: owner0, worker: "w0" }, undefined, { owner: owner0 }, true).state, "unknown");
+  });
+  await group("fence: owner/worker: a new worker under the same owner is pinned", async () => {
+    assert.deepEqual(retainedOccurrence({ owner: owner0, worker: "w0" }, undefined, { owner: owner0, worker: "w1" }, true), { state: "pinned", pin: { owner: owner0, worker: "w1" } });
+  });
+  await group("fence: owner/worker: the same worker as at the cut is not a new one", async () => {
+    assert.equal(retainedOccurrence({ owner: owner0, worker: "w0" }, undefined, { owner: owner0, worker: "w0" }, true).state, "unknown");
+  });
+  await group("fence: owner/worker: another worker or owner after the pin is refused", async () => {
+    const pin = { owner: owner0, worker: "w1" };
+    assert.equal(retainedOccurrence({ owner: owner0, worker: "w0" }, pin, { owner: owner0, worker: "w2" }, true).state, "changed");
+    assert.equal(retainedOccurrence({ owner: owner0, worker: "w0" }, pin, { owner: owner1, worker: "w1" }, true).state, "changed");
   });
   console.log(`${failedGroups ? "FAIL" : "PASS"} retain-hosted wait groups done`);
 } finally {
