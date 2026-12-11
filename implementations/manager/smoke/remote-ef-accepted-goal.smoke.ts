@@ -353,6 +353,12 @@ registry.register({
     const refused = mOut.match(/POOLED_PTY_REFUSED:(.*)/)?.[1] ?? "";
     ok("pooled construction with the local PTY runtime is still refused", /pooled/.test(refused), refused || mOut.slice(-400));
     ok("library-constructed pooled Manager starts on the non-custodial fixture runtime", /MANAGER_READY/.test(mOut), mOut.replace(/eyJ[\w-]+\.[\w-]+\.[\w-]+/g, "[jwt]").slice(-800));
+    // The scoped runtime is chosen only inside a user service, so the assertion binds there; the
+    // gate runs outside one and only records the line, and smoke:pooled-seat-scope:live runs this inside.
+    const seatPty = mOut.match(/POOLED_SEAT_PTY:(inside|outside):(\S+)/);
+    ok("a pooled Manager reports which runtime a seat asking for pty would get", seatPty !== null, mOut.slice(-400));
+    if (seatPty?.[1] === "inside")
+      ok("inside a user service, a pooled Manager does not hand a pty seat a scoped custodial runtime", seatPty[2] === "PtyRuntime" || seatPty[2]!.startsWith("refused:"), seatPty[2]);
     const before = intercepted.length;
     const sp = await cli(["spawn", "sdkfixture", "--detach", "--space", space], partRoot, partHome, 120_000);
     detachedSeats.push("sdkfixture");

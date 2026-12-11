@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { connect, credsAuthenticator } from "@nats-io/transport-node";
 import {
@@ -194,6 +194,16 @@ if (POOLED) {
   catch (e) { console.log(`POOLED_PTY_REFUSED:${JSON.stringify((e as Error).message.slice(0, 160))}`); }
 }
 const manager = new Manager(managerOpts(POOLED ? "ef-fixture-host" : "pty", POOLED));
+if (POOLED) {
+  // FIXTURE-ONLY observation: which runtime a pooled Manager hands a seat that asks for runtime pty,
+  // and whether this process runs inside a systemd user service. Names only, no handle is spawned.
+  const line = readFileSync("/proc/self/cgroup", "utf8").split("\n").find((l) => l.startsWith("0::")) ?? "";
+  const inside = /\/user@\d+\.service\/.*\.service$/.test(line);
+  let chosen: string;
+  try { chosen = (manager as any).runtimeFor("pty").constructor.name; }
+  catch (e) { chosen = `refused:${JSON.stringify((e as Error).message.slice(0, 120))}`; }
+  console.log(`POOLED_SEAT_PTY:${inside ? "inside" : "outside"}:${chosen}`);
+}
 if (publicAuthority) assert.ok(manager instanceof publicApi!.Manager, "native child instantiates the public Manager constructor");
 
 await manager.start();

@@ -1583,6 +1583,7 @@
     "smoke:auto-update-cache": "tsx bin/smoke/auto-update-cache.smoke.ts",
     "smoke:auto-update-linux-timeout": "tsx bin/smoke/auto-update-linux-timeout.smoke.ts",
     "smoke:manager-seat-scope:live": "pnpm --filter @cotal-ai/seat --filter @cotal-ai/manager --filter cotal-ai build && tsx bin/smoke/manager-seat-scope-live.smoke.ts",
+    "smoke:pooled-seat-scope:live": "tsx bin/smoke/pooled-seat-scope-live.smoke.ts",
     "smoke:auto-update-windows": "tsx bin/smoke/auto-update-windows.smoke.ts",
     "smoke:windows-service-lock": "tsx bin/smoke/windows-service-lock.smoke.ts",
     "smoke:windows-deferred-manager": "tsx bin/smoke/windows-deferred-manager.smoke.ts",

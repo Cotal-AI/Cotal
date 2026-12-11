@@ -110,7 +110,9 @@ type UngatedExemption = { reason: string; recheckBy: string };
 // time it spent waiting, and are gated through `ci-suites.d` fragments.
 // 35 → 36 on 2026-12-11: the manager seat scope suite starts a real transient hosted Manager unit and
 // seat scopes under the runner's systemd user manager, which no CI job provides.
-const EXPECTED_EXEMPTIONS = 36;
+// 36 → 37 on 2026-12-11: the pooled seat scope suite runs the pooled Manager suite inside a transient
+// user service, for the same reason.
+const EXPECTED_EXEMPTIONS = 37;
 // Reviewed 2026-12-01, when every date below fell due and reddened this gate. The entries written with
 // `standing` each name a tool, a login or an argument that no CI job supplies: the workflows install
 // no codex, pi, orca, jcode, opencode or hermes CLI and hold no model login, and none passes an
@@ -151,6 +153,7 @@ const UNGATED: Record<string, UngatedExemption> = {
   "smoke:auth-oracle-order:live": standing("takes an installed npm prefix and a new evidence directory as arguments"),
   "smoke:seed-child:live": standing("takes a source pack, a target pack and a new private root as arguments"),
   "smoke:retained-reads:live": standing("takes three normal packed closures and a new private root as arguments"),
+  "smoke:pooled-seat-scope:live": standing("runs the pooled Manager suite inside a transient systemd user service, which needs a systemd user manager on cgroup v2 that no CI job provides"),
   "smoke:manager-seat-scope:live": standing("starts a real transient hosted Manager unit and seat scopes, and needs a systemd user manager on cgroup v2, which no CI job provides"),
   "smoke:auto-update-linux-timeout": standing("starts real transient systemd user units and needs --real-systemd in a disposable account with a systemd user manager"),
   "smoke:deleted-manager-entry": standing("needs an installed cotal-ai directory and an approved nats-server (COTAL_DELETED_MANAGER_INSTALL, COTAL_DELETED_MANAGER_BROKER)"),
