@@ -2,6 +2,9 @@
  *  two running agents. Nothing can change what an already released parent prints before new code runs,
  *  so these cells start from the first release that carries the change. Test-only.
  *
+ *  Each cell also states the requirement, red until Managers move under running agents: the background
+ *  service and every hosted Manager run candidate+1 while both agents still run.
+ *
  *  The owner's rule, checked on every line the update and `cotal status` print: the update completes
  *  while agents run; no line says it waits for agents or happens once none run, tells the person to
  *  stop agents, restore anything or run the update again, or says it cannot update. */
@@ -10,6 +13,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { processBirth } from "../../daemon/lifetime.js";
 import { check, promptLine, serviceVersionAfterAgentsEnd, startRig, type Cell, type ExchangeMode, type Rig, type Shape } from "./old-release-update.js";
 
 const repo = join(import.meta.dirname, "../../..");
@@ -56,6 +60,25 @@ function jsonLine(text: string): any {
   try { return JSON.parse(text.split(/\r?\n/).find(line => line.startsWith("{")) ?? "null"); } catch { return null; }
 }
 
+/** The requirement itself: after the update, the background service and every hosted Manager run the
+ *  candidate+1 while both agents still run as the same processes. Each version is the one the running
+ *  process reports about itself (the service's own status, each Manager child as the service started it),
+ *  and each pid must still be alive. */
+async function everythingRunsTarget(rig: Rig, target: string, label: string): Promise<void> {
+  const service = await rig.cotal("daemon status for the running versions", ["daemon", "status", "--json"]);
+  const daemon = service.exit === 0 ? jsonLine(service.stdout)?.result : undefined;
+  const managers = ((daemon?.managers ?? []) as Array<{ space: string; pid?: number; managerVersion?: string; instanceId?: string }>).filter(row => row.pid !== undefined);
+  const running = {
+    service: daemon ? { pid: daemon.pid, version: daemon.version, alive: typeof daemon.pid === "number" && processBirth(daemon.pid) !== undefined } : null,
+    managers: managers.map(row => ({ space: row.space, pid: row.pid, version: row.managerVersion ?? null, alive: processBirth(row.pid!) !== undefined })),
+  };
+  const agents = rig.sameAgents(await rig.seats("agents beside the running versions"));
+  console.log(`  ${label} running versions: ${JSON.stringify({ ...running, agentsSame: agents })}`);
+  check(`${label}: the background service and every hosted Manager run ${target} while both agents still run`,
+    running.service?.version === target && running.service.alive && managers.length > 0 &&
+    running.managers.every(row => row.version === target && row.alive) && agents, running);
+}
+
 async function pendingRecord(rig: Rig) {
   const service = await rig.cotal("daemon status", ["daemon", "status", "--json"]);
   const status = await rig.cotal("cotal status", ["status", "--json"]);
@@ -99,6 +122,7 @@ export function nextCell(shape: Extract<Shape, "checkout" | "npm">, mode: Exchan
         check(`${label}: one line names ${rig.space} and what the background service does next`,
           text.split(/\r?\n/).some(line => line.includes(rig.space) && line.includes(pair.target) && /background service/i.test(line)), text.slice(-1500));
         check(`${label}: both agents still run as the same processes`, rig.sameAgents(await rig.seats("agents after the update")));
+        await everythingRunsTarget(rig, pair.target, label);
         const version = await rig.cotal("version after the update", ["--version"]);
         console.log(`  ${label} version: ${version.stdout.split(/\r?\n/)[0]}`);
         const pending = await pendingRecord(rig);
