@@ -393,6 +393,7 @@
     "smoke:chat-stand-in": "tsx implementations/cli/smoke/chat-stand-in.smoke.ts",
     "smoke:chat-static:live": "tsx implementations/cli/smoke/chat-static-live.smoke.ts",
     "smoke:chat-install-lock-wait": "pnpm --filter cotal-ai... build && tsx implementations/cli/smoke/chat-install-lock-wait.smoke.ts",
+    "smoke:chat-catalog-sync-wait": "pnpm --filter cotal-ai... build && tsx implementations/cli/smoke/chat-catalog-sync-wait.smoke.ts",
     "smoke:chat-recipient:live": "tsx implementations/cli/smoke/chat-recipient-live.smoke.ts",
     "smoke:send-retired-chat:live": "tsx implementations/cli/smoke/send-retired-chat-live.smoke.ts",
     "smoke:stdout-owner": "tsx implementations/cli/smoke/stdout-owner.smoke.ts",

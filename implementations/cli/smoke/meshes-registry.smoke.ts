@@ -991,15 +991,20 @@ try {
   catalogCalls.length = 0;
   let localRefreshError: Error | undefined;
   const localRefresh = await capture(() => prepareCatalogCommand({ positionals: [], values: {}, raw: [] }).catch((e: Error) => void (localRefreshError = e)));
-  check("non-catalog selection refreshes every account and keeps the selection",
-    localRefreshError === undefined && catalogCalls.length === 1 && catalogCalls[0] === undefined && getCurrent() === "local-selected",
+  check("a non-catalog selection asks no account and keeps the selection",
+    localRefreshError === undefined && catalogCalls.length === 0 && getCurrent() === "local-selected" && localRefresh.err === "",
     { catalogCalls, current: getCurrent(), err: localRefresh.err, thrown: localRefreshError?.message });
+  const namedLocal = await capture(() => prepareCatalogCommand({ positionals: [], values: { space: "local-selected" }, raw: [] }));
+  check("--space naming a non-catalog mesh asks no account", catalogCalls.length === 0 && namedLocal.err === "", { catalogCalls, err: namedLocal.err });
+  // `use` still refreshes every account, so the outage warnings are read there.
+  const useRefresh = await capture(() => prepareCatalogCommand({ positionals: [], values: {}, raw: [] }, false, "use"));
+  check("use refreshes every account", catalogCalls.length === 1 && catalogCalls[0] === undefined, catalogCalls);
   check("a dead account transport error never recommends cotal login",
-    localRefresh.err.includes(deadIdp) && localRefresh.err.includes("fetch failed") && !localRefresh.err.includes("cotal login"),
-    localRefresh.err);
+    useRefresh.err.includes(deadIdp) && useRefresh.err.includes("fetch failed") && !useRefresh.err.includes("cotal login"),
+    useRefresh.err);
   // A failure that continues an outage is warned about once, and a target in that account still refuses.
   Object.assign(deadResult, { ongoing: true });
-  const quietRefresh = await capture(() => prepareCatalogCommand({ positionals: [], values: {}, raw: [] }));
+  const quietRefresh = await capture(() => prepareCatalogCommand({ positionals: [], values: {}, raw: [] }, false, "use"));
   check("a failure that continues an outage is not warned about again", !quietRefresh.err.includes(deadIdp), quietRefresh.err);
   recordMesh({
     space: "dead-selected", server: DEAD, root: shared, mode: "user", origin: "catalog", catalogOwner: "dead-owner",
