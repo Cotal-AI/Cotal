@@ -2,7 +2,7 @@
 import { registry, resolveAuthProvider, type Command } from "@cotal-ai/core";
 import { IdpSessionRejectedError, IdpUnreachableError, ManagerAuthorityTransportError, withIdpSessionDir } from "@cotal-ai/auth";
 import { runMachineManager, type ApplicationPathRead } from "@cotal-ai/manager";
-import { bindHostedConnectorVersion, CommandFailure } from "@cotal-ai/workspace";
+import { bindHostedConnectorVersion, CommandFailure, retainConnectorManager } from "@cotal-ai/workspace";
 import { checkDir, daemonPaths, daemonPathsFor } from "./endpoint.js";
 import { ApplicationPathProbeError, discoverDesktopApplicationPath, serviceApplicationPath } from "./desktop-path.js";
 import { bindManagerCleanup, readManagerCleanup, STALE_MANAGER_CLEANUP } from "./manager-cleanup.js";
@@ -42,6 +42,8 @@ const command: Command = {
     const expected = args.values["expected-connector-generation"];
     if (typeof expected !== "string" || !expected.trim()) throw new CommandFailure("refused", "USAGE_INVALID", "the machine Manager requires its daemon's captured connector generation");
     bindHostedConnectorVersion(expected);
+    // The set this Manager loads is held by the Manager itself, not only by its seats.
+    const setHolder = await retainConnectorManager(`hosted:${typeof args.values.space === "string" ? args.values.space : "unknown"}`, process.pid);
     const provider = resolveAuthProvider();
     const authority = provider.managerServiceAuthority;
     if (!authority) throw new CommandFailure("refused", "UNSUPPORTED", "the auth provider does not support hosted Manager authority");
@@ -75,7 +77,7 @@ const command: Command = {
     const { "session-directory": _, ...values } = args.values;
     const machineSetup = typeof values.space === "string" ? daemonCommandCopy("setup", home, [["--space", values.space]]) : undefined;
     try { await withIdpSessionDir(home, () => runMachineManager({ ...args, values: { ...values, "machine-parent": true, "machine-setup-command": machineSetup } }, readApplicationPath, control)); }
-    finally { unit?.close(); }
+    finally { try { unit?.close(); } finally { setHolder.ended(); } }
   },
 };
 registry.register(command);
