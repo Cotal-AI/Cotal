@@ -6,7 +6,8 @@
 import "@cotal-ai/smoke-kit";
 import "./update-isolation.js";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { once } from "node:events";
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -2622,6 +2623,40 @@ function writeForeignRecovery(record: Record<string, unknown>): void {
       rmSync(snapshot, { recursive: true, force: true });
       clearUpdateRecovery();
     }
+  }
+  {
+    // A second finisher that finds the closure held by another process waits a bounded time, then leaves: it
+    // returns while the other holder still has the closure, with the record and snapshot as they were and no
+    // effect run. The holder is another process, as a concurrent update or finisher is.
+    const { snapshot, record } = leave();
+    const workspace = fileURLToPath(import.meta.resolve("@cotal-ai/workspace"));
+    const holderEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_UPDATE_CLOSURE_")));
+    const holder = spawn(process.execPath, ["--input-type=module", "-e",
+      `const ws = await import(${JSON.stringify(pathToFileURL(workspace).href)}); const release = ws.claimUpdateClosureAccess(true);
+       process.stdout.write("held\\n"); setTimeout(() => { release(); process.exit(0); }, 45_000);`], { env: holderEnv, stdio: ["ignore", "pipe", "pipe"] });
+    let holderErr = "";
+    holder.stderr.on("data", bytes => { holderErr += bytes; });
+    const held = await new Promise<boolean>(done => {
+      holder.stdout.on("data", bytes => { if (String(bytes).includes("held")) done(true); });
+      holder.once("exit", () => done(false));
+    });
+    assert.ok(held, `the other process holds the closure: ${holderErr.slice(-800)}`);
+    const holderExited = new Promise<void>(done => holder.once("exit", () => done()));
+    let holderGone = false;
+    void holderExited.then(() => { holderGone = true; });
+    const waiting = finisher(async () => undefined);
+    const started = Date.now();
+    const error = await run(waiting);
+    const elapsedMs = Date.now() - started;
+    const evidence = { error: error ?? null, elapsedMs, holderGone, ran: waiting.ran, underHold: waiting.underHold, after: readUpdateRecovery() ?? null };
+    assert.ok(!holderGone, `the second finisher leaves while the other process still holds the closure: ${JSON.stringify(evidence)}`);
+    assert.ok(JSON.stringify(readUpdateRecovery()) === JSON.stringify(record) && existsSync(snapshot), `it leaves the record and snapshot as they were: ${JSON.stringify(evidence)}`);
+    assert.ok(!waiting.events.some(event => event.startsWith("global:install:")) && waiting.underHold.length === 0, `it runs no effect: ${JSON.stringify(evidence)}`);
+    assert.equal(heldUpdateClosureNonce(), undefined, `it holds no closure afterwards: ${JSON.stringify(evidence)}`);
+    holder.kill("SIGKILL");
+    await holderExited;
+    rmSync(snapshot, { recursive: true, force: true });
+    clearUpdateRecovery();
   }
 }
 
