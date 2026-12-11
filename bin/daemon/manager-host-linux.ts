@@ -188,10 +188,16 @@ async function nativeInvocation(unit: string, id: Pick<ManagerIdentity, "pid" | 
 /** The tag the owner puts in every worker unit name for the daemon whose lifetime lock is `lock`. */
 export const daemonWorkerTag = (lock: string): string => createHash("sha256").update(lock).digest("hex").slice(0, 12);
 
-/** Whether `systemctl --user list-units` output names an active worker unit of the daemon with this tag.
- *  Not defined yet. */
-export function activeWorkerUnits(_listing: string, _tag: string): string[] {
-  return [];
+/** The active worker units of the daemon with this tag in `systemctl --user list-units --plain --no-legend` output. */
+export function activeWorkerUnits(listing: string, tag: string): string[] {
+  const name = new RegExp(`^cotal-daemon-worker-${tag}-[a-f0-9]{16}\\.service$`);
+  return listing.split("\n").map(line => line.trim().split(/\s+/)).filter(([unit, , active]) => !!unit && name.test(unit) && active === "active").map(([unit]) => unit!);
+}
+
+/** Whether the daemon with this lifetime lock runs a worker unit, read from the user service manager. */
+export async function daemonRunsWorker(lock: string): Promise<boolean> {
+  const listing = await native("systemctl", ["list-units", "--plain", "--no-legend", "--all", "cotal-daemon-worker-*.service"]);
+  return activeWorkerUnits(listing, daemonWorkerTag(lock)).length > 0;
 }
 
 export const linuxDaemonWorkerHost: DaemonWorkerHost = {

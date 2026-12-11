@@ -1,4 +1,4 @@
-import { randomBytes, createHash } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import type { Socket } from "node:net";
 import { dirname, join } from "node:path";
 import { Worker } from "node:worker_threads";
@@ -9,7 +9,7 @@ import { listenUnixManager, reapUnixManagerSocket } from "./manager-host-unix.js
 import { processBirth } from "./lifetime.js";
 import { executionIdentity } from "@cotal-ai/workspace";
 import { selectExecutionProgram } from "../cotal.js";
-import { linuxDaemonWorkerHost } from "./manager-host-linux.js";
+import { daemonWorkerTag, linuxDaemonWorkerHost } from "./manager-host-linux.js";
 import { safeDiagnostic } from "./manager-unit-log.js";
 import { relayManagerControl } from "./manager-unit.js";
 import { workerChannel, workerCalls } from "./worker-channel.js";
@@ -199,7 +199,7 @@ async function retainedWorkerLaunch(options: Options, generation: Generation, re
 }
 
 function stageGeneration(options: Options, generations: Map<string, Generation>, version: string, report: (evidence: string, failed?: boolean) => void): Promise<Peer> {
-  const tag = createHash("sha256").update(options.opts.paths.lock).digest("hex").slice(0, 12);
+  const tag = daemonWorkerTag(options.opts.paths.lock);
   const unit = `cotal-daemon-worker-${tag}-${randomBytes(8).toString("hex")}.service`;
   const generation: Generation = { ticket: { unit, version, nonce: randomBytes(32).toString("hex") }, token: randomBytes(32).toString("hex") };
   generations.set(unit, generation);

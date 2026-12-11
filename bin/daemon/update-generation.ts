@@ -184,7 +184,10 @@ function hostedRestartFailure(stops: ReadonlyMap<string, number>): { note: strin
 async function serviceOccurrence(paths: DaemonPaths, status: DaemonStatus): Promise<{ occurrence: ServiceOccurrence; workerMode: boolean } | undefined> {
   const holder = await observeUpdateDaemon(paths);
   if (!holder || holder.pid !== status.pid) return undefined;
-  return { occurrence: { owner: { pid: holder.pid, birth: holder.start }, ...(status.workerOccurrence ? { worker: status.workerOccurrence } : {}) }, workerMode: status.hostedHandoff === true && process.platform === "linux" };
+  // The mode is the service manager's fact, not the daemon's report: macOS never splits; on Linux an active worker
+  // unit carrying this daemon's lock tag means owner/worker.
+  const workerMode = process.platform === "linux" && await (await import("./manager-host-linux.js")).daemonRunsWorker(paths.lock);
+  return { occurrence: { owner: { pid: holder.pid, birth: holder.start }, ...(status.workerOccurrence ? { worker: status.workerOccurrence } : {}) }, workerMode };
 }
 
 async function observeConvergence(paths: DaemonPaths, version: string, probe: GenerationWaitProbe, expectedSpaces?: readonly string[]): Promise<DaemonStatus | undefined> {
