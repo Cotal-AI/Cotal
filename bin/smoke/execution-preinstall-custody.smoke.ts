@@ -67,13 +67,13 @@ try {
     const inner = await exchangeError(host.url);
     await host.close();
     const refusal = Object.assign(credentialFailure("refused", "the exchange refused this actor"), { cause: inner });
-    check("a refusal wrapping a no-answer failure keeps its earlier handling", unknownCustodyRefusal(refusal, manager) === undefined);
+    check("a refusal wrapping a no-answer failure keeps its earlier handling", unknownCustodyRefusal(refusal, manager) === undefined, { got: unknownCustodyRefusal(refusal, manager) ?? null });
   }
   for (const [label, error] of [
     ["an identity change", new Error(`Manager ${manager.space} identity changed`)],
     ["an unknown work count from a Manager that answered", new Error(`Manager ${manager.space} work count is unknown`)],
     ["an unreadable daemon", new Error("daemon custody is unavailable: closed")],
-  ] as const) check(`${label} keeps its earlier handling`, unknownCustodyRefusal(error, manager) === undefined);
+  ] as const) check(`${label} keeps its earlier handling`, unknownCustodyRefusal(error, manager) === undefined, { got: unknownCustodyRefusal(error, manager) ?? null });
   check("the sentence makes no claim about what was changed", !/nothing .*changed|was not installed/i.test(sentence));
 } finally {
   await idp.close();
