@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import { launchManagerUnit, ManagerUnit, ManagerUnitIdentityTimeout, type ManagerChild, type ManagerControl } from "./manager-unit.js";
 import { ManagerStartProgress, managerStartupSilenceMs } from "./manager-start-progress.js";
 import { retainedManagerRuntime } from "./manager-runtime-node.js";
-import { attachHostedManagerUnit, attachHostedManagerUnits, connectors, observeAdoptedManager } from "./manager-adoption.js";
+import { attachHostedManagerUnit, attachHostedManagerUnits, connectors, observeAdoptedManager, type ProbeReply } from "./manager-adoption.js";
 import { hostedAgentInventory, preparedEvidence, prepareHostedHandoff, prepareHostedManagerCleanup, prepareHostedManagerRoot, recoverHostedManagerCleanup, repairHostedManagerCleanup, refreshHostedConnectors, retainedManagerSpaces, retryHostedManagerAdoption } from "./manager-hosted-ops.js";
 import { daemonManagerIntentFile, managerLogin, writeManagerWithdrawal, withdrawalFile } from "./manager-withdrawal.js";
 import { readSavedSpaces } from "./account-reconcile.js";
@@ -19,9 +19,9 @@ import {
   type AuthProvider, type EpCaller,
 } from "@cotal-ai/core";
 import { daemonArgv } from "@cotal-ai/cli/self-exec";
-import { fetchIdpJwt, IdpSessionRejectedError, loadIdpSession, preflightManagerAuthorityRoute, withIdpSessionDir } from "@cotal-ai/auth";
+import { fetchIdpJwt, IdpSessionRejectedError, loadIdpSession, preflightManagerAuthorityRoute, unansweredUpdateExchange, withIdpSessionDir } from "@cotal-ai/auth";
 import { loadRemoteManagerInstanceId } from "@cotal-ai/manager/remote-authority";
-import { CommandFailure, controlCaller, COTAL_CLOUD_IDP, executionIdentity, findMesh, homeCotalDir, isCommandFailure, isDiskFull, isWorkflowUpdateWait, liveUpdateClosureOwner, loginRecoveryCommand, readUpdateRecovery, resolveControlTarget, spaceFromSegment, spaceSegment, updateActivationBlocked, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
+import { CommandFailure, controlCaller, COTAL_CLOUD_IDP, isConnectRefusal, executionIdentity, findMesh, homeCotalDir, isCommandFailure, isDiskFull, isWorkflowUpdateWait, liveUpdateClosureOwner, loginRecoveryCommand, readUpdateRecovery, resolveControlTarget, spaceFromSegment, spaceSegment, updateActivationBlocked, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import { DIAL_TIMEOUT_MS, DialNotAdmitted, askManager, dialWithRetry, epRailFailure, managerFailure, notAdmittedRefusal } from "@cotal-ai/workspace/control";
 import { deferredWindowsManagerStart, hasDeferredWindowsManagerStart, hostedAppConnectorMismatch, installedGenerationVersion, reconcileHostedConnectors, repairInstalledConnectors, ReplacedDaemonGeneration } from "./generation.js";
 import { connectorWriter, ConnectorRepairRefusal, type ConnectorWriter } from "./connector-writer.js";
@@ -684,6 +684,17 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       throw error;
     }
   };
+  /** A control session that could not be opened, classified from the failure's type: the exchange or
+   *  sign-in service gave no response, the broker gave no connection, or a refusal. Anything else stays
+   *  unclassified. Only the adoption's first observation reads a thrown open as a reply; every other
+   *  caller keeps its own handling of the rejection. */
+  const openFailure = (error: unknown): ProbeReply => {
+    const message = error instanceof Error ? error.message : String(error);
+    const refused = isConnectRefusal(error) && error.code === "PERMISSION_DENIED"
+      || ["refused", "session-rejected", "signed-out"].includes(String((error as { code?: unknown })?.code));
+    const unavailable = unansweredUpdateExchange(error) !== undefined || isConnectRefusal(error) && error.native?.code === "connect-timeout";
+    return { ok: false as const, class: refused ? "denied" as const : unavailable ? "unavailable" as const : "unclassified" as const, error: message };
+  };
   const probeOnce = async (l: Live, selected: string) => {
     const child = l.child;
     if (!child) return { ok: false as const, class: "unclassified" as const, error: "the hosted Manager is not running" };
@@ -722,6 +733,10 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     const child = l.child;
     return child ? singleFlight(l, child, selected, () => probeOnce(l, selected)) : probeOnce(l, selected);
   };
+  /** The adoption's observation: every failure comes back classified, a thrown session open included. */
+  const classifiedProbe = (l: Live, selected: string): Promise<ProbeReply> => probe(l, selected).then(
+    reply => reply.ok ? { ok: true, data: reply.data } : { ok: false, class: reply.class, error: reply.error },
+    error => openFailure(error));
   const refresh = async (space: string): Promise<HostedManager> => {
     const l = live.get(space);
     if (generationPending && l?.child) return { ...status(space), state: "starting", reason: "an installed generation transition is pending", next: command(`wait for activation or read \`cotal daemon status --space ${space}\``) };
@@ -1164,7 +1179,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
   async function attachUnit(space: string, existing?: Live): Promise<boolean> {
     return attachHostedManagerUnit({ home, version, paths: independentUnits!, control, live, intent: space => daemonManagerIntentFile(space, home),
       exited(l) { blockedUnits.delete(space); closeProbeSession(l); l.child = undefined; if (!closed && !l.stopping) schedule(l); },
-      ready: (l, instanceId) => observeAdoptedManager(l, instanceId, probe, () => closed, refusalFile, observe),
+      ready: (l, instanceId) => observeAdoptedManager(l, instanceId, classifiedProbe, () => closed, refusalFile, observe),
     }, space, existing);
   }
   function scheduleAdoptionRetry() {
