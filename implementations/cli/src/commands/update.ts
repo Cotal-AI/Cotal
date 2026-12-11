@@ -1225,6 +1225,10 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
     rt.err(c.red(`✗ cotal-ai@${targetVersion} installed globally, but its reconcile failed: ${failure(child)}`));
     return await repairReplacement(`reconcile failed: ${failure(child)}`, child.status ?? 1, readUpdateRecovery()?.phase === "verified-ready");
   }
+  // The child recorded this transaction's paused retained decision: the release is installed and its service runs,
+  // and the record and its snapshot stay for the finisher. Nothing is rewritten, waited on or reported as reconciled.
+  const settled = readUpdateRecovery();
+  if (settled?.phase === "paused" && settled.retainedPending?.transaction === heldUpdateClosureNonce() && settled.retainedPending.target === targetVersion) return interrupted;
   updateStep("activation"); let activationDeferred: string | void = undefined, retainedLocal: RetainedLocal | undefined;
   if (rt.env.COTAL_AUTO_UPDATE !== "1" || rt.automaticGenerationWait) {
     try {
