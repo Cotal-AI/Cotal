@@ -1,0 +1,2 @@
+# A transaction clears the update recovery record only while it is still the record it last wrote.
+smoke:update-recovery-clear

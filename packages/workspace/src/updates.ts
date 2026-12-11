@@ -211,3 +211,10 @@ export function recordUpdateRefusal(version: string, reason: string): void {
 
 /** Keep a tombstone so completion is an atomic write, rather than an unlink race. */
 export function clearUpdateRecovery(): void { save("update-recovery.json", null); }
+
+/** Clear the recovery record only when it is still `expected`, the record this transaction last wrote.
+ *  Not defined yet: clears unconditionally. Returns whether it cleared. */
+export function clearOwnUpdateRecovery(_expected: UpdateRecovery): boolean {
+  clearUpdateRecovery();
+  return true;
+}

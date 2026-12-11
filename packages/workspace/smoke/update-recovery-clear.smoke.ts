@@ -1,0 +1,44 @@
+/** A transaction clears the update recovery record only while it is still the record that transaction last
+ *  wrote. A record another transaction rewrote, or a later revision of the same owner, previous and target,
+ *  is left as it is.
+ *
+ *  Run: pnpm smoke:update-recovery-clear */
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createSuite } from "@cotal-ai/smoke-kit";
+
+const home = mkdtempSync(join(tmpdir(), "recovery-clear-"));
+process.env.COTAL_HOME = home;
+const { clearOwnUpdateRecovery, readUpdateRecovery, writeUpdateRecovery } = await import("../src/updates.js");
+const { check, finish } = createSuite();
+
+const owner = { pid: process.pid, start: "start-1", nonce: "nonce-1" };
+const base = { previous: "1.0.0", target: "2.0.0", installed: "1.0.0", phase: "replacing" as const, reason: "global replacement in progress", owner };
+try {
+  writeUpdateRecovery(base);
+  const own = readUpdateRecovery()!;
+  check("the record this transaction last wrote is cleared", clearOwnUpdateRecovery(own) && readUpdateRecovery() === undefined, { after: readUpdateRecovery() ?? null });
+
+  writeUpdateRecovery(base);
+  const mine = readUpdateRecovery()!;
+  writeUpdateRecovery({ ...base, owner: { pid: process.pid + 1, start: "start-2", nonce: "nonce-2" } });
+  const other = readUpdateRecovery();
+  check("a record another transaction rewrote is left", !clearOwnUpdateRecovery(mine) && JSON.stringify(readUpdateRecovery()) === JSON.stringify(other), { after: readUpdateRecovery() ?? null });
+
+  writeUpdateRecovery(base);
+  const earlier = readUpdateRecovery()!;
+  await new Promise(resolve => setTimeout(resolve, 5));
+  writeUpdateRecovery({ ...base, installed: "2.0.0", phase: "verified-ready" });
+  const later = readUpdateRecovery();
+  check("a later revision of the same owner, previous and target is left", !clearOwnUpdateRecovery(earlier) && JSON.stringify(readUpdateRecovery()) === JSON.stringify(later), { after: readUpdateRecovery() ?? null });
+
+  writeUpdateRecovery(base);
+  const read = readUpdateRecovery()!;
+  await new Promise(resolve => setTimeout(resolve, 5));
+  writeUpdateRecovery({ ...read });
+  check("the same content rewritten later is a later revision", !clearOwnUpdateRecovery(read), { after: readUpdateRecovery() ?? null });
+} finally {
+  rmSync(home, { recursive: true, force: true });
+}
+finish();

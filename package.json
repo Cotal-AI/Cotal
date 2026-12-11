@@ -1163,6 +1163,7 @@
     "smoke:update-remote-custody": "tsx implementations/cli/smoke/update-remote-custody.smoke.ts",
     "smoke:update-refusal": "tsx implementations/cli/smoke/update-refusal.smoke.ts",
     "smoke:update-custody": "tsx packages/workspace/smoke/update-custody.smoke.ts",
+    "smoke:update-recovery-clear": "tsx packages/workspace/smoke/update-recovery-clear.smoke.ts",
     "smoke:update-closure-wait": "tsx packages/workspace/smoke/update-closure-wait.smoke.ts",
     "smoke:update-concurrency": "pnpm --filter cotal-ai... build && tsx implementations/cli/smoke/update-concurrency.smoke.ts",
     "smoke:npm-umask": "pnpm --filter cotal-ai... build && tsx implementations/cli/smoke/npm-umask.smoke.ts",
