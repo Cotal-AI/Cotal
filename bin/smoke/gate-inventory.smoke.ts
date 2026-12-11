@@ -123,6 +123,10 @@ type UngatedExemption = { reason: string; recheckBy: string };
 // issues one fresh instrument.
 // 37 → 36 on 2026-12-11: the chat issuance after wake suite passes once such an open issues one fresh
 // instrument within its shared budget, and is gated through a fragment.
+// 36 → 37 on 2026-12-11: the models missing-application suite is a red reproduction, held out of the
+// gate until an application that is not installed no longer makes `cotal models` partial.
+// 37 → 36 on 2026-12-11: the models missing-application suite passes once an application whose program
+// is not on PATH reads as unavailable, and is gated through a fragment.
 const EXPECTED_EXEMPTIONS = 36;
 // Reviewed 2026-12-01, when every date below fell due and reddened this gate. The entries written with
 // `standing` each name a tool, a login or an argument that no CI job supplies: the workflows install
