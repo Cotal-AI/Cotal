@@ -16,6 +16,7 @@ import {
   updateClosureOwner, withWindowsUpdateIdentity,
   homeCotalDir,
   readUpdateRecovery,
+  ownsUpdateRecovery,
   isWaitingRestore, waitingRestore,
   clearUpdateRecovery,
   writeUpdateRecovery,
@@ -1173,6 +1174,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
   if (latestNotAvailable(installed, targetVersion)) {
     // npm resolves the requested version before reifying the global tree. This refusal
     // did not replace packages, so neither rollback nor a failed-attempt charge applies.
+    if (!ownsUpdateRecovery()) return leaveForeignJournal();
     snapshot.discard();
     clearUpdateRecovery();
     const reason = `cotal-ai@${targetVersion} is not available yet. The release is still arriving; the next update check will try it again. No packages were replaced.`;
@@ -1212,8 +1214,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
   updateStep("activation"); let activationDeferred: string | void = undefined, retainedLocal: RetainedLocal | undefined;
   if (rt.env.COTAL_AUTO_UPDATE !== "1" || rt.automaticGenerationWait) {
     try {
-      const recovery = readUpdateRecovery();
-      if (recovery && recovery.phase !== "verified-ready") writeUpdateRecovery({ ...recovery, installed: targetVersion, phase: "verified-ready" });
+      adoptVerifiedRevision(targetVersion);
       const waited = await rt.waitForInstalledGeneration?.(targetVersion);
       if (typeof waited === "object") retainedLocal = waited;
       else activationDeferred = waited;
@@ -1229,6 +1230,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
   // Local proof alone completes nothing: the snapshot and the journal stay for the next update to finish once
   // the retained Managers answer, and nothing is reported as reconciled.
   if (retainedLocal) return interrupted;
+  if (!ownsUpdateRecovery()) return leaveForeignJournal();
   updateStep("cleanup"); rt.out("Removing completed update recovery snapshot");
   snapshot.discard();
   clearUpdateRecovery();
@@ -1243,6 +1245,12 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
   else rt.out(c.green(`✓ cotal-ai@${targetVersion} installed globally and reconciled`));
   return interrupted;
 
+  /** Another transaction changed the recovery record: its snapshot and journal are not this run's to remove. */
+  function leaveForeignJournal(): number {
+    rt.err("The update recovery record changed during this update; it and its snapshot were kept.");
+    return interrupted || 1;
+  }
+
   async function reconcileVersion(version: string): Promise<boolean> {
     const verified = execution ? (execution.verify(version), version === targetVersion ? execution.entry : join(root, "cotal-ai", "dist/cotal.js")) : rt.verifyGlobalEntry(root, version);
     const repairEnv: NodeJS.ProcessEnv = { ...rt.env, ...(prefix ? { npm_config_prefix: prefix } : {}), [UPDATE_TARGET_ENV]: version, [UPDATE_PARENT_ENV]: String(rt.pid), ...(rt.env.COTAL_AUTO_UPDATE !== "1" ? { [UPDATE_PARENT_WAITS_ENV]: "1" } : {}) };
@@ -1253,11 +1261,18 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
     if (result.status !== 0) return false;
     execution?.verify(version);
     if (rt.env.COTAL_AUTO_UPDATE !== "1" || rt.automaticGenerationWait) {
-      const recovery = readUpdateRecovery();
-      if (recovery && recovery.phase !== "verified-ready") writeUpdateRecovery({ ...recovery, installed: version, phase: "verified-ready" });
+      adoptVerifiedRevision(version);
       await rt.waitForInstalledGeneration?.(version);
     }
     return true;
+  }
+
+  /** The reconcile child may already have written the verified revision. Rewrite it from this process while the
+   *  record still names this transaction's owner, so the cleanup checks compare against a record this run wrote. */
+  function adoptVerifiedRevision(version: string): void {
+    const recovery = readUpdateRecovery();
+    if (!recovery || recovery.owner?.nonce !== updateClosureOwner().nonce) return;
+    writeUpdateRecovery({ ...recovery, installed: version, phase: "verified-ready" });
   }
 
   async function repairReplacement(reason: string, failureStatus = 1, skipTargetRetry = false): Promise<number> {
@@ -1266,6 +1281,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
       rt.err(c.yellow("Retrying reconciliation of the installed generation before rollback."));
       try {
         if (await reconcileVersion(targetVersion)) {
+          if (!ownsUpdateRecovery()) return leaveForeignJournal();
           snapshot.discard();
           clearUpdateRecovery();
           recordUpdateCompletion(targetVersion, `repaired and updated to ${targetVersion}`, true);
@@ -1300,6 +1316,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
       writeUpdateRecovery({ ...restoredRecovery, preparedRestart: rt.preparedRestart?.() ?? false });
       if (hangup) return 129;
       if (!await reconcileVersion(current)) throw new Error("previous generation reconciliation failed");
+      if (!ownsUpdateRecovery()) return leaveForeignJournal();
       snapshot.discard();
       clearUpdateRecovery();
       recordUpdateCompletion(targetVersion, `update failed; restored and reconciled ${current}`, false);

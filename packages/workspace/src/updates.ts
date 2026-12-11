@@ -139,8 +139,20 @@ export function readUpdateRecovery(): UpdateRecovery | undefined {
   return record;
 }
 
+/** The last recovery record this process wrote, as written. */
+let lastWritten: string | undefined;
+
 export function writeUpdateRecovery(record: Omit<UpdateRecovery, "v" | "recordedAt">): void {
-  save("update-recovery.json", { ...record, v: 1, recordedAt: new Date().toISOString() });
+  const written = { ...record, v: 1, recordedAt: new Date().toISOString() };
+  save("update-recovery.json", written);
+  lastWritten = JSON.stringify(readRecord("update-recovery.json"));
+}
+
+/** Whether the recovery record on disk is still the one this process last wrote. Callers hold the update
+ *  closure, the lock every writer of this record takes, so no other transaction can change it between this
+ *  check and the step that follows. */
+export function ownsUpdateRecovery(): boolean {
+  return lastWritten !== undefined && JSON.stringify(readRecord("update-recovery.json")) === lastWritten;
 }
 
 export const waitingRestore = "The restore is waiting for the Manager to become idle. It will finish on the next automatic update or daemon start.";
@@ -213,8 +225,10 @@ export function recordUpdateRefusal(version: string, reason: string): void {
 export function clearUpdateRecovery(): void { save("update-recovery.json", null); }
 
 /** Clear the recovery record only when it is still `expected`, the record this transaction last wrote.
- *  Not defined yet: clears unconditionally. Returns whether it cleared. */
-export function clearOwnUpdateRecovery(_expected: UpdateRecovery): boolean {
+ *  Returns whether it cleared. */
+export function clearOwnUpdateRecovery(expected: UpdateRecovery): boolean {
+  if (JSON.stringify(readRecord("update-recovery.json")) !== JSON.stringify(expected)) return false;
   clearUpdateRecovery();
+  lastWritten = undefined;
   return true;
 }
