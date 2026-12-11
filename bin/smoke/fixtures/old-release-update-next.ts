@@ -100,8 +100,9 @@ function loadedVersion(pid: number): string | undefined {
   try { return JSON.parse(readFileSync(join(entry, "..", "..", "package.json"), "utf8")).version; } catch { return undefined; }
 }
 
-/** The connector set versions a running process has open or names, read from the process: its environment and
- *  open files under the connector sets folder (Linux /proc; macOS lsof). */
+/** The connector set versions a running process runs from, has open or names, read from the process: its argv,
+ *  environment and open files under the connector sets folder (Linux /proc; macOS ps and lsof). A script the process
+ *  runs is neither mapped nor held open once loaded, so its path is read from argv. */
 function loadedConnectorSets(pid: number): string[] {
   const sets = join(homedir(), ".config", "cotal", "installs");
   const found = new Set<string>();
@@ -113,10 +114,14 @@ function loadedConnectorSets(pid: number): string[] {
   };
   try {
     if (process.platform === "linux") {
+      for (const value of readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0")) note(value);
       for (const value of readFileSync(`/proc/${pid}/environ`, "utf8").split("\0")) note(value);
       for (const fd of readdirSync(`/proc/${pid}/fd`)) { try { note(readlinkSync(`/proc/${pid}/fd/${fd}`)); } catch { /* closed meanwhile */ } }
       for (const line of readFileSync(`/proc/${pid}/maps`, "utf8").split("\n")) note(line);
-    } else note(spawnSync("lsof", ["-p", String(pid), "-Fn"], { encoding: "utf8" }).stdout ?? "");
+    } else {
+      note(spawnSync("ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf8" }).stdout ?? "");
+      note(spawnSync("lsof", ["-p", String(pid), "-Fn"], { encoding: "utf8" }).stdout ?? "");
+    }
   } catch { /* an unreadable process names no set */ }
   return [...found].sort();
 }
@@ -124,7 +129,7 @@ function loadedConnectorSets(pid: number): string[] {
 /** The owner's requirement after an update that exits 0 with a hosted Manager holding two agents: the Manager that
  *  answers for the space runs the target, each seat's next turn runs with the target connector set, and both agents
  *  are the same conversations with their history. Read from the running processes and the Manager's own answers. */
-async function managerAndConnectorsMoved(rig: Rig, target: string, label: string, before: { history: string[] }): Promise<void> {
+async function managerAndConnectorsMoved(rig: Rig, target: string, label: string, before: Baseline): Promise<void> {
   const service = jsonLine((await rig.cotal("daemon status for the Manager move", ["daemon", "status", "--json"])).stdout)?.result;
   const row = ((service?.managers ?? []) as Array<{ space: string; pid?: number; instanceId?: string }>).find(m => m.space === rig.space);
   const managerLoaded = row?.pid ? loadedVersion(row.pid) : undefined;
@@ -141,11 +146,40 @@ async function managerAndConnectorsMoved(rig: Rig, target: string, label: string
     console.log(`  ${label} ${seat.name} connector sets in use: ${JSON.stringify(sets)}`);
     check(`${label}: ${seat.name}'s next turn runs with the ${target} connector set, read from its process`, sets.length > 0 && sets.every(version => version === target), { seat, sets });
   }
-  const history = await rig.cotal("history after the update", ["history", "--dms", "--space", rig.space, "--json"]);
-  const after = history.exit === 0 ? JSON.stringify(jsonLine(history.stdout)?.result ?? null) : "";
+  // The same reader as before the update: a read that could not run is not a lost conversation.
+  const history = await readHistory(rig, "history after the update");
   check(`${label}: both agents are the same conversations, with their history`,
-    seats.length === 2 && seats.every(seat => rig.before.some(old => old.name === seat.name)) && before.history.every(line => after.includes(line)),
-    { seats, missing: before.history.filter(line => !after.includes(line)) });
+    before.history.read && history.read && seats.length === 2 && seats.every(seat => rig.before.some(old => old.name === seat.name)) && before.turns.every(line => history.text.includes(line)),
+    { seats, missing: history.read ? before.turns.filter(line => !history.text.includes(line)) : null, reader: history.read ? "read" : history.text.slice(-400) });
+}
+
+interface Baseline { turns: string[]; history: { read: boolean; text: string } }
+
+async function readHistory(rig: Rig, label: string): Promise<{ read: boolean; text: string }> {
+  const history = await rig.cotal(label, ["history", "--dms", "--space", rig.space, "--json"]);
+  return history.exit === 0 ? { read: true, text: JSON.stringify(jsonLine(history.stdout)?.result ?? null) } : { read: false, text: history.stdout + history.stderr };
+}
+
+/** What the cells after the update compare against, read the same way before it: each seat's connector sets and the
+ *  conversation turns. A read that sees nothing here makes the matching cell after the update prove nothing. */
+async function readBaseline(rig: Rig, source: string, label: string): Promise<Baseline> {
+  const turns: string[] = [];
+  for (const name of ["research", "research_2"]) {
+    const line = `turn before the update for ${name}`;
+    const sent = await rig.cotal(line, ["send", "--to", name, "--space", rig.space, line]);
+    check(`${label}: rig: a turn before the update was sent to ${name}`, sent.exit === 0, (sent.stdout + sent.stderr).slice(-400));
+    turns.push(line);
+  }
+  for (const seat of rig.before) {
+    const sets = seat.pid ? loadedConnectorSets(seat.pid) : [];
+    console.log(`  ${label} ${seat.name} connector sets in use before the update: ${JSON.stringify(sets)}`);
+    check(`${label}: rig: before the update ${seat.name} is read running with the ${source} connector set`, sets.length > 0 && sets.every(version => version === source), { seat, sets });
+  }
+  await delay(2_000);
+  const history = await readHistory(rig, "history before the update");
+  check(`${label}: rig: before the update the history reader reads both turns`, history.read && turns.every(line => history.text.includes(line)),
+    history.read ? { missing: turns.filter(line => !history.text.includes(line)) } : { reader: history.text.slice(-400) });
+  return { turns, history };
 }
 
 const LOG_MATCH = /blocked|retained|manager-ready|handoff|activation|adopt|probe|exchange|unavailable/i;
@@ -204,9 +238,8 @@ export function nextCell(shape: Extract<Shape, "checkout" | "npm">, mode: Exchan
         const exchange = rig.exchange(mode);
         // A prompt is a failure of its own; it is declined so the cell reads what follows. Windows has no
         // terminal the rig can drive, so there a prompt shows as the update refusing without one.
-        // Each agent's conversation before the update: one direct message each, read back afterwards.
-        for (const name of ["research", "research_2"]) await rig.cotal(`turn before the update for ${name}`, ["send", "--to", name, "--space", rig.space, `turn before the update for ${name}`]);
-        const beforeHistory = { history: ["research", "research_2"].map(name => `turn before the update for ${name}`) };
+        // Each agent's conversation and connector sets before the update, read the way the cells after it read them.
+        const beforeHistory = await readBaseline(rig, pair.source, label);
         const update = await rig.cotal("cotal update --self", ["update", "--self"], { timeout: 600_000, ...(windows ? {} : { answer: { when: promptLine, with: "n\n", afterMs: 0 } }) });
         const exchanges = exchange.count();
         rig.exchange("answering");
