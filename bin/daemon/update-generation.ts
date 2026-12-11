@@ -9,7 +9,8 @@ import { installedDaemonIdentity, linuxMissingProgram, reconcileMissingShellRunt
 import { daemonManagerIntentFile } from "./manager.js";
 import { foreignDaemonUpdateReport } from "./guidance.js";
 import type { DaemonStatus, HostedManager } from "./protocol.js";
-import { retainedContinuity, retainedObservations } from "./update-retained.js";
+import { retainedContinuity, retainedObservations, retainedOccurrence, type ServiceOccurrence } from "./update-retained.js";
+import { observeUpdateDaemon } from "./update-lifetime.js";
 
 export const legacyMachineConnectionNotice = "machine daemon: registration was kept; connections were re-established once";
 
@@ -34,6 +35,8 @@ interface GenerationWaitProbe {
   readonly retained?: import("./update-retained.js").RetainedCut;
   /** Called with the printed line when the retained Managers settled on local proof only. */
   readonly retainedLocal?: (line: string) => void;
+  /** Test hook for the retain step: the service occurrence behind the status just read. */
+  readonly occurrence?: (paths: DaemonPaths, status: DaemonStatus) => Promise<{ occurrence: ServiceOccurrence; workerMode: boolean } | undefined>;
   readonly lifecycle?: (paths: DaemonPaths, remaining: () => number, onStartupProgress: () => void) => Promise<{
     poll(remainingMs: number): Promise<boolean | void>;
     close(): void;
@@ -177,6 +180,13 @@ function hostedRestartFailure(stops: ReadonlyMap<string, number>): { note: strin
   };
 }
 
+/** The authenticated lock holder around a status read, with the owner-issued worker id the reply carried. */
+async function serviceOccurrence(paths: DaemonPaths, status: DaemonStatus): Promise<{ occurrence: ServiceOccurrence; workerMode: boolean } | undefined> {
+  const holder = await observeUpdateDaemon(paths);
+  if (!holder || holder.pid !== status.pid) return undefined;
+  return { occurrence: { owner: { pid: holder.pid, birth: holder.start }, ...(status.workerOccurrence ? { worker: status.workerOccurrence } : {}) }, workerMode: status.hostedHandoff === true && process.platform === "linux" };
+}
+
 async function observeConvergence(paths: DaemonPaths, version: string, probe: GenerationWaitProbe, expectedSpaces?: readonly string[]): Promise<DaemonStatus | undefined> {
   const query = probe.query ?? queryDaemon;
   const bound = probe.timeoutMs ?? 120_000;
@@ -188,6 +198,7 @@ async function observeConvergence(paths: DaemonPaths, version: string, probe: Ge
   let waiting = "the recorded daemon has not answered";
   let nextBrokerProbe = 0;
   let restartRequested = false;
+  let pinned: ServiceOccurrence | undefined;
   const required = new Set(expectedSpaces);
   const lifecycle = await probe.lifecycle?.(paths, remaining, progress.advance);
   try {
@@ -230,7 +241,13 @@ async function observeConvergence(paths: DaemonPaths, version: string, probe: Ge
           } finally { socket.destroy(); }
         }
       } else if (probe.retained) {
-        const continuity = retainedContinuity(probe.retained, retainedObservations(reply.result, probe.retained));
+        // The fence: the lock holder before and after the read, and on Linux owner/worker the owner's id of the worker
+        // that produced the reply. The first new occurrence is pinned; a later change refuses the step.
+        const read = await (probe.occurrence ?? serviceOccurrence)(paths, reply.result);
+        const fence = read ? retainedOccurrence(probe.retained.occurrence, pinned, read.occurrence, read.workerMode) : { state: "unknown" as const, reason: "the service occurrence could not be read" };
+        if (fence.state === "changed") throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", fence.reason);
+        if (fence.state === "pinned") pinned = fence.pin;
+        const continuity = retainedContinuity(probe.retained, retainedObservations(reply.result, probe.retained, fence.state === "pinned"));
         if (continuity.state === "settled") return reply.result;
         if (continuity.state === "settled-local") { console.log(continuity.line); probe.retainedLocal?.(continuity.line); return reply.result; }
         waiting = continuity.reason;

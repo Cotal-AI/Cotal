@@ -31,11 +31,11 @@ export function retainedContinuity(expect: RetainedExpectation, observed: readon
 }
 
 /** What the update knew before the cut: the attempt, the instant of the cut and each retained Manager. */
-export type RetainedCut = RetainedExpectation & { cutAt: number };
-
 /** The service occurrence a status reply came from: the authenticated lock holder, and on Linux owner/worker the
  *  owner's id of the worker that produced it (`worker` undefined when the reply carried none). */
 export type ServiceOccurrence = { owner: { pid: number; birth: string }; worker?: string };
+
+export type RetainedCut = RetainedExpectation & { cutAt: number; occurrence: ServiceOccurrence };
 
 const sameOwner = (a: ServiceOccurrence, b: ServiceOccurrence) => a.owner.pid === b.owner.pid && a.owner.birth === b.owner.birth;
 const same = (a: ServiceOccurrence, b: ServiceOccurrence) => sameOwner(a, b) && a.worker === b.worker;
@@ -51,11 +51,10 @@ export function retainedOccurrence(cut: ServiceOccurrence, first: ServiceOccurre
   return { state: "pinned", pin: now };
 }
 
-/** The rows a status read gives for the retain step. Only a worker started after the cut attests for its
+/** The rows a status read gives for the retain step. Only a reply from the fenced occurrence counts for this
  *  attempt; a row without the service's own local proof is unproven. */
-export function retainedObservations(status: DaemonStatus, cut: RetainedCut): RetainedObservation[] {
-  const started = Date.parse(status.startedAt);
-  const attempt = Number.isFinite(started) && started > cut.cutAt ? cut.attempt : "before the cut";
+export function retainedObservations(status: DaemonStatus, cut: RetainedCut, fenced: boolean): RetainedObservation[] {
+  const attempt = fenced ? cut.attempt : "outside the fenced service occurrence";
   return (status.managers ?? []).flatMap(row => row.pid === undefined || !row.instanceId ? [] : [{
     space: row.space, instanceId: row.instanceId, pid: row.pid, birth: row.unitBirth ?? "", workerVersion: status.version, attempt,
     local: row.localProof === true && row.unitBirth ? "proven" as const : "unproven" as const,

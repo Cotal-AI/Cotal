@@ -410,7 +410,10 @@ async function readRetainedCut(version: string): Promise<RetainedCut> {
     if (!row.instanceId || !birth) throw new Error(`hosted Manager ${row.space} has no verified identity before publication`);
     return { space: row.space, instanceId: row.instanceId, pid: row.pid!, birth };
   });
-  return { version, attempt: randomUUID(), managers, cutAt: Date.now() };
+  const holder = await observeUpdateDaemon();
+  if (!holder || holder.pid !== reply.result.pid) throw new Error("the background service changed while the retained Managers were read");
+  return { version, attempt: randomUUID(), managers, cutAt: Date.now(),
+    occurrence: { owner: { pid: holder.pid, birth: holder.start }, ...(reply.result.workerOccurrence ? { worker: reply.result.workerOccurrence } : {}) } };
 }
 
 async function restartHostedGeneration(paths: DaemonPaths, expectedVersion: string, hosted: boolean): Promise<boolean> {
