@@ -329,9 +329,11 @@ try {
   console.log("\n8. the seat reports an unconfirmed handoff: the task fails and the seat is stopped");
   const s4 = await spawnOnce({ prompt: "maybe delivered", once: {} });
   const side4 = await seatSide(s4.name!, s4.seat!);
-  const u4 = await side4.invoke("turn-unconfirmed", { goalId: s4.once!.goalId });
+  const why = "Pi turn ended with error (No API key for provider: google)";
+  const u4 = await side4.invoke("turn-unconfirmed", { goalId: s4.once!.goalId, detail: why });
   const r4 = await readGoalResult(actx, refOf(s4.once!.goalId));
   check("the report commits the task failed `delivery-unconfirmed`", u4.ok === true && u4.data?.state === "failed" && (r4?.data as { reason?: string } | undefined)?.reason === "delivery-unconfirmed", { u4, r4 });
+  check("...and the terminal the spawner reads carries the seat's reason", (r4?.data as { detail?: string } | undefined)?.detail === why, r4);
   check("...and the reporting seat is gone", await gone(s4.name!, s4.seat!.handle));
   const u4b = await side4.invoke("turn-unconfirmed", { goalId: s4.once!.goalId });
   check("a report from the stopped seat's credential changes nothing: that credential is retiring", u4b.ok === false && /retiring/.test(errorText(u4b)) && (await readGoalResult(actx, refOf(s4.once!.goalId)))?.state === "failed", u4b);
@@ -557,7 +559,7 @@ try {
   await broker.stop().catch(() => {});
 }
 
-const EXPECTED_CELLS = 72;
+const EXPECTED_CELLS = 73;
 console.log(`\n${fail === 0 && pass === EXPECTED_CELLS ? "SPAWN ONCE SMOKE OK ✅" : "SPAWN ONCE SMOKE FAILED"}  (${pass} passed, ${fail} failed)`);
 if (pass + fail !== EXPECTED_CELLS) {
   console.log(`SUITE INCOMPLETE — ran ${pass + fail} of ${EXPECTED_CELLS} cells; a partial run is not a pass`);
