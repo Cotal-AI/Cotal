@@ -1,5 +1,35 @@
 # cotal-ai
 
+## 0.203.0
+
+### Patch Changes
+
+- 318d0aa: The background service now tells a machine status service that is registering apart from one that waits for the space owner. The account row's `machineService` and `cotal daemon service-status` reported `approval-pending` for both, so a computer the owner had already approved was described as still waiting for approval. The approved case now reads `registering`, and `approval-pending` keeps its owner-decision meaning. Nothing that is registered, approved or granted changes. A reader that does not know `registering` ignores it or treats it as a passing state, and `service-status` reports it as `LIFECYCLE_BLOCKED` with the native code `REGISTERING`.
+- 47bd1c8: The background service's log no longer holds a string shaped like a sign-in token on any platform, even when the string reaches the service in two writes. The service replaced such a string with a placeholder one write at a time, so a string split across two writes was written to `daemon.log` in part or whole on Linux and Windows. It now replaces it on the whole line, in the one place that puts the time in front of each line, and the macOS log gets the same replacement. The two startup refusal lines keep their text apart from that replacement.
+- 47bd1c8: The background service's log on macOS now starts every line with the UTC time it was written, as it already does on Linux and Windows. launchd opens `daemon.log` and hands it to the daemon, so the daemon now puts the time in front of each line as it writes it, with no change to the service's launch entry or its recorded digest. The launch line is not written there, the log is still not bounded or archived, and the lines it already holds keep no time. The two startup refusal lines keep their text, with no time in front, as on the other platforms.
+- fb83f4f: `cotal update` no longer fails with a false "did not answer the continuity exchange" message when the check of hosted Managers, or a stop-agents prompt, takes more than two minutes. Each credential exchange now gets its own two-minute retry budget, so time spent reading other Managers or answering a prompt no longer counts against it. When the sign-in service does not hand out its login proof in time, the update now names the sign-in service instead of blaming the exchange host, which never received a request. The update also prints how many hosted Managers it is checking and each agent it stops.
+- Updated dependencies [678ebe4]
+- Updated dependencies [bbe2a71]
+- Updated dependencies [a4a0469]
+- Updated dependencies [c72772b]
+- Updated dependencies [41893d3]
+- Updated dependencies [86ac04d]
+- Updated dependencies [0c14c06]
+- Updated dependencies [818f7d0]
+- Updated dependencies [818f7d0]
+- Updated dependencies [fb83f4f]
+  - @cotal-ai/connector-core@0.203.0
+  - @cotal-ai/cli@0.203.0
+  - @cotal-ai/workspace@0.203.0
+  - @cotal-ai/manager@0.203.0
+  - @cotal-ai/runtime@0.203.0
+  - @cotal-ai/core@0.203.0
+  - @cotal-ai/seat@0.203.0
+  - @cotal-ai/auth@0.203.0
+  - @cotal-ai/delivery@0.203.0
+  - @cotal-ai/registry@0.203.0
+  - @cotal-ai/owner-session@0.203.0
+
 ## 0.202.8
 
 ### Patch Changes
