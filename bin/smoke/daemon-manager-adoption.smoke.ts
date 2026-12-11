@@ -109,7 +109,9 @@ try {
     console.log("PASS mismatched native identity or instance: not adopted, whatever the probe says");
   });
   // (c) Recovery for the same instance promotes only on a fresh matching answer.
-  await group("(c) recovery", async () => {
+  // Today the probe session is pinned to the instance (resolveService ... instanceId), which is what stops an
+  // answer from another instance; the reply's own instanceId check is the second guard.
+  await group("(c) recovery, the session pin stopping another instance today", async () => {
     const u = unit(); writeUnit(u);
     const { l } = await attach(u, async () => ({ ok: false, class: "unavailable", error: "no response" }));
     await observeAdoptedManager(l!, OTHER, async () => ({ ok: true, data: {} }), () => false, () => join(spaceDir, "r.json"), () => {});
