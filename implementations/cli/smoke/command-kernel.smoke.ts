@@ -1296,6 +1296,9 @@ if (process.platform !== "win32") {
 // selector it refused outright (no report at all), and with `--space` it reported one and never
 // named the others — a silent partial answer about a machine-wide install.
 {
+  // The enumeration under test starts from the registry refusal, not from this machine's processes: an empty
+  // local census keeps a Manager that another program runs on the same machine out of the result.
+  const noLocalManagers = () => [];
   // A declaration, not a `const` arrow: TypeScript only narrows on a `never` return through a
   // declared function, so the callers below can treat a non-string space as unreachable.
   function ambiguous(): never {
@@ -1318,7 +1321,7 @@ if (process.platform !== "win32") {
         if (typeof space !== "string") ambiguous();
         seen.push(space);
         return read(space);
-      });
+      }, noLocalManagers);
       return { seen, verdict };
     } catch (e) {
       return { seen, threw: e };
@@ -1345,7 +1348,7 @@ if (process.platform !== "win32") {
       if (typeof flags.space !== "string") ambiguous();
       asked++;
       return flags.space === "beta" ? "legacy" : "none";
-    }),
+    }, noLocalManagers),
   });
   assert.equal(await executeUpdate(false, twoManagers.rt), 1);
   assert.equal(asked, 2, "both managers are observed before the update answers");
@@ -1358,14 +1361,14 @@ if (process.platform !== "win32") {
       await reportRunningManagers(flags, async (f) => {
         one.push(f);
         return "none";
-      }),
+      }, noLocalManagers),
       "none",
     );
     assert.deepEqual(one, [flags], "a selected target is read once, exactly as given");
   }
   // And a selected target's refusal still stands rather than fanning out.
   await assert.rejects(
-    reportRunningManagers({ space: "alpha" }, async () => ambiguous()),
+    reportRunningManagers({ space: "alpha" }, async () => ambiguous(), noLocalManagers),
     /multiple meshes running/,
     "a selected target never enumerates",
   );
