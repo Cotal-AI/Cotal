@@ -140,9 +140,10 @@ export function nextCell(shape: Extract<Shape, "checkout" | "npm">, mode: Exchan
         // A prompt is a failure of its own; it is declined so the cell reads what follows. Windows has no
         // terminal the rig can drive, so there a prompt shows as the update refusing without one.
         const update = await rig.cotal("cotal update --self", ["update", "--self"], { timeout: 600_000, ...(windows ? {} : { answer: { when: promptLine, with: "n\n", afterMs: 0 } }) });
+        const exchanges = exchange.count();
         rig.exchange("answering");
         const text = update.stdout + update.stderr;
-        console.log(`  ${label} update: ${JSON.stringify({ exit: update.exit, elapsedMs: update.elapsedMs, exchanges: exchange.count() })}`);
+        console.log(`  ${label} update: ${JSON.stringify({ exit: update.exit, elapsedMs: update.elapsedMs, exchanges })}`);
         check(`${label}: the update exits 0`, update.exit === 0, { exit: update.exit, tail: text.slice(-1500) });
         check(`${label}: no prompt`, !text.includes(promptLine), text.slice(-1500));
         check(`${label}: no line refused by the owner's rule`, refusedWording(text).length === 0, refusedWording(text));
