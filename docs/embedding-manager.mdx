@@ -62,9 +62,10 @@ old key to expire instead. A lease that could not be read or written is a plain 
 
 ### Sleeping seats
 
-An embedding can call `mgr.sleep(name)` and `mgr.wake(name)` for an idle managed Pi seat on the
-built-in PTY runtime in an authenticated space. A sleeping seat keeps its name, lifecycle and queued
-messages without using a live seat slot. Wake reopens the saved conversation when it still exists,
+An embedding can call `mgr.sleep(name)` and `mgr.wake(name)` for an idle managed Pi, Codex or
+OpenCode seat on the built-in PTY runtime in an authenticated space. A seat on any other connector
+refuses to sleep and keeps running. A sleeping seat keeps its name, lifecycle and queued messages
+without using a live seat slot. Wake reopens the saved conversation when it still exists,
 or starts a new conversation under the same lifecycle when the saved one is gone.
 
 A user-auth seat can sleep only if its authority reports the retained root expiry. `wakeBy` is one
