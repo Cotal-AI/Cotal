@@ -61,3 +61,17 @@ export function retainedObservations(status: DaemonStatus, cut: RetainedCut, fen
     mesh: row.probeClass ?? "unclassified",
   }]);
 }
+
+/** Whether a value read back from the journal is a complete cut. */
+export function isRetainedCut(value: unknown): value is RetainedCut {
+  const cut = value as RetainedCut | undefined;
+  return !!cut && typeof cut.version === "string" && typeof cut.attempt === "string" && typeof cut.cutAt === "number" && Array.isArray(cut.managers)
+    && cut.managers.every(m => m && typeof m.space === "string" && typeof m.instanceId === "string" && Number.isSafeInteger(m.pid) && typeof m.birth === "string")
+    && !!cut.occurrence && Number.isSafeInteger(cut.occurrence.owner?.pid) && typeof cut.occurrence.owner?.birth === "string";
+}
+
+/** The reconcile child's local-only result, written durably before it exits so it is never read as success.
+ *  Not defined yet: the durable state waits for the reviewer. */
+export function recordRetainedLocal(_id: string, _cut: RetainedCut, _line: string): void {
+  throw new Error("the retained Managers settled on local proof only, and this version cannot record that yet");
+}

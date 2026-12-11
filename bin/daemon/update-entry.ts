@@ -9,7 +9,7 @@ import { claimGlobalNpmUpdateLock } from "@cotal-ai/workspace";
 import { submitSystemdUnitControl } from "@cotal-ai/cli";
 import { update, updateRuntime, installedCliVersion, localUpdateManagers, readManagerContinuity, readUpdateManagerContinuity, updateManagerPin, repairInstallModes, verifyGlobalEntry } from "@cotal-ai/cli/update";
 import { answeredUpdateExchange, unansweredUpdateExchange, withIdpSessionDir, withRemoteExchangeRetry } from "@cotal-ai/auth";
-import { brokerAddressKey, assertRecordIdentity, CommandFailure, homeCotalDir, isWaitingRestore, readUpdateRecovery, claimUpdateClosureAccess, recordUpdateActivation, writeUpdateRecovery, resolveControlTarget, type UpdateAdmission } from "@cotal-ai/workspace";
+import { brokerAddressKey, assertRecordIdentity, CommandFailure, homeCotalDir, isWaitingRestore, readUpdateRecovery, markInitialActivation, takeInitialActivation, claimUpdateClosureAccess, recordUpdateActivation, writeUpdateRecovery, resolveControlTarget, type UpdateAdmission } from "@cotal-ai/workspace";
 import { askManager } from "@cotal-ai/workspace/control";
 import { daemonPaths, daemonUserServiceEnv, EndpointRefusal, type DaemonPaths } from "./endpoint.js";
 import { managerViaDaemon, pendingHostedWorkflow, queryDaemon } from "./client.js";
@@ -39,6 +39,7 @@ import { windowsActivationDeferred } from "./update-windows-result.js";
 import type { DaemonStatus } from "./protocol.js";
 import type { RetainedCut } from "./update-retained.js";
 import { hostedCoverage, type HostedCoverage } from "./update-hosted-coverage.js";
+import { isRetainedCut, recordRetainedLocal } from "./update-retained.js";
 import { daemonManagerIntentFile } from "./manager-withdrawal.js";
 
 /** A reconcile child of a parent that said it waits after the child and prints the line. A parent
@@ -770,6 +771,7 @@ const composed: Command = { ...command, async run(args) {
       const entry = logicalExecutionEntry();
       if (usesHostedGenerationWatcher() && entry) releaseWatcherActivation(entry, version);
     },
+    beforeInitialReconcile() { if (retainedCut) markInitialActivation(retainedCut); },
     async collectCompletedConnectorSets(version: string) { connectorSetsCollected = true; await collectConnectorSets(args.values, version); },
     claimGlobalUpdate: (root: string, onWait?: () => void) => claimGlobalNpmUpdateLock(root, { waitMs: 10 * 60_000, renew: true, onWait, ...(legacyRepair && root === interruptedChildRoot ? { repairAmbiguous: () => repairAmbiguousUpdate(repairService, () => { repairServiceStopped = true; }) } : {}) }),
     ...(staged ? {
@@ -932,6 +934,19 @@ const composed: Command = { ...command, async run(args) {
       let local: string | undefined;
       await waitForInstalledDaemonGeneration(version, { retained: { ...retainedCut, version }, retainedLocal: line => { local = line; } });
       return local === undefined ? undefined : { retainedLocal: local };
+    }
+    // The reconcile child of this transaction's first activation, and no other: it takes the marker its parent wrote
+    // into the authenticated journal, once. A retry, resume, repair or watcher child finds none.
+    // Bound to this transaction: the journal's owner is this child's live parent, with the closure it delegated.
+    const ownTransaction = process.env.COTAL_UPDATE_PARENT === String(process.ppid) && process.env.COTAL_UPDATE_TARGET_VERSION === version &&
+      recovery?.owner?.pid === process.ppid && recovery.owner.nonce === process.env.COTAL_UPDATE_CLOSURE_NONCE && recovery.owner.start === process.env.COTAL_UPDATE_CLOSURE_START;
+    let initial: ReturnType<typeof takeInitialActivation>;
+    if (ownTransaction) { const release = claimUpdateClosureAccess(); try { initial = takeInitialActivation(); } finally { release(); } }
+    if (initial && isRetainedCut(initial.cut) && initial.cut.version === version) {
+      let local: string | undefined;
+      await waitForInstalledDaemonGeneration(version, { quiet: currentParentWaits(process.env, process.ppid, true), retained: initial.cut, retainedLocal: line => { local = line; } });
+      if (local !== undefined) recordRetainedLocal(initial.id, initial.cut, local);
+      return;
     }
     await reconcileGenerationWait(version, recovery !== undefined, restartPrepared);
   }, reportRunningManager: (flags: Record<string, unknown>) => withRemoteExchangeRetry(async () => {

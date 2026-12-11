@@ -187,6 +187,8 @@ export interface UpdateRuntime {
   /** Wait for the replacement, or return why native daemon activation remains incomplete. A `retainedLocal`
    *  result is the target's own retained Managers settled on local proof only: it completes nothing. */
   waitForInstalledGeneration?(version: string, verifyOnly?: boolean): Promise<string | void | RetainedLocal>;
+  /** Called under the update closure just before the first reconcile child of this transaction is started. */
+  beforeInitialReconcile?(): void;
   finishDeferredActivation?(version: string): void;
   /** Explain whether the machine daemon can act on the saved automatic-update preference. */
   automaticUpdateAdvice(): Promise<string | undefined>;
@@ -1209,6 +1211,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
   delete env[EXT_UPDATE_PARENT_ENV];
   if (hangup) return 129;
   rt.out(`Reconciling installed cotal-ai@${targetVersion}`);
+  rt.beforeInitialReconcile?.();
   updateStep("reconcile"); const reconcileStarted = Date.now();
   const child = await rt.spawnGlobal(root, "reconcile", rt.nodePath, [entry, "update", ...targetArgv(target)], env, true);
   if (hangup) return 129;
