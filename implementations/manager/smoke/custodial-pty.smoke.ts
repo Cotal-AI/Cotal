@@ -8,6 +8,8 @@ import { createRuntime, requireRuntimeAdopt } from "../src/index.js";
 import { MANAGER_STATUS_CONTRACT } from "../src/manager-service-contract.js";
 import { LegacyPtyRuntime } from "../src/runtime/pty.js";
 import { CustodialPtyRuntime } from "../src/runtime/custodial-pty.js";
+import { ScopedPtyRuntime } from "../src/runtime/scoped-pty.js";
+import { launchSeat, readRecord } from "@cotal-ai/seat";
 import type { Runtime } from "@cotal-ai/core";
 
 let pass = 0;
@@ -162,6 +164,38 @@ if (process.platform !== "linux") {
     seat.stop({ graceful: false });
     await seat.waitForExit?.();
     drop(seat);
+  }
+
+  {
+    // Finding 5: a successor adopts only a seat assigned to its own space and instance.
+    const sink = join(root, "foreign.sink");
+    const rec = launchSeat({
+      root,
+      name: "foreign-assigned",
+      spec: { command: process.execPath, args: ["-e", "process.stdin.setRawMode(true);process.stdin.on('data',d=>require('node:fs').appendFileSync(process.env.SINK,d));setInterval(()=>{},1000)"], env: { PATH: process.env.PATH ?? "", SINK: sink } },
+      cwd: process.cwd(),
+      space: "space-under-test",
+      managerInstanceId: "the-launching-manager",
+    });
+    const other = new ScopedPtyRuntime(() => ({ space: "space-under-test", managerInstanceId: "another-manager" }), root);
+    let refused = "";
+    let handle: ReturnType<typeof other.adopt> | undefined;
+    try {
+      handle = other.adopt({ kind: "pty", id: rec.id });
+      await (handle as unknown as { custody(): Promise<unknown> }).custody();
+    } catch (e) {
+      refused = (e as Error).message;
+    }
+    await wait(300);
+    const custody = readRecord(join(root, rec.id, "record.json"));
+    check("assignment: a Manager whose instance differs from the record's assignment refuses to adopt the seat", refused !== "" && /assign/.test(refused), refused || "adopted");
+    const probe = new ScopedPtyRuntime(() => ({ space: "space-under-test", managerInstanceId: "the-launching-manager" }), root).adopt({ kind: "pty", id: rec.id });
+    const gen = await (probe as unknown as { custody(): Promise<{ gen?: number }> }).custody().then((c) => c.gen, (e: Error) => e.message);
+    check("assignment: the refused adoption made no claim: the launching Manager's own adoption takes generation 1", gen === 1, { gen, record: custody.managerInstanceId });
+    probe.stop({ graceful: false });
+    await probe.waitForExit?.();
+    drop(probe);
+    if (handle) drop(handle);
   }
 
   const fixture = join(root, "confirm-child.mjs");
