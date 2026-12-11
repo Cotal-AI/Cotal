@@ -925,6 +925,7 @@
     "smoke:manager-service": "tsx implementations/manager/smoke/manager-service.smoke.ts",
     "smoke:manager-renewal-boundary": "tsx implementations/manager/smoke/manager-renewal-boundary.smoke.ts",
     "smoke:manager-harness-boot": "tsx implementations/manager/smoke/harness-boot.smoke.ts",
+    "smoke:models-missing-application": "tsx implementations/manager/smoke/models-missing-application.smoke.ts",
     "smoke:manager-spawn-during-update": "tsx implementations/manager/smoke/spawn-during-update.smoke.ts",
     "smoke:manager-connector-generation:live": "tsx implementations/manager/smoke/connector-generation-live.smoke.ts",
     "smoke:status-connector-event-plane": "tsx implementations/manager/smoke/status-connector-event-plane.smoke.ts",
