@@ -158,6 +158,14 @@ export function nextCell(shape: Extract<Shape, "checkout" | "npm">, mode: Exchan
         console.log(`  ${label} hosting path: ${JSON.stringify({ unitRecord: existsSync(join(unitDir, "manager-unit.json")), processRecord: existsSync(join(unitDir, "manager-unit.json.pid")) })}`);
         const version = await rig.cotal("version after the update", ["--version"]);
         console.log(`  ${label} version: ${version.stdout.split(/\r?\n/)[0]}`);
+        // Exit 0 must mean the release was installed. A plain install runs it; a checkout's update installs a
+        // separate global copy under npm's prefix and keeps running its own code.
+        if (shape === "npm") check(`${label}: cotal --version is ${pair.target}`, version.stdout.startsWith(`cotal-ai ${pair.target}`), version.stdout.slice(0, 300));
+        else {
+          const global = join(rig.prefix, windows ? "node_modules" : "lib/node_modules", "cotal-ai", "package.json");
+          const installed = existsSync(global) ? (JSON.parse(readFileSync(global, "utf8")) as { version?: string }).version : undefined;
+          check(`${label}: the update installed ${pair.target} under npm's prefix`, installed === pair.target, { installed: installed ?? null });
+        }
         const pending = await pendingRecord(rig);
         const waiting: unknown = pending.daemon?.generation?.waiting;
         console.log(`  ${label} while agents run: ${JSON.stringify({ daemon: pending.daemon ? { version: pending.daemon.version, generation: pending.daemon.generation ?? null } : null, hints: pending.hints })}`);
