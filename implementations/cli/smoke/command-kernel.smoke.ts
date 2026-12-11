@@ -2436,6 +2436,41 @@ for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143], ["SIGHUP", 129]
   clearUpdateRecovery();
 }
 
+/** Write the recovery record as another process would: straight to the file under the test home. */
+function writeForeignRecovery(record: Record<string, unknown>): void {
+  const home = process.env.COTAL_HOME;
+  assert.ok(home, "update-isolation sets the test home");
+  writeFileSync(join(home, "update-recovery.json"), `${JSON.stringify({ ...record, v: 1, recordedAt: new Date().toISOString() }, null, 2)}\n`, { mode: 0o600 });
+}
+
+// --- a journal another transaction rewrote is not this transaction's to finish ----------------------
+// Between activation and cleanup the recovery record changes under another owner. The checks run before
+// the snapshot is discarded as well as before the journal is cleared: both stay, and nothing is reported
+// as reconciled.
+{
+  const raced = updateRuntime({
+    npm: (args) => args[0] === "view" ? { status: 0, stdout: '"0.13.2"' } : args[0] === "root" ? { status: 0, stdout: "/global/node_modules\n" } : { status: 0 },
+  });
+  let snapshotPath: string | undefined;
+  let foreign: ReturnType<typeof readUpdateRecovery>;
+  raced.rt.waitForInstalledGeneration = async () => {
+    const mine = readUpdateRecovery()!;
+    snapshotPath = mine.snapshot;
+    // As another process writes it: the bytes on disk, not through this process's writer.
+    writeForeignRecovery({ ...mine, owner: { pid: 4242, start: "other-start", nonce: "other-nonce" }, reason: "another transaction" });
+    foreign = readUpdateRecovery();
+  };
+  raced.rt.collectCompletedConnectorSets = async () => void raced.events.push("collect-connector-sets");
+  const code = await executeUpdate(true, raced.rt);
+  const after = readUpdateRecovery();
+  const evidence = { code, after: after ?? null, snapshot: snapshotPath ?? null, lines: raced.events.filter(event => event.startsWith("out:") || event.startsWith("err:")).slice(-8) };
+  assert.ok(snapshotPath && existsSync(snapshotPath), `the snapshot is not discarded under another transaction's journal: ${JSON.stringify(evidence)}`);
+  assert.equal(JSON.stringify(after), JSON.stringify(foreign), `the other transaction's journal is left as it is: ${JSON.stringify(evidence)}`);
+  assert.ok(!raced.events.some(event => /reconciled/.test(event)) && !raced.events.includes("collect-connector-sets"), `nothing is reported as reconciled: ${JSON.stringify(evidence)}`);
+  if (snapshotPath) rmSync(snapshotPath, { recursive: true, force: true });
+  clearUpdateRecovery();
+}
+
 // --- from a source checkout, the --self hint says it installs a separate global copy -------------
 {
   const npm = (args: string[]) => ({ status: 0, stdout: args[0] === "view" ? '"0.13.2"' : "" });
