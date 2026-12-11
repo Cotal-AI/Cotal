@@ -14,10 +14,10 @@ import { backup, backupComplete, chunkQueue, isStoppedKvWatcher } from "../src/c
 import { upComplete } from "../src/commands/up.js";
 import { createAttemptClone, ensurePrivateAttemptsDir } from "../src/lib/isolated-broker.js";
 import { isManagerCommitResult, isManagerFinalizeResult, movedFolderRefusal, prepareRestore, preservedSourceState } from "../src/lib/restore.js";
-import { authorityFingerprint } from "../src/lib/maintenance-files.js";
+import { authorityFingerprint, revocationsSince, userAuthoritySha256 } from "../src/lib/maintenance-files.js";
 import { assertEndpointUnreachable } from "../src/lib/endpoint-cut.js";
-import { consumerConfigFromCheckpoint, createSpaceAuth, dmStream, eventPayloadStream, rotateSystemAccount, spaceBackupInventory, taskStream } from "@cotal-ai/core";
-import { acquireMaintenanceLock, authDir, beginMaintenanceCut, claimMaintenanceReady, completeMaintenanceCut, ensureStoreIdentity, isCommandFailure, readMaintenanceJournal, recordMaintenanceClaimResources, recordPreparedSpace, recordPreservationManagerCommit, releaseMaintenanceLock, saveSpaceAuth, writeMaintenanceResumeDocument } from "@cotal-ai/workspace";
+import { consumerConfigFromCheckpoint, createSpaceAuth, dmStream, eventPayloadStream, newIdentity, revokeAccountUser, rotateSystemAccount, spaceBackupInventory, taskStream } from "@cotal-ai/core";
+import { acquireMaintenanceLock, authDir, recordSupersededAccount, spaceAuthRootChainSha256, spaceSegment, beginMaintenanceCut, claimMaintenanceReady, completeMaintenanceCut, ensureStoreIdentity, isCommandFailure, readMaintenanceJournal, recordMaintenanceClaimResources, recordPreparedSpace, recordPreservationManagerCommit, releaseMaintenanceLock, saveSpaceAuth, writeMaintenanceResumeDocument } from "@cotal-ai/workspace";
 import { DeliverPolicy, type ConsumerInfo } from "@nats-io/jetstream";
 const counted = countedAssert(nodeAssert);
 const assert: typeof nodeAssert = counted.assert;
@@ -745,6 +745,83 @@ try {
     originalFingerprint.authoritySha256,
     "authority commitment changes when the validated operator/system root changes under the same data account",
   );
+
+  // The account history a revocation records: written whole by a rename, bounded, and accepted only for the same
+  // account along an unbroken chain to the current fingerprint.
+  {
+    const HISTORY_LIMIT = 64;
+    const historyRoot = join(root, "history-root");
+    mkdirSync(historyRoot);
+    const auth0 = await createSpaceAuth("history_space");
+    saveSpaceAuth(authDir(historyRoot), auth0);
+    const before = await authorityFingerprint(historyRoot, auth0.space, "auth");
+    const auth1 = await revokeAccountUser(auth0, newIdentity().id, Math.floor(Date.now() / 1000));
+    recordSupersededAccount(historyRoot, auth0, auth1);
+    saveSpaceAuth(authDir(historyRoot), auth1);
+    const after = await authorityFingerprint(historyRoot, auth0.space, "auth");
+    assert.equal(before.authoritySha256, spaceAuthRootChainSha256(auth0), "the history hashes the chain as the backup fingerprint does");
+    assert.equal(await revocationsSince(historyRoot, auth0.space, before, after), 1, "a backup from before one revocation is accepted, naming one");
+    const historyDir = join(authDir(historyRoot), spaceSegment(auth0.space));
+    assert.deepEqual(readdirSync(historyDir), ["account-history.json"], "the history is written by a rename, with no temporary file left");
+    // Windows reports 0o666 for any writable file; privacy there is the ACL the secret writer sets.
+    if (process.platform !== "win32") assert.equal(statSync(join(historyDir, "account-history.json")).mode & 0o777, 0o600, "the history is private");
+    assert.equal(await revocationsSince(historyRoot, auth0.space, { ...before, account: newIdentity().id }, { ...after, account: newIdentity().id }), undefined,
+      "the same hash under another account is refused");
+    const otherSpaceDir = join(authDir(historyRoot), spaceSegment("history_other"));
+    mkdirSync(otherSpaceDir, { recursive: true });
+    writeFileSync(join(otherSpaceDir, "account-history.json"), readFileSync(join(historyDir, "account-history.json")), { mode: 0o600 });
+    assert.equal(await revocationsSince(historyRoot, "history_other", before, after), undefined, "a history file that belongs to another space is ignored");
+    rmSync(otherSpaceDir, { recursive: true, force: true });
+    // The history is read only as a private regular file: a link, a readable mode or an oversized file reads as none.
+    const historyFile = join(historyDir, "account-history.json");
+    const goodHistory = readFileSync(historyFile);
+    // POSIX only: the read checks no link or mode on Windows, as the private-file helpers there, and a symbolic
+    // link needs privileges to create.
+    if (process.platform !== "win32") {
+      const keptHistory = `${historyFile}.kept`;
+      renameSync(historyFile, keptHistory);
+      symlinkSync(keptHistory, historyFile);
+      assert.equal(await revocationsSince(historyRoot, auth0.space, before, after), undefined, "a history that is a symbolic link is refused");
+      rmSync(historyFile);
+      renameSync(keptHistory, historyFile);
+      chmodSync(historyFile, 0o644);
+      assert.equal(await revocationsSince(historyRoot, auth0.space, before, after), undefined, "a history readable by others (0644) is refused");
+      chmodSync(historyFile, 0o600);
+    }
+    writeFileSync(historyFile, Buffer.concat([goodHistory.subarray(0, -1), Buffer.alloc(64 * 1024, 0x20), Buffer.from("}")]), { mode: 0o600 });
+    assert.equal(await revocationsSince(historyRoot, auth0.space, before, after), undefined, "a history larger than 64 KiB is refused, even when it parses");
+    writeFileSync(historyFile, goodHistory, { mode: 0o600 });
+    assert.equal(await revocationsSince(historyRoot, auth0.space, before, after), 1, "the same history written back privately is accepted again");
+    // User mode: the same history, with the provider's commitment read once. The provider here is a fixed value,
+    // so these cells need no registered auth provider.
+    const provider = { scheme: "smoke-provider/v1", value: "provider-trust-a" };
+    const userFp = (chain: string, p: typeof provider) => ({ mode: "user" as const, account: auth0.account.pub, scheme: `cotal-user-authority/v2:${p.scheme}`, authoritySha256: userAuthoritySha256(chain, p) });
+    const userAfter = userFp(after.authoritySha256, provider);
+    assert.equal(await revocationsSince(historyRoot, auth0.space, userFp(before.authoritySha256, provider), userAfter, async () => provider), 1,
+      "user mode: a backup from before one revocation is accepted, naming one");
+    const otherProvider = { ...provider, value: "provider-trust-b" };
+    assert.equal(await revocationsSince(historyRoot, auth0.space, userFp(before.authoritySha256, provider), userFp(after.authoritySha256, otherProvider), async () => otherProvider), undefined,
+      "user mode: a backup under another provider trust is refused");
+    assert.equal(await revocationsSince(historyRoot, auth0.space, userFp(before.authoritySha256, provider), userAfter, async () => otherProvider), undefined,
+      "user mode: a provider commitment that does not reproduce the current fingerprint refuses");
+    let prev = auth1;
+    for (let i = 0; i < HISTORY_LIMIT; i++) {
+      const next = await revokeAccountUser(prev, newIdentity().id, Math.floor(Date.now() / 1000));
+      recordSupersededAccount(historyRoot, prev, next);
+      prev = next;
+    }
+    saveSpaceAuth(authDir(historyRoot), prev);
+    const latest = await authorityFingerprint(historyRoot, auth0.space, "auth");
+    const kept = (JSON.parse(readFileSync(join(historyDir, "account-history.json"), "utf8")) as { superseded: unknown[] }).superseded.length;
+    assert.equal(kept, HISTORY_LIMIT, `the history keeps the last ${HISTORY_LIMIT}`);
+    assert.equal(await revocationsSince(historyRoot, auth0.space, before, latest), undefined, "a chain older than the kept history refuses");
+    assert.equal(await revocationsSince(historyRoot, auth0.space, after, latest), HISTORY_LIMIT, "the oldest kept chain is still accepted");
+    saveSpaceAuth(authDir(historyRoot), await rotateSystemAccount(prev));
+    const afterRotation = await authorityFingerprint(historyRoot, auth0.space, "auth");
+    assert.equal(await revocationsSince(historyRoot, auth0.space, after, afterRotation), undefined, "a system rotation after the revocations breaks the chain, and refuses");
+    assert.equal(await revocationsSince(historyRoot, auth0.space, userFp(after.authoritySha256, provider), userFp(afterRotation.authoritySha256, provider), async () => provider), undefined,
+      "user mode: a revocation then a system rotation refuses");
+  }
 
   const taskCheckpoint = consumerConfigFromCheckpoint("checkpoint_space", {
     stream: taskStream("checkpoint_space"),

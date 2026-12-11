@@ -129,6 +129,7 @@ export * from "./daemon-endpoint-bootstrap.js";
 export * from "./system-signing-seed.js";
 export * from "./broker-revocation.js";
 export * from "./claims-applied.js";
+export { laterRevocations, recordSupersededAccount, spaceAuthRootChainSha256 } from "./account-history.js";
 export * from "./manager-broker-revocation.js";
 export * from "./manager-mint-admissible.js";
 export * from "./terminal-seat.js";

@@ -172,7 +172,10 @@ link or use a path that avoids it.
 A full artifact of an authenticated space
 restores only into a root that still holds the trust state it was taken under, so it cannot move to
 another machine or a fresh root. `backup create`, `backup inspect` and `backup verify` say so in a
-`Restores into` row, and their JSON carries `trustBound`. A registry restore does not check the trust
+`Restores into` row, and their JSON carries `trustBound`. A revocation of the space's account on
+this root, by a manager restart or by `cotal auth revoke-credential`, does not stop a full restore:
+the root records each revocation, and the restore says how many it skipped. A revocation made by a
+release that did not record it still stops a full artifact taken before it. A registry restore does not check the trust
 state, so `--only registry` still restores such an artifact's channel settings. When a full restore
 refuses `CONFLICT` because the trust state moved, its Next names that `--only registry` restore for an
 artifact that holds the registry.
@@ -625,7 +628,7 @@ space trust bundle before staging, including nkeys, seed matches, JWTs, signers,
 full restores commit to the validated operator, system-account, data-account, and active-signer root
 chain in addition to the static/user authority fingerprint. Because the system account is part of that
 commitment, a [`cotal up --rotate-sys`](cli-startup-reference.mdx#up) makes every full artifact taken before it unrestorable
-against this root: take a fresh full backup after each rotation. [`cotal clean all`](cli-shutdown.mdx#clean) removes
+against this root, while a revocation does not: take a fresh full backup after each rotation. [`cotal clean all`](cli-shutdown.mdx#clean) removes
 the space trust itself, so it does the same. Such an artifact still restores its registry with
 `--only registry`, and chat and DM history start empty. The composed commitment is revalidated
 immediately before store mutation and never includes secret seeds. Restore never creates fresh auth.

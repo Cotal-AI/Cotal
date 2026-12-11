@@ -2,7 +2,7 @@ import { resolve } from "node:path";
 import { accountRevocations, credsClaims, isReachable, isUserNkey, revokeAccountUser, type ParsedArgs } from "@cotal-ai/core";
 import {
   boundedValue, codeSpan, CommandFailure, ConfirmationRequired, folderSpaceHeld, getCurrent, getSpaceAuth, hasUserAuthState, isCommandFailure, isWorkspaceTargetError, oneLine,
-  presentationOf, protectedCredentialReference, putSpaceAuth, readLocalRecordSource, readMaintenanceJournal, releaseMaintenanceLock,
+  presentationOf, protectedCredentialReference, putSpaceAuth, readLocalRecordSource, readMaintenanceJournal, recordSupersededAccount, releaseMaintenanceLock,
   replaceSpaceAccountAuth, spaceAccountKey, withAccountClaimLock,
   resolveMeshTarget, retainedLegacyBroker, shellPath, SHOWN_VALUE_MAX, targetErrorCode, workspaceSecretStore, writeResult, type Report,
 } from "@cotal-ai/workspace";
@@ -116,6 +116,8 @@ export async function revokeCredential(args: ParsedArgs): Promise<void> {
         const revoked = await revokeAccountUser(current, key, at);
         // Only this space's account record is written; a root that predates split records keeps its one record.
         const split = (await store.get(spaceAccountKey(space))) !== undefined;
+        // Under the claim lock above, before the account write: a backup taken before this revocation still restores.
+        recordSupersededAccount(root, current, revoked);
         try { await (split ? replaceSpaceAccountAuth(store, { space, account: revoked.account }) : putSpaceAuth(store, revoked)); }
         catch { throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the space's trust record could not be confirmed written; run the command again, which reports a key already revoked", { target: named }); }
         return at;

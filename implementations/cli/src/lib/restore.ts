@@ -87,7 +87,7 @@ import {
 } from "@cotal-ai/workspace";
 import { controllerStackApplies } from "../commands/stack-up.js";
 import { ArtifactFileFault, artifactDisplayLabelCut, artifactReadRefusal, artifactStreams, BACKUP_MANIFEST_FORMAT_V1, declaredArtifactStreams, inspectBackupArtifact, missingBackupPath, missingBackupPathText, notAnArtifactRefusal, readStagedCheckpoints, stageArtifact, type BackupManifest, type StagedArtifact } from "./backup-artifact.js";
-import { authorityFingerprint } from "./maintenance-files.js";
+import { authorityFingerprint, revocationsSince } from "./maintenance-files.js";
 import { attemptProcessesGone, ensurePrivateAttemptsDir, startIsolatedBroker, sweepAttemptResidue, type IsolatedBroker } from "./isolated-broker.js";
 import { inspectPreviousStore, readRegistryDefault, readRunJournals, rolledBackRuns } from "./rolled-back-runs.js";
 import { noticeOnInterrupt } from "./interrupt-notice.js";
@@ -616,7 +616,8 @@ async function validateManifest(
   flags: RestoreFlags,
   ready: MaintenanceReadyRecord,
   currentAuthority: Awaited<ReturnType<typeof authorityFingerprint>>,
-): Promise<void> {
+  root: string,
+): Promise<number | undefined> {
   if (flags["restore-only"] !== undefined && flags["restore-only"] !== "registry")
     throw new Error("--restore-only must be exactly registry");
   if (flags["restore-only"] === "registry" && manifest.selection !== "registry" &&
@@ -640,6 +641,8 @@ async function validateManifest(
     catch (error) { throw new Error(`${stream}: ${(error as Error).message}`, { cause: error }); }
   }
   if (manifest.selection === "full" && flags["restore-only"] !== "registry") {
+    const revoked = manifest.authority && JSON.stringify(manifest.authority) !== JSON.stringify(currentAuthority) ? await revocationsSince(root, manifest.space, manifest.authority, currentAuthority) : undefined;
+    if (revoked !== undefined) return revoked;
     if (!manifest.authority || JSON.stringify(manifest.authority) !== JSON.stringify(currentAuthority)) {
       // Name the LIKELIEST drift instead of leaving a bare hash mismatch. The commitment covers the
       // operator JWT, the system account and the data account; when the DATA account still matches,
@@ -1138,7 +1141,7 @@ export async function prepareRestore(root: string, flags: RestoreFlags, validate
       throw localDiagnostic(new CommandFailure("refused", "SCHEMA_INVALID", `${error.message}; nothing was restored`, { target: { root, directory: artifactPath, file: error.file, fault: error.fault }, remedy: `this copy cannot be restored as it is: check it with ${verify}, or restore another copy of the same artifact; the preserved cut is unchanged` }));
     }
     staged = artifact;
-    await validateManifest(artifact.manifest, flags, journal, currentAuthority);
+    await validateManifest(artifact.manifest, flags, journal, currentAuthority, root);
     const checkpoints = readStagedCheckpoints(artifact);
     // The partial selection is a property of the artifact, not only of the flag: a registry-only
     // artifact restored without --restore-only registry must still create omitted infrastructure.
@@ -1153,7 +1156,9 @@ export async function prepareRestore(root: string, flags: RestoreFlags, validate
     const authorityBeforeMutation = await authorityFingerprint(root, journal.space, journal.mode);
     if (JSON.stringify(authorityBeforeMutation) !== JSON.stringify(currentAuthority))
       throw new Error("current trust state changed during restore validation");
-    await validateManifest(artifact.manifest, flags, journal, authorityBeforeMutation);
+    const revocations = await validateManifest(artifact.manifest, flags, journal, authorityBeforeMutation, root);
+    // On stderr when no progress sink is given, so a plain `up --restore` names the acceptance too.
+    if (revocations !== undefined) (progress ?? ((line: string) => console.error(line)))(`restoring a backup taken before ${revocations} later revocation(s) of this space's account; its trust chain is otherwise unchanged`);
     // The restored broker binds this address after commit intent, so another listener there would
     // leave the attempt degraded. It is refused here, before anything moves, as backup create does.
     await assertEndpointUnreachable(effectiveServer).catch((error: Error) => {

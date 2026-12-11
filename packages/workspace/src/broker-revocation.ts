@@ -30,6 +30,7 @@ import {
   observeAccountLivenessWithCreds, pushAccountClaim, standaloneConnectOpts, type SecretStore, type SpaceAuth,
 } from "@cotal-ai/core";
 import { assertSingleSpaceBroker, authDir, getSpaceAuth, replaceSpaceAccountAuth, spaceSegment, stackJournalPath } from "./auth-paths.js";
+import { recordSupersededAccount } from "./account-history.js";
 import { noteAnswered, writeAppliedClaim } from "./claims-applied.js";
 import { readLocalRecordSource } from "./local-record-source.js";
 import { decodeLocalJson } from "./protected-records.js";
@@ -406,7 +407,11 @@ export async function revokeUserKeysAtBroker(t: BrokerRevocationTarget, keys: re
     const prune = Object.entries(revoked).filter(([key]) => spent.has(key)).map(([key, at]) => ({ key, at }));
     const jwt = await addAccountRevocations(current.operator.seed, current.account.jwt, keys.filter((k) => !spent.has(k.key)), prune);
     const next: SpaceAuth = { ...current, account: { ...current.account, jwt } };
-    if (onDisk(t)) await replaceSpaceAccountAuth(t.store, { space: t.space, account: next.account });
+    if (onDisk(t)) {
+      // Under the claim lock taken above, before the account write, as every revocation writer records.
+      recordSupersededAccount((t.store.identity as { root: string }).root, current, next);
+      await replaceSpaceAccountAuth(t.store, { space: t.space, account: next.account });
+    }
     else if (t.auth) t.auth.account.jwt = jwt;
     if (prune.length > 0) t.log(`broker-revocation: ${prune.length} spent entr${prune.length === 1 ? "y" : "ies"} pruned from ${t.space}'s account claim`);
     if (pending) t.log(`broker-revocation: the broker restarted since an unanswered publication (server ${pending.serverId} -> ${serverId}); publishing the newest saved claim`);
