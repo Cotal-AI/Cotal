@@ -91,7 +91,8 @@ export class ScopedPtyRuntime extends LegacyPtyRuntime {
     if (!kept) return this.custody.reap(reference);
     const evidence = await reapSeat(this.root, reference.id, { pinnedRecord: kept.record });
     if (evidence.outcome === "reaped") this.held.delete(reference.id);
-    return evidence.outcome === "absent" ? { outcome: "absent" } : { outcome: "reaped", detail: evidence.detail };
+    // A cleared failed-launch marker proves no process gone: no seat record was ever written.
+    return evidence.outcome === "reaped" ? { outcome: "reaped", detail: evidence.detail } : { outcome: "absent" };
   }
 
   /**

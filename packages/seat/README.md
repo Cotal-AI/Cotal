@@ -156,8 +156,11 @@ A seat scope is never stopped by its name, because a name does not bind one occu
 When a launch fails after its scope may exist, the launcher kills its own `systemd-run` helper and
 waits for the scope it proved it created to unload by itself. Any other unit under that name, or one
 still loaded, is left running, and the launch's error names the scope and says why it was left. The
-launch also writes the seat's record marked `launchFailed`, naming the scope and no process, so a
-drain lists it and a reap removes it once that occurrence is gone; adoption refuses it. A
+launch also leaves a failed-launch marker, `failed-launch.json` beside the seat's record path,
+naming the scope and no process. It is only ever created, never written over a record, because a
+custodian may still publish its real record after the launcher gave up, and a real record always
+takes precedence. A drain lists the marker, and a reap clears it once that occurrence is gone,
+reporting a stale marker cleared rather than a seat ended; adoption refuses it. A
 reap that finds the seat's processes gone but a unit still loaded under its scope name leaves that
 unit running, keeps the record and refuses, naming the scope.
 

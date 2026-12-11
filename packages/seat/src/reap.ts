@@ -1,7 +1,7 @@
-import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmdirSync, rmSync } from "node:fs";
 import { dirname } from "node:path";
 import { discardSeatArtifacts } from "./artifacts.js";
-import { bootToken, exitPath, isSeatId, processStartToken, processStatFields, readRecord, recordPath, type SeatRecord } from "./record.js";
+import { bootToken, exitPath, failedLaunchPath, isSeatId, processStartToken, processStatFields, readFailedLaunch, readRecord, recordPath, type FailedLaunchMarker, type SeatRecord } from "./record.js";
 import { RUN_MARKER_FLAG } from "./launcher.js";
 import { unsupportedTransport, type SeatExit } from "./protocol.js";
 import { loadedInvocation, scopeLoaded, seatScopeName } from "./scope.js";
@@ -12,6 +12,9 @@ import { loadedInvocation, scopeLoaded, seatScopeName } from "./scope.js";
  *  identity, or recorded on an earlier boot, each of which is proof the recorded one exited). */
 export type SeatReapEvidence =
   | { outcome: "absent" }
+  /** No custody record existed, only a failed launch's marker, and its scope occurrence is gone, so the
+   *  marker was removed. It proves nothing about any process: no seat record was ever written. */
+  | { outcome: "marker-cleared"; detail: string }
   | { outcome: "reaped"; custodian: "signalled" | "gone"; child: "signalled" | "gone"; group: number; exit?: SeatExit; detail: string };
 
 /** How the child ended, as its custodian recorded it; why a record that exists cannot be read; or
@@ -180,13 +183,13 @@ export async function reapSeat(root: string, id: string, opts: { graceMs?: numbe
       if (opts.pinnedRecord && opts.pinnedRecord.id === id) {
         rec = opts.pinnedRecord;
       } else {
-        return { outcome: "absent" };
+        const marker = readFailedLaunch(failedLaunchPath(root, id), id);
+        return marker ? clearFailedLaunch(root, id, marker) : { outcome: "absent" };
       }
     } else {
       throw new Error(`seat ${id} record at ${path} is unreadable: ${(e as Error).message}`);
     }
   }
-  if (rec.launchFailed) return reapFailedLaunch(id, rec, path);
   const boot = bootToken();
   const unproved = unprovedIdentity(id, rec, boot);
   if (unproved !== undefined) throw new Error(unproved);
@@ -308,6 +311,14 @@ export async function drainSeats(root: string, opts: { drain?: boolean; graceMs?
   const boot = bootToken();
   const out: SeatInventoryEntry[] = [];
   for (const id of ids) {
+    // A real record always decides; a failed-launch marker is listed only for a seat id with none.
+    if (!existsSync(recordPath(root, id))) {
+      const entry = failedLaunchEntry(root, id);
+      if (entry) {
+        out.push(entry.state === "childless" && opts.drain ? await drainFailedLaunch(root, id) : entry);
+        continue;
+      }
+    }
     let rec: SeatRecord;
     try {
       rec = readRecord(recordPath(root, id));
@@ -316,21 +327,7 @@ export async function drainSeats(root: string, opts: { drain?: boolean; graceMs?
       continue;
     }
     const seen = { id, name: rec.name, custodianPid: rec.custodianPid, childPid: rec.childPid };
-    if (rec.launchFailed && !opts.drain) {
-      // A gone scope leaves a record a drain removes safely, as a childless one; a loaded or unreadable
-      // one is refused, so a drain run over this inventory never treats it as settled.
-      let kept: string | undefined;
-      try {
-        kept = failedLaunchState(id, rec);
-      } catch (e) {
-        kept = `seat ${id} launch failed; whether its scope ${rec.scope} is still loaded could not be read: ${(e as Error).message}`;
-      }
-      out.push(kept === undefined
-        ? { ...seen, state: "childless", detail: `seat ${id} launch failed; its scope ${rec.scope} is gone, so a drain removes the record` }
-        : { ...seen, state: "refused", detail: kept });
-      continue;
-    }
-    const unproved = rec.launchFailed ? undefined : unprovedIdentity(id, rec, boot);
+    const unproved = unprovedIdentity(id, rec, boot);
     if (unproved !== undefined) {
       out.push({ ...seen, state: "refused", detail: unproved });
       continue;
@@ -360,26 +357,64 @@ export async function drainSeats(root: string, opts: { drain?: boolean; graceMs?
 }
 
 /**
- * The record of a launch that failed while its scope may have existed names no process, so nothing is
- * signalled. It is removed once the occurrence it recorded is gone: no unit loaded under the name, or
- * a unit with another invocation than the one the launch proved it created. Otherwise the reap
- * refuses, names the scope and keeps the record; nothing is ever stopped.
+ * Why a failed launch's marker must stay, or undefined once the occurrence it names is gone: no unit
+ * loaded under the name, or a unit with another invocation than the one the launch proved it created.
+ * A marker names no process, so nothing is signalled for it and nothing is ever stopped.
  */
-function failedLaunchState(id: string, rec: SeatRecord): string | undefined {
-  const scope = rec.scope!;
-  if (scope !== seatScopeName(id)) return `seat ${id} launch failed, and its record names unit ${scope}, not its own scope ${seatScopeName(id)}; it was left as it is`;
+function failedLaunchState(id: string, marker: FailedLaunchMarker): string | undefined {
+  const scope = marker.scope;
+  if (scope !== seatScopeName(id)) return `seat ${id} launch failed, and its marker names unit ${scope}, not its own scope ${seatScopeName(id)}; it was left as it is`;
   const loaded = loadedInvocation(scope);
   if (loaded === undefined) return undefined;
-  const ours = rec.launchFailed!.invocation;
-  if (ours !== undefined && loaded !== "" && loaded !== ours) return undefined;
-  return `seat ${id} launch failed, and a unit is still loaded under its scope name ${scope}${ours === undefined ? ", which this record cannot tell from a later occurrence" : ""}; it was left running and the record kept`;
+  if (marker.invocation !== undefined && loaded !== "" && loaded !== marker.invocation) return undefined;
+  return `seat ${id} launch failed, and a unit is still loaded under its scope name ${scope}${marker.invocation === undefined ? ", which its marker cannot tell from a later occurrence" : ""}; it was left running and the failed-launch marker kept`;
 }
 
-function reapFailedLaunch(id: string, rec: SeatRecord, path: string): SeatReapEvidence {
-  const kept = failedLaunchState(id, rec);
+/** Clears a stale marker. Removes only the marker file, and the seat directory only once it is empty,
+ *  so a custody record a late custodian wrote is never touched. */
+function clearFailedLaunch(root: string, id: string, marker: FailedLaunchMarker): SeatReapEvidence {
+  const kept = failedLaunchState(id, marker);
   if (kept !== undefined) throw new Error(kept);
-  rmSync(dirname(path), { recursive: true, force: true });
-  return { outcome: "reaped", custodian: "gone", child: "gone", group: 0, detail: `seat ${id} launch failed; its scope ${rec.scope} is gone and its record was removed` };
+  const path = failedLaunchPath(root, id);
+  rmSync(path, { force: true });
+  try {
+    rmdirSync(dirname(path));
+  } catch {
+    /* not empty: a record or a file of the custodian's arrived; it is a seat's to account for */
+  }
+  return { outcome: "marker-cleared", detail: `seat ${id}: stale failed-launch marker cleared; its scope ${marker.scope} is no longer loaded under that occurrence, and no seat record was ever written` };
+}
+
+/** A drain clears a stale marker through the same reap, so it rechecks the scope at action time. The
+ *  entry says a marker was cleared, never that a seat was drained. */
+async function drainFailedLaunch(root: string, id: string): Promise<SeatInventoryEntry> {
+  try {
+    const evidence = await reapSeat(root, id);
+    return evidence.outcome === "marker-cleared"
+      ? { id, state: "drained", detail: evidence.detail }
+      : { id, state: "refused", detail: "a seat record appeared beside the failed-launch marker; it is read on the next pass" };
+  } catch (e) {
+    return { id, state: "refused", detail: (e as Error).message };
+  }
+}
+
+function failedLaunchEntry(root: string, id: string): SeatInventoryEntry | undefined {
+  let marker: FailedLaunchMarker | undefined;
+  try {
+    marker = readFailedLaunch(failedLaunchPath(root, id), id);
+  } catch (e) {
+    return { id, state: "refused", detail: (e as Error).message };
+  }
+  if (!marker) return undefined;
+  let kept: string | undefined;
+  try {
+    kept = failedLaunchState(id, marker);
+  } catch (e) {
+    kept = `seat ${id} launch failed; whether its scope ${marker.scope} is still loaded could not be read: ${(e as Error).message}`;
+  }
+  return kept === undefined
+    ? { id, state: "childless", detail: `seat ${id} launch failed; its scope ${marker.scope} is gone, so a drain clears the stale failed-launch marker` }
+    : { id, state: "refused", detail: kept };
 }
 
 /**
