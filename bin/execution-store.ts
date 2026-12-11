@@ -106,6 +106,7 @@ export function retainExecutionGeneration(installedRoot: string, verifiedSource:
 export function describeExecutionGeneration(installedRoot: string, generation: RetainedExecutionGeneration): ExecutionDescriptor {
   return { v: 1, binding: executionBinding(installedRoot), generation: {
     id: generation.id, version: generation.version, inventorySha256: generation.inventorySha256,
+    platform: process.platform, arch: process.arch, abi: process.versions.modules,
   } };
 }
 
