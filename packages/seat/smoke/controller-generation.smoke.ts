@@ -271,7 +271,7 @@ async function assignmentAndFences(): Promise<void> {
 
   const { wire: v1 } = await dial(rec.socket);
   const v1Reply = await v1.call("hello", { token: rec.token });
-  check("A17 a v1 hello after a claim is refused as superseded", refused(v1Reply), v1Reply);
+  check("A17 a v1 hello after a claim is refused as a protocol 1 hello on an assigned seat", v1Reply?.ok === false && /refuses a protocol 1 hello/.test(String(v1Reply.error)), v1Reply);
   check("A17 the v1 socket is closed", await until(() => v1.closed, 1_500));
 
   const released = await holder.call("release", { gen: 1 });
