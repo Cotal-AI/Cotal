@@ -25,12 +25,9 @@
  * pass. There is deliberately NO force flag and no path that discards gate state — a recovery path
  * whose failure mode is killing a live manager does not get an override.
  */
-import {
-  endpointRegistrationBarrier,
-  loadEndpointRepairCursor, saveEndpointRepairCursor, deleteEndpointRepairCursor, repairCursorMatches,
-} from "./endpoint-serve-kv.js";
-import { epgateKey, parseEndpointGate, type EndpointGateRow, type EndpointRepairCursor } from "./lifecycle-state.js";
-import { brokerRevocationPlan, completeFrozenRegistrationFromSpec, evictSupersededKeys, keyedCursorOfOp, KEYED_CURSOR_WITHOUT_STEP, withVerifiedKeys, type EpServeLedgerRow, type RecoveredLegacyKey } from "./endpoint-service.js";
+import { endpointRegistrationBarrier } from "./endpoint-serve-kv.js";
+import { epgateKey, parseEndpointGate, type EndpointGateRow } from "./lifecycle-state.js";
+import { brokerRevocationPlan, completeFrozenRegistrationFromSpec, evictSupersededKeys, KEYED_CURSOR_WITHOUT_STEP, openRepairRecord, type EpServeLedgerRow, type RecoveredLegacyKey } from "./endpoint-service.js";
 import { EVICT_PRINCIPALS_MAX } from "./evict.js";
 import type { KV } from "@nats-io/kv";
 
@@ -97,13 +94,13 @@ export interface GateReconcileReport {
   evicted: string[];
   /** Distinct holders this freeze must verify-evict (sorted). */
   holders: string[];
-  /** Durable verified set at the start of this attempt (skipped). */
+  /** Holders skipped because an earlier attempt verified them: always empty, every attempt verifies every holder (SPEC 13.1). */
   holdersVerifiedBeforeAttempt: string[];
   /** Holders verify-evicted during this attempt. */
   holdersVerifiedThisAttempt: string[];
   /** Holders still required after this attempt (empty on success). */
   holdersRemaining: string[];
-  /** Cleanup is best-effort after reopen. A retained cursor cannot match a later gate revision. */
+  /** Cleanup is best-effort after reopen. A retained record authorizes no skip. */
   repairCursorCleanup: "deleted" | "retained";
   reopenedAtGeneration: number;
 }
@@ -111,81 +108,87 @@ export interface GateReconcileReport {
 /** How many family ledger rows one repair revokes at a time. */
 export const REVOKE_CONCURRENCY = 16;
 
-/** The repair cursor for this exact binding: the stored one when its whole binding (key set included) still
- *  matches, else a fresh empty one saved over it. */
-async function openRepairCursor(
-  kv: KV, endpoint: string, instanceId: string,
-  bound: { opId: string; freezeToken: number; holders: string[] },
-  userKeys: string[] | undefined, recoveredCredentialId: string | undefined, log: (line: string) => void,
-): Promise<{ cursor: EndpointRepairCursor; cursorRevision: number | null }> {
-  const { opId, freezeToken, holders } = bound;
-  const stored = await loadEndpointRepairCursor(kv, endpoint, instanceId);
-  if (userKeys === undefined && stored && keyedCursorOfOp(stored.cursor, bound)) throw brokerRefused(new Error(KEYED_CURSOR_WITHOUT_STEP));
-  if (stored && repairCursorMatches(stored.cursor, { ...bound, ...(userKeys ? { userKeys } : {}) })) {
-    log(`repair cursor: resume op=${opId} freezeToken=${freezeToken} verified=${stored.cursor.verified.length}/${holders.length}`);
-    return { cursor: stored.cursor, cursorRevision: stored.revision };
-  }
-  const cursor: EndpointRepairCursor = {
-    v: 1, opId, freezeToken, holders, verified: [],
-    ...(userKeys ? { userKeys, revokedKeys: [], verifiedKeys: [] } : {}),
-    ...(recoveredCredentialId ? { recoveredCredentialId } : {}),
-  };
-  const cursorRevision = await saveEndpointRepairCursor(kv, endpoint, instanceId, cursor, stored ? stored.revision : null);
-  log(`repair cursor: restart op=${opId} freezeToken=${freezeToken} holders=${holders.length} (prior cursor discarded)`);
-  return { cursor, cursorRevision };
-}
-
-/** The repair's keyed verify-evict: sweeps of at most EVICT_PRINCIPALS_MAX KEYS, recorded per key; a holder is
- *  done once all of its keys are, and a holder with no superseded key (the freeze-holder that staged none) has
- *  nothing to evict. Refuses `eviction-unverified` with the durable count. */
-async function evictKeyed(
-  plan: BrokerPlan, revokedKeys: string[], boundHolders: string[], cursor: EndpointRepairCursor, cursorRevision: number | null,
-  evictHolders: (holderPrincipals: readonly string[], userKeys?: readonly string[]) => Promise<boolean[]>,
-  save: (cursor: EndpointRepairCursor, revision: number | null) => Promise<number>,
-): Promise<{ cursor: EndpointRepairCursor; cursorRevision: number | null }> {
-  try {
-    await evictSupersededKeys(revokedKeys, plan.holderOf, new Set(cursor.verifiedKeys ?? []), evictHolders, async (keys) => {
-      cursor = withVerifiedKeys(cursor, keys, plan.holderOf);
-      cursorRevision = await save(cursor, cursorRevision);
-    });
-  } catch (e) {
-    throw new GateReconcileRefused("eviction-unverified", `eviction of the superseded keys was NOT verified gone — the gate stays frozen (fail-closed, SPEC 13.1). Durable progress: ${(cursor.verifiedKeys ?? []).length} of ${revokedKeys.length} key(s) verified. Cause: ${(e as Error)?.message ?? String(e)}`);
-  }
-  const keyless = boundHolders.filter((h) => !revokedKeys.some((k) => plan.holderOf.get(k) === h));
-  if (keyless.some((h) => !cursor.verified.includes(h))) {
-    cursor = { ...cursor, verified: [...new Set([...cursor.verified, ...keyless])].sort() };
-    cursorRevision = await save(cursor, cursorRevision);
-  }
-  return { cursor, cursorRevision };
-}
-
 type BrokerPlan = Awaited<ReturnType<typeof brokerRevocationPlan>>;
 
 const brokerRefused = (e: unknown) => new GateReconcileRefused("broker-revocation-refused", `the superseded family could not be revoked at the broker — the gate stays frozen (fail-closed, SPEC 13.1): ${(e as Error)?.message ?? String(e)}`);
 
-/** The repair's broker step, before any eviction, for the whole key set on every attempt: a cursor cannot prove
- *  that the broker serving now applied an earlier attempt's publication, so only the step's own answer counts.
- *  Re-publishing a claim that already carries every key is idempotent. The cursor then records every key. */
+/** The repair's broker step, before any eviction, for the whole key set on every attempt: only the step's
+ *  own answer proves the broker serving now applied it. Re-publishing a claim that already carries every
+ *  key is idempotent. */
 async function applyBrokerStep(
   plan: BrokerPlan,
   revokeAtBroker: (keys: readonly { key: string; at: number; raise?: true }[]) => Promise<void>,
-  cursor: EndpointRepairCursor,
-  cursorRevision: number | null,
-  save: (cursor: EndpointRepairCursor, revision: number | null) => Promise<number>,
   log: (line: string) => void,
   recordRecoveredKey?: (credentialId: string, credentialKey: string, iat: number) => Promise<void>,
-): Promise<{ cursor: EndpointRepairCursor; cursorRevision: number | null }> {
+): Promise<void> {
   if (plan.keys.length > 0) {
     try { await revokeAtBroker(plan.keys); } catch (e) { throw brokerRefused(e); }
   }
   // The broker confirmed the recovered pre-upgrade key revoked: record it on its row (SPEC 13.1).
   if (plan.recovered) await recordRecoveredKey?.(plan.recovered.credentialId, plan.recovered.key, plan.recovered.iat);
-  if ((cursor.revokedKeys ?? []).length !== (cursor.userKeys ?? []).length) {
-    cursor = { ...cursor, revokedKeys: [...cursor.userKeys!] };
-    cursorRevision = await save(cursor, cursorRevision);
-  }
   log(`  revoked at the broker: ${plan.keys.length} key(s), confirmed by the broker serving now`);
-  return { cursor, cursorRevision };
+}
+
+/** The repair's verified eviction of the whole family in this attempt: by key with the broker step, else
+ *  by holder in bounded sweeps. Any unverified holder or key refuses `eviction-unverified`, leaving the gate
+ *  frozen. Returns the holders this attempt verified, and those still required (empty on return). */
+async function evictRepairFamily(a: {
+  plan: BrokerPlan | undefined;
+  userKeys: string[] | undefined;
+  boundHolders: string[];
+  key: string;
+  evictHolders: (holderPrincipals: readonly string[], userKeys?: readonly string[]) => Promise<boolean[]>;
+  onProgress?: (progress: { step: "revoked" | "verified"; done: number; total: number }) => void;
+  log: (line: string) => void;
+}): Promise<{ evicted: string[]; holdersRemaining: string[] }> {
+  const { plan, userKeys, boundHolders, key, log } = a;
+  const opts = { evictHolders: a.evictHolders, onProgress: a.onProgress };
+  const evicted: string[] = [];
+  if (plan && userKeys) {
+    try {
+      await evictSupersededKeys(userKeys, plan.holderOf, opts.evictHolders, (done, total) => {
+        log(`  verified gone: ${done}/${total} key(s)`);
+        opts.onProgress?.({ step: "verified", done, total });
+      });
+    } catch (e) {
+      throw new GateReconcileRefused("eviction-unverified", `eviction of the superseded keys was NOT verified gone — the gate stays frozen (fail-closed, SPEC 13.1). Cause: ${(e as Error)?.message ?? String(e)}`);
+    }
+    evicted.push(...boundHolders);
+  }
+  // With the broker step eviction is keyed (above); without it, by holder in bounded sweeps.
+  const pendingHolders = plan ? [] : boundHolders;
+  for (let i = 0; i < pendingHolders.length; i += EVICT_PRINCIPALS_MAX) {
+    const sweep = pendingHolders.slice(i, i + EVICT_PRINCIPALS_MAX);
+    let verified: boolean[];
+    try {
+      verified = await opts.evictHolders(sweep);
+      if (verified.length !== sweep.length)
+        throw new Error(`the evictor answered ${verified.length} verdict(s) for ${sweep.length} holder(s)`);
+    } catch (e) {
+      throw new GateReconcileRefused(
+        "eviction-unverified",
+        `eviction verification for ${sweep.length} holder(s) was interrupted — the gate stays frozen (fail-closed, SPEC 13.1). This attempt verified ${evicted.length} of ${boundHolders.length}. Cause: ${(e as Error)?.message ?? String(e)}`,
+      );
+    }
+    const evictedNow = sweep.filter((_, j) => verified[j] === true);
+    evicted.push(...evictedNow);
+    log(`  verified evicted: ${evicted.length}/${boundHolders.length}`);
+    if (evictedNow.length === sweep.length) opts.onProgress?.({ step: "verified", done: evicted.length, total: boundHolders.length });
+    const unverified = sweep.filter((_, j) => verified[j] !== true);
+    if (unverified.length > 0)
+      throw new GateReconcileRefused(
+        "eviction-unverified",
+        `eviction of ${unverified.map((h) => `"${h}"`).join(", ")} was NOT verified gone — the gate stays frozen (fail-closed, SPEC 13.1). Nothing was reopened; the revocations above are deny-new and safe to leave. This attempt verified ${evicted.length} of ${boundHolders.length}.`,
+      );
+  }
+  const verifiedNow = new Set(evicted);
+  const holdersRemaining = boundHolders.filter((h) => !verifiedNow.has(h));
+  if (holdersRemaining.length !== 0)
+    throw new GateReconcileRefused(
+      "eviction-unverified",
+      `repair of ${key} still has ${holdersRemaining.length} unverified holder(s) — the gate stays frozen.`,
+    );
+  return { evicted, holdersRemaining };
 }
 
 /**
@@ -216,6 +219,8 @@ export async function reconcileEndpointGate(opts: {
   /** A pre-upgrade row's key, from evidence bound to that row; used only with {@link revokeAtBroker}. */
   recoverLegacyKey?: (row: EpServeLedgerRow) => Promise<RecoveredLegacyKey | undefined> | RecoveredLegacyKey | undefined;
   log: (line: string) => void;
+  /** Report each verified eviction sweep of the repair, and each settled revocation batch. Observation only. */
+  onProgress?: (progress: { step: "revoked" | "verified"; done: number; total: number }) => void;
   /** Records store: same-op Phase-3 completion reads the spec key. Required so a missing store cannot silently abort-reopen a committed write. */
   recordsKv: KV;
 }): Promise<GateReconcileReport> {
@@ -300,6 +305,7 @@ export async function reconcileEndpointGate(opts: {
         log(`  revoked ${r.credentialId} (${r.holderPrincipal})`);
       } else log(`  ${r.state}: ${r.credentialId} (${r.holderPrincipal})`);
     }
+    opts.onProgress?.({ step: "revoked", done: i + batch.length, total: rows.length });
   }
 
   // The keys the broker must refuse, as a registration barrier plans them (SPEC 13.1).
@@ -309,61 +315,24 @@ export async function reconcileEndpointGate(opts: {
   // Evict every distinct family holder, and the freeze-holder itself even when it staged no rows —
   // the probe proved it gone, and the barrier's verify is what makes that durable rather than a
   // snapshot. An unverified eviction aborts and LEAVES THE GATE FROZEN (unchanged §13.1 posture).
+  // Every attempt verifies every holder: the repair record binds the op and keeps the keyed-step
+  // requirement, and no earlier attempt's verification is ever reused (SPEC 13.1).
   const holders = [...new Set([row.principal, ...rows.map((r) => r.holderPrincipal)])];
   const boundHolders = [...holders].sort();
-  let { cursor, cursorRevision } = await openRepairCursor(kv, endpoint, instanceId, { opId, freezeToken, holders: boundHolders }, userKeys, plan?.recoveredCredentialId, log);
-  const save = (c: EndpointRepairCursor, rev: number | null) => saveEndpointRepairCursor(kv, endpoint, instanceId, c, rev);
-  if (plan && opts.revokeAtBroker) ({ cursor, cursorRevision } = await applyBrokerStep(plan, opts.revokeAtBroker, cursor, cursorRevision, save, log, barrier.recordRecoveredKey));
-  const revokedKeys = plan ? cursor.userKeys! : undefined;
-  const skipped = new Set(cursor.verified);
-  const holdersVerifiedBeforeAttempt = [...cursor.verified];
-  for (const h of boundHolders) if (skipped.has(h)) log(`  already verified (durable): ${h}`);
-  // Every holder still required is verify-evicted in bounded sets: one shared scan → KICK → verify
-  // sweep per EVICT_PRINCIPALS_MAX holders instead of one per holder. Each sweep's verified holders
-  // are recorded in one CAS-pinned cursor write before the next sweep starts, so a partial answer or
-  // a refused later sweep still leaves durable progress, and any unverified holder keeps the gate
-  // frozen.
-  // With the broker step eviction is keyed (below); without it, by holder (the loop after it).
-  const pendingHolders = plan ? [] : boundHolders.filter((h) => !skipped.has(h));
-  const evicted: string[] = [];
-  if (plan && revokedKeys) {
-    const before = new Set(cursor.verified);
-    ({ cursor, cursorRevision } = await evictKeyed(plan, revokedKeys, boundHolders, cursor, cursorRevision, opts.evictHolders, save));
-    for (const h of cursor.verified) if (!before.has(h)) { evicted.push(h); log(`  verified evicted: ${h} (${cursor.verified.length}/${boundHolders.length})`); }
+  let recordRevision: number;
+  try {
+    ({ revision: recordRevision } = await openRepairRecord(barrier.progress!, {
+      opId, freezeToken, holders: boundHolders,
+      ...(userKeys ? { userKeys } : {}),
+      ...(plan?.recoveredCredentialId ? { recoveredCredentialId: plan.recoveredCredentialId } : {}),
+    }));
+  } catch (e) {
+    if ((e as Error)?.message === KEYED_CURSOR_WITHOUT_STEP) throw brokerRefused(e);
+    throw e;
   }
-  for (let i = 0; i < pendingHolders.length; i += EVICT_PRINCIPALS_MAX) {
-    const sweep = pendingHolders.slice(i, i + EVICT_PRINCIPALS_MAX);
-    let verified: boolean[];
-    try {
-      verified = await opts.evictHolders(sweep);
-      if (verified.length !== sweep.length)
-        throw new Error(`the evictor answered ${verified.length} verdict(s) for ${sweep.length} holder(s)`);
-    } catch (e) {
-      throw new GateReconcileRefused(
-        "eviction-unverified",
-        `eviction verification for ${sweep.length} holder(s) was interrupted — the gate stays frozen (fail-closed, SPEC 13.1). Durable progress: ${cursor.verified.length} completed, ${boundHolders.length - cursor.verified.length} remaining. Cause: ${(e as Error)?.message ?? String(e)}`,
-      );
-    }
-    const evictedNow = sweep.filter((_, j) => verified[j] === true);
-    if (evictedNow.length > 0) {
-      evicted.push(...evictedNow);
-      cursor = { ...cursor, verified: [...new Set([...cursor.verified, ...evictedNow])].sort() };
-      cursorRevision = await saveEndpointRepairCursor(kv, endpoint, instanceId, cursor, cursorRevision);
-      for (const h of evictedNow) log(`  verified evicted: ${h} (${cursor.verified.length}/${boundHolders.length})`);
-    }
-    const unverified = sweep.filter((_, j) => verified[j] !== true);
-    if (unverified.length > 0)
-      throw new GateReconcileRefused(
-        "eviction-unverified",
-        `eviction of ${unverified.map((h) => `"${h}"`).join(", ")} was NOT verified gone — the gate stays frozen (fail-closed, SPEC 13.1). Nothing was reopened; the revocations above are deny-new and safe to leave. Durable progress: ${cursor.verified.length} completed, ${boundHolders.length - cursor.verified.length} remaining.`,
-      );
-  }
-  const holdersRemaining = boundHolders.filter((h) => !cursor.verified.includes(h));
-  if (holdersRemaining.length !== 0)
-    throw new GateReconcileRefused(
-      "eviction-unverified",
-      `repair of ${key} still has ${holdersRemaining.length} unverified holder(s) — the gate stays frozen.`,
-    );
+  log(`repair record: op=${opId} freezeToken=${freezeToken} holders=${boundHolders.length}${userKeys ? ` keys=${userKeys.length}` : ""}; every holder is verified in this attempt`);
+  if (plan && opts.revokeAtBroker) await applyBrokerStep(plan, opts.revokeAtBroker, log, barrier.recordRecoveredKey);
+  const { evicted, holdersRemaining } = await evictRepairFamily({ plan, userKeys, boundHolders, key, evictHolders: opts.evictHolders, onProgress: opts.onProgress, log });
 
   // ---- 4. Token-pinned reopen. If the dead op's spec write committed, finish THAT op
   // (promote + reopen at the committed registrationRevision, advancing processEpoch for a
@@ -399,19 +368,18 @@ export async function reconcileEndpointGate(opts: {
   }
 
   // The gate is already open, so cleanup cannot be a correctness precondition. Delete with the
-  // cursor's own revision; if it fails, retain the row and rely on its exact freeze-token binding.
-  // A later freeze necessarily has a different gate revision and overwrites it with empty progress
-  // before any holder can be skipped.
+  // record's own revision; if it fails, retain the row: it authorizes no skip, and a later freeze has
+  // a different freeze token, so its attempt writes its own record over it.
   let repairCursorCleanup: "deleted" | "retained" = "deleted";
   try {
-    await deleteEndpointRepairCursor(kv, endpoint, instanceId, cursorRevision!);
-    log(`repair cursor: deleted after reopen`);
+    await barrier.progress!.clear(recordRevision);
+    log(`repair record: deleted after reopen`);
   } catch (e) {
     repairCursorCleanup = "retained";
-    log(`repair cursor: cleanup retained a safely freeze-bound cursor: ${(e as Error)?.message ?? String(e)}`);
+    log(`repair record: cleanup retained a freeze-bound record that authorizes nothing: ${(e as Error)?.message ?? String(e)}`);
   }
 
-  log(`✓ gate ${key} reopened at generation=${reopenedAtGeneration}, processEpoch=${processEpochAfter}, registrationRevision=${registrationRevisionAfter}; family revoked this attempt (${revoked.length}), verify-evicted this attempt (${evicted.length}), durable verified ${cursor.verified.length}/${boundHolders.length}, cursor cleanup ${repairCursorCleanup}`);
+  log(`✓ gate ${key} reopened at generation=${reopenedAtGeneration}, processEpoch=${processEpochAfter}, registrationRevision=${registrationRevisionAfter}; family revoked this attempt (${revoked.length}), verify-evicted this attempt (${evicted.length}), verified this attempt ${evicted.length}/${boundHolders.length}, record cleanup ${repairCursorCleanup}`);
   return {
     endpoint, instanceId, holderPrincipal: row.principal, opId, freezeToken,
     before: {
@@ -424,7 +392,7 @@ export async function reconcileEndpointGate(opts: {
     },
     liveness, familyRows: rows.length, revoked, evicted,
     holders: boundHolders,
-    holdersVerifiedBeforeAttempt,
+    holdersVerifiedBeforeAttempt: [],
     holdersVerifiedThisAttempt: evicted,
     holdersRemaining,
     repairCursorCleanup,

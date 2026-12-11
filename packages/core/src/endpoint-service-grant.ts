@@ -17,7 +17,7 @@ import { createPublicKey, verify as verifySignature } from "node:crypto";
 import { canonicalJson, contractDigest } from "./canonical.js";
 import { isCanonicalEd25519PublicCoordinate, type ServiceAuthorityInfo, type ServiceIssuerKey, type ServiceRegistration, type ServiceRegistrationWitness } from "./remote-service-authority.js";
 import type { EVICT_PRINCIPALS_MAX } from "./evict.js"; // type-only: only a {@link} names it, so no runtime edge into the cycle
-import type { EndpointRepairCursor, GateStateOp } from "./lifecycle-state.js";
+import type { EndpointRepairRecord, GateStateOp, StoredEndpointRepairRecord } from "./lifecycle-state.js";
 import type { ServiceEndpointCredential } from "./auth-provider.js";
 import { type ServiceSpec, parseServiceSpec, type ServiceNameAuthority, assertServiceNameAuthority } from "./endpoint-service-spec.js";
 
@@ -725,6 +725,9 @@ export interface EpIssuanceBarrier {
   /** Report retained rows already revoked and each fully settled successful revocation batch.
    *  This observation does not replace durable rows or verified-holder progress. */
   onRevocationProgress?: (progress: { revoked: number; total: number }) => void;
+  /** Report each verified eviction sweep: how many holders (or, with the broker step, keys) this attempt
+   *  has verified gone so far, of how many. Observation only; it authorizes nothing. */
+  onEvictionProgress?: (progress: { verified: number; total: number; unit: "holders" | "keys" }) => void;
   /** VERIFIED cluster-wide eviction of revoked holder principals (§13.1): enforce the revocation
    *  on every server, evict the principals' live connections, and RE-SCAN — answering, per holder
    *  in input order, `true` only when that principal is verified GONE. FAIL-CLOSED: a `false` (or a
@@ -753,11 +756,12 @@ export interface EpIssuanceBarrier {
    *  stale reopen loses and never clobbers the newer gate). Advances the currency the barrier
    *  changed, so a superseded mint's rebuilt CAS still loses. */
   reopen: (token: number, successor: EpGateSuccessor) => Promise<boolean> | boolean;
-  /** Optional durable progress journal for a long-running registration's verified-eviction phase.
-   *  Production endpoint barriers provide it. In-memory test barriers may omit it. */
+  /** The durable repair record of a registration's frozen op (SPEC 13.1): its binding and the barrier
+   *  state a later attempt of the op must honour, never verification progress. Production endpoint
+   *  barriers provide it. In-memory test barriers may omit it. */
   progress?: {
-    load: () => Promise<{ cursor: EndpointRepairCursor; revision: number } | null>;
-    save: (cursor: EndpointRepairCursor, expectedRevision: number | null) => Promise<number>;
+    load: () => Promise<{ record: StoredEndpointRepairRecord; revision: number } | null>;
+    save: (record: EndpointRepairRecord, expectedRevision: number | null) => Promise<number>;
     clear: (expectedRevision: number) => Promise<void>;
   };
 }

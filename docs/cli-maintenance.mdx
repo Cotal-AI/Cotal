@@ -264,9 +264,12 @@ A pre-effect native guard refusal returns exit 2. Its error names the guard's co
 the guard's own sentence as its native cause, which names the freeze-holder and the next step.
 A failure after the repair may have submitted
 work returns exit 3, without replaying mutations or hiding possible revocation/eviction progress.
-Re-observe that gate and its operation-bound durable cursor before another explicit repair.
-The final receipt reports the native operation and before/after coordinates, not a running-manager
-verdict. A reopened gate with retained cursor cleanup returns exit 4.
+Re-observe that gate before another explicit repair. Every repair attempt walks the whole credential
+family and verifies every holder again, so a retry repeats the eviction sweeps of the attempt before
+it; its operation-bound repair record keeps only the operation binding and whether the operation
+requires broker revocation, and its size does not grow with the family. `Already verified` is
+therefore always 0. The final receipt reports the native operation and before/after coordinates, not
+a running-manager verdict. A reopened gate with retained record cleanup returns exit 4.
 
 
 ## Manager stop impact [#manager-stop-impact]

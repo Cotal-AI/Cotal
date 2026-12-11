@@ -11,6 +11,7 @@ import { credRenewIntervalMs } from "./credential-renewal.js";
 import { interruptedRunRecoveryDir } from "./interrupted-run-recovery.js";
 import { DELIVERY_ADMIN_BOOT_WAIT_MS, makeManagerEndpointHolderEvictor } from "./endpoint-evict.js";
 import { makeManagerHolderLivenessProbe } from "./holder-liveness.js";
+import { registrationProgressLines } from "./registration-progress.js";
 import { MANAGER_ENDPOINT } from "./manager-service-contract.js";
 import type { Manager } from "./manager.js";
 import type { ManagerParts } from "./manager-parts.js";
@@ -589,6 +590,7 @@ export class ManagerBoot {
     if (row.state !== "frozen") return;
     const servers = this.config.servers ?? DEFAULT_SERVER;
     const log = (line: string) => console.error(`  ${line}`);
+    const progress = registrationProgressLines();
     let report;
     try {
       report = await reconcileEndpointGate({
@@ -596,6 +598,10 @@ export class ManagerBoot {
         probeHolder: makeManagerHolderLivenessProbe({ space: this.config.space, servers, auth, log, unreachableWaitMs: DELIVERY_ADMIN_BOOT_WAIT_MS }),
         evictHolders: makeManagerEndpointHolderEvictor({ space: this.config.space, servers, auth, log }),
         log,
+        // The repair walks the whole family; its counts are startup progress for the background service.
+        onProgress: ({ step, done, total }) => step === "revoked"
+          ? progress.onRevocationProgress?.({ revoked: done, total })
+          : progress.onEvictionProgress?.({ verified: done, total, unit: "holders" }),
         recordsKv,
       });
     } catch (e) {

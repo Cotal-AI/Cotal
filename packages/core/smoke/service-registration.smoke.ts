@@ -9,7 +9,7 @@ import { Kvm } from "@nats-io/kv";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, countedAssert, emitSentinel, freePort, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import {
   completeFrozenRegistrationFromSpec, contractDigest, createEndpointStreams, epAuthBucket, epcredRowKey, epgateKey,
-  endpointRegistrationBarrier, isReachable, loadEndpointRepairCursor, mintLifecycleUid, openRecordsBucket, parseEndpointGate,
+  endpointRegistrationBarrier, isReachable, loadEndpointRepairRecord, mintLifecycleUid, openRecordsBucket, parseEndpointGate,
   provisionEndpointGateOpen, recordSpecKey, RECORD_KINDS, registerServiceInstance, type EndpointGateRow, type EpIssuanceBarrier,
 } from "../src/index.js";
 
@@ -107,11 +107,11 @@ try {
       run({ ...first, reopen: async () => { throw new Error("interrupted before reopen"); } }),
       { code: "unavailable", message: /reopen's outcome is unknown:.*interrupted before reopen/ },
     );
-    assert.equal((await loadEndpointRepairCursor(kv, endpoint, instanceId))?.cursor.opId, opId);
+    assert.equal((await loadEndpointRepairRecord(kv, endpoint, instanceId))?.record.opId, opId);
     const resumed = barrier(opId);
     if (scenario === "resume-alone") {
       await run(resumed);
-      assert.equal(await loadEndpointRepairCursor(kv, endpoint, instanceId), null, "a lone resume clears its own cursor");
+      assert.equal(await loadEndpointRepairRecord(kv, endpoint, instanceId), null, "a lone resume clears its own cursor");
       continue;
     }
     let reopened!: () => void, release!: () => void;
@@ -129,7 +129,7 @@ try {
     await assert.doesNotReject(second, "a later registration keeps the cursor it saved after the resumed reopen");
     const key = epgateKey(endpoint, instanceId), gate = parseEndpointGate((await kv.get(key))!.value, key);
     assert.deepEqual([gate.state, gate.generation], ["open", 2]);
-    assert.equal(await loadEndpointRepairCursor(kv, endpoint, instanceId), null);
+    assert.equal(await loadEndpointRepairRecord(kv, endpoint, instanceId), null);
   }
   console.log("service registration: abort preservation, atomic success, lost reply, op-bound native recovery and own-cursor resume cleanup passed");
   emitSentinel({ passed: counted.cells(), failed: 0 });

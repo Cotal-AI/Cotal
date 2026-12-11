@@ -98,6 +98,12 @@ type UngatedExemption = { reason: string; recheckBy: string };
 // and is held out until it is run alone and gated.
 // 36 → 35 on 2026-12-11: the chat install-lock wait suite passed alone (13 of 13 in 166 s) once chat,
 // send, join and invoke stopped waiting on the installation, and is gated through a fragment.
+// 35 → 36 on 2026-12-10: the retired-rows restart suite is a red reproduction, held out of the gate
+// until the restart cost it measures is fixed.
+// 36 → 37 on 2026-12-10: the bounded gate-repair suite is a red reproduction, held out of the gate
+// until the repair record no longer grows with the credential family.
+// 37 → 35 on 2026-12-11: the bounded gate-repair and retired-rows restart suites pass with the bounded
+// repair record and were gated through `ci-suites.d` fragments.
 const EXPECTED_EXEMPTIONS = 35;
 // Reviewed 2026-12-01, when every date below fell due and reddened this gate. The entries written with
 // `standing` each name a tool, a login or an argument that no CI job supplies: the workflows install

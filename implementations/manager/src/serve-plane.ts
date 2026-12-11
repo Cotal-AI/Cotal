@@ -16,6 +16,7 @@ import {
 import { claimManagerSiblingIdentities } from "@cotal-ai/workspace";
 import { servedConnectorStatuses } from "./connector-inventory.js";
 import { DELIVERY_ADMIN_BOOT_WAIT_MS, makeManagerEndpointHolderEvictor } from "./endpoint-evict.js";
+import { registrationProgressLines } from "./registration-progress.js";
 import { MANAGER_ENDPOINT, managerClusterArtifacts, managerContractArtifactValues, type ManagerConnectorStatus } from "./manager-service-contract.js";
 import { ManagerSessionPlane, openSessionLedgerKv, type SessionServing } from "./session/index.js";
 import type { ManagerOptions } from "./manager.js";
@@ -430,8 +431,11 @@ export class ServePlane {
         evict: auth ? makeManagerEndpointHolderEvictor({ space: this.config.space, servers: this.config.servers ?? DEFAULT_SERVER, auth, log: (line) => console.error(line), unreachableWaitMs: DELIVERY_ADMIN_BOOT_WAIT_MS }) : this.deps.openMeshUnverifiedEviction,
       });
       const spec = { endpoint: MANAGER_ENDPOINT, owner: DEV_OWNER, clusterDigests: [artifacts.closureDigest], protocol: { v: 1 as const } };
+      // A family walk prints a line per settled batch, which the background service counts as startup
+      // progress; the same counts a remote registration reports (remote-register.ts).
+      const progress = registrationProgressLines();
       const { grant } = await registerServingInstance(recordsKv, {
-        space: this.config.space, spec, instanceId: iid, registrant: { owner: DEV_OWNER }, authority, barrier, readClusterArtifact,
+        space: this.config.space, spec, instanceId: iid, registrant: { owner: DEV_OWNER }, authority, barrier: { ...barrier, ...progress }, readClusterArtifact,
         // #1393: when a FOREIGN instance holds the endpoint governance slot, let core tell an
         // in-flight registration from one abandoned by a predecessor that died between its
         // slot-take and its spec publish. The read rides THIS executor's existing auth-bucket read

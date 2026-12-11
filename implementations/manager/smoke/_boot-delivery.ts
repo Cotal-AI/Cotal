@@ -35,6 +35,7 @@ import {
   mintCreds,
   mintMembershipObserverCreds,
   newIdentity,
+  observePrincipalLivenessWithCreds,
   type SecretStoreIdentity,
   type SpaceAuth,
 } from "@cotal-ai/core";
@@ -100,6 +101,11 @@ export async function bootDeliveryDaemon(opts: {
         options: { maxVerifyRounds: 12 },
       });
     },
+    // The freeze-holder liveness probe a boot-heal asks before it repairs a frozen gate, read-only
+    // over the same observer, as `runDelivery` wires `executePrincipalLiveness`.
+    principalLiveness: (principal) => observePrincipalLivenessWithCreds({
+      servers, tls: false, observerCreds, accountId: auth.account.pub, principal,
+    }),
     reloadStoreIdentity: () => reloadStoreIdentity,
   });
   let revision: number | undefined = await ep.markDeliveryLeaseReady(0, dlvRevision);

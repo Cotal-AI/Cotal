@@ -150,6 +150,7 @@
   "implementations/manager/smoke/manager-reconcile-ownership.smoke.ts": 2,
   "implementations/manager/smoke/manager-reconcile-redrive.smoke.ts": 4,
   "implementations/manager/smoke/manager-reconcile-startup.smoke.ts": 3,
+  "implementations/manager/smoke/manager-restart-retired-rows.smoke.ts": 1,
   "implementations/manager/smoke/manager-scatter.smoke.ts": 1,
   "implementations/manager/smoke/manager-seat-load.smoke.ts": 1,
   "implementations/manager/smoke/manager-selection-refusals.smoke.ts": 3,

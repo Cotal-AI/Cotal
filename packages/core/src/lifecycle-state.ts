@@ -266,33 +266,14 @@ export function epcredFamilyPrefix(endpoint: string, instanceId: string): string
   return `epcred.${endpointToken(endpoint)}.${assertLifecycleToken(instanceId, "instanceId")}`;
 }
 
-/** Durable interrupted-repair cursor for ONE frozen registration (`eprepair.<endpoint>.<instanceId>`).
- *  Distinct from the closed-schema gate and from `epcred` rows: those cannot carry a verification
- *  journal. Bound to the freeze op, freeze token, and current holder set so old liveness evidence
- *  is never reused for a different repair. */
+/** The repair record of ONE frozen registration (`eprepair.<endpoint>.<instanceId>`). Distinct from
+ *  the closed-schema gate and from `epcred` rows. It binds the frozen op and keeps the barrier state a
+ *  later attempt of that op must honour; it records no verification progress (SPEC 13.1). */
 export function eprepairKey(endpoint: string, instanceId: string): string {
   return `eprepair.${endpointToken(endpoint)}.${assertLifecycleToken(instanceId, "instanceId")}`;
 }
 
-export interface EndpointRepairCursor {
-  v: 1;
-  opId: string;
-  freezeToken: number;
-  /** Sorted unique holders this freeze must verify-evict. */
-  holders: string[];
-  /** Holders whose eviction was already verified under THIS binding. Subset of `holders`. */
-  verified: string[];
-  /** With broker revocation only (SPEC 13.1): the sorted unique superseded user keys this freeze revokes, */
-  userKeys?: string[];
-  /** those the broker has applied, */
-  revokedKeys?: string[];
-  /** those verified absent from the broker, */
-  verifiedKeys?: string[];
-  /** and the pre-upgrade row whose key was recovered from the retained credential, by `credentialId`. */
-  recoveredCredentialId?: string;
-}
-
-/** A sorted unique list of user keys from a repair cursor, or a refusal. */
+/** A sorted unique list of user keys from a v1 record, or a refusal. */
 function cursorKeys(raw: unknown, key: string, field: string): string[] {
   if (!Array.isArray(raw) || raw.some((k) => !isUserNkey(k)))
     throw new EpEnvelopeError("internal", `the repair cursor ${key} ${field} is not an array of user keys`);
@@ -302,35 +283,66 @@ function cursorKeys(raw: unknown, key: string, field: string): string[] {
   return sorted;
 }
 
-export function parseEndpointRepairCursor(raw: Uint8Array, key: string): EndpointRepairCursor {
-  const o = decodeRecordJson(raw, key);
-  if (!isRec(o)) throw new EpEnvelopeError("internal", `the repair cursor ${key} is not an object`);
-  const allowed = new Set(["v", "opId", "freezeToken", "holders", "verified", "userKeys", "revokedKeys", "verifiedKeys", "recoveredCredentialId"]);
-  for (const k of Object.keys(o)) if (!allowed.has(k)) throw new EpEnvelopeError("internal", `the repair cursor ${key} carries the unknown field "${k}" (closed schema)`);
-  if (o.v !== 1 || typeof o.opId !== "string" || !uint(o.freezeToken) || o.freezeToken < 1)
-    throw new EpEnvelopeError("internal", `the repair cursor ${key} does not validate (v/opId/freezeToken)`);
-  try {
-    assertLifecycleToken(o.opId, "opId");
-  } catch {
-    throw new EpEnvelopeError("internal", `the repair cursor ${key} carries a malformed opId`);
+/** A sorted unique inventory as a count and a digest. The digest labels the set an attempt bound; it
+ *  attests no work. */
+export interface RepairInventory {
+  count: number;
+  digest: string;
+}
+
+/** The repair record, the only shape written. `keyedRequired` is sticky for its op: once an attempt
+ *  of the op composes broker revocation, it is written before any publication, and an attempt of the
+ *  same op that composes no broker step refuses (SPEC 13.1). `mode` is `keyed` exactly when it is set.
+ *  `recoveredCredentialId` names the pre-upgrade row whose key the op recovered, as evidence; the key
+ *  and its issue time live on that row. Its size does not grow with the family. */
+export interface EndpointRepairRecord {
+  v: 2;
+  opId: string;
+  freezeToken: number;
+  mode: "keyed" | "unkeyed";
+  keyedRequired: boolean;
+  holders: RepairInventory;
+  /** Keyed only: the superseded user keys the op revokes at the broker. */
+  keys?: RepairInventory;
+  recoveredCredentialId?: string;
+}
+
+/** A record written by an earlier release (v1), read only for its op binding and for the evidence
+ *  that its op required the broker step. Its verification progress is discarded, never used. */
+export interface LegacyEndpointRepairRecord {
+  v: 1;
+  opId: string;
+  freezeToken: number;
+  keyedRequired: boolean;
+  recoveredCredentialId?: string;
+}
+
+/** What a repair-record read found. */
+export type StoredEndpointRepairRecord = EndpointRepairRecord | LegacyEndpointRepairRecord;
+
+const INVENTORY_DOMAIN = "cotal.eprepair.inventory.v1";
+
+/** The inventory of a sorted unique list: its count and a domain-separated SHA-256 over the kind,
+ *  the count, and each item length-prefixed (UTF-8), so no two distinct lists encode alike. Refuses a
+ *  list that is not sorted and unique. */
+export function repairInventory(kind: "holders" | "keys", items: readonly string[]): RepairInventory {
+  for (let i = 1; i < items.length; i++)
+    if (!(items[i - 1]! < items[i]!)) throw new EpEnvelopeError("internal", `the repair ${kind} inventory is not sorted and unique`);
+  const enc = new TextEncoder();
+  const parts: Uint8Array[] = [enc.encode(`${INVENTORY_DOMAIN}\0${kind}\0`)];
+  const u32 = (n: number) => { const b = new Uint8Array(4); new DataView(b.buffer).setUint32(0, n); return b; };
+  parts.push(u32(items.length));
+  for (const item of items) {
+    const bytes = enc.encode(item);
+    parts.push(u32(bytes.length), bytes);
   }
-  if (!Array.isArray(o.holders) || !Array.isArray(o.verified))
-    throw new EpEnvelopeError("internal", `the repair cursor ${key} holders/verified are not arrays`);
-  const holders: string[] = [];
-  for (const h of o.holders) holders.push(assertHolderPrincipal(h, `repair cursor ${key} holder`));
-  const verified: string[] = [];
-  for (const h of o.verified) verified.push(assertHolderPrincipal(h, `repair cursor ${key} verified holder`));
-  const sortedHolders = [...new Set(holders)].sort();
-  if (holders.length !== sortedHolders.length || holders.some((h, i) => h !== sortedHolders[i]))
-    throw new EpEnvelopeError("internal", `the repair cursor ${key} holders are not unique and sorted`);
-  const holderSet = new Set(sortedHolders);
-  const sortedVerified = [...new Set(verified)].sort();
-  if (verified.length !== sortedVerified.length || verified.some((h, i) => h !== sortedVerified[i]))
-    throw new EpEnvelopeError("internal", `the repair cursor ${key} verified holders are not unique and sorted`);
-  for (const h of sortedVerified) {
-    if (!holderSet.has(h))
-      throw new EpEnvelopeError("internal", `the repair cursor ${key} verified holder ${h} is not in the bound holder set`);
-  }
+  const all = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let at = 0;
+  for (const p of parts) { all.set(p, at); at += p.length; }
+  return { count: items.length, digest: rawDigest(all) };
+}
+
+function assertRepairKey(key: string): void {
   const parts = key.split(".");
   if (parts.length !== 3 || parts[0] !== "eprepair")
     throw new EpEnvelopeError("internal", `the repair cursor key ${key} is not an eprepair key`);
@@ -339,24 +351,80 @@ export function parseEndpointRepairCursor(raw: Uint8Array, key: string): Endpoin
   } catch {
     throw new EpEnvelopeError("internal", `the repair cursor key ${key} does not rebuild from its endpoint/instanceId`);
   }
-  const keyed: Pick<EndpointRepairCursor, "userKeys" | "revokedKeys" | "verifiedKeys" | "recoveredCredentialId"> = {};
+}
+
+function repairBinding(o: Record<string, unknown>, key: string): { opId: string; freezeToken: number } {
+  if (typeof o.opId !== "string" || !uint(o.freezeToken) || o.freezeToken < 1)
+    throw new EpEnvelopeError("internal", `the repair cursor ${key} does not validate (v/opId/freezeToken)`);
+  try {
+    assertLifecycleToken(o.opId, "opId");
+  } catch {
+    throw new EpEnvelopeError("internal", `the repair cursor ${key} carries a malformed opId`);
+  }
+  return { opId: o.opId, freezeToken: o.freezeToken };
+}
+
+function parseInventory(raw: unknown, key: string, field: string): RepairInventory {
+  if (!isRec(raw) || Object.keys(raw).some((k) => k !== "count" && k !== "digest") || !uint(raw.count)
+    || typeof raw.digest !== "string" || !/^sha256:[0-9a-f]{64}$/.test(raw.digest))
+    throw new EpEnvelopeError("internal", `the repair cursor ${key} ${field} is not a count and a sha256 digest`);
+  return { count: raw.count, digest: raw.digest };
+}
+
+/** Read a v1 record (an earlier release's), validating it as that release did, and keep only its
+ *  binding and keyed-step evidence. */
+function parseLegacyRepairRecord(o: Record<string, unknown>, key: string): LegacyEndpointRepairRecord {
+  const allowed = new Set(["v", "opId", "freezeToken", "holders", "verified", "userKeys", "revokedKeys", "verifiedKeys", "recoveredCredentialId"]);
+  for (const k of Object.keys(o)) if (!allowed.has(k)) throw new EpEnvelopeError("internal", `the repair cursor ${key} carries the unknown field "${k}" (closed schema)`);
+  const binding = repairBinding(o, key);
+  if (!Array.isArray(o.holders) || !Array.isArray(o.verified))
+    throw new EpEnvelopeError("internal", `the repair cursor ${key} holders/verified are not arrays`);
+  for (const h of o.holders) assertHolderPrincipal(h, `repair cursor ${key} holder`);
+  for (const h of o.verified) assertHolderPrincipal(h, `repair cursor ${key} verified holder`);
   if (o.userKeys !== undefined) {
-    const userKeys = cursorKeys(o.userKeys, key, "userKeys");
-    const revokedKeys = cursorKeys(o.revokedKeys ?? [], key, "revokedKeys");
-    const verifiedKeys = cursorKeys(o.verifiedKeys ?? [], key, "verifiedKeys");
-    const all = new Set(userKeys);
-    if (revokedKeys.some((k) => !all.has(k)) || verifiedKeys.some((k) => !revokedKeys.includes(k)))
-      throw new EpEnvelopeError("internal", `the repair cursor ${key} records a key revoked or verified outside the bound key set, or verified before revoked`);
-    Object.assign(keyed, { userKeys, revokedKeys, verifiedKeys });
+    cursorKeys(o.userKeys, key, "userKeys");
+    cursorKeys(o.revokedKeys ?? [], key, "revokedKeys");
+    cursorKeys(o.verifiedKeys ?? [], key, "verifiedKeys");
   } else if (o.revokedKeys !== undefined || o.verifiedKeys !== undefined) {
     throw new EpEnvelopeError("internal", `the repair cursor ${key} records key progress without a bound key set`);
   }
+  if (o.recoveredCredentialId !== undefined && (typeof o.recoveredCredentialId !== "string" || !o.recoveredCredentialId || o.userKeys === undefined))
+    throw new EpEnvelopeError("internal", `the repair cursor ${key} carries a malformed recoveredCredentialId`);
+  return {
+    v: 1, ...binding, keyedRequired: o.userKeys !== undefined,
+    ...(typeof o.recoveredCredentialId === "string" ? { recoveredCredentialId: o.recoveredCredentialId } : {}),
+  };
+}
+
+/** Read a repair record. A v2 record is validated closed; a v1 record is read only for its binding and
+ *  keyed-step evidence; any other version, or a malformed record, refuses, so a repair that meets it
+ *  stays frozen. */
+export function parseEndpointRepairRecord(raw: Uint8Array, key: string): StoredEndpointRepairRecord {
+  assertRepairKey(key);
+  const o = decodeRecordJson(raw, key);
+  if (!isRec(o)) throw new EpEnvelopeError("internal", `the repair cursor ${key} is not an object`);
+  if (o.v === 1) return parseLegacyRepairRecord(o, key);
+  if (o.v !== 2) throw new EpEnvelopeError("internal", `the repair cursor ${key} has version ${JSON.stringify(o.v)}, which this release does not read; the repair stays frozen`);
+  const allowed = new Set(["v", "opId", "freezeToken", "mode", "keyedRequired", "holders", "keys", "recoveredCredentialId"]);
+  for (const k of Object.keys(o)) if (!allowed.has(k)) throw new EpEnvelopeError("internal", `the repair cursor ${key} carries the unknown field "${k}" (closed schema)`);
+  const binding = repairBinding(o, key);
+  const mode = o.mode;
+  if (mode !== "keyed" && mode !== "unkeyed")
+    throw new EpEnvelopeError("internal", `the repair cursor ${key} carries no known mode; it is never read as unkeyed`);
+  if (o.keyedRequired !== (mode === "keyed"))
+    throw new EpEnvelopeError("internal", `the repair cursor ${key} mode and keyed-step requirement disagree`);
+  const holders = parseInventory(o.holders, key, "holders");
+  if ((o.keys !== undefined) !== (mode === "keyed"))
+    throw new EpEnvelopeError("internal", `the repair cursor ${key} carries a key inventory exactly when it is keyed, and this one does not`);
   if (o.recoveredCredentialId !== undefined) {
-    if (typeof o.recoveredCredentialId !== "string" || !o.recoveredCredentialId || o.userKeys === undefined)
-      throw new EpEnvelopeError("internal", `the repair cursor ${key} carries a malformed recoveredCredentialId`);
-    keyed.recoveredCredentialId = o.recoveredCredentialId;
+    if (mode !== "keyed" || typeof o.recoveredCredentialId !== "string") throw new EpEnvelopeError("internal", `the repair cursor ${key} carries a malformed recoveredCredentialId`);
+    assertCredentialIdTail(o.recoveredCredentialId, `repair cursor ${key} recoveredCredentialId`);
   }
-  return { v: 1, opId: o.opId, freezeToken: o.freezeToken, holders: sortedHolders, verified: sortedVerified, ...keyed };
+  return {
+    v: 2, ...binding, mode, keyedRequired: mode === "keyed", holders,
+    ...(o.keys !== undefined ? { keys: parseInventory(o.keys, key, "keys") } : {}),
+    ...(typeof o.recoveredCredentialId === "string" ? { recoveredCredentialId: o.recoveredCredentialId } : {}),
+  };
 }
 
 // ---- the endpoint-instance issuance gate (auth store, endpoint family `epgate.<endpoint>.<instanceId>`) ----
