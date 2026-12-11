@@ -1,5 +1,30 @@
 # cotal-ai
 
+## 0.203.2
+
+### Patch Changes
+
+- ae3a700: `cotal daemon setup --space <space>` run from a source checkout on macOS now starts the space's Manager. The background service no longer tries to copy a checkout, whose dependencies are links out of it, into a private runtime; its Managers run from the checkout, as they already do on Linux. When setup's Manager start does not answer, the message now ends: "The background service <unit> answered. Setup could not confirm an answering Manager for <space> on this computer."
+- 1d074ab: A Linux hosted Manager now accepts stop and lifecycle requests only from the background service process that the systemd user manager reports as running it. The unit is pinned to that service when it starts, checks both the service manager and the daemon's lifetime record for each request, forwards only the requests the daemon sends, and moves to a restarted service only after the previous process has ended. A unit that cannot be pinned still starts, answers status reads and stops through systemd.
+- Updated dependencies [7758150]
+- Updated dependencies [1e28747]
+- Updated dependencies [b1a565f]
+- Updated dependencies [3e62e37]
+- Updated dependencies [2ec9033]
+- Updated dependencies [ff442e1]
+- Updated dependencies [b4031a7]
+  - @cotal-ai/core@0.203.2
+  - @cotal-ai/workspace@0.203.2
+  - @cotal-ai/manager@0.203.2
+  - @cotal-ai/cli@0.203.2
+  - @cotal-ai/connector-core@0.203.2
+  - @cotal-ai/auth@0.203.2
+  - @cotal-ai/delivery@0.203.2
+  - @cotal-ai/registry@0.203.2
+  - @cotal-ai/runtime@0.203.2
+  - @cotal-ai/owner-session@0.203.2
+  - @cotal-ai/seat@0.203.2
+
 ## 0.203.1
 
 ### Patch Changes
