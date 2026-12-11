@@ -67,6 +67,14 @@ export async function verifyHostedHandoff(live: Map<string, Live>, blocked: Map<
   return true;
 }
 
+/** A status probe's answer. A failed probe says why, by class: only `unavailable` means no response came. */
+export type ProbeReply =
+  | { ok: true; data?: unknown; instanceId?: string }
+  | { ok: false; class: "unavailable" | "denied" | "mismatch" | "unclassified"; error: string };
+
+/** How a Manager adopted by local proof alone is reported while its mesh status gets no answer. */
+export const LOCAL_ONLY_SENTENCE = (instanceId: string): string => `Manager ${instanceId} is running locally. Its mesh status could not be verified.`;
+
 export const connectors = (data: unknown): HostedManager["connectors"] => (data as { connectors?: HostedManager["connectors"] } | undefined)?.connectors;
 
 export async function observeAdoptedManager(l: Live, instanceId: string, probe: (l: Live, instanceId: string) => Promise<{ ok: boolean; data?: unknown }>, closed: () => boolean, refusalFile: (space: string) => string, observe: (l: Live) => void): Promise<void> {
