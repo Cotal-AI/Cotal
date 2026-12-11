@@ -14,6 +14,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { spaceSegment } from "@cotal-ai/workspace";
 import { processBirth } from "../../daemon/lifetime.js";
 import { check, promptLine, serviceVersionAfterAgentsEnd, startRig, type Cell, type ExchangeMode, type Rig, type Shape } from "./old-release-update.js";
 
@@ -82,6 +83,28 @@ async function everythingRunsTarget(rig: Rig, target: string, label: string): Pr
     running.managers.every(row => row.version === target && row.alive) && agents, running);
 }
 
+const LOG_MATCH = /blocked|retained|manager-ready|handoff|activation/i;
+const LOG_SECRET = /token|bearer|authorization|secret|key=/i;
+
+/** The service's reason for a Manager it could not hand over, from the service log and the space's
+ *  Manager log. These logs are public on a hosted runner, so only matching lines are printed, and any
+ *  line that looks like a credential is dropped. Printed when the service has not moved, or always. */
+async function serviceLogTail(rig: Rig, label: string, always = false): Promise<void> {
+  if (!always) {
+    const status = jsonLine((await rig.cotal("daemon status for the log read", ["daemon", "status", "--json"])).stdout)?.result;
+    if (!status?.generation) return;
+  }
+  const home = windows ? join(process.env.LOCALAPPDATA ?? homedir(), "Cotal") : join(homedir(), ".cotal");
+  for (const file of [join(home, "daemon", "daemon.log"), join(home, "daemon", spaceSegment(rig.space), "manager", "manager.log")]) {
+    let lines: string[] = [];
+    try { lines = readFileSync(file, "utf8").split(/\r?\n/); }
+    catch (error) { console.log(`  ${label} log ${file}: unreadable (${(error as NodeJS.ErrnoException).code ?? "error"})`); continue; }
+    const kept = lines.filter(line => LOG_MATCH.test(line) && !LOG_SECRET.test(line)).slice(-40);
+    console.log(`  ${label} log ${file}: ${kept.length} matching line(s)`);
+    for (const line of kept) console.log(`    ${line.slice(0, 400)}`);
+  }
+}
+
 async function pendingRecord(rig: Rig) {
   const service = await rig.cotal("daemon status", ["daemon", "status", "--json"]);
   const status = await rig.cotal("cotal status", ["status", "--json"]);
@@ -132,11 +155,18 @@ export function nextCell(shape: Extract<Shape, "checkout" | "npm">, mode: Exchan
         const pending = await pendingRecord(rig);
         const waiting: unknown = pending.daemon?.generation?.waiting;
         console.log(`  ${label} while agents run: ${JSON.stringify({ daemon: pending.daemon ? { version: pending.daemon.version, generation: pending.daemon.generation ?? null } : null, hints: pending.hints })}`);
-        check(`${label}: \`daemon status\` names the pending switch`, typeof waiting === "string" && waiting.length > 0, pending.daemon?.generation ?? null);
-        check(`${label}: \`cotal status\` shows the pending switch`, (pending.hints ?? []).some(hint => (typeof waiting === "string" && hint.includes(waiting)) || (hint.includes(rig.space) && hint.includes(pair.target))), pending.hints);
+        // Two versions and nothing else: either the service already runs what is installed, or both
+        // versions are shown. A reason or a time is not required, and none is accepted in its place.
+        const generation = pending.daemon?.generation as { installed?: string; running?: string } | undefined;
+        const sameVersion = pending.daemon?.version === pair.target && generation === undefined;
+        check(`${label}: \`daemon status\` shows the installed and running versions`,
+          sameVersion || (generation?.installed === pair.target && generation?.running === pending.daemon?.version), { version: pending.daemon?.version ?? null, generation: generation ?? null });
+        check(`${label}: \`cotal status\` shows the installed and running versions`,
+          sameVersion || (pending.hints ?? []).some(hint => hint.includes(pair.target) && typeof pending.daemon?.version === "string" && hint.includes(pending.daemon.version)), pending.hints);
         const statusText = [typeof waiting === "string" ? waiting : "", ...(pending.hints ?? [])].join("\n");
         check(`${label}: the pending record passes the owner's rule`, refusedWording(statusText).length === 0, refusedWording(statusText));
         await noRepairLeft(rig, label);
+        await serviceLogTail(rig, label);
         const again = await rig.cotal("cotal update --self again", ["update", "--self"], { timeout: 600_000, ...(windows ? {} : { answer: { when: promptLine, with: "n\n", afterMs: 0 } }) });
         const againText = again.stdout + again.stderr;
         check(`${label}: a second update --self exits 0 without a prompt or a refused line`, again.exit === 0 && !againText.includes(promptLine) && refusedWording(againText).length === 0,
@@ -150,6 +180,7 @@ export function nextCell(shape: Extract<Shape, "checkout" | "npm">, mode: Exchan
         }
         const switched = await serviceVersionAfterAgentsEnd(rig, pair.target);
         check(`${label}: once the test ends the agents, the service runs ${pair.target}`, switched === pair.target, { serviceVersion: switched });
+        if (switched !== pair.target) await serviceLogTail(rig, `${label} after the agents end`, true);
         const settled = await pendingRecord(rig);
         check(`${label}: no pending record after the switch`, settled.daemon?.generation === undefined && !(settled.hints ?? []).some(hint => typeof waiting === "string" && hint.includes(waiting)),
           { generation: settled.daemon?.generation ?? null, hints: settled.hints });
