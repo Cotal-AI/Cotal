@@ -5993,8 +5993,15 @@ process.exit(result.status ?? 93);
           const birth = processBirth(manager.pid);
           const unreadLine = (text: string, url: string) => text.split(/\r?\n/).some(line => line.includes(ON) && line.includes(url) && /agents keep running/i.test(line));
           const sameManager = async () => {
-            const row = (resultOf(await ask(paths.socket, { op: "status" }, 25_000)).managers ?? []).find((m: { space: string }) => m.space === ON);
-            return { same: row?.pid === manager.pid && row?.instanceId === manager.instanceId && processBirth(manager.pid) === birth, row: row ? { pid: row.pid, instanceId: row.instanceId, state: row.state, restarts: row.restarts } : null };
+            const status = resultOf(await ask(paths.socket, { op: "status" }, 25_000));
+            const row = (status.managers ?? []).find((m: { space: string }) => m.space === ON);
+            return { same: row?.pid === manager.pid && row?.instanceId === manager.instanceId && processBirth(manager.pid) === birth, row: row ? { pid: row.pid, instanceId: row.instanceId, state: row.state, restarts: row.restarts } : null, generation: status.generation ?? null };
+          };
+          // Nothing was installed, so there is nothing to activate: the update says what it did and leaves no deferral behind.
+          const finishedPlainly = async (label: string, result: { text: string }) => {
+            check(`${label}: the update says it finished and announces no deferral`, result.text.includes("software update finished") && !/activation deferred|deferred|pending/i.test(result.text.split(/\r?\n/).filter(line => line.includes(ON)).join("\n")), result);
+            const after = await sameManager();
+            check(`${label}: \`daemon status\` has no generation record`, after.generation === null, after);
           };
           const seedStamp = join(root, "config", "cotal", "seed", "stamp.json");
           const deliveries: Awaited<ReturnType<typeof startDeliveryService>>[] = [];
@@ -6041,6 +6048,7 @@ process.exit(result.status ?? 93);
             check("(b) stalled proof: no line tells the person to run the update again", !proof.text.includes("run `cotal update` again"), proofEvidence);
             const afterProof = await sameManager();
             check("(b) stalled proof: the unread Manager is the same process and was not restarted", afterProof.same, afterProof);
+            await finishedPlainly("(b) stalled proof", proof);
 
             // (c) Control: an exchange host that takes requests and never answers.
             exchangeGate = async (_view, res) => { await new Promise(resolve => res.once("close", resolve)); return true; };
@@ -6051,6 +6059,7 @@ process.exit(result.status ?? 93);
             check("(c) silent host: no line tells the person to run the update again", !silent.text.includes("run `cotal update` again"), silent);
             const afterSilent = await sameManager();
             check("(c) silent host: the unread Manager is the same process and was not restarted", afterSilent.same, afterSilent);
+            await finishedPlainly("(c) silent host", silent);
 
             // (a) Every other fixture space gets its own hosted Manager, so the census reads five.
             for (const [i, space] of spaces.entries()) {
