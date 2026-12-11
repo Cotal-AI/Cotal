@@ -557,6 +557,9 @@ const composed: Command = { ...command, async run(args) {
   let interruptedChildRoot: string | undefined;
   let legacyRepair = false;
   let admission: UpdateAdmission | undefined;
+  // Set when the census left a hosted Manager unread. The deferral keeps every later step from restarting
+  // or replacing anything on the strength of that missing answer; it is not reported as a state of the update.
+  let unreadManagers: string | undefined;
   const staged = Boolean(logicalExecutionEntry() && !updateRuntime.checkout() && (process.platform === "linux" || process.platform === "darwin"));
   const standaloneReconcile = args.values.self !== true && !process.env.COTAL_UPDATE_PARENT;
   const recoveryAdmission = readUpdateRecovery(), inheritedAdmission = journaledAdmission(recoveryAdmission, updateRuntime.version());
@@ -988,7 +991,7 @@ const composed: Command = { ...command, async run(args) {
       }
     }
     if (localVerdict === "legacy" || (packageCheck === "offline" && reportOfflineHostedAgents(blockedAgents))) return "legacy";
-    if (unread.length) return deferForWorkflow(unread.join("; "), standaloneReconcile, deferActivation);
+    if (unread.length) { unreadManagers = unread.join("\n"); return deferForWorkflow(unreadManagers, standaloneReconcile, deferActivation); }
     if (blockedAgents.length) {
       if (usesHostedGenerationWatcher()) return deferForWorkflow(waitForLegacySeats, standaloneReconcile, deferActivation);
       const summary = blockedAgents.map(row => `${row.space}: ${row.describe}`).join("; ");
@@ -1026,6 +1029,7 @@ const composed: Command = { ...command, async run(args) {
     if (recoveryAdmission?.phase !== "restoring" && args.values.self === true && !linuxUpdateStopConsent(args.values["stop-agents"])
       && !process.env.COTAL_UPDATE_PARENT && process.env.COTAL_AUTO_UPDATE !== "1" && targetReceipt?.daemon && replacementVersion
       && await reportIndependentUpdateService(logicalExecutionEntry()!, replacementVersion, targetReceipt.daemon)) return;
+    if (unreadManagers !== undefined && admission.reason === unreadManagers.slice(0, 2000)) { console.log(`${unreadManagers}\nsoftware update finished`); return; }
     if (recoveryAdmission?.phase !== "restoring") finishDeferredUpdate(admission.reason, args.values["stop-agents"], systemdActivationDeferred());
     return;
   }
