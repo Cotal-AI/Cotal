@@ -1,6 +1,6 @@
 /** Loopback signed-in participant for the real installed update harness. No Manager is started. */
 import assert from "node:assert/strict";
-import { createServer, request as httpRequest, type Server } from "node:http";
+import { createServer, request as httpRequest, type Server, type ServerResponse } from "node:http";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { SignJWT, exportJWK, generateKeyPair } from "jose";
@@ -24,6 +24,9 @@ export interface UpdateParticipantContext {
   participantRoute?: (broker: string) => Promise<{ url: string; close: () => Promise<void> }>;
   prepareRecords?: (context: { server: string; space: string; auth: Parameters<typeof mintCreds>[0]; owner: string }) => Promise<void>;
   observeHostedManager?: (reader: CotalEndpoint, peer: CotalEndpoint, watchLease: WatchLease) => void;
+  /** Sees each credential exchange's actor and view before it is forwarded. Returning true means
+   *  the gate answered (or is holding) the response itself. Never given the proof. */
+  exchangeGate?: (request: { actor: unknown; view: unknown }, response: ServerResponse) => Promise<boolean>;
 }
 
 type WatchLease = (instance: string, record: (row: { operation: string; revision: number; lease?: ManagerLeaseInfo }) => void) => Promise<() => Promise<void>>;
@@ -128,12 +131,26 @@ export async function prepareUpdateParticipant(context: UpdateParticipantContext
         } catch { response.writeHead(502); response.end(); }
         return;
       }
-      const forwarded = httpRequest(target, { method: request.method, headers: request.headers }, result => {
-        response.writeHead(result.statusCode ?? 502, result.headers);
-        result.pipe(response);
-      });
-      forwarded.on("error", () => { if (!response.headersSent) response.writeHead(502); response.end(); });
-      request.pipe(forwarded);
+      const forward = (body?: Buffer) => {
+        const forwarded = httpRequest(target, { method: request.method, headers: request.headers }, result => {
+          response.writeHead(result.statusCode ?? 502, result.headers);
+          result.pipe(response);
+        });
+        forwarded.on("error", () => { if (!response.headersSent) response.writeHead(502); response.end(); });
+        if (body) forwarded.end(body);
+        else request.pipe(forwarded);
+      };
+      if (context.exchangeGate && request.method === "POST" && request.url === "/exchange") {
+        const chunks: Buffer[] = [];
+        for await (const chunk of request) chunks.push(chunk as Buffer);
+        const body = Buffer.concat(chunks);
+        let parsed: { actor?: unknown; view?: unknown } = {};
+        try { parsed = JSON.parse(body.toString("utf8")) as typeof parsed; } catch { /* the auth service refuses it */ }
+        if (await context.exchangeGate({ actor: parsed.actor, view: parsed.view }, response)) return;
+        forward(body);
+        return;
+      }
+      forward();
     });
     await new Promise<void>((resolve, reject) => { exchange!.once("error", reject); exchange!.listen(0, "127.0.0.1", resolve); });
     exchangeUrl = `http://127.0.0.1:${(exchange.address() as { port: number }).port}`;
