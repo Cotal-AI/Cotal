@@ -157,6 +157,7 @@ export function readUpdateRecovery(): UpdateRecovery | undefined {
   if (record.initialActivation !== undefined && (!record.initialActivation || typeof record.initialActivation.id !== "string" || !/^[a-f0-9]{32}$/.test(record.initialActivation.id)
       || typeof record.initialActivation.owner !== "string"))
     throw new Error("invalid initial-activation marker");
+  if (record.retainedPending !== undefined && !validRetainedPending(record)) throw new Error("invalid retained update decision");
   if (record.owner && !recoveryOwner(record) && !recoverySnapshotProblem(record)) throw new Error("invalid update transaction owner");
   return record;
 }
@@ -172,10 +173,21 @@ export function markInitialActivation(cut: unknown): string | undefined {
   return id;
 }
 
+/** A retained decision is complete and sits only on a paused record. */
+function validRetainedPending(record: UpdateRecovery): boolean {
+  const pending = record.retainedPending;
+  return !!pending && record.phase === "paused" && /^[a-f0-9]{32}$/.test(pending.id)
+    && [pending.transaction, pending.installation, pending.target, pending.line].every(field => typeof field === "string" && field.length > 0);
+}
+
 /** Record a local-only settlement as the paused retained decision, under the closure whose nonce the caller
- *  holds. Not defined yet. */
-export function recordRetainedPending(_closureNonce: string | undefined, _pending: RetainedPending): boolean {
-  return false;
+ *  holds: only into this transaction's own record, which keeps its snapshot and journal. */
+export function recordRetainedPending(closureNonce: string | undefined, pending: RetainedPending): boolean {
+  const record = readUpdateRecovery();
+  if (!closureNonce || !record || record.owner?.nonce !== closureNonce || pending.transaction !== closureNonce) return false;
+  const { initialActivation: _spent, ...rest } = record;
+  writeUpdateRecovery({ ...rest, installed: pending.target, phase: "paused", reason: "the retained Managers settled on local proof only", retainedPending: pending });
+  return true;
 }
 
 /** Remove the marker, spent or not: the parent's first child has returned, so no later child may take it. */
