@@ -2538,42 +2538,91 @@ function writeForeignRecovery(record: Record<string, unknown>): void {
   assert.deepEqual(updateFlags.map(flag => flag.name), ["auto", "notify", "self", "stop-agents", "check", "json", "plain", "space", "server", "creds", "on"], "no flag was added for the finisher");
 }
 
-// --- the finisher's closure hold holds only the recheck, the compare-and-clear and the discard ---------
+// --- the finisher's closure section: compare and clear only; the recheck and the reclaim are outside -----
 // A released service that starts while the closure is held waits for it (0.192.0: command.ts:716 ->
-// update.ts:439 -> update-closure.ts:137) and systemd ends a start after 60 s. So no seat, connector or npm work
-// runs while the finisher holds the closure: asserted on what runs under the hold, not on elapsed time.
+// update.ts:439 -> update-closure.ts:137) and systemd ends a start after 60 s. So the probe that rechecks the
+// Managers, every seat, connector and npm effect, and the snapshot's removal run with the closure released;
+// under it the finisher only compares the exact transaction, the selected generation and the durable completion
+// evidence, refuses on a mismatch, and clears the record. Asserted on what runs under the hold, not elapsed time.
 {
-  mkdirSync(globalConfigDir(), { recursive: true, mode: 0o700 });
-  const snapshot = mkdtempSync(join(globalConfigDir(), ".update-snapshot-"));
-  const owner = { pid: 4949, start: "gone-start", nonce: "gone-nonce" };
-  writeForeignRecovery({ previous: "0.13.1", target: "0.13.2", installed: "0.13.2", phase: "paused", reason: "the retained Managers settled on local proof only", owner, snapshot,
-    retainedPending: { id: "9".repeat(32), transaction: owner.nonce, installation: "/global/node_modules/cotal-ai", target: "0.13.2", cut: {}, pin: {},
-      line: "Cotal 0.13.2 is installed and its service is running. Manager m1 is running locally. Its mesh status could not be verified." } });
-  const fixture = updateRuntime({ version: "0.13.2", npm: (args) => args[0] === "root" ? { status: 0, stdout: "/global/node_modules\n" } : { status: 0, stdout: '"0.13.2"' } });
-  fixture.rt.recoveryOwnerStart = () => undefined;
-  const underHold: string[] = [];
-  const ran: string[] = [];
-  const watch = <K extends keyof UpdateRuntime>(name: K) => {
-    const real = fixture.rt[name] as unknown as ((...args: unknown[]) => unknown) | undefined;
-    (fixture.rt as unknown as Record<string, unknown>)[name] = (...args: unknown[]) => {
-      ran.push(name);
-      if (heldUpdateClosureNonce() !== undefined) underHold.push(name);
-      return real?.(...args);
-    };
+  const pendingLine = "Cotal 0.13.2 is installed and its service is running. Manager m1 is running locally. Its mesh status could not be verified.";
+  const leave = () => {
+    mkdirSync(globalConfigDir(), { recursive: true, mode: 0o700 });
+    const snapshot = mkdtempSync(join(globalConfigDir(), ".update-snapshot-"));
+    const owner = { pid: 4949, start: "gone-start", nonce: "gone-nonce" };
+    writeForeignRecovery({ previous: "0.13.1", target: "0.13.2", installed: "0.13.2", phase: "paused", reason: "the retained Managers settled on local proof only", owner, snapshot,
+      retainedPending: { id: "9".repeat(32), transaction: owner.nonce, installation: "/global/node_modules/cotal-ai", target: "0.13.2", cut: {}, pin: {}, line: pendingLine } });
+    return { snapshot, record: readUpdateRecovery()! };
   };
-  for (const name of ["reconcile", "refreshConnectors", "refreshClients", "prepareReconciliation", "collectCompletedConnectorSets", "finishDeferredActivation",
-    "reportRunningManager", "prepareReplacement", "claimUpdatePass", "claimGlobalUpdate", "npm", "npmAsync", "spawn", "spawnGlobal"] as const) watch(name);
-  let recheckedUnderHold = false;
-  fixture.rt.waitForInstalledGeneration = async () => { recheckedUnderHold = heldUpdateClosureNonce() !== undefined && readUpdateRecovery()?.phase === "paused"; };
-  let error: string | undefined;
-  try { await recoverInterruptedUpdate(fixture.rt, false); } catch (e) { error = (e as Error).message; }
-  const evidence = { error: error ?? null, underHold, ran, recheckedUnderHold, after: readUpdateRecovery() ?? null };
-  assert.ok(error === undefined && readUpdateRecovery() === undefined && !existsSync(snapshot), `the finisher finished: ${JSON.stringify(evidence)}`);
-  assert.ok(recheckedUnderHold, `the recheck ran under the hold with the record still paused: ${JSON.stringify(evidence)}`);
-  assert.deepEqual(underHold, [], `no seat, connector or npm work runs while the finisher holds the closure: ${JSON.stringify(evidence)}`);
-  assert.equal(heldUpdateClosureNonce(), undefined, `the finisher released the closure: ${JSON.stringify(evidence)}`);
-  rmSync(snapshot, { recursive: true, force: true });
-  clearUpdateRecovery();
+  const watched = ["reconcile", "refreshConnectors", "refreshClients", "prepareReconciliation", "collectCompletedConnectorSets", "finishDeferredActivation",
+    "reportRunningManager", "prepareReplacement", "claimUpdatePass", "claimGlobalUpdate", "npm", "npmAsync", "spawn", "spawnGlobal", "waitForInstalledGeneration"] as const;
+  const finisher = (recheck: () => Promise<undefined | { retainedLocal: string }>) => {
+    const fixture = updateRuntime({ version: "0.13.2", npm: (args) => args[0] === "root" ? { status: 0, stdout: "/global/node_modules\n" } : { status: 0, stdout: '"0.13.2"' } });
+    fixture.rt.recoveryOwnerStart = () => undefined;
+    fixture.rt.waitForInstalledGeneration = recheck;
+    const underHold: string[] = [];
+    const ran: string[] = [];
+    for (const name of watched) {
+      const real = fixture.rt[name] as unknown as ((...args: unknown[]) => unknown) | undefined;
+      (fixture.rt as unknown as Record<string, unknown>)[name] = (...args: unknown[]) => {
+        ran.push(name);
+        if (heldUpdateClosureNonce() !== undefined) underHold.push(name);
+        return real?.(...args);
+      };
+    }
+    return { ...fixture, underHold, ran };
+  };
+  const run = async (fixture: { rt: UpdateRuntime }) => {
+    try { await recoverInterruptedUpdate(fixture.rt, false); return undefined; } catch (e) { return (e as Error).message; }
+  };
+  {
+    const { snapshot } = leave();
+    const answered = finisher(async () => undefined);
+    const error = await run(answered);
+    const evidence = { error: error ?? null, underHold: answered.underHold, ran: answered.ran, after: readUpdateRecovery() ?? null, snapshot: existsSync(snapshot) };
+    assert.ok(error === undefined && readUpdateRecovery() === undefined && !existsSync(snapshot), `the finisher finished: ${JSON.stringify(evidence)}`);
+    assert.ok(answered.ran.includes("waitForInstalledGeneration"), `the Managers were rechecked: ${JSON.stringify(evidence)}`);
+    assert.deepEqual(answered.underHold, [], `the recheck and every seat, connector and npm effect run outside the closure: ${JSON.stringify(evidence)}`);
+    assert.equal(heldUpdateClosureNonce(), undefined, `the closure is released: ${JSON.stringify(evidence)}`);
+    rmSync(snapshot, { recursive: true, force: true });
+    clearUpdateRecovery();
+  }
+  {
+    // The record changes between the recheck and the section: the section refuses and keeps both.
+    const { snapshot } = leave();
+    const changed = finisher(async () => {
+      const current = readUpdateRecovery()!;
+      writeForeignRecovery({ ...current, reason: "another finisher wrote this", owner: { pid: 5050, start: "other", nonce: "other-nonce" } });
+      return undefined;
+    });
+    const error = await run(changed);
+    const after = readUpdateRecovery();
+    const evidence = { error: error ?? null, after: after ?? null, snapshot: existsSync(snapshot), underHold: changed.underHold };
+    assert.ok(after?.reason === "another finisher wrote this" && existsSync(snapshot), `a record changed after the recheck is refused, and the record and snapshot are kept: ${JSON.stringify(evidence)}`);
+    assert.ok(!changed.events.some(event => event.startsWith("global:install:")), `nothing is rolled back: ${JSON.stringify(evidence)}`);
+    assert.equal(heldUpdateClosureNonce(), undefined, `the closure is released after a refusal: ${JSON.stringify(evidence)}`);
+    rmSync(snapshot, { recursive: true, force: true });
+    clearUpdateRecovery();
+  }
+  {
+    // A recheck that fails or never answers is bounded outside the section: the closure is not held across it,
+    // and the record and snapshot stay as they are.
+    for (const [label, recheck] of [
+      ["fails", async () => { throw new Error("the status read failed"); }],
+      ["times out", async () => { throw new Error("no convergence progress for 120s"); }],
+    ] as const) {
+      const { snapshot, record } = leave();
+      let heldDuringRecheck: boolean | undefined;
+      const failing = finisher(async () => { heldDuringRecheck = heldUpdateClosureNonce() !== undefined; return recheck(); });
+      const error = await run(failing);
+      const evidence = { label, error: error ?? null, heldDuringRecheck, after: readUpdateRecovery() ?? null };
+      assert.equal(heldDuringRecheck, false, `a recheck that ${label} runs without the closure: ${JSON.stringify(evidence)}`);
+      assert.ok(JSON.stringify(readUpdateRecovery()) === JSON.stringify(record) && existsSync(snapshot), `a recheck that ${label} leaves the record and snapshot as they are: ${JSON.stringify(evidence)}`);
+      assert.equal(heldUpdateClosureNonce(), undefined, `the closure is released after a recheck that ${label}: ${JSON.stringify(evidence)}`);
+      rmSync(snapshot, { recursive: true, force: true });
+      clearUpdateRecovery();
+    }
+  }
 }
 
 // --- a journal another transaction rewrote is not this transaction's to finish ----------------------
