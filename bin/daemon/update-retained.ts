@@ -37,10 +37,18 @@ export type RetainedCut = RetainedExpectation & { cutAt: number };
  *  owner's id of the worker that produced it (`worker` undefined when the reply carried none). */
 export type ServiceOccurrence = { owner: { pid: number; birth: string }; worker?: string };
 
-/** The occurrence fence for the retain step. Not defined yet: it admits nothing. */
-export function retainedOccurrence(_cut: ServiceOccurrence, _first: ServiceOccurrence | undefined, _now: ServiceOccurrence, _workerMode: boolean):
+const sameOwner = (a: ServiceOccurrence, b: ServiceOccurrence) => a.owner.pid === b.owner.pid && a.owner.birth === b.owner.birth;
+const same = (a: ServiceOccurrence, b: ServiceOccurrence) => sameOwner(a, b) && a.worker === b.worker;
+
+/** The occurrence fence for the retain step. The first occurrence after the cut that differs from the cut's is
+ *  pinned; any later change is refused, never re-pinned. In owner/worker mode a reply without the owner's worker
+ *  id is unknown, never treated as a single-process reply. It is a fence, not proof of which update restarted it. */
+export function retainedOccurrence(cut: ServiceOccurrence, first: ServiceOccurrence | undefined, now: ServiceOccurrence, workerMode: boolean):
   { state: "pinned"; pin: ServiceOccurrence } | { state: "unknown" | "changed"; reason: string } {
-  return { state: "unknown", reason: "the service occurrence fence is not built" };
+  if (workerMode && now.worker === undefined) return { state: "unknown", reason: "the service did not identify the worker that answered" };
+  if (first !== undefined) return same(first, now) ? { state: "pinned", pin: first } : { state: "changed", reason: "the background service changed again during the update" };
+  if (same(cut, now)) return { state: "unknown", reason: "the background service has not yet changed to the installed version" };
+  return { state: "pinned", pin: now };
 }
 
 /** The rows a status read gives for the retain step. Only a worker started after the cut attests for its
