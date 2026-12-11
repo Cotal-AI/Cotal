@@ -3,7 +3,7 @@ import { homeCotalDir } from "@cotal-ai/workspace";
 import type { IdpSession } from "./login.js";
 
 const sessions = new AsyncLocalStorage<string>();
-const exchangeRetries = new AsyncLocalStorage<number>();
+const exchangeRetries = new AsyncLocalStorage<true>();
 const conversationLogoutSession = new AsyncLocalStorage<{ idp: string; session: IdpSession }>();
 
 /** Keep cleanup on the session being revoked even if another login is committed during sign-out. */
@@ -26,12 +26,13 @@ export function idpSessionDir(): string {
   return sessions.getStore() ?? homeCotalDir();
 }
 
-/** Allow remote credential exchanges in one continuity read to retry within a shared two-minute budget. */
+/** Allow each remote credential exchange in one continuity read to retry for two minutes of its own.
+ *  The scope holds no clock, so time spent elsewhere in it, such as at a prompt, counts against nothing. */
 export function withRemoteExchangeRetry<T>(run: () => T): T {
-  return exchangeRetries.run(Date.now() + 120_000, run);
+  return exchangeRetries.run(true, run);
 }
 
-/** Absent outside an explicitly retrying continuity read. */
-export function remoteExchangeRetryDeadline(): number | undefined {
-  return exchangeRetries.getStore();
+/** False outside an explicitly retrying continuity read. */
+export function remoteExchangeRetryAllowed(): boolean {
+  return exchangeRetries.getStore() === true;
 }

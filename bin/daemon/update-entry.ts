@@ -424,6 +424,7 @@ async function stopConsentInventory(plan: Extract<UpdateAdmission, { disposition
     const rows = fresh.data as { name: string; id: string; lifecycleUid: string }[];
     if (!fresh.ok || !Array.isArray(rows) || rows.length !== manager.agents.length || manager.agents.some(agent => !rows.some(row => row.name === agent.name && row.id === agent.id && row.lifecycleUid === agent.lifecycleUid))) throw new Error("target-issued agent inventory changed after consent; no further stops authorized");
     for (const agent of manager.agents) {
+      console.log(`stopping ${agent.name} in ${manager.space}`);
       const result = await askManager(client, manager.space, target.server, "stop", { name: agent.name }, target.auth, "owner", 20_000, { instanceId: manager.instanceId, expectedTarget: { id: agent.id, lifecycleUid: agent.lifecycleUid } });
       if (!result.ok) throw new Error(result.error ?? `could not stop ${agent.name}`);
     }
@@ -518,6 +519,7 @@ async function legacyAgentBlock(space: string, instanceId: string, agentCount: n
       const current = fresh.data as typeof inventory;
       if (current.length !== inventory.length || inventory.some(agent => !current.some(row => row.id === agent.id && row.lifecycleUid === agent.lifecycleUid && row.name === agent.name))) throw new Error("agent inventory changed after consent; no further stops authorized; retry the update");
       for (const agent of inventory) {
+        console.log(`stopping ${agent.name} in ${space}`);
         const stopped = await askManager(client, space, target.server, "stop", { name: agent.name }, target.auth, "owner", 20_000, { instanceId, expectedTarget: { id: agent.id, lifecycleUid: agent.lifecycleUid } });
         if (!stopped.ok) throw new Error(stopped.error ?? `could not stop ${agent.name}`);
       }
@@ -923,6 +925,7 @@ const composed: Command = { ...command, async run(args) {
         active.length && active.every(manager => manager.state === "answering" && manager.instanceId)) {
       releaseCurrentReconciliation = claimCurrentReconciliation(daemon.version);
     }
+    if (!releaseCurrentReconciliation && active.length) console.log(`checking ${active.length} hosted Manager(s)`);
     for (let manager of releaseCurrentReconciliation ? [] : active) {
       // A failed earlier observation is not proof that a retained child's endpoint cannot answer.
       // Keep the fresh, instance-pinned custody check below as the authority for update admission.
@@ -945,6 +948,7 @@ const composed: Command = { ...command, async run(args) {
         if (current.version !== updateRuntime.version() || replacement?.pid !== undefined ||
             (manager.pid !== undefined && processBirth(manager.pid) !== undefined)) throw error;
         hostedSpaces = hostedSpaces.filter(space => space !== manager.space);
+        console.log(`hosted Manager ${manager.space}: instance ${manager.instanceId} stopped during the update; not checked`);
         return undefined;
       });
       if (!status) continue;
