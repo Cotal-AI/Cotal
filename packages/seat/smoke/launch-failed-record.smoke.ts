@@ -1,9 +1,13 @@
 /**
  * A launch that failed after its seat scope may exist leaves a record of that scope, so the scope is
- * never known only from one error at spawn time. The record names no process: its pids are 0 and it
- * carries no start identity, and `launchFailed` marks it. A reap signals nothing for it. While a unit
- * is loaded under its scope name the reap refuses, names the scope and keeps the record; once the
- * occurrence is gone the reap removes the record and says so. Adoption refuses it, and a drain lists it.
+ * never known only from one error at spawn time. The evidence names no process. A reap signals nothing
+ * for it. While a unit is loaded under its scope name the reap refuses, names the scope and keeps it;
+ * once the occurrence is gone the reap removes it and says so. Adoption refuses it, and a drain lists it.
+ *
+ * LF9-LF12: the failure evidence is a marker file of its own beside the seat's record, never the
+ * record itself, because a custodian may still publish a real record after the launcher gave up.
+ * A real record, whenever it lands, takes precedence over the marker, and clearing a marker is
+ * reported as clearing a stale marker, never as a seat's processes proved gone.
  *
  * Runs against a fake `systemctl` first on PATH, which answers from a state file and records every
  * call, so no unit is started or stopped. Every reap runs in a child process in a process group of its
@@ -14,6 +18,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { drainSeats, loadSeat, reapSeat, recordPath, seatId, seatScopeName, type SeatRecord } from "../src/index.js";
+import * as launcher from "../src/launcher.js";
 
 if (process.platform !== "linux") {
   console.log(`SEAT LAUNCH FAILED RECORD COMPLETE on ${process.platform}: custody transport unsupported (no skip-as-pass)`);
@@ -74,19 +79,21 @@ const setState = (value: Record<string, unknown>): void => writeFileSync(state, 
 const stops = (): string[] => (existsSync(calls) ? readFileSync(calls, "utf8") : "").split("\n").filter((l) => l.startsWith("--user stop "));
 const resetCalls = (): void => writeFileSync(calls, "");
 
-/** The record a failed scoped launch leaves, as the launcher writes it: no process, the scope named. */
+/** What a failed scoped launch leaves: a marker file beside the (absent) record, naming the scope. */
 function launchFailedRecord(root: string, opts: { invocation?: string; marked?: boolean } = {}): SeatRecord {
   const id = seatId();
-  const rec = {
-    version: 1, id, name: `failed-${id.slice(0, 6)}`, socket: join(root, id, "s"), token: "fake-token",
-    custodianPid: 0, childPid: 0, bootId: boot, space: "space-under-test", managerInstanceId: "manager-under-test",
-    scope: seatScopeName(id),
-    ...(opts.marked === false ? {} : { launchFailed: { at: new Date(0).toISOString(), ...(opts.invocation ? { invocation: opts.invocation } : {}) } }),
-  };
   mkdirSync(join(root, id), { recursive: true, mode: 0o700 });
-  writeFileSync(recordPath(root, id), JSON.stringify(rec), { mode: 0o600 });
-  return rec as SeatRecord;
+  if (opts.marked === false) {
+    // An older reader's shape: a record with pid 0 and no start identity, and no marker.
+    const rec = { version: 1, id, name: `failed-${id.slice(0, 6)}`, socket: join(root, id, "s"), token: "fake-token",
+      custodianPid: 0, childPid: 0, bootId: boot, space: "space-under-test", managerInstanceId: "manager-under-test", scope: seatScopeName(id) };
+    writeFileSync(recordPath(root, id), JSON.stringify(rec), { mode: 0o600 });
+    return rec as SeatRecord;
+  }
+  writeFileSync(join(root, id, "failed-launch.json"), JSON.stringify({ v: 1, id, scope: seatScopeName(id), at: new Date(0).toISOString(), ...(opts.invocation ? { invocation: opts.invocation } : {}) }), { mode: 0o600 });
+  return { id, scope: seatScopeName(id) } as SeatRecord;
 }
+const markerOf = (root: string, id: string): string => join(root, id, "failed-launch.json");
 
 /** One reap in a child process that leads its own process group. */
 async function reapInChild(root: string, id: string): Promise<{ ok: boolean; message?: string; evidence?: { outcome: string; detail?: string }; alive: boolean }> {
@@ -111,49 +118,107 @@ try {
     setState({ [rec.scope!]: { loaded: true, invocation: OURS } });
     resetCalls();
     const r = await reapInChild(root, rec.id);
-    check("LF1 a reap of a launch-failed record whose scope is loaded refuses, names the scope and keeps the record",
-      !r.ok && (r.message ?? "").includes(rec.scope!) && /launch failed/.test(r.message ?? "") && existsSync(recordPath(root, rec.id)), r);
+    check("LF1 a reap of a failed launch's marker whose scope is loaded refuses, names the scope and keeps the marker",
+      !r.ok && (r.message ?? "").includes(rec.scope!) && /launch failed/.test(r.message ?? "") && existsSync(markerOf(root, rec.id)), r);
     check("LF2 that reap signals nothing and issues no stop: its child process ended normally", r.alive && stops().length === 0, { alive: r.alive, stops: stops() });
 
     setState({ [rec.scope!]: { loaded: false } });
     resetCalls();
     const after = await reapInChild(root, rec.id);
-    check("LF3 once the scope has unloaded, a reap removes the record and reports the failed launch's scope as gone",
-      after.ok && after.evidence?.outcome === "reaped" && !existsSync(recordPath(root, rec.id)) && (after.evidence?.detail ?? "").includes(rec.scope!), after);
+    check("LF3 once the scope has unloaded, a reap removes the marker and names the scope",
+      after.ok && !existsSync(markerOf(root, rec.id)) && (after.evidence?.detail ?? "").includes(rec.scope!), after);
   }
   {
     const rec = launchFailedRecord(root, { invocation: OURS });
     setState({ [rec.scope!]: { loaded: true, invocation: OTHER } });
     resetCalls();
     const r = await reapInChild(root, rec.id);
-    check("LF4 a later occurrence under the scope name (another invocation) means the failed launch's occurrence is gone: the record is removed and that unit is not stopped",
-      r.ok && r.evidence?.outcome === "reaped" && !existsSync(recordPath(root, rec.id)) && stops().length === 0, { r, stops: stops() });
+    check("LF4 a later occurrence under the scope name (another invocation) means the failed launch's occurrence is gone: the marker is removed and that unit is not stopped",
+      r.ok && !existsSync(markerOf(root, rec.id)) && stops().length === 0, { r, stops: stops() });
   }
   {
     const rec = launchFailedRecord(root);
     setState({ [rec.scope!]: { loaded: true, invocation: OTHER } });
     resetCalls();
     const r = await reapInChild(root, rec.id);
-    check("LF5 with no invocation recorded and a unit loaded under the name, the reap cannot tell: it refuses, names the scope and keeps the record",
-      !r.ok && (r.message ?? "").includes(rec.scope!) && existsSync(recordPath(root, rec.id)) && stops().length === 0, r);
+    check("LF5 with no invocation recorded and a unit loaded under the name, the reap cannot tell: it refuses, names the scope and keeps the marker",
+      !r.ok && (r.message ?? "").includes(rec.scope!) && existsSync(markerOf(root, rec.id)) && stops().length === 0, r);
     let adopted = "";
     try {
       loadSeat(root, rec.id);
     } catch (e) {
       adopted = (e as Error).message;
     }
-    check("LF6 adoption refuses a launch-failed record: there is no seat to adopt", /launch failed/.test(adopted), adopted);
+    check("LF6 adoption refuses a seat whose only evidence is a failed launch's marker: there is no seat to adopt", /launch failed/.test(adopted), adopted);
     const listed = (await drainSeats(root)).find((e) => e.id === rec.id);
-    check("LF7 an inventory lists the launch-failed record as refused and names its scope", listed?.state === "refused" && listed.detail.includes(rec.scope!) && /launch failed/.test(listed.detail), listed);
+    check("LF7 an inventory lists a failed launch's marker as refused and names its scope", listed?.state === "refused" && listed.detail.includes(rec.scope!) && /launch failed/.test(listed.detail), listed);
   }
   {
-    // An older reader's rule, on a record with no marker: no process start identity is never signalled.
+    // The released reap rule, on a record with no marker: no process start identity is never signalled.
+    // (Released loadSeat would return such a record; that is why the marker is a file of its own.)
     const rec = launchFailedRecord(root, { marked: false });
     setState({});
     resetCalls();
     const r = await reapInChild(root, rec.id);
     check("LF8 a record with pid 0 and no start identity, without the marker, is refused, signals nothing and is kept",
       !r.ok && /no process start identity/.test(r.message ?? "") && r.alive && existsSync(recordPath(root, rec.id)) && stops().length === 0, r);
+  }
+  // LF9-LF12: the marker file and a real record side by side.
+  const markerPath = (id: string): string => join(root, id, "failed-launch.json");
+  const writeMarker = (id: string, invocation?: string): void => {
+    mkdirSync(join(root, id), { recursive: true, mode: 0o700 });
+    writeFileSync(markerPath(id), JSON.stringify({ v: 1, id, scope: seatScopeName(id), at: new Date(0).toISOString(), ...(invocation ? { invocation } : {}) }), { mode: 0o600 });
+  };
+  /** A real custody record whose custodian and child are gone (dead pids, start tokens no process has). */
+  const writeReal = (id: string): string => {
+    const real = JSON.stringify({ version: 1, id, name: "real", socket: join(root, id, "s"), token: "fake-real-token",
+      custodianPid: 2 ** 22 - 7, childPid: 2 ** 22 - 9, custodianStart: "1", childStart: "1", bootId: boot,
+      space: "space-under-test", managerInstanceId: "manager-under-test", scope: seatScopeName(id) });
+    mkdirSync(join(root, id), { recursive: true, mode: 0o700 });
+    writeFileSync(recordPath(root, id), real, { mode: 0o600 });
+    return real;
+  };
+  {
+    // The marker's writer, as the launcher calls it, over a record a late custodian already wrote.
+    const id = seatId();
+    const real = writeReal(id);
+    const noteFailedLaunch = (launcher as unknown as { noteFailedLaunch?: (root: string, id: string, scope: string, invocation?: string) => void }).noteFailedLaunch;
+    let threw = "";
+    try {
+      noteFailedLaunch?.(root, id, seatScopeName(id), OURS);
+    } catch (e) {
+      threw = (e as Error).message;
+    }
+    check("LF9 the failed-launch evidence never replaces a real custody record: record.json stays byte-identical and the evidence is a marker file of its own",
+      typeof noteFailedLaunch === "function" && threw === "" && readFileSync(recordPath(root, id), "utf8") === real && existsSync(markerPath(id)), { exported: typeof noteFailedLaunch, threw, marker: existsSync(markerPath(id)) });
+  }
+  {
+    // A marker first, then the custodian's real record lands beside it: the real one decides.
+    const id = seatId();
+    writeMarker(id, OURS);
+    writeReal(id);
+    setState({ [seatScopeName(id)]: { loaded: false } });
+    resetCalls();
+    const r = await reapInChild(root, id);
+    check("LF10 a real record beside a marker takes precedence: the reap is the real record's reap (its processes proved gone, record removed), not the marker's",
+      r.ok && r.evidence?.outcome === "reaped" && !/failed-launch marker/.test(r.evidence?.detail ?? "") && !existsSync(recordPath(root, id)), r);
+  }
+  {
+    // A marker alone whose scope is gone: clearing it is not evidence that a seat ended.
+    const id = seatId();
+    writeMarker(id, OURS);
+    setState({ [seatScopeName(id)]: { loaded: false } });
+    resetCalls();
+    const r = await reapInChild(root, id);
+    check("LF11 clearing a marker alone is reported as clearing a stale failed-launch marker, never as custodian or child gone, and never as outcome reaped",
+      r.ok && r.evidence?.outcome !== "reaped" && /stale failed-launch marker/.test(r.evidence?.detail ?? "") && !/custodian|child/.test(r.evidence?.detail ?? "") && !existsSync(markerPath(id)), r);
+  }
+  {
+    const id = seatId();
+    writeMarker(id, OURS);
+    setState({ [seatScopeName(id)]: { loaded: true, invocation: OURS } });
+    const listed = (await drainSeats(root)).find((e) => e.id === id);
+    check("LF12 an inventory lists a marker alone, with its scope still loaded, as refused and names the scope", listed?.state === "refused" && listed.detail.includes(seatScopeName(id)), listed);
   }
 } finally {
   rmSync(work, { recursive: true, force: true });
