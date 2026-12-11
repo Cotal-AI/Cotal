@@ -19,7 +19,7 @@ import { complete } from "../src/commands/completion.js";
 import { scaffoldCheckCommand } from "../src/commands/endpoint-authoring.js";
 import { displayCmd } from "../src/lib/self-exec.js";
 import { EXT_UPDATE_PARENT_ENV, ext } from "../src/commands/ext.js";
-import { hostPackageDir, isCommandFailure, MeshTargetError, seededCommandsMismatch, telemetrySettingsPath, writeUpdateRecovery, readUpdateRecovery, clearUpdateRecovery } from "@cotal-ai/workspace";
+import { hostPackageDir, isCommandFailure, MeshTargetError, seededCommandsMismatch, telemetrySettingsPath, writeUpdateRecovery, readUpdateRecovery, clearUpdateRecovery, markInitialActivation } from "@cotal-ai/workspace";
 import { executeUpdate, recoverInterruptedUpdate, installedUpdatePrefix, parseNpmVersion, printLegacyReport, reportRunningManagers, update, validateUpdateArguments, verifyCurrentExtension, verifyGlobalEntry, type UpdateRuntime } from "../src/commands/update.js";
 import { runNpmAsync } from "../src/commands/update-process.js";
 import { supervisorMayServe } from "../src/lib/manager-proc.js";
@@ -2510,6 +2510,31 @@ function writeForeignRecovery(record: Record<string, unknown>): void {
   await update({ values: {}, positionals: [], raw: [] }, plain.rt);
   const after = readUpdateRecovery();
   assert.equal(JSON.stringify(after), JSON.stringify(foreign), `the other updater's journal is left: ${JSON.stringify({ after: after ?? null, foreign: foreign ?? null })}`);
+  clearUpdateRecovery();
+  process.exitCode = undefined;
+}
+
+// --- only the first reconcile child of a transaction is marked as its initial activation -----------
+// The parent marks the journal just before its first reconcile child; the target retry and the restored
+// version's reconcile children start with no marker on the journal.
+{
+  const seen: Array<{ target: string | undefined; marked: boolean }> = [];
+  let call = 0;
+  const marked = updateRuntime({
+    npm: (args) => args[0] === "view" ? { status: 0, stdout: '"0.13.2"' } : args[0] === "root" ? { status: 0, stdout: "/global/node_modules\n" } : { status: 0 },
+    spawn: (_file, _args, env) => {
+      seen.push({ target: env.COTAL_UPDATE_TARGET_VERSION, marked: readUpdateRecovery()?.initialActivation !== undefined });
+      // The first child fails, so the parent retries the target and then restores the previous version.
+      return call++ === 0 ? { status: 1, stderr: "first reconcile failed" } : { status: 0 };
+    },
+  });
+  marked.rt.beforeInitialReconcile = () => { const id = markInitialActivation({ version: "0.13.2" }); marked.events.push(`mark:${id ? "yes" : "no"}`); };
+  await executeUpdate(true, marked.rt);
+  const evidence = { seen, events: marked.events.filter(event => event.startsWith("mark:")) };
+  assert.ok(seen.length >= 2, `the parent started more than one reconcile child: ${JSON.stringify(evidence)}`);
+  assert.equal(seen[0]?.marked, true, `the first reconcile child sees the marker: ${JSON.stringify(evidence)}`);
+  assert.ok(seen.slice(1).every(row => !row.marked), `no later reconcile child (target retry, restored version) sees it: ${JSON.stringify(evidence)}`);
+  assert.deepEqual(evidence.events, ["mark:yes"], `the parent marks exactly once: ${JSON.stringify(evidence)}`);
   clearUpdateRecovery();
   process.exitCode = undefined;
 }
