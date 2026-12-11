@@ -29,6 +29,8 @@ export const REFUSED_WORDING: ReadonlyArray<readonly [RegExp, string]> = [
   [/cannot (?:survive|preserve|update)/i, "says the update cannot happen"],
   [/run `?cotal update[^`]*`? again|then run `?cotal update/i, "tells the person to run the update again"],
   [/\brestore (?:the|that|a|its)\b/i, "tells the person to restore something"],
+  [/`?kill (?:-\w+ )?\d+`?|\bkill -(?:TERM|KILL|9|15)\b/i, "tells the person to kill a process"],
+  [/stop (?:it|the Manager|this Manager) through|stopping it can end/i, "tells the person to stop the Manager that holds their agents"],
 ];
 
 export function refusedWording(text: string): Array<{ line: string; rule: string }> {
@@ -91,8 +93,9 @@ async function noRepairLeft(rig: Rig, label: string) {
   const recoveryFile = join(windows ? join(process.env.LOCALAPPDATA ?? homedir(), "Cotal") : join(homedir(), ".cotal"), "update-recovery.json");
   const version = await rig.cotal("version", ["--version"]);
   const text = version.stdout + version.stderr;
-  check(`${label}: no recovery record and no repair line afterwards`, !existsSync(recoveryFile) && !/needs repair|Reconciliation pending|updates are paused/i.test(text),
-    { recovery: existsSync(recoveryFile) ? JSON.parse(readFileSync(recoveryFile, "utf8")) : null, version: text.slice(0, 600) });
+  const repair = text.split(/\r?\n/).filter(line => /needs repair|Reconciliation pending|updates are paused/i.test(line));
+  check(`${label}: no recovery record and no repair line afterwards`, !existsSync(recoveryFile) && repair.length === 0,
+    { recovery: existsSync(recoveryFile) ? JSON.parse(readFileSync(recoveryFile, "utf8")) : null, repair, stderr: version.stderr.slice(-800) });
 }
 
 /** One step 1 cell: `cotal update --self` from the candidate to candidate+1 with two running agents. */
