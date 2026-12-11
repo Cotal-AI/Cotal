@@ -92,7 +92,13 @@ type UngatedExemption = { reason: string; recheckBy: string };
 // 34 → 35 on 2026-12-05: the Linux updater timeout suite starts real transient systemd user units and
 // refuses to run without --real-systemd, which no CI job passes.
 // 35 → 34 on 2026-12-06: a live suite that called a vendor API left with the package it tested.
-const EXPECTED_EXEMPTIONS = 34;
+// 34 → 35 on 2026-12-10: the chat install-lock wait suite is a red reproduction, held out of the gate
+// until chat stops waiting on the installation before it opens.
+// 35 → 36 on 2026-12-10: the unstarted-update suite had no script, so nothing ran it; it has one now
+// and is held out until it is run alone and gated.
+// 36 → 35 on 2026-12-11: the chat install-lock wait suite passed alone (13 of 13 in 166 s) once chat,
+// send, join and invoke stopped waiting on the installation, and is gated through a fragment.
+const EXPECTED_EXEMPTIONS = 35;
 // Reviewed 2026-12-01, when every date below fell due and reddened this gate. The entries written with
 // `standing` each name a tool, a login or an argument that no CI job supplies: the workflows install
 // no codex, pi, orca, jcode, opencode or hermes CLI and hold no model login, and none passes an
@@ -146,6 +152,7 @@ const UNGATED: Record<string, UngatedExemption> = {
   // it shows up in production; and it shares no assumption with the redactor, which itself encodes
   // a belief about which fields matter and could be wrong in the same direction as the mapper.
   "smoke:agui-map:real": standing("names an operator's own uncommittable session JSONL (COTAL_AGUI_SESSION); the fixture arm is gated as smoke:agui-map"),
+  "smoke:update-unstarted": rerunOwed("had no script until 2026-12-10, so nothing ran it and its last recorded pass is by hand; it runs real built-CLI updates and a live stack, and is gated through a `ci-suites.d` fragment once it passes alone"),
   "smoke:seed-tarball:live": rerunOwed("failed in both runs alone in a private home: the first ran 2501 s and its `update --self` from published 0.183.0 hit the suite's 300 s limit while the machine was loaded, the second ran 1403 s and an `update` refused because another process's Manager was visible; every check before those passed"),
   // `smoke:user-spawn:live` left this list when it was gated: it had thrown at section B1e on a
   // missing explicit `tls` and stopped after 14 of its 66 cells, and being ungated is why nobody

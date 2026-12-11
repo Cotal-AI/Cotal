@@ -393,6 +393,8 @@ still writing, `cotal ext remove` leaves that seed alone, so taking the recorded
 not refused before it runs. Ordinary startup still refuses an interrupted seed or a recovery journal.
 A child that may still be installing also refuses removal under the extension writer lock, even if
 startup seeding was skipped. A command or subcommand that declares `reads` installs and refreshes nothing.
+`cotal chat`, `send`, `join` and `invoke` also seed nothing, because they neither install, launch nor
+load a connector, so they start at once while another Cotal command is changing the installation.
 The CLI never imports a built-in whose installed version differs from the binary's. Its error names
 the package and the `cotal ext seed` remedy instead.
 

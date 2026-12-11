@@ -163,7 +163,7 @@ function checkDeniedManagerUpdate(bin: string, cwd: string, project: string, spa
       }
       writeFileSync(stamp, JSON.stringify({ generation: "0.0.1" }));
       const before = snapshot();
-      const seed = run(["send", "--space", space, "-c", "general", "seed hold probe"], { COTAL_SKIP_CONNECTOR_SEED: "0" });
+      const seed = run(["ext", "remove", "@fixture/absent"], { COTAL_SKIP_CONNECTOR_SEED: "0" });
       const output = seed.stdout + seed.stderr;
       assert.ok(seed.stderr.includes(`${detail}; its connectors stay at their existing version until the Manager is restarted`), output);
       assert.doesNotMatch(output, /migrated operator-global seed store/);
