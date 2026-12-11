@@ -65,7 +65,8 @@ export function startHermesEvents(agent: MeshAgent, config: AgentConfig, journal
     async () => {
       await agent.waitUntilConnected();
       const workspaceRoot = resolveEventsStateRoot(process.env);
-      const principal = principalKey(agent.ep.principal.owner, agent.ep.principal.actor).key;
+      const own = agent.eventPlane.principal();
+      const principal = principalKey(own.owner, own.actor).key;
       const location = await ensureEventWalDir({ workspaceRoot, space: config.space, principal, threadId });
       lock = location.lock;
       if (!merged) {
@@ -94,7 +95,7 @@ export function startHermesEvents(agent: MeshAgent, config: AgentConfig, journal
         reasoning: config.reasoningEvents,
       });
       return AguiEmitter.start({
-        endpoint: agent.ep,
+        endpoint: agent.eventPlane.events(),
         withholdPayloads: config.eventPayloadsWithheld,
         wal,
         subjectFrontier,
