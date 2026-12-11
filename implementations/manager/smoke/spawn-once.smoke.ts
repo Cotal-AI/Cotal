@@ -18,7 +18,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { connect } from "@nats-io/transport-node";
 import {
   createSpaceAuth, mintCreds, newIdentity, standaloneConnectOpts, setupSpaceStreams,
-  DEV_OWNER, digestIdToken, epCall, invokeCommand, resolveService, readAcceptedRow, readGoalResult, readGoalIndex, registry,
+  DEV_OWNER, digestIdToken, epCall, invokeCommand, principalKey, resolveService, readAcceptedRow, readGoalResult, readGoalIndex, registry,
   type AgentHandle, type Connector, type EpCaller, type IssuedCaller, type LaunchOpts, type LaunchSpec, type OnceSeat, type Runtime,
 } from "@cotal-ai/core";
 import { authDir, saveSpaceAuth, agentLifecycleSecretFilePaths, mintControlInstrument, workspaceSecretStore } from "@cotal-ai/workspace";
@@ -313,9 +313,28 @@ try {
   check("the task is still served after a sweep, with no deadline on its row", turns3.length === 1 && turns3[0]!.deadlineAt === undefined, turns3);
   const d3 = await call("despawn", {}, { target: { actor: s3.seat!.id, lifecycleUid: s3.seat!.lifecycleUid, mode: "any" } });
   const cancelled3 = await resultOf(s3.once!.goalId, 20_000);
-  check("a despawn ends it: the task is cancelled `despawned` at the proved exit",
-    d3.ok === true && cancelled3?.state === "cancelled" && (cancelled3.data as { reason?: string }).reason === "despawned", { d3, cancelled3 });
+  const requester = principalKey(runner.owner, runner.actor).key;
+  check("a despawn ends it: the task is cancelled `despawned` at the proved exit, naming who asked",
+    d3.ok === true && cancelled3?.state === "cancelled" && (cancelled3.data as { reason?: string }).reason === "despawned"
+      && (cancelled3.data as { requester?: string }).requester === requester, { d3, cancelled3 });
   check("...and the seat is gone and its debt cleared", await gone(s3.name!, s3.seat!.handle) && await debtCleared(s3.once!.goalId));
+
+  console.log("\n6b. a task with a deadline is despawned before it yields: it ends at the exit, not at its deadline");
+  const s3b = await spawnOnce({ prompt: "stopped early", once: { deadlineMs: 120_000 } });
+  const logged: string[] = [];
+  const logError = console.error;
+  console.error = (...args: unknown[]) => { logged.push(args.map(String).join(" ")); logError(...args); };
+  let cancelled3b: Awaited<ReturnType<typeof resultOf>>;
+  try {
+    await call("despawn", {}, { target: { actor: s3b.seat!.id, lifecycleUid: s3b.seat!.lifecycleUid, mode: "any" } });
+    cancelled3b = await resultOf(s3b.once!.goalId, 20_000);
+  } finally { console.error = logError; }
+  check("the task is cancelled `despawned` at the proved exit, long before its deadline, naming who asked",
+    cancelled3b?.state === "cancelled" && (cancelled3b.data as { reason?: string }).reason === "despawned"
+      && (cancelled3b.data as { requester?: string }).requester === requester, cancelled3b);
+  check("...and the manager never says the task waits for its deadline terminal",
+    !logged.some((l) => l.includes(s3b.once!.goalId) && l.includes("deadline terminal")), logged);
+  await gone(s3b.name!, s3b.seat!.handle);
 
   console.log("\n7. the seat dies before it yields: the task is cancelled at the exit, with and without a deadline");
   for (const deadlineMs of [600_000, -1]) {
@@ -557,7 +576,7 @@ try {
   await broker.stop().catch(() => {});
 }
 
-const EXPECTED_CELLS = 72;
+const EXPECTED_CELLS = 74;
 console.log(`\n${fail === 0 && pass === EXPECTED_CELLS ? "SPAWN ONCE SMOKE OK ✅" : "SPAWN ONCE SMOKE FAILED"}  (${pass} passed, ${fail} failed)`);
 if (pass + fail !== EXPECTED_CELLS) {
   console.log(`SUITE INCOMPLETE — ran ${pass + fail} of ${EXPECTED_CELLS} cells; a partial run is not a pass`);
