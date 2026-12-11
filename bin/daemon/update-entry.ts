@@ -997,7 +997,9 @@ const composed: Command = { ...command, async run(args) {
       }
     }
     if (localVerdict === "legacy" || (packageCheck === "offline" && reportOfflineHostedAgents(blockedAgents))) return "legacy";
-    if (unread.length) { unreadManagers = unread.join("\n"); return deferForWorkflow(unreadManagers, standaloneReconcile, deferActivation); }
+    // An unread Manager never stops the install: every path records the deferral and goes on, so the
+    // release is installed and reconciled and nothing restarts or replaces what could not be read.
+    if (unread.length) { unreadManagers = unread.join("\n"); deferActivation(unreadManagers); return "none"; }
     if (blockedAgents.length) {
       if (usesHostedGenerationWatcher()) return deferForWorkflow(waitForLegacySeats, standaloneReconcile, deferActivation);
       const summary = blockedAgents.map(row => `${row.space}: ${row.describe}`).join("; ");
@@ -1035,7 +1037,11 @@ const composed: Command = { ...command, async run(args) {
     if (recoveryAdmission?.phase !== "restoring" && args.values.self === true && !linuxUpdateStopConsent(args.values["stop-agents"])
       && !process.env.COTAL_UPDATE_PARENT && process.env.COTAL_AUTO_UPDATE !== "1" && targetReceipt?.daemon && replacementVersion
       && await reportIndependentUpdateService(logicalExecutionEntry()!, replacementVersion, targetReceipt.daemon)) return;
-    if (unreadManagers !== undefined && admission.reason === unreadManagers.slice(0, 2000)) { console.log(`${unreadManagers}\nsoftware update finished`); return; }
+    if (unreadManagers !== undefined && admission.reason === unreadManagers.slice(0, 2000)) {
+      // A non-staged parent relays its reconcile child's output, and that child read the same Managers.
+      if (!(args.values.self === true && !staged && !process.env.COTAL_UPDATE_PARENT)) console.log(`${unreadManagers}\nsoftware update finished`);
+      return;
+    }
     if (recoveryAdmission?.phase !== "restoring") finishDeferredUpdate(admission.reason, args.values["stop-agents"], systemdActivationDeferred());
     return;
   }
