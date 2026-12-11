@@ -62,6 +62,24 @@ export function retainedObservations(status: DaemonStatus, cut: RetainedCut, fen
   }]);
 }
 
+/** What the reconcile child knows when its retained Managers settle on local proof only. */
+export type RetainedWriteFacts = {
+  workerMode: boolean;
+  cut: ServiceOccurrence;
+  pin: ServiceOccurrence;
+  /** The cut's lock holder now: gone, or alive with the birth read for its pid (undefined when unreadable). */
+  cutHolder: { state: "dead" } | { state: "alive"; birth: string | undefined };
+  /** The service lock holder now, or undefined when none could be read. */
+  holder: { pid: number; birth: string } | undefined;
+  workerVersion: string;
+  target: string;
+};
+
+/** Whether the child may record the paused retained decision. Not defined yet. */
+export function retainedWriteDecision(_facts: RetainedWriteFacts): { write: true } | { write: false; reason: string } {
+  return { write: false, reason: "not defined yet" };
+}
+
 /** Whether a value read back from the journal is a complete cut. */
 export function isRetainedCut(value: unknown): value is RetainedCut {
   const cut = value as RetainedCut | undefined;

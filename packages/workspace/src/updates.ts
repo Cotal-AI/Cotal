@@ -53,6 +53,19 @@ export function validUpdateAdmission(value: unknown): value is UpdateAdmission {
     && row.inventory.reduce((sum, manager) => sum + manager.agents.length, 0) === row.occupied;
 }
 
+/** What a target's reconcile child decided when its retained Managers settled on local proof only. */
+export interface RetainedPending {
+  readonly id: string;
+  /** The owner nonce of the transaction that cut and retained the Managers. */
+  readonly transaction: string;
+  readonly installation: string;
+  readonly target: string;
+  readonly cut: unknown;
+  readonly pin: unknown;
+  /** The line the update printed: the installed version and each Manager verified only locally. */
+  readonly line: string;
+}
+
 /** A replacement that could not be reconciled must stop unattended updates. */
 export interface UpdateRecovery {
   readonly v: 1;
@@ -73,6 +86,9 @@ export interface UpdateRecovery {
   /** The one initial-activation reconcile child this transaction started: its random id and the expected cut. A
    *  child takes it only once (consumed), so a retry, resume, repair or watcher child never sees it. */
   readonly initialActivation?: { readonly id: string; readonly cut: unknown; readonly owner: string };
+  /** The target settled its retained Managers on local proof only: the record stays paused, with this decision,
+   *  until the finisher verifies and clears it. */
+  readonly retainedPending?: RetainedPending;
   readonly reason: string;
   readonly recordedAt: string;
 }
@@ -154,6 +170,12 @@ export function markInitialActivation(cut: unknown): string | undefined {
   const id = randomBytes(16).toString("hex");
   writeUpdateRecovery({ ...record, initialActivation: { id, cut, owner: record.owner.nonce } });
   return id;
+}
+
+/** Record a local-only settlement as the paused retained decision, under the closure whose nonce the caller
+ *  holds. Not defined yet. */
+export function recordRetainedPending(_closureNonce: string | undefined, _pending: RetainedPending): boolean {
+  return false;
 }
 
 /** Remove the marker, spent or not: the parent's first child has returned, so no later child may take it. */

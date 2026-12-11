@@ -2443,6 +2443,36 @@ function writeForeignRecovery(record: Record<string, unknown>): void {
   writeFileSync(join(home, "update-recovery.json"), `${JSON.stringify({ ...record, v: 1, recordedAt: new Date().toISOString() }, null, 2)}\n`, { mode: 0o600 });
 }
 
+// --- a reconcile child that recorded the paused retained decision leaves it for the finisher ---------
+// The child is another process of the same transaction: it writes the paused record with the retained decision
+// and exits 0. The parent keeps that record and its snapshot, does not rewrite it as verified, prints no
+// "reconciled" line, collects no sets, and exits 0 (the release is installed and its service runs).
+{
+  const settled = updateRuntime({
+    npm: (args) => args[0] === "view" ? { status: 0, stdout: '"0.13.2"' } : args[0] === "root" ? { status: 0, stdout: "/global/node_modules\n" } : { status: 0 },
+    spawn: (_file, args) => {
+      const record = readUpdateRecovery();
+      if (args.includes("update") && record?.phase === "replacing" && record.owner) {
+        writeForeignRecovery({ ...record, installed: "0.13.2", phase: "paused", reason: "the retained Managers settled on local proof only",
+          retainedPending: { id: "e".repeat(32), transaction: record.owner.nonce, installation: "/global/node_modules/cotal-ai", target: "0.13.2", cut: {}, pin: {}, line: "Cotal 0.13.2 is installed and its service is running." } });
+      }
+      return { status: 0 };
+    },
+  });
+  let waited = false;
+  settled.rt.waitForInstalledGeneration = async () => { waited = true; };
+  settled.rt.collectCompletedConnectorSets = async () => void settled.events.push("collect-connector-sets");
+  const code = await executeUpdate(true, settled.rt);
+  const after = readUpdateRecovery();
+  const evidence = { code, waited, after: after ?? null, lines: settled.events.filter(event => event.startsWith("out:") || event.startsWith("err:")).slice(-8) };
+  assert.ok(after?.phase === "paused" && after.retainedPending?.target === "0.13.2", `the paused retained decision is kept as written: ${JSON.stringify(evidence)}`);
+  assert.ok(after?.snapshot && existsSync(after.snapshot), `its snapshot is kept: ${JSON.stringify(evidence)}`);
+  assert.ok(!settled.events.some(event => /reconciled|record changed/.test(event)) && !settled.events.includes("collect-connector-sets"), `nothing is reported as reconciled or foreign: ${JSON.stringify(evidence)}`);
+  assert.equal(code, 0, `the update completes (installed, service running): ${JSON.stringify(evidence)}`);
+  if (after?.snapshot) rmSync(after.snapshot, { recursive: true, force: true });
+  clearUpdateRecovery();
+}
+
 // --- a journal another transaction rewrote is not this transaction's to finish ----------------------
 // Between activation and cleanup the recovery record changes under another owner. The checks run before
 // the snapshot is discarded as well as before the journal is cleared: both stay, and nothing is reported

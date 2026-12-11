@@ -10,7 +10,7 @@ import { createSuite } from "@cotal-ai/smoke-kit";
 
 const home = mkdtempSync(join(tmpdir(), "recovery-clear-"));
 process.env.COTAL_HOME = home;
-const { clearOwnUpdateRecovery, dropInitialActivation, markInitialActivation, ownsUpdateRecovery, readUpdateRecovery, takeInitialActivation, writeUpdateRecovery } = await import("../src/updates.js");
+const { clearOwnUpdateRecovery, dropInitialActivation, markInitialActivation, ownsUpdateRecovery, readUpdateRecovery, recordRetainedPending, takeInitialActivation, writeUpdateRecovery } = await import("../src/updates.js");
 const { check, finish } = createSuite();
 
 const owner = { pid: process.pid, start: "start-1", nonce: "nonce-1" };
@@ -82,6 +82,31 @@ try {
   check("a record under another owner nonce is not owned, even when this process wrote it last", !ownsUpdateRecovery("nonce-1"));
   writeUpdateRecovery(base);
   check("a caller holding no closure owns no record", !ownsUpdateRecovery(undefined));
+  // The paused retained decision: written only into this transaction's own record, as a paused record that keeps
+  // its snapshot; a malformed one makes the record unreadable, never an ordinary pause.
+  const pending = { id: "d".repeat(32), transaction: "nonce-1", installation: "/prefix/lib/node_modules/cotal-ai", target: "2.0.0", cut: {}, pin: {}, line: "Cotal 2.0.0 is installed and its service is running." };
+  writeUpdateRecovery({ ...base, installed: "2.0.0", phase: "verified-ready", snapshot: "/config/.update-snapshot-x" });
+  check("the transaction records its paused retained decision", recordRetainedPending("nonce-1", pending));
+  const paused = readUpdateRecovery();
+  check("the record is paused, keeps its snapshot and carries the decision",
+    paused?.phase === "paused" && paused.installed === "2.0.0" && paused.snapshot === "/config/.update-snapshot-x" && paused.retainedPending?.id === pending.id, { record: paused ?? null });
+  writeUpdateRecovery({ ...base, owner: { pid: 4242, start: "other-start", nonce: "other-nonce" } });
+  const foreign = readUpdateRecovery();
+  check("a record under another owner nonce is not written", !recordRetainedPending("nonce-1", pending) && JSON.stringify(readUpdateRecovery()) === JSON.stringify(foreign));
+  writeUpdateRecovery(base);
+  check("a caller holding no closure writes nothing", !recordRetainedPending(undefined, pending) && readUpdateRecovery()?.retainedPending === undefined);
+  writeUpdateRecovery({ ...base, phase: "paused", retainedPending: { ...pending, id: "short" } });
+  let malformed = false;
+  try { readUpdateRecovery(); } catch { malformed = true; }
+  check("a malformed retained decision makes the record unreadable, never an ordinary pause", malformed);
+  writeUpdateRecovery({ ...base, phase: "paused", retainedPending: { ...pending, transaction: 7 } as never });
+  malformed = false;
+  try { readUpdateRecovery(); } catch { malformed = true; }
+  check("a retained decision without its transaction is unreadable", malformed);
+  writeUpdateRecovery({ ...base, phase: "replacing", retainedPending: pending });
+  malformed = false;
+  try { readUpdateRecovery(); } catch { malformed = true; }
+  check("a retained decision on a record that is not paused is unreadable", malformed);
   writeUpdateRecovery(base);
   clearOwnUpdateRecovery(readUpdateRecovery()!);
 } finally {

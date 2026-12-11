@@ -12,7 +12,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
 import { spaceSegment } from "@cotal-ai/workspace";
 import { attachHostedManagerUnit, observationFields, observeAdoptedManager, withoutObservation, LOCAL_ONLY_SENTENCE, type ProbeReply } from "../daemon/manager-adoption.js";
-import { retainedContinuity, retainedObservations, retainedOccurrence, type RetainedCut, type RetainedExpectation, type RetainedObservation } from "../daemon/update-retained.js";
+import { retainedContinuity, retainedObservations, retainedOccurrence, retainedWriteDecision, type RetainedWriteFacts, type RetainedCut, type RetainedExpectation, type RetainedObservation } from "../daemon/update-retained.js";
 import { waitForInstalledDaemonGeneration } from "../daemon/update-generation.js";
 import { writeManagerCleanup } from "../daemon/manager-cleanup.js";
 import { hostsNothing } from "../daemon/manager-move.js";
@@ -371,6 +371,29 @@ try {
   });
   await group("worker mode: no worker unit for this tag is single-process", async () => {
     assert.deepEqual(activeWorkerUnits("cotal-daemon.service loaded active running Cotal", daemonWorkerTag("/x/daemon.lock")), []);
+  });
+  // The paused retained decision is written only for a single-process service whose cut holder is proved gone
+  // and whose current holder is the pinned occurrence running the target. Anything less keeps today's refusal.
+  const writeFacts: RetainedWriteFacts = {
+    workerMode: false, cut: { owner: { pid: 100, birth: "b100" } }, pin: { owner: { pid: 200, birth: "b200" } },
+    cutHolder: { state: "dead" }, holder: { pid: 200, birth: "b200" }, workerVersion: "2.0.0", target: "2.0.0",
+  };
+  await group("retained write: a single-process service whose cut holder is dead writes", async () => {
+    assert.deepEqual(retainedWriteDecision(writeFacts), { write: true });
+    assert.deepEqual(retainedWriteDecision({ ...writeFacts, cutHolder: { state: "alive", birth: "reused" } }), { write: true }, "a reused pid with another birth is a different process");
+  });
+  await group("retained write: owner/worker mode never writes", async () => {
+    assert.equal(retainedWriteDecision({ ...writeFacts, workerMode: true }).write, false);
+  });
+  await group("retained write: an unreadable birth is not proof the cut holder is gone", async () => {
+    assert.equal(retainedWriteDecision({ ...writeFacts, cutHolder: { state: "alive", birth: undefined } }).write, false);
+    assert.equal(retainedWriteDecision({ ...writeFacts, cutHolder: { state: "alive", birth: "b100" } }).write, false, "the cut holder itself is still alive");
+  });
+  await group("retained write: the current holder must be the pinned occurrence on the target", async () => {
+    assert.equal(retainedWriteDecision({ ...writeFacts, holder: undefined }).write, false);
+    assert.equal(retainedWriteDecision({ ...writeFacts, holder: { pid: 300, birth: "b300" } }).write, false);
+    assert.equal(retainedWriteDecision({ ...writeFacts, workerVersion: "1.0.0" }).write, false);
+    assert.equal(retainedWriteDecision({ ...writeFacts, pin: writeFacts.cut, holder: { pid: 100, birth: "b100" } }).write, false, "the pin is the cut's occurrence");
   });
   console.log(`${failedGroups ? "FAIL" : "PASS"} retain-hosted wait groups done`);
 } finally {
