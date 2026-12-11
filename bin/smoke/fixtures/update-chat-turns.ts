@@ -274,8 +274,26 @@ function attemptTiming(): { startedAt?: number; totalMs?: number; exitCode?: num
   try { return JSON.parse(readFileSync(join(home, "update-attempt.json"), "utf8")).lastAttemptTiming ?? null; } catch { return null; }
 }
 
-/** Test-only comparison with the field pattern: five chat processes from 1.5 s after the update begins,
- *  each respawned when it ends, and a second updater started while the first runs. Facts only. */
+/** Opens allowed per owner per minute by the auth service's chat-session limit; the churn stays under it. */
+const OPEN_LIMIT_PER_MINUTE = 10;
+const CHURN_OPEN_SPACING_MS = Math.ceil(60_000 / (OPEN_LIMIT_PER_MINUTE - 2));
+
+/** A burst of opens past the per-owner limit, as its own fact: how many opened and how the rest ended. */
+async function overLimitBurst(rig: ChatRig, label: string): Promise<void> {
+  const burst = Array.from({ length: OPEN_LIMIT_PER_MINUTE + 2 }, (_, i) => new ChatProbe(rig, `burst_${i}`));
+  const opened = await Promise.all(burst.map(probe => probe.open()));
+  const ends: Record<string, number> = {};
+  for (const probe of burst.filter((_, i) => !opened[i])) {
+    const key = probe.ended ? `exit ${probe.ended.code ?? "none"} ${((probe.ended.stderr ?? "").match(/Code: (\w+)/)?.[1]) ?? ""}` : "no answer";
+    ends[key] = (ends[key] ?? 0) + 1;
+  }
+  console.log(`  ${label} over-limit burst: ${JSON.stringify({ attempted: burst.length, opened: opened.filter(Boolean).length, notOpened: ends })}`);
+  for (const probe of burst) await probe.close();
+}
+
+/** Test-only comparison with the field pattern: five chat processes from 1.5 s after the update begins, each
+ *  respawned when it ends, and a second updater started while the first runs. The five share one pace of opens
+ *  under the per-owner limit, so a refusal measures the update; a burst past the limit is printed apart. Facts only. */
 export function chatChurnCell(): Cell {
   const label = "T churn";
   return {
@@ -290,8 +308,16 @@ export function chatChurnCell(): Cell {
         let done = false;
         const first = runUpdate(rig, `${label} cotal update --self`).finally(() => { done = true; });
         await delay(1_500);
+        let nextOpenAt = Date.now();
+        const paced = async () => {
+          const wait = Math.max(0, nextOpenAt - Date.now());
+          nextOpenAt = Math.max(nextOpenAt, Date.now()) + CHURN_OPEN_SPACING_MS;
+          await delay(wait);
+        };
         const workers = [0, 1, 2, 3, 4].map(async worker => {
           for (let n = 1; !done; n++) {
+            await paced();
+            if (done) break;
             const probe = new ChatProbe(rig, `churn_${worker}_${n}`);
             probes.push(probe);
             if (await probe.open()) await answered([await probe.turn("research", n, "during")], 30_000);
@@ -326,9 +352,11 @@ export function chatChurnCell(): Cell {
             stepsMs: row?.stepsMs ?? null, notInAnyStepMs: total === undefined ? null : total - charged, partsMs: row?.partsMs ?? null })}`);
         }
         console.log(`  ${label} chat sessions that never opened: ${JSON.stringify(unopened)}`);
-        console.log(`  ${label} chat: ${JSON.stringify({ sessions: probes.length, outcomes, openMsMedian: opens[Math.floor(opens.length / 2)] ?? null, openMsMax: opens.at(-1) ?? null,
+        console.log(`  ${label} chat: ${JSON.stringify({ openSpacingMs: CHURN_OPEN_SPACING_MS, sessions: probes.length, outcomes, openMsMedian: opens[Math.floor(opens.length / 2)] ?? null, openMsMax: opens.at(-1) ?? null,
           answered: turns.filter(turn => turn.answeredAt !== undefined).length, shapes: probes.flatMap(probe => [shapeOf(probe.ended?.stderr), ...probe.turns.map(turn => shapeOf(turn.message))]).filter(Boolean) })}`);
         check(`${label}: rig: the first update ran to its exit and its timing record was read`, update.exit !== null && timing !== null, { exit: update.exit });
+        await delay(61_000);
+        await overLimitBurst({ ...rig, versions: async () => null }, label);
       } finally {
         for (const probe of probes) await probe.close();
         try { restore(); } finally { await rig.close(); }
