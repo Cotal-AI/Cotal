@@ -10,7 +10,7 @@ import { createSuite } from "@cotal-ai/smoke-kit";
 
 const home = mkdtempSync(join(tmpdir(), "recovery-clear-"));
 process.env.COTAL_HOME = home;
-const { clearOwnUpdateRecovery, markInitialActivation, readUpdateRecovery, takeInitialActivation, writeUpdateRecovery } = await import("../src/updates.js");
+const { clearOwnUpdateRecovery, dropInitialActivation, markInitialActivation, readUpdateRecovery, takeInitialActivation, writeUpdateRecovery } = await import("../src/updates.js");
 const { check, finish } = createSuite();
 
 const owner = { pid: process.pid, start: "start-1", nonce: "nonce-1" };
@@ -50,10 +50,21 @@ try {
   check("a restoring record is never marked", markInitialActivation({}) === undefined && readUpdateRecovery()?.initialActivation === undefined);
   writeUpdateRecovery({ ...base, phase: "verified-ready" });
   check("a verified-ready record is never marked (a retry after activation)", markInitialActivation({}) === undefined);
-  writeUpdateRecovery({ ...base, initialActivation: { id: "c".repeat(32), cut: {} } });
+  writeUpdateRecovery({ ...base, initialActivation: { id: "c".repeat(32), cut: {}, owner: "nonce-1" } });
   writeUpdateRecovery({ ...readUpdateRecovery()!, phase: "restoring" });
   check("a marker on a record that moved on is not taken", takeInitialActivation() === undefined);
-  writeUpdateRecovery({ ...base, initialActivation: { id: "not hex", cut: {} } });
+  // A resume rewrites the owner: the marker written under the dead parent is not the resumer's to take.
+  writeUpdateRecovery(base);
+  markInitialActivation({ version: "2.0.0" });
+  writeUpdateRecovery({ ...readUpdateRecovery()!, owner: { pid: process.pid, start: "resumer-start", nonce: "resumer-nonce" } });
+  check("a marker written under another owner is not taken after a resume", takeInitialActivation() === undefined, { record: readUpdateRecovery() ?? null });
+  check("and it is dropped from the record", readUpdateRecovery()?.initialActivation === undefined, { record: readUpdateRecovery() ?? null });
+  // The parent removes an unspent marker once its first child returns.
+  writeUpdateRecovery(base);
+  markInitialActivation({ version: "2.0.0" });
+  dropInitialActivation();
+  check("the parent drops an unspent marker after its first child", readUpdateRecovery()?.initialActivation === undefined && takeInitialActivation() === undefined);
+  writeUpdateRecovery({ ...base, initialActivation: { id: "not hex", cut: {}, owner: "nonce-1" } });
   let refused = false;
   try { readUpdateRecovery(); } catch { refused = true; }
   check("a malformed marker makes the record unreadable, never ordinary", refused);

@@ -72,7 +72,7 @@ export interface UpdateRecovery {
   readonly renames?: readonly { readonly from: string; readonly to: string; readonly done: boolean }[];
   /** The one initial-activation reconcile child this transaction started: its random id and the expected cut. A
    *  child takes it only once (consumed), so a retry, resume, repair or watcher child never sees it. */
-  readonly initialActivation?: { readonly id: string; readonly cut: unknown };
+  readonly initialActivation?: { readonly id: string; readonly cut: unknown; readonly owner?: string };
   readonly reason: string;
   readonly recordedAt: string;
 }
@@ -153,6 +153,9 @@ export function markInitialActivation(cut: unknown): string | undefined {
   writeUpdateRecovery({ ...record, initialActivation: { id, cut } });
   return id;
 }
+
+/** Remove the marker, spent or not. Not defined yet. */
+export function dropInitialActivation(): void {}
 
 /** Take the initial-activation marker, if the record is still in its first replacement; it is removed from the
  *  record in the same write, so a retry, resume, repair or watcher child never sees it. */
