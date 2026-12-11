@@ -128,7 +128,8 @@ function loadedConnectorSets(pid: number): string[] {
 
 /** The owner's requirement after an update that exits 0 with a hosted Manager holding two agents: the Manager that
  *  answers for the space runs the target, each seat's next turn runs with the target connector set, and both agents
- *  are the same conversations with their history. Read from the running processes and the Manager's own answers. */
+ *  are the same incarnations. Read from the running processes and the Manager's own answers. The stand-in seat keeps
+ *  no conversation of its own, so "history kept" is read from a real transcript where a harness writes one. */
 async function managerAndConnectorsMoved(rig: Rig, target: string, label: string, before: Baseline): Promise<void> {
   const service = jsonLine((await rig.cotal("daemon status for the Manager move", ["daemon", "status", "--json"])).stdout)?.result;
   const row = ((service?.managers ?? []) as Array<{ space: string; pid?: number; instanceId?: string }>).find(m => m.space === rig.space);
@@ -146,40 +147,40 @@ async function managerAndConnectorsMoved(rig: Rig, target: string, label: string
     console.log(`  ${label} ${seat.name} connector sets in use: ${JSON.stringify(sets)}`);
     check(`${label}: ${seat.name}'s next turn runs with the ${target} connector set, read from its process`, sets.length > 0 && sets.every(version => version === target), { seat, sets });
   }
-  // The same reader as before the update: a read that could not run is not a lost conversation.
-  const history = await readHistory(rig, "history after the update");
-  check(`${label}: both agents are the same conversations, with their history`,
-    before.history.read && history.read && seats.length === 2 && seats.every(seat => rig.before.some(old => old.name === seat.name)) && before.turns.every(line => history.text.includes(line)),
-    { seats, missing: history.read ? before.turns.filter(line => !history.text.includes(line)) : null, reader: history.read ? "read" : history.text.slice(-400) });
+  // Read the same way as before the update: the same process and the same lifecycle, each turn before it delivered.
+  const uids = await lifecycleUids(rig, "agent lifecycles after the update");
+  check(`${label}: both agents are the same incarnations, read by process and lifecycle, after their turns before the update were sent`,
+    before.sent && rig.sameAgents(seats) && before.uids.size === 2 && [...before.uids].every(([name, uid]) => uids.get(name) === uid),
+    { sent: before.sent, before: Object.fromEntries(before.uids), after: Object.fromEntries(uids), seats });
 }
 
-interface Baseline { turns: string[]; history: { read: boolean; text: string } }
+interface Baseline { sent: boolean; uids: Map<string, string> }
 
-async function readHistory(rig: Rig, label: string): Promise<{ read: boolean; text: string }> {
-  const history = await rig.cotal(label, ["history", "--dms", "--space", rig.space, "--json"]);
-  return history.exit === 0 ? { read: true, text: JSON.stringify(jsonLine(history.stdout)?.result ?? null) } : { read: false, text: history.stdout + history.stderr };
+/** Each seat's lifecycle uid, as the Manager's own `ps` row names it. */
+async function lifecycleUids(rig: Rig, label: string): Promise<Map<string, string>> {
+  const ps = await rig.cotal(label, ["ps", "--on", rig.manager, "--space", rig.space, "--json"]);
+  const items = (ps.exit === 0 ? jsonLine(ps.stdout)?.result?.items ?? [] : []) as Array<{ name?: unknown; lifecycleUid?: unknown }>;
+  return new Map(items.flatMap(item => typeof item.name === "string" && typeof item.lifecycleUid === "string" && item.lifecycleUid ? [[item.name, item.lifecycleUid] as [string, string]] : []));
 }
 
-/** What the cells after the update compare against, read the same way before it: each seat's connector sets and the
- *  conversation turns. A read that sees nothing here makes the matching cell after the update prove nothing. */
+/** What the cells after the update compare against, read the same way before it: each seat's connector sets and
+ *  lifecycle, and a turn sent to each. A read that sees nothing here makes the matching cell after the update prove nothing. */
 async function readBaseline(rig: Rig, source: string, label: string): Promise<Baseline> {
-  const turns: string[] = [];
+  let sent = true;
   for (const name of ["research", "research_2"]) {
     const line = `turn before the update for ${name}`;
-    const sent = await rig.cotal(line, ["send", "--to", name, "--space", rig.space, line]);
-    check(`${label}: rig: a turn before the update was sent to ${name}`, sent.exit === 0, (sent.stdout + sent.stderr).slice(-400));
-    turns.push(line);
+    const reply = await rig.cotal(line, ["send", "--to", name, "--space", rig.space, line]);
+    check(`${label}: rig: a turn before the update was sent to ${name}`, reply.exit === 0, (reply.stdout + reply.stderr).slice(-400));
+    sent &&= reply.exit === 0;
   }
   for (const seat of rig.before) {
     const sets = seat.pid ? loadedConnectorSets(seat.pid) : [];
     console.log(`  ${label} ${seat.name} connector sets in use before the update: ${JSON.stringify(sets)}`);
     check(`${label}: rig: before the update ${seat.name} is read running with the ${source} connector set`, sets.length > 0 && sets.every(version => version === source), { seat, sets });
   }
-  await delay(2_000);
-  const history = await readHistory(rig, "history before the update");
-  check(`${label}: rig: before the update the history reader reads both turns`, history.read && turns.every(line => history.text.includes(line)),
-    history.read ? { missing: turns.filter(line => !history.text.includes(line)) } : { reader: history.text.slice(-400) });
-  return { turns, history };
+  const uids = await lifecycleUids(rig, "agent lifecycles before the update");
+  check(`${label}: rig: before the update both agents' lifecycles are read`, rig.before.every(seat => uids.has(seat.name)), Object.fromEntries(uids));
+  return { sent, uids };
 }
 
 const LOG_MATCH = /blocked|retained|manager-ready|handoff|activation|adopt|probe|exchange|unavailable/i;
