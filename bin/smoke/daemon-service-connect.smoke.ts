@@ -6152,6 +6152,12 @@ process.exit(result.status ?? 93);
               const result = await runUpdate(`${mode === "timeout" ? 30 : 20}s ${mode} outage`, 0);
               check(`${mode}: retried unavailable host visibly`, failures >= 2 && result.text.includes("is not answering the continuity exchange; retrying"), result);
             }
+            // No response at all is "did not answer", the same as a silent host: the connection is dropped before
+            // any status line, as a refused or reset connection does. Any status, 4xx included, is an answer.
+            exchangeGate = async (_view, res) => { res.socket?.destroy(); return true; };
+            const dropped = await runUpdate("exchange connection dropped without a response", 0, true);
+            exchangeGate = undefined;
+            check("dropped connection: the update finishes past the unread Manager", dropped.text.split(/\r?\n/).some(line => line.includes(ON) && /agents keep running/i.test(line)) && !dropped.text.includes("run `cotal update` again"), dropped);
             for (const status of [400, 401, 403, 404, 429]) {
               exchangeGate = async (_view, res) => { res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify({ error: "fixture credential refused" })); return true; };
               const result = await runUpdate(`HTTP ${status} denial`, 1);
