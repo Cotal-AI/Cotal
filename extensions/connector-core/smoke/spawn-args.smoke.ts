@@ -511,7 +511,27 @@ check(
   onceOn.text,
 );
 
-const EXPECTED_CHECKS = 83;
+// The result names the harness the manager started, so the spawner can confirm it got the one it
+// asked for, and learns which one the manager resolved when it asked for none.
+const asked = await startedWith({ name: "helper", agent: "opencode", join: ["review"] }, { name: "helper", agent: "opencode", mode: "tmux" });
+check(
+  "a spawn that asks for a harness names the harness it started",
+  asked.text === "Started helper on #review (harness opencode, tmux). Post the brief there, and mention it only when it must act. Despawn it when its job is done.",
+  asked.text,
+);
+const resolved = await startedWith({ name: "helper", join: ["review"] }, { name: "helper", agent: "claude", mode: "tmux" });
+check(
+  "a spawn that names no harness shows the one the manager resolved",
+  resolved.text === "Started helper on #review (harness claude, tmux). Post the brief there, and mention it only when it must act. Despawn it when its job is done.",
+  resolved.text,
+);
+check(
+  "a partial outcome names the harness in its text and its structured payload",
+  partial.text.includes(`(id u_x.rev, manager ${MANAGER}, harness claude, runtime orca)`) && (partial.structured as { agent?: string } | undefined)?.agent === "claude",
+  partial,
+);
+
+const EXPECTED_CHECKS = 86;
 if (checks !== EXPECTED_CHECKS) {
   failures++;
   console.log(`SUITE INCOMPLETE: ${checks} of ${EXPECTED_CHECKS} checks`);
