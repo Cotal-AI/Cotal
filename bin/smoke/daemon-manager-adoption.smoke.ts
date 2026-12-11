@@ -19,6 +19,7 @@ import { hostsNothing } from "../daemon/manager-move.js";
 import type { ManagerHost } from "../daemon/manager-host.js";
 import { INTERNAL_MANAGER_FIELDS, publicDaemonStatus } from "../daemon/protocol.js";
 import { stampWorkerOccurrence } from "../daemon/worker-owner.js";
+import { activeWorkerUnits, daemonWorkerTag } from "../daemon/manager-host-linux.js";
 import type { Live } from "../daemon/manager.js";
 
 const counted = countedAssert(assertBase);
@@ -356,6 +357,20 @@ try {
     const pin = { owner: owner0, worker: "w1" };
     assert.equal(retainedOccurrence({ owner: owner0, worker: "w0" }, pin, { owner: owner0, worker: "w2" }, true).state, "changed");
     assert.equal(retainedOccurrence({ owner: owner0, worker: "w0" }, pin, { owner: owner1, worker: "w1" }, true).state, "changed");
+  });
+  // The mode comes from the service manager, not from what the daemon reports: an active worker unit carrying this
+  // daemon's lock tag means owner/worker.
+  await group("worker mode: an active worker unit of this daemon is found by its tag", async () => {
+    const tag = daemonWorkerTag("/home/u/.cotal/daemon/daemon.lock");
+    const listing = [
+      `cotal-daemon-worker-${tag}-0123456789abcdef.service loaded active running Cotal`,
+      `cotal-daemon-worker-${"f".repeat(12)}-0123456789abcdef.service loaded active running Cotal`,
+      `cotal-daemon-worker-${tag}-fedcba9876543210.service loaded failed failed Cotal`,
+    ].join("\n");
+    assert.deepEqual(activeWorkerUnits(listing, tag), [`cotal-daemon-worker-${tag}-0123456789abcdef.service`]);
+  });
+  await group("worker mode: no worker unit for this tag is single-process", async () => {
+    assert.deepEqual(activeWorkerUnits("cotal-daemon.service loaded active running Cotal", daemonWorkerTag("/x/daemon.lock")), []);
   });
   console.log(`${failedGroups ? "FAIL" : "PASS"} retain-hosted wait groups done`);
 } finally {
