@@ -2471,6 +2471,29 @@ function writeForeignRecovery(record: Record<string, unknown>): void {
   clearUpdateRecovery();
 }
 
+// --- the parent never rewrites a journal another owner holds before activation ----------------------
+{
+  let foreign: ReturnType<typeof readUpdateRecovery>;
+  const raced = updateRuntime({
+    npm: (args) => args[0] === "view" ? { status: 0, stdout: '"0.13.2"' } : args[0] === "root" ? { status: 0, stdout: "/global/node_modules\n" } : { status: 0 },
+    spawn: () => {
+      const mine = readUpdateRecovery();
+      // As another process writes it: the bytes on disk, not through this process's writer.
+      if (mine) { writeForeignRecovery({ ...mine, owner: { pid: 4343, start: "other-start", nonce: "other-nonce" }, reason: "another transaction" }); foreign = readUpdateRecovery(); }
+      return { status: 0 };
+    },
+  });
+  let snapshotPath: string | undefined;
+  raced.rt.waitForInstalledGeneration = async () => { snapshotPath = readUpdateRecovery()?.snapshot; };
+  const code = await executeUpdate(true, raced.rt);
+  const after = readUpdateRecovery();
+  const evidence = { code, after: after ?? null, foreign: foreign ?? null };
+  assert.equal(JSON.stringify(after), JSON.stringify(foreign), `a record under another owner is not rewritten as verified: ${JSON.stringify(evidence)}`);
+  assert.ok(snapshotPath && existsSync(snapshotPath), `its snapshot is kept: ${JSON.stringify(evidence)}`);
+  if (snapshotPath) rmSync(snapshotPath, { recursive: true, force: true });
+  clearUpdateRecovery();
+}
+
 // --- from a source checkout, the --self hint says it installs a separate global copy -------------
 {
   const npm = (args: string[]) => ({ status: 0, stdout: args[0] === "view" ? '"0.13.2"' : "" });
