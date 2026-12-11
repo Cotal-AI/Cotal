@@ -4,7 +4,7 @@
  *  A  checkout-shaped CLI on 0.192.0: `cotal update --self`, the stop prompt answered 125 s after it
  *     appears. Pins the reported lines in order, exit 1 with the continuity sentence, no retry line,
  *     both agents the same processes, the CLI still 0.192.0.
- *  B  the same, answered at once. Records what happens.
+ *  B  the same, answered at once. Records what happens, then what a second `cotal update --self` does.
  *  W  Windows, which is never staged: `cotal update --self --stop-agents` from a plain npm install.
  *     Records the census and its outcome.
  *  E  this tree as a source checkout: `cotal update --self` with two running agents. No line may claim
@@ -14,7 +14,8 @@
  *     Linux skips that step for this layout. The cell stays red on macOS until setup starts the Manager.
  *
  *  Run: pnpm smoke:old-release-update-reported */
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { BUDGET_MS, check, exchangeSentence, linesInOrder, promptLine, runSuite, startRig, useCandidate, type Cell } from "./fixtures/old-release-update.js";
 
 const source = "0.192.0";
@@ -50,6 +51,19 @@ const checkoutCell = (name: string, afterMs: number): Cell => ({
         const seats = await rig.seats("agents after the update").catch(error => (error as Error).message);
         console.log(`  ${name} recorded: ${JSON.stringify({ exit: update.exit, elapsedMs: update.elapsedMs, exchanges: exchange.count(), version: after.stdout.trim(), target: version, seats, tail: text.slice(-1500) })}`);
         check(`${name}: the update ran to an exit`, update.exit !== null);
+        // What a person who runs the update again gets. Recorded, not asserted; a prompt is declined.
+        const again = await rig.cotal("cotal update --self again", ["update", "--self"], { timeout: 600_000, answer: { when: promptLine, with: "n\n", afterMs: 0 } });
+        const againText = again.stdout + again.stderr;
+        const versionAgain = await rig.cotal("version after the second update", ["--version"]);
+        const service = await rig.cotal("service status after the second update", ["daemon", "status", "--json"]);
+        const daemon = service.exit === 0 ? (() => { try { return JSON.parse(service.stdout).result; } catch { return undefined; } })() : undefined;
+        const recoveryFile = join(rig.home, ".cotal", "update-recovery.json");
+        const recovery = existsSync(recoveryFile) ? JSON.parse(readFileSync(recoveryFile, "utf8")) : undefined;
+        console.log(`  ${name} then update --self again, recorded: ${JSON.stringify({
+          exit: again.exit, elapsedMs: again.elapsedMs, prompted: againText.includes(promptLine), version: versionAgain.stdout.trim(),
+          daemon: daemon ? { pid: daemon.pid, version: daemon.version, generation: daemon.generation ?? null } : { exit: service.exit, error: (service.stdout + service.stderr).slice(-400) },
+          recovery: recovery ? { phase: recovery.phase, previous: recovery.previous, target: recovery.target, installed: recovery.installed, reason: recovery.reason } : null,
+          tail: againText.slice(-1500) })}`);
       }
     } finally { await rig.close(); }
   },
