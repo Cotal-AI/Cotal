@@ -3,6 +3,7 @@ import { existsSync, lstatSync, readFileSync, readdirSync, readlinkSync, statSyn
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { globalConfigDir, registry, type Command } from "@cotal-ai/core";
 import { claimGlobalNpmUpdateLock } from "@cotal-ai/workspace";
 import { submitSystemdUnitControl } from "@cotal-ai/cli";
@@ -36,6 +37,7 @@ import { activateDeferredUpdate, declinedAgentStop } from "./update-deferred-act
 import { prepareRestoreFence } from "./update-restore-fence.js";
 import { windowsActivationDeferred } from "./update-windows-result.js";
 import type { DaemonStatus } from "./protocol.js";
+import type { RetainedCut } from "./update-retained.js";
 import { daemonManagerIntentFile } from "./manager-withdrawal.js";
 
 /** A reconcile child of a parent that said it waits after the child and prints the line. A parent
@@ -397,6 +399,19 @@ async function preflightUpdateReplacement(): Promise<void> {
   await withStartupReceiptForUpdate(paths, () => preflightInstalledDaemon(paths));
 }
 
+/** The retained Managers as the running service reports them just before publication: each one's space,
+ *  instance, pid and boot-scoped birth, bound to this update's attempt. */
+async function readRetainedCut(version: string): Promise<RetainedCut> {
+  const reply = await queryDaemon({ paths: daemonPaths() });
+  if (!reply.ok) throw new Error(`the retained Managers could not be read before publication: ${reply.error.message}`);
+  const managers = (reply.result.managers ?? []).filter(row => row.pid !== undefined).map(row => {
+    const birth = processBirth(row.pid!);
+    if (!row.instanceId || !birth) throw new Error(`hosted Manager ${row.space} has no verified identity before publication`);
+    return { space: row.space, instanceId: row.instanceId, pid: row.pid!, birth };
+  });
+  return { version, attempt: randomUUID(), managers, cutAt: Date.now() };
+}
+
 async function restartHostedGeneration(paths: DaemonPaths, expectedVersion: string, hosted: boolean): Promise<boolean> {
   if (hosted) {
     try { await managerViaDaemon({ paths }, { op: "managers-prepare-restart" }); }
@@ -610,6 +625,8 @@ const composed: Command = { ...command, async run(args) {
   let retainedReconciliation = false;
   const consentToStop = updateStopConsent();
   let targetReceipt: ExecutionPreinstallReceipt | undefined;
+  /** The Managers a retain-hosted update kept, read before it publishes. */
+  let retainedCut: RetainedCut | undefined;
   let replacementVersion: string | undefined;
   let legacyOwner: number | undefined;
   let targetAdmissionChecked = false;
@@ -830,6 +847,7 @@ const composed: Command = { ...command, async run(args) {
         throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", admission.reason);
       if (process.platform === "win32" && paths && admission.disposition === "retain-hosted")
         await managerViaDaemon({ paths }, { op: "managers-prepare-restart", checkHostedHandoff: true });
+      if (!restoring && admission.disposition === "retain-hosted" && targetReceipt && replacementVersion) retainedCut = await readRetainedCut(replacementVersion);
       targetAdmissionChecked = true;
       return async () => {};
     }
@@ -901,6 +919,11 @@ const composed: Command = { ...command, async run(args) {
       recovery.owner?.pid === process.ppid && recovery.owner.nonce === process.env.COTAL_UPDATE_CLOSURE_NONCE &&
       recovery.owner.start === process.env.COTAL_UPDATE_CLOSURE_START;
     if (restartPrepared) { const release = claimUpdateClosureAccess(); release(); }
+    // The same check for the target and, in a repair, for the restored version.
+    if (retainedCut) {
+      await waitForInstalledDaemonGeneration(version, { retained: { ...retainedCut, version } });
+      return;
+    }
     await reconcileGenerationWait(version, recovery !== undefined, restartPrepared);
   }, reportRunningManager: (flags: Record<string, unknown>) => withRemoteExchangeRetry(async () => {
     if (admission) {
