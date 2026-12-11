@@ -83,6 +83,11 @@ async function provenLocally(unit: ManagerUnit): Promise<boolean> {
   catch { return false; }
 }
 
+/** What one status observation of a hosted Manager records for the update's retain-hosted wait. Not defined yet. */
+export async function observationFields(_child: unknown, _reply: ProbeReply): Promise<Pick<HostedManager, "unitBirth" | "localProof" | "probeClass">> {
+  return {};
+}
+
 export async function observeAdoptedManager(l: Live, instanceId: string, probe: (l: Live, instanceId: string) => Promise<ProbeReply>, closed: () => boolean, refusalFile: (space: string) => string, observe: (l: Live) => void): Promise<void> {
   const selected = l.child;
   const unit = selected instanceof ManagerUnit ? selected : undefined;
