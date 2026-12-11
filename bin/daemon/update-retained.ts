@@ -33,7 +33,14 @@ export function retainedContinuity(expect: RetainedExpectation, observed: readon
 /** What the update knew before the cut: the attempt, the instant of the cut and each retained Manager. */
 export type RetainedCut = RetainedExpectation & { cutAt: number };
 
-/** The rows a status read gives for the retain step. Not defined yet. */
-export function retainedObservations(_status: DaemonStatus, _cut: RetainedCut): RetainedObservation[] {
-  return [];
+/** The rows a status read gives for the retain step. Only a worker started after the cut attests for its
+ *  attempt; a row without the service's own local proof is unproven. */
+export function retainedObservations(status: DaemonStatus, cut: RetainedCut): RetainedObservation[] {
+  const started = Date.parse(status.startedAt);
+  const attempt = Number.isFinite(started) && started > cut.cutAt ? cut.attempt : "before the cut";
+  return (status.managers ?? []).flatMap(row => row.pid === undefined || !row.instanceId ? [] : [{
+    space: row.space, instanceId: row.instanceId, pid: row.pid, birth: row.unitBirth ?? "", workerVersion: status.version, attempt,
+    local: row.localProof === true && row.unitBirth ? "proven" as const : "unproven" as const,
+    mesh: row.probeClass ?? "unclassified",
+  }]);
 }

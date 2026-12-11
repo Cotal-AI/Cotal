@@ -9,6 +9,7 @@ import { installedDaemonIdentity, linuxMissingProgram, reconcileMissingShellRunt
 import { daemonManagerIntentFile } from "./manager.js";
 import { foreignDaemonUpdateReport } from "./guidance.js";
 import type { DaemonStatus, HostedManager } from "./protocol.js";
+import { retainedContinuity, retainedObservations } from "./update-retained.js";
 
 export const legacyMachineConnectionNotice = "machine daemon: registration was kept; connections were re-established once";
 
@@ -29,7 +30,7 @@ interface GenerationWaitProbe {
   readonly parentConfirmsBroker?: boolean;
   /** A verified manual reconcile child has authority to release the already fenced Linux daemon. */
   readonly restartPrepared?: boolean;
-  /** A retain-hosted update: the Managers it kept, as read before the cut. Not used yet. */
+  /** A retain-hosted update: the Managers it kept, as read before the cut. The wait settles on local proof. */
   readonly retained?: import("./update-retained.js").RetainedCut;
   readonly lifecycle?: (paths: DaemonPaths, remaining: () => number, onStartupProgress: () => void) => Promise<{
     poll(remainingMs: number): Promise<boolean | void>;
@@ -226,6 +227,11 @@ async function observeConvergence(paths: DaemonPaths, version: string, probe: Ge
             }
           } finally { socket.destroy(); }
         }
+      } else if (probe.retained) {
+        const continuity = retainedContinuity(probe.retained, retainedObservations(reply.result, probe.retained));
+        if (continuity.state === "settled") return reply.result;
+        if (continuity.state === "settled-local") { console.log(continuity.line); return reply.result; }
+        waiting = continuity.reason;
       } else {
         const managers = reply.result.managers ?? [];
         if (!expectedSpaces) for (const manager of managers) {
