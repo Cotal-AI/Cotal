@@ -269,7 +269,7 @@ export function chatTurnsCell(): Cell {
   };
 }
 
-function attemptTiming(): { totalMs?: number; exitCode?: number; stepsMs?: Record<string, number>; partsMs?: unknown } | null {
+function attemptTiming(): { startedAt?: number; totalMs?: number; exitCode?: number; stepsMs?: Record<string, number>; partsMs?: unknown } | null {
   const home = windows ? join(process.env.LOCALAPPDATA ?? homedir(), "Cotal") : join(homedir(), ".cotal");
   try { return JSON.parse(readFileSync(join(home, "update-attempt.json"), "utf8")).lastAttemptTiming ?? null; } catch { return null; }
 }
@@ -298,20 +298,34 @@ export function chatChurnCell(): Cell {
             await probe.close();
           }
         });
+        // The attempt record keeps the last update to finish, so the first update's timing is read as soon as it exits.
+        const firstTimed = first.then(result => ({ result, timing: attemptTiming() }));
         await delay(3_500);
         const second = await runUpdate(rig, `${label} second cotal update --self`);
-        const update = await first;
+        const { result: update, timing } = await firstTimed;
+        const secondTiming = attemptTiming();
         await Promise.all(workers);
-        const timing = attemptTiming();
-        const steps = timing?.stepsMs ? Object.fromEntries(Object.entries(timing.stepsMs).filter(([, ms]) => ms > 0)) : null;
         const turns = probes.flatMap(probe => probe.turns);
         const outcomes: Record<string, number> = {};
-        for (const key of [...turns.map(turn => turn.outcome === "stored" ? "stored" : turn.code ?? turn.outcome), ...probes.filter(probe => !probe.opened).map(() => "not opened")])
-          outcomes[key] = (outcomes[key] ?? 0) + 1;
+        for (const key of turns.map(turn => turn.outcome === "stored" ? "stored" : turn.code ?? turn.outcome)) outcomes[key] = (outcomes[key] ?? 0) + 1;
+        // Each session that never answered its connection request, by how its process ended and its last stderr line.
+        const unopened: Record<string, { count: number; firstAt: number | null; exampleStderr: string }> = {};
+        for (const probe of probes.filter(candidate => !candidate.opened)) {
+          const lastLine = (probe.ended?.stderr ?? "").trim().split(/\r?\n/).at(-1) ?? "";
+          const key = probe.ended ? `exit ${probe.ended.code ?? "none"} ${probe.ended.signal ?? ""} ${lastLine.replace(/\d+/g, "<n>").slice(0, 200)}` : "still running at close";
+          const row = unopened[key] ??= { count: 0, firstAt: probe.ended ? probe.ended.at - update.startedAt : null, exampleStderr: (probe.ended?.stderr ?? "").slice(-600) };
+          row.count++;
+        }
         const opens = probes.flatMap(probe => probe.opened ? [probe.opened.at - probe.startedAt] : []).sort((a, b) => a - b);
         console.log(`  ${label} first update: ${JSON.stringify({ exit: update.exit, elapsedMs: update.endedAt - update.startedAt, tail: update.tail.slice(-400) })}`);
         console.log(`  ${label} second update: ${JSON.stringify({ exit: second.exit, startedAfterMs: second.startedAt - update.startedAt, elapsedMs: second.endedAt - second.startedAt, tail: second.tail.slice(-400) })}`);
-        console.log(`  ${label} lastAttemptTiming: ${JSON.stringify({ totalMs: timing?.totalMs ?? null, exitCode: timing?.exitCode ?? null, steps, partsMs: timing?.partsMs ?? null })}`);
+        for (const [which, row] of [["first", timing], ["second", secondTiming]] as const) {
+          const charged = Object.values(row?.stepsMs ?? {}).reduce((sum, ms) => sum + ms, 0);
+          const total = row?.totalMs;
+          console.log(`  ${label} lastAttemptTiming read after the ${which} update: ${JSON.stringify({ startedAt: row?.startedAt ?? null, totalMs: total ?? null, exitCode: row?.exitCode ?? null,
+            stepsMs: row?.stepsMs ?? null, notInAnyStepMs: total === undefined ? null : total - charged, partsMs: row?.partsMs ?? null })}`);
+        }
+        console.log(`  ${label} chat sessions that never opened: ${JSON.stringify(unopened)}`);
         console.log(`  ${label} chat: ${JSON.stringify({ sessions: probes.length, outcomes, openMsMedian: opens[Math.floor(opens.length / 2)] ?? null, openMsMax: opens.at(-1) ?? null,
           answered: turns.filter(turn => turn.answeredAt !== undefined).length, shapes: probes.flatMap(probe => [shapeOf(probe.ended?.stderr), ...probe.turns.map(turn => shapeOf(turn.message))]).filter(Boolean) })}`);
         check(`${label}: rig: the first update ran to its exit and its timing record was read`, update.exit !== null && timing !== null, { exit: update.exit });

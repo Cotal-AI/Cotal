@@ -74,10 +74,11 @@ async function startStaticRig(pair: Pair, label: string): Promise<{ rig: ChatRig
     ok(await run("install the candidate", "npm", ["install", "-g", "--prefix", prefix, `cotal-ai@${pair.source}`, "--no-audit", "--no-fund"]));
     const installed = join(prefix, "lib/node_modules/cotal-ai");
     ok(await cotal("save telemetry opt-out", ["telemetry", "off", "--json"]));
-    ok(await cotal("create the static space", ["space", "create", space]));
-    ok(await cotal("start the static stack", ["up", "--space", space, "--detach", "--server", `nats://127.0.0.1:${await freePort()}`], { timeout: 180_000 }));
+    // The stack's Manager loads the connectors registered when it starts, so the stand-in is added first.
     ok(await cotal("seed published connectors", ["ext", "seed"]));
     ok(await cotal("register stand-in connector", ["ext", "add", writeSeatFixture(root, join(installed, "node_modules/@cotal-ai/core/dist/index.js"), pair.source, true)]));
+    ok(await cotal("create the static space", ["space", "create", space]));
+    ok(await cotal("start the static stack", ["up", "--space", space, "--detach", "--server", `nats://127.0.0.1:${await freePort()}`], { timeout: 180_000 }));
     for (const name of ["research", "research_2"]) ok(await cotal(`spawn ${name}`, ["spawn", "--agent", "upgrade-standin", "--name", name, "--detach", "--no-events", "--space", space]));
     const seats: Rig["seats"] = async what => {
       const ps = ok(await cotal(what, ["ps", "--space", space, "--json"]));
