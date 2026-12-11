@@ -12,7 +12,7 @@ import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, 
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { commandUsage, findCommand, parseCommandArgs, registry, type Command } from "@cotal-ai/core";
+import { commandUsage, findCommand, globalConfigDir, parseCommandArgs, registry, type Command } from "@cotal-ai/core";
 import type { InstalledExtension } from "@cotal-ai/workspace";
 import "../src/index.js"; // self-register the CLI commands (for the completion check)
 import { complete } from "../src/commands/completion.js";
@@ -20,7 +20,7 @@ import { scaffoldCheckCommand } from "../src/commands/endpoint-authoring.js";
 import { displayCmd } from "../src/lib/self-exec.js";
 import { EXT_UPDATE_PARENT_ENV, ext } from "../src/commands/ext.js";
 import { hostPackageDir, isCommandFailure, MeshTargetError, seededCommandsMismatch, telemetrySettingsPath, writeUpdateRecovery, readUpdateRecovery, clearUpdateRecovery, markInitialActivation } from "@cotal-ai/workspace";
-import { executeUpdate, recoverInterruptedUpdate, installedUpdatePrefix, parseNpmVersion, printLegacyReport, reportRunningManagers, update, validateUpdateArguments, verifyCurrentExtension, verifyGlobalEntry, type UpdateRuntime } from "../src/commands/update.js";
+import { executeUpdate, recoverInterruptedUpdate, updateFlags, installedUpdatePrefix, parseNpmVersion, printLegacyReport, reportRunningManagers, update, validateUpdateArguments, verifyCurrentExtension, verifyGlobalEntry, type UpdateRuntime } from "../src/commands/update.js";
 import { runNpmAsync } from "../src/commands/update-process.js";
 import { supervisorMayServe } from "../src/lib/manager-proc.js";
 import { claimExtensionMutation, claimExtensionUpdatePass } from "../src/lib/ext-mutation.js";
@@ -2471,6 +2471,71 @@ function writeForeignRecovery(record: Record<string, unknown>): void {
   assert.equal(code, 0, `the update completes (installed, service running): ${JSON.stringify(evidence)}`);
   if (after?.snapshot) rmSync(after.snapshot, { recursive: true, force: true });
   clearUpdateRecovery();
+}
+
+// --- the finisher: a paused record that carries the retained decision is finished, never rolled back ----
+// The transaction that wrote it has exited (its owner reads as gone). The next update and the next service
+// start run the installed target: each rechecks the retained Managers with the record still paused. An answer
+// clears the record and removes the snapshot without installing anything; a recheck that is still local only
+// leaves both as they are. A decision for another installation is left alone, and is not rolled back either.
+{
+  const pendingLine = "Cotal 0.13.2 is installed and its service is running. Manager m1 is running locally. Its mesh status could not be verified.";
+  const leavePaused = (installation = "/global/node_modules/cotal-ai") => {
+    mkdirSync(globalConfigDir(), { recursive: true, mode: 0o700 });
+    const snapshot = mkdtempSync(join(globalConfigDir(), ".update-snapshot-"));
+    const owner = { pid: 4646, start: "gone-start", nonce: "gone-nonce" };
+    writeForeignRecovery({ previous: "0.13.1", target: "0.13.2", installed: "0.13.2", phase: "paused", reason: "the retained Managers settled on local proof only", owner, snapshot,
+      retainedPending: { id: "f".repeat(32), transaction: owner.nonce, installation, target: "0.13.2", cut: {}, pin: {}, line: pendingLine } });
+    return { snapshot, record: readUpdateRecovery()! };
+  };
+  const finisher = (answer: "answered" | "local") => {
+    const fixture = updateRuntime({ version: "0.13.2", npm: (args) => args[0] === "root" ? { status: 0, stdout: "/global/node_modules\n" } : { status: 0, stdout: '"0.13.2"' } });
+    fixture.rt.recoveryOwnerStart = () => undefined;
+    const seen: Array<string | undefined> = [];
+    fixture.rt.waitForInstalledGeneration = async () => {
+      seen.push(readUpdateRecovery()?.phase);
+      return answer === "answered" ? undefined : { retainedLocal: pendingLine };
+    };
+    return { ...fixture, seen };
+  };
+  const run = async (fixture: ReturnType<typeof finisher>, startup: boolean) => {
+    try { await recoverInterruptedUpdate(fixture.rt, startup); return undefined; }
+    catch (error) { return (error as Error).message; }
+  };
+  for (const startup of [false, true]) {
+    const where = startup ? "the next service start" : "the next update";
+    const { snapshot } = leavePaused();
+    const answered = finisher("answered");
+    const error = await run(answered, startup);
+    const evidence = { where, error: error ?? null, after: readUpdateRecovery() ?? null, seen: answered.seen, events: answered.events.filter(event => /global:|out:|err:/.test(event)).slice(-8) };
+    assert.ok(!answered.events.some(event => event.startsWith("global:install:")), `${where} installs nothing over the retained decision: ${JSON.stringify(evidence)}`);
+    assert.ok(answered.seen.length > 0 && answered.seen.every(phase => phase === "paused"), `${where} rechecks with the record still paused: ${JSON.stringify(evidence)}`);
+    assert.ok(error === undefined && readUpdateRecovery() === undefined && !existsSync(snapshot), `${where} finishes: no record, no snapshot: ${JSON.stringify(evidence)}`);
+    rmSync(snapshot, { recursive: true, force: true });
+    clearUpdateRecovery();
+  }
+  {
+    const { snapshot, record } = leavePaused();
+    const local = finisher("local");
+    const error = await run(local, false);
+    const evidence = { error: error ?? null, after: readUpdateRecovery() ?? null, seen: local.seen };
+    assert.ok(!local.events.some(event => event.startsWith("global:install:")), `a recheck still local only rolls nothing back: ${JSON.stringify(evidence)}`);
+    assert.ok(error === undefined && JSON.stringify(readUpdateRecovery()) === JSON.stringify(record) && existsSync(snapshot), `the paused record and its snapshot stay as they are: ${JSON.stringify(evidence)}`);
+    rmSync(snapshot, { recursive: true, force: true });
+    clearUpdateRecovery();
+  }
+  {
+    const { snapshot, record } = leavePaused("/another/prefix/lib/node_modules/cotal-ai");
+    const other = finisher("answered");
+    const error = await run(other, false);
+    const evidence = { error: error ?? null, after: readUpdateRecovery() ?? null, seen: other.seen };
+    assert.ok(!other.events.some(event => event.startsWith("global:install:")) && other.seen.length === 0, `another installation's decision is neither finished nor rolled back: ${JSON.stringify(evidence)}`);
+    assert.ok(JSON.stringify(readUpdateRecovery()) === JSON.stringify(record) && existsSync(snapshot), `it is left as it is: ${JSON.stringify(evidence)}`);
+    rmSync(snapshot, { recursive: true, force: true });
+    clearUpdateRecovery();
+  }
+  // The finisher has no public surface: the update command's flags are the ones it had.
+  assert.deepEqual(updateFlags.map(flag => flag.name), ["auto", "notify", "self", "stop-agents", "check", "json", "plain", "space", "server", "creds", "on"], "no flag was added for the finisher");
 }
 
 // --- a journal another transaction rewrote is not this transaction's to finish ----------------------

@@ -3,7 +3,7 @@ import strictAssert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { extensionsManifestPath, homeCotalDir } from "@cotal-ai/workspace";
+import { cachedUpdateSummary, extensionsManifestPath, homeCotalDir } from "@cotal-ai/workspace";
 import { countedAssert, emitSentinel } from "../../../bin/smoke/sentinel.mjs";
 import { readUpdatePending, type UpdatePending } from "../src/lib/update-pending.js";
 
@@ -56,5 +56,18 @@ assert.equal(unreadable.kind, "unreadable", "corrupt receipt is not absent metad
 if (unreadable.kind === "unreadable") {
   assert.equal(unreadable.source, "receipt");
   assert.ok(unreadable.error.length > 0);
+}
+// A paused record that carries the retained decision is an installed release whose service runs, with Managers
+// verified only locally: both notices say the versions and the update's own line, and none of them says it needs
+// repair, is paused, is pending reconciliation, or tells the person to restore or rerun anything.
+const retainedLine = "Cotal 0.164.0 is installed and its service is running. Manager m1 is running locally. Its mesh status could not be verified.";
+writeFileSync(receipt, JSON.stringify({ ...recovery, previous: "0.161.1", installed: "0.164.0", phase: "paused", reason: "the retained Managers settled on local proof only",
+  owner: { pid: 4747, start: "gone-start", nonce: "gone-nonce" },
+  retainedPending: { id: "a".repeat(32), transaction: "gone-nonce", installation: "/prefix/lib/node_modules/cotal-ai", target: "0.164.0", cut: {}, pin: {}, line: retainedLine } }));
+const retained = readUpdatePending("0.164.0");
+const summary = cachedUpdateSummary("0.164.0");
+for (const [where, text] of [["cotal status", retained.kind === "receipt" ? retained.instruction : JSON.stringify(retained)], ["the update summary", summary]] as const) {
+  assert.ok(text.includes(retainedLine), `${where} prints the update's own line: ${text}`);
+  assert.doesNotMatch(text, /needs repair|paused|Reconciliation pending|restore|cotal update/i, `${where} names no repair, pause, restore or rerun: ${text}`);
 }
 emitSentinel({ passed: counted.cells(), failed: 0 });

@@ -92,6 +92,17 @@ try {
  assert.equal(updater.status().automatic, false);
  assert.match(updater.status().lastResult, /installed 2.0.0.*repair failed/);
  clearUpdateRecovery();
+ {
+  // The retained decision is not a failed update: the service status says the versions and the update's line.
+  const line = "Cotal 2.0.0 is installed and its service is running. Manager m1 is running locally. Its mesh status could not be verified.";
+  writeFileSync(join(home, "update-recovery.json"), JSON.stringify({ v: 1, previous: "1.0.0", target: "2.0.0", installed: "2.0.0", phase: "paused", reason: "the retained Managers settled on local proof only",
+    recordedAt: new Date().toISOString(), owner: { pid: 4848, start: "gone-start", nonce: "gone-nonce" },
+    retainedPending: { id: "b".repeat(32), transaction: "gone-nonce", installation: "/prefix/lib/node_modules/cotal-ai", target: "2.0.0", cut: {}, pin: {}, line } }));
+  const result = updater.status().lastResult;
+  assert.ok(result.includes(line), `the service status prints the update's own line: ${result}`);
+  assert.doesNotMatch(result, /needs repair|paused|restore|cotal update/i, `it names no repair, pause, restore or rerun: ${result}`);
+  clearUpdateRecovery();
+ }
  if (process.platform === "linux" && process.env.COTAL_NO_UPDATE_CHECK !== "1") {
    eligible = false;
    assert.equal(updater.status().automatic, false);
