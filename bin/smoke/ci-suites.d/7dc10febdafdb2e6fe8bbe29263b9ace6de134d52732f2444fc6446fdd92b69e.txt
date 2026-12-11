@@ -1,0 +1,3 @@
+# A local Manager is skipped by the update census only when the service's unit and cleanup records bind it to the
+# Manager the hosted census read. Real records and processes; Linux.
+smoke:update-hosted-coverage
