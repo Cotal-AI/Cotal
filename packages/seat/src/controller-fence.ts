@@ -1,7 +1,7 @@
 import type { Socket } from "node:net";
 import { peerCredentials } from "./peercred.js";
 import { CLAIM_WINDOW_MS, PROTOCOL_VERSION, encodeFrame, type ClientRequest } from "./protocol.js";
-import { processStartToken, processStatFields } from "./record.js";
+import { observeProcessStart, processIdentity, type ProcessStart } from "./record.js";
 
 /** The Manager a custodian was launched for. Written once by the launcher and never changed. */
 export interface SeatAssignment {
@@ -21,7 +21,7 @@ export function assignmentOf(input: { space?: unknown; managerInstanceId?: unkno
 interface Holder {
   sock: Socket;
   peerPid: number;
-  peerStart: string;
+  peerStart: ProcessStart;
 }
 
 /** The custodian's collections a cut rewrites, shared by reference. */
@@ -38,9 +38,11 @@ export interface FenceState {
  * One controller per custodian (protocol v2). A v2 socket says `hello` with the seat and its
  * assignment, then `claim {gen}` with the next generation. Only the holder of the current
  * generation may operate the seat. A claim is granted while nobody holds it, after the holder
- * released, or once the holder's process (pid plus start token) is gone, so an old Manager is
- * proven gone here as well. While the holder's process lives, only that same process may claim
- * again, and only after its old socket closed.
+ * released, or once the holder's process (pid plus start token) is proved gone, so an old Manager is
+ * proven gone here as well. While the holder's process is shown to be the same living process, only that
+ * process may claim again, and only after its old socket closed. Both answers come from one reading
+ * (processIdentity): start tokens are compared only when each was read with `/proc/self` naming this
+ * process before and after the read, and a holder whose state cannot be told keeps the seat.
  *
  * A v1 socket (a `hello` with no `seat`) keeps every operation until the first claim, so seats
  * adopted by a Manager that speaks v1 keep working. After any claim a v1 socket is refused.
@@ -87,7 +89,7 @@ export class ControllerFence {
 
   claim(sock: Socket, gen: number): void {
     const peerPid = peerCredentials(sock).pid;
-    const peerStart = processStartToken(peerPid);
+    const peerStart = observeProcessStart(peerPid);
     if (peerStart === undefined) throw new Error(`cannot read the start identity of controller ${peerPid}`);
     this.gen = gen;
     this.holder = { sock, peerPid, peerStart };
@@ -136,15 +138,10 @@ export class ControllerFence {
   private claimable(sock: Socket, gen: number): boolean {
     if (gen !== this.gen + 1) return false;
     const holder = this.holder;
-    if (!holder || this.released || !lives(holder)) return true;
+    if (!holder || this.released) return true;
+    const verdict = processIdentity(holder.peerPid, holder.peerStart);
+    if (verdict === "gone") return true;
     // The holder's own process may claim again once its old socket is closed: still one controller.
-    if (!holder.sock.destroyed) return false;
-    const peerPid = peerCredentials(sock).pid;
-    return peerPid === holder.peerPid && processStartToken(peerPid) === holder.peerStart;
+    return verdict === "same" && holder.sock.destroyed && peerCredentials(sock).pid === holder.peerPid;
   }
-}
-
-function lives(holder: Holder): boolean {
-  const fields = processStatFields(holder.peerPid);
-  return fields !== undefined && fields[0] !== "Z" && fields[19] === holder.peerStart;
 }
