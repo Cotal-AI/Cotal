@@ -172,7 +172,7 @@ export class IdpUnreachableError extends Error {
 }
 
 /** The HTTP request deadline elapsed before the provider sent response headers. */
-class IdpRequestTimeoutError extends IdpUnreachableError {}
+export class IdpRequestTimeoutError extends IdpUnreachableError {}
 
 /** The IdP answered a token request with a server error. */
 export class IdpTokenServerError extends Error {}
@@ -249,7 +249,7 @@ async function idpFetch(url: string, init?: RequestInit, cancel?: AbortSignal, m
     throwIfCancelled(cancel);
     if (e instanceof DOMException && e.name === "TimeoutError")
       throw new IdpRequestTimeoutError(`idp request to ${url} timed out after ${ms}ms - the IdP is unreachable or not responding`);
-    throw new IdpUnreachableError(`idp request to ${url} failed: ${e instanceof Error ? e.message : String(e)}`);
+    throw new IdpUnreachableError(`idp request to ${url} failed: ${e instanceof Error ? e.message : String(e)}`, { cause: e });
   }
 }
 

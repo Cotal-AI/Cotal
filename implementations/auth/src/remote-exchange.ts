@@ -1,6 +1,6 @@
 import { credentialFailure } from "@cotal-ai/workspace";
 import type { UserCredentialsRequest } from "@cotal-ai/core";
-import { fetchIdpJwt, IdpUnreachableError } from "./login.js";
+import { fetchIdpJwt, IdpRequestTimeoutError, IdpUnreachableError } from "./login.js";
 import { readAuthResponseJson } from "./response-json.js";
 import { remoteExchangeRetryAllowed } from "./session-context.js";
 
@@ -16,21 +16,56 @@ export function exchangeBody(idpToken: string, { actor, view, managerInstanceId,
 }
 
 const UNANSWERED = Symbol.for("cotal.update.exchange-unanswered");
+const ANSWERED = Symbol.for("cotal.update.exchange-answered");
 
 function unanswered(error: Error, url: string): Error {
   return Object.assign(error, { [UNANSWERED]: url });
 }
 
-/** The address that gave no response, when `error` (or an error it wraps) is one of these classes:
- *  the updater's budget running out on a silent exchange host or sign-in service, an exchange request
- *  whose fetch rejected (timeout, refused or reset connection), or the sign-in service's own
- *  IdpUnreachableError. A response of any status, 5xx and 4xx included, is an answer and returns
- *  undefined, as does every other failure. */
+/** A connection that was never made or was dropped before any reply: refused, reset, unreachable, or a
+ *  connect timeout. A TLS failure is not one: the server answered the handshake. */
+const NO_RESPONSE_CODES = new Set(["ECONNREFUSED", "ECONNRESET", "EHOSTUNREACH", "ENETUNREACH", "ETIMEDOUT", "EPIPE", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_SOCKET"]);
+function noResponse(error: unknown, aborted: boolean): boolean {
+  if (aborted) return true;
+  for (let current: unknown = error, depth = 0; current instanceof Error && depth < 4; depth++) {
+    const code = (current as { code?: unknown }).code;
+    if (typeof code === "string" && NO_RESPONSE_CODES.has(code)) return true;
+    current = current.cause;
+  }
+  return false;
+}
+
+/** An error that already says the other side answered: a refusal by code, or an HTTP status. */
+function answeredError(error: Error): boolean {
+  const code = (error as { code?: unknown }).code;
+  return ["refused", "session-rejected", "signed-out", "rate-limited"].includes(String(code)) || typeof (error as { httpStatus?: unknown }).httpStatus === "number";
+}
+
+/** The address that gave no response, when `error` (or an error it wraps) is one of these classes: the
+ *  updater's budget running out while no attempt got a status, an exchange request that got no headers
+ *  (a timeout, or a refused, reset or unreachable connection), or the sign-in service's request timeout
+ *  or transport failure before its headers. Any status, a body that stalled after its headers, a TLS
+ *  failure and every other failure are answers and return undefined. The walk stops at the first error
+ *  that is itself an answer, so a refusal is never read as silence because of what it wraps. */
 export function unansweredUpdateExchange(error: unknown): string | undefined {
   let current: unknown = error;
   for (let depth = 0; current instanceof Error && depth < 8; depth++) {
     const url = (current as Error & { [UNANSWERED]?: unknown })[UNANSWERED];
     if (typeof url === "string") return url;
+    if (answeredError(current) || (current as Error & { [ANSWERED]?: unknown })[ANSWERED] !== undefined) return undefined;
+    current = current.cause;
+  }
+  return undefined;
+}
+
+/** The address and status of an exchange that kept answering without a usable reply until the
+ *  updater's budget ran out (a 5xx each time, or a reply whose body stalled). That is an answer: the
+ *  update names what it answered, and does not call it silence. */
+export function answeredUpdateExchange(error: unknown): { url: string; status: number } | undefined {
+  let current: unknown = error;
+  for (let depth = 0; current instanceof Error && depth < 8; depth++) {
+    const mark = (current as Error & { [ANSWERED]?: { url: string; status: number } })[ANSWERED];
+    if (mark) return mark;
     current = current.cause;
   }
   return undefined;
@@ -44,7 +79,11 @@ export async function postRemoteExchange(request: UserCredentialsRequest, exchan
   // Each attempt still checks the current grant and keeps the original Manager instance pin.
   // The budget starts here, so it covers this exchange alone.
   const deadline = (view === undefined || view === "manager-caller") && remoteExchangeRetryAllowed() ? Date.now() + 120_000 : undefined;
-  const hostUnavailable = () => unanswered(credentialFailure("unavailable", `the host at ${exchangeUrl} did not answer the continuity exchange for space "${space}" within 120 seconds`, "restore the host connection, then run `cotal update` again"), exchangeUrl);
+  // The last status an attempt got, if any: a budget that ran out after a status is an answer, not silence.
+  let lastStatus: number | undefined;
+  const hostUnavailable = () => lastStatus === undefined
+    ? unanswered(credentialFailure("unavailable", `the host at ${exchangeUrl} did not answer the continuity exchange for space "${space}" within 120 seconds`, "restore the host connection, then run `cotal update` again"), exchangeUrl)
+    : Object.assign(credentialFailure("unavailable", `the host at ${exchangeUrl} answered HTTP ${lastStatus} for space "${space}" without a usable reply within 120 seconds`), { [ANSWERED]: { url: exchangeUrl, status: lastStatus } });
   const signInUnavailable = () => unanswered(credentialFailure("unavailable", `the sign-in service at ${idpUrl} did not answer for space "${space}" within 120 seconds`, "check the sign-in service, then run `cotal update` again"), idpUrl);
   // The exchange host is named only after this call has sent it a request.
   let attempts = 0;
@@ -60,8 +99,8 @@ export async function postRemoteExchange(request: UserCredentialsRequest, exchan
     try { idpJwt = await fetchIdpJwt(idpUrl, sessionToken, proofSignal); }
     catch (e) {
       if (proofSignal?.aborted) throw signInUnavailable();
-      // The sign-in service gave no response (a refused or reset connection, or its own timeout).
-      if (e instanceof IdpUnreachableError) throw unanswered(e, idpUrl);
+      // The sign-in service gave no headers: its request timeout, or a connection that was never made.
+      if (e instanceof IdpRequestTimeoutError || e instanceof IdpUnreachableError && noResponse(e.cause, false)) throw unanswered(e, idpUrl);
       throw e;
     }
     const exchangeRemaining = deadline === undefined ? 15_000 : deadline - Date.now();
@@ -79,14 +118,16 @@ export async function postRemoteExchange(request: UserCredentialsRequest, exchan
       });
     } catch (e) {
       if (deadline === undefined || !signal.aborted) {
-        // The fetch rejected, so the exchange host gave no response at all.
-        throw unanswered(credentialFailure(
+        const failure = credentialFailure(
           "unavailable",
           `the exchange for space "${space}" did not answer at ${exchangeUrl} (${e instanceof Error ? e.message : String(e)}) - check the network, or re-register with \`cotal meshes add ${space} --from <url>\` if the mesh moved`,
-        ), exchangeUrl);
+        );
+        // Only a request that got no headers is silence; a TLS or configuration failure is not.
+        throw noResponse(e, signal.aborted) ? unanswered(failure, exchangeUrl) : failure;
       }
       res = undefined;
     }
+    if (res) lastStatus = res.status;
     if (res && res.status >= 300 && res.status < 400)
       throw credentialFailure("refused", `the exchange at ${exchangeUrl} answered ${res.status} with redirect Location ${JSON.stringify(res.headers.get("location") ?? "")} - redirects are refused so the login proof cannot be walked onto another host`);
     if (res && deadline === undefined && isGatewayOutage(res.status)) {
