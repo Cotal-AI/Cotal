@@ -225,9 +225,11 @@ export function claimExtensionMutationLock(opts: ExtensionMutationOptions = {}, 
 }
 
 /** {@link claimExtensionMutationLock} for async callers: the wait is an awaited timer, not a blocked
- *  event loop, and `waitMs` is one deadline shared by the pass and the writer acquisition. */
-export async function claimExtensionMutationLockAsync(opts: Omit<ExtensionMutationOptions, "borrowUpdateParent"> = {}): Promise<() => void> {
-  const release = await claimUpdateClosureAccessAsync();
+ *  event loop, and `waitMs` is one deadline shared by the pass and the writer acquisition. A
+ *  `localLaunch` claim passes another installation's proven abandoned update, as
+ *  {@link claimUpdateClosureAccessAsync} decides; every other claim refuses it. */
+export async function claimExtensionMutationLockAsync(opts: Omit<ExtensionMutationOptions, "borrowUpdateParent"> = {}, localLaunch = false): Promise<() => void> {
+  const release = await claimUpdateClosureAccessAsync(localLaunch);
   try {
     const writer = await runPolicyAsync(mutationPolicy(opts), opts.waitMs ?? 0);
     return () => { try { writer(); } finally { release(); } };

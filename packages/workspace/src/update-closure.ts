@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, rmSync } from "node:fs";
@@ -25,6 +26,11 @@ const NONCE = "COTAL_UPDATE_CLOSURE_NONCE";
 const START = "COTAL_UPDATE_CLOSURE_START";
 let held: HeldLock | undefined;
 let references = 0;
+/** Whether `held` was taken by a local launch, which passes another installation's proven abandoned
+ *  update that a strict claim refuses. */
+let heldForLaunch = false;
+/** The hold the current async context descends from, see {@link runInClosureHold}. */
+const operation = new AsyncLocalStorage<HeldLock>();
 const lockPath = () => join(homeCotalDir(), ".update-closure.lock");
 
 const interruptedUpdate = () => new Error("an interrupted update needs restoration; run `cotal update --self`");
@@ -142,17 +148,32 @@ export async function claimUpdateClosureAccessAsync(localLaunch = false): Promis
     }
     try { assertClosedInstallation(localLaunch); }
     catch (error) { lock.release(); throw error; }
-    ownClosure(lock, start);
+    ownClosure(lock, start, localLaunch);
     return true;
   });
   for (;;) {
     const borrowed = borrowClosure();
     if (borrowed) return borrowed;
-    if (held) return referenceClosure();
+    if (held) return shareClosure(localLaunch);
     const step = wait.next();
     if (step.done) return referenceClosure();
     await sleep(step.value);
   }
+}
+
+/** Run `fn` marked with this process's current hold. A claim made in an async descendant of `fn`,
+ *  while the same lock is still held, shares the hold under the policy it was taken with. That
+ *  includes a callback `fn` scheduled that runs after `fn` returned. Any other claim decides its own. */
+export function runInClosureHold<T>(fn: () => T): T {
+  return held ? operation.run(held, fn) : fn();
+}
+
+/** Share this process's hold. When a local launch took it, a strict claim that is not an async
+ *  descendant of {@link runInClosureHold} for this same lock checks the installation itself, so it
+ *  refuses a foreign record the launch passed. */
+function shareClosure(localLaunch: boolean): () => void {
+  if (heldForLaunch && !localLaunch && operation.getStore() !== held) assertClosedInstallation(false);
+  return referenceClosure();
 }
 
 /** A seat reservation writes only its own selected connector set, under the ordinary barrier. */
@@ -193,9 +214,10 @@ function claimClosure(recover: boolean, localLaunch = false): () => void {
         assertClosedInstallation(localLaunch);
       } catch (error) { lock.release(); throw error; }
     }
-    ownClosure(lock, start);
+    ownClosure(lock, start, localLaunch);
+    return referenceClosure();
   }
-  return referenceClosure();
+  return shareClosure(localLaunch);
 }
 
 function assertClosedInstallation(localLaunch: boolean): void {
@@ -203,8 +225,9 @@ function assertClosedInstallation(localLaunch: boolean): void {
   if (record && record.phase !== "verified-ready" && (!localLaunch || !abandonedForeignUpdate(record))) throw interruptedUpdate();
 }
 
-function ownClosure(lock: HeldLock, start: string): void {
+function ownClosure(lock: HeldLock, start: string, localLaunch = false): void {
   held = lock;
+  heldForLaunch = localLaunch;
   process.env[OWNER] = String(process.pid);
   process.env[NONCE] = lock.nonce;
   process.env[START] = start;
@@ -217,7 +240,7 @@ function referenceClosure(): () => void {
     if (released) return;
     released = true;
     if (--references === 0) {
-      held!.release(); held = undefined;
+      held!.release(); held = undefined; heldForLaunch = false;
       delete process.env[OWNER]; delete process.env[NONCE]; delete process.env[START]; delete process.env.COTAL_UPDATE_CLOSURE_TRANSACTION;
     }
   };

@@ -18,6 +18,7 @@ import {
 import { extensionCorePeerProblem } from "./extension-core-peer.js";
 import { pinConnectorConfig } from "./connector-retention.js";
 import { claimExtensionMutationLockAsync } from "./extension-mutation.js";
+import { runInClosureHold } from "./update-closure.js";
 import { diagnosePeerSkew, upgradeRemedy } from "./import-diagnosis.js";
 import { SEEDED_EXTENSIONS } from "./official-connectors.js";
 
@@ -174,14 +175,14 @@ function enqueueLoad(load: () => Promise<void>): Promise<void> {
  *  succeeded a moment later. The wait is asynchronous so the caller's event loop keeps running. */
 const EXTENSION_LOCK_WAIT_MS = 5_000;
 
-async function withExtensionLock(load: () => Promise<void>): Promise<void> {
+async function withExtensionLock(load: () => Promise<void>, localLaunch = false): Promise<void> {
   const release = await claimExtensionMutationLockAsync({
     label: "extension materialization",
     waitMs: EXTENSION_LOCK_WAIT_MS,
     timeoutMessage: (pid) => `extension install/remove is in progress (pid ${pid}) - retry after the active \`cotal ext\` command finishes`,
-  });
+  }, localLaunch);
   try {
-    await load();
+    await runInClosureHold(load);
   } finally {
     release();
   }
@@ -263,10 +264,12 @@ export function manifestExtensionNames(kind: string): string[] {
  * ALWAYS consults the machine manifest. `hint(ref)` phrases the not-found error (the CLI names the
  * exact `cotal ext add <pkg>` for an official name; a bare caller gets the generic form).
  * `expectedGeneration` checks first-party manifest pins under the extension lock, even on a cache hit.
+ * `localLaunch` is for the load a local seat launch makes, the same launch whose seat reservation
+ * passes another installation's proven abandoned update; every other load refuses that record.
  */
 export async function materializeFromManifest<T extends Extension = Extension>(
   ref: ExtensionRef,
-  opts: { hint?: (ref: ExtensionRef) => string; expectedGeneration?: string } = {},
+  opts: { hint?: (ref: ExtensionRef) => string; expectedGeneration?: string; localLaunch?: boolean } = {},
 ): Promise<T> {
   await enqueueLoad(() =>
     withExtensionLock(async () => {
@@ -299,7 +302,7 @@ export async function materializeFromManifest<T extends Extension = Extension>(
         }
       }
       await loadOne(ext, ref);
-    }),
+    }, opts.localLaunch),
   );
   return registry.resolve<T>(ref.kind, ref.name);
 }

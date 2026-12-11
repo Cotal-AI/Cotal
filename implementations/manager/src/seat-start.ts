@@ -197,6 +197,10 @@ export class SeatStart {
     return reopenSession;
   }
 
+  /** Whether a launch is a local one, which passes another installation's proven abandoned update.
+   *  Its runtime load, connector load and seat reservation all take this one decision. */
+  private get localLaunch(): boolean { return !this.userMode && !this.remoteAuthority; }
+
   async startActive(opts: StartAgentOpts, spawner?: string, hooks?: SpawnHooks, authenticatedCaller?: EpCaller): Promise<ControlReply> {
     // Before the first await, so the grant, the launch, the retained form and the restart slot all read
     // the lists and the restart policy as admitted.
@@ -212,9 +216,10 @@ export class SeatStart {
       if (!policy.success) return { ok: false, error: `supervise.${policy.error.issues[0]?.path.join(".")}: expected a positive integer` };
     }
     if (opts.once) opts.once = { deadlineMs: opts.once.deadlineMs };
+    const localLaunch = this.localLaunch;
     let runtime: ExecutionRuntime;
     try {
-      await this.loadSeatRuntime(opts.runtime);
+      await this.loadSeatRuntime(opts.runtime, localLaunch);
       runtime = this.runtimeFor(opts.runtime);
     } catch (e) {
       return { ok: false, error: rejectionText(e) };
@@ -240,7 +245,7 @@ export class SeatStart {
     // imported it. A broken/missing connector fails loud here with a clear name + install hint.
     let connector: ExecutionConnector;
     try {
-      connector = await this.resolveConnector(agent);
+      connector = await this.resolveConnector(agent, localLaunch);
     } catch (e) {
       const error = rejectionText(e);
       // An action refusal here precedes capacity, allocation and onAccepted. Preserve that proof
@@ -1000,7 +1005,7 @@ export class SeatStart {
         clearStagedForkSource(launchOpts, hostFields, opts);
         if (carried) this.transcripts!.consume(opts.resumeClaim!, opts.resume!);
         spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: this.managerInstanceId, ...modelPolicyEnv(cotalConfig, role) };
-        handle = await this.seatCustody.spawnCustodied(runtime, name, spec, cwd, custody, !this.userMode && !this.remoteAuthority);
+        handle = await this.seatCustody.spawnCustodied(runtime, name, spec, cwd, custody, localLaunch);
       }
       if (onceTask && !handle.waitForExit)
         throw new Error(`once: runtime "${handle.kind}" cannot prove the seat's exit, which is what ends its task when the seat goes first`);
