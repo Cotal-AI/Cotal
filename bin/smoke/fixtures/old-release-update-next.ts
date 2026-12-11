@@ -9,11 +9,12 @@
  *  while agents run; no line says it waits for agents or happens once none run, tells the person to
  *  stop agents, restore anything or run the update again, or says it cannot update. */
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
 import { spaceSegment } from "@cotal-ai/workspace";
 import { processBirth } from "../../daemon/lifetime.js";
 import { check, promptLine, serviceVersionAfterAgentsEnd, startRig, type Cell, type ExchangeMode, type Rig, type Shape } from "./old-release-update.js";
@@ -85,6 +86,68 @@ async function everythingRunsTarget(rig: Rig, target: string, label: string): Pr
     running.managers.every(row => row.version === target && row.alive) && agents, running);
 }
 
+/** The cotal-ai version a running process loaded, read from the process itself: the package root of the
+ *  `dist/cotal.js` or `dist/cotal-program.js` it runs (argv on Linux and macOS). Undefined when it cannot be read. */
+function loadedVersion(pid: number): string | undefined {
+  let argv: string[] = [];
+  try {
+    argv = process.platform === "linux"
+      ? readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0")
+      : (spawnSync("ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf8" }).stdout ?? "").trim().split(/\s+/);
+  } catch { return undefined; }
+  const entry = argv.find(arg => /[\\/]dist[\\/]cotal(?:-program)?\.js$/.test(arg));
+  if (!entry) return undefined;
+  try { return JSON.parse(readFileSync(join(entry, "..", "..", "package.json"), "utf8")).version; } catch { return undefined; }
+}
+
+/** The connector set versions a running process has open or names, read from the process: its environment and
+ *  open files under the connector sets folder (Linux /proc; macOS lsof). */
+function loadedConnectorSets(pid: number): string[] {
+  const sets = join(homedir(), ".config", "cotal", "installs");
+  const found = new Set<string>();
+  const note = (value: string) => {
+    for (const part of value.split(sets).slice(1)) {
+      const version = /^[\\/][^\\/]+[\\/]sets[\\/](\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?)/.exec(part)?.[1];
+      if (version) found.add(version);
+    }
+  };
+  try {
+    if (process.platform === "linux") {
+      for (const value of readFileSync(`/proc/${pid}/environ`, "utf8").split("\0")) note(value);
+      for (const fd of readdirSync(`/proc/${pid}/fd`)) { try { note(readlinkSync(`/proc/${pid}/fd/${fd}`)); } catch { /* closed meanwhile */ } }
+      for (const line of readFileSync(`/proc/${pid}/maps`, "utf8").split("\n")) note(line);
+    } else note(spawnSync("lsof", ["-p", String(pid), "-Fn"], { encoding: "utf8" }).stdout ?? "");
+  } catch { /* an unreadable process names no set */ }
+  return [...found].sort();
+}
+
+/** The owner's requirement after an update that exits 0 with a hosted Manager holding two agents: the Manager that
+ *  answers for the space runs the target, each seat's next turn runs with the target connector set, and both agents
+ *  are the same conversations with their history. Read from the running processes and the Manager's own answers. */
+async function managerAndConnectorsMoved(rig: Rig, target: string, label: string, before: { history: string[] }): Promise<void> {
+  const service = jsonLine((await rig.cotal("daemon status for the Manager move", ["daemon", "status", "--json"])).stdout)?.result;
+  const row = ((service?.managers ?? []) as Array<{ space: string; pid?: number; instanceId?: string }>).find(m => m.space === rig.space);
+  const managerLoaded = row?.pid ? loadedVersion(row.pid) : undefined;
+  console.log(`  ${label} Manager answering for the space: ${JSON.stringify({ instanceId: row?.instanceId ?? null, pid: row?.pid ?? null, loaded: managerLoaded ?? null })}`);
+  check(`${label}: the Manager answering for ${rig.space} runs ${target}, read from its own process`, managerLoaded === target, { row: row ?? null, loaded: managerLoaded ?? null });
+  for (const name of ["research", "research_2"]) {
+    const turn = await rig.cotal(`next turn for ${name}`, ["send", "--to", name, "--space", rig.space, `next turn after the update to ${target}`]);
+    check(`${label}: rig: a next turn was sent to ${name}`, turn.exit === 0, turn.stdout + turn.stderr);
+  }
+  await delay(5_000);
+  const seats = await rig.seats("agents after their next turn");
+  for (const seat of seats) {
+    const sets = seat.pid ? loadedConnectorSets(seat.pid) : [];
+    console.log(`  ${label} ${seat.name} connector sets in use: ${JSON.stringify(sets)}`);
+    check(`${label}: ${seat.name}'s next turn runs with the ${target} connector set, read from its process`, sets.length > 0 && sets.every(version => version === target), { seat, sets });
+  }
+  const history = await rig.cotal("history after the update", ["history", "--dms", "--space", rig.space, "--json"]);
+  const after = history.exit === 0 ? JSON.stringify(jsonLine(history.stdout)?.result ?? null) : "";
+  check(`${label}: both agents are the same conversations, with their history`,
+    seats.length === 2 && seats.every(seat => rig.before.some(old => old.name === seat.name)) && before.history.every(line => after.includes(line)),
+    { seats, missing: before.history.filter(line => !after.includes(line)) });
+}
+
 const LOG_MATCH = /blocked|retained|manager-ready|handoff|activation|adopt|probe|exchange|unavailable/i;
 const LOG_SECRET = /token|bearer|authorization|secret|key=/i;
 
@@ -141,6 +204,9 @@ export function nextCell(shape: Extract<Shape, "checkout" | "npm">, mode: Exchan
         const exchange = rig.exchange(mode);
         // A prompt is a failure of its own; it is declined so the cell reads what follows. Windows has no
         // terminal the rig can drive, so there a prompt shows as the update refusing without one.
+        // Each agent's conversation before the update: one direct message each, read back afterwards.
+        for (const name of ["research", "research_2"]) await rig.cotal(`turn before the update for ${name}`, ["send", "--to", name, "--space", rig.space, `turn before the update for ${name}`]);
+        const beforeHistory = { history: ["research", "research_2"].map(name => `turn before the update for ${name}`) };
         const update = await rig.cotal("cotal update --self", ["update", "--self"], { timeout: 600_000, ...(windows ? {} : { answer: { when: promptLine, with: "n\n", afterMs: 0 } }) });
         const exchanges = exchange.count();
         rig.exchange("answering");
@@ -176,6 +242,7 @@ export function nextCell(shape: Extract<Shape, "checkout" | "npm">, mode: Exchan
           text.split(/\r?\n/).some(line => line.includes(rig.space) && line.includes(pair.target) && /background service/i.test(line)), text.slice(-1500));
         check(`${label}: both agents still run as the same processes`, rig.sameAgents(await rig.seats("agents after the update")));
         await everythingRunsTarget(rig, pair.target, label);
+        await managerAndConnectorsMoved(rig, pair.target, label, beforeHistory);
         // Which path the service hosts this space on: an independent unit leaves its ticket and process
         // record beside the space; a Manager the service keeps as a plain child leaves neither.
         const unitDir = join(windows ? join(process.env.LOCALAPPDATA ?? homedir(), "Cotal") : join(homedir(), ".cotal"), "daemon", spaceSegment(rig.space));
