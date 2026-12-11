@@ -112,7 +112,9 @@ type UngatedExemption = { reason: string; recheckBy: string };
 // the runner account's own home, so they run only through the Native cell workflow on a disposable runner.
 // 39 → 43 on 2026-12-11: four suites update from a packed candidate to its candidate+1 with a native user
 // service under the runner account's own home, so they run only through the Native cell workflow.
-const EXPECTED_EXEMPTIONS = 43;
+// 43 → 44 on 2026-12-11: the older readers suite installs published releases with a native user service under
+// the runner account's own home and restarts that service, so it runs only through the Native cell workflow.
+const EXPECTED_EXEMPTIONS = 44;
 // Reviewed 2026-12-01, when every date below fell due and reddened this gate. The entries written with
 // `standing` each name a tool, a login or an argument that no CI job supplies: the workflows install
 // no codex, pi, orca, jcode, opencode or hermes CLI and hold no model login, and none passes an
