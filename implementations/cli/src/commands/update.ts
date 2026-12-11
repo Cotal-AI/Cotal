@@ -105,7 +105,7 @@ import {
   startRecoveryArchiveCheck,
   waitForReleasePreflight,
 } from "./update-release.js";
-import { admitReconciliation, refusal, reportRunningManagers } from "./update-continuity.js";
+import { admitReconciliation, reconciliationDeferred, refusal, reportRunningManagers } from "./update-continuity.js";
 export { hasUnreadMappedUpdateManager, isStoppedLocalMesh, reportRunningManagers, readUpdateManagerContinuity, readManagerContinuity, printLegacyReport } from "./update-continuity.js";
 
 export { parseNpmVersion, installedUpdatePrefix, verifyGlobalEntry } from "./update-process.js";
@@ -735,7 +735,8 @@ async function reconcileCurrent(
   finish: (reconciled: boolean, deferred?: boolean, latest?: ReturnType<typeof latestVersion>) => number, selfUpdate = false,
 ): Promise<number> {
   updateStep("reconcile");
-  if (!await admitReconciliation(current, rt, target)) return finish(false, true);
+  // A deferred service switch ends the reconcile with nothing written and success, as the install path does.
+  if (!await admitReconciliation(current, rt, target)) return reconciliationDeferred() ? 0 : finish(false, true);
 
   rt.out(c.bold("Built-in connectors and extensions"));
   try {
