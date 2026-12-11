@@ -145,6 +145,14 @@ export function nextCell(shape: Extract<Shape, "checkout" | "npm">, mode: Exchan
         const text = update.stdout + update.stderr;
         console.log(`  ${label} update: ${JSON.stringify({ exit: update.exit, elapsedMs: update.elapsedMs, exchanges })}`);
         check(`${label}: the update exits 0`, update.exit === 0, { exit: update.exit, tail: text.slice(-1500) });
+        if (mode === "stalled" && shape === "npm" && !windows) {
+          // The service adopted the same Manager unit by local proof while its mesh status got no answer.
+          const sentence = `Manager ${rig.manager} is running locally. Its mesh status could not be verified.`;
+          const service = jsonLine((await rig.cotal("daemon status after the stalled update", ["daemon", "status", "--json"])).stdout)?.result;
+          const row = ((service?.managers ?? []) as Array<{ space: string; state?: string; reason?: string; instanceId?: string }>).find(m => m.space === rig.space);
+          check(`${label}: the update and daemon status say the Manager runs locally and its mesh status could not be verified`,
+            text.includes(sentence) && row?.instanceId === rig.manager && row?.state !== "answering" && (row?.reason ?? "").includes("Its mesh status could not be verified."), { row: row ?? null, tail: text.slice(-800) });
+        }
         check(`${label}: no prompt`, !text.includes(promptLine), text.slice(-1500));
         check(`${label}: no line refused by the owner's rule`, refusedWording(text).length === 0, refusedWording(text));
         if (mode === "stalled") check(`${label}: one line names ${rig.space}, its exchange host and that its agents keep running`,
