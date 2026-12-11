@@ -1,10 +1,10 @@
 {
   "expected": {
-    "total": 1255,
+    "total": 1266,
     "honest-text": 77,
     "presence-only-glyph/count": 143,
     "command-ack": 25,
-    "non-render/control": 1010
+    "non-render/control": 1021
   },
   "classRationales": {
     "non-render/control": "This candidate handles presence state without making a human work-progress claim. Status tokens, routing, component inputs and presentation metadata are control data; exceptions that report a different kind of status carry an entry-specific reason."
@@ -7521,13 +7521,13 @@
     {
       "path": "extensions/connector-core/src/agent.ts",
       "kind": "derived-output",
-      "anchor": "this.ep.invokeService(endpoint, command, args, opts)",
+      "anchor": "this.logicPort.call.invokeService(endpoint, command, args, opts)",
       "class": "non-render/control"
     },
     {
       "path": "extensions/connector-core/src/agent.ts",
       "kind": "derived-output",
-      "anchor": "`${this.ep.principal.owner}.${row.id}`",
+      "anchor": "`${this.logicPort.read.principal().owner}.${row.id}`",
       "class": "non-render/control"
     },
     {
@@ -8900,6 +8900,83 @@
       "anchor": "`Display labels ${result.status === \"unchanged\" ? \"unchanged\" : \"saved\"} for #${channel} (label version ${labelVersion}).`",
       "class": "non-render/control",
       "rationale": "The status is the outcome of a display label write, saved or unchanged, not a peer's presence or work progress."
+    },
+    {
+      "path": "extensions/connector-core/src/agent-inbox-commits.ts",
+      "kind": "status-token",
+      "anchor": "nding[\"ack\"]): \"done\" | \"waiting\" | \"failed\" {\n  try {\n  ",
+      "class": "non-render/control",
+      "rationale": "The result of a delivery receipt or acknowledgement (done, waiting for a reconnect, failed), not a presence state; nothing renders it."
+    },
+    {
+      "path": "extensions/connector-core/src/agent-inbox-commits.ts",
+      "kind": "status-token",
+      "anchor": " {\n    return ack() === \"waiting\" ? \"waiting\" : \"done\";\n ",
+      "class": "non-render/control",
+      "rationale": "The result of a delivery receipt or acknowledgement (done, waiting for a reconnect, failed), not a presence state; nothing renders it."
+    },
+    {
+      "path": "extensions/connector-core/src/agent-inbox-commits.ts",
+      "kind": "status-token",
+      "anchor": "n ack() === \"waiting\" ? \"waiting\" : \"done\";\n  } catch {\n ",
+      "class": "non-render/control",
+      "rationale": "The result of a delivery receipt or acknowledgement (done, waiting for a reconnect, failed), not a presence state; nothing renders it."
+    },
+    {
+      "path": "extensions/connector-core/src/agent-inbox-commits.ts",
+      "kind": "status-token",
+      "anchor": "    else if (result === \"waiting\") this.deferredAcks.set(",
+      "class": "non-render/control",
+      "rationale": "The result of a delivery receipt or acknowledgement (done, waiting for a reconnect, failed), not a presence state; nothing renders it."
+    },
+    {
+      "path": "extensions/connector-core/src/agent-owner.ts",
+      "kind": "status-token",
+      "anchor": "d) {\n      if (kind === \"working\") return \"done\";\n      t",
+      "class": "non-render/control",
+      "rationale": "A delivery receipt kind: 'working' asks the broker to restart a copy's ack wait (JetStream's in-progress ack), not a presence state; nothing renders it."
+    },
+    {
+      "path": "extensions/connector-core/src/agent-owner.ts",
+      "kind": "status-token",
+      "anchor": "\n    }\n    if (kind === \"working\") {\n      issued.deliver",
+      "class": "non-render/control",
+      "rationale": "A delivery receipt kind: 'working' asks the broker to restart a copy's ack wait (JetStream's in-progress ack), not a presence state; nothing renders it."
+    },
+    {
+      "path": "extensions/connector-core/src/agent-owner.ts",
+      "kind": "status-token",
+      "anchor": "\"waiting\"",
+      "class": "non-render/control",
+      "rationale": "The result of a delivery receipt or acknowledgement (done, waiting for a reconnect, failed), not a presence state; nothing renders it."
+    },
+    {
+      "path": "extensions/connector-core/src/agent-owner.ts",
+      "kind": "derived-output",
+      "anchor": "ep().setStatus(status, activity)",
+      "class": "non-render/control",
+      "rationale": "Connector lifecycle: the agent's owner hands the logic's status to the endpoint, which publishes it on the wire; no rendering."
+    },
+    {
+      "path": "extensions/connector-core/src/agent-port.ts",
+      "kind": "status-token",
+      "anchor": "eiptKind = \"surfaced\" | \"working\" | \"nak\";\n\n/** `waiting`",
+      "class": "non-render/control",
+      "rationale": "A delivery receipt kind: 'working' asks the broker to restart a copy's ack wait (JetStream's in-progress ack), not a presence state; nothing renders it."
+    },
+    {
+      "path": "extensions/connector-core/src/agent-port.ts",
+      "kind": "status-token",
+      "anchor": "\"waiting\"",
+      "class": "non-render/control",
+      "rationale": "The result of a delivery receipt or acknowledgement (done, waiting for a reconnect, failed), not a presence state; nothing renders it."
+    },
+    {
+      "path": "extensions/connector-core/src/agent-port.ts",
+      "kind": "status-token",
+      "anchor": "ered) port.receipt(ref, \"working\"); } };\n  return {\n    d",
+      "class": "non-render/control",
+      "rationale": "A delivery receipt kind: 'working' asks the broker to restart a copy's ack wait (JetStream's in-progress ack), not a presence state; nothing renders it."
     }
   ]
 }

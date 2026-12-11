@@ -233,14 +233,16 @@ export class MeshAgent extends EventEmitter {
         meta: buildMeta(config, !options.withholdProcessCwd, options.eventsArmed, config.autoName === true && options.naming !== undefined),
       },
     });
+    this.owner = new AgentOwner(this.ep, { log: (msg) => this.log(msg), bound: () => this._connected && this._transportConnected, endpoint: () => this.ep });
+    receiveThrough(this.logicPort = this.owner.port(), { message: (m, d, meta) => this.receive(m, d, meta), settled: (ack, outcome) => this.inboxState.settled(ack, outcome) });
     if (config.autoName && options.naming)
       this.naming = new AutoNaming({
         events: this,
-        owner: this.ep.principal.owner,
+        owner: this.logicPort.read.principal().owner,
         request: options.naming.request,
         settle: (label) => this.inOrder(() => {
           const took = label();
-          return this.ep.setCardMeta(took === undefined ? { [AGENT_NAMING_META_KEY]: undefined } : { [AGENT_NAMING_META_KEY]: undefined, [AGENT_LABEL_META_KEY]: took });
+          return this.logicPort.presence.setCardMeta(took === undefined ? { [AGENT_NAMING_META_KEY]: undefined } : { [AGENT_NAMING_META_KEY]: undefined, [AGENT_LABEL_META_KEY]: took });
         }),
         log: (msg) => this.log(msg),
       });
@@ -265,8 +267,6 @@ export class MeshAgent extends EventEmitter {
         if (this.pendingWake() > 0) this.requestWake();
       },
     });
-    this.owner = new AgentOwner(this.ep, { log: (msg) => this.log(msg), bound: () => this._connected && this._transportConnected, endpoint: () => this.ep });
-    receiveThrough(this.logicPort = this.owner.port(), { message: (m, d, meta) => this.receive(m, d, meta), settled: (ack, outcome) => this.inboxState.settled(ack, outcome) });
     this.ep.on("error", (e: Error) => this.handleEndpointError(e));
     // A warning is a condition the endpoint is already surviving. Log it through the same bounded
     // operator sink, but never turn it into connectionIssue: readiness is still true.
@@ -306,12 +306,12 @@ export class MeshAgent extends EventEmitter {
   }
 
   get id(): string {
-    return this.ep.card.id;
+    return this.logicPort.read.card().id;
   }
 
   /** The display name peers see now: the launch name until `set-name` changes it (SPEC 13.22). */
   get displayName(): string {
-    return this.ep.card.name;
+    return this.logicPort.read.card().name;
   }
 
   get connected(): boolean {
@@ -1108,7 +1108,7 @@ export class MeshAgent extends EventEmitter {
     let selected: Presence | undefined;
     let dropBearer: (() => void) | undefined;
     if (seatRead) {
-      const roster = await this.ep.readPresence();
+      const roster = await this.logicPort.read.readRoster();
       const live = roster.filter(p => p.status !== "offline" && p.status !== "asleep" &&
         (!this.config.userAuth || p.card.id.startsWith(`${this.config.userAuth.owner}.`)));
       const peer = resolvePeerInRoster(live, args!.name as string);
@@ -1138,11 +1138,11 @@ export class MeshAgent extends EventEmitter {
         const { instanceId: _instanceId, classInstanceId: _classInstanceId, follow: _follow, ...invokeOpts } = opts;
         reply = await invokeUserManager({ ...this.config, managerInstanceId: ownerInstance }, bearer, command, args, invokeOpts);
       } else {
-        reply = await this.ep.invokeService(endpoint, command, args, opts);
+        reply = await this.logicPort.call.invokeService(endpoint, command, args, opts);
       }
       if (selected && reply.reply.ok) {
         const row = reply.reply.data as { id?: string; lifecycleUid?: string };
-        if ((row.id !== selected.card.id && `${this.ep.principal.owner}.${row.id}` !== selected.card.id) || row.lifecycleUid !== selected.lifecycleUid)
+        if ((row.id !== selected.card.id && `${this.logicPort.read.principal().owner}.${row.id}` !== selected.card.id) || row.lifecycleUid !== selected.lifecycleUid)
           throw new EpEnvelopeError("expired", `agent ${JSON.stringify(selected.card.name)} changed lifecycle after owner resolution; no current row was accepted`, undefined, "not-executed");
       }
       return reply;
@@ -1204,9 +1204,9 @@ export class MeshAgent extends EventEmitter {
    *  the failure beside it: a name it holds is still a peer, but an absence is no verdict (#1229). */
   async readRoster(): Promise<RosterRead> {
     try {
-      return { roster: await this.ep.readPresence() };
+      return { roster: await this.logicPort.read.readRoster() };
     } catch (e) {
-      return { roster: this.ep.getRoster(), failure: e as Error };
+      return { roster: this.logicPort.read.roster(), failure: e as Error };
     }
   }
 
@@ -1217,7 +1217,7 @@ export class MeshAgent extends EventEmitter {
 
   /** Channels we're currently subscribed to (live — reflects join/leave). */
   joinedChannels(): string[] {
-    return this.ep.joinedChannels();
+    return this.logicPort.read.joinedChannels();
   }
 
   // ---- internals -----------------------------------------------------------
