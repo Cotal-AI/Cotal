@@ -626,7 +626,7 @@ const composed: Command = { ...command, async run(args) {
   const consentToStop = updateStopConsent();
   let targetReceipt: ExecutionPreinstallReceipt | undefined;
   /** The Managers a retain-hosted update kept, read before it publishes. */
-  let retainedCut: RetainedCut | undefined;
+  let retainedCut: RetainedCut | undefined, retainedWaited = false;
   let replacementVersion: string | undefined;
   let legacyOwner: number | undefined;
   let targetAdmissionChecked = false;
@@ -919,9 +919,12 @@ const composed: Command = { ...command, async run(args) {
       recovery.owner?.pid === process.ppid && recovery.owner.nonce === process.env.COTAL_UPDATE_CLOSURE_NONCE &&
       recovery.owner.start === process.env.COTAL_UPDATE_CLOSURE_START;
     if (restartPrepared) { const release = claimUpdateClosureAccess(); release(); }
-    // The same check for the target and, in a repair, for the restored version.
+    // The first wait is the target's activation. Every later one in this process is a repair: the retry of
+    // the target or the restored version, which passes only on an answer.
     if (retainedCut) {
-      await waitForInstalledDaemonGeneration(version, { retained: { ...retainedCut, version } });
+      const repair = retainedWaited;
+      retainedWaited = true;
+      await waitForInstalledDaemonGeneration(version, { retained: { ...retainedCut, version, repair } });
       return;
     }
     await reconcileGenerationWait(version, recovery !== undefined, restartPrepared);

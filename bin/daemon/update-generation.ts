@@ -230,8 +230,9 @@ async function observeConvergence(paths: DaemonPaths, version: string, probe: Ge
       } else if (probe.retained) {
         const continuity = retainedContinuity(probe.retained, retainedObservations(reply.result, probe.retained));
         if (continuity.state === "settled") return reply.result;
-        if (continuity.state === "settled-local") { console.log(continuity.line); return reply.result; }
-        waiting = continuity.reason;
+        // A repair counts as repaired only on an answer: local retention alone never ends a rollback in success.
+        if (continuity.state === "settled-local" && !probe.retained.repair) { console.log(continuity.line); return reply.result; }
+        waiting = continuity.state === "settled-local" ? continuity.line : continuity.reason;
       } else {
         const managers = reply.result.managers ?? [];
         if (!expectedSpaces) for (const manager of managers) {
