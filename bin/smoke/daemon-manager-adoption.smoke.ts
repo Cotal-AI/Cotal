@@ -274,20 +274,22 @@ try {
   // The CLI side: a status read becomes observations only from a worker started after the cut, bound to
   // that cut's attempt; the wait settles on full local proof and names the unverified mesh status.
   const cutAt = Date.parse("2026-12-11T10:00:00.000Z");
-  const cut: RetainedCut = { ...expect, cutAt };
+  const cut: RetainedCut = { ...expect, cutAt, occurrence: { owner: { pid: 70, birth: "b70" } } };
+  /** The service occurrence after the cut, as the wait reads it: a new process, the same on every read. */
+  const fencedOccurrence = () => async () => ({ occurrence: { owner: { pid: 77, birth: "b77" } }, workerMode: false });
   const managerRow = (over: Record<string, unknown> = {}) => ({ space: SPACE, state: "starting", restarts: 0, instanceId: INSTANCE, pid: 4242, unitBirth: "birth-1", localProof: true, probeClass: "unavailable", ...over });
   const daemonStatus = (over: Record<string, unknown> = {}, rows = [managerRow()]) => ({ state: "ready", protocol: 1, version: "2.0.0", pid: 77, startedAt: "2026-12-11T10:00:05.000Z", uptimeMs: 1, managers: rows, ...over }) as never;
   await group("retained reading: a post-cut worker's rows carry the cut's attempt", async () => {
-    const [seen] = retainedObservations(daemonStatus(), cut);
+    const [seen] = retainedObservations(daemonStatus(), cut, true);
     assert.deepEqual(seen, { space: SPACE, instanceId: INSTANCE, pid: 4242, birth: "birth-1", workerVersion: "2.0.0", attempt: "attempt-1", local: "proven", mesh: "unavailable" });
   });
-  await group("retained reading: a worker started before the cut attests nothing for this attempt", async () => {
-    const [seen] = retainedObservations(daemonStatus({ startedAt: "2026-12-11T09:59:59.000Z" }), cut);
-    assert.notEqual(seen?.attempt, "attempt-1", "a pre-cut worker is not this attempt's attestation");
-    assert.equal(retainedContinuity(cut, retainedObservations(daemonStatus({ startedAt: "2026-12-11T09:59:59.000Z" }), cut)).state, "refused");
+  await group("retained reading: a reply from outside the fenced occurrence attests nothing, whatever its start time", async () => {
+    const [seen] = retainedObservations(daemonStatus({ startedAt: "2026-12-11T10:00:05.000Z" }), cut, false);
+    assert.notEqual(seen?.attempt, "attempt-1", "an unfenced reply is not this attempt's attestation");
+    assert.equal(retainedContinuity(cut, retainedObservations(daemonStatus(), cut, false)).state, "refused");
   });
   await group("retained reading: rows without the internal fields are unproven", async () => {
-    const [seen] = retainedObservations(daemonStatus({}, [managerRow({ unitBirth: undefined, localProof: undefined, probeClass: undefined })]), cut);
+    const [seen] = retainedObservations(daemonStatus({}, [managerRow({ unitBirth: undefined, localProof: undefined, probeClass: undefined })]), cut, true);
     assert.equal(seen?.local, "unproven", "no recorded local proof is no local proof");
   });
   await group("retained wait: settles on local proof and prints the line", async () => {
@@ -295,22 +297,28 @@ try {
     const log = console.log;
     console.log = (line: string) => { lines.push(String(line)); };
     try {
-      await waitForInstalledDaemonGeneration("2.0.0", { installed: () => true, quiet: true, timeoutMs: 5_000, retained: cut,
+      await waitForInstalledDaemonGeneration("2.0.0", { installed: () => true, quiet: true, timeoutMs: 5_000, retained: cut, occurrence: fencedOccurrence(),
         query: (async () => ({ ok: true, result: daemonStatus() })) as never });
     } finally { console.log = log; }
     assert.ok(lines.includes(`Cotal 2.0.0 is installed and its service is running. ${LOCAL_ONLY_SENTENCE(INSTANCE)}`), "the line is printed");
     assert.ok(!lines.some(line => /Working|seat\(s\)|agents? (?:survived|keep running)/.test(line)), "no agent claim");
   });
   await group("retained wait: a denied probe does not settle", async () => {
-    await assert.rejects(waitForInstalledDaemonGeneration("2.0.0", { installed: () => true, quiet: true, timeoutMs: 1_500, retained: cut,
+    await assert.rejects(waitForInstalledDaemonGeneration("2.0.0", { installed: () => true, quiet: true, timeoutMs: 1_500, retained: cut, occurrence: fencedOccurrence(),
       query: (async () => ({ ok: true, result: daemonStatus({}, [managerRow({ probeClass: "denied" })]) })) as never }), /status was denied/);
   });
-  await group("retained wait: a replaced Manager does not settle", async () => {
+  await group("retained wait: a service that changes again during the wait is refused", async () => {
+    let reads = 0;
     await assert.rejects(waitForInstalledDaemonGeneration("2.0.0", { installed: () => true, quiet: true, timeoutMs: 1_500, retained: cut,
+      occurrence: async () => ({ occurrence: { owner: { pid: 77 + (reads++ > 0 ? 1 : 0), birth: "b" } }, workerMode: false }),
+      query: (async () => ({ ok: true, result: daemonStatus({}, [managerRow({ probeClass: "denied" })]) })) as never }), /changed again/);
+  });
+  await group("retained wait: a replaced Manager does not settle", async () => {
+    await assert.rejects(waitForInstalledDaemonGeneration("2.0.0", { installed: () => true, quiet: true, timeoutMs: 1_500, retained: cut, occurrence: fencedOccurrence(),
       query: (async () => ({ ok: true, result: daemonStatus({}, [managerRow({ unitBirth: "birth-2" })]) })) as never }), /not the Manager this update retained/);
   });
   await group("retained wait: the repair rerun waits for the restored version", async () => {
-    await assert.rejects(waitForInstalledDaemonGeneration("1.0.0", { installed: () => true, quiet: true, timeoutMs: 1_500, retained: { ...cut, version: "1.0.0" },
+    await assert.rejects(waitForInstalledDaemonGeneration("1.0.0", { installed: () => true, quiet: true, timeoutMs: 1_500, retained: { ...cut, version: "1.0.0" }, occurrence: fencedOccurrence(),
       query: (async () => ({ ok: true, result: daemonStatus() })) as never }), /Cotal 1\.0\.0/);
   });
   // A repair wait (target retry, restored version) is main's check, unchanged: the row's own state decides,
