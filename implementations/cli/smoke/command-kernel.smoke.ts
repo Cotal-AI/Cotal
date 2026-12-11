@@ -2494,6 +2494,26 @@ function writeForeignRecovery(record: Record<string, unknown>): void {
   clearUpdateRecovery();
 }
 
+// --- a plain update clears only the recovery record it read under its pass --------------------------
+// At the function boundary: after the plain update releases its extension pass, another updater writes
+// its own journal (here from the stub's client refresh, which runs after the release). The plain update's
+// final clear must leave that journal.
+{
+  const plain = updateRuntime({});
+  let foreign: ReturnType<typeof readUpdateRecovery>;
+  plain.rt.refreshClients = async () => {
+    assert.ok(plain.events.includes("release-mutation"), "the pass was released before this point");
+    writeUpdateRecovery({ previous: "0.13.1", target: "0.13.2", installed: "0.13.1", phase: "replacing", reason: "another updater", owner: { pid: 4545, start: "other-start", nonce: "other-nonce" } });
+    foreign = readUpdateRecovery();
+    return [];
+  };
+  await update({ values: {}, positionals: [], raw: [] }, plain.rt);
+  const after = readUpdateRecovery();
+  assert.equal(JSON.stringify(after), JSON.stringify(foreign), `the other updater's journal is left: ${JSON.stringify({ after: after ?? null, foreign: foreign ?? null })}`);
+  clearUpdateRecovery();
+  process.exitCode = undefined;
+}
+
 // --- from a source checkout, the --self hint says it installs a separate global copy -------------
 {
   const npm = (args: string[]) => ({ status: 0, stdout: args[0] === "view" ? '"0.13.2"' : "" });
