@@ -2130,6 +2130,7 @@
   "ep:manager:turn-unconfirmed#ephemeral/manager.self": "current:endpoint invoke --self",
   "ep:manager:turn-unconfirmed@self": "current:endpoint invoke --self",
   "ep:manager:turn-unconfirmed.goalId": "current:endpoint invoke --self --args",
+  "ep:manager:turn-unconfirmed.detail": "current:endpoint invoke --self --args",
   "tool:cotal_spawn.join": "current:endpoint invoke --args",
   "tool:cotal_spawn.once": "current:endpoint invoke --args",
   "tool:cotal_spawn.deadline": "current:endpoint invoke --args",
