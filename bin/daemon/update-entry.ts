@@ -453,6 +453,42 @@ function finishDeferredUpdate(reason: string, explicitConsent: unknown, systemdU
   console.log(process.platform === "linux" && reason === waitForLegacySeats ? legacyStopConsentHint : `machine daemon activation deferred: ${reason}; software update finished`);
 }
 
+/** Why the daemon is not scheduling automatic installation, or undefined when it is. */
+async function automaticUpdateAdvice(): Promise<string | undefined> {
+  const systemdAdvice = () => {
+    const requirement = daemonServiceRequirement();
+    return requirement && `${requirement.message} ${requirement.remedy}`;
+  };
+  try {
+    const reply = await queryDaemon({ paths: daemonPaths() });
+    if (!reply.ok) throw new Error(`machine daemon update schedule is unreadable: ${reply.error.message}`);
+    if (!reply.result.update) throw new Error("machine daemon returned no update schedule; run `cotal daemon status` to inspect it");
+    if (reply.result.update.automatic && (typeof reply.result.update.nextAttempt === "string" || reply.result.update.failures >= 2)) return reply.result.update.nextAttempt ? undefined : reply.result.update.lastResult;
+    const inactive = "The daemon is not scheduling automatic installation. Run `cotal daemon status` to inspect it.";
+    const unsupported = systemdAdvice();
+    return `${inactive} ${unsupported ?? "If no daemon service is installed, run `cotal daemon install`."}`;
+  } catch (error) {
+    if (error instanceof EndpointRefusal && error.code === "PEER_NOT_LOCK_OWNER") {
+      return `Could not check the automatic update schedule: ${error.message}.`;
+    }
+    if (error instanceof EndpointRefusal && ["NOT_RUNNING", "NO_RUNTIME_DIR"].includes(error.code)) {
+      return systemdAdvice() ?? "No daemon service is running the automatic update schedule. Run `cotal daemon install`, then inspect `cotal daemon status`.";
+    }
+    throw error;
+  }
+}
+
+/** The installed entry an update recheck re-enters, verified against the selected staged execution. */
+function verifyStagedEntry(root: string, version: string): string {
+  const installed = executionInstallRoot();
+  const selected = selectExecutionProgram(installed);
+  const selectedVersion = updateRuntime.globalVersion!(dirname(selected.root));
+  if (selectedVersion !== version) throw new Error("the selected execution changed before the update recheck");
+  const packageVersion = updateRuntime.globalVersion!(root);
+  if (!packageVersion) throw new Error("the installed global package is missing");
+  return verifyGlobalEntry(root, packageVersion);
+}
+
 function repairAmbiguousUpdate(repairService: DaemonPaths | undefined, markStopped: () => void): void {
   const ancestors = new Set<number>();
   const unavailable = () => new CommandFailure("refused", "LIFECYCLE_BLOCKED", "The interrupted update cannot be recovered until the systemd user manager answers on the user bus. Run `cotal update --self` again when it is available.", {
@@ -672,15 +708,7 @@ const composed: Command = { ...command, async run(args) {
       repairInstallModes: (root: string, onError?: (error: NodeJS.ErrnoException) => void) => repairExecutionInstallModes(executionInstallRoot(), () => repairInstallModes(root, onError)),
       executionGlobalRoot: () => dirname(executionInstallRoot()),
       globalVersion: () => observeExecutionVersion(executionInstallRoot()),
-      verifyUpdatedEntry: (root: string, version: string) => {
-        const installed = executionInstallRoot();
-        const selected = selectExecutionProgram(installed);
-        const selectedVersion = updateRuntime.globalVersion!(dirname(selected.root));
-        if (selectedVersion !== version) throw new Error("the selected execution changed before the update recheck");
-        const packageVersion = updateRuntime.globalVersion!(root);
-        if (!packageVersion) throw new Error("the installed global package is missing");
-        return verifyGlobalEntry(root, packageVersion);
-      },
+      verifyUpdatedEntry: verifyStagedEntry,
       prepareExecution: async (version: string, root: string) => {
         const execution = await prepareExecutionUpdate(version, root, receipt => { targetReceipt = receipt; admission = receipt.admission; hostedSpaces = [...receipt.hostedSpaces]; daemonObserved = receipt.daemon !== undefined; });
         replacementVersion = version;
@@ -734,29 +762,7 @@ const composed: Command = { ...command, async run(args) {
     if (!canDeferConnectorBootstrap()) return false;
     packageCheck = "current";
     return true;
-  }, async automaticUpdateAdvice() {
-    const systemdAdvice = () => {
-      const requirement = daemonServiceRequirement();
-      return requirement && `${requirement.message} ${requirement.remedy}`;
-    };
-    try {
-      const reply = await queryDaemon({ paths: daemonPaths() });
-      if (!reply.ok) throw new Error(`machine daemon update schedule is unreadable: ${reply.error.message}`);
-      if (!reply.result.update) throw new Error("machine daemon returned no update schedule; run `cotal daemon status` to inspect it");
-      if (reply.result.update.automatic && (typeof reply.result.update.nextAttempt === "string" || reply.result.update.failures >= 2)) return reply.result.update.nextAttempt ? undefined : reply.result.update.lastResult;
-      const inactive = "The daemon is not scheduling automatic installation. Run `cotal daemon status` to inspect it.";
-      const unsupported = systemdAdvice();
-      return `${inactive} ${unsupported ?? "If no daemon service is installed, run `cotal daemon install`."}`;
-    } catch (error) {
-      if (error instanceof EndpointRefusal && error.code === "PEER_NOT_LOCK_OWNER") {
-        return `Could not check the automatic update schedule: ${error.message}.`;
-      }
-      if (error instanceof EndpointRefusal && ["NOT_RUNNING", "NO_RUNTIME_DIR"].includes(error.code)) {
-        return systemdAdvice() ?? "No daemon service is running the automatic update schedule. Run `cotal daemon install`, then inspect `cotal daemon status`.";
-      }
-      throw error;
-    }
-  }, async preflightReplacement() {
+  }, automaticUpdateAdvice, async preflightReplacement() {
     if (staged && args.values.self === true || admission) return;
     await preflightUpdateReplacement();
   }, adoptUpdateChild: bounded ? async () => false : adoptAutomaticUpdateChild, preparedRestart: () => preparedRestart, async prepareReplacement() {
