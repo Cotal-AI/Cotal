@@ -340,6 +340,44 @@ try {
     rmSync(paths.socket, { force: true });
     lock.release();
   }
+
+  // A service whose Manager rows carry the internal fields: no app frame may carry them.
+  const internalRow = { space: "internal-fields", state: "starting", restarts: 0, instanceId: "inst-internal", pid: process.pid, unitBirth: "birth-internal", localProof: true, probeClass: "unavailable" };
+  const internalStatus = { state: "ready", protocol: 1, version, pid: process.pid, startedAt: new Date().toISOString(), uptimeMs: 10, managers: [internalRow, { ...internalRow, space: "internal-fields-2" }], agents: [] };
+  const internalLock = holdLifetime(paths.lock);
+  const internalServer = createServer((sock) => {
+    sock.setEncoding("utf8");
+    let buf = "";
+    sock.on("data", (chunk: string) => {
+      buf += chunk;
+      const nl = buf.indexOf("\n");
+      if (nl < 0) return;
+      const req = JSON.parse(buf.slice(0, nl)) as { id: string; op: string };
+      if (req.op === "status") sock.end(`${JSON.stringify({ v: 1, id: req.id, ok: true, result: internalStatus })}\n`);
+      else if (req.op === "status-watch") sock.end(`${JSON.stringify({ v: 1, id: req.id, ok: true, event: "status", result: internalStatus })}\n`);
+    });
+  });
+  await new Promise<void>((resolve) => internalServer.listen(paths.socket, () => resolve()));
+  chmodSync(paths.socket, 0o600);
+  try {
+    const shown = await request({ op: "status" });
+    const watched: Record<string, any>[] = [];
+    const watchOutput = new PassThrough();
+    watchOutput.setEncoding("utf8");
+    let watchText = "";
+    watchOutput.on("data", (chunk: string) => { watchText += chunk; });
+    await runDesktopBridge({ resolveTarget: () => ({ paths }), version, input: Readable.from(['{"op":"status-watch"}\n']), output: watchOutput });
+    for (const line of watchText.split("\n")) if (line.trim()) watched.push(JSON.parse(line));
+    const rows = [...(shown.result?.managers ?? []), ...watched.filter(frame => frame.event === "status").flatMap(frame => frame.result?.managers ?? [])] as Record<string, unknown>[];
+    check(`the app frames carried the service's Manager rows (checked ${rows.length})`, shown.ok === true && rows.length === 4);
+    check(`no app frame carries an internal Manager field (rows checked: ${rows.length})`,
+      rows.every(row => !["unitBirth", "localProof", "probeClass"].some(key => key in row)) && !/unitBirth|localProof|probeClass/.test(JSON.stringify(shown) + watchText));
+    check("the app frames keep the other Manager fields", rows.every(row => row.instanceId === "inst-internal" && row.state === "starting"));
+  } finally {
+    await new Promise<void>((resolve) => internalServer.close(() => resolve()));
+    rmSync(paths.socket, { force: true });
+    internalLock.release();
+  }
   const confirmedEmptyRestart = await request({ op: "restart", confirm: true, agents: [] });
   assert.equal(confirmedEmptyRestart.error?.native?.code, "SERVICE_ABSENT",
     `confirming an empty list must reach service dispatch: ${JSON.stringify(confirmedEmptyRestart)}`);
