@@ -31,8 +31,7 @@ export function retainedContinuity(expect: RetainedExpectation, observed: readon
 }
 
 /** What the update knew before the cut: the attempt, the instant of the cut and each retained Manager. */
-/** `repair`: the wait runs inside a repair (a retry of the target or the restored version). */
-export type RetainedCut = RetainedExpectation & { cutAt: number; repair?: boolean };
+export type RetainedCut = RetainedExpectation & { cutAt: number };
 
 /** The rows a status read gives for the retain step. Only a worker started after the cut attests for its
  *  attempt; a row without the service's own local proof is unproven. */

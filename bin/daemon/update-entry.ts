@@ -919,13 +919,13 @@ const composed: Command = { ...command, async run(args) {
       recovery.owner?.pid === process.ppid && recovery.owner.nonce === process.env.COTAL_UPDATE_CLOSURE_NONCE &&
       recovery.owner.start === process.env.COTAL_UPDATE_CLOSURE_START;
     if (restartPrepared) { const release = claimUpdateClosureAccess(); release(); }
-    // The first wait is the target's activation. Every later one in this process is a repair: the retry of
-    // the target or the restored version, which passes only on an answer.
-    if (retainedCut) {
-      const repair = retainedWaited;
+    // Only the target's own first activation uses the retained decision. Every later wait in this process is a
+    // repair (the target retry or the restored version) and keeps the existing check below, unchanged.
+    if (retainedCut && !retainedWaited) {
       retainedWaited = true;
-      await waitForInstalledDaemonGeneration(version, { retained: { ...retainedCut, version, repair } });
-      return;
+      let local: string | undefined;
+      await waitForInstalledDaemonGeneration(version, { retained: { ...retainedCut, version }, retainedLocal: line => { local = line; } });
+      return local === undefined ? undefined : { retainedLocal: local };
     }
     await reconcileGenerationWait(version, recovery !== undefined, restartPrepared);
   }, reportRunningManager: (flags: Record<string, unknown>) => withRemoteExchangeRetry(async () => {

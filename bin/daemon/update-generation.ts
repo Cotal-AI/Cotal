@@ -30,8 +30,10 @@ interface GenerationWaitProbe {
   readonly parentConfirmsBroker?: boolean;
   /** A verified manual reconcile child has authority to release the already fenced Linux daemon. */
   readonly restartPrepared?: boolean;
-  /** A retain-hosted update: the Managers it kept, as read before the cut. The wait settles on local proof. */
+  /** The target's own activation in a retain-hosted update: the Managers it kept, as read before the cut. */
   readonly retained?: import("./update-retained.js").RetainedCut;
+  /** Called with the printed line when the retained Managers settled on local proof only. */
+  readonly retainedLocal?: (line: string) => void;
   readonly lifecycle?: (paths: DaemonPaths, remaining: () => number, onStartupProgress: () => void) => Promise<{
     poll(remainingMs: number): Promise<boolean | void>;
     close(): void;
@@ -230,9 +232,8 @@ async function observeConvergence(paths: DaemonPaths, version: string, probe: Ge
       } else if (probe.retained) {
         const continuity = retainedContinuity(probe.retained, retainedObservations(reply.result, probe.retained));
         if (continuity.state === "settled") return reply.result;
-        // A repair counts as repaired only on an answer: local retention alone never ends a rollback in success.
-        if (continuity.state === "settled-local" && !probe.retained.repair) { console.log(continuity.line); return reply.result; }
-        waiting = continuity.state === "settled-local" ? continuity.line : continuity.reason;
+        if (continuity.state === "settled-local") { console.log(continuity.line); probe.retainedLocal?.(continuity.line); return reply.result; }
+        waiting = continuity.reason;
       } else {
         const managers = reply.result.managers ?? [];
         if (!expectedSpaces) for (const manager of managers) {

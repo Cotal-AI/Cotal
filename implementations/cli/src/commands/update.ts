@@ -183,7 +183,7 @@ export interface UpdateRuntime {
   /** Authenticate and retain an installed same-version repair before its connector writes. */
   prepareReconciliation?(target: Record<string, unknown>): Promise<void>;
   /** Wait for the replacement, or return why native daemon activation remains incomplete. A `retainedLocal`
-   *  result is the target's own retained Managers settled on local proof only. Not acted on yet. */
+   *  result is the target's own retained Managers settled on local proof only: it completes nothing. */
   waitForInstalledGeneration?(version: string, verifyOnly?: boolean): Promise<string | void | RetainedLocal>;
   finishDeferredActivation?(version: string): void;
   /** Explain whether the machine daemon can act on the saved automatic-update preference. */
@@ -1209,13 +1209,14 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
     rt.err(c.red(`✗ cotal-ai@${targetVersion} installed globally, but its reconcile failed: ${failure(child)}`));
     return await repairReplacement(`reconcile failed: ${failure(child)}`, child.status ?? 1, readUpdateRecovery()?.phase === "verified-ready");
   }
-  updateStep("activation"); let activationDeferred: string | void = undefined;
+  updateStep("activation"); let activationDeferred: string | void = undefined, retainedLocal: RetainedLocal | undefined;
   if (rt.env.COTAL_AUTO_UPDATE !== "1" || rt.automaticGenerationWait) {
     try {
       const recovery = readUpdateRecovery();
       if (recovery && recovery.phase !== "verified-ready") writeUpdateRecovery({ ...recovery, installed: targetVersion, phase: "verified-ready" });
       const waited = await rt.waitForInstalledGeneration?.(targetVersion);
-      activationDeferred = typeof waited === "object" ? undefined : waited;
+      if (typeof waited === "object") retainedLocal = waited;
+      else activationDeferred = waited;
     } catch (error) {
       if (hangup) return 129;
       rt.err(c.red(`✗ installed daemon generation: ${refusal(error)}`));
@@ -1225,6 +1226,9 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
   if (hangup) return 129;
   try { execution?.verify(targetVersion); }
   catch (error) { return await repairReplacement(`selected execution after reconciliation: ${message(error)}`, 1, true); }
+  // Local proof alone completes nothing: the snapshot and the journal stay for the next update to finish once
+  // the retained Managers answer, and nothing is reported as reconciled.
+  if (retainedLocal) return interrupted;
   updateStep("cleanup"); rt.out("Removing completed update recovery snapshot");
   snapshot.discard();
   clearUpdateRecovery();
