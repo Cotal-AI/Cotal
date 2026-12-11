@@ -142,6 +142,7 @@ try {
     assert.equal(retainedContinuity(expect, [row({ instanceId: OTHER })]).state, "refused", "replaced Manager (other instance)");
     assert.equal(retainedContinuity(expect, [row({ birth: "birth-2" })]).state, "refused", "replaced Manager (same pid, other birth)");
     assert.equal(retainedContinuity(expect, [row({ local: "unproven" })]).state, "refused", "no local proof");
+    assert.equal(retainedContinuity(expect, [row({ local: "unproven", mesh: "answering" })]).state, "refused", "no local proof is refused even when the mesh answers");
     assert.equal(retainedContinuity({ ...expect, version: "1.0.0" }, [row({ workerVersion: "2.0.0" })]).state, "refused", "repair: the restored build answering another version has not passed");
     assert.equal(retainedContinuity(expect, [row({ attempt: "attempt-0" })]).state, "refused", "an attestation from another attempt does not carry over");
     console.log("PASS retain-hosted wait: healthy, unavailable, denial, missing, replaced, unproven, repair against the restored build, other attempt");
