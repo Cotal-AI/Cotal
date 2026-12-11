@@ -21,15 +21,20 @@ Other deployments can provide the same guarantee with a different backstop, subj
 The daemon separates the work of retaining messages, checking access, and recording membership.
 
 - The fan-out writer copies each `durable` channel post into the private store of each eligible
-  member. On a `live` channel, it also retains a copy for each mentioned peer whose read ACL covers
-  the channel. That peer need not be joined when the mention arrives. Routing a copy does not
-  authorize its release.
+  member. On either a `live` or a `durable` channel, it also retains a copy for each mentioned peer
+  whose read ACL covers the channel and whose wake permission permits it (resolved from `mentionIds`
+  when present, or from unique live presence names otherwise). That peer need not be joined when
+  the mention arrives, and no membership row is created. Routing a copy does not authorize its
+  release.
 - The trusted reader checks each stored entry before handing the authorized copy to the member's
-  `dlv_<owner>-<actor>-<uid>` DELIVER consumer. The copy does not use the reply inbox. The member acknowledges the copy after surfacing or handling it. A crash before
-  that acknowledgement causes redelivery.
+  `dlv_<owner>-<actor>-<uid>` DELIVER consumer and stamps the frame with a `Cotal-Delivery-Reason`
+  header (`mention` or `durable-channel`), surfaced as `MessageMeta.deliveryReason`. The copy does
+  not use the reply inbox. The member acknowledges the copy after surfacing or handling it. A crash
+  before that acknowledgement causes redelivery.
   A lifecycle with an empty `allowSubscribe` gets no DLV consumer or DLV bind grants. Raising its
   ACL from empty to nonempty provisions the consumer with the normal deliver-all policy. Its DM
-  durable is independent and remains present.
+  durable is independent and remains present. Narrowing a lifecycle's live read ACL on revoke uses
+  `narrowAcl`, which never creates a missing row or raises the live list or mint-time ceiling.
 - The membership registry records who joined each durable channel or channel family, such as
   `team.>`, and the message sequence at each join and leave. These cursors determine which posts
   belong to the membership interval, including posts concurrent with a transition. A family row

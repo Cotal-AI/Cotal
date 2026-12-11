@@ -333,18 +333,25 @@ Unicast (`to`) and anycast (`toService`) are at-least-once via their own DM/TASK
 unicast within the space's DM history limit (§8). They have no channel membership and are not subject
 to the per-channel delivery-class mechanism. In auth mode a holder records its take of an anycast
 request with the delivery daemon before it shows the request, so the sender learns who took it and
-can cancel it while it waits (§8.1). An `@mention` (§5) on a `live` channel additionally writes a
-durable copy to each mentioned target **authorized to read that channel** (its `allowSubscribe`
-covers the channel), so an authorized but offline target still receives it; an `@mention` MUST NOT
-deliver channel content to a target outside its read ACL. Durable mention routing resolves each
-lowercased name to a unique current instance id from presence at publish time; an ambiguous
-(multiple live matches) or unresolvable name yields no durable copy, and authorization is checked
-against the resolved id's current `allowSubscribe`. On a plugin channel (§7.1) a mention writes no
-durable copy; a readable target gets the plugin mention notice below instead. A
-target authorized for a channel is **mention-reachable** there whether or not it is currently joined; this is intentional (an `@mention` can pull an authorized peer in) and is distinct
-from membership; a client SHOULD distinguish "joined" (actively subscribed) from "readable /
-mention-reachable" (in `allowSubscribe`) so an unjoined channel is not treated as "cannot reach me
-here."
+can cancel it while it waits (§8.1). An `@mention` (§5) on either a `live` or a `durable` channel
+writes a durable copy to each mentioned target **authorized to read that channel** (its
+`allowSubscribe` covers the channel), whether or not it is currently joined, so an authorized but
+offline target still receives it; an `@mention` MUST NOT deliver channel content to a target outside
+its read ACL, and MUST NOT create a membership row. Mention routing checks **wake permission** and
+**read permission** independently: being able to post does not grant read access, and mention routing
+grants no read access. A post MAY carry `mentionIds` — an explicit list of canonical `<owner>.<actor>`
+principals — of at most 32 distinct entries (writers MUST refuse more than 32 with `USAGE_INVALID`
+without publishing; fan-out drops mention routing if a raw post exceeds 32). When `mentionIds` is
+present, fan-out routes mentions solely from `mentionIds` (no name lookup needed, so offline
+principals are reachable); when `mentionIds` is absent, fan-out falls back to resolving each
+lowercased name in `mentions` to a unique current instance id from presence at publish time, where an
+ambiguous (multiple live matches) or unresolvable name yields no durable copy. Self-mentions never
+produce a mention copy. On a plugin channel (§7.1) a mention writes no durable copy; a readable
+target with wake permission gets the plugin mention notice below instead. A target authorized for a
+channel is **mention-reachable** there whether or not it is currently joined; this is intentional (an
+`@mention` can pull an authorized peer in) and is distinct from membership; a client SHOULD
+distinguish "joined" (actively subscribed) from "readable / mention-reachable" (in `allowSubscribe`)
+so an unjoined channel is not treated as "cannot reach me here."
 
 **Mention notice.** In auth mode, when a post on either delivery class mentions a resolved target
 whose `allowSubscribe` does not cover the channel, the delivery daemon sends the post's sender a DM
@@ -410,7 +417,8 @@ Delivery messages are UTF-8 JSON objects with this shape (`CotalMessage`):
 | `channel` | string | one-of | multicast target |
 | `to` | string | one-of | unicast target instance id |
 | `toService` | string | one-of | anycast target role |
-| `mentions` | string[] | MAY | lowercased peer names; wakes the mentioned peer. On a `live` channel it also routes a durable copy to each mentioned target authorized to read that channel (§4); it never delivers content outside the target's read ACL and is not a routing substitute for `channel`/`to` |
+| `mentions` | string[] | MAY | lowercased peer names; wakes the mentioned peer. When `mentionIds` is absent, fan-out resolves each unique present name and routes a durable copy on either channel class to each mentioned target authorized to read that channel (§4); it never delivers content outside the target's read ACL and is not a routing substitute for `channel`/`to` |
+| `mentionIds` | string[] | MAY | canonical `<owner>.<actor>` principal keys (at most 32, unique); explicit mention targets for fan-out on both `live` and `durable` channels, including offline principals, checked independently for wake and read permission (§4). Writers require the delivery daemon to advertise `principalMentionsVersion: 1` (§6.1) before publishing a post with `mentionIds` |
 | `parts` | `Part[]` | MUST | content |
 | `replyTo` | string | MAY | id of the message replied to |
 | `contextId` | string | MAY | thread/conversation correlation id |
@@ -642,6 +650,7 @@ channel that can end the process, and it keeps serving.
 | `plane` | `manager` \| `delivery` | MUST | the plane asked about; a caller MUST reject a reply whose `plane` differs from the plane it asked |
 | `responder` | `ResponderState` | MUST | `bound` \| `unbound` \| `stale` \| `unknown` |
 | `instance` | string | MAY | an opaque token naming the responder that answered. Non-empty when present |
+| `principalMentionsVersion` | `1` | MAY | emitted only on `plane: "delivery"` when the daemon routes `mentionIds` and stamps `Cotal-Delivery-Reason` (§4, §8). Writers sending `mentionIds` require `responder === "bound"` and `principalMentionsVersion === 1` (cached per connection for 30 s, cleared on disconnect/reconnect) and refuse with `TARGET_UNAVAILABLE` otherwise |
 
 A responder MUST put nothing else in the reply. In particular it carries no lease holder, pid,
 workspace path, instance id, runtime or roster.
@@ -1059,9 +1068,12 @@ not confirm delivery; a missing acknowledgement leaves the outcome unknown.
 
 **Durable backstop (§4).** The per-subscriber durable copy is a delivery contract, not a pinned
 layout: each member has a private durable store, written on publish for a `durable` channel's current
-members and, for an `@mention` on a `live` channel, for each mentioned target authorized to read that
-channel (its `allowSubscribe` covers it), so an authorized but offline target still receives it. A
-plugin channel (§7.1) writes no such copy. The
+members and, for an `@mention` on either a `live` or a `durable` channel, for each mentioned target
+authorized to read that channel (its `allowSubscribe` covers it) with wake permission, so an
+authorized but offline or unjoined target still receives it without creating a membership row. A
+plugin channel (§7.1) writes no such copy. When a durable member is also mentioned by the post
+(including during catch-up backfill), fan-out writes one copy carrying `mentioned: true` rather than
+two copies. The
 agent holds **no content-bearing read** on this mixed store. A **trusted reader** (the server-side
 delivery daemon) pulls each pending entry, re-authorizes `(instance, channel, message)` against the
 member's **current read ACL** and, for `durable`-channel fan-out entries, its **membership interval**
@@ -1069,7 +1081,16 @@ member's **current read ACL** and, for `durable`-channel fan-out entries, its **
 so a pre-leave entry stays deliverable and a post-`leaveCursor` one does not,
 and delivers each authorized copy to the member over an **at-least-once** handoff (its own
 `dlv_<owner>-<actor>-<uid>` DELIVER consumer when that lifecycle's `allowSubscribe` is nonempty,
-carrying the same ack semantics, not a fire-and-forget publish). A lifecycle with an empty
+carrying the same ack semantics, not a fire-and-forget publish). The trusted reader stamps every
+transferred DLV frame with a `Cotal-Delivery-Reason` header set to `mention` when the entry carries
+`mentioned: true` or `reason === "live-mention"`, and `durable-channel` otherwise; it MUST NOT copy
+this header from CHAT or derive it from payload fields alone. Clients surface the authenticated
+header as `MessageMeta.deliveryReason` (`"mention" | "durable-channel"`); an absent header yields
+`deliveryReason: undefined` (older daemon), and an unknown value yields `deliveryReason: undefined`
+plus a `warning` event. A revoke path that narrows a lifecycle's live read ACL in the durable ACL
+registry MUST use `narrowAcl` (never `reissueAcl` or `commitAcl`), which intersects with the current
+live list, never creates a missing or tombstoned row (returns `"absent"`), and never raises the live
+list or the mint-time ceiling. A lifecycle with an empty
 `allowSubscribe` has no authorized channel copy, so the reference MUST NOT provision that consumer
 or grant its fetch and ack rows. Its credential keeps the info row on its own consumer name, because
 a client older than 0.163.0 asks it during start and needs the answer that the consumer is absent.
@@ -1081,7 +1102,7 @@ downstream nak, timeout, or crash before that confirmation, the entry remains pe
 a crash between the `dlv` handoff and the member surfacing the message cannot lose it, and `durable`
 stays at-least-once end-to-end, not maybe-once. Content
 for a channel dropped from the ACL, or (for a durable channel) left, is never surfaced (at-least-once for
-the member within retention; **leave is a hard read boundary for the backstop**); a `live`-channel
+the member within retention; **leave is a hard read boundary for the backstop**); a
 `@mention` copy is delivered and `id`-deduped the same way. The read MUST run in this trusted component
 the agent cannot bypass, because a self-bound consumer has no server-side per-message ACL/membership
 filter. The store's stream/subject layout, the fan-out writer, the trusted reader, and the membership
@@ -1370,7 +1391,7 @@ credential diverge (§2): the principal keys subjects/durables/presence; the con
 | `observer` | none | chat, CHAT history, presence, channel registry | DMs invisible |
 | `admin` | none | whole space live tap plus DM history | plaintext god-view, opt-in |
 | `transfer-writer` | one carried transcript's chunk and meta subjects in one manager instance's transfer bucket (§8) | a last-message Direct Get on those two subjects | one-shot per CLI call, minted after the transcript is hashed; no consumer and no other object |
-| `dm-reader` | `CONSUMER.INFO` and `CONSUMER.MSG.NEXT` on its own lifecycle-scoped `dm_…`, and its `$JS.ACK` subtree | own `_INBOX_<connId>.>` | no message publish, presence, channel, CHAT, `dlv_`, `$JS.API.INFO` or stream INFO row; bound to the bearer's expiry |
+| `dm-reader` | `CONSUMER.INFO` and `CONSUMER.MSG.NEXT` on its own lifecycle-scoped `dm_…` and its `$JS.ACK` subtree; `CONSUMER.INFO` on its own lifecycle-scoped `dlv_…`, plus `CONSUMER.MSG.NEXT` and `$JS.ACK` on that `dlv_…` only when the lifecycle's `allowSubscribe` is non-empty | own `_INBOX_<connId>.>` | no message publish, presence, channel, CHAT, `$JS.API.INFO` or stream INFO row; bound to the bearer's expiry |
 | `agent-caller` | the principal-route `owner` row for each command the `agent` cluster admits with `owner`, over the agents under its own owner (§13.21) | own `_INBOX_<connId>.>` and its own principal-route reply read | static mint only, with a lifecycle UID; no presence, channel, delivery or serve row |
 | `transfer-reader` | the stock delete marker on its own transfer bucket's meta subjects | its own `OBJ_cotal_xfer_<space>_<instanceId>` stream: info, message get, its push consumer, purge | one-shot per `transcript-receive` or sweep; no other instance's bucket |
 | `presence-keeper` | `$KV.cotal_presence_<space>.<owner>.<actor>` for one target alias and `$JS.API.INFO` | own `_INBOX_<connId>.>` only | one-shot, one-hour default; the broker checks the subject, not the KV operation, payload, or target lifecycle (§13.6, Appendix B) |
@@ -1691,7 +1712,9 @@ On a public exchange face, `channel-writer`, `channel-purger`, `manager-caller`,
 managed-agent secret exchange MUST refuse every view other than `manager-caller`.
 The service-only `service-endpoint` view (§13.1) is not selectable on either ordinary exchange
 face. Its dedicated authority path checks native service custody rather than an enrolled actor row.
-The `dm-reader` view needs no ledger scope and MUST remain loopback-only. It rides only a
+The `dm-reader` view needs no ledger scope and MUST remain loopback-only. It mints the lifecycle's
+own `dm_` durable rows plus its own `dlv_` durable rows (`CONSUMER.INFO` always; `MSG.NEXT` and
+`$JS.ACK` only when the current ledger row's `allowSubscribe` is non-empty). It rides only a
 purpose-bound IdP proof. The proof carries the bridge's dedicated `dmReaderAudience`, which is
 explicit configuration and MUST differ from the ordinary audience. It also carries
 `purpose: "dm-reader"` and the `actor`, `lifecycle` and `space` claims. The exchange MUST refuse
@@ -9622,6 +9645,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-12-11 | **Principal mentions, authenticated `Cotal-Delivery-Reason`, `dm-reader` `dlv_` rows, and `narrowAcl` (§4, §5, §6.1, §8, §10, Appendix B), additive.** Channel posts MAY carry `mentionIds` (at most 32 canonical `<owner>.<actor>` principals) so fan-out routes durable mention copies on both `live` and `durable` channels, including to offline or unjoined readable principals, checking wake and read independently without creating membership rows. Writers sending `mentionIds` check the delivery plane's `principalMentionsVersion: 1` liveness answer (cached 30 s per connection) and refuse with `TARGET_UNAVAILABLE` against older daemons. The trusted reader stamps every transferred DLV frame with `Cotal-Delivery-Reason: mention | durable-channel`, surfaced as `MessageMeta.deliveryReason`. The `dm-reader` view adds the lifecycle's own `dlv_` durable (`CONSUMER.INFO` always; `MSG.NEXT` and `$JS.ACK` only when `allowSubscribe` is non-empty), and `EndpointOptions.dmOnly.mentions` consumes it serially, surfacing only `mention` copies and acking member copies unseen. `narrowAcl` narrows an existing live ACL row without creating missing rows or raising the live list or ceiling. |
 | 2026-12-09 | **The plugin channel rail is written down (§7.1), additive.** In a space whose route is enabled, read ACL entries cover a channel only on their own rail and, for a plugin channel, only for the same literal plugin id. Plugin channel joins, mention notices and history reads need both the live and the issued read list. The section states live delivery, replay and deduplication on a plugin channel, the two new `readHistory` refusals, the withheld `durableJoin`, the drop of `ext` names on CHAT, and the refusals on a changed route. |
 | 2026-12-09 | **Plugin channel mention notices and mention history (§3, §4, §7, §7.1, §8), additive.** The delivery daemon sends a target of a mention on a plugin channel a `cotalPluginMention` DM that carries the channel, the post's `id` and its EXT stream sequence and no content, and the `readPluginMentionHistory` op of the `delivery` control service returns that post after authorizing the caller again. The `ext` subject kind, the `EXT_<space>` stream, the `=plugin-channel-space` routing key, history reads on EXT, and the cases where a plugin channel differs from a CHAT channel (no durable copy, per-channel config ignored, the mention notice's stream sequence) are written down. |
 | 2026-12-01 | **Saved-session handles bind the native store, and replies keep native details on the host (§13.22), clarification.** A connector's `sessions.list` names the store it read and each record's revision. A handle binds both, and `spawn` refuses one whose store or revision changed. A request claims a handle before the Manager reads the store again and checks claim and expiry after, so two requests at once launch one seat. Connector rejection text, its `supported: false` reason, titles that show native details and filesystem diagnostics stay off the wire. A cursor is checked before its `cwd`, and a full table refuses `resource-exhausted` instead of dropping a live handle or cursor. A preserved-Manager resume rechecks the seat mode before each launch. Only a connector that implements `Connector.sessions` lists sessions. Revision 59's schemas and digests are unchanged. |
@@ -9692,7 +9716,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 | 2026-10-26 | **Spawn readiness for a launch that waits for the operator (§13.6 item 6), additive.** A spawn whose agent application waits for the operator before its session joins, such as at a session picker, succeeds once its process runs, and its result's `waitingFor` names the screen. An `uncertain` result MAY carry `details[].kind = ai.cotal.goal.entity-running` when the owner saw the entity still running at the deadline. A reader that does not read `waitingFor` sees such a launch succeed before its session joins. |
 | 2026-10-23 | **A revoked run takes no answer (§14.8).** An answer to an open checkpoint or ask of a revoked run, or of a run whose marker cannot be read, is refused before anything is filed. The leader-served marker read before the answer record orders the answer against the revocation. |
 | 2026-10-23 | **A failed run records its cause (§13.7), additive.** A `failed` run status MAY carry `failure: { code?, message }`, the error the program failed with, so a reader of the record learns why without the host's log. It is optional on read and absent from every other state. |
-| 2026-10-21 | **Own-DM-only reader (§8), additive.** A client may read its DM inbox holding only its own `dm_` durable: it binds an existing durable, never creates one, refuses when it is missing, keeps the §5 sender check, and issues only CONSUMER.INFO, MSG.NEXT and ack requests on that durable. No credential profile is added. |
+| 2026-10-21 | **Own-DM-only reader (§8), additive.** A client may read its DM inbox holding only its own `dm_` durable: it binds an existing durable, never creates one, refuses when it is missing, keeps the §5 sender check, and issues only CONSUMER.INFO, MSG.NEXT and ack requests on that durable. (Later extended with the `dm-reader` view and, on 2026-12-11, its own `dlv_` durable for `dmOnly.mentions`.) |
 | 2026-10-21 | **Handler refusals before any effect (§13.3), additive.** A handler that refuses before its command's first effect has started SHOULD carry `not-executed`, and one that refuses after an effect may have started MUST NOT carry it. |
 | 2026-10-21 | **User-mode chat sessions (§10, §13.1, §13.9), additive.** The auth service becomes a minting authority for chat sessions only. It admits one session per holder hash under the human's own `cli` grant, pins that grant, issues bearers of at most 900 s that it re-checks before and after signing, and mints the plain `agent` leaf with the session's lists. Three auth-bucket writer families (`chatholder`, `chatowner`, `chatsweep.cursor`) join the trusted auth path. |
 | 2026-10-21 | **Retirement-only manager composition (§13.1), additive.** An optional composition takes its own per-instance liveness lease before reading any lifecycle, slot or gate row. It records each slot as retired, already-retired, skipped-not-owned or held, never counts the latter two as retired, and introduces no new principal, credential profile or grant. |
