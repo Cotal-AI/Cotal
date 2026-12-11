@@ -1,5 +1,11 @@
 # @cotal-ai/seat
 
+## 0.203.4
+
+### Patch Changes
+
+- 9e47591: A seat keeps its current controller when the previous controller's process status cannot be verified.
+
 ## 0.203.3
 
 No changes in this release.

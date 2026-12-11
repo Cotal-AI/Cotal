@@ -1,5 +1,15 @@
 # @cotal-ai/auth
 
+## 0.203.4
+
+### Patch Changes
+
+- 1a0f8f3: Every root credential mint or reuse in a user-auth space now makes one extra read of the space's authority store, and agent links stay off. A lifecycle whose agent-link binding key holds a deletion marker, or whose authority store cannot be read, is refused before anything is issued.
+- Updated dependencies [e4f71bc]
+  - @cotal-ai/core@0.203.4
+  - @cotal-ai/workspace@0.203.4
+  - @cotal-ai/lang@0.203.4
+
 ## 0.203.3
 
 ### Patch Changes
