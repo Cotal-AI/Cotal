@@ -2775,8 +2775,11 @@ try {
         regrantSleep.ok && cappedWakeBy >= startSleep + maxDurationMs && cappedWakeBy <= Date.now() + maxDurationMs,
         regrantSleep);
 
-      // Re-grant user_regrant at a fresh lifecycleUid while it sleeps!
+      // Re-grant user_regrant at a fresh lifecycleUid while it sleeps. A hosted enrollment carries an
+      // immutable delegation that the ledger never overwrites, so the old grant is revoked first and a new
+      // one written, as an operator's revoke and grant would.
       const prevManagedRow = authPkg.findManagedActor(acc.stateDir, owner, "user_regrant")!;
+      assert.ok(authPkg.revokeManagedActor(acc.stateDir, owner, "user_regrant"), "revoke user_regrant's grant before re-granting it");
       authPkg.grantManagedActor(acc.stateDir, {
         owner,
         actor: "user_regrant",
