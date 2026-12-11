@@ -174,7 +174,7 @@ if (mode === "nobus") { delete process.env.DBUS_SESSION_BUS_ADDRESS; delete proc
 let result;
 if (mode === "hosted") {
   process.env.COTAL_SEAT_ROOT = seatRoot;
-  const rt = createRuntime("auto", "cotal-" + space, () => ({ space, managerInstanceId: ${JSON.stringify(MANAGER)} }));
+  const rt = createRuntime("auto", "cotal-" + space, { assignment: () => ({ space, managerInstanceId: ${JSON.stringify(MANAGER)} }), supervised: true });
   const terminal = rt.spawn("seat-hosted", { command: process.execPath, args: ["-e", ${JSON.stringify(CHILD)}], env }, seatRoot);
   const headless = rt.spawn("seat-headless", { command: process.execPath, args: ["-e", ${JSON.stringify(HEADLESS)}], env: { PATH: env.PATH }, headless: true }, seatRoot);
   hosted.push(terminal, headless);
