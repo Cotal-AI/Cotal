@@ -46,6 +46,7 @@ import {
   recoveryDisposition,
   recoveryOwner,
   recoveryProcessStartToken,
+  WaitBudget,
   type AcquireOptions,
   type HeldLock,
   type UpdateRecovery,
@@ -84,6 +85,9 @@ export interface DaemonClosureScopeDeps {
   readonly defaultReacquireWaitMs?: number;
 }
 
+/** The daemon's installation-lock and recovery-receipt polls, and the grace of their wait budgets. */
+const CLOSURE_PAUSE_MS = 25;
+
 async function acquireBoundedDaemonClosure(
   waitMs: number,
   env: NodeJS.ProcessEnv,
@@ -92,12 +96,19 @@ async function acquireBoundedDaemonClosure(
   readRecovery: typeof readUpdateRecovery,
   lockFile: string,
 ): Promise<() => void> {
-  const started = Date.now();
   const boundedWaitMs = Math.max(0, waitMs);
-  const deadline = started + boundedWaitMs;
-  let updateDeadline: number | undefined;
+  // Each bound counts only the time this wait spent pausing, so a computer that sleeps during the wait
+  // does not spend it.
+  const overall = new WaitBudget(boundedWaitMs, CLOSURE_PAUSE_MS);
+  let update: WaitBudget | undefined;
   let announced = false;
   let announcedWriter = false;
+  const pause = async (ms: number): Promise<void> => {
+    const started = Date.now();
+    await delay(ms);
+    const ended = Date.now();
+    for (const budget of [overall, update]) budget?.charge(ms, started, ended);
+  };
 
   for (;;) {
     const current = inspect(lockFile);
@@ -138,8 +149,8 @@ async function acquireBoundedDaemonClosure(
       }
       const raced = inspect(lockFile);
       if (raced.state !== "active") {
-        await delay(Math.min(10, Math.max(1, deadline - Date.now())));
-        if (Date.now() >= deadline) {
+        await pause(Math.min(10, Math.max(1, overall.remaining())));
+        if (overall.remaining() <= 0) {
           throw new Error(`the Cotal update closure lock did not settle within ${Math.round(boundedWaitMs / 1000)} seconds`);
         }
         continue;
@@ -156,25 +167,25 @@ async function acquireBoundedDaemonClosure(
     const latestRecord = readRecovery();
     const updating = latestRecord?.owner?.pid === active.owner.pid && latestRecord.owner.nonce === active.owner.nonce;
     if (updating) {
-      updateDeadline ??= Date.now() + Math.min(120_000, Math.max(0, deadline - Date.now()));
+      update ??= new WaitBudget(Math.min(120_000, Math.max(0, overall.remaining())), CLOSURE_PAUSE_MS);
       if (!announced) {
         console.error("waiting for a Cotal update to finish");
         announced = true;
       }
-    } else if (!announcedWriter && Date.now() - started >= 1_000) {
+    } else if (!announcedWriter && overall.waited() >= 1_000) {
       console.error(`waiting for another cotal command (pid ${active.owner.pid}) to finish changing this installation`);
       announcedWriter = true;
     }
     const effectiveWaitMs = updating ? Math.min(120_000, boundedWaitMs) : boundedWaitMs;
-    const stopAt = updating ? updateDeadline! : deadline;
-    if (Date.now() >= stopAt) {
+    const bound = updating ? update! : overall;
+    if (bound.remaining() <= 0) {
       throw new Error(
         updating
           ? `Cotal update did not finish within ${Math.round(effectiveWaitMs / 1000)} seconds; retry once it finishes`
           : `closure writer pid ${active.owner.pid} did not finish within ${Math.round(boundedWaitMs / 1000)} seconds`,
       );
     }
-    await delay(Math.min(25, Math.max(1, stopAt - Date.now())));
+    await pause(Math.min(CLOSURE_PAUSE_MS, Math.max(1, bound.remaining())));
   }
 }
 
@@ -403,7 +414,8 @@ export async function withStartupReceiptForUpdate(paths: Pick<DaemonPaths, "stat
   if (process.platform !== "linux" || process.env.COTAL_UPDATE_PARENT === String(process.ppid)) return check();
   const parkLock = startupRecoveryReceiptLockFile(paths);
   const parkedByRecovery = () => (existsSync(startupRecoveryParkedReceiptFile(paths)) || existsSync(rollbackIntentFile(paths))) && inspectLock(parkLock).state === "active";
-  const deadline = Date.now() + DAEMON_SYSTEMD_RECOVERY_WAIT_MS;
+  // The wait counts only the time it spent pausing, so a computer that sleeps during it does not spend it.
+  const budget = new WaitBudget(DAEMON_SYSTEMD_RECOVERY_WAIT_MS, CLOSURE_PAUSE_MS);
   let announced = false;
   for (;;) {
     if (!parkedByRecovery()) {
@@ -412,8 +424,11 @@ export async function withStartupReceiptForUpdate(paths: Pick<DaemonPaths, "stat
     }
     if (!announced) { announceServiceLockWait(); announced = true; }
     // A receipt whose recovery is still live is not permission to control the native service.
-    if (Date.now() >= deadline) return false;
-    await delay(Math.min(25, Math.max(1, deadline - Date.now())));
+    if (budget.remaining() <= 0) return false;
+    const ms = Math.min(CLOSURE_PAUSE_MS, Math.max(1, budget.remaining()));
+    const started = Date.now();
+    await delay(ms);
+    budget.charge(ms, started, Date.now());
   }
 }
 

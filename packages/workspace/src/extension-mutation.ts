@@ -1,9 +1,12 @@
 import { randomBytes } from "node:crypto";
 import { closeSync, existsSync, fstatSync, futimesSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, writeFileSync, constants, type Stats } from "node:fs";
 import { dirname, join } from "node:path";
-import { acquireLock, acquireLockAsync, inspectLock, processStartToken, type AcquireOptions, type HeldLock } from "./advisory-lock.js";
+import { acquireLock, acquireLockAsync, inspectLock, processStartToken, WaitBudget, type AcquireOptions, type HeldLock } from "./advisory-lock.js";
 import { extensionMutationLockPath } from "./extensions.js";
 import { claimUpdateClosureAccess, claimUpdateClosureAccessAsync } from "./update-closure.js";
+
+/** The lock waits' default poll interval, and so the grace of a budget they share. */
+const LOCK_POLL_MS = 200;
 
 function extensionUpdatePassLockPath(): string {
   return `${extensionMutationLockPath()}.update`;
@@ -30,18 +33,22 @@ function globalUpdateChildPath(root: string): string {
 /** The owner record stays immutable. Renewing updaters touch its inode without changing custody. */
 export function claimGlobalNpmUpdateLock(root: string, opts: { waitMs?: number; renew?: boolean; onWait?: () => void; repairAmbiguous?: () => void } = {}): () => void {
   const waitMs = opts.waitMs ?? 0;
-  const deadline = Date.now() + waitMs;
+  const budget = new WaitBudget(waitMs, LOCK_POLL_MS);
   const canonicalRoot = canonicalGlobalRoot(root);
   const lock = join(canonicalRoot, ".cotal-update.lock");
   let held: HeldLock;
   let wait = waitMs;
   let announced = false;
   const retry = new Error();
+  // The first attempt spends the shared budget; a renewed attempt is bounded by the holder's last touch
+  // instead, so after a renewal the wait for the update child below has nothing left, as before.
+  let renewed = false;
   for (;;) {
     try {
       held = acquireLock(lock, {
         label: "a global cotal-ai update",
         waitMs: wait,
+        ...(renewed ? {} : { budget }),
         onWait: () => { if (!announced) { announced = true; opts.onWait?.(); } },
         onTimeout: owner => {
           if (opts.renew && waitMs > 0) {
@@ -52,7 +59,7 @@ export function claimGlobalNpmUpdateLock(root: string, opts: { waitMs?: number; 
               const now = Date.now();
               if (confirmed.state === "active" && confirmed.owner.nonce === owner.nonce && updated?.isFile() && updated.mtimeMs > owner.ts && updated.mtimeMs <= now) {
                 wait = updated.mtimeMs + waitMs - now;
-                if (wait > 0) return retry;
+                if (wait > 0) { renewed = true; return retry; }
               }
             }
           }
@@ -87,7 +94,7 @@ export function claimGlobalNpmUpdateLock(root: string, opts: { waitMs?: number; 
         renameSync(path, `${path}.retained-${Date.now()}-${randomBytes(6).toString("hex")}`);
       }
     }
-    assertNoProcessMutation(globalUpdateChildPath(canonicalRoot), "global cotal-ai update child", deadline);
+    assertNoProcessMutation(globalUpdateChildPath(canonicalRoot), "global cotal-ai update child", budget);
     if (opts.renew) {
       const fd = openSync(lock, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
       let timer: ReturnType<typeof setInterval> | undefined;
@@ -194,17 +201,19 @@ function runPolicy(policy: MutationPolicy): () => void {
   return step.value;
 }
 
-/** Drive a policy with the awaited acquirer. `waitMs` is one deadline shared by every acquisition: each
- *  request waits at most the time left, so the pass and the writer together never exceed it. */
+/** Drive a policy with the awaited acquirer. `waitMs` is one budget shared by every acquisition: each
+ *  request waits at most what is left of it, so the pass and the writer together never exceed it. The
+ *  budget counts only time spent waiting, so a computer that sleeps during the wait does not spend it. */
 async function runPolicyAsync(policy: MutationPolicy, waitMs: number): Promise<() => void> {
-  const deadline = Date.now() + waitMs;
+  const budget = new WaitBudget(waitMs, LOCK_POLL_MS);
   let step = policy.next();
   while (!step.done) {
     let held: HeldLock;
     try {
       held = await acquireLockAsync(step.value.path, {
         ...step.value.opts,
-        waitMs: Math.min(step.value.opts.waitMs ?? 0, Math.max(0, deadline - Date.now())),
+        waitMs: Math.min(step.value.opts.waitMs ?? 0, Math.max(0, budget.remaining())),
+        budget,
       });
     } catch (e) {
       policy.throw(e);
@@ -225,7 +234,7 @@ export function claimExtensionMutationLock(opts: ExtensionMutationOptions = {}, 
 }
 
 /** {@link claimExtensionMutationLock} for async callers: the wait is an awaited timer, not a blocked
- *  event loop, and `waitMs` is one deadline shared by the pass and the writer acquisition. A
+ *  event loop, and `waitMs` is one budget of waiting time shared by the pass and the writer acquisition. A
  *  `localLaunch` claim passes another installation's proven abandoned update, as
  *  {@link claimUpdateClosureAccessAsync} decides; every other claim refuses it. */
 export async function claimExtensionMutationLockAsync(opts: Omit<ExtensionMutationOptions, "borrowUpdateParent"> = {}, localLaunch = false): Promise<() => void> {
@@ -424,14 +433,19 @@ function beginProcessMutation(path: string, operation: string, intermediary: boo
   };
 }
 
-function assertNoProcessMutation(path: string, operation: string, deadline = 0): void {
+/** Refuse while a marked npm child is live. With a `budget`, wait for it first, in pauses charged to the
+ *  budget, so a computer that sleeps during the wait does not spend it. */
+function assertNoProcessMutation(path: string, operation: string, budget?: WaitBudget): void {
   let marker = readMarker(path);
   const childAlive = (live: Extract<ProcessMutationRecord, { phase: "live" }>): boolean =>
     live.seedGroup ? process.platform !== "linux" || seedProcessGroupAlive(live.pid) :
     sameProcessAlive(live.pid, live.start) || (process.platform === "linux" &&
       (live.operation === "global install" || live.operation === "global reconcile") && processGroupAlive(live.pid));
-  while (marker?.phase === "live" && childAlive(marker) && Date.now() < deadline) {
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.max(0, Math.min(100, deadline - Date.now())));
+  while (marker?.phase === "live" && childAlive(marker) && budget && budget.remaining() > 0) {
+    const pause = Math.min(100, budget.remaining());
+    const started = Date.now();
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, pause);
+    budget.charge(pause, started, Date.now());
     marker = readMarker(path);
   }
   if (!marker) return;
