@@ -42,7 +42,7 @@ const workspaceRoot = join(spaceDir, "manager");
 const agentFolders = join(spaceDir, "agent-folders");
 const placed = mkdtempSync(join(home, "project-"));
 mkdirSync(join(workspaceRoot, ".cotal", "agents"), { recursive: true, mode: 0o700 });
-for (const name of ["first", "second", "third", "placed", "handle"]) writeFileSync(join(workspaceRoot, ".cotal", "agents", `${name}.md`), `---\nname: ${name}\n---\n`);
+for (const name of ["first", "second", "third", "placed", "handle", "dot", "sub", "inside", "root"]) writeFileSync(join(workspaceRoot, ".cotal", "agents", `${name}.md`), `---\nname: ${name}\n---\n`);
 const auth = await createSpaceAuth(space);
 saveSpaceAuth(authDir(workspaceRoot), auth);
 
@@ -59,7 +59,8 @@ registry.register(stub);
 const options: ManagerOptions = { space, servers: broker.servers, runtime: "pty", workspaceRoot, agentFolders };
 const manager = new Manager(options);
 type Seat = { lifecycleUid: string; handle: { pid?: number }; restart?: { recovering: boolean } };
-const M = manager as unknown as { runtime: Runtime; agents: Map<string, Seat>; despawnAuthorized(seat: Seat, graceful: boolean, trackNonAdmin: boolean): Promise<ControlReply> };
+const M = manager as unknown as { runtime: Runtime; agents: Map<string, Seat>; despawnAuthorized(seat: Seat, graceful: boolean, trackNonAdmin: boolean): Promise<ControlReply>;
+  seatLaunch: { resolveSpawnCwd(value: unknown): { cwd: string } } };
 /** The folder the seat process named `name` is working in, read from the process itself. */
 const folderOf = (name: string): string | undefined => {
   const pid = M.agents.get(name)?.handle.pid;
@@ -101,6 +102,25 @@ try {
   check("an agent given a folder works there", placedRun.ok && folderOf("placed") === placed, folderOf("placed"));
   const handle = await manager.startAgent({ name: "handle", agent: "folder-stub", events: false, resume: "ncs1_listed-elsewhere" });
   check("a saved-session handle with no folder is refused, naming cwd", !handle.ok && /cwd/.test(String(handle.error)), handle);
+  // No project stands behind this Manager's root, so a relative folder would land in its state, and
+  // an absolute one inside the root is that state.
+  for (const [name, cwd, label] of [
+    ["dot", ".", "a cwd of \".\" is refused, asking for an absolute folder"],
+    ["sub", ".cotal", "a relative subfolder is refused, asking for an absolute folder"],
+  ] as const) {
+    const run = await manager.startAgent({ name, agent: "folder-stub", events: false, cwd });
+    check(label, !run.ok && /absolute/.test(String(run.error)) && !M.agents.has(name), { run, folder: folderOf(name) });
+  }
+  for (const [name, cwd, label] of [
+    ["inside", join(workspaceRoot, ".cotal"), "an absolute folder inside the Manager root is refused"],
+    ["root", workspaceRoot, "the Manager root itself is refused"],
+  ] as const) {
+    const run = await manager.startAgent({ name, agent: "folder-stub", events: false, cwd });
+    check(label, !run.ok && /private state/.test(String(run.error)) && !M.agents.has(name), { run, folder: folderOf(name) });
+  }
+  let resolved: unknown;
+  try { resolved = M.seatLaunch.resolveSpawnCwd(join(workspaceRoot, ".cotal")); } catch (error) { resolved = error; }
+  check("resolve-cwd refuses a folder inside the Manager root", resolved instanceof Error && /private state/.test(resolved.message), resolved);
 
   writeFileSync(join(secondFolder!, "notes.md"), "work the agent left\n");
   const stops = await Promise.all(["first", "second", "placed"].map(stop));
