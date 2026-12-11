@@ -11,6 +11,7 @@
  *  runs a plain `cotal update`, once with two agents running and once with none.
  *
  *  Each cell prints what it saw as named facts and fails only when the rig could not set its case up. Test-only. */
+import "@cotal-ai/smoke-kit";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
