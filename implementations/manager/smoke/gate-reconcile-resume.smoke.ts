@@ -1,16 +1,15 @@
 /**
- * #1064: a crashed gate repair resumes from durable holder-verification progress.
+ * A crashed gate repair is retried as a whole: every attempt verifies every holder (SPEC 13.1).
  *
- * RED-FIRST CONTROL: exact origin/main 229f69b054cf781aabdbf4f08ec471482ec201b1 called holder1
- * again on retry after holder2's verification was interrupted. This maintained smoke stages the same
- * residue through the shipped gate APIs and requires holder1 to be skipped only from a cursor bound
- * to the exact registration op, frozen-gate KV revision, and sorted holder set.
+ * This suite used to require the retry to skip the holders an earlier attempt of the same op had
+ * verified, from a cursor that listed them (#1064). That cursor grew with the credential family until
+ * it no longer fit the broker's max_payload and the registration could never complete; the access
+ * ruling on that outage removed the skip. The retry now asks for every holder again.
  *
- * It also proves the freeze-holder liveness guard runs on every attempt, the holders a shared sweep
- * verified are persisted even when another holder in it is not, an interrupted sweep persists none,
- * a mismatched later freeze restarts from zero, failed cleanup cannot authorize that later freeze,
- * and the executor grant names one exact repair key. A repair with no broker revocation step refuses a
- * cursor its own op left with keys for that step, and is not held back by one an earlier op left.
+ * It also proves the freeze-holder liveness guard runs on every attempt, a refused attempt leaves a
+ * record bound to its op and of bounded size, failed cleanup cannot affect a later freeze, and the
+ * executor grant names one exact repair key. A repair with no broker revocation step refuses a
+ * record its own op left with keys for that step, and is not held back by one an earlier op left.
  *
  * Run: pnpm smoke:gate-reconcile-resume
  */
@@ -22,15 +21,14 @@ import {
   epAuthBucket,
   epgateKey,
   eprepairKey,
-  loadEndpointRepairCursor,
+  loadEndpointRepairRecord,
   mintLifecycleUid,
   newIdentity,
   parseEndpointGate,
   permissionsFor,
   principalKey,
   provisionEndpointGateOpen,
-  repairCursorMatches,
-  saveEndpointRepairCursor,
+  repairInventory,
   serveIssuanceGateKv,
 } from "@cotal-ai/core";
 import { GateReconcileRefused, reconcileEndpointGate } from "../src/reconcile-gate.js";
@@ -220,7 +218,7 @@ async function attempt(
   }
 }
 
-console.log("A. a partial sweep persists its verified holders; an interrupted sweep persists none");
+console.log("A. after an interrupted and a partial sweep, the retry verifies every holder again");
 {
   const kv = memKv();
   const instanceId = mintLifecycleUid();
@@ -232,23 +230,21 @@ console.log("A. a partial sweep persists its verified holders; an interrupted sw
   const freezeToken = await freeze(kv, instanceId, opId);
 
   let probes = 0;
-  const firstCalls: string[] = [];
   const first = await attempt(
     kv,
     instanceId,
     async (principal) => { probes++; return { state: "gone", detail: `affirmed ${principal}` }; },
     async (principal) => {
-      firstCalls.push(principal);
       if (principal === holder2) throw new Error("simulated link drop during the shared sweep");
       return true;
     },
   );
   check("the interrupted attempt is a named eviction-unverified refusal", !first.ok && first.condition === "eviction-unverified", first);
   check("the gate remains frozen after the interruption", gateState(kv, instanceId) === "frozen", gateState(kv, instanceId));
-  check("an interrupted sweep verifies nothing, so no holder is reported completed", !first.ok && /0 completed, 4 remaining/.test(first.message), first);
-  const restarted = await loadEndpointRepairCursor(kv, ENDPOINT, instanceId);
-  check("the cursor is bound to this freeze and records no verified holder", restarted?.cursor.freezeToken === freezeToken && restarted.cursor.opId === opId &&
-    JSON.stringify(restarted.cursor.holders) === JSON.stringify(expectedHolders) && restarted.cursor.verified.length === 0, restarted);
+  const restarted = await loadEndpointRepairRecord(kv, ENDPOINT, instanceId);
+  check("the record is bound to this freeze, counts the holders, and lists none of them", restarted?.record.v === 2 && restarted.record.freezeToken === freezeToken &&
+    restarted.record.opId === opId && restarted.record.holders.count === expectedHolders.length &&
+    restarted.record.holders.digest === repairInventory("holders", expectedHolders).digest, restarted);
 
   const partialCalls: string[] = [];
   const partial = await attempt(
@@ -258,11 +254,7 @@ console.log("A. a partial sweep persists its verified holders; an interrupted sw
     async (principal) => { partialCalls.push(principal); return principal !== holder2; },
   );
   check("one sweep answers every required holder", JSON.stringify(partialCalls) === JSON.stringify(expectedHolders), partialCalls);
-  check("an unverified holder refuses and names the durable counts", !partial.ok && partial.condition === "eviction-unverified" &&
-    /3 completed, 1 remaining/.test(partial.message) && partial.message.includes(holder2), partial);
-  const stored = await loadEndpointRepairCursor(kv, ENDPOINT, instanceId);
-  check("the verified holders of the partial sweep are persisted", stored?.cursor.freezeToken === freezeToken && stored.cursor.opId === opId &&
-    JSON.stringify(stored.cursor.verified) === JSON.stringify([holder1, holder3, freezeHolder].sort()), stored);
+  check("an unverified holder refuses and names it", !partial.ok && partial.condition === "eviction-unverified" && partial.message.includes(holder2), partial);
 
   const retryCalls: string[] = [];
   const retry = await attempt(
@@ -272,17 +264,17 @@ console.log("A. a partial sweep persists its verified holders; an interrupted sw
     async (principal) => { retryCalls.push(principal); return true; },
   );
   check("the freeze-holder liveness probe ran on every attempt", probes === 3, probes);
-  check("retry skips the durable holders and verifies only the remaining one", JSON.stringify(retryCalls) === JSON.stringify([holder2]), retryCalls);
-  check("retry reports three completed before, one completed now, and zero remaining", retry.ok &&
-    JSON.stringify(retry.report.holdersVerifiedBeforeAttempt) === JSON.stringify([holder1, holder3, freezeHolder].sort()) &&
-    JSON.stringify(retry.report.holdersVerifiedThisAttempt) === JSON.stringify([holder2]) &&
+  check("the retry verifies every holder again, skipping none", JSON.stringify(retryCalls) === JSON.stringify(expectedHolders), retryCalls);
+  check("the retry reports nothing verified before it and every holder verified by it", retry.ok &&
+    retry.report.holdersVerifiedBeforeAttempt.length === 0 &&
+    JSON.stringify([...retry.report.holdersVerifiedThisAttempt].sort()) === JSON.stringify(expectedHolders) &&
     retry.report.holdersRemaining.length === 0, retry);
   check("the gate reopens only after all current holders verify", retry.ok && gateState(kv, instanceId) === "open", retry);
-  check("successful cleanup leaves no live repair cursor", retry.ok && retry.report.repairCursorCleanup === "deleted" &&
-    (await loadEndpointRepairCursor(kv, ENDPOINT, instanceId)) === null, kv.dump(eprepairKey(ENDPOINT, instanceId)));
+  check("successful cleanup leaves no live repair record", retry.ok && retry.report.repairCursorCleanup === "deleted" &&
+    (await loadEndpointRepairRecord(kv, ENDPOINT, instanceId)) === null, kv.dump(eprepairKey(ENDPOINT, instanceId)));
 }
 
-console.log("B. failed cleanup cannot authorize a later freeze");
+console.log("B. a record retained by failed cleanup does not affect a later freeze");
 {
   const kv = memKv();
   const instanceId = mintLifecycleUid();
@@ -292,12 +284,10 @@ console.log("B. failed cleanup cannot authorize a later freeze");
   const firstOp = mintLifecycleUid();
   const firstToken = await freeze(kv, instanceId, firstOp);
   kv.failDelete = 1;
-  const firstCalls: string[] = [];
-  const first = await attempt(kv, instanceId, async () => ({ state: "gone", detail: "first freeze holder gone" }), async (p) => { firstCalls.push(p); return true; });
-  const retained = await loadEndpointRepairCursor(kv, ENDPOINT, instanceId);
-  check("the gate still reopens when post-reopen cursor cleanup fails", first.ok && first.report.repairCursorCleanup === "retained" && gateState(kv, instanceId) === "open", first);
-  check("failed cleanup retains a cursor bound to the old freeze only", retained?.cursor.freezeToken === firstToken && retained.cursor.opId === firstOp &&
-    retained.cursor.verified.length === retained.cursor.holders.length, retained);
+  const first = await attempt(kv, instanceId, async () => ({ state: "gone", detail: "first freeze holder gone" }), async () => true);
+  const retained = await loadEndpointRepairRecord(kv, ENDPOINT, instanceId);
+  check("the gate still reopens when post-reopen record cleanup fails", first.ok && first.report.repairCursorCleanup === "retained" && gateState(kv, instanceId) === "open", first);
+  check("failed cleanup retains a record bound to the old freeze only", retained?.record.freezeToken === firstToken && retained.record.opId === firstOp, retained);
 
   const secondOp = mintLifecycleUid();
   const secondToken = await freeze(kv, instanceId, secondOp);
@@ -305,18 +295,20 @@ console.log("B. failed cleanup cannot authorize a later freeze");
   const secondCalls: string[] = [];
   const second = await attempt(kv, instanceId, async () => { probes++; return { state: "gone", detail: "later freeze holder gone" }; }, async (p) => { secondCalls.push(p); return true; });
   check("the later freeze has a distinct observed gate revision", secondToken !== firstToken, { firstToken, secondToken });
-  check("the later freeze runs liveness and restarts verification from zero", probes === 1 && second.ok &&
+  check("the later freeze runs liveness and verifies every holder", probes === 1 && second.ok &&
     second.report.holdersVerifiedBeforeAttempt.length === 0 && JSON.stringify(secondCalls) === JSON.stringify([holder1, holder2, freezeHolder]), { probes, secondCalls, second });
-  check("a retained old cursor cannot authorize the later reopen", second.ok && second.report.holdersVerifiedThisAttempt.length === 3 && second.report.holdersRemaining.length === 0, second);
+  check("the later freeze reopens after its own verification", second.ok && second.report.holdersVerifiedThisAttempt.length === 3 && second.report.holdersRemaining.length === 0, second);
 }
 
-console.log("C. cursor binding and executor authority are exact");
+console.log("C. the record inventory is exact and the executor authority is one key");
 {
-  const cursor = { v: 1 as const, opId: mintLifecycleUid(), freezeToken: 10, holders: expectedHolders, verified: [holder1] };
-  check("the same op, freeze revision, and sorted holder set match", repairCursorMatches(cursor, { opId: cursor.opId, freezeToken: 10, holders: [...expectedHolders].reverse() }));
-  check("a foreign op does not match", !repairCursorMatches(cursor, { opId: mintLifecycleUid(), freezeToken: 10, holders: expectedHolders }));
-  check("a foreign freeze revision does not match", !repairCursorMatches(cursor, { opId: cursor.opId, freezeToken: 11, holders: expectedHolders }));
-  check("a changed holder set does not match", !repairCursorMatches(cursor, { opId: cursor.opId, freezeToken: 10, holders: expectedHolders.slice(1) }));
+  const digest = (h: string[]) => repairInventory("holders", h).digest;
+  check("the same sorted holder set has the same inventory digest", digest(expectedHolders) === digest([...expectedHolders]));
+  check("a changed holder set has another digest", digest(expectedHolders) !== digest(expectedHolders.slice(1)));
+  check("holders and keys never share a digest for the same items", repairInventory("holders", expectedHolders).digest !== repairInventory("keys", expectedHolders).digest);
+  let unsorted: string;
+  try { repairInventory("holders", [...expectedHolders].reverse()); unsorted = "accepted"; } catch (e) { unsorted = (e as Error).message; }
+  check("an unsorted inventory is refused rather than reordered", unsorted !== "accepted", unsorted);
 
   const instanceId = mintLifecycleUid();
   const sibling = mintLifecycleUid();
@@ -329,11 +321,11 @@ console.log("C. cursor binding and executor authority are exact");
   const publish = ((permissions.pub as { allow?: string[] } | undefined)?.allow ?? []);
   const exact = `$KV.${epAuthBucket(SPACE)}.${eprepairKey(ENDPOINT, instanceId)}`;
   const foreign = `$KV.${epAuthBucket(SPACE)}.${eprepairKey(ENDPOINT, sibling)}`;
-  check("the executor can write exactly its one repair cursor key", publish.includes(exact), publish);
+  check("the executor can write exactly its one repair record key", publish.includes(exact), publish);
   check("the executor has no wildcard or sibling repair-key grant", !publish.includes(foreign) && !publish.some((row: string) => row.includes("eprepair") && row.includes(">")), publish);
 }
 
-console.log("D. a repair with no broker step refuses a cursor its op keyed for that step");
+console.log("D. a repair with no broker step refuses a record its op keyed for that step");
 {
   const kv = memKv();
   const instanceId = mintLifecycleUid();
@@ -343,23 +335,25 @@ console.log("D. a repair with no broker step refuses a cursor its op keyed for t
   const freezeToken = await freeze(kv, instanceId, opId);
   const holders = [holder1, freezeHolder].sort();
   const userKey = newIdentity().id;
-  const keyed = { v: 1 as const, opId, freezeToken, holders, verified: [], userKeys: [userKey], revokedKeys: [userKey], verifiedKeys: [] };
-  await saveEndpointRepairCursor(kv, ENDPOINT, instanceId, keyed, null);
+  // The keyed record an earlier release's attempt of this op left.
+  const keyed = { v: 1, opId, freezeToken, holders, verified: [], userKeys: [userKey], revokedKeys: [userKey], verifiedKeys: [] };
+  const recordKey = eprepairKey(ENDPOINT, instanceId);
+  await kv.put(recordKey, enc.encode(JSON.stringify(keyed)));
   const calls: string[] = [];
   const refused = await attempt(kv, instanceId, async () => ({ state: "gone", detail: "freeze holder gone" }), async (p) => { calls.push(p); return true; });
-  check("a keyed cursor of this op refuses a repair that composes no broker step", !refused.ok && refused.condition === "broker-revocation-refused" &&
+  check("a keyed record of this op refuses a repair that composes no broker step", !refused.ok && refused.condition === "broker-revocation-refused" &&
     /recorded superseded keys for broker revocation/.test(refused.message), refused);
-  const kept = await loadEndpointRepairCursor(kv, ENDPOINT, instanceId);
-  check("the refusal evicts nothing, keeps the gate frozen and keeps the keyed cursor", calls.length === 0 && gateState(kv, instanceId) === "frozen" &&
-    JSON.stringify(kept?.cursor.userKeys) === JSON.stringify([userKey]), { calls, gate: gateState(kv, instanceId), kept });
+  const kept = await loadEndpointRepairRecord(kv, ENDPOINT, instanceId);
+  check("the refusal evicts nothing, keeps the gate frozen and keeps the keyed record", calls.length === 0 && gateState(kv, instanceId) === "frozen" &&
+    kept?.record.keyedRequired === true, { calls, gate: gateState(kv, instanceId), kept });
 
-  // A keyed cursor an earlier op left (its gate reopened, its cleanup failed) binds that op only.
-  await saveEndpointRepairCursor(kv, ENDPOINT, instanceId, { ...keyed, opId: mintLifecycleUid() }, kept!.revision);
+  // A keyed record an earlier op left (its gate reopened, its cleanup failed) binds that op only.
+  await kv.put(recordKey, enc.encode(JSON.stringify({ ...keyed, opId: mintLifecycleUid() })), { previousSeq: kept!.revision });
   const later = await attempt(kv, instanceId, async () => ({ state: "gone", detail: "freeze holder gone" }), async () => true);
-  check("a keyed cursor of an earlier op does not hold back this op's repair", later.ok && gateState(kv, instanceId) === "open", later);
+  check("a keyed record of an earlier op does not hold back this op's repair", later.ok && gateState(kv, instanceId) === "open", later);
 }
 
-const EXPECTED = 26;
+const EXPECTED = 24;
 check(`every cell ran (${EXPECTED} before the sentinel)`, passed() + failed() === EXPECTED, { passed: passed(), failed: failed() });
 console.log(`\nGATE-RECONCILE RESUME SMOKE ${failed() === 0 ? "OK" : "FAILED"} (${passed()} passed, ${failed()} failed)`);
 finish();

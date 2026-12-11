@@ -18,7 +18,7 @@ import type { KV } from "@nats-io/kv";
 import { EpEnvelopeError } from "./endpoint-envelope.js";
 import { isCasLoss as isRawCasLoss } from "./endpoint-records.js";
 import { assertLifecycleToken } from "./endpoint-subjects.js";
-import { epgateKey, epcredFamilyPrefix, epcredRowKey, eprepairKey, parseEndpointGate, parseLedgerRow, parseEndpointRepairCursor, type CredentialLedgerRow, type EndpointGateRow, type EndpointRepairCursor } from "./lifecycle-state.js";
+import { epgateKey, epcredFamilyPrefix, epcredRowKey, eprepairKey, parseEndpointGate, parseLedgerRow, parseEndpointRepairRecord, type CredentialLedgerRow, type EndpointGateRow, type EndpointRepairRecord, type StoredEndpointRepairRecord } from "./lifecycle-state.js";
 import type { EpGateState, EpIssuanceGate, EpServeLedgerRow } from "./endpoint-service.js";
 
 const enc = new TextEncoder();
@@ -313,38 +313,41 @@ export async function commitSiblingIssuance(
   return refuse(`the issuance gate for "${at}" stayed contended across every retry; this mint released nothing (SPEC 13.1)`, "unavailable");
 }
 
-export async function loadEndpointRepairCursor(
+/** Read the repair record: `null` when absent; a v1 record is returned for its binding and keyed-step
+ *  evidence only; a record of an unknown version or shape refuses. */
+export async function loadEndpointRepairRecord(
   kv: KV,
   endpoint: string,
   instanceId: string,
-): Promise<{ cursor: EndpointRepairCursor; revision: number } | null> {
+): Promise<{ record: StoredEndpointRepairRecord; revision: number } | null> {
   const key = eprepairKey(endpoint, instanceId);
   const entry = await kv.get(key);
   if (!entry || entry.operation !== "PUT") return null;
-  return { cursor: parseEndpointRepairCursor(entry.value, key), revision: entry.revision };
+  return { record: parseEndpointRepairRecord(entry.value, key), revision: entry.revision };
 }
 
-/** Create-or-CAS the repair cursor. `expectedRevision` null means create-only (or identical retry).
- *  A CAS loss is loud: the caller leaves the gate frozen rather than skipping on uncommitted progress. */
-export async function saveEndpointRepairCursor(
+/** Create or revision-pin the repair record. `expectedRevision` null means create-only (or an
+ *  identical retry). It is written only in the v2 shape, whose size does not grow with the family. Any
+ *  lost CAS or ambiguous write refuses, and the caller leaves the gate frozen. */
+export async function saveEndpointRepairRecord(
   kv: KV,
   endpoint: string,
   instanceId: string,
-  cursor: EndpointRepairCursor,
+  record: EndpointRepairRecord,
   expectedRevision: number | null,
 ): Promise<number> {
   const key = eprepairKey(endpoint, instanceId);
-  parseEndpointRepairCursor(enc.encode(JSON.stringify(cursor)), key);
-  const bytes = enc.encode(JSON.stringify(cursor));
+  const bytes = enc.encode(JSON.stringify(record));
+  parseEndpointRepairRecord(bytes, key);
   if (expectedRevision === null) {
     try {
       return await kv.create(key, bytes);
     } catch (e) {
       if (!isRawCasLoss(e))
-        throw new EpEnvelopeError("unavailable", `creating the repair cursor ${key} is ambiguous; the repair stays frozen (SPEC 13.1): ${(e as Error)?.message ?? String(e)}`);
+        throw new EpEnvelopeError("unavailable", `creating the repair record ${key} is ambiguous; the repair stays frozen (SPEC 13.1): ${(e as Error)?.message ?? String(e)}`);
       const existing = await kv.get(key);
-      if (!existing || existing.operation !== "PUT" || dec.decode(existing.value) !== JSON.stringify(cursor))
-        throw new EpEnvelopeError("conflict", `the repair cursor ${key} exists with FOREIGN content; refusing to reuse another repair's progress`);
+      if (!existing || existing.operation !== "PUT" || dec.decode(existing.value) !== JSON.stringify(record))
+        throw new EpEnvelopeError("conflict", `the repair record ${key} exists with FOREIGN content; the repair stays frozen`);
       return existing.revision;
     }
   }
@@ -352,14 +355,14 @@ export async function saveEndpointRepairCursor(
     return await kv.update(key, bytes, expectedRevision);
   } catch (e) {
     if (isRawCasLoss(e))
-      throw new EpEnvelopeError("conflict", `the repair cursor ${key} lost its CAS; re-observe before skipping any holder`);
-    throw new EpEnvelopeError("unavailable", `writing the repair cursor ${key} is ambiguous; the repair stays frozen (SPEC 13.1): ${(e as Error)?.message ?? String(e)}`);
+      throw new EpEnvelopeError("conflict", `the repair record ${key} lost its CAS; the repair stays frozen`);
+    throw new EpEnvelopeError("unavailable", `writing the repair record ${key} is ambiguous; the repair stays frozen (SPEC 13.1): ${(e as Error)?.message ?? String(e)}`);
   }
 }
 
-/** Revision-pinned cleanup after the gate has reopened. A cleanup failure is safe to retain: every
- *  future repair rebinds the cursor to its own gate revision before it may skip a holder. */
-export async function deleteEndpointRepairCursor(
+/** Revision-pinned cleanup after the gate has reopened. A cleanup failure is safe to retain: the
+ *  record authorizes no skip, and a later freeze has another freeze token. */
+export async function deleteEndpointRepairRecord(
   kv: KV,
   endpoint: string,
   instanceId: string,
@@ -370,24 +373,9 @@ export async function deleteEndpointRepairCursor(
     await kv.delete(key, { previousSeq: expectedRevision });
   } catch (e) {
     if (isRawCasLoss(e))
-      throw new EpEnvelopeError("conflict", `the repair cursor ${key} changed before cleanup; its freeze binding remains required before any later skip`);
-    throw new EpEnvelopeError("unavailable", `cleaning up the repair cursor ${key} is ambiguous; its freeze binding remains required before any later skip: ${(e as Error)?.message ?? String(e)}`);
+      throw new EpEnvelopeError("conflict", `the repair record ${key} changed before cleanup; it is retained`);
+    throw new EpEnvelopeError("unavailable", `cleaning up the repair record ${key} is ambiguous; it is retained: ${(e as Error)?.message ?? String(e)}`);
   }
-}
-
-/** True only when the stored cursor is the SAME freeze op, freeze token, and holder set. */
-export function repairCursorMatches(
-  cursor: EndpointRepairCursor,
-  binding: { opId: string; freezeToken: number; holders: readonly string[]; userKeys?: readonly string[] },
-): boolean {
-  const holders = [...new Set(binding.holders)].sort();
-  const keys = binding.userKeys === undefined ? undefined : [...new Set(binding.userKeys)].sort();
-  return cursor.opId === binding.opId
-    && cursor.freezeToken === binding.freezeToken
-    && cursor.holders.length === holders.length
-    && cursor.holders.every((h, i) => h === holders[i])
-    && (keys === undefined ? cursor.userKeys === undefined
-      : cursor.userKeys !== undefined && cursor.userKeys.length === keys.length && cursor.userKeys.every((k, i) => k === keys[i]));
 }
 
 /** Provision the endpoint's issuance gate OPEN (create-only), the §13.1 pre-registration a
@@ -564,9 +552,9 @@ export function endpointRegistrationBarrier(
       }
     },
     progress: {
-      load: () => loadEndpointRepairCursor(kv, endpoint, instanceId),
-      save: (cursor, expectedRevision) => saveEndpointRepairCursor(kv, endpoint, instanceId, cursor, expectedRevision),
-      clear: (expectedRevision) => deleteEndpointRepairCursor(kv, endpoint, instanceId, expectedRevision),
+      load: () => loadEndpointRepairRecord(kv, endpoint, instanceId),
+      save: (record, expectedRevision) => saveEndpointRepairRecord(kv, endpoint, instanceId, record, expectedRevision),
+      clear: (expectedRevision) => deleteEndpointRepairRecord(kv, endpoint, instanceId, expectedRevision),
     },
   };
 }

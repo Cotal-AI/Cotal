@@ -177,8 +177,8 @@ other lanes.
 The auth lane keeps a distinct registry instance and serving identity in its assigned secret store.
 The record is pinned to the account and is retained across restarts. Missing state may be created;
 malformed or foreign state is refused without replacing it. Registration and recovery use the native
-endpoint gate and repair cursor. A frozen registration requires the delivery oracle to prove the
-former holder gone and verify every required eviction. Missing authority or inconclusive evidence
+endpoint gate and its bounded repair record. A frozen registration requires the delivery oracle to
+prove the former holder gone and verify every required eviction in that attempt. Missing authority or inconclusive evidence
 leaves the gate held. Keep the space's scoped delivery observer and evictor available for restarts.
 
 The registry implementation receives separate serving and read connections, never signing keys or

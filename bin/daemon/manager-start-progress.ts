@@ -3,7 +3,7 @@ export const managerStartupSilenceMs = 90_000;
 const completedWork = [
   /^manager registration: revoked (\d+) of (\d+) superseded credential rows$/,
   /^manager registration: verified (\d+) of (\d+) contract artifacts$/,
-  /^manager registration: verified eviction for (\d+) superseded holders$/,
+  /^manager registration: verified eviction for (\d+) superseded (?:holders|keys)$/,
   /^manager startup: examined (\d+) of (\d+) predecessor goals$/,
 ];
 

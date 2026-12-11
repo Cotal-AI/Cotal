@@ -48,7 +48,7 @@ import {
   provisionEndpointGateOpen, serveIssuanceGateKv, endpointRegistrationBarrier,
   epgateKey, parseEndpointGate, evictDeniedPrincipal, evictDeniedPrincipals, observePrincipalLiveness, mintLifecycleUid,
   MEMBERSHIP_INBOX_PREFIX,
-  loadEndpointRepairCursor, addAccountRevocations, mintClaimsUpdaterCreds, pushAccountClaim,
+  loadEndpointRepairRecord, addAccountRevocations, mintClaimsUpdaterCreds, pushAccountClaim,
 } from "@cotal-ai/core";
 import { holderLivenessFromReply } from "../src/holder-liveness.js";
 import { GateReconcileRefused, reconcileEndpointGate, type GateReconcileCondition, type HolderLiveness } from "../src/reconcile-gate.js";
@@ -541,21 +541,20 @@ try {
       },
     };
     const first = await attempt(base);
-    const cursorAfterFirst = await loadEndpointRepairCursor(kv, ENDPOINT, instanceId);
-    check("KEYED REPAIR: a refusing broker step refuses `broker-revocation-refused`, evicts nothing, and leaves the cursor bound to the 300 keys",
+    const recordAfterFirst = (await loadEndpointRepairRecord(kv, ENDPOINT, instanceId))?.record;
+    check("KEYED REPAIR: a refusing broker step refuses `broker-revocation-refused`, evicts nothing, and leaves a keyed record bound to the 300 keys",
       first.ok === false && first.condition === "broker-revocation-refused" && batches.length === 0 && superseded.every((c) => !c.isClosed())
-        && cursorAfterFirst?.cursor.userKeys?.length === 300 && (cursorAfterFirst.cursor.revokedKeys ?? []).length === 0, { first, batches, stepCalls });
+        && recordAfterFirst?.v === 2 && recordAfterFirst.keyedRequired && recordAfterFirst.keys?.count === 300, { first, batches, stepCalls, record: recordAfterFirst });
     refuseStep = false;
     const second = await attempt(base);
     // The broker step closes the superseded connections before any eviction runs; the client sees its close a
     // little later, so wait for it rather than read it once.
     for (let t = 0; t < 5_000 && !superseded.every((c) => c.isClosed()); t += 100) await wait(100);
-    const cursorAfterSecond = await loadEndpointRepairCursor(kv, ENDPOINT, instanceId);
     check("KEYED REPAIR: the resumed attempt runs the broker step again for all 300 keys before evicting",
       stepCalls.length === 2 && stepCalls[1] === 300, stepCalls);
     check("KEYED REPAIR: eviction runs in key batches of at most 256 (256 then 44), closes every superseded connection and leaves the successor's key connected",
       second.ok === true && JSON.stringify(batches) === JSON.stringify([256, 44]) && superseded.every((c) => c.isClosed()) && !successor.isClosed(),
-      { second: second.ok ? "ok" : second, batches, closed: superseded.map((c) => c.isClosed()), successorClosed: successor.isClosed(), cursor: cursorAfterSecond?.cursor.verifiedKeys?.length, evictNotes: JSON.stringify(evictNotes) });
+      { second: second.ok ? "ok" : second, batches, closed: superseded.map((c) => c.isClosed()), successorClosed: successor.isClosed(), evictNotes: JSON.stringify(evictNotes) });
     const fresh = await connect({ servers: SERVERS, ...standaloneConnectOpts({ creds: await mintCreds(auth, ids[42]!, "agent", { principal: { owner: DEV_OWNER, actor }, lifecycleUid: mintLifecycleUid() }), tls: false }), maxReconnectAttempts: 0 })
       .then(async (c) => { await c.close(); return "accepted"; }, (e: Error) => e.message);
     check("KEYED REPAIR: a superseded key with no live connection is refused at connect after the repair", /Authorization Violation|revoked/i.test(fresh), fresh);

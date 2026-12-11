@@ -8,7 +8,7 @@ import { connect } from "@nats-io/transport-node";
 import { Kvm } from "@nats-io/kv";
 import {
   commitSiblingIssuance, createSpaceAuth, credentialIdOf, credsClaims, EpEnvelopeError, epAuthBucket,
-  endpointRegistrationBarrier, eprepairKey, isReachable, mintCreds, mintLifecycleUid, newIdentity, parseEndpointRepairCursor,
+  endpointRegistrationBarrier, eprepairKey, isReachable, mintCreds, mintLifecycleUid, newIdentity, parseEndpointRepairRecord,
   RECORD_KINDS, recordsBucket, recordStatusKey, remoteManagerActors, serverConfig, serveIssuanceGateKv, setupSpaceStreams, standaloneConnectOpts,
 } from "@cotal-ai/core";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, freePort, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
@@ -204,9 +204,9 @@ try {
     if (mode === "mixed-live") {
       const key = eprepairKey("manager", instanceId);
       const entry = (await authKv.get(key))!;
-      const cursor = parseEndpointRepairCursor(entry.value, key);
-      suite.check("mixed-live: successful partial verdict is still journaled before refusal",
-        cursor.holders.length === 2 && cursor.verified.length === 1);
+      const record = parseEndpointRepairRecord(entry.value, key);
+      suite.check("mixed-live: the refused attempt leaves a bounded record of its two holders and no verified progress",
+        record.v === 2 && record.holders.count === 2 && !("verified" in record));
     }
     await registerRemoteManagerAuthority({ ...base, prepareCreds: await executorCreds(120), evict: async holders => holders.map(() => true) });
   }
