@@ -28,6 +28,12 @@ async function processes(rig: Rig) {
   };
 }
 
+/** Parents from 0.164.16 to 0.168.0 run their own custody read as a floor before the target's check. */
+function ownFloor(source: string): boolean {
+  const [major, minor] = source.split(".").map(Number);
+  return major === 0 && minor! >= 164 && minor! <= 168;
+}
+
 export function unknownCustodyCell(source: string): Cell {
   const label = `U ${source}`;
   return {
@@ -39,16 +45,26 @@ export function unknownCustodyCell(source: string): Cell {
         const version = useCandidate(rig, target);
         const before = await processes(rig);
         const selectedBefore = selection(rig.prefix);
-        rig.exchange("stalled");
+        const exchange = rig.exchange("stalled");
         const update = await rig.cotal("cotal update --self", ["update", "--self"], { timeout: 600_000, answer: { when: promptLine, with: "n\n", afterMs: 0 } });
+        const exchanges = exchange.count();
         rig.exchange("answering");
         const text = update.stdout + update.stderr;
-        console.log(`  ${label} update: ${JSON.stringify({ exit: update.exit, elapsedMs: update.elapsedMs })}`);
-        check(`${label}: the updater reports the pre-install refusal with the reviewer's sentence`,
+        console.log(`  ${label} update: ${JSON.stringify({ exit: update.exit, elapsedMs: update.elapsedMs, exchanges })}`);
+        if (ownFloor(source)) {
+          // A 0.164.16-0.168.0 parent reads custody itself, through the same exchange, before it uses the
+          // target's answer (its execution-update.ts preflight floor). With the exchange stalled, that read
+          // fails first and the target's sentence is never reached.
+          check(`${label}: the parent refuses on its own custody read, before the target's answer is used`,
+            update.exit !== 0 && text.includes("staged pre-install check refused") && text.includes("did not answer the continuity exchange")
+            && !text.includes(sentence(rig.manager, rig.space)), { exit: update.exit, tail: text.slice(-1500) });
+        } else check(`${label}: the updater reports the pre-install refusal with the reviewer's sentence`,
           update.exit !== 0 && text.includes("pre-install") && text.includes(sentence(rig.manager, rig.space)), { exit: update.exit, tail: text.slice(-1500) });
         check(`${label}: no stop prompt`, !text.includes(promptLine), text.slice(-1500));
         const after = await rig.cotal("version after the refusal", ["--version"]);
-        check(`${label}: cotal --version is still ${source}`, after.stdout.startsWith(`cotal-ai ${source}`) && !after.stdout.includes(version), after.stdout.slice(0, 300));
+        // The first line is the installed version; later lines name available releases and connectors.
+        const installed = after.stdout.split(/\r?\n/, 1)[0]?.trim();
+        check(`${label}: cotal --version is still ${source}, not ${version}`, installed === `cotal-ai ${source}`, after.stdout.slice(0, 300));
         check(`${label}: nothing was published: the active selection is unchanged`, JSON.stringify(selection(rig.prefix)) === JSON.stringify(selectedBefore), { before: Object.keys(selectedBefore), after: Object.keys(selection(rig.prefix)) });
         const now = await processes(rig);
         console.log(`  ${label} processes: ${JSON.stringify({ before, after: now })}`);
