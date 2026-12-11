@@ -18,7 +18,7 @@ import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
-import { emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
+import { formatSentinel, skipSuite } from "@cotal-ai/smoke-kit";
 import { processBirth } from "../../daemon/lifetime.js";
 
 export const BUDGET_MS = 120_000;
@@ -42,10 +42,11 @@ export function skip(name: string, reason: string): void {
   skipped++;
   console.log(`  SKIP ${name}: ${reason}`);
 }
-export function finish(): never {
-  if (failed) console.log(`\n--- transcript ---\n${transcript.join("\n")}`);
-  console.log(`\n${passed} passed, ${failed} failed, ${skipped} cell(s) skipped on ${process.platform}`);
-  emitSentinel({ passed, failed });
+/** Stdout to a pipe is asynchronous on Linux and macOS, so exiting straight after a long transcript
+ *  drops its tail, the counts and the sentinel included. Exit only once the write has flushed. */
+export async function finish(): Promise<never> {
+  const text = `${failed ? `\n--- transcript ---\n${transcript.join("\n")}\n` : ""}\n${passed} passed, ${failed} failed, ${skipped} cell(s) skipped on ${process.platform}\n${formatSentinel({ passed, failed })}\n`;
+  await new Promise<void>(done => process.stdout.write(text, () => done()));
   process.exit(failed ? 1 : 0);
 }
 
