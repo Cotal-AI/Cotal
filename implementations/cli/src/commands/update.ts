@@ -12,6 +12,7 @@ import {
   writeResult,
   type OutputWarning,
   claimUpdateClosureAccess,
+  clearOwnUpdateRecovery,
   withConnectorWrite,
   updateClosureOwner, withWindowsUpdateIdentity,
   homeCotalDir,
@@ -443,11 +444,18 @@ async function updateInstallation(args: ParsedArgs, rt: UpdateRuntime): Promise<
   // reconcile is allowed to run.
   if (!(args.values.self === true && rt.prepareExecution) && repairOwnedModes(rt)) preflightChanged = true;
   if (childBinding(rt).kind === "none") reclaimPreviousExtensionStages();
+  // The recovery record as this run found it before its own work; the plain path clears only this one.
+  const seenRecovery = readUpdateRecovery();
   const code = await executeUpdate(Boolean(args.values.self), rt, args.values, restored ? undefined : connectorSelection, preflightChanged, promotionRecovered, permissionsRestored, hadUpdateRecovery);
   if (code !== 0) process.exitCode = code;
   else if (args.values.self !== true && childBinding(rt).kind !== "bound") {
-    clearUpdateRecovery();
-    recordUpdateCompletion(rt.version(), "manual update reconciled", true);
+    // Under the update closure, the lock every writer of the recovery record takes. A record written by another
+    // updater after this run's pass ended belongs to that updater: only a record this run saw, or none, is cleared.
+    const release = claimUpdateClosureAccess();
+    try {
+      const current = readUpdateRecovery();
+      if (current === undefined || (seenRecovery !== undefined && clearOwnUpdateRecovery(seenRecovery))) recordUpdateCompletion(rt.version(), "manual update reconciled", true);
+    } finally { release(); }
   }
 }
 /** Resume an abandoned replacement before a command or daemon can activate its closure. */
