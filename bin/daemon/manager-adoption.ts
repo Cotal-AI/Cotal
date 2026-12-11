@@ -83,18 +83,21 @@ async function provenLocally(unit: ManagerUnit): Promise<boolean> {
   catch { return false; }
 }
 
-/** What one status observation of a hosted Manager records for the update's retain-hosted wait. Not defined yet. */
-export async function observationFields(_child: unknown, _reply: ProbeReply): Promise<Pick<HostedManager, "unitBirth" | "localProof" | "probeClass">> {
-  return {};
+/** What one status observation of a hosted Manager records for the update's retain-hosted wait: the unit's
+ *  birth, a local proof taken for this observation, and the probe's class. A plain child records nothing. */
+export async function observationFields(child: unknown, reply: ProbeReply): Promise<Pick<HostedManager, "unitBirth" | "localProof" | "probeClass">> {
+  if (!(child instanceof ManagerUnit)) return {};
+  return { unitBirth: child.birth, localProof: await provenLocally(child), probeClass: reply.ok ? "answering" : reply.class };
 }
 
 export async function observeAdoptedManager(l: Live, instanceId: string, probe: (l: Live, instanceId: string) => Promise<ProbeReply>, closed: () => boolean, refusalFile: (space: string) => string, observe: (l: Live) => void): Promise<void> {
   const selected = l.child;
-  const unit = selected instanceof ManagerUnit ? selected : undefined;
-  const [reply, local] = await Promise.all([probe(l, instanceId), unit ? provenLocally(unit) : Promise.resolve(false)]);
+  const reply = await probe(l, instanceId);
+  const fields = await observationFields(selected, reply);
   // An answer counts only for the instance this occurrence was adopted as.
   if (l.child !== selected || l.stopping || closed() || l.view.instanceId !== instanceId) return;
-  if (unit) l.view = { ...l.view, unitBirth: unit.birth, localProof: local, probeClass: reply.ok ? "answering" : reply.class };
+  l.view = { ...l.view, ...fields };
+  const local = fields.localProof === true;
   if (reply.ok) {
     rmSync(refusalFile(l.view.space), { force: true });
     l.startupFailure = undefined; l.exits = undefined;

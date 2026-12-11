@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import { launchManagerUnit, ManagerUnit, ManagerUnitIdentityTimeout, type ManagerChild, type ManagerControl } from "./manager-unit.js";
 import { ManagerStartProgress, managerStartupSilenceMs } from "./manager-start-progress.js";
 import { retainedManagerRuntime } from "./manager-runtime-node.js";
-import { attachHostedManagerUnit, attachHostedManagerUnits, connectors, observeAdoptedManager, type ProbeReply } from "./manager-adoption.js";
+import { attachHostedManagerUnit, attachHostedManagerUnits, connectors, observationFields, observeAdoptedManager, type ProbeReply } from "./manager-adoption.js";
 import { hostedAgentInventory, preparedEvidence, prepareHostedHandoff, prepareHostedManagerCleanup, prepareHostedManagerRoot, recoverHostedManagerCleanup, repairHostedManagerCleanup, refreshHostedConnectors, retainedManagerSpaces, retryHostedManagerAdoption } from "./manager-hosted-ops.js";
 import { daemonManagerIntentFile, managerLogin, writeManagerWithdrawal, withdrawalFile } from "./manager-withdrawal.js";
 import { readSavedSpaces } from "./account-reconcile.js";
@@ -744,9 +744,12 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     return l.refreshing ??= (async () => {
       const child = l.child!, selected = l.view.instanceId!, before = l.view.state;
       let deadline: ReturnType<typeof setTimeout> | undefined;
+      let observed: ProbeReply | undefined;
       try {
         // This includes caller issuance, broker admission and contract resolution, not only status.
-        const reply = await Promise.race([probe(l, selected), new Promise<never>((_, reject) => { deadline = setTimeout(() => reject(new Error("the pinned Manager status observation did not complete within 15000ms")), 15_000); })]);
+        const reply = await Promise.race([probe(l, selected), new Promise<never>((_, reject) => { deadline = setTimeout(() => reject(new Error("the pinned Manager status observation did not complete within 15000ms")), 15_000); })])
+          .then(answer => answer, (error: unknown) => { observed = openFailure(error); throw error; });
+        observed = reply.ok ? { ok: true } : { ok: false, class: reply.class, error: reply.error ?? "" };
         if (!reply.ok) throw new Error(reply.error ?? "the hosted Manager did not answer status");
         if (l.child === child && !l.stopping && !closed && !generationPending) {
           l.startupFailure = undefined; l.exits = undefined;
@@ -762,6 +765,11 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
           }
         }
       } finally { if (deadline) clearTimeout(deadline); }
+      // Each observation records its own class and a local proof taken now, never one carried forward.
+      if (observed) {
+        const fields = await observationFields(child, observed);
+        if (l.child === child && !l.stopping && !closed && !generationPending) l.view = { ...l.view, ...fields };
+      }
       // A status read that changed what this Manager reports reaches the live feed too.
       if (l.view.state !== before) notify();
       return status(space);
