@@ -488,7 +488,10 @@ async function collidingLaunch(): Promise<void> {
   const decoy = await decoyScope(name);
   const { unit, result } = await launch(`seat-collide-${run}`, "collide");
   for (const pid of result.children) recordPid(pid);
-  check("K3 a launch whose seat scope name is already held by another unit fails, with no seat record", !result.spawned && adoptRecord(result.id) === undefined, { spawned: result.spawned });
+  // The failed launch leaves only a marked record naming the held scope: no process, never adoptable.
+  const left = result.id !== undefined && existsSync(recordPath(seatRoot, result.id)) ? readRecord(recordPath(seatRoot, result.id)) : undefined;
+  check("K3 a launch whose seat scope name is already held by another unit fails, leaving no seat, only a failed-launch record of that scope",
+    !result.spawned && (left === undefined || (left.launchFailed !== undefined && left.custodianPid === 0 && left.childPid === 0 && left.scope === name)), { spawned: result.spawned, launchFailed: left?.launchFailed !== undefined });
   check("K4 the failed launch leaves the unit that held the name alone: still active, same invocation, its process alive", decoyIntact(name, decoy));
   await unit.stopUnit().catch(() => undefined);
   unit.release();

@@ -4,7 +4,7 @@ import { discardSeatArtifacts } from "./artifacts.js";
 import { bootToken, exitPath, isSeatId, processStartToken, processStatFields, readRecord, recordPath, type SeatRecord } from "./record.js";
 import { RUN_MARKER_FLAG } from "./launcher.js";
 import { unsupportedTransport, type SeatExit } from "./protocol.js";
-import { scopeLoaded, seatScopeName } from "./scope.js";
+import { loadedInvocation, scopeLoaded, seatScopeName } from "./scope.js";
 
 /** What a reap proved. `absent`: no custody record exists for that seat id, so there is no process
  *  this package can address. `reaped`: every process the record names was either signalled and
@@ -186,6 +186,7 @@ export async function reapSeat(root: string, id: string, opts: { graceMs?: numbe
       throw new Error(`seat ${id} record at ${path} is unreadable: ${(e as Error).message}`);
     }
   }
+  if (rec.launchFailed) return reapFailedLaunch(id, rec, path);
   const boot = bootToken();
   const unproved = unprovedIdentity(id, rec, boot);
   if (unproved !== undefined) throw new Error(unproved);
@@ -315,7 +316,21 @@ export async function drainSeats(root: string, opts: { drain?: boolean; graceMs?
       continue;
     }
     const seen = { id, name: rec.name, custodianPid: rec.custodianPid, childPid: rec.childPid };
-    const unproved = unprovedIdentity(id, rec, boot);
+    if (rec.launchFailed && !opts.drain) {
+      // A gone scope leaves a record a drain removes safely, as a childless one; a loaded or unreadable
+      // one is refused, so a drain run over this inventory never treats it as settled.
+      let kept: string | undefined;
+      try {
+        kept = failedLaunchState(id, rec);
+      } catch (e) {
+        kept = `seat ${id} launch failed; whether its scope ${rec.scope} is still loaded could not be read: ${(e as Error).message}`;
+      }
+      out.push(kept === undefined
+        ? { ...seen, state: "childless", detail: `seat ${id} launch failed; its scope ${rec.scope} is gone, so a drain removes the record` }
+        : { ...seen, state: "refused", detail: kept });
+      continue;
+    }
+    const unproved = rec.launchFailed ? undefined : unprovedIdentity(id, rec, boot);
     if (unproved !== undefined) {
       out.push({ ...seen, state: "refused", detail: unproved });
       continue;
@@ -342,6 +357,29 @@ export async function drainSeats(root: string, opts: { drain?: boolean; graceMs?
     }
   }
   return out;
+}
+
+/**
+ * The record of a launch that failed while its scope may have existed names no process, so nothing is
+ * signalled. It is removed once the occurrence it recorded is gone: no unit loaded under the name, or
+ * a unit with another invocation than the one the launch proved it created. Otherwise the reap
+ * refuses, names the scope and keeps the record; nothing is ever stopped.
+ */
+function failedLaunchState(id: string, rec: SeatRecord): string | undefined {
+  const scope = rec.scope!;
+  if (scope !== seatScopeName(id)) return `seat ${id} launch failed, and its record names unit ${scope}, not its own scope ${seatScopeName(id)}; it was left as it is`;
+  const loaded = loadedInvocation(scope);
+  if (loaded === undefined) return undefined;
+  const ours = rec.launchFailed!.invocation;
+  if (ours !== undefined && loaded !== "" && loaded !== ours) return undefined;
+  return `seat ${id} launch failed, and a unit is still loaded under its scope name ${scope}${ours === undefined ? ", which this record cannot tell from a later occurrence" : ""}; it was left running and the record kept`;
+}
+
+function reapFailedLaunch(id: string, rec: SeatRecord, path: string): SeatReapEvidence {
+  const kept = failedLaunchState(id, rec);
+  if (kept !== undefined) throw new Error(kept);
+  rmSync(dirname(path), { recursive: true, force: true });
+  return { outcome: "reaped", custodian: "gone", child: "gone", group: 0, detail: `seat ${id} launch failed; its scope ${rec.scope} is gone and its record was removed` };
 }
 
 /**

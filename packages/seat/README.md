@@ -155,7 +155,9 @@ starts unless the launcher still runs in that service.
 A seat scope is never stopped by its name, because a name does not bind one occurrence of the unit.
 When a launch fails after its scope may exist, the launcher kills its own `systemd-run` helper and
 waits for the scope it proved it created to unload by itself. Any other unit under that name, or one
-still loaded, is left running, and the launch's error names the scope and says why it was left. A
+still loaded, is left running, and the launch's error names the scope and says why it was left. The
+launch also writes the seat's record marked `launchFailed`, naming the scope and no process, so a
+drain lists it and a reap removes it once that occurrence is gone; adoption refuses it. A
 reap that finds the seat's processes gone but a unit still loaded under its scope name leaves that
 unit running, keeps the record and refuses, naming the scope.
 

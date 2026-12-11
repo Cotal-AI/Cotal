@@ -154,6 +154,15 @@ export function awaitOwnedScopeEnd(scope: string, invocation: string, ms = 2_000
   }
 }
 
+/** The loaded unit's InvocationID under `scope`, or undefined when no unit is loaded. Throws when the
+ *  user manager cannot say. */
+export function loadedInvocation(scope: string): string | undefined {
+  const shown = spawnSync("systemctl", ["--user", "show", "--property=LoadState,InvocationID", scope], { encoding: "utf8", env: busEnv(), timeout: 5_000, windowsHide: true });
+  if (shown.error || shown.status !== 0) throw new Error(`the systemd user manager did not report seat scope ${scope}`);
+  if (/^LoadState=not-found$/m.test(shown.stdout)) return undefined;
+  return /^InvocationID=([0-9a-f]{32})$/m.exec(shown.stdout)?.[1] ?? "";
+}
+
 /** Whether the user manager still has `scope` loaded. Throws when it cannot say. */
 export function scopeLoaded(scope: string): boolean {
   const shown = spawnSync("systemctl", ["--user", "show", "--property=LoadState", "--value", scope], { encoding: "utf8", env: busEnv(), timeout: 5_000, windowsHide: true });

@@ -40,6 +40,10 @@ export interface SeatRecord {
   /** The transient systemd user scope the custodian and child run in, when the launch came from inside
    *  a user service. Absent for a launch made anywhere else, and on records written before scopes. */
   scope?: string;
+  /** Set when a launch failed after its scope may already exist. Such a record names no process
+   *  (its pids are 0 and it has no start identity): it keeps the scope known until a reap sees that
+   *  occurrence gone. `invocation` is the scope's InvocationID when the launch proved it created it. */
+  launchFailed?: { at: string; invocation?: string };
 }
 
 export function seatId(): string {
@@ -216,6 +220,15 @@ export function readRecord(path: string): SeatRecord {
   if (raw.space !== undefined && (typeof raw.space !== "string" || raw.space.length === 0)) throw new Error("seat record space is not a name");
   if (raw.managerInstanceId !== undefined && (typeof raw.managerInstanceId !== "string" || raw.managerInstanceId.length === 0))
     throw new Error("seat record managerInstanceId is not an instance id");
+  if (raw.launchFailed !== undefined) {
+    const f = raw.launchFailed as unknown as Record<string, unknown> | null;
+    if (f === null || typeof f !== "object" || Array.isArray(f) || typeof f.at !== "string" ||
+        (f.invocation !== undefined && (typeof f.invocation !== "string" || !/^[0-9a-f]{32}$/.test(f.invocation))) ||
+        Object.keys(f).some((k) => k !== "at" && k !== "invocation"))
+      throw new Error("seat record launchFailed is not a failed-launch marker");
+    if (raw.custodianPid !== 0 || raw.childPid !== 0 || raw.custodianStart !== undefined || raw.childStart !== undefined || raw.scope === undefined)
+      throw new Error("seat record launchFailed must name a scope and no process");
+  }
   return {
     version: RECORD_VERSION,
     id: raw.id,
@@ -233,5 +246,6 @@ export function readRecord(path: string): SeatRecord {
     ...(raw.artifactRoot !== undefined ? { artifactRoot: raw.artifactRoot } : {}),
     ...(raw.space !== undefined && raw.managerInstanceId !== undefined ? { space: raw.space, managerInstanceId: raw.managerInstanceId } : {}),
     ...(raw.scope !== undefined ? { scope: raw.scope } : {}),
+    ...(raw.launchFailed !== undefined ? { launchFailed: { at: raw.launchFailed.at, ...(raw.launchFailed.invocation !== undefined ? { invocation: raw.launchFailed.invocation } : {}) } } : {}),
   };
 }

@@ -1,10 +1,10 @@
 import { spawn, spawnSync } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { discardSeatArtifacts } from "./artifacts.js";
-import { assertSeatId, capabilityToken, exitPath, processStartToken, processStatFields, recordPath, seatId, socketPath, writePrivate, type SeatRecord, readRecord } from "./record.js";
+import { assertSeatId, bootToken, capabilityToken, exitPath, processStartToken, processStatFields, recordPath, seatId, socketPath, writePrivate, writeRecord, type SeatRecord, readRecord } from "./record.js";
 import { unattendedMs, assertSocketPathFits, unsupportedTransport } from "./protocol.js";
 import { assignmentOf } from "./controller-fence.js";
 import { assertUserManager, awaitOwnedScopeEnd, launchingUserService, scopeOccurrence, seatScopeName, spawnInScope, type ScopeOccurrence } from "./scope.js";
@@ -170,7 +170,7 @@ export function launchSeat(opts: LaunchSeatOpts): SeatRecord {
       /* record not written yet */
     }
     if (!pidLive(child.pid)) {
-      const retained = scope ? abandonScope(scope, occurrence) : "";
+      const retained = scope ? abandonScope(scope, occurrence, opts, started) : "";
       let err = "";
       try {
         err = readFileSync(logPath, "utf8").trim();
@@ -188,31 +188,51 @@ export function launchSeat(opts: LaunchSeatOpts): SeatRecord {
   if (scope) {
     if (child.pid !== undefined && occurrence?.state !== "owned") occurrence = scopeOccurrence(scope, child.pid);
     child.kill("SIGKILL");
-    retained = abandonScope(scope, occurrence);
+    retained = abandonScope(scope, occurrence, opts, started);
   }
   throw new Error(`custodian did not write a seat record at ${recPath}${retained}`);
 }
 
 /** The scope of an abandoned launch is never stopped by name. An occurrence this launch proved it
  *  created is waited on to unload by itself; any other unit, or one still loaded, is left running,
- *  and the returned text says why for the launch's error. */
-function abandonScope(scope: string, occurrence: ScopeOccurrence | undefined): string {
-  const kept = (why: string): string => `; seat scope ${scope} was left running, because ${why}`;
-  if (occurrence === undefined) return kept("this launch never saw its helper in that unit");
+ *  and the returned text says why for the launch's error. A scope left that way is written to the
+ *  seat's record, marked as a failed launch, so a drain lists it and a later reap clears it. */
+function abandonScope(scope: string, occurrence: ScopeOccurrence | undefined, opts: LaunchSeatOpts, started: { recPath: string }): string {
+  const left = (why: string, invocation?: string): string => {
+    const noted = noteFailedLaunch(opts, started.recPath, scope, invocation);
+    return `; seat scope ${scope} was left running, because ${why}${noted}`;
+  };
+  if (occurrence === undefined) return left("this launch never saw its helper in that unit");
   switch (occurrence.state) {
     case "owned":
       try {
         awaitOwnedScopeEnd(scope, occurrence.invocation);
         return "";
       } catch (e) {
-        return `; ${(e as Error).message}`;
+        return left((e as Error).message, occurrence.invocation);
       }
     case "foreign":
-      return kept("another unit already holds that name");
+      return left("another unit already holds that name");
     case "unreadable":
-      return kept(`its ownership could not be read: ${occurrence.detail}`);
+      return left(`its ownership could not be read: ${occurrence.detail}`);
     case "not-yet":
-      return kept("this launch never saw its helper in that unit");
+      return left("this launch never saw its helper in that unit");
+  }
+}
+
+/** Writes the record of a failed launch whose scope was left running: no process, the scope named. */
+function noteFailedLaunch(opts: LaunchSeatOpts, recPath: string, scope: string, invocation: string | undefined): string {
+  const id = basename(dirname(recPath));
+  const boot = bootToken();
+  try {
+    writeRecord(recPath, {
+      version: 1, id, name: opts.name, socket: socketPath(opts.root, id), token: "launch-failed",
+      custodianPid: 0, childPid: 0, ...(boot !== undefined ? { bootId: boot } : {}),
+      ...(assignmentOf(opts) ?? {}), scope, launchFailed: { at: new Date().toISOString(), ...(invocation !== undefined ? { invocation } : {}) },
+    });
+    return `; the seat record at ${recPath} keeps it listed until a reap sees it gone`;
+  } catch (e) {
+    return `; its failed-launch record could not be written: ${(e as Error).message}`;
   }
 }
 
@@ -295,6 +315,7 @@ function startCustodian(opts: LaunchSeatOpts, artifactRoot: string) {
 export function loadSeat(root: string, id: string): SeatRecord {
   const path = recordPath(root, id);
   const record = readRecord(path);
+  if (record.launchFailed) throw new Error(`seat ${id} is a record of a launch failed before its seat started, so there is no seat to adopt; its scope ${record.scope} is reaped once it is gone`);
   if (existsSync(exitPath(path))) throw new Error(`seat ${id} has exited (its custodian recorded the exit); reap it instead of adopting it`);
   if (record.custodianStart !== undefined && processStartToken(record.custodianPid) !== record.custodianStart)
     throw new Error(`seat ${id} cannot be adopted: its custodian (pid ${record.custodianPid}) is gone; reap it instead`);
