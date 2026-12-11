@@ -158,6 +158,8 @@ try {
     try { after = readUpdateRecovery(); } catch (error) { after = `unreadable: ${(error as Error).message}`; }
     const whole = after !== undefined && typeof after === "object" && (JSON.stringify(after) === JSON.stringify(before) || (after as { target?: string }).target === "3.0.0");
     check(`a replace killed ${step} leaves the standing record or the successor whole, never none`, whole, { step, exit: child.status, stderr: child.stderr.slice(-400), after: after ?? null });
+    // Killed once the rename landed, the replace happened: the successor stands, not the standing record.
+    if (step === "after-rename") check("a replace killed after its rename leaves the successor", child.status === 9 && (after as { target?: string } | undefined)?.target === "3.0.0", { exit: child.status, after: after ?? null });
     for (const name of readdirSync(home)) if (name.startsWith("update-recovery.json.") && name.endsWith(".tmp")) rmSync(join(home, name), { force: true });
   }
   writeUpdateRecovery(base);
