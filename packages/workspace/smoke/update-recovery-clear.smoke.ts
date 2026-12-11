@@ -53,6 +53,12 @@ try {
   writeUpdateRecovery({ ...base, initialActivation: { id: "c".repeat(32), cut: {}, owner: "nonce-1" } });
   writeUpdateRecovery({ ...readUpdateRecovery()!, phase: "restoring" });
   check("a marker on a record that moved on is not taken", takeInitialActivation() === undefined);
+  // The bound child writes the verified revision itself before its wait (executeUpdate's bound path); the marker its
+  // parent wrote for it is still its own to take then.
+  writeUpdateRecovery(base);
+  const childMarker = markInitialActivation({ version: "2.0.0" });
+  writeUpdateRecovery({ ...readUpdateRecovery()!, installed: "2.0.0", phase: "verified-ready" });
+  check("the bound child takes its marker after writing the verified revision", childMarker !== undefined && takeInitialActivation()?.id === childMarker, { record: readUpdateRecovery() ?? null });
   // A resume rewrites the owner: the marker written under the dead parent is not the resumer's to take.
   writeUpdateRecovery(base);
   markInitialActivation({ version: "2.0.0" });
