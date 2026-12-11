@@ -295,8 +295,8 @@ check(
 
 const partial = await spawnWith(new Error("timeout"));
 check(
-  "cotal_spawn reports it as a partial outcome naming the seat, its id, manager and runtime",
-  partial.isError !== true && !/Couldn't spawn/.test(partial.text) && /it joined the mesh/.test(partial.text) && partial.text.includes("(id u_x.rev, manager " + MANAGER + ", runtime orca)")
+  "cotal_spawn reports it as a partial outcome naming the seat, its id, manager, harness and runtime",
+  partial.isError !== true && !/Couldn't spawn/.test(partial.text) && /it joined the mesh/.test(partial.text) && partial.text.includes("(id u_x.rev, manager " + MANAGER + ", harness claude, runtime orca)")
     && partial.text.includes(`model pin "${PIN}" could not be audited (timeout)`)
     && partial.text.endsWith("It is running, so spawning it again would start a second agent. To check which model it runs, inspect it with cotal_invoke on the manager endpoint."),
   partial,
