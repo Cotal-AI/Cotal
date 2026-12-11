@@ -267,6 +267,7 @@ async function survival(): Promise<void> {
     unitGroup !== "" && custodianGroup !== unitGroup && !custodianGroup.startsWith(`${unitGroup}/`) && scope.endsWith(".scope"),
     { unit: unitGroup, custodian: custodianGroup });
 
+  await exposure(rec, hasOwnScope(scope, rec) ? scope : undefined);
   const needles = [fakeValue, rec.token];
   const hasScope = scope.endsWith(".scope") && units.has(scope);
   const scopeShow = hasScope ? ctl("show", scope) : "";
@@ -379,6 +380,39 @@ async function plainHostedStop(): Promise<void> {
   const unitGone = await until(() => /^LoadState=not-found$/m.test(ctl("show", "--property=LoadState", name)), 5_000);
   check("H4 a plain stop of the hosted unit ends the terminal seat and its scope and the headless seat, and leaves no unit loaded",
     inactive && seatGone && scopeGone && headlessGone && unitGone, { inactive, seatGone, scopeGone, headlessGone, unitGone });
+}
+
+const hasOwnScope = (scope: string, rec: SeatRecord): boolean => scope === `cotal-seat-${rec.id}.scope` && units.has(scope);
+
+/**
+ * What the seat's scope and its journal disclose. A positive control comes first: the scope's
+ * Description and its journal window must hold the seat's own fixed description, so the reads are
+ * proved to be of this unit before anything is called absent. Only found or not found is printed.
+ */
+async function exposure(rec: SeatRecord, scope: string | undefined): Promise<void> {
+  const fixed = `cotal seat ${rec.id}`;
+  const props = scope ? ctl("show", scope) : "";
+  let journal = "";
+  try {
+    journal = scope ? execFileSync("journalctl", ["--user", `--user-unit=${scope}`, "--no-pager", "-o", "cat", "--since", "-5min"], { encoding: "utf8", timeout: 10_000 }) : "";
+  } catch {
+    /* read below as not found */
+  }
+  const description = /^Description=(.*)$/m.exec(props)?.[1] ?? "";
+  console.log(`  seat scope Description is the fixed text: ${description === fixed ? "found" : "not found"}; fixed text in its journal window: ${journal.includes(fixed) ? "found" : "not found"}`);
+  check("X1 positive control: the seat scope's Description is the fixed \"cotal seat <seat id>\"", scope !== undefined && description === fixed);
+  check("X2 positive control: the journal window read for that scope holds the same fixed text", scope !== undefined && journal.includes(fixed));
+  const markers = [fakeValue, rec.token];
+  check("X3 neither the fake provider value nor the seat token is on the scope's properties or in its journal window",
+    scope !== undefined && found(props, markers) === "not found" && found(journal, markers) === "not found");
+  const custodianPath = (readFileSync(`/proc/${rec.custodianPid}/cmdline`, "utf8").split("\0")[1] ?? "").trim();
+  const runMarker = (() => {
+    const argv = readFileSync(`/proc/${rec.custodianPid}/cmdline`, "utf8").split("\0");
+    return argv[argv.indexOf("--cotal-run") + 1] ?? "";
+  })();
+  const leaks = [process.execPath, custodianPath, runMarker].filter((v) => v.length > 0);
+  check("X4 no path and no run marker reaches the scope's Description or its journal window",
+    scope !== undefined && leaks.length === 3 && found(description, leaks) === "not found" && found(journal, leaks) === "not found");
 }
 
 /** A throwaway scope this suite starts and owns, recorded by exact name before it exists. */
