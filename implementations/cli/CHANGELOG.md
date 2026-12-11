@@ -1,5 +1,18 @@
 # @cotal-ai/cli
 
+## 0.203.2
+
+### Patch Changes
+
+- 1e28747: `cotal models` no longer reports a failed read for an agent application that is not installed. An application whose program is not on the manager's PATH is listed with `supported: false` and the PATH reason in `unavailable`, adds no `MODEL_CATALOG_UNREADABLE` warning and does not make the read partial, so a computer with only some applications installed gets exit 0. When no application lists a catalog, the report ends with one sentence naming them. A logged-out or broken application, a program that moved on PATH and a PATH the manager could not read stay failed reads with exit 4, and `--harness` naming a missing application is still refused with exit 2.
+- 2ec9033: `cotal stop <agent>` without `--json` now refuses an unreachable mesh with `TARGET_UNAVAILABLE` and exit 2, as `--json` and `cotal ps` already did. It used to print the refusal and exit 1, the exit status for invalid input.
+- b4031a7: `cotal up` and `cotal up --restore` no longer refuse because another Cotal installation's update was interrupted. When two installations share a Cotal home and the interrupted update record and snapshot prove the other installation owns it, `up` starts the stack if this installation's connectors are already reconciled, as a local `cotal spawn --detach` already could. An update of this installation, a live updater, a record whose journal or snapshot is missing or disagrees, connectors that would need a reconcile, a user-auth stack, `cotal up -f` and `cotal backup restore` still refuse with "an interrupted update needs restoration".
+- Updated dependencies [7758150]
+  - @cotal-ai/core@0.203.2
+  - @cotal-ai/workspace@0.203.2
+  - @cotal-ai/owner-session@0.203.2
+  - @cotal-ai/seat@0.203.2
+
 ## 0.203.1
 
 ### Patch Changes

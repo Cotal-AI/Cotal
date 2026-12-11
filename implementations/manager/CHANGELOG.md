@@ -1,5 +1,18 @@
 # @cotal-ai/manager
 
+## 0.203.2
+
+### Patch Changes
+
+- 1e28747: `cotal models` no longer reports a failed read for an agent application that is not installed. An application whose program is not on the manager's PATH is listed with `supported: false` and the PATH reason in `unavailable`, adds no `MODEL_CATALOG_UNREADABLE` warning and does not make the read partial, so a computer with only some applications installed gets exit 0. When no application lists a catalog, the report ends with one sentence naming them. A logged-out or broken application, a program that moved on PATH and a PATH the manager could not read stay failed reads with exit 4, and `--harness` naming a missing application is still refused with exit 2.
+- b1a565f: A once spawn that fails no longer logs "cannot transition cancelling -> cancelling". The failed spawn and its seat's exit both cancel the spawn's task, and the Manager now runs those cancels one after another, so the second finds the task already cancelled instead of trying to move it to `cancelling` again.
+- 3e62e37: A once task whose helper is despawned now names who asked: its cancel carries `requester`, and a helper stopped because its parent left names that parent as `parent`. The manager no longer logs that such a task waits for its deadline terminal, since the helper's proved exit already cancels it.
+- ff442e1: Stopping an agent now also stops the agents it started, and theirs. Before, `cotal stop`, `cotal stop --self` and `cotal_despawn` freed the agent's seat before its process exited, so the manager's exit watcher found no seat and skipped the reap, and the agent's helpers kept running and kept their seats until each was stopped by hand. The stop now reaps them itself, the same way an agent's own exit or the end of a once task does: each helper is stopped hard and keeps its seat until its exit is proven, and its `seat reaped:` line names the agent that left.
+- Updated dependencies [7758150]
+  - @cotal-ai/core@0.203.2
+  - @cotal-ai/workspace@0.203.2
+  - @cotal-ai/seat@0.203.2
+
 ## 0.203.1
 
 ### Patch Changes

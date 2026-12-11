@@ -1,5 +1,9 @@
 # @cotal-ai/connector-core
 
+## 0.203.2
+
+No changes in this release.
+
 ## 0.203.1
 
 ### Patch Changes
