@@ -6180,6 +6180,27 @@ process.exit(result.status ?? 93);
             check("persistent outage: one bounded budget, then the update finishes past the Manager, which is named with the status it answered", exhausted.elapsed >= 119_000 && exhausted.elapsed < 140_000 && exhausted.text.split(/\r?\n/).some(line => line.includes(ON) && line.includes("custody was not verified. Agent count is unknown.") && line.includes("answered HTTP 502")) && exhausted.text.includes("Connector reconciliation: pending.") && !exhausted.text.includes("run `cotal update` again") && !exhausted.text.includes("re-register") && !/agents keep running/i.test(exhausted.text), exhausted);
             exchangeGate = undefined;
             await runUpdate("healthy exchange after refusal without re-registration", 0);
+            // The target pre-install end to end: its custody read goes through the provider, the exchange answers 403,
+            // and the provider's typed refusal is what the pre-install reports. A refusal is not silence, so it never
+            // gets the unknown-custody sentence. Pins existing behaviour. Last in this mode:
+            // it records a service unit for the pre-install's identity check, which the update runs above must not see.
+            {
+              seedUnitReceipt(cliEntry, true);
+              exchangeReads.length = 0;
+              exchangeGate = async (_view, res) => { res.writeHead(403, { "content-type": "application/json" }).end(JSON.stringify({ error: "fixture credential refused" })); return true; };
+              const request = { v: 1, nonce: randomUUID().replaceAll("-", ""), installedEntry: realpathSync(cliEntry), daemonArgv: [process.execPath, cliEntry, "daemon", "serve"], flags: {} };
+              const preinstall = spawnSync(process.execPath, [join(dirname(realpathSync(cliEntry)), "execution-preinstall.js"), JSON.stringify(request)], { cwd: root, env: { ...env, COTAL_SKIP_CONNECTOR_SEED: "1" }, encoding: "utf8", timeout: 120_000 });
+              exchangeGate = undefined;
+              const line = preinstall.stdout.split("\n").find(row => row.startsWith("COTAL_PREINSTALL_RESULT "));
+              const receipt = line ? JSON.parse(line.slice("COTAL_PREINSTALL_RESULT ".length)) : undefined;
+              // The recorded unit must match the request, or the read never reaches custody (the admission then names
+              // another installation); the first check catches that, with the admission in its evidence.
+              const evidence = { status: preinstall.status, requests: exchangeReads.length, admission: receipt?.admission ?? null, stderr: preinstall.stderr.slice(-800) };
+              check("pre-install 403: the custody read reached the exchange", exchangeReads.length >= 1, evidence);
+              check("pre-install 403: the provider's refusal is reported, as an unchecked custody", preinstall.status === 0 && receipt?.admission?.disposition === "deferred"
+                && String(receipt.admission.reason).startsWith("machine daemon custody could not be checked: ") && String(receipt.admission.reason).includes("was refused"), evidence);
+              check("pre-install 403: no unknown-custody sentence", !preinstall.stdout.includes("Custody could not be verified") && !preinstall.stderr.includes("Custody could not be verified"), evidence);
+            }
           } finally {
             exchangeGate = undefined;
             await new Promise<void>(resolve => metadata.close(() => resolve()));
