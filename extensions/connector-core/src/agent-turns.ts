@@ -4,6 +4,7 @@
  *  state a suite reaches into, and one forwarder per member called from outside the family. */
 import {
   assertLifecycleToken,
+  boundedValue,
   type EpCaller,
   type ControlReply,
   turnNoticeFilter,
@@ -26,6 +27,9 @@ import type { LogicPort } from "./agent-port.js";
 /** How many settled turns one session remembers. The manager serves a seat one turn at a time, so
  *  a short memory covers every late yield. */
 const MAX_SETTLED_TURNS = 32;
+/** The most characters of an adapter's reason a `turn-unconfirmed` report carries. The manager takes
+ *  up to 4096, so a long harness error cannot get the report refused. */
+const UNCONFIRMED_DETAIL_MAX = 1_000;
 
 /** A turn that left this seat: the run settled it (its deadline, or its manager for a once task),
  *  or this seat yielded it. */
@@ -466,12 +470,13 @@ export class AgentTurns {
     }
   }
 
-  /** The adapter gave up on a dispatch that carried these turns. A claimed once task is sealed and
-   *  reported to the manager; it is never offered again, because the harness may have it. */
-  releaseTurns(goalIds: readonly string[]): void {
+  /** The adapter gave up on a dispatch that carried these turns, for the reason `detail` names when
+   *  it knows one. A claimed once task is sealed and reported to the manager with that reason; it is
+   *  never offered again, because the harness may have it. */
+  releaseTurns(goalIds: readonly string[], detail?: string): void {
     for (const id of goalIds) {
       if (this.activeTurns.get(id)?.once === undefined) continue;
-      if (sealOnceHandoff(this.onceUid(), id)) void this.reportUnconfirmed(id);
+      if (sealOnceHandoff(this.onceUid(), id)) void this.reportUnconfirmed(id, detail);
     }
   }
 
@@ -501,18 +506,19 @@ export class AgentTurns {
     return this.config.lifecycleUid ?? this.config.name;
   }
 
-  /** Tell the manager a once task's handoff was not confirmed (`turn-unconfirmed`), so it fails the
-   *  task and stops this seat. Retried with backoff for one handoff bound while the manager cannot
-   *  be reached; any answer that is not transient ends the retry. A report that has not landed by
-   *  then ends this seat instead, and the manager's proof of that exit settles the task. A seat that
-   *  cannot end itself keeps reporting, at most a minute apart, until a manager answers or this
-   *  process ends. */
-  private async reportUnconfirmed(goalId: string): Promise<void> {
+  /** Tell the manager a once task's handoff was not confirmed (`turn-unconfirmed`), with the adapter's
+   *  reason when it gave one, so it fails the task and stops this seat. Retried with backoff for one
+   *  handoff bound while the manager cannot be reached; any answer that is not transient ends the
+   *  retry. A report that has not landed by then ends this seat instead, and the manager's proof of
+   *  that exit settles the task. A seat that cannot end itself keeps reporting, at most a minute
+   *  apart, until a manager answers or this process ends. */
+  private async reportUnconfirmed(goalId: string, detail?: string): Promise<void> {
+    const args = { goalId, ...(detail ? { detail: boundedValue(detail, UNCONFIRMED_DETAIL_MAX) } : {}) };
     const until = Date.now() + ONCE_HANDOFF_MS;
     let delay = 1_000;
     let exitTried = false;
     for (;;) {
-      const r = await this.managerInvoke("turn-unconfirmed", { goalId }, { target: { mode: "self" } })
+      const r = await this.managerInvoke("turn-unconfirmed", args, { target: { mode: "self" } })
         .catch((e: unknown) => ({ ok: false as const, error: (e as Error).message, code: undefined }));
       const transient = !r.ok && (r.code === undefined || r.code === "unavailable" || r.code === "deadline-exceeded");
       if (!transient) {

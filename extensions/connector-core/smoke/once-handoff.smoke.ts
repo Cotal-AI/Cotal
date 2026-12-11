@@ -159,7 +159,7 @@ console.log("\n3a. the adapter's reason for giving up rides the report, bounded 
   a.releaseTurns(["o3c"], "x".repeat(5_000));
   await tick();
   check("the report carries the reason as the adapter gave it", state.reports[0]?.goalId === "o3a" && state.reports[0].detail === "Pi turn ended with error (Connection error.)", state.reports);
-  const long = state.reports[1]?.detail;
+  const long = state.reports[1]?.detail as string | undefined;
   check("...and a long one is cut to a length the manager takes, saying how long it was",
     typeof long === "string" && [...long].length <= 4096 && long.startsWith("x".repeat(100)) && long.endsWith("(5000 characters)"), long?.length);
 }

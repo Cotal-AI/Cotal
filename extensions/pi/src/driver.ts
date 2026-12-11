@@ -17,6 +17,8 @@ const CONTINUATION_BACKOFF_MS = 50;
 const ERROR_EXCERPT_LIMIT = 300;
 // How often a due command checks again whether Pi settled after its last turn.
 const SETTLE_POLL_MS = 10;
+// What a batch held after an unclean turn end waits for.
+const RETAINED = "Cotal delivery is retained until a proven clean continuation completes";
 
 type DriverState = "idle" | "dispatching" | "streaming" | "held" | "shuttingDown";
 
@@ -341,20 +343,20 @@ export class PiDriver {
       this.pendingContinuation = true;
       if (aborted || lastAssistant?.stopReason === "aborted") {
         // The person who aborted is the party who continues: a plain hold, never an automatic retry.
-        this.hold("Pi turn was aborted; Cotal delivery is retained until a proven clean continuation completes");
+        this.hold("Pi turn was aborted", RETAINED);
         return;
       }
       const reasonLabel =
         `Pi turn ended with ${lastAssistant?.stopReason ?? "an unknown stop reason"}` + (excerpt ? ` (${excerpt})` : "");
       if (this.continuationAttempts < CONTINUATION_ATTEMPT_LIMIT) {
         this.continuationAttempts++;
-        this.hold(`${reasonLabel}; Cotal delivery is retained until a proven clean continuation completes`);
+        this.hold(reasonLabel, RETAINED);
         this.scheduleContinuation();
         return;
       }
       this.hold(
-        `${reasonLabel} after ${CONTINUATION_ATTEMPT_LIMIT} automatic continuation attempts; Cotal delivery ` +
-          "needs intervention: start a new turn in this session, or replace the seat.",
+        `${reasonLabel} after ${CONTINUATION_ATTEMPT_LIMIT} automatic continuation attempts`,
+        "Cotal delivery needs intervention: start a new turn in this session, or replace the seat.",
       );
       return;
     }
@@ -594,14 +596,16 @@ export class PiDriver {
     this.dispatch(batch);
   }
 
-  private hold(reason: string): void {
+  /** Hold delivery for `cause`. `next` says what the held batch waits for, and is shown with it. */
+  private hold(cause: string, next?: string): void {
     if (this._state === "shuttingDown") return;
+    const reason = next === undefined ? cause : `${cause}; ${next}`;
     this._state = "held";
     this.heldReason = reason;
     this.clearWatchdogs();
-    // A once task in a batch Pi has not confirmed may have run in part: it is sealed and reported,
-    // never dispatched again.
-    for (const batch of this.batches) if (!batch.confirmed && batch.turnIds) this.mesh.releaseTurns(batch.turnIds);
+    // A once task in a batch Pi has not confirmed may have run in part: it is sealed and reported with
+    // the cause alone, since nothing retries it, and is never dispatched again.
+    for (const batch of this.batches) if (!batch.confirmed && batch.turnIds) this.mesh.releaseTurns(batch.turnIds, cause);
     this.enqueuePresence("waiting", reason);
     if (this.context?.hasUI) this.context.ui.notify(`Cotal delivery held: ${reason}`, "warning");
     // A command queued behind the turn that ended here, such as one its owner interrupted, starts now.

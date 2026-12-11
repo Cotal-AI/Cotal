@@ -564,10 +564,10 @@ export class TurnRelay {
   }
   /** A once seat's report that its task's handoff to its harness was not confirmed. The seat sealed
    *  the task before it reported, so nothing hands it over again; the task fails
-   *  `delivery-unconfirmed` and the seat is stopped. The commit proves the seat's live currency, as
-   *  a yield's does: a seat already gone commits nothing here, and its exit cancels the task. Only
-   *  the addressed seat may report, only for its once task; a repeat after the terminal is answered
-   *  with it. */
+   *  `delivery-unconfirmed`, with the seat's `detail` when it gave one, and the seat is stopped. The
+   *  commit proves the seat's live currency, as a yield's does: a seat already gone commits nothing
+   *  here, and its exit cancels the task. Only the addressed seat may report, only for its once task;
+   *  a repeat after the terminal is answered with it. */
   async serveTurnUnconfirmed(c: { owner: string; actor: string; uid: string }, raw: Record<string, unknown>): Promise<{ goalId: string; state: string }> {
     if (this.deps.execution === "none") throw new EpEnvelopeError("unimplemented", this.deps.executionRefusal);
     if (!this.goalReconcileDone)
@@ -575,6 +575,7 @@ export class TurnRelay {
     const gw = this.goalWriter;
     if (!gw) throw new EpEnvelopeError("unavailable", "the manager goal-writer connection is not standing (SPEC 13.6)");
     const goalId = String(raw.goalId);
+    const detail = raw.detail === undefined ? undefined : String(raw.detail);
     const key = this.seatTurnKey(c, goalId);
     if (key === undefined) throw new EpEnvelopeError("not-found", `no pending turn "${goalId}" on this manager`);
     const p = this.pendingTurns.get(key);
@@ -586,7 +587,7 @@ export class TurnRelay {
     await this.deps.assertGoalWriterEpochCurrent(epoch);
     const at = Date.now();
     const { fact } = await commitGoalResult(gw.ctx, {
-      ref: p.ref, now: at, cause: "complete", state: "failed", data: { reason: "delivery-unconfirmed", at },
+      ref: p.ref, now: at, cause: "complete", state: "failed", data: { reason: "delivery-unconfirmed", ...(detail !== undefined ? { detail } : {}), at },
       committer: { instanceId: this.deps.managerInstanceId(), epoch },
       executor: { lifecycleUid: p.seat.uid, epoch: 0 },
       resolveCurrentEpoch: (target) => this.deps.turnExecutorEpoch(p.seat.name, p.seat.owner, p.seat.actor, target.lifecycleUid),
