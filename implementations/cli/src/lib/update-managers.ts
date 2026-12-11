@@ -98,6 +98,9 @@ export function readUpdateManagerIdentity(root: string, space: string): string {
   return found[0]!;
 }
 
+const uncoveredManager = (pid: number): string =>
+  `The update cannot verify that Manager PID ${pid} is covered by the hosted Manager check. It may have running agents.`;
+
 function option(argv: readonly string[], key: string): string | undefined {
   const index = argv.indexOf(`--${key}`);
   return index >= 0 ? argv[index + 1] : argv.find(value => value.startsWith(`--${key}=`))?.slice(key.length + 3);
@@ -206,7 +209,7 @@ export function localUpdateManagers(
   flags: { space?: unknown; server?: unknown; on?: unknown } = {},
   installedEntry: string = entryScript(),
   onSkippedLiveManager?: () => void,
-  daemonOwnsHostedManagers = false,
+  serviceHosted?: (pid: number) => "covered" | "unresolved" | "no-records",
 ): UpdateManager[] {
   if (process.platform !== "linux") return recordedUpdateManagers(flags, installedEntry);
   const registry = readMeshRegistry();
@@ -292,10 +295,18 @@ export function localUpdateManagers(
     }
     if (process.platform === "linux" && !argv.some(arg => ["supervise", "__daemon-manager", "__service-manager", "__machine-manager"].includes(arg))) continue;
     const hostedHome = argv.includes("__machine-manager") ? option(argv, "session-directory") : undefined;
-    // The verified daemon selects its child, including while its process and registration change.
-    if (daemonOwnsHostedManagers && hostedHome && uid === process.getuid?.()) {
-      try { if (realpathSync(hostedHome) === realpathSync(homeCotalDir())) continue; }
+    // A Manager the service hosts for this home is skipped only when the service's own records bind this process
+    // to the Manager its hosted census read. Where the service keeps no unit records, the session directory is the
+    // remaining, named limit; it is not counted as verified coverage.
+    if (serviceHosted && hostedHome && uid === process.getuid?.()) {
+      let ownHome = false;
+      try { ownHome = realpathSync(hostedHome) === realpathSync(homeCotalDir()); }
       catch { /* Without proof, keep checking installation and process ownership below. */ }
+      if (ownHome) {
+        const coverage = serviceHosted(pid);
+        if (coverage === "unresolved") throw new UpdateCensusRefusal(uncoveredManager(pid), uncoveredManager(pid));
+        continue;
+      }
     }
     let loaded = false;
     for (const arg of argv) {

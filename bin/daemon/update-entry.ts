@@ -38,6 +38,7 @@ import { prepareRestoreFence } from "./update-restore-fence.js";
 import { windowsActivationDeferred } from "./update-windows-result.js";
 import type { DaemonStatus } from "./protocol.js";
 import type { RetainedCut } from "./update-retained.js";
+import { hostedCoverage, type HostedCoverage } from "./update-hosted-coverage.js";
 import { daemonManagerIntentFile } from "./manager-withdrawal.js";
 
 /** A reconcile child of a parent that said it waits after the child and prints the line. A parent
@@ -314,12 +315,12 @@ function olderHostedManagerSharesPrefix(manager: { instanceId?: string; space: s
 
 /** A daemon child is only one form of local custody. Read service and foreground Managers from this
  *  install too, including another instance serving the same space. */
-async function readLocalUpdateManagers(flags: Record<string, unknown>, active: readonly { instanceId?: string; space: string }[], daemonOwnsHostedManagers: boolean,
+async function readLocalUpdateManagers(flags: Record<string, unknown>, active: readonly { instanceId?: string; space: string }[], serviceHosted: ((pid: number) => HostedCoverage) | undefined,
   retained: { read: (flags: Record<string, unknown>) => Promise<"none" | "legacy">; custody: { retainGraph: boolean } } | undefined): Promise<"none" | "legacy"> {
   let localVerdict: "none" | "legacy" = "none";
   if (process.platform === "linux" && typeof flags.creds !== "string") {
     const on = await updateManagerPin(flags, "cotal update");
-    for (const manager of localUpdateManagers({ ...flags, ...(on === undefined ? {} : { on }) }, undefined, undefined, daemonOwnsHostedManagers)) {
+    for (const manager of localUpdateManagers({ ...flags, ...(on === undefined ? {} : { on }) }, undefined, undefined, serviceHosted)) {
       if (manager.ownership === "foreign") {
         await readUpdateManagerContinuity(manager, flags);
         continue;
@@ -632,6 +633,7 @@ const composed: Command = { ...command, async run(args) {
   let targetAdmissionChecked = false;
   let reconcileDaemonObserved = false;
   let admissionDaemon: Pick<DaemonStatus, "pid" | "version"> | undefined;
+  let admissionStatus: DaemonStatus | undefined;
   let intendedHostedSpaces: string[] = [];
   let recoveryFence = false;
   let repairService: DaemonPaths | undefined;
@@ -712,18 +714,18 @@ const composed: Command = { ...command, async run(args) {
     if (typeof flags.creds === "string") return;
     try {
       const hosted = new Set<string | undefined>();
-      let daemonOwnsHostedManagers = false;
+      let serviceHosted: ((pid: number) => HostedCoverage) | undefined;
       if (targetReceipt?.daemon) {
         const paths = daemonPaths();
         const daemon = await queryDaemon({ paths });
         if (!daemon.ok) throw new Error(`machine daemon custody is unreadable: ${daemon.error.message}`);
         if (daemon.result.pid !== targetReceipt.daemon.pid) throw new Error("machine daemon lifetime changed during Manager observation");
         assertUpdateDaemon(targetReceipt.daemon, paths);
-        daemonOwnsHostedManagers = Array.isArray(daemon.result.managers);
+        if (Array.isArray(daemon.result.managers)) serviceHosted = hostedCoverage(homeCotalDir(), daemon.result);
         if (legacyMachineConnectionVersion(daemon.result.version)) legacyOwner = daemon.result.pid;
         for (const manager of daemon.result.managers ?? []) hosted.add(manager.instanceId);
       }
-      for (const manager of localUpdateManagers(flags, logicalExecutionEntry(), undefined, daemonOwnsHostedManagers)) {
+      for (const manager of localUpdateManagers(flags, logicalExecutionEntry(), undefined, serviceHosted)) {
         if (manager.ownership !== "foreign" && hosted.has(manager.instanceId)) continue;
         await readUpdateManagerContinuity(manager, flags, retainedReads, { retainGraph: true });
       }
@@ -796,13 +798,14 @@ const composed: Command = { ...command, async run(args) {
         if (!daemon.ok) throw new Error(`machine daemon custody is unreadable: ${daemon.error.message}`);
         reconcileDaemonObserved = standaloneReconcile;
         admissionDaemon = daemon.result;
+        admissionStatus = daemon.result;
         hostedInstances = new Set((daemon.result.managers ?? []).map(manager => manager.instanceId));
       } catch (error) {
         if (!(error instanceof EndpointRefusal) || !["NOT_RUNNING", "NO_RUNTIME_DIR"].includes(error.code)) throw error;
         if (error.code === "NO_RUNTIME_DIR") assertDaemonReachable();
       }
     }
-    const managers = localUpdateManagers(flags, entry, undefined, reconcileDaemonObserved)
+    const managers = localUpdateManagers(flags, entry, undefined, reconcileDaemonObserved && admissionStatus ? hostedCoverage(homeCotalDir(), admissionStatus) : undefined)
       .filter(manager => !hostedInstances.has(manager.instanceId));
     if (!managers.length) return;
     for (const manager of managers) {
@@ -1048,7 +1051,7 @@ const composed: Command = { ...command, async run(args) {
       console.log(`hosted Manager ${manager.space}: instance ${manager.instanceId} answered; ${status.agentCount ?? "unknown"} seat(s)`);
       if (standaloneReconcile && daemon.version !== updateRuntime.version() && manager.instanceId) reportedPredecessors.set(manager.space, manager.instanceId);
     }
-    const localVerdict = await readLocalUpdateManagers(flags, active, reconcileDaemonObserved, reportsRetainedExecution() ? { read: retainedReads, custody: reconcileCustody } : undefined);
+    const localVerdict = await readLocalUpdateManagers(flags, active, reconcileDaemonObserved ? hostedCoverage(homeCotalDir(), daemon) : undefined, reportsRetainedExecution() ? { read: retainedReads, custody: reconcileCustody } : undefined);
     if (localVerdict === "legacy" || (packageCheck === "offline" && reportOfflineHostedAgents(blockedAgents))) return "legacy";
     if (unread.length) return admitPastUnread(unread);
     if (blockedAgents.length) {
