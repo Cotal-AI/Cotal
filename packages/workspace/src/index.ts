@@ -46,7 +46,7 @@ export * from "./update-windows-state.js";
 export * from "./update-recovery.js";
 export * from "./execution-identity.js";
 export {
-  claimLocalLaunchClosure, claimUpdateClosureAccess, deferredUpdateActivation, installationWriter,
+  claimLocalLaunchClosure, claimUpdateClosureAccess, deferredUpdateActivation, heldUpdateClosureNonce, installationWriter,
   linuxUpdateActivationFenced, liveUpdateClosureOwner, recordUpdateActivation, updateActivationBlocked, updateClosureChildEnv,
   updateClosureOwner, waitForLocalLaunchClosure, waitForUpdateClosure,
 } from "./update-closure.js";

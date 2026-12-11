@@ -261,6 +261,11 @@ export function updateClosureOwner(): { pid: number; start: string; nonce: strin
   return { pid: process.pid, start: ownerStart(process.pid) ?? "", nonce: held.nonce };
 }
 
+/** The nonce of the closure this process holds itself, or undefined when it holds none. */
+export function heldUpdateClosureNonce(): string | undefined {
+  return held?.nonce;
+}
+
 /** Whether the recorded updater still owns this exact live closure, including its nonce. */
 export function liveUpdateClosureOwner(record: UpdateRecovery, lookup = processStartToken): boolean {
   if (process.platform === "win32") return liveWindowsUpdateClosureOwner(record, lockPath());

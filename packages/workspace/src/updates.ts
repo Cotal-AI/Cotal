@@ -191,8 +191,10 @@ export function writeUpdateRecovery(record: Omit<UpdateRecovery, "v" | "recorded
 /** Whether the recovery record on disk is still the one this process last wrote, under the closure whose nonce
  *  the caller holds (undefined when it holds none). Callers hold the update closure, the lock every writer of this
  *  record takes, so no other transaction can change it between this check and the step that follows. */
-export function ownsUpdateRecovery(_closureNonce: string | undefined): boolean {
-  return lastWritten !== undefined && JSON.stringify(readRecord("update-recovery.json")) === lastWritten;
+export function ownsUpdateRecovery(closureNonce: string | undefined): boolean {
+  if (!closureNonce || lastWritten === undefined) return false;
+  const record = readRecord("update-recovery.json");
+  return JSON.stringify(record) === lastWritten && (record as UpdateRecovery | undefined)?.owner?.nonce === closureNonce;
 }
 
 export const waitingRestore = "The restore is waiting for the Manager to become idle. It will finish on the next automatic update or daemon start.";
