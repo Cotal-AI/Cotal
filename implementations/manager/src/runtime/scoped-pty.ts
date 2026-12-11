@@ -67,15 +67,16 @@ export class ScopedPtyRuntime extends LegacyPtyRuntime {
 
   /** A seat assigned to another space or Manager instance is refused here, before any connection; the
    *  custodian would accept the record's own assignment, so this Manager could otherwise claim it. A
-   *  seat with no assignment, which an earlier Manager left, is adopted as the plain runtime adopts it. */
+   *  seat with an assignment is this Manager's scoped seat, and its handle has no `release`, as a
+   *  launched one has none, so a plain stop stops it. A seat with no assignment, which an earlier
+   *  Manager left, is adopted as the plain runtime adopts it. */
   override adopt(reference: RuntimeReference): AgentHandle {
     const rec = loadSeat(this.root, reference.id);
-    if (rec.space !== undefined || rec.managerInstanceId !== undefined) {
-      const own = this.assignment();
-      if (rec.space !== own.space || rec.managerInstanceId !== own.managerInstanceId)
-        throw new Error(`seat ${reference.id} is assigned to another space or Manager instance; this Manager does not adopt it`);
-    }
-    return this.custody.adopt(reference);
+    if (rec.space === undefined && rec.managerInstanceId === undefined) return this.custody.adopt(reference);
+    const own = this.assignment();
+    if (rec.space !== own.space || rec.managerInstanceId !== own.managerInstanceId)
+      throw new Error(`seat ${reference.id} is assigned to another space or Manager instance; this Manager does not adopt it`);
+    return withoutRelease(this.custody.adopt(reference));
   }
 
   reap(reference: RuntimeReference): Promise<RuntimeReapEvidence> {
