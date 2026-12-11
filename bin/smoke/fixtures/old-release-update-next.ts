@@ -9,6 +9,7 @@
  *  while agents run; no line says it waits for agents or happens once none run, tells the person to
  *  stop agents, restore anything or run the update again, or says it cannot update. */
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -154,6 +155,41 @@ export function nextCell(shape: Extract<Shape, "checkout" | "npm">, mode: Exchan
           { generation: settled.daemon?.generation ?? null, hints: settled.hints });
         await noRepairLeft(rig, `${label} after the switch`);
       } finally {
+        try { restore(); } finally { await rig.close(); }
+      }
+    },
+  };
+}
+
+/** The control for accepting the service's own hosted Managers in the local census: a
+ *  `__machine-manager` process the hosted census did not read, carrying this home as its session
+ *  directory, must still be refused by name. Only Linux lists the process table; macOS and Windows
+ *  read recorded Managers (implementations/cli/src/lib/update-managers.ts:211), so a stand-in process
+ *  is invisible there and the control would prove nothing. */
+export function unreadManagerCell(shape: Extract<Shape, "checkout" | "npm">): Cell {
+  const label = `N ${shape} control`;
+  return {
+    name: `${label}: a __machine-manager process the hosted census did not read is still refused`,
+    skip: process.platform === "linux" ? undefined : "only Linux reads the process table for Managers; the stand-in process is invisible to the recorded census here",
+    async run(_work, target) {
+      const pair = target as unknown as Pair;
+      const rig = await startRig({ source: pair.source, shape, label: `next-${shape[0]}-control`, registry: pair.url });
+      const restore = pair.configure(rig.home, pair.url);
+      const standIn = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", "__machine-manager", "--space", rig.space, "--session-directory", join(rig.home, ".cotal")],
+        { cwd: rig.root, env: { PATH: process.env.PATH ?? "" }, stdio: "ignore" });
+      try {
+        assert(standIn.pid, "the stand-in Manager process started");
+        pair.activateTarget();
+        const update = await rig.cotal("cotal update --self with an unread Manager process", ["update", "--self"], { timeout: 600_000, answer: { when: promptLine, with: "n\n", afterMs: 0 } });
+        const text = update.stdout + update.stderr;
+        const service = await rig.cotal("daemon status", ["daemon", "status", "--json"]);
+        const hosted = ((jsonLine(service.stdout)?.result?.managers ?? []) as Array<{ pid?: number }>).map(row => row.pid).filter(pid => pid !== undefined);
+        console.log(`  ${label}: ${JSON.stringify({ exit: update.exit, standIn: standIn.pid, hosted })}`);
+        check(`${label}: the update refuses the unread __machine-manager process by its pid`,
+          update.exit !== 0 && text.includes(`pid ${standIn.pid}`) && !hosted.some(pid => text.includes(`Manager pid ${pid},`)), { exit: update.exit, tail: text.slice(-1200) });
+        check(`${label}: both agents still run as the same processes`, rig.sameAgents(await rig.seats("agents after the refused update")));
+      } finally {
+        standIn.kill("SIGKILL");
         try { restore(); } finally { await rig.close(); }
       }
     },
