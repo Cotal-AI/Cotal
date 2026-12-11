@@ -77,7 +77,6 @@ export function nextCell(shape: Extract<Shape, "checkout" | "npm">, mode: Exchan
   const name = `N ${shape} ${mode}: update --self from the candidate to candidate+1 with two running agents`;
   return {
     name,
-    skip: windows && shape === "checkout" ? "the checkout shape stands in for the reported Mac; the plain-install cells cover Windows" : undefined,
     async run(_work, target) {
       const pair = target as unknown as Pair;
       const label = `N ${shape} ${mode}`;
@@ -86,7 +85,8 @@ export function nextCell(shape: Extract<Shape, "checkout" | "npm">, mode: Exchan
       try {
         pair.activateTarget();
         const exchange = rig.exchange(mode);
-        // A prompt is a failure of its own; it is declined so the cell reads what follows.
+        // A prompt is a failure of its own; it is declined so the cell reads what follows. Windows has no
+        // terminal the rig can drive, so there a prompt shows as the update refusing without one.
         const update = await rig.cotal("cotal update --self", ["update", "--self"], { timeout: 600_000, ...(windows ? {} : { answer: { when: promptLine, with: "n\n", afterMs: 0 } }) });
         rig.exchange("answering");
         const text = update.stdout + update.stderr;
