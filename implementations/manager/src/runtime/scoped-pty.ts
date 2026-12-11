@@ -1,5 +1,5 @@
 import type { AgentHandle, LaunchSpec, RuntimeReference } from "@cotal-ai/core";
-import { adoptSeatSync, launchSeat } from "@cotal-ai/seat";
+import { adoptSeatSync, launchSeat, loadSeat } from "@cotal-ai/seat";
 import { CustodialPtyRuntime, custodyRoot } from "./custodial-pty.js";
 import type { RuntimeReapEvidence } from "./index.js";
 import { LegacyPtyRuntime } from "./pty.js";
@@ -40,8 +40,16 @@ export class ScopedPtyRuntime extends LegacyPtyRuntime {
     return withoutRelease(adoptSeatSync(rec) as unknown as AgentHandle);
   }
 
-  /** A seat an earlier Manager left under a custodian is adopted as the plain `pty` runtime adopts it. */
+  /** A seat assigned to another space or Manager instance is refused here, before any connection; the
+   *  custodian would accept the record's own assignment, so this Manager could otherwise claim it. A
+   *  seat with no assignment, which an earlier Manager left, is adopted as the plain runtime adopts it. */
   override adopt(reference: RuntimeReference): AgentHandle {
+    const rec = loadSeat(this.root, reference.id);
+    if (rec.space !== undefined || rec.managerInstanceId !== undefined) {
+      const own = this.assignment();
+      if (rec.space !== own.space || rec.managerInstanceId !== own.managerInstanceId)
+        throw new Error(`seat ${reference.id} is assigned to another space or Manager instance; this Manager does not adopt it`);
+    }
     return this.custody.adopt(reference);
   }
 

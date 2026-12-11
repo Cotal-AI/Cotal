@@ -153,6 +153,12 @@ class PtyRuntime extends LegacyPtyRuntime {
  *  the integration from the registry and fails loud if it isn't imported. No fallbacks. */
 export type RuntimeMode = RuntimeKind | "auto";
 
+/** The assignment a Manager launches scoped seats with. A pooled Manager gets none, so it keeps the
+ *  in-process pty runtime: its seats never sit under a local custodian. */
+export function seatAssignment(config: { pooled: boolean; space: string }, instance: () => string): SeatAssignmentSource | undefined {
+  return config.pooled ? undefined : () => ({ space: config.space, managerInstanceId: instance() });
+}
+
 /** Build the runtime a manager will spawn through. `pty` ships with the manager and is what `auto`
  *  resolves to. Every other name resolves a self-registered {@link RuntimeProvider}; an explicit
  *  provider that is absent or unreachable throws, never a silent fallback to pty. */
