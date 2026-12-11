@@ -50,9 +50,14 @@ try {
   check("a restoring record is never marked", markInitialActivation({}) === undefined && readUpdateRecovery()?.initialActivation === undefined);
   writeUpdateRecovery({ ...base, phase: "verified-ready" });
   check("a verified-ready record is never marked (a retry after activation)", markInitialActivation({}) === undefined);
-  writeUpdateRecovery({ ...base, initialActivation: { id: "planted", cut: {} } } as never);
+  writeUpdateRecovery({ ...base, initialActivation: { id: "c".repeat(32), cut: {} } });
   writeUpdateRecovery({ ...readUpdateRecovery()!, phase: "restoring" });
   check("a marker on a record that moved on is not taken", takeInitialActivation() === undefined);
+  writeUpdateRecovery({ ...base, initialActivation: { id: "not hex", cut: {} } });
+  let refused = false;
+  try { readUpdateRecovery(); } catch { refused = true; }
+  check("a malformed marker makes the record unreadable, never ordinary", refused);
+  writeUpdateRecovery(base);
   clearOwnUpdateRecovery(readUpdateRecovery()!);
 } finally {
   rmSync(home, { recursive: true, force: true });
