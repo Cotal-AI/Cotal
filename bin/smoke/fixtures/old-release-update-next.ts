@@ -83,7 +83,7 @@ async function everythingRunsTarget(rig: Rig, target: string, label: string): Pr
     running.managers.every(row => row.version === target && row.alive) && agents, running);
 }
 
-const LOG_MATCH = /blocked|retained|manager-ready|handoff|activation/i;
+const LOG_MATCH = /blocked|retained|manager-ready|handoff|activation|adopt|probe|exchange|unavailable/i;
 const LOG_SECRET = /token|bearer|authorization|secret|key=/i;
 
 /** The service's reason for a Manager it could not hand over, from the service log and the space's
@@ -171,6 +171,8 @@ export function nextCell(shape: Extract<Shape, "checkout" | "npm">, mode: Exchan
           sameVersion || (pending.hints ?? []).some(hint => hint.includes(pair.target) && typeof pending.daemon?.version === "string" && hint.includes(pending.daemon.version)), pending.hints);
         const statusText = [typeof waiting === "string" ? waiting : "", ...(pending.hints ?? [])].join("\n");
         check(`${label}: the pending record passes the owner's rule`, refusedWording(statusText).length === 0, refusedWording(statusText));
+        if (mode === "stalled") check(`${label}: the service adopted its retained Manager without an exchange answer`,
+          !String((pending.daemon?.generation as { waiting?: string } | undefined)?.waiting ?? "").includes("a retained Manager could not be verified"), pending.daemon?.generation ?? null);
         await noRepairLeft(rig, label);
         await serviceLogTail(rig, label);
         const again = await rig.cotal("cotal update --self again", ["update", "--self"], { timeout: 600_000, ...(windows ? {} : { answer: { when: promptLine, with: "n\n", afterMs: 0 } }) });
