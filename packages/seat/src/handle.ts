@@ -1,6 +1,7 @@
 import { SeatClient } from "./client.js";
 import type { SeatRecord } from "./record.js";
 import { DEFAULT_COLS, DEFAULT_ROWS, type SeatExit } from "./protocol.js";
+import type { StartupOutcome } from "./startup-confirm.js";
 
 export interface SeatAttachSession {
   readonly cols: number;
@@ -27,6 +28,8 @@ export interface SeatHandle {
   custody(): Promise<{ protocol: number; gen?: number }>;
   /** Called once if another controller takes the seat; the handle then refuses every operation. */
   onSuperseded(fn: () => void): () => void;
+  /** How the custodian's startup watch ended, as it reported it; `pending` until it does. */
+  startupOutcome(): StartupOutcome;
   waitForExit(): Promise<void>;
   interrupt(): void;
   write(data: string): Promise<number>;
@@ -86,6 +89,7 @@ export function adoptSeatSync(record: SeatRecord): SeatHandle {
     release: () => close(true),
     custody: async () => (await whenReady()).custody(),
     onSuperseded: (fn) => client.onSuperseded(fn),
+    startupOutcome: () => client.startupOutcome(),
     waitForExit: async () => {
       try {
         const c = await whenReady();

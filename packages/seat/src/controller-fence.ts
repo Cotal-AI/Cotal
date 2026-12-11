@@ -2,6 +2,7 @@ import type { Socket } from "node:net";
 import { peerCredentials } from "./peercred.js";
 import { CLAIM_WINDOW_MS, PROTOCOL_VERSION, encodeFrame, type ClientRequest } from "./protocol.js";
 import { processStartToken, processStatFields } from "./record.js";
+import type { StartupConfirmGate, StartupOutcome } from "./startup-confirm.js";
 
 /** The Manager a custodian was launched for. Written once by the launcher and never changed. */
 export interface SeatAssignment {
@@ -32,6 +33,8 @@ export interface FenceState {
   waiters: Map<Socket, Set<number>>;
   attended: () => void;
   unattended: () => void;
+  /** The launch's startup watch, absent for a launch with no prompt. */
+  startup?: StartupConfirmGate;
 }
 
 /**
@@ -59,7 +62,13 @@ export class ControllerFence {
     private readonly token: string,
     private readonly assignment: SeatAssignment | undefined,
     private readonly state: FenceState,
-  ) {}
+  ) {
+    // Only the holder hears it after a claim: every other socket was cut then.
+    state.startup?.onSettled((outcome) => {
+      const frame = encodeFrame({ event: "startup", outcome });
+      for (const sock of state.controllers) if (sock.writable) sock.write(frame);
+    });
+  }
 
   /** Why `req` on `sock` is refused, or undefined when it may proceed. A refused socket is closed. */
   admit(sock: Socket, req: ClientRequest, authed: boolean): string | undefined {
@@ -74,15 +83,16 @@ export class ControllerFence {
 
   /** Marks an authenticated v2 socket, bounds how long it may stay without claiming, and returns
    *  the fields its `hello` reply adds. */
-  greeted(sock: Socket, req: Extract<ClientRequest, { op: "hello" }>): { gen?: number; protocol?: number } {
-    if (req.seat === undefined) return {};
+  greeted(sock: Socket, req: Extract<ClientRequest, { op: "hello" }>): { gen?: number; protocol?: number; startup: StartupOutcome } {
+    const startup = this.state.startup?.outcome ?? "pending";
+    if (req.seat === undefined) return { startup };
     this.v2.add(sock);
     const timer = setTimeout(() => {
       if (this.holder?.sock !== sock) sock.destroy();
     }, CLAIM_WINDOW_MS);
     timer.unref();
     sock.once("close", () => clearTimeout(timer));
-    return { gen: this.gen, protocol: PROTOCOL_VERSION };
+    return { gen: this.gen, protocol: PROTOCOL_VERSION, startup };
   }
 
   claim(sock: Socket, gen: number): void {

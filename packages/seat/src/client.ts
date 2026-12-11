@@ -9,6 +9,7 @@ import {
   type StopMode,
 } from "./protocol.js";
 import type { SeatRecord } from "./record.js";
+import type { StartupOutcome } from "./startup-confirm.js";
 
 export interface HelloInfo {
   name: string;
@@ -43,6 +44,8 @@ export class SeatClient {
   /** Set once another controller holds the seat. Every later operation rejects with it. */
   private lost: Error | undefined;
   private supersededFns = new Set<() => void>();
+  /** Only what the custodian said: a custodian that never sends an outcome stays `pending`. */
+  private startup: StartupOutcome = "pending";
 
   constructor(private readonly record: SeatRecord) {}
 
@@ -80,6 +83,7 @@ export class SeatClient {
       assigned ? { op: "hello", token: this.record.token, seat: this.record.id, space, managerInstanceId } : { op: "hello", token: this.record.token },
     );
     if (!reply.ok || reply.op !== "hello") throw new Error(reply.ok ? "unexpected hello reply" : reply.error);
+    if (reply.startup !== undefined && this.startup === "pending") this.startup = reply.startup;
     // A hello reply without a generation comes from a protocol 1 custodian, which has nothing to claim.
     if (assigned && reply.gen !== undefined) await this.claim(reply.gen + 1);
     this.helloInfo = {
@@ -111,6 +115,11 @@ export class SeatClient {
     return () => {
       this.supersededFns.delete(fn);
     };
+  }
+
+  /** How the custodian's startup watch ended, as the custodian reported it. */
+  startupOutcome(): StartupOutcome {
+    return this.startup;
   }
 
   info(): HelloInfo {
@@ -258,6 +267,10 @@ export class SeatClient {
       if (msg.event === "output") {
         const fn = this.output.get(msg.sub) ?? this.pendingSubscribe;
         if (fn) fn(Buffer.from(msg.data, "base64"));
+        return;
+      }
+      if (msg.event === "startup") {
+        if (this.startup === "pending") this.startup = msg.outcome;
         return;
       }
       if (msg.event === "superseded") {

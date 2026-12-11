@@ -41,6 +41,8 @@ export interface CustodianLaunch {
   confirmBefore?: readonly import("./startup-confirm.js").StartupReply[];
   confirmReady?: readonly string[];
   confirmBlockers?: readonly import("./startup-confirm.js").StartupBlocker[];
+  /** A line the watch must see after the Enter that answered `confirm` (see core's LaunchSpec). */
+  confirmNotice?: string;
   /** Who started this custodian: the launcher's run marker, carried so a census can attribute an
    *  orphan to its run without walking `/proc/*\/cwd` (#1648). */
   run?: string;
@@ -101,7 +103,7 @@ export async function runCustodian(launch: CustodianLaunch): Promise<void> {
   try {
     // Built before the child exists, so a prompt that cannot match starts nothing.
     if ((launch.confirmBefore?.length || launch.confirmReady?.length || launch.confirmBlockers?.length) && launch.confirm === undefined) throw new Error("startup choices require a final confirmation prompt");
-    confirmGate = launch.confirm === undefined ? undefined : new StartupConfirmGate(launch.confirm, launch.confirmBefore, launch.confirmReady, launch.confirmBlockers);
+    confirmGate = launch.confirm === undefined ? undefined : new StartupConfirmGate(launch.confirm, launch.confirmBefore, launch.confirmReady, launch.confirmBlockers, launch.confirmNotice);
     proc = pty.spawn(launch.command, launch.args, {
       name: "xterm-256color",
       cols: DEFAULT_COLS,
@@ -426,7 +428,7 @@ export async function runCustodian(launch: CustodianLaunch): Promise<void> {
     ...assignment, ...(launch.scope ? { scope: launch.scope } : {}),
   };
   const fence = new ControllerFence(launch.id, launch.token, assignment, {
-    clients, controllers, dataSubs, waiters, attended: disarmUnattended, unattended: armUnattended,
+    clients, controllers, dataSubs, waiters, attended: disarmUnattended, unattended: armUnattended, startup: confirmGate,
   });
 
   server = createServer((sock) => {

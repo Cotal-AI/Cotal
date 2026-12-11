@@ -1,3 +1,5 @@
+import type { StartupOutcome } from "./startup-confirm.js";
+
 /** Protocol version this process speaks. v2 adds the claim generation (one controller per custodian);
  *  a v1 `hello` is still served until the first claim. */
 export const PROTOCOL_VERSION = 2;
@@ -114,7 +116,9 @@ export type ServerEvent =
   // event itself rather than only from a later hello or wait-exit round trip.
   | { event: "exit"; sub?: number; exit?: SeatExit }
   // Sent once to every other socket when a claim takes the seat, before the custodian closes it.
-  | { event: "superseded"; gen: number };
+  | { event: "superseded"; gen: number }
+  // Sent once to every attached controller when the startup watch ends.
+  | { event: "startup"; outcome: StartupOutcome };
 
 export type ServerReply =
   | {
@@ -130,6 +134,9 @@ export type ServerReply =
       /** Present on a v2 hello only. */
       gen?: number;
       protocol?: number;
+      /** How the startup watch stands; `pending` for a launch with no prompt. Absent from a
+       *  custodian of an earlier release, which a client reports as `pending`. */
+      startup?: StartupOutcome;
     }
   | { id: number; ok: true; op: "claim"; gen: number }
   | { id: number; ok: true; op: "release"; gen: number }

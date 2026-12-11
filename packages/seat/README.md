@@ -132,6 +132,13 @@ protocol 1, which a caller treats as not proven survivable. A refused claim or a
 ends the client at once: `onSuperseded` fires once, every later request is refused, and the client
 never claims again. `release()` sends `release` for the held generation and keeps the child running.
 
+The custodian reports how its startup watch ended (`pending`, `confirmed`, `ready`, `failed` or
+`exited`): in the `hello` reply as `startup`, and once as a `startup` event to the attached
+controller when the watch ends. `startupOutcome()` on the client and the handle returns what the
+custodian reported, so a successor that adopts the seat reads the settled outcome at once. A
+custodian of an earlier release sends none, and the client then reports `pending`, never a positive
+outcome. `launchSeat` carries the spec's `confirmNotice` to the custodian's watch.
+
 A launch made from inside a systemd user service (the launcher's cgroup runs through
 `user@<uid>.service` and ends in a `.service`) starts its custodian in a transient user scope of its
 own, `cotal-seat-<seat id>.scope`, through `systemd-run --user --scope`. Stopping the launching

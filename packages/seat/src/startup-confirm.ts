@@ -185,6 +185,7 @@ export class StartupConfirmGate {
   private pollTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly sequence: StartupConfirmSequence | undefined;
   #outcome: StartupOutcome = "pending";
+  readonly #settled = new Set<(outcome: StartupOutcome) => void>();
 
   /** Throws for a prompt that can never match, so a runtime refuses it before it starts a child.
    * Choices, ready texts and a notice are read from the screen; a bare prompt is matched in the output. */
@@ -197,6 +198,12 @@ export class StartupConfirmGate {
   /** How the watch ended, set once from the event that ended it. */
   get outcome(): StartupOutcome {
     return this.#outcome;
+  }
+
+  /** Called once with the outcome when the watch ends; at once when it already has. */
+  onSettled(fn: (outcome: StartupOutcome) => void): void {
+    if (this.#outcome !== "pending") fn(this.#outcome);
+    else this.#settled.add(fn);
   }
 
   /** The failure becomes the exit's diagnostic, because a TUI may never show it where an operator looks. */
@@ -251,14 +258,21 @@ export class StartupConfirmGate {
   }
 
   private end(outcome: StartupOutcome): void {
-    if (this.#outcome === "pending") this.#outcome = outcome;
+    this.#settle(outcome);
     this.disarm();
+  }
+
+  #settle(outcome: StartupOutcome): void {
+    if (this.#outcome !== "pending") return;
+    this.#outcome = outcome;
+    for (const fn of this.#settled) fn(outcome);
+    this.#settled.clear();
   }
 
   /** End confirmation authority before stopping the child or processing further output. A watch
    *  disarmed before it ended records `failed`: no positive outcome without the read that ended it. */
   disarm(): void {
-    if (this.#outcome === "pending") this.#outcome = "failed";
+    this.#settle("failed");
     this.active = false;
     clearTimeout(this.timer);
     clearTimeout(this.pollTimer);
