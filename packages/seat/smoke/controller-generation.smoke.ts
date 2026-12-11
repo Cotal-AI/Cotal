@@ -171,15 +171,13 @@ const sink = (name: string): string => {
 };
 const CHILD = "const fs=require('node:fs');process.stdin.setRawMode(true);process.stdin.on('data',(d)=>fs.appendFileSync(process.env.SINK,d));setInterval(()=>process.stdout.write('tick\\n'),100)";
 
-function launch(name: string): SeatRecord {
-  // The assignment is spread in, so the call also compiles against a launcher that does not know it.
-  const assignment = { space: SPACE, managerInstanceId: MANAGER };
+function launch(name: string, assigned = true, confirm?: string): SeatRecord {
   const rec = launchSeat({
     root,
     name,
-    spec: { command: process.execPath, args: ["-e", CHILD], env: { PATH: process.env.PATH ?? "", SINK: sinkPath(name) } },
+    spec: { command: process.execPath, args: ["-e", CHILD], env: { PATH: process.env.PATH ?? "", SINK: sinkPath(name) }, ...(confirm ? { confirm } : {}) },
     cwd: process.cwd(),
-    ...assignment,
+    ...(assigned ? { space: SPACE, managerInstanceId: MANAGER } : {}),
   });
   seats.push(rec);
   return rec;
@@ -319,34 +317,60 @@ async function holderDeath(): Promise<void> {
   check("B4 the seat's child survives the takeover", live(rec.childPid), state(rec.childPid));
 }
 
+/** Protocol 1 is served only by a seat whose record carries no assignment, and only there. */
 async function v1Compatibility(): Promise<void> {
-  const rec = launch("compat");
-  const { wire: v1, sock } = await dial(rec.socket);
+  const rec = launch("compat", false);
+  const { wire: v1 } = await dial(rec.socket);
   const greeting = await v1.call("hello", { token: rec.token });
-  check("C1 a v1 hello before any claim is accepted", greeting?.ok === true, greeting);
+  check("C1 on a seat launched without an assignment, a v1 hello is accepted", greeting?.ok === true, greeting);
   await v1.call("write", { data: "V1-WRITE" });
   check("C2 the v1 controller's write reaches the child", await until(() => sink("compat").includes("V1-WRITE"), 2_000));
+  const { wire: v2 } = await dial(rec.socket);
+  const v2Reply = await hello(v2, rec);
+  check("C3 that seat refuses a v2 hello, so no generation can be claimed on it", v2Reply?.ok === false, v2Reply);
 
-  const v2 = await bystander(rec);
-  let claim: Msg | undefined;
-  await writeAcross(sock, "V1-ACROSS-CUT", async () => {
-    claim = await v2.call("claim", { gen: 1 });
-  });
-  check("C3 a v2 claim of gen 1 is granted while a v1 controller is attached", granted(claim, 1), claim);
-  check("C4 the v1 controller is told it was superseded and closed", v1.event("superseded")?.gen === 1 && (await until(() => v1.closed, 1_500)), v1.event("superseded"));
-  check("C5 a write the v1 controller began before the cut never reaches the child", !sink("compat").includes("V1-ACROSS-CUT"));
+  const assigned = launch("assigned-v1");
+  const { wire: legacy } = await dial(assigned.socket);
+  const legacyReply = await legacy.call("hello", { token: assigned.token });
+  check("C4 a seat launched with an assignment refuses a v1 hello, at generation 0 too", legacyReply?.ok === false, legacyReply);
+  const write = await legacy.call("write", { data: "LEGACY-WRITE" }, 1_000);
+  await wait(300);
+  check("C5 nothing the refused v1 socket sends reaches the child", write?.ok !== true && !sink("assigned-v1").includes("LEGACY-WRITE"), write);
 }
 
 async function claimWindow(): Promise<void> {
   const rec = launch("window");
   const { wire: v2 } = await dial(rec.socket);
-  const { wire: v1 } = await dial(rec.socket);
   const greeting = await hello(v2, rec);
-  const v1Greeting = await v1.call("hello", { token: rec.token });
-  check("D0 a v2 and a v1 controller both said hello", greeting?.ok === true && v1Greeting?.ok === true, { greeting, v1Greeting });
+  const plain = launch("window-v1", false);
+  const { wire: v1 } = await dial(plain.socket);
+  const v1Greeting = await v1.call("hello", { token: plain.token });
+  check("D0 a v2 controller on an assigned seat and a v1 controller on an unassigned seat both said hello", greeting?.ok === true && v1Greeting?.ok === true, { greeting, v1Greeting });
   check("D1 a v2 socket that said hello and never claimed is closed by the custodian", await until(() => v2.closed, 7_000));
   check("D2 a v1 controller is not closed by that bound", !v1.closed);
   check("D2 the child is still running", live(rec.childPid), state(rec.childPid));
+}
+
+/** On an assigned seat, startup observations reach the claimant only, and only after its claim. */
+async function startupToClaimant(): Promise<void> {
+  const rec = launch("startup", true, "never-shown-prompt");
+  const { wire: early } = await dial(rec.socket);
+  const greeting = await hello(early, rec);
+  check("E1 an assigned seat's hello reply carries no startup outcome", greeting?.ok === true && !("startup" in greeting), greeting);
+  const { wire: other } = await dial(rec.socket);
+  await hello(other, rec);
+  const claim = await early.call("claim", { gen: 1 });
+  check("E2 the claim reply carries the startup outcome", granted(claim, 1) && claim?.startup === "pending", claim);
+  // The prompt never appears, so the watch fails at its bound; long after the claim window.
+  const settled = await until(() => early.event("startup") !== undefined, 20_000);
+  check("E3 the holder gets the startup event when the watch ends", settled && early.event("startup")?.outcome === "failed", early.event("startup"));
+  // The child prints "tick" every 100 ms, so this watch confirms well inside the claim window.
+  const lurker = launch("lurker", true, "tick");
+  const { wire: watcher } = await dial(lurker.socket);
+  await hello(watcher, lurker);
+  await wait(1_500);
+  check("E4 a socket that said hello and holds nothing gets no startup outcome, in a reply or as an event, while the watch settles",
+    !watcher.closed && watcher.event("startup") === undefined && watcher.messages.every((m) => !("startup" in m)), { closed: watcher.closed, messages: watcher.messages.length });
 }
 
 try {
@@ -354,6 +378,7 @@ try {
   await holderDeath();
   await v1Compatibility();
   await claimWindow();
+  await startupToClaimant();
 } finally {
   for (const sock of sockets) sock.destroy();
   for (const proc of remotes) if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
