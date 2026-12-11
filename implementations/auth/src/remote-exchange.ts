@@ -1,6 +1,6 @@
 import { credentialFailure } from "@cotal-ai/workspace";
 import type { UserCredentialsRequest } from "@cotal-ai/core";
-import { fetchIdpJwt } from "./login.js";
+import { fetchIdpJwt, IdpUnreachableError } from "./login.js";
 import { readAuthResponseJson } from "./response-json.js";
 import { remoteExchangeRetryAllowed } from "./session-context.js";
 
@@ -21,9 +21,11 @@ function unanswered(error: Error, url: string): Error {
   return Object.assign(error, { [UNANSWERED]: url });
 }
 
-/** The address that did not answer, when `error` (or an error it wraps) is the updater's exchange
- *  budget running out on a silent exchange host or sign-in service. A refusal, a 4xx or any other
- *  failure answers undefined. */
+/** The address that gave no response, when `error` (or an error it wraps) is one of these classes:
+ *  the updater's budget running out on a silent exchange host or sign-in service, an exchange request
+ *  whose fetch rejected (timeout, refused or reset connection), or the sign-in service's own
+ *  IdpUnreachableError. A response of any status, 5xx and 4xx included, is an answer and returns
+ *  undefined, as does every other failure. */
 export function unansweredUpdateExchange(error: unknown): string | undefined {
   let current: unknown = error;
   for (let depth = 0; current instanceof Error && depth < 8; depth++) {
@@ -56,7 +58,12 @@ export async function postRemoteExchange(request: UserCredentialsRequest, exchan
     const proofSignal = remaining === undefined ? undefined : AbortSignal.timeout(remaining);
     let idpJwt: string;
     try { idpJwt = await fetchIdpJwt(idpUrl, sessionToken, proofSignal); }
-    catch (e) { if (proofSignal?.aborted) throw signInUnavailable(); throw e; }
+    catch (e) {
+      if (proofSignal?.aborted) throw signInUnavailable();
+      // The sign-in service gave no response (a refused or reset connection, or its own timeout).
+      if (e instanceof IdpUnreachableError) throw unanswered(e, idpUrl);
+      throw e;
+    }
     const exchangeRemaining = deadline === undefined ? 15_000 : deadline - Date.now();
     if (exchangeRemaining <= 0) throw outOfTime();
     const signal = AbortSignal.timeout(Math.min(15_000, exchangeRemaining));
@@ -72,10 +79,11 @@ export async function postRemoteExchange(request: UserCredentialsRequest, exchan
       });
     } catch (e) {
       if (deadline === undefined || !signal.aborted) {
-        throw credentialFailure(
+        // The fetch rejected, so the exchange host gave no response at all.
+        throw unanswered(credentialFailure(
           "unavailable",
           `the exchange for space "${space}" did not answer at ${exchangeUrl} (${e instanceof Error ? e.message : String(e)}) - check the network, or re-register with \`cotal meshes add ${space} --from <url>\` if the mesh moved`,
-        );
+        ), exchangeUrl);
       }
       res = undefined;
     }
