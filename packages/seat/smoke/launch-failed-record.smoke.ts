@@ -9,6 +9,11 @@
  * A real record, whenever it lands, takes precedence over the marker, and clearing a marker is
  * reported as clearing a stale marker, never as a seat's processes proved gone.
  *
+ * LF13-LF15: a drain that selected a stale marker clears only the marker. When a real record with a
+ * live process lands after the selection and before the cleanup, the drain signals nothing, leaves
+ * the record and the process for normal classification, and never reaps a process from that branch.
+ * A cleared marker says no custody record was observed, never that none was ever written.
+ *
  * Runs against a fake `systemctl` first on PATH, which answers from a state file and records every
  * call, so no unit is started or stopped. Every reap runs in a child process in a process group of its
  * own, so a signal to pid 0 could reach nothing but that child.
@@ -17,11 +22,22 @@ import { spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { drainSeats, loadSeat, reapSeat, recordPath, seatId, seatScopeName, type SeatRecord } from "../src/index.js";
+import { drainSeats, loadSeat, processStartToken, reapSeat, recordPath, seatId, seatScopeName, type SeatRecord } from "../src/index.js";
 import * as launcher from "../src/launcher.js";
 
 if (process.platform !== "linux") {
   console.log(`SEAT LAUNCH FAILED RECORD COMPLETE on ${process.platform}: custody transport unsupported (no skip-as-pass)`);
+  process.exit(0);
+}
+
+// The child mode: one drain, its inventory printed as JSON.
+if (process.argv[2] === "drain-child") {
+  const [root] = process.argv.slice(3);
+  try {
+    console.log(JSON.stringify({ ok: true, entries: await drainSeats(root!, { drain: true, graceMs: 300 }) }));
+  } catch (e) {
+    console.log(JSON.stringify({ ok: false, message: (e as Error).message }));
+  }
   process.exit(0);
 }
 
@@ -63,6 +79,8 @@ const u = st[args[args.length - 1]];
 if (args.includes("stop")) { if (u) u.loaded = false; fs.writeFileSync(${JSON.stringify(state)}, JSON.stringify(st)); process.exit(0); }
 if (args.includes("show")) {
   const loaded = u && u.loaded;
+  // An interleaving: after this read is answered, a file lands (a custodian publishing its record).
+  if (u && u.writeAfterShow) { const w = u.writeAfterShow; delete u.writeAfterShow; fs.writeFileSync(${JSON.stringify(state)}, JSON.stringify(st)); process.on("exit", () => fs.writeFileSync(w.path, w.content, { mode: 0o600 })); }
   if (args.includes("--value")) { process.stdout.write(loaded ? "loaded\\n" : "not-found\\n"); process.exit(0); }
   process.stdout.write(loaded ? "LoadState=loaded\\nInvocationID=" + u.invocation + "\\n" : "LoadState=not-found\\nInvocationID=\\n");
   process.exit(0);
@@ -219,6 +237,39 @@ try {
     setState({ [seatScopeName(id)]: { loaded: true, invocation: OURS } });
     const listed = (await drainSeats(root)).find((e) => e.id === id);
     check("LF12 an inventory lists a marker alone, with its scope still loaded, as refused and names the scope", listed?.state === "refused" && listed.detail.includes(seatScopeName(id)), listed);
+  }
+  {
+    // The interleaving: the drain reads the marker's scope (gone), and the fake's answer to that read
+    // lands a real record naming a live process of this suite's own, before the cleanup acts.
+    const id = seatId();
+    writeMarker(id, OURS);
+    const live = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { detached: true, stdio: "ignore" });
+    const start = await (async () => { for (let i = 0; i < 100; i++) { const t = processStartToken(live.pid!); if (t) return t; await new Promise((r) => setTimeout(r, 20)); } return undefined; })();
+    const real = JSON.stringify({ version: 1, id, name: "late", socket: join(root, id, "s"), token: "fake-late-token",
+      custodianPid: live.pid, childPid: live.pid, custodianStart: start, childStart: start, bootId: boot,
+      space: "space-under-test", managerInstanceId: "manager-under-test", scope: seatScopeName(id) });
+    setState({ [seatScopeName(id)]: { loaded: false, writeAfterShow: { path: recordPath(root, id), content: real } } });
+    resetCalls();
+    const child = spawn(process.execPath, [...process.execArgv, import.meta.filename, "drain-child", root], { detached: true, stdio: ["ignore", "pipe", "ignore"], env: process.env });
+    let out = "";
+    child.stdout.on("data", (d) => { out += d.toString(); });
+    await new Promise<void>((resolve) => child.once("exit", () => resolve()));
+    const drained = (() => { try { return JSON.parse(out.trim().split("\n").at(-1) ?? "") as { ok: boolean; entries?: { id: string; state: string; detail: string }[] }; } catch { return { ok: false }; } })();
+    const entry = drained.entries?.find((e) => e.id === id);
+    const alive = start !== undefined && processStartToken(live.pid!) === start;
+    check("LF13 a real record with a live process landing after a drain selected a stale marker: the drain signals nothing, the process still runs, the record stays and no stop is issued",
+      alive && existsSync(recordPath(root, id)) && readFileSync(recordPath(root, id), "utf8") === real && stops().length === 0, { alive, record: existsSync(recordPath(root, id)), stops: stops() });
+    check("LF14 that drain reports neither the seat drained nor the marker cleared: the arriving record is left for the next pass's normal classification",
+      drained.ok === true && entry !== undefined && entry.state !== "drained" && entry.state !== "marker-cleared", { drained, entry });
+    try { process.kill(live.pid!, "SIGKILL"); } catch { /* gone */ }
+  }
+  {
+    const id = seatId();
+    writeMarker(id, OURS);
+    setState({ [seatScopeName(id)]: { loaded: false } });
+    const r = await reapInChild(root, id);
+    check("LF15 a cleared marker says it was removed and that no custody record was observed, never that none was ever written",
+      r.ok && /no custody record was observed/.test(r.evidence?.detail ?? "") && !/ever written/.test(r.evidence?.detail ?? ""), r);
   }
 } finally {
   rmSync(work, { recursive: true, force: true });

@@ -87,6 +87,32 @@ if (process.platform === "linux") {
       }
     }
   }
+  // A stale failed-launch marker with no custody record. `systemctl` is a fake first on PATH that
+  // reports the marker's scope not loaded, so no unit is read or touched.
+  check("a drain that clears a stale failed-launch marker reports it in its own state and detail, not as a seat drained", () => {
+    const store = join(root, "marker-store");
+    const id = "ab".repeat(16);
+    mkdirSync(join(store, id), { recursive: true, mode: 0o700 });
+    writeFileSync(join(store, id, "failed-launch.json"), JSON.stringify({ v: 1, id, scope: `cotal-seat-${id}.scope`, at: new Date(0).toISOString() }), { mode: 0o600 });
+    const fake = join(root, "fake-bin");
+    mkdirSync(fake, { recursive: true });
+    writeFileSync(join(fake, "systemctl"), "#!/bin/sh\ncase \"$*\" in *--value*) echo not-found ;; *) printf 'LoadState=not-found\\nInvocationID=\\n' ;; esac\n");
+    chmodSync(join(fake, "systemctl"), 0o755);
+    const result = spawnSync(process.execPath, [bin, "manager", "seats", "--drain", "--yes", "--json"], {
+      cwd: root, encoding: "utf8", timeout: 30_000,
+      env: { ...hostEnv, PATH: `${fake}:${process.env.PATH ?? ""}`, HOME: home, USERPROFILE: home, COTAL_HOME: join(home, "state"), XDG_CONFIG_HOME: join(home, "config"),
+        COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_TELEMETRY: "off", COTAL_NO_PROMPT: "1", COTAL_SEAT_ROOT: store, NO_COLOR: "1", COLUMNS: "240" },
+    });
+    console.log(JSON.stringify({ store, status: result.status, stdout: result.stdout, stderr: result.stderr }));
+    assert.equal(result.status, 0);
+    const envelope = JSON.parse(result.stdout);
+    const entry = envelope.result.entries.find((e: { id: string }) => e.id === id);
+    assert.equal(entry?.state, "marker-cleared");
+    assert.match(entry?.detail ?? "", /failed-launch marker was removed/);
+    assert.match(entry?.detail ?? "", /no custody record was observed/);
+    assert.equal(JSON.stringify(envelope).includes("seat-record-drained"), false);
+    assert.equal(existsSync(join(store, id, "failed-launch.json")), false);
+  });
   check("legacy seats spelling has the same refusal", () => {
     const result = run(file, ["seats", "--json"]);
     const envelope = JSON.parse(result.stdout);
