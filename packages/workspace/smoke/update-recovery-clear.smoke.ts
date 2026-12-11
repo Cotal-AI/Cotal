@@ -10,7 +10,7 @@ import { createSuite } from "@cotal-ai/smoke-kit";
 
 const home = mkdtempSync(join(tmpdir(), "recovery-clear-"));
 process.env.COTAL_HOME = home;
-const { clearOwnUpdateRecovery, dropInitialActivation, markInitialActivation, readUpdateRecovery, takeInitialActivation, writeUpdateRecovery } = await import("../src/updates.js");
+const { clearOwnUpdateRecovery, dropInitialActivation, markInitialActivation, ownsUpdateRecovery, readUpdateRecovery, takeInitialActivation, writeUpdateRecovery } = await import("../src/updates.js");
 const { check, finish } = createSuite();
 
 const owner = { pid: process.pid, start: "start-1", nonce: "nonce-1" };
@@ -74,6 +74,14 @@ try {
   let refused = false;
   try { readUpdateRecovery(); } catch { refused = true; }
   check("a malformed marker makes the record unreadable, never ordinary", refused);
+  // Ownership is the held closure's, not only the last write's: a record under another owner nonce is never this
+  // transaction's, even when this process wrote it last, and a caller holding no closure owns nothing.
+  writeUpdateRecovery(base);
+  check("the record this process last wrote under its own closure nonce is owned", ownsUpdateRecovery("nonce-1"));
+  writeUpdateRecovery({ ...base, owner: { pid: 4242, start: "other-start", nonce: "other-nonce" } });
+  check("a record under another owner nonce is not owned, even when this process wrote it last", !ownsUpdateRecovery("nonce-1"));
+  writeUpdateRecovery(base);
+  check("a caller holding no closure owns no record", !ownsUpdateRecovery(undefined));
   writeUpdateRecovery(base);
   clearOwnUpdateRecovery(readUpdateRecovery()!);
 } finally {
