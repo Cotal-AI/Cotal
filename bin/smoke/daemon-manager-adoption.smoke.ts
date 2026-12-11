@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
 import { spaceSegment } from "@cotal-ai/workspace";
-import { attachHostedManagerUnit, observationFields, observeAdoptedManager, LOCAL_ONLY_SENTENCE, type ProbeReply } from "../daemon/manager-adoption.js";
+import { attachHostedManagerUnit, observationFields, observeAdoptedManager, withoutObservation, LOCAL_ONLY_SENTENCE, type ProbeReply } from "../daemon/manager-adoption.js";
 import { retainedContinuity, retainedObservations, type RetainedCut, type RetainedExpectation, type RetainedObservation } from "../daemon/update-retained.js";
 import { waitForInstalledDaemonGeneration } from "../daemon/update-generation.js";
 import { writeManagerCleanup } from "../daemon/manager-cleanup.js";
@@ -189,6 +189,21 @@ try {
     const { l } = await attach(u, async () => ({ ok: true, data: {} }));
     u.native = "changed";
     assert.equal((await observationFields(l!.child, { ok: true, data: {} })).localProof, false, "a failed native check is not carried forward as proven");
+  });
+  // A recorded observation belongs to one Manager process. A new process, of any kind, starts without one.
+  await group("observation fields: a replacement does not inherit the old unit's record", async () => {
+    const u = unit(); writeUnit(u);
+    const { l } = await attach(u, async () => ({ ok: true, data: {} }));
+    const view = withoutObservation(l!.view);
+    for (const key of INTERNAL_MANAGER_FIELDS) assert.equal(key in view, false, `${key} is cleared for the next process`);
+    assert.equal(view.instanceId, INSTANCE, "the rest of the view is kept");
+  });
+  await group("observation fields: an exited unit keeps no record", async () => {
+    const u = unit(); writeUnit(u);
+    const { l } = await attach(u, async () => ({ ok: true, data: {} }));
+    u.alive = false;
+    await new Promise(resolve => setTimeout(resolve, 600));
+    for (const key of INTERNAL_MANAGER_FIELDS) assert.equal(key in l!.view, false, `${key} is cleared when the unit exits`);
   });
   await group("observation fields: a plain child records nothing", async () => {
     assert.deepEqual(await observationFields({ pid: 5 }, { ok: true, data: {} }), {}, "only an adopted unit has a birth and a local proof");

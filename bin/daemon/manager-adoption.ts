@@ -83,6 +83,11 @@ async function provenLocally(unit: ManagerUnit): Promise<boolean> {
   catch { return false; }
 }
 
+/** A view with no recorded observation: what holds when its Manager process changes. Not defined yet. */
+export function withoutObservation(view: HostedManager): HostedManager {
+  return view;
+}
+
 /** What one status observation of a hosted Manager records for the update's retain-hosted wait: the unit's
  *  birth, a local proof taken for this observation, and the probe's class. A plain child records nothing. */
 export async function observationFields(child: unknown, reply: ProbeReply): Promise<Pick<HostedManager, "unitBirth" | "localProof" | "probeClass">> {
