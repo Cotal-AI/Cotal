@@ -11,9 +11,9 @@ export function launchModes(connector: Connector, flags: string[] | undefined, t
 }
 
 /** Check a spawn in this terminal before anything is provisioned: the connector's own launch check,
- *  then the model catalog for a variant or modes. The catalog is read from the harness, so the harness
- *  runs only for a choice the connector takes. A managed handoff's manager checked the catalog before
- *  handing the launch off, so `managerChecked` skips that read. */
+ *  then the model catalog for a model, variant or modes. The catalog is read from the harness, so the
+ *  harness runs only for a choice the connector takes. A managed handoff's manager checked the catalog
+ *  before handing the launch off, so `managerChecked` skips that read. */
 export async function checkLaunch(connector: Connector, launch: LaunchOpts, managerChecked: boolean, target: { space: string; path: string }): Promise<void> {
   try {
     if (connector.supportsLaunchValidation) connector.buildLaunch({ ...launch, validateOnly: true });

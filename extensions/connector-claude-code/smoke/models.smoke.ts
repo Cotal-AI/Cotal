@@ -89,6 +89,18 @@ console.log("claude connector: the model catalog asks claude, never hangs, and f
     aliases,
   );
   check(
+    "an alias lists the model it resolves to among its aliases, and a pinned model lists none",
+    aliases.every((m) => JSON.stringify(m.aliases) === JSON.stringify([rows.get(m.id)?.resolvedModel])) && pinned.every((m) => m.aliases === undefined),
+    catalog.models.map((m) => [m.id, m.aliases]),
+  );
+  const modelRefusal = (model: string) => catalogChoiceRefusal(claudeConnector, { model }, async () => catalog);
+  const [byAlias, byResolved, unlisted] = await Promise.all([modelRefusal("opus"), modelRefusal("claude-opus-5-5"), modelRefusal("gpt sol 6.1")]);
+  check(
+    "a claude.ai subscription login's catalog is complete: core launches an alias and the model it resolves to, and refuses a model claude does not list",
+    catalog.incomplete === undefined && byAlias === undefined && byResolved === undefined && unlisted?.includes(`claude's catalog does not list model "gpt sol 6.1"`) === true,
+    { incomplete: catalog.incomplete, byAlias, byResolved, unlisted },
+  );
+  check(
     "each model offers claude's effort levels for it as variants, in claude's order",
     catalog.models.length > 0 && catalog.models.every((m) => JSON.stringify(m.variants?.map((v) => v.name)) === JSON.stringify(rows.get(m.id)?.supportedEffortLevels)),
     catalog.models,
@@ -184,6 +196,13 @@ console.log("claude connector: the model catalog asks claude, never hangs, and f
     catalog.unavailable === undefined && JSON.stringify(catalog.models.map((m) => m.id)) === JSON.stringify(["opus", "fable", "sonnet", "haiku"]),
     catalog,
   );
+  const unlisted = await catalogChoiceRefusal(claudeConnector, { model: "gateway-model" }, async () => catalog);
+  const unlistedVariant = await catalogChoiceRefusal(claudeConnector, { model: "gateway-model", variant: "high" }, async () => catalog);
+  check(
+    "an API key login's catalog is incomplete, so core leaves a model it does not list to claude, and still refuses a variant on it",
+    typeof catalog.incomplete === "string" && unlisted === undefined && unlistedVariant?.includes(`does not list model "gateway-model", so its variant cannot be checked`) === true,
+    { incomplete: catalog.incomplete, unlisted, unlistedVariant },
+  );
   // This login's display names carry no version, so the resolved model is what tells them apart.
   check(
     "an alias whose display name has no version still names the model it resolves to",
@@ -196,7 +215,8 @@ console.log("claude connector: the model catalog asks claude, never hangs, and f
   // claude 2.1.331 lists Fable this way for a gateway-token login: the 1M-context id with a bare display name.
   const fable = { value: "claude-fable-5-2[1m]", resolvedModel: "claude-fable-5-2", displayName: "Fable", supportedEffortLevels: ["low", "medium", "high", "xhigh", "max"] };
   const catalog = await ask(standIn("extended-id", withModels([fable])).bin);
-  check("a model id that extends the resolved model is named with that id, not the shorter one", catalog.models[0]?.name === "Fable (claude-fable-5-2[1m])", catalog);
+  check("a model id that extends the resolved model is named with that id, not the shorter one, and lists no alias",
+    catalog.models[0]?.name === "Fable (claude-fable-5-2[1m])" && catalog.models[0]?.aliases === undefined, catalog);
 }
 
 {

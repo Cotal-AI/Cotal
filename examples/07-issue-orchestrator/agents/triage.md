@@ -3,7 +3,7 @@ name: triage
 description: Selects which open GitHub issues the orchestrator works on next.
 tags: [issues, triage]
 agent: claude
-model: claude-sonnet-4-5
+model: sonnet
 capabilities: [run]
 subscribe: []
 allowSubscribe: []

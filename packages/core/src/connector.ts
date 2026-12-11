@@ -311,6 +311,9 @@ export type LaunchModes = Record<string, boolean | string>;
  *  a manager refuses either when this row does not list it. */
 export interface ModelInfo {
   id: string;
+  /** Other values the harness takes as {@link LaunchOpts.model} for this row, such as the full id an
+   *  alias row resolves to today. A launch that names one is checked against this row. */
+  aliases?: string[];
   name?: string;
   provider?: string;
   description?: string;
@@ -331,6 +334,10 @@ export interface ModelCatalog {
   /** Set by a connector whose install exposes no catalog it can list, saying why and what to pass
    *  instead. The manager reports that connector `supported: false` rather than as a failed read. */
   unavailable?: string;
+  /** Set by a connector whose harness also runs models this list does not show, such as any model a
+   *  custom endpoint serves, saying why. A launch that names only a model the list does not show is
+   *  then left to the harness. */
+  incomplete?: string;
 }
 
 export interface ModelCatalogOpts {
@@ -520,8 +527,9 @@ export interface Connector extends Extension {
   launchUnavailable?(opts?: Pick<LaunchOpts, "cwd" | "resume">): string | undefined;
   buildLaunch(opts: LaunchOpts): LaunchSpec;
   /** Optional model catalog hook. The manager calls this for selector UIs and keeps the last answer.
-   *  A launch may still name a model the catalog does not list, but a variant or modes it names are
-   *  checked against the kept catalog, and one its model's row does not list is refused. */
+   *  A launch's model, variant and modes are checked against the kept catalog, and one it does not
+   *  list is refused. Without this hook, or with a catalog that reports none, is incomplete or cannot
+   *  be read, a model named alone is left to the harness, and a variant or modes need a row. */
   listModels?(opts?: ModelCatalogOpts): ModelCatalog | Promise<ModelCatalog>;
   /** The harness commands and skills its seats run. Absent: they run none, and the manager answers
    *  `supported: false` before launch. */

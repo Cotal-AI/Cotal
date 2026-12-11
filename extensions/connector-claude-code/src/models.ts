@@ -92,13 +92,15 @@ async function fastOffReason(ask: AskClaude, model: string, answeredAt: number):
 }
 
 /** An alias such as `opus` follows each new release, and some logins name it only "Opus", so its name
- *  also carries the model it resolves to today. A value that extends that model, such as
- *  `claude-fable-5-2[1m]`, is the more specific of the two and is carried instead. A model's variants
- *  are the effort levels claude lists for it that `--effort` takes, and none when claude marks it
+ *  also carries the model it resolves to today, and so do its aliases, since claude takes that id as
+ *  `--model` too. A value that extends that model, such as `claude-fable-5-2[1m]`, is the more
+ *  specific of the two and is carried instead, with no alias. A model's variants are the effort
+ *  levels claude lists for it that `--effort` takes, and none when claude marks it
  *  `supportsEffort: false`. */
 function modelInfo(row: ModelRow, applied: Applied, fastOff: string | undefined): ModelInfo {
   const { value, resolvedModel, description } = row;
-  const resolves = resolvedModel && resolvedModel !== value ? ` (${value.startsWith(resolvedModel) ? value : resolvedModel})` : "";
+  const alias = resolvedModel && resolvedModel !== value && !value.startsWith(resolvedModel) ? resolvedModel : undefined;
+  const resolves = resolvedModel && resolvedModel !== value ? ` (${alias ?? value})` : "";
   const levels = (row.supportsEffort === false ? [] : (row.supportedEffortLevels ?? [])).filter((level) => CLAUDE_EFFORT_LEVELS.includes(level));
   const modes: ModeInfo[] = [
     ...(row.supportsFastMode ? [{ id: "fast", label: "Fast", kind: "toggle" as const, default: false, ...(fastOff ? { unavailable: fastOff } : {}) }] : []),
@@ -106,6 +108,7 @@ function modelInfo(row: ModelRow, applied: Applied, fastOff: string | undefined)
   ];
   return {
     id: value,
+    ...(alias ? { aliases: [alias] } : {}),
     name: row.displayName + resolves,
     ...(description ? { description } : {}),
     ...(levels.length ? { variants: levels.map((name) => ({ name })) } : {}),
@@ -114,8 +117,17 @@ function modelInfo(row: ModelRow, applied: Applied, fastOff: string | undefined)
   };
 }
 
+type Account = { tokenSource?: unknown; apiKeySource?: unknown; subscriptionType?: unknown; apiProvider?: unknown };
+
+/** Only a claude.ai subscription login runs just the models claude lists. An API key, a token from the
+ *  environment or another provider reaches whatever its endpoint serves, so that catalog is incomplete
+ *  and a launch may name a model it does not show. */
+function subscriptionLogin(account: Account | undefined): boolean {
+  return typeof account?.subscriptionType === "string" && account.apiProvider === "firstParty" && account.apiKeySource === undefined;
+}
+
 async function readModels(ask: AskClaude): Promise<ModelCatalog> {
-  const { account, models: rows } = await ask({ subtype: "initialize" }) as { account?: { tokenSource?: unknown; apiKeySource?: unknown }; models?: unknown };
+  const { account, models: rows } = await ask({ subtype: "initialize" }) as { account?: Account; models?: unknown };
   const answeredAt = Date.now();
   // Logged out, claude still answers, with its built-in aliases, and no seat of this install can run one.
   if (account?.tokenSource === "none" && !account.apiKeySource) throw new Error("claude is not logged in; run claude to log in");
@@ -132,7 +144,11 @@ async function readModels(ask: AskClaude): Promise<ModelCatalog> {
   const models = listed.map((row, i) => modelInfo(row, applied[i]!, fastOff));
   const defaultAt = applied.findIndex((a) => a.model === launchDefault);
   if (defaultAt >= 0) models[defaultAt] = { ...models[defaultAt]!, isDefault: true };
-  return { source: "claude stream-json initialize and get_settings", models };
+  return {
+    source: "claude stream-json initialize and get_settings",
+    models,
+    ...(subscriptionLogin(account) ? {} : { incomplete: "claude is not signed in with a claude.ai subscription, so its endpoint can serve models this list does not show" }),
+  };
 }
 
 /** A failed read, a logged-out claude and a malformed list throw, so the manager reports a failed

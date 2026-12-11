@@ -3,7 +3,7 @@ name: merger
 description: Merges one approved PR at the exact sha both reviewers approved, or refuses.
 tags: [issues, merge]
 agent: claude
-model: claude-sonnet-4-5
+model: sonnet
 capabilities: [run]
 subscribe: [issues.lanes]
 allowSubscribe: [issues.lanes]

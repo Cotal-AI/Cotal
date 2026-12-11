@@ -42,7 +42,7 @@ process.env.XDG_CONFIG_HOME = join(root, "xdg");
 writeFileSync(join(root, ".cotal", "agents", "worker.md"), "---\nname: worker\nrole: worker\n---\nYou work.\n");
 
 const deep = {
-  id: "deep", isDefault: true, variants: [{ name: "low" }, { name: "high" }], defaultVariant: "low",
+  id: "deep", aliases: ["deep-1-0"], isDefault: true, variants: [{ name: "low" }, { name: "high" }], defaultVariant: "low",
   modes: [
     { id: "fast", label: "Fast", kind: "toggle" as const, default: false },
     { id: "agent", label: "Agent", kind: "choice" as const, options: [{ id: "build", label: "Build" }, { id: "plan", label: "Plan" }], default: "build" },
@@ -65,6 +65,7 @@ fixture("cat", () => ({ models: [deep, { id: "plain" }] }));
 fixture("cat-nomodes", () => ({ models: [deep] }), { supportsModes: undefined });
 fixture("cat-nodefault", () => ({ models: [{ ...deep, isDefault: undefined }] }));
 fixture("cat-unavailable", () => ({ models: [], unavailable: "not logged in" }));
+fixture("cat-incomplete", () => ({ models: [deep], incomplete: "its endpoint serves more models" }));
 fixture("cat-malformed", () => ({ models: [{ id: "deep", variants: [{ name: "low" }], defaultVariant: "max" }] }));
 fixture("cat-noreason", () => ({ models: [{ id: "deep", modes: [{ id: "fast", label: "Fast", kind: "toggle", default: false, unavailable: "" }] }] }));
 fixture("cat-blankreason", () => ({ models: [{ id: "deep", modes: [{ id: "fast", label: "Fast", kind: "toggle", default: false, unavailable: "  " }] }] }));
@@ -129,6 +130,15 @@ check("a model the catalog does not list is refused with no variant or modes cho
   refused(ghostAlone, /cat's catalog does not list model "ghost"; `cotal models -H cat` lists the models \(model\)/), ghostAlone);
 const plainAlone = await spawn("cat", { model: "plain" });
 check("a model the catalog lists launches with no variant or modes chosen", plainAlone.ok && launched[0]?.model === "plain", plainAlone);
+const openAlone = await spawn("cat-incomplete", { model: "ghost" });
+const openVariant = await spawn("cat-incomplete", { model: "ghost", variant: "high" });
+check("an incomplete catalog leaves a model it does not list to the harness, and still refuses a variant on it",
+  openAlone.ok && refused(openVariant, /does not list model "ghost", so its variant cannot be checked/), { openAlone, openVariant });
+const byAlias = await spawn("cat", { model: "deep-1-0", variant: "high" });
+const aliasLaunched = launched[0]?.model;
+const aliasVariant = await spawn("cat", { model: "deep-1-0", variant: "turbo" });
+check("a model a row lists as an alias launches as named, and its variant is checked against that row",
+  byAlias.ok && aliasLaunched === "deep-1-0" && refused(aliasVariant, /cat lists variants "low", "high" for model "deep", not "turbo" \(variant\)/), { byAlias, aliasLaunched, aliasVariant });
 const plain = await spawn("cat", { model: "plain", variant: "high" });
 check("a variant on a model that lists none is refused", refused(plain, /cat lists no variants for model "plain", not "high" \(variant\)/), plain);
 const noDefault = await spawn("cat-nodefault", { variant: "high" });

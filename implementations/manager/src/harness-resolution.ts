@@ -206,8 +206,9 @@ export class HarnessResolution {
     return read;
   }
 
-  /** The refusal for a variant or modes the connector's catalog does not list for the launched model.
-   *  It reads the kept catalog, and the harness only when none is kept for these files and names. */
+  /** The refusal for a model the connector's catalog does not list, or a variant or modes it does not
+   *  list for the launched model. It reads the kept catalog, and the harness only when none is kept
+   *  for these files and names. */
   catalogRefusal(connector: ExecutionConnector, binaries: Readonly<Record<string, string>> | undefined, envAllow: readonly string[] | undefined, choice: LaunchChoice): Promise<string | undefined> {
     return catalogChoiceRefusal(connector, choice, () => {
       const kept = this.catalogs.get(connector.name);
