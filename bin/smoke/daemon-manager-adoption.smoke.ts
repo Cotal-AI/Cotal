@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
 import { spaceSegment } from "@cotal-ai/workspace";
-import { attachHostedManagerUnit, observeAdoptedManager, LOCAL_ONLY_SENTENCE, type ProbeReply } from "../daemon/manager-adoption.js";
+import { attachHostedManagerUnit, observationFields, observeAdoptedManager, LOCAL_ONLY_SENTENCE, type ProbeReply } from "../daemon/manager-adoption.js";
 import { retainedContinuity, retainedObservations, type RetainedCut, type RetainedExpectation, type RetainedObservation } from "../daemon/update-retained.js";
 import { waitForInstalledDaemonGeneration } from "../daemon/update-generation.js";
 import { writeManagerCleanup } from "../daemon/manager-cleanup.js";
@@ -170,6 +170,28 @@ try {
     await observeAdoptedManager(l!, INSTANCE, async () => ({ ok: false, class: "unavailable", error: "no response" }), () => false, () => join(spaceDir, "r.json"), () => {});
     assert.equal(l!.view.localProof, false, "the failed native check is recorded as no local proof");
     assert.notEqual(l!.view.reason, LOCAL_ONLY_SENTENCE(INSTANCE), "without local proof the Manager is not reported as running locally");
+  });
+  // The service's regular status refresh records through the same function as the adoption: an answer is
+  // "answering", a failure its own class, and the local proof is taken fresh, never carried forward.
+  await group("observation fields: a later answer records answering", async () => {
+    const u = unit(); writeUnit(u);
+    const { l } = await attach(u, async () => ({ ok: false, class: "unavailable", error: "no response" }));
+    const fields = await observationFields(l!.child, { ok: true, data: {} });
+    assert.deepEqual(fields, { unitBirth: "birth-1", localProof: true, probeClass: "answering" });
+  });
+  await group("observation fields: a later failure records its own class", async () => {
+    const u = unit(); writeUnit(u);
+    const { l } = await attach(u, async () => ({ ok: true, data: {} }));
+    assert.equal((await observationFields(l!.child, { ok: false, class: "denied", error: "denied" })).probeClass, "denied");
+  });
+  await group("observation fields: the local proof is fresh for each observation", async () => {
+    const u = unit(); writeUnit(u);
+    const { l } = await attach(u, async () => ({ ok: true, data: {} }));
+    u.native = "changed";
+    assert.equal((await observationFields(l!.child, { ok: true, data: {} })).localProof, false, "a failed native check is not carried forward as proven");
+  });
+  await group("observation fields: a plain child records nothing", async () => {
+    assert.deepEqual(await observationFields({ pid: 5 }, { ok: true, data: {} }), {}, "only an adopted unit has a birth and a local proof");
   });
   // The internal fields never reach a command's output: `daemon status --json` and the desktop status print
   // publicDaemonStatus, which keeps every other field as it is.
