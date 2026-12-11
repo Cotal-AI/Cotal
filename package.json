@@ -1143,6 +1143,7 @@
     "smoke:update-recovery-retirement": "tsx implementations/cli/smoke/update-recovery-retirement.smoke.ts",
     "smoke:update-seed-preflight": "tsx implementations/cli/smoke/update-seed-preflight.smoke.ts",
     "smoke:update-unstarted": "pnpm --filter cotal-ai... build && tsx implementations/cli/smoke/update-unstarted.smoke.ts",
+    "smoke:connector-cleanup-busy": "tsx implementations/cli/smoke/connector-cleanup-busy.smoke.ts",
     "smoke:update-current": "tsx packages/workspace/smoke/connector-retention.smoke.ts && tsx implementations/cli/smoke/connector-downgrade.smoke.ts && tsx implementations/cli/smoke/automatic-seed-selection.smoke.ts && tsx implementations/cli/smoke/automatic-seed-deferral.smoke.ts && tsx implementations/cli/smoke/update-current.smoke.ts && pnpm --filter cotal-ai build && pnpm smoke:update-offline && tsx bin/smoke/update-current-manager.smoke.ts && tsx bin/smoke/update-registry-arrival.smoke.mjs",
     "smoke:connector-copy": "tsx packages/workspace/smoke/connector-copy-rebase.smoke.ts && tsx packages/workspace/smoke/connector-write-refusal.smoke.ts && tsx packages/workspace/smoke/connector-copy-homes.smoke.ts && tsx packages/workspace/smoke/connector-copy-unidentified.smoke.ts && tsx packages/workspace/smoke/connector-retention-win32.smoke.ts && tsx bin/smoke/windows-retention-long-acl.smoke.ts && tsx bin/smoke/windows-retention-path-budget.smoke.ts",
     "smoke:update-offline": "tsx implementations/cli/smoke/update-offline-repair.smoke.ts && tsx implementations/cli/smoke/update-offline.smoke.ts",

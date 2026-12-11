@@ -136,12 +136,12 @@ function checkCensusDeadline(entry: string, sandbox: string, env: NodeJS.Process
     const now = performance.now.bind(performance);
     let samples = 0;
     Object.defineProperty(performance, 'now', { value: () => now() +
-      (new Error().stack.includes('connectorProcessHolds') && ++samples > 1 ? 101 : 0) });
+      (new Error().stack.includes('connectorProcessHolds') && ++samples > 1 ? 30_001 : 0) });
   `);
   const result = spawnSync(process.execPath, ["--import", preload, entry, "ext", "seed"], { cwd: sandbox, env, encoding: "utf8", timeout: 45_000 });
   assert.equal(result.status, 0, result.stderr);
   assert.ok(existsSync(old), "an incomplete census keeps the otherwise reclaimable set");
-  assert.match(result.stderr, /Connector set 0\.0\.10 kept .* the process check reached its time limit\. Run `(?:pnpm )?cotal ext seed` again/);
+  assert.match(result.stderr, /Connector set 0\.0\.10 kept .* the process check did not finish within 30 s \(\d+ processes\)\. Run `(?:pnpm )?cotal ext seed` again when the system is less busy\./);
 }
 
 async function checkInstalledSeedCollection(only?: "command" | "inventory"): Promise<void> {
@@ -277,9 +277,15 @@ async function checkInstalledSeedCollection(only?: "command" | "inventory"): Pro
     const hints = JSON.parse(result.stdout).result.hints as string[];
     assert.ok(hints.some(hint => hint.startsWith(`Connector set ${version} kept (`) && (typeof reason === "string" ? hint.includes(reason) : reason.test(hint))), hints.join("\n"));
   }
-  function reclaimedOrUnknown(path: string, result: ReturnType<typeof invoke>): void {
+  /** A kept set's reason, from the per-set lines `cotal ext seed` prints. */
+  function keptLine(output: string, version: string, reason: string | RegExp): void {
+    const line = output.split("\n").find(row => row.startsWith(`Connector set ${version} kept (`));
+    assert.ok(line && (typeof reason === "string" ? line.includes(reason) : reason.test(line)), output);
+  }
+  function reclaimedOrUnknown(path: string, seed: ReturnType<typeof invoke>): void {
+    assert.equal(seed.status, 0, seed.stderr);
     if (isolated) assert.equal(existsSync(path), false, `${basename(path)} must be reclaimed`);
-    else if (existsSync(path)) keptHint(result, basename(path), /local process liveness could not be verified|the process check reached its time limit|a Cotal process is running under another account/);
+    else if (existsSync(path)) keptLine(seed.stderr, basename(path), /local process liveness could not be verified|the process check did not finish within|a Cotal process is running under another account/);
   }
   const processes: ReturnType<typeof spawn>[] = [];
   async function hold(...argv: string[]) {
@@ -340,13 +346,14 @@ async function checkInstalledSeedCollection(only?: "command" | "inventory"): Pro
     const selectedRoot = JSON.parse(readFileSync(join(own, "selection.json"), "utf8")).root as string;
     assert.equal(dirname(selectedRoot), own, "the selected connector copy stays inside this installation's set");
     assert.equal(JSON.parse(readFileSync(join(selectedRoot, "seed/stamp.json"), "utf8")).generation, version);
-    const afterAutomatic = invoke(["status", "--json"]);
-    reclaimedOrUnknown(idleSet, afterAutomatic);
+    if (isolated) assert.equal(existsSync(idleSet), false, "the automatic seed reclaims an idle set on a quiet machine");
     assert.ok([fdSet, cwdSet].every(existsSync), "automatic seed keeps the marked sets open in a process or in use as its working directory");
-    for (const version of ["0.0.6", "0.0.7"]) keptHint(afterAutomatic, version, "a running process could still use this set");
+    const afterAutomatic = invoke(["ext", "seed"]);
+    reclaimedOrUnknown(idleSet, afterAutomatic);
+    for (const version of ["0.0.6", "0.0.7"]) keptLine(afterAutomatic.stderr, version, "a running process could still use this set");
     if (mapHolder) {
       assert.ok(existsSync(mapSet), "automatic seed keeps the set with a mapped file");
-      keptHint(afterAutomatic, "0.0.9", "a running process could still use this set");
+      keptLine(afterAutomatic.stderr, "0.0.9", "a running process could still use this set");
       await stop(mapHolder, "SIGKILL");
       passed++;
     }
@@ -363,24 +370,23 @@ async function checkInstalledSeedCollection(only?: "command" | "inventory"): Pro
       assert.match(seed.stderr, /Connector set 0\.0\.8 kept .* local process liveness could not be verified/);
       const status = invoke(["status", "--json"]);
       assert.equal(status.status, 0, status.stderr);
-      assert.match(JSON.parse(status.stdout).result.hints.join("\n"), /Connector set 0\.0\.8 kept .* local process liveness could not be verified/);
+      const hints = (JSON.parse(status.stdout).result.hints as string[]).join("\n");
+      assert.match(hints, /^\d+ older connector sets use (?:at least )?\d+\.\d (?:MiB|GiB) on disk\. Run `(?:pnpm )?cotal ext seed` to remove the ones nothing uses\.$/m);
+      assert.doesNotMatch(hints, /Connector set 0\.0\.8 kept/, "status reports this installation's sets in one line");
       passed++;
     });
     const seed = invoke(["ext", "seed"]);
     assert.equal(seed.status, 0, seed.stderr);
     assert.ok([heldSet, liveLegacy, unreadableSet, own, separate].every(existsSync), "live, unreadable, current and foreign sets stay");
     assert.match(seed.stderr, /Connector set 0\.0\.4 kept \((?:1\.\d MiB on disk|size unavailable)\): it belongs to a separate installation/);
-    const status = invoke(["status", "--json"]);
-    for (const set of [fdSet, cwdSet, mapSet, unknownSet]) reclaimedOrUnknown(set, status);
-    assert.equal(status.status, 0, status.stderr);
-    const result = JSON.parse(status.stdout).result;
+    for (const set of [fdSet, cwdSet, mapSet, unknownSet]) reclaimedOrUnknown(set, seed);
     // A holder that can't be parsed counts as one whose exit can't be verified, so its set is kept for its holder.
-    assert.match(result.hints.join("\n"), /Connector set 0\.0\.3 kept \((?:1\.\d MiB on disk|size unavailable)\): (?:a seat holder is live or its exit cannot be verified|local process liveness could not be verified|the process check reached its time limit|a Cotal process is running under another account)/);
+    keptLine(seed.stderr, unreadable, /\((?:1\.\d MiB on disk|size unavailable)\): a seat holder is live or its exit cannot be verified\./);
     assert.equal(manager.exitCode, null, "collection must not stop the foreign process");
     await stop(legacy);
     const retry = invoke(["ext", "seed"]);
     assert.equal(retry.status, 0, retry.stderr);
-    reclaimedOrUnknown(liveLegacy, invoke(["status", "--json"]));
+    reclaimedOrUnknown(liveLegacy, retry);
     const payloads = join(separate, "cotal/extra");
     mkdirSync(payloads);
     for (let i = 0; i < 5001; i++) writeFileSync(join(payloads, String(i)), "");

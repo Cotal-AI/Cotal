@@ -18,7 +18,7 @@ const root = realpathSync(mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN)));
 const space = "spawn-during-update";
 const version = "0.1.0";
 const holdMs = 6_000;
-const holdStarted = join(root, "held");
+const holdStarted = (kind: string) => join(root, `held-${kind}`);
 const seatMarker = (name: string) => join(root, `launched-${name}`);
 process.env.HOME = root;
 process.env.COTAL_HOME = join(root, "home");
@@ -38,8 +38,14 @@ mkdirSync(extensionsDir(), { recursive: true, mode: 0o700 });
 saveExtensionsManifest({ extensions: [] });
 assert.match(retainConnectorConfig(), /\/installs\/.*\/sets\//);
 
-function holdUpdate() {
+/** Hold the installation lock for `holdMs`: as an update does, with its recovery record, or as the connector
+ *  cleanup after an update or `cotal ext seed` does, with the lock alone. */
+function holdUpdate(kind: "update" | "cleanup", seat: string) {
   const workspace = import.meta.resolve("@cotal-ai/workspace");
+  const record = kind === "update"
+    ? `writeUpdateRecovery({ previous: ${JSON.stringify(version)}, target: '0.1.1', installed: ${JSON.stringify(version)},
+        phase: 'replacing', reason: 'smoke update holder', owner: updateClosureOwner() });`
+    : "";
   return spawn(process.execPath, ["--input-type=module", "-e", `
     import assert from 'node:assert/strict';
     import { existsSync, writeFileSync } from 'node:fs';
@@ -47,12 +53,11 @@ function holdUpdate() {
     import { claimUpdateClosureAccess, clearUpdateRecovery, updateClosureOwner, writeUpdateRecovery } from ${JSON.stringify(workspace)};
     const release = claimUpdateClosureAccess();
     try {
-      writeUpdateRecovery({ previous: ${JSON.stringify(version)}, target: '0.1.1', installed: ${JSON.stringify(version)},
-        phase: 'replacing', reason: 'smoke update holder', owner: updateClosureOwner() });
-      writeFileSync(${JSON.stringify(holdStarted)}, 'held');
+      ${record}
+      writeFileSync(${JSON.stringify(holdStarted(kind))}, 'held');
       await delay(${holdMs});
-      assert.equal(existsSync(${JSON.stringify(seatMarker("probe"))}), false, 'the seat launched while the installation lock was held');
-    } finally { clearUpdateRecovery(); release(); }
+      assert.equal(existsSync(${JSON.stringify(seatMarker(seat))}), false, 'the seat launched while the installation lock was held');
+    } finally { ${kind === "update" ? "clearUpdateRecovery(); " : ""}release(); }
   `], { stdio: ["ignore", "ignore", "inherit"], timeout: 15_000, killSignal: "SIGKILL" });
 }
 
@@ -70,6 +75,7 @@ registry.register(connector);
 mkdirSync(join(root, ".cotal", "agents"), { recursive: true, mode: 0o700 });
 writeFileSync(join(root, ".cotal", "agents", "probe.md"), "---\nname: probe\nagent: update-smoke\n---\n");
 writeFileSync(join(root, ".cotal", "agents", "baseline.md"), "---\nname: baseline\nagent: update-smoke\n---\n");
+writeFileSync(join(root, ".cotal", "agents", "cleanup-probe.md"), "---\nname: cleanup-probe\nagent: update-smoke\n---\n");
 
 async function until(test: () => boolean, message: string): Promise<void> {
   const deadline = performance.now() + 5_000;
@@ -106,31 +112,40 @@ async function proveManagerResponds(): Promise<void> {
       await launch("baseline");
       await until(() => existsSync(seatMarker("baseline")), "the baseline seat did not launch");
     });
-    const updateGapMs = await measureTimerGap(() => proveDuringHold(nc, route, caller, () => launch("probe")));
+    const updateGapMs = await measureTimerGap(() => proveDuringHold(nc, route, caller, "update", "probe", launch));
     console.log(`spawn-during-update: Manager's 50 ms timer gap: ${noLockGapMs} ms without lock, ${updateGapMs} ms during ${holdMs} ms update hold`);
     assert.ok(updateGapMs < holdMs / 2, `Manager stopped serving for ${updateGapMs} ms during update`);
+    passed++;
+    const cleanupGapMs = await measureTimerGap(() => proveDuringHold(nc, route, caller, "cleanup", "cleanup-probe", launch));
+    console.log(`spawn-during-update: Manager's 50 ms timer gap: ${cleanupGapMs} ms during ${holdMs} ms connector cleanup hold`);
+    assert.ok(cleanupGapMs < holdMs / 2, `Manager stopped serving for ${cleanupGapMs} ms during connector cleanup`);
+    passed++;
   } finally { await nc.close(); }
 }
 
 async function proveDuringHold(
   nc: Awaited<ReturnType<typeof connect>>, route: { mode: "inst"; instanceId: string; epoch: number },
-  caller: { owner: string; actor: string; uid: string }, launch: () => Promise<void>,
+  caller: { owner: string; actor: string; uid: string }, kind: "update" | "cleanup", seat: string,
+  launch: (name: string) => Promise<void>,
 ): Promise<void> {
-  const holder = holdUpdate();
+  const holder = holdUpdate(kind, seat);
   const exited = once(holder, "exit");
+  // An update has a recovery record. The connector cleanup holds the lock without one, so the wait names the holder.
+  const notice = kind === "update" ? "waiting for a Cotal update to finish"
+    : `waiting for another cotal command (pid ${holder.pid}) to finish changing this installation`;
   const originalError = console.error;
   let waiting = false;
   console.error = (...args) => {
-    if (args[0] === "waiting for a Cotal update to finish") waiting = true;
+    if (args[0] === notice) waiting = true;
     originalError(...args);
   };
   try {
-    await until(() => existsSync(holdStarted), "the updater did not acquire the installation lock");
+    await until(() => existsSync(holdStarted(kind)), `the ${kind} holder did not acquire the installation lock`);
     const lock = inspectLock(lockPath);
     assert.ok(lock.state === "active" && lock.owner.pid === holder.pid);
-    assert.equal(readUpdateRecovery()?.phase, "replacing");
-    await Promise.all([launch(), (async () => {
-      await until(() => waiting, "the spawn did not reach the installation wait");
+    assert.equal(readUpdateRecovery()?.phase, kind === "update" ? "replacing" : undefined);
+    await Promise.all([launch(seat), (async () => {
+      await until(() => waiting, `the spawn did not print "${notice}"`);
       const start = performance.now();
       const reply = await epCall(nc, space, route, {
         endpoint: "manager", command: "ps", contract: MANAGER_CONTRACTS.ps, caller,
@@ -140,22 +155,23 @@ async function proveDuringHold(
       assert.ok(reply.reply.ok, JSON.stringify(reply.reply));
       const stillHeld = inspectLock(lockPath);
       assert.ok(stillHeld.state === "active" && stillHeld.owner.pid === holder.pid, "ps must answer before the updater releases the lock");
-      assert.equal(existsSync(seatMarker("probe")), false);
+      assert.equal(existsSync(seatMarker(seat)), false);
     })()]);
     assert.deepEqual(await exited, [0, null]);
-    await until(() => existsSync(seatMarker("probe")), "the probe seat did not launch after the update");
+    await until(() => existsSync(seatMarker(seat)), `the ${seat} seat did not launch after the ${kind} hold`);
   } finally {
     console.error = originalError;
     await killAndAwaitExit(holder);
   }
 }
 
+let passed = 0;
 try {
   await awaitBrokerReady(() => isReachable(servers), { servers, attempts: 100, delayMs: 50 });
   recordMesh({ space, server: servers, root, mode: "open", ts: new Date().toISOString() });
   await manager.start();
   await proveManagerResponds();
-  emitSentinel({ passed: 1, failed: 0 });
+  emitSentinel({ passed, failed: 0 });
 } finally {
   try { await manager.stop({ withAgents: true }); }
   finally { await releaseBroker(); }

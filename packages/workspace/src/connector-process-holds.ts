@@ -3,9 +3,7 @@ import { dirname, isAbsolute, join, sep } from "node:path";
 import { globalConfigDir } from "@cotal-ai/core";
 
 const unreadable = "local process liveness could not be verified";
-const timedOut = "the process check reached its time limit";
 const running = "a running process could still use this set";
-const scanTimeMs = 100;
 const controlVerb = /^(?:supervise|__daemon-manager|__service-manager|__machine-manager|daemon|__service-web|web)$/;
 const disappeared = (error: unknown) => ["ENOENT", "ESRCH"].includes((error as NodeJS.ErrnoException).code ?? "");
 const executionParent = (entry: string) => dirname(dirname(dirname(dirname(entry))));
@@ -39,8 +37,11 @@ function rememberProcessFiles(proc: string, remember: (path: string) => void, ch
   }
 }
 
-/** Process-table proof for old sets with no durable reservation, plus direct references to any set. */
-export function connectorProcessHolds(id: { entry: string; path: string }, authenticated: boolean): {
+const limitText = (ms: number) => ms >= 1000 ? `${ms / 1000} s` : `${ms} ms`;
+
+/** Process-table proof for old sets with no durable reservation, plus direct references to any set. The caller
+ *  sets the time limit: a scan that does not finish within it decides nothing, so every set stays. */
+export function connectorProcessHolds(id: { entry: string; path: string }, authenticated: boolean, scanMs: number): {
   legacy?: string;
   forSet(path: string): string | undefined;
 } {
@@ -57,8 +58,9 @@ export function connectorProcessHolds(id: { entry: string; path: string }, authe
       }
     }
   };
-  const deadline = performance.now() + scanTimeMs;
-  const expired = new Error(timedOut);
+  const deadline = performance.now() + scanMs;
+  let processes = 0;
+  const expired = new Error("process check time limit");
   const checkTime = () => { if (performance.now() >= deadline) throw expired; };
   try {
     if (process.platform !== "linux") return { forSet: () => "local process checks are unavailable on this platform" };
@@ -66,9 +68,11 @@ export function connectorProcessHolds(id: { entry: string; path: string }, authe
     const config = realpathSync.native(globalConfigDir());
     const uid = process.geteuid?.(), mount = readlinkSync("/proc/self/ns/mnt"), root = readlinkSync("/proc/self/root");
     if (uid === undefined) throw new Error(unreadable);
-    for (const pid of readdirSync("/proc")) {
+    const pids = readdirSync("/proc").filter(pid => /^\d+$/.test(pid));
+    processes = pids.length;
+    for (const pid of pids) {
       checkTime();
-      if (!/^\d+$/.test(pid) || Number(pid) === process.pid) continue;
+      if (Number(pid) === process.pid) continue;
       try {
         const proc = `/proc/${pid}`;
         const status = readFileSync(`${proc}/status`, "utf8");
@@ -111,7 +115,9 @@ export function connectorProcessHolds(id: { entry: string; path: string }, authe
       }
     }
     checkTime();
-  } catch (error) { unknown = error === expired ? timedOut : unreadable; }
+  } catch (error) {
+    unknown = error === expired ? `the process check did not finish within ${limitText(scanMs)} (${processes} processes)` : unreadable;
+  }
   return {
     legacy,
     forSet: path => direct.has(path.slice(sets.length)) ? running : unknown ?? controlHold,
