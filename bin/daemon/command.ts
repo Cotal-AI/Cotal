@@ -47,7 +47,7 @@ import { daemonCommandCopy, daemonEndpointFailure, daemonServiceRequirement, mis
 import { forgetHostedManagerIntents } from "./manager.js";
 import { automaticUpdates } from "./auto-update.js";
 import { watchDaemonGeneration } from "./generation.js";
-import { isDaemonSpaceName, SPACE_PATTERN } from "./protocol.js";
+import { isDaemonSpaceName, publicDaemonStatus, SPACE_PATTERN } from "./protocol.js";
 import { nativeDaemonLog } from "./native-log.js";
 import { readReceipt, unitReceiptFile } from "./install-receipt.js";
 import { readWorkerStartup, recordWorkerStartup, WorkerLaunchFailure } from "./worker-startup-report.js";
@@ -340,7 +340,7 @@ async function status(args: ParsedArgs): Promise<void> {
   const receipt = process.platform === "linux" && result.hostedHandoff ? readReceipt(paths) : undefined;
   const recovery = receipt && readWorkerStartup(paths, receipt);
   const recovered = recovery?.state === "recovered" ? `The background service started its worker after an earlier launch failure: ${recovery.reason}.` : undefined;
-  writeResult(presentation, { command: "daemon status", target: space ? { space } : null, result, ...(warning ? { warnings: [{ code: "TARGET_UNAVAILABLE", target: null, message: warning }] } : {}) }, s => {
+  writeResult(presentation, { command: "daemon status", target: space ? { space } : null, result: publicDaemonStatus(result), ...(warning ? { warnings: [{ code: "TARGET_UNAVAILABLE", target: null, message: warning }] } : {}) }, s => {
     const view = statusView(s);
     return recovered ? { ...view, sections: [...view.sections, { title: "Service recovery", blocks: [{ kind: "lines", lines: [recovered] }] }] } : view;
   });

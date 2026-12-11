@@ -202,9 +202,10 @@ export type InternalManagerFields = {
   readonly probeClass?: "answering" | "unavailable" | "denied" | "mismatch" | "unclassified";
 };
 
-/** A status as a command prints it: without the internal fields of its hosted Managers. Not defined yet. */
+/** A status as a command prints it: without the internal fields of its hosted Managers. */
 export function publicDaemonStatus<T extends { managers?: readonly HostedManager[] }>(status: T): T {
-  return status;
+  if (!status.managers) return status;
+  return { ...status, managers: status.managers.map(({ unitBirth: _b, localProof: _l, probeClass: _p, ...shown }) => shown) };
 }
 
 export interface HostedManager extends InternalManagerFields {
