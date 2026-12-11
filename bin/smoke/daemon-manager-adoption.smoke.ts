@@ -1,0 +1,152 @@
+/** The service reattaches a retained Manager unit it already owns, and the update's continuity wait
+ *  accepts it, only on local proof, and only while the Manager's mesh status gets no answer.
+ *  The live proof that a real update reaches this code is the hosted update-next stalled cells; this
+ *  suite drives the branches a hosted run cannot force, with a stub native host and a scripted probe.
+ *
+ *  Run: pnpm smoke:daemon-manager-adoption */
+import assertBase from "node:assert/strict";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
+import { spaceSegment } from "@cotal-ai/workspace";
+import { attachHostedManagerUnit, observeAdoptedManager, LOCAL_ONLY_SENTENCE, type ProbeReply } from "../daemon/manager-adoption.js";
+import { retainedContinuity, type RetainedExpectation } from "../daemon/update-retained.js";
+import { writeManagerCleanup } from "../daemon/manager-cleanup.js";
+import { hostsNothing } from "../daemon/manager-move.js";
+import type { ManagerHost } from "../daemon/manager-host.js";
+import type { Live } from "../daemon/manager.js";
+
+const counted = countedAssert(assertBase);
+const assert: typeof assertBase = counted.assert;
+
+const SPACE = "adopt-space";
+const INSTANCE = "a".repeat(26), OTHER = "b".repeat(26);
+const root = mkdtempSync(join(tmpdir(), "mgr-adopt-"));
+const home = join(root, "home");
+const paths = { dir: join(root, "run"), socket: join(root, "run", "d.sock"), state: join(home, "daemon"), lock: join(home, "daemon", "daemon.lock") } as never;
+mkdirSync(join(root, "run"), { recursive: true, mode: 0o700 });
+const spaceDir = join(home, "daemon", spaceSegment(SPACE));
+const intentFile = join(spaceDir, "hosting-intent.json");
+
+type Unit = { pid: number; birth: string; version: string; instance: string; alive: boolean; native: "ok" | "changed" };
+/** A native host over files this suite writes: the unit's ticket and identity, its liveness, its native
+ *  check, and a local hello that answers with the unit's own version and ready instance. */
+function stubHost(unit: Unit): ManagerHost {
+  const location = () => ({ file: join(spaceDir, "manager-unit.json"), identity: join(spaceDir, "manager-unit.json.pid"), socket: join(root, "run", "m.sock"), unit: "stub" });
+  return {
+    location, readRecord: file => JSON.parse(readFileSync(file, "utf8")),
+    assertAvailable: async () => {}, prepareLaunch: async () => undefined, launch: async () => {},
+    alive: id => unit.alive && id.pid === unit.pid && id.birth === unit.birth,
+    inactive: async () => !unit.alive, reap: () => {},
+    verify: async () => { if (unit.native !== "ok") throw new Error("native identity changed"); return "invocation"; },
+    signal: async () => {}, stop: async () => {},
+    connect: async () => { throw new Error("connect is answered through the relay in this suite"); },
+    listen: async () => () => {}, ownIdentity: () => ({}),
+  } as ManagerHost;
+}
+function writeUnit(unit: Unit): void {
+  mkdirSync(spaceDir, { recursive: true, mode: 0o700 });
+  const nonce = createHash("sha256").update(randomUUID()).digest("hex");
+  writeFileSync(join(spaceDir, "manager-unit.json"), JSON.stringify({ v: 1, nonce, version: unit.version }), { mode: 0o600 });
+  writeFileSync(join(spaceDir, "manager-unit.json.pid"), JSON.stringify({ pid: unit.pid, birth: unit.birth, launch: createHash("sha256").update(nonce).digest("hex"), invocation: "invocation" }), { mode: 0o600 });
+  writeFileSync(intentFile, JSON.stringify({ v: 1, space: SPACE }), { mode: 0o600 });
+  writeManagerCleanup(home, { version: 1, space: SPACE, provider: "cotal", root: join(root, "participant"), storeIdentity: { kind: "fs", root: join(root, "participant"), id: randomUUID() }, instanceId: unit.instance, phase: "hosted" });
+}
+const relayFor = (unit: Unit) => async (_space: string, launch: string, frame: object) =>
+  (frame as { kind?: string }).kind === "hello"
+    ? { v: 1, version: unit.version, launch, observations: [{ kind: "manager-ready", instanceId: unit.instance }] }
+    : { ok: true };
+
+async function attach(unit: Unit, probe: () => Promise<ProbeReply>, live = new Map<string, Live>(), existing?: Live) {
+  const observed: Live[] = [];
+  const adopted = await attachHostedManagerUnit({
+    home, version: "2.0.0", paths, live, control: relayFor(unit), host: stubHost(unit),
+    intent: () => intentFile, exited: () => {},
+    ready: (l, instanceId) => observeAdoptedManager(l, instanceId, async () => probe(), () => false, () => join(spaceDir, "manager-refusal.json"), l => observed.push(l)),
+  }, SPACE, existing);
+  return { adopted, live, l: live.get(SPACE), observed };
+}
+const unit = (over: Partial<Unit> = {}): Unit => ({ pid: 4242, birth: "birth-1", version: "1.0.0", instance: INSTANCE, alive: true, native: "ok", ...over });
+
+try {
+  // (a) Unavailable: adopted on local proof, the reviewer's sentence, no answering, seats untouched.
+  {
+    const u = unit(); writeUnit(u);
+    const { adopted, l } = await attach(u, async () => ({ ok: false, class: "unavailable", error: "no response" }));
+    assert.equal(adopted, true, "a locally proven unit is adopted while its mesh status gets no answer");
+    assert.equal(l?.view.state !== "answering", true, "an unavailable probe never reads as answering");
+    assert.equal(l?.view.reason, LOCAL_ONLY_SENTENCE(INSTANCE), "the status is the reviewer's sentence");
+    assert.equal(l?.view.pid, 4242, "the same Manager process is kept");
+    assert.equal(l?.agents, undefined, "no seat inventory is inferred from an unanswered probe");
+    console.log("PASS (a) unavailable: adopted by local proof, 'running locally', not answering, no inferred seats");
+  }
+  // (b) Denial and mismatch stay refused, also on a repeated attach where l.child is already set.
+  for (const kind of ["denied", "mismatch", "unclassified"] as const) {
+    const u = unit(); writeUnit(u);
+    const first = await attach(u, async () => ({ ok: false, class: kind, error: kind }));
+    assert.notEqual(first.l?.view.state, "answering", `${kind}: not answering`);
+    assert.notEqual(first.l?.view.reason, LOCAL_ONLY_SENTENCE(INSTANCE), `${kind}: never the local-only state`);
+    const again = await attach(u, async () => ({ ok: false, class: kind, error: kind }), first.live, first.l);
+    assert.notEqual(again.l?.view.state, "answering", `${kind} on a repeated attach: the populated child does not turn it into success`);
+    assert.notEqual(again.l?.view.reason, LOCAL_ONLY_SENTENCE(INSTANCE), `${kind} on a repeated attach: still not the local-only state`);
+    console.log(`PASS (b) ${kind}: refused, and a repeated attach with the child set stays refused`);
+  }
+  // Native identity changed or the unit's instance differs from the cleanup record: no adoption at all.
+  {
+    const u = unit({ native: "changed" }); writeUnit({ ...u, native: "ok" });
+    await assert.rejects(attach(u, async () => ({ ok: false, class: "unavailable", error: "x" })), /native identity changed/, "a changed native identity is never adopted");
+    const v = unit({ instance: OTHER }); writeUnit(unit());
+    await assert.rejects(attach(v, async () => ({ ok: false, class: "unavailable", error: "x" })), /hosting intent and cleanup record/, "a different instance than the cleanup record is never adopted");
+    console.log("PASS mismatched native identity or instance: not adopted, whatever the probe says");
+  }
+  // (c) Recovery for the same instance promotes only on a fresh matching answer.
+  {
+    const u = unit(); writeUnit(u);
+    const { l } = await attach(u, async () => ({ ok: false, class: "unavailable", error: "no response" }));
+    await observeAdoptedManager(l!, OTHER, async () => ({ ok: true, data: {} }), () => false, () => join(spaceDir, "r.json"), () => {});
+    assert.notEqual(l!.view.state, "answering", "an answer for another instance does not promote");
+    await observeAdoptedManager(l!, INSTANCE, async () => ({ ok: true, data: {}, instanceId: INSTANCE }), () => false, () => join(spaceDir, "r.json"), () => {});
+    assert.equal(l!.view.state, "answering", "a fresh matching answer promotes");
+    console.log("PASS (c) recovery: only a fresh answer from the same instance promotes");
+  }
+  // (d) A late reply for an old occurrence is ignored after a replacement.
+  {
+    const u = unit(); writeUnit(u);
+    const { l } = await attach(u, async () => ({ ok: false, class: "unavailable", error: "no response" }));
+    let release!: (reply: ProbeReply) => void;
+    const late = observeAdoptedManager(l!, INSTANCE, () => new Promise<ProbeReply>(resolve => { release = resolve; }), () => false, () => join(spaceDir, "r.json"), () => {});
+    l!.child = { pid: 5555 } as never;
+    release({ ok: true, data: {}, instanceId: INSTANCE });
+    await late;
+    assert.notEqual(l!.view.state, "answering", "a reply for the replaced child is ignored");
+    console.log("PASS (d) a late reply after a replacement is ignored");
+  }
+  // A failed poll does not start the idle mover.
+  {
+    const moved = await hostsNothing({ status: async () => ({ ok: false }), inspect: async () => ({ seats: 0, workflowsActive: false }), sleepers: () => "none" });
+    assert.equal(moved, false, "an unanswered status never proves the Manager hosts nothing");
+    console.log("PASS a failed poll does not let the idle mover move the Manager");
+  }
+  // The update's retain-hosted wait: the same predicate, fresh for the version it waits on.
+  {
+    const expect: RetainedExpectation = { version: "2.0.0", attempt: "attempt-1", managers: [{ space: SPACE, instanceId: INSTANCE, pid: 4242, birth: "birth-1" }] };
+    const row = (over: Record<string, unknown> = {}) => ({ space: SPACE, instanceId: INSTANCE, pid: 4242, birth: "birth-1", workerVersion: "2.0.0", attempt: "attempt-1", local: "proven", mesh: "unavailable", ...over });
+    assert.deepEqual(retainedContinuity(expect, [row({ mesh: "answering" })]).state, "settled", "healthy retained");
+    const unavailable = retainedContinuity(expect, [row()]);
+    assert.equal(unavailable.state, "settled-local", "unavailable with local proof settles the retain step only");
+    assert.equal(unavailable.line, `Cotal 2.0.0 is installed and its service is running. ${LOCAL_ONLY_SENTENCE(INSTANCE)}`);
+    assert.equal(retainedContinuity(expect, [row({ mesh: "denied" })]).state, "refused", "explicit denial");
+    assert.equal(retainedContinuity(expect, []).state, "refused", "missing expected Manager");
+    assert.equal(retainedContinuity(expect, [row({ instanceId: OTHER })]).state, "refused", "replaced Manager (other instance)");
+    assert.equal(retainedContinuity(expect, [row({ birth: "birth-2" })]).state, "refused", "replaced Manager (same pid, other birth)");
+    assert.equal(retainedContinuity(expect, [row({ local: "unproven" })]).state, "refused", "no local proof");
+    assert.equal(retainedContinuity({ ...expect, version: "1.0.0" }, [row({ workerVersion: "2.0.0" })]).state, "refused", "repair: the restored build answering another version has not passed");
+    assert.equal(retainedContinuity(expect, [row({ attempt: "attempt-0" })]).state, "refused", "an attestation from another attempt does not carry over");
+    console.log("PASS retain-hosted wait: healthy, unavailable, denial, missing, replaced, unproven, repair against the restored build, other attempt");
+  }
+} finally {
+  rmSync(root, { recursive: true, force: true });
+}
+emitSentinel({ passed: counted.cells(), failed: 0 });

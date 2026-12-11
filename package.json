@@ -1245,6 +1245,7 @@
     "smoke:daemon-setup-wait": "tsx bin/smoke/daemon-setup-wait.smoke.ts",
     "smoke:daemon-manager-start-admission": "tsx bin/smoke/daemon-manager-start-admission.smoke.ts",
     "smoke:daemon-manager-move": "tsx bin/smoke/daemon-manager-move.smoke.ts",
+    "smoke:daemon-manager-adoption": "tsx bin/smoke/daemon-manager-adoption.smoke.ts",
     "smoke:daemon-other-providers": "tsx bin/smoke/daemon-other-providers.smoke.ts",
     "smoke:daemon-one-owner": "tsx bin/smoke/daemon-one-owner.smoke.ts",
     "smoke:daemon-space-start-exits": "tsx bin/smoke/daemon-space-start-exits.smoke.ts",
