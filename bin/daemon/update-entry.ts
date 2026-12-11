@@ -310,6 +310,35 @@ function olderHostedManagerSharesPrefix(manager: { instanceId?: string; space: s
   return true;
 }
 
+/** A daemon child is only one form of local custody. Read service and foreground Managers from this
+ *  install too, including another instance serving the same space. */
+async function readLocalUpdateManagers(flags: Record<string, unknown>, active: readonly { instanceId?: string; space: string }[], daemonOwnsHostedManagers: boolean,
+  retained: { read: (flags: Record<string, unknown>) => Promise<"none" | "legacy">; custody: { retainGraph: boolean } } | undefined): Promise<"none" | "legacy"> {
+  let localVerdict: "none" | "legacy" = "none";
+  if (process.platform === "linux" && typeof flags.creds !== "string") {
+    const on = await updateManagerPin(flags, "cotal update");
+    for (const manager of localUpdateManagers({ ...flags, ...(on === undefined ? {} : { on }) }, undefined, undefined, daemonOwnsHostedManagers)) {
+      if (manager.ownership === "foreign") {
+        await readUpdateManagerContinuity(manager, flags);
+        continue;
+      }
+      if (active.some(hosted => hosted.instanceId === manager.instanceId)) continue;
+      if (typeof flags.space === "string" && flags.space !== manager.space) continue;
+      if (typeof flags.server === "string" && brokerAddressKey(flags.server) !== brokerAddressKey(manager.server)) continue;
+      if (on !== undefined && on !== manager.instanceId) continue;
+      if (await readUpdateManagerContinuity(manager, flags, retained?.read ?? readManagerContinuity, retained?.custody ?? {}) === "legacy") localVerdict = "legacy";
+    }
+  }
+  if (process.platform !== "linux" && typeof flags.space !== "string") {
+    const { readMeshRegistry } = await import("@cotal-ai/workspace");
+    for (const entry of readMeshRegistry().entries) {
+      if (active.some(manager => manager.space === entry.space)) continue;
+      if (await updateRuntime.reportRunningManager({ ...flags, space: entry.space }) === "legacy") return "legacy";
+    }
+  }
+  return localVerdict;
+}
+
 function reportOfflineHostedAgents(blocked: readonly { space: string; describe: string }[]): boolean {
   if (!blocked.length) return false;
   const summary = blocked.map(row => `${row.space}: ${row.describe}`).join("; ");
@@ -972,30 +1001,7 @@ const composed: Command = { ...command, async run(args) {
       console.log(`hosted Manager ${manager.space}: instance ${manager.instanceId} answered; ${status.agentCount ?? "unknown"} seat(s)`);
       if (standaloneReconcile && daemon.version !== updateRuntime.version() && manager.instanceId) reportedPredecessors.set(manager.space, manager.instanceId);
     }
-    // A daemon child is only one form of local custody. Read service and foreground Managers
-    // from this install too, including another instance serving the same space.
-    let localVerdict: "none" | "legacy" = "none";
-    if (process.platform === "linux" && typeof flags.creds !== "string") {
-      const on = await updateManagerPin(flags, "cotal update");
-      for (const manager of localUpdateManagers({ ...flags, ...(on === undefined ? {} : { on }) }, undefined, undefined, reconcileDaemonObserved)) {
-        if (manager.ownership === "foreign") {
-          await readUpdateManagerContinuity(manager, flags);
-          continue;
-        }
-        if (active.some(hosted => hosted.instanceId === manager.instanceId)) continue;
-        if (typeof flags.space === "string" && flags.space !== manager.space) continue;
-        if (typeof flags.server === "string" && brokerAddressKey(flags.server) !== brokerAddressKey(manager.server)) continue;
-        if (on !== undefined && on !== manager.instanceId) continue;
-        if (await readUpdateManagerContinuity(manager, flags, reportsRetainedExecution() ? retainedReads : readManagerContinuity, reportsRetainedExecution() ? reconcileCustody : {}) === "legacy") localVerdict = "legacy";
-      }
-    }
-    if (process.platform !== "linux" && typeof flags.space !== "string") {
-      const { readMeshRegistry } = await import("@cotal-ai/workspace");
-      for (const entry of readMeshRegistry().entries) {
-        if (active.some(manager => manager.space === entry.space)) continue;
-        if (await updateRuntime.reportRunningManager({ ...flags, space: entry.space }) === "legacy") return "legacy";
-      }
-    }
+    const localVerdict = await readLocalUpdateManagers(flags, active, reconcileDaemonObserved, reportsRetainedExecution() ? { read: retainedReads, custody: reconcileCustody } : undefined);
     if (localVerdict === "legacy" || (packageCheck === "offline" && reportOfflineHostedAgents(blockedAgents))) return "legacy";
     // An unread Manager never stops the install: every path records the deferral and goes on, so the
     // release is installed and reconciled and nothing restarts or replaces what could not be read.
