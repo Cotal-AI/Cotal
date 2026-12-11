@@ -1,0 +1,2 @@
+# Seat custody: a launch tells the seat scope its own helper created from any other unit under that name.
+smoke:seat-scope-occurrence

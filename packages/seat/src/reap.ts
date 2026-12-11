@@ -4,7 +4,7 @@ import { discardSeatArtifacts } from "./artifacts.js";
 import { bootToken, exitPath, isSeatId, processStartToken, processStatFields, readRecord, recordPath, type SeatRecord } from "./record.js";
 import { RUN_MARKER_FLAG } from "./launcher.js";
 import { unsupportedTransport, type SeatExit } from "./protocol.js";
-import { scopeLoaded, stopScope } from "./scope.js";
+import { scopeLoaded, seatScopeName, stopScope } from "./scope.js";
 
 /** What a reap proved. `absent`: no custody record exists for that seat id, so there is no process
  *  this package can address. `reaped`: every process the record names was either signalled and
@@ -139,6 +139,10 @@ function unprovedIdentity(id: string, rec: SeatRecord, boot: string | undefined)
     return `seat ${id} record carries no boot identity; refusing to signal pid ${rec.custodianPid}/${rec.childPid} (its start tokens cannot be compared across a reboot)`;
   if (boot === undefined)
     return `seat ${id}: this host publishes no boot identity; refusing to compare start tokens for pid ${rec.custodianPid}/${rec.childPid} (record boot ${rec.bootId} cannot be tied to this boot)`;
+  // The scope is derived from the requested id, never taken from the record: a record naming any
+  // other unit would have the reap stop something it has not proved is this seat's.
+  if (rec.scope !== undefined && rec.scope !== seatScopeName(id))
+    return `seat ${id} record names unit ${rec.scope}, not its own scope ${seatScopeName(id)}; refusing to signal or stop anything`;
   return undefined;
 }
 

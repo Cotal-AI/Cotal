@@ -7,7 +7,7 @@ import { discardSeatArtifacts } from "./artifacts.js";
 import { assertSeatId, capabilityToken, exitPath, processStartToken, processStatFields, recordPath, seatId, socketPath, writePrivate, type SeatRecord, readRecord } from "./record.js";
 import { unattendedMs, assertSocketPathFits, unsupportedTransport } from "./protocol.js";
 import { assignmentOf } from "./controller-fence.js";
-import { assertUserManager, launchingUserService, seatScopeName, spawnInScope, stopScope } from "./scope.js";
+import { assertUserManager, launchingUserService, scopeOccurrence, seatScopeName, spawnInScope, stopOwnedScope, type ScopeOccurrence } from "./scope.js";
 
 export interface SeatLaunchSpec {
   command: string;
@@ -150,8 +150,12 @@ export function launchSeat(opts: LaunchSeatOpts): SeatRecord {
     /* child still holds the fd */
   }
   child.unref();
+  // This loop never yields to the event loop, so the helper is not reaped while it runs: its pid
+  // stays this launch's, as a zombie at worst, and a membership read cannot match a reused pid.
+  let occurrence: ScopeOccurrence | undefined;
   const deadline = Date.now() + 10_000;
   while (Date.now() < deadline) {
+    if (scope && child.pid !== undefined && !occurrence?.owned && pidLive(child.pid)) occurrence = scopeOccurrence(scope, child.pid);
     try {
       const rec = readRecord(recPath);
       if (rec.custodianPid > 0 && rec.childPid > 0) {
@@ -161,27 +165,44 @@ export function launchSeat(opts: LaunchSeatOpts): SeatRecord {
       /* record not written yet */
     }
     if (!pidLive(child.pid)) {
-      // A scope that systemd-run created before failing would otherwise stay until its members exit.
-      if (scope) stopScope(scope);
+      const retained = scope ? abandonScope(scope, occurrence) : "";
       let err = "";
       try {
         err = readFileSync(logPath, "utf8").trim();
       } catch {
         /* no log */
       }
-      throw new Error(`custodian exited before ready: ${err || `pid ${String(child.pid)} gone`}`);
+      throw new Error(`custodian exited before ready: ${err || `pid ${String(child.pid)} gone`}${retained}`);
     }
     spawnSync("sleep", ["0.025"], { stdio: "ignore" });
   }
   // The launch is abandoned. With a scope, `systemd-run` may still be waiting on the user manager:
   // it is this process's own unreaped child, so its pid is safe to signal, and killing it first means
-  // it can never exec a second custodian afterwards. Then the scope is ended by name, so nothing this
-  // launch started outlives the refusal. A launch without a scope keeps today's behaviour.
+  // it can never exec a second custodian afterwards. A launch without a scope keeps today's behaviour.
+  let retained = "";
   if (scope) {
+    if (child.pid !== undefined && !occurrence?.owned) occurrence = scopeOccurrence(scope, child.pid);
     child.kill("SIGKILL");
-    stopScope(scope);
+    retained = abandonScope(scope, occurrence);
   }
-  throw new Error(`custodian did not write a seat record at ${recPath}`);
+  throw new Error(`custodian did not write a seat record at ${recPath}${retained}`);
+}
+
+/** Ends the scope of an abandoned launch only when this launch proved it created that occurrence.
+ *  Otherwise the unit is left as it is, and the returned text says why for the launch's error. */
+function abandonScope(scope: string, occurrence: ScopeOccurrence | undefined): string {
+  if (occurrence?.owned) {
+    try {
+      stopOwnedScope(scope, occurrence.owned);
+      return "";
+    } catch (e) {
+      return `; ${(e as Error).message}`;
+    }
+  }
+  const why = occurrence === undefined || occurrence.state === "not-yet" ? "this launch never saw its helper in that unit"
+    : occurrence.state === "foreign" ? "another unit already holds that name"
+    : `its ownership could not be read: ${occurrence.detail}`;
+  return `; seat scope ${scope} was not stopped, because ${why}`;
 }
 
 /** Every refusal a launch can make, then the custodian's spawn. A throw here means no process exists. */
