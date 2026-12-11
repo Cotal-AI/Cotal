@@ -91,11 +91,17 @@ export function prepareRunner(): void {
   process.env.PATH = [join(work, archive), process.env.PATH].join(delimiter);
 }
 
-/** Pack this tree as the candidate release and serve it through a registry that proxies the public one. */
+/** Pack this tree as the candidate release, or take the one the Native cell pack job packed from it,
+ *  and serve it through a registry that proxies the public one. */
 export async function candidate(work: string) {
   const baseline = await import(pathToFileURL(join(repo, "scripts/automatic-update-platform-baseline.mjs")).href);
-  const directory = join(work, "candidate");
-  await baseline.packCandidate(directory, "B");
+  const packed = process.env.PACKED_CANDIDATE_DIR;
+  const directory = packed || join(work, "candidate");
+  if (packed) {
+    const source = JSON.parse(readFileSync(join(packed, "manifest.json"), "utf8")).source;
+    const head = spawnSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).stdout.trim();
+    assert.equal(source, head, "the packed candidate comes from this tree");
+  } else await baseline.packCandidate(directory, "B");
   const registry = await baseline.candidateRegistry(directory, "B", "https://registry.npmjs.org/");
   return { registry, configure: baseline.configureCandidateRegistry as (home: string, url: string) => () => void, directory };
 }
@@ -309,7 +315,9 @@ export async function runSuite(suite: string, cells: Cell[]): Promise<never> {
   if (!runnable.length) skipSuite(`${suite}: every cell is skipped on ${process.platform}`);
   const packed = Date.now();
   const target = await candidate(work);
-  console.log(`candidate ${target.registry.identity.version} packed in ${Math.round((Date.now() - packed) / 1000)} s`);
+  console.log(process.env.PACKED_CANDIDATE_DIR
+    ? `candidate ${target.registry.identity.version} from the pack job`
+    : `candidate ${target.registry.identity.version} packed in ${Math.round((Date.now() - packed) / 1000)} s`);
   try {
     for (const cell of runnable) {
       console.log(`\n${cell.name}`);

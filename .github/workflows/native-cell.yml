@@ -25,7 +25,72 @@ permissions:
   contents: read
 
 jobs:
+  # Packs this tree once, as the Upgrade matrix release-pack job does, for suites that install a candidate.
+  pack:
+    if: inputs.natives_run != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      DO_NOT_TRACK: "1"
+      COTAL_TELEMETRY: "off"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+          cache: pnpm
+      # Before any host build: the host build then finds verified helpers in place instead of writing
+      # its own, which the assembler would refuse to overwrite.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: release-seat-*
+          path: ${{ runner.temp }}/release-natives
+          run-id: ${{ inputs.natives_run }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: release-workspace-*
+          path: ${{ runner.temp }}/release-natives
+          run-id: ${{ inputs.natives_run }}
+          github-token: ${{ github.token }}
+      - name: Assemble and guard the complete source-matched native closure
+        shell: bash
+        run: |
+          # The builders' checkout as their receipts record it; the assembler checks its committed inputs against this tree.
+          NATIVE_SOURCE=$(node -p "require(require('node:path').join(process.env.WORKSPACE_NATIVE_X64, 'build.json')).source")
+          [[ "$NATIVE_SOURCE" =~ ^[0-9a-f]{40}$ ]]
+          git fetch origin "$NATIVE_SOURCE" --depth=1
+          export NATIVE_SOURCE
+          node scripts/seat-assemble-natives.mjs
+          node scripts/workspace-assemble-natives.mjs
+          node packages/seat/scripts/assert-shipped-natives.mjs
+          node packages/workspace/scripts/assert-shipped-natives.mjs
+        env:
+          SEAT_NATIVE_X64: ${{ runner.temp }}/release-natives/release-seat-linux-x64/peercred.node
+          SEAT_NATIVE_ARM64: ${{ runner.temp }}/release-natives/release-seat-linux-arm64/peercred.node
+          SEAT_NATIVE_DARWIN_X64: ${{ runner.temp }}/release-natives/release-seat-darwin-x64/peercred.node
+          SEAT_NATIVE_DARWIN_ARM64: ${{ runner.temp }}/release-natives/release-seat-darwin-arm64/peercred.node
+          SEAT_NATIVE_WIN32_X64: ${{ runner.temp }}/release-natives/release-seat-win32-x64/peercred.node
+          SEAT_NATIVE_WIN32_ARM64: ${{ runner.temp }}/release-natives/release-seat-win32-arm64/peercred.node
+          WORKSPACE_NATIVE_X64: ${{ runner.temp }}/release-natives/release-workspace-win32-x64
+          WORKSPACE_NATIVE_ARM64: ${{ runner.temp }}/release-natives/release-workspace-win32-arm64
+          WORKSPACE_NATIVE_DARWIN_X64: ${{ runner.temp }}/release-natives/release-workspace-darwin-x64
+          WORKSPACE_NATIVE_DARWIN_ARM64: ${{ runner.temp }}/release-natives/release-workspace-darwin-arm64
+      - run: pnpm install --frozen-lockfile --child-concurrency=2
+      - run: pnpm --workspace-concurrency 3 build
+      - name: Pack the candidate with the guarded harness packer
+        run: node scripts/automatic-update-platform-baseline.mjs --pack "$RUNNER_TEMP/packed-candidate" --version B
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: packed-candidate
+          path: ${{ runner.temp }}/packed-candidate
+          if-no-files-found: error
   cell:
+    needs: pack
+    if: ${{ !cancelled() && (needs.pack.result == 'success' || needs.pack.result == 'skipped') }}
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ inputs.suite == 'bin/smoke/desktop-command-line-order.smoke.ts' && 60 || 20 }}
@@ -52,46 +117,6 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
-      # Before any host build: the host builds then find verified helpers in place instead of writing
-      # their own, which the assembler would refuse to overwrite.
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        if: inputs.natives_run != ''
-        with:
-          pattern: release-seat-*
-          path: ${{ runner.temp }}/release-natives
-          run-id: ${{ inputs.natives_run }}
-          github-token: ${{ github.token }}
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        if: inputs.natives_run != ''
-        with:
-          pattern: release-workspace-*
-          path: ${{ runner.temp }}/release-natives
-          run-id: ${{ inputs.natives_run }}
-          github-token: ${{ github.token }}
-      - name: Assemble and guard the complete source-matched native closure
-        if: inputs.natives_run != ''
-        shell: bash
-        run: |
-          # The builders' checkout as their receipts record it; the assembler checks its committed inputs against this tree.
-          NATIVE_SOURCE=$(node -p "require(require('node:path').join(process.env.WORKSPACE_NATIVE_X64, 'build.json')).source")
-          [[ "$NATIVE_SOURCE" =~ ^[0-9a-f]{40}$ ]]
-          git fetch origin "$NATIVE_SOURCE" --depth=1
-          export NATIVE_SOURCE
-          node scripts/seat-assemble-natives.mjs
-          node scripts/workspace-assemble-natives.mjs
-          node packages/seat/scripts/assert-shipped-natives.mjs
-          node packages/workspace/scripts/assert-shipped-natives.mjs
-        env:
-          SEAT_NATIVE_X64: ${{ runner.temp }}/release-natives/release-seat-linux-x64/peercred.node
-          SEAT_NATIVE_ARM64: ${{ runner.temp }}/release-natives/release-seat-linux-arm64/peercred.node
-          SEAT_NATIVE_DARWIN_X64: ${{ runner.temp }}/release-natives/release-seat-darwin-x64/peercred.node
-          SEAT_NATIVE_DARWIN_ARM64: ${{ runner.temp }}/release-natives/release-seat-darwin-arm64/peercred.node
-          SEAT_NATIVE_WIN32_X64: ${{ runner.temp }}/release-natives/release-seat-win32-x64/peercred.node
-          SEAT_NATIVE_WIN32_ARM64: ${{ runner.temp }}/release-natives/release-seat-win32-arm64/peercred.node
-          WORKSPACE_NATIVE_X64: ${{ runner.temp }}/release-natives/release-workspace-win32-x64
-          WORKSPACE_NATIVE_ARM64: ${{ runner.temp }}/release-natives/release-workspace-win32-arm64
-          WORKSPACE_NATIVE_DARWIN_X64: ${{ runner.temp }}/release-natives/release-workspace-darwin-x64
-          WORKSPACE_NATIVE_DARWIN_ARM64: ${{ runner.temp }}/release-natives/release-workspace-darwin-arm64
       - name: Compile the Windows process binding
         if: runner.os == 'Windows'
         shell: cmd
@@ -146,9 +171,16 @@ jobs:
         if: runner.os == 'Windows' && inputs.suite == 'bin/smoke/desktop-command-line-order.smoke.ts'
         shell: pwsh
         run: pnpm --dir bin pack --pack-destination "$env:RUNNER_TEMP/cotal-desktop-order-package"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: inputs.natives_run != ''
+        with:
+          name: packed-candidate
+          path: ${{ runner.temp }}/packed-candidate
       - name: Run the suite
         if: runner.os != 'Windows' || inputs.suite != 'packages/core/smoke/secret-fs-long-path.smoke.ts'
         shell: bash
+        env:
+          PACKED_CANDIDATE_DIR: ${{ inputs.natives_run != '' && format('{0}/packed-candidate', runner.temp) || '' }}
         run: pnpm exec tsx "$SUITE"
       - name: Verify Windows secret ACL paths under image and default policy
         if: runner.os == 'Windows' && inputs.suite == 'packages/core/smoke/secret-fs-long-path.smoke.ts'
