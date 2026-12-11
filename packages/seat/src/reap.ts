@@ -183,8 +183,7 @@ export async function reapSeat(root: string, id: string, opts: { graceMs?: numbe
       if (opts.pinnedRecord && opts.pinnedRecord.id === id) {
         rec = opts.pinnedRecord;
       } else {
-        const marker = readFailedLaunch(failedLaunchPath(root, id), id);
-        return marker ? clearFailedLaunch(root, id, marker) : { outcome: "absent" };
+        return readFailedLaunch(failedLaunchPath(root, id), id) ? clearFailedLaunch(root, id) : { outcome: "absent" };
       }
     } else {
       throw new Error(`seat ${id} record at ${path} is unreadable: ${(e as Error).message}`);
@@ -277,10 +276,12 @@ export async function reapSeat(root: string, id: string, opts: { graceMs?: numbe
  *  recorded start identity, so the seat is a running agent and is never signalled. `childless`: the
  *  child is gone, so a drain would retire the seat. `drained`: a drain proved the seat gone and
  *  removed its record. `refused`: the record could not be read, carries no start or boot identity,
- *  this host publishes no boot identity, or the reap did not prove exit; the record stays on disk. */
+ *  this host publishes no boot identity, or the reap did not prove exit; the record stays on disk.
+ *  `marker-cleared`: a drain removed a stale failed-launch marker and observed no custody record;
+ *  it says nothing about any process. */
 export interface SeatInventoryEntry {
   id: string;
-  state: "live-child" | "childless" | "drained" | "refused";
+  state: "live-child" | "childless" | "drained" | "refused" | "marker-cleared";
   name?: string;
   custodianPid?: number;
   childPid?: number;
@@ -315,7 +316,7 @@ export async function drainSeats(root: string, opts: { drain?: boolean; graceMs?
     if (!existsSync(recordPath(root, id))) {
       const entry = failedLaunchEntry(root, id);
       if (entry) {
-        out.push(entry.state === "childless" && opts.drain ? await drainFailedLaunch(root, id) : entry);
+        out.push(entry.state === "childless" && opts.drain ? drainFailedLaunch(root, id) : entry);
         continue;
       }
     }
@@ -370,29 +371,40 @@ function failedLaunchState(id: string, marker: FailedLaunchMarker): string | und
   return `seat ${id} launch failed, and a unit is still loaded under its scope name ${scope}${marker.invocation === undefined ? ", which its marker cannot tell from a later occurrence" : ""}; it was left running and the failed-launch marker kept`;
 }
 
-/** Clears a stale marker. Removes only the marker file, and the seat directory only once it is empty,
- *  so a custody record a late custodian wrote is never touched. */
-function clearFailedLaunch(root: string, id: string, marker: FailedLaunchMarker): SeatReapEvidence {
-  const kept = failedLaunchState(id, marker);
-  if (kept !== undefined) throw new Error(kept);
+/**
+ * Removes a stale failed-launch marker, and only that: it never reaps a process. At action time it
+ * reads the marker and its scope again, then checks that no custody record exists. A record that
+ * arrived meanwhile is left with the marker, untouched, for normal classification on a later pass.
+ * The seat directory is removed only once it is empty.
+ */
+function clearStaleMarker(root: string, id: string): { cleared: true; detail: string } | { cleared: false; detail: string } {
   const path = failedLaunchPath(root, id);
+  const marker = readFailedLaunch(path, id);
+  if (!marker) return { cleared: false, detail: `seat ${id}: its failed-launch marker is no longer there; nothing was removed` };
+  const kept = failedLaunchState(id, marker);
+  if (kept !== undefined) return { cleared: false, detail: kept };
+  if (existsSync(recordPath(root, id)))
+    return { cleared: false, detail: `seat ${id}: a custody record appeared beside its failed-launch marker; both were left as they are, and the record is classified on the next pass` };
   rmSync(path, { force: true });
   try {
     rmdirSync(dirname(path));
   } catch {
-    /* not empty: a record or a file of the custodian's arrived; it is a seat's to account for */
+    /* not empty: something arrived after the check; it is left for the next pass */
   }
-  return { outcome: "marker-cleared", detail: `seat ${id}: stale failed-launch marker cleared; its scope ${marker.scope} is no longer loaded under that occurrence, and no seat record was ever written` };
+  return { cleared: true, detail: `seat ${id}: a failed-launch marker was removed; its scope ${marker.scope} is not loaded under that occurrence, and no custody record was observed` };
 }
 
-/** A drain clears a stale marker through the same reap, so it rechecks the scope at action time. The
- *  entry says a marker was cleared, never that a seat was drained. */
-async function drainFailedLaunch(root: string, id: string): Promise<SeatInventoryEntry> {
+function clearFailedLaunch(root: string, id: string): SeatReapEvidence {
+  const result = clearStaleMarker(root, id);
+  if (!result.cleared) throw new Error(result.detail);
+  return { outcome: "marker-cleared", detail: result.detail };
+}
+
+/** A drain clears a stale marker with the marker-only removal, never through a process reap. */
+function drainFailedLaunch(root: string, id: string): SeatInventoryEntry {
   try {
-    const evidence = await reapSeat(root, id);
-    return evidence.outcome === "marker-cleared"
-      ? { id, state: "drained", detail: evidence.detail }
-      : { id, state: "refused", detail: "a seat record appeared beside the failed-launch marker; it is read on the next pass" };
+    const result = clearStaleMarker(root, id);
+    return { id, state: result.cleared ? "marker-cleared" : "refused", detail: result.detail };
   } catch (e) {
     return { id, state: "refused", detail: (e as Error).message };
   }

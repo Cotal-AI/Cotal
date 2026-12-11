@@ -159,8 +159,10 @@ still loaded, is left running, and the launch's error names the scope and says w
 launch also leaves a failed-launch marker, `failed-launch.json` beside the seat's record path,
 naming the scope and no process. It is only ever created, never written over a record, because a
 custodian may still publish its real record after the launcher gave up, and a real record always
-takes precedence. A drain lists the marker, and a reap clears it once that occurrence is gone,
-reporting a stale marker cleared rather than a seat ended; adoption refuses it. A
+takes precedence. A drain lists the marker, and a reap or a drain clears it once that occurrence
+is gone and no custody record is observed. Clearing it removes only the marker and never reaps a
+process: a record that appears beside it is left for the next pass. It is reported as
+`marker-cleared`, never as a seat ended; adoption refuses it. A
 reap that finds the seat's processes gone but a unit still loaded under its scope name leaves that
 unit running, keeps the record and refuses, naming the scope.
 
