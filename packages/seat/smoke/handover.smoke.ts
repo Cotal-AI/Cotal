@@ -123,7 +123,7 @@ async function wrongGeneration(): Promise<void> {
 }
 
 /** A scripted custodian: answers hello and claim, swallows the release, and ends the socket. */
-async function lostReply(name: string, releasedAfter: boolean | "silent" | "reclaimed"): Promise<{ record: SeatRecord; hellos: () => number }> {
+async function lostReply(name: string, releasedAfter: boolean | "silent" | "reclaimed" | "omitted" | "refused"): Promise<{ record: SeatRecord; hellos: () => number }> {
   const id = seatId();
   const path = join(root, `${name}.sock`);
   let hellos = 0;
@@ -135,9 +135,12 @@ async function lostReply(name: string, releasedAfter: boolean | "silent" | "recl
         if (m.op === "hello") {
           hellos++;
           if (hellos > 1 && releasedAfter === "silent") { sock.destroy(); return; }
+          // "refused": the follow-up hello is refused with text that happens to contain the words the
+          // client used to match on, so a classification by prose would read it as an answer.
+          if (hellos > 1 && releasedAfter === "refused") { sock.write(encodeFrame({ id: m.id, ok: false, op: "hello", error: "generation 2 was not released" })); return; }
           // The first hello offers generation 1 to claim as 2; the follow-up read reports generation 2,
           // or 3 held when another holder claimed after the release ("reclaimed").
-          sock.write(encodeFrame({ id: m.id, ok: true, op: "hello", name, pid: process.pid, cols: 120, rows: 32, status: "running", gen: hellos > 1 ? (releasedAfter === "reclaimed" ? 3 : 2) : 1, protocol: 2, ...(hellos > 1 ? { released: releasedAfter === true } : {}) }));
+          sock.write(encodeFrame({ id: m.id, ok: true, op: "hello", name, pid: process.pid, cols: 120, rows: 32, status: "running", gen: hellos > 1 ? (releasedAfter === "reclaimed" ? 3 : 2) : 1, protocol: 2, ...(hellos > 1 && releasedAfter !== "omitted" ? { released: releasedAfter === true } : {}) }));
         } else if (m.op === "claim") sock.write(encodeFrame({ id: m.id, ok: true, op: "claim", gen: m.gen, startup: "pending" }));
         else if (m.op === "release") sock.destroy();
         else sock.write(encodeFrame({ id: m.id, ok: true, op: m.op }));
@@ -178,6 +181,21 @@ async function lostReplies(): Promise<void> {
     await settle(h?.handle.write("X"));
     const out = await settle(h?.handOver());
     check("L4 a lost reply whose follow-up read shows a later generation held rejects as unknown, never as not released", !out.ok && /unknown/.test(out.error) && !/was not released/.test(out.error) && s.hellos() === 2, { out, hellos: s.hellos() });
+  }
+  {
+    // The base v2 custodian's hello reply carries no `released` field at all.
+    const s = await lostReply("lost-omitted", "omitted");
+    const h = hold(s.record);
+    await settle(h?.handle.write("X"));
+    const out = await settle(h?.handOver());
+    check("L5 a lost reply whose follow-up read shows the same generation with no released field rejects as unknown, never as not released", !out.ok && /unknown/.test(out.error) && !/^generation \d+ was not released/.test(out.error) && s.hellos() === 2, { out, hellos: s.hellos() });
+  }
+  {
+    const s = await lostReply("lost-refused", "refused");
+    const h = hold(s.record);
+    await settle(h?.handle.write("X"));
+    const out = await settle(h?.handOver());
+    check("L6 a follow-up read the custodian refuses is an unknown outcome, even when its error text reads like an answer", !out.ok && /unknown outcome/.test(out.error), out);
   }
 }
 
