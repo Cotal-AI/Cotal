@@ -1279,6 +1279,7 @@
     "smoke:old-release-update-staged-stalled": "tsx bin/smoke/old-release-update-staged-stalled.smoke.ts",
     "smoke:update-next-installed": "tsx bin/smoke/update-next-installed.smoke.ts",
     "smoke:update-next-installed-stalled": "tsx bin/smoke/update-next-installed-stalled.smoke.ts",
+    "smoke:update-next-chat-turns": "tsx bin/smoke/update-next-chat-turns.smoke.ts",
     "smoke:old-release-s3-readers": "tsx bin/smoke/old-release-s3-readers.smoke.ts",
     "smoke:update-next-checkout": "tsx bin/smoke/update-next-checkout.smoke.ts",
     "smoke:update-next-checkout-stalled": "tsx bin/smoke/update-next-checkout-stalled.smoke.ts",

@@ -114,7 +114,9 @@ type UngatedExemption = { reason: string; recheckBy: string };
 // service under the runner account's own home, so they run only through the Native cell workflow.
 // 43 → 44 on 2026-12-11: the older readers suite installs published releases with a native user service under
 // the runner account's own home and restarts that service, so it runs only through the Native cell workflow.
-const EXPECTED_EXEMPTIONS = 44;
+// 44 → 45 on 2026-12-11: the chat turns suite installs a packed candidate with a native user service under the
+// runner account's own home and updates it while chat sessions run, so it runs only through the Native cell workflow.
+const EXPECTED_EXEMPTIONS = 45;
 // Reviewed 2026-12-01, when every date below fell due and reddened this gate. The entries written with
 // `standing` each name a tool, a login or an argument that no CI job supplies: the workflows install
 // no codex, pi, orca, jcode, opencode or hermes CLI and hold no model login, and none passes an
@@ -173,6 +175,7 @@ const UNGATED: Record<string, UngatedExemption> = {
   "smoke:old-release-update-staged-stalled": standing("installs a native user service and agents under the account's own home from a published release; refuses anywhere but a disposable GitHub-hosted runner and runs through the Native cell workflow"),
   "smoke:update-next-installed": standing("installs a native user service and agents under the account's own home from a packed candidate; refuses anywhere but a disposable GitHub-hosted runner and runs through the Native cell workflow with natives_run set"),
   "smoke:old-release-s3-readers": standing("installs a native user service and agents under the account's own home from a published release and restarts that service; refuses anywhere but a disposable GitHub-hosted runner and runs through the Native cell workflow"),
+  "smoke:update-next-chat-turns": standing("installs a native user service and agents under the account's own home from a packed candidate; refuses anywhere but a disposable GitHub-hosted runner and runs through the Native cell workflow with natives_run set"),
   "smoke:update-next-installed-stalled": standing("installs a native user service and agents under the account's own home from a packed candidate; refuses anywhere but a disposable GitHub-hosted runner and runs through the Native cell workflow with natives_run set"),
   "smoke:update-next-checkout": standing("installs a native user service and agents under the account's own home from a packed candidate; refuses anywhere but a disposable GitHub-hosted runner and runs through the Native cell workflow with natives_run set"),
   "smoke:update-next-checkout-stalled": standing("installs a native user service and agents under the account's own home from a packed candidate; refuses anywhere but a disposable GitHub-hosted runner and runs through the Native cell workflow with natives_run set"),

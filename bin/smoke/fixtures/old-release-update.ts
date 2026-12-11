@@ -125,7 +125,7 @@ export interface Rig {
 }
 interface CallOptions { timeout?: number; answer?: { when: string; with: string; afterMs: number }; env?: NodeJS.ProcessEnv }
 
-export async function startRig(opts: { source: string; shape: Shape; label: string; registry?: string }): Promise<Rig> {
+export async function startRig(opts: { source: string; shape: Shape; label: string; registry?: string; answers?: boolean }): Promise<Rig> {
   const home = homedir();
   // The native service reads the account's own config and Cotal homes; the CLI must use the same ones.
   const cotalHome = windows ? join(process.env.LOCALAPPDATA!, "Cotal") : join(home, ".cotal");
@@ -217,7 +217,7 @@ export async function startRig(opts: { source: string; shape: Shape; label: stri
     cleanup.push(closeParticipant);
     const space = (report.participant as { space: string }).space;
 
-    const fixture = writeSeatFixture(root, join(installed, "node_modules/@cotal-ai/core/dist/index.js"), opts.source);
+    const fixture = writeSeatFixture(root, join(installed, "node_modules/@cotal-ai/core/dist/index.js"), opts.source, opts.answers === true);
     // Preparation only: a checkout may write the seed store when told it is a sandbox.
     if (opts.shape !== "npm") env.COTAL_ALLOW_CHECKOUT_SEED = "1";
     ok(await cotal("seed published connectors", ["ext", "seed"]), "seed");
@@ -317,14 +317,15 @@ export async function serviceVersionAfterAgentsEnd(rig: Rig, target: string): Pr
 }
 
 /** The stand-in connector: each seat is a real process that joins the space through the Manager's
- *  bearer command and stays until it is stopped. */
-function writeSeatFixture(root: string, coreEntry: string, version: string): string {
+ *  bearer command and stays until it is stopped. With `answers`, it also reads its direct messages and
+ *  answers each one that starts with `turn ` with `<its pid>:<the text>`, as a reply to it. */
+function writeSeatFixture(root: string, coreEntry: string, version: string, answers: boolean): string {
   const fixture = join(root, "seat-fixture");
   mkdirSync(fixture, { mode: 0o700 });
   const core = pathToFileURL(coreEntry).href;
   writeFileSync(join(fixture, "package.json"), JSON.stringify({ name: "cotal-upgrade-native-fixture", version, type: "module", main: "index.js", peerDependencies: { "@cotal-ai/core": "*" } }));
   const seat = join(fixture, "seat.mjs");
-  writeFileSync(seat, `import {CotalEndpoint} from ${JSON.stringify(core)};import {readFileSync} from 'node:fs';import {execFile} from 'node:child_process';const e=process.env;const cmd=JSON.parse(e.COTAL_BEARER_CMD);const bearer=()=>new Promise((resolve,reject)=>execFile(cmd[0],cmd.slice(1),(error,stdout)=>error?reject(error):resolve(stdout.trim())));const ep=new CotalEndpoint({space:e.COTAL_SPACE,servers:e.COTAL_SERVERS,bearer,sentinelCreds:readFileSync(e.COTAL_SENTINEL_CREDS,'utf8'),card:{owner:e.COTAL_OWNER,actor:e.COTAL_ACTOR,name:e.COTAL_NAME,role:'worker',kind:'agent'},lifecycleUid:e.COTAL_LIFECYCLE_UID,channels:[],consume:false,registerPresence:true});ep.on('error',console.error);await ep.start();setInterval(()=>{},1000);for(const s of ['SIGINT','SIGTERM'])process.on(s,()=>ep.stop().finally(()=>process.exit(0)));`);
+  writeFileSync(seat, `import {CotalEndpoint} from ${JSON.stringify(core)};import {readFileSync} from 'node:fs';import {execFile} from 'node:child_process';const e=process.env;const cmd=JSON.parse(e.COTAL_BEARER_CMD);const bearer=()=>new Promise((resolve,reject)=>execFile(cmd[0],cmd.slice(1),(error,stdout)=>error?reject(error):resolve(stdout.trim())));const ep=new CotalEndpoint({space:e.COTAL_SPACE,servers:e.COTAL_SERVERS,bearer,sentinelCreds:readFileSync(e.COTAL_SENTINEL_CREDS,'utf8'),card:{owner:e.COTAL_OWNER,actor:e.COTAL_ACTOR,name:e.COTAL_NAME,role:'worker',kind:'agent'},lifecycleUid:e.COTAL_LIFECYCLE_UID,channels:[],consume:${answers},registerPresence:true});ep.on('error',console.error);${answers ? `ep.on('message',(m,d)=>{const text=(m.parts??[]).map(p=>p.kind==='text'?p.text:'').join('');if(!text.startsWith('turn ')){d.ack();return;}void ep.unicast(m.from.id,process.pid+':'+text,{replyTo:m.id}).then(()=>d.ack(),()=>{});});` : ""}await ep.start();setInterval(()=>{},1000);for(const s of ['SIGINT','SIGTERM'])process.on(s,()=>ep.stop().finally(()=>process.exit(0)));`);
   writeFileSync(join(fixture, "index.js"), `import {registry} from '@cotal-ai/core';import {fileURLToPath} from 'node:url';registry.register({kind:'connector',name:'upgrade-standin',requires:['node'],buildLaunch:o=>({command:process.execPath,args:[fileURLToPath(new URL('./seat.mjs',import.meta.url))],env:{...process.env,COTAL_SPACE:o.space,COTAL_SERVERS:String(o.servers),COTAL_OWNER:o.userAuth.owner,COTAL_ACTOR:o.userAuth.actor,COTAL_SENTINEL_CREDS:o.userAuth.sentinelCredsPath,COTAL_BEARER_CMD:JSON.stringify(o.userAuth.bearerCmd),COTAL_NAME:o.name,COTAL_LIFECYCLE_UID:String(o.lifecycleUid)}})});`);
   return fixture;
 }

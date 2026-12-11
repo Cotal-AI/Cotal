@@ -88,7 +88,7 @@ async function everythingRunsTarget(rig: Rig, target: string, label: string): Pr
 
 /** The cotal-ai version a running process loaded, read from the process itself: the package root of the
  *  `dist/cotal.js` or `dist/cotal-program.js` it runs (argv on Linux and macOS). Undefined when it cannot be read. */
-function loadedVersion(pid: number): string | undefined {
+export function loadedVersion(pid: number): string | undefined {
   let argv: string[] = [];
   try {
     argv = process.platform === "linux"
@@ -103,7 +103,7 @@ function loadedVersion(pid: number): string | undefined {
 /** The connector set versions a running process runs from, has open or names, read from the process: its argv,
  *  environment and open files under the connector sets folder (Linux /proc; macOS ps and lsof). A script the process
  *  runs is neither mapped nor held open once loaded, so its path is read from argv. */
-function loadedConnectorSets(pid: number): string[] {
+export function loadedConnectorSets(pid: number): string[] {
   const sets = join(homedir(), ".config", "cotal", "installs");
   const found = new Set<string>();
   const note = (value: string) => {
