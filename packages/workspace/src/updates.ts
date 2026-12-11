@@ -70,6 +70,9 @@ export interface UpdateRecovery {
   /** Protected execution journal for staged publication. Absent on published in-place records. */
   readonly execution?: string;
   readonly renames?: readonly { readonly from: string; readonly to: string; readonly done: boolean }[];
+  /** The one initial-activation reconcile child this transaction started: its random id and the expected cut. A
+   *  child takes it only once (consumed), so a retry, resume, repair or watcher child never sees it. */
+  readonly initialActivation?: { readonly id: string; readonly cut: unknown };
   readonly reason: string;
   readonly recordedAt: string;
 }
@@ -137,6 +140,17 @@ export function readUpdateRecovery(): UpdateRecovery | undefined {
   if (record.renames !== undefined && (!Array.isArray(record.renames) || record.renames.some(entry => !entry || typeof entry.from !== "string" || typeof entry.to !== "string" || typeof entry.done !== "boolean"))) throw new Error("invalid update rename journal");
   if (record.owner && !recoveryOwner(record) && !recoverySnapshotProblem(record)) throw new Error("invalid update transaction owner");
   return record;
+}
+
+/** Hand the next reconcile child the initial-activation marker, bound to this transaction. Not defined yet. */
+export function markInitialActivation(_cut: unknown): string | undefined {
+  return undefined;
+}
+
+/** Take the initial-activation marker, if this record carries one for the current transaction; it is removed from
+ *  the record in the same write. Not defined yet. */
+export function takeInitialActivation(): { id: string; cut: unknown } | undefined {
+  return undefined;
 }
 
 /** The last recovery record this process wrote, as written. */
