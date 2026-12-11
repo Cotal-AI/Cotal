@@ -117,7 +117,7 @@ try {
     resetCalls();
     let message = "";
     try {
-      scope.stopOwnedScope(name, OLD);
+      scope.awaitOwnedScopeEnd(name, OLD);
     } catch (e) {
       message = (e as Error).message;
     }

@@ -147,9 +147,14 @@ A launch made from inside a systemd user service (the launcher's cgroup runs thr
 own, `cotal-seat-<seat id>.scope`, through `systemd-run --user --scope`. Stopping the launching
 service then leaves the seat running. The scope is named on the seat record and ends when its last
 process exits. If the user manager does not answer, the launch is refused before any process
-starts; if the scope cannot be created, the launch fails and stops that scope by name. A launch made
-anywhere else (a terminal session, a system service, a CI runner) starts the custodian as a plain
-detached process, as before. A reap that finds the seat's processes gone but its scope still loaded
-stops the scope and keeps the record, because something the record does not name was still in it.
+starts. A launch made anywhere else (a terminal session, a system service, a CI runner) starts the
+custodian as a plain detached process, as before.
+
+A seat scope is never stopped by its name, because a name does not bind one occurrence of the unit.
+When a launch fails after its scope may exist, the launcher kills its own `systemd-run` helper and
+waits for the scope it proved it created to unload by itself. Any other unit under that name, or one
+still loaded, is left running, and the launch's error names the scope and says why it was left. A
+reap that finds the seat's processes gone but a unit still loaded under its scope name leaves that
+unit running, keeps the record and refuses, naming the scope.
 
 The crash journal and manager-worker activation are later milestones.

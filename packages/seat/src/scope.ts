@@ -131,15 +131,24 @@ export function classifyOccurrence(shown: string | undefined, procs: string | Er
   return procs.split("\n").includes(String(helperPid)) ? { state: "owned", invocation } : { state: "foreign" };
 }
 
-/** Stops `scope` only while it is still the occurrence `invocation` names, which this launch proved
- *  it created. Any other occurrence under that name is left alone, and the throw says so. */
-export function stopOwnedScope(scope: string, invocation: string): void {
-  const shown = spawnSync("systemctl", ["--user", "show", "--property=LoadState,InvocationID", scope], { encoding: "utf8", env: busEnv(), timeout: 5_000, windowsHide: true });
-  if (shown.error || shown.status !== 0) throw new Error(`seat scope ${scope} was retained: the systemd user manager did not answer`);
-  if (/^LoadState=not-found$/m.test(shown.stdout)) return;
-  if (/^InvocationID=([0-9a-f]{32})$/m.exec(shown.stdout)?.[1] !== invocation)
-    throw new Error(`seat scope ${scope} was retained: it is no longer the occurrence this launch created`);
-  stopScope(scope);
+/**
+ * Waits for the occurrence `invocation` of `scope`, which this launch proved it created, to unload by
+ * itself once its processes are gone. It never stops the unit: a stop addresses the name, and the
+ * name may already belong to a later occurrence by the time the stop lands. A unit still loaded at the
+ * deadline is left running, and the throw says which case it is.
+ */
+export function awaitOwnedScopeEnd(scope: string, invocation: string, ms = 2_000): void {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    const shown = spawnSync("systemctl", ["--user", "show", "--property=LoadState,InvocationID", scope], { encoding: "utf8", env: busEnv(), timeout: 5_000, windowsHide: true });
+    if (shown.error || shown.status !== 0) throw new Error(`seat scope ${scope} was retained: the systemd user manager did not answer`);
+    if (/^LoadState=not-found$/m.test(shown.stdout)) return;
+    if (/^InvocationID=([0-9a-f]{32})$/m.exec(shown.stdout)?.[1] !== invocation)
+      throw new Error(`seat scope ${scope} was retained: it is no longer the occurrence this launch created`);
+    if (Date.now() > deadline) throw new Error(`seat scope ${scope} was retained: processes are still in it, and it was left running`);
+    // A synchronous pause with no child process: this runs inside the synchronous launch.
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+  }
 }
 
 /** Whether the user manager still has `scope` loaded. Throws when it cannot say. */
@@ -147,17 +156,4 @@ export function scopeLoaded(scope: string): boolean {
   const shown = spawnSync("systemctl", ["--user", "show", "--property=LoadState", "--value", scope], { encoding: "utf8", env: busEnv(), timeout: 5_000, windowsHide: true });
   if (shown.error || shown.status !== 0) throw new Error(`the systemd user manager did not report seat scope ${scope}`);
   return shown.stdout.trim() !== "not-found";
-}
-
-/** Stops this seat's own scope, which ends every process still in it, and proves it unloaded. */
-export function stopScope(scope: string): void {
-  if (!scopeLoaded(scope)) return;
-  const stopped = spawnSync("systemctl", ["--user", "stop", scope], { encoding: "utf8", env: busEnv(), timeout: 30_000, windowsHide: true });
-  if (stopped.error || stopped.status !== 0) throw new Error(`seat scope ${scope} did not stop`);
-  const deadline = Date.now() + 5_000;
-  while (scopeLoaded(scope)) {
-    if (Date.now() > deadline) throw new Error(`seat scope ${scope} stopped but is still loaded`);
-    // A synchronous pause with no child process: this loop runs inside the synchronous launch.
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
-  }
 }

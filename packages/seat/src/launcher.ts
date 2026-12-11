@@ -7,7 +7,7 @@ import { discardSeatArtifacts } from "./artifacts.js";
 import { assertSeatId, capabilityToken, exitPath, processStartToken, processStatFields, recordPath, seatId, socketPath, writePrivate, type SeatRecord, readRecord } from "./record.js";
 import { unattendedMs, assertSocketPathFits, unsupportedTransport } from "./protocol.js";
 import { assignmentOf } from "./controller-fence.js";
-import { assertUserManager, launchingUserService, scopeOccurrence, seatScopeName, spawnInScope, stopOwnedScope, type ScopeOccurrence } from "./scope.js";
+import { assertUserManager, awaitOwnedScopeEnd, launchingUserService, scopeOccurrence, seatScopeName, spawnInScope, type ScopeOccurrence } from "./scope.js";
 
 export interface SeatLaunchSpec {
   command: string;
@@ -188,15 +188,16 @@ export function launchSeat(opts: LaunchSeatOpts): SeatRecord {
   throw new Error(`custodian did not write a seat record at ${recPath}${retained}`);
 }
 
-/** Ends the scope of an abandoned launch only when this launch proved it created that occurrence.
- *  Otherwise the unit is left as it is, and the returned text says why for the launch's error. */
+/** The scope of an abandoned launch is never stopped by name. An occurrence this launch proved it
+ *  created is waited on to unload by itself; any other unit, or one still loaded, is left running,
+ *  and the returned text says why for the launch's error. */
 function abandonScope(scope: string, occurrence: ScopeOccurrence | undefined): string {
-  const kept = (why: string): string => `; seat scope ${scope} was not stopped, because ${why}`;
+  const kept = (why: string): string => `; seat scope ${scope} was left running, because ${why}`;
   if (occurrence === undefined) return kept("this launch never saw its helper in that unit");
   switch (occurrence.state) {
     case "owned":
       try {
-        stopOwnedScope(scope, occurrence.invocation);
+        awaitOwnedScopeEnd(scope, occurrence.invocation);
         return "";
       } catch (e) {
         return `; ${(e as Error).message}`;

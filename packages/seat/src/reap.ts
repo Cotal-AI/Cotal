@@ -4,7 +4,7 @@ import { discardSeatArtifacts } from "./artifacts.js";
 import { bootToken, exitPath, isSeatId, processStartToken, processStatFields, readRecord, recordPath, type SeatRecord } from "./record.js";
 import { RUN_MARKER_FLAG } from "./launcher.js";
 import { unsupportedTransport, type SeatExit } from "./protocol.js";
-import { scopeLoaded, seatScopeName, stopScope } from "./scope.js";
+import { scopeLoaded, seatScopeName } from "./scope.js";
 
 /** What a reap proved. `absent`: no custody record exists for that seat id, so there is no process
  *  this package can address. `reaped`: every process the record names was either signalled and
@@ -346,12 +346,12 @@ export async function drainSeats(root: string, opts: { drain?: boolean; graceMs?
 
 /**
  * A seat scope lives while any process is in it. Once the custodian, the child and its group are
- * proved gone it should unload by itself; if it does not, processes the record never named are still
- * in it. Those are ended through this seat's own scope by name, and the reap is refused once, with
- * the record kept, so an unexplained survivor is never reported as a clean retirement.
+ * proved gone it should unload by itself. A unit still loaded under that name is never stopped: the
+ * name does not bind an invocation, so the unit may be a later occurrence rather than this seat's,
+ * or hold processes the record never named. It is left running, the record is kept, and the reap is
+ * refused, so it is never reported as a clean retirement.
  */
 async function endSeatScope(id: string, scope: string, graceMs: number): Promise<void> {
   if (await until(() => !scopeLoaded(scope), Math.min(graceMs, 2_000))) return;
-  stopScope(scope);
-  throw new Error(`seat ${id}: processes the custody record does not name were still in its scope ${scope}; the scope was stopped and the custody record kept`);
+  throw new Error(`seat ${id}: a unit is still loaded under its scope name ${scope}, which may be a later occurrence of that name or hold processes the custody record does not name; it was left running and the custody record kept`);
 }
