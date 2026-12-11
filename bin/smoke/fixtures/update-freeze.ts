@@ -77,8 +77,9 @@ async function waitFor(run: Run, text: string, limitMs: number): Promise<boolean
 }
 
 /** One freeze cell: freeze for `holdMs` once the update has printed `when` and, when given, a process of its
- *  own tree runs with `running` on its command line. */
-export function freezeCell(label: string, step: string, when: string, holdMs: number, running?: readonly string[]): Cell {
+ *  own tree runs with every word `running(target)` names on its command line. npm replaces its own process
+ *  title with `npm` and its positional arguments (npm lib/npm.js), so only those words can be matched. */
+export function freezeCell(label: string, step: string, when: string, holdMs: number, running?: (target: string) => readonly string[]): Cell {
   return {
     name: `${label}: a ${holdMs / 1000} s freeze during ${step} of \`cotal update --self\` from the candidate to candidate+1`,
     skip: process.platform === "win32" ? "SIGSTOP and SIGCONT stand in for a system sleep on Linux and macOS only" : undefined,
@@ -94,13 +95,17 @@ export function freezeCell(label: string, step: string, when: string, holdMs: nu
         check(`${label}: rig: the service and the Manager run before the update`, manager !== null && service !== null, { manager, service });
         update = start(rig, ["update", "--self"]);
         const reached = await waitFor(update, when, 600_000);
+        const words = running?.(pair.target);
         let started = true;
-        if (running) {
+        if (words) {
           const until = Date.now() + 120_000;
-          while (!(started = descendantRuns(update.child.pid!, running)) && update.exit === undefined && Date.now() < until) await delay(100);
+          while (!(started = descendantRuns(update.child.pid!, words)) && update.exit === undefined && Date.now() < until) await delay(100);
         }
-        check(`${label}: rig: the update printed "${when}"${running ? ` and runs ${running.join(" ")}` : ""} and was still running`,
-          reached && started && update.exit === undefined, { exit: update.exit, tail: update.out.slice(-1500) });
+        const inStep = reached && started && update.exit === undefined;
+        check(`${label}: rig: the update printed "${when}"${words ? ` and runs ${words.join(" ")}` : ""} and was still running`,
+          inStep, { exit: update.exit, tail: update.out.slice(-1500) });
+        // Without the step there is no case: nothing is frozen and no requirement is read.
+        if (!inStep) return;
         const roots = [update.child.pid, service, manager, ...rig.before.map(seat => seat.pid)].filter((pid): pid is number => typeof pid === "number");
         const pids = tree(roots).filter(pid => pid !== process.pid);
         const stopped = signalAll(pids, "SIGSTOP");

@@ -10,5 +10,5 @@ import { freezeCell } from "./fixtures/update-freeze.js";
 
 await runSuite("update-next-freeze", [
   freezeCell("R", "the release archive check", "release archives", 90_000),
-  freezeCell("S", "target staging", "beside the running version", 60_000, ["install", "--prefix", "--ignore-scripts"]),
+  freezeCell("S", "target staging", "beside the running version", 60_000, target => ["npm", "install", `cotal-ai@${target}`]),
 ], () => candidatePair());
