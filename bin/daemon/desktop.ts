@@ -16,7 +16,7 @@ import { holdServiceAgents, manageDesktopService, runningAgentNames, type Servic
 import { otherRuntimeRefusal } from "./guidance.js";
 import { canFixOwnedEntryModeOnPlatform, runStoppedDaemonLogout, type LogoutErrorEnvelope, type LogoutLocalStateDetail, type LogoutLocalStateFile } from "./logout-computer.js";
 import { logTimePrefix, nativeDaemonLog, nativeDaemonLogBytes, previousNativeDaemonLog } from "./native-log.js";
-import { DAEMON_MANAGER_START_READ_TIMEOUT_MS, encode, isAgentLifecycleUid, isDaemonSpaceName, type AgentRowRequest, type DaemonResponse } from "./protocol.js";
+import { DAEMON_MANAGER_START_READ_TIMEOUT_MS, encode, isAgentLifecycleUid, isDaemonSpaceName, publicDaemonStatus, type AgentRowRequest, type DaemonResponse } from "./protocol.js";
 import { runSetup } from "./setup.js";
 import { applyRepair, planRepair, REPAIR_CONSENTS, type RepairConsent, type RepairHandover } from "./repair.js";
 import type { ServiceOwner } from "./repair.js";
@@ -568,7 +568,7 @@ function desktopReply(reply: DaemonResponse, version: string) {
 }
 
 function desktopStatus(status: import("./protocol.js").DaemonStatus, version: string) {
-  return { ...status, ...desktopActivation(status, version) };
+  return { ...publicDaemonStatus(status), ...desktopActivation(status, version) };
 }
 
 function desktopActivation(status: import("./protocol.js").DaemonStatus, version: string) {
