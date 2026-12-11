@@ -16,6 +16,9 @@ on:
         description: "Install order (desktop command-line order suite only)"
         type: choice
         options: [app-first, terminal-first]
+      natives_run:
+        description: "Upgrade matrix run ID whose release-seat-* and release-workspace-* helpers are assembled before the build (suites that pack a candidate)"
+        type: string
 
 permissions:
   actions: read
@@ -49,6 +52,46 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
+      # Before any host build: the host builds then find verified helpers in place instead of writing
+      # their own, which the assembler would refuse to overwrite.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: inputs.natives_run != ''
+        with:
+          pattern: release-seat-*
+          path: ${{ runner.temp }}/release-natives
+          run-id: ${{ inputs.natives_run }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: inputs.natives_run != ''
+        with:
+          pattern: release-workspace-*
+          path: ${{ runner.temp }}/release-natives
+          run-id: ${{ inputs.natives_run }}
+          github-token: ${{ github.token }}
+      - name: Assemble and guard the complete source-matched native closure
+        if: inputs.natives_run != ''
+        shell: bash
+        run: |
+          # The builders' checkout as their receipts record it; the assembler checks its committed inputs against this tree.
+          NATIVE_SOURCE=$(node -p "require(require('node:path').join(process.env.WORKSPACE_NATIVE_X64, 'build.json')).source")
+          [[ "$NATIVE_SOURCE" =~ ^[0-9a-f]{40}$ ]]
+          git fetch origin "$NATIVE_SOURCE" --depth=1
+          export NATIVE_SOURCE
+          node scripts/seat-assemble-natives.mjs
+          node scripts/workspace-assemble-natives.mjs
+          node packages/seat/scripts/assert-shipped-natives.mjs
+          node packages/workspace/scripts/assert-shipped-natives.mjs
+        env:
+          SEAT_NATIVE_X64: ${{ runner.temp }}/release-natives/release-seat-linux-x64/peercred.node
+          SEAT_NATIVE_ARM64: ${{ runner.temp }}/release-natives/release-seat-linux-arm64/peercred.node
+          SEAT_NATIVE_DARWIN_X64: ${{ runner.temp }}/release-natives/release-seat-darwin-x64/peercred.node
+          SEAT_NATIVE_DARWIN_ARM64: ${{ runner.temp }}/release-natives/release-seat-darwin-arm64/peercred.node
+          SEAT_NATIVE_WIN32_X64: ${{ runner.temp }}/release-natives/release-seat-win32-x64/peercred.node
+          SEAT_NATIVE_WIN32_ARM64: ${{ runner.temp }}/release-natives/release-seat-win32-arm64/peercred.node
+          WORKSPACE_NATIVE_X64: ${{ runner.temp }}/release-natives/release-workspace-win32-x64
+          WORKSPACE_NATIVE_ARM64: ${{ runner.temp }}/release-natives/release-workspace-win32-arm64
+          WORKSPACE_NATIVE_DARWIN_X64: ${{ runner.temp }}/release-natives/release-workspace-darwin-x64
+          WORKSPACE_NATIVE_DARWIN_ARM64: ${{ runner.temp }}/release-natives/release-workspace-darwin-arm64
       - name: Compile the Windows process binding
         if: runner.os == 'Windows'
         shell: cmd
