@@ -75,9 +75,18 @@ export type RetainedWriteFacts = {
   target: string;
 };
 
-/** Whether the child may record the paused retained decision. Not defined yet. */
-export function retainedWriteDecision(_facts: RetainedWriteFacts): { write: true } | { write: false; reason: string } {
-  return { write: false, reason: "not defined yet" };
+/** Whether the child may record the paused retained decision: only on a single-process service whose holder at
+ *  the cut is gone (an unreadable start is not proof of that), whose holder now is the pinned occurrence, and whose
+ *  Managers were attested by the target. */
+export function retainedWriteDecision(facts: RetainedWriteFacts): { write: true } | { write: false; reason: string } {
+  if (facts.workerMode) return { write: false, reason: "the service runs a separate worker" };
+  if (sameOwner(facts.cut, facts.pin)) return { write: false, reason: "the service has not changed since the cut" };
+  const gone = facts.cutHolder.state === "dead" || facts.cutHolder.birth !== undefined && facts.cutHolder.birth !== facts.cut.owner.birth;
+  if (!gone) return { write: false, reason: "the service that ran before the update is not proved gone" };
+  if (!facts.holder || facts.holder.pid !== facts.pin.owner.pid || facts.holder.birth !== facts.pin.owner.birth)
+    return { write: false, reason: "the service now is not the one the update verified" };
+  if (facts.workerVersion !== facts.target) return { write: false, reason: `the service does not run Cotal ${facts.target}` };
+  return { write: true };
 }
 
 /** Whether a value read back from the journal is a complete cut. */
