@@ -24,8 +24,12 @@ import type {
   Presence,
   PresenceCondition,
   PresenceStatus,
+  RegistryEndpointsInput,
+  RegistryEndpointsOutput,
+  ResolvedService,
   SubmitAndFollowGoalOptions,
 } from "@cotal-ai/core";
+import type { EmitterEndpoint } from "./emitter-endpoint.js";
 
 /** One delivered copy as the logic sees it. Its identity is the reference itself; settling it goes
  *  through {@link LogicPort.receipt} or {@link LogicPort.take}. */
@@ -111,6 +115,8 @@ export interface LogicPort {
     deliveryLeaseHolder(shard: number): Promise<string | undefined>;
     chatFrontier(): Promise<number>;
     recallChannel(channel: string, sinceSeq: number): Promise<{ messages: CotalMessage[]; seqs: number[]; dropped: boolean; unanswered: boolean }>;
+    /** The broker's live message limit. Throws when not connected. */
+    maxPayload(): number;
   };
 
   readonly call: {
@@ -131,7 +137,15 @@ export interface LogicPort {
     serviceRailCaller(): EpCaller;
     /** Observe frames on `subject` (a turn-notice filter); the handler gets no handle to answer them. */
     tap(handler: (subject: string, msg: CotalMessage | undefined) => void, subject: string): void;
+    /** The registry's listing as this session's credential sees it. */
+    listEndpoints(input: RegistryEndpointsInput): Promise<{ unbound: true } | { unbound?: false; reply: EpAttributedReply; page?: RegistryEndpointsOutput }>;
+    /** The resolved command surface of `endpoint`: compiled contracts and the caller, data only. */
+    describeService(endpoint: string, opts?: { refresh?: boolean; instanceId?: string }): Promise<ResolvedService>;
   };
+
+  /** The event plane's view of the endpoint: exactly the members the event emitter uses, each
+   *  admitted when used. Nothing in it leads back to the endpoint. */
+  events(): EmitterEndpoint;
 }
 
 /** A {@link Delivery}-shaped view of `ref` for logic written against core's delivery: every answer is

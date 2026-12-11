@@ -50,7 +50,8 @@ export function createClaudeEventPlane(agent: MeshAgent, config: AgentConfig, en
     if (stop.signal.aborted) stopped();
     else connected();
   });
-  const principal = principalKey(agent.ep.principal.owner, agent.ep.principal.actor).key;
+  const own = agent.eventPlane.principal();
+  const principal = principalKey(own.owner, own.actor).key;
   const workspaceRoot = resolveEventsStateRoot(env);
   let source = initialSource;
   let mapper: ClaudeMapper | undefined;
@@ -85,7 +86,7 @@ export function createClaudeEventPlane(agent: MeshAgent, config: AgentConfig, en
         process.stderr.write(`[cotal-connector] AG-UI source: a prompt carries an unmeasured ${what}; its turn is published as "unknown" with its text withheld\n`);
       },
     });
-    return AguiEmitter.start<Merged<ClaudeEntry>>({ endpoint: agent.ep, withholdPayloads: config.eventPayloadsWithheld, wal, subjectFrontier, source: merged, map: mapper.mapMerged,
+    return AguiEmitter.start<Merged<ClaudeEntry>>({ endpoint: agent.eventPlane.events(), withholdPayloads: config.eventPayloadsWithheld, wal, subjectFrontier, source: merged, map: mapper.mapMerged,
       onUnreadable: (gap) => process.stderr.write(
         `[cotal-connector] AG-UI source: skipped an unreadable transcript record at offset ${gap.offset} ` +
         `(${gap.bytes} bytes): ${gap.reason}\n`,
