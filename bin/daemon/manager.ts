@@ -690,7 +690,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
    *  caller keeps its own handling of the rejection. */
   const openFailure = (error: unknown): ProbeReply => {
     const message = error instanceof Error ? error.message : String(error);
-    const refused = isConnectRefusal(error) && error.code === "PERMISSION_DENIED"
+    const refused = isConnectRefusal(error) && (error.code === "PERMISSION_DENIED" || error.code === "AUTH_REQUIRED")
       || ["refused", "session-rejected", "signed-out"].includes(String((error as { code?: unknown })?.code));
     const unavailable = unansweredUpdateExchange(error) !== undefined || isConnectRefusal(error) && error.native?.code === "connect-timeout";
     return { ok: false as const, class: refused ? "denied" as const : unavailable ? "unavailable" as const : "unclassified" as const, error: message };
