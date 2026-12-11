@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { withIdpSessionDir } from "@cotal-ai/auth";
+import { unansweredUpdateExchange, withIdpSessionDir } from "@cotal-ai/auth";
 import { homeCotalDir, resolveControlTarget, type UpdateAdmission } from "@cotal-ai/workspace";
 import { askManager } from "@cotal-ai/workspace/control";
 import { pendingHostedWorkflow, queryDaemon } from "./client.js";
@@ -87,7 +87,11 @@ export async function readExecutionPreinstall(request: ExecutionPreinstallReques
         : { disposition: "consent-stop", occupied, hostedSpaces, inventory };
     }
   } catch (error) {
-    admission = deferred(`machine daemon custody could not be checked: ${error instanceof Error ? error.message : String(error)}`);
+    // A Manager whose exchange host or sign-in service gave no response is left to the generation watcher,
+    // which counts its seats locally before any restart; the reconcile child releases this reason
+    // (update-watcher-admission.ts). Every other failure keeps custody unchecked.
+    admission = usesHostedGenerationWatcher() && unansweredUpdateExchange(error) !== undefined ? deferred(waitForLegacySeats)
+      : deferred(`machine daemon custody could not be checked: ${error instanceof Error ? error.message : String(error)}`);
   }
   if (!sameUpdateDaemon(daemon, await observeUpdateDaemon())) throw new Error("machine daemon lifetime changed during target admission");
   // Released updaters (0.165.4 to 0.168.0) refuse a receipt whose `occupied` is not a non-negative
