@@ -15,7 +15,8 @@ import {
 } from "@cotal-ai/core";
 import { CustodialPtyRuntime } from "./custodial-pty.js";
 import { LegacyPtyRuntime } from "./pty.js";
-import { unsupportedTransport } from "@cotal-ai/seat";
+import { ScopedPtyRuntime, type SeatAssignmentSource } from "./scoped-pty.js";
+import { launchingUserService, unsupportedTransport } from "@cotal-ai/seat";
 import { manifestExtensionNames, materializeFromManifest, runtimeInstallHint } from "@cotal-ai/workspace";
 
 export type { Runtime, RuntimeKind, AgentHandle, AttachSession } from "@cotal-ai/core";
@@ -155,8 +156,8 @@ export type RuntimeMode = RuntimeKind | "auto";
 /** Build the runtime a manager will spawn through. `pty` ships with the manager and is what `auto`
  *  resolves to. Every other name resolves a self-registered {@link RuntimeProvider}; an explicit
  *  provider that is absent or unreachable throws, never a silent fallback to pty. */
-export function createRuntime(mode: RuntimeMode, session: string): Runtime {
-  return ownLaunchArtifacts(createBackend(mode, session));
+export function createRuntime(mode: RuntimeMode, session: string, assignment?: SeatAssignmentSource): Runtime {
+  return ownLaunchArtifacts(createBackend(mode, session, assignment));
 }
 
 /** The bundled Linux node-pty can import on musl but crash the manager on its first spawn. */
@@ -174,7 +175,7 @@ export function ptyPlatformRefusal(): string | undefined {
   return "Cotal's built-in PTY runtime requires glibc on Linux. Alpine and other musl distributions cannot start this runtime. Use a glibc distribution or container such as Debian, Ubuntu, or Fedora.";
 }
 
-function createBackend(mode: RuntimeMode, session: string): Runtime {
+function createBackend(mode: RuntimeMode, session: string, assignment?: SeatAssignmentSource): Runtime {
   const kind: RuntimeKind = mode === "auto" ? "pty" : mode;
   if (kind === "pty") {
     // node-pty's native spawn-helper hangs before exec under Bun — it never becomes the child, so
@@ -188,6 +189,9 @@ function createBackend(mode: RuntimeMode, session: string): Runtime {
       );
     const refusal = ptyPlatformRefusal();
     if (refusal) throw new Error(refusal);
+    // Inside a user service (a hosted Manager unit) a stop of that service would end an in-process
+    // terminal seat, so terminal seats go under a scoped custodian there. Anywhere else, as before.
+    if (assignment && process.platform === "linux" && launchingUserService()) return new ScopedPtyRuntime(assignment);
     return new PtyRuntime();
   }
   let provider: RuntimeProvider;
