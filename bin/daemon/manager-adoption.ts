@@ -77,14 +77,18 @@ export const LOCAL_ONLY_SENTENCE = (instanceId: string): string => `Manager ${in
 
 export const connectors = (data: unknown): HostedManager["connectors"] => (data as { connectors?: HostedManager["connectors"] } | undefined)?.connectors;
 
-export async function observeAdoptedManager(l: Live, instanceId: string, probe: (l: Live, instanceId: string) => Promise<{ ok: boolean; data?: unknown }>, closed: () => boolean, refusalFile: (space: string) => string, observe: (l: Live) => void): Promise<void> {
+export async function observeAdoptedManager(l: Live, instanceId: string, probe: (l: Live, instanceId: string) => Promise<ProbeReply>, closed: () => boolean, refusalFile: (space: string) => string, observe: (l: Live) => void): Promise<void> {
   const selected = l.child;
   const reply = await probe(l, instanceId);
   if (l.child !== selected || l.stopping || closed()) return;
-  if (reply.ok) {
+  // The session is pinned to this instance; an answer that names another one still does not count.
+  if (reply.ok && (reply.instanceId === undefined || reply.instanceId === instanceId)) {
     rmSync(refusalFile(l.view.space), { force: true });
     l.startupFailure = undefined; l.exits = undefined;
     l.view = { ...l.view, state: "answering", connectors: connectors(reply.data), reason: undefined, lastRefusal: undefined, next: undefined, observedAt: new Date().toISOString() };
+  } else if (!reply.ok && reply.class === "unavailable") {
+    // Adopted by local proof alone: no answering state and no seat inventory. Its last answer stays as observedAt.
+    l.view = { ...l.view, state: "starting", reason: LOCAL_ONLY_SENTENCE(instanceId), next: undefined };
   }
   observe(l);
 }
