@@ -190,6 +190,13 @@ export function recordRetainedPending(closureNonce: string | undefined, pending:
   return true;
 }
 
+/** Replace the exact standing record with its successor in one write, under the closure whose nonce the caller
+ *  holds: the successor stands only if the record on disk is still `standing`, byte for byte; otherwise nothing is
+ *  written. Not defined yet. */
+export function replaceUpdateRecovery(_closureNonce: string | undefined, _standing: UpdateRecovery, _successor: Omit<UpdateRecovery, "v" | "recordedAt">): boolean {
+  return false;
+}
+
 /** Remove the marker, spent or not: the parent's first child has returned, so no later child may take it. */
 export function dropInitialActivation(): void {
   const record = readUpdateRecovery();
