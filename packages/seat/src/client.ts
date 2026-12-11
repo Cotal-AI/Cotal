@@ -241,23 +241,25 @@ export class SeatClient {
   }
 
   /** Whether the custodian recorded generation `gen` as released, read over a fresh connection that
-   *  claims nothing. Only a report of that same generation answers: released, or still held. A later
-   *  generation means another holder claimed since, which happens after a release too, so it leaves
-   *  the outcome unknown. */
+   *  claims nothing. Only a report of that same generation answers: `released: true`, or an explicit
+   *  `released: false` for still held. A missing field (a custodian that does not report it), a later
+   *  generation (another holder claimed since, which happens after a release too), or a read that
+   *  fails all leave the outcome unknown. */
   private async releasedAt(gen: number): Promise<number> {
     const { space, managerInstanceId } = this.record;
     const probe = new SeatClient(this.record);
+    let greeting: Extract<ServerReply, { op: "hello" }>;
     try {
-      const greeting = await probe.greet({ op: "hello", token: this.record.token, seat: this.record.id, space, managerInstanceId });
-      if (greeting.gen === gen && greeting.released === true) return gen;
-      if (greeting.gen === gen) throw new Error(`generation ${gen} was not released: the custodian reports generation ${gen} held`);
-      throw new Error(`the custodian now reports generation ${greeting.gen ?? "none"}, so whether ${gen} was released cannot be read`);
+      greeting = await probe.greet({ op: "hello", token: this.record.token, seat: this.record.id, space, managerInstanceId });
     } catch (e) {
-      if (/was not released/.test((e as Error).message)) throw e;
       throw new Error(`the handover of generation ${gen} has an unknown outcome: ${(e as Error).message}`);
     } finally {
       probe.close();
     }
+    if (greeting.gen === gen && greeting.released === true) return gen;
+    if (greeting.gen === gen && greeting.released === false) throw new Error(`generation ${gen} was not released: the custodian reports generation ${gen} held`);
+    const seen = greeting.gen !== gen ? `the custodian now reports generation ${greeting.gen ?? "none"}` : `the custodian reports generation ${gen} without saying whether it was released`;
+    throw new Error(`the handover of generation ${gen} has an unknown outcome: ${seen}`);
   }
 
   /** Gives the seat up on a clean stop: the custodian keeps the child running for the next claim. */
