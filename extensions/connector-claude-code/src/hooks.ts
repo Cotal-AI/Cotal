@@ -138,11 +138,23 @@ async function waitForStopText(ev: HookEvent): Promise<void> {
 function stopFailure(ev: HookEvent): { message: string; code?: string } | undefined {
   if (ev.hook_event_name !== "StopFailure") return undefined;
   const code = typeof ev.error === "string" && ev.error ? ev.error : undefined;
-  const detail = typeof ev.error_details === "string" ? ev.error_details.trim() : "";
   return {
-    message: detail || `claude turn ended on ${code ?? "an unreported error"}`,
+    message: failureText(ev) ?? `claude turn ended on ${code ?? "an unreported error"}`,
     ...(code ? { code } : {}),
   };
+}
+
+/** The note a failed turn's run turns yield `blocked` with: claude's code, then its words. */
+function failureNote(failed: { message: string; code?: string }): string {
+  return failed.code && !failed.message.includes(failed.code) ? `${failed.code}: ${failed.message}` : failed.message;
+}
+
+/** Claude's own words for a failed turn. Its hook schema names `error_details`, and 2.1.340 sends the
+ *  text of a `model_not_found` in `last_assistant_message` with no `error_details`. */
+function failureText(ev: HookEvent): string | undefined {
+  for (const field of [ev.error_details, ev.last_assistant_message])
+    if (typeof field === "string" && field.trim()) return field.trim();
+  return undefined;
 }
 
 const CLAUDE_FAILURE_CONDITIONS: Record<string, PresenceConditionCode> = {
@@ -164,7 +176,7 @@ const CLAUDE_FAILURE_CONDITIONS: Record<string, PresenceConditionCode> = {
 function failureCondition(ev: HookEvent): PresenceCondition | undefined {
   if (ev.hook_event_name !== "StopFailure") return undefined;
   const source = typeof ev.error === "string" && ev.error ? ev.error : undefined;
-  const message = typeof ev.error_details === "string" && ev.error_details.trim() ? ev.error_details.trim() : undefined;
+  const message = failureText(ev);
   return {
     code: source === undefined ? "failed" : (CLAUDE_FAILURE_CONDITIONS[source] ?? "failed"),
     ...(source ? { source } : {}),
@@ -382,9 +394,9 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
   };
 
   /** Presence is advisory — never let a failed publish skip the delivery work around it. */
-  const safeStatus = async (agent: MeshAgent, status: PresenceStatus, activity?: string): Promise<void> => {
+  const safeStatus = async (agent: MeshAgent, status: PresenceStatus, activity?: string, failure?: string): Promise<void> => {
     try {
-      await agent.setStatus(status, activity);
+      await agent.setStatus(status, activity, failure);
     } catch {
       /* best-effort */
     }
@@ -685,9 +697,10 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
           // killed by a rate limit or a billing error had simply finished. See {@link stopFailure}
           // for which signals count and why. `RUN_ERROR` closes the run on its own, so there is no
           // second terminal to follow it.
-          await closeEvents(stoppedAt, stopFailure(ev));
+          const failed = stopFailure(ev);
+          await closeEvents(stoppedAt, failed);
           if (event === "StopFailure") await safeCondition(agent, failureCondition(ev) ?? null);
-          await safeStatus(agent, "idle");
+          await safeStatus(agent, "idle", undefined, failed && failureNote(failed));
           // Now idle: if ambient channel chatter was held while we were busy, ask the channel to
           // wake one turn so its UserPromptSubmit surfaces the batch. (Ack sites are two: the
           // delivery verdict in onReply, and the focus ingest ack-drop for ambient/mentions a focus

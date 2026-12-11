@@ -32,6 +32,7 @@ const cfg: AgentConfig = {
 };
 
 const yields: Record<string, unknown>[] = [];
+const conditions: unknown[] = [];
 let pending = [{ goalId: "g1", payload: JSON.stringify({ run: "r1", step: "/turn#0", context: "fix the flaky test", noticeIds: [] }), acceptedAt: Date.now(), deadlineAt: Date.now() + 300_000 }];
 const agent = new MeshAgent(cfg);
 (agent as unknown as { ep: unknown }).ep = {
@@ -40,6 +41,7 @@ const agent = new MeshAgent(cfg);
   noteActivity() {},
   setActivity: async () => {},
   setAttention: async () => {},
+  setCondition: async (condition: unknown) => { conditions.push(condition); },
   joinedChannels: () => [],
   getChannelConfig: () => undefined,
   invokeService: async (_ep: string, command: string, args: unknown) => {
@@ -112,9 +114,11 @@ console.log("4 — a turn that ends on StopFailure yields blocked with claude's 
   const failed = yields.find((y) => y.goalId === "g3");
   check("StopFailure yields blocked for the surfaced turn, not done", failed?.status === "blocked", JSON.stringify(yields));
   check("...with claude's error code and text as its note", typeof failed?.note === "string" && failed.note.includes("model_not_found") && failed.note.includes(text), failed);
+  const condition = conditions.at(-1) as { code?: string; source?: string; message?: string } | undefined;
+  check("...and presence carries the same text in a model condition", condition?.code === "model" && condition.source === "model_not_found" && condition.message === text, conditions);
 }
 
-const EXPECTED_CELLS = 11;
+const EXPECTED_CELLS = 12;
 const ran = pass + fail;
 console.log(`\nturn-frames.smoke: ${pass} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {

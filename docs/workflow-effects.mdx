@@ -208,7 +208,9 @@ still owes a pull. A seat with no turn or pending pull sends no requests after r
 ([SPEC §14.3](../SPEC.md#143-the-run-record)). The payload the seat reads names the run and the
 step and carries the rendered run context, plus any pending notices addressed to it, which the
 turn consumes. The seat yields through `cotal_yield` (`done`, `blocked`, or `handoff` with an
-addressee), and ending its host turn yields `done` for every turn it was shown. A
+addressee), and ending its host turn yields `done` for every turn it was shown. A host turn
+that its connector reports as failed, as Claude Code's does on `StopFailure`, yields `blocked`
+instead, with the harness's error as the note. A
 `cotal_status` call changes presence only, including when it sets `idle`. It does not yield a turn.
 If a yield times out with an unknown outcome, it may already be recorded. After reconnecting,
 retry the same turn id and intended status. An already-settled reply confirms a terminal turn,
