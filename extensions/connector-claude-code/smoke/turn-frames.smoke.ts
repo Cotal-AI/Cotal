@@ -10,6 +10,7 @@
  *      the next frame instead of arming a `done` for work the model never saw.
  *   2. Once delivered, the coming `Stop` auto-yields `done` through the presence funnel.
  *   3. `PreToolUse`, `Notification` and `Stop` never surface an ordinary run turn.
+ *   4. A turn that ends on `StopFailure` yields `blocked` with claude's error as the note, never `done`.
  *
  * No broker and no relay process: the shipped handle + onReply are driven directly with
  * synthesized frames over a scripted endpoint. Run: pnpm smoke:claude-turn-frames
@@ -96,7 +97,24 @@ console.log("3 — tool and notification frames leave ordinary run turns pending
   check("SessionStart is an injectable frame too", contextOf(r).includes("next task") && agent.peekPendingTurns() === undefined, contextOf(r).slice(0, 120));
 }
 
-const EXPECTED_CELLS = 9;
+console.log("4 — a turn that ends on StopFailure yields blocked with claude's error, never done");
+{
+  pending = [{ goalId: "g3", payload: JSON.stringify({ run: "r1", step: "/turn#2", context: "carry out this task with gpt sol 6.1", noticeIds: [] }), acceptedAt: Date.now(), deadlineAt: Date.now() + 300_000 }];
+  await (agent as unknown as { pollTurns(): Promise<void> }).pollTurns();
+  const ev = frame("UserPromptSubmit");
+  await claude.handle(agent, ev);
+  claude.onReply(ev, true);
+  // What claude 2.1.340 sends for a model its API does not serve: the error text rides
+  // `last_assistant_message`, and the payload carries no `error_details`.
+  const text = "There's an issue with the selected model (gpt sol 6.1). It may not exist or you may not have access to it. Run --model to pick a different model.";
+  await claude.handle(agent, { hook_event_name: "StopFailure", transcript_path: "/tmp/none.jsonl", error: "model_not_found", last_assistant_message: text });
+  await tick();
+  const failed = yields.find((y) => y.goalId === "g3");
+  check("StopFailure yields blocked for the surfaced turn, not done", failed?.status === "blocked", JSON.stringify(yields));
+  check("...with claude's error code and text as its note", typeof failed?.note === "string" && failed.note.includes("model_not_found") && failed.note.includes(text), failed);
+}
+
+const EXPECTED_CELLS = 11;
 const ran = pass + fail;
 console.log(`\nturn-frames.smoke: ${pass} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {
