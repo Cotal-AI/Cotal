@@ -1,9 +1,12 @@
 /**
  * The three answers to "does this launcher run inside a systemd user service": inside (and which
  * unit), proved outside, or cannot tell. Fed the text `/proc/self/cgroup` would hold, so it starts
- * nothing and needs no particular host.
+ * nothing and needs no particular host. The S cells refuse a launch before any process starts.
  */
 import * as scope from "../src/scope.js";
+import { existsSync, rmSync } from "node:fs";
+import { makeSeatRoot } from "@cotal-ai/smoke-kit";
+import { launchSeat, reapSeat, recordPath, seatId, type SeatRecord } from "../src/index.js";
 
 let pass = 0;
 let fail = 0;
@@ -51,6 +54,36 @@ check("P7 a hybrid hierarchy (v1 lines beside the 0:: line): unknown, as the hos
 
 const garbage = read("not a cgroup file\n");
 check("P8 a shape it does not know: unknown, never outside", garbage?.state === "unknown", garbage);
+
+const sub = read("0::/user.slice/user-1000.slice/user@1000.service/app.slice/cotal-manager-abc-def.service/worker\n");
+check("P9 a subgroup under a user service (the leaf is not the .service): not proved outside; inside, naming the enclosing service", sub?.state === "inside" && sub.unit === "cotal-manager-abc-def.service", sub);
+
+const deep = read("0::/user.slice/user-1000.slice/user@1000.service/app.slice/cotal-manager-abc-def.service/a/b.scope\n");
+check("P10 a deeper group of any kind under a user service: inside, naming that service, never outside", deep?.state === "inside" && deep.unit === "cotal-manager-abc-def.service", deep);
+
+// S: a launch the caller chose to scope carries that requirement to the spawn boundary. The required
+// service is one no host runs this suite in, so the launcher's own read can never meet it: the launch
+// must refuse before any process exists, wherever the suite runs.
+if (process.platform === "linux") {
+  const root = makeSeatRoot("cotal-seat-req-");
+  const id = seatId();
+  let refused = "";
+  let started: SeatRecord | undefined;
+  try {
+    started = launchSeat({
+      root, name: "required", id, cwd: process.cwd(), space: "space-under-test", managerInstanceId: "manager-under-test",
+      spec: { command: process.execPath, args: ["-e", "setInterval(()=>{},1000)"], env: { PATH: process.env.PATH ?? "" } },
+      userService: "cotal-never-this-host.service",
+    } as Parameters<typeof launchSeat>[0]);
+  } catch (e) {
+    refused = (e as Error).message;
+  }
+  check("S1 a launch chosen scoped refuses before spawn when its launcher is not in the required user service: no custody record", refused !== "" && !existsSync(recordPath(root, id)), { refused, record: existsSync(recordPath(root, id)) });
+  check("S2 the refusal says the seat was not started because its scope placement could not be met", /not started/.test(refused) && /scope/.test(refused), refused);
+  // Before the fix the launch is not refused and starts this suite's own seat: reap exactly that one.
+  if (started) await reapSeat(root, started.id, { graceMs: 3_000 }).catch(() => undefined);
+  rmSync(root, { recursive: true, force: true });
+}
 
 console.log(`\nSEAT USER SERVICE ${fail === 0 ? "OK" : "FAILED"} (${pass} passed, ${fail} failed)`);
 process.exit(fail === 0 ? 0 : 1);
