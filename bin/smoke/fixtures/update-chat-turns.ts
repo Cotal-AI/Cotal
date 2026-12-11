@@ -30,6 +30,13 @@ const FIELD_SHAPES: ReadonlyArray<readonly [RegExp, string]> = [
   [/accepted the connection but is not answering/, "mesh not answering"],
 ];
 
+/** What the chat cells need from a rig: where its CLI is, how to run it, its agents, and the versions running now. */
+export interface ChatRig {
+  prefix: string; root: string; env: NodeJS.ProcessEnv; space: string;
+  cotal: Rig["cotal"]; seats: Rig["seats"];
+  versions(label: string): Promise<unknown>;
+}
+
 type ChatRecord = { schemaVersion: 1; type: string; id?: string | null; outcome?: string; result?: any; error?: { code?: string; message?: string }; message?: any };
 type Turn = { agent: string; n: number; session: string; sentAt: number; outcome: string; code?: string; message?: string; messageId?: string; answeredAt?: number; answers: number; stage: string };
 
@@ -47,7 +54,7 @@ class ChatProbe {
   private stderr = "";
   private next = 0;
 
-  constructor(rig: Rig, readonly name: string) {
+  constructor(rig: Pick<ChatRig, "prefix" | "root" | "env" | "space">, readonly name: string) {
     const launcher = windows ? join(rig.prefix, "cotal.cmd") : join(rig.prefix, "bin/cotal");
     const argv = ["chat", "--stdio", "--space", rig.space, "--name", name];
     const options = { cwd: join(rig.root, "project"), env: rig.env, windowsHide: true };
@@ -128,14 +135,19 @@ class ChatProbe {
   }
 }
 
-/** The Manager answering for the space, its own loaded version, and each seat's connector sets, read from the processes. */
-async function versions(rig: Rig, label: string) {
+/** Each seat's connector sets, and the given Manager's own loaded version, read from the processes. */
+export async function processVersions(rig: Pick<ChatRig, "seats">, label: string, manager: { pid?: number; state?: string; reported?: string } | undefined) {
+  const seats = await rig.seats(`${label}: agents`).catch(() => []);
+  return { at: Date.now(), manager: manager ? { pid: manager.pid ?? null, state: manager.state ?? null, reported: manager.reported ?? null, loaded: manager.pid ? loadedVersion(manager.pid) ?? null : null } : null,
+    seats: seats.map(seat => ({ name: seat.name, pid: seat.pid, sets: seat.pid ? loadedConnectorSets(seat.pid) : [] })) };
+}
+
+/** The service-hosted Manager answering for the space, as the service's status names it. */
+async function hostedVersions(rig: Rig, label: string) {
   const status = await rig.cotal(`${label}: daemon status`, ["daemon", "status", "--json"], { timeout: 60_000 });
   let row: { pid?: number; managerVersion?: string; state?: string } | undefined;
   try { row = (JSON.parse(status.stdout).result?.managers ?? []).find((m: { space: string }) => m.space === rig.space); } catch { /* not answering */ }
-  const seats = await rig.seats(`${label}: agents`).catch(() => []);
-  return { at: Date.now(), manager: row ? { pid: row.pid ?? null, state: row.state ?? null, reported: row.managerVersion ?? null, loaded: row.pid ? loadedVersion(row.pid) ?? null : null } : null,
-    seats: seats.map(seat => ({ name: seat.name, pid: seat.pid, sets: seat.pid ? loadedConnectorSets(seat.pid) : [] })) };
+  return processVersions(rig, label, row && { pid: row.pid, state: row.state, reported: row.managerVersion });
 }
 
 async function answered(turns: readonly Turn[], ms: number): Promise<boolean> {
@@ -144,7 +156,7 @@ async function answered(turns: readonly Turn[], ms: number): Promise<boolean> {
   return settled();
 }
 
-async function runUpdate(rig: Rig, label: string) {
+async function runUpdate(rig: Pick<ChatRig, "cotal">, label: string) {
   const startedAt = Date.now();
   const update = await rig.cotal(label, ["update", "--self"], { timeout: 3_600_000, ...(windows ? {} : { answer: { when: promptLine, with: "n\n", afterMs: 0 } }) });
   return { startedAt, endedAt: Date.now(), exit: update.exit, signal: update.signal, tail: (update.stdout + update.stderr).slice(-1200) };
@@ -166,7 +178,7 @@ function firstAnswerAfter(turns: readonly Turn[], from: number): number | null {
 }
 
 /** Turns every 3 s on the session opened before the update and, every 21 s, on a newly opened one, until the update exits. */
-async function turnsDuring(rig: Rig, label: string, old: ChatProbe, probes: ChatProbe[], send: (probe: ChatProbe, stage: string) => Promise<Turn[]>,
+async function turnsDuring(rig: ChatRig, label: string, old: ChatProbe, probes: ChatProbe[], send: (probe: ChatProbe, stage: string) => Promise<Turn[]>,
   stages: Array<[string, unknown]>, done: () => boolean): Promise<void> {
   for (let tick = 0; !done(); tick++) {
     void send(old, "during");
@@ -175,12 +187,72 @@ async function turnsDuring(rig: Rig, label: string, old: ChatProbe, probes: Chat
       probes.push(fresh);
       void fresh.open().then(open => open && !done() ? send(fresh, "during") : undefined);
     }
-    if (tick % 5 === 0) void versions(rig, `${label} during`).then(sample => stages.push(["during", sample]));
+    if (tick % 5 === 0) void rig.versions(`${label} during`).then(sample => stages.push(["during", sample]));
     await delay(3_000);
   }
 }
 
-/** Before, during and right after the update: numbered turns on a session opened before it and on new ones. */
+/** Before, during and right after the update: numbered turns on a session opened before it and on new ones.
+ *  `activate` makes the update find the target; the rig is closed by the caller. */
+export async function measureChatTurns(rig: ChatRig, label: string, activate: () => void): Promise<void> {
+  const probes: ChatProbe[] = [];
+  const counter = new Map<string, number>(AGENTS.map(agent => [agent, 0]));
+  const send = (probe: ChatProbe, stage: string) => Promise.all(AGENTS.map(agent => {
+    const n = (counter.get(agent) ?? 0) + 1;
+    counter.set(agent, n);
+    return probe.turn(agent, n, stage);
+  }));
+  try {
+    const stages: Array<[string, unknown]> = [["before", await rig.versions(`${label} before`)]];
+    const old = new ChatProbe(rig, "probe_old");
+    probes.push(old);
+    check(`${label}: rig: the chat session opened before the update answers its connection request`, await old.open(), old.report());
+    const before: Turn[] = [];
+    for (let i = 0; i < 3; i++) before.push(...await send(old, "before"));
+    check(`${label}: rig: before the update each agent answers every numbered turn`, await answered(before, READ_MS), before);
+    activate();
+    let done = false;
+    const running = runUpdate(rig, `${label} cotal update --self`).finally(() => { done = true; });
+    const during = turnsDuring(rig, label, old, probes, send, stages, () => done);
+    const update = await running;
+    await during;
+    console.log(`  ${label} update: ${JSON.stringify({ exit: update.exit, signal: update.signal, elapsedMs: update.endedAt - update.startedAt })}`);
+    check(`${label}: rig: the update exits 0`, update.exit === 0, update.tail);
+    const afterOld = await send(old, "after");
+    const fresh = new ChatProbe(rig, "probe_after");
+    probes.push(fresh);
+    const freshOpen = await fresh.open();
+    const afterNew = freshOpen ? await send(fresh, "after") : [];
+    await answered([...afterOld, ...afterNew], READ_MS);
+    stages.push(["after", await rig.versions(`${label} after`)]);
+    const oldMs = firstAnswerAfter(afterOld, update.endedAt), newMs = firstAnswerAfter(afterNew, update.endedAt);
+    console.log(`  ${label} first useful answer after the update exited: ${JSON.stringify({ oldSessionMs: oldMs, newSessionMs: newMs, newSessionOpenMs: fresh.report().openMs })}`);
+    check(`${label}: right after the update, the session opened before it gets a useful answer`, oldMs !== null, afterOld);
+    check(`${label}: right after the update, a newly opened session gets a useful answer`, freshOpen && newMs !== null, { session: fresh.report(), turns: afterNew });
+    await answered(probes.flatMap(probe => probe.turns), READ_MS);
+    report(label, probes, stages, update.startedAt);
+    check(`${label}: the session opened before the update is the same session after it`, old.opened !== undefined && !old.ended, old.report());
+  } finally {
+    for (const probe of probes) await probe.close();
+  }
+}
+
+/** Every turn and session as read, and the requirement checks over them. */
+function report(label: string, probes: readonly ChatProbe[], stages: ReadonlyArray<[string, unknown]>, startedAt: number): void {
+  const all = probes.flatMap(probe => probe.turns);
+  for (const turn of all) console.log(`  ${label} turn: ${JSON.stringify({ ...turn, shape: shapeOf(turn.message), sentAt: turn.sentAt - startedAt, answeredAfterMs: turn.answeredAt === undefined ? null : turn.answeredAt - turn.sentAt })}`);
+  for (const [stage, sample] of stages) console.log(`  ${label} versions ${stage}: ${JSON.stringify(sample)}`);
+  console.log(`  ${label} sessions: ${JSON.stringify(probes.map(probe => probe.report()))}`);
+  const refused = all.filter(turn => turn.stage === "during" && turn.outcome !== "stored")
+    .map(turn => ({ session: turn.session, agent: turn.agent, n: turn.n, outcome: turn.outcome, code: turn.code ?? null, shape: shapeOf(turn.message) }));
+  const unopened = probes.filter(probe => !probe.opened).map(probe => probe.report());
+  check(`${label}: during the update no chat session open and no turn is refused or left unknown`, refused.length === 0 && unopened.length === 0, { refused, unopened });
+  const rows = sequences(probes);
+  check(`${label}: each agent's numbered turns come back once each, with no gap, in order, on every session`,
+    rows.every(row => !row.missing.length && !row.duplicated.length && !row.outOfOrder), rows);
+}
+
+/** The user-auth space whose Manager the service hosts: chat sessions open through the auth service. */
 export function chatTurnsCell(): Cell {
   const label = "T";
   return {
@@ -189,55 +261,8 @@ export function chatTurnsCell(): Cell {
       const pair = target as unknown as Pair;
       const rig = await startRig({ source: pair.source, shape: "npm", label: "chat-turns", registry: pair.url, answers: true });
       const restore = pair.configure(rig.home, pair.url);
-      const probes: ChatProbe[] = [];
-      const counter = new Map<string, number>(AGENTS.map(agent => [agent, 0]));
-      const send = (probe: ChatProbe, stage: string) => Promise.all(AGENTS.map(agent => {
-        const n = (counter.get(agent) ?? 0) + 1;
-        counter.set(agent, n);
-        return probe.turn(agent, n, stage);
-      }));
-      try {
-        const stages: Array<[string, unknown]> = [["before", await versions(rig, `${label} before`)]];
-        const old = new ChatProbe(rig, "probe_old");
-        probes.push(old);
-        check(`${label}: rig: the chat session opened before the update answers its connection request`, await old.open(), old.report());
-        const before: Turn[] = [];
-        for (let i = 0; i < 3; i++) before.push(...await send(old, "before"));
-        check(`${label}: rig: before the update each agent answers every numbered turn`, await answered(before, READ_MS), before);
-        pair.activateTarget();
-        let done = false;
-        const running = runUpdate(rig, `${label} cotal update --self`).finally(() => { done = true; });
-        const during = turnsDuring(rig, label, old, probes, send, stages, () => done);
-        const update = await running;
-        await during;
-        console.log(`  ${label} update: ${JSON.stringify({ exit: update.exit, signal: update.signal, elapsedMs: update.endedAt - update.startedAt })}`);
-        check(`${label}: rig: the update exits 0`, update.exit === 0, update.tail);
-        const afterOld = await send(old, "after");
-        const fresh = new ChatProbe(rig, "probe_after");
-        probes.push(fresh);
-        const freshOpen = await fresh.open();
-        const afterNew = freshOpen ? await send(fresh, "after") : [];
-        await answered([...afterOld, ...afterNew], READ_MS);
-        stages.push(["after", await versions(rig, `${label} after`)]);
-        const oldMs = firstAnswerAfter(afterOld, update.endedAt), newMs = firstAnswerAfter(afterNew, update.endedAt);
-        console.log(`  ${label} first useful answer after the update exited: ${JSON.stringify({ oldSessionMs: oldMs, newSessionMs: newMs, newSessionOpenMs: fresh.report().openMs })}`);
-        check(`${label}: right after the update, the session opened before it gets a useful answer`, oldMs !== null, afterOld);
-        check(`${label}: right after the update, a newly opened session gets a useful answer`, freshOpen && newMs !== null, { session: fresh.report(), turns: afterNew });
-        await answered(probes.flatMap(probe => probe.turns), READ_MS);
-        const all = probes.flatMap(probe => probe.turns);
-        for (const turn of all) console.log(`  ${label} turn: ${JSON.stringify({ ...turn, shape: shapeOf(turn.message), sentAt: turn.sentAt - update.startedAt, answeredAfterMs: turn.answeredAt === undefined ? null : turn.answeredAt - turn.sentAt })}`);
-        for (const [stage, sample] of stages) console.log(`  ${label} versions ${stage}: ${JSON.stringify(sample)}`);
-        console.log(`  ${label} sessions: ${JSON.stringify(probes.map(probe => probe.report()))}`);
-        const refused = all.filter(turn => turn.stage === "during" && turn.outcome !== "stored")
-          .map(turn => ({ session: turn.session, agent: turn.agent, n: turn.n, outcome: turn.outcome, code: turn.code ?? null, shape: shapeOf(turn.message) }));
-        const unopened = probes.filter(probe => !probe.opened).map(probe => probe.report());
-        check(`${label}: during the update no chat session open and no turn is refused or left unknown`, refused.length === 0 && unopened.length === 0, { refused, unopened });
-        const rows = sequences(probes);
-        check(`${label}: each agent's numbered turns come back once each, with no gap, in order, on every session`,
-          rows.every(row => !row.missing.length && !row.duplicated.length && !row.outOfOrder), rows);
-        check(`${label}: the session opened before the update is the same session after it`, old.opened !== undefined && !old.ended, old.report());
-      } finally {
-        for (const probe of probes) await probe.close();
+      try { await measureChatTurns({ ...rig, versions: label => hostedVersions(rig, label) }, label, () => pair.activateTarget()); }
+      finally {
         try { restore(); } finally { await rig.close(); }
       }
     },
