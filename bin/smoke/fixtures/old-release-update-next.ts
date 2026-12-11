@@ -118,8 +118,10 @@ async function noRepairLeft(rig: Rig, label: string) {
   const version = await rig.cotal("version", ["--version"]);
   const text = version.stdout + version.stderr;
   const repair = text.split(/\r?\n/).filter(line => /needs repair|Reconciliation pending|updates are paused/i.test(line));
-  check(`${label}: no recovery record and no repair line afterwards`, !existsSync(recoveryFile) && repair.length === 0,
-    { recovery: existsSync(recoveryFile) ? JSON.parse(readFileSync(recoveryFile, "utf8")) : null, repair, stderr: version.stderr.slice(-800) });
+  // A cleared record is the file holding `null` (clearUpdateRecovery, packages/workspace/src/updates.ts).
+  const recovery: unknown = existsSync(recoveryFile) ? JSON.parse(readFileSync(recoveryFile, "utf8")) : null;
+  check(`${label}: no recovery record and no repair line afterwards`, recovery === null && repair.length === 0,
+    { recovery, repair, stderr: version.stderr.slice(-800) });
 }
 
 /** One step 1 cell: `cotal update --self` from the candidate to candidate+1 with two running agents. */
