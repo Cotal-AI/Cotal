@@ -18,6 +18,7 @@ import { writeManagerCleanup } from "../daemon/manager-cleanup.js";
 import { hostsNothing } from "../daemon/manager-move.js";
 import type { ManagerHost } from "../daemon/manager-host.js";
 import { INTERNAL_MANAGER_FIELDS, publicDaemonStatus } from "../daemon/protocol.js";
+import { stampWorkerOccurrence } from "../daemon/worker-owner.js";
 import type { Live } from "../daemon/manager.js";
 
 const counted = countedAssert(assertBase);
@@ -207,6 +208,24 @@ try {
   });
   await group("observation fields: a plain child records nothing", async () => {
     assert.deepEqual(await observationFields({ pid: 5 }, { ok: true, data: {} }), {}, "only an adopted unit has a birth and a local proof");
+  });
+  // The owner's own id of the worker occurrence that produced a status reply: stamped only while that worker is the
+  // active one, never taken from the worker, and stripped from every command output.
+  await group("worker occurrence: the active worker's own reply carries the owner's id", async () => {
+    const replying = { occurrence: "occ-1" };
+    assert.equal(stampWorkerOccurrence({ version: "2.0.0" } as never, replying, replying).workerOccurrence, "occ-1");
+  });
+  await group("worker occurrence: a worker-supplied value is discarded", async () => {
+    const replying = { occurrence: "occ-1" };
+    assert.equal(stampWorkerOccurrence({ version: "2.0.0", workerOccurrence: "forged" } as never, replying, replying).workerOccurrence, "occ-1");
+    assert.equal("workerOccurrence" in stampWorkerOccurrence({ version: "2.0.0", workerOccurrence: "forged" } as never, undefined, undefined), false, "no replying worker: no id at all");
+  });
+  await group("worker occurrence: a reply from a worker that is no longer active carries no id", async () => {
+    assert.equal("workerOccurrence" in stampWorkerOccurrence({ version: "2.0.0" } as never, { occurrence: "occ-1" }, { occurrence: "occ-2" }), false);
+    assert.equal("workerOccurrence" in stampWorkerOccurrence({ version: "2.0.0" } as never, { occurrence: "occ-1" }, undefined), false);
+  });
+  await group("worker occurrence: never printed", async () => {
+    assert.equal("workerOccurrence" in publicDaemonStatus({ version: "2.0.0", workerOccurrence: "occ-1" } as never), false);
   });
   // The internal fields never reach a command's output: `daemon status --json` and the desktop status print
   // publicDaemonStatus, which keeps every other field as it is.
