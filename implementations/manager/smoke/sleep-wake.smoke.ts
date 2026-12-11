@@ -1585,6 +1585,18 @@ process.env.USERPROFILE = sandboxHome;
 process.env.XDG_CONFIG_HOME = sandboxConfig;
 process.env.COTAL_HOME = sandboxCotalHome;
 
+// Cell 4 needs the claude connector available, and the Manager's boot inventory finds `claude` on
+// PATH. A stand-in first on PATH makes that so on every host and keeps an installed claude out. Cell
+// 4 replaces the launch, so nothing should run it; if anything does, it fails loudly.
+const standInBin = join(scratch, "stand-in-bin");
+mkdirSync(standInBin, { recursive: true, mode: 0o700 });
+writeFileSync(
+  join(standInBin, process.platform === "win32" ? "claude.cmd" : "claude"),
+  process.platform === "win32" ? "@echo sleep-wake stand-in claude: not runnable 1>&2\r\n@exit /b 2\r\n" : "#!/bin/sh\necho 'sleep-wake stand-in claude: not runnable' >&2\nexit 2\n",
+  { mode: 0o700 },
+);
+process.env.PATH = [standInBin, process.env.PATH ?? ""].join(delimiter);
+
 const provider = await startLocalPiProvider();
 configurePiHome(sandboxHome, sandboxConfig, provider.url);
 
@@ -1926,7 +1938,6 @@ try {
       await agent.start();
       setInterval(() => {}, 60_000);
     `;
-    (claudeCon as { requires?: string[] }).requires = ["node"];
     claudeCon.buildLaunch = (opts) => {
       if (opts.validateOnly) return { command: "", args: [] };
       const cleanEnv = { ...process.env };
