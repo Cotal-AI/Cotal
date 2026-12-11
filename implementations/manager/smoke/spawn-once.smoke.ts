@@ -465,13 +465,32 @@ try {
   check("...and its yield stops the seat", c1.seat !== undefined && await gone(c1.name!, c1.seat.handle));
 
   startupMode = "ready";
-  const c2 = await spawnOnce({ agent: "once-confirm-stub", prompt: "no prompt", once: {} });
+  // The failed spawn and its seat's exit each cancel the task. Each call waits here for the other,
+  // so the two overlap, as they can on a loaded manager.
+  const c2Id = goalId("spawn");
+  const R = (manager as unknown as { turnRelay: { commitOnceCancel(ref: { goalId: string }, reason: string): Promise<void> } }).turnRelay;
+  const realCancel = R.commitOnceCancel.bind(R);
+  let cancelsDue = 2;
+  let bothIn!: () => void;
+  const bothArrived = new Promise<void>((r) => { bothIn = r; });
+  R.commitOnceCancel = async (ref, reason) => {
+    if (ref.goalId === taskOf(c2Id)) { if (--cancelsDue === 0) bothIn(); await Promise.race([bothArrived, wait(15_000)]); }
+    return realCancel(ref, reason);
+  };
+  const cancelErrors: string[] = [];
+  const realError = console.error;
+  console.error = (...a: unknown[]) => { if (String(a[0]).startsWith(`! once task ${taskOf(c2Id)}`)) cancelErrors.push(String(a[0])); realError(...a); };
+  const c2 = await spawnOnce({ agent: "once-confirm-stub", prompt: "no prompt", once: {} }, c2Id);
   const r2 = await resultOf(taskOf(c2.id), 20_000);
   check("a startup that opened its input screen without the prompt fails, saying why",
     c2.terminal?.state === "failed" && errorOf(c2.terminal) === `${c2.name} joined, but its startup did not show the channel: its startup watch opened its input screen without the prompt, so it cannot take a once task`, c2.terminal);
   check("...its task, never served, is cancelled `launch-failed`, and its seat is gone with its debt cleared",
     r2?.state === "cancelled" && reasonOf(r2) === "launch-failed" && !opened.includes(taskOf(c2.id))
       && c2.seat !== undefined && await gone(c2.name!, c2.seat.handle) && await debtCleared(taskOf(c2.id)), r2);
+  check("...and both cancels, the failed spawn's and the seat exit's, overlap and log no error",
+    cancelsDue <= 0 && cancelErrors.length === 0, { cancelsDue, cancelErrors });
+  R.commitOnceCancel = realCancel;
+  console.error = realError;
 
   // The runtime's gate stops the seat when its watch fails. The launch here reads that outcome only
   // after the seat's exit, the order a loaded manager can see between its polls.
@@ -557,7 +576,7 @@ try {
   await broker.stop().catch(() => {});
 }
 
-const EXPECTED_CELLS = 72;
+const EXPECTED_CELLS = 73;
 console.log(`\n${fail === 0 && pass === EXPECTED_CELLS ? "SPAWN ONCE SMOKE OK ✅" : "SPAWN ONCE SMOKE FAILED"}  (${pass} passed, ${fail} failed)`);
 if (pass + fail !== EXPECTED_CELLS) {
   console.log(`SUITE INCOMPLETE — ran ${pass + fail} of ${EXPECTED_CELLS} cells; a partial run is not a pass`);
