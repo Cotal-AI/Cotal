@@ -276,7 +276,7 @@ function startCustodian(opts: LaunchSeatOpts, artifactRoot: string) {
       closeSync(errFd);
     }
   }
-  const child = spawn(argv[0]!, argv.slice(1), { detached: true, stdio: [launchFd, "ignore", "ignore"], env });
+  const child = spawn(argv[0]!, argv.slice(1), { detached: true, stdio: [launchFd, "ignore", "ignore"], env, windowsHide: true });
   return { child, launchFd, launchPath, recPath, logPath, scope };
 }
 

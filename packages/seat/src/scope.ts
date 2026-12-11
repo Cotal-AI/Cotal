@@ -58,7 +58,7 @@ function busEnv(): Record<string, string> {
 /** Refuses before any process exists when the user manager does not answer, so a launch that needs a
  *  scope fails here instead of starting a custodian that its service's stop would kill. */
 export function assertUserManager(service: string): void {
-  const probe = spawnSync("systemctl", ["--user", "show", "--property=Version", "--value"], { encoding: "utf8", env: busEnv(), timeout: 5_000 });
+  const probe = spawnSync("systemctl", ["--user", "show", "--property=Version", "--value"], { encoding: "utf8", env: busEnv(), timeout: 5_000, windowsHide: true });
   if (probe.error || probe.status !== 0 || !probe.stdout.trim())
     throw new Error(`this launch runs inside the user service ${service}, so its seat needs a scope of its own, and the systemd user manager did not answer; the seat was not started`);
 }
@@ -79,6 +79,7 @@ export function spawnInScope(scope: string, id: string, argv: readonly string[],
     detached: true,
     stdio,
     env: { ...busEnv(), ...env },
+    windowsHide: true,
   });
 }
 
@@ -104,7 +105,7 @@ export type ScopeOccurrence =
  *   such: it never counts as proof either way.
  */
 export function scopeOccurrence(scope: string, helperPid: number): ScopeOccurrence {
-  const shown = spawnSync("systemctl", ["--user", "show", "--property=LoadState,ControlGroup,InvocationID", scope], { encoding: "utf8", env: busEnv(), timeout: 5_000 });
+  const shown = spawnSync("systemctl", ["--user", "show", "--property=LoadState,ControlGroup,InvocationID", scope], { encoding: "utf8", env: busEnv(), timeout: 5_000, windowsHide: true });
   if (shown.error || shown.status !== 0) return classifyOccurrence(undefined, undefined, helperPid);
   const group = /^ControlGroup=(.+)$/m.exec(shown.stdout)?.[1];
   let procs: string | Error | undefined;
@@ -133,7 +134,7 @@ export function classifyOccurrence(shown: string | undefined, procs: string | Er
 /** Stops `scope` only while it is still the occurrence `invocation` names, which this launch proved
  *  it created. Any other occurrence under that name is left alone, and the throw says so. */
 export function stopOwnedScope(scope: string, invocation: string): void {
-  const shown = spawnSync("systemctl", ["--user", "show", "--property=LoadState,InvocationID", scope], { encoding: "utf8", env: busEnv(), timeout: 5_000 });
+  const shown = spawnSync("systemctl", ["--user", "show", "--property=LoadState,InvocationID", scope], { encoding: "utf8", env: busEnv(), timeout: 5_000, windowsHide: true });
   if (shown.error || shown.status !== 0) throw new Error(`seat scope ${scope} was retained: the systemd user manager did not answer`);
   if (/^LoadState=not-found$/m.test(shown.stdout)) return;
   if (/^InvocationID=([0-9a-f]{32})$/m.exec(shown.stdout)?.[1] !== invocation)
@@ -143,7 +144,7 @@ export function stopOwnedScope(scope: string, invocation: string): void {
 
 /** Whether the user manager still has `scope` loaded. Throws when it cannot say. */
 export function scopeLoaded(scope: string): boolean {
-  const shown = spawnSync("systemctl", ["--user", "show", "--property=LoadState", "--value", scope], { encoding: "utf8", env: busEnv(), timeout: 5_000 });
+  const shown = spawnSync("systemctl", ["--user", "show", "--property=LoadState", "--value", scope], { encoding: "utf8", env: busEnv(), timeout: 5_000, windowsHide: true });
   if (shown.error || shown.status !== 0) throw new Error(`the systemd user manager did not report seat scope ${scope}`);
   return shown.stdout.trim() !== "not-found";
 }
@@ -151,11 +152,12 @@ export function scopeLoaded(scope: string): boolean {
 /** Stops this seat's own scope, which ends every process still in it, and proves it unloaded. */
 export function stopScope(scope: string): void {
   if (!scopeLoaded(scope)) return;
-  const stopped = spawnSync("systemctl", ["--user", "stop", scope], { encoding: "utf8", env: busEnv(), timeout: 30_000 });
+  const stopped = spawnSync("systemctl", ["--user", "stop", scope], { encoding: "utf8", env: busEnv(), timeout: 30_000, windowsHide: true });
   if (stopped.error || stopped.status !== 0) throw new Error(`seat scope ${scope} did not stop`);
   const deadline = Date.now() + 5_000;
   while (scopeLoaded(scope)) {
     if (Date.now() > deadline) throw new Error(`seat scope ${scope} stopped but is still loaded`);
-    spawnSync("sleep", ["0.05"], { stdio: "ignore" });
+    // A synchronous pause with no child process: this loop runs inside the synchronous launch.
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
   }
 }
