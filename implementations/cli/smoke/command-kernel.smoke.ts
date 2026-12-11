@@ -2539,6 +2539,27 @@ function writeForeignRecovery(record: Record<string, unknown>): void {
   process.exitCode = undefined;
 }
 
+// --- a first child that takes the marker and dies leaves the retry with ordinary strict behaviour -----
+{
+  const seen: boolean[] = [];
+  let call = 0;
+  const dies = updateRuntime({
+    npm: (args) => args[0] === "view" ? { status: 0, stdout: '"0.13.2"' } : args[0] === "root" ? { status: 0, stdout: "/global/node_modules\n" } : { status: 0 },
+    spawn: () => {
+      const record = readUpdateRecovery();
+      seen.push(record?.initialActivation !== undefined);
+      // The first child takes the marker (as a bound child would) and then dies without an outcome.
+      if (call++ === 0 && record) { const { initialActivation: _taken, ...rest } = record; writeUpdateRecovery(rest); return { status: null, error: "killed" }; }
+      return { status: 0 };
+    },
+  });
+  dies.rt.beforeInitialReconcile = () => { markInitialActivation({ version: "0.13.2" }); };
+  await executeUpdate(true, dies.rt);
+  assert.ok(seen[0] === true && seen.slice(1).every(marked => !marked), `after the first child died, no later child sees a marker: ${JSON.stringify(seen)}`);
+  clearUpdateRecovery();
+  process.exitCode = undefined;
+}
+
 // --- from a source checkout, the --self hint says it installs a separate global copy -------------
 {
   const npm = (args: string[]) => ({ status: 0, stdout: args[0] === "view" ? '"0.13.2"' : "" });
