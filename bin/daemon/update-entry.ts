@@ -5,7 +5,8 @@ import { createInterface } from "node:readline/promises";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { globalConfigDir, registry, type Command } from "@cotal-ai/core";
-import { claimGlobalNpmUpdateLock } from "@cotal-ai/workspace";
+import { claimGlobalNpmUpdateLock, recordRetainedPending } from "@cotal-ai/workspace";
+import { probeLiveness } from "@cotal-ai/workspace/liveness";
 import { submitSystemdUnitControl } from "@cotal-ai/cli";
 import { update, updateRuntime, installedCliVersion, localUpdateManagers, readManagerContinuity, readUpdateManagerContinuity, updateManagerPin, repairInstallModes, verifyGlobalEntry } from "@cotal-ai/cli/update";
 import { answeredUpdateExchange, unansweredUpdateExchange, withIdpSessionDir, withRemoteExchangeRetry } from "@cotal-ai/auth";
@@ -39,7 +40,7 @@ import { windowsActivationDeferred } from "./update-windows-result.js";
 import type { DaemonStatus } from "./protocol.js";
 import type { RetainedCut } from "./update-retained.js";
 import { hostedCoverage, type HostedCoverage } from "./update-hosted-coverage.js";
-import { isRetainedCut, recordRetainedLocal } from "./update-retained.js";
+import { isRetainedCut, recordRetainedLocal, type RetainedCut, type ServiceOccurrence } from "./update-retained.js";
 import { daemonManagerIntentFile } from "./manager-withdrawal.js";
 
 /** A reconcile child of a parent that said it waits after the child and prints the line. A parent
@@ -538,6 +539,24 @@ function verifyStagedEntry(root: string, version: string): string {
   return verifyGlobalEntry(root, packageVersion);
 }
 
+/** Record the target's local-only settlement under the closure this child borrows from its parent: the paused
+ *  retained decision, written only when the service that held the lock at the cut is proved gone and the service
+ *  holding it now is the one the step pinned. */
+async function recordSettledLocal(id: string, cut: RetainedCut, local: { line: string; pin: ServiceOccurrence; workerMode: boolean; workerVersion: string }): Promise<void> {
+  const holder = await observeUpdateDaemon();
+  const cutBirth = processBirth(cut.occurrence.owner.pid);
+  const cutHolder = cutBirth === undefined && probeLiveness(cut.occurrence.owner.pid) === "dead" ? { state: "dead" as const } : { state: "alive" as const, birth: cutBirth };
+  const installation = logicalExecutionEntry();
+  if (!installation) throw new Error("the retained Managers settled on local proof only, and the installation is not a staged one");
+  const release = claimUpdateClosureAccess();
+  try {
+    const nonce = process.env.COTAL_UPDATE_CLOSURE_NONCE;
+    recordRetainedLocal(pending => recordRetainedPending(nonce, pending),
+      { id, transaction: nonce ?? "", installation: dirname(dirname(installation)), target: cut.version, cut, pin: local.pin, line: local.line },
+      { workerMode: local.workerMode, cut: cut.occurrence, pin: local.pin, cutHolder, holder: holder ? { pid: holder.pid, birth: holder.start } : undefined, workerVersion: local.workerVersion, target: cut.version });
+  } finally { release(); }
+}
+
 function repairAmbiguousUpdate(repairService: DaemonPaths | undefined, markStopped: () => void): void {
   const ancestors = new Set<number>();
   const unavailable = () => new CommandFailure("refused", "LIFECYCLE_BLOCKED", "The interrupted update cannot be recovered until the systemd user manager answers on the user bus. Run `cotal update --self` again when it is available.", {
@@ -943,9 +962,10 @@ const composed: Command = { ...command, async run(args) {
     let initial: ReturnType<typeof takeInitialActivation>;
     if (ownTransaction) { const release = claimUpdateClosureAccess(); try { initial = takeInitialActivation(); } finally { release(); } }
     if (initial && isRetainedCut(initial.cut) && initial.cut.version === version) {
-      let local: string | undefined;
-      await waitForInstalledDaemonGeneration(version, { quiet: currentParentWaits(process.env, process.ppid, true), retained: initial.cut, retainedLocal: line => { local = line; } });
-      if (local !== undefined) recordRetainedLocal(initial.id, initial.cut, local);
+      const cut = initial.cut;
+      let local: { line: string; pin: ServiceOccurrence; workerMode: boolean; workerVersion: string } | undefined;
+      await waitForInstalledDaemonGeneration(version, { quiet: currentParentWaits(process.env, process.ppid, true), retained: cut, retainedLocal: (line, settled) => { local = { line, ...settled }; } });
+      if (local !== undefined) await recordSettledLocal(initial.id, cut, local);
       return;
     }
     await reconcileGenerationWait(version, recovery !== undefined, restartPrepared);

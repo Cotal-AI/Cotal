@@ -33,8 +33,9 @@ interface GenerationWaitProbe {
   readonly restartPrepared?: boolean;
   /** The target's own activation in a retain-hosted update: the Managers it kept, as read before the cut. */
   readonly retained?: import("./update-retained.js").RetainedCut;
-  /** Called with the printed line when the retained Managers settled on local proof only. */
-  readonly retainedLocal?: (line: string) => void;
+  /** Called when the retained Managers settled on local proof only: the printed line, the service occurrence the
+   *  step pinned, whether the service runs a separate worker, and the version the answering service reported. */
+  readonly retainedLocal?: (line: string, settled: { pin: ServiceOccurrence; workerMode: boolean; workerVersion: string }) => void;
   /** Test hook for the retain step: the service occurrence behind the status just read. */
   readonly occurrence?: (paths: DaemonPaths, status: DaemonStatus) => Promise<{ occurrence: ServiceOccurrence; workerMode: boolean } | undefined>;
   readonly lifecycle?: (paths: DaemonPaths, remaining: () => number, onStartupProgress: () => void) => Promise<{
@@ -252,7 +253,13 @@ async function observeConvergence(paths: DaemonPaths, version: string, probe: Ge
         if (fence.state === "pinned") pinned = fence.pin;
         const continuity = retainedContinuity(probe.retained, retainedObservations(reply.result, probe.retained, fence.state === "pinned"));
         if (continuity.state === "settled") return reply.result;
-        if (continuity.state === "settled-local") { console.log(continuity.line); probe.retainedLocal?.(continuity.line); return reply.result; }
+        if (continuity.state === "settled-local") {
+          console.log(continuity.line);
+          // A local-only settlement is only reached from the pinned occurrence; without one nothing is recorded.
+          if (!pinned || !read) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "the service occurrence behind the local-only settlement was not pinned");
+          probe.retainedLocal?.(continuity.line, { pin: pinned, workerMode: read.workerMode, workerVersion: reply.result.version });
+          return reply.result;
+        }
         waiting = continuity.reason;
       } else {
         const managers = reply.result.managers ?? [];

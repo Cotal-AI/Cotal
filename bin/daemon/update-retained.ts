@@ -1,5 +1,6 @@
 import { LOCAL_ONLY_SENTENCE } from "./manager-adoption.js";
 import type { DaemonStatus } from "./protocol.js";
+import type { RetainedPending } from "@cotal-ai/workspace";
 
 /** Whether the installed worker still supervises every exact Manager an update set out to retain.
  *  Each Manager is matched by space, instance, pid and boot-scoped birth, by the worker's version and by
@@ -97,8 +98,10 @@ export function isRetainedCut(value: unknown): value is RetainedCut {
     && !!cut.occurrence && Number.isSafeInteger(cut.occurrence.owner?.pid) && typeof cut.occurrence.owner?.birth === "string";
 }
 
-/** The reconcile child's local-only result, written durably before it exits so it is never read as success.
- *  Not defined yet: the durable state waits for the reviewer. */
-export function recordRetainedLocal(_id: string, _cut: RetainedCut, _line: string): void {
-  throw new Error("the retained Managers settled on local proof only, and this version cannot record that yet");
+/** The reconcile child's local-only result, written durably before it exits so it is never read as success: the
+ *  paused retained decision when `retainedWriteDecision` allows it; otherwise the step is refused as before. */
+export function recordRetainedLocal(write: (pending: RetainedPending) => boolean, pending: RetainedPending, facts: RetainedWriteFacts): void {
+  const decision = retainedWriteDecision(facts);
+  if (!decision.write) throw new Error(`the retained Managers settled on local proof only, and the update cannot record that: ${decision.reason}`);
+  if (!write(pending)) throw new Error("the retained Managers settled on local proof only, and the update recovery record is no longer this transaction's");
 }
