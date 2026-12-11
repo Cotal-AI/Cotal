@@ -602,6 +602,16 @@ succeeds. If it fails, correct the cause reported by `cotal daemon status --spac
 retry the launch. If you need to refresh the daemon's `PATH`, let any seats on that Manager stop
 and run `cotal daemon setup --space <space>` on that computer.
 
+An agent launched on a hosted Manager with no folder works in a folder of its own,
+`<COTAL_HOME>/daemon/<space segment>/agent-folders/<lifecycle>`, mode `0700`. The hosted Manager's
+own folder holds its private state, so no agent starts there by default. A restart, sleep, wake or
+resume of that agent returns to the same folder, and a later agent with the same name gets a new one.
+When the agent retires, its folder is removed if it is empty, and kept if anything is in it. The agent
+runs as your user, so the folder keeps its work apart from the Manager's state but is not a security
+boundary. A relative folder still resolves against the hosted Manager's folder. On a hosted Manager,
+`continuity: exact` and a resume from a saved-session handle need a folder, because a new folder
+holds no session to reopen.
+
 A recorded native machine daemon checks for updates daily with up to one hour of jitter.
 A newly seen release waits one hour before installation. If the final npm check sees a different
 newer release, no update is installed and that release starts its own hold. Automatic installation uses

@@ -56,7 +56,7 @@ const stub: Connector = {
 };
 registry.register(stub);
 
-const options = { space, servers: broker.servers, runtime: "pty", workspaceRoot, agentFolders } as ManagerOptions;
+const options: ManagerOptions = { space, servers: broker.servers, runtime: "pty", workspaceRoot, agentFolders };
 const manager = new Manager(options);
 type Seat = { lifecycleUid: string; handle: { pid?: number }; restart?: { recovering: boolean } };
 const M = manager as unknown as { runtime: Runtime; agents: Map<string, Seat>; despawnAuthorized(seat: Seat, graceful: boolean, trackNonAdmin: boolean): Promise<ControlReply> };
