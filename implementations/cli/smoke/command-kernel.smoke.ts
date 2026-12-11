@@ -19,7 +19,7 @@ import { complete } from "../src/commands/completion.js";
 import { scaffoldCheckCommand } from "../src/commands/endpoint-authoring.js";
 import { displayCmd } from "../src/lib/self-exec.js";
 import { EXT_UPDATE_PARENT_ENV, ext } from "../src/commands/ext.js";
-import { hostPackageDir, isCommandFailure, MeshTargetError, seededCommandsMismatch, telemetrySettingsPath, writeUpdateRecovery, readUpdateRecovery, clearUpdateRecovery, markInitialActivation } from "@cotal-ai/workspace";
+import { heldUpdateClosureNonce, hostPackageDir, isCommandFailure, MeshTargetError, seededCommandsMismatch, telemetrySettingsPath, writeUpdateRecovery, readUpdateRecovery, clearUpdateRecovery, markInitialActivation } from "@cotal-ai/workspace";
 import { executeUpdate, recoverInterruptedUpdate, updateFlags, installedUpdatePrefix, parseNpmVersion, printLegacyReport, reportRunningManagers, update, validateUpdateArguments, verifyCurrentExtension, verifyGlobalEntry, type UpdateRuntime } from "../src/commands/update.js";
 import { runNpmAsync } from "../src/commands/update-process.js";
 import { supervisorMayServe } from "../src/lib/manager-proc.js";
@@ -2536,6 +2536,44 @@ function writeForeignRecovery(record: Record<string, unknown>): void {
   }
   // The finisher has no public surface: the update command's flags are the ones it had.
   assert.deepEqual(updateFlags.map(flag => flag.name), ["auto", "notify", "self", "stop-agents", "check", "json", "plain", "space", "server", "creds", "on"], "no flag was added for the finisher");
+}
+
+// --- the finisher's closure hold holds only the recheck, the compare-and-clear and the discard ---------
+// A released service that starts while the closure is held waits for it (0.192.0: command.ts:716 ->
+// update.ts:439 -> update-closure.ts:137) and systemd ends a start after 60 s. So no seat, connector or npm work
+// runs while the finisher holds the closure: asserted on what runs under the hold, not on elapsed time.
+{
+  mkdirSync(globalConfigDir(), { recursive: true, mode: 0o700 });
+  const snapshot = mkdtempSync(join(globalConfigDir(), ".update-snapshot-"));
+  const owner = { pid: 4949, start: "gone-start", nonce: "gone-nonce" };
+  writeForeignRecovery({ previous: "0.13.1", target: "0.13.2", installed: "0.13.2", phase: "paused", reason: "the retained Managers settled on local proof only", owner, snapshot,
+    retainedPending: { id: "9".repeat(32), transaction: owner.nonce, installation: "/global/node_modules/cotal-ai", target: "0.13.2", cut: {}, pin: {},
+      line: "Cotal 0.13.2 is installed and its service is running. Manager m1 is running locally. Its mesh status could not be verified." } });
+  const fixture = updateRuntime({ version: "0.13.2", npm: (args) => args[0] === "root" ? { status: 0, stdout: "/global/node_modules\n" } : { status: 0, stdout: '"0.13.2"' } });
+  fixture.rt.recoveryOwnerStart = () => undefined;
+  const underHold: string[] = [];
+  const ran: string[] = [];
+  const watch = <K extends keyof UpdateRuntime>(name: K) => {
+    const real = fixture.rt[name] as unknown as ((...args: unknown[]) => unknown) | undefined;
+    (fixture.rt as unknown as Record<string, unknown>)[name] = (...args: unknown[]) => {
+      ran.push(name);
+      if (heldUpdateClosureNonce() !== undefined) underHold.push(name);
+      return real?.(...args);
+    };
+  };
+  for (const name of ["reconcile", "refreshConnectors", "refreshClients", "prepareReconciliation", "collectCompletedConnectorSets", "finishDeferredActivation",
+    "reportRunningManager", "prepareReplacement", "claimUpdatePass", "claimGlobalUpdate", "npm", "npmAsync", "spawn", "spawnGlobal"] as const) watch(name);
+  let recheckedUnderHold = false;
+  fixture.rt.waitForInstalledGeneration = async () => { recheckedUnderHold = heldUpdateClosureNonce() !== undefined && readUpdateRecovery()?.phase === "paused"; };
+  let error: string | undefined;
+  try { await recoverInterruptedUpdate(fixture.rt, false); } catch (e) { error = (e as Error).message; }
+  const evidence = { error: error ?? null, underHold, ran, recheckedUnderHold, after: readUpdateRecovery() ?? null };
+  assert.ok(error === undefined && readUpdateRecovery() === undefined && !existsSync(snapshot), `the finisher finished: ${JSON.stringify(evidence)}`);
+  assert.ok(recheckedUnderHold, `the recheck ran under the hold with the record still paused: ${JSON.stringify(evidence)}`);
+  assert.deepEqual(underHold, [], `no seat, connector or npm work runs while the finisher holds the closure: ${JSON.stringify(evidence)}`);
+  assert.equal(heldUpdateClosureNonce(), undefined, `the finisher released the closure: ${JSON.stringify(evidence)}`);
+  rmSync(snapshot, { recursive: true, force: true });
+  clearUpdateRecovery();
 }
 
 // --- a journal another transaction rewrote is not this transaction's to finish ----------------------
