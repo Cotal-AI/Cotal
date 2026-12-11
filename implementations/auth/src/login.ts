@@ -37,7 +37,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createLocalJWKSet, decodeJwt } from "jose";
 import { isCredentialTransportUrl, mkSecretDir, writeSecretFileAtomic, type AuthSpaceCatalogAccount, type AuthSpaceCatalogResult } from "@cotal-ai/core";
-import { loginRecoveryCommand, serviceLoginRecovery, CommandFailure, acquireLock, acquireLockAsync, chatNameProblem, credentialFailure, checkIdpUrl } from "@cotal-ai/workspace";
+import { loginRecoveryCommand, serviceLoginRecovery, CommandFailure, acquireLock, acquireLockAsync, chatNameProblem, credentialFailure, checkIdpUrl, inspectLock } from "@cotal-ai/workspace";
 
 /** A cached IdP login. `token` is the IdP session bearer (Better Auth: `session.token`) — an
  *  opaque revocable handle, never a JWT. `expiresAt` (unix seconds) is advisory for messages;
@@ -919,6 +919,14 @@ function migrationDependency(state: ReturnType<typeof readCatalogPreparationStat
 
 const catalogPreparations = new Map<string, Promise<AuthSpaceCatalogResult[]>>();
 
+/** One stderr line before a preparation waits on another process's catalog refresh. */
+function announceCatalogWait(lockPath: string): void {
+  const held = inspectLock(lockPath);
+  console.error(held.state === "active"
+    ? `waiting for another cotal command (pid ${held.owner.pid}) to finish refreshing the space catalog`
+    : "waiting for another cotal command to finish refreshing the space catalog");
+}
+
 export function prepareIdpSpaceCatalogs(opts: PrepareCatalogOpts): Promise<AuthSpaceCatalogResult[]> {
   const key = `${opts.dir}\0${opts.idpUrl ? normalizeIdpUrl(opts.idpUrl) : "*"}`;
   const active = catalogPreparations.get(key);
@@ -940,7 +948,8 @@ async function prepareIdpSpaceCatalogsLocked(opts: PrepareCatalogOpts): Promise<
     if (requested) throw signedOut();
     return [];
   }
-  const lock = await acquireLockAsync(join(opts.dir, CATALOG_LOCK), { label: "space catalog sync", waitMs: 30_000 });
+  const lockPath = join(opts.dir, CATALOG_LOCK);
+  const lock = await acquireLockAsync(lockPath, { label: "space catalog sync", waitMs: 30_000, onWait: () => announceCatalogWait(lockPath) });
   try {
     const current = readCatalogPreparationState(opts.dir);
     const sessions = current.sessions;

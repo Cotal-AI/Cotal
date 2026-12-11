@@ -98,6 +98,10 @@ type UngatedExemption = { reason: string; recheckBy: string };
 // and is held out until it is run alone and gated.
 // 36 → 35 on 2026-12-11: the chat install-lock wait suite passed alone (13 of 13 in 166 s) once chat,
 // send, join and invoke stopped waiting on the installation, and is gated through a fragment.
+// 35 → 36 on 2026-12-11: the chat catalog sync wait suite is a red reproduction, held out of the gate
+// until a chat to a local mesh stops waiting on the space catalog sync.
+// 36 → 35 on 2026-12-11: the chat catalog sync wait suite passes once a command aimed at a local mesh
+// skips the catalog refresh, and is gated through a fragment.
 const EXPECTED_EXEMPTIONS = 35;
 // Reviewed 2026-12-01, when every date below fell due and reddened this gate. The entries written with
 // `standing` each name a tool, a login or an argument that no CI job supplies: the workflows install

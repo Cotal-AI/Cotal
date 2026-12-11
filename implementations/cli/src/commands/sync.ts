@@ -130,11 +130,31 @@ function catalogEntryAtBroker(server: string, meshes: readonly MeshEntry[]): Mes
   }
 }
 
-/** Shared once-per-command preparation. Every target-resolving call gives each signed-in account a
- * chance to refresh inside the provider's freshness window. An operational catalog target scopes
- * that work to its own account and treats its failure as fatal. Other targets warn once per account
- * outage; diagnostics retain every result for `status` and never refuse the command. Unknown names
- * force a refresh even inside the freshness window. */
+/** Targets read from a registry record by name, by selection or by this folder. */
+const RECORDED_SOURCES: ReadonlySet<string> = new Set(["flag-space", "flag-space-override", "current", "local-recorded"]);
+
+/** Whether the registry alone resolves the command's target to a mesh no catalog registered. A
+ * catalog refresh cannot change that target: a listed name that collides keeps the local entry, and
+ * a refresh removes or deselects only entries its own catalog registered. A broker-only `--server`
+ * and the running-mesh count are not decided here, because a catalog entry takes part in both. */
+function targetIsLocalRecord(values: { space?: string; server?: string; creds?: string }): boolean {
+  if (values.space === undefined && (values.server !== undefined || values.creds !== undefined)) return false;
+  try {
+    const target = resolveMeshTarget(process.cwd(), { ...(values.space !== undefined ? { space: values.space } : {}), ...(values.server !== undefined ? { server: values.server } : {}), readOnly: true });
+    return RECORDED_SOURCES.has(target.source) && target.origin !== "catalog";
+  } catch {
+    // The command reports why this target cannot be resolved; the refresh runs as before.
+    return false;
+  }
+}
+
+/** Shared once-per-command preparation. A command whose target is a registered mesh no catalog
+ * registered does not refresh: nothing in a catalog decides that target. Every other
+ * target-resolving call gives each signed-in account a chance to refresh inside the provider's
+ * freshness window. An operational catalog target scopes that work to its own account and treats
+ * its failure as fatal. Other targets warn once per account outage; diagnostics retain every result
+ * for `status` and never refuse the command. Unknown names force a refresh even inside the freshness
+ * window. */
 export async function prepareCatalogCommand(args: ParsedArgs, diagnostics = false, command?: "meshes" | "use" | "app-identity"): Promise<void> {
   catalogDiagnostics = [];
   const values = args.values as { space?: string; server?: string; creds?: string };
@@ -155,6 +175,7 @@ export async function prepareCatalogCommand(args: ParsedArgs, diagnostics = fals
   const target = named ?? brokerTarget ?? selected;
   const targetCatalog = !diagnostics && target?.origin === "catalog" ? target : undefined;
   const force = Boolean(requested && !named);
+  if (!diagnostics && command === undefined && !force && targetIsLocalRecord(values)) return;
   if (registry.all<AuthProvider>("auth-provider").length === 0) return;
   const provider = resolveAuthProvider();
   if (!provider.prepareSpaceCatalogs) return;

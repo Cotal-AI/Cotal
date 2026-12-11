@@ -363,6 +363,7 @@
     "smoke:manager-renewal-boundary": { "seconds": 54.7, "shard": 1 },
     "smoke:manager-restart-fence": { "seconds": 5.3, "shard": 3 },
     "smoke:manager-restart-live": { "seconds": 5.4, "shard": 3 },
+    "smoke:chat-catalog-sync-wait": { "seconds": 393, "shard": 1 },
     "smoke:manager-runtime-deps": { "seconds": 1, "shard": 0 },
     "smoke:manager-scatter": { "seconds": 8.3, "shard": 0 },
     "smoke:manager-service": { "seconds": 5.4, "shard": 3 },
