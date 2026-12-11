@@ -5455,6 +5455,9 @@ process.stdin.once('data', () => {
               const observed = await show();
               assert.equal(retry.code, 0, retry.text);
               assert.ok(retry.text.includes(reason), retry.text);
+              // A pending workflow defers the switch and authorizes nothing else: no connector or integration write.
+              check(`(l) pending workflow, update ${flags.join(" ") || "(plain)"}: no connector reconcile and no write`,
+                !retry.text.includes("Built-in connectors and extensions") && !/^→ (?:wrote|migrated|removed)/m.test(retry.text) && !retry.text.includes("Refreshing connector integrations"), retry.text.slice(-1500));
               assert.equal(after.pid, during.pid);
               assert.equal(after.managers?.[0]?.pid, during.managers?.[0]?.pid);
               assert.deepEqual(observed.journal, active.journal);
@@ -5991,15 +5994,19 @@ process.exit(result.status ?? 93);
           const hostSentence = "did not answer the continuity exchange";
           // A Manager the update could not read is left as it is: the same process, nothing restarted.
           const birth = processBirth(manager.pid);
-          const unreadLine = (text: string, url: string) => text.split(/\r?\n/).some(line => line.includes(ON) && line.includes(url) && /agents keep running/i.test(line));
+          // The reviewer's sentence for a Manager the update could not read, on the line that names it.
+          const unreadLine = (text: string, url: string) => text.split(/\r?\n/).some(line => line.includes(manager.instanceId) && line.includes(ON) && line.includes("custody was not verified. Agent count is unknown.")) && text.includes(url);
           const sameManager = async () => {
             const status = resultOf(await ask(paths.socket, { op: "status" }, 25_000));
             const row = (status.managers ?? []).find((m: { space: string }) => m.space === ON);
             return { same: row?.pid === manager.pid && row?.instanceId === manager.instanceId && processBirth(manager.pid) === birth, row: row ? { pid: row.pid, instanceId: row.instanceId, state: row.state, restarts: row.restarts } : null, generation: status.generation ?? null };
           };
-          // Nothing was installed, so there is nothing to activate: the update says what it did and leaves no deferral behind.
+          // (h) This fixture runs the CLI from the source checkout, so connectors live on the shared prefix with no
+          // per-release set: an unread Manager there gives no write admission. Nothing was installed, so there is
+          // nothing to activate either: the update says what it did and leaves no deferral behind.
           const finishedPlainly = async (label: string, result: { text: string }) => {
-            check(`${label}: the update says it finished and announces no deferral`, result.text.includes("software update finished") && !/activation deferred|deferred|pending/i.test(result.text.split(/\r?\n/).filter(line => line.includes(ON)).join("\n")), result);
+            check(`${label}: no overstated line, and reconciliation is stated as not done`, !/agents keep running|^software update finished$/im.test(result.text)
+              && result.text.includes("Connector reconciliation: pending.") && !result.text.includes("Built-in connectors and extensions") && !/^→ (?:wrote|migrated|removed)/m.test(result.text), result);
             const after = await sameManager();
             check(`${label}: \`daemon status\` has no generation record`, after.generation === null, after);
           };
@@ -6044,7 +6051,7 @@ process.exit(result.status ?? 93);
             // The earlier change made this failure honest; the update now finishes past the unread Manager.
             check("(b) stalled proof: the update finishes without any exchange request", proof.code === 0 && proof.requests === 0 && stalled > 0, proofEvidence);
             check("(b) stalled proof: the message does not name the exchange host", !proof.text.includes(hostSentence) && !proof.text.includes(exchangeUrl), proofEvidence);
-            check("(b) stalled proof: one line names the space, the sign-in service and that its agents keep running", unreadLine(proof.text, idpUrl), proofEvidence);
+            check("(b) stalled proof: the unread Manager is named with the reviewer's sentence and the sign-in address", unreadLine(proof.text, idpUrl), proofEvidence);
             check("(b) stalled proof: no line tells the person to run the update again", !proof.text.includes("run `cotal update` again"), proofEvidence);
             const afterProof = await sameManager();
             check("(b) stalled proof: the unread Manager is the same process and was not restarted", afterProof.same, afterProof);
@@ -6055,7 +6062,7 @@ process.exit(result.status ?? 93);
             const silent = await runUpdate("silent exchange host");
             exchangeGate = undefined;
             check("(c) silent host: finishes after the bounded retries, with requests sent", silent.code === 0 && silent.requests >= 2 && silent.elapsed >= 119_000 && silent.elapsed < 200_000, silent);
-            check("(c) silent host: the retry was shown and one line names the space, the exchange host and that its agents keep running", silent.text.includes("is not answering the continuity exchange; retrying") && unreadLine(silent.text, exchangeUrl), silent);
+            check("(c) silent host: the retry was shown and the unread Manager is named with the reviewer's sentence and the exchange address", silent.text.includes("is not answering the continuity exchange; retrying") && unreadLine(silent.text, exchangeUrl), silent);
             check("(c) silent host: no line tells the person to run the update again", !silent.text.includes("run `cotal update` again"), silent);
             const afterSilent = await sameManager();
             check("(c) silent host: the unread Manager is the same process and was not restarted", afterSilent.same, afterSilent);
@@ -6123,7 +6130,8 @@ process.exit(result.status ?? 93);
               const code = await new Promise<number | null>((resolve, reject) => { updating.once("error", reject); updating.once("close", resolve); });
               const elapsed = Date.now() - started;
               console.log("exchange retry", JSON.stringify({ label, code, elapsed, requests: exchangeReads.length, text }));
-              check(`${label}: expected exit and reconciliation admission`, code === expected && text.includes("Built-in connectors") === (expected === 0), text);
+              // An unread Manager on this checkout's shared prefix gives no write admission: nothing is reconciled.
+              check(`${label}: expected exit and reconciliation admission`, code === expected && text.includes("Built-in connectors") === (expected === 0 && !unread), text);
               check(`${label}: every Manager view stays instance-pinned`, exchangeReads.filter(row => row.view === "manager-caller").every(row => row.managerInstanceId === manager.instanceId), exchangeReads);
               if (expected === 0 && !unread) check(`${label}: fresh custody answer before reconciliation`, text.indexOf(`instance ${manager.instanceId} answered; 0 seat(s)`) >= 0 && text.indexOf("answered; 0 seat(s)") < text.indexOf("Built-in connectors"), text);
               return { text, elapsed, requests: exchangeReads.length };
@@ -6157,7 +6165,7 @@ process.exit(result.status ?? 93);
             exchangeGate = async (_view, res) => { res.socket?.destroy(); return true; };
             const dropped = await runUpdate("exchange connection dropped without a response", 0, true);
             exchangeGate = undefined;
-            check("dropped connection: the update finishes past the unread Manager", dropped.text.split(/\r?\n/).some(line => line.includes(ON) && /agents keep running/i.test(line)) && !dropped.text.includes("run `cotal update` again"), dropped);
+            check("dropped connection: the update finishes past the unread Manager, named with the reviewer's sentence, with nothing reconciled", dropped.text.split(/\r?\n/).some(line => line.includes(ON) && line.includes("custody was not verified. Agent count is unknown.")) && dropped.text.includes("Connector reconciliation: pending.") && !dropped.text.includes("run `cotal update` again") && !/agents keep running/i.test(dropped.text), dropped);
             for (const status of [400, 401, 403, 404, 429]) {
               exchangeGate = async (_view, res) => { res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify({ error: "fixture credential refused" })); return true; };
               const result = await runUpdate(`HTTP ${status} denial`, 1);
@@ -6166,9 +6174,10 @@ process.exit(result.status ?? 93);
               check(`HTTP ${status}: no retry or installation repair`, result.requests === 1 && result.elapsed < 15_000 && !result.text.includes("retrying"), result);
             }
             exchangeGate = async (_view, res) => { res.writeHead(502).end("host unavailable"); return true; };
-            // The earlier change made this failure honest; the update now finishes past the unread Manager.
+            // An outage that answers with a status is an answer, not silence. It still never stops the update: the Manager
+            // is left unread, named with the status it answered, and nothing is reconciled under it.
             const exhausted = await runUpdate("persistent HTTP 502", 0, true);
-            check("persistent outage: one bounded budget, then the update finishes past the unread Manager", exhausted.elapsed >= 119_000 && exhausted.elapsed < 140_000 && exhausted.text.split(/\r?\n/).some(line => line.includes(ON) && /agents keep running/i.test(line)) && !exhausted.text.includes("run `cotal update` again") && !exhausted.text.includes("re-register"), exhausted);
+            check("persistent outage: one bounded budget, then the update finishes past the Manager, which is named with the status it answered", exhausted.elapsed >= 119_000 && exhausted.elapsed < 140_000 && exhausted.text.split(/\r?\n/).some(line => line.includes(ON) && line.includes("custody was not verified. Agent count is unknown.") && line.includes("answered HTTP 502")) && exhausted.text.includes("Connector reconciliation: pending.") && !exhausted.text.includes("run `cotal update` again") && !exhausted.text.includes("re-register") && !/agents keep running/i.test(exhausted.text), exhausted);
             exchangeGate = undefined;
             await runUpdate("healthy exchange after refusal without re-registration", 0);
           } finally {

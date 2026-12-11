@@ -10,7 +10,7 @@
  *  stop agents, restore anything or run the update again, or says it cannot update. */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -31,6 +31,8 @@ export const REFUSED_WORDING: ReadonlyArray<readonly [RegExp, string]> = [
   [/cannot (?:survive|preserve|update)/i, "says the update cannot happen"],
   [/run `?cotal update[^`]*`? again|then run `?cotal update/i, "tells the person to run the update again"],
   [/\brestore (?:the|that|a|its)\b/i, "tells the person to restore something"],
+  [/agents keep running|agents? (?:survived|are safe)/i, "claims the agents are safe without having read them"],
+  [/^\s*software update finished\s*$/i, "says the update finished without saying what remains"],
   [/`?kill (?:-\w+ )?\d+`?|\bkill -(?:TERM|KILL|9|15)\b/i, "tells the person to kill a process"],
   [/stop (?:it|the Manager|this Manager) through|stopping it can end/i, "tells the person to stop the Manager that holds their agents"],
 ];
@@ -146,6 +148,15 @@ export function nextCell(shape: Extract<Shape, "checkout" | "npm">, mode: Exchan
         console.log(`  ${label} update: ${JSON.stringify({ exit: update.exit, elapsedMs: update.elapsedMs, exchanges })}`);
         check(`${label}: the update exits 0`, update.exit === 0, { exit: update.exit, tail: text.slice(-1500) });
         if (mode === "answering" && shape === "npm") check(`${label}: a healthy retained Manager is not reported as unverified`, !text.includes("Its mesh status could not be verified."), text.slice(-800));
+        if (mode === "stalled" && shape === "npm") {
+          // (i) A retained layout writes the new release's connector set only. The set the unread Manager runs
+          // from keeps its holders and its pins, and no older set is collected while it is unread.
+          const installs = join(windows ? join(process.env.LOCALAPPDATA ?? homedir(), "Cotal") : join(homedir(), ".config", "cotal"), "installs");
+          const sets = existsSync(installs) ? readdirSync(installs, { withFileTypes: true }).filter(entry => entry.isDirectory())
+            .flatMap(entry => existsSync(join(installs, entry.name, "sets")) ? readdirSync(join(installs, entry.name, "sets")) : []) : [];
+          check(`${label}: (i) the old release's connector set is kept beside the new one while the Manager is unread`, sets.includes(pair.source) && sets.includes(pair.target), { sets });
+          check(`${label}: (i) no older connector set was collected`, !/removed .*connector set|→ removed operator-global seed store generation/i.test(text), text.slice(-800));
+        }
         if (mode === "stalled" && shape === "npm" && !windows) {
           // The service adopted the same Manager unit by local proof while its mesh status got no answer.
           const sentence = `Cotal ${pair.target} is installed and its service is running. Manager ${rig.manager} is running locally. Its mesh status could not be verified.`;
@@ -159,8 +170,8 @@ export function nextCell(shape: Extract<Shape, "checkout" | "npm">, mode: Exchan
         }
         check(`${label}: no prompt`, !text.includes(promptLine), text.slice(-1500));
         check(`${label}: no line refused by the owner's rule`, refusedWording(text).length === 0, refusedWording(text));
-        if (mode === "stalled") check(`${label}: one line names ${rig.space}, its exchange host and that its agents keep running`,
-          text.split(/\r?\n/).some(line => line.includes(rig.space) && line.includes("/exchange") && /agents keep running/i.test(line)), text.slice(-1500));
+        if (mode === "stalled") check(`${label}: the unread Manager is named with the reviewer's sentence, and the exchange address is given`,
+          text.split(/\r?\n/).some(line => line.includes(rig.manager) && line.includes(rig.space) && line.includes("custody was not verified. Agent count is unknown.")) && text.includes("/exchange"), text.slice(-1500));
         check(`${label}: one line names ${rig.space} and what the background service does next`,
           text.split(/\r?\n/).some(line => line.includes(rig.space) && line.includes(pair.target) && /background service/i.test(line)), text.slice(-1500));
         check(`${label}: both agents still run as the same processes`, rig.sameAgents(await rig.seats("agents after the update")));
