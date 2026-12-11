@@ -135,6 +135,9 @@ export type ServerReply =
       /** Present on a v2 hello only. */
       gen?: number;
       protocol?: number;
+      /** On a v2 hello: whether the holder of `gen` released it. A read-only fact, so a caller whose
+       *  release reply was lost can learn what happened without changing the seat's controller. */
+      released?: boolean;
       /** How the startup watch stands, on a protocol 1 hello only; an assigned seat tells it to its
        *  claimant in the claim reply. Absent from a custodian of an earlier release. */
       startup?: StartupOutcome;

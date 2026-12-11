@@ -1,5 +1,5 @@
 import { SpawnRefused, type AgentHandle, type LaunchSpec, type RuntimeReference } from "@cotal-ai/core";
-import { adoptSeatSync, launchSeat, loadSeat, userServiceTopology, type UserServiceTopology } from "@cotal-ai/seat";
+import { adoptSeatHeld, launchSeat, loadSeat, reapSeat, userServiceTopology, type HeldSeat, type SeatRecord, type UserServiceTopology } from "@cotal-ai/seat";
 import { CustodialPtyRuntime, custodyRoot } from "./custodial-pty.js";
 import type { RuntimeReapEvidence } from "./index.js";
 import { LegacyPtyRuntime } from "./pty.js";
@@ -41,6 +41,9 @@ export class ScopedPtyRuntime extends LegacyPtyRuntime {
 
   /** The user-service read the last new terminal launch was placed by. */
   lastTopology: UserServiceTopology | undefined;
+  /** Every scoped seat this runtime launched or adopted under its assignment, by seat id: the only
+   *  way to hand one over, which no handle offers. */
+  private readonly held = new Map<string, { seat: HeldSeat; record: SeatRecord }>();
 
   constructor(private readonly assignment: SeatAssignmentSource, private readonly root: string = custodyRoot(), private readonly supervised = false) {
     super();
@@ -62,7 +65,7 @@ export class ScopedPtyRuntime extends LegacyPtyRuntime {
       cwd,
       ...this.assignment(),
     });
-    return withoutRelease(adoptSeatSync(rec) as unknown as AgentHandle);
+    return this.hold(rec);
   }
 
   /** A seat assigned to another space or Manager instance is refused here, before any connection; the
@@ -76,17 +79,51 @@ export class ScopedPtyRuntime extends LegacyPtyRuntime {
     const own = this.assignment();
     if (rec.space !== own.space || rec.managerInstanceId !== own.managerInstanceId)
       throw new Error(`seat ${reference.id} is assigned to another space or Manager instance; this Manager does not adopt it`);
-    return withoutRelease(this.custody.adopt(reference));
+    return this.hold(rec);
   }
 
-  reap(reference: RuntimeReference): Promise<RuntimeReapEvidence> {
-    return this.custody.reap(reference);
+  async reap(reference: RuntimeReference): Promise<RuntimeReapEvidence> {
+    const kept = this.held.get(reference.id);
+    if (!kept) return this.custody.reap(reference);
+    const evidence = await reapSeat(this.root, reference.id, { pinnedRecord: kept.record });
+    if (evidence.outcome === "reaped") this.held.delete(reference.id);
+    return evidence.outcome === "absent" ? { outcome: "absent" } : { outcome: "reaped", detail: evidence.detail };
   }
-}
 
-/** A handle with no `release`: the Manager's default stop stops such a seat instead of leaving it
- *  running. Release is for a caller that chooses it, such as a future replacement path. */
-function withoutRelease(handle: AgentHandle): AgentHandle {
-  const { release: _release, ...rest } = handle;
-  return rest as AgentHandle;
+  /**
+   * Why this seat cannot be handed over, or undefined when it can. Reads only. Refuses a seat this
+   * runtime did not launch or adopt, one that has exited, one whose record names no scope (it would
+   * end with the Manager's unit), and one whose custodian speaks protocol 1 (it has no generation).
+   */
+  async handoverRefusal(reference: RuntimeReference): Promise<string | undefined> {
+    const kept = this.held.get(reference.id);
+    if (!kept) return `seat ${reference.id} was not launched or adopted by this Manager's scoped runtime`;
+    if (kept.seat.handle.status() === "exited") return `seat ${reference.id} has exited`;
+    if (kept.record.scope === undefined) return `seat ${reference.id} runs in no scope of its own, so it would end with this Manager's unit`;
+    const custody = await kept.seat.handle.custody().catch((e: Error) => e);
+    if (custody instanceof Error) return `seat ${reference.id} could not be read: ${custody.message}`;
+    if (custody.protocol !== 2 || custody.gen === undefined) return `seat ${reference.id} speaks custodian protocol 1 and has no generation to hand over`;
+    return undefined;
+  }
+
+  /**
+   * Releases one scoped terminal seat under the generation its handle holds, for a handover. Resolves
+   * only after the custodian acknowledged; from the call on, every request on that seat's handle
+   * rejects as superseded. Rejects, releasing nothing, on any refusal of {@link handoverRefusal}, and
+   * rejects when the outcome is unknown. The default stop never reaches this: it sees only handles.
+   */
+  async handover(reference: RuntimeReference): Promise<{ id: string; gen: number }> {
+    const refusal = await this.handoverRefusal(reference);
+    if (refusal) throw new Error(refusal);
+    const kept = this.held.get(reference.id)!;
+    this.held.delete(reference.id);
+    return { id: reference.id, gen: await kept.seat.handOver() };
+  }
+
+  /** The handle a plain stop sees has no `release`, so it stops the seat; only `handover` releases it. */
+  private hold(record: SeatRecord): AgentHandle {
+    const seat = adoptSeatHeld(record);
+    this.held.set(record.id, { seat, record });
+    return seat.handle as unknown as AgentHandle;
+  }
 }

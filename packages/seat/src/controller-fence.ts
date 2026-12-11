@@ -84,7 +84,7 @@ export class ControllerFence {
 
   /** Marks an authenticated v2 socket, bounds how long it may stay without claiming, and returns
    *  the fields its `hello` reply adds. */
-  greeted(sock: Socket, req: Extract<ClientRequest, { op: "hello" }>): { gen?: number; protocol?: number; startup?: StartupOutcome } {
+  greeted(sock: Socket, req: Extract<ClientRequest, { op: "hello" }>): { gen?: number; protocol?: number; released?: boolean; startup?: StartupOutcome } {
     if (req.seat === undefined) return { startup: this.startup() };
     this.v2.add(sock);
     const timer = setTimeout(() => {
@@ -92,7 +92,7 @@ export class ControllerFence {
     }, CLAIM_WINDOW_MS);
     timer.unref();
     sock.once("close", () => clearTimeout(timer));
-    return { gen: this.gen, protocol: PROTOCOL_VERSION };
+    return { gen: this.gen, protocol: PROTOCOL_VERSION, released: this.released };
   }
 
   /** Takes the seat for `sock` at `gen` and returns the startup outcome its claim reply carries. */

@@ -38,7 +38,31 @@ export interface SeatHandle {
 }
 
 export function adoptSeatSync(record: SeatRecord): SeatHandle {
+  return seatHandle(record, new SeatClient(record));
+}
+
+/** A seat held for a handover: a handle with no `release`, and the one way to give the seat up, which
+ *  resolves with the released generation only once the custodian acknowledged it (`SeatClient.handOver`). */
+export interface HeldSeat {
+  readonly handle: Omit<SeatHandle, "release">;
+  handOver(): Promise<number>;
+}
+
+/** Adopts a seat for a Manager that may later hand it over. A plain stop sees no `release` on the
+ *  handle, so it stops the seat; only `handOver` releases it. */
+export function adoptSeatHeld(record: SeatRecord): HeldSeat {
   const client = new SeatClient(record);
+  const { release: _release, ...handle } = seatHandle(record, client);
+  return {
+    handle,
+    handOver: async () => {
+      await handle.custody();
+      return client.handOver();
+    },
+  };
+}
+
+function seatHandle(record: SeatRecord, client: SeatClient): SeatHandle {
   const ready = client.connect();
   let status: "running" | "exited" = "running";
   let exit: SeatExit | undefined;
