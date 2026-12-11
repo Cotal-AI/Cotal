@@ -15,12 +15,12 @@
  *
  * Run: pnpm smoke:manager-seat-scope:live
  */
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { adoptSeatSync, processStartToken, readRecord, reapSeat, recordPath, type SeatRecord } from "@cotal-ai/seat";
+import { adoptSeatSync, launchSeat, processStartToken, readRecord, reapSeat, recordPath, seatId, type SeatRecord } from "@cotal-ai/seat";
 import { makeSeatRoot } from "@cotal-ai/smoke-kit";
 import { daemonPaths } from "../daemon/endpoint.js";
 import { holdLifetime } from "../daemon/lifetime.js";
@@ -181,7 +181,8 @@ if (mode === "hosted") {
   result = { id: terminal.reference?.id, spawned: true, release: typeof terminal.release === "function", headlessPid: headless.pid, headlessInProcess: headless.headless === true };
 } else {
   const rt = new CustodialPtyRuntime(seatRoot, { space, managerInstanceId: ${JSON.stringify(MANAGER)} });
-  const reference = rt.reserve();
+  // "collide" launches under an id the suite chose, whose scope name the suite already holds.
+  const reference = mode === "collide" ? { kind: "pty", id: readFileSync(seatRoot + "/collide.id", "utf8").trim() } : rt.reserve();
   try {
     seat = rt.spawn("seat-" + mode, { command: process.execPath, args: ["-e", ${JSON.stringify(CHILD)}], env }, seatRoot, reference);
     result = { id: reference.id, spawned: true };
@@ -198,7 +199,7 @@ type FixtureResult = { id?: string; spawned: boolean; children: number[]; releas
 type Launched = { unit: ManagerUnit; name: string; where: ManagerLocation; ticket: ManagerTicket; result: FixtureResult };
 
 /** Launches one hosted Manager unit and records its name as soon as the product has written it. */
-async function launch(space: string, mode: "seat" | "nobus" | "hosted"): Promise<Launched> {
+async function launch(space: string, mode: "seat" | "nobus" | "hosted" | "collide"): Promise<Launched> {
   const fixture = join(home, "unit.mjs");
   if (!existsSync(fixture)) writeFileSync(fixture, FIXTURE, { mode: 0o600 });
   const out = join(home, `${space}.json`);
@@ -380,6 +381,54 @@ async function plainHostedStop(): Promise<void> {
     inactive && seatGone && scopeGone && headlessGone && unitGone, { inactive, seatGone, scopeGone, headlessGone, unitGone });
 }
 
+/** A throwaway scope this suite starts and owns, recorded by exact name before it exists. */
+async function decoyScope(name: string): Promise<{ pid: number; invocation: string }> {
+  units.add(name);
+  const helper = spawn("systemd-run", ["--user", "--scope", "--quiet", "--collect", `--unit=${name}`, "--", "sleep", "300"], { detached: true, stdio: "ignore" });
+  helper.unref();
+  if (helper.pid === undefined) throw new Error(`the decoy scope ${name} did not start`);
+  const pid = helper.pid;
+  if (!(await until(() => /^ActiveState=active$/m.test(ctl("show", "--property=ActiveState", name)), 5_000))) throw new Error(`the decoy scope ${name} is not active`);
+  recordPid(pid);
+  return { pid, invocation: prop(name, "InvocationID") };
+}
+const decoyIntact = (name: string, decoy: { pid: number; invocation: string }): boolean =>
+  prop(name, "ActiveState") === "active" && prop(name, "InvocationID") === decoy.invocation && sameStart(decoy.pid, pids.get(decoy.pid));
+
+/** Reap must refuse a record that names a unit other than its own seat's scope, and stop nothing. */
+async function foreignScopeReap(): Promise<void> {
+  const rec = launchSeat({ root: seatRoot, name: "foreign", spec: { command: process.execPath, args: ["-e", CHILD], env: { PATH: process.env.PATH ?? "", SINK: join(seatRoot, "foreign.sink") } }, cwd: process.cwd() });
+  recordPid(rec.custodianPid);
+  recordPid(rec.childPid);
+  const name = `cotal-seat-${seatId()}.scope`;
+  const decoy = await decoyScope(name);
+  const path = recordPath(seatRoot, rec.id);
+  writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, "utf8")), scope: name }), { mode: 0o600 });
+  let refused = false;
+  try {
+    await reapSeat(seatRoot, rec.id, { graceMs: 3_000 });
+  } catch {
+    refused = true;
+  }
+  const seatLives = sameStart(rec.custodianPid, pids.get(rec.custodianPid)) && sameStart(rec.childPid, pids.get(rec.childPid));
+  check("K1 a reap whose record names another seat's scope is refused before it signals anything: the seat's custodian and child still run", refused && seatLives, { refused, seatLives });
+  check("K2 that reap leaves the named unit alone: still active, same invocation, its process alive", decoyIntact(name, decoy));
+}
+
+/** A launch whose scope name is already held must fail without stopping the unit that holds it. */
+async function collidingLaunch(): Promise<void> {
+  const id = seatId();
+  writeFileSync(join(seatRoot, "collide.id"), id, { mode: 0o600 });
+  const name = `cotal-seat-${id}.scope`;
+  const decoy = await decoyScope(name);
+  const { unit, result } = await launch(`seat-collide-${run}`, "collide");
+  for (const pid of result.children) recordPid(pid);
+  check("K3 a launch whose seat scope name is already held by another unit fails, with no seat record", !result.spawned && adoptRecord(result.id) === undefined, { spawned: result.spawned });
+  check("K4 the failed launch leaves the unit that held the name alone: still active, same invocation, its process alive", decoyIntact(name, decoy));
+  await unit.stopUnit().catch(() => undefined);
+  unit.release();
+}
+
 let failedEarly: unknown;
 try {
   mkdirSync(paths.state, { recursive: true, mode: 0o700 });
@@ -389,6 +438,8 @@ try {
   await survival();
   await negativeLaunch();
   await plainHostedStop();
+  await foreignScopeReap();
+  await collidingLaunch();
 } catch (e) {
   failedEarly = e;
   fail++;
