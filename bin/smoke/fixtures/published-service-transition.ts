@@ -1,7 +1,7 @@
 /** What a computer's background service and its hosted Manager do when the computer moves between
  *  published releases with two agents running. Each cell installs one published release from the public
- *  registry with a daemon-hosted Manager and two agents, then takes one or more steps: a plain
- *  `cotal update`, an `npm install -g` of a named release followed by a service restart, or a service
+ *  registry with a daemon-hosted Manager and two agents, then takes one or more steps: a
+ *  `cotal update --self`, an `npm install -g` of a named release followed by a service restart, or a service
  *  restart alone. After each step it prints what the service, the Manager and the agents look like at 10,
  *  30, 60 and 120 seconds, and when the Manager is not on the expected release it prints what each of three
  *  actions changes. A cell fails only when the rig could not set its case up. Test-only. */
@@ -103,9 +103,11 @@ async function setup(rig: Rig, label: string, stage: string): Promise<void> {
 
 async function take(rig: Rig, label: string, step: Step): Promise<void> {
   if (step.by === "update") {
-    const run = await rig.cotal("plain update", ["update"], { timeout: 240_000 });
-    fact(label, "plain `cotal update`", { exit: run.exit, ms: run.elapsedMs });
-    for (const line of tail(run.stdout + run.stderr, 20)) console.log(`    ${line}`);
+    // A plain `cotal update` on these releases reports and names `cotal update --self` as the next command.
+    const run = await rig.cotal("update --self", ["update", "--self"], { timeout: 300_000 });
+    const version = await rig.cotal("version", ["--version"]);
+    fact(label, "`cotal update --self`", { exit: run.exit, ms: run.elapsedMs, installedCli: version.stdout.split(/\r?\n/)[0] ?? null });
+    for (const line of tail(run.stdout + run.stderr, 30)) console.log(`    ${line}`);
     return;
   }
   if (step.by === "install-restart") {
@@ -129,7 +131,7 @@ async function take(rig: Rig, label: string, step: Step): Promise<void> {
 
 /** One computer: `source` installed fresh, then each step in order. */
 export function transitionCell(label: string, source: string, steps: Step[]): Cell {
-  const path = [source, ...steps.map(step => `${step.by === "restart" ? "restart on" : step.by === "update" ? "cotal update to" : "npm install and restart to"} ${step.to}`)].join(", then ");
+  const path = [source, ...steps.map(step => `${step.by === "restart" ? "restart on" : step.by === "update" ? "cotal update --self to" : "npm install and restart to"} ${step.to}`)].join(", then ");
   return {
     name: `${label}: published ${path}`,
     skip: process.platform === "win32" ? "the changed code runs under launchd and systemd services" : undefined,
