@@ -216,6 +216,9 @@ if (process.platform !== "linux") {
     const probe = new ScopedPtyRuntime(() => ({ space: "space-under-test", managerInstanceId: "the-launching-manager" }), root).adopt({ kind: "pty", id: rec.id });
     const gen = await (probe as unknown as { custody(): Promise<{ gen?: number }> }).custody().then((c) => c.gen, (e: Error) => e.message);
     check("assignment: the refused adoption made no claim: the launching Manager's own adoption takes generation 1", gen === 1, { gen, record: custody.managerInstanceId });
+    // Item 9: the Manager's default stop releases any handle that offers release. A scoped seat a
+    // successor adopted must be stopped by a plain stop, as a launched one is.
+    check("adopt: a scoped seat adopted by the runtime comes back with no release, like a launched one", typeof probe.release !== "function", typeof probe.release);
     probe.stop({ graceful: false });
     await probe.waitForExit?.();
     drop(probe);
