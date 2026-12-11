@@ -185,6 +185,15 @@ async function nativeInvocation(unit: string, id: Pick<ManagerIdentity, "pid" | 
   return invocation;
 }
 
+/** The tag the owner puts in every worker unit name for the daemon whose lifetime lock is `lock`. */
+export const daemonWorkerTag = (lock: string): string => createHash("sha256").update(lock).digest("hex").slice(0, 12);
+
+/** Whether `systemctl --user list-units` output names an active worker unit of the daemon with this tag.
+ *  Not defined yet. */
+export function activeWorkerUnits(_listing: string, _tag: string): string[] {
+  return [];
+}
+
 export const linuxDaemonWorkerHost: DaemonWorkerHost = {
   async launch(unit, ownerUnit, launch, folder) {
     if (!/^cotal-daemon-worker-[a-f0-9]+-[a-f0-9]+\.service$/.test(unit) || !/^[A-Za-z0-9_.@-]+\.service$/.test(ownerUnit)) throw new Error("Invalid daemon worker unit identity");
