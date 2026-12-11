@@ -16,11 +16,12 @@
  * `cotal use` or registry change cannot move the retirement to another mesh.
  */
 import {
-  CotalEndpoint, DEV_OWNER, EP_UNANSWERED, SealRecipient, assertLifecycleToken, assertValidChannel, idFromCreds, isCurvePublicKey, principalKey, resolveReadAcl,
+  CotalEndpoint, DEV_OWNER, EP_UNANSWERED, GenerationExpiredBeforeStage, SealRecipient, assertLifecycleToken, assertValidChannel, credsClaims, idFromCreds, isCurvePublicKey, principalKey, resolveReadAcl,
   type SpaceAuth,
 } from "@cotal-ai/core";
-import { isConnectRefusal, mintControlInstrument, preflightOrThrow } from "../connect.js";
+import { isConnectRefusal, mintControlInstrument, preflightOrThrow, type ConnectRefusal } from "../connect.js";
 import { askManager, managerFailure, refuseWithoutLiveManager, type ControlClient, type ManagerReply } from "../control/manager.js";
+import { DialNotAdmitted } from "../control/dial-retry.js";
 import { shellPath } from "../local-record-source.js";
 import type { MeshTarget } from "../mesh-target.js";
 import { codeSpan } from "../text-wrap.js";
@@ -119,17 +120,86 @@ export function retireReport(reply: ManagerReply, managerInstanceId: string, val
  *  preflight of the same target classifies the cause as `connectOrThrow` does; it prunes nothing.
  *  With `purpose`, an unpinned call on a space whose registry lists no live manager is refused
  *  before `op` is sent, as the run verbs refuse it, rather than after it has waited out its deadline.
- *  `timeoutMs` is the reply window for `op` itself; absent, it is `askManager`'s default. */
-async function askPinned(control: ControlClient, mesh: PinnedMesh, op: string, args: Record<string, unknown>, instanceId: string | undefined, purpose?: string, timeoutMs?: number): Promise<ManagerReply> {
+ *  `timeoutMs` is the reply window for `op` itself; absent, it is `askManager`'s default.
+ *
+ *  With `freshOnExpiry`, an instrument that is unusable and sent no request is discarded,
+ *  one fresh instrument is issued for the same mesh, tier and instance under the same checks as the
+ *  first, and `op` is asked once with it. That holds for two states, which share one fresh issuance per
+ *  call: the instrument's issuance was refused at the evidence store's entry check, so it recorded
+ *  nothing ({@link GenerationExpiredBeforeStage}, by type and only when the issuance rejects with it,
+ *  which happens only after its issuer connection was drained); or no connect attempt opened, the last
+ *  ended at the broker's refusal, and the instrument's own expiry has passed. Any other issuance
+ *  failure, a refusal after a store write, a failed issuer teardown, a connection that opened, or an
+ *  instrument still inside its lifetime keeps its own refusal. A second such state is refused as
+ *  {@link InstrumentExpiredUnsent}. None of this says why the broker refused, or when the instrument
+ *  expired. */
+async function askPinned(control: ControlClient, mesh: PinnedMesh, op: string, args: Record<string, unknown>, instanceId: string | undefined, purpose?: string, timeoutMs?: number, freshOnExpiry = false): Promise<ManagerReply> {
+  const once = async (): Promise<ManagerReply> => {
+    let minted: Awaited<ReturnType<typeof mintControlInstrument>>;
+    try {
+      minted = await mintControlInstrument(mesh, "privileged", instanceId);
+    } catch (e) {
+      if (freshOnExpiry && e instanceof GenerationExpiredBeforeStage) throw new InstrumentExpiredUnsent({ kind: "issuance", refusal: e });
+      throw e;
+    }
+    const auth = { ...minted, tls: mesh.tlsRequired };
+    try {
+      if (purpose !== undefined && instanceId === undefined) await refuseWithoutLiveManager(mesh.space, mesh.server, auth, { space: mesh.space }, purpose);
+      return await askManager(control, mesh.space, mesh.server, op, args, auth, "owner", timeoutMs, instanceId !== undefined ? { instanceId } : undefined);
+    } catch (e) {
+      if (freshOnExpiry && expiredBeforeSent(e, minted.creds)) throw new InstrumentExpiredUnsent({ kind: "connection", refusal: e });
+      throw e;
+    }
+  };
   try {
-    const auth = { ...await mintControlInstrument(mesh, "privileged", instanceId), tls: mesh.tlsRequired };
-    if (purpose !== undefined && instanceId === undefined) await refuseWithoutLiveManager(mesh.space, mesh.server, auth, { space: mesh.space }, purpose);
-    return await askManager(control, mesh.space, mesh.server, op, args, auth, "owner", timeoutMs, instanceId !== undefined ? { instanceId } : undefined);
+    try {
+      return await once();
+    } catch (e) {
+      if (!(e instanceof InstrumentExpiredUnsent)) throw e;
+      return await once();
+    }
   } catch (e) {
-    if (e instanceof CommandFailure) throw e;
+    if (e instanceof CommandFailure || e instanceof InstrumentExpiredUnsent) throw e;
     await preflightOrThrow(mesh, undefined, true);
     throw e;
   }
+}
+
+/** A control instrument that sent no request and is unusable. `issuance`: its issuance was
+ *  refused at the evidence store's entry check, so that issuance recorded nothing. `connection`: no
+ *  connect attempt opened and its own expiry has passed. It keeps the original refusal, which carries
+ *  no credential. The caller words the refusal for the request it was carrying. */
+class InstrumentExpiredUnsent extends Error {
+  constructor(readonly state: { readonly kind: "issuance"; readonly refusal: GenerationExpiredBeforeStage } | { readonly kind: "connection"; readonly refusal: ConnectRefusal }) {
+    super(state.kind === "issuance" ? "the control instrument's issuance was refused before it recorded anything" : "the control instrument's connection did not open, and its expiry has passed", { cause: state.refusal });
+    this.name = "InstrumentExpiredUnsent";
+  }
+}
+
+/** Whether `e` shows that the instrument `creds` sent no request and is unusable: no
+ *  connect attempt opened, the last one ended at the broker's refusal, and the instrument's own expiry
+ *  has passed. It is not a finding about why the broker refused, or when during the attempts the
+ *  instrument expired. */
+function expiredBeforeSent(e: unknown, creds: string): e is ConnectRefusal {
+  if (!isConnectRefusal(e)) return false;
+  const dial = e.cause;
+  if (!(dial instanceof DialNotAdmitted) || dial.stage !== "refused") return false;
+  const exp = credsClaims(creds).exp;
+  return exp !== undefined && exp * 1000 <= Date.now();
+}
+
+/** The refusal of a chat open whose last instrument sent no request and is unusable, worded
+ *  for what is known about that instrument. */
+function unsentOpenRefusal(e: InstrumentExpiredUnsent, space: string): CommandFailure {
+  const remedy = "no chat-open request was sent, so the command can be run again";
+  const { state } = e;
+  if (state.kind === "issuance")
+    return new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "The credential expired before this issuance recorded it. No chat-open request was sent.", {
+      target: { space }, native: { code: state.refusal.code, detail: state.refusal.message }, remedy,
+    });
+  return new CommandFailure("refused", state.refusal.code, "The connection did not open, and the credential has now expired. No chat-open request was sent.", {
+    target: { space }, ...(state.refusal.native ? { native: state.refusal.native } : {}), remedy,
+  });
 }
 
 /** Open one static chat session on `target`, which the caller resolved once. The three lists are
@@ -167,10 +237,11 @@ export async function openStaticChatSession(target: MeshTarget, options: {
   try {
     reply = await askPinned(control, mesh, "chatSessionOpen", {
       subscribe, allowSubscribe: [...(options.allowSubscribe ?? [])], allowPublish, label: options.label, ttl: STATIC_CHAT_TTL_SEC, sealTo: recipient.publicKey,
-    }, options.instanceId, "admit a chat session");
+    }, options.instanceId, "admit a chat session", undefined, true);
   } catch (e) {
     recipient.clear();
     if (e instanceof CommandFailure) throw e;
+    if (e instanceof InstrumentExpiredUnsent) throw unsentOpenRefusal(e, mesh.space);
     if (isConnectRefusal(e)) throw e.failure();
     throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the control instrument could not be minted or connected, so chat-session-open was not sent: ${(e as Error).message}`, { target: { space: mesh.space } });
   }

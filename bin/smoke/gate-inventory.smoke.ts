@@ -114,6 +114,15 @@ type UngatedExemption = { reason: string; recheckBy: string };
 // holder that no longer runs, and is gated through a fragment.
 // 35 → 36 on 2026-12-11: the hosted Manager supervisor suite starts a throwaway user service and real
 // transient Manager units under the runner's systemd user manager, which no CI job provides.
+// 36 → 37 on 2026-12-11: the chat open after wake suite is a red reproduction, held out of the gate
+// until a chat whose control instrument expired before it was sent issues one fresh instrument.
+// 37 → 36 on 2026-12-11: the chat open after wake suite passes once such an open issues one fresh
+// instrument and sends its request once, and is gated through a fragment.
+// 36 → 37 on 2026-12-11: the chat issuance after wake suite is a red reproduction, held out of the
+// gate until a chat open whose instrument issuance refused its generation before writing anything
+// issues one fresh instrument.
+// 37 → 36 on 2026-12-11: the chat issuance after wake suite passes once such an open issues one fresh
+// instrument within its shared budget, and is gated through a fragment.
 const EXPECTED_EXEMPTIONS = 36;
 // Reviewed 2026-12-01, when every date below fell due and reddened this gate. The entries written with
 // `standing` each name a tool, a login or an argument that no CI job supplies: the workflows install
