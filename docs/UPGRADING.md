@@ -2,9 +2,9 @@
 
 ## Why a connector serves no prompts
 
-The Manager cluster advances to revision 65. A `status.connectors` row may now carry `limits`, the
+The Manager cluster advances to revision 66. A `status.connectors` row may now carry `limits`, the
 cause of a capability its flags report false, such as `limits.prompts.cause` `harness` for Jcode. The
-closed status schema of revision 64 refuses the field, so update Managers and their callers
+closed status schema of revision 65 refuses the field, so update Managers and their callers
 together.
 
 ## Display labels for channels

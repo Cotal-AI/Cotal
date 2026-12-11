@@ -121,7 +121,12 @@ export const logTimePrefix = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z /;
  *  before any output and is not stamped either. */
 const unstampedLines = ["daemon startup refused:", "daemon startup refusal code:"];
 
-/** Puts the time a line began in front of each complete line. A partial line waits for its end. */
+/** A JWT-shaped string. It is replaced on the whole line, never on a piece of one, so a string that
+ *  arrives in two writes does not reach the log in part. */
+const jwtShaped = /eyJ[A-Za-z0-9_.-]*/g;
+
+/** Puts the time a line began in front of each complete line, and replaces any JWT-shaped string in
+ *  it. A partial line waits for its end. */
 function lineStamper() {
   let partial = "";
   let began = "";
@@ -129,7 +134,8 @@ function lineStamper() {
     const time = began;
     partial = "";
     began = "";
-    return unstampedLines.some(prefix => line.startsWith(prefix)) ? `${line}\n` : `${time} ${line}\n`;
+    const text = line.replace(jwtShaped, "<redacted>");
+    return unstampedLines.some(prefix => text.startsWith(prefix)) ? `${text}\n` : `${time} ${text}\n`;
   };
   return {
     push(text: string): string {
@@ -160,9 +166,7 @@ export function captureNativeDaemonOutput(state: string): void {
     const stamper = lineStamper();
     tails.push(stamper.flush);
     stream.write = ((chunk: string | Uint8Array, ...args: unknown[]) => {
-      const text = (typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"))
-        .replace(/eyJ[A-Za-z0-9_.-]*/g, "<redacted>");
-      const stamped = stamper.push(text);
+      const stamped = stamper.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
       if (stamped) log.write(Buffer.from(stamped));
       return Reflect.apply(original, stream, [chunk, ...args]);
     }) as typeof stream.write;
@@ -174,7 +178,30 @@ export function captureNativeDaemonOutput(state: string): void {
   if (!archived) process.stderr.write("daemon: could not save the previous service log\n");
 }
 
-/** launchd opens StandardOutPath with its own umask, so the log it creates is readable by others. */
+let stampingInPlace = false;
+
+/** launchd opens StandardOutPath with its own umask, so the log it creates is readable by others.
+ *  It hands that file to the daemon as stdout and stderr, so the daemon puts the time in front of
+ *  each line itself, as the lines pass through. The file is never replaced, bounded or archived,
+ *  and the entry launchd holds stays as it is. */
 export function privateLaunchdLog(state: string): void {
   closeSync(openPrivateAppend(nativeDaemonLog(state)));
+  if (stampingInPlace) return;
+  stampingInPlace = true;
+  const tails: (() => void)[] = [];
+  for (const stream of [process.stdout, process.stderr]) {
+    const original = stream.write.bind(stream);
+    const stamper = lineStamper();
+    tails.push(() => { const text = stamper.flush(); if (text) Reflect.apply(original, stream, [text]); });
+    stream.write = ((chunk: string | Uint8Array, ...args: unknown[]) => {
+      const text = stamper.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+      if (!text) {
+        const done = args.find((arg): arg is () => void => typeof arg === "function");
+        if (done) process.nextTick(done);
+        return true;
+      }
+      return Reflect.apply(original, stream, [text, ...args]);
+    }) as typeof stream.write;
+  }
+  process.once("exit", () => { for (const tail of tails) tail(); });
 }

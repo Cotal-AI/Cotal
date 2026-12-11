@@ -186,6 +186,8 @@ const filed = async (agent: string) => await listRunNotices(kv, EP, RUN, agent);
   await moving.notify(req as never, capturing());
   c("the instant every notice carries is BOUND with the step, not left to the next clock read",
     typeof bound.at === "number", JSON.stringify(bound));
+  c("and so are the agents it told, which a run view names on the step",
+    JSON.stringify(bound.agents) === JSON.stringify([PLANNER]), JSON.stringify(bound));
   const retried = await moving.notify(req as never, capturing({ ...bound }))
     .then(() => "ok" as const, (e: unknown) => (e as Error).message);
   c("so the resumed pass rewrites the same bytes and the create-only store returns its own record",

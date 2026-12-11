@@ -244,7 +244,7 @@ const STATUS_OUTPUT_SCHEMA = {
           /** Why a capability whose flag is false is unavailable here, when the connector says. An
            *  explanation, never a grant: a reader decides from the flag. The Manager never writes
            *  one beside a true flag, and the schema adds no rule across the two, so the row stays
-           *  revision 64's plus this one optional property. */
+           *  revision 65's plus this one optional property. */
           limits: {
             type: "object",
             additionalProperties: false,
@@ -1184,11 +1184,14 @@ export const MANAGER_STATUS_CONTRACT: { input: CompiledContract; output: Compile
  *
  *  64 = `show-persona` reports the template's pinned variant when it has one.
  *
- *  65 = a `status.connectors` row may carry `limits`, the cause of each capability its flags report
- *  false that the connector explains. The status output digest changes, so a revision-64 caller
- *  refuses a revision-65 Manager. */
+ *  65 = a `run-status` step row names the agents the step produced or addressed (`agents`). The
+ *  journal item schema is closed, so a revision-64 contract rejects a reply that carries it.
+ *
+ *  66 = a `status.connectors` row may carry `limits`, the cause of each capability its flags report
+ *  false that the connector explains. The status output digest changes, so a revision-65 caller
+ *  refuses a revision-66 Manager. */
 export function managerClusterDocument(): ClusterDocument {
-  return buildClusterDocument(MANAGER_CLUSTER_URN, 65, ROWS);
+  return buildClusterDocument(MANAGER_CLUSTER_URN, 66, ROWS);
 }
 
 /** Revision, count, and names from the shipped cluster document. Reached smokes derive surface pins from this. */

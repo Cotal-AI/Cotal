@@ -7,7 +7,7 @@
  * registered connector and from the cached inventory of an installed extension, where a manifest
  * written before either fact existed reads as false and unexplained. A malformed declaration fails
  * loudly on both paths and never reaches a row. The producer never writes a limit beside a true flag;
- * the schema adds no rule across the two, so relative to revision 64 the status output gains only
+ * the schema adds no rule across the two, so relative to revision 65 the status output gains only
  * the optional `limits`.
  *
  * Run: pnpm smoke:status-connector-prompts
@@ -24,10 +24,10 @@ import { MANAGER_STATUS_CONTRACT, managerBrowserContractSource, managerShippedSu
 const { check, finish } = createSuite();
 
 const shipped = managerShippedSurface();
-check("the Manager contract retains the prompts fact at revision 65", shipped.revision === 65, shipped);
+check("the Manager contract retains the prompts fact at revision 66", shipped.revision === 66, shipped);
 
-/** The `status` output digest at revision 64, read from docs/mesh-commands.mdx at main 8c92900056. */
-const REVISION_64_STATUS_OUTPUT = "sha256:82d53146f22aacb20b44a14de0a0d19e979c2fc66ef345cfa7eab19dfebd4421";
+/** The `status` output digest at revision 65, read from docs/mesh-commands.mdx at main b47a9a5ea6. */
+const REVISION_65_STATUS_OUTPUT = "sha256:82d53146f22aacb20b44a14de0a0d19e979c2fc66ef345cfa7eab19dfebd4421";
 {
   const source = managerBrowserContractSource();
   const digest = source.document.commands.find((c) => c.name === "status")?.outputDigest;
@@ -35,8 +35,8 @@ const REVISION_64_STATUS_OUTPUT = "sha256:82d53146f22aacb20b44a14de0a0d19e979c2f
     { properties: { connectors: { items: { required: string[]; properties: Record<string, unknown> } } } } | undefined;
   const without = structuredClone(root);
   if (without) delete without.properties.connectors.items.properties.limits;
-  check("relative to revision 64, the status output gains only the optional limits on a connector row",
-    !!root && !root.properties.connectors.items.required.includes("limits") && singleDocumentClosure(without).closureDigest === REVISION_64_STATUS_OUTPUT,
+  check("relative to revision 65, the status output gains only the optional limits on a connector row",
+    !!root && !root.properties.connectors.items.required.includes("limits") && singleDocumentClosure(without).closureDigest === REVISION_65_STATUS_OUTPUT,
     without && singleDocumentClosure(without).closureDigest);
 }
 
@@ -52,7 +52,7 @@ const LONGEST = `${"a".repeat(31)}.${"b".repeat(32)}`;
 const GOOD_CAUSES = ["harness", "cotal", "com.example.no-hooks", "a.b", "0-x.y-1.z", LONGEST];
 const BAD_CAUSES: unknown[] = ["", "Harness", "harness ", "nodots", "cotal.", ".cotal", "a..b", "a.b.", "under_score.x", "com.Example.x", `${LONGEST}c`, "a.b\n", 1, null];
 
-check("status accepts prompts true and false with no limit, so a revision-64 row still validates", valid(row({ prompts: true })) && valid(row({ prompts: false })));
+check("status accepts prompts true and false with no limit, so a revision-65 row still validates", valid(row({ prompts: true })) && valid(row({ prompts: false })));
 check("status requires an explicit prompts fact, so a revision-51 row is refused", !valid(row({})));
 check("status keeps prompts typed as a boolean", !valid(row({ prompts: "yes" })));
 check(`status accepts each cause form: ${GOOD_CAUSES.join(", ")}`, GOOD_CAUSES.every((cause) => valid(limited({ prompts: { cause } }))), GOOD_CAUSES.filter((cause) => !valid(limited({ prompts: { cause } }))));

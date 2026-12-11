@@ -282,6 +282,35 @@ let P = "";
     !Object.hasOwn(journalStepRow(1, { ...pending, external: { asks: "Old?", schema: CHECKPOINT_SCHEMA }, hold: { asks: "New?" } }), "schema"));
 }
 
+// #12136: a step row names the agents the step produced or addressed, from what each handler
+// already records. The entries below carry the shapes the shipped handlers write: a spawn's and a
+// participant's settled handle, a turn's accepted seat, the agent an ask and a monitor bind, the
+// agents a notify binds.
+{
+  const DEV = "dev-1#s0000000000000000000000001", OPS = "ops-1#s0000000000000000000000002";
+  const entry = (kind: string, more: Partial<JournalEntry>) =>
+    ({ v: 1, seq: 1, run: "r", scope: "", kind, name: kind, occurrence: 0, inputHash: "h", state: "settled", status: "ok", ...more }) as JournalEntry;
+  const agents = (e: JournalEntry) => JSON.stringify(journalStepRow(1, e).agents);
+  const cells: Array<[string, JournalEntry, string[] | undefined]> = [
+    ["a settled spawn names the agent it made", entry("spawn", { result: { kind: "spawned", agent: DEV, persona: "dev" }, external: { goalId: "g" } }), [DEV]],
+    ["a spawn still pending names none yet", entry("spawn", { state: "pending", status: undefined, external: { goalId: "g" } }), undefined],
+    ["a settled participant names its handle", entry("participant", { result: { kind: "participant", agent: OPS } }), [OPS]],
+    ["a participant names its bound handle while pending", entry("participant", { state: "pending", status: undefined, external: { owner: "o", actor: "ops-1", uid: "s0000000000000000000000002", name: "ops-1", host: "h" } }), [OPS]],
+    ["an accepted turn names the seat it addressed, pending", entry("turn", { state: "pending", status: undefined, external: { goalId: "g", name: "dev-1", owner: "o", actor: "a", uid: "s0000000000000000000000001", deadlineAt: 9 } }), [DEV]],
+    ["and settled", entry("turn", { result: { status: "done" }, external: { goalId: "g", name: "dev-1", owner: "o", actor: "a", uid: "s0000000000000000000000001", deadlineAt: 9 } }), [DEV]],
+    ["a turn refused before acceptance names none", entry("turn", { status: "failed", error: { code: "L4002", kind: "turn", message: "down" } }), undefined],
+    ["an ask names the agent it bound", entry("ask", { state: "pending", status: undefined, external: { attempt: 1, askToken: "t", agent: DEV, deadlineAt: 9 } }), [DEV]],
+    ["an ask recorded before it bound an agent names none", entry("ask", { state: "pending", status: undefined, external: { attempt: 1, askToken: "t", deadlineAt: 9 } }), undefined],
+    ["a monitor names the agent it bound", entry("monitor", { result: null, external: { agent: DEV } }), [DEV]],
+    ["a notify names every agent it told", entry("notify", { result: null, external: { at: 5, agents: [DEV, OPS] } }), [DEV, OPS]],
+    ["a notify recorded before it bound its agents names none", entry("notify", { result: null, external: { at: 5 } }), undefined],
+    ["a sleep names none", entry("sleep", { result: null }), undefined],
+    ["a checkpoint's addressee is not an agent the step acted on", entry("checkpoint", { state: "pending", status: undefined, external: { asks: "?", addressee: DEV, agent: DEV } }), undefined],
+  ];
+  for (const [name, e, want] of cells) c(name, agents(e) === JSON.stringify(want), agents(e));
+  c("the agent cells all ran", cells.length === 14, cells.length);
+}
+
 // A terminal resume changes neither the recorded holder nor the journal and emits no program output.
 const checkTerminalResume = async (runId: string, state: "completed" | "failed") => {
   const before = (await record(runId))?.status;
@@ -1402,7 +1431,7 @@ Kvm.prototype.open = async function (...args) {
 
 // The sentinel: a skipped block above would exit green while running fewer cells than the suite
 // declares, and a count is the only reader that can see that.
-const DECLARED = 161;
+const DECLARED = 176;
 if (ok + fail !== DECLARED) {
   fail += 1;
   console.error(`  ✗ FAIL: the suite declares ${DECLARED} cells but ran ${ok + fail - 1}`);

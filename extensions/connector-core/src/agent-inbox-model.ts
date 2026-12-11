@@ -1,8 +1,9 @@
 // The inbox item shapes, limits and small pure helpers the AgentInbox class works with, moved verbatim
 // from agent-inbox.ts. agent-inbox.ts re-exports the ones other modules import, so their paths are unchanged.
 import { createHash } from "node:crypto";
-import { ANYCAST_NOTICE_KEY, MENTION_NOTICE_KEY, type CotalEndpoint, type CotalMessage, type Delivery } from "@cotal-ai/core";
+import { ANYCAST_NOTICE_KEY, MENTION_NOTICE_KEY, type CotalMessage, type Delivery } from "@cotal-ai/core";
 import type { AgentConfig } from "./config.js";
+import type { LogicPort, ReceiptResult } from "./agent-port.js";
 
 /** A short reconnect or modest sender-clock skew must not turn a current request into history. */
 export const CHANNEL_CATCHUP_AGE_MS = 5 * 60_000;
@@ -10,7 +11,8 @@ export const CHANNEL_CATCHUP_AGE_MS = 5 * 60_000;
 
 /** The endpoint and host operations the inbox reads when each call runs. */
 export interface AgentInboxDeps {
-  endpoint: () => CotalEndpoint;
+  /** The agent logic's port: the inbox reads and writes the mesh only through it. */
+  port: () => LogicPort;
   config: () => AgentConfig;
   transportConnected: () => boolean;
   /** Whether the endpoint finished its bind. It stays true across a transport blip the client redials
@@ -87,8 +89,9 @@ export interface InboxSnapshot {
 /** An inbox entry: the normalized message plus its JetStream ack handle. */
 export interface Pending {
   item: InboxItem;
-  /** Ack the backing stream message — called only once the item is actually surfaced. */
-  ack: () => void;
+  /** Ack the backing stream message — called only once the item is actually surfaced. A receipt
+   *  that waits for a reconnect's bind answers `waiting`. */
+  ack: () => ReceiptResult | void;
   /** The current copy's redelivery state, and the time until which this reader can vouch it still
    *  holds that copy. Both absent on a live copy. */
   redelivery?: Delivery["redelivery"];

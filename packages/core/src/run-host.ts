@@ -246,6 +246,10 @@ export type RunJournalRow =
       readonly endedAt?: number;
       /** On a settled `race` that took a branch's value, that branch. */
       readonly winner?: string;
+      /** The agents the step produced or addressed, as `name#lifecycleUid`: the agent a settled
+       *  `spawn` or `participant` made, the agent a `turn`, `ask` or `monitor` addressed once it is
+       *  bound, and the agents a `notify` told. Absent on every other step. */
+      readonly agents?: readonly string[];
       /** On a step in a branch that lost a `race`, that race's step key. The program never read
        *  what the step settled with, so an answer it holds was not acted on. */
       readonly lostRace?: string;

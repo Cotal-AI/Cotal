@@ -1071,7 +1071,8 @@ export class MeshHandler {
     // and the settling append is ordinary, so the retry has to rewrite the same bytes.
     const recorded = ctx.resume?.at;
     const at = typeof recorded === "number" ? recorded : this.now();
-    if (typeof recorded !== "number") await ctx.bind({ at });
+    // The addressees ride along so a run view can name them on the step (run-status `agents`).
+    if (typeof recorded !== "number") await ctx.bind({ at, agents: req.agents.map((a) => a.agent) });
     const step = stepKeyString(ctx.key);
     for (const agent of req.agents) {
       const noticeId = runNoticeId(ctx.requestId, agent.agent);

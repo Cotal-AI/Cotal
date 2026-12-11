@@ -50,10 +50,19 @@ function stubAgent(opts: {
     },
     getChannelConfig: (channel: string) => (registered.has(channel) ? { description: "from registry" } : undefined),
   };
-  // MeshAgent.describeSendChannel delegates to its messaging member; the receipt reads only the endpoint.
+  // MeshAgent.describeSendChannel delegates to its messaging member, which reads the mesh through its
+  // port. The port answers from the endpoint stand-in at each call, so a cell that swaps one of the
+  // stand-in's members is read through.
+  const port = {
+    read: {
+      channelConfig: (channel: string) => ep.getChannelConfig(channel),
+      joinedChannels: () => ep.joinedChannels(),
+      listChannels: () => ep.listChannels(),
+    },
+  };
   return {
     ep,
-    messaging: new AgentMessaging({ ep: () => ep } as unknown as AgentMessagingDeps),
+    messaging: new AgentMessaging({ port: () => port } as unknown as AgentMessagingDeps),
     joinedChannels: () => opts.joined,
     readChannels: async () => {},
     connected: true,

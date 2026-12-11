@@ -1,0 +1,2 @@
+# Seat custody: the Manager-side client of protocol v2 (hello with the assignment, claim, release, v1 custodians, superseded).
+smoke:seat-controller-client

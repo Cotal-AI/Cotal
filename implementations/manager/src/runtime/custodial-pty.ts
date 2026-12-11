@@ -31,7 +31,12 @@ export class CustodialPtyRuntime implements CustodialRuntime {
    */
   private readonly records = new Map<string, SeatRecord>();
 
-  constructor(private readonly root: string = custodyRoot()) {
+  /** `assignment` names the space and Manager instance every seat this runtime launches serves, so
+   *  its custodian accepts that Manager's protocol 2 claim. Without one, seats speak protocol 1. */
+  constructor(
+    private readonly root: string = custodyRoot(),
+    private readonly assignment?: { space: string; managerInstanceId: string },
+  ) {
     mkdirSync(this.root, { recursive: true, mode: 0o700 });
   }
 
@@ -61,6 +66,7 @@ export class CustodialPtyRuntime implements CustodialRuntime {
       spec: { command: spec.command, args: spec.args, env: spec.env ?? {}, confirm: spec.confirm, confirmBefore: spec.confirmBefore, confirmReady: spec.confirmReady, confirmBlockers: spec.confirmBlockers, artifacts: spec.artifacts },
       cwd,
       ...(reference ? { id: reference.id } : {}),
+      ...this.assignment,
     });
     this.records.set(rec.id, rec);
     const seat = adoptSeatSync(rec);
@@ -68,7 +74,7 @@ export class CustodialPtyRuntime implements CustodialRuntime {
       ...seat,
       release: () => {
         this.records.delete(rec.id);
-        seat.close();
+        seat.release();
       },
     } as AgentHandle;
   }
@@ -83,7 +89,7 @@ export class CustodialPtyRuntime implements CustodialRuntime {
       ...seat,
       release: () => {
         this.records.delete(rec.id);
-        seat.close();
+        seat.release();
       },
     } as AgentHandle;
   }
