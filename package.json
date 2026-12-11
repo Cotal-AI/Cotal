@@ -997,6 +997,7 @@
     "smoke:seat-startup-outcome": "pnpm --filter @cotal-ai/seat build && tsx packages/seat/smoke/startup-outcome.smoke.ts",
     "smoke:seat-scope-occurrence": "tsx packages/seat/smoke/scope-occurrence.smoke.ts",
     "smoke:seat-scope-retirement": "tsx packages/seat/smoke/scope-retirement.smoke.ts",
+    "smoke:seat-launch-failed-record": "tsx packages/seat/smoke/launch-failed-record.smoke.ts",
     "smoke:seat-user-service": "tsx packages/seat/smoke/user-service.smoke.ts",
     "smoke:seat-handover": "pnpm --filter @cotal-ai/seat build && tsx packages/seat/smoke/handover.smoke.ts",
     "smoke:ep-serve:auth": "tsx packages/core/smoke/endpoint-serve-auth.smoke.ts",

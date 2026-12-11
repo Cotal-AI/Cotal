@@ -1,0 +1,2 @@
+# A failed scoped launch leaves a record of its scope; a reap reports it while loaded and clears it once gone.
+smoke:seat-launch-failed-record
