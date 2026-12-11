@@ -136,7 +136,6 @@ export * from "./launch-material.js";
 export * from "./fixed-options.js";
 export * from "./control-exchange.js";
 export * from "./launch-artifacts.js";
-export * from "./seat-store.js";
 export * from "./connector-config.js";
 export * from "./kv-scan.js";
 export * from "./jetstream-missing.js";

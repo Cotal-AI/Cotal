@@ -247,7 +247,7 @@ export const opencodeConnector: Connector = {
     }
     // Where launch.ts roots this agent's SQLite DB + serve pidfile. Pin it to the manager's
     // workspace root so a per-agent launch cwd (which the manager can point at any repo) doesn't
-    // drop the seat's store (core seat-store) into the target tree. Standalone `cotal spawn` has no manager
+    // drop `.cotal/opencode/<name>` into the target tree. Standalone `cotal spawn` has no manager
     // workspace → root it at the launch dir (this process's cwd, which the child inherits), the
     // prior behavior. launch.ts requires this env (no silent cwd fallback).
     env.COTAL_OPENCODE_HOME = opts.workspaceRoot ?? process.cwd();
