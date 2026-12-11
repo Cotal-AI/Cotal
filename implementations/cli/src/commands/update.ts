@@ -936,6 +936,48 @@ async function settleRecoveryArchives(recovery: ReturnType<typeof startRecoveryA
   }
 }
 
+/** The install prefix this CLI was invoked from and npm's global root under it, each verified; undefined after
+ *  printing why not. */
+function locateGlobalRoot(rt: UpdateRuntime): { prefix: string | undefined; root: string } | undefined {
+  let prefix: string | undefined;
+  try {
+    prefix = rt.installPrefix();
+    if (prefix && process.platform !== "win32") {
+      for (const [key, value] of Object.entries(rt.env)) {
+        if (key.toLowerCase() === "npm_config_prefix" && value && realpathSync(value) !== prefix)
+          throw new Error("npm's configured prefix differs from the invoked cotal install; run its installer launcher or correct npm_config_prefix");
+      }
+    }
+  } catch (e) {
+    rt.err(c.red(`✗ could not establish the invoked install prefix: ${message(e)}`));
+    return undefined;
+  }
+  const prefixArgs = prefix ? ["--prefix", prefix] : [];
+  const rootResult = rt.executionGlobalRoot ? { status: 0, stdout: rt.executionGlobalRoot(), stderr: "" } : rt.npm(["root", "-g", ...prefixArgs]);
+  if (rootResult.status !== 0) {
+    recordTelemetryFailure("failed", "OPERATION_FAILED", "npm could not resolve the global installation directory");
+    rt.err(c.red(`✗ could not resolve npm's global root before install: ${failure(rootResult)}`));
+    return undefined;
+  }
+  const root = rootResult.stdout.trim();
+  if (!isAbsolute(root) || /[\r\n]/.test(root)) {
+    recordTelemetryFailure("failed", "OPERATION_FAILED", "npm returned an invalid global installation directory");
+    rt.err(c.red(`✗ npm returned an invalid global root: ${JSON.stringify(rootResult.stdout)}`));
+    return undefined;
+  }
+
+  if (prefix) {
+    try {
+      if (realpathSync(root) !== realpathSync(join(prefix, ...(process.platform === "win32" ? [] : ["lib"]), "node_modules")))
+        throw new Error("npm's global root does not match the invoked install prefix");
+    } catch (e) {
+      rt.err(c.red(`✗ could not verify npm's selected global root: ${message(e)}`));
+      return undefined;
+    }
+  }
+  return { prefix, root };
+}
+
 async function upgradeAndReconcile(targetVersion: string, current: string, rt: UpdateRuntime, target: Record<string, unknown>, preflightChanged: boolean, reportSelectionAccess = true): Promise<number> {
   try { await rt.preflightReplacement?.(); }
   catch (error) {
@@ -1002,42 +1044,10 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
     return 1;
   } finally { const status = await settleRecoveryArchives(recovery, targetVersion, rt); if (status !== undefined) return status; }
 
-  let prefix: string | undefined;
-  try {
-    prefix = rt.installPrefix();
-    if (prefix && process.platform !== "win32") {
-      for (const [key, value] of Object.entries(rt.env)) {
-        if (key.toLowerCase() === "npm_config_prefix" && value && realpathSync(value) !== prefix)
-          throw new Error("npm's configured prefix differs from the invoked cotal install; run its installer launcher or correct npm_config_prefix");
-      }
-    }
-  } catch (e) {
-    rt.err(c.red(`✗ could not establish the invoked install prefix: ${message(e)}`));
-    return 1;
-  }
+  const located = locateGlobalRoot(rt);
+  if (!located) return 1;
+  const { prefix, root } = located;
   const prefixArgs = prefix ? ["--prefix", prefix] : [];
-  const rootResult = rt.executionGlobalRoot ? { status: 0, stdout: rt.executionGlobalRoot(), stderr: "" } : rt.npm(["root", "-g", ...prefixArgs]);
-  if (rootResult.status !== 0) {
-    recordTelemetryFailure("failed", "OPERATION_FAILED", "npm could not resolve the global installation directory");
-    rt.err(c.red(`✗ could not resolve npm's global root before install: ${failure(rootResult)}`));
-    return 1;
-  }
-  const root = rootResult.stdout.trim();
-  if (!isAbsolute(root) || /[\r\n]/.test(root)) {
-    recordTelemetryFailure("failed", "OPERATION_FAILED", "npm returned an invalid global installation directory");
-    rt.err(c.red(`✗ npm returned an invalid global root: ${JSON.stringify(rootResult.stdout)}`));
-    return 1;
-  }
-
-  if (prefix) {
-    try {
-      if (realpathSync(root) !== realpathSync(join(prefix, ...(process.platform === "win32" ? [] : ["lib"]), "node_modules")))
-        throw new Error("npm's global root does not match the invoked install prefix");
-    } catch (e) {
-      rt.err(c.red(`✗ could not verify npm's selected global root: ${message(e)}`));
-      return 1;
-    }
-  }
 
   // Seeding writes under the config folder after this install. An ancestor outside that folder,
   // such as a group-writable XDG config parent, is not repaired and still refuses. Check it now,

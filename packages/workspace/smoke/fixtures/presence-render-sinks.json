@@ -1,10 +1,10 @@
 {
   "expected": {
-    "total": 1266,
+    "total": 1260,
     "honest-text": 77,
     "presence-only-glyph/count": 143,
     "command-ack": 25,
-    "non-render/control": 1021
+    "non-render/control": 1015
   },
   "classRationales": {
     "non-render/control": "This candidate handles presence state without making a human work-progress claim. Status tokens, routing, component inputs and presentation metadata are control data; exceptions that report a different kind of status carry an entry-specific reason."
@@ -7869,20 +7869,6 @@
     {
       "path": "implementations/cli/src/commands/update.ts",
       "kind": "derived-output",
-      "anchor": "rt.claimGlobalUpdate(root, () => rt.out(\"Waiting for another updater to release npm's global root\"))",
-      "class": "non-render/control",
-      "rationale": "Global installation custody is acquired before a package replacement begins, not peer presence."
-    },
-    {
-      "path": "implementations/cli/src/commands/update.ts",
-      "kind": "derived-output",
-      "anchor": "rt.globalVersion?.(root)",
-      "class": "non-render/control",
-      "rationale": "The updater reads the installed package version after acquiring custody, not an agent work state."
-    },
-    {
-      "path": "implementations/cli/src/commands/update.ts",
-      "kind": "derived-output",
       "anchor": "compareSemver(installed, current)",
       "class": "non-render/control",
       "rationale": "Release comparison detects another updater's completed replacement, not peer presence or activity."
@@ -7907,20 +7893,6 @@
       "anchor": "`Another update installed cotal-ai@${installed}; rechecking the installed CLI`",
       "class": "non-render/control",
       "rationale": "The notice reports a verified installed release and CLI recheck, not an agent's presence or work progress."
-    },
-    {
-      "path": "implementations/cli/src/commands/update.ts",
-      "kind": "derived-output",
-      "anchor": "rt.prepareExecution(targetVersion, root)",
-      "class": "non-render/control",
-      "rationale": "Staged execution preparation receives a release and installation root before publication, not peer presence."
-    },
-    {
-      "path": "implementations/cli/src/commands/update.ts",
-      "kind": "derived-output",
-      "anchor": "rt.spawnGlobal(\n    root,\n    \"install\",\n    \"npm\",\n    npmInstall,\n    rt.env,\n    false,\n  )",
-      "class": "non-render/control",
-      "rationale": "The legacy path starts a guarded npm installation process whose status is an exit code, not peer presence."
     },
     {
       "path": "implementations/cli/src/commands/update.ts",
@@ -7956,20 +7928,6 @@
       "anchor": "lobal install failed: ${failure(installed)}`);\n  }\n  rt.out(\"Verif",
       "class": "non-render/control",
       "rationale": "The recovery reason formats an npm child process failure before verification, not peer presence."
-    },
-    {
-      "path": "implementations/cli/src/commands/update.ts",
-      "kind": "derived-output",
-      "anchor": "rt.verifyGlobalEntry(root, targetVersion)",
-      "class": "non-render/control",
-      "rationale": "The updater verifies the target release's installed executable before reconciliation, not peer presence."
-    },
-    {
-      "path": "implementations/cli/src/commands/update.ts",
-      "kind": "derived-output",
-      "anchor": "rt.spawnGlobal(root, \"reconcile\", rt.nodePath, [entry, \"update\", ...targetArgv(target)], env, true)",
-      "class": "non-render/control",
-      "rationale": "The verified target executable is launched as a guarded reconciliation child, not peer presence."
     },
     {
       "path": "implementations/cli/src/commands/update.ts",
