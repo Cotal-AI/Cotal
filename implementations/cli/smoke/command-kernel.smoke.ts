@@ -2530,7 +2530,9 @@ function writeForeignRecovery(record: Record<string, unknown>): void {
   for (const [label, values, raw] of [["update --self", { self: true }, ["--self"]], ["plain update", {}, []]] as const) {
     const { snapshot, record } = leavePaused();
     const second = finisher("local");
-    second.rt.npm = (args) => args[0] === "root" ? { status: 0, stdout: "/global/node_modules\n", stderr: "" } : { status: 0, stdout: '"0.13.3"', stderr: "" };
+    // The newer release is served with usable metadata, as the registry serves it; only the version reply names 0.13.3.
+    const served = second.rt.npm;
+    second.rt.npm = (args, inherit) => args[0] === "view" && args[2] !== "--json" ? { status: 0, stdout: '"0.13.3"', stderr: "" } : served(args, inherit);
     process.exitCode = undefined;
     let threw: string | undefined;
     try { await update({ values, positionals: [], raw: [...raw] }, second.rt); } catch (error) { threw = (error as Error).message; }
