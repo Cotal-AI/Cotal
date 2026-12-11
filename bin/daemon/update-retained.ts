@@ -1,4 +1,5 @@
 import { LOCAL_ONLY_SENTENCE } from "./manager-adoption.js";
+import type { DaemonStatus } from "./protocol.js";
 
 /** Whether the installed worker still supervises every exact Manager an update set out to retain.
  *  Each Manager is matched by space, instance, pid and boot-scoped birth, by the worker's version and by
@@ -27,4 +28,12 @@ export function retainedContinuity(expect: RetainedExpectation, observed: readon
   }
   if (!unverified.length) return { state: "settled" };
   return { state: "settled-local", line: [`Cotal ${expect.version} is installed and its service is running.`, ...unverified.map(LOCAL_ONLY_SENTENCE)].join(" ") };
+}
+
+/** What the update knew before the cut: the attempt, the instant of the cut and each retained Manager. */
+export type RetainedCut = RetainedExpectation & { cutAt: number };
+
+/** The rows a status read gives for the retain step. Not defined yet. */
+export function retainedObservations(_status: DaemonStatus, _cut: RetainedCut): RetainedObservation[] {
+  return [];
 }

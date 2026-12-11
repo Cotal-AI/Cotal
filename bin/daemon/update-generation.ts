@@ -29,6 +29,8 @@ interface GenerationWaitProbe {
   readonly parentConfirmsBroker?: boolean;
   /** A verified manual reconcile child has authority to release the already fenced Linux daemon. */
   readonly restartPrepared?: boolean;
+  /** A retain-hosted update: the Managers it kept, as read before the cut. Not used yet. */
+  readonly retained?: import("./update-retained.js").RetainedCut;
   readonly lifecycle?: (paths: DaemonPaths, remaining: () => number, onStartupProgress: () => void) => Promise<{
     poll(remainingMs: number): Promise<boolean | void>;
     close(): void;
