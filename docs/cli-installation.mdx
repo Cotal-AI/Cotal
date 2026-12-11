@@ -1273,18 +1273,31 @@ After a successful seed, Cotal can remove older connector sets from this install
 can verify that nothing running or recovering needs them. This also applies after an upgrade
 that uses the package manager instead of `cotal update`. A Manager from the same installation
 can hold a set even if it runs from another Cotal home. If its version is unknown, Cotal keeps
-every set it could use. On Linux, Cotal checks local same-account processes' arguments,
+every set it could use. A set that a running seat has reserved stays without further checks.
+For any other set, Cotal checks local same-account processes on Linux: their arguments,
 environment, working directories, open files and file mappings. If it cannot finish the check
 or cannot inspect a process that could use the private connector store, it keeps the older sets.
 This includes a Cotal process running under another account. On macOS, Cotal keeps
 older sets because it cannot make those checks. Windows also keeps older version sets; its holder
 checks apply to copies within a version set. Cleanup does not run in the desktop app on Windows. Cotal does
 not stop any process or remove sets from separate installations.
-`cotal ext seed` and `cotal status` explain why older sets stay, with the disk size when it can
-be measured within a short scan. `cotal update` protects the previous set while rollback is
-possible. After committing the new version and removing the recovery snapshot, it checks for
-unused sets. It reports why sets stay without asking you to run another command. If Linux
-cannot finish the process check in time, Cotal keeps the sets.
+
+`cotal ext seed` and `cotal update` give the process check up to 30 seconds and print
+`Checking running processes before removing <n> older connector sets...` before it starts. They
+remove the sets nothing uses and print one line for each set that stays, with its disk size and
+the reason. If the check does not finish in 30 seconds, the sets stay and the line says
+`the process check did not finish within <time> (<n> processes)`. A Manager that starts an agent
+during the check waits for it and prints
+`waiting for another cotal command (pid <pid>) to finish changing this installation`.
+The automatic setup that other commands run gives the check 100 ms. When that is not enough, it
+keeps the sets and says nothing, and the next `cotal ext seed` or update removes them.
+`cotal update` protects the previous set while rollback is possible. After committing the new
+version and removing the recovery snapshot, it checks for unused sets.
+
+`cotal status` runs no process check. It reports this installation's older sets in one line with
+their count and the disk space they use, and names `cotal ext seed` as the command that removes the
+ones nothing uses. The size comes from the last cleanup. When some sets have not been measured, the
+line gives the size it could count as a lower bound.
 
 Pass at most one maintenance flag. Flags may precede `seed`: `cotal ext --repair seed` is
 equivalent to `cotal ext seed --repair`. When seed records are corrupt, repair keeps built-in

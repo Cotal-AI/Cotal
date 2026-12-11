@@ -155,8 +155,9 @@ ${scenario === "checkout" ? `const checkout=${JSON.stringify(join(config, "check
 ${scenario === "desktop" ? `writeFileSync(${JSON.stringify(join(installed, "desktop-runtime.json"))},'{}');` : ""}
 const {connectorConfigDir,retainConnectorConfig,inheritConnectorConfig,canRecoverConnectorConfig,prepareConnectorConfigForUpdate}=await import(${JSON.stringify(module)});
 const {connectorProcessHolds}=await import(${JSON.stringify(pathToFileURL(join(import.meta.dirname, "../src/connector-process-holds.ts")).href)});
-function unreadableProcessEvidence(path) {
-  return /local process liveness could not be verified|the process check reached its time limit|a Cotal process is running under another account|local process checks are unavailable/.test(connectorProcessHolds({entry:${JSON.stringify(entry)},path},true).forSet(path) ?? '');
+// The automatic seed's cleanup gives the process check 100 ms; a reporting cleanup gives it 30 s.
+function unreadableProcessEvidence(path,scanMs=100) {
+  return /local process liveness could not be verified|the process check did not finish within|a Cotal process is running under another account|local process checks are unavailable/.test(connectorProcessHolds({entry:${JSON.stringify(entry)},path},true,scanMs).forSet(path) ?? '');
 }
 function assertRootPermissionRefusal(path) {
   if (process.getuid?.()===0) return;
@@ -369,7 +370,7 @@ try {
   try { pruneRetainedConnectorConfig([],true); } finally { console.error=writeError; }
   assert(fs.existsSync(rollback),'collection must keep the rollback snapshot until final verification');
   assert(!reported.some(line=>line.includes('roll back')),'a set kept for the running update prints no cleanup instruction: '+reported.join(' | '));
-  assert.equal(fs.existsSync(idle),unreadableProcessEvidence(idle),'collect an unrelated idle set only with local process evidence');
+  assert.equal(fs.existsSync(idle),unreadableProcessEvidence(idle,30000),'collect an unrelated idle set only with local process evidence');
   const retryRoot=join(dirname(selected),'cotal-0123456789abcdef');
   mkdirSync(retryRoot,{mode:0o700});
   const retryRollback=join(retryRoot,'.update-snapshot-rollback');
@@ -384,7 +385,7 @@ writeFileSync(metadata,JSON.stringify({name:'cotal-ai',version:'0.165.4',bin:{co
 pruneRetainedConnectorConfig(['0.165.4'],true,'0.165.5');
 assert(fs.existsSync(selected),'post-commit cleanup preserves the generation used by a reported live holder');
 pruneRetainedConnectorConfig([],true,'0.165.5');
-assert.equal(fs.existsSync(selected),unreadableProcessEvidence(selected),'authenticated inventory still requires local process evidence');
+assert.equal(fs.existsSync(selected),unreadableProcessEvidence(selected,30000),'authenticated inventory still requires local process evidence');
 writeFileSync(metadata,JSON.stringify({name:'cotal-ai',version:'0.165.5',bin:{cotal:'./dist/cotal.js'}}));
 assert.equal(readFileSync(join(next,'extensions/node_modules/old/lazy.js'),'utf8'),'new graph\\n');
 assert.equal(readFileSync(join(original,'extensions/node_modules/old/lazy.js'),'utf8'),'old graph\\n');
