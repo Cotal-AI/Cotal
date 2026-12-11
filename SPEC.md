@@ -1471,6 +1471,11 @@ Revision 65 adds the optional `agents` field to a `run-status` step row: the han
 once its handler has bound it, and a `notify` names every agent it told. The field is read from
 what the run already records, so a step recorded before its handler bound an agent has none. It
 changes no other command or grant, and no one who may read a run.
+Revision 66 adds the optional `launchUnavailable` to a `models` catalog row: a non-empty reason
+the connector cannot launch on this host now, which the Manager refuses a `spawn` there with before
+launch. The Manager MUST set it on every row whose connector gives such a reason, MUST omit it
+otherwise, and MUST still list the catalog beside it. The row stays open, so a revision 65 reader
+accepts it. It changes no other command or grant.
 
 On such a runtime, a caller-supplied persona `config` override MUST be refused before resolving,
 checking or reading its host path. Every path shape MUST receive `failed-precondition` and the

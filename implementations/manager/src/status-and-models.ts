@@ -116,7 +116,8 @@ export class StatusAndModels {
 
   /** Return connector-provided model catalogs for selector UIs. Optional by connector: a host with no
    *  local model-list API reports `supported:false` rather than blocking the manager. A connector that
-   *  fails to import shows an `error:` row (from manifest enumeration) and never blocks the others. */
+   *  fails to import shows an `error:` row (from manifest enumeration) and never blocks the others.
+   *  A connector whose launch preflight refuses names that refusal in its row's `launchUnavailable`. */
   async opModels(args: Record<string, unknown>, deadlineMs = 10_000, receivedAt = performance.now()): Promise<ControlReply> {
     if (this.config.execution === "none") throw new EpEnvelopeError("unimplemented", this.executionRefusal());
     const requested = String(args.agent ?? "").trim();
@@ -157,21 +158,31 @@ export class StatusAndModels {
         return { readError: rejectionText(e) };
       }
     };
+    // The refusal a spawn on the connector meets now, from the preflight seat-start.ts asks outside
+    // any probe budget. A row keeps its catalog beside it, so a reader can show an application that
+    // cannot start and say why.
+    const refusalOf = async (connector: ExecutionConnector): Promise<{ launchUnavailable?: string }> => {
+      const launchUnavailable = await connector.launchUnavailable?.({ cwd: this.config.workspaceRoot });
+      return launchUnavailable ? { launchUnavailable } : {};
+    };
 
     if (requested) {
       let connector: ExecutionConnector;
-      try { connector = await this.resolveConnector(requested); }
-      catch (e) {
+      let refusal: { launchUnavailable?: string };
+      try {
+        connector = await this.resolveConnector(requested);
+        refusal = await refusalOf(connector);
+      } catch (e) {
         if (e instanceof ConnectorNotInstalled)
           return { ok: false, code: "not-found", error: `On the machine running Manager ${this.managerInstanceId}: ${rejectionText(e)}` };
         if (e instanceof ExtensionLoadError) return { ok: false, code: "internal", error: e.message };
         return { ok: false, error: rejectionText(e) };
       }
-      if (!connector.listModels) return { ok: true, data: { agent: connector.name, supported: false, models: [] } };
+      if (!connector.listModels) return { ok: true, data: { agent: connector.name, supported: false, models: [], ...refusal } };
       try {
         const result = await readWithinBudget(requested, () => one(connector));
         if ("readError" in result) return { ok: false, code: "internal", error: result.readError };
-        return result.error ? { ok: false, error: result.error } : { ok: true, data: result };
+        return result.error ? { ok: false, error: result.error } : { ok: true, data: { ...result, ...refusal } };
       } catch (e) {
         return { ok: false, code: "internal", error: rejectionText(e) };
       }
@@ -184,13 +195,16 @@ export class StatusAndModels {
       this.parts.seatLaunch.connectorNames().map(async (name): Promise<ConnectorModelCatalog> => {
         // A probe timeout cannot determine whether an extension provides a model catalog.
         let connector: ExecutionConnector;
-        try { connector = await this.resolveConnector(name); }
-        catch (e) { return { agent: name, supported: false, models: [], error: rejectionText(e) }; }
-        if (!connector.listModels) return { agent: connector.name, supported: false, models: [] };
+        let refusal: { launchUnavailable?: string };
+        try {
+          connector = await this.resolveConnector(name);
+          refusal = await refusalOf(connector);
+        } catch (e) { return { agent: name, supported: false, models: [], error: rejectionText(e) }; }
+        if (!connector.listModels) return { agent: connector.name, supported: false, models: [], ...refusal };
         try {
           const result = await readWithinBudget(name, () => one(connector));
-          return "readError" in result ? { agent: connector.name, supported: true, models: [], error: result.readError } : result;
-        } catch (e) { return { agent: connector.name, supported: true, models: [], error: rejectionText(e) }; }
+          return "readError" in result ? { agent: connector.name, supported: true, models: [], error: result.readError, ...refusal } : { ...result, ...refusal };
+        } catch (e) { return { agent: connector.name, supported: true, models: [], error: rejectionText(e), ...refusal }; }
       }),
     );
     return { ok: true, data: catalogs };

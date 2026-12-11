@@ -629,7 +629,8 @@ const MODELS_INPUT_SCHEMA = {
 } as const;
 /** `models` output, NORMALIZED: always the full catalog list ({@link ManagerServiceHandlers}
  *  wraps the ctl op's single-or-array reply). Catalog rows stay OPEN — a connector's catalog may
- *  carry host-specific fields beyond the core `ConnectorModelCatalog` shape. */
+ *  carry host-specific fields beyond the core `ConnectorModelCatalog` shape. `launchUnavailable` is
+ *  the Manager's: the refusal a spawn on that connector meets now. */
 const MODELS_OUTPUT_SCHEMA = {
   type: "object", additionalProperties: false, required: ["catalogs"],
   properties: {
@@ -638,7 +639,10 @@ const MODELS_OUTPUT_SCHEMA = {
       items: {
         type: "object",
         required: ["agent", "supported", "models"],
-        properties: { agent: { type: "string" }, supported: { type: "boolean" }, models: { type: "array" }, error: { type: "string" } },
+        properties: {
+          agent: { type: "string" }, supported: { type: "boolean" }, models: { type: "array" }, error: { type: "string" },
+          launchUnavailable: { type: "string", minLength: 1 },
+        },
       },
     },
   },
@@ -1165,9 +1169,12 @@ export const MANAGER_STATUS_CONTRACT: { input: CompiledContract; output: Compile
  *  64 = `show-persona` reports the template's pinned variant when it has one.
  *
  *  65 = a `run-status` step row names the agents the step produced or addressed (`agents`). The
- *  journal item schema is closed, so a revision-64 contract rejects a reply that carries it. */
+ *  journal item schema is closed, so a revision-64 contract rejects a reply that carries it.
+ *
+ *  66 = a `models` catalog row declares `launchUnavailable`, the refusal a spawn on its connector
+ *  meets now. The row stays open, so a revision-65 reader takes the field without knowing it. */
 export function managerClusterDocument(): ClusterDocument {
-  return buildClusterDocument(MANAGER_CLUSTER_URN, 65, ROWS);
+  return buildClusterDocument(MANAGER_CLUSTER_URN, 66, ROWS);
 }
 
 /** Revision, count, and names from the shipped cluster document. Reached smokes derive surface pins from this. */

@@ -3,7 +3,8 @@
  * connector whose `launchUnavailable` names a reason has every spawn refused before launch. Its
  * catalog row carries the same reason as `launchUnavailable` and still lists its models, so a
  * reader can show the application, say why it cannot start, and tell the person what to do. A
- * connector without a catalog reports its reason too, and one that would launch carries none.
+ * connector without a catalog, or whose catalog cannot be read, reports its reason too, and one that
+ * would launch carries none.
  * Offline: a Manager that is never started; no broker or harness runs.
  *
  * Run: pnpm smoke:manager-models-launch-unavailable
@@ -12,7 +13,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
-import { registry, type ConnectorModelCatalog, type LaunchOpts } from "@cotal-ai/core";
+import { registry, type Connector, type ConnectorModelCatalog, type LaunchOpts } from "@cotal-ai/core";
 import { Manager } from "../src/manager.js";
 import { MANAGER_CONTRACTS, managerShippedSurface } from "../src/manager-service-contract.js";
 
@@ -32,22 +33,26 @@ writeFileSync(join(root, ".cotal", "agents", "worker.md"), "---\nname: worker\nr
 const REASON = "You are signed out of the fixture app. Run `fixture login`, then launch again.";
 const asked: (Pick<LaunchOpts, "cwd" | "resume"> | undefined)[] = [];
 let launched = 0;
-/** A connector whose launch preflight answers `refusal`, with a one-model catalog when `catalog`. */
-function fixture(name: string, refusal: string | undefined, catalog: boolean): void {
-  registry.register({
+/** A connector whose launch preflight answers `refusal`, with a one-model catalog, none, or one whose read fails. */
+function fixture(name: string, refusal: string | undefined, catalog: "listed" | "none" | "unreadable"): void {
+  const connector: Connector = {
     kind: "connector", name,
-    ...(catalog ? { listModels: async () => ({ models: [{ id: "fixture-model" }] }) } : {}),
+    ...(catalog === "listed" ? { listModels: async () => ({ models: [{ id: "fixture-model" }] }) } : {}),
+    ...(catalog === "unreadable" ? { listModels: async () => { throw new Error("fixture catalog is unreadable"); } } : {}),
     launchUnavailable: (opts) => { asked.push(opts); return refusal; },
     buildLaunch: () => { launched++; return { command: "true", args: [], env: {} }; },
-  });
+  };
+  registry.register(connector);
 }
-fixture("signed-out", REASON, true);
-fixture("signed-out-blind", REASON, false);
-fixture("signed-in", undefined, true);
+fixture("signed-out", REASON, "listed");
+fixture("signed-out-blind", REASON, "none");
+fixture("signed-out-unreadable", REASON, "unreadable");
+fixture("signed-in", undefined, "listed");
 
 const manager = new Manager({ space: "models-launch-smoke", runtime: "pty", workspaceRoot: root });
 type Reply = { ok: boolean; error?: string; data?: unknown };
-const readModels = (args: Record<string, unknown>) => (manager as unknown as { opModels(a: Record<string, unknown>): Promise<Reply> }).opModels(args);
+const readModels = (args: Record<string, unknown>, deadlineMs?: number, receivedAt?: number) =>
+  (manager as unknown as { opModels(a: Record<string, unknown>, d?: number, r?: number): Promise<Reply> }).opModels(args, deadlineMs, receivedAt);
 const rowOf = (reply: Reply, agent: string) => (reply.data as ConnectorModelCatalog[]).find((row) => row.agent === agent);
 
 try {
@@ -60,19 +65,27 @@ try {
   const all = await readModels({});
   const out = rowOf(all, "signed-out");
   const blind = rowOf(all, "signed-out-blind");
+  const unreadable = rowOf(all, "signed-out-unreadable");
   const ready = rowOf(all, "signed-in");
   check("the all-catalog read answers", all.ok && Array.isArray(all.data), all);
   check("the signed-out row carries the reason a spawn is refused with", out?.launchUnavailable === REASON, out);
   check("the signed-out row still lists its models", out?.supported === true && out.models.some((m) => m.id === "fixture-model") && out.error === undefined, out);
   check("a connector without a catalog reports its reason beside supported: false", blind?.supported === false && blind.launchUnavailable === REASON, blind);
+  check("a connector whose catalog read fails keeps the reason beside the read's error",
+    unreadable?.launchUnavailable === REASON && unreadable.error === "fixture catalog is unreadable" && unreadable.models.length === 0, unreadable);
   check("a connector that would launch carries no launch refusal", ready !== undefined && !("launchUnavailable" in ready) && ready.models.length === 1, ready);
   check("the read asks each connector as a supervised launch in this workspace, as a spawn does",
-    asked.length === 3 && asked.every((opts) => opts?.cwd === root && opts.resume === undefined), asked);
+    asked.length === 4 && asked.every((opts) => opts?.cwd === root && opts.resume === undefined), asked);
 
   const one = await readModels({ agent: "signed-out" });
   check("a one-application read carries the reason with the models", one.ok && (one.data as ConnectorModelCatalog).launchUnavailable === REASON && (one.data as ConnectorModelCatalog).models.length === 1, one);
   const oneBlind = await readModels({ agent: "signed-out-blind" });
   check("a one-application read of a connector without a catalog carries the reason", oneBlind.ok && (oneBlind.data as ConnectorModelCatalog).launchUnavailable === REASON, oneBlind);
+
+  const exhausted = await readModels({}, 1_000, performance.now());
+  check("with no time left to read catalogs, the rows still name the reason a spawn is refused with",
+    rowOf(exhausted, "signed-out-blind")?.launchUnavailable === REASON && rowOf(exhausted, "signed-out-blind")?.supported === false &&
+    rowOf(exhausted, "signed-out")?.launchUnavailable === REASON && rowOf(exhausted, "signed-out")?.error !== undefined, exhausted);
 
   const output = MANAGER_CONTRACTS.models!.output;
   check("the served models output takes the reasoned rows", output.validate({ catalogs: all.data }) === true);

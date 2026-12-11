@@ -466,6 +466,10 @@ export interface ConnectorModelCatalog extends ModelCatalog {
   agent: string;
   supported: boolean;
   error?: string;
+  /** Why the manager refuses a launch on this connector now: its {@link Connector.launchUnavailable}
+   *  answer for a supervised launch, which a spawn there is refused with. Absent when it would launch.
+   *  The row still lists the catalog, so a reader can show the application and the reason. */
+  launchUnavailable?: string;
 }
 
 /** How a person installs the harness a connector runs, from its maker. It is data, cached in the
