@@ -15,6 +15,25 @@ export function exchangeBody(idpToken: string, { actor, view, managerInstanceId,
   return JSON.stringify({ idpToken, actor, view, managerInstanceId, sessionGrant, transferWriter });
 }
 
+const UNANSWERED = Symbol.for("cotal.update.exchange-unanswered");
+
+function unanswered(error: Error, url: string): Error {
+  return Object.assign(error, { [UNANSWERED]: url });
+}
+
+/** The address that did not answer, when `error` (or an error it wraps) is the updater's exchange
+ *  budget running out on a silent exchange host or sign-in service. A refusal, a 4xx or any other
+ *  failure answers undefined. */
+export function unansweredUpdateExchange(error: unknown): string | undefined {
+  let current: unknown = error;
+  for (let depth = 0; current instanceof Error && depth < 8; depth++) {
+    const url = (current as Error & { [UNANSWERED]?: unknown })[UNANSWERED];
+    if (typeof url === "string") return url;
+    current = current.cause;
+  }
+  return undefined;
+}
+
 /** Post one remote exchange and return its answer. Inside the updater's retry scope a timeout or a
  *  5xx is retried; everything else is returned or thrown as it is. */
 export async function postRemoteExchange(request: UserCredentialsRequest, exchangeUrl: string, idpUrl: string, sessionToken: string): Promise<{ res: Response; body: unknown }> {
@@ -23,8 +42,8 @@ export async function postRemoteExchange(request: UserCredentialsRequest, exchan
   // Each attempt still checks the current grant and keeps the original Manager instance pin.
   // The budget starts here, so it covers this exchange alone.
   const deadline = (view === undefined || view === "manager-caller") && remoteExchangeRetryAllowed() ? Date.now() + 120_000 : undefined;
-  const hostUnavailable = () => credentialFailure("unavailable", `the host at ${exchangeUrl} did not answer the continuity exchange for space "${space}" within 120 seconds`, "restore the host connection, then run `cotal update` again");
-  const signInUnavailable = () => credentialFailure("unavailable", `the sign-in service at ${idpUrl} did not answer for space "${space}" within 120 seconds`, "check the sign-in service, then run `cotal update` again");
+  const hostUnavailable = () => unanswered(credentialFailure("unavailable", `the host at ${exchangeUrl} did not answer the continuity exchange for space "${space}" within 120 seconds`, "restore the host connection, then run `cotal update` again"), exchangeUrl);
+  const signInUnavailable = () => unanswered(credentialFailure("unavailable", `the sign-in service at ${idpUrl} did not answer for space "${space}" within 120 seconds`, "check the sign-in service, then run `cotal update` again"), idpUrl);
   // The exchange host is named only after this call has sent it a request.
   let attempts = 0;
   const outOfTime = () => attempts > 0 ? hostUnavailable() : signInUnavailable();

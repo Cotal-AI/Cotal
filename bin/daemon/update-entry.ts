@@ -7,7 +7,7 @@ import { globalConfigDir, registry, type Command } from "@cotal-ai/core";
 import { claimGlobalNpmUpdateLock } from "@cotal-ai/workspace";
 import { submitSystemdUnitControl } from "@cotal-ai/cli";
 import { update, updateRuntime, installedCliVersion, localUpdateManagers, readManagerContinuity, readUpdateManagerContinuity, updateManagerPin, repairInstallModes, verifyGlobalEntry } from "@cotal-ai/cli/update";
-import { withIdpSessionDir, withRemoteExchangeRetry } from "@cotal-ai/auth";
+import { unansweredUpdateExchange, withIdpSessionDir, withRemoteExchangeRetry } from "@cotal-ai/auth";
 import { brokerAddressKey, assertRecordIdentity, CommandFailure, homeCotalDir, isWaitingRestore, readUpdateRecovery, claimUpdateClosureAccess, recordUpdateActivation, writeUpdateRecovery, resolveControlTarget, type UpdateAdmission } from "@cotal-ai/workspace";
 import { askManager } from "@cotal-ai/workspace/control";
 import { daemonPaths, daemonUserServiceEnv, EndpointRefusal, type DaemonPaths } from "./endpoint.js";
@@ -926,6 +926,8 @@ const composed: Command = { ...command, async run(args) {
       releaseCurrentReconciliation = claimCurrentReconciliation(daemon.version);
     }
     if (!releaseCurrentReconciliation && active.length) console.log(`checking ${active.length} hosted Manager(s)`);
+    // A Manager whose exchange host or sign-in service did not answer is left as it is: its count is unknown, not zero.
+    const unread: string[] = [];
     for (let manager of releaseCurrentReconciliation ? [] : active) {
       // A failed earlier observation is not proof that a retained child's endpoint cannot answer.
       // Keep the fresh, instance-pinned custody check below as the authority for update admission.
@@ -935,6 +937,8 @@ const composed: Command = { ...command, async run(args) {
         return hostedUpdateStatus(await askManager({ versionSkew: (text: string) => text, roster: async () => [] }, manager.space, target.server, "managerStatus", undefined, target.auth, "owner", 3000, { instanceId: manager.instanceId }));
       });
       const status = await readCustody().catch(async error => {
+        const url = unansweredUpdateExchange(error);
+        if (url) { unread.push(`hosted Manager ${manager.space}: ${url} did not answer, so this update did not read it; its agents keep running`); return undefined; }
         if (!reconcileDaemonObserved) throw error;
         const fresh = await readHostedUpdateStatus(true, true);
         if (!fresh) throw error;
@@ -984,6 +988,7 @@ const composed: Command = { ...command, async run(args) {
       }
     }
     if (localVerdict === "legacy" || (packageCheck === "offline" && reportOfflineHostedAgents(blockedAgents))) return "legacy";
+    if (unread.length) return deferForWorkflow(unread.join("; "), standaloneReconcile, deferActivation);
     if (blockedAgents.length) {
       if (usesHostedGenerationWatcher()) return deferForWorkflow(waitForLegacySeats, standaloneReconcile, deferActivation);
       const summary = blockedAgents.map(row => `${row.space}: ${row.describe}`).join("; ");
