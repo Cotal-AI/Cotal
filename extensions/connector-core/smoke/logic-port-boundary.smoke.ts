@@ -7,6 +7,10 @@
  * The list of logic modules grows as each one is moved onto the port. A module still on the list
  * below that has not been moved yet fails here, which is the point.
  *
+ * agent.ts is where the agent is put together, so it creates the endpoint and owns its lifecycle.
+ * It may use the endpoint directly only on the lines listed in AGENT_OWNER_SIDE, each with the
+ * reason it belongs to the owner. Any other direct use of `this.ep` there fails here with its text.
+ *
  * Run: pnpm smoke:logic-port-boundary
  */
 import { readFileSync } from "node:fs";
@@ -33,6 +37,31 @@ const HANDLE_NAMES = /\b(CotalEndpoint|NatsConnection|JsMsg|JetStreamClient|JetS
  *  opens its own connection on the credential that returns, so it is one of them. */
 const CREDENTIAL_MODULES = /from\s+"[^"]*(@nats-io\/|endpoint-credentials|renewal-overlap|launch-material|agent-bearer|bearer|manager-call)[^"]*"/;
 
+/** The direct endpoint uses agent.ts keeps, matched by the trimmed text of the line, and why each
+ *  belongs to the owner rather than the logic. */
+const AGENT_OWNER_SIDE: Record<string, string> = {
+  "() => this.ep,": "credential side: the manager calls hold their own credential",
+  "this.ep = new CotalEndpoint({": "lifecycle: the agent creates its endpoint",
+  "await checkEventStartup(this.ep, {": "lifecycle: the event plane is checked inside the bind",
+  "this.owner = new AgentOwner(this.ep, { log: (msg) => this.log(msg), bound: () => this._connected && this._transportConnected, endpoint: () => this.ep });": "lifecycle: the owner is given the endpoint",
+  'this.ep.on("error", (e: Error) => this.handleEndpointError(e));': "edge listener",
+  'this.ep.on("warning", (e: Error) => this.handleEndpointWarning(e));': "edge listener",
+  'this.ep.on("stored-copies-full", (full: { limit: number }) => { this._storedCopiesFull++; this._storedCopiesLimit = full.limit; });': "edge listener",
+  'this.ep.on("transport", (e: TransportState) => {': "edge listener",
+  'this.ep.on("connection", (e: { connected: boolean }) => {': "edge listener",
+  "return this.ep.presenceWriteFailure();": "lifecycle: connection health",
+  "const { owner, actor } = this.ep.principal;": "lifecycle: the local consumer claim",
+  "await this.ep.start();": "lifecycle",
+  "await this.ep.stop();": "lifecycle",
+  "const presence = this._transportConnected ? this.ep.presenceWriteFailure() : undefined;": "lifecycle: connection health",
+  "const served = await openAgentEndpoint(this.ep, {": "principal serve: the agent endpoint",
+  "const departure = this.inOrder(() => this.ep.stop(), true);": "lifecycle",
+  "await this.ep.reconnect();": "lifecycle",
+  "this.ep.retryNow();": "lifecycle",
+  'this.ep.off("connection", onConnection);': "edge listener",
+  'this.ep.on("connection", onConnection);': "edge listener",
+};
+
 /** Source with comments removed, so a sentence that mentions a type is not a use of it. */
 function code(source: string): string {
   return source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
@@ -45,6 +74,10 @@ try {
     const credential = source.match(CREDENTIAL_MODULES);
     check(`${name} names no endpoint, connection or broker handle type`, handle === null, handle?.[0]);
     check(`${name} imports no credential or connection module`, credential === null, credential?.[0]);
+  }
+  const agent = code(readFileSync(new URL("../src/agent.ts", import.meta.url), "utf8"));
+  for (const line of agent.split("\n").map((l) => l.trim()).filter((l) => /\bthis\.ep\b/.test(l))) {
+    check(`agent.ts uses the endpoint directly only on owner-side lines: ${line}`, line in AGENT_OWNER_SIDE, line);
   }
 } catch (e) {
   check(`scenario threw: ${(e as Error).stack ?? (e as Error).message}`, false);
