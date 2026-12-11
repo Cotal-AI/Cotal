@@ -49,10 +49,18 @@ try {
     check("a refused connection: refused with the reviewer's sentence", unknownCustodyRefusal(error, manager) === sentence, { got: unknownCustodyRefusal(error, manager) ?? null });
   }
   {
+    // The exchange client returns a 403 as an answer; it does not throw. The provider (provider.ts, after
+    // postRemoteExchange) then throws a typed "refused" credential failure, which carries no silence mark.
     const host = await listen((_req, res) => { res.writeHead(403, { "content-type": "application/json" }).end(JSON.stringify({ error: "denied" })); });
-    const error = await exchangeError(host.url);
+    let answered: { status: number; body: unknown } | undefined, thrown: unknown;
+    try { const { res, body } = await postRemoteExchange({ space: manager.space, actor: "cli" } as never, `${host.url}/exchange`, idp.url, "fixture-session"); answered = { status: res.status, body }; }
+    catch (error) { thrown = error; }
     await host.close();
-    check("a 403 from the exchange keeps its earlier handling", error !== undefined && unknownCustodyRefusal(error, manager) === undefined);
+    check("a 403 from the exchange is returned as an answer, not thrown", answered?.status === 403 && thrown === undefined,
+      { answered: answered ?? null, thrown: thrown instanceof Error ? { message: thrown.message, code: (thrown as { code?: unknown }).code ?? null } : thrown ?? null });
+    const refusal = credentialFailure("refused", 'signed in, but the exchange for actor "cli" was refused: denied');
+    const got = unknownCustodyRefusal(refusal, manager);
+    check("the refusal the provider makes of it keeps its earlier handling", got === undefined, { got: got ?? null });
   }
   {
     const host = await listen(() => { /* never answers */ });
