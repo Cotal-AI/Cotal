@@ -33,6 +33,16 @@ export function retainedContinuity(expect: RetainedExpectation, observed: readon
 /** What the update knew before the cut: the attempt, the instant of the cut and each retained Manager. */
 export type RetainedCut = RetainedExpectation & { cutAt: number };
 
+/** The service occurrence a status reply came from: the authenticated lock holder, and on Linux owner/worker the
+ *  owner's id of the worker that produced it (`worker` undefined when the reply carried none). */
+export type ServiceOccurrence = { owner: { pid: number; birth: string }; worker?: string };
+
+/** The occurrence fence for the retain step. Not defined yet: it admits nothing. */
+export function retainedOccurrence(_cut: ServiceOccurrence, _first: ServiceOccurrence | undefined, _now: ServiceOccurrence, _workerMode: boolean):
+  { state: "pinned"; pin: ServiceOccurrence } | { state: "unknown" | "changed"; reason: string } {
+  return { state: "unknown", reason: "the service occurrence fence is not built" };
+}
+
 /** The rows a status read gives for the retain step. Only a worker started after the cut attests for its
  *  attempt; a row without the service's own local proof is unproven. */
 export function retainedObservations(status: DaemonStatus, cut: RetainedCut): RetainedObservation[] {
