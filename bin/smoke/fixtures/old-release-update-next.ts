@@ -150,6 +150,10 @@ export function nextCell(shape: Extract<Shape, "checkout" | "npm">, mode: Exchan
           text.split(/\r?\n/).some(line => line.includes(rig.space) && line.includes(pair.target) && /background service/i.test(line)), text.slice(-1500));
         check(`${label}: both agents still run as the same processes`, rig.sameAgents(await rig.seats("agents after the update")));
         await everythingRunsTarget(rig, pair.target, label);
+        // Which path the service hosts this space on: an independent unit leaves its ticket and process
+        // record beside the space; a Manager the service keeps as a plain child leaves neither.
+        const unitDir = join(windows ? join(process.env.LOCALAPPDATA ?? homedir(), "Cotal") : join(homedir(), ".cotal"), "daemon", spaceSegment(rig.space));
+        console.log(`  ${label} hosting path: ${JSON.stringify({ unitRecord: existsSync(join(unitDir, "manager-unit.json")), processRecord: existsSync(join(unitDir, "manager-unit.json.pid")) })}`);
         const version = await rig.cotal("version after the update", ["--version"]);
         console.log(`  ${label} version: ${version.stdout.split(/\r?\n/)[0]}`);
         const pending = await pendingRecord(rig);
