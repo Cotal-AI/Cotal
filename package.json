@@ -382,6 +382,7 @@
     "smoke:manager-launch-reads": "tsx implementations/manager/smoke/launch-reads.smoke.ts",
     "smoke:manager-harness-sessions": "tsx implementations/manager/smoke/harness-sessions.smoke.ts",
     "smoke:manager-spawn-catalog-choice": "tsx implementations/manager/smoke/spawn-catalog-choice.smoke.ts",
+    "smoke:manager-models-launch-unavailable": "tsx implementations/manager/smoke/models-launch-unavailable.smoke.ts",
     "smoke:manager-opencode-models": "tsx implementations/manager/smoke/opencode-models.smoke.ts",
     "smoke:manager-chat-session": "tsx implementations/manager/smoke/chat-session.smoke.ts",
     "smoke:static-chat-pure": "tsx packages/workspace/smoke/static-chat-pure.smoke.ts",
