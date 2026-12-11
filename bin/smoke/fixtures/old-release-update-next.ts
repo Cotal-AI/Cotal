@@ -17,7 +17,7 @@ import { pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { spaceSegment } from "@cotal-ai/workspace";
 import { processBirth } from "../../daemon/lifetime.js";
-import { check, promptLine, serviceVersionAfterAgentsEnd, startRig, type Cell, type ExchangeMode, type Rig, type Shape } from "./old-release-update.js";
+import { check, promptLine, serviceVersionAfterAgentsEnd, skip, startRig, type Cell, type ExchangeMode, type Rig, type Shape } from "./old-release-update.js";
 
 const repo = join(import.meta.dirname, "../../..");
 const windows = process.platform === "win32";
@@ -100,6 +100,9 @@ export function loadedVersion(pid: number): string | undefined {
   try { return JSON.parse(readFileSync(join(entry, "..", "..", "package.json"), "utf8")).version; } catch { return undefined; }
 }
 
+/** Why a seat's connector sets are not read on this platform, or undefined where they are. */
+const SETS_UNREAD = windows ? "a process's argv, environment and open files are read on Linux (/proc) and macOS (ps, lsof) only; no Windows read exists here without a new dependency" : undefined;
+
 /** The connector set versions a running process runs from, has open or names, read from the process: its argv,
  *  environment and open files under the connector sets folder (Linux /proc; macOS ps and lsof). A script the process
  *  runs is neither mapped nor held open once loaded, so its path is read from argv. */
@@ -143,9 +146,11 @@ async function managerAndConnectorsMoved(rig: Rig, target: string, label: string
   await delay(5_000);
   const seats = await rig.seats("agents after their next turn");
   for (const seat of seats) {
+    const name = `${label}: ${seat.name}'s next turn runs with the ${target} connector set, read from its process`;
+    if (SETS_UNREAD) { skip(name, SETS_UNREAD); continue; }
     const sets = seat.pid ? loadedConnectorSets(seat.pid) : [];
     console.log(`  ${label} ${seat.name} connector sets in use: ${JSON.stringify(sets)}`);
-    check(`${label}: ${seat.name}'s next turn runs with the ${target} connector set, read from its process`, sets.length > 0 && sets.every(version => version === target), { seat, sets });
+    check(name, sets.length > 0 && sets.every(version => version === target), { seat, sets });
   }
   // Read the same way as before the update: the same process and the same lifecycle, each turn before it delivered.
   const uids = await lifecycleUids(rig, "agent lifecycles after the update");
@@ -174,9 +179,11 @@ async function readBaseline(rig: Rig, source: string, label: string): Promise<Ba
     sent &&= reply.exit === 0;
   }
   for (const seat of rig.before) {
+    const name = `${label}: rig: before the update ${seat.name} is read running with the ${source} connector set`;
+    if (SETS_UNREAD) { skip(name, SETS_UNREAD); continue; }
     const sets = seat.pid ? loadedConnectorSets(seat.pid) : [];
     console.log(`  ${label} ${seat.name} connector sets in use before the update: ${JSON.stringify(sets)}`);
-    check(`${label}: rig: before the update ${seat.name} is read running with the ${source} connector set`, sets.length > 0 && sets.every(version => version === source), { seat, sets });
+    check(name, sets.length > 0 && sets.every(version => version === source), { seat, sets });
   }
   const uids = await lifecycleUids(rig, "agent lifecycles before the update");
   check(`${label}: rig: before the update both agents' lifecycles are read`, rig.before.every(seat => uids.has(seat.name)), Object.fromEntries(uids));
