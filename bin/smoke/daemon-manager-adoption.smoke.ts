@@ -12,7 +12,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
 import { spaceSegment } from "@cotal-ai/workspace";
 import { attachHostedManagerUnit, observeAdoptedManager, LOCAL_ONLY_SENTENCE, type ProbeReply } from "../daemon/manager-adoption.js";
-import { retainedContinuity, type RetainedExpectation } from "../daemon/update-retained.js";
+import { retainedContinuity, type RetainedExpectation, type RetainedObservation } from "../daemon/update-retained.js";
 import { writeManagerCleanup } from "../daemon/manager-cleanup.js";
 import { hostsNothing } from "../daemon/manager-move.js";
 import type { ManagerHost } from "../daemon/manager-host.js";
@@ -70,9 +70,16 @@ async function attach(unit: Unit, probe: () => Promise<ProbeReply>, live = new M
 }
 const unit = (over: Partial<Unit> = {}): Unit => ({ pid: 4242, birth: "birth-1", version: "1.0.0", instance: INSTANCE, alive: true, native: "ok", ...over });
 
+/** Each group runs on its own, so a red group is reported and the next one still runs. */
+let failedGroups = 0;
+async function group(name: string, run: () => Promise<void>): Promise<void> {
+  try { await run(); }
+  catch (error) { failedGroups++; console.log(`FAIL ${name}: ${(error as Error).message}`); }
+}
+
 try {
   // (a) Unavailable: adopted on local proof, the reviewer's sentence, no answering, seats untouched.
-  {
+  await group("(a) unavailable", async () => {
     const u = unit(); writeUnit(u);
     const { adopted, l } = await attach(u, async () => ({ ok: false, class: "unavailable", error: "no response" }));
     assert.equal(adopted, true, "a locally proven unit is adopted while its mesh status gets no answer");
@@ -81,9 +88,9 @@ try {
     assert.equal(l?.view.pid, 4242, "the same Manager process is kept");
     assert.equal(l?.agents, undefined, "no seat inventory is inferred from an unanswered probe");
     console.log("PASS (a) unavailable: adopted by local proof, 'running locally', not answering, no inferred seats");
-  }
+  });
   // (b) Denial and mismatch stay refused, also on a repeated attach where l.child is already set.
-  for (const kind of ["denied", "mismatch", "unclassified"] as const) {
+  for (const kind of ["denied", "mismatch", "unclassified"] as const) await group(`(b) ${kind}`, async () => {
     const u = unit(); writeUnit(u);
     const first = await attach(u, async () => ({ ok: false, class: kind, error: kind }));
     assert.notEqual(first.l?.view.state, "answering", `${kind}: not answering`);
@@ -92,17 +99,17 @@ try {
     assert.notEqual(again.l?.view.state, "answering", `${kind} on a repeated attach: the populated child does not turn it into success`);
     assert.notEqual(again.l?.view.reason, LOCAL_ONLY_SENTENCE(INSTANCE), `${kind} on a repeated attach: still not the local-only state`);
     console.log(`PASS (b) ${kind}: refused, and a repeated attach with the child set stays refused`);
-  }
+  });
   // Native identity changed or the unit's instance differs from the cleanup record: no adoption at all.
-  {
+  await group("mismatched identity or instance", async () => {
     const u = unit({ native: "changed" }); writeUnit({ ...u, native: "ok" });
     await assert.rejects(attach(u, async () => ({ ok: false, class: "unavailable", error: "x" })), /native identity changed/, "a changed native identity is never adopted");
     const v = unit({ instance: OTHER }); writeUnit(unit());
     await assert.rejects(attach(v, async () => ({ ok: false, class: "unavailable", error: "x" })), /hosting intent and cleanup record/, "a different instance than the cleanup record is never adopted");
     console.log("PASS mismatched native identity or instance: not adopted, whatever the probe says");
-  }
+  });
   // (c) Recovery for the same instance promotes only on a fresh matching answer.
-  {
+  await group("(c) recovery", async () => {
     const u = unit(); writeUnit(u);
     const { l } = await attach(u, async () => ({ ok: false, class: "unavailable", error: "no response" }));
     await observeAdoptedManager(l!, OTHER, async () => ({ ok: true, data: {} }), () => false, () => join(spaceDir, "r.json"), () => {});
@@ -110,9 +117,9 @@ try {
     await observeAdoptedManager(l!, INSTANCE, async () => ({ ok: true, data: {}, instanceId: INSTANCE }), () => false, () => join(spaceDir, "r.json"), () => {});
     assert.equal(l!.view.state, "answering", "a fresh matching answer promotes");
     console.log("PASS (c) recovery: only a fresh answer from the same instance promotes");
-  }
+  });
   // (d) A late reply for an old occurrence is ignored after a replacement.
-  {
+  await group("(d) late reply", async () => {
     const u = unit(); writeUnit(u);
     const { l } = await attach(u, async () => ({ ok: false, class: "unavailable", error: "no response" }));
     let release!: (reply: ProbeReply) => void;
@@ -122,32 +129,51 @@ try {
     await late;
     assert.notEqual(l!.view.state, "answering", "a reply for the replaced child is ignored");
     console.log("PASS (d) a late reply after a replacement is ignored");
-  }
+  });
   // A failed poll does not start the idle mover.
-  {
+  await group("failed poll and the idle mover", async () => {
     const moved = await hostsNothing({ status: async () => ({ ok: false }), inspect: async () => ({ seats: 0, workflowsActive: false }), sleepers: () => "none" });
     assert.equal(moved, false, "an unanswered status never proves the Manager hosts nothing");
     console.log("PASS a failed poll does not let the idle mover move the Manager");
-  }
+  });
   // The update's retain-hosted wait: the same predicate, fresh for the version it waits on.
-  {
-    const expect: RetainedExpectation = { version: "2.0.0", attempt: "attempt-1", managers: [{ space: SPACE, instanceId: INSTANCE, pid: 4242, birth: "birth-1" }] };
-    const row = (over: Record<string, unknown> = {}) => ({ space: SPACE, instanceId: INSTANCE, pid: 4242, birth: "birth-1", workerVersion: "2.0.0", attempt: "attempt-1", local: "proven", mesh: "unavailable", ...over });
+  const expect: RetainedExpectation = { version: "2.0.0", attempt: "attempt-1", managers: [{ space: SPACE, instanceId: INSTANCE, pid: 4242, birth: "birth-1" }] };
+  const row = (over: Partial<RetainedObservation> = {}): RetainedObservation => ({ space: SPACE, instanceId: INSTANCE, pid: 4242, birth: "birth-1", workerVersion: "2.0.0", attempt: "attempt-1", local: "proven", mesh: "unavailable", ...over });
+  await group("retain-hosted: healthy retained", async () => {
     assert.deepEqual(retainedContinuity(expect, [row({ mesh: "answering" })]).state, "settled", "healthy retained");
+  });
+  await group("retain-hosted: unavailable", async () => {
     const unavailable = retainedContinuity(expect, [row()]);
     assert.equal(unavailable.state, "settled-local", "unavailable with local proof settles the retain step only");
-    assert.equal(unavailable.line, `Cotal 2.0.0 is installed and its service is running. ${LOCAL_ONLY_SENTENCE(INSTANCE)}`);
+    assert.equal(unavailable.state === "settled-local" ? unavailable.line : undefined, `Cotal 2.0.0 is installed and its service is running. ${LOCAL_ONLY_SENTENCE(INSTANCE)}`);
+  });
+  await group("retain-hosted: explicit denial", async () => {
     assert.equal(retainedContinuity(expect, [row({ mesh: "denied" })]).state, "refused", "explicit denial");
+  });
+  await group("retain-hosted: missing expected Manager", async () => {
     assert.equal(retainedContinuity(expect, []).state, "refused", "missing expected Manager");
+  });
+  await group("retain-hosted: replaced Manager (other instance)", async () => {
     assert.equal(retainedContinuity(expect, [row({ instanceId: OTHER })]).state, "refused", "replaced Manager (other instance)");
+  });
+  await group("retain-hosted: replaced Manager (same pid, other birth)", async () => {
     assert.equal(retainedContinuity(expect, [row({ birth: "birth-2" })]).state, "refused", "replaced Manager (same pid, other birth)");
+  });
+  await group("retain-hosted: no local proof", async () => {
     assert.equal(retainedContinuity(expect, [row({ local: "unproven" })]).state, "refused", "no local proof");
+  });
+  await group("retain-hosted: no local proof is refused even when the mesh answers", async () => {
     assert.equal(retainedContinuity(expect, [row({ local: "unproven", mesh: "answering" })]).state, "refused", "no local proof is refused even when the mesh answers");
+  });
+  await group("retain-hosted: repair: the restored build answering another version has not passed", async () => {
     assert.equal(retainedContinuity({ ...expect, version: "1.0.0" }, [row({ workerVersion: "2.0.0" })]).state, "refused", "repair: the restored build answering another version has not passed");
+  });
+  await group("retain-hosted: an attestation from another attempt does not carry over", async () => {
     assert.equal(retainedContinuity(expect, [row({ attempt: "attempt-0" })]).state, "refused", "an attestation from another attempt does not carry over");
-    console.log("PASS retain-hosted wait: healthy, unavailable, denial, missing, replaced, unproven, repair against the restored build, other attempt");
-  }
+  });
+  console.log(`${failedGroups ? "FAIL" : "PASS"} retain-hosted wait groups done`);
 } finally {
   rmSync(root, { recursive: true, force: true });
 }
-emitSentinel({ passed: counted.cells(), failed: 0 });
+emitSentinel({ passed: counted.cells(), failed: failedGroups });
+if (failedGroups) process.exitCode = 1;
