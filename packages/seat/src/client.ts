@@ -241,14 +241,17 @@ export class SeatClient {
   }
 
   /** Whether the custodian recorded generation `gen` as released, read over a fresh connection that
-   *  claims nothing. */
+   *  claims nothing. Only a report of that same generation answers: released, or still held. A later
+   *  generation means another holder claimed since, which happens after a release too, so it leaves
+   *  the outcome unknown. */
   private async releasedAt(gen: number): Promise<number> {
     const { space, managerInstanceId } = this.record;
     const probe = new SeatClient(this.record);
     try {
       const greeting = await probe.greet({ op: "hello", token: this.record.token, seat: this.record.id, space, managerInstanceId });
       if (greeting.gen === gen && greeting.released === true) return gen;
-      throw new Error(`generation ${gen} was not released: the custodian reports generation ${greeting.gen ?? "none"}${greeting.released ? " released" : " held"}`);
+      if (greeting.gen === gen) throw new Error(`generation ${gen} was not released: the custodian reports generation ${gen} held`);
+      throw new Error(`the custodian now reports generation ${greeting.gen ?? "none"}, so whether ${gen} was released cannot be read`);
     } catch (e) {
       if (/was not released/.test((e as Error).message)) throw e;
       throw new Error(`the handover of generation ${gen} has an unknown outcome: ${(e as Error).message}`);
