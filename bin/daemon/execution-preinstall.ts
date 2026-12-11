@@ -20,6 +20,12 @@ export interface ExecutionPreinstallRequest {
   readonly flags: Record<string, unknown>;
 }
 
+/** The refusal for a Manager whose custody read got no usable reply, or undefined for every other failure.
+ *  Not defined yet. */
+export function unknownCustodyRefusal(_error: unknown, _manager: { readonly space: string; readonly instanceId: string }): string | undefined {
+  return undefined;
+}
+
 export const independentServiceAdmissionReason = "the running daemon belongs to another installation or has no recorded service; it and its Managers were left running";
 
 /** Read-only target policy. Unknown custody permits software publication, never a destructive restart. */
