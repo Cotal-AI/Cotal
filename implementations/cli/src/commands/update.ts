@@ -13,6 +13,7 @@ import {
   type OutputWarning,
   claimUpdateClosureAccess,
   clearOwnUpdateRecovery,
+  dropInitialActivation,
   withConnectorWrite,
   updateClosureOwner, withWindowsUpdateIdentity,
   homeCotalDir,
@@ -1214,6 +1215,8 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
   rt.beforeInitialReconcile?.();
   updateStep("reconcile"); const reconcileStarted = Date.now();
   const child = await rt.spawnGlobal(root, "reconcile", rt.nodePath, [entry, "update", ...targetArgv(target)], env, true);
+  // The marker is for this one child: whatever it did with it, no retry or repair child may take it.
+  dropInitialActivation();
   if (hangup) return 129;
   rt.out(`✓ installed reconciliation finished (${((Date.now() - reconcileStarted) / 1000).toFixed(1)} s)`);
   if (child.stderr) rt.stderr(child.stderr);
