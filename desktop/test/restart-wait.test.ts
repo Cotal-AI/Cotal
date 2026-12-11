@@ -30,9 +30,10 @@ test("a generation reason from the updater still ends in the failed sentence", (
   const status = { state: "ready", version: "0.197.1", generation: { installed: "0.198.0", running: "0.197.1", waiting: "x", reason: "the replacement was refused" } };
   assert.equal(restartWaitProgress(installed, status, 120_000)?.failed, true);
 });
-test("a waiting line from the daemon is shown as it is, not replaced by the longer-than-usual line", () => {
+test("a waiting line from the daemon is never shown: the plain restart line is, and after 30 s the longer-than-usual line", () => {
   const status = { state: "ready", version: "0.197.1", generation: { installed: "0.198.0", running: "0.197.1", waiting: "running agents hold this restart" } };
-  assert.equal(restartWaitProgress(installed, status, 45_000)?.text, "Waiting for running agents to finish before restarting the background service.");
+  assert.doesNotMatch(restartWaitProgress(installed, status, 45_000)?.text ?? "", /Waiting for/);
+  assert.equal(restartWaitProgress(installed, status, 45_000)?.text, "Restarting the background service is taking longer than usual.");
 });
 
 // B: the updater's own record that the new service was started and never answered. The window keys on its two fields, never on text.

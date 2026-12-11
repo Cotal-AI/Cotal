@@ -93,20 +93,20 @@ test("approval guidance refers to this computer", () => {
 
 test("a computer with no account stays Starting until a Manager is verified", () => {
   const none = { rows: [], anyConnected: false };
-  assert.equal(surfaceState(none).word, "Not set up");
+  assert.equal(surfaceState(none).word, "Needs you");
   assert.equal(surfaceState(none).title, "This computer is not set up");
   // A registered account with no assigned spaces is connected to the account, not Starting.
   assert.equal(surfaceState({ rows: [], anyConnected: false, accountKnown: true }).title, "This computer is connected to your account");
   // A verified Manager with no account rows is Connected.
-  assert.equal(surfaceState({ rows: [], anyConnected: true, verified: true }).word, "Connected");
+  assert.equal(surfaceState({ rows: [], anyConnected: true, verified: true }).word, "Working");
   // Removing the last space leaves an account with nothing using it. That stays Connected.
-  assert.equal(surfaceState({ rows: [], anyConnected: false, accountKnown: true }).word, "Connected");
+  assert.equal(surfaceState({ rows: [], anyConnected: false, accountKnown: true }).word, "Working");
   assert.equal(surfaceState({ rows: [], anyConnected: false, accountKnown: true }).title, "This computer is connected to your account");
   // A daemon that answers, with no account and a Manager still starting, is Starting. Never Connected.
-  assert.equal(surfaceState({ rows: [], anyConnected: false, managerStarting: true }).word, "Starting");
+  assert.equal(surfaceState({ rows: [], anyConnected: false, managerStarting: true }).word, "Reconnecting");
   assert.equal(surfaceState({ rows: [], anyConnected: false, managerStarting: true }).title, "This computer is starting");
   // No account and no Manager at all was never set up.
-  assert.equal(surfaceState({ rows: [], anyConnected: false }).word, "Not set up");
+  assert.equal(surfaceState({ rows: [], anyConnected: false }).word, "Needs you");
 });
 
 test("launch readiness requires an answering registered Manager with an available application", () => {
@@ -122,11 +122,11 @@ test("another ready space cannot hide a space this computer is set up to use", (
   const up = { space: "team", desired: true, observed: "connected" };
   const cloud = { space: "cotal_cloud", desired: true, observed: "connected" };
   const readySpaces = new Set(["team"]);
-  assert.equal(surfaceState({ rows: [up, cloud], anyConnected: true, readySpaces }).word, "Starting");
-  assert.equal(surfaceState({ rows: [up, { ...cloud, observed: "refused" }], anyConnected: true, readySpaces }).word, "Can't connect");
-  assert.equal(surfaceState({ rows: [up, { ...cloud, observed: "unreachable" }], anyConnected: true, readySpaces }).word, "Can't connect");
-  assert.equal(surfaceState({ rows: [up, { ...cloud, desired: false, observed: "unreachable" }], anyConnected: true, readySpaces }).word, "Connected");
-  assert.equal(surfaceState({ rows: [{ ...up, lastRefusal: "proposal-expired" }], anyConnected: true, readySpaces }).word, "Connected");
+  assert.equal(surfaceState({ rows: [up, cloud], anyConnected: true, readySpaces }).word, "Reconnecting");
+  assert.equal(surfaceState({ rows: [up, { ...cloud, observed: "refused" }], anyConnected: true, readySpaces }).word, "Needs you");
+  assert.equal(surfaceState({ rows: [up, { ...cloud, observed: "unreachable" }], anyConnected: true, readySpaces }).word, "Reconnecting");
+  assert.equal(surfaceState({ rows: [up, { ...cloud, desired: false, observed: "unreachable" }], anyConnected: true, readySpaces }).word, "Working");
+  assert.equal(surfaceState({ rows: [{ ...up, lastRefusal: "proposal-expired" }], anyConnected: true, readySpaces }).word, "Working");
 });
 test("browser links reject executable schemes and embedded credentials", () => {
   for (const url of ["file:///etc/passwd", "javascript:alert(1)", "https://user:pass@example.com", "http://example.com", "http://127.0.0.1.example.com"]) assert.throws(() => approvalUrl(url));
@@ -181,7 +181,7 @@ test("onboarding boundaries survive special-scheme normalization", () => {
 test("the version mismatch says what happened, what the button does and what it costs", () => {
   assert.deepEqual(refusalView("VERSION_MISMATCH"), {
     title: "Cotal was updated",
-    description: "Restart the background service to finish the update. If agents are running, the restart waits until they finish, then happens by itself.",
+    description: "Restart the background service to finish the update.",
     action: "connect",
     label: "Restart background service",
   });
