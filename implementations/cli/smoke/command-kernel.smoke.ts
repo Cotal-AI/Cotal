@@ -2525,6 +2525,25 @@ function writeForeignRecovery(record: Record<string, unknown>): void {
     rmSync(snapshot, { recursive: true, force: true });
     clearUpdateRecovery();
   }
+  // A second update over a standing decision whose Managers still do not answer: no new transaction starts, the
+  // standing record and its snapshot are kept as they are, and nothing tells the person to restore or rerun.
+  for (const [label, values, raw] of [["update --self", { self: true }, ["--self"]], ["plain update", {}, []]] as const) {
+    const { snapshot, record } = leavePaused();
+    const second = finisher("local");
+    second.rt.npm = (args) => args[0] === "root" ? { status: 0, stdout: "/global/node_modules\n", stderr: "" } : { status: 0, stdout: '"0.13.3"', stderr: "" };
+    process.exitCode = undefined;
+    let threw: string | undefined;
+    try { await update({ values, positionals: [], raw: [...raw] }, second.rt); } catch (error) { threw = (error as Error).message; }
+    const lines = second.events.filter(event => event.startsWith("out:") || event.startsWith("err:"));
+    const evidence = { label, threw: threw ?? null, exitCode: process.exitCode ?? 0, lines: lines.slice(-8), after: readUpdateRecovery() ?? null };
+    assert.ok(JSON.stringify(readUpdateRecovery()) === JSON.stringify(record) && existsSync(snapshot), `${label} keeps the standing record and its snapshot as they are: ${JSON.stringify(evidence)}`);
+    assert.ok(!second.events.some(event => event.startsWith("global:install:") || event === "reconcile"), `${label} starts no new transaction and writes no connector: ${JSON.stringify(evidence)}`);
+    assert.ok(threw === undefined && (process.exitCode ?? 0) === 0, `${label} ends successfully: ${JSON.stringify(evidence)}`);
+    assert.ok(![threw ?? "", ...lines].some(line => /restor|run `?cotal update|cannot update/i.test(line)), `${label} tells no one to restore or rerun: ${JSON.stringify(evidence)}`);
+    process.exitCode = undefined;
+    rmSync(snapshot, { recursive: true, force: true });
+    clearUpdateRecovery();
+  }
   {
     const { snapshot, record } = leavePaused("/another/prefix/lib/node_modules/cotal-ai");
     const other = finisher("answered");
