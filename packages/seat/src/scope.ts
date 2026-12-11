@@ -69,10 +69,13 @@ export function assertUserManager(service: string): void {
  * the launching service with no dependency on it, and it ends when its last process exits.
  *
  * Only paths and the run marker reach the command line; the launch payload still arrives on stdin.
- * `systemd-run` puts nothing of this process's environment on the scope's properties.
+ * `systemd-run` puts nothing of this process's environment on the scope's properties. The
+ * Description is fixed to the seat id, because systemd would otherwise use the command line and put
+ * those paths and the run marker on a unit property and in the user journal. Nothing reads the
+ * Description back: a scope is identified by its unit name and invocation id only.
  */
-export function spawnInScope(scope: string, argv: readonly string[], stdio: StdioOptions, env: Record<string, string>): ChildProcess {
-  return spawn("systemd-run", ["--user", "--scope", "--quiet", "--collect", `--unit=${scope}`, "--", ...argv], {
+export function spawnInScope(scope: string, id: string, argv: readonly string[], stdio: StdioOptions, env: Record<string, string>): ChildProcess {
+  return spawn("systemd-run", ["--user", "--scope", "--quiet", "--collect", `--unit=${scope}`, `--description=cotal seat ${id}`, "--", ...argv], {
     detached: true,
     stdio,
     env: { ...busEnv(), ...env },

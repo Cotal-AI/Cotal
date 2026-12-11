@@ -270,7 +270,7 @@ function startCustodian(opts: LaunchSeatOpts, artifactRoot: string) {
     // systemd-run's own refusal is said in the custodian log; it carries no payload value.
     const errFd = openSync(logPath, "a", 0o600);
     try {
-      const child = spawnInScope(scope, argv, [launchFd, "ignore", errFd], env);
+      const child = spawnInScope(scope, id, argv, [launchFd, "ignore", errFd], env);
       return { child, launchFd, launchPath, recPath, logPath, scope };
     } finally {
       closeSync(errFd);
