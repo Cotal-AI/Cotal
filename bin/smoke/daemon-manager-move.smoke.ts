@@ -208,7 +208,7 @@ async function fixtureMover(opts: { diskFull?: boolean; launchFails?: boolean; s
       if (op === "abort") prepared = false;
       return undefined;
     },
-    attempts: new Map(), stop: async (l) => { calls.push("stop"); movingAt.stop = l.moving !== undefined; if (opts.stopThrows) throw new Error("the Manager did not confirm exit"); l.child = undefined; l.view = { ...l.view, pid: undefined, reason: "Manager exited cleanly", lastExit: undefined }; },
+    attempts: new Map(), retries: { local: () => {}, keep: () => {}, settle: () => {} }, stop: async (l) => { calls.push("stop"); movingAt.stop = l.moving !== undefined; if (opts.stopThrows) throw new Error("the Manager did not confirm exit"); l.child = undefined; l.view = { ...l.view, pid: undefined, reason: "Manager exited cleanly", lastExit: undefined }; },
     launch: async (l) => { calls.push("launch"); movingAt.launch = l.moving !== undefined; seen.push({ ...l.view }); if (opts.diskFull) throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" }); if (opts.launchFails) throw new Error("Could not launch the hosted Manager"); return l.view; },
     failed: (l, error) => { failedWith.push(error); if (opts.diskFull) throw error; return l.view; }, schedule: () => { scheduled++; }, resume: () => { resumed++; }, refresh: async () => ({}), notify: () => {},
     root: () => root, intent: () => intent, mismatch: () => opts.mismatch === undefined ? undefined : Promise.resolve(opts.mismatch),
