@@ -378,6 +378,29 @@ try {
   const secondResult = await ax('dump');
   assert.ok(!secondResult.nodes.some(item => item.text.includes('Updated to Cotal 0.164.9.')), 'The result line is first-session only');
   record('second start result retired', { version: installed() });
+  // Stand-in for a kill between the "installing" record and the result (updater.rs apply): the test writes the record an interrupted
+  // install leaves, then launches the app. A real kill there cannot be timed without a hook in the app.
+  const receiptFile = join(homedir(), 'Library/Application Support/ai.cotal.desktop/desktop-apply.json');
+  const unfinished = async target => {
+    await quitApp(`app exited before the unfinished ${target} record`);
+    writeFileSync(receiptFile, JSON.stringify({ schema: 1, from: '0.164.8', target, phase: 'installing', reopen: true, relaunchPending: true, reason: null }), { mode: 0o600 });
+    await run('/usr/bin/open', ['-n', app]);
+    await until(`visible after the unfinished ${target} record`, () => ax('describe'), value => value.visible);
+  };
+  const shown = async () => {
+    const nodes = (await ax('dump')).nodes;
+    return { description: nodes.find(item => item.id === 'connection-description')?.text, applied: nodes.find(item => item.id === 'applied-update')?.text, installing: nodes.some(item => item.text.startsWith('Installing Cotal')) };
+  };
+  for (const [target, expected] of [['0.164.9', 'Updated to Cotal 0.164.9.'], ['0.164.10', "Cotal 0.164.10 couldn't finish installing."], ['0.164.7', undefined]]) {
+    await unfinished(target);
+    if (expected) await until(`unfinished ${target} record settles`, shown, item => item.applied === expected || item.installing, 90_000);
+    else await delay(10_000);
+    const seen = await shown();
+    record(`unfinished ${target} record on ${installed()}`, seen);
+    assert.equal(seen.installing, false, `An install that stopped before its result is not shown as running: ${JSON.stringify(seen)}`);
+    assert.equal(seen.applied, expected, JSON.stringify(seen));
+    assert.equal(existsSync(receiptFile), false, 'The record is taken once');
+  }
   assert.equal((await run(node, [cli, '--version'])).trim().includes('0.164.9'), true);
   record('cotal command after the update in a new login shell', await terminalCotal());
   assert.equal((await terminalCotal()).includes('0.164.9'), true);

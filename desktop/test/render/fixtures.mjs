@@ -2287,7 +2287,7 @@ export const scenarios = [
   } },
   // macOS: the app stopped between writing "installing" and writing the result. The next launch is on the target version, or still on the
   // old one, and the window must not stay on "Installing Cotal…" for the whole session.
-  ...[["target", "0.156.0", "0.155.0"], ["previous", "0.157.0", "0.156.0"]].map(([running, target, from]) => ({ name: `mac-unfinished-install-record-${running}`,
+  ...[["target", "0.156.0", "0.155.0"], ["previous", "0.157.0", "0.156.0"], ["newer", "0.155.0", "0.154.0"]].map(([running, target, from]) => ({ name: `mac-unfinished-install-record-${running}`,
     state: { installed: true, signedIn: true, connected: true, platform: "darwin", appUpdate: { phase: "current" },
       appReceipt: { schema: 1, from, target, phase: "installing", reopen: true, relaunchPending: true, reason: null } },
     expect: async page => {
@@ -2297,6 +2297,18 @@ export const scenarios = [
       assert.notEqual(seen.description, "Installing Cotal…", "an install the app did not finish is not shown as still running");
       assert.notEqual(seen.applied, `Installing Cotal ${target}…`);
     } })),
+  // The record an unfinished install becomes when the app is still on the old version: failed, with no reason. Details stays closed and empty.
+  { name: "mac-unfinished-install-failed-no-reason", state: { installed: true, signedIn: true, connected: true, platform: "darwin", autoUpdates: false,
+      appUpdate: { phase: "available", version: "0.157.0" }, appReceipt: { schema: 1, from: "0.156.0", target: "0.157.0", phase: "failed", reopen: true, relaunchPending: false, reason: null } },
+    act: page => page.click("#view-settings"),
+    expect: async page => {
+      assert.equal(await page.locator("#applied-update").textContent(), "Cotal 0.157.0 couldn't finish installing.");
+      assert.equal(await page.locator("#applied-update-retry").textContent(), "Try again");
+      const details = { hidden: await page.locator("#details").isHidden(), text: await page.locator("#refusal-detail").textContent() };
+      assert.ok(details.hidden || details.text.trim() !== "", `no empty Details block: ${JSON.stringify(details)}`);
+      await page.click("#view-connection");
+      assert.ok(await page.locator("#details").isHidden() || (await page.locator("#refusal-detail").textContent()).trim() !== "", "no empty Details block on Home");
+    } },
   { name: "windows-update-ready-unconfirmed", state: { installed: true, signedIn: true, connected: true, platform: "win32",
     appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true, code: 23, outcome: "started-unconfirmed", continuity: { state: "unconfirmed" } } }, expect: async page => {
     assert.notEqual(await page.locator("#connection-title").textContent(), "Cotal is updating");
