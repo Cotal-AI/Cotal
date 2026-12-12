@@ -37,7 +37,7 @@ import {
   artifactAttachBucket, artifactBucket, artifactPossessBucket, artifactReserveBucket, composeSpaceAuth, confirmAttach,
   CotalEndpoint, createBrokerAuth, createSpaceAccountAuth, DEV_OWNER, fetchArtifact, idFromCreds, isReachable,
   listArtifacts, mintConnectionEvictorCreds, mintCreds, mintLifecycleUid, mintMembershipObserverCreds, newIdentity,
-  objectStoreStream, pinArtifact, provisionAgentDurables, putArtifact, serverConfig, setupSpaceStreams, fitPutChunk, EP_REQUEST_HEADER_ALLOWANCE, type SecretStore,
+  objectStoreStream, pinArtifact, provisionAgentDurables, putArtifact, serverConfig, setupSpaceStreams, fitPutChunk, EP_REQUEST_HEADER_ALLOWANCE, beginPut, commitPut, type SecretStore,
 } from "@cotal-ai/core";
 import {
   ARTIFACT_SWEEPER_CREDS_KIND, DAEMON_ENDPOINT_BOOTSTRAPS, bootstrapDaemonEndpoint, connectionEvictorCredsKey, daemonEndpointKey,
@@ -50,7 +50,7 @@ import { DigestLocks } from "../src/artifact-verbs.js";
 import { ArtifactObjects, metaSubject } from "../src/stores/jetstream-store.js";
 import { pickFreePort } from "./_free-port.js";
 
-const EXPECTED_CELLS = 27;
+const EXPECTED_CELLS = 28;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -132,6 +132,16 @@ try {
   const digest = sha(bytes);
   const put = await putArtifact(alice, bytes, { name: "report.bin", mediaType: "application/octet-stream" });
   check("putArtifact commits the bytes and the daemon returns the digest it hashed", put.digest === digest && put.size === bytes.byteLength, put);
+  // beginPut and commitPut on a store without the direct path: no link, so the bytes go by put-chunk.
+  {
+    const small = new Uint8Array(1000).map((_, i) => (i * 7) % 253);
+    const begun = await beginPut(alice, { name: "begun.bin", mediaType: "application/octet-stream", size: small.byteLength, digest: sha(small) });
+    const chunk = await alice.invokeService(ARTIFACTS_ENDPOINT, ARTIFACTS_PUT_CHUNK_COMMAND, { uploadId: begun.uploadId, seq: 0, data: Buffer.from(small).toString("base64") });
+    if (!chunk.reply.ok) throw new Error(`put-chunk refused: ${chunk.reply.error?.message}`);
+    const committed = await commitPut(alice, begun.uploadId);
+    check("beginPut returns no link on an inline store, and commitPut commits the chunks sent under its upload id",
+      begun.upload === undefined && committed.digest === sha(small) && committed.size === small.byteLength, { begun, committed });
+  }
   const part = { kind: "artifact" as const, name: "report.bin", mediaType: "application/octet-stream", digest, size: bytes.byteLength };
   const posted = await alice.multicastWithAck("here it is", { channel, parts: [{ kind: "text", text: "here it is" }, part] });
   check("multicastWithAck returns the chat sequence the broker acknowledged", Number.isSafeInteger(posted.seq) && posted.seq > 0 && posted.duplicate === false, posted);
