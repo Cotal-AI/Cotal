@@ -187,6 +187,30 @@ console.log("claude connector: the model catalog asks claude, never hangs, and f
 }
 
 {
+  // Values claude takes as --model that its list does not show, with the model claude 2.1.340 runs for
+  // each on a claude.ai subscription login.
+  const forms = JSON.parse(readFileSync(new URL("./fixtures/claude-model-forms.json", import.meta.url), "utf8"));
+  const { bin } = standIn("model-forms", recorded.loggedIn, {}, withSettings({ byModel: { ...settings.byModel, ...forms.byModel } }));
+  const catalog = await ask(bin);
+  const refusal = (model: string, variant?: string) =>
+    catalogChoiceRefusal(claudeConnector, { model, ...(variant ? { variant } : {}) }, async () => catalog, { resolvedBinaries: { claude: bin } });
+  for (const model of ["best", "opusplan", "opus[1m]", "sonnet[1m]", "opusplan[1m]", "default", "fable[1m]", "haiku[1m]", "claude-opus-5-5[1m]", "claude-opus-4-6[1m]", "Opus"]) {
+    const refused = await refusal(model);
+    check(`a subscription login launches ${JSON.stringify(model)}, which claude runs as ${forms.byModel[model].model}`, catalog.incomplete === undefined && refused === undefined, refused);
+  }
+  for (const model of ["gpt sol 6.1", "claude-sonnet-4-5"]) {
+    const refused = await refusal(model);
+    check(`a subscription login still refuses ${JSON.stringify(model)}, which claude keeps as given`, refused?.includes(`claude's catalog does not list model ${JSON.stringify(model)}`) === true, refused);
+  }
+  const [onRow, offRow] = await Promise.all([refusal("opusplan", "high"), refusal("opusplan", "turbo")]);
+  check(
+    "a variant on a form claude resolves is checked against the row of the model it runs",
+    onRow === undefined && offRow?.includes(`for model "sonnet", not "turbo"`) === true,
+    { onRow, offRow },
+  );
+}
+
+{
   // The account claude 2.1.322 reports when ANTHROPIC_API_KEY is its only credential.
   const account = { tokenSource: "none", apiKeySource: "ANTHROPIC_API_KEY", apiProvider: "firstParty" };
   const reply = { ...recorded.loggedOut, response: { ...recorded.loggedOut.response, response: { ...recorded.loggedOut.response.response, account } } };

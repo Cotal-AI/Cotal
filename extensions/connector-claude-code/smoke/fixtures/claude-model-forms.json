@@ -1,0 +1,84 @@
+{
+  "claudeVersion": "2.1.340 (Claude Code)",
+  "recordedWith": "a claude.ai subscription login; settings {\"disableAllHooks\":true,\"fastMode\":true}; apply_flag_settings {model} + get_settings per value. A one-line prompt then ran on best, opusplan, opus[1m], sonnet[1m], opusplan[1m], fable[1m] and claude-opus-4-6[1m] on the model shown here, and on default; claude-sonnet-4-5 and gpt sol 6.1 failed theirs with model_not_found",
+  "byModel": {
+    "default": {
+      "model": "claude-opus-5-5",
+      "effort": "high",
+      "ultracode": false,
+      "ultracodeAvailable": true
+    },
+    "best": {
+      "model": "claude-opus-5-5",
+      "effort": "high",
+      "ultracode": false,
+      "ultracodeAvailable": true
+    },
+    "opusplan": {
+      "model": "claude-sonnet-5-5",
+      "effort": "medium",
+      "ultracode": false,
+      "ultracodeAvailable": true
+    },
+    "opus[1m]": {
+      "model": "claude-opus-5-5",
+      "effort": "high",
+      "ultracode": false,
+      "ultracodeAvailable": true
+    },
+    "sonnet[1m]": {
+      "model": "claude-sonnet-5-5",
+      "effort": "medium",
+      "ultracode": false,
+      "ultracodeAvailable": true
+    },
+    "opusplan[1m]": {
+      "model": "claude-sonnet-5-5",
+      "effort": "medium",
+      "ultracode": false,
+      "ultracodeAvailable": true
+    },
+    "fable[1m]": {
+      "model": "claude-fable-5-2",
+      "effort": "medium",
+      "ultracode": false,
+      "ultracodeAvailable": true
+    },
+    "haiku[1m]": {
+      "model": "claude-haiku-5-5",
+      "effort": "medium",
+      "ultracode": false,
+      "ultracodeAvailable": true
+    },
+    "claude-opus-5-5[1m]": {
+      "model": "claude-opus-5-5",
+      "effort": "high",
+      "ultracode": false,
+      "ultracodeAvailable": true
+    },
+    "claude-opus-4-6[1m]": {
+      "model": "claude-opus-4-6[1m]",
+      "effort": "high",
+      "ultracode": false,
+      "ultracodeAvailable": false
+    },
+    "Opus": {
+      "model": "claude-opus-5-5",
+      "effort": "high",
+      "ultracode": false,
+      "ultracodeAvailable": true
+    },
+    "gpt sol 6.1": {
+      "model": "gpt sol 6.1",
+      "effort": "high",
+      "ultracode": false,
+      "ultracodeAvailable": true
+    },
+    "claude-sonnet-4-5": {
+      "model": "claude-sonnet-4-5",
+      "effort": null,
+      "ultracode": false,
+      "ultracodeAvailable": false
+    }
+  }
+}
