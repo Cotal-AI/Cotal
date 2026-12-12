@@ -202,6 +202,11 @@ console.log("claude connector: the model catalog asks claude, never hangs, and f
     const refused = await refusal(model);
     check(`a subscription login still refuses ${JSON.stringify(model)}, which claude keeps as given`, refused?.includes(`claude's catalog does not list model ${JSON.stringify(model)}`) === true, refused);
   }
+  // [1m] is the one context tag claude documents. It keeps any other as given, and the API refuses it.
+  for (const model of ["claude-opus-4-6[5m]", "opus[5m]", "claude-opus-4-6[200k]"]) {
+    const refused = await refusal(model);
+    check(`a subscription login refuses ${JSON.stringify(model)}, a context tag claude does not document`, refused?.includes(`claude's catalog does not list model ${JSON.stringify(model)}`) === true, refused);
+  }
   const [onRow, offRow] = await Promise.all([refusal("opusplan", "high"), refusal("opusplan", "turbo")]);
   check(
     "a variant on a form claude resolves is checked against the row of the model it runs",
