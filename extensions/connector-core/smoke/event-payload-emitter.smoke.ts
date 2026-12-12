@@ -187,8 +187,9 @@ const ownToolNames = [
   "cotal_disconnect",
   "mcp__plugin_cotal_cotal__cotal_turn_participate",
   "mcp__renamed_server__cotal_inbox",
-  "artifact_fetch",
-  "mcp__cotal__artifact_fetch",
+  "cotal_artifact_fetch",
+  "mcp__cotal__cotal_artifact_fetch",
+  "mcp__plugin_cotal_cotal__cotal_artifact_fetch",
 ];
 const ownToolRails = [];
 for (const name of ownToolNames) {
@@ -201,9 +202,9 @@ assert.deepEqual(ownToolRails, ownToolNames.map(name => ({ name, rails: ["public
 console.log("PASS registered Cotal tools publish metadata only across host name forms");
 {
   const { isCotalPayloadExcludedTool } = await import("../src/event-payload-policy.js");
-  assert.equal(isCotalPayloadExcludedTool("artifact_fetch"), true, "the artifact fetch tool's payload is withheld");
-  assert.equal(isCotalPayloadExcludedTool("mcp__cotal__artifact_fetch"), true, "and in its MCP-qualified form");
-  assert.equal(isCotalPayloadExcludedTool("mcp__other__read_file"), false, "a tool this package does not register keeps its payload");
+  assert.equal(isCotalPayloadExcludedTool("cotal_artifact_fetch"), true, "the artifact fetch tool's payload is withheld");
+  assert.equal(isCotalPayloadExcludedTool("mcp__cotal__cotal_artifact_fetch"), true, "and in the launch's MCP form");
+  assert.equal(isCotalPayloadExcludedTool("mcp__plugin_cotal_cotal__cotal_artifact_fetch"), true, "and in the plugin's MCP form");
   console.log("PASS the artifact fetch tool is a registered Cotal tool in every name form");
 }
 

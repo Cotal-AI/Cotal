@@ -22,13 +22,9 @@ function registeredToolNames(): Set<string> {
 }
 
 let ownTools: Set<string> | undefined;
-/** An MCP-qualified tool name, `mcp__<server>__<tool>`. The tool part holds no `__`, so a server whose
- *  name contains one is not split inside it. */
-const mcpTool = /^mcp__.+__([a-z0-9]+(?:_[a-z0-9]+)*)$/;
+const mcpTool = /^mcp__.+__(cotal_[a-z0-9_]+)$/;
 
-/** Cotal tool payloads are excluded by registered identity, not by secret-shaped text: a bare name, or
- *  the tool part of an MCP-qualified one, that this package registers. */
+/** Cotal tool payloads are excluded by registered identity, not by secret-shaped text. */
 export function isCotalPayloadExcludedTool(name: string): boolean {
-  const tools = (ownTools ??= registeredToolNames());
-  return tools.has(name) || tools.has(mcpTool.exec(name)?.[1] ?? "");
+  return (ownTools ??= registeredToolNames()).has(mcpTool.exec(name)?.[1] ?? name);
 }

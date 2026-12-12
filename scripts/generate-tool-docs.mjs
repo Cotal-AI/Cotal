@@ -173,7 +173,7 @@ const ANNOTATIONS = {
     availability: "always",
     notes: "The tool result is authoritative over any prose about the outcome.",
   },
-  artifact_fetch: {
+  cotal_artifact_fetch: {
     effect: "saves a file in your workspace",
     availability:
       "capability-gated: only for personas declaring `capabilities: [artifacts]`, with no open-mode exception, since open mode serves no [artifacts](artifacts.mdx) endpoint. A session started outside a manager has no workspace root, so the tool refuses there",

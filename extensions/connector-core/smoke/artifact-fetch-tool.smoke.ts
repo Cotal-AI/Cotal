@@ -1,9 +1,9 @@
 /**
- * The `artifact_fetch` tool, with no broker: the agent's endpoint call is a stand-in that answers
+ * The `cotal_artifact_fetch` tool, with no broker: the agent's endpoint call is a stand-in that answers
  * `fetch-begin` and `fetch-chunk` as the daemon would, so every cell drives the real tool and the real
  * `fetchArtifact` beneath it.
  *
- * New surface: on main there is no `artifact_fetch`, no `attachmentFileName` and no image field on a
+ * New surface: on main there is no `cotal_artifact_fetch`, no `attachmentFileName` and no image field on a
  * tool result, so every cell here is new.
  *
  * Run: pnpm smoke:artifact-fetch-tool
@@ -52,8 +52,8 @@ function agentServing(stored: { bytes: Uint8Array; name: string; mediaType: stri
 }
 
 async function fetchWith(env: NodeJS.ProcessEnv, agent: MeshAgent, args: { digest: string; channel: string }, config = holder): Promise<ToolResult> {
-  const tool = cotalToolSpecs(config, "smoke", env).find((s) => s.name === "artifact_fetch");
-  assert.ok(tool, "artifact_fetch is offered to an agent holding the artifacts capability");
+  const tool = cotalToolSpecs(config, "smoke", env).find((s) => s.name === "cotal_artifact_fetch");
+  assert.ok(tool, "cotal_artifact_fetch is offered to an agent holding the artifacts capability");
   return tool!.run(agent, config, args);
 }
 
@@ -66,9 +66,9 @@ const freshRoot = (label: string) => {
 // ---- Offered only with the capability ------------------------------------------------------------
 {
   const names = (config: AgentConfig) => new Set(cotalToolSpecs(config, "smoke", {}).map((s) => s.name));
-  assert.ok(names(holder).has("artifact_fetch"), "listed with the artifacts capability");
-  assert.ok(!names(base).has("artifact_fetch"), "not listed without the artifacts capability");
-  assert.ok(!names({ ...base, creds: undefined }).has("artifact_fetch"), "not listed in open mode either: open mode serves no artifacts endpoint");
+  assert.ok(names(holder).has("cotal_artifact_fetch"), "listed with the artifacts capability");
+  assert.ok(!names(base).has("cotal_artifact_fetch"), "not listed without the artifacts capability");
+  assert.ok(!names({ ...base, creds: undefined }).has("cotal_artifact_fetch"), "not listed in open mode either: open mode serves no artifacts endpoint");
 }
 
 // ---- A fetch saves the verified bytes privately, with an ignore file -----------------------------

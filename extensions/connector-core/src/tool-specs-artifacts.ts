@@ -1,5 +1,5 @@
 /**
- * `artifact_fetch`: read an artifact attached in a channel and save it in the session's workspace.
+ * `cotal_artifact_fetch`: read an artifact attached in a channel and save it in the session's workspace.
  *
  * The bytes come through `fetchArtifact`, which verifies them against the digest asked for, so a file
  * is never written for bytes that do not match. The file goes to
@@ -27,7 +27,7 @@ import { AGENT_TURN_IMAGE_TYPES, ARTIFACTS_CAPABILITY, createPrivateRecord, ensu
 import type { MeshAgent } from "./agent.js";
 import { err, type CotalToolSpecDecl, type ToolResult } from "./tool-specs-shared.js";
 
-/** The largest image `artifact_fetch` also returns as image content; a larger one is saved only. Its
+/** The largest image `cotal_artifact_fetch` also returns as image content; a larger one is saved only. Its
  *  base64 with the reply text stays under the 4 MiB a host relay carries in one reply. */
 export const ARTIFACT_FETCH_IMAGE_MAX_BYTES = 2 * 1024 * 1024;
 
@@ -93,17 +93,17 @@ function caller(agent: MeshAgent, space: string): ArtifactsCaller {
   return { space, invokeService: (endpoint, command, args, opts) => agent.invokeEndpoint(endpoint, command, args, opts) };
 }
 
-/** Whether the tool `name` is offered to `config`: `artifact_fetch` only with the `artifacts`
+/** Whether the tool `name` is offered to `config`: `cotal_artifact_fetch` only with the `artifacts`
  *  capability, the grant the endpoint's commands need. There is no open-mode exception: open mode
  *  serves no artifacts endpoint, so the tool would only ever refuse there. */
 export function artifactsOffered(config: { capabilities?: string[] }, name: string): boolean {
-  return name !== "artifact_fetch" || (config.capabilities?.includes(ARTIFACTS_CAPABILITY) ?? false);
+  return name !== "cotal_artifact_fetch" || (config.capabilities?.includes(ARTIFACTS_CAPABILITY) ?? false);
 }
 
 /** The tool. `env` is read on each call for the workspace root. */
 export function artifactFetchSpec(env: NodeJS.ProcessEnv | undefined): CotalToolSpecDecl {
   return {
-    name: "artifact_fetch",
+    name: "cotal_artifact_fetch",
     title: "Cotal: fetch an attached artifact",
     description:
       "Fetch an artifact attached in a channel you may read, and save it in your workspace. Give its digest (`sha256:<64 hex>`) and the channel. " +
@@ -117,10 +117,10 @@ export function artifactFetchSpec(env: NodeJS.ProcessEnv | undefined): CotalTool
     },
     async run(agent, config, { digest, channel }: { digest: string; channel: string }): Promise<ToolResult> {
       let root: string;
-      try { root = attachmentsRoot(env ?? process.env); } catch (e) { return err(`artifact_fetch: ${(e as Error).message}`); }
+      try { root = attachmentsRoot(env ?? process.env); } catch (e) { return err(`cotal_artifact_fetch: ${(e as Error).message}`); }
       let got: Awaited<ReturnType<typeof fetchArtifact>>;
       try { got = await fetchArtifact(caller(agent, config.space), digest, channel); }
-      catch (e) { return err(`artifact_fetch: ${(e as Error).message}`); }
+      catch (e) { return err(`cotal_artifact_fetch: ${(e as Error).message}`); }
       let path: string;
       try {
         const target = attachmentPath(root, digest, got.name);
@@ -128,7 +128,7 @@ export function artifactFetchSpec(env: NodeJS.ProcessEnv | undefined): CotalTool
         target.beforeWrite();
         writeSecretFile(path, Buffer.from(got.bytes));
       } catch (e) {
-        return err(`artifact_fetch: the artifact was fetched and verified but not saved: ${(e as Error).message}`);
+        return err(`cotal_artifact_fetch: the artifact was fetched and verified but not saved: ${(e as Error).message}`);
       }
       const result = { path, name: got.name, mediaType: got.mediaType, size: got.bytes.byteLength };
       const image = (AGENT_TURN_IMAGE_TYPES as readonly string[]).includes(got.mediaType) && got.bytes.byteLength <= ARTIFACT_FETCH_IMAGE_MAX_BYTES;

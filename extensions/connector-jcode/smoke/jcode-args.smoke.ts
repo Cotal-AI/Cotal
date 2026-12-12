@@ -132,11 +132,11 @@ try {
   const optedOut = launch({ space: "space", name: "seat", workspaceRoot: dir, events: false });
   check("--no-events leaves the event plane off, and still carries the workspace root for saved attachments", optedOut.env?.COTAL_EVENTS === undefined && optedOut.env?.COTAL_WORKSPACE_ROOT === dir);
   {
-    // An artifact_fetch image at its cap still fits the relay's 4 MiB reply, and keeps its image.
+    // An cotal_artifact_fetch image at its cap still fits the relay's 4 MiB reply, and keeps its image.
     const atCap = { text: `Saved "a.png" (image/png, ${ARTIFACT_FETCH_IMAGE_MAX_BYTES} bytes) to /w/.cotal/attachments/${"0".repeat(64)}/a.png.`,
       structured: { path: `/w/.cotal/attachments/${"0".repeat(64)}/a.png`, name: "a.png", mediaType: "image/png", size: ARTIFACT_FETCH_IMAGE_MAX_BYTES },
       images: [{ data: Buffer.alloc(ARTIFACT_FETCH_IMAGE_MAX_BYTES).toString("base64"), mimeType: "image/png" }] };
-    check("an image at the artifact_fetch cap passes the relay's size check with its image", relayedResult(atCap).images?.length === 1);
+    check("an image at the cotal_artifact_fetch cap passes the relay's size check with its image", relayedResult(atCap).images?.length === 1);
     const over = { ...atCap, images: [{ data: Buffer.alloc(3 * 1024 * 1024 + 1).toString("base64"), mimeType: "image/png" }] };
     check("a reply past the relay's limit drops its images and keeps its text", relayedResult(over).images === undefined && relayedResult(over).text === atCap.text);
   }
