@@ -205,6 +205,7 @@ console.log("PASS registered Cotal tools publish metadata only across host name 
   assert.equal(isCotalPayloadExcludedTool("cotal_artifact_fetch"), true, "the artifact fetch tool's payload is withheld");
   assert.equal(isCotalPayloadExcludedTool("mcp__cotal__cotal_artifact_fetch"), true, "and in the launch's MCP form");
   assert.equal(isCotalPayloadExcludedTool("mcp__plugin_cotal_cotal__cotal_artifact_fetch"), true, "and in the plugin's MCP form");
+  assert.equal(isCotalPayloadExcludedTool("mcp__other__read_file"), false, "a tool this package does not register keeps its payload");
   console.log("PASS the artifact fetch tool is a registered Cotal tool in every name form");
 }
 
