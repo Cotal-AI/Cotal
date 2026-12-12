@@ -1,5 +1,27 @@
 # cotal-ai
 
+## 0.204.0
+
+### Patch Changes
+
+- 58771fa: The background service now activates a newer installed version when its ownership check at start was replaced by a request that arrived in the first seconds. Before, the service kept the answer of the replaced check for as long as it ran, reported "no verified native launch marker" for every newer version and stayed on the old one. The desktop app's read of its app list on load could cause this on macOS and Windows.
+- d270616: On Linux, installing, starting, stopping, repairing and checking the background service, and updating Cotal, work when the systemd user environment is larger than 64 KiB. Before, these commands said the systemd user manager did not answer, although it had. The user manager's environment is now read up to 8 MiB, the same bound hosted Managers use.
+- Updated dependencies [98e6b79]
+- Updated dependencies [258e0f5]
+- Updated dependencies [b0510c0]
+- Updated dependencies [d270616]
+  - @cotal-ai/core@0.204.0
+  - @cotal-ai/connector-core@0.204.0
+  - @cotal-ai/manager@0.204.0
+  - @cotal-ai/cli@0.204.0
+  - @cotal-ai/auth@0.204.0
+  - @cotal-ai/delivery@0.204.0
+  - @cotal-ai/registry@0.204.0
+  - @cotal-ai/runtime@0.204.0
+  - @cotal-ai/owner-session@0.204.0
+  - @cotal-ai/workspace@0.204.0
+  - @cotal-ai/seat@0.204.0
+
 ## 0.203.6
 
 ### Patch Changes
