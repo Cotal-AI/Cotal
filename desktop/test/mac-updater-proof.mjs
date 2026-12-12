@@ -398,7 +398,8 @@ try {
     const seen = await shown();
     record(`unfinished ${target} record on ${installed()}`, seen);
     assert.equal(seen.installing, false, `An install that stopped before its result is not shown as running: ${JSON.stringify(seen)}`);
-    assert.equal(seen.applied, expected, JSON.stringify(seen));
+    if (expected) assert.equal(seen.applied, expected, JSON.stringify(seen));
+    else assert.ok(!seen.applied, `A record superseded by a newer build shows nothing: ${JSON.stringify(seen)}`);
     assert.equal(existsSync(receiptFile), false, 'The record is taken once');
   }
   assert.equal((await run(node, [cli, '--version'])).trim().includes('0.164.9'), true);
