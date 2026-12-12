@@ -68,6 +68,11 @@ other connector refuses to sleep and keeps running. A sleeping seat keeps its na
 queued messages without using a live seat slot. Wake reopens the saved conversation when it still
 exists, or starts a new conversation under the same lifecycle when the saved one is gone.
 
+A Codex seat woken by a Manager that restarted while it slept reopens its conversation by its
+thread ID in the seat's own Codex home. If Codex cannot reopen that thread, the wake refuses, no
+new conversation starts, and the seat stays asleep with its messages kept. A wake by the Manager
+that put the seat to sleep follows the rule above.
+
 A Claude Code seat is held to the conversation it started with. It refuses to sleep, and is retired
 rather than restarted if it exits, when Claude has not confirmed that conversation, when the seat
 was opened at Claude's session picker or with a bare continue, or when the conversation changed
