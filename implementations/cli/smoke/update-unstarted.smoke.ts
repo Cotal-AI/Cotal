@@ -3,7 +3,7 @@ import "./update-isolation.js";
 import nodeAssert from "node:assert/strict";
 import { assertSmokeSandboxDown, countedAssert, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { chmodSync, chownSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type AddressInfo } from "node:net";
@@ -16,6 +16,8 @@ import { assertRecordIdentity, authDir, clearCurrent, clearUpdateRecovery, findP
 import { writeStackJournal, STACK_ROLES, type StackJournal } from "../src/lib/stack-journal.js";
 import { serviceInstances, serviceInstanceStore, processServiceHost, requireProcessIdentity } from "../src/lib/service-instances.js";
 import { SEED_BUILTINS } from "../src/seed/paths.js";
+import { localUpLaunch } from "../src/seed/local-launch.js";
+import { preparedUpRoot } from "../src/commands/up-target.js";
 
 const counted = countedAssert(nodeAssert);
 const assert: typeof nodeAssert = counted.assert;
@@ -47,7 +49,7 @@ registry.register({
  *  launch's connector before it reserves the seat. Installation `a` runs its own space from its own
  *  project folder, with a connector installed in `a`'s own connector set, so the load is real and `a`
  *  can prove the record belongs to `b`. Everything that is not that proof still refuses. */
-function checkForeignLaunch(bin: string, cwd: string, version: string, server: string, env: NodeJS.ProcessEnv & { XDG_CONFIG_HOME: string }): void {
+function checkForeignLaunch(bin: string, cwd: string, version: string, server: string, upServers: readonly [string, string, string, string], env: NodeJS.ProcessEnv & { XDG_CONFIG_HOME: string }): void {
   if (process.platform !== "linux" && process.platform !== "darwin") return;
   const scratch = realpathSync.native(mkdtempSync(join(cwd, "foreign-launch-")));
   const project = join(scratch, "project"), space = `foreign-${randomUUID()}`;
@@ -75,7 +77,7 @@ function checkForeignLaunch(bin: string, cwd: string, version: string, server: s
     mkdirSync(snapshot, { mode: 0o700 });
     writeFileSync(execution, JSON.stringify({ v: 1, installed, previous: { manifest: JSON.stringify(metadata), bootstrap: "", descriptor: null },
       target: { id, version: target, root: join(store, id, "cotal-ai"), inventorySha256: "a".repeat(64) } }), { mode: 0o600 });
-    return { entry, execution, snapshot };
+    return { entry, execution, snapshot, set };
   }
   const a = prefix("a"), b = prefix("b");
   const run = (entry: string, args: string[]) => {
@@ -131,11 +133,266 @@ function checkForeignLaunch(bin: string, cwd: string, version: string, server: s
     refuse(a.entry, { ...abandoned, snapshot: join(base, ".update-snapshot-legacy") }, "unscoped snapshot blocks");
   } finally { clearUpdateRecovery(); }
   ok("installation a stops the launched seat", run(a.entry, ["stop", "foreign-seat", "--space", space]));
+  checkForeignUp(a, abandoned, upServers, scratch, env);
   } finally {
     // Leave the home as the rest of the suite expects even when a cell above failed.
     if (started) ok("installation a stops its space's stack", run(a.entry, ["down", "--yes"]));
     ok("installation a forgets its space", run(a.entry, ["space", "forget", space]));
     ok("installation a removes the fixture connector", run(a.entry, ["ext", "remove", "cotal-ext-foreign-connector"]));
+  }
+}
+
+/** The `--root` the dispatcher fixes for the foreign-update admission and the root `up` selects later
+ *  are resolved separately, so a link retargeted between them can point the two at different folders.
+ *  No outside command can open that window, so this pins the decision at the function boundary: the
+ *  admission must hold only while the seed runs from the root `up` selected, and stays strict for any
+ *  other folder, the invoking folder `up` returns to included. */
+/** The admission's check: no argument inside the launch, the root `up` selected for the final seed. */
+type FinalCheck = (after?: { selected?: string }) => boolean;
+
+function checkUpRootAgreement(scratch: string): void {
+  const base = join(scratch, "root-agreement"), first = join(base, "first"), second = join(base, "second"), link = join(base, "link");
+  mkdirSync(join(first, ".cotal"), { recursive: true, mode: 0o700 });
+  // The second folder holds user-auth state, which keeps the strict gate for a stack started there.
+  const userState = join(second, ".cotal", "auth", "decoy-user");
+  mkdirSync(userState, { recursive: true, mode: 0o700 });
+  writeFileSync(join(userState, "idp.json"), "{}", { mode: 0o600 });
+  symlinkSync(first, link, "dir");
+  const invoking = process.cwd();
+  try {
+    process.chdir(base);
+    const agreed = localUpLaunch({ root: "link" });
+    assert.ok(agreed, "rig: a static --root gets the local-launch decision");
+    process.chdir(preparedUpRoot("link"));
+    assert.equal(agreed(), true, "the seed run from the root up selected, the one the dispatcher fixed, takes the local-launch path");
+    process.chdir(base);
+    const pinned = localUpLaunch({ root: "link" })!;
+    rmSync(link);
+    symlinkSync(second, link, "dir");
+    const selected = preparedUpRoot("link");
+    assert.equal(selected, realpathSync.native(second), "rig: up now selects the folder the link names");
+    process.chdir(selected);
+    assert.equal(pinned(), false, "a --root that up selected elsewhere than the dispatcher fixed keeps the strict gate");
+    process.chdir(base);
+    assert.equal(pinned(), false, "a seed after up returned to the invoking folder keeps the strict gate for a --root");
+    // Run from the root itself (`cd first && cotal up --root .`): the folder up returns to is the pinned
+    // root, so the final seed is given the root up selected and verified, and decides from that value.
+    rmSync(link);
+    symlinkSync(first, link, "dir");
+    process.chdir(first);
+    const here = localUpLaunch({ root: "." }) as unknown as FinalCheck;
+    assert.equal(here(), true, "rig: run from the root itself, the seed inside the launch takes the local-launch path");
+    assert.equal(here({ selected: realpathSync.native(first) }), true, "the final seed of up --root . takes the local-launch path when up selected the pinned root");
+    assert.equal(here({ selected: realpathSync.native(second) }), false, "the final seed keeps the strict gate when up selected another root than the pinned one");
+    assert.equal(here({}), false, "the final seed keeps the strict gate when no selected root is given");
+    process.chdir(base);
+    const viaLink = localUpLaunch({ root: join(base, "link") }) as unknown as FinalCheck;
+    rmSync(link);
+    symlinkSync(second, link, "dir");
+    process.chdir(first);
+    assert.equal(viaLink({ selected: preparedUpRoot(join(base, "link")) }), false, "after up returned to the pinned root, a --root it selected elsewhere keeps the strict gate");
+  } finally { process.chdir(invoking); }
+}
+
+/** A loopback IdP in its own process, so it answers while the suite waits on a synchronous CLI run. It
+ *  writes its port to PORT_FILE once it listens. */
+const IDP_SERVER = `const http=require('node:http'),fs=require('node:fs');
+const s=http.createServer((q,r)=>{if(q.url!=='/auth/jwks'){r.writeHead(404).end();return;}r.writeHead(200,{'content-type':'application/json'});r.end(process.env.JWKS);});
+s.listen(0,'127.0.0.1',()=>{fs.writeFileSync(process.env.PORT_FILE+'.tmp',String(s.address().port));fs.renameSync(process.env.PORT_FILE+'.tmp',process.env.PORT_FILE);});`;
+
+/** `cotal up` and `cotal up --restore` beside another installation's interrupted update start the stack
+ *  when this installation's connectors need no reconcile, as a local `spawn -d` does. Everything that is
+ *  not that case still refuses before any member starts: this installation's own record, a live updater,
+ *  a missing journal, and a seed that would have to write.
+ *
+ *  The plain `up` cells run on a root prepared with `space create`, so `up` starts a controller-owned
+ *  stack, the stack a new project gets. The `up --restore` cells run on a root never prepared, so `up`
+ *  starts the retained launcher: only that stack can be preserved and backed up in this release, and on a
+ *  prepared root `up --restore` refuses by design whatever the update record says.
+ *
+ *  `up -f` of a user-auth manifest runs the connector seed in its connector preflight, before its
+ *  user-auth setup, so that seed refuses: the cell tells the seed's refusal from the later connector
+ *  load's. `up --root <relative>` decides from the root it starts, not from the same relative path
+ *  read again inside that root, where a nested folder holds user-auth state. */
+function checkForeignUp(a: { entry: string; execution: string; set: string }, abandoned: Parameters<typeof writeUpdateRecovery>[0] & { execution?: string },
+  servers: readonly [string, string, string, string], scratch: string, env: NodeJS.ProcessEnv & { XDG_CONFIG_HOME: string }): void {
+  // Every file this reads is checked first, so a missing one fails as a rig cell that names it.
+  const read = (path: string, what: string): Buffer => {
+    assert.ok(existsSync(path), `rig: ${what} exists at ${path}`);
+    return readFileSync(path);
+  };
+  // A connector write (`ext add` above) publishes a new copy of the set and removes the one it replaced, so
+  // the seed lives in whichever copy the set's selection names now, never at a fixed path.
+  const selection = join(a.set, "selection.json");
+  const selectedCopy = (): string => JSON.parse(read(selection, "installation a's connector selection").toString("utf8")).root as string;
+  const connectorState = (): { selection: Buffer; stamp: Buffer; path: string } => {
+    const path = join(selectedCopy(), "seed", "stamp.json");
+    return { selection: read(selection, "installation a's connector selection"), stamp: read(path, "installation a's seed stamp"), path };
+  };
+  const at = (root: string) => {
+    const anchor = recordSmokeSandbox({ root, cotalHome: env.COTAL_HOME!, xdgConfigHome: env.XDG_CONFIG_HOME });
+    return (args: string[], seed = false) => {
+      const options = { cwd: root, env: seed ? { ...env, COTAL_SKIP_CONNECTOR_SEED: "0" } : env, encoding: "utf8" as const, timeout: 180_000 };
+      assertSmokeSandboxDown(anchor, args, options);
+      return spawnSync(process.execPath, [a.entry, ...args], options);
+    };
+  };
+  const shown = (result: ReturnType<typeof spawnSync>) => `${result.stdout}\n${result.stderr}`;
+  const refused = /started no member.*an interrupted update needs restoration|connector seed failed, so up started no further process: an interrupted update needs restoration/s;
+  const plainRoot = join(scratch, "up-plain"), restoreRoot = join(scratch, "up-restore");
+  const plainSpace = `foreign-up-${randomUUID()}`, restoreSpace = `foreign-restore-${randomUUID()}`;
+  const plain = at(plainRoot), restoring = at(restoreRoot), artifact = join(restoreRoot, "backup");
+  const manifestRoot = join(scratch, "up-manifest"), manifestSpace = `foreign-manifest-${randomUUID()}`;
+  const outerRoot = join(scratch, "up-relative"), nestedRoot = join(outerRoot, "nested"), relativeSpace = `foreign-relative-${randomUUID()}`;
+  const manifesting = at(manifestRoot), outer = at(outerRoot), nested = at(nestedRoot);
+  let plainUp = false, restoreUp = false, relativeUp = false;
+  try {
+    // Controller-owned stack: a root prepared with `space create`.
+    const plainCreated = plain(["space", "create", plainSpace]);
+    assert.equal(plainCreated.status, 0, `installation a prepares a space to start beside the record\n${shown(plainCreated)}`);
+    // Retained launcher: a root never prepared. It gets a preserved cut and a backup while no record exists,
+    // with the commands a person uses for it.
+    const first = restoring(["up", "--detach", "--server", servers[1], "--space", restoreSpace], true);
+    assert.equal(first.status, 0, `the space to restore starts before any record exists\n${shown(first)}`);
+    assert.equal(existsSync(join(restoreRoot, ".cotal", "stack-controller.json")), false, "the space to restore runs on the retained launcher, with no stack journal");
+    // The cut takes its inventory from the space's manager, which registers after `up --detach` returns.
+    let answered = restoring(["ps", "--space", restoreSpace]);
+    for (let i = 0; i < 30 && answered.status !== 0; i++) {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1_000);
+      answered = restoring(["ps", "--space", restoreSpace]);
+    }
+    assert.equal(answered.status, 0, `the restored space's manager answers before the cut\n${shown(answered)}`);
+    const cut = restoring(["down", "--preserve-state"]);
+    assert.equal(cut.status, 0, `its preserved cut is taken\n${shown(cut)}`);
+    const backup = restoring(["backup", "create", artifact]);
+    assert.equal(backup.status, 0, `its backup is created\n${shown(backup)}`);
+    const recovery = join(env.COTAL_HOME!, "update-recovery.json");
+    const before = connectorState();
+    const unchanged = (label: string) => {
+      const now = connectorState();
+      assert.deepEqual(now.selection, before.selection, `${label}: the connector selection is unchanged`);
+      assert.deepEqual(now.stamp, before.stamp, `${label}: the seed stamp is unchanged`);
+    };
+    const refuse = (record: Parameters<typeof writeUpdateRecovery>[0], label: string) => {
+      writeUpdateRecovery(record);
+      const result = plain(["up", "--detach", "--server", servers[0], "--space", plainSpace], true);
+      assert.equal(result.status, 5, `${label}\n${shown(result)}`);
+      assert.match(shown(result), refused, label);
+      unchanged(`${label}: the refusal writes no connector state`);
+    };
+    // This installation's own record names its own journal and a rollback snapshot in its current copy.
+    const ownSnapshot = join(selectedCopy(), ".update-snapshot-own");
+    mkdirSync(ownSnapshot, { recursive: true, mode: 0o700 });
+    refuse({ ...abandoned, execution: a.execution, snapshot: ownSnapshot }, "up refuses an interrupted update of this same installation");
+    refuse({ ...abandoned, owner: { pid: process.pid, start: processStartToken(process.pid) ?? "", nonce: "live-owner" } }, "up refuses beside a live recorded updater");
+    refuse({ ...abandoned, execution: join(scratch, "absent") }, "up refuses when the record names a missing journal");
+    // A seed that would have to write may not run beside another installation's update.
+    const stamp = JSON.parse(before.stamp.toString("utf8")) as { generation: string };
+    const [major, minor, patch] = stamp.generation.split(/[.+-]/).map(Number) as [number, number, number];
+    // An earlier release, so the seed must write: one patch back, or one minor back at a .0 release.
+    const earlier = patch > 0 ? `${major}.${minor}.${patch - 1}` : `${major}.${minor - 1}.0`;
+    assert.ok(minor > 0 || patch > 0, `rig: ${stamp.generation} has an earlier release to stamp`);
+    assert.notEqual(earlier, stamp.generation, "rig: the stale seed stamp names another generation");
+    const behind = Buffer.from(JSON.stringify({ ...stamp, generation: earlier }));
+    writeFileSync(before.path, behind);
+    writeUpdateRecovery(abandoned);
+    const stale = plain(["up", "--detach", "--server", servers[0], "--space", plainSpace], true);
+    assert.equal(stale.status, 5, `up refuses a seed that would write beside another installation's interrupted update\n${shown(stale)}`);
+    assert.match(shown(stale), /an interrupted update needs restoration/, "the stale-seed refusal names the interrupted update");
+    assert.deepEqual(read(before.path, "installation a's seed stamp"), behind, "the refused up leaves the stale seed stamp as it was");
+    assert.deepEqual(read(selection, "installation a's connector selection"), before.selection, "the refused up leaves the connector selection as it was");
+    writeFileSync(before.path, before.stamp);
+    // Both runs happen before either is asserted, so one result does not hide the other's.
+    const manifestRun = foreignManifestUp();
+    const relativeRun = foreignRelativeUp();
+    console.log(`up -f of a user-auth manifest: exit ${manifestRun.status}\n${shown(manifestRun)}`);
+    console.log(`up --root nested: exit ${relativeRun.status}\n${shown(relativeRun)}`);
+    assert.match(shown(manifestRun), /the connector seed failed, so up started no further process: an interrupted update needs restoration/,
+      `up -f of a user-auth manifest refuses at the connector seed beside another installation's interrupted update\n${shown(manifestRun)}`);
+    assert.doesNotMatch(shown(manifestRun), /connector preflight failed/, "the manifest's refusal is the seed's, not a later connector load's");
+    assert.equal(manifestRun.status, 5, `the manifest's seed refusal exits as a failed run\n${shown(manifestRun)}`);
+    const authFiles = existsSync(authDir(manifestRoot)) ? readdirSync(authDir(manifestRoot), { recursive: true }).map(String) : [];
+    assert.deepEqual(authFiles.filter((file) => /idp\.json|callout\.json/.test(file)), [], "the refused manifest wrote no user-auth state");
+    unchanged("the refused manifest writes no connector state");
+    assert.doesNotMatch(shown(relativeRun), /an interrupted update needs restoration/, "up --root <relative> decides from the root it starts, not from a nested folder of the same name");
+    assert.equal(relativeRun.status, 0, `up --root <relative> beside another installation's interrupted update starts the stack\n${shown(relativeRun)}`);
+    assert.ok(existsSync(join(nestedRoot, ".cotal", "stack-controller.json")), "the stack started in the named root");
+    assert.equal(existsSync(join(nestedRoot, "nested", ".cotal", "stack-controller.json")), false, "the nested folder started nothing");
+    unchanged("up --root <relative> writes no connector state beside the foreign record");
+    // The admitted cases: this installation's connectors are current, and the record is proven another's.
+    writeUpdateRecovery(abandoned);
+    const recordBefore = read(recovery, "the foreign update record");
+    const started = plain(["up", "--detach", "--server", servers[0], "--space", plainSpace], true);
+    plainUp = started.status === 0;
+    assert.doesNotMatch(shown(started), /an interrupted update needs restoration/, "up beside another installation's interrupted update does not refuse it");
+    assert.equal(started.status, 0, `up beside another installation's interrupted update starts the stack\n${shown(started)}`);
+    assert.deepEqual(read(recovery, "the foreign update record"), recordBefore, "up leaves the foreign record unchanged");
+    unchanged("up writes no connector state beside the foreign record");
+    // A run that starts nothing keeps its seed deferred until up has returned to the invoking folder.
+    // Given the root up selected, that final seed is admitted as a no-op for the pinned root.
+    const reused = plain(["up", "--root", ".", "--detach", "--server", servers[0], "--space", plainSpace], true);
+    console.log(`up --root . on the running stack: exit ${reused.status}\n${shown(reused)}`);
+    assert.doesNotMatch(shown(reused), /an interrupted update needs restoration/, "up --root . on the running stack does not refuse another installation's interrupted update");
+    assert.equal(reused.status, 0, `up --root . on the running stack beside another installation's interrupted update succeeds\n${shown(reused)}`);
+    assert.deepEqual(read(recovery, "the foreign update record"), recordBefore, "the admitted final seed leaves the foreign record unchanged");
+    unchanged("the admitted final seed writes no connector state");
+    read(join(artifact, "manifest.json"), "the backup's manifest");
+    const restored = restoring(["up", "--restore", artifact, "--detach", "--server", servers[1], "--space", restoreSpace], true);
+    restoreUp = restored.status === 0;
+    assert.doesNotMatch(shown(restored), /an interrupted update needs restoration/, "up --restore beside another installation's interrupted update does not refuse it");
+    assert.equal(restored.status, 0, `up --restore beside another installation's interrupted update starts the restored stack\n${shown(restored)}`);
+    assert.deepEqual(read(recovery, "the foreign update record"), recordBefore, "up --restore leaves the foreign record unchanged");
+    unchanged("up --restore writes no connector state beside the foreign record");
+  } finally {
+    clearUpdateRecovery();
+    if (relativeUp) assert.equal(nested(["down", "--yes"]).status, 0, "the stack started with a relative root stops");
+    if (plainUp) assert.equal(plain(["down", "--yes"]).status, 0, "the admitted stack stops");
+    if (restoreUp) assert.equal(restoring(["down", "--yes"]).status, 0, "the restored stack stops");
+    plain(["space", "forget", plainSpace]);
+    restoring(["space", "forget", restoreSpace]);
+    nested(["space", "forget", relativeSpace]);
+  }
+
+  /** `up -f` from a fresh root, of a manifest that declares user auth and an agent, beside the record. */
+  function foreignManifestUp(): ReturnType<typeof spawnSync> {
+    const port = join(scratch, "idp-port"), jwks = JSON.stringify({ keys: [generateKeyPairSync("ed25519").publicKey.export({ format: "jwk" })] });
+    const idp = spawn(process.execPath, ["-e", IDP_SERVER], { env: { ...process.env, JWKS: jwks, PORT_FILE: port }, stdio: "ignore" });
+    try {
+      for (let i = 0; i < 400 && !existsSync(port); i++) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+      const idpUrl = `http://127.0.0.1:${read(port, "the IdP's port").toString("utf8")}/auth`;
+      writeFileSync(join(manifestRoot, "cotal.yaml"), `apiVersion: cotal/v1
+kind: Mesh
+space: ${manifestSpace}
+agent: foreign-e2e
+broker: { servers: "${servers[2]}", auth: user, idp: "${idpUrl}" }
+agents:
+  probe: {instructions: Probe.}
+channels:
+  general: {deliveryClass: live, subscribe: [probe], allowPublish: [probe]}
+`);
+      writeUpdateRecovery(abandoned);
+      const result = manifesting(["up", "-f", "cotal.yaml", "--detach"], true);
+      if (result.status === 0) manifesting(["down", "--yes"]);
+      return result;
+    } finally { idp.kill(); }
+  }
+
+  /** `up --root nested` from the outer folder, where nested/nested holds user-auth state and nested
+   *  itself is a prepared static root. */
+  function foreignRelativeUp(): ReturnType<typeof spawnSync> {
+    const decoy = join(nestedRoot, "nested", ".cotal", "auth", "decoy-user");
+    mkdirSync(decoy, { recursive: true, mode: 0o700 });
+    writeFileSync(join(decoy, "idp.json"), "{}", { mode: 0o600 });
+    const created = nested(["space", "create", relativeSpace]);
+    assert.equal(created.status, 0, `rig: the relative root is prepared\n${shown(created)}`);
+    writeUpdateRecovery(abandoned);
+    const result = outer(["up", "--root", "nested", "--detach", "--server", servers[3], "--space", relativeSpace], true);
+    relativeUp = result.status === 0;
+    if (relativeUp) {
+      assert.equal(nested(["down", "--yes"]).status, 0, "rig: the stack started with a relative root stops before the next cell");
+      relativeUp = false;
+    }
+    return result;
   }
 }
 
@@ -258,6 +515,7 @@ const target: MeshTarget = {
   source: "local-space",
 };
 try {
+  if (process.platform !== "win32") checkUpRootAgreement(root);
   assert.equal(await isStoppedLocalMesh(target), false, "a live listener prevents an unstarted-project shortcut");
   await new Promise<void>((resolve, reject) => listener.close((error) => error ? reject(error) : resolve()));
   assert.equal(await isStoppedLocalMesh(target), true, "an unregistered project with no listener or supervisor has no custody");
@@ -538,7 +796,7 @@ try {
     assert.equal(up.status, 0, `${up.stdout}\n${up.stderr}`);
     checkInaccessibleUpdate(bin, other, controllerProject, controllerSpace, version, env);
     checkDeniedManagerUpdate(bin, other, controllerProject, controllerSpace, version, env, "static");
-    checkForeignLaunch(bin, controllerProject, version, `nats://127.0.0.1:${await freePort()}`, env);
+    checkForeignLaunch(bin, controllerProject, version, `nats://127.0.0.1:${await freePort()}`, [`nats://127.0.0.1:${await freePort()}`, `nats://127.0.0.1:${await freePort()}`, `nats://127.0.0.1:${await freePort()}`, `nats://127.0.0.1:${await freePort()}`], env);
     expectSuccess(["send", "-c", "general", "broker still running after update"]);
     expectSuccess(["down", "--yes"]);
     started = false;

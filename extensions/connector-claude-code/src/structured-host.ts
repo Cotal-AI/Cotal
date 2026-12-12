@@ -73,7 +73,10 @@ async function runStructuredHost(): Promise<void> {
   const config = { ...configFromEnv(), connector: "claude" };
   scrubLaunchMaterial();
   let seat: StructuredSeat | undefined;
-  const threadId = randomUUID();
+  // The launch pins the session id in the plan and names it in the session-state file, so the seat
+  // proves its session as soon as its control socket listens.
+  const pinned = plan.args.indexOf("--session-id");
+  const threadId = (pinned >= 0 ? plan.args[pinned + 1] : undefined) ?? randomUUID();
   const extensions = structuredExtensions(threadId, process.cwd());
   const tasks = structuredTasks(threadId);
   const childEnv = structuredChildEnv(plan);
@@ -119,11 +122,11 @@ async function runStructuredHost(): Promise<void> {
   process.once("SIGINT", stop);
   agent.on("error", () => {});
   try {
-    controlServer = startControlServer(agent, control, async () => ({}), { onShutdown: stop });
+    controlServer = startControlServer(agent, control, async () => ({}), { onShutdown: stop, onSession: () => threadId });
     await once(controlServer, "listening");
     tools = await startStructuredTools(agent, config, dirname(path), plan);
     if (stopping) { tools.close(); return; }
-    transport = new ClaudeStructuredTransport(plan.bin, [...plan.args, "--session-id", threadId, "--mcp-config", tools.path], childEnv,
+    transport = new ClaudeStructuredTransport(plan.bin, [...plan.args, ...(pinned >= 0 ? [] : ["--session-id", threadId]), "--mcp-config", tools.path], childEnv,
       (frame) => { extensions.observe(frame); tasks.observe(frame); seat?.frame(frame); }, (error) => close(error.message));
     const reply = await transport.ask({ subtype: "initialize", appendSystemPrompt: briefing(config, "claude-code") });
     checkInitialization(reply, plan);

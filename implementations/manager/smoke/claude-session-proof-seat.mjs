@@ -1,0 +1,106 @@
+// A scripted `claude` for the Manager's Claude Code suites. It does what the real program does for a
+// managed seat, with no model: it answers the development-channels gate, starts the `cotal` MCP
+// server from --mcp-config (which joins the mesh and binds the control socket) and drives the
+// plugin's real hook relay (dist/hook.cjs). The launch passes no test variable through, so the
+// seat's own name picks what it does:
+//   late-start   fires SessionStart once the suite writes `go-late-start` in the working folder;
+//   never-start  never fires it;
+//   picker-*     holds at a session picker, as `--resume` with no id or `--continue` does, and picks a
+//                new session once the suite writes `go-<name>`;
+//   stray-*      starts at once, but its SessionStart names a session other than the launch's;
+//   any other    starts at once and, on each `claude/channel` notification, writes a user row to its
+//                transcript, fires UserPromptSubmit and Stop, and logs what the hook handed it. Once the
+//                suite writes `switch-<name>` it switches to a new session, as `/clear` does: a
+//                SessionStart with source "clear" under a new id.
+// Every run appends its argv and each hook reply to `claude-log.jsonl` in the working folder, each line
+// tagged with the run's pid so a reader can tell one launch of a seat from the next.
+import { spawn, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
+import { createInterface } from "node:readline";
+
+const args = process.argv.slice(2);
+const flag = (name) => { const at = args.indexOf(name); return at < 0 ? undefined : args[at + 1]; };
+const log = (entry) => appendFileSync(join(process.cwd(), "claude-log.jsonl"), `${JSON.stringify({ seat: process.env.COTAL_NAME, pid: process.pid, ...entry })}\n`);
+log({ argv: args });
+
+const config = flag("--mcp-config");
+const server = JSON.parse(config.startsWith("{") ? config : readFileSync(config, "utf8")).mcpServers.cotal;
+const name = process.env.COTAL_NAME ?? "";
+const resumed = flag("--resume");
+const launched = resumed ? basename(resumed, ".jsonl") : flag("--session-id") ?? randomUUID();
+// A stray seat runs under a session its launch did not name, as a misrouted start would.
+let sessionId = name.startsWith("stray-") ? randomUUID() : launched;
+const transcriptOf = (id) => join(process.env.CLAUDE_CONFIG_DIR ?? join(process.env.HOME, ".claude"), "projects", process.cwd().replace(/[^A-Za-z0-9]/g, "-"), `${id}.jsonl`);
+let transcript = resumed ?? transcriptOf(sessionId);
+const picks = name.startsWith("picker-");
+// The suite, not a clock, says when a held seat starts its session.
+const held = name === "late-start" || picks;
+
+process.stdout.write("WARNING: Loading development channels\r\n");
+if (process.stdin.isTTY) process.stdin.setRawMode(true);
+await new Promise((resolve) => process.stdin.on("data", (chunk) => { if (String(chunk).includes("\r")) resolve(); }));
+process.stdout.write(picks ? "Resume Session\r\n" : "? for shortcuts\r\n");
+
+const hook = (event) => {
+  const run = spawnSync(process.execPath, [join(flag("--plugin-dir"), "dist", "hook.cjs")], {
+    input: JSON.stringify({ session_id: sessionId, transcript_path: transcript, cwd: process.cwd(), ...event }), env: process.env, encoding: "utf8",
+  });
+  log({ hook: event.hook_event_name, reply: run.stdout });
+};
+const row = (text) => {
+  mkdirSync(dirname(transcript), { recursive: true, mode: 0o700 });
+  appendFileSync(transcript, `${JSON.stringify({ type: "user", sessionId, cwd: process.cwd(), message: { role: "user", content: text } })}\n`, { mode: 0o600 });
+};
+
+const mcp = spawn(server.command, server.args ?? [], { env: process.env, stdio: ["pipe", "pipe", "inherit"] });
+const send = (message) => mcp.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
+let started = false;
+const turns = [];
+let turning = false;
+const turn = () => {
+  if (turning || !started || !turns.length) return;
+  turning = true;
+  const text = turns.shift();
+  row(text);
+  hook({ hook_event_name: "UserPromptSubmit", prompt: text });
+  hook({ hook_event_name: "Stop" });
+  turning = false;
+  turn();
+};
+createInterface({ input: mcp.stdout }).on("line", (line) => {
+  let message;
+  try { message = JSON.parse(line); } catch { return; }
+  if (message.method === "notifications/claude/channel") {
+    log({ channel: message.params });
+    turns.push(String(message.params?.content ?? "channel"));
+    turn();
+  }
+});
+send({ id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: { experimental: { "claude/channel": {} } }, clientInfo: { name: "scripted-claude", version: "0" } } });
+send({ method: "notifications/initialized" });
+
+const start = () => {
+  hook({ hook_event_name: "SessionStart", source: resumed ? "resume" : "startup" });
+  started = true;
+  process.stdout.write(picks ? "? for shortcuts\r\nsession started\r\n" : "session started\r\n");
+  turn();
+};
+const go = join(process.cwd(), `go-${name}`);
+const timer = name === "never-start" ? undefined : held
+  ? setInterval(() => { if (existsSync(go)) { clearInterval(timer); start(); } }, 100)
+  : setTimeout(start, 0);
+const switchTo = join(process.cwd(), `switch-${name}`);
+const switching = setInterval(() => {
+  if (!started || !existsSync(switchTo)) return;
+  clearInterval(switching);
+  sessionId = randomUUID();
+  transcript = transcriptOf(sessionId);
+  hook({ hook_event_name: "SessionStart", source: "clear" });
+}, 100);
+const keep = setInterval(() => {}, 1 << 30);
+const bye = () => { clearInterval(timer); clearInterval(switching); clearInterval(keep); mcp.kill("SIGTERM"); process.exit(0); };
+process.on("SIGTERM", bye);
+process.on("SIGHUP", bye);
+mcp.on("exit", bye);

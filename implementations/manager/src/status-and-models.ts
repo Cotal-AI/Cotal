@@ -145,10 +145,13 @@ export class StatusAndModels {
     } catch (e) {
       return { ok: false, error: rejectionText(e) };
     }
-    const one = async (connector: ExecutionConnector): Promise<ConnectorModelCatalog | { readError: string }> => {
+    // An application whose programs are not on PATH has no catalog to list. Across all applications it
+    // reads as unavailable; a read of that one application keeps the refusal.
+    const one = async (connector: ExecutionConnector, all = false): Promise<ConnectorModelCatalog | { readError: string }> => {
       await this.parts.connectorInventory.refreshConnectors(connector.name, true);
       const harness = this.parts.harnessResolution.launchHarness(connector);
       if (!connector.listModels) return { agent: connector.name, supported: false, models: [] };
+      if ("refusal" in harness && all && harness.notInstalled) return { agent: connector.name, supported: false, models: [], unavailable: harness.refusal };
       if ("refusal" in harness) return { agent: connector.name, supported: true, models: [], error: harness.refusal };
       try {
         const catalog = await this.parts.harnessResolution.readCatalog(connector, harness.binaries, envAllow, refresh);
@@ -188,7 +191,7 @@ export class StatusAndModels {
         catch (e) { return { agent: name, supported: false, models: [], error: rejectionText(e) }; }
         if (!connector.listModels) return { agent: connector.name, supported: false, models: [] };
         try {
-          const result = await readWithinBudget(name, () => one(connector));
+          const result = await readWithinBudget(name, () => one(connector, true));
           return "readError" in result ? { agent: connector.name, supported: true, models: [], error: result.readError } : result;
         } catch (e) { return { agent: connector.name, supported: true, models: [], error: rejectionText(e) }; }
       }),

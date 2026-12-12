@@ -1294,6 +1294,7 @@
   "env:COTAL_CLAUDE_CARRIED": "internal:connector plumbing the launcher sets for one harness",
   "env:COTAL_CLAUDE_PROMPT": "internal:connector plumbing the launcher sets for one harness",
   "env:COTAL_CLAUDE_RESOLVED_BIN": "internal:connector plumbing the launcher sets for one harness",
+  "env:COTAL_CLAUDE_SESSION_STATE": "internal:connector plumbing the launcher sets for one harness",
   "env:COTAL_CLAUDE_STRUCTURED_PLAN": "internal:launch plan the Claude Code connector passes to its structured host",
   "env:COTAL_CLAUDE_TURN_IMAGES": "internal:connector plumbing the launcher sets for one harness",
   "env:COTAL_CODEX_BIN": "pending:config",

@@ -37,6 +37,7 @@ import { homedir } from "node:os";
 import { dirname, parse } from "node:path";
 import { createClaudeHandle, createWakePolicy, type ClaudeHooks, type WakePolicy } from "./hooks.js";
 import { createClaudePrompts, launchedSessionHooks } from "./prompts.js";
+import { createSessionGate } from "./session-gate.js";
 import { CLAUDE_RESOLVED_BIN_ENV, claudeNaming } from "./naming.js";
 import { listClaudeModels } from "./models.js";
 import { createClaudeEventPlane, type ClaudeEventHolder, type ClaudeEventPlane } from "./claude-events.js";
@@ -327,6 +328,7 @@ async function startSession(
   // stays open. The desk exists once the agent serves that endpoint.
   const prompts = createClaudePrompts({ desk: () => agent.prompts, warn });
   const hooks = launchedSessionHooks(prompts, claude, warn);
+  const gate = createSessionGate(agent, hooks.handle);
 
   const control = requireControl(env);
   // Defined before the server so it can be the cooperative-shutdown handler; only ever CALLED after
@@ -374,9 +376,10 @@ async function startSession(
   controlServer = startControlServer(
     agent,
     control,
-    hooks.handle,
+    gate.handle,
     {
       fatalBind: opts.fatalBind ?? false, onShutdown: () => void shutdown(), onReply: hooks.onReply,
+      onSession: gate.session, onQuiesce: gate.quiesce,
       // A live seat can be forked into a new one through the Manager (fork-source.ts).
       ...(process.platform === "linux" && opts.claudePid !== undefined && { onForkSource: forkSource(env, commands, config.lifecycleUid) }),
     },

@@ -266,6 +266,14 @@ writeFileSync(statePath, JSON.stringify({ version: 1, sessionId, status: "runnin
     "an opencode entry with neither sessionId nor pointer refuses naming the connector",
   );
   checks++;
+  // Claude Code declared continuation after its seats were already being preserved without a session
+  // pointer. On main such a seat resumed in a new conversation; after the declaration it still
+  // resumes, as before, rather than refusing. One preserved by a version that records the session
+  // resumes in that session through the paths above.
+  const claudeConnector: Connector = { ...foreign, name: "claude" };
+  const claudeEntry = { ...inventory, name: "claude-seat", launch: { ...inventory.launch, sessionId: undefined, sessionStatePath: undefined } };
+  const claudeRetained = (manager as unknown as { retainedSessionId(entry: typeof claudeEntry, connector: Connector): string | undefined }).retainedSessionId(claudeEntry, claudeConnector);
+  check(claudeRetained === undefined, "a claude entry preserved before its connector recorded sessions resumes in a new conversation, as before, and is not refused");
   rmSync(trap, { force: true });
 }
 

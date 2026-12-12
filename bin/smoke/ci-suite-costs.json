@@ -668,6 +668,7 @@
     "smoke:web-snapshot": { "seconds": 2.3, "shard": 3 },
     "smoke:wildcard-backfill": { "seconds": 3.6, "shard": 1 },
     "smoke:workflow-concurrency": { "seconds": 1, "shard": 0 },
-    "smoke:workspace-import-exports": { "seconds": 9.3, "shard": 2 }
+    "smoke:workspace-import-exports": { "seconds": 9.3, "shard": 2 },
+    "smoke:manager-sleep-wake": { "seconds": 241, "shard": 0 }
   }
 }

@@ -1,13 +1,14 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { lstatSync, rmSync } from "node:fs";
-import { dirname, isAbsolute, join } from "node:path";
+import { lstatSync, realpathSync, rmSync } from "node:fs";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { promisify } from "node:util";
 import { assertSystemdSource, createSystemdSource } from "@cotal-ai/cli/service-systemd-files";
 import { darwinLaunchdJob } from "@cotal-ai/seat";
 import { checkDir } from "./endpoint.js";
 import { xmlText } from "./install-xml.js";
 import { processBirth } from "./lifetime.js";
+import { linkedCheckoutEntry } from "./runtime-layout.js";
 
 export function managerLaunchdDomain(): string {
   const uid = process.getuid?.();
@@ -31,10 +32,29 @@ export function managerLaunchdArgv(node: string, args: string[], root: string, l
       !flags.every(flag => /^--[A-Za-z][A-Za-z0-9-]*(?:=[^\s"]*)?$/.test(flag))) {
     throw new Error("The hosted Manager LaunchAgent needs an absolute, durable Node execution vector");
   }
-  // Both npm and desktop pin Node beside the runtime directory before submitting the job.
-  const bootstrap = join(dirname(node), "runtime", "dist", "daemon", "manager-launchd-entry.js");
+  // A retained runtime pins Node beside its runtime directory. Only the verified checkout entry this
+  // process runs from takes the bootstrap its own package built beside it.
+  const checkout = linkedCheckoutEntry() === entry;
+  const bootstrap = checkout ? checkoutBootstrap(entry) : join(dirname(node), "runtime", "dist", "daemon", "manager-launchd-entry.js");
   if (!lstatSync(bootstrap, { throwIfNoEntry: false })?.isFile()) throw new Error("The retained hosted Manager LaunchAgent entry is missing");
   return [node, ...flags, bootstrap, root, entry, ...args.slice(command), "--supervised-launchd-manager", label];
+}
+
+/** The checkout's bootstrap, refused unless its real path lies inside the entry's real package folder.
+ *  A real path that cannot be resolved refuses too: only a missing file keeps the missing sentence. */
+function checkoutBootstrap(entry: string): string {
+  const bootstrap = join(dirname(entry), "daemon", "manager-launchd-entry.js");
+  let real: string;
+  try { real = realpathSync.native(bootstrap); }
+  catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") throw new Error("The retained hosted Manager LaunchAgent entry is missing");
+    throw new Error(`The hosted Manager LaunchAgent entry's location could not be verified${code ? ` (${code})` : ""}`);
+  }
+  const inside = relative(realpathSync.native(dirname(dirname(entry))), real);
+  if (real !== bootstrap || inside === ".." || inside.startsWith(`..${sep}`) || isAbsolute(inside))
+    throw new Error("The hosted Manager LaunchAgent entry is outside the checkout package it runs from");
+  return bootstrap;
 }
 
 export function managerLaunchdSource(file: string, label: string): string {

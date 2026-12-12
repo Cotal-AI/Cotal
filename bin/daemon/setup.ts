@@ -527,6 +527,14 @@ function refreshSpaces(opts: SetupOptions) {
   return reportWhileWaiting(opts.report, "discover", "still waiting for the sign-in provider", () => exchangeDesktopRequest(opts, { op: "spaces", refresh: true }));
 }
 
+/** Setup's refusal for a Manager that did not answer. A Manager still starting is not absent, so the
+ *  refusal says only what setup could confirm. */
+export function managerNotAnswering(manager: HostedManager, unit: string, space: string, daemonHome: string | undefined): CommandFailure {
+  return new CommandFailure("refused", "LIFECYCLE_BLOCKED", `${manager.reason ?? "the hosted Manager is not answering yet"}. The background service ${unit} answered. Setup could not confirm an answering Manager for ${space} on this computer.`, {
+    remedy: manager.next ?? `read ${codeSpan(daemonCommandCopy("status", daemonHome, [["--space", space]]))}`, native: { code: manager.state.toUpperCase() },
+  });
+}
+
 /** Run setup through an answering Manager, or a connected machine service with the opt-out. */
 export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
   // As in connect-check, a stopped local stack is recorded as prepared, not registered.
@@ -615,7 +623,8 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
     if (isWorkflowUpdateWait(manager.reason)) opts.report(manager.reason);
     steps.push({ step: "manager", outcome: manager.state, detail: manager.reason ?? manager.instanceId ?? manager.state });
     opts.report(`manager: ${manager.state}${manager.instanceId ? `, instance ${manager.instanceId}` : ""}`, steps.at(-1));
-    if (manager.state !== "answering") throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", manager.reason ?? "the hosted Manager is not answering yet", { remedy: manager.next ?? `read ${codeSpan(daemonCommandCopy("status", opts.daemonHome, [["--space", opts.space]]))}`, native: { code: manager.state.toUpperCase() } });
+    // The service answered every request above, so it stays installed and running; say so rather than leave it unmentioned.
+    if (manager.state !== "answering") throw managerNotAnswering(manager, unit, opts.space, opts.daemonHome);
     const available = manager.connectors?.filter(connector => connector.state === "available") ?? [];
     const names: Record<string, string> = { claude: "Claude Code", codex: "Codex", hermes: "Hermes", jcode: "Jcode", opencode: "OpenCode", pi: "pi" };
     const applications = [...new Set((manager.connectors ?? []).flatMap(connector => {

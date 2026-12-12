@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { loadIdpSession } from "@cotal-ai/auth";
 import { findMesh, isDiskFull, seatRecordPath } from "@cotal-ai/workspace";
 import type { ConnectorWriter } from "./connector-writer.js";
+import type { GenerationRetries } from "./generation-retry.js";
 import type { HostedManagerChildren } from "./manager-children.js";
 import type { Live } from "./manager.js";
 import type { HostedManager } from "./protocol.js";
@@ -151,6 +152,7 @@ export type MoverDeps = {
   probe: (l: Live, instanceId: string) => Promise<{ ok: boolean; data?: unknown }>;
   generationCall: HostedManagerChildren["generationCall"];
   attempts: Map<ManagerChild, string>;
+  retries: Pick<GenerationRetries, "local" | "keep" | "settle">;
   /** Recomputes whether a generation operation is pending, after the mover has let go of its attempt. */
   resume: () => void;
   stop: (l: Live) => Promise<unknown>;
@@ -205,8 +207,8 @@ export function createIdleMover(d: MoverDeps) {
     const abort = async () => {
       if (!fenced) return;
       fenced = false;
-      try { await d.generationCall(child, attempt, "abort"); d.attempts.delete(child); }
-      catch (error) { console.log(`machine daemon: the hosted Manager for ${space} did not confirm the end of its move check (${d.reason(error)}); the next health check releases it`); }
+      try { await d.generationCall(child, attempt, "abort"); d.retries.settle(child, attempt); }
+      catch (error) { d.retries.keep(child, attempt, error); }
       l.stopping = false;
       d.resume();
       if (!l.child && !l.starting && !l.timer && !d.closed() && !d.held()) d.schedule(l);
@@ -219,6 +221,7 @@ export function createIdleMover(d: MoverDeps) {
         preflight: () => movePreflight({ repairMismatch: () => d.mismatch(), reconcile: () => d.prerequisites(space) }),
         prepare: async () => {
           if (!current() || l.starting || l.child !== child || d.closed() || d.held()) return false;
+          d.retries.local(attempt);
           d.attempts.set(child, attempt);
           prepareMark();
           fenced = true;

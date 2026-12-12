@@ -43,13 +43,14 @@ function recordedOnPath(bin: string, recorded: string | undefined, env: NodeJS.P
  *  pinned path disappears or leaves PATH. When a pinned binary is gone, one fresh PATH lookup checks
  *  whether another copy is now on PATH so the refusal can tell the operator to restart this manager
  *  instead of restoring a missing program. The refusal sentence is built only here, so boot, status
- *  and launch checks never word it apart. */
+ *  and launch checks never word it apart. `notInstalled` is set when every reason is a program no
+ *  copy of which is on PATH, so a reader can tell that case apart without matching the sentence. */
 export function resolveHarness(
   name: string,
   requires: readonly string[],
   recorded?: Readonly<Record<string, string>>,
   env: NodeJS.ProcessEnv = process.env,
-): { binaries: Record<string, string>; reason?: string; selectedCodex?: true } {
+): { binaries: Record<string, string>; reason?: string; notInstalled?: true; selectedCodex?: true } {
   const binaries: Record<string, string> = {};
   const missing: string[] = [];
   const unpinned: string[] = [];
@@ -85,7 +86,8 @@ export function resolveHarness(
     ...(unpinned.length ? [`${name} harness needs pinned ${unpinned.join(", ")} on PATH - not found (no fallback to another copy on PATH)`] : []),
     ...(missing.length ? [`${name} harness needs ${missing.join(", ")} on PATH - not found`] : []),
   ];
-  return reasons.length ? { binaries: {}, reason: reasons.join("; ") } : { binaries, ...(selectedCodex ? { selectedCodex: true } : {}) };
+  if (!reasons.length) return { binaries, ...(selectedCodex ? { selectedCodex: true } : {}) };
+  return { binaries: {}, reason: reasons.join("; "), ...(moved.length ? {} : { notInstalled: true as const }) };
 }
 
 /** What {@link HarnessResolution} reads from the Manager. Every entry is read at use, so a field the Manager
@@ -124,12 +126,14 @@ export class HarnessResolution {
    *  command listing and the model catalog refresh the named connector row first and read its outcome
    *  here, so each path checks once. A connector registered after boot has no inventory row and is
    *  checked on PATH now. */
-  launchHarness(connector: ExecutionConnector): { binaries?: Readonly<Record<string, string>> } | { refusal: string } {
-    const row = this.parts.connectorInventory.connectorStatuses.find((status) => status.agent === connector.name);
-    if (row?.state === "unavailable") return { refusal: row.reason ?? `${connector.name} harness is unavailable` };
+  launchHarness(connector: ExecutionConnector): { binaries?: Readonly<Record<string, string>> } | { refusal: string; notInstalled?: true } {
+    const inventory = this.parts.connectorInventory;
+    const row = inventory.connectorStatuses.find((status) => status.agent === connector.name);
+    if (row?.state === "unavailable")
+      return { refusal: row.reason ?? `${connector.name} harness is unavailable`, ...(inventory.isNotInstalled(connector.name) ? { notInstalled: true as const } : {}) };
     if (row) return { binaries: row.binaries };
-    const { reason } = resolveHarness(connector.name, connector.requires ?? []);
-    return reason ? { refusal: reason } : {};
+    const { reason, notInstalled } = resolveHarness(connector.name, connector.requires ?? []);
+    return reason ? { refusal: reason, ...(notInstalled ? { notInstalled } : {}) } : {};
   }
 
   /** Drop any kept model catalog for a connector whose harness became unavailable. */

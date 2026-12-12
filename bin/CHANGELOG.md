@@ -1,5 +1,107 @@
 # cotal-ai
 
+## 0.203.6
+
+### Patch Changes
+
+- ca770f2: An update no longer stops at the target's pre-install check, or at a wait for the background service, because the computer slept or froze while it ran. The pre-install check's two-minute limit and the daemon client's waits to connect to the background service and for its reply now count only the time the command runs, as the release check and staging limits already do; each limit and its message are otherwise unchanged.
+  
+  The daemon client's waits are shared, so the change reaches every command that talks to the background service: the update and its rollback and recovery, `cotal daemon` setup, status, start, stop, repair, install and uninstall, sign-in and sign-out, the space connect, register and service commands, hosted Manager requests, the desktop app's requests, and the status note other commands print. A one-second probe of whether the service still answers can take up to two seconds longer when the computer pauses during it; nothing else about those probes changes.
+- @cotal-ai/connector-core@0.203.6
+  - @cotal-ai/auth@0.203.6
+  - @cotal-ai/cli@0.203.6
+  - @cotal-ai/delivery@0.203.6
+  - @cotal-ai/manager@0.203.6
+  - @cotal-ai/registry@0.203.6
+  - @cotal-ai/runtime@0.203.6
+  - @cotal-ai/core@0.203.6
+  - @cotal-ai/owner-session@0.203.6
+  - @cotal-ai/seat@0.203.6
+  - @cotal-ai/workspace@0.203.6
+
+## 0.203.5
+
+### Patch Changes
+
+- e15515a: A hosted Manager that does not confirm a rollback no longer stops the background service from checking it or from starting Managers in other spaces. The service keeps reading each Manager's agents and connection, asks again for the rollback with a growing delay, and holds other spaces only while the update that started the rollback is still running.
+- b811ff7: A failed update now reports its reason in telemetry when telemetry is on: the event carries a fixed reason for the failure, with no values. The update names that reason where its own code decides to fail, such as "staged pre-install check refused" or "update snapshot refused", and never reads it from printed text, which can hold package names, hosts and other program output. A staged timeout is named as a timeout only when the updater stopped the step itself. A failure with no named reason sends its error code only.
+- Updated dependencies [8ce1c0d]
+- Updated dependencies [b811ff7]
+- Updated dependencies [e2b2354]
+  - @cotal-ai/manager@0.203.5
+  - @cotal-ai/cli@0.203.5
+  - @cotal-ai/core@0.203.5
+  - @cotal-ai/connector-core@0.203.5
+  - @cotal-ai/auth@0.203.5
+  - @cotal-ai/delivery@0.203.5
+  - @cotal-ai/registry@0.203.5
+  - @cotal-ai/runtime@0.203.5
+  - @cotal-ai/owner-session@0.203.5
+  - @cotal-ai/workspace@0.203.5
+  - @cotal-ai/seat@0.203.5
+
+## 0.203.4
+
+### Patch Changes
+
+- 060783a: On Linux, a hosted Manager unit now takes stop and lifecycle requests only from the background service that runs it. Other processes on the computer can still read its status.
+- Updated dependencies [1a0f8f3]
+- Updated dependencies [e4f71bc]
+- Updated dependencies [9e47591]
+  - @cotal-ai/auth@0.203.4
+  - @cotal-ai/core@0.203.4
+  - @cotal-ai/manager@0.203.4
+  - @cotal-ai/cli@0.203.4
+  - @cotal-ai/seat@0.203.4
+  - @cotal-ai/connector-core@0.203.4
+  - @cotal-ai/delivery@0.203.4
+  - @cotal-ai/registry@0.203.4
+  - @cotal-ai/runtime@0.203.4
+  - @cotal-ai/owner-session@0.203.4
+  - @cotal-ai/workspace@0.203.4
+
+## 0.203.3
+
+### Patch Changes
+
+- 04db6ef: Take back the 0.203.2 change that pinned a Linux hosted Manager to the background service process running it. After an update over a running service, the hosted Manager could stay at `starting` instead of answering. This release restores the 0.203.1 behaviour.
+- @cotal-ai/connector-core@0.203.3
+  - @cotal-ai/auth@0.203.3
+  - @cotal-ai/cli@0.203.3
+  - @cotal-ai/delivery@0.203.3
+  - @cotal-ai/manager@0.203.3
+  - @cotal-ai/registry@0.203.3
+  - @cotal-ai/runtime@0.203.3
+  - @cotal-ai/core@0.203.3
+  - @cotal-ai/owner-session@0.203.3
+  - @cotal-ai/seat@0.203.3
+  - @cotal-ai/workspace@0.203.3
+
+## 0.203.2
+
+### Patch Changes
+
+- ae3a700: `cotal daemon setup --space <space>` run from a source checkout on macOS now starts the space's Manager. The background service no longer tries to copy a checkout, whose dependencies are links out of it, into a private runtime; its Managers run from the checkout, as they already do on Linux. When setup's Manager start does not answer, the message now ends: "The background service <unit> answered. Setup could not confirm an answering Manager for <space> on this computer."
+- 1d074ab: A Linux hosted Manager now accepts stop and lifecycle requests only from the background service process that the systemd user manager reports as running it. The unit is pinned to that service when it starts, checks both the service manager and the daemon's lifetime record for each request, forwards only the requests the daemon sends, and moves to a restarted service only after the previous process has ended. A unit that cannot be pinned still starts, answers status reads and stops through systemd.
+- Updated dependencies [7758150]
+- Updated dependencies [1e28747]
+- Updated dependencies [b1a565f]
+- Updated dependencies [3e62e37]
+- Updated dependencies [2ec9033]
+- Updated dependencies [ff442e1]
+- Updated dependencies [b4031a7]
+  - @cotal-ai/core@0.203.2
+  - @cotal-ai/workspace@0.203.2
+  - @cotal-ai/manager@0.203.2
+  - @cotal-ai/cli@0.203.2
+  - @cotal-ai/connector-core@0.203.2
+  - @cotal-ai/auth@0.203.2
+  - @cotal-ai/delivery@0.203.2
+  - @cotal-ai/registry@0.203.2
+  - @cotal-ai/runtime@0.203.2
+  - @cotal-ai/owner-session@0.203.2
+  - @cotal-ai/seat@0.203.2
+
 ## 0.203.1
 
 ### Patch Changes

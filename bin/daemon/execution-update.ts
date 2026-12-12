@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, realpathSync, rmSync } from "node:fs";
 import { dirname, join, basename } from "node:path";
 import { logicalExecutionEntry, executionIdentity, updateStep } from "@cotal-ai/workspace";
-import { updateRuntime, verifyGlobalEntry, type ExecutionReplacement } from "@cotal-ai/cli/update";
+import { updateRuntime, UpdateStepTimeout, verifyGlobalEntry, type ExecutionReplacement } from "@cotal-ai/cli/update";
 import { cleanupExecutionStore } from "../execution-store.js";
 import { completeExecutionTransaction, assertExecutionDestination, executionStagingPrefix, journalExecutionTransaction, publishExecutionTransaction, readExecutionTransaction, retainExecutionGeneration, retireSupersededExecutionDescriptor } from "../execution-transaction.js";
 import { executionCopyModesEnv, executionDescriptorPath, executionInventory, executionRecord, executionSha256, selectExecutionProgram, type ExecutionDescriptor } from "../cotal.js";
@@ -30,10 +30,9 @@ function verifySelected(root: string, version: string): void {
   const timeout = 300_000;
   const result = spawnSync(process.execPath, [entry, "--version"], { env: { ...process.env, COTAL_SKIP_CONNECTOR_SEED: "1", [executionCopyModesEnv]: "explicit" }, encoding: "utf8", timeout, windowsHide: true });
   if (result.error) {
-    const detail = (result.error as NodeJS.ErrnoException).code === "ETIMEDOUT"
-      ? `entry verification timed out after ${timeout / 1000} seconds`
-      : `entry verification could not start: ${result.error.message}`;
-    throw new Error(`selected execution did not confirm cotal-ai@${version}: ${detail}`);
+    if ((result.error as NodeJS.ErrnoException).code === "ETIMEDOUT")
+      throw new UpdateStepTimeout(`selected execution did not confirm cotal-ai@${version}: entry verification timed out after ${timeout / 1000} seconds`, "entry verification timed out");
+    throw new Error(`selected execution did not confirm cotal-ai@${version}: entry verification could not start: ${result.error.message}`);
   }
   if (result.status !== 0 || result.stdout.split(/\r?\n/, 1)[0] !== `cotal-ai ${version}`)
     throw new Error(`selected execution did not confirm cotal-ai@${version}: ${result.stderr.trim() || `exit ${result.status}, signal ${result.signal ?? "none"}, version output ${JSON.stringify(result.stdout.split(/\r?\n/, 1)[0])}`}`);

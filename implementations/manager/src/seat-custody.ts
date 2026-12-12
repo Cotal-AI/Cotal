@@ -11,6 +11,7 @@ import { checkV2SeatRecordLaunch, HeldSeatRecordError, readSeatRecord, removeRel
 import { optInLaunchFields } from "./harness-resolution.js";
 import { casStaticSlot, readStaticSlot } from "./static-lifecycle.js";
 import { RESTART_WORK_EXIT_MS, withTimeout } from "./manager-timeout.js";
+import { pinsSession, recordLaunchPin } from "./launch-pin.js";
 import type { Manager } from "./manager.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
@@ -126,7 +127,7 @@ export class SeatCustody {
   /** Spawn under a reserved reference and prove the runtime honoured it. A runtime that minted its
    *  own id instead would leave every durable record addressing a seat that does not exist, so the
    *  mismatch tears the new seat down and throws rather than returning an unaddressable handle. */
-  async spawnCustodied(runtime: ExecutionRuntime, name: string, spec: LaunchSpec, cwd: string, reserved: RuntimeReference | undefined, localLaunch = false): Promise<AgentHandle> {
+  async spawnCustodied(runtime: ExecutionRuntime, name: string, spec: LaunchSpec, cwd: string, reserved: RuntimeReference | undefined, localLaunch = false, connector?: string): Promise<AgentHandle> {
     let holder: Awaited<ReturnType<typeof retainConnectorSeat>>;
     try {
       holder = await retainConnectorSeat(this.managerInstanceId, name, localLaunch);
@@ -134,6 +135,7 @@ export class SeatCustody {
       removeOwned(name, ownedLaunchArtifactDirs(spec.artifacts));
       throw new SpawnRefused(rejectionText(error));
     }
+    if (connector !== undefined && pinsSession(connector)) recordLaunchPin(spec);
     let handle: AgentHandle;
     try {
       handle = await runtime.spawn(name, spec, cwd, reserved);

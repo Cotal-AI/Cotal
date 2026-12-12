@@ -48,6 +48,7 @@ esac
 `, { mode: 0o700 });
 const serveJs = new URL("../dist/serve.js", import.meta.url).pathname;
 const agentHome = join(root, ".cotal", "opencode", "probe");
+const bootDir = join(root, ".cotal", "opencode-boot");
 const launchers: ChildProcess[] = [];
 
 interface Launch { child: ChildProcess; out: () => string; exited: Promise<number | null> }
@@ -106,12 +107,12 @@ try {
   await check("a failed boot retains complete private server output after exit", async () => {
     const failedBoot = launch({ STUB_FAIL: "1" });
     const code = await failedBoot.exited;
-    const logs = readdirSync(agentHome).filter((f) => /^boot\..*\.log$/.test(f));
+    const logs = readdirSync(bootDir).filter((f) => /^probe\.[0-9a-f]{32}\.log$/.test(f));
     expect(code === 7 && logs.length === 1, { code, logs, out: failedBoot.out() });
-    const log = readFileSync(join(agentHome, logs[0]), "utf8");
+    const log = readFileSync(join(bootDir, logs[0]), "utf8");
     expect(log.includes("first-run dependency preparation") && log.includes("dependency install refused"), { log });
-    expect((statSync(join(agentHome, logs[0])).mode & 0o777) === 0o600, { mode: statSync(join(agentHome, logs[0])).mode });
-    expect(failedBoot.out().includes(`boot log: ${join(agentHome, logs[0])}`) && failedBoot.out().trimEnd().endsWith("Last output: first-run dependency preparation | dependency install refused"), { out: failedBoot.out() });
+    expect((statSync(join(bootDir, logs[0])).mode & 0o777) === 0o600, { mode: statSync(join(bootDir, logs[0])).mode });
+    expect(failedBoot.out().includes(`boot log: ${join(bootDir, logs[0])}`) && failedBoot.out().trimEnd().endsWith("Last output: first-run dependency preparation | dependency install refused"), { out: failedBoot.out() });
   });
 
   await check("OpenCode 2 without the idle opt-out refuses before starting a server", async () => {
@@ -149,16 +150,16 @@ try {
   });
 
   await check("boot timeout is a complete bounded diagnostic and retains output across retries", async () => {
-    const before = readdirSync(agentHome).filter((f) => /^boot\..*\.log$/.test(f));
+    const before = readdirSync(bootDir).filter((f) => /^probe\.[0-9a-f]{32}\.log$/.test(f));
     const hung = launch({ STUB_DELAY: "300" });
     const exited = await until(() => hung.child.exitCode !== null, 130_000);
     const diagnostic = hung.out().split("\n").find((line) => line.startsWith("[cotal-connector]"));
-    const after = readdirSync(agentHome).filter((f) => /^boot\..*\.log$/.test(f));
+    const after = readdirSync(bootDir).filter((f) => /^probe\.[0-9a-f]{32}\.log$/.test(f));
     expect(exited && hung.child.exitCode === 1, { exited, code: hung.child.exitCode, out: hung.out() });
     expect(Boolean(diagnostic && [...diagnostic].length <= 240 && diagnostic.endsWith("then launch again.")), { diagnostic });
     expect(after.length === before.length + 1 && before.every((f) => after.includes(f)), { before, after });
     const latest = after.find((f) => !before.includes(f))!;
-    expect(readFileSync(join(agentHome, latest), "utf8").includes(diagnostic!), { latest, diagnostic });
+    expect(readFileSync(join(bootDir, latest), "utf8").includes(diagnostic!), { latest, diagnostic });
   });
 
   await check("two launches of one name started together: one is refused, one serve runs", async () => {

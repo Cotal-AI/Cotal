@@ -28,6 +28,7 @@ import { delimiter, isAbsolute, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { acquireLock } from "@cotal-ai/core/advisory-lock";
 import { openPrivateAppend } from "@cotal-ai/core/secret-fs";
+import { seatStoreDir } from "@cotal-ai/core/seat-store";
 import type { ControlEndpoint } from "@cotal-ai/core/control-exchange";
 import { OPENCODE_BOOT_TIMEOUT_MS } from "./startup.js";
 import { opencodeLine, qualifiedOpenCode2Version, supportsLocationIdleTimeout } from "./opencode-line.js";
@@ -174,19 +175,29 @@ function seatServerEnv(env: NodeJS.ProcessEnv, line: 1 | 2): NodeJS.ProcessEnv {
   return { ...env, OPENCODE_CONFIG_CONTENT: JSON.stringify(config) };
 }
 
+/** Where a launch keeps its database and its boot logs. The database lives as long as the seat's
+ *  lifecycle: a restart or a wake of it reopens the store, and whoever ends the lifecycle removes it.
+ *  A launch outside any lifecycle, such as an example running this launcher by hand, has no such
+ *  owner and keeps one store per name. Boot logs are kept apart from the store, so a failed start's
+ *  log outlives the lifecycle that removes it. */
+function launchPaths(name: string): { agentHome: string; dbPath: string; bootDir: string } {
+  // Data root the connector pins (the manager's workspace, or the launch dir for standalone spawn) —
+  // NOT process.cwd(), which the manager can point at any repo per-agent. Fail loud if it's missing
+  // rather than silently scattering the DB/pidfile into the launch cwd.
+  const dataRoot = process.env.COTAL_OPENCODE_HOME?.trim();
+  if (!dataRoot) throw new Error("COTAL_OPENCODE_HOME is not set — the connector must pin the agent's data root");
+  const lifecycleUid = process.env.COTAL_LIFECYCLE_UID?.trim();
+  const agentHome = lifecycleUid ? seatStoreDir(dataRoot, lifecycleUid) : join(dataRoot, ".cotal", "opencode", name);
+  return { agentHome, dbPath: join(agentHome, "opencode.db"), bootDir: join(dataRoot, ".cotal", "opencode-boot") };
+}
+
 export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<void> {
   const port = process.env.COTAL_OPENCODE_PORT?.trim() || String(await freePort());
   const url = `http://127.0.0.1:${port}`;
   // Own SQLite DB per agent: opencode auth/config stay on the operator's normal HOME/XDG roots,
   // while sessions avoid the global DB write lock that stalls concurrent `opencode serve`s.
   const name = process.env.COTAL_NAME?.trim() || "agent";
-  // Data root the connector pins (the manager's workspace, or the launch dir for standalone spawn) —
-  // NOT process.cwd(), which the manager can point at any repo per-agent. Fail loud if it's missing
-  // rather than silently scattering the DB/pidfile into the launch cwd.
-  const dataRoot = process.env.COTAL_OPENCODE_HOME?.trim();
-  if (!dataRoot) throw new Error("COTAL_OPENCODE_HOME is not set — the connector must pin the agent's data root");
-  const agentHome = join(dataRoot, ".cotal", "opencode", name);
-  const dbPath = join(agentHome, "opencode.db");
+  const { agentHome, dbPath, bootDir } = launchPaths(name);
 
   // One launcher of a name at a time. The check below reads the serve records, and a serve records
   // itself only after the version probe and the spawn, so two overlapping launches both passed it and
@@ -248,6 +259,7 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
     throw new Error(`Installed binary reports "${versionRaw}" and cannot keep an idle Cotal seat loaded; use OpenCode 2.1.2 or later in the 2.x line`);
 
   mkdirSync(agentHome, { recursive: true });
+  mkdirSync(bootDir, { recursive: true });
   reserveForkDatabase(versionRaw, dbPath);
   // A launcher killed between starting the serve and recording it would leave a serve on this DB that
   // the next launch cannot see, so the record has to exist before the serve does: the process writes
@@ -255,7 +267,7 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
   // the launcher records it after the spawn.
   const launchToken = randomBytes(16).toString("hex");
   const pidFile = join(agentHome, `serve.${launchToken}.pid`);
-  const bootLog = join(agentHome, `boot.${launchToken}.log`);
+  const bootLog = join(bootDir, `${name}.${launchToken}.log`);
   const bootFd = openPrivateAppend(bootLog);
   process.on("exit", () => closeSync(bootFd));
   const bootOutput = (d: Buffer | string): void => {
