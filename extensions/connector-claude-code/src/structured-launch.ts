@@ -126,6 +126,8 @@ export function buildStructuredLaunch(opts: LaunchOpts, controller: string): Lau
       ...(opts.model ? { COTAL_MODEL: opts.model } : {}),
       ...(opts.variant ? { COTAL_VARIANT: opts.variant } : {}),
       ...(launchArmsEvents(opts) ? { COTAL_EVENTS: "1", COTAL_WORKSPACE_ROOT: opts.workspaceRoot! } : {}),
+      // The workspace root also rides without events: where a fetched attachment is saved.
+      ...(opts.workspaceRoot ? { COTAL_WORKSPACE_ROOT: opts.workspaceRoot } : {}),
     } };
   } catch (error) {
     discardLaunchArtifacts(artifacts);

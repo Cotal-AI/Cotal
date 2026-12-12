@@ -233,6 +233,9 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
         );
       env.COTAL_WORKSPACE_ROOT = opts.workspaceRoot;
     }
+    // The workspace root also rides without events: a non-secret path the manager chose, where a
+    // fetched attachment is saved. Only `COTAL_EVENTS` arms the plane.
+    if (opts.workspaceRoot) env.COTAL_WORKSPACE_ROOT = opts.workspaceRoot;
     // A carried resume needs credentials its private home can use. Managed workspace trust is
     // accepted through the native startup dialog below, without rewriting the manager's config.
     // A once launch starts the absolute real path of `claude` and passes it on, so the seat can tell

@@ -128,7 +128,7 @@ try {
   check("declares the shared AG-UI event channel", jcodeConnector.eventChannel?.({ owner: "owner", actor: "actor" }) === "events.owner.actor");
   check("ordinary launches arm the event plane", rooted.env?.COTAL_EVENTS === "1" && rooted.env?.COTAL_WORKSPACE_ROOT === dir);
   const optedOut = launch({ space: "space", name: "seat", workspaceRoot: dir, events: false });
-  check("--no-events leaves the event plane off", optedOut.env?.COTAL_EVENTS === undefined && optedOut.env?.COTAL_WORKSPACE_ROOT === undefined);
+  check("--no-events leaves the event plane off, and still carries the workspace root for saved attachments", optedOut.env?.COTAL_EVENTS === undefined && optedOut.env?.COTAL_WORKSPACE_ROOT === dir);
   const evented = launch({ space: "space", name: "seat", workspaceRoot: dir, events: true });
   check(
     "event launches arm the plane and pin its durable root",

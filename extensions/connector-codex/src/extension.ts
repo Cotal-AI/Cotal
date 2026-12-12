@@ -286,6 +286,9 @@ export const codexConnector: Connector = {
         );
       env.COTAL_WORKSPACE_ROOT = opts.workspaceRoot;
     }
+    // The workspace root also rides without events: a non-secret path the manager chose, where a
+    // fetched attachment is saved. Only `COTAL_EVENTS` arms the plane.
+    if (opts.workspaceRoot) env.COTAL_WORKSPACE_ROOT = opts.workspaceRoot;
 
     // An agent file carries identity (read in-session via COTAL_AGENT_FILE) plus persona (the
     // host injects it as thread developerInstructions).

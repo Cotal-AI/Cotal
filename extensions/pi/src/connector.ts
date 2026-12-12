@@ -180,6 +180,9 @@ export const piConnector: Connector = {
       env.COTAL_EVENTS = "1";
       env.COTAL_WORKSPACE_ROOT = opts.workspaceRoot;
     }
+    // The workspace root also rides without events: a non-secret path the manager chose, where a
+    // fetched attachment is saved. Only `COTAL_EVENTS` arms the plane.
+    if (opts.workspaceRoot) env.COTAL_WORKSPACE_ROOT = opts.workspaceRoot;
     if (opts.role) env.COTAL_ROLE = opts.role;
     if (opts.id) env.COTAL_ID = opts.id;
     if (opts.lifecycleUid) env.COTAL_LIFECYCLE_UID = opts.lifecycleUid;
