@@ -12,11 +12,12 @@ import { withDeadline } from "./deadline.js";
 import { endpointChannelRoute, isRoutedPluginChannel } from "./endpoint-channel-route.js";
 import { ackWaitOf, durableDelivery, isRecord, recordBound } from "./endpoint-inbound.js";
 import { authenticatedMessage, kindFromParsed, isUsableMessageId, isFromSubjectSender, dmOnlyDelivery } from "./endpoint-messages.js";
+import { readDlvCopy } from "./endpoint-delivery-frame.js";
 import { hasStoredOrigin } from "./endpoint-provenance.js";
-import { DmDurableMissingError, type DmOnlyOptions, DmBindRefusedError } from "./endpoint-options.js";
+import { DlvBindRefusedError, DmDurableMissingError, type DmOnlyOptions, DmBindRefusedError } from "./endpoint-options.js";
 import { isConsumerNotFound, isJetStreamMissing, isStreamNotFound } from "./jetstream-missing.js";
 import { taskDurableConfig } from "./streams.js";
-import { dmDurable, dmStream, taskStream, taskDurable, type ParsedSubject, parseSubject, chatStream, subjectMatches } from "./subjects.js";
+import { dlvDurable, dlvStream, dmDurable, dmStream, taskStream, taskDurable, type ParsedSubject, parseSubject, chatStream, subjectMatches } from "./subjects.js";
 import type { MessageMeta, CotalMessage, Delivery } from "./types.js";
 import { type JetStreamManager, type ConsumerMessages, jetstreamManager, type Consumer, type JsMsg, JetStreamApiCodes, type ConsumerInfo } from "@nats-io/jetstream";
 import { PermissionViolationError } from "@nats-io/transport-node";
@@ -360,13 +361,13 @@ export class EndpointConsumers {
     return { msg, parsed };
   }
 
-  /** Bind this endpoint's own existing DM durable and drive it serially (EndpointOptions.dmOnly).
-   *  The bind is one CONSUMER.INFO on `dm_<owner>-<actor>-<uid>`; reading is MSG.NEXT with a batch
-   *  of one, and the next copy reaches the handler only after the previous handler settles. */
+  /** Bind this endpoint's own existing DM durable (and optionally its DLV durable for mentions)
+   *  and drive each serially (EndpointOptions.dmOnly). */
   async bindDmOnly(mode: DmOnlyOptions): Promise<void> {
     if (!this.conn.js) throw new Error(this.notLiveMsg());
+    const uid = this.requireLifecycleUid("consuming the DM inbox");
     const stream = dmStream(this.identity.space);
-    const durable = dmDurable(this.identity.owner, this.identity.actor, this.requireLifecycleUid("consuming the DM inbox"));
+    const durable = dmDurable(this.identity.owner, this.identity.actor, uid);
     let consumer: Consumer;
     try {
       consumer = await this.conn.js.consumers.get(stream, durable);
@@ -375,22 +376,49 @@ export class EndpointConsumers {
       throw new DmBindRefusedError(stream, durable, e);
     }
     const ackWaitMs = await ackWaitOf(consumer); // cached by the bind's own CONSUMER.INFO, no request
-    // A rebind after reconnect must not overlap the previous epoch's running handler. A handler that
-    // does not settle within the stop bound fails this bind; the retry loop tries again.
-    if (this.delivery.dmOnlyInFlight) {
-      const settleMs = mode.settleTimeoutMs ?? 30_000;
-      await withDeadline(this.delivery.dmOnlyInFlight, settleMs, () =>
-        new Error(`DM-only rebind waited ${settleMs}ms for the previous handler to settle; not reading the next DM yet`));
+    let dlvConsumer: Consumer | undefined;
+    let dlvAckWaitMs = 0;
+    if (mode.mentions) {
+      const dlvS = dlvStream(this.identity.space);
+      const dlvD = dlvDurable(this.identity.owner, this.identity.actor, uid);
+      try {
+        dlvConsumer = await this.conn.js.consumers.get(dlvS, dlvD);
+        dlvAckWaitMs = await ackWaitOf(dlvConsumer);
+      } catch (e) {
+        // ConsumerNotFound means this lifecycle has no channel reads, so there is no mention binding.
+        if (!isJetStreamMissing(e, JetStreamApiCodes.ConsumerNotFound)) {
+          throw new DlvBindRefusedError(dlvS, dlvD, e);
+        }
+      }
+    }
+    // A rebind after reconnect must not overlap the previous epoch's running handlers.
+    const settleMs = mode.settleTimeoutMs ?? 30_000;
+    const pending = [this.delivery.dmOnlyInFlight, this.delivery.dmOnlyMentionsInFlight].filter(
+      (p): p is Promise<void> => p !== undefined,
+    );
+    if (pending.length > 0) {
+      await withDeadline(Promise.all(pending), settleMs, () =>
+        new Error(`DM-only rebind waited ${settleMs}ms for the previous handler to settle; not reading the next copy yet`));
     }
     const msgs = await consumer.consume({ max_messages: 1 });
     this.delivery.streamMsgs.push(msgs);
-    // The epoch this loop belongs to. nats.js can yield copies it already received after stop() began
-    // or after a rebuild replaced the connection (a stacked pull after a missed-heartbeat reset hands
-    // over several at once). Such a copy never reaches the handler and is neither acked nor nak'd:
-    // the connection is closing or closed, so any reply could be lost, and the broker redelivers an
-    // unacked copy after the durable's ack_wait to whichever epoch binds next.
     const boundNc = this.conn.nc;
     const retired = (): boolean => this.lifecycle.stopped || this.conn.nc !== boundNc || !boundNc || boundNc.isClosed();
+    this.pumpDmOnlyLoop(msgs, ackWaitMs, boundNc, retired, mode);
+    if (dlvConsumer && mode.mentions) {
+      const dlvMsgs = await dlvConsumer.consume({ max_messages: 1 });
+      this.delivery.streamMsgs.push(dlvMsgs);
+      this.pumpDmOnlyMentionsLoop(dlvMsgs, dlvAckWaitMs, boundNc, retired, mode.mentions.handler);
+    }
+  }
+
+  private pumpDmOnlyLoop(
+    msgs: ConsumerMessages,
+    ackWaitMs: number,
+    boundNc: ConnectionState["nc"],
+    retired: () => boolean,
+    mode: DmOnlyOptions,
+  ): void {
     void (async () => {
       for await (const m of msgs) {
         if (retired()) break;
@@ -412,6 +440,47 @@ export class EndpointConsumers {
           this.emit("error", e instanceof Error ? e : new Error(String(e)));
         } finally {
           if (this.delivery.dmOnlyInFlight === flight) this.delivery.dmOnlyInFlight = undefined;
+        }
+      }
+    })().catch((e) => {
+      if (!this.lifecycle.stopped) this.emit("error", e as Error);
+    });
+  }
+
+  private pumpDmOnlyMentionsLoop(
+    msgs: ConsumerMessages,
+    ackWaitMs: number,
+    boundNc: ConnectionState["nc"],
+    retired: () => boolean,
+    handler: DmOnlyOptions["handler"],
+  ): void {
+    void (async () => {
+      for await (const m of msgs) {
+        if (retired()) break;
+        const copy = readDlvCopy(m, {
+          pluginChannelsEnabled: this.conn.pluginChannelsEnabled,
+          ownCardId: this.identity.card.id,
+          onError: (e) => this.emit("error", e),
+          onWarning: (e) => this.emit("warning", e),
+        });
+        if (copy.kind !== "deliver") continue;
+        if (copy.deliveryReason !== "mention") {
+          m.ack();
+          continue;
+        }
+        const run = Promise.resolve().then(() => handler(copy.msg, dmOnlyDelivery(m, ackWaitMs, boundNc), {
+          historical: false,
+          kind: "channel",
+          deliveryReason: "mention",
+        } satisfies MessageMeta));
+        const flight = run.then(() => {}, () => {});
+        this.delivery.dmOnlyMentionsInFlight = flight;
+        try {
+          await run;
+        } catch (e) {
+          this.emit("error", e instanceof Error ? e : new Error(String(e)));
+        } finally {
+          if (this.delivery.dmOnlyMentionsInFlight === flight) this.delivery.dmOnlyMentionsInFlight = undefined;
         }
       }
     })().catch((e) => {

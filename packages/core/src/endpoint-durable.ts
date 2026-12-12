@@ -11,6 +11,7 @@ import type { EndpointParts } from "./endpoint-parts.js";
 import { readAcl } from "./acls.js";
 import { endpointChannelRoute, isRoutedPluginChannel } from "./endpoint-channel-route.js";
 import { isFromSubjectSender } from "./endpoint-messages.js";
+import { catchupMentioned } from "./endpoint-mentions.js";
 import { hasStoredOrigin } from "./endpoint-provenance.js";
 import { membershipInAllow, isChannelFamily, parsePrincipalKey, lifecycleNameKey, token, parseSubject, subjectMatches } from "./subjects.js";
 import type { CotalMessage } from "./types.js";
@@ -109,6 +110,7 @@ export class EndpointDurable {
           if (!(await stored(parsed.rest))) continue;
           await this.parts.durableBackstop.publishDinbox(owner, lifecycleUid, {
             msg, channel: parsed.rest, seq: m.seq, reason: "durable-channel", generation, ...(family ? { row: channel } : {}),
+            ...(catchupMentioned(msg, owner) ? { mentioned: true as const } : {}),
           });
           copied++;
         }

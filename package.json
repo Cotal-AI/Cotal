@@ -295,6 +295,7 @@
     "smoke:stored-origin:auth": "tsx packages/core/smoke/stored-origin-auth.smoke.ts",
     "smoke:plane3-gate:auth": "tsx packages/core/smoke/plane3-gate-auth.smoke.ts",
     "smoke:plane3-activation:auth": "tsx packages/core/smoke/plane3-activation-auth.smoke.ts",
+    "smoke:mention-delivery-reason:auth": "tsx packages/core/smoke/mention-delivery-reason-auth.smoke.ts",
     "smoke:channel-family:auth": "tsx packages/core/smoke/channel-family-auth.smoke.ts",
     "smoke:channel-family:join": "tsx extensions/connector-core/smoke/channel-family-join.smoke.ts",
     "smoke:membership": "tsx packages/core/smoke/membership.smoke.ts",

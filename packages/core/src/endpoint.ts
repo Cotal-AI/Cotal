@@ -126,8 +126,7 @@ export {
   type EndpointOptions,
   type ChannelMember,
   type DmOnlyOptions,
-  DmDurableMissingError,
-  DmBindRefusedError,
+  DmDurableMissingError, DmBindRefusedError, DlvBindRefusedError,
   type TransportState,
   type HistoryPage,
   fitHistoryPage,
@@ -1276,23 +1275,12 @@ export class CotalEndpoint extends EventEmitter {
     notLiveMsg: () => this.notLiveMsg(),
   }, this.parts);
 
-  /** Privileged ({@link DurableProvisioner}): record an agent's read ACL in the durable registry at
-   *  provision/mint time — the same act as baking it into the JWT, persisted so the server-side
-   *  delivery daemon can re-authorize the agent's durable entries and validate its runtime
-   *  durable-joins without holding any in-memory ledger. Written ATOMICALLY ({@link writeAclRecord}),
-   *  so a present record is always complete (`[]` = known no-read, never a half-write). */
-  async commitAcl(targetId: string, lifecycleUid: string, allowSubscribe: string[]): Promise<void> {
-    return this.durableBackstop.commitAcl(targetId, lifecycleUid, allowSubscribe);
-  }
-
-  /**
-   * Raise the mint-time ACL ceiling. Provision/remint only — see {@link reissueAcl}.
-   * Process discipline: call only in the same act that bakes `allowSubscribe` into the JWT; the
-   * write is not crypto-bound to credential bytes.
-   */
-  async reissueAcl(targetId: string, lifecycleUid: string, allowSubscribe: string[]): Promise<void> {
-    return this.durableBackstop.reissueAcl(targetId, lifecycleUid, allowSubscribe);
-  }
+  /** Privileged ({@link DurableProvisioner}): record an agent's read ACL in the durable registry at provision/mint time. */
+  async commitAcl(targetId: string, lifecycleUid: string, allowSubscribe: string[]): Promise<void> { return this.durableBackstop.commitAcl(targetId, lifecycleUid, allowSubscribe); }
+  /** Raise the mint-time ACL ceiling (provision/remint only — see {@link reissueAcl}). */
+  async reissueAcl(targetId: string, lifecycleUid: string, allowSubscribe: string[]): Promise<void> { return this.durableBackstop.reissueAcl(targetId, lifecycleUid, allowSubscribe); }
+  /** Narrow one lifecycle's live read ACL without creating a row or raising live/ceiling lists (see {@link narrowAcl}). */
+  async narrowAcl(targetId: string, lifecycleUid: string, allowSubscribe: string[]): Promise<"narrowed" | "unchanged" | "absent"> { return this.durableBackstop.narrowAcl(targetId, lifecycleUid, allowSubscribe); }
 
   /** The server-side delivery daemon's fresh-per-entry ACL read: one LIFECYCLE's current read ACL
    *  (`allowSubscribe`) from the durable registry (exact key `<owner>.<actor>.<uid>`), or `undefined`

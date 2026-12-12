@@ -386,6 +386,10 @@ export interface Plane3Entry {
   /** The membership row that addressed a `durable-channel` copy when it is not `channel` itself: the
    *  family above it (`review.>`). Absent for the channel's own row. */
   row?: string;
+  /** Set by the fan-out or catch-up writer when this copy's lifecycle was a mentioned target that
+   *  passed the wake and read checks. Rides the single copy per (message, lifecycle), so a durable
+   *  member who is also mentioned keeps the signal. */
+  mentioned?: true;
 }
 
 /**
@@ -523,6 +527,11 @@ interface CotalMessageBase {
    *  routing substitute for `channel`/`to`; the message still multicasts to the whole channel.
    *  Omitted when empty. */
   mentions?: string[];
+  /** Exact mention principals `<owner>.<actor>`, at most MENTION_TARGETS_MAX, unique, in text order.
+   *  A sender claim: the delivery daemon routes and flags copies only after its own wake and read
+   *  checks. When present, including when empty, it replaces `mentions` name matching for routing.
+   *  It grants nothing (no read, no membership). Omitted when the writer resolved no principals. */
+  mentionIds?: string[];
   parts: Part[];
   /** Id of the message being replied to. */
   replyTo?: string;
@@ -594,6 +603,12 @@ export interface MessageMeta {
    *  `to`, but it cannot publish on your private DM subject — so directedness rides this,
    *  never the payload. */
   kind: "channel" | "dm" | "anycast";
+  /** Only on a Plane-3 durable delivery (DLV). Read from the trusted reader's `Cotal-Delivery-Reason`
+   *  header, which only the delivery daemon writes. `mention`: the daemon routed or flagged this copy
+   *  because the authenticated sender named this principal and both checks passed. `durable-channel`:
+   *  a member copy with no mention. Absent means unknown, never "not mentioned" (live, DM, anycast,
+   *  history, or an older daemon). */
+  deliveryReason?: "mention" | "durable-channel";
 }
 
 /** Data part key used by delivery for a bodyless plugin channel mention. */

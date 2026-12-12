@@ -188,10 +188,10 @@ export function calloutPermissions(
       if (t.act.view === "channel-purger" && issueListing)
         return issueListing({ t, connId, mint: listing => permissionsFor("channel-purger", t.space,
           { ...principal, lifecycleUid: t.act.lifecycleUid }, listing ? { listing } : {}) });
-      // #4189: the own-DM reader. Its rows name the lifecycle-keyed `dm_` durable of the CURRENT
-      // row, which the equality check above already proved is the bearer's lifecycle.
+      // The own-DM and mention reader. Its rows name the lifecycle-keyed `dm_` and `dlv_` durables
+      // of the CURRENT row, which the equality check above already proved is the bearer's lifecycle.
       if (t.act.view === "dm-reader")
-        return permissionsFor("dm-reader", t.space, { ...principal, lifecycleUid: t.act.lifecycleUid }, {});
+        return permissionsFor("dm-reader", t.space, { ...principal, lifecycleUid: t.act.lifecycleUid }, { allowSubscribe: acl.allowSubscribe });
       if (t.act.view === "manager-caller") {
         const instanceId = t.act.managerInstanceId!;
         if (!authorizeManagerCaller)

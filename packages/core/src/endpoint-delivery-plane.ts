@@ -12,11 +12,12 @@ import { ANYCAST_CANCEL_OP, ANYCAST_STATUS_OP, ANYCAST_TAKES_OP } from "./anycas
 import { DELIVERY_LIMIT_HEADER, HISTORY_NO_COUNT } from "./backup-config.js";
 import { isRestoredConsumer, validatePersistentConsumer } from "./backup.js";
 import { ackWaitOf, authenticatedChannelMessage, durableDelivery, isRecord, recordBound } from "./endpoint-inbound.js";
-import { isPlane3DeliveryFrame, type Plane3DeliveryFrame } from "./endpoint-delivery-frame.js";
+import { PLANE3_FRAME_HEADER, readDlvCopy, type Plane3DeliveryFrame } from "./endpoint-delivery-frame.js";
 import { channelSubjectInSpace, isRoutedPluginChannel, PLUGIN_CHANNEL_CATCHUP_AGE_MS } from "./endpoint-channel-route.js";
+import { DELIVERY_REASON_HEADER, MENTION_TARGETS_MAX, mentionWakeAllowed, resolveMentionTargets } from "./endpoint-mentions.js";
 import { isFromSubjectSender } from "./endpoint-messages.js";
 import { hasStoredOrigin } from "./endpoint-provenance.js";
-import { deliveryLimitOf, fitHistoryPage, type HistoryPage } from "./endpoint-options.js";
+import { fitHistoryPage, type HistoryPage } from "./endpoint-options.js";
 import { EVICT_PRINCIPALS_MAX, type KickTarget } from "./evict.js";
 import { isUserNkey } from "./identity.js";
 import { issuedPermitsSubject } from "./issued-authority.js";
@@ -33,8 +34,6 @@ import type { ControlReply, ControlRequest, CotalMessage, MessageMeta, Plane3Ent
 import { PLUGIN_MENTION_POINTER_KEY } from "./types.js";
 import { DeliverPolicy, JetStreamApiCodes, jetstreamManager, type ConsumerConfig, type JsMsg } from "@nats-io/jetstream";
 import { headers, type NatsConnection } from "@nats-io/transport-node";
-
-const PLANE3_FRAME_HEADER = "Cotal-Delivery-Frame";
 
 /** The `ctl.delivery` ops a sender calls about one of its own anycast requests (SPEC §8.1). */
 const ANYCAST_CONTROL_OPS: ReadonlySet<string> = new Set([ANYCAST_STATUS_OP, ANYCAST_CANCEL_OP, ANYCAST_TAKES_OP]);
@@ -1094,7 +1093,7 @@ export class EndpointDeliveryPlane {
     let msg: CotalMessage;
     try { msg = m.json<CotalMessage>(); } catch { m.ack(); return; }
     if (!isFromSubjectSender(msg, parsed)) { m.ack(); return; } // authenticity (SPEC §5)
-    if (kind !== "chat" && msg.mentions?.length && this.parts.presence.presenceView().state === "unpopulated") {
+    if (kind !== "chat" && !Array.isArray(msg.mentionIds) && msg.mentions?.length && this.parts.presence.presenceView().state === "unpopulated") {
       // A first bind can begin pulling before its roster's initial snapshot has arrived.
       m.nak(500);
       return;
@@ -1107,55 +1106,62 @@ export class EndpointDeliveryPlane {
     // and again return without acking so the entry redelivers rather than being consumed here.
     if (!mayAct()) return;
     const durable = kind === "chat" && (await this.parts.durableBackstop.deliveryClassFresh(channel)) === "durable";
-    // Each mention is resolved once. A live channel delivers to the agents among them that may read
-    // it, and on either class a mention of an agent that may not read the channel is reported to the
-    // sender below, so a post never claims a reader it cannot have.
-    const mentioned: Array<{ name: string; owner: string; lifecycleUid: string; readable: boolean }> = [];
-    for (const name of msg.mentions ?? []) {
-      const owner = this.parts.durableBackstop.resolveOwnerByName(name);
-      if (!owner || owner === msg.from.id) continue;
-      // A mention arrives as an ALIAS (the roster names no lifecycle): resolve its single live ACL
-      // row for BOTH the read-authorization and the lifecycle to address. Ambiguity (two live rows)
-      // refuses THIS copy loudly rather than guessing a lifecycle.
+    // Each mention target is resolved once, with wake and read checked independently. A mention of
+    // an unreadable target still produces the sender notice so a post never claims a reader it lacks.
+    const candidateTargets = resolveMentionTargets(
+      msg,
+      (name) => this.parts.durableBackstop.resolveOwnerByName(name),
+      (count) => this.emit("warning", new Error(`plane-3 fan-out: dropped mention routing for ${msg.id} (${count} mentionIds exceeds limit ${MENTION_TARGETS_MAX})`)),
+    );
+    const mentioned = new Map<string, { name: string; owner: string; lifecycleUid: string; readable: boolean; wake: boolean }>();
+    for (const { name, principal: owner } of candidateTargets) {
+      if (owner === msg.from.id) continue;
       let row: { allowSubscribe: string[]; issuedAllowSubscribe: string[]; lifecycleUid: string } | undefined;
       try { row = await this.parts.durableBackstop.aclForAlias(owner); }
       catch (e) { this.emit("error", e as Error); continue; }
-      if (row) mentioned.push({ name, owner, lifecycleUid: row.lifecycleUid,
-        readable: channelInAllow(row.allowSubscribe, channel, this.conn.pluginChannelsEnabled) &&
-          (kind === "chat" || channelInAllow(row.issuedAllowSubscribe, channel, true)) });
+      if (!row) continue;
+      const readable = channelInAllow(row.allowSubscribe, channel, this.conn.pluginChannelsEnabled) &&
+        (kind === "chat" || channelInAllow(row.issuedAllowSubscribe, channel, true));
+      const wake = mentionWakeAllowed(msg.from.id, owner, candidateTargets.length);
+      mentioned.set(owner, { name, owner, lifecycleUid: row.lifecycleUid, readable, wake });
     }
     if (durable) {
-      // The channel's own rows and every family row above it (`review.>`). A lifecycle holding two of
-      // them gets two publishes and keeps one copy: the dedupe id is per message and lifecycle (#5404).
+      const covered = new Set<string>();
       for (const rec of await membersForFanout(await this.parts.durableBackstop.membersRegistry(), channel, this.conn.pluginChannelsEnabled)) {
-        if (rec.owner === msg.from.id) continue;      // never backstop the sender's own post
-        if (!durableEligible(rec, seq)) continue;     // routing fast-filter (reader re-checks)
-        // Address the member row's RECORDED lifecycle: a retired row (tombstone pending) routes to the
-        // retired lifecycle's inbox, never the alias's new occupant (SPEC 13.1 cross-plane scoping).
-        // Store the AUTHENTICATED-channel copy (main's normalization): the durable frame validates
-        // msg.channel === frame.channel, and payload to/toService are stripped.
-        // Per-copy, because the scan above and every publish below is a broker round trip: a fan-out
-        // to fifty members can straddle a quiesce in its middle. Stopping part-way is safe where
-        // stopping late is not - the entry is never acked here, so the successor redelivers it and
-        // re-sends the whole set; publishDinbox is idempotent per (owner, lifecycle, msgID).
+        if (rec.owner === msg.from.id) continue;
+        if (!durableEligible(rec, seq)) continue;
         if (!mayAct()) return;
+        const target = mentioned.get(rec.owner);
+        const isMention = target !== undefined && target.lifecycleUid === rec.lifecycleUid && target.readable && target.wake;
+        if (isMention) covered.add(`${rec.owner}:${rec.lifecycleUid}`);
         await this.parts.durableBackstop.publishDinbox(rec.owner, rec.lifecycleUid, {
           msg: normalizedMsg, channel, seq, reason: "durable-channel", generation: rec.generation,
           ...(rec.channel !== channel ? { row: rec.channel } : {}),
+          ...(isMention ? { mentioned: true as const } : {}),
+        });
+      }
+      for (const target of mentioned.values()) {
+        if (!target.readable || !target.wake) continue;
+        if (covered.has(`${target.owner}:${target.lifecycleUid}`)) continue;
+        if (!mayAct()) return;
+        await this.parts.durableBackstop.publishDinbox(target.owner, target.lifecycleUid, {
+          msg: normalizedMsg, channel, seq, reason: "live-mention", generation: 0, mentioned: true,
         });
       }
     } else if (kind === "chat") {
-      for (const { owner, lifecycleUid, readable } of mentioned) {
-        if (!readable) continue;
-        if (!mayAct()) return;   // same rule on the live-mention path
-        await this.parts.durableBackstop.publishDinbox(owner, lifecycleUid, { msg: normalizedMsg, channel, seq, reason: "live-mention", generation: 0 });
+      for (const target of mentioned.values()) {
+        if (!target.readable || !target.wake) continue;
+        if (!mayAct()) return;
+        await this.parts.durableBackstop.publishDinbox(target.owner, target.lifecycleUid, {
+          msg: normalizedMsg, channel, seq, reason: "live-mention", generation: 0, mentioned: true,
+        });
       }
     } else {
-      for (const { owner, lifecycleUid, readable } of mentioned) {
-        if (readable) await this.sendPluginMentionPointer(owner, lifecycleUid, channel, msg, seq, mayAct);
+      for (const target of mentioned.values()) {
+        if (target.readable && target.wake) await this.sendPluginMentionPointer(target.owner, target.lifecycleUid, channel, msg, seq, mayAct);
       }
     }
-    const unreadable = mentioned.filter(({ readable }) => !readable).map(({ name }) => name);
+    const unreadable = [...mentioned.values()].filter(({ readable }) => !readable).map(({ name }) => name);
     if (unreadable.length) {
       if (!mayAct()) return;
       await this.parts.anycastRail.sendMentionNotice(msg, channel, seq, unreadable);
@@ -1344,6 +1350,10 @@ export class EndpointDeliveryPlane {
       };
       const frameHeaders = headers();
       frameHeaders.set(PLANE3_FRAME_HEADER, "1");
+      frameHeaders.set(
+        DELIVERY_REASON_HEADER,
+        entry.mentioned === true || entry.reason === "live-mention" ? "mention" : "durable-channel",
+      );
       // The count read may be broker I/O, so the fence is asked again before the write.
       frameHeaders.set(DELIVERY_LIMIT_HEADER, await this.deliveryLimitStamp());
       if (!mayAct()) return;
@@ -1420,38 +1430,20 @@ export class EndpointDeliveryPlane {
     this.delivery.streamMsgs.push(msgs);
     void (async () => {
       for await (const m of msgs) {
-        if (hasStoredOrigin(m.headers)) {
-          try { m.term(); } catch { /* draining */ }
-          this.emit("error", new Error("dropped delivery copy carrying stored-message headers. Send a fresh channel post without those headers."));
-          continue;
-        }
-        // A copy with a full store behind it means the store held its count, so older copies may have
-        // been discarded unread (#5404); NATS gives no notice of the discard itself. The count is the
-        // one the trusted writer stamped on this copy. Checked on every delivery, ahead of the checks
-        // below and the connector's id dedupe, so a copy the agent also got live cannot hide it. The
-        // connector folds repeats into one notice.
-        let limit: number | null;
-        try { limit = deliveryLimitOf(m.headers?.get(DELIVERY_LIMIT_HEADER)); }
-        catch (e) { this.emit("error", e as Error); limit = null; }
-        if (limit !== null && m.info.pending >= limit - 1) this.emit("stored-copies-full", { limit });
-        // The header is minted only by the trusted DLV writer. A body-only discriminator is
-        // insufficient because old Cotal envelopes permit unknown fields and could imitate it.
-        if (m.headers?.get(PLANE3_FRAME_HEADER) !== "1") {
-          this.emit("error", new Error("plane-3 delivery: unauthenticated or unversioned DLV entry terminated"));
-          try { m.term(); } catch { /* draining */ }
-          continue;
-        }
-        let raw: unknown;
-        try { raw = m.json<unknown>(); } catch (e) { this.emit("error", e as Error); try { m.term(); } catch { /* draining */ } continue; }
-        if (!isPlane3DeliveryFrame(raw)) {
-          this.emit("error", new Error("plane-3 delivery: malformed versioned DLV entry terminated"));
-          try { m.term(); } catch { /* draining */ }
-          continue;
-        }
-        if (isRoutedPluginChannel(this.conn.pluginChannelsEnabled, raw.channel)) { m.ack(); continue; }
-        const msg = authenticatedChannelMessage(raw.msg, raw.channel);
-        if (msg.from?.id === this.identity.card.id) { m.ack(); continue; } // own echo (defensive)
-        this.emit("message", msg, durableDelivery(m, ackWaitMs, this.conn, bound, boundOn, () => this.lifecycle.stopped), { historical: false, kind: "channel" } satisfies MessageMeta);
+        const copy = readDlvCopy(m, {
+          pluginChannelsEnabled: this.conn.pluginChannelsEnabled,
+          ownCardId: this.identity.card.id,
+          onError: (e) => this.emit("error", e),
+          onWarning: (e) => this.emit("warning", e),
+          onStoredCopiesFull: (limit) => this.emit("stored-copies-full", { limit }),
+        });
+        if (copy.kind !== "deliver") continue;
+        this.emit(
+          "message",
+          copy.msg,
+          durableDelivery(m, ackWaitMs, this.conn, bound, boundOn, () => this.lifecycle.stopped),
+          { historical: false, kind: "channel", ...(copy.deliveryReason ? { deliveryReason: copy.deliveryReason } : {}) } satisfies MessageMeta,
+        );
       }
     })().catch((e) => { if (!this.lifecycle.stopped) this.emit("error", e as Error); });
   }

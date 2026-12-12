@@ -6,7 +6,7 @@ import type { EndpointIdentity } from "./endpoint-identity.js";
 import type { EndpointParts } from "./endpoint-parts.js";
 import { jetstream, jetstreamManager, JetStreamApiCodes, type JetStreamPublishOptions } from "@nats-io/jetstream";
 import { Kvm, type KV } from "@nats-io/kv";
-import { openAclRegistry, readAcl, readAclForAlias, AmbiguousAclAlias, commitAcl as writeAclRecord, reissueAcl as writeAclReissue } from "./acls.js";
+import { openAclRegistry, readAcl, readAclForAlias, AmbiguousAclAlias, commitAcl as writeAclRecord, reissueAcl as writeAclReissue, narrowAcl as narrowAclRecord } from "./acls.js";
 import { effectiveDeliveryClass, readChannelConfig, readChannelDefaults } from "./channels.js";
 import { isRoutedPluginChannel } from "./endpoint-channel-route.js";
 import { isCasLoss } from "./endpoint-records.js";
@@ -65,6 +65,12 @@ export class EndpointDurableBackstop {
    */
   async reissueAcl(targetId: string, lifecycleUid: string, allowSubscribe: string[]): Promise<void> {
     await writeAclReissue(await this.aclRegistry(), targetId, lifecycleUid, allowSubscribe);
+  }
+
+  /** Privileged ({@link DurableProvisioner}): narrow one lifecycle's live read ACL without creating
+   *  a missing row or raising the live list or mint-time ceiling. See {@link narrowAcl}. */
+  async narrowAcl(targetId: string, lifecycleUid: string, allowSubscribe: string[]): Promise<"narrowed" | "unchanged" | "absent"> {
+    return narrowAclRecord(await this.aclRegistry(), targetId, lifecycleUid, allowSubscribe, this.conn.pluginChannelsEnabled);
   }
 
   /** The server-side delivery daemon's fresh-per-entry ACL read: one LIFECYCLE's current read ACL
