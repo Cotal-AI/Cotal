@@ -9,6 +9,8 @@
  *    limit refuses before any publish.
  *  - `fetchArtifact` reads chunks until the daemon says the artifact is complete, then verifies the
  *    digest of what arrived. Bytes that do not hash to the digest asked for are never returned.
+ *  - `beginPut` and `commitPut` are the two ends of a put for a caller that hashed the bytes itself and
+ *    sends them to the upload link `beginPut` returns, such as a browser. Neither hashes anything.
  *  - `listArtifacts`, `confirmAttach`, `pinArtifact`: one call each.
  *
  * A refusal is thrown as the daemon sent it (`EpEnvelopeError` with its code and outcome).
@@ -69,8 +71,7 @@ export function fitPutChunk(frame: (raw: number) => number, budget: number, maxR
  *  limit, and a re-resolved or re-issued attempt measures again. */
 export async function putArtifact(ep: ArtifactsCaller, bytes: Uint8Array, meta: { name: string; mediaType: string }): Promise<ArtifactsPutCommitOutput> {
   const digest = `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
-  const begin = { name: meta.name, mediaType: meta.mediaType, size: bytes.byteLength, digest };
-  const { uploadId, upload } = await withAccept((accept) => call<ArtifactsPutBeginOutput>(ep, ARTIFACTS_PUT_BEGIN_COMMAND, { ...begin, ...accept }));
+  const { uploadId, upload } = await beginPut(ep, { name: meta.name, mediaType: meta.mediaType, size: bytes.byteLength, digest });
   if (upload !== undefined) return putDirect(ep, uploadId, upload, bytes);
   let offset = 0, seq = 0;
   while (offset < bytes.byteLength) {
@@ -87,6 +88,20 @@ export async function putArtifact(ep: ArtifactsCaller, bytes: Uint8Array, meta: 
     offset += sent;
     seq += 1;
   }
+  return commitPut(ep, uploadId);
+}
+
+/** Begin a put of bytes the caller has already hashed to `digest`, asking for an upload link. Returns
+ *  the upload id, and the link when the store takes bytes directly: PUT the bytes there, then
+ *  {@link commitPut}. Without a link, the bytes go through `put-chunk`, as {@link putArtifact} sends
+ *  them. The daemon hashes what arrives and refuses a commit whose bytes do not match `digest`. */
+export function beginPut(ep: ArtifactsCaller, meta: { name: string; mediaType: string; size: number; digest: string }): Promise<ArtifactsPutBeginOutput> {
+  const begin = { name: meta.name, mediaType: meta.mediaType, size: meta.size, digest: meta.digest };
+  return withAccept((accept) => call<ArtifactsPutBeginOutput>(ep, ARTIFACTS_PUT_BEGIN_COMMAND, { ...begin, ...accept }));
+}
+
+/** Commit the upload `uploadId`. Returns the digest and size the daemon verified. */
+export function commitPut(ep: ArtifactsCaller, uploadId: string): Promise<ArtifactsPutCommitOutput> {
   return call<ArtifactsPutCommitOutput>(ep, ARTIFACTS_PUT_COMMIT_COMMAND, { uploadId });
 }
 
@@ -106,7 +121,7 @@ async function withAccept<T>(run: (accept: { accept?: string[] }) => Promise<T>)
 /** The direct put: the bytes go to the store, and the commit decides what landed. */
 async function putDirect(ep: ArtifactsCaller, uploadId: string, upload: ArtifactsLink, bytes: Uint8Array): Promise<ArtifactsPutCommitOutput> {
   const first = await putToLink(upload, bytes);
-  const commit = () => call<ArtifactsPutCommitOutput>(ep, ARTIFACTS_PUT_COMMIT_COMMAND, { uploadId });
+  const commit = () => commitPut(ep, uploadId);
   const notArrived = (e: unknown) => e instanceof EpEnvelopeError && /has not arrived at the store/.test(e.message);
   try {
     return await commit();
