@@ -31,7 +31,8 @@ function start(rig: Rig, argv: string[]): Run {
 
 function signalAll(pids: readonly number[], signal: NodeJS.Signals): number {
   let sent = 0;
-  for (const pid of pids) { try { process.kill(pid, signal); sent++; } catch { /* ended meanwhile */ } }
+  // Only a recorded process: never 0 (the process group) or a negative pid (a group, or every process with -1).
+  for (const pid of pids) { if (!Number.isSafeInteger(pid) || pid <= 0) continue; try { process.kill(pid, signal); sent++; } catch { /* ended meanwhile */ } }
   return sent;
 }
 
@@ -93,7 +94,8 @@ export function replyFreezeCell(label: string): Cell {
           status.out.split(/\r?\n/).filter(line => line.includes(REPLY_TIMEOUT)));
       } finally {
         if (held.length) signalAll(tree(held), "SIGCONT");
-        if (status && status.exit === undefined) { try { process.kill(status.child.pid ?? -1, "SIGCONT"); } catch { /* gone */ } status.child.kill("SIGKILL"); }
+        const left = status?.exit === undefined ? status?.child.pid : undefined;
+        if (left !== undefined) { signalAll([left], "SIGCONT"); signalAll([left], "SIGKILL"); }
         try { restore(); } finally { await rig.close(); }
       }
     },

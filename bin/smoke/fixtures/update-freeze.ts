@@ -56,7 +56,8 @@ async function managerPid(rig: Rig): Promise<number | null> {
 
 function signalAll(pids: readonly number[], signal: NodeJS.Signals): number {
   let sent = 0;
-  for (const pid of pids) { try { process.kill(pid, signal); sent++; } catch { /* ended meanwhile */ } }
+  // Only a recorded process: never 0 (the process group) or a negative pid (a group, or every process with -1).
+  for (const pid of pids) { if (!Number.isSafeInteger(pid) || pid <= 0) continue; try { process.kill(pid, signal); sent++; } catch { /* ended meanwhile */ } }
   return sent;
 }
 
