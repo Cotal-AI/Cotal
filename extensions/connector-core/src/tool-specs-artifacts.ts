@@ -5,7 +5,8 @@
  * is never written for bytes that do not match. The file goes to
  * `<workspace root>/.cotal/attachments/<digest hex>/<name>` through the private writer: mode 0600, and
  * a symbolic link or another user's file at the target is refused. Every directory on the way is
- * created private and must be a real directory, not a link.
+ * created private and must be a real directory, not a link. The attachments folder holds an ignore
+ * file for everything in it, so a fetched file never shows in the workspace's commits.
  *
  * The workspace root is the one the launcher passes in `COTAL_WORKSPACE_ROOT`. A session started
  * outside a manager has none, and the tool refuses rather than writing under whatever directory the
@@ -14,7 +15,7 @@
 import { lstatSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
-import { AGENT_TURN_IMAGE_TYPES, ARTIFACTS_CAPABILITY, fetchArtifact, mkSecretDir, writeSecretFile, type ArtifactsCaller } from "@cotal-ai/core";
+import { AGENT_TURN_IMAGE_TYPES, ARTIFACTS_CAPABILITY, createPrivateRecord, fetchArtifact, mkSecretDir, writeSecretFile, type ArtifactsCaller } from "@cotal-ai/core";
 import type { MeshAgent } from "./agent.js";
 import { err, type CotalToolSpecDecl, type ToolResult } from "./tool-specs-shared.js";
 
@@ -56,6 +57,13 @@ function privateDir(dir: string): void {
   if (made.isSymbolicLink() || !made.isDirectory()) throw new Error(`${dir} is not a directory this session created (a link or a file is there)`);
 }
 
+/** Put an ignore file for everything in `dir` when there is none. An existing name, a link included,
+ *  is left as it is. */
+function ignoreAll(dir: string): void {
+  try { createPrivateRecord(join(dir, ".gitignore"), "*\n"); }
+  catch (e) { if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e; }
+}
+
 /** Where one artifact is saved, every directory created private on the way. */
 export function attachmentPath(root: string, digest: string, name: string): string {
   const hex = DIGEST.exec(digest)?.[1];
@@ -64,6 +72,7 @@ export function attachmentPath(root: string, digest: string, name: string): stri
   const attachments = join(cotal, "attachments");
   const dir = join(attachments, hex);
   for (const d of [cotal, attachments, dir]) privateDir(d);
+  ignoreAll(attachments);
   return join(dir, attachmentFileName(name));
 }
 
