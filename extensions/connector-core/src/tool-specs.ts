@@ -22,6 +22,7 @@ import { ok, err, type CotalToolInput, type CotalToolSpec, type CotalToolSpecDec
 import { inboxToolSpecs } from "./tool-specs-inbox.js";
 import { overviewToolSpec } from "./tool-overview.js";
 import { managerToolSpecs } from "./tool-specs-manager.js";
+import { artifactFetchSpec, artifactsOffered } from "./tool-specs-artifacts.js";
 export type { CotalToolInput, CotalToolSpec, ToolCall, ToolResult } from "./tool-specs-shared.js";
 
 /** How many holders a `cotal_anycast` result names before it counts the rest. */
@@ -1100,9 +1101,9 @@ export function cotalToolSpecs(
   // with `{owner, actor}` therefore succeeded on all five hosts while this factory advertised that
   // it had closed the seam. A no-argument tool gets a closed EMPTY object, so the refusal is the
   // same refusal everywhere and "takes nothing" never degrades into "takes anything".
-  return specs
+  return [...specs, artifactFetchSpec(env)]
     .filter((spec) => canSpawn || (spec.name !== "cotal_spawn" && spec.name !== "cotal_persona" && spec.name !== "cotal_personas"))
     .filter((spec) => canRun || spec.name !== "cotal_run")
-    .filter((spec) => !offered || offered.has(spec.name))
+    .filter((spec) => artifactsOffered(config, spec.name) && (!offered || offered.has(spec.name)))
     .map((spec) => ({ ...spec, schema: z.strictObject(spec.schema ?? {}) }));
 }

@@ -5,7 +5,7 @@ import { cotalToolSpecs } from "./tool-specs.js";
 function registeredToolNames(): Set<string> {
   const names = new Set(cotalToolSpecs({
     space: "catalog", name: "catalog", servers: "nats://127.0.0.1:1", kind: "agent", tls: false,
-    subscribe: [], allowSubscribe: [], allowPublish: [], capabilities: ["spawn", "run"],
+    subscribe: [], allowSubscribe: [], allowPublish: [], capabilities: ["spawn", "run", "artifacts"],
   }).map(spec => spec.name));
   // Collect the gateway's actual registrations without connecting its server or running any tools.
   const server = new McpServer({ name: "catalog", version: "0" });
