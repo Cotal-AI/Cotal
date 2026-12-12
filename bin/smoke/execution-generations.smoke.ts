@@ -264,12 +264,27 @@ try {
   check("a retired package-manager launch route cannot reactivate a cached generation", () => {
     const route = join(scratch, "global-route"); symlinkSync(root, route);
     const entry = join(route, "dist/cotal.js");
-    writeExecutionDescriptor(root, { ...descriptor, launch: executionLaunchBinding(root, entry) });
+    const recorded = executionLaunchBinding(root, entry);
+    writeExecutionDescriptor(root, { ...descriptor, launch: recorded });
     assert.equal(selectExecutionProgram(root).root, generation.root);
     rmSync(route);
     assert.equal(selectExecutionProgram(root).root, root, "removed launch route invalidates the external selection without deleting retained files");
+    // stat cannot tell a route recreated within the same filesystem timestamp step on a reused inode from the one
+    // recorded (see executionProgram). Recreate it in a later step, as a package manager's relink does.
+    const probe = join(scratch, "global-route-step"), deadline = Date.now() + 2_000;
+    for (;;) {
+      symlinkSync(root, probe);
+      const later = lstatSync(probe, { bigint: true }).ctimeNs > BigInt(recorded.ctime);
+      rmSync(probe);
+      if (later) break;
+      if (Date.now() > deadline) throw new Error(`the filesystem timestamp did not pass the recorded route's ctime ${recorded.ctime} within 2 s`);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
+    }
     symlinkSync(root, route);
-    assert.equal(selectExecutionProgram(root).root, root, "recreated route has a different incarnation even when its target is the same");
+    const incarnation = (launch: { dev: string; ino: string; birth: string; ctime: string }) =>
+      `dev ${launch.dev} ino ${launch.ino} birthtimeNs ${launch.birth} ctimeNs ${launch.ctime}`;
+    assert.equal(selectExecutionProgram(root).root, root,
+      `recreated route has a different incarnation even when its target is the same (recorded ${incarnation(recorded)}; current ${incarnation(executionLaunchBinding(root, entry))})`);
     rmSync(route); writeExecutionDescriptor(root, descriptor);
   });
   check("npm reinstall with a pinned Node launcher runs the replacement instead of the retained generation", () => {

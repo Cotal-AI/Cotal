@@ -1,5 +1,55 @@
 # @cotal-ai/workspace
 
+## 0.203.6
+
+### Patch Changes
+
+- @cotal-ai/core@0.203.6
+  - @cotal-ai/owner-session@0.203.6
+
+## 0.203.5
+
+### Patch Changes
+
+- Updated dependencies [e2b2354]
+  - @cotal-ai/core@0.203.5
+  - @cotal-ai/owner-session@0.203.5
+
+## 0.203.4
+
+### Patch Changes
+
+- Updated dependencies [e4f71bc]
+  - @cotal-ai/core@0.203.4
+  - @cotal-ai/owner-session@0.203.4
+
+## 0.203.3
+
+### Patch Changes
+
+- @cotal-ai/core@0.203.3
+  - @cotal-ai/owner-session@0.203.3
+
+## 0.203.2
+
+### Patch Changes
+
+- 7758150: A chat on a static mesh whose short-lived control credential ran out before the chat-open request could be sent now tries once more with a fresh credential. The credential's expiry is fixed when it is issued, so if it had passed before the credential's issuance recorded it, or before its connection to the broker opened, no chat-open request was sent. In either case the chat now discards it, issues one fresh credential under the same checks as the first, and sends the chat-open request once; an open issues at most two credentials. If the second one fails the same way, the chat says so: "The credential expired before this issuance recorded it. No chat-open request was sent." or "The connection did not open, and the credential has now expired. No chat-open request was sent." Any other failure keeps its own message, and a request that may already have reached the Manager is never sent again.
+- Updated dependencies [7758150]
+  - @cotal-ai/core@0.203.2
+  - @cotal-ai/owner-session@0.203.2
+
+## 0.203.1
+
+### Patch Changes
+
+- 397cb36: A command waiting for a lock, an update or the background service no longer gives up at once when the computer wakes from sleep. Lock waits, the wait for another command to finish changing the installation, the extension and update waits, and the background service's recovery waits now count only the time they spent waiting, so a computer that slept, a stopped process or a clock change no longer uses up the wait, and the command checks again before it reports that another process is in the way.
+- c7bf595: A Manager no longer refuses a local launch because another Cotal installation's update was interrupted. When two installations share a Cotal home and the interrupted update record and snapshot prove the other installation owns it, the Manager now loads the connector and runtime of a local launch as it already reserved the seat. Any other connector load, an update of the Manager's own installation, a live updater, and a record whose journal or snapshot is missing or disagrees still refuse with "an interrupted update needs restoration".
+- Updated dependencies [0a5a392]
+- Updated dependencies [397cb36]
+  - @cotal-ai/core@0.203.1
+  - @cotal-ai/owner-session@0.203.1
+
 ## 0.203.0
 
 ### Patch Changes

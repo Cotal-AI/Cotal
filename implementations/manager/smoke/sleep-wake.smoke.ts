@@ -83,6 +83,7 @@ import {
 } from "@cotal-ai/core";
 import "../../../extensions/pi/dist/index.js";
 import "../../../extensions/connector-claude-code/dist/index.js";
+import "../../../extensions/connector-hermes/dist/index.js";
 import {
   SEAT_CAP_UNLIMITED,
   agentSecretKeyForFile,
@@ -1585,6 +1586,21 @@ process.env.USERPROFILE = sandboxHome;
 process.env.XDG_CONFIG_HOME = sandboxConfig;
 process.env.COTAL_HOME = sandboxCotalHome;
 
+// Cell 4 needs the hermes connector available, and the Manager's boot inventory finds its `uv` on
+// PATH; the claude connector is registered too and finds `claude` the same way. Stand-ins first on
+// PATH make that so on every host and keep installed programs out. Cell 4 replaces the launch, so
+// nothing should run either; if anything does, it fails loudly.
+const standInBin = join(scratch, "stand-in-bin");
+mkdirSync(standInBin, { recursive: true, mode: 0o700 });
+for (const program of ["claude", "uv"]) {
+  writeFileSync(
+    join(standInBin, process.platform === "win32" ? `${program}.cmd` : program),
+    process.platform === "win32" ? `@echo sleep-wake stand-in ${program}: not runnable 1>&2\r\n@exit /b 2\r\n` : `#!/bin/sh\necho 'sleep-wake stand-in ${program}: not runnable' >&2\nexit 2\n`,
+    { mode: 0o700 },
+  );
+}
+process.env.PATH = [standInBin, process.env.PATH ?? ""].join(delimiter);
+
 const provider = await startLocalPiProvider();
 configurePiHome(sandboxHome, sandboxConfig, provider.url);
 
@@ -1611,7 +1627,7 @@ try {
   }
   writeFileSync(
     join(staticWs, ".cotal", "agents", "claude-seat.md"),
-    "---\nname: claude-seat\nagent: claude\nmodel: claude-opus-5-5\nsubscribe: [general]\nallowSubscribe: [general]\nallowPublish: [general]\n---\nClaude seat.\n",
+    "---\nname: claude-seat\nagent: hermes\nsubscribe: [general]\nallowSubscribe: [general]\nallowPublish: [general]\n---\nClaude seat.\n",
   );
 
   let staticDelivery: Awaited<ReturnType<typeof bootDeliveryDaemon>> | undefined;
@@ -1907,8 +1923,10 @@ try {
       turnRelay.pendingForSeat = origPendingForSeat;
     }
 
-    // --- Cell 4: Sleep a Claude Code seat ---
-    const claudeCon = registry.resolve<Connector>("connector", "claude");
+    // --- Cell 4: Sleep a seat whose connector cannot continue its conversation ---
+    // Hermes declares no sleep: its gateway starts a fresh agent for each message. Claude Code's own
+    // sleep and wake are in claude-sleep-wake.smoke.ts.
+    const claudeCon = registry.resolve<Connector>("connector", "hermes");
     const origClaudeBuild = claudeCon.buildLaunch.bind(claudeCon);
     const connectorCorePath = join(repoRoot, "extensions", "connector-core", "dist", "index.js");
     const stubClaudeScript = `
@@ -1926,7 +1944,6 @@ try {
       await agent.start();
       setInterval(() => {}, 60_000);
     `;
-    (claudeCon as { requires?: string[] }).requires = ["node"];
     claudeCon.buildLaunch = (opts) => {
       if (opts.validateOnly) return { command: "", args: [] };
       const cleanEnv = { ...process.env };
@@ -1938,13 +1955,13 @@ try {
       };
     };
     try {
-      const claudeSpawn = await mgr.startAgent({ name: "claude-seat", agent: "claude", model: "claude-opus-5-5", events: false });
-      check("Cell 4a: Claude seat spawns for connector refusal probe", claudeSpawn.ok, claudeSpawn);
+      const claudeSpawn = await mgr.startAgent({ name: "claude-seat", agent: "hermes", events: false });
+      check("Cell 4a: Hermes seat spawns for connector refusal probe", claudeSpawn.ok, claudeSpawn);
       const claudeSleep = await mgr.sleep("claude-seat");
-      check("Cell 4b: Sleep a Claude Code seat refuses UNSUPPORTED by connector name",
+      check("Cell 4b: Sleep a Hermes seat refuses UNSUPPORTED by connector name",
         claudeSleep?.ok === false &&
         claudeSleep.code === "UNSUPPORTED" &&
-        String(claudeSleep.error).includes("claude cannot continue the same conversation after a restart, so claude-seat cannot sleep; stop it instead if it should end"),
+        String(claudeSleep.error).includes("hermes cannot continue the same conversation after a restart, so claude-seat cannot sleep; stop it instead if it should end"),
         claudeSleep);
       await until(() => peerA!.getRoster().find((p) => p.card.name === "claude-seat" && p.status === "idle"), 15_000);
       const stopClaude = await mgr["opStop"]({ name: "claude-seat", graceful: true }, "operator", true);
@@ -2775,8 +2792,11 @@ try {
         regrantSleep.ok && cappedWakeBy >= startSleep + maxDurationMs && cappedWakeBy <= Date.now() + maxDurationMs,
         regrantSleep);
 
-      // Re-grant user_regrant at a fresh lifecycleUid while it sleeps!
+      // Re-grant user_regrant at a fresh lifecycleUid while it sleeps. A hosted enrollment carries an
+      // immutable delegation that the ledger never overwrites, so the old grant is revoked first and a new
+      // one written, as an operator's revoke and grant would.
       const prevManagedRow = authPkg.findManagedActor(acc.stateDir, owner, "user_regrant")!;
+      assert.ok(authPkg.revokeManagedActor(acc.stateDir, owner, "user_regrant"), "revoke user_regrant's grant before re-granting it");
       authPkg.grantManagedActor(acc.stateDir, {
         owner,
         actor: "user_regrant",

@@ -364,6 +364,17 @@ if (process.platform === "linux") {
       const native = structuredChildEnv({ childEnvAllow: [], sharedServers: {} }, { ANTHROPIC_AUTH_TOKEN: "test-only", COTAL_LAUNCH_MATERIAL: "test-only" });
       check("Claude receives the provider route but not mesh launch material", native.ANTHROPIC_AUTH_TOKEN === "test-only" && native.COTAL_LAUNCH_MATERIAL === undefined);
     } finally { discardLaunchArtifacts(launch.artifacts); }
+    // A structured seat proves its session the way an interactive one does: the launch pins the id
+    // and names it in the session-state file before the host starts.
+    const proved = claudeConnector.buildLaunch({ ...structured, workspaceRoot: cwd, lifecycleUid: "b".repeat(32) });
+    try {
+      const plan = JSON.parse(readFileSync(proved.env![STRUCTURED_PLAN_ENV]!, "utf8")) as { args: string[] };
+      const id = plan.args[plan.args.indexOf("--session-id") + 1];
+      const statePath = proved.env?.COTAL_CLAUDE_SESSION_STATE;
+      const state = statePath && existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")) as { sessionId?: string; status?: string } : undefined;
+      check("a structured launch pins its session id and names it in the session-state file before the host starts",
+        plan.args.includes("--session-id") && state?.sessionId === id && state?.status === "running", { args: plan.args, state });
+    } finally { discardLaunchArtifacts(proved.artifacts); }
     writeFileSync(claude, "#!/bin/sh\necho '2.1.331 (Claude Code)'\n");
     check("an unqualified binary refuses structured mode instead of starting the terminal", /requires.*2\.1\.332/.test(refusal({})));
   } finally {

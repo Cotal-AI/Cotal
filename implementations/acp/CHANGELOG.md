@@ -1,5 +1,31 @@
 # @cotal-ai/acp
 
+## 0.203.6
+
+No changes in this release.
+
+## 0.203.5
+
+No changes in this release.
+
+## 0.203.4
+
+No changes in this release.
+
+## 0.203.3
+
+No changes in this release.
+
+## 0.203.2
+
+No changes in this release.
+
+## 0.203.1
+
+### Patch Changes
+
+- b20a279: Agent renames between prompts no longer produce a thread-title error in ACP clients. The bridge sends the latest title through the client's thread server during the next prompt.
+
 ## 0.203.0
 
 No changes in this release.

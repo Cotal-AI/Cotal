@@ -1,5 +1,5 @@
 import { rmSync } from "node:fs";
-import { DEV_OWNER, firstFreeName, managedRetirementOpId, parsePrincipalKey, rejectionText, seatCapRefused, spawnNameError, type EpEnvelopeError, type Presence } from "@cotal-ai/core";
+import { DEV_OWNER, firstFreeName, managedRetirementOpId, parsePrincipalKey, rejectionText, removeSeatStore, seatCapRefused, spawnNameError, type EpEnvelopeError, type Presence } from "@cotal-ai/core";
 import { SEAT_CAP_UNLIMITED } from "@cotal-ai/workspace";
 import type { ManagedAgent, FreeSlotCause, StartAgentOpts } from "./manager.js";
 import type { RetirementHold, TeardownTarget } from "./retirement.js";
@@ -219,7 +219,7 @@ export class NamesCapacity {
     // Fires once per agent on every free path (despawn / self-stop / reap / exit) via the `agents`
     // guard above; a no-op when no plane or no live session for the target.
     this.deps.endSessionsForTarget(a.name, a.lifecycleUid, typeof cause === "string" ? FREE_SLOT_ATTACH_END[cause] : "target-despawn");
-    // The turn relay's reap hook: every pending turn addressed to THIS incarnation is stamped
+    // The turn relay's reap hook: every pending run turn addressed to THIS incarnation is stamped
     // with the death, and its deadline terminal carries it as `agentDownAt`. The addressee is gone
     // and no successor may answer for it; the terminal is still the deadline's, not a new reason.
     this.deps.failSeatTurns(a.name, a.lifecycleUid);
@@ -256,6 +256,8 @@ export class NamesCapacity {
       // Settled means the file is gone or the seat never had one. A removal that failed is left to
       // the teardown, which retries it and reports what it could not remove.
       if (a.launch.source.kind !== "inline" || this.deps.dropInlineSnapshot(a.name, a.lifecycleUid)) target.snapshotSettled = true;
+      // The seat's harness store goes with it the same way, since nothing else removes it.
+      removeSeatStore(this.config.workspaceRoot, a.lifecycleUid);
       this.deps.trackDeprovision(target);
     }
   }

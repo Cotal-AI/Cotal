@@ -591,6 +591,8 @@ export class CommandDispatch {
     const target = [...this.agents.values()].find((a) => this.managedPrincipal(a) === callerId);
     if (!target) return { ok: false, error: `self-stop: caller ${callerId} is not a managed agent` };
     const graceful = args.graceful !== false;
+    // The stop frees the slot itself, so the exit watcher cannot reap the seat's children.
+    this.parts.seatStop.reapChildrenOf(this.managedPrincipal(target));
     if (process.platform === "win32" && target.handle.kind === "pty") {
       return this.stopWindowsSeat(target, graceful, true, { kind: "stopped-self" }).then(() => ({ ok: true, data: { name: target.name, stopped: true, graceful } }));
     }

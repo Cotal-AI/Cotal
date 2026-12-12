@@ -318,12 +318,6 @@ function serviceInventorySnapshot(status: Record<string, unknown> | undefined): 
   return JSON.stringify([starting, agents]);
 }
 
-/** A space row has no agent census of its own. Ask the service to name the current agents. */
-export function restartServiceFromSpace(): void {
-  if (!deps || deps.busy()) return;
-  void submit("restart");
-}
-
 export function bindServiceManagement(next: Deps): void {
   deps = next;
   node("restart-service").addEventListener("click", () => {

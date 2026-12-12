@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isIP, SocketAddress } from "node:net";
 import { join } from "node:path";
+import { runningTimer } from "@cotal-ai/core";
 import { isCommandFailure, isReleaseExtension, oneLine, processStartToken, recordUpdateDeferral, timeUpdatePart, updateStep, type OutputWarning } from "@cotal-ai/workspace";
 import { displayRemedy } from "../lib/self-exec.js";
 import { releaseArchiveMetadata } from "../lib/release-archive.js";
@@ -11,6 +12,7 @@ import { readStamp } from "../seed/authority.js";
 import { recordTelemetryFailure } from "../telemetry.js";
 import { c } from "../ui.js";
 import { updateCacheInstallKey } from "./update-caches.js";
+import { failUpdate } from "./update-failure-note.js";
 import { type CommandResult, RegistryUnavailable, StagingTimeout, parseNpmVersion, failure, message, rawStagingDiagnostic } from "./update-process.js";
 import type { UpdateRuntime } from "./update.js";
 
@@ -76,7 +78,7 @@ export function reportRestartAdmission(error: unknown, targetVersion: string, rt
     return 0;
   }
   recordUpdateDeferral(targetVersion, "waiting for agents to stop");
-  rt.err(`update admission refused: ${message(error)}`);
+  failUpdate(rt, "update admission refused", `update admission refused: ${message(error)}`);
   return 1;
 }
 
@@ -94,7 +96,7 @@ export async function handleLatestVersionFailure(latest: LatestVersionFailure, c
     recordTelemetryFailure("failed", "DEPENDENCY_UNAVAILABLE", "npm is not on PATH");
     if (rt.env.COTAL_AUTO_UPDATE === "1") recordUpdateDeferral(current, "waiting for npm availability", true);
     reportConnectorAccessRestored(rt, permissionsRestored);
-    rt.err(c.red(`✗ cotal-ai version check failed: ${latest.error}. ${MISSING_NPM_REMEDY}`));
+    failUpdate(rt, "cotal-ai version check failed", c.red(`✗ cotal-ai version check failed: ${latest.error}. ${MISSING_NPM_REMEDY}`));
     return 1;
   }
   if (latest.offline) {
@@ -112,14 +114,14 @@ export async function handleLatestVersionFailure(latest: LatestVersionFailure, c
     recordTelemetryFailure("failed", "OPERATION_FAILED", latest.npmResult
       ? "npm could not read the latest release version"
       : "npm returned an invalid latest release version");
-    rt.err(c.red(`✗ cotal-ai version check failed: ${oneLine(latest.error.split(/\r?\n/, 1)[0]!)}`));
+    failUpdate(rt, "cotal-ai version check failed", c.red(`✗ cotal-ai version check failed: ${oneLine(latest.error.split(/\r?\n/, 1)[0]!)}`));
     return 1;
   }
   if (rt.env.COTAL_AUTO_UPDATE === "1") recordUpdateDeferral(current, "waiting for registry availability", true);
   else {
     const setting = await npmProxyRefusal(latest.npmResult, rt);
     if (setting === "environment") {
-      rt.err("The npm proxy refused the connection (ECONNREFUSED). The update did not start. Check HTTP_PROXY and HTTPS_PROXY, then retry.");
+      failUpdate(rt, "The npm proxy refused the connection (ECONNREFUSED)", "The npm proxy refused the connection (ECONNREFUSED). The update did not start. Check HTTP_PROXY and HTTPS_PROXY, then retry.");
       return 1;
     }
     if (setting) {
@@ -248,16 +250,16 @@ async function limitedNpm(rt: UpdateRuntime, args: string[], cache: string, canc
   // therefore behaves as before: no timer and no abort signal, so neither a limit nor the stop of an unwanted check reaches the call.
   if (process.platform !== "linux" && process.platform !== "darwin") return rt.npmAsync(args, cache);
   const limit = (kind === "view" ? rt.archiveViewLimitMs : rt.archiveCacheLimitMs) ?? (kind === "view" ? ARCHIVE_VIEW_LIMIT_MS : ARCHIVE_CACHE_LIMIT_MS);
-  const timer = setTimeout(() => {
+  const timer = runningTimer(limit, () => {
     timeouts.timedOut ??= new ReleaseCheckTimedOut(`npm was still reading ${readingDetail(kind, specs)} after ${limitText(limit)}, so the release check was stopped`);
     cancel.stop();
-  }, limit);
+  });
   try {
     const result = await rt.npmAsync(args, cache, false, cancel.signal);
     if (result.stopUnconfirmed) throw new ReleaseCheckStopUnconfirmed();
     return cancel.signal.aborted ? { ...result, stopped: true } : result;
   }
-  finally { clearTimeout(timer); }
+  finally { timer.clear(); }
 }
 
 /** npm processes running at once while release packages are read and downloaded, counting the target's check and the check of the

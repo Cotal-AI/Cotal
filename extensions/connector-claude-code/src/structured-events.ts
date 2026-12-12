@@ -23,7 +23,8 @@ export class StructuredEvents {
   private failed = false;
 
   constructor(agent: MeshAgent, config: AgentConfig, readonly threadId: string, private readonly onError: () => void) {
-    const principal = principalKey(agent.ep.principal.owner, agent.ep.principal.actor).key;
+    const own = agent.eventPlane.principal();
+    const principal = principalKey(own.owner, own.actor).key;
     const root = resolveEventsStateRoot(process.env);
     const location = ensureEventWalDir({ workspaceRoot: root, space: config.space, principal, threadId });
     // The per-thread folder is derived by the same path helper as the WAL.
@@ -35,7 +36,7 @@ export class StructuredEvents {
       await agent.waitUntilConnected();
       const wal = await EventWal.open(walPath, { space: config.space, threadId, principal, subjectMayExist: false });
       const subjectFrontier = await FileSubjectFrontier.open(subjectPath, { space: config.space, principal });
-      const emitter = await AguiEmitter.start({ endpoint: agent.ep, withholdPayloads: config.eventPayloadsWithheld, wal, subjectFrontier, source, map: (entry) => entry });
+      const emitter = await AguiEmitter.start({ endpoint: agent.eventPlane.events(), withholdPayloads: config.eventPayloadsWithheld, wal, subjectFrontier, source, map: (entry) => entry });
       await emitter.pump();
       return emitter;
     });

@@ -1,5 +1,5 @@
 import nodeAssert from "node:assert/strict";
-import { countedAssert, emitSentinel, freePort } from "@cotal-ai/smoke-kit";
+import { countedAssert, emitSentinel, freePort, openTelemetryIntake } from "@cotal-ai/smoke-kit";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -407,10 +407,23 @@ setInterval(() => {}, 1000);
   });
   assert.ok(idsRead && ids !== undefined, "published old manager started its counter seats");
   assert.ok(alive(ids.managerPid) && alive(ids.childPid), "old manager and counter child are live before update");
-  const update = spawnSync(process.execPath, [currentBin, "update", "--space", "legacy783", "--server", `nats://127.0.0.1:${port}`], { cwd: root, env: cleanEnv, encoding: "utf8", timeout: 180_000 });
-  const output = `${update.stdout ?? ""}${update.stderr ?? ""}`;
-  assert.notEqual(update.status, 0, output);
+  // The update reports to a local intake only, so the event the classifier built can be read here.
+  const intake = await openTelemetryIntake();
+  const updateEnv = { ...cleanEnv, DO_NOT_TRACK: "0", COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url };
+  const update = spawn(process.execPath, [currentBin, "update", "--space", "legacy783", "--server", `nats://127.0.0.1:${port}`], { cwd: root, env: updateEnv, stdio: ["ignore", "pipe", "pipe"], timeout: 180_000 });
+  let updateStdout = "", updateStderr = "";
+  update.stdout.setEncoding("utf8").on("data", (chunk: string) => (updateStdout += chunk));
+  update.stderr.setEncoding("utf8").on("data", (chunk: string) => (updateStderr += chunk));
+  const updateStatus = await new Promise<number | null>((resolve) => update.once("close", resolve));
+  await intake.waitForCommand(0, (body) => body.command === "update");
+  intake.server.close();
+  const output = `${updateStdout}${updateStderr}`;
+  assert.notEqual(updateStatus, 0, output);
   assert.match(output, /legacy manager custody: PTY continuity is impossible; this update is not a hot update/, output);
+  const event = intake.received.find((body) => body.event === "command" && body.command === "update");
+  assert.deepEqual({ code: event?.errorCode, message: event?.errorMessage }, {
+    code: "LIFECYCLE_BLOCKED", message: "legacy manager custody: PTY continuity is impossible; this update is not a hot update",
+  }, "a legacy Manager refusal reports the report's headline, which the person saw");
   // Jcode supports fork-resume into a private seat home, not exact-session continuation. OpenCode
   // reopens its recorded session, so it declares exact-session continuation like Pi.
   for (const [name, continuity] of [["pi_seat", "exact"], ["claude_seat", "fork"], ["open_seat", "exact"], ["jcode_seat", "fork"]]) assert.match(output, new RegExp(`${name}: ${continuity}`), output);

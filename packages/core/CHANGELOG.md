@@ -1,5 +1,38 @@
 # @cotal-ai/core
 
+## 0.203.6
+
+No changes in this release.
+
+## 0.203.5
+
+### Patch Changes
+
+- e2b2354: An update no longer stops a step as too slow because the computer slept or froze while it ran. The release archive check's limits on each npm call and the staging install's idle and overall limits now count the time the update runs, and a pause while the computer sleeps or the update is stopped counts for at most two seconds; each limit and its message are otherwise unchanged. `@cotal-ai/core` exports `runningTimer`, a limit that runs in one-second slices and charges a sleep or a stop at most two seconds.
+
+## 0.203.4
+
+### Patch Changes
+
+- e4f71bc: An OpenCode agent's session database is now removed when the agent is stopped or retired, and a new agent with the same name no longer opens an earlier agent's database. Each agent keeps its database under `<workspace>/.cotal/seat-stores/<lifecycle>/`, which a restart, a wake or a resume of that agent reopens. The Manager removes the folder when it retires the agent, including a run-once helper that finished, a shutdown and a sleeping agent that is retired, and `cotal spawn` removes it when its foreground agent exits. Startup logs move to `<workspace>/.cotal/opencode-boot/<name>.<token>.log` and stay after the database is removed. Folders left under `.cotal/opencode/<name>/` by earlier versions are not removed. A launch with no lifecycle, such as an example that runs the launcher by hand, still keeps one database per name there.
+
+## 0.203.3
+
+No changes in this release.
+
+## 0.203.2
+
+### Patch Changes
+
+- 7758150: A chat on a static mesh whose short-lived control credential ran out before the chat-open request could be sent now tries once more with a fresh credential. The credential's expiry is fixed when it is issued, so if it had passed before the credential's issuance recorded it, or before its connection to the broker opened, no chat-open request was sent. In either case the chat now discards it, issues one fresh credential under the same checks as the first, and sends the chat-open request once; an open issues at most two credentials. If the second one fails the same way, the chat says so: "The credential expired before this issuance recorded it. No chat-open request was sent." or "The connection did not open, and the credential has now expired. No chat-open request was sent." Any other failure keeps its own message, and a request that may already have reached the Manager is never sent again.
+
+## 0.203.1
+
+### Patch Changes
+
+- 0a5a392: A call answered by whichever instance of an endpoint is free no longer discards a valid reply that arrives after the computer slept. The call measured its remaining time on the wall clock, which jumps by the whole sleep, while its own deadline timer had let the reply through; it now measures that time on the same clock as the timer, so the reply is checked and returned.
+- 397cb36: A command waiting for a lock, an update or the background service no longer gives up at once when the computer wakes from sleep. Lock waits, the wait for another command to finish changing the installation, the extension and update waits, and the background service's recovery waits now count only the time they spent waiting, so a computer that slept, a stopped process or a clock change no longer uses up the wait, and the command checks again before it reports that another process is in the way.
+
 ## 0.203.0
 
 ### Minor Changes

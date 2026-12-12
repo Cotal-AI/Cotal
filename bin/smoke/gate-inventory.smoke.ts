@@ -102,7 +102,64 @@ type UngatedExemption = { reason: string; recheckBy: string };
 // until a chat to a local mesh stops waiting on the space catalog sync.
 // 36 → 35 on 2026-12-11: the chat catalog sync wait suite passes once a command aimed at a local mesh
 // skips the catalog refresh, and is gated through a fragment.
-const EXPECTED_EXEMPTIONS = 35;
+// 35 → 36 on 2026-12-11: the lock wake suite is a red reproduction, held out of the gate until a lock
+// wait no longer spends its budget while the computer sleeps.
+// 36 → 38 on 2026-12-11: the installation, extension and daemon lock wake suites are red reproductions,
+// held out of the gate until those waits count only the time they spent waiting.
+// 38 → 35 on 2026-12-11: the three lock wake suites pass once every one of those waits counts only the
+// time it spent waiting, and are gated through `ci-suites.d` fragments.
+// 35 → 36 on 2026-12-11: the interrupted-run lock wake suite is a red reproduction, held out of the gate
+// until that lock judges its holder by whether the holder still runs, not by the age of its file.
+// 36 → 35 on 2026-12-11: the interrupted-run lock wake suite passes once that lock is removed only for a
+// holder that no longer runs, and is gated through a fragment.
+// 35 → 36 on 2026-12-11: the hosted Manager supervisor suite starts a throwaway user service and real
+// transient Manager units under the runner's systemd user manager, which no CI job provides.
+// 36 → 37 on 2026-12-11: the chat open after wake suite is a red reproduction, held out of the gate
+// until a chat whose control instrument expired before it was sent issues one fresh instrument.
+// 37 → 36 on 2026-12-11: the chat open after wake suite passes once such an open issues one fresh
+// instrument and sends its request once, and is gated through a fragment.
+// 36 → 37 on 2026-12-11: the chat issuance after wake suite is a red reproduction, held out of the
+// gate until a chat open whose instrument issuance refused its generation before writing anything
+// issues one fresh instrument.
+// 37 → 36 on 2026-12-11: the chat issuance after wake suite passes once such an open issues one fresh
+// instrument within its shared budget, and is gated through a fragment.
+// 36 → 37 on 2026-12-11: the models missing-application suite is a red reproduction, held out of the
+// gate until an application that is not installed no longer makes `cotal models` partial.
+// 37 → 36 on 2026-12-11: the models missing-application suite passes once an application whose program
+// is not on PATH reads as unavailable, and is gated through a fragment.
+// 36 → 37 on 2026-12-11: the supervisor worker environment suite is a red reproduction, held out of the
+// gate until a daemon worker started by the real serve entry reads its hosted Manager launch pins.
+// 37 → 38 on 2026-12-11: the concurrent Manager launch suite is a red reproduction, held out of the gate
+// until two hosted Manager starts at the same moment both launch.
+// 38 → 36 on 2026-12-11: the supervisor worker environment and concurrent Manager launch suites pass
+// once a rolling worker reads its launch pins and a synchronous launch releases the admission, and are
+// gated through fragments.
+// 36 → 37 on 2026-12-11: the refused rollback suite is a red reproduction, held out of the gate until a
+// hosted Manager that refused one rollback is still observed by later health checks.
+// 37 → 38 on 2026-12-11: the refused rollback pending suite is a red reproduction, held out of the gate
+// until one refused rollback no longer leaves the whole service in a pending transition.
+// 38 → 39 on 2026-12-11: the lost rollback suite is a red reproduction, held out of the gate until a
+// hosted Manager whose rollback was lost is rolled back by a later health check.
+// 39 → 40 on 2026-12-11: the rollback retry suite is a red reproduction, held out of the gate until a lost
+// rollback is retried on its own schedule and only an update's transition blocks other spaces.
+// 40 → 36 on 2026-12-11: the refused abort, refused rollback, lost abort and rollback retry suites pass
+// once an unconfirmed rollback is retried on its own backoff and health checks read under a pending
+// transition, and are gated through fragments.
+// 36 → 37 on 2026-12-12: the rollback settlement suite is a red reproduction, held out of the gate until
+// a kept rollback ends with its Manager's exit and an ended owner's rollback stays service-wide until
+// it is confirmed.
+// 37 → 36 on 2026-12-12: the rollback settlement suite passes once a Manager's exit ends its kept
+// rollback and a prepared restart holds starts until its last owner releases it or ends, and is gated
+// through a fragment.
+// 36 → 38 on 2026-12-12: the running timer and update limits freeze suites are red reproductions, held out
+// of the gate until the update's time limits count only the time the update ran.
+// 38 → 36 on 2026-12-12: the running timer and update limits freeze suites pass once those limits count a
+// pause for at most two seconds, and are gated through fragments.
+// 36 → 37 on 2026-12-12: the update waits freeze suite is a red reproduction, held out of the gate until the
+// pre-install check and the daemon client's reply wait count only the time the update ran.
+// 37 → 36 on 2026-12-12: the update waits freeze suite passes once those waits count a pause for at most two
+// seconds, and is gated through a fragment.
+const EXPECTED_EXEMPTIONS = 36;
 // Reviewed 2026-12-01, when every date below fell due and reddened this gate. The entries written with
 // `standing` each name a tool, a login or an argument that no CI job supplies: the workflows install
 // no codex, pi, orca, jcode, opencode or hermes CLI and hold no model login, and none passes an
@@ -143,6 +200,7 @@ const UNGATED: Record<string, UngatedExemption> = {
   "smoke:auth-oracle-order:live": standing("takes an installed npm prefix and a new evidence directory as arguments"),
   "smoke:seed-child:live": standing("takes a source pack, a target pack and a new private root as arguments"),
   "smoke:retained-reads:live": standing("takes three normal packed closures and a new private root as arguments"),
+  "smoke:manager-unit-supervisor:live": standing("starts a throwaway systemd user service and real transient hosted Manager units, and needs a systemd user manager on cgroup v2 and python3, which no CI job provides"),
   "smoke:auto-update-linux-timeout": standing("starts real transient systemd user units and needs --real-systemd in a disposable account with a systemd user manager"),
   "smoke:deleted-manager-entry": standing("needs an installed cotal-ai directory and an approved nats-server (COTAL_DELETED_MANAGER_INSTALL, COTAL_DELETED_MANAGER_BROKER)"),
   "smoke:backup-restore:live": { reason: "passes every assertion it reaches but ran 3600 s alone in a private home without finishing, still in a scenario that starts a mesh in open mode; the CI smoke shards already carry 42 to 44 of their 60 minutes by their recorded costs", recheckBy: "2027-01-15" },

@@ -48,6 +48,7 @@ import {
 } from "../src/credential-ledger.js";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
 import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { checkAgentLinkAdmission } from "./agent-link-admission.cells.js";
 import { checkAgentLinkAuthority } from "./agent-link-authority.cells.js";
 import { checkManagedParentEdge } from "./managed-parent-edge.cells.js";
 
@@ -117,6 +118,7 @@ try {
   const reg = await openLifecycleRegistry(nc, SPACE, makeLedgerScannerOverConnection(nc, SPACE));
   const authKv = await new Kvm(nc).open(epAuthBucket(SPACE));
   await checkAgentLinkAuthority(nc, reg, c, rejects);
+  await checkAgentLinkAdmission(nc, c);
   await checkManagedParentEdge(nc, SPACE, sd, c, rejects);
 
   console.log("A. activation + the mint protocol (observe → rows → pinned touch → release)");

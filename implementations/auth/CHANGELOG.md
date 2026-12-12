@@ -1,5 +1,61 @@
 # @cotal-ai/auth
 
+## 0.203.6
+
+### Patch Changes
+
+- @cotal-ai/core@0.203.6
+  - @cotal-ai/lang@0.203.6
+  - @cotal-ai/workspace@0.203.6
+
+## 0.203.5
+
+### Patch Changes
+
+- Updated dependencies [e2b2354]
+  - @cotal-ai/core@0.203.5
+  - @cotal-ai/workspace@0.203.5
+  - @cotal-ai/lang@0.203.5
+
+## 0.203.4
+
+### Patch Changes
+
+- 1a0f8f3: Every root credential mint or reuse in a user-auth space now makes one extra read of the space's authority store, and agent links stay off. A lifecycle whose agent-link binding key holds a deletion marker, or whose authority store cannot be read, is refused before anything is issued.
+- Updated dependencies [e4f71bc]
+  - @cotal-ai/core@0.203.4
+  - @cotal-ai/workspace@0.203.4
+  - @cotal-ai/lang@0.203.4
+
+## 0.203.3
+
+### Patch Changes
+
+- @cotal-ai/core@0.203.3
+  - @cotal-ai/lang@0.203.3
+  - @cotal-ai/workspace@0.203.3
+
+## 0.203.2
+
+### Patch Changes
+
+- Updated dependencies [7758150]
+  - @cotal-ai/core@0.203.2
+  - @cotal-ai/workspace@0.203.2
+  - @cotal-ai/lang@0.203.2
+
+## 0.203.1
+
+### Patch Changes
+
+- 40d5315: A command waiting for another process to finish refreshing the space catalog now says so. It prints `waiting for another cotal command (pid <id>) to finish refreshing the space catalog` once on stderr, then waits up to 30 seconds as before.
+- Updated dependencies [0a5a392]
+- Updated dependencies [397cb36]
+- Updated dependencies [c7bf595]
+  - @cotal-ai/core@0.203.1
+  - @cotal-ai/workspace@0.203.1
+  - @cotal-ai/lang@0.203.1
+
 ## 0.203.0
 
 ### Patch Changes

@@ -345,16 +345,16 @@ try {
     record('seat survives service handover', { name: started.name, pid: started.pid, birth: seatBirth, daemon: updated.pid, manager: retained.instanceId });
     const targetApp = await until('target app restored visibility', () => ax('describe'), value => value.visible === !hiddenApply && value.pid !== firstApp.pid && value.pid !== preApplyApp.pid);
     if (hiddenApply) { await run('/usr/bin/open', [app]); await until('target shown after requested reopen', () => ax('describe'), value => value.visible && value.pid === targetApp.pid); }
-    await until('connected target window sampled repeatedly', async () => windowSamples.filter(item => item.pid === targetApp.pid), samples => samples.reduce((count, sample) => count + sample.count, 0) >= 3 && samples.at(-1).sidebar === 'Connected' && samples.at(-1).title === 'This computer is connected' && samples.at(-1).updated === 'Updated to Cotal 0.164.9.');
+    await until('connected target window sampled repeatedly', async () => windowSamples.filter(item => item.pid === targetApp.pid), samples => samples.reduce((count, sample) => count + sample.count, 0) >= 3 && samples.at(-1).sidebar === 'Working' && samples.at(-1).title === 'This computer is connected' && samples.at(-1).updated === 'Updated to Cotal 0.164.9.');
   } finally {
     sampling = false;
     await sampleWindow;
     record('target window samples', windowSamples);
   }
   const words = windowSamples.map(item => item.sidebar);
-  const firstConnected = words.indexOf('Connected');
-  assert.ok(words.every(word => ['Updating', 'Starting', 'Connected'].includes(word)) && words.at(-1) === 'Connected' && firstConnected !== -1 && words.slice(firstConnected).every(word => word === 'Connected'),
-    `The target window may show only Updating, Starting, then Connected during handover: ${JSON.stringify(windowSamples)}`);
+  const firstWorking = words.indexOf('Working');
+  assert.ok(words.every(word => ['Working', 'Reconnecting'].includes(word)) && words.at(-1) === 'Working' && firstWorking !== -1 && words.slice(firstWorking).every(word => word === 'Working'),
+    `The target window may show only Reconnecting, then Working during handover: ${JSON.stringify(windowSamples)}`);
   await seat.stop(manager.instanceId); seat = undefined;
   manager = await until('target service and ready Manager', async () => {
     const reply = await call('daemon', 'status');

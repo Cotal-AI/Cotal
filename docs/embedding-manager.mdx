@@ -62,10 +62,19 @@ old key to expire instead. A lease that could not be read or written is a plain 
 
 ### Sleeping seats
 
-An embedding can call `mgr.sleep(name)` and `mgr.wake(name)` for an idle managed Pi seat on the
-built-in PTY runtime in an authenticated space. A sleeping seat keeps its name, lifecycle and queued
-messages without using a live seat slot. Wake reopens the saved conversation when it still exists,
-or starts a new conversation under the same lifecycle when the saved one is gone.
+An embedding can call `mgr.sleep(name)` and `mgr.wake(name)` for an idle managed Pi, Codex,
+OpenCode or Claude Code seat on the built-in PTY runtime in an authenticated space. A seat on any
+other connector refuses to sleep and keeps running. A sleeping seat keeps its name, lifecycle and
+queued messages without using a live seat slot. Wake reopens the saved conversation when it still
+exists, or starts a new conversation under the same lifecycle when the saved one is gone.
+
+A Claude Code seat is held to the conversation it started with. It refuses to sleep, and is retired
+rather than restarted if it exits, when Claude has not confirmed that conversation, when the seat
+was opened at Claude's session picker or with a bare continue, or when the conversation changed
+inside the seat, for example after `/clear` or `/resume`. When its saved conversation is gone, a Claude
+Code seat's wake refuses and the seat stays asleep. The connector checks the conversation's file
+before Claude opens it, as the operating-system account that runs the seat. Every process of that
+account is trusted: the check does not isolate seats that share an account.
 
 A user-auth seat can sleep only if its authority reports the retained root expiry. `wakeBy` is one
 hour before that expiry, or earlier if the embedding sets `sleepMaxDurationMs`. The Manager refuses

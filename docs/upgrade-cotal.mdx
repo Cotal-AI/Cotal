@@ -672,6 +672,12 @@ runtime the launch names and starts the seat. Its other connector loads, such as
 still wait for recovery. The installation that owns the record still needs recovery. If Cotal cannot
 establish ownership or an update is still running, this exception does not apply.
 
+The same proof lets `cotal up` and `cotal up --restore` start a stack in this installation when its
+connectors are already reconciled, so the start changes no connector. If they would need a
+reconcile, or the stack uses user auth, `up` still refuses with "an interrupted update needs
+restoration" before it starts any member. `cotal up -f` and `cotal backup restore` refuse the same
+way.
+
 If the interrupted update prevented `cotal up` from starting any member, run `cotal update --self`
 before trying `cotal up` again. The update can reconcile the installation without starting the
 stack when it confirms the recorded processes are gone and the broker address has no listener.

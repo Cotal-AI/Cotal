@@ -1,4 +1,4 @@
-import { chmodSync, closeSync, constants, fchmodSync, fstatSync, ftruncateSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, fchmodSync, fstatSync, ftruncateSync, mkdirSync, openSync, readFileSync, readlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { randomBytes } from "node:crypto";
 
@@ -95,31 +95,81 @@ export function bootToken(): string | undefined {
  *  after the final `) `, because `comm` may contain spaces and parentheses. Undefined when the
  *  entry is absent, unreadable, or malformed. */
 export function processStatFields(pid: number): string[] | undefined {
-  if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0) return undefined;
+  const read = readStat(pid);
+  return read.kind === "fields" ? read.fields : undefined;
+}
+
+/** The one read of `/proc/<pid>/stat`: its parsed fields, a read that failed, or an entry that does not parse. */
+function readStat(pid: number): { kind: "fields"; fields: string[] } | { kind: "unread" } | { kind: "malformed" } {
+  if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0) return { kind: "malformed" };
+  let stat: string;
   try {
-    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-    if (stat.includes("\0")) return undefined;
-    const prefix = `${pid} (`;
-    if (!stat.startsWith(prefix)) return undefined;
-    const after = stat.lastIndexOf(") ");
-    if (after < prefix.length) return undefined;
-    const rest = stat.slice(after + 2).trim();
-    if (rest.length === 0 || /[\r\n]/.test(rest)) return undefined;
-    const fields = rest.split(/[ \t]+/);
-    if (
-      fields.length < 20 ||
-      !/^[A-Za-z]$/.test(fields[0]!) ||
-      !/^\d+$/.test(fields[1]!) ||
-      !/^\d+$/.test(fields[2]!) ||
-      !/^\d+$/.test(fields[19]!) ||
-      !fields.slice(3, 19).every((f) => /^-?\d+$/.test(f))
-    ) {
-      return undefined;
-    }
-    return fields;
+    stat = readFileSync(`/proc/${pid}/stat`, "utf8");
   } catch {
+    return { kind: "unread" };
+  }
+  const fields = statFields(pid, stat);
+  return fields ? { kind: "fields", fields } : { kind: "malformed" };
+}
+
+function statFields(pid: number, stat: string): string[] | undefined {
+  if (stat.includes("\0")) return undefined;
+  const prefix = `${pid} (`;
+  if (!stat.startsWith(prefix)) return undefined;
+  const after = stat.lastIndexOf(") ");
+  if (after < prefix.length) return undefined;
+  const rest = stat.slice(after + 2).trim();
+  if (rest.length === 0 || /[\r\n]/.test(rest)) return undefined;
+  const fields = rest.split(/[ \t]+/);
+  if (
+    fields.length < 20 ||
+    !/^[A-Za-z]$/.test(fields[0]!) ||
+    !/^\d+$/.test(fields[1]!) ||
+    !/^\d+$/.test(fields[2]!) ||
+    !/^\d+$/.test(fields[19]!) ||
+    !fields.slice(3, 19).every((f) => /^-?\d+$/.test(f))
+  ) {
     return undefined;
   }
+  return fields;
+}
+
+/** Whether `/proc` is this process's own view: `/proc/self` names this process. */
+function ownProcView(): boolean {
+  try { return readlinkSync("/proc/self") === String(process.pid); } catch { return false; }
+}
+
+/** A process's start token, and whether it was read through this process's own `/proc` view. The view is checked
+ *  before and after the read, so a token counts as comparable only when both checks held around it. */
+export interface ProcessStart { readonly token: string; readonly comparable: boolean }
+
+/** Read `pid`'s start token, or undefined when its entry cannot be read and parsed. */
+export function observeProcessStart(pid: number): ProcessStart | undefined {
+  const before = ownProcView();
+  const read = readStat(pid);
+  if (read.kind !== "fields") return undefined;
+  const token = read.fields[19];
+  if (token === undefined) return undefined;
+  return { token, comparable: before && ownProcView() };
+}
+
+/** Whether the process recorded as `pid` with `recorded` start is the same living occurrence, is gone, or cannot be
+ *  told. "gone" only on positive evidence: the kernel answering that no such process exists when its entry cannot be
+ *  read, or, through this process's own view held before and after the read, a zombie or a start token that differs
+ *  from a comparable recorded one. "same" only when a comparable recorded token equals one read the same way.
+ *  Everything else is "unknown". */
+export function processIdentity(pid: number, recorded: ProcessStart): "same" | "gone" | "unknown" {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return "unknown";
+  if (!ownProcView()) return "unknown";
+  const read = readStat(pid);
+  if (read.kind === "unread") {
+    try { process.kill(pid, 0); return "unknown"; }
+    catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH" ? "gone" : "unknown"; }
+  }
+  if (read.kind !== "fields" || !ownProcView()) return "unknown";
+  if (read.fields[0] === "Z") return "gone";
+  if (!recorded.comparable) return "unknown";
+  return read.fields[19] === recorded.token ? "same" : "gone";
 }
 
 /** The Linux process start token: `/proc/<pid>/stat` field 22 (starttime, in clock ticks since

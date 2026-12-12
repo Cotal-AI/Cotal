@@ -17,6 +17,7 @@ import {
   parsePrincipalKey,
   principalKey,
   rejectionText,
+  removeSeatStore,
   resolveAuthProvider,
   type CleanupFailure,
   type ControlReply,
@@ -103,6 +104,11 @@ export function seatIdOf(record: AsleepSeatRecord): string {
   return record.agent.identity.mode === "user"
     ? principalKey(record.agent.identity.owner, record.agent.identity.actor).key
     : record.agent.identity.id;
+}
+
+/** A Claude Code wake whose recorded conversation is gone: nothing starts, and the seat stays asleep. */
+function claudeConversationGone(name: string, sessionId: string): WakeRelaunchFailure & { outcome: "not-executed" } {
+  return wakeDidNotStart(name, `its conversation ${sessionId} is gone, and a Claude Code seat does not start a new one in its place`);
 }
 
 function sessionExistsOnHost(sessionId: string): boolean {
@@ -232,6 +238,7 @@ export async function retireFencedSleepingSeat(
   removeAsleepSeatRecord(config.workspaceRoot, config.space, name, state.managerInstanceId!, uid);
   m["turnRelay"].failSeatTurns(name, uid);
   const snapshotSettled = record.agent.launch.source.kind !== "inline" || m["dropInlineSnapshot"](name, uid);
+  removeSeatStore(config.workspaceRoot, uid);
   const target: TeardownTarget = {
     id: seatIdOf(record),
     name,
@@ -367,7 +374,11 @@ export async function relaunchSleepingSeat(
   try {
     if (sessionFile !== undefined) {
       persisted = existsSync(sessionFile);
+      if (!persisted && record.agent.launch.connector === "claude") return claudeConversationGone(name, sleepInfo.sessionId);
       if (!persisted) conversation = "fresh";
+    } else if (persisted && record.agent.launch.connector === "claude") {
+      // The path is not kept across a Manager restart, so a Claude Code wake cannot tell its recorded
+      // conversation is still there; the connector's reopen checks the transcript and refuses by name.
     } else if (persisted && !sessionExistsOnHost(sleepInfo.sessionId)) {
       conversation = "fresh";
       persisted = false;
@@ -402,8 +413,9 @@ export async function relaunchSleepingSeat(
   try {
     const reply = await spawnWokenProcess(deps, record, wakeEntry, origSource, persisted);
     if (!reply.ok) {
-      // Only a proved exit permits a fresh-conversation retry within this wake.
-      if (reply.code === "OPERATION_FAILED" && conversation === "same" && persisted && !deps.m["agents"].has(name)) {
+      // Only a proved exit permits a fresh-conversation retry within this wake. A Claude Code seat never
+      // starts a new conversation in place of one it had.
+      if (reply.code === "OPERATION_FAILED" && conversation === "same" && persisted && !deps.m["agents"].has(name) && record.agent.launch.connector !== "claude") {
         let disappeared: boolean;
         try {
           disappeared = sessionFile ? !existsSync(sessionFile) : !sessionExistsOnHost(sleepInfo.sessionId);
@@ -597,7 +609,7 @@ async function spawnWokenProcess(
   const { connector, runtime, launchOpts, spec, retainedSession, joinedAfter, adoptedSeed, readinessTimeoutMs, seat, custody } = prepared;
   let handle;
   try {
-    handle = await deps.m["spawnCustodied"](runtime, wakeEntry.name, spec, wakeEntry.launch.cwd, custody);
+    handle = await deps.m["spawnCustodied"](runtime, wakeEntry.name, spec, wakeEntry.launch.cwd, custody, wakeEntry.launch.connector);
   } catch (error) {
     // A runtime can lose the handle after starting a child. Only SpawnRefused proves no handoff.
     if (error instanceof SpawnRefused) return refuseWakeWithCustody(deps.m, seat, custody, error);

@@ -1,0 +1,2 @@
+# An OpenCode seat's database lives as long as its lifecycle: kept across a relaunch, never opened by a later same-name seat, removed at retirement.
+smoke:opencode-seat-store

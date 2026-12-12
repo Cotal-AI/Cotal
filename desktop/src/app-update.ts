@@ -154,13 +154,13 @@ const RESTARTING_KEPT = "Restarting the background service… Your agents keep r
 const RESTARTING_SLOWLY = "Restarting the background service is taking longer than usual.";
 const RESTARTING_KEPT_SLOWLY = "Restarting the background service is taking longer than usual. Your agents keep running.";
 
-export function appliedUpdateProgress(receipt: AppUpdateReceipt | undefined, status: Record<string, unknown> | undefined): { text: string; failed?: true } | undefined {
+export function appliedUpdateProgress(receipt: AppUpdateReceipt | undefined, status: Record<string, unknown> | undefined): { text: string; failed?: true; agentsKeepRunning?: true } | undefined {
   if (receipt?.phase !== "installed") return;
   if (continuityLoss(receipt)) return;
   const generation = status?.generation as { waiting?: string; reason?: string } | undefined;
   if (generation?.reason || generation?.waiting?.startsWith("activation failed:")) return { text: "Couldn't restart the background service.", failed: true };
-  if (generation?.waiting && /workflow run/.test(generation.waiting)) return { text: "Waiting for a workflow to finish before restarting the background service." };
-  if (generation?.waiting && /running agents|seat\(s\)/.test(generation.waiting)) return { text: "Waiting for running agents to finish before restarting the background service." };
+  // A restart held back by running agents or a workflow is the plain restart step; the agents keep running, and the window says so.
+  if (generation?.waiting && /workflow run|running agents|seat\(s\)/.test(generation.waiting)) return { text: RESTARTING, agentsKeepRunning: true };
   if (generation?.waiting || status?.state !== "ready" || status.version !== receipt.target) return { text: receipt.continuity?.state === "pending" ? RESTARTING_KEPT : RESTARTING };
   if (receipt.continuity && receipt.continuity.state !== "preserved") return;
   const account = status.account as (ComputerAccount & { accounts?: ComputerAccount[] }) | undefined;
@@ -187,7 +187,7 @@ export function appliedUpdateProgress(receipt: AppUpdateReceipt | undefined, sta
  *  have failed as the service not running, or undefined when none has. The wait alone never makes the restart failed:
  *  only a fact from the updater does (a recorded activation failure, a generation reason). After 30 s the ordinary
  *  restarting line says it is taking longer; a more specific line from the daemon is kept as it is. */
-export function restartWaitProgress(receipt: AppUpdateReceipt | undefined, status: Record<string, unknown> | undefined, waitedMs: number | undefined, statusRead = true): { text: string; failed?: true } | undefined {
+export function restartWaitProgress(receipt: AppUpdateReceipt | undefined, status: Record<string, unknown> | undefined, waitedMs: number | undefined, statusRead = true): { text: string; failed?: true; agentsKeepRunning?: true } | undefined {
   const progress = appliedUpdateProgress(receipt, status);
   if (receipt && serviceNotConfirmed(receipt) && status?.version !== receipt.target) {
     // No verdict from the record until one status read has completed, answered or ended by its own limit: the service may already be
@@ -196,7 +196,7 @@ export function restartWaitProgress(receipt: AppUpdateReceipt | undefined, statu
     return { text: `Cotal ${receipt.target} is installed, but its background service has not answered. Repair starts it.`, failed: true };
   }
   if (progress && !progress.failed && waitedMs !== undefined && waitedMs >= 30_000) {
-    if (progress.text === RESTARTING) return { text: RESTARTING_SLOWLY };
+    if (progress.text === RESTARTING) return { ...progress, text: RESTARTING_SLOWLY };
     // The agents sentence stays only where the ordinary line already says it, from the same fact.
     if (progress.text === RESTARTING_KEPT) return { text: RESTARTING_KEPT_SLOWLY };
   }
