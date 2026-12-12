@@ -1,5 +1,11 @@
 # @cotal-ai/registry
 
+## 0.203.6
+
+### Patch Changes
+
+- @cotal-ai/core@0.203.6
+
 ## 0.203.5
 
 ### Patch Changes
