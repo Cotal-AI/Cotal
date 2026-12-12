@@ -152,6 +152,20 @@ pub fn stopped_partway(receipt: &Receipt) -> bool {
     receipt.reason.as_deref().is_some_and(|reason| reason.starts_with("Setup code 25:"))
 }
 
+/// An "installing" record read at start-up means the app stopped between writing it and writing the result. The running
+/// version, in the updater's own semver order, says how far the install got: the target installed, an older target is
+/// superseded by a newer build and is dropped, and anything else did not finish.
+pub fn finish_unrecorded(mut receipt: Receipt, app_version: &str) -> Option<Receipt> {
+    if receipt.phase != "installing" { return Some(receipt); }
+    let order = semver::Version::parse(&receipt.target).and_then(|target| Ok(target.cmp(&semver::Version::parse(app_version)?)));
+    match order {
+        Ok(std::cmp::Ordering::Equal) => receipt.phase = "installed".into(),
+        Ok(std::cmp::Ordering::Less) => return None,
+        _ => { receipt.phase = "failed".into(); receipt.relaunch_pending = false; receipt.handover_until = None; }
+    }
+    Some(receipt)
+}
+
 /// Reconciles an out-of-process Windows NSIS setup result with the pending session receipt.
 pub fn reconcile_setup(mut receipt: Receipt, app_version: &str, setup_result: Result<Option<&serde_json::Value>, &str>) -> (Receipt, Option<String>) {
     if receipt.phase != "installing" {
@@ -522,6 +536,26 @@ mod tests {
         let (retry, reason) = reconcile_setup(retry, "0.164.8", Ok(Some(&refused)));
         assert!(stopped_partway(&retry));
         assert!(reason.unwrap().starts_with("Setup code 21:"));
+    }
+    #[test]
+    fn an_unrecorded_install_is_read_from_the_running_version() {
+        let base = Receipt { schema: 1, from: "0.164.8".into(), target: "0.164.9".into(), phase: "installing".into(), reopen: true, relaunch_pending: true, reason: None, code: None, outcome: None, blocking: None, continuity: None, handover_until: Some(60_000) };
+        let installed = finish_unrecorded(base.clone(), "0.164.9").expect("the target is running");
+        assert_eq!(installed.phase, "installed");
+        assert!(installed.relaunch_pending && installed.reopen && installed.reason.is_none());
+        assert_eq!(installed.handover_until, Some(60_000), "the service wait keeps the record's deadline");
+        let unfinished = finish_unrecorded(base.clone(), "0.164.8").expect("the old version is running");
+        assert_eq!(unfinished.phase, "failed");
+        assert!(!unfinished.relaunch_pending && unfinished.reason.is_none() && unfinished.handover_until.is_none());
+        assert_eq!(unfinished.target, "0.164.9");
+        assert!(finish_unrecorded(base.clone(), "0.164.10").is_none(), "a newer build installed by hand supersedes the record");
+        assert!(finish_unrecorded(Receipt { target: "0.164.9-rc.1".into(), ..base.clone() }, "0.164.9").is_none(), "a prerelease orders before its release");
+        assert_eq!(finish_unrecorded(Receipt { target: "not-a-version".into(), ..base.clone() }, "0.164.9").unwrap().phase, "failed");
+        for phase in ["installed", "failed"] {
+            let kept = finish_unrecorded(Receipt { phase: phase.into(), ..base.clone() }, "0.164.10").expect("a written result stays");
+            assert_eq!(kept.phase, phase);
+            assert!(kept.relaunch_pending);
+        }
     }
     #[test]
     fn active_agents_reason_blocks_automatic_handoff_when_agents_run_or_are_unreadable() {

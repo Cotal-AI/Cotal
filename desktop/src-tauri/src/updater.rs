@@ -172,7 +172,12 @@ mod configured {
                     }
                     receipt
                 };
-                Some(Ok(receipt))
+                // Where no setup records the outcome, the app itself can stop between "installing" and the result.
+                #[cfg(not(target_os = "windows"))]
+                let receipt = crate::update_receipt::finish_unrecorded(receipt, &app.package_info().version.to_string());
+                #[cfg(target_os = "windows")]
+                let receipt = Some(receipt);
+                receipt.map(Ok)
             }
             Ok(None) => None,
             Err(reason) => Some(Err(reason)),
