@@ -163,7 +163,9 @@ type UngatedExemption = { reason: string; recheckBy: string };
 // plugin's hooks module keeps a conversation under an app host held with no model turn.
 // 37 → 36 on 2026-12-12: the Claude held chat suite passes once the hooks module starts and renews the
 // hold, and is gated through a fragment.
-const EXPECTED_EXEMPTIONS = 36;
+// 36 → 37 on 2026-12-13: the automatic-update refusal retry suite is a red reproduction, held out of
+// the gate until deterministic refusals count as failures and back off instead of retrying every minute.
+const EXPECTED_EXEMPTIONS = 37;
 // Reviewed 2026-12-01, when every date below fell due and reddened this gate. The entries written with
 // `standing` each name a tool, a login or an argument that no CI job supplies: the workflows install
 // no codex, pi, orca, jcode, opencode or hermes CLI and hold no model login, and none passes an
@@ -206,6 +208,7 @@ const UNGATED: Record<string, UngatedExemption> = {
   "smoke:retained-reads:live": standing("takes three normal packed closures and a new private root as arguments"),
   "smoke:manager-unit-supervisor:live": standing("starts a throwaway systemd user service and real transient hosted Manager units, and needs a systemd user manager on cgroup v2 and python3, which no CI job provides"),
   "smoke:auto-update-linux-timeout": standing("starts real transient systemd user units and needs --real-systemd in a disposable account with a systemd user manager"),
+  "smoke:auto-update-refusal-retry": { reason: BROKEN + " red reproduction of deterministic automatic-update refusals recording a 60 s deferral with failures=0 instead of counting failures and backing off", recheckBy: "2026-12-27" },
   "smoke:deleted-manager-entry": standing("needs an installed cotal-ai directory and an approved nats-server (COTAL_DELETED_MANAGER_INSTALL, COTAL_DELETED_MANAGER_BROKER)"),
   "smoke:backup-restore:live": { reason: "passes every assertion it reaches but ran 3600 s alone in a private home without finishing, still in a scenario that starts a mesh in open mode; the CI smoke shards already carry 42 to 44 of their 60 minutes by their recorded costs", recheckBy: "2027-01-15" },
   "smoke:backup-faults:live": { reason: "passes, in 1289 s alone in a private home; the CI smoke shards already carry 42 to 44 of their 60 minutes by their recorded costs, so it does not fit one", recheckBy: "2027-01-15" },
