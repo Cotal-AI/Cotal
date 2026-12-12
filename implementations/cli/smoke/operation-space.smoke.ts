@@ -289,12 +289,13 @@ const statusBroker = "nats://127.0.0.1:39200";
 const brokerUser = "demo-user", brokerPassword = "demo-pass";
 const brokerWithUserinfo = `nats://${brokerUser}:${brokerPassword}@127.0.0.1:39200`;
 for (const [server, source] of [[brokerWithUserinfo, "with user info"], [statusBroker, "without user info"]] as const) {
-  for (const [flags, retry] of [[[], "status"], [["target", "--json"], "status target --json"]] as const) {
+  // Infrastructure status takes no --on, so both forms name an agent: only a named read has a pin to retry.
+  for (const [flags, retry, json] of [[["target"], "status target", false], [["target", "--json"], "status target --json", true]] as const) {
     const refused = cotal("status", ...flags, "--on", "", "--server", server);
     const output = refused.stdout + refused.stderr;
     const message = refused.envelope?.error?.message ?? refused.stderr;
-    check(`an empty status pin on a broker ${source} keeps the broker in the ${flags.length ? "JSON" : "terminal"} retry without user info`,
-      refused.status === 1 && (!flags.length || refused.envelope?.error?.code === "USAGE_INVALID") &&
+    check(`an empty status pin on a broker ${source} keeps the broker in the ${json ? "JSON" : "terminal"} retry without user info`,
+      refused.status === 1 && (!json || refused.envelope?.error?.code === "USAGE_INVALID") &&
       ["cotal", "pnpm cotal"].some(cli => message.includes(`\`${cli} ${retry} --server ${statusBroker} --on <instance>\``)) &&
       !output.includes(brokerUser) && !output.includes(brokerPassword), { status: refused.status, code: refused.envelope?.error?.code });
   }
