@@ -186,6 +186,18 @@ function failureCondition(ev: HookEvent): PresenceCondition | undefined {
   };
 }
 
+/** The condition a Notification raises: approval for a permission prompt, input when Claude needs an answer. */
+function notificationCondition(ev: HookEvent, message: string | undefined): PresenceCondition | undefined {
+  const notificationType = typeof ev.notification_type === "string" ? ev.notification_type : undefined;
+  if (notificationType !== "permission_prompt" && notificationType !== "agent_needs_input") return undefined;
+  return {
+    code: notificationType === "permission_prompt" ? "approval" : "input",
+    source: notificationType,
+    ...(message ? { message } : {}),
+    since: Date.now(),
+  };
+}
+
 /** What the hooks call on the session's emitter holder, whatever records its source reads. */
 type EventHolder = Pick<AguiEmitterHolder<unknown, unknown>, "adopt" | "flush" | "closeRun">;
 
@@ -663,14 +675,8 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
           // Both writes are queued before either settles, so a batch relayed meanwhile queues its
           // `working` behind the condition; queued between them, the condition would outlive the turn.
           const writes = [safeStatus(agent, "waiting", activity)];
-          const notificationType = typeof ev.notification_type === "string" ? ev.notification_type : undefined;
-          if (notificationType === "permission_prompt" || notificationType === "agent_needs_input")
-            writes.push(safeCondition(agent, {
-              code: notificationType === "permission_prompt" ? "approval" : "input",
-              source: notificationType,
-              ...(msg ? { message: msg } : {}),
-              since: Date.now(),
-            }));
+          const condition = notificationCondition(ev, msg);
+          if (condition) writes.push(safeCondition(agent, condition));
           await Promise.all(writes);
           return {};
         }
