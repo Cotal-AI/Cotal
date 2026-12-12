@@ -951,11 +951,11 @@ async function serve(args: ParsedArgs): Promise<void> {
       }, 1000);
       recoveryTimer.unref();
     }
-    void ownership.then(observation => {
+    void ownership.then(() => {
       if (closed) return;
-      const verified = observation.state === "owned";
+      // A request can replace an unfinished startup check, so the watcher reads the current answer.
       stopWatching = watchDaemonGeneration(binVersion(), async (version) => {
-        if (!verified) throw new Error("no verified native launch marker; automatic activation is unavailable; use the installed CLI to restart this daemon");
+        if (!owned) throw new Error("no verified native launch marker; automatic activation is unavailable; use the installed CLI to restart this daemon");
         // The service restart stops every process of this service, the daemon's own update included.
         if (updates?.updating() && !(await import("./update-scope.js")).automaticUpdateOutsideDaemon()) throw new Error("this daemon's update is still finishing");
         planUninstall(paths, home);
@@ -966,7 +966,7 @@ async function serve(args: ParsedArgs): Promise<void> {
         await updates?.close();
         await running.close(retainManagers);
         resolve();
-      }, (line) => process.stderr.write(`${line}\n`), (version, reason) => running.generationPending(version, reason), verified, workflowWait);
+      }, (line) => process.stderr.write(`${line}\n`), (version, reason) => running.generationPending(version, reason), () => owned, workflowWait);
     });
     const stop = () => { closed = true; clearInterval(recoveryTimer); provenance.abort(); stopWatching(); void updates!.close().then(() => running.close(nativeLaunchd)).then(resolve, reject); };
     void running.stopped.then(stop, reject);
