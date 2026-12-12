@@ -72,7 +72,7 @@ import { readEndpointGateGeneration, deregisterServiceInstance, type ServiceDere
 import { MANAGER_ENDPOINT, type ManagerStaticReconciliationStatus, type ManagerStopImpact } from "./manager-service-contract.js";
 import type { NatsConnection } from "@nats-io/transport-node";
 import type { KV } from "@nats-io/kv";
-import { normalizeManagerMaxAgents, type ManagerConfig } from "./manager-config.js";
+import { checkAgentFolders, normalizeManagerMaxAgents, type ManagerConfig } from "./manager-config.js";
 
 /** The bound on one {@link Connector.retireAfterExit} call. An expired bound is not proof: the debt
  *  stays and the turn sweep asks again. */
@@ -157,6 +157,7 @@ export interface ManagerOptions {
   installedExtensions?: boolean;
   /** The machine daemon's command for repairing host setup. Absent outside daemon hosting. */
   machineSetupCommand?: string;
+  /** Where seats launched with no `cwd` get their own folders ({@link ManagerConfig.agentFolders}). */ agentFolders?: string;
   /** Optional, same-user application PATH reader supplied by the hosted composition root. */
   readApplicationPath?: () => Promise<ApplicationPathRead>;
   /** The {@link SecretStore} for EVERY secret this manager touches — the daemon-cred renewal write side
@@ -856,6 +857,7 @@ export class Manager {
     this.installedExtensions = opts.installedExtensions ?? false;
     config.expectedConnectorGeneration = MANAGER_VERSION;
     config.machineSetupCommand = opts.machineSetupCommand;
+    config.agentFolders = checkAgentFolders(config.workspaceRoot, opts.agentFolders);
     config.pooled = opts.pooled === true;
     config.execution = opts.execution === "none" ? "none" : "runtime";
     if (!this.config.remoteAuthority) {

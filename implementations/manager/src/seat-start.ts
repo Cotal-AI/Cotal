@@ -1,10 +1,11 @@
 import type { ExecutionConnector } from "./execution-connector.js";
 import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { hostname } from "node:os";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { agentFilePath, chatStream, checkEventStartup, controlReplyFromThrown, copyPersonaEndpoints, describeCleanupFailures, DEV_OWNER, EpEnvelopeError, eventChannelPrincipal, EventStateConflictError, grantOverreach, isPermissionDenied, lifecycleBlocked, loadCotalConfig, lowerPersonaEndpoints, managedRetirementOpId, mintAcceptedToken, mintGeneration, mintLifecycleUid, modelPolicyEnv, modelPolicyRefusal, newIdentity, parsePrincipalKey, principalKey, provisionAgent, rejectionText, renderLifecycleBlocked, resolveReadAcl, saveAgentFile, STANDING_RENEWABLE_TTL_SEC as MANAGED_STATIC_TTL_SEC, STATIC_GENERATION_HORIZON_SEC, type AgentDef, type CleanupFailure, type ControlReply, type CotalConfig, type CotalEndpoint, type EpCaller, type EpCapability, type GoalRef, type IssuedStore, type LaunchChoice, type LaunchOpts, type LaunchSpec, type LifecycleStateTransport, type PersonaEndpoint, type UserAuthLaunch } from "@cotal-ai/core";
 import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, isTrustedProject, materializeSecretToFile, mergeLaunchOptions, retainConnectorSeat } from "@cotal-ai/workspace";
 import type { KV } from "@nats-io/kv";
+import { makeAgentFolder, removeEmptyAgentFolder } from "./agent-folder.js";
 import { CHAT_ALIAS_PREFIX } from "./chat-session.js";
 import { isSessionHandle } from "./harness-sessions.js";
 import { readContinuityAssignment, writeInlineSnapshot } from "./launch.js";
@@ -186,6 +187,31 @@ export class SeatStart {
     return undefined;
   }
 
+  /** A placed spawn's cwd, checked on this host BEFORE anything is minted or reserved: an absolute
+   *  path this manager cannot realpath, or one that is not a directory, is refused here with the
+   *  asked path, the reason and this host, so a misplaced spawn in a multi-manager space is
+   *  diagnosable at the moment it happens (#385 item 2) instead of failing inside the pty launch.
+   *  `cwd` is undefined when the spawn names none. On a Manager with `agentFolders` the workspace
+   *  root is the Manager's own state, so a relative `cwd` is refused before anything resolves it. */
+  private placedCwd(opts: StartAgentOpts): { cwd: string | undefined } | { error: string } {
+    if (typeof opts.cwd !== "string" || opts.cwd === "") return { cwd: undefined };
+    const asked = opts.cwd;
+    if (this.config.agentFolders !== undefined && !isAbsolute(asked))
+      return { error: `spawn: cwd ${JSON.stringify(asked)} is relative, and this Manager has no project folder to resolve it against: pass an absolute folder, or leave cwd out for a folder of the agent's own; the seat was not launched` };
+    const target = resolve(this.config.workspaceRoot, asked);
+    const checked = this.checkSpawnCwd(target);
+    if ("refusal" in checked)
+      return { error: `spawn: cwd does not resolve on this host (${hostname()}): ${JSON.stringify(asked)} (${checked.refusal}); the seat was not launched` };
+    return { cwd: checked.cwd };
+  }
+
+  /** Why a launch that reopens a session cannot run without a cwd here: a Manager with agentFolders
+   *  starts such a seat in a new, empty folder, where no session it could reopen ran. */
+  private agentFolderRefusal(cwd: string | undefined, exact: boolean, resumeFromHandle: boolean): string | undefined {
+    if (cwd !== undefined || this.config.agentFolders === undefined || (!exact && !resumeFromHandle)) return undefined;
+    return `${exact ? "continuity: exact" : "resume: a saved-session handle"} needs the folder its session ran in: on this Manager an agent launched without a cwd starts in a new folder of its own; pass cwd`;
+  }
+
   private async prepareResume(connector: ExecutionConnector, agent: string, launch: LaunchOpts & { cwd: string }, exact: boolean, resumeFromHandle: boolean): Promise<string | undefined> {
     const reopenSession = exact ? readContinuityAssignment(this.config.workspaceRoot, {
       space: this.config.space, name: launch.name, connector: agent, cwd: launch.cwd,
@@ -334,20 +360,10 @@ export class SeatStart {
     const delegatedRefused = runtime.spawnDelegated ? this.delegatedRefusal(runtime, opts, hostFields) : undefined;
     if (delegatedRefused) return { ok: false, error: delegatedRefused };
 
-    // A placed spawn's cwd is checked on this host BEFORE anything is minted or reserved: an absolute
-    // path this manager cannot realpath, or one that is not a directory, is refused here with the
-    // asked path, the reason and this host, so a misplaced spawn in a multi-manager space is
-    // diagnosable at the moment it happens (#385 item 2) instead of failing inside the pty launch.
     // The resolved realpath is threaded to the launch cwd below (`resolvedCwd`) so it is computed once.
-    let resolvedCwd: string | undefined;
-    if (typeof opts.cwd === "string" && opts.cwd !== "") {
-      const asked = opts.cwd;
-      const target = resolve(this.config.workspaceRoot, asked);
-      const checked = this.checkSpawnCwd(target);
-      if ("refusal" in checked)
-        return { ok: false, error: `spawn: cwd does not resolve on this host (${hostname()}): ${JSON.stringify(asked)} (${checked.refusal}); the seat was not launched` };
-      resolvedCwd = checked.cwd;
-    }
+    const placed = this.placedCwd(opts);
+    if ("error" in placed) return { ok: false, error: placed.error };
+    const resolvedCwd = placed.cwd;
 
     // Resolve the launch profile: IDENTITY (free-form `name:`) + role + read/post ACL + capabilities
     // + model/variant. Either from a fully-resolved manifest launch object (`opts.resolved`, whose `config`
@@ -564,7 +580,8 @@ export class SeatStart {
     // session or the recorded assignment does not match this declaration.
     const exact = opts.resolved?.continuity === "exact";
     const resumeFromHandle = isSessionHandle(opts.resume);
-    const unsupported = this.capabilityRefusal(connector, { variant, modes: opts.modes, prompt, firstCommand: opts.firstCommand, exact, askPermissions: opts.askPermissions, reasoningEvents: opts.reasoningEvents, fixedOptions: opts.fixedOptions, events })
+    const unsupported = this.agentFolderRefusal(resolvedCwd, exact, resumeFromHandle)
+      ?? this.capabilityRefusal(connector, { variant, modes: opts.modes, prompt, firstCommand: opts.firstCommand, exact, askPermissions: opts.askPermissions, reasoningEvents: opts.reasoningEvents, fixedOptions: opts.fixedOptions, events })
       ?? (opts.firstCommand && this.firstCommandRefusal(runtime, { prompt, once: opts.once !== undefined }))
       ?? await this.choiceRefusal(connector, runtime, hostFields, { model, variant, modes: opts.modes })
       ?? await this.launch.sessionChoice(connector, runtime, opts, launchOptions, resolvedCwd ?? this.config.workspaceRoot, hostFields, authenticatedCaller);
@@ -696,6 +713,7 @@ export class SeatStart {
     // The lifecycle whose inline snapshot this spawn wrote: removed by the finally unless a live seat
     // took it. A write that failed sets nothing, so the finally never removes a file it did not make.
     let snapshotUid: string | undefined;
+    let ownFolder: { cwd: string; lifecycleUid: string } | undefined; // made for a seat with no cwd; the finally removes it if empty and unclaimed
     // Taken right before the try so its finally is the only release; a refusal belongs above the
     // allocation, where there is no name to give back.
     hooks?.onEffect?.();
@@ -911,11 +929,14 @@ export class SeatStart {
         provisioned = { id: identity.id, name, lifecycleUid, secretPaths: { creds: credsPath }, ...(custody ? { runtime: custody } : {}) }; // footprint now exists — the finally rolls it back if the spawn throws
       }
       // Per-agent cwd overrides the manager's shared workspace root, so agents can be rooted at
-      // arbitrary folders/repos. A relative path resolves against the workspace root; omitted → the
-      // agent shares the workspace root (the prior, unchanged behavior).
+      // arbitrary folders/repos. A relative path resolves against the workspace root. Omitted, the agent
+      // shares the workspace root, or, on a Manager whose root is its private state (agentFolders), gets
+      // a new private folder named for this lifecycle.
       // The realpath the admission check above already resolved (#385 item 2) — never re-resolved here,
       // so the admission refusal and the launch cwd can never disagree on the same request.
-      const cwd = resolvedCwd ?? this.config.workspaceRoot;
+      if (resolvedCwd === undefined && this.config.agentFolders !== undefined && !runtime.spawnDelegated)
+        ownFolder = { cwd: makeAgentFolder(this.config.agentFolders, lifecycleUid), lifecycleUid };
+      const cwd = resolvedCwd ?? ownFolder?.cwd ?? this.config.workspaceRoot;
       // An inline persona's snapshot, and its catalog copy when saved, are written here: after the
       // grant (the static issuance, the user-auth ledger, a hosted enrollment that may replace the
       // uid) and before launch, so a refused grant leaves neither file and the snapshot carries the
@@ -1110,6 +1131,7 @@ export class SeatStart {
       provisioned = undefined;
       seatHome = undefined;
       snapshotUid = undefined;
+      ownFolder = undefined;
       // #159 B1: reply on a REAL outcome, not a timer. Wait for the agent to actually join the mesh
       // (presence) → started, the child to exit → failed (with its last output; already reaped), or
       // neither in time → uncertain. `✓ started` therefore means "it joined", never just "a process
@@ -1260,6 +1282,7 @@ export class SeatStart {
     } finally {
       this.namesCapacity.release(name);
       if (seatHome) rmSync(seatHome, { recursive: true, force: true });
+      if (ownFolder) removeEmptyAgentFolder(this.config.agentFolders, ownFolder);
       // A failed removal is logged, never thrown, so the grant's teardown below is still scheduled.
       const snapshotGone = snapshotUid === undefined || this.dropInlineSnapshot(name, snapshotUid);
       // Minted but never handed to a live slot (buildLaunch / runtime.spawn threw after mint) → tear the

@@ -1,10 +1,21 @@
+import { isAbsolute } from "node:path";
 import type { SecretStore } from "@cotal-ai/core";
 import { DEFAULT_MANAGER_MAX_AGENTS, MAX_MANAGER_MAX_AGENTS, validManagerMaxAgents, type SeatCap } from "@cotal-ai/workspace";
 import type { ManagerOptions } from "./manager.js";
+import { isOutside } from "./agent-folder.js";
 
 export function normalizeManagerMaxAgents(value = DEFAULT_MANAGER_MAX_AGENTS): number {
   if (validManagerMaxAgents(value)) return value;
   throw new Error(`maxAgents must be a whole number from 1 to ${MAX_MANAGER_MAX_AGENTS}`);
+}
+
+/** `root` checked as the Manager's `agentFolders`: an absolute path outside the workspace root, since
+ *  a folder inside it would put agents back in the Manager's state. */
+export function checkAgentFolders(workspaceRoot: string, root: string | undefined): string | undefined {
+  if (root === undefined) return undefined;
+  if (!isAbsolute(root) || !isOutside(workspaceRoot, root))
+    throw new Error(`agentFolders must be an absolute path outside the workspace root ${workspaceRoot}, not ${JSON.stringify(root)}`);
+  return root;
 }
 
 /** What the Manager knows about itself from construction: its identity, its operator settings and its
@@ -36,6 +47,11 @@ export interface ManagerConfig {
   readonly secrets: SecretStore;
   readonly expectedConnectorGeneration: string;
   readonly machineSetupCommand?: string;
+  /** Where a seat launched with no `cwd` works: under this absolute path, outside `workspaceRoot`,
+   *  each lifecycle gets a private folder of its own, removed at retirement when it is empty. Absent,
+   *  such a seat works in `workspaceRoot`. The machine daemon sets it, because the root of the
+   *  Manager it hosts is that Manager's private state. */
+  readonly agentFolders?: string;
   readonly execution: "runtime" | "none";
   /** Hosted pooled control, recorded so a later seat cannot add a custodial runtime the constructor
    *  already refused for the manager's own. */

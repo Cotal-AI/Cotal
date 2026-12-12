@@ -7,6 +7,7 @@ import { checkDir, daemonPaths, daemonPathsFor } from "./endpoint.js";
 import { ApplicationPathProbeError, discoverDesktopApplicationPath, serviceApplicationPath } from "./desktop-path.js";
 import { bindManagerCleanup, readManagerCleanup, STALE_MANAGER_CLEANUP } from "./manager-cleanup.js";
 import { daemonCommandCopy } from "./guidance.js";
+import { daemonAgentFolders } from "./manager-root.js";
 import { managerStartupCode } from "./manager-start-failure.js";
 import { serveManagerUnit } from "./manager-unit.js";
 import type { SupervisorPins } from "./manager-supervisor.js";
@@ -80,7 +81,8 @@ const command: Command = {
     };
     const { "session-directory": _, ...values } = args.values;
     const machineSetup = typeof values.space === "string" ? daemonCommandCopy("setup", home, [["--space", values.space]]) : undefined;
-    try { await withIdpSessionDir(home, () => runMachineManager({ ...args, values: { ...values, "machine-parent": true, "machine-setup-command": machineSetup } }, readApplicationPath, control)); }
+    const agentFolders = typeof values.space === "string" ? daemonAgentFolders(values.space, home) : undefined;
+    try { await withIdpSessionDir(home, () => runMachineManager({ ...args, values: { ...values, "machine-parent": true, "machine-setup-command": machineSetup, "machine-agent-folders": agentFolders } }, readApplicationPath, control)); }
     finally { unit?.close(); }
   },
 };

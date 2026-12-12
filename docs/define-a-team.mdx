@@ -236,7 +236,7 @@ Optional keys are:
 
 - `role` overrides the persona's role.
 - `config` chooses an agent file by catalog name or path.
-- `cwd` selects an existing working directory, resolved against the manager's workspace root.
+- `cwd` selects an existing working directory, resolved against the manager's workspace root. A Manager the daemon hosts takes only an absolute folder outside its own.
 - `share-tools` lists the MCP servers to share from [configuration](config-reference.mdx#the-config-file).
 
 Unknown keys, including keys beside `agents:`, are refused before startup.

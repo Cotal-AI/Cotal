@@ -3,6 +3,7 @@ import type { CotalEndpoint } from "@cotal-ai/core";
 import { LEGACY_MANAGER_RESUME_MAX_AGENTS } from "@cotal-ai/workspace";
 import { existsSync, lstatSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { removeEmptyAgentFolder } from "./agent-folder.js";
 import { credRenewIntervalMs } from "./credential-renewal.js";
 import { optInLaunchFields } from "./harness-resolution.js";
 import { inlineSnapshotPath } from "./launch.js";
@@ -496,6 +497,7 @@ export class Preservation {
     // Deprovision EVERY snapshot entry regardless of whether its stop failed (allSettled + a loud log).
     await Promise.allSettled(
       managed.filter((a) => !a.suppressCleanup).map((a) => {
+        removeEmptyAgentFolder(this.config.agentFolders, { cwd: a.launch.cwd, lifecycleUid: a.lifecycleUid });
         // Retired here on every mesh, the open mesh included, which runs no teardown of its own.
         const settled = a.launch.source.kind !== "inline" || this.dropInlineSnapshot(a.name, a.lifecycleUid);
         removeSeatStore(this.config.workspaceRoot, a.lifecycleUid);

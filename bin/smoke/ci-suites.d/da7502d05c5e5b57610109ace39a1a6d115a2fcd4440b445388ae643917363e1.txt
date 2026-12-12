@@ -1,0 +1,3 @@
+# The daemon's hosted Manager gives an agent launched with no folder its own folder outside the
+# Manager's state, removes it at retirement when empty and keeps one with a file in it.
+smoke:daemon-agent-folder

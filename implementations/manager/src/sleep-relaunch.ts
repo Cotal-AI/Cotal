@@ -35,6 +35,7 @@ import {
   manifestPersonaLaunchOptionsRefusal,
   userAuthStateDir,
 } from "@cotal-ai/workspace";
+import { removeEmptyAgentFolder } from "./agent-folder.js";
 import { authorizeNamedControl } from "./authorize.js";
 import { controlSession } from "./control-session.js";
 import { launchFixedOptions, optInLaunchFields } from "./harness-resolution.js";
@@ -231,6 +232,7 @@ export async function retireFencedSleepingSeat(
       : agentLifecycleSecretFilePaths(config.workspaceRoot, config.space, name, uid);
 
   removeAsleepSeatRecord(config.workspaceRoot, config.space, name, state.managerInstanceId!, uid);
+  removeEmptyAgentFolder(config.agentFolders, { cwd: record.agent.launch.cwd, lifecycleUid: uid });
   m["turnRelay"].failSeatTurns(name, uid);
   const snapshotSettled = record.agent.launch.source.kind !== "inline" || m["dropInlineSnapshot"](name, uid);
   removeSeatStore(config.workspaceRoot, uid);
