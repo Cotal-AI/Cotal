@@ -383,6 +383,7 @@
     "smoke:manager-launch-reads": "tsx implementations/manager/smoke/launch-reads.smoke.ts",
     "smoke:manager-harness-sessions": "tsx implementations/manager/smoke/harness-sessions.smoke.ts",
     "smoke:manager-spawn-catalog-choice": "tsx implementations/manager/smoke/spawn-catalog-choice.smoke.ts",
+    "smoke:manager-models-launch-unavailable": "tsx implementations/manager/smoke/models-launch-unavailable.smoke.ts",
     "smoke:manager-sleep-wake": "pnpm --filter cotal-ai... build && tsx implementations/manager/smoke/sleep-wake.smoke.ts",
     "smoke:manager-claude-session-proof": "pnpm --filter cotal-ai... build && tsx implementations/manager/smoke/claude-session-proof.smoke.ts",
     "smoke:manager-claude-sleep-wake": "pnpm --filter cotal-ai... build && tsx implementations/manager/smoke/claude-sleep-wake.smoke.ts",

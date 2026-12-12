@@ -550,7 +550,11 @@ catalog it can list gives the reason in `unavailable`; neither is a failed read.
 whose program is not on the manager's PATH is not installed there: a read of all catalogs reports it
 with `supported: false` and the PATH reason in `unavailable`, and it adds no warning. When no
 application lists a catalog, the report ends with one sentence naming them. A program that moved on
-PATH, or a PATH the manager could not read, stays a failed read. A read that lists
+PATH, or a PATH the manager could not read, stays a failed read. A connector that
+cannot launch on the answering manager now gives the reason in `launchUnavailable` and still lists
+its models. A spawn there is refused before launch with that reason. An application that is not
+installed and whose launch check also refuses carries both: `unavailable` gives the PATH reason and
+`launchUnavailable` the check's reason, which a spawn meets first. A read that lists
 no model a seat could run is a failed read, such as a logged-out Claude Code, a pi without provider
 credentials or an OpenCode 2.x that lists no models. A connector whose catalog could not be
 read, or that the manager could not load, makes an all-catalog read `partial` (exit 4) with one `MODEL_CATALOG_UNREADABLE` warning naming its cause. When `--harness` names an application whose connector fails to load or whose catalog read throws, the command exits 5 (`OPERATION_FAILED`) with the cause. When `--harness` names an application whose program is not on the manager's PATH, the command is refused `LIFECYCLE_BLOCKED` (exit 2) with the PATH reason. An application absent from the Manager's install returns `TARGET_NOT_FOUND` (exit 2).

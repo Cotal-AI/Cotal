@@ -1,0 +1,2 @@
+# An application whose launch preflight refuses reports the reason in its models row.
+smoke:manager-models-launch-unavailable
