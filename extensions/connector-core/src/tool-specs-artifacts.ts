@@ -1,0 +1,119 @@
+/**
+ * `artifact_fetch`: read an artifact attached in a channel and save it in the session's workspace.
+ *
+ * The bytes come through `fetchArtifact`, which verifies them against the digest asked for, so a file
+ * is never written for bytes that do not match. The file goes to
+ * `<workspace root>/.cotal/attachments/<digest hex>/<name>` through the private writer: mode 0600, and
+ * a symbolic link or another user's file at the target is refused. Every directory on the way is
+ * created private and must be a real directory, not a link.
+ *
+ * The workspace root is the one the launcher passes in `COTAL_WORKSPACE_ROOT`. A session started
+ * outside a manager has none, and the tool refuses rather than writing under whatever directory the
+ * session happens to run in.
+ */
+import { lstatSync } from "node:fs";
+import { join } from "node:path";
+import { z } from "zod";
+import { AGENT_TURN_IMAGE_TYPES, ARTIFACTS_CAPABILITY, fetchArtifact, mkSecretDir, writeSecretFile, type ArtifactsCaller } from "@cotal-ai/core";
+import type { MeshAgent } from "./agent.js";
+import { err, type CotalToolSpecDecl, type ToolResult } from "./tool-specs-shared.js";
+
+/** The largest image `artifact_fetch` also returns as image content; a larger one is saved only. */
+export const ARTIFACT_FETCH_IMAGE_MAX_BYTES = 5 * 1024 * 1024;
+
+const DIGEST = /^sha256:([0-9a-f]{64})$/;
+/** The longest saved file name, in UTF-16 code units, well inside every file system's name limit. */
+const NAME_MAX = 200;
+
+/** The session's workspace root, read from `env` on each call. Throws when there is none. */
+export function attachmentsRoot(env: { COTAL_WORKSPACE_ROOT?: string | undefined }): string {
+  const root = env.COTAL_WORKSPACE_ROOT;
+  if (typeof root !== "string" || root.trim() === "")
+    throw new Error("this session was started outside a manager, so it has no workspace root to save attachments to");
+  return root;
+}
+
+/** One safe file name from an artifact's recorded name: the last path segment, with control and
+ *  path characters replaced, never `.`, `..` or empty, and at most {@link NAME_MAX} long. */
+export function attachmentFileName(name: string): string {
+  const last = name.split(/[/\\]/).filter((part) => part !== "").pop() ?? "";
+  let safe = last.replace(/[\u0000-\u001f\u007f<>:"|?*]/g, "_").replace(/^\.+$/, "").trim();
+  if (safe === "") safe = "attachment";
+  return safe.length > NAME_MAX ? safe.slice(0, NAME_MAX) : safe;
+}
+
+/** Create `dir` private, refusing when it exists as anything but a real directory. */
+function privateDir(dir: string): void {
+  try {
+    const stat = lstatSync(dir);
+    if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error(`${dir} is not a directory this session created (a link or a file is there)`);
+    return;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+  }
+  mkSecretDir(dir);
+  const made = lstatSync(dir);
+  if (made.isSymbolicLink() || !made.isDirectory()) throw new Error(`${dir} is not a directory this session created (a link or a file is there)`);
+}
+
+/** Where one artifact is saved, every directory created private on the way. */
+export function attachmentPath(root: string, digest: string, name: string): string {
+  const hex = DIGEST.exec(digest)?.[1];
+  if (hex === undefined) throw new Error(`"${digest}" is not a sha256 artifact digest`);
+  const cotal = join(root, ".cotal");
+  const attachments = join(cotal, "attachments");
+  const dir = join(attachments, hex);
+  for (const d of [cotal, attachments, dir]) privateDir(d);
+  return join(dir, attachmentFileName(name));
+}
+
+/** The artifacts calls this tool makes, on the agent's own credential. */
+function caller(agent: MeshAgent, space: string): ArtifactsCaller {
+  return { space, invokeService: (endpoint, command, args, opts) => agent.invokeEndpoint(endpoint, command, args, opts) };
+}
+
+/** Whether the tool `name` is offered to `config`: `artifact_fetch` only with the `artifacts`
+ *  capability, the grant the endpoint's commands need. There is no open-mode exception: open mode
+ *  serves no artifacts endpoint, so the tool would only ever refuse there. */
+export function artifactsOffered(config: { capabilities?: string[] }, name: string): boolean {
+  return name !== "artifact_fetch" || (config.capabilities?.includes(ARTIFACTS_CAPABILITY) ?? false);
+}
+
+/** The tool. `env` is read on each call for the workspace root. */
+export function artifactFetchSpec(env: NodeJS.ProcessEnv | undefined): CotalToolSpecDecl {
+  return {
+    name: "artifact_fetch",
+    title: "Cotal: fetch an attached artifact",
+    description:
+      "Fetch an artifact attached in a channel you may read, and save it in your workspace. Give its digest (`sha256:<64 hex>`) and the channel. " +
+      "The bytes are checked against the digest before anything is written. The file is saved private to you at `.cotal/attachments/<hex>/<name>` " +
+      `under your workspace, and the reply gives its path, name, media type and size. An image (PNG, JPEG, GIF or WebP) up to ${ARTIFACT_FETCH_IMAGE_MAX_BYTES / (1024 * 1024)} MiB ` +
+      "is also returned as an image where your host shows tool images; otherwise read it from the path.",
+    annotations: { readOnlyHint: false, idempotentHint: true, openWorldHint: false },
+    schema: {
+      digest: z.string().regex(DIGEST).describe("The artifact's digest, `sha256:` and 64 lowercase hex digits."),
+      channel: z.string().min(1).describe("The channel the artifact is attached in; you must be able to read it."),
+    },
+    async run(agent, config, { digest, channel }: { digest: string; channel: string }): Promise<ToolResult> {
+      let root: string;
+      try { root = attachmentsRoot(env ?? process.env); } catch (e) { return err(`artifact_fetch: ${(e as Error).message}`); }
+      let got: Awaited<ReturnType<typeof fetchArtifact>>;
+      try { got = await fetchArtifact(caller(agent, config.space), digest, channel); }
+      catch (e) { return err(`artifact_fetch: ${(e as Error).message}`); }
+      let path: string;
+      try {
+        path = attachmentPath(root, digest, got.name);
+        writeSecretFile(path, Buffer.from(got.bytes));
+      } catch (e) {
+        return err(`artifact_fetch: the artifact was fetched and verified but not saved: ${(e as Error).message}`);
+      }
+      const result = { path, name: got.name, mediaType: got.mediaType, size: got.bytes.byteLength };
+      const image = (AGENT_TURN_IMAGE_TYPES as readonly string[]).includes(got.mediaType) && got.bytes.byteLength <= ARTIFACT_FETCH_IMAGE_MAX_BYTES;
+      return {
+        text: `Saved ${JSON.stringify(got.name)} (${got.mediaType}, ${result.size} bytes) to ${path}.`,
+        structured: result,
+        ...(image ? { images: [{ data: Buffer.from(got.bytes).toString("base64"), mimeType: got.mediaType }] } : {}),
+      };
+    },
+  };
+}

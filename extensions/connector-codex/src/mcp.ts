@@ -94,7 +94,8 @@ export async function startCotalMcp(
     const server = new McpServer({ name: MCP_SERVER_NAME, version: DOCS_VERSION });
     for (const spec of specs) {
       const toContent = (r: ToolResult) => {
-        const content = [{ type: "text" as const, text: r.text }];
+        const content: ({ type: "text"; text: string } | { type: "image"; data: string; mimeType: string })[] = [{ type: "text" as const, text: r.text }];
+        for (const image of r.images ?? []) content.push({ type: "image" as const, data: image.data, mimeType: image.mimeType });
         return r.isError ? { content, isError: true as const } : { content };
       };
       // Codex supplies this metadata itself, including on TUI turns (0.145.0+).

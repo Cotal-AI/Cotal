@@ -99,7 +99,10 @@ export function registerCotalTools(pi: ExtensionAPI, mesh: MeshAgent, config: Ag
         // advertises; pi only drops a leading `#`.
         if (spec.name === "cotal_send" && typeof args.channel === "string") args.channel = args.channel.replace(/^#+/, "");
         const r = await spec.run(mesh, config, args);
-        return { content: [{ type: "text", text: r.isError ? `⚠ ${r.text}` : r.text }], details: undefined };
+        return {
+          content: [{ type: "text", text: r.isError ? `⚠ ${r.text}` : r.text }, ...(r.images ?? []).map((i) => ({ type: "image" as const, data: i.data, mimeType: i.mimeType }))],
+          details: undefined,
+        };
       },
     });
   }

@@ -293,7 +293,10 @@ export async function startRelay(agent: MeshAgent, config: AgentConfig, endpoint
             config,
             spec.name === "cotal_inbox" ? { ...args, scope: "pull-only" } : args,
           );
-          socket.end(JSON.stringify({ result }) + "\n");
+          // Images ride the relay only while the reply stays under the MCP side's reply limit (the
+          // same 4 MiB as this relay's request limit); the text says where the file is either way.
+          const relayed = Buffer.byteLength(JSON.stringify({ result })) >= MAX_RELAY_BYTES ? { ...result, images: undefined } : result;
+          socket.end(JSON.stringify({ result: relayed }) + "\n");
         } catch (error) {
           socket.end(JSON.stringify({ error: (error as Error).message }) + "\n");
         }
