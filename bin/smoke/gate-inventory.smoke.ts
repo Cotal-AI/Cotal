@@ -151,6 +151,10 @@ type UngatedExemption = { reason: string; recheckBy: string };
 // 37 → 36 on 2026-12-12: the rollback settlement suite passes once a Manager's exit ends its kept
 // rollback and a prepared restart holds starts until its last owner releases it or ends, and is gated
 // through a fragment.
+// 36 → 38 on 2026-12-12: the running timer and update limits freeze suites are red reproductions, held out
+// of the gate until the update's time limits count only the time the update ran.
+// 38 → 36 on 2026-12-12: the running timer and update limits freeze suites pass once those limits count a
+// pause for at most two seconds, and are gated through fragments.
 const EXPECTED_EXEMPTIONS = 36;
 // Reviewed 2026-12-01, when every date below fell due and reddened this gate. The entries written with
 // `standing` each name a tool, a login or an argument that no CI job supplies: the workflows install
