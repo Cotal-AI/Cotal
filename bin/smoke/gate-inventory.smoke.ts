@@ -159,7 +159,9 @@ type UngatedExemption = { reason: string; recheckBy: string };
 // pre-install check and the daemon client's reply wait count only the time the update ran.
 // 37 → 36 on 2026-12-12: the update waits freeze suite passes once those waits count a pause for at most two
 // seconds, and is gated through a fragment.
-const EXPECTED_EXEMPTIONS = 36;
+// 36 → 37 on 2026-12-12: the update-next freeze waits suite installs a packed candidate with a native user service under
+// the runner account's own home and stops its processes, so it runs only through the Native cell workflow.
+const EXPECTED_EXEMPTIONS = 37;
 // Reviewed 2026-12-01, when every date below fell due and reddened this gate. The entries written with
 // `standing` each name a tool, a login or an argument that no CI job supplies: the workflows install
 // no codex, pi, orca, jcode, opencode or hermes CLI and hold no model login, and none passes an
@@ -173,6 +175,7 @@ const standing = (reason: string): UngatedExemption => ({ reason, recheckBy: "20
 const rerunOwed = (reason: string): UngatedExemption => ({ reason, recheckBy: "2026-12-15" });
 
 const UNGATED: Record<string, UngatedExemption> = {
+  "smoke:update-next-freeze-waits": standing("installs a native user service and agents under the account's own home from a packed candidate and stops their processes; refuses anywhere but a disposable GitHub-hosted runner and runs through the Native cell workflow with natives_run set"),
   // Need external tooling no CI runner has.
   "smoke:orca:live": standing("drives the public orca CLI"),
   "smoke:orca-e2e:live": standing("drives the public orca CLI"), "smoke:pi": standing("needs a pi install"), "smoke:codex-live": standing("needs a logged-in codex CLI"),
