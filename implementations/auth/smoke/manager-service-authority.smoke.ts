@@ -94,6 +94,29 @@ await cell("renewal grant preserves the registered closure and command authority
   assert.equal(grant.descriptor.clusters[0]!.digest, cluster.closureDigest);
   assert.deepEqual({ ...grant.surface }, { ...coreGrant.surface });
 });
+// A document whose status lists an earlier output digest: both builders carry the list, and the
+// descriptor names the cluster's urn and revision (SPEC 13.7 "Tolerated output").
+const tolerantDocument = { ...cluster.document, commands: cluster.document.commands.map(row => row.name === "status"
+  ? { ...row, toleratedOutputDigests: [singleDocumentClosure({ type: "object" }).closureDigest] } : row) };
+const tolerant = { document: tolerantDocument, ...singleDocumentClosure(tolerantDocument), rootDigest: contractDigest(tolerantDocument) };
+const tolerantCore = await authorizeServeGrant({ get: async key => key === specKey
+  ? { operation: "PUT", value: new TextEncoder().encode(JSON.stringify({ ...spec, clusterDigests: [tolerant.closureDigest] })), revision: 2 } : null }, {
+  space: request.space, endpoint: "manager", instanceId, epoch: digestGate.processEpoch, holder: { owner: digestOwner },
+  authority: { authorize: () => ({ authorized: true, revision: 3 }) }, readProcessEpoch: () => digestGate.processEpoch,
+  readClusterArtifact: digest => digest === tolerant.closureDigest ? tolerant.manifest : digest === tolerant.rootDigest ? tolerant.document : undefined,
+});
+await cell("a listed earlier output digest reaches the core grant and both manager grant builders alike", () => {
+  assert.deepEqual(tolerantCore.surface.status!.toleratedOutputDigests, tolerantDocument.commands.find(row => row.name === "status")!.toleratedOutputDigests);
+  const activated = reconstructRemoteManagerServeGrant({ ...request, operation: "activate", contractArtifacts: [tolerant.manifest, tolerant.document] }, digestOwner, digestGate);
+  const renewed = remoteManagerServeGrantFromCluster(request, digestOwner, { closureDigest: tolerant.closureDigest, document: tolerant.document, raw: tolerant.document }, digestGate);
+  for (const grant of [activated, renewed]) {
+    assert.deepEqual({ ...grant.surface }, { ...tolerantCore.surface });
+    assert.equal(grant.descriptor.clusters[0]!.urn, cluster.document.urn);
+    assert.equal(grant.descriptor.clusters[0]!.revision, cluster.document.revision);
+  }
+  assert.equal(tolerantCore.descriptor.clusters[0]!.urn, cluster.document.urn);
+  assert.equal(tolerantCore.descriptor.clusters[0]!.revision, cluster.document.revision);
+});
 const credentials = {
   supervisor: { jwt: "a.b.c", exp: 200 },
   executor: { jwt: "a.b.c", exp: 150 },

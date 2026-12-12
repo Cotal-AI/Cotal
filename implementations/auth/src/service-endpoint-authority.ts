@@ -108,6 +108,9 @@ export function compileServiceRegistration(registration: { clusterDigests: strin
       // Governed traits need enforcement hooks this host does not run yet.
       const governed = (c.traits ?? []).filter((t) => GOVERNED_TRAIT_URNS.includes(t));
       if (governed.length) refuse("unsupported-runtime", `command ${c.name} declares the governed trait ${governed[0]}; governed commands are not served`);
+      // A service record keeps only the served digests, so an earlier output the command lists could
+      // never be honored here.
+      if (c.toleratedOutputDigests) refuse("unsupported-runtime", `command ${c.name} lists earlier outputs it answers in; this host serves only the current output`);
       if (names.has(c.name)) refuse("closure-invalid", `command ${c.name} is declared by more than one closure`);
       names.add(c.name);
       commands.push({ name: c.name, clusterDigest: closure, class: c.class, targeted: c.targeted, modes: [...(c.modes ?? [])], capability: c.capability,

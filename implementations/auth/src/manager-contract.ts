@@ -43,6 +43,7 @@ export function remoteManagerSurface({ closureDigest, document }: ManagerCluster
       capability: command.capability,
       inputDigest: command.inputDigest,
       outputDigest: command.outputDigest,
+      ...(command.toleratedOutputDigests !== undefined ? { toleratedOutputDigests: command.toleratedOutputDigests } : {}),
       traits: command.traits ?? [],
     };
   }
@@ -72,7 +73,7 @@ export function remoteManagerServeGrantFromCluster(
     descriptor: {
       endpoint: "manager",
       owner,
-      clusters: [{ digest: cluster.closureDigest, commands: Object.keys(surface), document: cluster.raw as Record<string, unknown> }],
+      clusters: [{ digest: cluster.closureDigest, urn: cluster.document.urn, revision: cluster.document.revision, commands: Object.keys(surface), document: cluster.raw as Record<string, unknown> }],
       protocol: { v: 1 },
     },
   });

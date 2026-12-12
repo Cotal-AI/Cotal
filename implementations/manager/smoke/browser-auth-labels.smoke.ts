@@ -38,7 +38,7 @@ suite.check("build-time generation includes each command's input and output clos
     return row?.inputDigest === contract.input.closureDigest && row.outputDigest === contract.output.closureDigest;
   }));
 await live();
-assert.equal(suite.passed() + suite.failed(), 57);
+assert.equal(suite.passed() + suite.failed(), 58);
 suite.finish();
 
 function browserExecutable() {
@@ -74,16 +74,20 @@ async function buildPage() {
   // Keep the validators for both builds available to the page. Only the cluster document is stale.
   const old = buildClusterArtifacts({ ...document, revision: 1, commands: document.commands.filter(row => row.name === "retire-lifecycle") });
   const overlap = overlappingLabelCluster(authClusterArtifacts());
+  // Only a revision above the served one: the host has no earlier revision to fall back to.
+  const later = buildClusterArtifacts({ ...document, revision: document.revision + 1, commands: document.commands.filter(row => row.name === "retire-lifecycle") });
+  const newer = generateBrowserContracts([{ ...source, document: later.document, clusterDigest: later.closureDigest }]);
   const stale = generateBrowserContracts([
     { ...source, document: old.document, clusterDigest: old.closureDigest },
     { ...source, label: "fixture", document: overlap.document, clusterDigest: overlap.closureDigest },
   ]);
+  const texts: Record<string, string> = { "virtual:auth-contracts": generated.text, "virtual:old-auth-contracts": stale.text, "virtual:newer-auth-contracts": newer.text };
   const bundle = await build({
     entryPoints: [fileURLToPath(new URL("./browser-auth-labels.page.mjs", import.meta.url))],
     bundle: true, format: "esm", platform: "browser", target: "es2022", write: false, metafile: true,
     plugins: [{ name: "auth-contracts", setup(b) {
-      b.onResolve({ filter: /^virtual:(?:old-)?auth-contracts$/ }, args => ({ path: args.path, namespace: "contracts" }));
-      b.onLoad({ filter: /.*/, namespace: "contracts" }, args => ({ contents: args.path === "virtual:auth-contracts" ? generated.text : stale.text,
+      b.onResolve({ filter: /^virtual:(?:old-|newer-)?auth-contracts$/ }, args => ({ path: args.path, namespace: "contracts" }));
+      b.onLoad({ filter: /.*/, namespace: "contracts" }, args => ({ contents: texts[args.path]!,
         loader: "js", resolveDir: fileURLToPath(new URL("../../../packages/core/", import.meta.url)) }));
     } }],
   });
@@ -108,7 +112,7 @@ type Calls = Partial<Record<string, Observation>>;
 type Sent = { label: number; nonClassLabel: number; binds: unknown[] };
 type InvalidName = { channel: string; valid: boolean; result: Observation; published: number };
 type BrowserResult = Observation & ReviewResult & {
-  allowed?: Observation & { mismatch: Observation; before: { describe: number; label: number }; caller: unknown; calls: Calls; sent: Sent;
+  allowed?: Observation & { mismatch: Observation; fallback: Observation & { opened?: boolean; names?: string[]; fallback?: boolean; labelList?: Observation }; before: { describe: number; label: number }; caller: unknown; calls: Calls; sent: Sent;
     batch: Batch; retirement: Observation; invalidNames: InvalidName[] };
   denied?: Record<string, Observation & { calls?: Calls; sent?: Sent }>;
   violations?: string[];
@@ -232,9 +236,12 @@ async function readAudit(account: HostedAuthAccount, server: string) {
 function grade(result: BrowserResult) {
   const { allowed, denied, violations } = result;
   suite.check("the strict-CSP page reports no policy violations", violations?.length === 0, result.thrown ? result : violations);
-  suite.check("a different cluster digest is refused after describe and before any label publish",
+  suite.check("a cluster digest the host holds no earlier revision for is refused after describe and before any label publish",
     allowed?.mismatch?.code === "unsupported-version" && allowed.mismatch.outcome === "not-executed" &&
     !!allowed.mismatch.message?.includes("no host-generated contracts") && allowed.before.describe > 0 && allowed.before.label === 0, allowed);
+  suite.check("a host holding only an earlier auth revision opens on it, without the label commands that revision lacks, and publishes no label call",
+    allowed?.fallback?.opened === true && allowed.fallback.fallback === true && JSON.stringify(allowed.fallback.names) === JSON.stringify(["retire-lifecycle"]) &&
+    allowed.fallback.labelList?.code === "not-found" && allowed.before.label === 0, allowed?.fallback);
   const rows = [["label-add", { status: "stored" }], ["label-set", { status: "stored" }],
     ["label-remove", { status: "stored" }], ["label-list", { labels: [] }]] as const;
   for (const [i, [name, data]] of rows.entries()) {

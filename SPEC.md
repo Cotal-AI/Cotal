@@ -3510,7 +3510,7 @@ any of the subject, envelope, grant or application-admission checks below.
 | --- | --- | --- | --- |
 | `v` | `1` | MUST | envelope schema version (independent of the wire `protocolVersion`; the envelope starts at its own v1 inside the v0.4 revision); other values rejected (`unsupported-version`) |
 | `id` | string | MUST | caller-chosen request id, `[A-Za-z0-9_-]{1,64}`; the idempotency key at the declared scope (§13.8), realized on journaled planes by the caller-scoped decision CAS (§13.4), never by a transport header |
-| `op` | object | MUST | `{ endpoint, command, inputDigest, outputDigest }`; MUST agree with the subject (`op-mismatch`). The digests bind the invocation to the described contract and are **both REQUIRED on every command except `describe`** (the discovery bootstrap), unconditional, because every command declares both schemas: a side with no payload declares the canonical void schema (§13.7), whose digest exists like any other. A serving member rejects a missing digest (`contract-mismatch`) before any effect, and one that cannot honor a pinned digest replies `contract-mismatch`, never coerces |
+| `op` | object | MUST | `{ endpoint, command, inputDigest, outputDigest }`; MUST agree with the subject (`op-mismatch`). The digests bind the invocation to the described contract and are **both REQUIRED on every command except `describe`** (the discovery bootstrap), unconditional, because every command declares both schemas: a side with no payload declares the canonical void schema (§13.7), whose digest exists like any other. A serving member rejects a missing digest (`contract-mismatch`) before any effect, and one that cannot honor a pinned digest replies `contract-mismatch`, never coerces. A pinned output digest the command lists in `toleratedOutputDigests` is honored (§13.7 *Tolerated output*) |
 | `class` | `ephemeral` \| `journal` | MUST | the submission's declared delivery contract; MUST equal the command's contract class (`class-mismatch`); immutable per submission. (`record` is a state contract, never a request class; the action composite is a command marker, not a class; an action command's submissions are `journal`) |
 | `replyExpected` | boolean | MUST | the verb: `true` = call (a reply is expected on the reply rail; `deadlineMs` required; the caller subscribes its exact nonce before publishing), `false` = cast (fire-and-forget; a responder MUST NOT reply). The subject shape is identical for both; the verb never changes the grammar |
 | `goalId` | string | action commands | MUST for a command whose contract declares the action composite: the client-generated goal id (§13.6); absent otherwise. `id` remains the per-request idempotency key |
@@ -3529,7 +3529,7 @@ any of the subject, envelope, grant or application-admission checks below.
 | `v` | `1` | MUST | |
 | `id` | string | MUST | echoes the request `id` |
 | `ok` | boolean | MUST | |
-| `data` | any JSON | MAY | present iff `ok`; validated against the output schema |
+| `data` | any JSON | MAY | present iff `ok`; validated against the output schema the request pinned (§13.7 *Tolerated output*) |
 | `error` | object | iff `!ok` | `{ code, message, details?[], outcome? }`; codes below; `details[]` entries carry reverse-DNS `kind`; `outcome` per **Effect outcome** below |
 | `receipt` | string | MAY | opaque signed receipt slot (§13.10) |
 
@@ -4581,7 +4581,8 @@ spawns, not activation of retained seats.
   subjects, §13.9), its `effect` (below), and optional traits. A command served on the principal
   route instead declares `authorities`, the authority words it admits there (§13.21); a command
   with that field is never served on a service route, and one without it is never served on the
-  principal route.
+  principal route. An `ephemeral` command MAY also declare `toleratedOutputDigests` (*Tolerated
+  output*, below).
   Each `journal`-class command **MUST** declare **`admissionCeiling`** =
   `{ maxBytes, maxDepth, maxItems }`, the bounds its canonicalizer refuses beyond (§13.4
   item 3). The ceiling is **declared, never compiled in**, because it decides what a
@@ -4988,7 +4989,10 @@ deregistration leaves the gate unchanged, so the registration after it is a late
 open and serving like any later epoch, and a consumer or sweeper MUST NOT treat it as absent or not
 ready. `describe` is a reserved untargeted
 ephemeral command every endpoint MUST serve, returning the descriptor with clusters inline or
-by digest. **Authorization-scoped answers use a trusted authorization source only**: the
+by digest. Each `clusters[]` entry is `{ digest, urn, revision, commands, document? }`: `urn` and
+`revision` are the cluster document's own, `commands` lists the visible command names, and
+`document` is the verified document inline. An answer that drops `document` keeps `urn` and
+`revision`. A responder that predates them omits both. **Authorization-scoped answers use a trusted authorization source only**: the
 answer is intersected against a fresh view of the caller's authority obtained from the
 deployment's authorization ledger/callout (§9/§10), keyed by the broker-authenticated caller
 identity, never against payload- or slot-asserted scope, which is ignored. If the trusted
@@ -5056,12 +5060,62 @@ refuse before effect. Non-governed traits are unsigned vocabulary.
 
 **Compatibility.** Cluster evolution is BACKWARD by default: within a revision line, changes
 MUST be additive and added fields MUST carry defaults; removal, rename, or semantic change
-mints a new cluster URN version. A push-time JSON-native compatibility differ + review gate
-enforce this in the reference workflow (repository tooling under `scripts/`, not shipped
-client code). The discovery protocol itself is versioned under `protocol.v`, additively by
+mints a new cluster URN version. The reference implementation checks one kind of change
+mechanically, a tolerated output (below). Every other change is held to this rule by review.
+The discovery protocol itself is versioned under `protocol.v`, additively by
 default: a bump is reserved for a change a client cannot safely ignore, and `effect` (§13.7) is
 the one such change so far — a client that ignored it would keep performing exactly the retry the
 field exists to stop, so it refuses the document instead.
+
+**Tolerated output.** A command's output schema MAY gain optional properties while callers still pin an
+earlier revision of it. Four rules hold. A change that breaks any of them is an ordinary revision, and
+callers adopt it first, as before.
+
+1. *Requests do not change.* `op.inputDigest` MUST equal the served input digest, and a responder refuses
+   any other value `contract-mismatch` before any effect (§13.3). Nothing here admits a request field.
+2. *The responder names what it honors.* An `ephemeral` command MAY declare `toleratedOutputDigests`, 1 to
+   16 distinct closure digests, none equal to its `outputDigest`. `op.outputDigest` MUST equal the served
+   output digest or one of these, and a responder refuses any other value `contract-mismatch` before any
+   effect. A digest is listed only when its schema is an *earlier output* of the served one (below). The
+   responder holds each listed schema itself and never fetches one, because a space may never have held
+   the earlier generation's artifacts.
+3. *The responder answers in the pinned contract.* It validates the result against its served output
+   schema, as for any reply. When the request pinned a listed digest, it then removes each property the
+   served schema adds to the pinned one, and what remains MUST validate against the pinned schema before it
+   is sent. A caller validates every reply against the contract it pinned, as before, and never removes a
+   property to make a reply validate.
+4. *A caller may fall back to an earlier document of a cluster it knows.* When a descriptor of
+   `protocol.v` 1 lists a cluster under a digest the caller does not hold, the caller MAY use the document
+   it holds with the entry's `urn` and the highest `revision` lower than the entry's. It pins that document's
+   digests for each listed command the document declares, and invokes no other. A command whose served input
+   differs, or whose served output differs and does not list the pinned one, is refused `contract-mismatch`
+   before any effect, so the caller loses that command and keeps the rest. A caller that holds no such
+   document, holds one with the entry's `urn` and `revision` under another digest, or holds two of that
+   `urn` at the revision it would use, refuses as before. A composite that submits one command and reads its result with
+   another (§13.6) MUST establish that the reading command's pins are honored before it submits.
+
+*Earlier output.* Schema E is an earlier output of a served schema S when both are single-document
+closures with no `$ref` or `$dynamicRef`, and removing some `properties` entries at addition sites of S
+yields E exactly. An *addition site* is a schema whose `type` is or includes `object`, that declares
+`additionalProperties: false` and no `minProperties` or `dependentRequired`, and that is reached from the
+root through `properties` and `items` alone, where neither it nor any schema on the way carries `const`,
+`enum`, `allOf`, `anyOf`, `oneOf`, `not`, `if`, `then`, `else`, `patternProperties`, `propertyNames`,
+`dependentSchemas`, `dependencies`, `unevaluatedProperties`, `unevaluatedItems`, `prefixItems`,
+`additionalItems`, `contains` or `uniqueItems: true`. A removed property MUST NOT be in its site's
+`required`. A removed or renamed property, a changed constraint or value set, a new required property and
+an addition anywhere else therefore fail the comparison. It cannot see a change in what a declared property
+means. The author MUST NOT list a digest when omitting the additions would change a safety statement, an
+authorization decision, an outcome, or bytes a digest covers. No removal may reach bytes a digest covers or
+remove the property that holds them, so such a value sits at a schema with no addition site at or below it,
+as the Manager's `goal-result` fact sits at a bare `{ "type": "object" }`. An open object alone does not
+protect it: a closed object declared below it is still an addition site. The reference implementation
+refuses to build or serve a document whose listed digest fails the comparison.
+
+A revision that only adds tolerated output properties advances the revision number and changes the
+cluster digest as before, and callers need not adopt it first. A class stays contract-homogeneous: a
+caller that pins the later output is still refused by an earlier member. `protocol.v` does not change, and
+a caller that ignores all of this behaves as before. A journaled payload, fact or result is not affected:
+its digest covers its bytes.
 
 ### 13.8 Distributed guarantees
 
@@ -9622,6 +9676,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-12-10 | **Tolerated outputs (§13.3, §13.7), additive.** An ephemeral command may list earlier output digests it still honors, each an earlier output of its served schema by a mechanical comparison, and a responder answers a request that pinned one in that contract. Descriptor entries carry the cluster's `urn` and `revision`, and a caller that does not hold a listed cluster may use its highest earlier held revision of the same URN. Requests stay exact. The text that named a push-time compatibility differ now says what is checked. |
 | 2026-12-09 | **The plugin channel rail is written down (§7.1), additive.** In a space whose route is enabled, read ACL entries cover a channel only on their own rail and, for a plugin channel, only for the same literal plugin id. Plugin channel joins, mention notices and history reads need both the live and the issued read list. The section states live delivery, replay and deduplication on a plugin channel, the two new `readHistory` refusals, the withheld `durableJoin`, the drop of `ext` names on CHAT, and the refusals on a changed route. |
 | 2026-12-09 | **Plugin channel mention notices and mention history (§3, §4, §7, §7.1, §8), additive.** The delivery daemon sends a target of a mention on a plugin channel a `cotalPluginMention` DM that carries the channel, the post's `id` and its EXT stream sequence and no content, and the `readPluginMentionHistory` op of the `delivery` control service returns that post after authorizing the caller again. The `ext` subject kind, the `EXT_<space>` stream, the `=plugin-channel-space` routing key, history reads on EXT, and the cases where a plugin channel differs from a CHAT channel (no durable copy, per-channel config ignored, the mention notice's stream sequence) are written down. |
 | 2026-12-01 | **Saved-session handles bind the native store, and replies keep native details on the host (§13.22), clarification.** A connector's `sessions.list` names the store it read and each record's revision. A handle binds both, and `spawn` refuses one whose store or revision changed. A request claims a handle before the Manager reads the store again and checks claim and expiry after, so two requests at once launch one seat. Connector rejection text, its `supported: false` reason, titles that show native details and filesystem diagnostics stay off the wire. A cursor is checked before its `cwd`, and a full table refuses `resource-exhausted` instead of dropping a live handle or cursor. A preserved-Manager resume rechecks the seat mode before each launch. Only a connector that implements `Connector.sessions` lists sessions. Revision 59's schemas and digests are unchanged. |

@@ -231,6 +231,9 @@ try {
   const journalled = await viaProvider("a", register(i4, registration(journal)));
   c.check("F1 a missing, extraneous or tampered artifact refuses as closure-invalid", results.every((r) => denied(r, "closure-invalid")), results);
   c.check("F2 a journal-class command refuses as unsupported-runtime", denied(journalled, "unsupported-runtime"), journalled);
+  const tolerating = cluster("org.example.tolerant", [{ ...cmd("lookup"), toleratedOutputDigests: [singleDocumentClosure({ type: "object" }).closureDigest] }]);
+  const tolerated = await viaProvider("a", register(i4, registration(tolerating)));
+  c.check("F2b a command that lists earlier outputs it answers in refuses as unsupported-runtime", denied(tolerated, "unsupported-runtime"), tolerated);
   c.check("F3 no refused closure reached the capacity index: the selector is still free", (await viaProvider("a", register(i4))).state === "approval-required");
   // A registration may carry the schema closures its commands reference (here the canonical void
   // closure), verified whole; a legacy body without them is still admitted.

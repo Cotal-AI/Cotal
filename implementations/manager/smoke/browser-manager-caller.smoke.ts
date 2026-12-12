@@ -12,7 +12,9 @@ import * as auth from "../../auth/dist/index.js";
 // answered only by the selected instance; an accepted spawn followed to its terminal and read back
 // with a verified goal-result fact, before and after a page reload, and never submitted again;
 // refused, unknown and unavailable outcomes kept distinct; another Manager's forged terminals for
-// the followed goal ignored; the CSP enforced with no violation.
+// the followed goal ignored; a host holding only an earlier revision of the Manager cluster falls
+// back to it, follows a goal when `goal-result` still honors its pins and submits nothing when it
+// does not (SPEC 13.7 "Tolerated output" rule 4); the CSP enforced with no violation.
 //
 // The browser is `COTAL_SMOKE_BROWSER`, or the first Chromium-family binary on PATH. There is no
 // substitute for a real browser here, so a host without one refuses.
@@ -35,6 +37,7 @@ async function main() {
   const { connect } = await import("@nats-io/transport-node");
   const { credsAuthenticator } = await import("@nats-io/nats-core");
   const { generateBrowserContracts } = await import("../../../packages/core/dist/browser-validators-build.js");
+  const { singleDocumentClosure } = core;
   const { startAuthService, grantActor, loadOwnerSecret, deriveOwnerForIdpSubject } = auth;
   const { startHostedAuthFixture } = await import("../../auth/smoke/_hosted-auth-fixture.js");
   const { bootDeliveryDaemon } = await import("./_boot-delivery.js");
@@ -45,7 +48,7 @@ async function main() {
 
   const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
   // Every cell runs and is counted; a red cell does not hide the ones after it.
-  const EXPECTED = 31;
+  const EXPECTED = 36;
   let passed = 0, failed = 0;
   const check = (name: string, ok: unknown, detail?: unknown) => {
     if (ok) { passed++; console.log(`PASS ${name}`); } else { failed++; console.log(`FAIL ${name}${detail === undefined ? "" : ` :: ${JSON.stringify(detail)}`}`); }
@@ -61,14 +64,29 @@ async function main() {
   })();
 
   // The host's build: the Manager's contracts generated once, the page bundled for the browser.
-  const generated = generateBrowserContracts([managerBrowserContractSource()]);
+  const source = managerBrowserContractSource();
+  const generated = generateBrowserContracts([source]);
+  // Two hosts built against an earlier revision of the same cluster URN. `earlier` differs only in
+  // its revision, so every command still pins what the Manager serves. `stale` also changes the
+  // `goal-result` output, which the Manager does not list as tolerated.
+  const earlierSource = (doc: any, roots: unknown[]) =>
+    ({ label: `${doc.urn}@${doc.revision}`, clusterDigest: singleDocumentClosure(doc).closureDigest, document: doc, roots });
+  const earlierDoc = { ...source.document, revision: source.document.revision - 1 };
+  const goalResult = source.document.commands.find((c) => c.name === "goal-result")!;
+  const staleOutput = { type: "object", additionalProperties: false, required: ["goalId"], properties: { goalId: { type: "string", minLength: 1 }, result: { type: "object" }, note: { type: "string" } } };
+  const staleDoc = { ...earlierDoc, commands: earlierDoc.commands.map((c) => c === goalResult ? { ...c, outputDigest: singleDocumentClosure(staleOutput).closureDigest } : c) };
+  const variants: Record<string, string> = {
+    "manager-contracts": generated.text,
+    "manager-contracts-earlier": generateBrowserContracts([earlierSource(earlierDoc, source.roots)]).text,
+    "manager-contracts-stale": generateBrowserContracts([earlierSource(staleDoc, [...source.roots, staleOutput])]).text,
+  };
   const coreDir = dirname(fileURLToPath(new URL("../../../packages/core/package.json", import.meta.url)));
   const bundle = await build({
     entryPoints: [fileURLToPath(new URL("./browser-manager-caller.page.mjs", import.meta.url))],
     bundle: true, format: "esm", platform: "browser", target: "es2022", write: false, metafile: true, logLevel: "silent",
     plugins: [{ name: "manager-contracts", setup(b) {
-      b.onResolve({ filter: /^virtual:manager-contracts$/ }, () => ({ path: "manager-contracts", namespace: "contracts" }));
-      b.onLoad({ filter: /.*/, namespace: "contracts" }, () => ({ contents: generated.text, loader: "js", resolveDir: coreDir }));
+      b.onResolve({ filter: /^virtual:manager-contracts(-earlier|-stale)?$/ }, (a) => ({ path: a.path.slice("virtual:".length), namespace: "contracts" }));
+      b.onLoad({ filter: /.*/, namespace: "contracts" }, (a) => ({ contents: variants[a.path]!, loader: "js", resolveDir: coreDir }));
     } }],
   });
   const pageJs = bundle.outputFiles[0]!.text;
@@ -94,15 +112,15 @@ async function main() {
   const tokens = { owner: await jwt("owner"), other: await jwt("other") };
 
   // Personas on Manager A: one whose child registers ready, two whose children never do.
-  const launches: Record<string, number> = { native: 0, slow: 0, decoy: 0 };
+  const launches: Record<string, number> = { native: 0, slow: 0, decoy: 0, later: 0, stale: 0 };
   const sink = join(rootA, "sink"), ready = join(rootA, "ready"); writeFileSync(sink, "");
-  writeFileSync(join(rootA, ".cotal", "agents", "native.md"), "---\nname: native\nagent: browser-native\ncapabilities: []\nallowSubscribe: []\nallowPublish: []\n---\n");
+  for (const name of ["native", "later", "stale"]) writeFileSync(join(rootA, ".cotal", "agents", `${name}.md`), `---\nname: ${name}\nagent: browser-native\ncapabilities: []\nallowSubscribe: []\nallowPublish: []\n---\n`);
   for (const name of ["slow", "decoy"]) writeFileSync(join(rootA, ".cotal", "agents", `${name}.md`), `---\nname: ${name}\nagent: browser-slow\ncapabilities: []\nallowSubscribe: []\nallowPublish: []\n---\n`);
   const invalidPersona = "x".repeat(69);
   writeFileSync(join(rootA, ".cotal", "agents", `${invalidPersona}.md`), `---\nname: ${invalidPersona}\nowner: ${owner}.web\nsubscribe: []\n---\n`);
   const childEnv = { PATH: process.env.PATH!, HOME: process.env.HOME!, TMPDIR: process.env.TMPDIR!, ...(process.env.COTAL_HOME ? { COTAL_HOME: process.env.COTAL_HOME } : {}) };
   registry.register({ kind: "connector", name: "browser-native", requires: ["node"], buildLaunch: (o) => {
-    launches.native++;
+    launches[o.name] = (launches[o.name] ?? 0) + 1;
     return { command: process.execPath, args: [resolve("implementations/manager/smoke/native-participant-child.mjs")], env: {
       ...childEnv, COTAL_SPACE: o.space, COTAL_SERVERS: String(o.servers), COTAL_NAME: o.name, COTAL_LIFECYCLE_UID: String(o.lifecycleUid),
       COTAL_OWNER: o.userAuth!.owner, COTAL_ACTOR: o.userAuth!.actor, COTAL_SENTINEL_CREDS: o.userAuth!.sentinelCredsPath,
@@ -282,6 +300,18 @@ async function main() {
     check("C27 the follow ignores them and returns A's own terminal for that goal, not B's forged success, and launches it once",
       hostile?.ok === false && hostile.responder === A && typeof hostile.code === "string" && hostile.code !== "succeeded" && hostile.errorOutcome !== "unknown"
         && !JSON.stringify(first.hostile).includes("forged") && first.launches?.decoy === 1, [first.hostile, first.launches]);
+    const earlierOpen = ok(first.earlierOpen);
+    check("C28 a host holding only the previous revision opens on it: every listed command it declares, each marked fallback",
+      earlierOpen?.responder === A && earlierOpen.commands > 0 && earlierOpen.fallback === earlierOpen.commands, first.earlierOpen);
+    check("C29 a read on that surface is served, since its pins are the served ones",
+      ok(first.earlierRead)?.ok === true && ok(first.earlierRead)?.responder === A, first.earlierRead);
+    check("C30 a goal followed on that surface proves goal-result first, then submits once and reaches its terminal",
+      ok(first.earlierSpawn)?.ok === true && ok(first.earlierSpawn)?.responder === A && first.afterEarlierSpawn?.later === 1, [first.earlierSpawn, first.afterEarlierSpawn]);
+    check("C31 on a host whose goal-result output the Manager no longer honors, a direct goal-result read is refused contract-mismatch before effect, and a read with unchanged pins is served",
+      ok(first.staleGoalResult)?.code === "contract-mismatch" && ok(first.staleGoalResult)?.errorOutcome === "not-executed" && ok(first.staleRead)?.ok === true, [first.staleGoalResult, first.staleRead]);
+    check("C32 a goal followed on that host is refused failed-precondition, not-executed, and nothing is submitted",
+      err(first.staleSpawn)?.code === "failed-precondition" && err(first.staleSpawn)?.outcome === "not-executed" && /update this host's contracts/.test(err(first.staleSpawn)?.message ?? "")
+        && first.afterStaleSpawn?.stale === 0 && first.launches?.stale === 0, [first.staleSpawn, first.afterStaleSpawn]);
     check("C24 a command the person's view does not carry (slots) is a broker refusal before any effect, not unavailable",
       err(first.notGranted)?.code === "permission-denied" && err(first.notGranted)?.outcome === "not-executed" && err(first.notGranted)?.unanswered === false, first.notGranted);
   } finally {
