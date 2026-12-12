@@ -1396,6 +1396,7 @@
     "smoke:ext-install-copies": "tsx implementations/cli/smoke/ext-install-copies.smoke.ts",
     "smoke:update-archive-check": "tsx implementations/cli/smoke/update-archive-check.smoke.ts",
     "smoke:update-limits-freeze": "pnpm --filter @cotal-ai/core build && tsx implementations/cli/smoke/update-limits-freeze.smoke.ts",
+    "smoke:update-waits-freeze": "pnpm --filter @cotal-ai/core --filter @cotal-ai/cli build && tsx bin/smoke/update-waits-freeze.smoke.ts",
     "smoke:ext-add-interrupt": "tsx implementations/cli/smoke/ext-add-interrupt.smoke.ts",
     "smoke:seed-migration-provenance": "pnpm --filter cotal-ai... build && pnpm --dir bin seeded-connectors && tsx implementations/cli/smoke/seed-migration-provenance.smoke.ts",
     "smoke:seed-tarball:live": "pnpm --filter cotal-ai... build && tsx bin/smoke/seed-tarball-live.smoke.ts",

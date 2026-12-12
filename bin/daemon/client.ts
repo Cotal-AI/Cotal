@@ -16,6 +16,7 @@ import { connectPipe, windowsUserSid, type PipePeer } from "@cotal-ai/seat";
 import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES, EndpointRefusal, adoptPipe, assertSupportedPlatform, checkDir, checkSocket, defaultPeerPid, defaultPeerUid, type DaemonPaths, type PeerPid, type PeerUid } from "./endpoint.js";
 import { DAEMON_MANAGER_START_READ_TIMEOUT_MS, encode, type ConnectCheckResult, type DaemonRequest, type DaemonResponse, type DaemonStatus, type HostedManager, type LoginPrompt, type LoginResult, type LogoutChange, type LogoutResult, type LogoutRunningAgent, type RegisterResult, type ServiceConnectionResult } from "./protocol.js";
 import { observeLifetimeRecord, processBirth, readLifetimeRecord } from "./lifetime.js";
+import { runningTimer } from "@cotal-ai/core";
 import { CommandFailure } from "@cotal-ai/workspace";
 
 export type LogoutDaemonReply =
@@ -197,16 +198,16 @@ export function isDaemonConnectBusy(error: unknown, path: string): boolean {
 function connectTo(path: string, timeoutMs: number): Promise<Socket> {
   return new Promise((resolve, reject) => {
     const s = netConnect(path);
-    const t = setTimeout(() => {
+    const t = runningTimer(timeoutMs, () => {
       s.destroy();
       reject(new Error(`timed out connecting to ${path}`));
-    }, timeoutMs);
+    });
     s.once("connect", () => {
-      clearTimeout(t);
+      t.clear();
       resolve(s);
     });
     s.once("error", (e: NodeJS.ErrnoException) => {
-      clearTimeout(t);
+      t.clear();
       if (e.code === "ENOENT" || e.code === "ECONNREFUSED") reject(new EndpointRefusal("NOT_RUNNING", `no daemon answers at ${path}`));
       else reject(e);
     });
@@ -217,9 +218,9 @@ function connectTo(path: string, timeoutMs: number): Promise<Socket> {
 export function readLine(sock: Socket, timeoutMs: number): Promise<string> {
   return new Promise((resolve, reject) => {
     let buf = "";
-    const t = setTimeout(() => finish(new Error("timed out waiting for the daemon's reply")), timeoutMs);
+    const t = runningTimer(timeoutMs, () => finish(new Error("timed out waiting for the daemon's reply")));
     const finish = (err?: Error, line?: string) => {
-      clearTimeout(t);
+      t.clear();
       sock.removeAllListeners("data");
       sock.removeAllListeners("end");
       sock.removeAllListeners("error");
