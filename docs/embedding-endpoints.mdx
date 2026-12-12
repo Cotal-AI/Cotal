@@ -37,7 +37,7 @@ Optional metadata has the following meaning:
 | Field | Meaning |
 |---|---|
 | `activity` | The peer's description of its current work. |
-| `condition` | A structured cause reported by the agent application, such as `rate_limit`, `approval`, or `input`. Missing means no cause was reported. The shared connector clears it when the agent next enters `working`. |
+| `condition` | A structured cause reported by the agent application, such as `rate_limit`, `approval`, or `input`. Missing means no cause was reported. The shared connector clears it when the agent next enters `working`. Offline records omit `approval` and `input`, since an offline process waits on no one, and keep any other code. |
 | `activeAt` | Epoch milliseconds of the last reported work event, such as a token or tool call. Missing means no work event was reported. `noteActivity` records the event locally. The next heartbeat publishes it. |
 | `statusSince` | Epoch milliseconds when either status or activity last changed. A heartbeat or repeated report leaves it unchanged. Offline records omit it because a stale heartbeat does not establish a departure time. |
 | `activitySince` | Epoch milliseconds when the current activity was set. A status change or heartbeat leaves it unchanged. |
