@@ -1285,16 +1285,23 @@ export const scenarios = [
         assert.deepEqual(state.appApplies ?? [], [], "Download update never hands off to the installer");
       }
       else assert.deepEqual(state.appApplies, [{ explicit: true }], "the same operation as the Settings button");
+      if (phase === "failed") assert.equal((state.appChecks ?? []).filter(check => check.manual).length, 1, "Try again after a failed check checks again before it installs");
       assert.equal(state.browserOpens ?? 0, 0, "nothing opens in the browser");
       assert.equal(state.releaseReads ?? 0, 0, "the installer list is not read for a button that is not shown");
     },
   })),
-  // Try again after a failed check checks again before anything installs, from Settings and from the banner.
-  ...[["darwin", "settings"], ["darwin", "banner"]].map(([platform, place]) => ({
-    name: `failed-check-try-again-checks-first-${platform}-${place}`,
-    state: { installed: true, signedIn: true, connected: true, platform, arch: platform === "win32" ? "x64" : "arm64", autoUpdates: false, update,
+  // Try again after a failed check checks again first, in the same press: a confirmed candidate installs, "current" installs nothing,
+  // and a second failed check installs the held verified candidate. The press shows the check line while it runs.
+  ...[
+    ["settings", { phase: "ready", version: "0.161.0" }, true],
+    ["banner", { phase: "ready", version: "0.161.0" }, true],
+    ["settings", { phase: "current" }, false],
+    ["settings", { phase: "failed", version: "0.161.0", reason: "error sending request for url (http://127.0.0.1/latest.json)" }, true],
+  ].map(([place, after, applies]) => ({
+    name: `failed-check-try-again-${place}-then-${after.phase}`,
+    state: { installed: true, signedIn: true, connected: true, platform: "darwin", arch: "arm64", autoUpdates: false, update, nativeManualCheckHold: true,
       appUpdate: { phase: "failed", version: "0.161.0", reason: "error sending request for url (http://127.0.0.1/latest.json)" },
-      appUpdateAfterCheck: { phase: "ready", version: "0.161.0" } },
+      appUpdateAfterCheck: after },
     act: async page => {
       await page.evaluate(() => {
         window.__updateCalls = [];
@@ -1312,9 +1319,18 @@ export const scenarios = [
       assert.equal(await button.textContent(), "Try again");
       await button.click();
       await page.waitForFunction(() => window.__updateCalls.length > 0);
+      const first = await page.evaluate(() => window.__updateCalls[0]);
+      console.log(`REPRO failed-check Try again (${place}, then ${after.phase}) first call:`, JSON.stringify(first));
+      assert.deepEqual(first, { command: "app_update_check", manual: true }, "a failed check is checked again before any install");
+      if (place === "settings") assert.equal(await page.locator("#settings-update-summary").textContent(), "Checking for updates…");
+      await page.evaluate(() => window.__releaseCheck());
+      if (applies) await page.waitForFunction(() => window.__updateCalls.some(call => call.command === "app_update_apply"));
+      else {
+        await page.waitForFunction(() => document.querySelector("#settings-update-summary").textContent === "Automatic updates are off. You are up to date.");
+        await page.waitForTimeout(300);
+      }
       const calls = await page.evaluate(() => window.__updateCalls);
-      console.log(`REPRO failed-check Try again (${platform}, ${place}):`, JSON.stringify(calls));
-      assert.deepEqual(calls[0], { command: "app_update_check", manual: true }, "a failed check is checked again before any install");
+      assert.deepEqual(calls, [{ command: "app_update_check", manual: true }, ...(applies ? [{ command: "app_update_apply", explicit: true }] : [])]);
     },
   })),
   ...[
