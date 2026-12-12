@@ -178,9 +178,9 @@ export class SeatStart {
     if (launch.once) return "a once seat's first turn is its task, so it takes no first command (once, firstCommand)";
     return undefined;
   }
-  /** Why this launch cannot run its variant or modes: a runtime that starts seats elsewhere carries no
-   *  modes, and the connector's catalog, read with the harness files and spawn.env names the launch
-   *  receives, must list both for the launched model. */
+  /** Why this launch cannot run its model, variant or modes: a runtime that starts seats elsewhere
+   *  carries no modes, and the connector's catalog, read with the harness files and spawn.env names the
+   *  launch receives, must list the model, and the variant and modes for it. */
   private choiceRefusal(connector: ExecutionConnector, runtime: ExecutionRuntime, launch: Pick<LaunchOpts, "resolvedBinaries" | "envAllow">, choice: LaunchChoice): string | Promise<string | undefined> {
     if (choice.modes && runtime.spawnDelegated) return `runtime "${runtime.kind}" starts seats outside this host and carries no modes (modes)`;
     return this.parts.harnessResolution.catalogRefusal(connector, launch.resolvedBinaries, launch.envAllow, choice);

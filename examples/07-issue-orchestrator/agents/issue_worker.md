@@ -3,7 +3,7 @@ name: issue_worker
 description: Reproduces one GitHub issue, fixes it on its own branch, and opens the PR.
 tags: [issues, fix]
 agent: claude
-model: claude-sonnet-4-5
+model: sonnet
 capabilities: [run]
 subscribe: [issues.lanes]
 allowSubscribe: [issues.lanes]

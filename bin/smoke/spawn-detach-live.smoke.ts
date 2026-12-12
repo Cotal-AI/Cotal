@@ -310,28 +310,21 @@ try {
       try { await capture(() => run("spawn", ["--file", modelProbe, "-d", "--space", SPACE, "--server", SERVER, "--cwd", fakeBin, "--no-events", ...extra])); }
       catch (error) { return error; }
     };
+    // A model prefixed with a provider is not an ID the catalog lists, so the spawn is refused
+    // before anything launches, and the refusal points at the catalog rather than at a retry command.
     for (const [source, personaModel, model, extra] of [
-      ["persona", "fixture/persona-model", "persona-model", []],
-      ["flag", "fixture/persona-model", "gpt-6.2-sol", ["--harness", "jcode", "--model", "cliproxy/gpt-6.2-sol"]],
-      ["persona slash", `fixture/${slashModel}`, slashModel, []],
-      ["flag slash", "fixture/persona-model", slashModel, ["--harness", "jcode", "--model", `cliproxy/${slashModel}`]],
+      ["persona", "fixture/persona-model", "fixture/persona-model", []],
+      ["flag", "fixture/persona-model", "cliproxy/gpt-6.2-sol", ["--harness", "jcode", "--model", "cliproxy/gpt-6.2-sol"]],
+      ["persona slash", `fixture/${slashModel}`, `fixture/${slashModel}`, []],
+      ["flag slash", "fixture/persona-model", `cliproxy/${slashModel}`, ["--harness", "jcode", "--model", `cliproxy/${slashModel}`]],
+      ["unsafe persona", "fixture/unsafe;model", "fixture/unsafe;model", []],
+      ["unsafe slash-bearing persona", "fixture/org/unsafe;model", "fixture/org/unsafe;model", []],
     ] as const) {
       modelPersona(personaModel);
       const failure = await modelFailure([...extra]);
-      ok(`Jcode rejects a ${source} model prefix and keeps the original options in the bare-model retry`,
-        isCommandFailure(failure) && exitCode(failure.outcome, failure.code) === 5 && failure.code === "OPERATION_FAILED"
-          && failure.message.includes("model_prefix_rejected") && failure.message.includes("Select the provider in Jcode's configuration")
-          && failure.remedyIsCommand === true && ["cotal", "pnpm cotal"].some((cli) => failure.remedy?.startsWith(`${cli} spawn `))
-          && [" -d", ` --space ${SPACE}`, ` --server ${SERVER}`, ` --file '${modelProbe}'`, ` --cwd ${fakeBin}`, " --no-events", ` --model ${model}`].every((part) => failure.remedy?.includes(part))
-          && (source.startsWith("persona") || failure.remedy?.includes(" --harness jcode") === true)
-          && !failure.remedy?.includes("fixture/") && !failure.remedy?.includes("cliproxy/"), failure);
-    }
-    for (const [label, unsafe] of [["persona model", "unsafe;model"], ["slash-bearing model", "org/unsafe;model"]] as const) {
-      modelPersona(`fixture/${unsafe}`);
-      const unsafeModel = await modelFailure();
-      ok(`Jcode withholds an unsafe ${label} from the refusal and does not suggest a retry command`,
-        isCommandFailure(unsafeModel) && unsafeModel.code === "OPERATION_FAILED" && unsafeModel.message.includes("model_prefix_rejected")
-          && !unsafeModel.message.includes("unsafe;model") && !unsafeModel.remedyIsCommand, unsafeModel);
+      ok(`Jcode refuses the ${source} model with a provider prefix before launch, naming its catalog and suggesting no command`,
+        isCommandFailure(failure) && failure.outcome === "refused" && failure.message.includes(`jcode's catalog does not list model ${JSON.stringify(model)}`)
+          && failure.message.includes("`cotal models -H jcode` lists the models") && !failure.remedyIsCommand, failure);
     }
     const harness = join(import.meta.dirname, "../../extensions/connector-jcode/smoke/fake-jcode.mjs");
     const modelLog = join(fakeBin, "model-harness.jsonl");

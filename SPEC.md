@@ -1454,6 +1454,16 @@ spawn that sets such a mode off, `false` or the choice's `default`, launches. It
 host. It checks against the last catalog it
 read and reads one only when it holds none for the harness files it would launch. A resumed seat
 replays its recorded modes, and a connector that no longer renders them refuses the resume.
+A model row MAY carry `aliases`, other values its harness takes as that model, such as the full id
+an alias row resolves to. The Manager MUST also refuse a `spawn` whose `model` the catalog lists
+neither as a row's `id` nor among a row's `aliases`, and checks the `variant` and `modes` of a
+model named by an alias against that row. A connector MAY resolve a `model` the catalog does not
+list as named, answering with the model its harness runs for it, or the value as given when the
+harness does not know it. The Manager then checks the `spawn` against the row the answer names. A
+catalog MAY carry `incomplete`, a reason its harness also runs models it does not list, such as
+whatever a custom endpoint serves. When the connector lists no catalog, the catalog reports none on
+the host or is `incomplete`, or the read or the resolution fails, a `spawn` that names a model and
+no `variant` or `modes` is left to the harness. This changes no schema or digest.
 Revision 59 adds the `harness-sessions` launch read, defined with the agent's commands (§13.22,
 saved sessions before launch), and the connector-owned `launchOptions["seat-mode"]` value it lists.
 Every revision 58 command keeps its schemas, digests and capability. `spawn`'s schema is unchanged:
@@ -9622,6 +9632,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-12-11 | **A spawn runs only a model its catalog lists (§13.6), breaking.** A `spawn` that named a model the connector's catalog does not list launched, and the harness then failed its first turn. Before anything is minted, the Manager now refuses a `model` the catalog lists neither as a row's `id` nor among a row's new optional `aliases`, also when the spawn names no `variant` or `modes`. A connector MAY answer with the model its harness runs for a value the catalog does not list as named, and the spawn is checked against that row. A connector without a catalog, a catalog that reports none or carries the new optional `incomplete`, or a read or resolution that fails leaves such a spawn to the harness. Revision 65's schemas and digests are unchanged. |
 | 2026-12-09 | **The plugin channel rail is written down (§7.1), additive.** In a space whose route is enabled, read ACL entries cover a channel only on their own rail and, for a plugin channel, only for the same literal plugin id. Plugin channel joins, mention notices and history reads need both the live and the issued read list. The section states live delivery, replay and deduplication on a plugin channel, the two new `readHistory` refusals, the withheld `durableJoin`, the drop of `ext` names on CHAT, and the refusals on a changed route. |
 | 2026-12-09 | **Plugin channel mention notices and mention history (§3, §4, §7, §7.1, §8), additive.** The delivery daemon sends a target of a mention on a plugin channel a `cotalPluginMention` DM that carries the channel, the post's `id` and its EXT stream sequence and no content, and the `readPluginMentionHistory` op of the `delivery` control service returns that post after authorizing the caller again. The `ext` subject kind, the `EXT_<space>` stream, the `=plugin-channel-space` routing key, history reads on EXT, and the cases where a plugin channel differs from a CHAT channel (no durable copy, per-channel config ignored, the mention notice's stream sequence) are written down. |
 | 2026-12-01 | **Saved-session handles bind the native store, and replies keep native details on the host (§13.22), clarification.** A connector's `sessions.list` names the store it read and each record's revision. A handle binds both, and `spawn` refuses one whose store or revision changed. A request claims a handle before the Manager reads the store again and checks claim and expiry after, so two requests at once launch one seat. Connector rejection text, its `supported: false` reason, titles that show native details and filesystem diagnostics stay off the wire. A cursor is checked before its `cwd`, and a full table refuses `resource-exhausted` instead of dropping a live handle or cursor. A preserved-Manager resume rechecks the seat mode before each launch. Only a connector that implements `Connector.sessions` lists sessions. Revision 59's schemas and digests are unchanged. |

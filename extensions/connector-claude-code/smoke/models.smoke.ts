@@ -89,6 +89,18 @@ console.log("claude connector: the model catalog asks claude, never hangs, and f
     aliases,
   );
   check(
+    "an alias lists the model it resolves to among its aliases, and a pinned model lists none",
+    aliases.every((m) => JSON.stringify(m.aliases) === JSON.stringify([rows.get(m.id)?.resolvedModel])) && pinned.every((m) => m.aliases === undefined),
+    catalog.models.map((m) => [m.id, m.aliases]),
+  );
+  const modelRefusal = (model: string) => catalogChoiceRefusal(claudeConnector, { model }, async () => catalog, { resolvedBinaries: { claude: bin } });
+  const [byAlias, byResolved, unlisted] = await Promise.all([modelRefusal("opus"), modelRefusal("claude-opus-5-5"), modelRefusal("gpt sol 6.1")]);
+  check(
+    "a claude.ai subscription login's catalog is complete: core launches an alias and the model it resolves to, and refuses a model claude does not list",
+    catalog.incomplete === undefined && byAlias === undefined && byResolved === undefined && unlisted?.includes(`claude's catalog does not list model "gpt sol 6.1"`) === true,
+    { incomplete: catalog.incomplete, byAlias, byResolved, unlisted },
+  );
+  check(
     "each model offers claude's effort levels for it as variants, in claude's order",
     catalog.models.length > 0 && catalog.models.every((m) => JSON.stringify(m.variants?.map((v) => v.name)) === JSON.stringify(rows.get(m.id)?.supportedEffortLevels)),
     catalog.models,
@@ -143,7 +155,7 @@ console.log("claude connector: the model catalog asks claude, never hangs, and f
   const checked = await readModelCatalog({ name: "claude", listModels: () => catalog }, {}).then(() => "read", (e: Error) => e.message);
   check("core reads the catalog as consistent: one default model, and every default among its model's values", checked === "read", checked);
   // The launch check a spawn runs, against this catalog where the organization turns fast off.
-  const refusal = (modes: Record<string, boolean>) => catalogChoiceRefusal(claudeConnector, { model: "opus", modes }, async () => catalog);
+  const refusal = (modes: Record<string, boolean>) => catalogChoiceRefusal(claudeConnector, { model: "opus", modes }, async () => catalog, { resolvedBinaries: { claude: bin } });
   const on = await refusal({ fast: true });
   check("core refuses a launch that turns the unavailable fast on, with claude's reason", on?.includes(ORG_OFF) === true, on);
   const off = await refusal({ fast: false });
@@ -175,14 +187,51 @@ console.log("claude connector: the model catalog asks claude, never hangs, and f
 }
 
 {
+  // Values claude takes as --model that its list does not show, with the model claude 2.1.340 runs for
+  // each on a claude.ai subscription login.
+  const forms = JSON.parse(readFileSync(new URL("./fixtures/claude-model-forms.json", import.meta.url), "utf8"));
+  const { bin } = standIn("model-forms", recorded.loggedIn, {}, withSettings({ byModel: { ...settings.byModel, ...forms.byModel } }));
+  const catalog = await ask(bin);
+  const refusal = (model: string, variant?: string) =>
+    catalogChoiceRefusal(claudeConnector, { model, ...(variant ? { variant } : {}) }, async () => catalog, { resolvedBinaries: { claude: bin } });
+  for (const model of ["best", "opusplan", "opus[1m]", "sonnet[1m]", "opusplan[1m]", "default", "fable[1m]", "haiku[1m]", "claude-opus-5-5[1m]", "claude-opus-4-6[1m]", "Opus"]) {
+    const refused = await refusal(model);
+    check(`a subscription login launches ${JSON.stringify(model)}, which claude runs as ${forms.byModel[model].model}`, catalog.incomplete === undefined && refused === undefined, refused);
+  }
+  for (const model of ["gpt sol 6.1", "claude-sonnet-4-5"]) {
+    const refused = await refusal(model);
+    check(`a subscription login still refuses ${JSON.stringify(model)}, which claude keeps as given`, refused?.includes(`claude's catalog does not list model ${JSON.stringify(model)}`) === true, refused);
+  }
+  // [1m] is the one context tag claude documents. It keeps any other as given, and the API refuses it.
+  for (const model of ["claude-opus-4-6[5m]", "opus[5m]", "claude-opus-4-6[200k]"]) {
+    const refused = await refusal(model);
+    check(`a subscription login refuses ${JSON.stringify(model)}, a context tag claude does not document`, refused?.includes(`claude's catalog does not list model ${JSON.stringify(model)}`) === true, refused);
+  }
+  const [onRow, offRow] = await Promise.all([refusal("opusplan", "high"), refusal("opusplan", "turbo")]);
+  check(
+    "a variant on a form claude resolves is checked against the row of the model it runs",
+    onRow === undefined && offRow?.includes(`for model "sonnet", not "turbo"`) === true,
+    { onRow, offRow },
+  );
+}
+
+{
   // The account claude 2.1.322 reports when ANTHROPIC_API_KEY is its only credential.
   const account = { tokenSource: "none", apiKeySource: "ANTHROPIC_API_KEY", apiProvider: "firstParty" };
   const reply = { ...recorded.loggedOut, response: { ...recorded.loggedOut.response, response: { ...recorded.loggedOut.response.response, account } } };
-  const catalog = await ask(standIn("api-key", reply).bin);
+  const { bin } = standIn("api-key", reply);
+  const catalog = await ask(bin);
   check(
     "a reply with no login token but an API key source lists the models instead of saying claude is logged out",
     catalog.unavailable === undefined && JSON.stringify(catalog.models.map((m) => m.id)) === JSON.stringify(["opus", "fable", "sonnet", "haiku"]),
     catalog,
+  );
+  const unlisted = await catalogChoiceRefusal(claudeConnector, { model: "gateway-model" }, async () => catalog, { resolvedBinaries: { claude: bin } });
+  const unlistedVariant = await catalogChoiceRefusal(claudeConnector, { model: "gateway-model", variant: "high" }, async () => catalog, { resolvedBinaries: { claude: bin } });
+  check(
+    "an API key login's catalog is incomplete, so core leaves a model it does not list to claude, and still refuses a variant on it",
+    typeof catalog.incomplete === "string" && unlisted === undefined && unlistedVariant?.includes(`does not list model "gateway-model", so its variant cannot be checked`) === true,
+    { incomplete: catalog.incomplete, unlisted, unlistedVariant },
   );
   // This login's display names carry no version, so the resolved model is what tells them apart.
   check(
@@ -196,7 +245,8 @@ console.log("claude connector: the model catalog asks claude, never hangs, and f
   // claude 2.1.331 lists Fable this way for a gateway-token login: the 1M-context id with a bare display name.
   const fable = { value: "claude-fable-5-2[1m]", resolvedModel: "claude-fable-5-2", displayName: "Fable", supportedEffortLevels: ["low", "medium", "high", "xhigh", "max"] };
   const catalog = await ask(standIn("extended-id", withModels([fable])).bin);
-  check("a model id that extends the resolved model is named with that id, not the shorter one", catalog.models[0]?.name === "Fable (claude-fable-5-2[1m])", catalog);
+  check("a model id that extends the resolved model is named with that id, not the shorter one, and lists no alias",
+    catalog.models[0]?.name === "Fable (claude-fable-5-2[1m])" && catalog.models[0]?.aliases === undefined, catalog);
 }
 
 {

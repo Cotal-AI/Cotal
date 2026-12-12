@@ -22,19 +22,46 @@ export async function readModelCatalog(connector: Pick<Connector, "name" | "list
   return catalog;
 }
 
-/** Why a launch on `connector` cannot run the variant or modes it chose: the connector lists no
- *  catalog, `read` failed, or the catalog does not list them for the model. Undefined when it chose
- *  neither, or the catalog lists both. `read` supplies the catalog, kept or read now. */
-export async function catalogChoiceRefusal(connector: Pick<Connector, "name" | "listModels">, choice: LaunchChoice, read: () => Promise<ModelCatalog>): Promise<string | undefined> {
-  if (choice.variant === undefined && choice.modes === undefined) return undefined;
-  if (!connector.listModels) return `${connector.name} connector lists no model catalog, so a launch cannot choose a variant or modes on it`;
+/** Why a launch on `connector` cannot run the model, variant or modes it chose: the catalog does not
+ *  list the model, or does not list the variant or modes for it. A model the catalog lists neither as
+ *  a row nor as an alias counts as the model the harness resolves it to, when the connector can ask.
+ *  A variant or modes need a catalog to be checked, so they are also refused when the connector lists
+ *  no catalog, the host reports none, or `read` or the resolution failed. A model alone is then left to
+ *  the harness, which reports a model it cannot run, and so is one an incomplete catalog does not
+ *  list. Undefined when it chose none of them, or the catalog lists them all. `read` supplies the
+ *  catalog, kept or read now, and `opts` reach the harness a resolution asks. */
+export async function catalogChoiceRefusal(connector: Pick<Connector, "name" | "listModels" | "resolveModel">, choice: LaunchChoice, read: () => Promise<ModelCatalog>, opts: ModelCatalogOpts = {}): Promise<string | undefined> {
+  const chosen = choice.variant !== undefined || choice.modes !== undefined;
+  if (!chosen && choice.model === undefined) return undefined;
+  if (!connector.listModels) return chosen ? `${connector.name} connector lists no model catalog, so a launch cannot choose a variant or modes on it` : undefined;
   let catalog: ModelCatalog;
+  let runs: string | undefined;
   try {
     catalog = await read();
   } catch (e) {
-    return `${connector.name} model catalog could not be read, so the launch's choice cannot be checked: ${rejectionText(e)}`;
+    return chosen ? `${connector.name} model catalog could not be read, so the launch's choice cannot be checked: ${rejectionText(e)}` : undefined;
   }
-  return launchChoiceRefusal(connector.name, catalog, choice);
+  try {
+    runs = await resolvedModel(connector, catalog, choice, opts);
+  } catch (e) {
+    return chosen ? `${connector.name} could not say which model it runs for ${JSON.stringify(choice.model)}, so the launch's choice cannot be checked: ${rejectionText(e)}` : undefined;
+  }
+  return launchChoiceRefusal(connector.name, catalog, choice, runs);
+}
+
+/** The model the harness runs for a launch's model that the catalog lists neither as a row nor as an
+ *  alias, asked only when the answer can change the verdict: not for a model an incomplete catalog
+ *  leaves to the harness anyway. */
+async function resolvedModel(connector: Pick<Connector, "resolveModel">, catalog: ModelCatalog, choice: LaunchChoice, opts: ModelCatalogOpts): Promise<string | undefined> {
+  const named = choice.model;
+  if (named === undefined || !connector.resolveModel || catalog.unavailable !== undefined || rowNamed(catalog, named)) return undefined;
+  if (catalog.incomplete !== undefined && choice.variant === undefined && choice.modes === undefined) return undefined;
+  return connector.resolveModel(named, opts);
+}
+
+/** The row a value names: by its id, or among its aliases. */
+function rowNamed(catalog: ModelCatalog, model: string): ModelInfo | undefined {
+  return catalog.models.find((m) => m.id === model) ?? catalog.models.find((m) => m.aliases?.includes(model));
 }
 
 function checkModelCatalog(catalog: ModelCatalog): void {
@@ -64,17 +91,21 @@ function checkModelCatalog(catalog: ModelCatalog): void {
   }
 }
 
-/** With no model named, the choice is checked against the row the catalog marks as the default. */
-function launchChoiceRefusal(agent: string, catalog: ModelCatalog, choice: LaunchChoice): string | undefined {
+/** With no model named, the choice is checked against the row the catalog marks as the default. A
+ *  named model matches a row by its id or one of its aliases, or else by `runs`, the model the harness
+ *  resolves it to. */
+function launchChoiceRefusal(agent: string, catalog: ModelCatalog, choice: LaunchChoice, runs: string | undefined): string | undefined {
   const field = [choice.variant !== undefined && "variant", choice.modes !== undefined && "modes"].filter(Boolean).join(" and ");
   if (catalog.unavailable !== undefined)
-    return `${agent} has no model catalog on this host (${catalog.unavailable}), so a launch's ${field} cannot be checked (${field})`;
-  const model = choice.model === undefined ? catalog.models.find((m) => m.isDefault === true) : catalog.models.find((m) => m.id === choice.model);
-  if (!model)
-    return choice.model === undefined
-      ? `${agent}'s catalog marks no default model, so name the model to choose its ${field} (model)`
-      : `${agent}'s catalog does not list model ${JSON.stringify(choice.model)}, so its ${field} cannot be checked; \`cotal models -H ${agent}\` lists the models (model)`;
-  return variantRefusal(agent, model, choice.variant) ?? modesRefusal(agent, model, choice.modes);
+    return field ? `${agent} has no model catalog on this host (${catalog.unavailable}), so a launch's ${field} cannot be checked (${field})` : undefined;
+  const named = choice.model;
+  const model = named === undefined
+    ? catalog.models.find((m) => m.isDefault === true)
+    : rowNamed(catalog, named) ?? (runs === undefined ? undefined : rowNamed(catalog, runs));
+  if (model) return variantRefusal(agent, model, choice.variant) ?? modesRefusal(agent, model, choice.modes);
+  if (named === undefined) return `${agent}'s catalog marks no default model, so name the model to choose its ${field} (model)`;
+  if (!field && catalog.incomplete !== undefined) return undefined;
+  return `${agent}'s catalog does not list model ${JSON.stringify(named)}${field ? `, so its ${field} cannot be checked` : ""}; \`cotal models -H ${agent}\` lists the models (model)`;
 }
 
 function variantRefusal(agent: string, model: ModelInfo, variant: string | undefined): string | undefined {

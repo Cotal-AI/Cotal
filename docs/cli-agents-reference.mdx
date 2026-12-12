@@ -568,8 +568,15 @@ application its install names, so an empty list says the answering manager has n
 application installed. A connector whose harness the manager did not find at boot
 reports the reason boot recorded, as a spawn does, so restart the manager after installing it. Pick
 a result with `cotal spawn --model <id> --variant <v> --mode <mode>=<value>`, where `<id>` is the
-model id as the catalog printed it. A launch is refused a variant or mode its model's row does not
-list. Codex ids are bare (`gpt-6.2-sol`, not `openai/gpt-6.2-sol`). Do not prepend the
+model id as the catalog printed it. A launch is refused a model the catalog does not list, and a
+variant or mode its model's row does not list. A row's aliases count as listed, such as the model a
+Claude alias resolves to. A value the catalog does not list as named is checked as the model the
+application runs for it, when the connector can ask: Claude runs `best` and `opus[1m]` as its Opus
+row, and `opusplan` as its Sonnet row outside plan mode. When the application lists no catalog, its catalog is marked
+incomplete, or the read or that question fails, a launch that names only a model is left to the
+application. Claude marks its
+catalog incomplete unless it is signed in with a claude.ai subscription, since an API key or another
+endpoint can serve models the list does not show. Codex ids are bare (`gpt-6.2-sol`, not `openai/gpt-6.2-sol`). Do not prepend the
 separately reported provider. OpenCode ids are `provider/model`, and pi ids are `provider/id`.
 For Jcode, keep any slash that is part of the listed ID. Do not prepend a provider name, because
 Jcode's configuration selects the provider.
