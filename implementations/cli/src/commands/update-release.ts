@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isIP, SocketAddress } from "node:net";
 import { join } from "node:path";
+import { runningTimer } from "@cotal-ai/core";
 import { isCommandFailure, isReleaseExtension, oneLine, processStartToken, recordUpdateDeferral, timeUpdatePart, updateStep, type OutputWarning } from "@cotal-ai/workspace";
 import { displayRemedy } from "../lib/self-exec.js";
 import { releaseArchiveMetadata } from "../lib/release-archive.js";
@@ -248,16 +249,16 @@ async function limitedNpm(rt: UpdateRuntime, args: string[], cache: string, canc
   // therefore behaves as before: no timer and no abort signal, so neither a limit nor the stop of an unwanted check reaches the call.
   if (process.platform !== "linux" && process.platform !== "darwin") return rt.npmAsync(args, cache);
   const limit = (kind === "view" ? rt.archiveViewLimitMs : rt.archiveCacheLimitMs) ?? (kind === "view" ? ARCHIVE_VIEW_LIMIT_MS : ARCHIVE_CACHE_LIMIT_MS);
-  const timer = setTimeout(() => {
+  const timer = runningTimer(limit, () => {
     timeouts.timedOut ??= new ReleaseCheckTimedOut(`npm was still reading ${readingDetail(kind, specs)} after ${limitText(limit)}, so the release check was stopped`);
     cancel.stop();
-  }, limit);
+  });
   try {
     const result = await rt.npmAsync(args, cache, false, cancel.signal);
     if (result.stopUnconfirmed) throw new ReleaseCheckStopUnconfirmed();
     return cancel.signal.aborted ? { ...result, stopped: true } : result;
   }
-  finally { clearTimeout(timer); }
+  finally { timer.clear(); }
 }
 
 /** npm processes running at once while release packages are read and downloaded, counting the target's check and the check of the

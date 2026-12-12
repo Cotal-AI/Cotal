@@ -32,3 +32,44 @@ export class WaitBudget {
     this.spent += sleepCharge(askedMs, endedAt - startedAt, this.graceMs);
   }
 }
+
+/** A time limit that can be started again from nothing, or ended. */
+export interface RunningTimer {
+  /** Start the limit again from nothing. Does nothing once it came due or was cleared. */
+  refresh(): void;
+  /** End the limit; it never comes due. */
+  clear(): void;
+}
+
+/**
+ * Call `onExpire` once `limitMs` of the time this process ran has passed. The limit runs in slices of `sliceMs`, each charged
+ * with {@link sleepCharge} and a grace of one slice, so a sleep or a stop costs at most one slice and its grace: a Node timer keeps
+ * counting through a macOS system sleep, and a plain one would come due at the wake for a step that was never slow. Awake, it comes
+ * due after `limitMs`, as a plain timer would.
+ */
+export function runningTimer(limitMs: number, onExpire: () => void, sliceMs = 1000): RunningTimer {
+  let charged = 0, ended = false;
+  let slice: ReturnType<typeof setTimeout> | undefined;
+  const arm = (): void => {
+    const asked = Math.min(sliceMs, limitMs - charged), started = Date.now();
+    slice = setTimeout(() => {
+      charged += sleepCharge(asked, Date.now() - started, sliceMs);
+      if (charged < limitMs) return arm();
+      ended = true;
+      onExpire();
+    }, asked);
+  };
+  arm();
+  return {
+    refresh() {
+      if (ended) return;
+      clearTimeout(slice);
+      charged = 0;
+      arm();
+    },
+    clear() {
+      ended = true;
+      clearTimeout(slice);
+    },
+  };
+}

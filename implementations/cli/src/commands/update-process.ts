@@ -4,6 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, unlinkSync
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { runningTimer, type RunningTimer } from "@cotal-ai/core";
 import { cmdSpawnSpec, beginGlobalUpdateChild, defaultStartToken, processGroupMembers, processStartToken } from "@cotal-ai/workspace";
 import { withInstallUmask } from "../lib/install-umask.js";
 import { npmInvocation, npmLifecycleEnvironment, npmUpdateChildEnvironment } from "../lib/npm-invocation.js";
@@ -573,8 +574,8 @@ async function runGlobalChild(
   let published = false;
   let preservePending = false;
   const watchers: FSWatcher[] = [];
-  let elapsed: ReturnType<typeof setTimeout> | undefined;
-  let idle: ReturnType<typeof setTimeout> | undefined;
+  let elapsed: RunningTimer | undefined;
+  let idle: RunningTimer | undefined;
   let stopping: Promise<void> | undefined;
   try {
     if (operation === "reconcile") env = npmUpdateChildEnvironment(env);
@@ -602,7 +603,7 @@ async function runGlobalChild(
       // the private prefix changes as packages unpack. Neither depends on terminal output.
       for (const path of [cache, staging]) {
         const watcher = watch(path, { recursive: true }, () => idle?.refresh());
-        watcher.on("error", () => { clearTimeout(idle); idle = undefined; watcher.close(); });
+        watcher.on("error", () => { idle?.clear(); idle = undefined; watcher.close(); });
         watchers.push(watcher);
       }
     }
@@ -648,20 +649,20 @@ async function runGlobalChild(
       const pgid = child.pid;
       const stop = () => {
         if (stopping) return;
-        clearTimeout(elapsed);
-        clearTimeout(idle);
+        elapsed?.clear();
+        idle?.clear();
         stopping = stopDetachedGroup(child, pgid, "staging", "SIGTERM", rejectClose);
       };
       // Leave room for TERM and KILL within the five-minute staging budget. Idle time
       // covers three 15-second fetch attempts plus their one- and two-second backoffs.
-      elapsed = setTimeout(stop, 300_000 - STOP_GRACE_MS - STOP_REAP_MS);
-      idle = setTimeout(stop, 50_000);
+      elapsed = runningTimer(300_000 - STOP_GRACE_MS - STOP_REAP_MS, stop);
+      idle = runningTimer(50_000, stop);
     }
     const closed = await close;
     const scrub = npm?.config?.scrub;
     if (inherit && scrub) { process.stdout.write(scrub(stdout)); process.stderr.write(scrub(stderr)); stdout = stderr = ""; }
-    clearTimeout(elapsed);
-    clearTimeout(idle);
+    elapsed?.clear();
+    idle?.clear();
     if (stopping) {
       await stopping;
       if (published) mutation.clear();
@@ -681,8 +682,8 @@ async function runGlobalChild(
     return { status: null, stdout: "", stderr: "", error: npm?.config?.scrub(message(e)) ?? message(e) };
   } finally {
     for (const watcher of watchers) watcher.close();
-    clearTimeout(elapsed);
-    clearTimeout(idle);
+    elapsed?.clear();
+    idle?.clear();
     if (!published && !preservePending) mutation.clear();
     lifecycle?.dispose();
     npm?.config?.dispose();
