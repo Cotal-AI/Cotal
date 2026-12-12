@@ -1,5 +1,9 @@
 # @cotal-ai/connector-hermes
 
+## 0.205.0
+
+No changes in this release.
+
 ## 0.204.0
 
 ### Patch Changes
