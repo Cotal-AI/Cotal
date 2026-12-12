@@ -1335,6 +1335,25 @@ export const scenarios = [
       assert.deepEqual(calls, [{ command: "app_update_check", manual: true }, ...(applies ? [{ command: "app_update_apply", explicit: true }] : [])]);
     },
   })),
+  // Check now pressed while Try again's check runs is acknowledged once; the next Check now is a new check, not "already checking".
+  { name: "failed-check-try-again-check-now-acknowledged-once",
+    state: { installed: true, signedIn: true, connected: true, platform: "darwin", arch: "arm64", autoUpdates: false, update, nativeManualCheckHold: true,
+      appUpdate: { phase: "failed", version: "0.161.0", reason: "error sending request for url (http://127.0.0.1/latest.json)" }, appUpdateAfterCheck: { phase: "current" } },
+    act: page => page.click("#view-settings"),
+    expect: async page => {
+      const summary = page.locator("#settings-update-summary");
+      await page.click("#restart-update");
+      await page.waitForFunction(() => (window.__renderState.appChecks ?? []).length === 1);
+      await page.click("#check-updates");
+      assert.equal(await summary.textContent(), "Already checking for updates…");
+      await page.evaluate(() => window.__releaseCheck());
+      await page.waitForFunction(() => document.querySelector("#settings-update-summary").textContent === "Automatic updates are off. You are up to date.");
+      await page.click("#check-updates");
+      await page.waitForFunction(() => (window.__renderState.appChecks ?? []).length === 2);
+      assert.equal(await summary.textContent(), "Checking for updates…", "a new check after the retry's check ended is not already running");
+      await page.evaluate(() => window.__releaseCheck());
+      assert.deepEqual(await page.evaluate(() => window.__renderState.appApplies ?? []), []);
+    } },
   ...[
     ["available", "on", "Version 0.161.0 is available. Download update, or close the window to update automatically."],
     ["available", "off", "Version 0.161.0 is available. Automatic updates are off. Choose Download update."],

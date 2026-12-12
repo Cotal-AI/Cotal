@@ -333,7 +333,7 @@ async function checkBeforeRetry(): Promise<boolean> {
   renderSettings();
   try { await checkAppUpdates(true); }
   catch { /* The held candidate is still verified, so a second failure does not trap the person. */ }
-  finally { endProgress(); manualCheckRunning = false; renderSettings(); }
+  finally { endProgress(); manualCheckRunning = false; acknowledgedCheck = false; renderSettings(); }
   return appUpdate?.phase !== "current";
 }
 async function retryAppUpdate(): Promise<void> {
