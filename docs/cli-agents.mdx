@@ -129,7 +129,8 @@ Authenticated spaces must be registered locally. Raw `--creds` files are not acc
 Pick a result with `cotal spawn --model <id> --variant <v> --mode <mode>=<value>`, where `<id>` is
 the model id as the catalog printed it. A launch is refused a model the catalog does not list, and
 a variant or mode its model's row does not list. A row's aliases count as listed, such as the
-model a Claude alias resolves to. Codex ids are bare (`gpt-6.2-sol`, not `openai/gpt-6.2-sol`). Do not prepend the
+model a Claude alias resolves to, and so does a value Claude runs as a listed model, such as `best`
+or `opusplan`. Codex ids are bare (`gpt-6.2-sol`, not `openai/gpt-6.2-sol`). Do not prepend the
 separately reported provider. OpenCode ids are `provider/model`, and pi ids are `provider/id`.
 For Jcode, keep any slash that is part of the listed ID. Do not prepend a provider name, because
 Jcode's configuration selects the provider.

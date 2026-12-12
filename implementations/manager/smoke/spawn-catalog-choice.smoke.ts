@@ -70,6 +70,10 @@ fixture("cat-malformed", () => ({ models: [{ id: "deep", variants: [{ name: "low
 fixture("cat-noreason", () => ({ models: [{ id: "deep", modes: [{ id: "fast", label: "Fast", kind: "toggle", default: false, unavailable: "" }] }] }));
 fixture("cat-blankreason", () => ({ models: [{ id: "deep", modes: [{ id: "fast", label: "Fast", kind: "toggle", default: false, unavailable: "  " }] }] }));
 fixture("cat-blind", undefined);
+// A harness that runs "deep-latest" as deep, and answers any other value as given.
+const resolveAsked: string[] = [];
+fixture("cat-resolve", () => ({ models: [deep, { id: "plain" }] }), { resolveModel: (model) => { resolveAsked.push(model); return model === "deep-latest" ? "deep" : model; } });
+fixture("cat-resolve-fails", () => ({ models: [deep] }), { resolveModel: async () => { throw new Error("the harness did not answer"); } });
 let catalogEnv: readonly string[] | undefined;
 fixture("cat-env", undefined, { listModels: async (opts) => { reads["cat-env"] = (reads["cat-env"] ?? 0) + 1; catalogEnv = opts?.envAllow; return { models: [deep] }; } });
 
@@ -193,6 +197,21 @@ check("a model on a host whose catalog reports none launches, as the connector s
   unavailableModel.ok && launched[0]?.model === "anything", unavailableModel);
 const malformedModel = await spawn("cat-malformed", { model: "deep" });
 check("a model whose catalog cannot be read launches, as its harness decides", malformedModel.ok && launched[0]?.model === "deep", malformedModel);
+const resolved = await spawn("cat-resolve", { model: "deep-latest", variant: "high" });
+const resolvedLaunched = launched[0]?.model;
+const resolvedVariant = await spawn("cat-resolve", { model: "deep-latest", variant: "turbo" });
+check("a model the harness resolves to a listed row launches as named, and its variant is checked against that row",
+  resolved.ok && resolvedLaunched === "deep-latest" && refused(resolvedVariant, /cat-resolve lists variants "low", "high" for model "deep", not "turbo" \(variant\)/), { resolved, resolvedLaunched, resolvedVariant });
+const keptAsGiven = await spawn("cat-resolve", { model: "ghost" });
+check("a model the harness keeps as given is refused as the catalog does not list it",
+  refused(keptAsGiven, /cat-resolve's catalog does not list model "ghost"/) && resolveAsked.includes("ghost"), { keptAsGiven, resolveAsked });
+const listedPlain = await spawn("cat-resolve", { model: "plain" });
+check("a model the catalog lists launches without asking the harness", listedPlain.ok && !resolveAsked.includes("plain"), { listedPlain, resolveAsked });
+const resolveFailsAlone = await spawn("cat-resolve-fails", { model: "ghost" });
+const resolveFailsVariant = await spawn("cat-resolve-fails", { model: "ghost", variant: "high" });
+check("a model the harness could not resolve launches alone, as its harness decides, and a variant on it is refused",
+  resolveFailsAlone.ok && refused(resolveFailsVariant, /cat-resolve-fails could not say which model it runs for "ghost", so the launch's choice cannot be checked: the harness did not answer/),
+  { resolveFailsAlone, resolveFailsVariant });
 
 // The catalog read runs the harness with the project's spawn.env names, so a project folder that is
 // not trusted refuses before the harness is read, and a trusted one reads it with the names its launch gets.

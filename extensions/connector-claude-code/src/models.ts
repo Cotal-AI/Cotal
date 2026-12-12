@@ -2,7 +2,8 @@
  * The models a Claude Code seat can launch, read before any seat exists from one headless `claude`.
  * Its `initialize` answer lists the models. With each model applied in turn, its `get_settings`
  * answer names the effort that model runs at and whether it can run ultracode, and its fast-mode state
- * says whether this account can run fast, and why not.
+ * says whether this account can run fast, and why not. The same answer names the model claude runs
+ * for a value its list does not show.
  */
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -154,13 +155,29 @@ async function readModels(ask: AskClaude): Promise<ModelCatalog> {
 /** A failed read, a logged-out claude and a malformed list throw, so the manager reports a failed
  *  read. Only an answer that carries no model list at all is an install with no catalog to list. */
 export async function listClaudeModels(opts: ModelCatalogOpts = {}): Promise<ModelCatalog> {
+  return askClaude(opts, "its models", readModels);
+}
+
+/** A context tag such as `[1m]` picks the context window a model runs with, not the model. */
+const CONTEXT_TAG = /\[\d+[km]\]$/i;
+
+/** The model claude runs for a launch's `--model` value, as claude itself resolves it: the model its
+ *  settings name once the value is applied. A value its list does not show but it takes, such as
+ *  `best`, `opusplan`, `opus[1m]` or `Opus`, comes back as the id of a listed model, and a value claude
+ *  does not know comes back as given. */
+export async function resolveClaudeModel(model: string, opts: ModelCatalogOpts = {}): Promise<string> {
+  const applied = await askClaude(opts, "the model it runs", (ask) => appliedFor(ask, model));
+  return applied.model.replace(CONTEXT_TAG, "");
+}
+
+async function askClaude<T>(opts: ModelCatalogOpts, what: string, read: (ask: AskClaude) => Promise<T>): Promise<T> {
   // claude applies the settings of the project it runs in, so it runs in an empty private directory.
   const cwd = mkdtempSync(join(tmpdir(), "cotal-claude-models-"));
   try {
     const bin = opts.resolvedBinaries?.claude ?? "claude";
-    // The spawn.env names a launch gets, so claude lists the models of the provider a seat reaches.
+    // The spawn.env names a launch gets, so claude answers for the provider a seat reaches.
     const env = launchEnv({ providerKeys: CLAUDE_PROVIDER_KEYS, envAllow: opts.envAllow });
-    const answer = await claudeControl({ bin, cwd, env, boundMs: 8_000, what: "its models", settings: PROBE_SETTINGS }, readModels);
+    const answer = await claudeControl({ bin, cwd, env, boundMs: 8_000, what, settings: PROBE_SETTINGS }, read);
     if ("failed" in answer) throw new Error(answer.failed);
     return answer.value;
   } finally {

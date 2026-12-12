@@ -212,12 +212,12 @@ export class HarnessResolution {
 
   /** The refusal for a model the connector's catalog does not list, or a variant or modes it does not
    *  list for the launched model. It reads the kept catalog, and the harness only when none is kept
-   *  for these files and names. */
+   *  for these files and names, or to resolve a model the catalog does not list as named. */
   catalogRefusal(connector: ExecutionConnector, binaries: Readonly<Record<string, string>> | undefined, envAllow: readonly string[] | undefined, choice: LaunchChoice): Promise<string | undefined> {
     return catalogChoiceRefusal(connector, choice, () => {
       const kept = this.catalogs.get(connector.name);
       return kept?.harness === catalogKey(binaries, envAllow) ? kept.read : this.readCatalog(connector, binaries, envAllow);
-    });
+    }, { resolvedBinaries: binaries, ...(envAllow ? { envAllow } : {}) });
   }
 
   /** The refusal for an event-plane choice the registration policy or the connector cannot meet.

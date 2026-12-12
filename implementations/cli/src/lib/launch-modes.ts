@@ -22,10 +22,10 @@ export async function checkLaunch(connector: Connector, launch: LaunchOpts, mana
   }
   if (managerChecked) return;
   const choice = { model: launch.model, variant: launch.variant, modes: launch.modes };
+  const harness = { resolvedBinaries: launch.resolvedBinaries, ...(launch.envAllow ? { envAllow: launch.envAllow } : {}) };
   let readFailed = false;
   const refusal = await catalogChoiceRefusal(connector, choice, () =>
-    readModelCatalog(connector, { resolvedBinaries: launch.resolvedBinaries, ...(launch.envAllow ? { envAllow: launch.envAllow } : {}) })
-      .catch(error => { readFailed = true; throw error; }));
+    readModelCatalog(connector, harness).catch(error => { readFailed = true; throw error; }), harness);
   if (refusal && readFailed) {
     recordTelemetryError("the foreground model catalog could not be read");
     throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", refusal, { target, remedy: "retry once the local application can list its models" });

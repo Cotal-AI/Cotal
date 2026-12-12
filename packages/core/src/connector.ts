@@ -531,6 +531,12 @@ export interface Connector extends Extension {
    *  list is refused. Without this hook, or with a catalog that reports none, is incomplete or cannot
    *  be read, a model named alone is left to the harness, and a variant or modes need a row. */
   listModels?(opts?: ModelCatalogOpts): ModelCatalog | Promise<ModelCatalog>;
+  /** The model the harness runs for `model`, a launch's value that the catalog lists neither as a row
+   *  nor among a row's aliases, as the harness itself resolves it. An alias or spelling it takes comes
+   *  back as the id of the model it runs, and a value it does not know comes back as given. The launch
+   *  is then checked against the row of the answer. A failed answer counts as a catalog that cannot be
+   *  read. Without this hook, such a value is checked as given. */
+  resolveModel?(model: string, opts?: ModelCatalogOpts): string | Promise<string>;
   /** The harness commands and skills its seats run. Absent: they run none, and the manager answers
    *  `supported: false` before launch. */
   readonly commands?: ConnectorCommands;
