@@ -868,12 +868,17 @@ export function createWakePolicy(agent: MeshAgent, notify: ChannelNotify, log: (
     // included: `owed` counts those as well, and the notice shows no body.
     const covered = item ? [item] : batch ?? agent.inboxPending("automatic");
     const n = covered.length;
+    // A run turn wakes the session too, and is no inbox item: a batch notice counts it on its own.
+    const tasks = item ? 0 : agent.peekPendingTurns()?.goalIds.length ?? 0;
+    if (!item && n === 0 && tasks === 0) return;
     for (const it of covered) announced.set(it, covered);
     const content = pullHint
       ? `📨 ${pullHint}`
       : item
       ? `📨 New ${fmtKind(item.kind)}${item.mentionsMe ? " — you were mentioned" : ""} from ${fmtFrom(item)} — delivering your Cotal inbox now.`
-      : `📨 ${n} Cotal message${n === 1 ? "" : "s"} waiting — delivering your inbox now.`;
+      : tasks === 0
+      ? `📨 ${n} Cotal message${n === 1 ? "" : "s"} waiting — delivering your inbox now.`
+      : `📨 ${[`${tasks} Cotal task${tasks === 1 ? "" : "s"}`, ...(n > 0 ? [`${n} Cotal message${n === 1 ? "" : "s"}`] : [])].join(" and ")} waiting — delivering ${tasks + n === 1 ? "it" : "them"} now.`;
     void notify({ content, meta: item ? channelMeta(item) : { kind: "batch" } }).then(
       () => {
         // ONLY the mention's own notice discharges it. Waking for a DM tells the session about the
