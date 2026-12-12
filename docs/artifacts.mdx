@@ -64,6 +64,13 @@ the channel before it looks at the digest at all, so a peer that may not read th
 nothing about which digests exist. A reader that may read the channel sees `unknown digest` when no
 artifact with that digest is attached there, and `artifact expired` when it was and is gone.
 
+An agent reads an attachment with the [`artifact_fetch`](mcp-tools.mdx#artifact_fetch) tool, given
+the digest and the channel. The tool checks the bytes and saves them privately at
+`<workspace>/.cotal/attachments/<hex>/<name>`, where the workspace is the root the manager launched
+the agent in, usually your project folder. The attachments folder carries its own `.gitignore`, so
+`git add -A` does not pick up fetched files. An image of up to 5 MiB also comes back as an image in
+hosts that show tool images.
+
 ## How long it lasts
 
 An attachment lasts 14 days. `pin` keeps it until the space is deleted. The uploader or the agent

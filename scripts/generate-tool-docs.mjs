@@ -17,8 +17,8 @@ const here = dirname(fileURLToPath(import.meta.url));
 const out = join(here, "..", "docs", "mcp-tools.mdx");
 
 // A representative config: open-mode-ish (no creds ⇒ the capability-gated tools are
-// included and marked below), subscribed to `general` so channel-defaulted arguments render a
-// concrete example. Channels are NOT a default: an agent whose persona lists none joins none, and
+// included and marked below), holding `artifacts` because that one tool has no open-mode exception,
+// subscribed to `general` so channel-defaulted arguments render a concrete example. Channels are NOT a default: an agent whose persona lists none joins none, and
 // its `cotal_send` renders "no default" instead. The preamble below says so.
 const config = {
   space: "main",
@@ -28,6 +28,7 @@ const config = {
   allowSubscribe: ["general"],
   allowPublish: ["general"],
   kind: "agent",
+  capabilities: ["artifacts"],
 };
 
 /** Side-effect + availability annotations, keyed by tool name. Every spec MUST have one. */
@@ -171,6 +172,13 @@ const ANNOTATIONS = {
     effect: "tears down and rebuilds your own mesh connection",
     availability: "always",
     notes: "The tool result is authoritative over any prose about the outcome.",
+  },
+  artifact_fetch: {
+    effect: "saves a file in your workspace",
+    availability:
+      "capability-gated: only for personas declaring `capabilities: [artifacts]`, open mode included ([artifacts](artifacts.mdx)). A session started outside a manager has no workspace root, so the tool refuses there",
+    notes:
+      "The file lands at `<workspace>/.cotal/attachments/<hex>/<name>`, where `<hex>` is the digest without its `sha256:` prefix and `<name>` is the artifact's name reduced to one safe file name. The workspace is the root the manager launched you in, usually your project folder. The attachments folder carries its own `.gitignore`, so `git add -A` does not pick up fetched files. Fetching the same artifact again writes the same file. An image of up to 5 MiB comes back as an image in Claude Code, Codex, Jcode and pi; other hosts, and larger images, give only the path.",
   },
 };
 
