@@ -8,6 +8,7 @@ import { CLAUDE_EFFORT_LEVELS } from "./models.js";
 import { resolveHostExe } from "./once-exit.js";
 import { CLAUDE_PROVIDER_KEYS } from "./provider-keys.js";
 import { STRUCTURED_VERSION, record, structuredArgs } from "./structured-transport.js";
+import { pinSession } from "./session-state.js";
 
 export const PERMISSION_MODE_ID = "permission-mode";
 export const STRUCTURED_PERMISSION_MODES = ["default", "plan"] as const;
@@ -105,11 +106,13 @@ export function buildStructuredLaunch(opts: LaunchOpts, controller: string): Lau
   const artifacts: string[] = [];
   try {
     const control = controlEndpoint(opts.space, opts.name, artifacts);
+    const pin = pinSession(opts);
+    plan.args.push(...pin.args);
     const agentFile = opts.configPath && resolve(opts.configPath);
     const persona = agentFile ? loadAgentFile(agentFile).persona : undefined;
     if (persona) plan.args.push("--append-system-prompt-file", writeLaunchArtifact(artifacts, "cotal-claude-persona-", "persona.md", persona));
-    return { command: process.execPath, args: [controller], headless: true, control, artifacts, env: {
-      ...env, ...aclEnv(opts), ...nameEnv(opts),
+    return { command: process.execPath, args: [controller], headless: true, control, artifacts, ...(pin.sessionStatePath ? { sessionStatePath: pin.sessionStatePath } : {}), env: {
+      ...env, ...pin.env, ...aclEnv(opts), ...nameEnv(opts),
       ...materialEnv({ ...opts, control }, artifacts),
       [STRUCTURED_PLAN_ENV]: writeLaunchArtifact(artifacts, "cotal-claude-structured-", "plan.json", JSON.stringify(plan)),
       COTAL_CONTROL_SOCKET: control.path,

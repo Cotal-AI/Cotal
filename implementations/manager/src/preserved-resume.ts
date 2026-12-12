@@ -1138,7 +1138,7 @@ export class PreservedResume {
       const custody = await this.reserveCustody(runtime);
       if (custody) await this.recordSlotCustody({ name: entry.name, id: resumeId, lifecycleUid: entry.identity.lifecycleUid }, custody);
       prepared.spawned = true;
-      const handle = await this.spawnCustodied(runtime, entry.name, prepared.spec, entry.launch.cwd, custody);
+      const handle = await this.spawnCustodied(runtime, entry.name, prepared.spec, entry.launch.cwd, custody, entry.launch.connector);
       const managed: ManagedAgent = {
         name: entry.name,
         ...(entry.displayName !== undefined ? { displayName: entry.displayName } : {}),
@@ -1234,7 +1234,8 @@ export class PreservedResume {
    *  continuation is armed at readiness, one with it once its session is proved. Returns why the
    *  session could not be rebound, and the caller stops the seat. */
   private async armResumedSeat(managed: ManagedAgent, connector: ExecutionConnector, prepared: PreparedResume, supervised: SupervisedRestart | undefined): Promise<string | undefined> {
-    if (supervised && managed.restart && !connector.supportsSessionContinuation && !prepared.exact) {
+    const continues = connector.supportsSessionContinuation && managed.restart?.sessionStatePath !== undefined;
+    if (supervised && managed.restart && !continues && !prepared.exact) {
       managed.restart.armed = true;
       return undefined;
     }
