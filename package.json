@@ -162,6 +162,7 @@
     "smoke:run-cancel-observation": "tsx implementations/auth/smoke/run-cancel-observation.smoke.ts",
     "smoke:orientation": "tsx extensions/connector-core/smoke/orientation.smoke.ts",
     "smoke:briefing": "tsx extensions/connector-core/smoke/briefing.smoke.ts",
+    "smoke:artifact-fetch-tool": "tsx extensions/connector-core/smoke/artifact-fetch-tool.smoke.ts",
     "smoke:claude-orientation-boot": "tsx extensions/connector-claude-code/smoke/orientation-boot.smoke.ts",
     "smoke:presence-progress": "tsx packages/workspace/smoke/presence-progress.smoke.ts",
     "smoke:output": "tsx packages/workspace/smoke/output.smoke.ts",
