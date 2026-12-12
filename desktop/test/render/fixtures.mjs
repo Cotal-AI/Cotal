@@ -2285,6 +2285,18 @@ export const scenarios = [
     const first = paints.findIndex(paint => paint.title === "Cotal couldn't finish updating");
     assert.ok(first > 0 && paints.slice(0, first).every(paint => paint.title !== "Cotal couldn't finish updating"), "the verdict follows an earlier state, it is not the first paint");
   } },
+  // macOS: the app stopped between writing "installing" and writing the result. The next launch is on the target version, or still on the
+  // old one, and the window must not stay on "Installing Cotal…" for the whole session.
+  ...[["target", "0.156.0", "0.155.0"], ["previous", "0.157.0", "0.156.0"]].map(([running, target, from]) => ({ name: `mac-unfinished-install-record-${running}`,
+    state: { installed: true, signedIn: true, connected: true, platform: "darwin", appUpdate: { phase: "current" },
+      appReceipt: { schema: 1, from, target, phase: "installing", reopen: true, relaunchPending: true, reason: null } },
+    expect: async page => {
+      await page.waitForTimeout(1500);
+      const seen = { word: await page.locator("#sidebar-status-word").textContent(), title: await page.locator("#connection-title").textContent(), description: await page.locator("#connection-description").textContent(), applied: await page.locator("#applied-update").textContent() };
+      console.log(`REPRO unfinished install record (${running} version running):`, JSON.stringify(seen));
+      assert.notEqual(seen.description, "Installing Cotal…", "an install the app did not finish is not shown as still running");
+      assert.notEqual(seen.applied, `Installing Cotal ${target}…`);
+    } })),
   { name: "windows-update-ready-unconfirmed", state: { installed: true, signedIn: true, connected: true, platform: "win32",
     appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true, code: 23, outcome: "started-unconfirmed", continuity: { state: "unconfirmed" } } }, expect: async page => {
     assert.notEqual(await page.locator("#connection-title").textContent(), "Cotal is updating");
