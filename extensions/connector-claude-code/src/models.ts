@@ -158,8 +158,12 @@ export async function listClaudeModels(opts: ModelCatalogOpts = {}): Promise<Mod
   return askClaude(opts, "its models", readModels);
 }
 
-/** A context tag such as `[1m]` picks the context window a model runs with, not the model. */
-const CONTEXT_TAG = /\[\d+[km]\]$/i;
+/** `[1m]` asks for a model's 1M context window, and is the one context tag claude documents. Claude
+ *  2.1.340 drops it where the window is native and keeps it otherwise, as on `claude-opus-4-6[1m]`, so
+ *  it is dropped from the answer to name the model's row. Whether the login may open that window shows
+ *  only at the first turn. Claude keeps any other tag as given, such as `[5m]`, so the value stays
+ *  unlisted and is refused. */
+const ONE_MILLION = /\[1m\]$/;
 
 /** The model claude runs for a launch's `--model` value, as claude itself resolves it: the model its
  *  settings name once the value is applied. A value its list does not show but it takes, such as
@@ -167,7 +171,7 @@ const CONTEXT_TAG = /\[\d+[km]\]$/i;
  *  does not know comes back as given. */
 export async function resolveClaudeModel(model: string, opts: ModelCatalogOpts = {}): Promise<string> {
   const applied = await askClaude(opts, "the model it runs", (ask) => appliedFor(ask, model));
-  return applied.model.replace(CONTEXT_TAG, "");
+  return applied.model.replace(ONE_MILLION, "");
 }
 
 async function askClaude<T>(opts: ModelCatalogOpts, what: string, read: (ask: AskClaude) => Promise<T>): Promise<T> {
