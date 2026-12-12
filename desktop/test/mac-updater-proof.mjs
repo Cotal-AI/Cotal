@@ -43,6 +43,8 @@ const server = createServer((req, res) => {
   requests.push({ at: Date.now(), path: req.url, mode });
   if (req.url === '/latest.json') {
     if (mode === 'publication') { res.writeHead(404); res.end(); return; }
+    // A dropped connection fails the check; a 404 or 500 status is read as a publication gap instead.
+    if (mode === 'check-error') { res.destroy(); return; }
     const manifest = { version: '0.164.9', platforms: { [`darwin-${process.arch === 'arm64' ? 'aarch64' : 'x86_64'}`]: { url: 'http://127.0.0.1:43189/update.tar.gz', ...(mode === 'missing-signature' ? {} : { signature: mode === 'install-error' ? invalidSignature : mode === 'bad-signature' ? signature.slice(0, -8) + 'AAAAAAAA' : signature }) } } };
     res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(manifest)); return;
   }
@@ -293,7 +295,20 @@ try {
     await until('manual update available with automatic updates off', () => ax('text', 'settings-update-summary'), text => text.includes('Automatic updates are off. Choose Download update.'));
     await ax('click', 'restart-update');
     await until('verified manual update', () => ax('text', 'settings-update-summary'), text => text.includes('downloaded and verified'));
+    mode = 'check-error';
+    await ax('click', 'check-updates');
+    await until('check fails while the verified update is held', () => ax('text', 'settings-update-summary'), text => text.startsWith('Desktop update failed:'));
+    const checksBefore = requests.filter(item => item.path === '/latest.json').length;
+    const downloadsBefore = requests.filter(item => item.path === '/update.tar.gz').length;
+    mode = 'valid';
+    await ax('click', 'restart-update');
+    const retried = await until('Try again after a failed check', async () => ({ checks: requests.filter(item => item.path === '/latest.json').length - checksBefore, version: installed() }), item => item.checks > 0 || item.version !== '0.164.8');
+    assert.ok(retried.checks > 0 && retried.version === '0.164.8', `Try again after a failed check must check again before it installs: ${JSON.stringify(retried)}`);
+    assert.equal(requests.filter(item => item.path === '/update.tar.gz').length, downloadsBefore, 'The held verified bytes are not downloaded again');
+    record('failed check retried before install', retried);
   }
+  // Under either answer to the failed-check retry, the confirmed candidate ends either installing or ready again.
+  const retryInstalled = !hiddenApply && await until('failed-check retry settled', async () => installed() !== '0.164.8' || (await ax('text', 'settings-update-summary')).includes('downloaded and verified'), Boolean).then(() => installed() !== '0.164.8');
   const windowSamples = [];
   let sampling = true;
   const sampleWindow = (async () => {
@@ -320,7 +335,7 @@ try {
   })();
   try {
     if (hiddenApply) await ax('close');
-    else await ax('click', 'restart-update');
+    else if (!retryInstalled) await ax('click', 'restart-update');
     await until('target app bundle replaced', async () => installed(), version => version === '0.164.9');
     const updated = await until('launchd service answers on target with a new process', async () => {
       const reply = await call('daemon', 'status');
