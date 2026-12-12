@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { readFileSync, realpathSync } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
+import { runningTimer } from "@cotal-ai/core";
 import { validUpdateAdmission, type UpdateAdmission } from "@cotal-ai/workspace";
 import { UpdateStepTimeout } from "@cotal-ai/cli/update";
 import type { ExecutionPreinstallRequest } from "./execution-preinstall.js";
@@ -46,8 +47,8 @@ export async function targetExecutionPreinstall(root: string, installedEntry: st
     };
     child.stdout.on("data", chunk => collect(chunk, "stdout"));
     child.stderr.on("data", chunk => collect(chunk, "stderr"));
-    const timer = setTimeout(() => { failure = "target pre-install checks timed out"; timedOut = true; terminate(); }, 120_000);
-    const clear = () => { clearTimeout(timer); if (escalation) clearTimeout(escalation); };
+    const timer = runningTimer(120_000, () => { failure = "target pre-install checks timed out"; timedOut = true; terminate(); });
+    const clear = () => { timer.clear(); if (escalation) clearTimeout(escalation); };
     child.once("error", error => { clear(); reject(error); });
     child.once("close", status => { clear(); if (timedOut) reject(new UpdateStepTimeout(failure, "target pre-install checks timed out")); else if (failure) reject(new Error(failure)); else resolve({ status, stdout, stderr }); });
   });
