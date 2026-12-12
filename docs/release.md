@@ -44,8 +44,11 @@ pnpm release:cut <main-sha>
 ```
 
 The command refuses a commit that is not on `main`, and a commit that carries no changeset. It
-then waits until the version PR carries the commit, sits on the head of `main`, and has its pack.
-Then it merges the version PR by its head commit.
+then reads the npm record of every public package in the fixed group, with plain unauthenticated
+requests, and refuses before anything is merged if one has no record or the registry cannot be
+read. See [Add a public package](#adding-a-publishable-package). It then waits until the version PR
+carries the commit, sits on the head of `main`, and has its pack. Then it merges the version PR by
+its head commit.
 
 That merge publishes the release. The workflow run for the merge finds the run for the merge's
 parent commit, checks that the parent run built its pack from the same tree, and uploads that
@@ -204,6 +207,33 @@ The workflow authenticates with GitHub OIDC and never falls back to a long-lived
 missing package or a missing publisher authorization is an access problem. It is not permission to
 borrow other credentials.
 
+## Add a public package [#adding-a-publishable-package]
+
+The publish workflow cannot create a package that npm has never held. Its upload of a new name
+fails with `E404 Not Found` after the packages before it are already published, and the release
+stops half way. A new public package therefore needs its first version from a package owner before
+a release can include it:
+
+1. The owner publishes the first version once from their own machine with
+   `npm publish --access=public`.
+2. The owner adds the trusted publisher to the new package in its npm settings, as described in
+   [Configure npm](#configure-npm).
+
+A trusted publisher that has not completed a publish within two days of its creation expires, so
+the next release should follow step 2 soon.
+
+`pnpm release:cut` checks every public package in the fixed group with plain requests before it
+merges the version PR, and fails until step 1 is done. It prints one line that names each package
+without a record, then the two steps, and merges nothing. A registry that does not answer is not
+read as a missing package. The command retries once and then refuses, saying that the record could
+not be read.
+
+A pull request that adds a public package to the fixed group in
+[`.changeset/config.json`](../.changeset/config.json), or makes a private package public, fails its
+Docs check with the same message. A pull request that adds no such package reads nothing.
+
+A package whose record exists but holds no version counts as having no record.
+
 ## Staged mode
 
 Staged mode is optional, off by default, and not yet qualified for use. It is on only when the
@@ -254,10 +284,6 @@ See [Publish](#publish).
 See [Prepare the version](#prepare-the-version).
 
 ### Trusted publishing [#trusted-publishing]
-
-See [Configure npm](#configure-npm).
-
-### Adding a publishable package [#adding-a-publishable-package]
 
 See [Configure npm](#configure-npm).
 

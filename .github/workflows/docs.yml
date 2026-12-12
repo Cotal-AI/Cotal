@@ -64,6 +64,10 @@ on:
       - 'extensions/*/src/**'
       - 'extensions/*/package.json'
       - 'extensions/*/typedoc.json'
+      - 'bin/package.json'
+      - '.changeset/config.json'
+      - 'scripts/check-new-package-records.mjs'
+      - 'scripts/npm-package-records.mjs'
       - '.github/workflows/docs.yml'
   release:
     types: [published]
@@ -98,6 +102,14 @@ jobs:
           cache: npm
           cache-dependency-path: website/package-lock.json
       - run: pnpm install --frozen-lockfile
+      # A package added to the fixed group, or made public, needs its npm record before the release
+      # cut: the publish workflow cannot create a package. Unauthenticated reads, no secret.
+      - name: Require an npm record for each added public package
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE"
+          node scripts/check-new-package-records.mjs "$BASE" HEAD
       # The site publishes the TypeScript reference; TypeDoc's warnings stay visible in this log.
       - run: pnpm gen:tsdocs
       - run: npm ci
