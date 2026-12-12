@@ -45,6 +45,12 @@ const SPARE_COVERAGE = new Set([
   "implementations/manager/smoke/lease-loss-keeps-serving.smoke.ts",
   // Its default stop runs over a seat still waiting for readiness and asserts that the PTY exited.
   "implementations/manager/smoke/shutdown-custody.smoke.ts",
+  // Cell d stops with `{ withAgents: false }` so the sleeping seat survives the Manager restart;
+  // teardown in `finally` stops with `{ withAgents: true }`.
+  "implementations/manager/smoke/claude-session-binding.smoke.ts",
+  // Cells 2 and 3 call `first.stop()` so the sleeping Codex seat survives for the second Manager to wake;
+  // teardown in `finally` stops both Managers with `{ withAgents: true }`.
+  "implementations/manager/smoke/codex-wake-after-restart.smoke.ts",
 ]);
 
 /**
@@ -247,7 +253,7 @@ check(
 const custodialSrc = readFileSync(join(ROOT, "implementations/manager/src/runtime/custodial-pty.ts"), "utf8");
 check(
   "CustodialPtyRuntime exposes release() that removes its custody record and then closes the seat socket",
-  /release:\s*\(\)\s*=>\s*\{\s*this\.records\.delete\(rec\.id\);\s*seat\.close\(\);\s*\}/.test(custodialSrc),
+  /release:\s*\(\)\s*=>\s*\{\s*this\.records\.delete\(rec\.id\);\s*seat\.release\(\);\s*\}/.test(custodialSrc),
 );
 const legacySrc = readFileSync(join(ROOT, "implementations/manager/src/runtime/pty.ts"), "utf8");
 check(
