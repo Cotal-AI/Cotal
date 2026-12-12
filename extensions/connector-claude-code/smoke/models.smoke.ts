@@ -93,7 +93,7 @@ console.log("claude connector: the model catalog asks claude, never hangs, and f
     aliases.every((m) => JSON.stringify(m.aliases) === JSON.stringify([rows.get(m.id)?.resolvedModel])) && pinned.every((m) => m.aliases === undefined),
     catalog.models.map((m) => [m.id, m.aliases]),
   );
-  const modelRefusal = (model: string) => catalogChoiceRefusal(claudeConnector, { model }, async () => catalog);
+  const modelRefusal = (model: string) => catalogChoiceRefusal(claudeConnector, { model }, async () => catalog, { resolvedBinaries: { claude: bin } });
   const [byAlias, byResolved, unlisted] = await Promise.all([modelRefusal("opus"), modelRefusal("claude-opus-5-5"), modelRefusal("gpt sol 6.1")]);
   check(
     "a claude.ai subscription login's catalog is complete: core launches an alias and the model it resolves to, and refuses a model claude does not list",
@@ -155,7 +155,7 @@ console.log("claude connector: the model catalog asks claude, never hangs, and f
   const checked = await readModelCatalog({ name: "claude", listModels: () => catalog }, {}).then(() => "read", (e: Error) => e.message);
   check("core reads the catalog as consistent: one default model, and every default among its model's values", checked === "read", checked);
   // The launch check a spawn runs, against this catalog where the organization turns fast off.
-  const refusal = (modes: Record<string, boolean>) => catalogChoiceRefusal(claudeConnector, { model: "opus", modes }, async () => catalog);
+  const refusal = (modes: Record<string, boolean>) => catalogChoiceRefusal(claudeConnector, { model: "opus", modes }, async () => catalog, { resolvedBinaries: { claude: bin } });
   const on = await refusal({ fast: true });
   check("core refuses a launch that turns the unavailable fast on, with claude's reason", on?.includes(ORG_OFF) === true, on);
   const off = await refusal({ fast: false });
@@ -214,14 +214,15 @@ console.log("claude connector: the model catalog asks claude, never hangs, and f
   // The account claude 2.1.322 reports when ANTHROPIC_API_KEY is its only credential.
   const account = { tokenSource: "none", apiKeySource: "ANTHROPIC_API_KEY", apiProvider: "firstParty" };
   const reply = { ...recorded.loggedOut, response: { ...recorded.loggedOut.response, response: { ...recorded.loggedOut.response.response, account } } };
-  const catalog = await ask(standIn("api-key", reply).bin);
+  const { bin } = standIn("api-key", reply);
+  const catalog = await ask(bin);
   check(
     "a reply with no login token but an API key source lists the models instead of saying claude is logged out",
     catalog.unavailable === undefined && JSON.stringify(catalog.models.map((m) => m.id)) === JSON.stringify(["opus", "fable", "sonnet", "haiku"]),
     catalog,
   );
-  const unlisted = await catalogChoiceRefusal(claudeConnector, { model: "gateway-model" }, async () => catalog);
-  const unlistedVariant = await catalogChoiceRefusal(claudeConnector, { model: "gateway-model", variant: "high" }, async () => catalog);
+  const unlisted = await catalogChoiceRefusal(claudeConnector, { model: "gateway-model" }, async () => catalog, { resolvedBinaries: { claude: bin } });
+  const unlistedVariant = await catalogChoiceRefusal(claudeConnector, { model: "gateway-model", variant: "high" }, async () => catalog, { resolvedBinaries: { claude: bin } });
   check(
     "an API key login's catalog is incomplete, so core leaves a model it does not list to claude, and still refuses a variant on it",
     typeof catalog.incomplete === "string" && unlisted === undefined && unlistedVariant?.includes(`does not list model "gateway-model", so its variant cannot be checked`) === true,
