@@ -660,21 +660,23 @@ process.exit(1);
 
 {
   const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
-  const fixture = fake({ cache: async () => { await sleep(30); return ok(""); } });
-  const npm = fixture.rt.npmAsync;
-  let calls = 0;
-  fixture.rt.archiveViewLimitMs = 1;
-  fixture.rt.archiveCacheLimitMs = 1;
-  fixture.rt.npmAsync = (args, cache, forward, stop) => {
-    assert.equal(stop, undefined);
-    calls++;
-    return npm(args, cache, forward, stop);
+  const fixture = fake();
+  const signals: (AbortSignal | undefined)[] = [];
+  fixture.rt.archiveViewLimitMs = 50;
+  fixture.rt.npmAsync = (_args, _cache, _forward, stop) => {
+    signals.push(stop);
+    return new Promise<CommandResult>(resolve => {
+      if (!stop) return;
+      stop.addEventListener("abort", () => resolve({ status: null, stdout: "", stderr: "", stopped: true }), { once: true });
+    });
   };
+  let refusal: unknown;
   try {
     Object.defineProperty(process, "platform", { ...platform, value: "win32" });
-    await checkReleaseArchives(VERSION, fixture.rt);
-    check("Windows archive checks ignore limits and pass no abort signal", calls > 0);
+    await Promise.race([checkReleaseArchives(VERSION, fixture.rt).catch((error: unknown) => { refusal = error; }), sleep(5000)]);
   } finally { Object.defineProperty(process, "platform", platform); }
+  check("Windows archive checks pass the check's abort signal to npm", signals.length > 0 && signals.every(signal => signal instanceof AbortSignal), signals.length);
+  check("Windows archive checks apply the limit and refuse with its sentence", refusal instanceof ReleaseCheckTimedOut && refusal.message.startsWith("npm was still reading metadata for cotal-ai@9.9.9 after"), refusal);
 }
 
 // The words of the limits as a person reads them: the constants' own values, in natural units.

@@ -5,7 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { runningTimer, type RunningTimer } from "@cotal-ai/core";
-import { cmdSpawnSpec, beginGlobalUpdateChild, defaultStartToken, processGroupMembers, processStartToken } from "@cotal-ai/workspace";
+import { cmdSpawnSpec, beginGlobalUpdateChild, defaultStartToken, endWindowsProcessTree, processGroupMembers, processStartToken } from "@cotal-ai/workspace";
 import { withInstallUmask } from "../lib/install-umask.js";
 import { npmInvocation, npmLifecycleEnvironment, npmUpdateChildEnvironment } from "../lib/npm-invocation.js";
 import { compareSemver } from "../seed/reconcile.js";
@@ -392,7 +392,8 @@ function finishInterrupt(interrupted: (typeof FORWARDED_SIGNALS)[number], remove
 }
 
 /** Run npm and wait for it. `stop` ends the call from outside: where the call has its own process group (POSIX, with a cache) the whole group
- *  is stopped, SIGTERM then SIGKILL, and the call returns only once the group is gone; elsewhere only the child process is stopped. A stopped
+ *  is stopped, SIGTERM then SIGKILL, and the call returns only once the group is gone; on Windows the tree under the cmd.exe child is
+ *  ended from the identity recorded at start; elsewhere only the child process is stopped. A stopped
  *  call returns with `stopped` set, and an aborted signal given up front starts nothing. */
 export async function runNpmAsync(args: string[], cache?: string, stopOnSignal = false, stop?: AbortSignal, groupReader: ArchiveGroupReader = { members: processGroupMembers, start: defaultStartToken }): Promise<CommandResult> {
   let interrupted: (typeof FORWARDED_SIGNALS)[number] | undefined;
@@ -423,6 +424,7 @@ export async function runNpmAsync(args: string[], cache?: string, stopOnSignal =
     child.stdout?.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
     child.stderr?.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
     child.once("error", cause => { error = cause.message; });
+    const windowsRoot = stop && process.platform === "win32" ? windowsTreeRoot(child.pid) : undefined;
     if (launch) {
       let permitted = false;
       if (child.pid !== undefined) {
@@ -454,13 +456,13 @@ export async function runNpmAsync(args: string[], cache?: string, stopOnSignal =
         stoppedByCaller = true;
         if (child.exitCode !== null || child.signalCode !== null) return;
         if (launch && child.pid !== undefined && child.pid > 1 && inspect) stopping ??= stopDetachedGroup(child, child.pid, "release-check", "SIGTERM", rejectClose, inspect);
-        else if (launch) {
+        else if (launch || (process.platform === "win32" && !endWindowsTree(child.pid, windowsRoot))) {
           child.stdout?.destroy();
           child.stderr?.destroy();
           child.unref();
           rejectClose(new ArchiveStopUnconfirmed());
         }
-        else child.kill();
+        else if (process.platform !== "win32") child.kill();
       };
       if (stop.aborted) stopChild();
       else {
@@ -504,6 +506,19 @@ export async function runNpmAsync(args: string[], cache?: string, stopOnSignal =
     removeSignals?.();
     npm?.config?.dispose();
   }
+}
+
+/** npm on Windows is npm.cmd under cmd.exe, and ending cmd.exe leaves the real npm running. A stoppable call records cmd.exe's
+ *  creation token as soon as it starts, while that pid is known to be this child. */
+function windowsTreeRoot(pid: number | undefined): string | undefined {
+  if (pid === undefined) return undefined;
+  try { return defaultStartToken(pid); } catch { return undefined; }
+}
+
+/** End the whole tree under the recorded cmd.exe. Without a recorded identity, or when the tree cannot be shown ended, the stop is unconfirmed. */
+function endWindowsTree(pid: number | undefined, token: string | undefined): boolean {
+  if (pid === undefined || token === undefined) return false;
+  try { return endWindowsProcessTree(pid, token); } catch { return false; }
 }
 
 export function runNpm(args: string[], inherit = false): CommandResult {

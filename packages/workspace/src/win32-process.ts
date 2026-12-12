@@ -104,7 +104,7 @@ export function windowsHolderEvidence(pid: number): { boot: number; start: strin
   }, pid);
 }
 
-/** A self-contained, read-only native query. Self-update runs it in a helper so npm can replace the addon.
+/** A self-contained native call. Self-update runs it in a helper so npm can replace the addon.
  * The callback must close over no values and return JSON data. */
 export function readWindowsBinding<A, T>(read: (binding: Win32ProcessBinding, args: A) => T, args: A): T {
   if (!outsideInstall.getStore()) return read(win32ProcessBinding(), args);
@@ -114,6 +114,21 @@ export function readWindowsBinding<A, T>(read: (binding: Win32ProcessBinding, ar
   });
   if (result.error || result.status !== 0) throw new Error("could not read Windows identity through the update helper");
   return JSON.parse(result.stdout) as T;
+}
+
+/** End the process tree under `pid`, whose creation token is `token`, through the kernel handles captured for it, never by a
+ *  reusable pid or a name, and report whether every captured member exited within `deadlineMs`. A root that is no longer that
+ *  process, or a tree that cannot be captured whole, throws. Self-update runs it in a helper, as {@link readWindowsBinding} does. */
+export function endWindowsProcessTree(pid: number, token: string, deadlineMs = 3000): boolean {
+  return readWindowsBinding((binding, [pid, token, deadlineMs]: [number, string, number]) => {
+    const tree = binding.processTree(pid, token);
+    try {
+      for (const member of [...tree].reverse()) if (!member.exited()) member.terminate();
+      const end = Date.now() + deadlineMs;
+      while (!tree.every((member) => member.exited()) && Date.now() < end) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+      return tree.every((member) => member.exited());
+    } finally { for (const member of tree) member.close(); }
+  }, [pid, token, deadlineMs]);
 }
 
 /** One argument as the Microsoft C runtime parses it back, quoted the way libuv quotes a spawn's
