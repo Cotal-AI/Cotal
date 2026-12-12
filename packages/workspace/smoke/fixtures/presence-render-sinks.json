@@ -1,10 +1,10 @@
 {
   "expected": {
-    "total": 1266,
+    "total": 1267,
     "honest-text": 77,
     "presence-only-glyph/count": 143,
     "command-ack": 25,
-    "non-render/control": 1021
+    "non-render/control": 1022
   },
   "classRationales": {
     "non-render/control": "This candidate handles presence state without making a human work-progress claim. Status tokens, routing, component inputs and presentation metadata are control data; exceptions that report a different kind of status carry an entry-specific reason."
@@ -4259,6 +4259,13 @@
       "rationale": "Connector lifecycle: stores the in-memory turn status field beside the seat status; not a rendered textual progress claim."
     },
     {
+      "path": "extensions/connector-core/src/agent-presence.ts",
+      "kind": "derived-output",
+      "anchor": "this.yieldTurn(status, { turn: t.goalId, ...(note !== undefined ? { note } : {}) })",
+      "class": "non-render/control",
+      "rationale": "Yields each surfaced run turn when the harness turn ends, done or blocked with the failure as its note; the argument is a turn-control token, not a peer's presence, and nothing is rendered here."
+    },
+    {
       "path": "extensions/connector-core/src/tool-specs.ts",
       "kind": "status-token",
       "anchor": "\"offline\"",
@@ -8051,7 +8058,7 @@
     {
       "path": "extensions/connector-core/src/agent.ts",
       "kind": "derived-output",
-      "anchor": "this.presence.setStatus(status, activity)",
+      "anchor": "this.presence.setStatus(status, activity, failure)",
       "class": "non-render/control",
       "rationale": "Forwards the caller's status to the presence component, which publishes it on the wire; the forwarder renders nothing."
     },
