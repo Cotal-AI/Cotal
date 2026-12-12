@@ -10,14 +10,14 @@
  */
 import nodeAssert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
 import { ARTIFACTS_CAPABILITY } from "@cotal-ai/core";
 // RELATIVE, not the package specifier, so the bytes graded are the bytes in this tree.
 import { cotalToolSpecs, type AgentConfig, type MeshAgent, type ToolResult } from "../src/index.js";
-import { ARTIFACT_FETCH_IMAGE_MAX_BYTES, attachmentFileName } from "../src/tool-specs-artifacts.js";
+import { ARTIFACT_FETCH_IMAGE_MAX_BYTES, attachmentFileName, attachmentPath } from "../src/tool-specs-artifacts.js";
 
 const counted = countedAssert(nodeAssert);
 const assert: typeof nodeAssert = counted.assert;
@@ -35,12 +35,13 @@ const digestOf = (bytes: Uint8Array) => `sha256:${createHash("sha256").update(by
 const hexOf = (digest: string) => digest.slice("sha256:".length);
 
 /** A stand-in agent whose endpoint answers the artifacts reads with `stored`. */
-function agentServing(stored: { bytes: Uint8Array; name: string; mediaType: string }): MeshAgent {
+function agentServing(stored: { bytes: Uint8Array; name: string; mediaType: string }, onChunk?: () => void): MeshAgent {
   const reply = (data: unknown) => ({ reply: { ok: true, data } });
   return {
     invokeEndpoint: async (_endpoint: string, command: string, args?: Record<string, unknown>) => {
       if (command === "fetch-begin") return reply({ name: stored.name, mediaType: stored.mediaType, size: stored.bytes.byteLength });
       if (command === "fetch-chunk") {
+        onChunk?.();
         const offset = args!.offset as number;
         const chunk = stored.bytes.subarray(offset, offset + 64 * 1024);
         return reply({ data: Buffer.from(chunk).toString("base64"), complete: offset + chunk.byteLength >= stored.bytes.byteLength });
@@ -134,6 +135,39 @@ if (process.platform !== "win32") {
     const r = await fetchWith({ COTAL_WORKSPACE_ROOT: root }, serving, { digest, channel: "general" });
     assert.equal(r.isError, true, `a symbolic link at ${label} refuses`);
     assert.deepEqual(readdirSync(elsewhere), [], `and nothing is written through the ${label} link`);
+  }
+  // A link swapped in while the bytes are arriving, before the folders are made: ensureDirNoSymlink
+  // refuses it on the way.
+  {
+    const root = freshRoot("link-swapped-early");
+    const outside = freshRoot("swapped-early-outside");
+    let swapped = false;
+    const swapping = agentServing({ bytes, name: "f.txt", mediaType: "text/plain" }, () => {
+      if (swapped) return;
+      swapped = true;
+      mkdirSync(join(root, ".cotal"), { mode: 0o700 });
+      symlinkSync(outside, join(root, ".cotal", "attachments"));
+    });
+    const r = await fetchWith({ COTAL_WORKSPACE_ROOT: root }, swapping, { digest, channel: "general" });
+    assert.ok(swapped && r.isError === true, "a link swapped in for the attachments folder while the bytes arrive refuses");
+    assert.deepEqual(readdirSync(outside), [], "and nothing is written in the link's target");
+  }
+  // A link swapped in after the folders are made and checked, before the write: only the containment
+  // check right before the write sees it. Driven through attachmentPath and its beforeWrite, the two
+  // steps the tool runs back to back, so the swap lands between them.
+  {
+    const root = freshRoot("link-swapped-late");
+    const outside = freshRoot("swapped-late-outside");
+    const target = attachmentPath(root, digest, "f.txt");
+    const attachments = join(root, ".cotal", "attachments");
+    renameSync(attachments, join(root, ".cotal", "attachments-real"));
+    mkdirSync(join(outside, hexOf(digest)), { mode: 0o700 });
+    symlinkSync(outside, attachments);
+    assert.throws(() => target.beforeWrite(), /no longer resolves inside the workspace/, "a link swapped in after the folders were made refuses before the write");
+    assert.deepEqual(readdirSync(join(outside, hexOf(digest))), [], "and nothing is written in the link's target");
+    // The same check guards the ignore file: a fresh call over the link refuses before creating it.
+    assert.throws(() => attachmentPath(root, digest, "f.txt"), /symlink|no longer resolves inside the workspace/, "the ignore file is not created through the link either");
+    assert.equal(existsSync(join(outside, ".gitignore")), false, "no ignore file in the link's target");
   }
   // A link at the target file itself.
   const root = freshRoot("link-target");

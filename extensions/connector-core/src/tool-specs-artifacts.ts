@@ -4,18 +4,25 @@
  * The bytes come through `fetchArtifact`, which verifies them against the digest asked for, so a file
  * is never written for bytes that do not match. The file goes to
  * `<workspace root>/.cotal/attachments/<digest hex>/<name>` through the private writer: mode 0600, and
- * a symbolic link or another user's file at the target is refused. Every directory on the way is
- * created private and must be a real directory, not a link. The attachments folder holds an ignore
- * file for everything in it, so a fetched file never shows in the workspace's commits.
+ * a symbolic link or another user's file at the target is refused. The directories are made one at a
+ * time, 0700, refusing a link or a non-directory on the way (`ensureDirNoSymlink`), and right before
+ * each write the directory's real path must still be that path under the real workspace root. The
+ * attachments folder holds an ignore file for everything in it, so a fetched file never shows in the
+ * workspace's commits.
+ *
+ * Narrow by design, as `ensureDirNoSymlink` is: this closes a pre-planted link and any link present at
+ * the final check. A process of the same user that swaps a directory for a link between that check
+ * and the no-follow open of the file can still redirect the write; Node has no `openat`, and the
+ * directories are private to that user under the user's own workspace.
  *
  * The workspace root is the one the launcher passes in `COTAL_WORKSPACE_ROOT`. A session started
  * outside a manager has none, and the tool refuses rather than writing under whatever directory the
  * session happens to run in.
  */
-import { lstatSync } from "node:fs";
+import { realpathSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
-import { AGENT_TURN_IMAGE_TYPES, ARTIFACTS_CAPABILITY, createPrivateRecord, fetchArtifact, mkSecretDir, writeSecretFile, type ArtifactsCaller } from "@cotal-ai/core";
+import { AGENT_TURN_IMAGE_TYPES, ARTIFACTS_CAPABILITY, createPrivateRecord, ensureDirNoSymlink, fetchArtifact, writeSecretFile, type ArtifactsCaller } from "@cotal-ai/core";
 import type { MeshAgent } from "./agent.js";
 import { err, type CotalToolSpecDecl, type ToolResult } from "./tool-specs-shared.js";
 
@@ -43,37 +50,25 @@ export function attachmentFileName(name: string): string {
   return safe.length > NAME_MAX ? safe.slice(0, NAME_MAX) : safe;
 }
 
-/** Create `dir` private, refusing when it exists as anything but a real directory. */
-function privateDir(dir: string): void {
-  try {
-    const stat = lstatSync(dir);
-    if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error(`${dir} is not a directory this session created (a link or a file is there)`);
-    return;
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
-  }
-  mkSecretDir(dir);
-  const made = lstatSync(dir);
-  if (made.isSymbolicLink() || !made.isDirectory()) throw new Error(`${dir} is not a directory this session created (a link or a file is there)`);
+/** Refuse unless `dir` is, by its real path, `segments` under the real path of `root`: no link was
+ *  swapped in on the way since the directories were made. Call right before a write into `dir`. */
+function assertContained(root: string, dir: string, ...segments: string[]): void {
+  if (realpathSync(dir) !== join(realpathSync(root), ...segments))
+    throw new Error(`${dir} no longer resolves inside the workspace (a link was put on the way); nothing was written`);
 }
 
-/** Put an ignore file for everything in `dir` when there is none. An existing name, a link included,
- *  is left as it is. */
-function ignoreAll(dir: string): void {
-  try { createPrivateRecord(join(dir, ".gitignore"), "*\n"); }
-  catch (e) { if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e; }
-}
-
-/** Where one artifact is saved, every directory created private on the way. */
-export function attachmentPath(root: string, digest: string, name: string): string {
+/** Make the folders an artifact is saved in, and the attachments folder's ignore file, and return where
+ *  the artifact's file goes and a check to run right before writing it. */
+export function attachmentPath(root: string, digest: string, name: string): { path: string; beforeWrite: () => void } {
   const hex = DIGEST.exec(digest)?.[1];
   if (hex === undefined) throw new Error(`"${digest}" is not a sha256 artifact digest`);
-  const cotal = join(root, ".cotal");
-  const attachments = join(cotal, "attachments");
-  const dir = join(attachments, hex);
-  for (const d of [cotal, attachments, dir]) privateDir(d);
-  ignoreAll(attachments);
-  return join(dir, attachmentFileName(name));
+  const dir = ensureDirNoSymlink(root, ".cotal", "attachments", hex);
+  const attachments = join(root, ".cotal", "attachments");
+  // An ignore file for everything in the folder, once. An existing name, a link included, is left as it is.
+  assertContained(root, attachments, ".cotal", "attachments");
+  try { createPrivateRecord(join(attachments, ".gitignore"), "*\n"); }
+  catch (e) { if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e; }
+  return { path: join(dir, attachmentFileName(name)), beforeWrite: () => assertContained(root, dir, ".cotal", "attachments", hex) };
 }
 
 /** The artifacts calls this tool makes, on the agent's own credential. */
@@ -111,7 +106,9 @@ export function artifactFetchSpec(env: NodeJS.ProcessEnv | undefined): CotalTool
       catch (e) { return err(`artifact_fetch: ${(e as Error).message}`); }
       let path: string;
       try {
-        path = attachmentPath(root, digest, got.name);
+        const target = attachmentPath(root, digest, got.name);
+        path = target.path;
+        target.beforeWrite();
         writeSecretFile(path, Buffer.from(got.bytes));
       } catch (e) {
         return err(`artifact_fetch: the artifact was fetched and verified but not saved: ${(e as Error).message}`);
