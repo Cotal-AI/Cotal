@@ -7,7 +7,7 @@
  * Run: pnpm smoke:auto-update-refusal-retry
  */
 import "../../implementations/cli/smoke/update-isolation.js";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { mock } from "node:test";
@@ -36,26 +36,47 @@ interface AttemptRecord {
   deferred?: string;
 }
 
+interface ObservedFields {
+  attempts: number;
+  failures: number;
+  nextSec: number;
+  deferred: "yes" | "no";
+}
+
 let passed = 0;
 let failed = 0;
-const check = (label: string, cond: boolean): void => {
+const check = (label: string, cond: boolean, obs?: ObservedFields): void => {
   if (cond) {
     passed++;
     console.log(`  ✓ ${label}`);
   } else {
     failed++;
-    console.log(`  ✗ FAIL: ${label}`);
+    const detail = obs
+      ? ` [attempts=${obs.attempts} failures=${obs.failures} next_sec=${obs.nextSec} deferred=${obs.deferred}]`
+      : "";
+    console.log(`  ✗ FAIL: ${label}${detail}`);
   }
 };
-const notReached = (label: string): void => {
+const notReached = (label: string, obs?: ObservedFields): void => {
   failed++;
-  console.log(`  ✗ NOT REACHED: ${label}`);
+  const detail = obs
+    ? ` [attempts=${obs.attempts} failures=${obs.failures} next_sec=${obs.nextSec} deferred=${obs.deferred}]`
+    : "";
+  console.log(`  ✗ NOT REACHED: ${label}${detail}`);
 };
 
-const BIN = join(import.meta.dirname, "..", "dist", "cotal.js");
+const observed = (attempts: number, attempt: AttemptRecord, before: number): ObservedFields => ({
+  attempts,
+  failures: attempt.failures,
+  nextSec: Math.round((attempt.next - before) / 1000),
+  deferred: attempt.deferred !== undefined ? "yes" : "no",
+});
+
+const BIN_RAW = join(import.meta.dirname, "..", "dist", "cotal.js");
+const BIN = existsSync(BIN_RAW) ? realpathSync.native(BIN_RAW) : BIN_RAW;
 const identityKey = Symbol.for("cotal.execution.identity");
 
-const scratch = mkdtempSync(join(tmpdir(), "autoupd-refusal-retry-"));
+const scratch = realpathSync.native(mkdtempSync(join(tmpdir(), "autoupd-refusal-retry-")));
 if (process.platform !== "win32") chmodSync(scratch, 0o700);
 
 const mkPrivate = (...dirs: string[]): void => {
@@ -95,17 +116,21 @@ const runDetachedTick = async (
   cotalHome: string,
   entry: string,
   opts: { prepare?: () => Promise<void>; waitForReport?: boolean } = {},
-): Promise<{ attempt: AttemptRecord; reported: number; before: number }> => {
+): Promise<{ attempt: AttemptRecord; reported: number; schedulerError: boolean; attempts: number; before: number }> => {
   Reflect.set(globalThis, identityKey, Object.freeze({ logicalEntry: entry, loadedEntry: entry }));
   process.env.COTAL_HOME = cotalHome;
   const reports: string[] = [];
+  let attempts = 0;
   const before = Date.now();
   mock.timers.enable({ apis: ["setInterval"] });
   const updater = automaticUpdates({
     version: "0.0.1",
     testDetachedUpdater: true,
     eligible: () => true,
-    prepare: opts.prepare ?? (async () => {}),
+    prepare: async () => {
+      attempts += 1;
+      await opts.prepare?.();
+    },
     abort: async () => {},
     report: (line) => { reports.push(line); },
   });
@@ -119,7 +144,8 @@ const runDetachedTick = async (
     mock.timers.reset();
     Reflect.deleteProperty(globalThis, identityKey);
   }
-  return { attempt: readAttempt(cotalHome), reported: reports.length, before };
+  const schedulerError = reports.some((line) => line.startsWith("automatic update:"));
+  return { attempt: readAttempt(cotalHome), reported: reports.length, schedulerError, attempts, before };
 };
 
 const LABELS = {
@@ -153,8 +179,9 @@ try {
     let firstAttempt: AttemptRecord | undefined;
     try {
       const first = await runDetachedTick(refCotal, BIN);
-      if (first.reported < 1) {
-        notReached(LABELS.refusalFirst);
+      const obs1 = observed(first.attempts, first.attempt, first.before);
+      if (first.reported < 1 || first.schedulerError) {
+        notReached(LABELS.refusalFirst, obs1);
       } else {
         firstReached = true;
         firstAttempt = first.attempt;
@@ -163,6 +190,7 @@ try {
           first.attempt.deferred === undefined
             && first.attempt.failures >= 1
             && first.attempt.next >= first.before + UPDATE_HOUR_MS - 5_000,
+          obs1,
         );
       }
     } catch {
@@ -175,14 +203,16 @@ try {
       try {
         writeAttempt(refCotal, { ...firstAttempt, next: 0 });
         const second = await runDetachedTick(refCotal, BIN);
-        if (second.reported < 1) {
-          notReached(LABELS.refusalSecond);
+        const obs2 = observed(1 + second.attempts, second.attempt, second.before);
+        if (second.reported < 1 || second.schedulerError) {
+          notReached(LABELS.refusalSecond, obs2);
         } else {
           check(
             LABELS.refusalSecond,
             second.attempt.deferred === undefined
               && second.attempt.failures >= 2
               && second.attempt.next >= second.before + UPDATE_DAY_MS - 5_000,
+            obs2,
           );
         }
       } catch {
@@ -208,8 +238,9 @@ try {
         prepare: async () => { throw new Error(waitReason); },
         waitForReport: false,
       });
-      if (wf.attempt.next <= 0) {
-        notReached(LABELS.workflowWait);
+      const obsW = observed(wf.attempts, wf.attempt, wf.before);
+      if (wf.attempt.next <= 0 || wf.schedulerError) {
+        notReached(LABELS.workflowWait, obsW);
       } else {
         const delta = wf.attempt.next - wf.before;
         check(
@@ -218,6 +249,7 @@ try {
             && wf.attempt.failures === 0
             && delta >= 30_000
             && delta <= 90_000,
+          obsW,
         );
       }
     } catch {
@@ -226,27 +258,33 @@ try {
   }
 
   // Cell 4: control — ordinary non-deferred failure counts 1 then 2 and backs off 1 hour then 1 day.
+  // executionIdentity() requires a canonical `<pkg>/dist/cotal.js` whose package.json declares cotal-ai.
   {
     const failDir = join(scratch, "ordinary-fail");
     const failHome = join(failDir, "home");
     const failCotal = join(failHome, ".cotal");
     const failXdg = join(failDir, "xdg");
-    const failEntry = join(failDir, "failing-updater.cjs");
-    mkPrivate(failDir, failHome, failCotal, failXdg);
+    const failPkg = join(failDir, "pkg");
+    const failDist = join(failPkg, "dist");
+    const failEntry = join(failDist, "cotal.js");
+    mkPrivate(failDir, failHome, failCotal, failXdg, failPkg, failDist);
     process.env.HOME = failHome;
     process.env.XDG_CONFIG_HOME = failXdg;
+    writeFileSync(join(failPkg, "package.json"), JSON.stringify({ name: "cotal-ai", bin: { cotal: "./dist/cotal.js" } }), { mode: 0o600 });
     writeFileSync(failEntry, 'console.error("ordinary failure"); process.exit(3);\n', { mode: 0o600 });
     seedCheck(failCotal, "99.0.0");
     writeAttempt(failCotal, { version: "99.0.0", failures: 0, result: "due", next: 0 });
     try {
       const first = await runDetachedTick(failCotal, failEntry);
-      if (first.reported < 1) {
-        notReached(LABELS.ordinaryFailure);
+      const obsF1 = observed(first.attempts, first.attempt, first.before);
+      if (first.reported < 1 || first.schedulerError) {
+        notReached(LABELS.ordinaryFailure, obsF1);
       } else {
         writeAttempt(failCotal, { ...first.attempt, next: 0 });
         const second = await runDetachedTick(failCotal, failEntry);
-        if (second.reported < 1) {
-          notReached(LABELS.ordinaryFailure);
+        const obsF2 = observed(first.attempts + second.attempts, second.attempt, second.before);
+        if (second.reported < 1 || second.schedulerError) {
+          notReached(LABELS.ordinaryFailure, obsF2);
         } else {
           check(
             LABELS.ordinaryFailure,
@@ -257,6 +295,7 @@ try {
               && second.attempt.deferred === undefined
               && second.attempt.failures === 2
               && second.attempt.next >= second.before + UPDATE_DAY_MS - 5_000,
+            obsF2,
           );
         }
       }
