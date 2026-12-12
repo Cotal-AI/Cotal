@@ -159,6 +159,10 @@ type UngatedExemption = { reason: string; recheckBy: string };
 // pre-install check and the daemon client's reply wait count only the time the update ran.
 // 37 → 36 on 2026-12-12: the update waits freeze suite passes once those waits count a pause for at most two
 // seconds, and is gated through a fragment.
+// 36 → 37 on 2026-12-12: the Claude held chat suite is a red reproduction, held out of the gate until the
+// plugin's hooks module keeps a conversation under an app host held with no model turn.
+// 37 → 36 on 2026-12-12: the Claude held chat suite passes once the hooks module starts and renews the
+// hold, and is gated through a fragment.
 const EXPECTED_EXEMPTIONS = 36;
 // Reviewed 2026-12-01, when every date below fell due and reddened this gate. The entries written with
 // `standing` each name a tool, a login or an argument that no CI job supplies: the workflows install
