@@ -1,5 +1,11 @@
 # @cotal-ai/core
 
+## 0.205.0
+
+### Minor Changes
+
+- ac4e910: `fetchArtifact`, `beginPut` and `commitPut` can now be cancelled with an `AbortSignal`, passed as `{ signal }` in a new optional last argument. Once the signal aborts, the call rejects with the signal's reason, sends no further endpoint call or `fetch-chunk`, and stops a range request that the store has not answered. A call without a signal behaves as before.
+
 ## 0.204.0
 
 ### Minor Changes
