@@ -127,6 +127,9 @@ the space.
 - **Clients.** `putArtifact` and `fetchArtifact` in `@cotal-ai/core` handle both kinds of store. A
   client from before this release cannot upload to or download from a space on a direct store. It gets
   a refusal that says so.
+- **Cancelling.** `fetchArtifact`, `beginPut` and `commitPut` take an optional `{ signal }`. When the
+  signal aborts, the call rejects with the signal's reason and sends no further request, including a
+  range request still waiting on the store.
 
 ### Binding a direct store
 

@@ -13,6 +13,9 @@
  *    sends them to the upload link `beginPut` returns, such as a browser. Neither hashes anything.
  *  - `listArtifacts`, `confirmAttach`, `pinArtifact`: one call each.
  *
+ * `fetchArtifact`, `beginPut` and `commitPut` take an optional `signal`. Once it aborts, the call rejects
+ * with the signal's reason and sends nothing more; a request already in flight settles unobserved.
+ *
  * A refusal is thrown as the daemon sent it (`EpEnvelopeError` with its code and outcome).
  */
 import { createHash } from "node:crypto";
@@ -33,8 +36,16 @@ export interface ArtifactsCaller {
   invokeService(endpoint: string, command: string, args?: Record<string, unknown>, opts?: { deadlineMs?: number; fitArgs?: EpArgsFit }): Promise<EpAttributedReply>;
 }
 
-async function call<T>(ep: ArtifactsCaller, command: string, args: Record<string, unknown>, fitArgs?: EpArgsFit): Promise<T> {
-  const { reply } = await ep.invokeService(ARTIFACTS_ENDPOINT, command, args, fitArgs ? { fitArgs } : undefined);
+/** Options for the artifact calls that can be cancelled. */
+export interface ArtifactsCallOptions {
+  /** Aborting it rejects the call with its reason and stops any further request. */
+  signal?: AbortSignal;
+}
+
+async function call<T>(ep: ArtifactsCaller, command: string, args: Record<string, unknown>, fitArgs?: EpArgsFit, signal?: AbortSignal): Promise<T> {
+  signal?.throwIfAborted();
+  const pending = ep.invokeService(ARTIFACTS_ENDPOINT, command, args, fitArgs ? { fitArgs } : undefined);
+  const { reply } = await (signal ? raceAbort(pending, signal) : pending);
   if (!reply.ok) {
     const err = reply.error;
     // A code outside the closed set (a newer responder) is reported as `internal`, never trusted as one.
@@ -42,6 +53,20 @@ async function call<T>(ep: ArtifactsCaller, command: string, args: Record<string
     throw new EpEnvelopeError(code, err?.message ?? `${command} failed`, err?.details, err?.outcome);
   }
   return reply.data as T;
+}
+
+/** `pending`, or the signal's reason as soon as it aborts. The abandoned call keeps its own handlers, so
+ *  its later rejection is never unhandled. */
+function raceAbort<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+    pending.then(
+      (value) => { signal.removeEventListener("abort", onAbort); resolve(value); },
+      (error: unknown) => { signal.removeEventListener("abort", onAbort); reject(error); },
+    );
+  });
 }
 
 /** The largest raw byte count, at most `maxRaw`, whose `put-chunk` request fits `budget`, where
@@ -95,25 +120,26 @@ export async function putArtifact(ep: ArtifactsCaller, bytes: Uint8Array, meta: 
  *  the upload id, and the link when the store takes bytes directly: PUT the bytes there, then
  *  {@link commitPut}. Without a link, the bytes go through `put-chunk`, as {@link putArtifact} sends
  *  them. The daemon hashes what arrives and refuses a commit whose bytes do not match `digest`. */
-export function beginPut(ep: ArtifactsCaller, meta: { name: string; mediaType: string; size: number; digest: string }): Promise<ArtifactsPutBeginOutput> {
+export function beginPut(ep: ArtifactsCaller, meta: { name: string; mediaType: string; size: number; digest: string }, opts: ArtifactsCallOptions = {}): Promise<ArtifactsPutBeginOutput> {
   const begin = { name: meta.name, mediaType: meta.mediaType, size: meta.size, digest: meta.digest };
-  return withAccept((accept) => call<ArtifactsPutBeginOutput>(ep, ARTIFACTS_PUT_BEGIN_COMMAND, { ...begin, ...accept }));
+  return withAccept((accept) => call<ArtifactsPutBeginOutput>(ep, ARTIFACTS_PUT_BEGIN_COMMAND, { ...begin, ...accept }, undefined, opts.signal), opts.signal);
 }
 
 /** Commit the upload `uploadId`. Returns the digest and size the daemon verified. */
-export function commitPut(ep: ArtifactsCaller, uploadId: string): Promise<ArtifactsPutCommitOutput> {
-  return call<ArtifactsPutCommitOutput>(ep, ARTIFACTS_PUT_COMMIT_COMMAND, { uploadId });
+export function commitPut(ep: ArtifactsCaller, uploadId: string, opts: ArtifactsCallOptions = {}): Promise<ArtifactsPutCommitOutput> {
+  return call<ArtifactsPutCommitOutput>(ep, ARTIFACTS_PUT_COMMIT_COMMAND, { uploadId }, undefined, opts.signal);
 }
 
 /** Call with `accept: ["link"]`, and once more without it only when a revision 2 responder's contract
  *  refused that one key before anything was published. */
-async function withAccept<T>(run: (accept: { accept?: string[] }) => Promise<T>): Promise<T> {
+async function withAccept<T>(run: (accept: { accept?: string[] }) => Promise<T>, signal?: AbortSignal): Promise<T> {
   try {
     return await run({ accept: [ARTIFACTS_ACCEPT_LINK] });
   } catch (e) {
     const older = e instanceof EpEnvelopeError && e.outcome === "not-executed"
       && (e.details ?? []).some((d) => (d as { kind?: unknown; property?: unknown }).kind === EP_UNDECLARED_ARG && (d as { property?: unknown }).property === "accept");
     if (!older) throw e;
+    signal?.throwIfAborted();
     return run({});
   }
 }
@@ -141,13 +167,14 @@ async function putDirect(ep: ArtifactsCaller, uploadId: string, upload: Artifact
 }
 
 /** The bytes of `digest` as attached in `channel`, verified against the digest. */
-export async function fetchArtifact(ep: ArtifactsCaller, digest: string, channel: string): Promise<{ name: string; mediaType: string; bytes: Uint8Array }> {
-  const head = await call<ArtifactsFetchBeginOutput>(ep, ARTIFACTS_FETCH_BEGIN_COMMAND, { digest, channel });
+export async function fetchArtifact(ep: ArtifactsCaller, digest: string, channel: string, opts: ArtifactsCallOptions = {}): Promise<{ name: string; mediaType: string; bytes: Uint8Array }> {
+  const { signal } = opts;
+  const head = await call<ArtifactsFetchBeginOutput>(ep, ARTIFACTS_FETCH_BEGIN_COMMAND, { digest, channel }, undefined, signal);
   const parts: Buffer[] = [];
   let offset = 0;
   for (;;) {
-    const r = await withAccept((accept) => call<ArtifactsFetchChunkReply>(ep, ARTIFACTS_FETCH_CHUNK_COMMAND, { digest, channel, offset, ...accept }));
-    const chunk = "link" in r ? Buffer.from(await getFromLink(r.link, offset, r.length, head.size)) : Buffer.from(r.data, "base64");
+    const r = await withAccept((accept) => call<ArtifactsFetchChunkReply>(ep, ARTIFACTS_FETCH_CHUNK_COMMAND, { digest, channel, offset, ...accept }, undefined, signal), signal);
+    const chunk = "link" in r ? Buffer.from(await getFromLink(r.link, offset, r.length, head.size, signal)) : Buffer.from(r.data, "base64");
     if (chunk.byteLength === 0 && !r.complete)
       throw new EpEnvelopeError("internal", `fetch-chunk returned no bytes at offset ${offset} without completing; the transfer cannot make progress`);
     parts.push(chunk);
