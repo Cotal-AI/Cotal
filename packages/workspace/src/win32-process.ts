@@ -117,8 +117,8 @@ export function readWindowsBinding<A, T>(read: (binding: Win32ProcessBinding, ar
 }
 
 /** End the process tree under `pid`, whose creation token is `token`, through the kernel handles captured for it, never by a
- *  reusable pid or a name, and report whether every captured member exited within `deadlineMs`. A root that is no longer that
- *  process, or a tree that cannot be captured whole, throws. Self-update runs it in a helper, as {@link readWindowsBinding} does. */
+ *  reusable pid or a name, and report whether every captured member exited within `deadlineMs`. A root whose creation token is
+ *  not `token`, or a tree that cannot be captured whole, throws. Self-update runs it in a helper, as {@link readWindowsBinding} does. */
 export function endWindowsProcessTree(pid: number, token: string, deadlineMs = 3000): boolean {
   return readWindowsBinding((binding, [pid, token, deadlineMs]: [number, string, number]) => {
     const tree = binding.processTree(pid, token);
