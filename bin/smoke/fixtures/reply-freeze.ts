@@ -5,6 +5,7 @@
  *  answer arrives well inside the limit. Processes are the ones the rig recorded: the service's main process as its service manager
  *  reports it, with its process tree, and the command the cell started. Test-only. */
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { closeSync, openSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import "@cotal-ai/smoke-kit";
@@ -14,17 +15,23 @@ import { servicePid, tree } from "./update-freeze.js";
 
 const REPLY_TIMEOUT = "timed out waiting for the daemon's reply";
 const HOLD_MS = 40_000;
+/** How long the command may take to start and connect before the case is not reached. */
+const CONNECT_WAIT_MS = 30_000;
 /** After the connection shows, the command's connect callback, its peer checks and its request run in the same turn of its event
  *  loop; this much idle time lets them run before it is stopped, so it is stopped inside its reply wait. */
 const SETTLE_MS = 300;
 
-type Run = { child: ChildProcess; out: string; exit?: number | null; signal?: NodeJS.Signals | null; ended: Promise<void> };
+type Run = { child: ChildProcess; out(): string; exit?: number | null; signal?: NodeJS.Signals | null; ended: Promise<void> };
 
+/** Start the command with its output in a file of the rig's own folder and no pipes: Node gives a child's pipes as connected Unix
+ *  socket pairs (libuv uv_socketpair), so with pipes the command would hold two connected Unix sockets from its first instant. */
 function start(rig: Rig, argv: string[]): Run {
-  const child = spawn(join(rig.prefix, "bin/cotal"), argv, { cwd: join(rig.root, "project"), env: rig.env, stdio: ["ignore", "pipe", "pipe"] });
-  const run = { child, out: "" } as Run;
-  child.stdout?.on("data", bytes => { run.out += bytes; });
-  child.stderr?.on("data", bytes => { run.out += bytes; });
+  const path = join(rig.root, `reply-freeze-${Date.now()}.out`);
+  const fd = openSync(path, "w", 0o600);
+  let child: ChildProcess;
+  try { child = spawn(join(rig.prefix, "bin/cotal"), argv, { cwd: join(rig.root, "project"), env: rig.env, stdio: ["ignore", fd, fd] }); }
+  finally { closeSync(fd); }
+  const run = { child, out: () => { try { return readFileSync(path, "utf8"); } catch { return ""; } } } as Run;
   run.ended = new Promise(done => child.once("close", (exit, signal) => { run.exit = exit; run.signal = signal; done(); }));
   return run;
 }
@@ -37,8 +44,8 @@ function signalAll(pids: readonly number[], signal: NodeJS.Signals): number {
 }
 
 /** The connected Unix stream sockets `pid` holds, read for that pid only: Linux `ss -x -p` rows in state ESTAB that name the pid;
- *  macOS `lsof -a -p <pid> -U` rows. A client row names no path on either system (the path is on the listener's side), so this
- *  says the command holds a connection, not to which listener; the command connects to nothing else over a Unix socket. */
+ *  macOS `lsof -a -p <pid> -U` rows. A client row names no path on either system (the path is on the listener's side). The command
+ *  is started with no pipes, so it holds none at first sight, and the one that appears is its connection to the service. */
 function unixConnections(pid: number): string[] {
   if (process.platform === "linux")
     return (spawnSync("ss", ["-x", "-p"], { encoding: "utf8" }).stdout ?? "").split("\n").filter(row => /\bESTAB\b/.test(row) && row.includes(`pid=${pid},`));
@@ -68,15 +75,16 @@ export function replyFreezeCell(label: string): Cell {
         status = start(rig, ["daemon", "status", "--json"]);
         const startedAt = Date.now();
         const pid = status.child.pid;
+        const baseline = pid === undefined ? -1 : unixConnections(pid).length;
         let connections: string[] = [];
-        while (pid !== undefined && status.exit === undefined && !(connections = unixConnections(pid)).length && Date.now() - startedAt < 1_500) await delay(50);
-        if (connections.length) await delay(SETTLE_MS);
-        const reached = pid !== undefined && connections.length > 0 && status.exit === undefined;
+        while (pid !== undefined && status.exit === undefined && (connections = unixConnections(pid)).length <= baseline && Date.now() - startedAt < CONNECT_WAIT_MS) await delay(50);
+        if (connections.length > baseline) await delay(SETTLE_MS);
+        const reached = pid !== undefined && baseline === 0 && connections.length > baseline && status.exit === undefined;
         if (reached && pid !== undefined) signalAll([pid], "SIGSTOP");
         const gapMs = Date.now() - startedAt;
-        console.log(`  ${label} pause: ${JSON.stringify({ serviceProcesses: held.length, stoppedService, reached, startToStopMs: gapMs, connections: connections.length, exitedBefore: status.exit ?? null })}`);
-        check(`${label}: rig: the command was connected and waiting when it was stopped`, reached && pid !== undefined,
-          { reached, exit: status.exit ?? null, startToStopMs: gapMs, out: status.out.slice(-800) });
+        console.log(`  ${label} pause: ${JSON.stringify({ serviceProcesses: held.length, stoppedService, reached, startToStopMs: gapMs, baseline, connectionsAtStop: connections.length, exitedBefore: status.exit ?? null })}`);
+        check(`${label}: rig: the command was connected to the service and waiting when it was stopped`, reached && pid !== undefined,
+          { reached, baseline, connectionsAtStop: connections.length, exit: status.exit ?? null, startToStopMs: gapMs, out: status.out().slice(-800) });
         // Without a pending wait there is no case: nothing more is held and no requirement is read.
         if (!reached || pid === undefined) return;
         await delay(HOLD_MS);
@@ -86,12 +94,13 @@ export function replyFreezeCell(label: string): Cell {
         await Promise.race([status.ended, delay(120_000)]);
         if (status.exit === undefined) status.child.kill("SIGKILL");
         await status.ended;
-        const result = jsonResult(status.out);
+        const out = status.out();
+        const result = jsonResult(out);
         console.log(`  ${label} status: ${JSON.stringify({ exit: status.exit, signal: status.signal ?? null, answered: result !== null })}`);
         check(`${label}: \`cotal daemon status --json\` exits 0 with the service's answer after the pause`, status.exit === 0 && result !== null,
-          { exit: status.exit, signal: status.signal ?? null, out: status.out.slice(-800) });
-        check(`${label}: no line says "${REPLY_TIMEOUT}"`, !status.out.includes(REPLY_TIMEOUT),
-          status.out.split(/\r?\n/).filter(line => line.includes(REPLY_TIMEOUT)));
+          { exit: status.exit, signal: status.signal ?? null, out: out.slice(-800) });
+        check(`${label}: no line says "${REPLY_TIMEOUT}"`, !out.includes(REPLY_TIMEOUT),
+          out.split(/\r?\n/).filter(line => line.includes(REPLY_TIMEOUT)));
       } finally {
         if (held.length) signalAll(tree(held), "SIGCONT");
         const left = status?.exit === undefined ? status?.child.pid : undefined;
