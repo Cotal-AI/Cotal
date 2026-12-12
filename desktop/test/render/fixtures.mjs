@@ -1289,6 +1289,34 @@ export const scenarios = [
       assert.equal(state.releaseReads ?? 0, 0, "the installer list is not read for a button that is not shown");
     },
   })),
+  // Try again after a failed check checks again before anything installs, from Settings and from the banner.
+  ...[["darwin", "settings"], ["darwin", "banner"]].map(([platform, place]) => ({
+    name: `failed-check-try-again-checks-first-${platform}-${place}`,
+    state: { installed: true, signedIn: true, connected: true, platform, arch: platform === "win32" ? "x64" : "arm64", autoUpdates: false, update,
+      appUpdate: { phase: "failed", version: "0.161.0", reason: "error sending request for url (http://127.0.0.1/latest.json)" },
+      appUpdateAfterCheck: { phase: "ready", version: "0.161.0" } },
+    act: async page => {
+      await page.evaluate(() => {
+        window.__updateCalls = [];
+        const invoke = window.__TAURI_INTERNALS__.invoke;
+        window.__TAURI_INTERNALS__.invoke = (command, args) => {
+          if (command === "app_update_check" || command === "app_update_apply") window.__updateCalls.push({ command, ...args });
+          return invoke(command, args);
+        };
+      });
+      if (place === "settings") await page.click("#view-settings");
+      else await page.locator("#update-banner:visible").waitFor();
+    },
+    expect: async page => {
+      const button = page.locator(place === "settings" ? "#restart-update" : "#update-restart");
+      assert.equal(await button.textContent(), "Try again");
+      await button.click();
+      await page.waitForFunction(() => window.__updateCalls.length > 0);
+      const calls = await page.evaluate(() => window.__updateCalls);
+      console.log(`REPRO failed-check Try again (${platform}, ${place}):`, JSON.stringify(calls));
+      assert.deepEqual(calls[0], { command: "app_update_check", manual: true }, "a failed check is checked again before any install");
+    },
+  })),
   ...[
     ["available", "on", "Version 0.161.0 is available. Download update, or close the window to update automatically."],
     ["available", "off", "Version 0.161.0 is available. Automatic updates are off. Choose Download update."],
