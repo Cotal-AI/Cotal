@@ -141,6 +141,11 @@ try {
     const committed = await commitPut(alice, begun.uploadId);
     check("beginPut returns no link on an inline store, and commitPut commits the chunks sent under its upload id",
       begun.upload === undefined && committed.digest === sha(small) && committed.size === small.byteLength, { begun, committed });
+    // Confirmed on the other channel, which nothing here lists, so no later count of unconfirmed
+    // commits or of this channel's attachments sees it.
+    const begunPart = { kind: "artifact" as const, name: "begun.bin", mediaType: "application/octet-stream", digest: committed.digest, size: committed.size };
+    const begunPost = await alice.multicastWithAck("begun", { channel: other, parts: [begunPart] });
+    await confirmAttach(alice, { digest: committed.digest, channel: other, seq: begunPost.seq });
   }
   const part = { kind: "artifact" as const, name: "report.bin", mediaType: "application/octet-stream", digest, size: bytes.byteLength };
   const posted = await alice.multicastWithAck("here it is", { channel, parts: [{ kind: "text", text: "here it is" }, part] });

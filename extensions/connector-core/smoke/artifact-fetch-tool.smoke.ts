@@ -26,7 +26,7 @@ const scratch = mkdtempSync(join(tmpdir(), "cotal-artifact-fetch-"));
 process.on("exit", () => rmSync(scratch, { recursive: true, force: true }));
 
 const base: AgentConfig = {
-  space: "main", name: "reader", servers: "nats://127.0.0.1:4222", kind: "agent",
+  space: "main", name: "reader", servers: "nats://127.0.0.1:4222", tls: false, kind: "agent",
   subscribe: ["general"], allowSubscribe: ["general"], allowPublish: ["general"], creds: "creds",
 };
 const holder: AgentConfig = { ...base, capabilities: [ARTIFACTS_CAPABILITY] };

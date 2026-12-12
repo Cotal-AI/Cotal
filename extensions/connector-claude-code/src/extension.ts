@@ -221,8 +221,7 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
     // rides with it because the emitter's write-ahead log has to live somewhere a LATER start will
     // look, and there is no safe default: a WAL written under the launch cwd is invisible to the
     // next start, which then reads an already-published thread as virgin and republishes sequences
-    // the stream has seen. Sent only when events are on, so a session that never emits carries no
-    // path it has no use for.
+    // the stream has seen.
     if (launchArmsEvents(opts)) {
       env.COTAL_EVENTS = "1";
       if (!opts.workspaceRoot)
@@ -231,10 +230,8 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
             "event write-ahead log has nowhere to live that a later start would look. Refusing rather " +
             "than defaulting to the working directory.",
         );
-      env.COTAL_WORKSPACE_ROOT = opts.workspaceRoot;
     }
-    // The workspace root also rides without events: a non-secret path the manager chose, where a
-    // fetched attachment is saved. Only `COTAL_EVENTS` arms the plane.
+    // The workspace root rides with or without events (attachments are saved there); only COTAL_EVENTS arms.
     if (opts.workspaceRoot) env.COTAL_WORKSPACE_ROOT = opts.workspaceRoot;
     // A carried resume needs credentials its private home can use. Managed workspace trust is
     // accepted through the native startup dialog below, without rewriting the manager's config.

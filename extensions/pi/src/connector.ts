@@ -178,10 +178,8 @@ export const piConnector: Connector = {
       if (!opts.workspaceRoot)
         throw new Error("pi connector: events were requested without workspaceRoot for the durable event log");
       env.COTAL_EVENTS = "1";
-      env.COTAL_WORKSPACE_ROOT = opts.workspaceRoot;
     }
-    // The workspace root also rides without events: a non-secret path the manager chose, where a
-    // fetched attachment is saved. Only `COTAL_EVENTS` arms the plane.
+    // The workspace root rides with or without events (attachments are saved there); only COTAL_EVENTS arms.
     if (opts.workspaceRoot) env.COTAL_WORKSPACE_ROOT = opts.workspaceRoot;
     if (opts.role) env.COTAL_ROLE = opts.role;
     if (opts.id) env.COTAL_ID = opts.id;
