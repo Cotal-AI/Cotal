@@ -16,7 +16,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { opencodeConnector } from "@cotal-ai/connector-opencode";
-import { discardLaunchArtifacts, mintLifecycleUid, type AgentHandle, type AttachSession } from "@cotal-ai/core";
+import { discardLaunchArtifacts, mintLifecycleUid, newIdentity, type AgentHandle, type AttachSession } from "@cotal-ai/core";
 import { skipSuite } from "@cotal-ai/smoke-kit";
 import { Manager, type FreeSlotCause } from "../src/manager.js";
 import { retireFencedSleepingSeat } from "../src/sleep-relaunch.js";
@@ -45,6 +45,14 @@ case "$1" in
 esac
 `, { mode: 0o700 });
 
+/** One nkey identity per lifecycle, as the Manager mints for a seat it spawns. */
+const seatIds = new Map<string, string>();
+function seatId(lifecycleUid: string): string {
+  const id = seatIds.get(lifecycleUid) ?? newIdentity().id;
+  seatIds.set(lifecycleUid, id);
+  return id;
+}
+
 /** The boot log each launch named, by the database it was given. */
 const bootLogs = new Map<string, string>();
 
@@ -52,7 +60,7 @@ const bootLogs = new Map<string, string>();
  *  database the server was given. */
 async function runSeat(name: string, lifecycleUid: string, writer: string): Promise<string> {
   const spec = await opencodeConnector.buildLaunch({
-    space: "store-smoke", name, id: `${name}-id`, lifecycleUid, servers: "nats://127.0.0.1:1",
+    space: "store-smoke", name, id: seatId(lifecycleUid), lifecycleUid, servers: "nats://127.0.0.1:1",
     workspaceRoot: root, events: false, resolvedBinaries: { opencode: stub },
   });
   try {
@@ -110,7 +118,7 @@ function managerWith(name: string, lifecycleUid: string, suppressCleanup = false
   };
   m.attach = { stop: async () => {} };
   m.agents.set(name, {
-    id: `${name}-id`, name, lifecycleUid, handle: exitedHandle(name), spawner: "u_lead.actor",
+    id: seatId(lifecycleUid), name, lifecycleUid, handle: exitedHandle(name), spawner: "u_lead.actor",
     suppressCleanup, terminalizing: false, startedAt: Date.now(), launch: { allowSubscribe: [], source: { kind: "persona" } },
   });
   return m;
@@ -161,7 +169,7 @@ try {
   sleeping.agents.delete("sleeper");
   const record = {
     version: "cotal-seat-record/v2", state: "asleep",
-    agent: { name: "sleeper", identity: { mode: "open", id: "sleeper-id", lifecycleUid: asleep }, launch: { allowSubscribe: [], source: { kind: "persona" } } },
+    agent: { name: "sleeper", identity: { mode: "open", id: seatId(asleep), lifecycleUid: asleep }, launch: { allowSubscribe: [], source: { kind: "persona" } } },
   } as unknown as Parameters<typeof retireFencedSleepingSeat>[4];
   await quiet(() => retireFencedSleepingSeat(sleeping as unknown as Manager, sleeping.config as never, sleeping.startState as never, "sleeper", record));
   check("retiring a sleeping seat removes its database folder", !existsSync(dirname(dbAsleep)), { dir: dirname(dbAsleep) });
