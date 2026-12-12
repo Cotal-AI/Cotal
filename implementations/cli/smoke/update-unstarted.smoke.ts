@@ -80,7 +80,7 @@ function checkForeignLaunch(bin: string, cwd: string, version: string, server: s
     return { entry, execution, snapshot, set };
   }
   const a = prefix("a"), b = prefix("b");
-  const run = (entry: string, args: string[]) => {
+  const runAs = (entry: string, args: string[]) => {
     const options = { cwd: project, env, encoding: "utf8" as const, timeout: 120_000 };
     assertSmokeSandboxDown(sandbox, args, options);
     return spawnSync(process.execPath, [entry, ...args], options);
@@ -88,7 +88,7 @@ function checkForeignLaunch(bin: string, cwd: string, version: string, server: s
   const launch = (entry: string, name = "foreign-seat") => spawnSync(process.execPath, [entry, "spawn", "default", "--agent", "foreign-e2e", "--name", name, "--no-events", "--space", space, "--detach", "--plain"], {
     cwd: project, env: { ...env, COTAL_SKIP_CONNECTOR_SEED: "0" }, encoding: "utf8", timeout: 45_000,
   });
-  const ok = (label: string, result: ReturnType<typeof run>) => assert.equal(result.status, 0, `${label}\n${result.stdout}\n${result.stderr}`);
+  const ok = (label: string, result: ReturnType<typeof runAs>) => assert.equal(result.status, 0, `${label}\n${result.stdout}\n${result.stderr}`);
   const fixture = join(scratch, "foreign-connector");
   mkdirSync(fixture, { mode: 0o700 });
   writeFileSync(join(fixture, "package.json"), JSON.stringify({ name: "cotal-ext-foreign-connector", version: "1.0.0", type: "module", main: "index.js", peerDependencies: { "@cotal-ai/core": "*" } }));
@@ -96,9 +96,9 @@ function checkForeignLaunch(bin: string, cwd: string, version: string, server: s
   // Installation `a` serves a space of its own beside the checkout's, with the connector in its own set.
   let started = false;
   try {
-  ok("installation a installs the fixture connector in its own connector set", run(a.entry, ["ext", "add", fixture]));
-  ok("installation a prepares its own space", run(a.entry, ["space", "create", space]));
-  const up = run(a.entry, ["up", "--detach", "--server", server]);
+  ok("installation a installs the fixture connector in its own connector set", runAs(a.entry, ["ext", "add", fixture]));
+  ok("installation a prepares its own space", runAs(a.entry, ["space", "create", space]));
+  const up = runAs(a.entry, ["up", "--detach", "--server", server]);
   started = up.status === 0;
   ok("installation a starts its space's stack", up);
   const noRecovery = /an interrupted update needs restoration/;
@@ -121,7 +121,7 @@ function checkForeignLaunch(bin: string, cwd: string, version: string, server: s
     assert.equal(allowed.status, 0, `the launch beside another installation's interrupted update starts its seat\n${output}`);
     assert.deepEqual(readFileSync(recovery), before, "the launch leaves the foreign record unchanged");
     // A connector load that is not a launch keeps the strict rule beside the same record.
-    const models = run(a.entry, ["models", "--harness", "foreign-e2e", "--space", space, "--plain"]);
+    const models = runAs(a.entry, ["models", "--harness", "foreign-e2e", "--space", space, "--plain"]);
     assert.notEqual(models.status, 0, `a models read is not a launch\n${models.stdout}\n${models.stderr}`);
     assert.match(models.stdout + models.stderr, noRecovery, "a models read still refuses another installation's interrupted update");
     assert.deepEqual(readFileSync(recovery), before, "the refused read leaves the foreign record unchanged");
@@ -132,13 +132,13 @@ function checkForeignLaunch(bin: string, cwd: string, version: string, server: s
     refuse(a.entry, { ...abandoned, snapshot: a.snapshot }, "disagreeing owners block");
     refuse(a.entry, { ...abandoned, snapshot: join(base, ".update-snapshot-legacy") }, "unscoped snapshot blocks");
   } finally { clearUpdateRecovery(); }
-  ok("installation a stops the launched seat", run(a.entry, ["stop", "foreign-seat", "--space", space]));
+  ok("installation a stops the launched seat", runAs(a.entry, ["stop", "foreign-seat", "--space", space]));
   checkForeignUp(a, abandoned, upServers, scratch, env);
   } finally {
     // Leave the home as the rest of the suite expects even when a cell above failed.
-    if (started) ok("installation a stops its space's stack", run(a.entry, ["down", "--yes"]));
-    ok("installation a forgets its space", run(a.entry, ["space", "forget", space]));
-    ok("installation a removes the fixture connector", run(a.entry, ["ext", "remove", "cotal-ext-foreign-connector"]));
+    if (started) ok("installation a stops its space's stack", runAs(a.entry, ["down", "--yes"]));
+    ok("installation a forgets its space", runAs(a.entry, ["space", "forget", space]));
+    ok("installation a removes the fixture connector", runAs(a.entry, ["ext", "remove", "cotal-ext-foreign-connector"]));
   }
 }
 
