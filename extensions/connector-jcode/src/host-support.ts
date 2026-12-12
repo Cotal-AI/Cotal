@@ -14,6 +14,13 @@ import { JCODE_READINESS_TIMEOUT_MS } from "./readiness-bound.js";
 import { MeshAgent, briefing, parseToolArgs, cotalToolSpecs, type AgentConfig, type ToolResult } from "@cotal-ai/connector-core";
 
 const MAX_RELAY_BYTES = 4 * 1024 * 1024;
+
+/** A tool result as the relay sends it. Images ride only while the reply stays under the MCP side's
+ *  reply limit (the same 4 MiB as this relay's request limit); the text says where the file is either
+ *  way. */
+export function relayedResult(result: ToolResult): ToolResult {
+  return Buffer.byteLength(JSON.stringify({ result })) >= MAX_RELAY_BYTES ? { ...result, images: undefined } : result;
+}
 /** How often the relay checks that its socket path still exists. See the re-bind in `startRelay`. */
 const RELAY_REBIND_POLL_MS = 1_000;
 /** How long a stop waits for the TUI to exit after SIGTERM, and again after SIGKILL. A TUI exits in
@@ -293,10 +300,7 @@ export async function startRelay(agent: MeshAgent, config: AgentConfig, endpoint
             config,
             spec.name === "cotal_inbox" ? { ...args, scope: "pull-only" } : args,
           );
-          // Images ride the relay only while the reply stays under the MCP side's reply limit (the
-          // same 4 MiB as this relay's request limit); the text says where the file is either way.
-          const relayed = Buffer.byteLength(JSON.stringify({ result })) >= MAX_RELAY_BYTES ? { ...result, images: undefined } : result;
-          socket.end(JSON.stringify({ result: relayed }) + "\n");
+          socket.end(JSON.stringify({ result: relayedResult(result) }) + "\n");
         } catch (error) {
           socket.end(JSON.stringify({ error: (error as Error).message }) + "\n");
         }

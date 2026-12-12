@@ -15,45 +15,60 @@
  * and the no-follow open of the file can still redirect the write; Node has no `openat`, and the
  * directories are private to that user under the user's own workspace.
  *
- * The workspace root is the one the launcher passes in `COTAL_WORKSPACE_ROOT`. A session started
- * outside a manager has none, and the tool refuses rather than writing under whatever directory the
- * session happens to run in.
+ * The workspace root is the one the launcher passes in `COTAL_WORKSPACE_ROOT`, an absolute path. A
+ * session started outside a manager has none, and the tool refuses rather than writing under whatever
+ * directory the session happens to run in. A personal app conversation's workspace is its Cotal home,
+ * so its attachments are saved under `~/.cotal/.cotal/attachments/`.
  */
 import { realpathSync } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { z } from "zod";
-import { AGENT_TURN_IMAGE_TYPES, ARTIFACTS_CAPABILITY, createPrivateRecord, ensureDirNoSymlink, fetchArtifact, writeSecretFile, type ArtifactsCaller } from "@cotal-ai/core";
+import { AGENT_TURN_IMAGE_TYPES, ARTIFACTS_CAPABILITY, createPrivateRecord, ensureDirNoSymlink, fetchArtifact, hardenPrivate, writeSecretFile, type ArtifactsCaller } from "@cotal-ai/core";
 import type { MeshAgent } from "./agent.js";
 import { err, type CotalToolSpecDecl, type ToolResult } from "./tool-specs-shared.js";
 
-/** The largest image `artifact_fetch` also returns as image content; a larger one is saved only. */
-export const ARTIFACT_FETCH_IMAGE_MAX_BYTES = 5 * 1024 * 1024;
+/** The largest image `artifact_fetch` also returns as image content; a larger one is saved only. Its
+ *  base64 with the reply text stays under the 4 MiB a host relay carries in one reply. */
+export const ARTIFACT_FETCH_IMAGE_MAX_BYTES = 2 * 1024 * 1024;
 
 const DIGEST = /^sha256:([0-9a-f]{64})$/;
-/** The longest saved file name, in UTF-16 code units, well inside every file system's name limit. */
-const NAME_MAX = 200;
-
-/** The session's workspace root, read from `env` on each call. Throws when there is none. */
+/** The session's workspace root, read from `env` on each call. Throws when there is none, or when it
+ *  is not an absolute path. */
 export function attachmentsRoot(env: { COTAL_WORKSPACE_ROOT?: string | undefined }): string {
   const root = env.COTAL_WORKSPACE_ROOT;
-  if (typeof root !== "string" || root.trim() === "")
+  if (typeof root !== "string" || root.trim() === "" || !isAbsolute(root))
     throw new Error("this session was started outside a manager, so it has no workspace root to save attachments to");
   return root;
 }
 
-/** One safe file name from an artifact's recorded name: the last path segment, with control and
- *  path characters replaced, never `.`, `..` or empty, and at most {@link NAME_MAX} long. */
+/** The longest saved file name, in code points, well inside every file system's name limit. */
+const NAME_MAX = 200;
+/** A file name Windows reserves for a device, whatever its case and extension. */
+const WINDOWS_DEVICE = /^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\..*)?$/i;
+/** An extension kept whole when a long name is cut. */
+const EXTENSION = /\.[A-Za-z0-9]{1,16}$/;
+/** Trailing dots and spaces, which Windows drops from a name. */
+const TRAILING = /[. ]+$/;
+
+/** One safe file name from an artifact's recorded name: its last path segment, with control and path
+ *  characters replaced, no trailing dot or space, never `.`, `..`, empty or a Windows device name, and
+ *  at most {@link NAME_MAX} code points, cut before a short extension so the extension stays. */
 export function attachmentFileName(name: string): string {
   const last = name.split(/[/\\]/).filter((part) => part !== "").pop() ?? "";
-  let safe = last.replace(/[\u0000-\u001f\u007f<>:"|?*]/g, "_").replace(/^\.+$/, "").trim();
+  let safe = last.replace(/[\u0000-\u001f\u007f<>:"|?*]/g, "_").trim().replace(TRAILING, "");
   if (safe === "") safe = "attachment";
-  return safe.length > NAME_MAX ? safe.slice(0, NAME_MAX) : safe;
+  const points = Array.from(safe);
+  if (points.length > NAME_MAX) {
+    const ext = EXTENSION.exec(safe)?.[0] ?? "";
+    safe = (points.slice(0, NAME_MAX - ext.length).join("").replace(TRAILING, "") || "attachment") + ext;
+  }
+  return WINDOWS_DEVICE.test(safe) ? `_${safe}` : safe;
 }
 
 /** Refuse unless `dir` is, by its real path, `segments` under the real path of `root`: no link was
  *  swapped in on the way since the directories were made. Call right before a write into `dir`. */
 function assertContained(root: string, dir: string, ...segments: string[]): void {
-  if (realpathSync(dir) !== join(realpathSync(root), ...segments))
+  if (realpathSync.native(dir) !== join(realpathSync.native(root), ...segments))
     throw new Error(`${dir} no longer resolves inside the workspace (a link was put on the way); nothing was written`);
 }
 
@@ -64,6 +79,8 @@ export function attachmentPath(root: string, digest: string, name: string): { pa
   if (hex === undefined) throw new Error(`"${digest}" is not a sha256 artifact digest`);
   const dir = ensureDirNoSymlink(root, ".cotal", "attachments", hex);
   const attachments = join(root, ".cotal", "attachments");
+  // The folders private on Windows too, where 0700 is not an access control list.
+  for (const d of [join(root, ".cotal"), attachments, dir]) hardenPrivate(d, "dir");
   // An ignore file for everything in the folder, once. An existing name, a link included, is left as it is.
   assertContained(root, attachments, ".cotal", "attachments");
   try { createPrivateRecord(join(attachments, ".gitignore"), "*\n"); }

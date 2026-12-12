@@ -5,7 +5,7 @@ import { cotalToolSpecs } from "./tool-specs.js";
 function registeredToolNames(): Set<string> {
   const names = new Set(cotalToolSpecs({
     space: "catalog", name: "catalog", servers: "nats://127.0.0.1:1", kind: "agent", tls: false,
-    subscribe: [], allowSubscribe: [], allowPublish: [], capabilities: ["spawn", "run"],
+    subscribe: [], allowSubscribe: [], allowPublish: [], capabilities: ["spawn", "run", "artifacts"],
   }).map(spec => spec.name));
   // Collect the gateway's actual registrations without connecting its server or running any tools.
   const server = new McpServer({ name: "catalog", version: "0" });
@@ -22,9 +22,13 @@ function registeredToolNames(): Set<string> {
 }
 
 let ownTools: Set<string> | undefined;
-const mcpTool = /^mcp__.+__(cotal_[a-z0-9_]+)$/;
+/** An MCP-qualified tool name, `mcp__<server>__<tool>`. The tool part holds no `__`, so a server whose
+ *  name contains one is not split inside it. */
+const mcpTool = /^mcp__.+__([a-z0-9]+(?:_[a-z0-9]+)*)$/;
 
-/** Cotal tool payloads are excluded by registered identity, not by secret-shaped text. */
+/** Cotal tool payloads are excluded by registered identity, not by secret-shaped text: a bare name, or
+ *  the tool part of an MCP-qualified one, that this package registers. */
 export function isCotalPayloadExcludedTool(name: string): boolean {
-  return (ownTools ??= registeredToolNames()).has(mcpTool.exec(name)?.[1] ?? name);
+  const tools = (ownTools ??= registeredToolNames());
+  return tools.has(name) || tools.has(mcpTool.exec(name)?.[1] ?? "");
 }

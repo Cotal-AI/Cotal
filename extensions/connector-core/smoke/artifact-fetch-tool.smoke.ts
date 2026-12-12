@@ -97,7 +97,7 @@ const freshRoot = (label: string) => {
 // ---- No workspace root: refuses, writes nothing ---------------------------------------------------
 {
   const bytes = new TextEncoder().encode("x");
-  for (const env of [{}, { COTAL_WORKSPACE_ROOT: "" }, { COTAL_WORKSPACE_ROOT: "  " }] as NodeJS.ProcessEnv[]) {
+  for (const env of [{}, { COTAL_WORKSPACE_ROOT: "" }, { COTAL_WORKSPACE_ROOT: "  " }, { COTAL_WORKSPACE_ROOT: "relative/root" }] as NodeJS.ProcessEnv[]) {
     const before = readdirSync(scratch).length;
     const r = await fetchWith(env, agentServing({ bytes, name: "x", mediaType: "text/plain" }), { digest: digestOf(bytes), channel: "general" });
     assert.equal(r.isError, true, "a session with no workspace root refuses");
@@ -190,6 +190,20 @@ if (process.platform !== "win32") {
   assert.equal(attachmentFileName("a\\b"), "b", "a backslash separates segments too");
   assert.equal(attachmentFileName("bad\u0001name"), "bad_name", "a control character is replaced");
   assert.equal(attachmentFileName("x".repeat(500)).length, 200, "a long name is cut to 200");
+  // Windows device names and trailing dots and spaces.
+  assert.equal(attachmentFileName("CON"), "_CON", "a Windows device name is prefixed");
+  assert.equal(attachmentFileName("nul.txt"), "_nul.txt", "a device name with an extension is prefixed, whatever its case");
+  assert.equal(attachmentFileName("COM\u00b9.log"), "_COM\u00b9.log", "a superscript-digit device name is prefixed");
+  assert.equal(attachmentFileName("console.txt"), "console.txt", "a name that only starts like a device name is kept");
+  assert.equal(attachmentFileName("a. "), "a", "trailing dots and spaces are dropped");
+  assert.equal(attachmentFileName("a..."), "a", "trailing dots are dropped");
+  assert.equal(attachmentFileName(". . ."), "attachment", "a name of dots and spaces names no file");
+  // A cut keeps whole code points and a short extension.
+  const long = "a".repeat(195) + "\u{1F600}".repeat(10) + ".png";
+  const cut = attachmentFileName(long);
+  assert.equal(Array.from(cut).length, 200, "a long name is cut to 200 code points");
+  assert.ok(cut.endsWith(".png"), "and keeps its extension");
+  assert.ok(!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(cut), "and splits no surrogate pair");
   // And through the tool: a '../' name lands inside the digest's folder.
   const root = freshRoot("names");
   const bytes = new TextEncoder().encode("escape?");
