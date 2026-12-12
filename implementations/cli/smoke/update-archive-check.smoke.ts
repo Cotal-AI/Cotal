@@ -23,6 +23,14 @@ const check = (name: string, ok: boolean, detail?: unknown): void => {
   passed++;
   console.log(`  ✓ ${name}`);
 };
+let failedCells = 0;
+/** A cell that reports its own failure and lets the suite go on, so one red does not hide the cells after it. Prints the label only. */
+const softCheck = (name: string, ok: boolean): boolean => {
+  if (ok) { passed++; console.log(`  ✓ ${name}`); } else { failedCells++; console.error(`  ✗ ${name}`); }
+  return ok;
+};
+/** A cell whose question was never put to the code. It adds no cell, so it cannot read as a pass. */
+const notReached = (name: string, why: string): void => console.log(`  NOT REACHED ${name}: ${why}`);
 
 const NAMES = ["cotal-ai", ...Array.from({ length: 11 }, (_, i) => `@cotal-ai/p${i + 1}`), "@cotal-ai/core"];
 /** cotal-ai needs eleven packages; the first of those needs core. Thirteen in all: levels of 1, 11 and 1. */
@@ -277,7 +285,106 @@ const specsOf = (calls: Fake["calls"]): string[][] => calls.filter(call => call.
 // check against a bound of their own, report what they saw, and always release the stand-in and stop its group, so a failing cell leaves no
 // process behind. The limits the check is given are `archiveViewLimitMs` and `archiveCacheLimitMs` on the runtime.
 if (process.platform === "win32") {
-  console.log("  - skipped on win32: hung npm cells. The limit on a release archive check's npm calls applies on Linux and macOS only; on Windows the check can still wait without end, so there is nothing to assert there.");
+  // On Windows npm is npm.cmd: runNpmAsync starts cmd.exe, which starts node.exe. The stand-in below is that shape, and the real runNpmAsync
+  // runs it. A batch file that ran proves cmd.exe ran it. Its processes are found only by the pids it recorded, each checked against its
+  // start token before anything is ended. Nothing a child prints is shown: a cell prints its label.
+  const BOUND_MS = 20_000;
+  const FOLDER = "cotal-release-check-";
+  const winRoot = mkdtempSync(join(tmpdir(), "update-archive-win-hang-"));
+  const stubBin = join(winRoot, "bin");
+
+  interface WinHung { readonly pid: number; readonly ppid: number }
+  const winRecords = (dir: string): WinHung[] => readdirSync(dir).filter(name => name.startsWith("hung-")).flatMap(name => {
+    try { return [JSON.parse(readFileSync(join(dir, name), "utf8")) as WinHung]; } catch { return []; }
+  });
+  const pollFor = async (test: () => boolean, ms: number): Promise<boolean> => {
+    for (const end = Date.now() + ms; !test() && Date.now() < end;) await sleep(20);
+    return test();
+  };
+  const winOutcome = (work: Promise<unknown>) => work.then(() => ({ settled: "passed" as const }), (error: Error) => ({ settled: "refused" as const, error }));
+  type WinSettled = Awaited<ReturnType<typeof winOutcome>>;
+
+  /** One check against the stand-in npm.cmd, with the stand-in first on PATH and the temporary directory inside the cell's own folder. A
+   *  released stand-in exits 1 at once; a held one never exits. Whatever it started is released and ended by recorded pid before this returns. */
+  const runWinCheck = async (name: string, held: boolean) => {
+    const dir = mkdtempSync(join(winRoot, `${name}-`));
+    const saved = { PATH: process.env.PATH, SMOKE_HANG_DIR: process.env.SMOKE_HANG_DIR, SMOKE_NODE: process.env.SMOKE_NODE, TEMP: process.env.TEMP, TMP: process.env.TMP };
+    process.env.PATH = `${stubBin}${delimiter}${saved.PATH ?? ""}`;
+    process.env.SMOKE_HANG_DIR = dir;
+    process.env.SMOKE_NODE = process.execPath;
+    process.env.TEMP = dir;
+    process.env.TMP = dir;
+    if (!held) writeFileSync(join(dir, "release"), "1");
+    const tokens = new Map<number, string | undefined>();
+    const alive = (): number => [...tokens].filter(([pid, token]) => token !== undefined && defaultStartToken(pid) === token).length;
+    const folders = (): string[] => readdirSync(dir).filter(entry => entry.startsWith(FOLDER));
+    const seen = { folder: false, endedAt: undefined as number | undefined };
+    const rt = { npmAsync: runNpmAsync, archiveViewLimitMs: 2000 } as unknown as UpdateRuntime;
+    const started = performance.now();
+    const pending: Promise<WinSettled> = winOutcome(checkReleaseArchives(VERSION, rt)).then(result => { seen.endedAt = performance.now(); return result; });
+    let first: WinSettled | "hung" = "hung";
+    let stillAlive = -1;
+    let left: string[] = [];
+    let records: WinHung[] = [];
+    try {
+      await pollFor(() => {
+        seen.folder ||= folders().length > 0;
+        records = winRecords(dir);
+        for (const record of records) for (const pid of [record.pid, record.ppid]) if (pid > 4 && pid !== process.pid && !tokens.has(pid)) tokens.set(pid, defaultStartToken(pid));
+        return records.length > 0;
+      }, BOUND_MS);
+      first = await Promise.race([pending, sleep(BOUND_MS).then(() => "hung" as const)]);
+      if (first !== "hung") {
+        await pollFor(() => alive() === 0, 5000);
+        stillAlive = alive();
+        left = folders();
+      }
+    } finally {
+      writeFileSync(join(dir, "release"), "1");
+      await Promise.race([pending, sleep(BOUND_MS)]);
+      await pollFor(() => alive() === 0, BOUND_MS);
+      for (const [pid, token] of tokens) if (token !== undefined && defaultStartToken(pid) === token) { try { process.kill(pid, "SIGKILL"); } catch { /* it ended first */ } }
+      for (const [key, value] of Object.entries(saved)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+    }
+    return { first, viaCmd: records.length > 0 && existsSync(join(dir, "ran-as-batch")), tracked: tokens.size > 0 && [...tokens.values()].every(token => token !== undefined),
+      sawFolder: seen.folder, stillAlive, left, elapsed: seen.endedAt === undefined ? undefined : seen.endedAt - started };
+  };
+
+  try {
+    mkdirSync(stubBin);
+    writeFileSync(join(stubBin, "hang.js"), [
+      `const fs = require("node:fs");`,
+      `const { join } = require("node:path");`,
+      `const dir = process.env.SMOKE_HANG_DIR;`,
+      `fs.writeFileSync(join(dir, "hung-" + process.pid), JSON.stringify({ pid: process.pid, ppid: process.ppid }));`,
+      `while (!fs.existsSync(join(dir, "release"))) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);`,
+      `process.exit(1);`,
+      ``,
+    ].join("\n"));
+    writeFileSync(join(stubBin, "npm.cmd"), ["@echo off", `type nul>"%SMOKE_HANG_DIR%\\ran-as-batch"`, `"%SMOKE_NODE%" "%~dp0hang.js" %*`, "exit /b %ERRORLEVEL%", ""].join("\r\n"));
+    const control = await runWinCheck("control", false);
+    const controlError = control.first !== "hung" && control.first.settled === "refused" ? control.first.error : undefined;
+    const reached = softCheck("win32 hung npm: control: a stand-in npm.cmd that exits 1 is started through cmd.exe and the check refuses, so the check reaches npm", control.viaCmd && controlError !== undefined && !(controlError instanceof ReleaseCheckTimedOut));
+    if (!reached) notReached("win32 hung npm: every cell below", "the control did not reach npm through cmd.exe, so a held npm.cmd cannot be graded");
+    else {
+      const held = await runWinCheck("held", true);
+      const refusal = held.first !== "hung" && held.first.settled === "refused" ? held.first.error : undefined;
+      const started = softCheck("win32 hung npm: the stand-in npm.cmd was started through cmd.exe and its node.exe child is running", held.viaCmd);
+      if (!started) notReached("win32 hung npm: the cells below", "the held stand-in was not started through cmd.exe");
+      else {
+        softCheck(`win32 hung npm: a check whose npm never exits ends within ${BOUND_MS} ms, and ends refused, not passed`, refusal !== undefined);
+        softCheck("win32 hung npm: the refusal is the timeout's own error, in the agreed words", refusal instanceof ReleaseCheckTimedOut && refusal.message === "npm was still reading metadata for cotal-ai@9.9.9 after 2 seconds, so the release check was stopped");
+        softCheck("win32 hung npm: the check ended at the limit it was given, 2 seconds, not at the 60 second default", held.elapsed !== undefined && held.elapsed >= 1800 && held.elapsed < BOUND_MS);
+        if (refusal === undefined) notReached("win32 hung npm: no process of the npm tree is left, and no cotal-release-check folder is left", "the check did not refuse, so there is no refusal to look behind");
+        else {
+          if (!held.tracked) notReached("win32 hung npm: no process of the npm tree is left", "the start token of a stand-in process could not be read");
+          else softCheck("win32 hung npm: no process of the npm tree is left when the check refuses", held.stillAlive === 0);
+          if (!held.sawFolder) notReached("win32 hung npm: no cotal-release-check folder is left", "no such folder was seen while the check ran, so its absence proves nothing");
+          else softCheck("win32 hung npm: no cotal-release-check folder is left in the temporary directory after the refusal", held.left.length === 0);
+        }
+      }
+    }
+  } finally { rmSync(winRoot, { recursive: true, force: true }); }
 } else {
   const BOUND_MS = 6000;
   const hangRoot = mkdtempSync(join(tmpdir(), "update-archive-hang-"));
@@ -576,5 +683,6 @@ process.exit(1);
   check("the limits are a backstop, not a speed bound: 60 seconds for a metadata read and 10 minutes for a group of archives", ARCHIVE_VIEW_LIMIT_MS === 60_000 && ARCHIVE_CACHE_LIMIT_MS === 600_000, { ARCHIVE_VIEW_LIMIT_MS, ARCHIVE_CACHE_LIMIT_MS });
 }
 
-console.log(`\n${passed} passed, 0 failed`);
-emitSentinel({ passed, failed: 0 });
+console.log(`\n${passed} passed, ${failedCells} failed`);
+emitSentinel({ passed, failed: failedCells });
+if (failedCells) process.exitCode = 1;
