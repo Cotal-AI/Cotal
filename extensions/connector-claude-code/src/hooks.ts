@@ -30,6 +30,7 @@ import {
 import type { AguiEmitterHolder } from "@cotal-ai/connector-core";
 import type { ClaudeEntry } from "./agui-map.js";
 import { recordCarriedFork } from "./carried.js";
+import { recordSessionState } from "./session-state.js";
 import { watchForInterrupt } from "./interrupt-watch.js";
 
 const STOP_TRANSCRIPT_WAIT_MS = 750;
@@ -566,6 +567,7 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
           // the connector-owned source factory.
           adoptEvents(ev.transcript_path, ev.source);
           recordCarriedFork(deps.env ?? process.env, ev);
+          recordSessionState(deps.env ?? process.env, ev, "running");
           // Claude Code reports the session's actual model here (the ONLY hook that carries it; absent
           // after /clear or conversation recovery, so guard on string). Surface it in presence when the
           // operator didn't pin one. A mid-session /model switch fires no hook, so this holds until the
@@ -706,6 +708,8 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
           unwatchTurn();
           promptOpen = false;
           flushEvents(ev.transcript_path); // best-effort — the process may exit before it lands
+          // `/clear` and `/resume` end one conversation and start another in the same process.
+          if (ev.reason !== "clear" && ev.reason !== "resume") recordSessionState(deps.env ?? process.env, ev, "quit");
           await safeStatus(agent, "offline");
           return {};
         default:

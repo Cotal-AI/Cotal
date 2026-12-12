@@ -333,7 +333,9 @@ export class ManagerSleep {
     } catch (error) {
       return { ok: false, code: "DEPENDENCY_UNAVAILABLE", error: rejectionText(error), outcome: "not-executed" };
     }
-    if (!connector.supportsSleep || !connector.supportsSessionReopen) {
+    // A seat whose session is not proved (its launch named no state file, or its host never confirmed
+    // the session the launch pinned) cannot continue it either.
+    if (!connector.supportsSleep || !connector.supportsSessionReopen || !a.restart?.sessionStatePath || !a.restart.armed) {
       return {
         ok: false,
         code: "UNSUPPORTED",
