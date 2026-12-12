@@ -34,6 +34,7 @@ import {
   type RemoteRunAdmissionResult,
   type RunAdmission,
   type RunDelegation,
+  type IssuedEvidence,
   type HostedRunAttempt,
   type IssuedStore,
   type IssuedSourceRef,
@@ -61,6 +62,7 @@ import { assertCurrentManagerRegistration } from "./retained-manager-validation.
 import { requireManagerAuthorityHolder, type ManagerAuthorityHolder } from "./platform-control.js";
 import type { ObserveManagerGate } from "./managed-agent-enrollment.js";
 import { RunCancelObservations, type RunCancelObservation, type RunCancelClaim } from "./run-cancel-observation.js";
+import type { RunChannelReadSnapshot } from "./run-channel-admission.js";
 
 /** The run attempt the host observes for itself. A null answer is a run with no record or status. */
 export type ObserveManagerRun = (runId: string) => Promise<HostedRunAttempt | null>;
@@ -363,6 +365,7 @@ export async function handleRemoteRunSubmission(args: {
   takeObserved: (subject: string) => Promise<ObservedRunRequest | undefined>;
   /** What the ledger grants a principal now, frozen into the admission as what the run hands on. */
   delegationOf: (owner: string, actor: string) => RunDelegation | undefined;
+  channelReadOf?: (evidence: IssuedEvidence, caller: IssuedCaller) => Promise<RunChannelReadSnapshot | undefined>;
   recordParentAdmission?: (admission: RunAdmission, caller: IssuedCaller) => void;
   registeredCommand: (instanceId: string, revision: number, command: string) => Promise<Pick<EpCommandAuthority, "class" | "inputDigest" | "outputDigest">>;
   withStore: <T>(runId: string, submission: { caller: import("@cotal-ai/core").EpCaller; id: string },
@@ -396,8 +399,9 @@ export async function handleRemoteRunSubmission(args: {
     if (parsed.command === "run-submission-status") return { winner: false, view: await readRunSubmission({
       jsm, space: r.space, endpoint: args.endpoint, caller: c, submissionId: id, instanceId: r.instanceId, processEpoch: r.processEpoch }) };
     const delegation = args.delegationOf(c.owner, c.actor);
+    const channelRead = await args.channelReadOf?.(resolved.evidence, c);
     const admission: RunAdmission = { version: 1, space: r.space, endpoint: args.endpoint, runId, instanceId: r.instanceId,
-      caller: c, ceiling: resolved.evidence.permissions, provenance: { kind: "issued", ref, resolvedRevision: resolved.revision }, admittedAt: Date.now(),
+      caller: c, ceiling: channelRead?.ceiling ?? resolved.evidence.permissions, provenance: { kind: "issued", ref, resolvedRevision: resolved.revision }, admittedAt: Date.now(),
       ...(delegation !== undefined ? { delegation } : {}) };
     const result = await bindAndAdmitRunSubmission({ kv, jsm, admission, submissionId: id, fingerprint: observed.submission!.fingerprint,
       processEpoch: r.processEpoch, deadline: { requestEndsAt: observed.submission!.requestEndsAt,
@@ -407,7 +411,8 @@ export async function handleRemoteRunSubmission(args: {
         const fresh = await args.issued.resolve(ref, args.sourceIsLive);
         if (fresh.revision !== resolved.revision || canonicalJson(fresh.evidence) !== canonicalJson(resolved.evidence))
           throw new EpEnvelopeError("permission-denied", "original keyed admission authority changed; retain its binding");
-       } });
+        await channelRead?.assertCurrent();
+      } });
     if (result.winner && result.admission) args.recordParentAdmission?.(result.admission, c);
     return result;
   });
@@ -430,7 +435,8 @@ async function authenticateRegisteredManager(
  * Host-side first-run admission for a registered signerless manager. The manager is trusted only to
  * forward the `ep.v1` request subject it served, and only once for a request this host observed its
  * caller publish. Everything else is derived here: the caller and generation come from the
- * subject, the evidence and live sources from the issued store, the ceiling from that evidence.
+ * subject and the evidence and live sources from the issued store. The host can project the
+ * starter's channel reads at admission; the caller never supplies a ceiling.
  * Every refusal happens before the create; an observed forward whose run is already admitted for
  * the same caller and instance returns the admission already written.
  */
@@ -449,6 +455,7 @@ export async function admitRemoteRun(args: {
   /** What the ledger grants a principal now. The admission freezes it as what the run's spawns may
    *  hand on, so a grant the starter gains later never reaches a helper (SPEC 14.8). */
   delegationOf: (owner: string, actor: string) => RunDelegation | undefined;
+  channelReadOf?: (evidence: IssuedEvidence, caller: IssuedCaller) => Promise<RunChannelReadSnapshot | undefined>;
   recordParentAdmission?: (admission: RunAdmission, caller: IssuedCaller) => void;
   admissions: KV;
   now?: () => number;
@@ -475,14 +482,16 @@ export async function admitRemoteRun(args: {
   if (!issuedPermitsSubject(resolved.evidence.permissions.publish, r.run.subject))
     throw new EpEnvelopeError("permission-denied", "the caller's issued ceiling does not permit this run-start subject");
   const delegation = args.delegationOf(caller.owner, caller.actor);
+  const channelRead = await args.channelReadOf?.(resolved.evidence, caller);
   const admission: RunAdmission = {
     version: 1, space: r.space, endpoint: args.endpoint, runId: r.run.runId, instanceId: r.instanceId,
-    caller, ceiling: resolved.evidence.permissions,
+    caller, ceiling: channelRead?.ceiling ?? resolved.evidence.permissions,
     provenance: { kind: "issued", ref, resolvedRevision: resolved.revision },
     admittedAt: (args.now ?? Date.now)(),
     ...(delegation !== undefined ? { delegation } : {}),
   };
   try {
+    await channelRead?.assertCurrent();
     const revision = await createRunAdmission(args.admissions, admission);
     args.recordParentAdmission?.(admissionSnapshot(admission), caller);
     return { v: 1, kind: "manager-run-admission", requestId: r.requestId, runId: r.run.runId, revision, admission: admissionSnapshot(admission) };

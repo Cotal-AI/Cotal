@@ -199,13 +199,15 @@ without rewriting them. Endpoint names keep their separate DNS-label grammar.
 
 A hosted run is **admitted** under the caller that started it. The caller's credential is an
 issuance ([identity and auth](identity-authority.mdx)): its requests ride a
-versioned rail that carries the credential's generation, and the manager resolves that
-generation's recorded permission ceiling and writes it beside the run before the driver starts.
-That ceiling, the caller's own channel scope as it was issued, is what the run may read and post
-in channels; the manager's own reach never stands in for it. A request from a credential minted
-without an issuance is refused with `permission-denied` and a detail naming the caller. A run
-whose caller had no channels can still sleep, checkpoint and turn agents; its `wait` on a channel
-is refused at the effect. On a static mesh the same ceiling bounds what the run's spawns hand on:
+versioned rail that carries the credential's generation. The host resolves the generation and
+records the run's permission ceiling before the driver starts. For a `manager-caller` on a
+user-auth mesh, the issuing host takes channel reads from the starter's matching actor grant at
+admission. An absent grant or an empty read list grants no channel reads, and the manager's reach
+grants none. Posting still uses the issued ceiling. Other admissions take the ceiling from the
+resolved issuance. Later edits to the starter's grant do not change a run's recorded ceiling.
+A request from a credential minted without an issuance is refused with `permission-denied` and a
+detail naming the caller. A run without channel reads can still sleep, checkpoint and turn agents;
+its `wait` on a channel is refused at the effect. On a static mesh the same ceiling bounds what the run's spawns hand on:
 a helper gets no channel, role or capability the caller's credential did not carry when the run was
 admitted, and gets its own event plane only when that credential could post on the caller's own
 (`spawn(persona, { events: false })` starts it without one). A grant the caller gains later is never
