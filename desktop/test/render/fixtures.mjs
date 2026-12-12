@@ -1297,6 +1297,8 @@ export const scenarios = [
     ["banner", { phase: "ready", version: "0.161.0" }, true],
     ["settings", { phase: "current" }, false],
     ["settings", { phase: "failed", version: "0.161.0", reason: "error sending request for url (http://127.0.0.1/latest.json)" }, true],
+    // The release is between publications: the updater keeps the verified candidate, and the retry installs it.
+    ["settings", { phase: "preparing", version: "0.161.0" }, true],
   ].map(([place, after, applies]) => ({
     name: `failed-check-try-again-${place}-then-${after.phase}`,
     state: { installed: true, signedIn: true, connected: true, platform: "darwin", arch: "arm64", autoUpdates: false, update, nativeManualCheckHold: true,
