@@ -8689,10 +8689,12 @@ with the reason the seat ended.
 
 A seat hands a once task to its harness at most once. A seat that cannot confirm its harness took
 the task MUST NOT offer it again, and reports it with the self-mode `turn-unconfirmed` command, input
-`{ goalId }`, answered like `turn-yield`. The manager accepts the report only from the addressed
-seat's own credential and only for the once task pending against it, refuses it for a run's turn,
-commits the task `failed` with `delivery-unconfirmed`, and stops the seat. A report repeated after
-the terminal is answered with that terminal.
+`{ goalId, detail? }`, answered like `turn-yield`. `detail` is the seat's reason, such as its
+harness's error, in 1 to 4096 characters; a seat that knows why the handoff failed SHOULD send it.
+The manager accepts the report only from the addressed seat's own credential and only for the once
+task pending against it, refuses it for a run's turn, commits the task `failed` with the reason
+`delivery-unconfirmed` and the report's `detail` when it has one, and stops the seat. A report
+repeated after the terminal is answered with that terminal.
 
 A manager that inherits a once task from an earlier incarnation of itself MUST NOT serve it when the
 spawn has no `succeeded` terminal; it cancels the task as never served. It MUST NOT serve a task

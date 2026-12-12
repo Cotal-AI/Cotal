@@ -1460,7 +1460,7 @@ export class MeshAgent extends EventEmitter {
   peekPendingTurns(): { text: string; goalIds: string[]; once?: true } | undefined { return this.turns.peekPendingTurns(); }
   commitSurfacedTurns(goalIds: readonly string[]): void { return this.turns.commitSurfacedTurns(goalIds); }
   unsurfaceTurns(goalIds: readonly string[]): void { return this.turns.unsurfaceTurns(goalIds); }
-  releaseTurns(goalIds: readonly string[]): void { return this.turns.releaseTurns(goalIds); }
+  releaseTurns(goalIds: readonly string[], detail?: string): void { return this.turns.releaseTurns(goalIds, detail); }
   noteTurnsDispatched(goalIds: readonly string[]): void { return this.turns.noteTurnsDispatched(goalIds); }
   private offerable(t: ActiveTurn): boolean { return this.turns.offerable(t); }
   private onceUid(): string { return this.turns.onceUid(); }
