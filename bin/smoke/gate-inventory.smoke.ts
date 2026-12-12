@@ -134,6 +134,23 @@ type UngatedExemption = { reason: string; recheckBy: string };
 // 38 → 36 on 2026-12-11: the supervisor worker environment and concurrent Manager launch suites pass
 // once a rolling worker reads its launch pins and a synchronous launch releases the admission, and are
 // gated through fragments.
+// 36 → 37 on 2026-12-11: the refused rollback suite is a red reproduction, held out of the gate until a
+// hosted Manager that refused one rollback is still observed by later health checks.
+// 37 → 38 on 2026-12-11: the refused rollback pending suite is a red reproduction, held out of the gate
+// until one refused rollback no longer leaves the whole service in a pending transition.
+// 38 → 39 on 2026-12-11: the lost rollback suite is a red reproduction, held out of the gate until a
+// hosted Manager whose rollback was lost is rolled back by a later health check.
+// 39 → 40 on 2026-12-11: the rollback retry suite is a red reproduction, held out of the gate until a lost
+// rollback is retried on its own schedule and only an update's transition blocks other spaces.
+// 40 → 36 on 2026-12-11: the refused abort, refused rollback, lost abort and rollback retry suites pass
+// once an unconfirmed rollback is retried on its own backoff and health checks read under a pending
+// transition, and are gated through fragments.
+// 36 → 37 on 2026-12-12: the rollback settlement suite is a red reproduction, held out of the gate until
+// a kept rollback ends with its Manager's exit and an ended owner's rollback stays service-wide until
+// it is confirmed.
+// 37 → 36 on 2026-12-12: the rollback settlement suite passes once a Manager's exit ends its kept
+// rollback and a prepared restart holds starts until its last owner releases it or ends, and is gated
+// through a fragment.
 const EXPECTED_EXEMPTIONS = 36;
 // Reviewed 2026-12-01, when every date below fell due and reddened this gate. The entries written with
 // `standing` each name a tool, a login or an argument that no CI job supplies: the workflows install
