@@ -131,7 +131,15 @@ it. The home's stack keeps running and keeps its records, and commands in the fo
 folder's own stack from then on. In such a folder,
 `up -f` and `up --restore` refuse `CONFLICT` before anything is written. Prepare the folder with
 `space create <space> --root .`, then repeat your manifest or restore command there. In the home folder
-itself, whose `.cotal` holds this machine's own records, prepare a separate project folder. Repeat your startup command from the home folder with `--root <dir>` so relative input paths still refer to the same files. In either case, omit `--json` or `--plain` when retrying a manifest launch; it supports neither output format. In a folder that is, or is in, a control directory, `up`
+itself, whose `.cotal` holds this machine's own records, prepare a separate project folder. Repeat your startup command from the home folder with `--root <dir>` so relative input paths still refer to the same files. In either case, omit `--json` or `--plain` when retrying a manifest launch; it supports neither output format.
+A folder whose nearest `.cotal` above it is empty, and is not the machine home's, is treated the same
+way: a bare `up` makes the folder's own `.cotal`, leaves the empty one untouched and says on stderr
+that it is using this folder as its own project root, because the `.cotal` in a folder above it is
+empty. A `--json` run does not print that line. There, `up -f` and `up --restore` refuse `CONFLICT` before anything is written. A `.cotal` above
+the folder that holds anything, such as personas, a channels file or a space's records, is a project
+root, and `up` from a subfolder starts that project. Whenever `up` uses a project root in a folder above
+the one it was started in, it first says so on stderr and names `--root <dir>` to choose the root. A
+`--json`, `--dry-run` or `backup restore` run does not print it. In a folder that is, or is in, a control directory, `up`
 refuses `CONFLICT` before anything is started or written and names the project folder to run it from. A home that already holds a stack an earlier release started
 there keeps starting it in place, and `up --root <dir>` from the home starts that prepared project.
 If a file occupies `.cotal` in the requested project, startup leaves it untouched. Use another prepared project or restore the project's `.cotal` directory before retrying.

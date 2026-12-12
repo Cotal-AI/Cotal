@@ -222,6 +222,10 @@ function validateUpRootAndStore(args: ParsedArgs, presentation: ReturnType<typeo
         const retry = args.values.file ? `repeat your manifest command from this folder${omitFormat}` : "repeat your restore command from this folder";
         throw new CommandFailure("refused", "CONFLICT", "this folder inherits the machine's home .cotal; up did not start a stack in that home root", { target: { root: process.cwd(), inheritedRoot }, remedy: `prepare this folder with \`cotal space create <space> --root .\`, then ${retry}` });
       }
+    } else if (emptyAncestorRoot() !== undefined && !freshFolderRoot(args.values)) {
+      const ancestor = emptyAncestorRoot()!;
+      const retry = args.values.file ? `repeat your manifest command from this folder${omitFormat}` : "repeat your restore command from this folder";
+      throw new CommandFailure("refused", "CONFLICT", "the .cotal in a folder above this one is empty, so up did not start a stack in that folder", { target: { root: process.cwd(), inheritedRoot: ancestor }, remedy: `prepare this folder with \`cotal space create <space> --root .\`, then ${retry}` });
     } else {
       const home = machineHomeRoot();
       if (home && !homeHoldsStack(home))
@@ -342,7 +346,18 @@ function upHostProblem(host: string | undefined, server: string | undefined): { 
  *  still starts from the home. A manifest or a restore still needs a prepared folder. */
 export function freshFolderRoot(values: ParsedArgs["values"]): string | undefined {
   if (values.root !== undefined || values.file !== undefined || values.restore !== undefined) return undefined;
-  return inheritedMachineHomeRoot() !== undefined ? resolve(process.cwd()) : undefined;
+  return inheritedMachineHomeRoot() !== undefined || emptyAncestorRoot() !== undefined ? resolve(process.cwd()) : undefined;
+}
+
+/** The ancestor root this folder would inherit when its `.cotal` holds nothing a project owns: no record
+ *  names a space and it is empty, so it has no personas, channels file, manifest or configuration either.
+ *  A fresh folder below it starts as its own root, as one below the machine home does. */
+export function emptyAncestorRoot(): string | undefined {
+  const root = cotalRoot();
+  if (canonicalRoot(process.cwd()) === canonicalRoot(root) || machineHomeRoot(root) !== undefined) return undefined;
+  let entries: string[];
+  try { entries = readdirSync(join(root, ".cotal")); } catch { return undefined; }
+  return entries.length === 0 && recordsNameNoSpace(root) ? root : undefined;
 }
 
 /** The space a bare `up` starts in a new project: the name of the project folder, when no `--space`
