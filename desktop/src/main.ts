@@ -597,7 +597,7 @@ function renderSettings(skipPortraitLoad = false): void {
     el("settings-update-summary").dataset.updateState = "installing";
   } else if (appRetryRunning) renderAppUpdate(el("settings-update-summary"), appUpdate!, autoUpdates, true);
   else if (restarting && !unconfirmedService && !receiptInRow) {
-    text("settings-update-summary", restarting.text);
+    text("settings-update-summary", restarting.agentsKeepRunning ? surfaceOf("updating").description : restarting.text);
     delete el("settings-update-summary").dataset.updateState;
   } else if (appUpdaterConfigured()) {
     // The updater started the new service and it never answered: Settings says what Home says, and the update view's own

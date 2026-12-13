@@ -1182,6 +1182,8 @@ test("a record for another version is not shown, and no record keeps the update 
 });
 
 test("an update that waits for running agents says Your agents keep running. and no waiting sentence, on Home and in Settings", async () => {
+  // Each wait is graded on its own, so a failure in one still runs the other.
+  const failures: string[] = [];
   for (const waiting of ["1 seat(s) in team", "workflow run run-11111111111111111111111111111111 in space team"]) {
     const homeStatus = { state: "ready", version: "0.197.1", agents: [], generation: { installed: "0.197.1", running: "0.197.0", waiting },
       managers: [{ space: "team", state: "answering", instanceId: "m1", connectors: [{ agent: "claude", state: "available" }] }],
@@ -1194,9 +1196,11 @@ test("an update that waits for running agents says Your agents keep running. and
       assert.doesNotMatch(a.doc.querySelector(".connection-card")?.textContent ?? "", /Waiting for (running agents|a workflow)/, `${waiting}: Home has no waiting sentence`);
       await a.click("view-settings");
       assert.doesNotMatch(a.node("settings-update-summary").textContent ?? "", /Waiting for/, `${waiting}: nor has Settings`);
-      assert.match(a.node("settings-update-summary").textContent ?? "", /^Restarting the background service…/, `${waiting}: Settings shows the plain update step`);
-    } finally { a.dom.window.close(); }
+      assert.equal(a.node("settings-update-summary").textContent, "Your agents keep running.", `${waiting}: Settings says what Home says`);
+    } catch (error) { failures.push(error instanceof Error ? error.message : String(error)); }
+    finally { a.dom.window.close(); }
   }
+  assert.deepEqual(failures, []);
 });
 
 test("while an update downloads, Home says Cotal is updating with the download line and no sentence about agents", async () => {

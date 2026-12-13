@@ -154,6 +154,11 @@ const RESTARTING_KEPT = "Restarting the background service… Your agents keep r
 const RESTARTING_SLOWLY = "Restarting the background service is taking longer than usual.";
 const RESTARTING_KEPT_SLOWLY = "Restarting the background service is taking longer than usual. Your agents keep running.";
 
+/** Whether a space whose agents were read has one running. Other spaces may be unreadable; the idle restart reads its own count. */
+function knownRunningAgents(status: Record<string, unknown>): boolean {
+  try { return agentInventory(status).agents.some(agent => agent.state === "running"); } catch { return false; }
+}
+
 export function appliedUpdateProgress(receipt: AppUpdateReceipt | undefined, status: Record<string, unknown> | undefined): { text: string; failed?: true; agentsKeepRunning?: true } | undefined {
   if (receipt?.phase !== "installed") return;
   if (continuityLoss(receipt)) return;
@@ -161,6 +166,8 @@ export function appliedUpdateProgress(receipt: AppUpdateReceipt | undefined, sta
   if (generation?.reason || generation?.waiting?.startsWith("activation failed:")) return { text: "Couldn't restart the background service.", failed: true };
   // A restart held back by running agents or a workflow is the plain restart step; the agents keep running, and the window says so.
   if (generation?.waiting && /workflow run|running agents|seat\(s\)/.test(generation.waiting)) return { text: RESTARTING, agentsKeepRunning: true };
+  // A service that has not moved to the update while agents run keeps them running; a running agent read from any space shows it.
+  if ((generation?.waiting || status?.version !== receipt.target) && status && knownRunningAgents(status)) return { text: RESTARTING, agentsKeepRunning: true };
   if (generation?.waiting || status?.state !== "ready" || status.version !== receipt.target) return { text: receipt.continuity?.state === "pending" ? RESTARTING_KEPT : RESTARTING };
   if (receipt.continuity && receipt.continuity.state !== "preserved") return;
   const account = status.account as (ComputerAccount & { accounts?: ComputerAccount[] }) | undefined;

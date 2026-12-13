@@ -4394,6 +4394,28 @@ export const scenarios = [
       if (sends) assert.ok(sent.setups >= 1, "with no agent running, the window sends setup by itself, as it does today");
       else assert.equal(sent.setups, 0, `${name}: nothing is sent by itself`);
     } })),
+  // After the app updated, the older service that never activates the installed version keeps running. With running agents the window
+  // shows the update's agents line, on Home and in Settings alike; with none, the restart line stays, since the window's own restart then
+  // runs. A running agent that the window can read counts even when another space's agents cannot be read; the window's own restart still
+  // needs a known count of 0, so it sends nothing there. The app's version is the stub's, so the versions are the stub's pair; the unit
+  // cases in app-update.test.ts carry the reported 0.203.1 and 0.205.1.
+  ...[
+    ["agents-running", { agents: [{ space: "acme-team", state: "read", agents: [runningWriter.agents[0], { ...runningWriter.agents[0], name: "reviewer", lifecycleUid: "lc-reviewer" }] }] }, "Your agents keep running."],
+    ["no-agents", { agents: [] }, "Restarting the background service…"],
+    ["agents-running-other-space-unreadable", { agents: [{ space: "acme-team", state: "read", agents: [runningWriter.agents[0], { ...runningWriter.agents[0], name: "reviewer", lifecycleUid: "lc-reviewer" }] },
+      { space: "other-team", state: "unreadable" }] }, "Your agents keep running.", true],
+  ].map(([name, extra, description, noSetup]) => ({ name: `older-service-after-update-${name}`, state: { ...stuckOlderService, ...extra,
+    appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true } }, expect: async page => {
+    await page.waitForFunction(() => document.querySelector("#sidebar-status-word")?.textContent === "Working", null, { timeout: 10_000 });
+    assert.equal(await page.locator("#connection-title").textContent(), "Cotal is updating");
+    assert.equal(await page.locator("#connection-description").textContent(), description);
+    if (noSetup) {
+      await page.waitForTimeout(3000);
+      assert.equal(await page.evaluate(() => (window.__renderState.setupRequests ?? []).length), 0, "an unknown total sends no setup by itself");
+    }
+    await page.click("#view-settings");
+    assert.equal(await page.locator("#settings-update-summary").textContent(), description, "Settings says what Home says");
+  } })),
   // With no running agent known, the card's button sends setup, as it does today; the review is only for running agents. The agent list
   // is unreadable here, so the window's own attempt stays off (it needs a known count of 0) and the setup counted comes from the press.
   // A known count of 0 takes the same branch of the button (stuckServiceWithAgents is false for 0 and for unknown), but there the
