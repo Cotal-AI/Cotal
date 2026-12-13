@@ -11,7 +11,6 @@
  *
  * Run: pnpm smoke:auto-update-refusal-supervisors
  */
-import "../../implementations/cli/smoke/update-isolation.js";
 import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -19,18 +18,20 @@ import { delimiter, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import { emitSentinel, skipSuite, smokeTelemetryOff } from "@cotal-ai/smoke-kit";
-import { createSystemdSource } from "@cotal-ai/cli/service-systemd-files";
-import { UPDATE_HOUR_MS, updaterEndedBeforeCompleting } from "@cotal-ai/workspace";
-import { cleanLinuxUpdate, linuxUpdateReceipt, startLinuxUpdate } from "../daemon/update-linux.js";
-import { cleanLaunchUpdate, readLaunchUpdateResult, renderUpdateLaunchAgent } from "../daemon/update-launchd.js";
 
-const savedEnv = { PATH: process.env.PATH, HOME: process.env.HOME, COTAL_HOME: process.env.COTAL_HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME };
-for (const key of Object.keys(process.env)) {
-  if (key.startsWith("COTAL_")) delete process.env[key];
-}
-Object.assign(process.env, smokeTelemetryOff);
-process.env.NO_COLOR = "1";
-process.env.COTAL_SKIP_CONNECTOR_SEED = "1";
+// Everything that can throw runs inside the one try at the bottom. A throw prints a fixed line naming the step it stopped at: never a
+// message, a stack or a path, since this suite runs in a public log. The platform modules load there too, so that a load failure is caught.
+type Linux = typeof import("../daemon/update-linux.js");
+type Launchd = typeof import("../daemon/update-launchd.js");
+let UPDATE_HOUR_MS = 0;
+let updaterEndedBeforeCompleting = "";
+let createSystemdSource: typeof import("@cotal-ai/cli/service-systemd-files").createSystemdSource;
+let cleanLinuxUpdate: Linux["cleanLinuxUpdate"], linuxUpdateReceipt: Linux["linuxUpdateReceipt"], startLinuxUpdate: Linux["startLinuxUpdate"];
+let cleanLaunchUpdate: Launchd["cleanLaunchUpdate"], readLaunchUpdateResult: Launchd["readLaunchUpdateResult"], renderUpdateLaunchAgent: Launchd["renderUpdateLaunchAgent"];
+/** The words this suite may print for where it stopped. */
+const STEPS = ["isolation", "imports", "scratch", "linux arm", "launchd arm", "cleanup"] as const;
+let step: (typeof STEPS)[number] = "isolation";
+let savedEnv: Record<string, string | undefined> = {};
 
 interface AttemptRecord { version?: string; failures: number; result: string; next: number; deferred?: string; linuxInterrupted?: boolean; }
 
@@ -60,17 +61,24 @@ const LABELS = {
 } as const;
 
 const BIN_RAW = join(import.meta.dirname, "..", "dist", "cotal.js");
-const BIN = existsSync(BIN_RAW) ? realpathSync.native(BIN_RAW) : BIN_RAW;
-const RUNNER = join(import.meta.dirname, "..", "dist", "daemon", "update-launchd-runner.js");
-const scratch = realpathSync.native(mkdtempSync(join(tmpdir(), "autoupd-refusal-sup-")));
-chmodSync(scratch, 0o700);
+const RUNNER_RAW = join(import.meta.dirname, "..", "dist", "daemon", "update-launchd-runner.js");
+let BIN = BIN_RAW;
+let RUNNER = RUNNER_RAW;
+let scratch = "";
+let stubBin = "";
 
 const mkPrivate = (...dirs: string[]): void => {
   for (const dir of dirs) { mkdirSync(dir, { recursive: true, mode: 0o700 }); chmodSync(dir, 0o700); }
 };
-const stubBin = join(scratch, "stub-bin");
-mkPrivate(stubBin);
-writeFileSync(join(stubBin, "npm"), '#!/bin/sh\nif [ "$1 $2 $3" = "view cotal-ai@latest version" ]; then printf \'"99.0.0"\\n\'; exit 0; fi\nif [ "$1" = "--version" ]; then printf \'10.0.0\\n\'; exit 0; fi\nexit 1\n', { mode: 0o755 });
+function prepareScratch(): void {
+  BIN = existsSync(BIN_RAW) ? realpathSync.native(BIN_RAW) : BIN_RAW;
+  RUNNER = RUNNER_RAW;
+  scratch = realpathSync.native(mkdtempSync(join(tmpdir(), "autoupd-refusal-sup-")));
+  chmodSync(scratch, 0o700);
+  stubBin = join(scratch, "stub-bin");
+  mkPrivate(stubBin);
+  writeFileSync(join(stubBin, "npm"), '#!/bin/sh\nif [ "$1 $2 $3" = "view cotal-ai@latest version" ]; then printf \'"99.0.0"\\n\'; exit 0; fi\nif [ "$1" = "--version" ]; then printf \'10.0.0\\n\'; exit 0; fi\nexit 1\n', { mode: 0o755 });
+}
 
 /** A private home whose Cotal folder holds a corrupt mesh record, so the real updater stops at its Manager continuity check. */
 const fixture = (name: string): string => {
@@ -188,19 +196,50 @@ async function launchdCells(): Promise<void> {
   else check(LABELS.launchdSignal, killed.record.failures >= 1 && killed.record.next >= killed.before + UPDATE_HOUR_MS - 5_000, facts(killed.record, killed.before));
 }
 
+const stopped = (): void => {
+  console.log(`  NOT REACHED [the suite stopped at: ${step}]`);
+  process.exitCode = 1;
+};
+// A throw nothing here catches, a rejected promise included, ends the suite with the same fixed line and no text.
+process.on("uncaughtException", () => { stopped(); emitSentinel({ passed, failed }); process.exit(1); });
+process.on("unhandledRejection", () => { stopped(); emitSentinel({ passed, failed }); process.exit(1); });
+
 try {
-  process.env.PATH = `${stubBin}${delimiter}${savedEnv.PATH ?? ""}`;
-  await linuxCell();
-  await launchdCells();
-} finally {
-  for (const [key, value] of Object.entries(savedEnv)) {
-    if (value === undefined) delete process.env[key]; else process.env[key] = value;
+  step = "isolation";
+  await import("../../implementations/cli/smoke/update-isolation.js");
+  savedEnv = { PATH: process.env.PATH, HOME: process.env.HOME, COTAL_HOME: process.env.COTAL_HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME };
+  for (const key of Object.keys(process.env)) {
+    if (key.startsWith("COTAL_")) delete process.env[key];
   }
-  rmSync(scratch, { recursive: true, force: true });
+  Object.assign(process.env, smokeTelemetryOff);
+  process.env.NO_COLOR = "1";
+  process.env.COTAL_SKIP_CONNECTOR_SEED = "1";
+  step = "imports";
+  ({ createSystemdSource } = await import("@cotal-ai/cli/service-systemd-files"));
+  ({ UPDATE_HOUR_MS, updaterEndedBeforeCompleting } = await import("@cotal-ai/workspace"));
+  ({ cleanLinuxUpdate, linuxUpdateReceipt, startLinuxUpdate } = await import("../daemon/update-linux.js"));
+  ({ cleanLaunchUpdate, readLaunchUpdateResult, renderUpdateLaunchAgent } = await import("../daemon/update-launchd.js"));
+  step = "scratch";
+  prepareScratch();
+  process.env.PATH = `${stubBin}${delimiter}${savedEnv.PATH ?? ""}`;
+  step = "linux arm";
+  await linuxCell();
+  step = "launchd arm";
+  await launchdCells();
+} catch {
+  stopped();
+} finally {
+  step = "cleanup";
+  try {
+    for (const [key, value] of Object.entries(savedEnv)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+    if (scratch) rmSync(scratch, { recursive: true, force: true });
+  } catch { stopped(); }
 }
 
-if (passed + failed + unreached === 0) skipSuite(`no arm of this suite runs on ${process.platform}`);
+if (passed + failed + unreached === 0 && process.exitCode !== 1) skipSuite(`no arm of this suite runs on ${process.platform}`);
 // An unreached cell is in neither count, and the suite still exits 1 so that it cannot read as a pass.
 if (unreached) console.log(`  ${unreached} cell(s) NOT REACHED: their setup stopped before the step they grade`);
 emitSentinel({ passed, failed });
-process.exit(failed || unreached ? 1 : 0);
+process.exit(failed || unreached || process.exitCode === 1 ? 1 : 0);
