@@ -1,5 +1,6 @@
 // Only the native boundary is simulated. The built renderer and styles are unchanged.
 import assert from "node:assert/strict";
+import { STUCK_SERVICE_REASON } from "./stuck-service-reason.mjs";
 export function nativeStub(scenario) {
   const missing = (name, title, maker, source, extra = {}) => ({ name, title, maker, state: "missing", missing: [name === "hermes" ? "uv" : name], install: { source }, ...extra });
   const defaultApps = [
@@ -548,6 +549,10 @@ const auditAgents = [{ space: "acme-team", state: "read", agents: Array.from({ l
 const longAccountSpaces = Array.from({ length: 12 }, (_, index) => ({ space: `team-${index + 1}-${"nested-project-path-".repeat(5)}`, label: `Organization / engineering / projects / ${index + 1} / ${"long-unbroken-label".repeat(5)}`, idp: "https://cloud.cotal.ai/api/auth", mode: "user", kind: "team", role: "owner" }));
 const appState = (name, state, extra = {}) => ({ name, title: { claude: "Claude Code", codex: "Codex", opencode: "OpenCode", pi: "pi", jcode: "Jcode", hermes: "Hermes" }[name], maker: { claude: "Anthropic", codex: "OpenAI", opencode: "Anomaly", pi: "Earendil", jcode: "Jeremy Huang", hermes: "Nous Research" }[name], state, ...(state === "missing" ? { missing: [{ claude: "claude", codex: "codex", opencode: "opencode", pi: "pi", jcode: "jcode", hermes: "uv" }[name]] } : { version: "1.4.2" }), install: { source: { claude: "claude.ai", codex: "chatgpt.com", opencode: "opencode.ai", pi: "pi.dev", jcode: "jcode.sh", hermes: "astral.sh" }[name] }, ...(["claude", "codex"].includes(name) ? { signIn: true } : {}), ...extra });
 const connectedApps = { installed: true, signedIn: true, connected: true };
+const stuckOlderService = { ...connectedApps, platform: "darwin", version: "0.155.0",
+  account: { mode: "account", hostSupport: "supported", spaces: [{ space: "acme-team", desired: true, observed: "connected" }] },
+  generation: { installed: "0.156.0", running: "0.155.0", waiting: STUCK_SERVICE_REASON } };
+const runningWriter = { space: "acme-team", state: "read", agents: [{ name: "writer", lifecycleUid: "lc-writer", application: "codex", cwd: "/Users/test/work", startedAt: "2026-12-12T10:00:00.000Z", state: "running" }] };
 const accountOnly = { installed: true, signedIn: true, account: { mode: "account", hostSupport: "supported", spaces: [] } };
 const openApps = async page => { await page.click("#view-apps"); await page.locator("#apps-panel:not([hidden]) .app-row").first().waitFor(); };
 const installClaude = async page => { await openApps(page); await appButton(page, "Install: Claude Code").click(); };
@@ -4308,6 +4313,39 @@ export const scenarios = [
     await page.click("#refresh");
     await page.waitForFunction(() => document.querySelector("#connection-title").textContent === "This computer is connected");
   }, expect: async page => { assert.equal(await page.locator("#refresh").isVisible(), false); assert.equal(await page.locator("#dashboard").isVisible(), true); } },
+  // The window's own attempt to bring an older service onto its version, as it is today: it sends setup by itself only when it knows
+  // that no agent runs. A running agent or an unreadable agent list sends nothing.
+  ...[
+    ["busy", { agents: [runningWriter] }, false],
+    ["inventory-unknown", { agents: [{ space: "acme-team", state: "unreadable" }] }, false],
+    ["idle", { agents: [], serviceBehind: true }, true],
+  ].map(([name, extra, sends]) => ({ name: `older-service-automatic-attempt-${name}`, state: { ...stuckOlderService, ...extra },
+    expect: async page => {
+      if (sends) await page.waitForFunction(() => (window.__renderState.setupRequests ?? []).length > 0, null, { timeout: 10_000 });
+      else await page.waitForTimeout(3000);
+      const sent = await page.evaluate(() => ({ setups: (window.__renderState.setupRequests ?? []).length, restarts: (window.__renderState.serviceRequests ?? []).filter(request => request.op === "restart").length }));
+      assert.equal(sent.restarts, 0, "the window never sends a restart by itself");
+      if (sends) assert.ok(sent.setups >= 1, "with no agent running, the window sends setup by itself, as it does today");
+      else assert.equal(sent.setups, 0, `${name}: nothing is sent by itself`);
+    } })),
+  // With no running agent known, the card's button sends setup, as it does today; the review is only for running agents. The agent list
+  // is unreadable here, so the window's own attempt stays off (it needs a known count of 0) and the setup counted comes from the press.
+  // A known count of 0 takes the same branch of the button (stuckServiceWithAgents is false for 0 and for unknown), but there the
+  // window's own setup would race the press.
+  { name: "older-service-stuck-press-without-agents-sends-setup", state: { ...stuckOlderService, agents: [{ space: "acme-team", state: "unreadable" }],
+      servicePortrait: { availability: "running", version: "0.155.0", kind: "app", own: true, identityKnown: true, agents: [], lines: [] } },
+    act: async page => {
+      await page.waitForTimeout(3000);
+      assert.equal(await page.evaluate(() => (window.__renderState.setupRequests ?? []).length), 0, "nothing is sent before the press");
+      await page.click("#view-settings");
+      await page.waitForFunction(() => document.querySelector("#settings-service-fix")?.textContent === "Restart background service", null, { timeout: 10_000 });
+      await page.click("#settings-service-fix");
+    },
+    expect: async page => {
+      await page.waitForFunction(() => (window.__renderState.setupRequests ?? []).length > 0, null, { timeout: 10_000 });
+      assert.equal(await page.locator("#service-manage-confirmation").isVisible(), false, "no review without a running agent");
+      assert.equal(await page.evaluate(() => (window.__renderState.serviceRequests ?? []).filter(request => request.op === "restart").length), 0, "no restart request");
+    } },
   { name: "version-mismatch", state: { installed: true, signedIn: true, version: "old" }, expect: async page => {
     // The app is newer than the running service and no space is confirmed here. The word follows the spaces, so the main screen
     // does not say Cotal is updating or that agents keep running, and it offers no button; the card is in Settings.
