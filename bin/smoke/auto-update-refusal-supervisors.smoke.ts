@@ -5,7 +5,8 @@
  *
  * Linux: starts one transient systemd user unit through startLinuxUpdate, records it by its exact name and
  * touches it with `systemctl --user` only. macOS: bootstraps one launchd job of its own label into the user's
- * gui domain. Each arm prints NOT REACHED where its platform or manager is absent, which counts as a failure.
+ * gui domain. An arm for the other platform prints SKIP and counts as nothing. An arm that should run here and
+ * cannot (no user manager, no gui domain, no build) prints NOT REACHED, which counts as a failure.
  *
  * Run: pnpm smoke:auto-update-refusal-supervisors
  */
@@ -16,7 +17,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
-import { emitSentinel, smokeTelemetryOff } from "@cotal-ai/smoke-kit";
+import { emitSentinel, skipSuite, smokeTelemetryOff } from "@cotal-ai/smoke-kit";
 import { createSystemdSource } from "@cotal-ai/cli/service-systemd-files";
 import { UPDATE_HOUR_MS } from "@cotal-ai/workspace";
 import { cleanLinuxUpdate, linuxUpdateReceipt, startLinuxUpdate } from "../daemon/update-linux.js";
@@ -39,6 +40,7 @@ const check = (label: string, cond: boolean, facts: string): void => {
   failed++;
   console.log(`  ✗ FAIL: ${label} [${facts}]`);
 };
+const skipArm = (arm: string): void => { console.log(`  SKIP ${arm}: other platform`); };
 const notReached = (label: string, reason: string): void => {
   failed++;
   console.log(`  ✗ NOT REACHED: ${label} [${reason}]`);
@@ -91,7 +93,7 @@ const until = async (read: () => boolean, ms: number): Promise<boolean> => {
 const run = (tool: string, args: string[]) => spawnSync(tool, args, { encoding: "utf8", timeout: 20_000 });
 
 async function linuxCell(): Promise<void> {
-  if (process.platform !== "linux") return notReached(LABELS.linuxSettle, "this host is not Linux");
+  if (process.platform !== "linux") return skipArm("linux");
   if (!existsSync(BIN)) return notReached(LABELS.linuxSettle, "bin/dist/cotal.js is not built");
   if (run("systemctl", ["--user", "show-environment"]).status !== 0) return notReached(LABELS.linuxSettle, "no systemd user manager answers systemctl --user");
   const cotal = fixture("linux");
@@ -143,7 +145,7 @@ async function launchdRun(cotal: string, entry: string): Promise<{ record: Attem
 
 async function launchdCells(): Promise<void> {
   const all = [LABELS.launchdCount, LABELS.launchdText, LABELS.launchdSignal];
-  if (process.platform !== "darwin") return all.forEach(label => notReached(label, "this host is not macOS"));
+  if (process.platform !== "darwin") return skipArm("launchd");
   if (!existsSync(BIN) || !existsSync(RUNNER)) return all.forEach(label => notReached(label, "bin/dist is not built"));
 
   const refused = await launchdRun(fixture("launchd-refusal"), BIN);
@@ -176,5 +178,6 @@ try {
   rmSync(scratch, { recursive: true, force: true });
 }
 
+if (passed + failed === 0) skipSuite(`no arm of this suite runs on ${process.platform}`);
 emitSentinel({ passed, failed });
 process.exit(failed ? 1 : 0);
