@@ -69,6 +69,16 @@ test("a refusal shows its first line, and its installer output as detail", () =>
   assert.equal(refusalMessage(new Error("")), "The operation could not finish");
 });
 
+// Red before the change: the sentence says "Codex is ready." for a confirmed account status alone. Wording beyond
+// "Signed in" is the app owner's and is not asserted. The two "is ready." lines in the test below pin today's wording
+// and must change with the product commit.
+test("a confirmed sign-in says Signed in and does not claim Ready", () => {
+  const said = installedMessage("Codex", {}, true);
+  assert.match(said, /signed in/i);
+  assert.doesNotMatch(said, /ready/i);
+  assert.doesNotMatch(installedMessage("Codex", { pathAdded: "your user PATH" }, true), /ready/i);
+});
+
 test("a finished install says it is installed, also when the background service has not picked it up yet", () => {
   assert.equal(installedMessage("Hermes", { serviceRefresh: { state: "refreshed" } }), "Hermes is installed.");
   assert.equal(installedMessage("Codex", { pathAdded: "your user PATH" }), "Codex is installed. Cotal added its folder to PATH in your user PATH.");

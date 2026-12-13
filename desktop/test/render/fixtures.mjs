@@ -222,13 +222,14 @@ export function nativeStub(scenario) {
           state.agentApps = state.agentApps.map(item => item.name === "codex" ? app : item);
           return ok({ app });
         }
-        for (const line of installing ? state.installLines ?? ["Downloading the installer from its maker", "Installing native build latest…"] : ["Opening browser to sign in…", "If the browser didn't open, visit:", "https://claude.ai/oauth/authorize?code=true"]) send({ v: 1, event: "agent-app-progress", name: request.name, line });
+        for (const line of installing ? state.installLines ?? ["Downloading the installer from its maker", "Installing native build latest…"] : state.signInLines ?? ["Opening browser to sign in…", "If the browser didn't open, visit:", "https://claude.ai/oauth/authorize?code=true"]) send({ v: 1, event: "agent-app-progress", name: request.name, line });
         if (installing ? state.appInstallHold : state.signInHold) await new Promise(() => {});
+        if (!installing && state.signInGate) await new Promise(resolve => { window.__finishSignIn = resolve; });
         if (!installing && state.signInFails) return fail("OPERATION_FAILED", "The sign-in did not finish.");
         if (installing && state.appInstallUnknown) return fail("OPERATION_UNKNOWN", "The service disconnected before returning the install result.");
         if (installing && state.appInstallFails) return { v: 1, event: "result", ok: false, error: { code: "OPERATION_FAILED", message: "the installer stopped with exit code 1", native: { code: "INSTALLER_FAILED", detail: "curl: (56) Recv failure: Connection reset by peer\nerror: the download did not finish" } } };
         const apps = state.agentApps ?? defaultApps;
-        const app = { ...apps.find(item => item.name === request.name), state: installing && request.name === "claude" ? "signed-out" : installing ? "installed" : "signed-in", version: "2.1.332" };
+        const app = { ...apps.find(item => item.name === request.name), state: installing && request.name === "claude" ? "signed-out" : installing ? "installed" : state.signInEnds ?? "signed-in", version: "2.1.332" };
         delete app.missing;
         state.agentApps = apps.map(item => item.name === request.name ? app : item);
         // The sign-in answer says signed in; the list read after it says this instead (a state, or "absent").
@@ -1548,9 +1549,147 @@ const earlyWindowRenderScenarios = [
       assert.deepEqual(await page.evaluate(() => window.__renderState.appApplies), [{ explicit: true, version: "0.161.0" }], "one press, one apply");
     } },
 ];
+// Codex sign-in outcomes from a fixture with no space connected. The stub's signInEnds is the row the login's own re-read
+// returns and signInGate holds the login until __finishSignIn() runs. Evidence from a stub, never from OpenAI.
+const codexApproval = "https://auth.openai.com/oauth/authorize?response_type=code&client_id=fixture&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback&code_challenge_method=S256&code_challenge=abc&state=def";
+const codexBefore = (codex, extra = {}) => ({ trackAppNavigation: true, appManagement: "local", signInLines: ["Starting local login server", codexApproval], agentApps: [appState("claude", "missing"), appState("codex", codex)], ...extra });
+const openAppsBeforeSpace = async page => { await page.locator("#sign-in-panel:not([hidden])").waitFor(); await openAppsDuringSetup(page); await page.waitForTimeout(400); };
+const codexRow = page => page.locator('[data-app="codex"]');
+const codexSettled = page => page.locator('[data-app="codex"]:not([data-state="busy"])');
+const listReads = page => page.evaluate(() => [...(window.__renderState.appsRequests ?? [])]);
+const signInRequests = page => page.evaluate(() => (window.__renderState.appActions ?? []).filter(action => action === "agent-app-sign-in:codex").length);
+const startCodexSignIn = async page => { await appButton(page, "Sign in: Codex").click(); await page.locator('[data-app="codex"][data-state="busy"]').waitFor(); };
+const finishCodexSignIn = async page => {
+  await page.waitForFunction(() => window.__finishSignIn);
+  await page.evaluate(() => window.__finishSignIn());
+  await codexSettled(page).waitFor();
+  await page.waitForTimeout(600);
+};
+const codexSignInScenarios = [
+  // Guard, green today: the signed-out row offers the existing Sign in and nothing else.
+  { name: "codex-signin-signed-out-before-space", state: codexBefore("signed-out"), act: openAppsBeforeSpace, expect: async page => {
+    assert.equal(await codexRow(page).getAttribute("data-state"), "warn");
+    assert.equal(await appButton(page, "Sign in: Codex").isEnabled(), true);
+    assert.equal(await codexRow(page).locator(".app-pill").count(), 0, "a signed-out row shows no pill");
+    assert.deepEqual(await page.evaluate(() => window.__renderState.appActions ?? []), [], "opening the list sends no sign-in");
+  } },
+  // Guard, green today: a status check that could not run offers Check again, not Sign in.
+  { name: "codex-signin-unable-to-check", state: codexBefore("auth-unknown"), act: openAppsBeforeSpace, expect: async page => {
+    assert.equal(await codexRow(page).getAttribute("data-state"), "warn");
+    assert.equal(await appButton(page, "Check again: Codex").isVisible(), true);
+    assert.equal(await appButton(page, "Sign in: Codex").count(), 0);
+    assert.equal(await codexRow(page).locator(".app-pill").count(), 0);
+  } },
+  // Guard, green today: the approved browser link is offered while the login runs, opens once, and sends no second login.
+  { name: "codex-signin-progress-and-browser-action", state: codexBefore("signed-out", { signInGate: true, signInEnds: "signed-in" }), act: openAppsBeforeSpace, expect: async page => {
+    await startCodexSignIn(page);
+    await appButton(page, "Open sign-in page: Codex").click();
+    await page.waitForFunction(() => window.__renderState.openedUrls?.length);
+    assert.deepEqual(await page.evaluate(() => window.__renderState.openedUrls), [codexApproval]);
+    assert.equal(await signInRequests(page), 1, "one login");
+    await finishCodexSignIn(page);
+    assert.equal(await signInRequests(page), 1, "still one login");
+  } },
+  // Guard, green today: a refused login is never called cancelled.
+  { name: "codex-signin-refusal-is-not-cancelled", state: codexBefore("signed-out", { signInFails: true }), act: openAppsBeforeSpace, expect: async page => {
+    await appButton(page, "Sign in: Codex").click();
+    await appButton(page, "Try again: Codex").waitFor();
+    assert.equal(/cancel/i.test(await codexRow(page).locator(".app-status").textContent()), false, "the row does not say cancelled");
+    assert.equal(/cancel/i.test(await page.locator("#apps-message").textContent()), false, "the notice does not say cancelled");
+    assert.equal(await signInRequests(page), 1);
+  } },
+  // Red today: an attempt that ends in a refusal has no trustworthy row, so one plain list read follows, with no second login.
+  // Today nothing is read: the list count after the refusal equals the count before the click, where N+1 is expected.
+  { name: "codex-signin-refusal-rechecks-once", state: codexBefore("signed-out", { signInFails: true }), act: openAppsBeforeSpace, expect: async page => {
+    const before = (await listReads(page)).length;
+    await appButton(page, "Sign in: Codex").click();
+    await appButton(page, "Try again: Codex").waitFor();
+    await page.waitForTimeout(600);
+    const reads = await listReads(page);
+    assert.equal(reads.length, before + 1, "one recheck after the refused attempt");
+    assert.equal(reads.at(-1), false, "a plain read, not a service refresh");
+    assert.equal(await signInRequests(page), 1, "no second login");
+  } },
+  // The confirmed outcome. Green today: one login, the row says Signed in, no extra list read (the fresh row counts).
+  // Red today: the notice reads "Codex is ready.", which claims more than a confirmed account status.
+  { name: "codex-signin-success-says-signed-in", state: codexBefore("signed-out", { signInGate: true, signInEnds: "signed-in" }), act: openAppsBeforeSpace, expect: async page => {
+    const before = (await listReads(page)).length;
+    await startCodexSignIn(page);
+    await finishCodexSignIn(page);
+    assert.match(await codexRow(page).locator(".app-status").textContent(), /Signed in/);
+    assert.equal(await signInRequests(page), 1);
+    assert.equal((await listReads(page)).length, before, "the fresh row after success is the check");
+    const notice = await page.locator("#apps-message").textContent();
+    assert.equal(/ready/i.test(notice), false, `the notice claims more than a confirmed account status: ${notice}`);
+  } },
+  // Red today: a signed-in row shows a Ready pill. Ready is reserved for a launch-context check of the selected app.
+  { name: "codex-signin-signed-in-row-is-not-ready", state: codexBefore("signed-in"), act: openAppsBeforeSpace, expect: async page => {
+    assert.match(await codexRow(page).locator(".app-status").textContent(), /Signed in/);
+    const pills = (await codexRow(page).locator(".app-pill").allTextContents()).map(text => text.trim());
+    assert.equal(pills.includes("Ready"), false, "the pill says Ready for an account status alone");
+  } },
+  // Guard, green today: a login that exits 0 while the app still reports signed out is a failure, not Ready.
+  { name: "codex-signin-exit-zero-still-signed-out", state: codexBefore("signed-out", { signInGate: true, signInEnds: "signed-out" }), act: openAppsBeforeSpace, expect: async page => {
+    const before = (await listReads(page)).length;
+    await startCodexSignIn(page);
+    await finishCodexSignIn(page);
+    assert.equal(await codexRow(page).getAttribute("data-state"), "failed");
+    assert.equal(await codexRow(page).locator(".app-pill").count(), 0);
+    assert.equal(/Signed in|ready/i.test(await page.locator("#apps-message").textContent()), false, "no success notice");
+    assert.equal((await listReads(page)).length, before, "a trustworthy signed-out row needs no recheck");
+  } },
+  // Exit 0 then a status that cannot be read. Green today: the row is Check again, never Ready, with no success notice.
+  // Red today: no recheck follows, so the list count after the attempt equals the count before it, where N+1 is expected.
+  { name: "codex-signin-exit-zero-then-unable-to-check", state: codexBefore("signed-out", { signInGate: true, signInEnds: "auth-unknown" }), act: openAppsBeforeSpace, expect: async page => {
+    const before = (await listReads(page)).length;
+    await startCodexSignIn(page);
+    await finishCodexSignIn(page);
+    assert.equal(await codexRow(page).getAttribute("data-state"), "warn");
+    assert.equal(await appButton(page, "Check again: Codex").isVisible(), true);
+    assert.equal(await codexRow(page).locator(".app-pill").count(), 0);
+    assert.equal(/Signed in|ready/i.test(await page.locator("#apps-message").textContent()), false, "no success notice");
+    assert.equal(await signInRequests(page), 1, "no second login");
+    const reads = await listReads(page);
+    assert.equal(reads.length, before + 1, "one recheck once the attempt settled");
+    assert.equal(reads.at(-1), false, "a plain read, not a service refresh");
+  } },
+  // Guard, green today: focus while the login runs starts no read and no login, and none is queued for after it; idle
+  // focus keeps the ordinary read.
+  { name: "codex-signin-focus-during-login", state: codexBefore("signed-out", { signInGate: true, signInEnds: "signed-in" }), act: openAppsBeforeSpace, expect: async page => {
+    const before = (await listReads(page)).length;
+    await startCodexSignIn(page);
+    await page.evaluate(() => { window.dispatchEvent(new Event("focus")); window.dispatchEvent(new Event("focus")); });
+    await page.waitForTimeout(400);
+    assert.equal((await listReads(page)).length, before, "no read while the login runs");
+    assert.equal(await signInRequests(page), 1, "no competing login");
+    await finishCodexSignIn(page);
+    assert.equal((await listReads(page)).length, before, "no read queued behind the login");
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await page.waitForFunction(count => window.__renderState.appsRequests.length > count, before);
+    assert.equal((await listReads(page)).length, before + 1, "idle focus reads once");
+  } },
+  // Guard, green today: an approval given outside the app shows on return, and a fresh list shows what the account says.
+  // The runner builds a new stub per page, so the reopen is a switch away and back; the daemon smoke lists from a fresh bridge.
+  { name: "codex-signin-return-and-reopen", state: codexBefore("signed-out"), act: openAppsBeforeSpace, expect: async page => {
+    await page.evaluate(() => {
+      window.__renderState.agentApps = window.__renderState.agentApps.map(app => app.name === "codex" ? { ...app, state: "signed-in" } : app);
+      window.dispatchEvent(new Event("focus"));
+    });
+    await page.locator('[data-app="codex"][data-state="ready"]').waitFor();
+    assert.match(await codexRow(page).locator(".app-status").textContent(), /Signed in/);
+    assert.equal(await signInRequests(page), 0, "returning starts no login");
+    await page.evaluate(() => { window.__renderState.agentApps = window.__renderState.agentApps.map(app => app.name === "codex" ? { ...app, state: "auth-unknown" } : app); });
+    await viewTab(page, "Home").click();
+    await openAppsDuringSetup(page);
+    await page.locator('[data-app="codex"][data-state="warn"]').waitFor();
+    assert.equal(await appButton(page, "Check again: Codex").isVisible(), true);
+    assert.equal(await signInRequests(page), 0);
+  } },
+];
 export const scenarios = [
   ...earlyWindowRenderScenarios,
   ...appsScenarios,
+  ...codexSignInScenarios,
   ...[false, true].map(confirm => ({
     name: `custody-recovery-${confirm ? "confirm" : "cancel"}`,
     state: { installed: true, signedIn: true, connected: true, readyAccountSpaces: true, account: { mode: "account", hostSupport: "supported", spaces: [{ space: "acme-team", desired: true, observed: "connected", lastRefusal: "The local space connection is held by https://old.example/api/auth.", custodyRecovery: { holder: "https://old.example/api/auth", candidate: "b".repeat(64) } }] } },

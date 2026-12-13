@@ -445,6 +445,45 @@ async function codexConsoleCells() {
   check(unconfirmed?.stopFailure?.includes("couldn’t confirm that OpenAI’s installer stopped") && closed && Date.now() - started >= 9_900, "a missing exit triggers the 10 second deadline and reports an unconfirmed stop");
 }
 
+/** Codex sign-in outcomes through the built bridge. The stand-in `codex` has no network and no account: `.status-code` is the
+ *  exit code of `login status`, `.login-mode` is how `login` ends. Fixture evidence, never OpenAI's own acceptance. */
+async function codexSignInCells() {
+  const target = isolated("codex-signin");
+  const approval = new URL(`https://auth.openai.com/oauth/authorize?response_type=code&client_id=fixture&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback&code_challenge_method=S256&code_challenge=${"a".repeat(43)}&state=${"b".repeat(32)}`).href;
+  mkdirSync(join(target.home, ".local", "bin"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(target.home, ".local", "bin", "codex"), `#!/bin/sh\ncase "$1 $2" in\n  "--version ") echo "codex-cli 0.1.0";;\n  "login status") exit "$(cat "$HOME/.status-code" 2>/dev/null || echo 1)";;\n  "login ") echo "Starting local login server"; echo '${approval}'; case "$(cat "$HOME/.login-mode")" in ok) echo 0 > "$HOME/.status-code";; unknown) echo 2 > "$HOME/.status-code";; refuse) exit 1;; esac; exit 0;;\n  *) exit 2;;\nesac\n`, { mode: 0o700 });
+  const set = (name: string, value: string) => writeFileSync(join(target.home, name), `${value}\n`);
+  const listed = async () => appsOf(await request(target, { op: "agent-apps" })).find(app => app.name === "codex")!;
+  const signIn = async (mode: string) => { set(".login-mode", mode); const frames = await request(target, { op: "agent-app-sign-in", name: "codex" }); return { frames, end: resultOf(frames) }; };
+  // Cell 1: signed out and unable to check come from the status command's exit code, before any space exists.
+  const before = await listed();
+  check(before.state === "signed-out" && before.signIn === true, `status exit 1 lists Codex signed out with Sign in: ${JSON.stringify(before)}`);
+  set(".status-code", "2");
+  check((await listed()).state === "auth-unknown", "status exit 2 lists Codex as unable to check");
+  set(".status-code", "1");
+  // Cell 2: a refused login names its exit code, is never called cancelled, and leaves the account signed out.
+  const refused = await signIn("refuse");
+  check(refused.end.ok === false && refused.end.error?.native?.code === "SIGN_IN_FAILED", JSON.stringify(refused.end));
+  check(refused.end.error!.message === "Codex sign-in stopped with exit code 1" && !/cancel/i.test(refused.end.error!.message), refused.end.error!.message);
+  check((await listed()).state === "signed-out", "a refused login leaves the account signed out");
+  // Cell 3: a login that exits 0 is not a sign-in by itself; the row is whatever the status command then reports.
+  const stayed = await signIn("stay");
+  check(stayed.end.ok === true && (stayed.end.result!.app as App).state === "signed-out", `exit 0 with status 1 stays signed out: ${JSON.stringify(stayed.end)}`);
+  const unknown = await signIn("unknown");
+  check(unknown.end.ok === true && (unknown.end.result!.app as App).state === "auth-unknown", `exit 0 with status 2 is unable to check: ${JSON.stringify(unknown.end)}`);
+  // Cell 4: success. The approved link is the only https line sent, and the row is signed in.
+  const signedIn = await signIn("ok");
+  check(signedIn.end.ok === true && (signedIn.end.result!.app as App).state === "signed-in", `status exit 0 after the login: ${JSON.stringify(signedIn.end)}`);
+  const lines = progressOf(signedIn.frames, "codex");
+  check(lines.includes(approval) && lines.filter(line => line.includes("https://")).length === 1, `the approved link is the one https line: ${lines.join(" | ")}`);
+  // Cell 5: every list is a fresh bridge, so a reopen reads the account again, whichever way it moved.
+  check((await listed()).state === "signed-in", "a fresh bridge lists the new sign-in");
+  set(".status-code", "2");
+  check((await listed()).state === "auth-unknown", "a fresh bridge lists an unreadable status as unable to check");
+  set(".status-code", "1");
+  check((await listed()).state === "signed-out", "a fresh bridge lists a signed-out account");
+}
+
 async function standardCells() {
   await codexConsoleCells();
   const approval = new URL("https://auth.openai.com/oauth/authorize");
@@ -551,6 +590,7 @@ async function standardCells() {
       check(sleepers().length === 0, "the sign-in stopped once the app's process was gone");
     } else app.kill("SIGKILL");
   }
+  await codexSignInCells();
   if (process.platform === "linux") {
     await routingCells(target);
     await foreignOwnerCells();
