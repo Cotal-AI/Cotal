@@ -122,6 +122,17 @@ case "settings":
     guard items.count == 1 else { fail("no unique Settings menu") }
     guard AXUIElementPerformAction(items[0], kAXPressAction as CFString) == .success else { fail("native menu action failed") }
     output(["operation": "settings", "pid": pid, "extra": extraAction, "menuItem": ["method": "press", "pid": pid, "role": "AXMenuItem", "title": text(items[0])]])
+case "count-named", "press-named":
+    // A control with no DOM id, found by its role and its exact accessible name. Only one enabled match counts.
+    guard CommandLine.arguments.count == 5 else { fail("expected a role and an accessible name") }
+    guard AXIsProcessTrusted() else { fail("Accessibility permission is required") }
+    let role = CommandLine.arguments[3], name = CommandLine.arguments[4]
+    let matches = nodes(app).filter { attribute($0, "AXRole") as? String == role && (attribute($0, "AXDescription") as? String ?? attribute($0, "AXTitle") as? String) == name && attribute($0, "AXEnabled") as? Bool == true }
+    if operation == "count-named" { output(["pid": pid, "count": matches.count]) }
+    else {
+        guard matches.count == 1 else { fail("expected one enabled \(role) named \(name), found \(matches.count)") }
+        output(press(matches[0]))
+    }
 case "quit": guard running.terminate() else { fail("native terminate request refused") }; output(true)
 case "dump":
     output(["pid": pid, "nodes": nodes(app).map { ["id": attribute($0, "AXDOMIdentifier") as? String ?? "", "text": text($0), "role": attribute($0, "AXRole") as? String ?? ""] }])

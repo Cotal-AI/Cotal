@@ -50,6 +50,10 @@ on:
         description: 'Immutable reviewed source head containing the shared real-seat fixture'
         type: string
         default: ''
+      remove_warning_native:
+        description: 'Run only the Mac cell that presses Remove on a disposable space and reads whether a warning appears'
+        type: boolean
+        default: false
   schedule:
     - cron: '17 6 * * 1'
   pull_request:
@@ -105,7 +109,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   render:
-    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    if: '!inputs.remove_warning_native && !inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
     runs-on: ubuntu-24.04
     # The render suite takes 10 to 25 minutes on a hosted runner, depending on the runner, and grows with
     # every case. At 25 the job was cancelled with every case so far passing.
@@ -151,7 +155,7 @@ jobs:
       - run: pnpm --dir desktop build
       - run: pnpm --dir desktop test:control-feedback
   native-build:
-    if: '!inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    if: '!inputs.remove_warning_native && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
     strategy:
       fail-fast: false
       matrix:
@@ -600,7 +604,7 @@ jobs:
   # and needs no package; the proofs that read the built app stay in the native build. Nothing here is signed, holds a
   # secret or writes, and the mac-stage job waits for every one of them before it stages an installer.
   mac-proofs:
-    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    if: '!inputs.remove_warning_native && !inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
     strategy:
       fail-fast: false
       matrix:
@@ -694,7 +698,7 @@ jobs:
   # runs the proofs that read the staged runtime. Every other linux job is a proof or the stage job, and the stage job
   # uploads the release installers only when all of them have passed, as the last step of the one job did.
   linux-package:
-    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    if: '!inputs.remove_warning_native && !inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     outputs:
@@ -764,7 +768,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
   linux-daemon:
-    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    if: '!inputs.remove_warning_native && !inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -788,7 +792,7 @@ jobs:
       - name: Verify retention from a pnpm global installation
         run: pnpm exec tsx bin/smoke/daemon-pnpm-runtime.smoke.ts
   linux-systemd-installed:
-    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    if: '!inputs.remove_warning_native && !inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -823,7 +827,7 @@ jobs:
           export PATH="$system_node:$PATH"
           TMPDIR="$RUNNER_TEMP" pnpm smoke:daemon-installed-systemd --real-systemd --expect-root-node
   linux-systemd-hosted:
-    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    if: '!inputs.remove_warning_native && !inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -876,7 +880,7 @@ jobs:
       - name: Agent apps through the desktop bridge
         run: pnpm smoke:daemon-desktop-agent-apps
   linux-desktop-unit:
-    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    if: '!inputs.remove_warning_native && !inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -897,7 +901,7 @@ jobs:
       - run: cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml --no-default-features --lib
   linux-rpm-files:
     needs: [linux-package]
-    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    if: '!inputs.remove_warning_native && !inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -930,7 +934,7 @@ jobs:
           FEDORA
   linux-deb:
     needs: [linux-package]
-    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    if: '!inputs.remove_warning_native && !inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -983,7 +987,7 @@ jobs:
           retention-days: 7
   linux-rpm-command:
     needs: [linux-package]
-    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    if: '!inputs.remove_warning_native && !inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -1076,6 +1080,57 @@ jobs:
       runner: ${{ matrix.runner }}
       mode: ${{ matrix.mode }}
       fixture_head: ${{ inputs.updater_fixture_head }}
+  # One press of Remove on a disposable space in the real app, read through the accessibility tree. Dispatch only; it
+  # builds an unsigned app, holds no secret and uploads only the cell's own output.
+  remove-warning-native:
+    if: github.event_name == 'workflow_dispatch' && inputs.remove_warning_native
+    runs-on: macos-15
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - run: pnpm install --frozen-lockfile
+      - name: Build the stock macOS identity bindings
+        run: node packages/workspace/scripts/build-native.mjs
+      - run: pnpm --workspace-concurrency=1 --filter cotal-ai... build
+      - name: Build the daemon host primitives
+        run: pnpm --filter @cotal-ai/seat build:native
+      - run: pnpm --filter cotal-ai seeded-connectors
+      - run: pnpm --dir desktop prepare:runtime
+      - run: pnpm --dir desktop check:runtime
+      - name: Build an unsigned app bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          adhoc="$RUNNER_TEMP/cotal-adhoc-signing.json"
+          printf '%s' '{"bundle":{"macOS":{"signingIdentity":"-"}}}' > "$adhoc"
+          pnpm --dir desktop exec tauri build --bundles app --config "$adhoc"
+          mkdir -p "$RUNNER_TEMP/remove-warning-build"
+          ditto desktop/src-tauri/target/release/bundle/macos/Cotal.app "$RUNNER_TEMP/remove-warning-build/Cotal.app"
+      - name: Install fixture broker
+        run: brew install nats-server
+      - name: Press Remove once on a disposable space
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p "$RUNNER_TEMP/remove-warning-result"
+          pnpm exec tsx desktop/test/mac-remove-warning.mjs 2>&1 | tee "$RUNNER_TEMP/remove-warning-result/cell.log"
+      - name: Upload the cell's output
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: remove-warning-native
+          path: ${{ runner.temp }}/remove-warning-result/
+          if-no-files-found: error
+          retention-days: 7
   updater-closed-window:
     if: github.event_name == 'workflow_dispatch' && inputs.updater_closed_window
     uses: ./.github/workflows/desktop-mac-updater.yml

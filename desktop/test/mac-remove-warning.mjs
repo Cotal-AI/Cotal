@@ -1,0 +1,131 @@
+// One press of a space row's Remove in the real packaged app on a disposable macOS runner must show a warning before
+// anything is removed. Run by desktop.yml with remove_warning_native set, after the app is built into
+// $RUNNER_TEMP/remove-warning-build/Cotal.app.
+//
+// The fixture is one disposable user-auth space (bin/smoke/_fixture-space.mjs) connected to an isolated daemon service.
+// The cell presses the one enabled button named "Remove <fixture space>" once, through the accessibility driver, and
+// reads three things: whether any warning appeared in the app's window, whether the fixture's connection intent file
+// is still there, and what `daemon service-status` says for the space. It reads the effect only: nothing in the app or
+// the daemon counts requests.
+//
+// Red today: the app asks with window.confirm, which this web view answers as Cancel with no panel, so no warning
+// appears. A Cancel arm is not reachable until a warning exists, and is reported as such. A setup that did not hold
+// prints NOT REACHED with a closed label and is neither a pass nor a fail. Prints closed labels and numbers only.
+import { execFile } from 'node:child_process';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { delimiter, dirname, join, resolve } from 'node:path';
+import { pathToFileURL, fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { setTimeout as delay } from 'node:timers/promises';
+
+const execute = promisify(execFile);
+const WARNING = (space) => `Remove ${space} from this computer?`;
+let passed = 0, failed = 0, unreached = 0;
+const label = (name, value) => console.log(`${name}: ${value}`);
+const check = (name, ok) => { if (ok) passed++; else failed++; console.log(`${ok ? 'PASS' : 'FAIL'} ${name}`); };
+const notReached = (name, why) => { unreached++; console.log(`NOT REACHED ${name}: ${why}`); };
+const NAMES = {
+  warning: 'one press of Remove shows a warning naming the space before anything is removed',
+  untouched: 'the press alone leaves the space connected',
+  cancel: 'Cancel on the warning leaves the space connected',
+};
+
+if (process.platform !== 'darwin' || process.env.RUNNER_ENVIRONMENT !== 'github-hosted' || !process.env.RUNNER_TEMP) {
+  for (const name of Object.values(NAMES)) notReached(name, 'not a disposable hosted macOS runner');
+  finish();
+}
+const root = join(process.env.RUNNER_TEMP, 'remove-warning-build');
+const out = join(process.env.RUNNER_TEMP, 'remove-warning-result');
+mkdirSync(out, { recursive: true, mode: 0o700 });
+const builtApp = join(root, 'Cotal.app');
+const driver = fileURLToPath(new URL('mac-updater-driver.swift', import.meta.url));
+const app = '/Applications/Cotal.app';
+const node = join(app, 'Contents/MacOS/cotal-node');
+const runtime = join(app, 'Contents/Resources/runtime');
+const cli = join(runtime, 'dist/cotal.js');
+const env = { ...process.env, PATH: [dirname(node), ...(process.env.PATH ?? '').split(delimiter).filter(Boolean)].join(delimiter), DO_NOT_TRACK: '1' };
+for (const key of Object.keys(env)) if (key.startsWith('COTAL_') || key.startsWith('TAURI_SIGNING_')) delete env[key];
+const run = async (command, args, options = {}) => (await execute(command, args, { env, timeout: 180_000, maxBuffer: 4 * 1024 * 1024, ...options })).stdout;
+const call = async (...args) => {
+  let raw;
+  try { raw = await run(node, [cli, ...args, '--json']); }
+  catch (error) { if (typeof error.stdout === 'string' && error.stdout.trim()) raw = error.stdout; else throw error; }
+  const envelope = JSON.parse(raw);
+  return { ...envelope, ok: envelope.outcome === 'ok' };
+};
+const ax = async (operation, ...args) => JSON.parse(await run('/usr/bin/swift', [driver, app, operation, ...args], { timeout: 30_000 }));
+async function until(observe, accept, timeout) {
+  const deadline = Date.now() + timeout;
+  let last;
+  do {
+    try { last = await observe(); if (accept(last)) return last; } catch { last = undefined; }
+    await delay(500);
+  } while (Date.now() < deadline);
+  return undefined;
+}
+
+let fixture, serviceInstalled = false;
+try {
+  if (!existsSync(builtApp)) { for (const name of Object.values(NAMES)) notReached(name, 'the built app is missing'); finish(); }
+  if (existsSync(app)) { for (const name of Object.values(NAMES)) notReached(name, 'an app is already installed on this runner'); finish(); }
+  await run('/usr/bin/ditto', [builtApp, app]);
+  const installed = await call('daemon', 'install').catch(() => undefined);
+  serviceInstalled = installed?.ok === true;
+  label('setup.service', serviceInstalled ? 'installed' : 'failed');
+  if (!serviceInstalled) { for (const name of Object.values(NAMES)) notReached(name, 'the isolated daemon service did not install'); finish(); }
+  const fixtureRoot = resolve(fileURLToPath(new URL('../..', import.meta.url)));
+  const workspace = await import(pathToFileURL(join(runtime, 'node_modules/@cotal-ai/workspace/dist/index.js')).href);
+  const { createFixtureSpace } = await import(pathToFileURL(join(fixtureRoot, 'bin/smoke/_fixture-space.mjs')).href);
+  const home = workspace.homeCotalDir();
+  fixture = await createFixtureSpace({ root: join(root, 'fixture'), machineHome: home, runtime, node, env });
+  const space = fixture.space;
+  const intent = join(home, 'daemon', workspace.spaceSegment(space), 'service-connect.json');
+  const connected = await call('daemon', 'service-connect', '--space', space).catch(() => undefined);
+  const before = await call('daemon', 'service-status', '--space', space).catch(() => undefined);
+  label('setup.space-connected', connected?.ok === true ? 'yes' : 'no');
+  label('setup.intent-before', existsSync(intent) ? 'present' : 'absent');
+  if (connected?.ok !== true || !existsSync(intent)) { for (const name of Object.values(NAMES)) notReached(name, 'the fixture space did not connect to the service'); finish(); }
+
+  await run('/usr/bin/open', ['-n', app]);
+  const shown = await until(() => ax('describe'), value => value.visible, 120_000);
+  label('setup.app', shown ? 'visible' : 'not-visible');
+  if (!shown) { for (const name of Object.values(NAMES)) notReached(name, 'the app did not come up'); finish(); }
+  const name = `Remove ${space}`;
+  const counted = await until(() => ax('count-named', 'AXButton', name), value => value.count === 1, 120_000);
+  label('setup.remove-buttons', counted ? '1' : 'not-1');
+  if (!counted) { for (const n of Object.values(NAMES)) notReached(n, `${name} is not exposed as exactly one enabled button`); finish(); }
+
+  await ax('press-named', 'AXButton', name);
+  await delay(3000);
+  const after = await ax('dump');
+  writeFileSync(join(out, 'after-press.json'), JSON.stringify(after.nodes.map(node => ({ role: node.role, text: node.text })), null, 2));
+  const warned = after.nodes.some(node => node.text.includes(WARNING(space)));
+  const status = await call('daemon', 'service-status', '--space', space).catch(() => undefined);
+  label('press.warning', warned ? 'shown' : 'none');
+  label('press.intent', existsSync(intent) ? 'present' : 'absent');
+  label('press.status', status ? (status.ok ? 'connected' : 'not-connected') : 'unreadable');
+  label('press.status-before', before?.ok ? 'connected' : 'not-connected');
+  check(NAMES.warning, warned);
+  if (warned) {
+    check(NAMES.untouched, existsSync(intent) && status?.ok === true);
+    notReached(NAMES.cancel, 'the warning has no Cancel this cell presses yet');
+  } else {
+    label('press.unchanged', existsSync(intent) && status?.ok === before?.ok ? 'yes' : 'no');
+    notReached(NAMES.untouched, 'no warning appeared, so the press did nothing a person could see');
+    notReached(NAMES.cancel, 'no warning appeared, so there was no Cancel or Remove to press');
+  }
+} catch (error) {
+  label('setup.error', error instanceof Error ? error.name : 'thrown');
+  for (const name of Object.values(NAMES)) notReached(name, 'the cell stopped before it could read the app');
+} finally {
+  try { await ax('quit'); } catch { /* the app may not have started */ }
+  try { if (serviceInstalled) await call('daemon', 'uninstall', '--yes'); } catch { /* reported by the runner's own teardown */ }
+  try { await fixture?.close(); } catch { /* the runner is disposable */ }
+}
+finish();
+
+function finish() {
+  if (unreached) console.log(`NOT REACHED: ${unreached} check(s); this run proves nothing about them`);
+  console.log(`COTAL_SMOKE_SENTINEL cells=${passed + failed} passed=${passed} failed=${failed}`);
+  process.exit(failed || unreached ? 1 : 0);
+}
