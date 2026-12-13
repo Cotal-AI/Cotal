@@ -22,8 +22,12 @@
  * next request (`appended`, which does not say a request carried it) or the
  * turn ended without them (`dropped`). A mod that does not hold the steer, a reader that leaves with
  * the settle parked and a failed mod leave the words unknown, never appended.
+ *
+ * Appended words name the id Claude Code stored their row under. The event mapper shows that row's
+ * words under {@link steerMessageId}, so the read-back row names them by the same id.
  */
-import { SteerRefused, type DisplayedRun, type SteerDispatcher, type SteerPending } from "@cotal-ai/connector-core";
+import { SteerRefused, type DisplayedRun, type SteerDispatcher, type SteerPending, type SteerSettled } from "@cotal-ai/connector-core";
+import { steerMessageId } from "./agui-map.js";
 import type { CommandFeed } from "./command-feed.js";
 
 /** The prompt a displayed run began with, on the session the event plane reads. */
@@ -73,9 +77,10 @@ export function claudeSteer(host: ClaudeSteerHost): SteerDispatcher<ClaudeSteerT
 }
 
 /** Ask the mod what became of the words it queued under request `steer`, once it knows. */
-async function settled(feed: CommandFeed, steer: string): Promise<"appended" | "dropped"> {
+async function settled(feed: CommandFeed, steer: string): Promise<SteerSettled> {
   const answer = await feed.request({ op: "settle", steer });
-  if (answer.op === "settle" && (answer.outcome === "appended" || answer.outcome === "dropped")) return answer.outcome;
+  if (answer.op === "settle" && answer.outcome === "appended") return { outcome: "appended", messageId: steerMessageId(answer.row) };
+  if (answer.op === "settle" && answer.outcome === "dropped") return { outcome: "dropped" };
   if (answer.op === "settle") throw new Error("the command mod holds no such steer, so it cannot say whether the turn took the words");
   throw new Error(answer.op === "error" ? `the command mod failed: ${answer.reason}` : `the command mod answered a settle request with ${answer.op}`);
 }

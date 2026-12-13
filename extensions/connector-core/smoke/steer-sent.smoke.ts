@@ -11,7 +11,10 @@
  * add no row and no step; a steer refused before its hand-over leaves no row; at most 5 steers wait at
  * once, as many as the reserve holds steps for, and the sixth is refused without binding its key; an
  * unauthenticated mesh keeps no row and the steer still answers pending; and admission stops, with
- * every admitted steer settled, before the reserve is touched.
+ * every admitted steer settled, before the reserve is touched. Words the connector names when they
+ * are appended give the row's `run` that `messageId`, early or late, and the row takes no other run:
+ * not another run's, not one without a message, and not a second message. Steers still waiting when
+ * admission stops each settle and take their message inside the bound.
  *
  * Run: pnpm smoke:steer-sent
  */
@@ -98,6 +101,32 @@ const rows = async (s: Seat): Promise<Row[]> => (await s.list()).items as unknow
 }
 {
   const s = seat();
+  await s.steer(KEY(), "use tabs");
+  const before = s.store.presence().seq;
+  s.gates[0]!.settle("appended", "row-1#0");
+  await flush();
+  const [row] = await rows(s);
+  check("appended with the words' message: the row reads started and its run names that message", row?.status === "started" && JSON.stringify(row.run) === JSON.stringify({ ...RUN, messageId: "row-1#0" }), row);
+  check("the message and the settle are two steps", s.store.presence().seq === before + 2, { before, now: s.store.presence().seq });
+  check("the list validates with the message", valid("sent", await s.list()), AGENT_CONTRACTS.sent.output.validate.errors);
+  const at = s.store.presence().seq;
+  s.store.run(row!.id, { ...RUN, messageId: "row-2#0" });
+  s.store.run(row!.id, { ...BAD, messageId: "row-1#0" });
+  s.store.run(row!.id, RUN);
+  const [again] = await rows(s);
+  check("the row takes no second message, no other run and no run without a message", JSON.stringify(again?.run) === JSON.stringify({ ...RUN, messageId: "row-1#0" }) && s.store.presence().seq === at, { run: again?.run, at, now: s.store.presence().seq });
+}
+{
+  const s = seat();
+  await s.steer(KEY(), "use tabs");
+  const [row] = await rows(s);
+  s.store.run(row!.id, { ...BAD, messageId: "row-1#0" });
+  s.store.run(row!.id, RUN);
+  const [after] = await rows(s);
+  check("a waiting steer's row takes no other run and no run without a message", JSON.stringify(after?.run) === JSON.stringify(RUN), after);
+}
+{
+  const s = seat();
   const first = await s.steer(KEY(), "use tabs, not spaces");
   s.gates[0]!.settle("dropped");
   await flush();
@@ -139,6 +168,19 @@ for (const [settle, status, refusal] of [["appended", "started", undefined], ["d
   const repeat = await s.steer(key, "use tabs");
   check(`late ${settle}: the key keeps its first answer, unknown`, !repeat.ok && code(repeat) === "internal/not-executed" && (repeat.detail as { state?: string } | undefined)?.state === "unknown", repeat);
   check(`late ${settle}: the words stay readable`, (await s.detail(late?.id))?.text === "use tabs");
+}
+{
+  const s = seat({ slow: true });
+  const first = s.steer(KEY(), "use tabs");
+  mock.timers.tick(STEER_HANDOVER_MS);
+  await flush();
+  await first;
+  s.releases[0]!();
+  await flush();
+  s.gates[0]!.settle("appended", "row-9#0");
+  await flush();
+  const [row] = await rows(s);
+  check("late appended with the words' message: the row reads started and names that message", row?.status === "started" && JSON.stringify(row.run) === JSON.stringify({ ...RUN, messageId: "row-9#0" }), row);
 }
 {
   const s = seat({ slow: true });
@@ -214,6 +256,27 @@ const PENDING_MAX = 5;
   check("admission stops before the reserve is touched: the next steer is refused resource-exhausted, not executed", refused !== undefined && code(refused) === "resource-exhausted/not-executed" && end.seq + SENT_SEQ_RESERVE <= SEQ_MAX + 1, { refused, seq: end.seq });
   check("every steer admitted before it settled inside the bound", end.items.length > 0 && end.items.every((x) => x.status === "started") && end.seq <= SEQ_MAX, { seq: end.seq, rows: end.items.length });
   check("the refused steer was never handed over", s.calls.length === end.items.length, { calls: s.calls.length, rows: end.items.length });
+}
+{
+  // Steers still wait when admission stops. Each still settles and takes its message, inside the two
+  // steps the reserve keeps for each of them.
+  const SEQ_MAX = SENT_SEQ_RESERVE + 40;
+  const s = seat({ seqMax: SEQ_MAX });
+  const waiting: number[] = [];
+  let refused: SteerAnswer | undefined;
+  for (let i = 0; i < 100 && !refused; i++) {
+    if (waiting.length === PENDING_MAX) { const g = waiting.shift()!; s.gates[g]!.settle("appended", `row-${g}#0`); await flush(); }
+    const a = await s.steer(KEY(), `w${i}`);
+    if (isPending(a)) waiting.push(i);
+    else refused = a;
+  }
+  const left = waiting.length;
+  for (const g of waiting) s.gates[g]!.settle("appended", `row-${g}#0`);
+  await flush();
+  const end = await s.list();
+  const items = end.items as unknown as Row[];
+  check("the store stopped admission with steers still waiting", refused !== undefined && code(refused) === "resource-exhausted/not-executed" && left > 0, { refused, left });
+  check("in the reserve, every waiting steer settles and names its message, inside the bound", items.every((x) => x.status === "started" && (x.run as { messageId?: string } | undefined)?.messageId !== undefined) && end.seq <= SEQ_MAX, { seq: end.seq, rows: items.length });
 }
 
 finish();

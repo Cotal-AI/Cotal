@@ -458,6 +458,10 @@ function mapWork(opts: ClaudeMapperOptions, state: RunState, events: AguiEvent[]
   };
 }
 
+/** The message id of the steer words saved under transcript row `uuid`. The steer's read-back row
+ *  names its words by the same id (`steer.ts`). */
+export const steerMessageId = (uuid: string): string => `${uuid}#0`;
+
 /**
  * The owner's words for the running turn (`steer`, SPEC 13.22), which the command mod appends as
  * this plugin's row `cotal.steer` (hooks/commands.js), as a user message; no event for any other
@@ -472,7 +476,7 @@ function steerWords(entry: ClaudeEntry, uuid: string, ts: number, arrivalMeta: {
   const words = (row?.data as { text?: unknown } | undefined)?.text;
   if (entry.attachment?.type !== "plugin_note" || row?.plugin !== "cotal" || row.name !== "cotal.steer") return [];
   if (typeof words !== "string" || words === "") return [];
-  const messageId = `${uuid}#0`;
+  const messageId = steerMessageId(uuid);
   return [
     textMessageStart({ messageId, timestamp: ts, role: "user", ...(arrivalMeta ? { cotal: arrivalMeta } : {}) }),
     textMessageContent({ messageId, delta: words, timestamp: ts }),
