@@ -8,6 +8,7 @@ import type { LaunchOpts } from "@cotal-ai/core";
 import { connectorLaunchOptions } from "@cotal-ai/connector-core";
 import { MODE_AGENTS, planAgentConfig } from "./options2.js";
 import { RECONNECT_COMMAND } from "./reconnect-command.js";
+import { SEAT_CONFIG_ENV } from "./seat-own-env.js";
 
 /** The permission rules of a launch with `askPermissions`. Every tool asks except the ones always
  *  allowed and the agent's own `cotal_*` tools. The last matching rule wins, so the catch-all is first. */
@@ -63,5 +64,5 @@ export function applyOpenCodeConfig(env: Record<string, string>, opts: LaunchOpt
     config.default_agent = "cotal";
     env.COTAL_OPENCODE_MODES = "1";
   }
-  env.OPENCODE_CONFIG_CONTENT = JSON.stringify(config);
+  env[SEAT_CONFIG_ENV] = JSON.stringify(config);
 }

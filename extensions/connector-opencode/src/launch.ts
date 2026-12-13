@@ -27,6 +27,7 @@ import { accessSync, closeSync, constants, lstatSync, mkdirSync, openSync, readd
 import { delimiter, isAbsolute, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { acquireLock } from "@cotal-ai/core/advisory-lock";
+import { SEAT_CONFIG_ENV, SEAT_DB_ENV, SEAT_USERNAME_ENV } from "./seat-own-env.js";
 import { openPrivateAppend } from "@cotal-ai/core/secret-fs";
 import { seatStoreDir } from "@cotal-ai/core/seat-store";
 import type { ControlEndpoint } from "@cotal-ai/core/control-exchange";
@@ -170,9 +171,9 @@ function seatServerEnv(env: NodeJS.ProcessEnv, line: 1 | 2): NodeJS.ProcessEnv {
   if (line === 1) return env;
   // The seat needs the location's plugin to accept a mesh message while OpenCode is idle.
   // Inline config overrides project/user files without changing them or sending keepalive turns.
-  const config = JSON.parse(env.OPENCODE_CONFIG_CONTENT ?? "{}") as { experimental?: Record<string, unknown> };
+  const config = JSON.parse(env[SEAT_CONFIG_ENV] ?? "{}") as { experimental?: Record<string, unknown> };
   config.experimental = { ...config.experimental, location_idle_timeout: false };
-  return { ...env, OPENCODE_CONFIG_CONTENT: JSON.stringify(config) };
+  return { ...env, [SEAT_CONFIG_ENV]: JSON.stringify(config) };
 }
 
 /** Where a launch keeps its database and its boot logs. The database lives as long as the seat's
@@ -286,9 +287,9 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
       COTAL_OPENCODE_SERVER_URL: url,
       COTAL_OPENCODE_LINE: String(line),
       COTAL_OPENCODE_VERSION: versionRaw,
-      OPENCODE_SERVER_USERNAME: USERNAME,
+      [SEAT_USERNAME_ENV]: USERNAME,
       OPENCODE_SERVER_PASSWORD: SECRET,
-      OPENCODE_DB: dbPath,
+      [SEAT_DB_ENV]: dbPath,
       ...(tuiControl ? { [TUI_SOCKET_ENV]: tuiControl.path, [TUI_TOKEN_ENV]: tuiControl.token } : {}),
     },
     stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
@@ -436,8 +437,8 @@ function runAttachedViewer(input: {
   stopping(): boolean;
   onGone(code: number | null, signal: NodeJS.Signals | null): void;
 }): { detach(): Promise<boolean>; close(): void } {
-  const env: NodeJS.ProcessEnv = { ...process.env, OPENCODE_SERVER_USERNAME: USERNAME, OPENCODE_SERVER_PASSWORD: SECRET, OPENCODE_DB: input.dbPath };
-  delete env.OPENCODE_CONFIG_CONTENT;
+  const env: NodeJS.ProcessEnv = { ...process.env, [SEAT_USERNAME_ENV]: USERNAME, OPENCODE_SERVER_PASSWORD: SECRET, [SEAT_DB_ENV]: input.dbPath };
+  delete env[SEAT_CONFIG_ENV];
   for (const k of Object.keys(env)) if (k.startsWith("COTAL_")) delete env[k];
   const tui = startTuiControl({
     endpoint: input.endpoint,
