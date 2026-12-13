@@ -21,10 +21,14 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
-import { emitSentinel, skipSuite, smokeTelemetryOff } from "@cotal-ai/smoke-kit";
+import { emitSentinel, smokeTelemetryOff } from "@cotal-ai/smoke-kit";
 
 if (process.platform === "win32") {
-  skipSuite("POSIX SIGINT interrupt of detached release archive check requires Linux or macOS");
+  const { runWindowsInterruptCells } = await import("./_update-archive-interrupt-win32.js");
+  const { passed, failed } = await runWindowsInterruptCells();
+  console.log(`\nupdate-archive-interrupt.smoke: ${passed} passed, ${failed} failed`);
+  emitSentinel({ passed, failed });
+  process.exit(failed > 0 ? 1 : 0);
 }
 
 const FAKE_TARGET_VERSION = "99.0.0";
