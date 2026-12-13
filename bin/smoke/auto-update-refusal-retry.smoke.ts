@@ -242,7 +242,13 @@ try {
     writeFileSync(join(manMeshes, "broken.json"), "{corrupt\n", { mode: 0o600 });
     seedCheck(manCotal, "99.0.0");
     writeAttempt(manCotal, { version: "99.0.0", failures: 0, result: "due", next: 12345 });
-    const before = readFileSync(join(manCotal, "update-attempt.json"));
+    // Every timed update run, manual ones included, adds lastAttemptTiming and rewrites the file
+    // (update-timing.ts withUpdateTiming), so the cell compares the outcome fields only.
+    const outcome = () => {
+      const { version, failures, result, next, deferred } = JSON.parse(readFileSync(join(manCotal, "update-attempt.json"), "utf8")) as AttemptRecord;
+      return JSON.stringify({ version, failures, result, next, deferred });
+    };
+    const before = outcome();
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => key !== "COTAL_AUTO_UPDATE"));
     const run = spawnSync(process.execPath, [BIN, "update", "--self"], {
       cwd: manDir, encoding: "utf8", timeout: 120_000,
@@ -250,7 +256,11 @@ try {
     });
     // Reached only when the manual run stopped at the continuity check, the site the automatic run records.
     if (run.status === null || run.status === 0 || !/running manager continuity check/.test(run.stderr ?? "")) notReached(LABELS.manualRun);
-    else check(LABELS.manualRun, readFileSync(join(manCotal, "update-attempt.json")).equals(before));
+    else {
+      const after = outcome(), same = after === before;
+      check(LABELS.manualRun, same);
+      if (!same) console.log(`    manual-run facts: outcome-fields-unchanged=${same} deferred-written=${after.includes('"deferred"')}`);
+    }
   }
 
   // Cell 3: control — real workflow wait from prepare() still schedules a 60-second retry with failures=0.
