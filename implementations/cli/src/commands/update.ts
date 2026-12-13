@@ -108,6 +108,7 @@ import {
   waitForReleasePreflight,
 } from "./update-release.js";
 import { admitReconciliation, refusal, reportRunningManagers } from "./update-continuity.js";
+import { recordUpdateStop } from "./update-refusal-record.js";
 export { hasUnreadMappedUpdateManager, isStoppedLocalMesh, reportRunningManagers, readUpdateManagerContinuity, readManagerContinuity, printLegacyReport } from "./update-continuity.js";
 
 export { parseNpmVersion, installedUpdatePrefix, verifyGlobalEntry } from "./update-process.js";
@@ -374,7 +375,7 @@ async function updateWithScratch(args: ParsedArgs, rt: UpdateRuntime): Promise<v
 
 function reportConfigProtectionFailure(rt: UpdateRuntime, version: string, error: unknown): void {
   failUpdate(rt, "config folder protection", c.red(`✗ config folder protection: ${refusal(error)}`));
-  recordUpdateDeferral(version, `config folder protection: ${preflightDetail(error)}`);
+  recordUpdateStop(version, `config folder protection: ${preflightDetail(error)}`, error);
   if (isCommandFailure(error)) recordOperationContext({ reportedFailure: { outcome: error.outcome, code: error.code } });
 }
 
@@ -406,7 +407,7 @@ async function updateInstallation(args: ParsedArgs, rt: UpdateRuntime): Promise<
       if (error instanceof UnreadableConnectorSelection) connectorSelection = error;
       else {
         const failure = connectorConfigPreflightFailure(error, preflightChanged);
-        recordUpdateDeferral(rt.version(), `connector configuration preflight: ${preflightDetail(failure)}`);
+        recordUpdateStop(rt.version(), `connector configuration preflight: ${preflightDetail(failure)}`, failure);
         throw failure;
       }
     }
@@ -937,14 +938,14 @@ async function settleRecoveryArchives(recovery: ReturnType<typeof startRecoveryA
 async function upgradeAndReconcile(targetVersion: string, current: string, rt: UpdateRuntime, target: Record<string, unknown>, preflightChanged: boolean, reportSelectionAccess = true): Promise<number> {
   try { await rt.preflightReplacement?.(); }
   catch (error) {
-    recordUpdateDeferral(targetVersion, "installed daemon preflight refused");
+    recordUpdateStop(targetVersion, "installed daemon preflight refused", error);
     failUpdate(rt, "installed daemon preflight", c.red(`✗ installed daemon preflight: ${refusal(error)}`));
     return 1;
   }
   try {
     if (!rt.prepareExecution && await rt.reportRunningManager(target) === "legacy") { recordUpdateDeferral(targetVersion, "waiting for agents to stop"); return 1; }
   } catch (e) {
-    if (isCommandFailure(e) && e.native?.code === "GENERATION_PENDING") return reportRestartAdmission(e, targetVersion, rt); recordUpdateDeferral(targetVersion, "waiting for agents to stop");
+    if (isCommandFailure(e) && e.native?.code === "GENERATION_PENDING") return reportRestartAdmission(e, targetVersion, rt); recordUpdateStop(targetVersion, "waiting for agents to stop", e);
     failUpdate(rt, "running manager continuity check", c.red(`✗ running manager continuity check: ${refusal(e)}`));
     return 1;
   }
@@ -962,7 +963,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
         if (reportSelectionAccess && selectionAccessRestored) { reportConnectorAccessRestored(rt, true); reportSelectionAccess = false; }
         return true;
       } catch (error) {
-        recordUpdateDeferral(targetVersion, `connector configuration preflight: ${preflightDetail(error)}`);
+        recordUpdateStop(targetVersion, `connector configuration preflight: ${preflightDetail(error)}`, error);
         failUpdate(rt, "Cannot prepare the Cotal connector configuration", `Cannot prepare the Cotal connector configuration: ${message(error)}. No CLI update was staged.`);
         return false;
       }
@@ -1105,7 +1106,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
       try { execution?.discard?.(); } catch { /* an unpublished copy left behind selects nothing */ }
       if (hangup) return 129;
       if (!execution && deferStagingFailure(error, targetVersion, rt, preflightChanged || repairedSelection)) return 0;
-      recordUpdateDeferral(targetVersion, `staged pre-install check refused: ${preflightDetail(error)}`);
+      recordUpdateStop(targetVersion, `staged pre-install check refused: ${preflightDetail(error)}`, error);
       failUpdate(rt, stagedRefusalReason(error), `staged pre-install check refused: ${message(error)}; no installed packages were replaced`);
       return 1;
     }
@@ -1129,7 +1130,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
     try { execution?.discard?.(); } catch { /* an unpublished copy left behind selects nothing */ }
     if (hangup) return 129;
     const detail = preflightDetail(error);
-    recordUpdateDeferral(targetVersion, `update snapshot refused: ${detail}`);
+    recordUpdateStop(targetVersion, `update snapshot refused: ${detail}`, error);
     failUpdate(rt, "update snapshot refused", `update snapshot refused: ${message(error)}`);
     return 1;
   }
