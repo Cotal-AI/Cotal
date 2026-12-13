@@ -1,5 +1,17 @@
 # @cotal-ai/manager
 
+## 0.205.2
+
+### Patch Changes
+
+- 68b29ba: A models read sent while the Manager is still starting waits for the start to finish, within the read's own deadline, and then answers with each application's models. When the start takes longer than that deadline, the read is refused with the same retry answer a spawn gets.
+- Updated dependencies [7c0e519]
+- Updated dependencies [64df901]
+- Updated dependencies [10f5d38]
+  - @cotal-ai/workspace@0.205.2
+  - @cotal-ai/core@0.205.2
+  - @cotal-ai/seat@0.205.2
+
 ## 0.205.1
 
 ### Patch Changes
