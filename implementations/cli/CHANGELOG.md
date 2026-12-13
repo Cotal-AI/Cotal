@@ -1,5 +1,22 @@
 # @cotal-ai/cli
 
+## 0.205.2
+
+### Patch Changes
+
+- 7c0e519: A damaged update recovery record does not stop the daemon from starting or `cotal update --check` from reporting. The daemon starts with automatic updates paused, `cotal update --check` ends in its usual report with one warning, and the record stays where it is. `cotal update` and `cotal update --self` exit 2 with `LIFECYCLE_BLOCKED`, print one line and do not start an update.
+- 64df901: When `update-settings.json` is damaged, Cotal keeps each choice it can still read and treats a choice it cannot read as off until it is set again. Setting a choice copies the damaged file aside first. A file from a newer Cotal is not changed.
+- de0fd59: `cotal service install` now refuses a user unit folder it cannot look inside before it creates a service instance, so the first attempt names the reason and leaves nothing behind.
+- 8e0475e: A service installed from a retained Cotal release starts its private connector seed and its unit on the stable installed `cotal` entry, so both read the same connector key.
+- 1d8fa83: Interrupting or stopping the release archive check confirms the stop and removes its private cache when the last listing of the check's process group is empty. When the start token of a listed process cannot be read, the group is listed again, up to three times, and only the last listing counts: a process that exited in between is gone from it, and one that is still listed keeps the stop unconfirmed.
+- Updated dependencies [7c0e519]
+- Updated dependencies [64df901]
+- Updated dependencies [10f5d38]
+  - @cotal-ai/workspace@0.205.2
+  - @cotal-ai/core@0.205.2
+  - @cotal-ai/owner-session@0.205.2
+  - @cotal-ai/seat@0.205.2
+
 ## 0.205.1
 
 ### Patch Changes

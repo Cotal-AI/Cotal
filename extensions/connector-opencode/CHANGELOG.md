@@ -1,5 +1,12 @@
 # @cotal-ai/connector-opencode
 
+## 0.205.2
+
+### Patch Changes
+
+- 6a069e9: A forked OpenCode 2.x agent whose saved position is the fork notice publishes its activity: the turn it left open is closed as the session recorded it, and later turns are published as they happen. Turns written while it was stuck are not replayed.
+- 60e2766: The OpenCode model list is read with the environment a seat is launched with: the seat's OS allow-list, the provider keys OpenCode is given (`OPENCODE_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `NOUS_API_KEY`) and the names listed in `spawn.env`, so `cotal models` offers a model only when a seat would hold the key it needs. A name in the Manager's environment that is not on that list, such as another provider's key or an `OPENCODE_` setting, reaches neither the list nor a seat until it is named in `spawn.env`. A launch sets `OPENCODE_CONFIG_CONTENT`, `OPENCODE_SERVER_USERNAME` and `OPENCODE_DB` for each seat itself, so a `spawn.env` entry for one of them reaches neither the list nor the seat.
+
 ## 0.205.1
 
 No changes in this release.

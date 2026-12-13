@@ -1,5 +1,11 @@
 # @cotal-ai/core
 
+## 0.205.2
+
+### Patch Changes
+
+- 10f5d38: Setting up the streams of a space that already exists sends 34 requests to the broker where it sent 45, for a space without plugin channels. Setup reads each of the space's 33 streams once. For 12 of them it sends a create only when the read does not show the config the stream should have, and the broker still refuses one that differs. The other streams are created only when they are absent. A read the broker refuses or does not answer is an error, and is not taken for a missing stream.
+
 ## 0.205.1
 
 ### Patch Changes

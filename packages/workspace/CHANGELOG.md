@@ -1,5 +1,15 @@
 # @cotal-ai/workspace
 
+## 0.205.2
+
+### Patch Changes
+
+- 7c0e519: A damaged update recovery record does not stop the daemon from starting or `cotal update --check` from reporting. The daemon starts with automatic updates paused, `cotal update --check` ends in its usual report with one warning, and the record stays where it is. `cotal update` and `cotal update --self` exit 2 with `LIFECYCLE_BLOCKED`, print one line and do not start an update.
+- 64df901: When `update-settings.json` is damaged, Cotal keeps each choice it can still read and treats a choice it cannot read as off until it is set again. Setting a choice copies the damaged file aside first. A file from a newer Cotal is not changed.
+- Updated dependencies [10f5d38]
+  - @cotal-ai/core@0.205.2
+  - @cotal-ai/owner-session@0.205.2
+
 ## 0.205.1
 
 ### Patch Changes

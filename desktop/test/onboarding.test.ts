@@ -2234,9 +2234,9 @@ test("an incomplete live space removal keeps its row", async () => {
   const a = await app({ installed: true, connected: true,
     serviceControl: request => request.op === "service-disconnect" ? (++attempts === 1 ? disconnected : repaired) : undefined });
   const row = () => a.doc.querySelector('#connected-spaces [data-space="team"]');
-  (a.dom.window as unknown as { confirm: (message: string) => boolean }).confirm = () => true;
   try {
     row()?.querySelector("button")?.click(); await settle();
+    removeQuestion(a).part("remove")!.click(); await settle();
     assert.ok(a.calls.some(request => request.op === "service-disconnect"));
     assert.equal(row()?.querySelector("button")?.textContent, "Repair");
     row()?.querySelector("button")?.click(); await settle();
@@ -2266,10 +2266,10 @@ test("a live spawn-scope refusal says which permission is missing, is Needs you,
 
 test("Ready removes a space and adds another only after confirmation", async () => {
   const a = await app({ installed: true, connected: true, count: 2 });
-  (a.dom.window as unknown as { confirm: (message: string) => boolean }).confirm = () => true;
   try {
     assert.equal(a.doc.querySelectorAll('[data-testid="connected-space-row"]').length, 1);
     (a.doc.querySelector('#connected-spaces button') as HTMLButtonElement).click(); await settle();
+    removeQuestion(a).part("remove")!.click(); await settle();
     assert.equal(JSON.stringify(a.calls.filter(r => r.op === "service-disconnect")), JSON.stringify([{ op: "service-disconnect", space: "team" }]));
     assert.equal(a.doc.querySelectorAll('[data-testid="connected-space-row"]').length, 0);
     assert.equal(a.node("sidebar-status-word").textContent, "Needs you");
@@ -3069,26 +3069,40 @@ test("a space whose agent host exited at start twice in a row says so on its row
   }
 });
 
+/** The in-window question a row's Remove opens, read by its parts. */
+function removeQuestion(a: Awaited<ReturnType<typeof app>>) {
+  const region = () => a.doc.querySelector<HTMLElement>(".remove-confirmation");
+  const part = (name: string) => region()?.querySelector<HTMLElement>(`[data-part="${name}"]`) ?? undefined;
+  return {
+    region, part,
+    text: () => region() ? [part("title")?.textContent, region()!.querySelector("p")?.textContent, [...region()!.querySelectorAll("button")].map(button => button.textContent)] : undefined,
+    space: () => region()?.closest<HTMLElement>("[data-space]")?.dataset.space,
+    disconnects: () => a.calls.filter(call => call.op === "service-disconnect"),
+  };
+}
+const ASKED = (space: string) => [`Remove ${space} from this computer?`, "Its agents on this computer will stop.", ["Cancel", "Remove"]];
+const pressEscape = (a: Awaited<ReturnType<typeof app>>, target: Element) => target.dispatchEvent(new a.dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+
 test("Remove on a Reconnecting row asks first, and removes nothing until the person agrees", async () => {
   const account = { mode: "account", hostSupport: "supported", spaces: [
     { space: "team", desired: true, observed: "not-requested", lastRefusal: "Manager is not answering" },
   ] };
   for (const agree of [false, true]) {
     const a = await app({ installed: true, account }, [{ space: "team", state: "restarting", restarts: 1, hostingIntent: true, exitsInARow: 1 }]);
-    const asked: string[] = [];
-    (a.dom.window as unknown as { confirm: (message: string) => boolean }).confirm = (message: string) => { asked.push(message); return agree; };
+    const ask = removeQuestion(a);
     try {
       const row = a.doc.querySelector<HTMLElement>('#connected-spaces [data-space="team"]')!;
-      assert.deepEqual([...row.querySelectorAll("button")].map(button => button.textContent), ["Remove"]);
-      row.querySelector("button")!.click(); await settle();
-      assert.deepEqual(asked, ["Remove My team from this computer? Its agents on this computer stop."], "the person is asked first");
-      assert.equal(a.calls.filter(call => call.op === "service-disconnect").length, agree ? 1 : 0, agree ? "agreeing removes the space" : "declining removes nothing");
+      assert.deepEqual([...row.querySelectorAll(".space-actions button")].map(button => button.textContent), ["Remove"]);
+      row.querySelector<HTMLButtonElement>(".space-actions button")!.click(); await settle();
+      assert.deepEqual(ask.text(), ASKED("My team"), "the person is asked first, in the window");
+      assert.equal(ask.disconnects().length, 0, "the question alone removes nothing");
+      ask.part(agree ? "remove" : "cancel")!.click(); await settle();
+      assert.equal(ask.disconnects().length, agree ? 1 : 0, agree ? "agreeing removes the space" : "declining removes nothing");
     } finally { a.dom.window.close(); }
   }
 });
 
-test("every Remove asks with one sentence, and declining removes nothing", async () => {
-  const sentence = "Remove My team from this computer? Its agents on this computer stop.";
+test("every Remove asks the same question, and declining removes nothing", async () => {
   const spawnScope = { state: "refused", lastRefusal: "The broker refused the Manager status request. This account can host the Manager, but the space owner must grant its CLI actor the spawn scope to read status." };
   const cases: [string, Parameters<typeof app>[0], Record<string, unknown>[] | undefined, number][] = [
     ["a connected row with no fix", { installed: true, connected: true, count: 2 }, undefined, 0],
@@ -3097,18 +3111,110 @@ test("every Remove asks with one sentence, and declining removes nothing", async
   for (const [name, options, managers, index] of cases) {
     for (const agree of [false, true]) {
       const a = await app(options, managers);
-      const asked: string[] = [];
-      (a.dom.window as unknown as { confirm: (message: string) => boolean }).confirm = (message: string) => { asked.push(message); return agree; };
+      const ask = removeQuestion(a);
       try {
         const row = a.doc.querySelector<HTMLElement>('#connected-spaces [data-space="team"]')!;
-        const buttons = [...row.querySelectorAll("button")];
-        const remove = buttons.filter(button => button.textContent === "Remove")[0];
-        assert.ok(remove, `${name}: the row has a Remove at ${index}`);
-        remove.click(); await settle();
-        assert.deepEqual(asked, [sentence], `${name}: the person is asked first`);
-        assert.equal(a.calls.filter(call => call.op === "service-disconnect").length, agree ? 1 : 0, `${name}: ${agree ? "agreeing removes the space" : "declining removes nothing"}`);
+        const buttons = [...row.querySelectorAll<HTMLButtonElement>(".space-actions button")];
+        assert.equal(buttons.findIndex(button => button.textContent === "Remove"), index, `${name}: the row has a Remove at ${index}`);
+        buttons[index]!.click(); await settle();
+        assert.deepEqual(ask.text(), ASKED("My team"), `${name}: the person is asked first`);
+        ask.part(agree ? "remove" : "cancel")!.click(); await settle();
+        assert.equal(ask.disconnects().length, agree ? 1 : 0, `${name}: ${agree ? "agreeing removes the space" : "declining removes nothing"}`);
       } finally { a.dom.window.close(); }
     }
+  }
+});
+
+test("one press of Remove opens the question with Cancel focused and sends nothing, and the window never uses a script dialog", async () => {
+  const a = await app({ installed: true, connected: true, count: 2 });
+  const ask = removeQuestion(a);
+  const dialogs: string[] = [];
+  for (const name of ["confirm", "alert", "prompt"] as const) (a.dom.window as unknown as Record<string, (message: string) => unknown>)[name] = message => { dialogs.push(`${name}: ${message}`); return false; };
+  try {
+    const remove = a.doc.querySelector<HTMLButtonElement>('#connected-spaces [data-space="team"] .space-actions button')!;
+    assert.equal(remove.getAttribute("aria-label"), "Remove My team");
+    remove.click(); await settle();
+    assert.deepEqual(ask.text(), ASKED("My team"));
+    assert.equal(ask.space(), "team");
+    assert.equal(ask.region()?.getAttribute("role"), "region");
+    assert.equal(a.doc.activeElement, ask.part("cancel"), "Cancel has focus when the question opens");
+    assert.equal(ask.disconnects().length, 0);
+    assert.deepEqual(dialogs, []);
+  } finally { a.dom.window.close(); }
+});
+
+test("Cancel and Escape close the question, send nothing, keep the row, and return focus to that row's Remove", async () => {
+  for (const close of ["cancel", "escape"] as const) {
+    const a = await app({ installed: true, connected: true, count: 2 });
+    const ask = removeQuestion(a);
+    try {
+      const remove = () => a.doc.querySelector<HTMLButtonElement>('#connected-spaces [data-space="team"] .space-actions button')!;
+      remove().click(); await settle();
+      if (close === "cancel") ask.part("cancel")!.click(); else pressEscape(a, ask.part("cancel")!);
+      await settle();
+      assert.equal(ask.region(), null, `${close} closes the question`);
+      assert.equal(ask.disconnects().length, 0, `${close} sends nothing`);
+      assert.ok(a.doc.querySelector('#connected-spaces [data-space="team"]'), `${close} keeps the row`);
+      assert.equal(a.doc.activeElement, remove(), `${close} returns focus to the row's Remove`);
+    } finally { a.dom.window.close(); }
+  }
+});
+
+test("Remove on the question sends one request for that space, shows its progress while it runs, and a second press sends nothing", async () => {
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  let disconnects = 0;
+  const a = await app({ installed: true, connected: true, count: 2, serviceControl: request => {
+    if (request.op !== "service-disconnect") return undefined;
+    disconnects++;
+    return undefined;
+  } });
+  const ask = removeQuestion(a);
+  const invoke = (a.dom.window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args?: { request?: { op?: string } }) => Promise<unknown> } }).__TAURI_INTERNALS__;
+  const original = invoke.invoke.bind(invoke);
+  invoke.invoke = async (cmd, args) => { if (args?.request?.op === "service-disconnect") await held; return original(cmd, args); };
+  try {
+    a.doc.querySelector<HTMLButtonElement>('#connected-spaces [data-space="team"] .space-actions button')!.click(); await settle();
+    const confirm = ask.part("remove")!;
+    confirm.click(); confirm.click(); await settle();
+    assert.equal(ask.region(), null, "the question closes when Remove is pressed");
+    assert.match(a.doc.querySelector('[role="status"][data-action-progress]')?.textContent ?? "", /^Removing My team from this computer…$/, "the progress shows while the request runs");
+    release(); await settle();
+    assert.deepEqual(ask.disconnects(), [{ op: "service-disconnect", space: "team" }], "exactly one request, for exactly that space");
+    assert.equal(disconnects, 1);
+    assert.equal(a.doc.querySelector('#connected-spaces [data-space="team"]'), null, "the verified result shows the row gone");
+  } finally { a.dom.window.close(); }
+});
+
+test("a status push while the question is open keeps it on the same space, or closes it with nothing sent when that space can no longer be removed", async () => {
+  const two = (spaces: Record<string, unknown>[]) => ({ mode: "account", hostSupport: "supported", spaces });
+  const row = (space: string, extra: Record<string, unknown> = {}) => ({ space, desired: true, observed: "not-requested", lastRefusal: "Manager is not answering", ...extra });
+  const manager = (space: string) => ({ space, state: "restarting", restarts: 1, hostingIntent: true, exitsInARow: 1 });
+  for (const change of ["still-removable", "gone", "not-removable"] as const) {
+    const options: Parameters<typeof app>[0] = { installed: true, account: two([row("team"), row("other")]) };
+    const managers = [manager("team"), manager("other")];
+    const a = await app(options, managers);
+    const ask = removeQuestion(a);
+    try {
+      a.doc.querySelector<HTMLButtonElement>('#connected-spaces [data-space="team"] .space-actions button')!.click(); await settle();
+      const before = a.doc.querySelector('#connected-spaces [data-space="team"]');
+      ask.part("remove")!.focus();
+      if (change === "still-removable") { options.account = two([row("other"), row("team", { lastRefusal: "unreachable", observed: "unreachable" })]); }
+      if (change === "gone") { options.account = two([row("other")]); managers.splice(0, 1); }
+      if (change === "not-removable") options.account = two([row("team", { removal: { state: "running" } }), row("other")]);
+      await a.push();
+      assert.notEqual(a.doc.querySelector('#connected-spaces [data-space="team"]'), before, `${change}: the push replaced the rows`);
+      if (change === "still-removable") {
+        assert.deepEqual(ask.text(), ASKED("My team"), "the question stays open");
+        assert.equal(ask.space(), "team", "on the same space, not on the row now in its place");
+        assert.equal(a.doc.activeElement, ask.part("remove"), "with the same focus");
+        ask.part("remove")!.click(); await settle();
+        assert.deepEqual(ask.disconnects(), [{ op: "service-disconnect", space: "team" }]);
+      } else {
+        assert.equal(ask.region(), null, `${change}: the question closes`);
+        assert.equal(ask.disconnects().length, 0, `${change}: nothing is sent`);
+      }
+    } finally { a.dom.window.close(); }
   }
 });
 

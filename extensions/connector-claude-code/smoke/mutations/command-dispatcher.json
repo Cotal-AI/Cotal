@@ -86,8 +86,8 @@
     {
       "name": "D9 an interrupt has no bound",
       "file": "extensions/connector-claude-code/src/commands.ts",
-      "find": "await within(feed.request({ op: \"interrupt\" }), bounds.interruptMs, late)",
-      "replace": "await feed.request({ op: \"interrupt\" })",
+      "find": "await within(feed.request(ask), bounds.interruptMs, late)",
+      "replace": "await feed.request(ask)",
       "expectRed": "an interrupt with no answer within its bound is internal, outcome unknown",
       "cell": "an interrupt with no answer within its bound is internal, outcome unknown",
       "completionMarker": "command-dispatcher.smoke: done"

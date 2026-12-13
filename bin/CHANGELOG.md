@@ -1,5 +1,41 @@
 # cotal-ai
 
+## 0.205.2
+
+### Patch Changes
+
+- a09f706: The background service starts a space's Manager as soon as a newer list from Cotal Cloud shows the space ready, where a failed first attempt made it wait up to 30 seconds. It also tries again when the list gives the space another binding revision or registration. Signing out of one account leaves the wait for another account's space of the same name unchanged. A failed attempt to start the Manager leaves one line in the service log, and so does a start the broker refuses for the spawn scope.
+- 2ab1231: The auth service's fence line now names the class of the last error its lost connection reported at close. It appends "Last connection error class: <class>." with authorization, authentication-expired, protocol, socket with a known socket code (or plain socket) or none, read from the error's type or code and never its text. That error can be older than the close itself, so the class is a lead for the next report and no proof of what closed the connection.
+- 2ab1231: An auth service whose registry registration connection closes now fences and shuts down cleanly instead of keeping its plane claim held. A closed registration connection fences the plane through the registry's own failure path. A stop whose exited status write was lost with that connection logs that the status is unconfirmed and still closes the connection and releases the claim; any other exited write failure still fails the stop and keeps the claim held.
+- 2ab1231: The auth service now stops instead of staying up with a broker connection it can no longer use. Its standing authority connections reconnect without limit, but the broker client still closes one after repeated authorization errors, and the service then kept answering `/health` while every mint failed with "closed connection". When the mint writer, remote-manager issuer, barrier, service callout writer, display-label or auth-admin connection ends closed, the plane fences as it does when a scanner connection is lost: requests refuse as unavailable, a single-space service exits non-zero and a hosted lane closes. Service host discovery keeps its existing closed state.
+- 7c0e519: A damaged update recovery record does not stop the daemon from starting or `cotal update --check` from reporting. The daemon starts with automatic updates paused, `cotal update --check` ends in its usual report with one warning, and the record stays where it is. `cotal update` and `cotal update --self` exit 2 with `LIFECYCLE_BLOCKED`, print one line and do not start an update.
+- 64df901: When `update-settings.json` is damaged, Cotal keeps each choice it can still read and treats a choice it cannot read as off until it is set again. Setting a choice copies the damaged file aside first. A file from a newer Cotal is not changed.
+- 71c9d9a: When the desktop app can't save your update setting, it says why.
+- e4c8770: Turning a space on or off from this computer asks for its Manager start or disconnect without first waiting out a retry delay left by an earlier failed read of the account's list. The write to the account host ends that delay, and a host that refuses the next read sets it again.
+- a5bfae9: A well-formed background update record from an earlier start of this computer, found with no attempt record beside it, is settled as an interrupted update and counted as one more failed attempt. The update that was asked for then continues.
+- 1d8fa83: Interrupting or stopping the release archive check confirms the stop and removes its private cache when the last listing of the check's process group is empty. When the start token of a listed process cannot be read, the group is listed again, up to three times, and only the last listing counts: a process that exited in between is gone from it, and one that is still listed keeps the stop unconfirmed.
+- Updated dependencies [2ab1231]
+- Updated dependencies [2ab1231]
+- Updated dependencies [2ab1231]
+- Updated dependencies [7c0e519]
+- Updated dependencies [64df901]
+- Updated dependencies [68b29ba]
+- Updated dependencies [de0fd59]
+- Updated dependencies [8e0475e]
+- Updated dependencies [10f5d38]
+- Updated dependencies [1d8fa83]
+  - @cotal-ai/auth@0.205.2
+  - @cotal-ai/cli@0.205.2
+  - @cotal-ai/workspace@0.205.2
+  - @cotal-ai/manager@0.205.2
+  - @cotal-ai/core@0.205.2
+  - @cotal-ai/connector-core@0.205.2
+  - @cotal-ai/delivery@0.205.2
+  - @cotal-ai/runtime@0.205.2
+  - @cotal-ai/registry@0.205.2
+  - @cotal-ai/owner-session@0.205.2
+  - @cotal-ai/seat@0.205.2
+
 ## 0.205.1
 
 ### Patch Changes
