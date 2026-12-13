@@ -1280,6 +1280,7 @@
     "smoke:daemon-other-providers": "tsx bin/smoke/daemon-other-providers.smoke.ts",
     "smoke:daemon-one-owner": "tsx bin/smoke/daemon-one-owner.smoke.ts",
     "smoke:daemon-space-start-exits": "tsx bin/smoke/daemon-space-start-exits.smoke.ts",
+    "smoke:account-hold-newer-list": "tsx bin/smoke/account-hold-newer-list.smoke.ts",
     "smoke:daemon-fold-authority-route": "tsx bin/smoke/daemon-fold-authority-route.smoke.ts",
     "smoke:daemon-update-generation": "tsx bin/smoke/daemon-update-generation.smoke.ts",
     "smoke:daemon-update-convergence": "tsx bin/smoke/daemon-update-convergence.smoke.ts",
