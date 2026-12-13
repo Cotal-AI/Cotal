@@ -175,14 +175,7 @@ type UngatedExemption = { reason: string; recheckBy: string };
 // green, and is then gated through a fragment.
 // 37 → 36 on 2026-12-13: the enable during back-off suite passed twice at the head that carries its fix, and is
 // gated through a fragment.
-// 36 → 37 on 2026-12-13: the models-during-boot suite is a red reproduction, held out of the gate until
-// a models read answered while the Manager is still starting carries no error row it does not show once started.
-// 37 → 36 on 2026-12-13: the models-during-boot suite passes once a models read waits for the Manager's
-// start within its own deadline, and is gated through a fragment.
-// 36 → 37 on 2026-12-13: the models-during-boot suite is held out of the gate until its start with seeded
-// predecessor goals has passed twice, so its boot window does not depend on the machine's load.
-// 37 → 36 on 2026-12-13: the models-during-boot suite passed twice once a held models read is refused on a
-// stop or a spent budget and shares catalog reads in flight, and is gated through a fragment.
+// 36 on 2026-12-13: the models-during-boot suite was gated through a fragment when it landed with its fix.
 const EXPECTED_EXEMPTIONS = 36;
 // Reviewed 2026-12-01, when every date below fell due and reddened this gate. The entries written with
 // `standing` each name a tool, a login or an argument that no CI job supplies: the workflows install

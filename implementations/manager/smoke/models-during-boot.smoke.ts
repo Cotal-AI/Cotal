@@ -204,8 +204,8 @@ try {
     console.log(`  hung shared probe: held reads woken=${woke.length}, refused=${heldRefused}, probes by held reads=${heldProbes}, probes by the later read=${laterProbes}, later read ms=${later?.ms ?? "no-reply"}`);
     if (woke.length < 2) return notReached(HUNG, "fewer than two held reads woke when the start settled");
     if (heldProbes !== 1 || heldRefused !== woke.length) return notReached(HUNG, "the held reads did not share one refused probe");
-    check(HUNG, later !== undefined && laterProbes === 1 && later.ms <= later.deadlineMs,
-      { "later-read-probes": laterProbes, "later-read-ms": later?.ms ?? "no-reply", "later-read-deadline-ms": 1500 });
+    check(HUNG, later !== undefined && later.ok && laterProbes === 1 && later.ms <= later.deadlineMs,
+      { "later-read": later === undefined ? "no-reply" : later.ok ? "answered" : `refused:${later.code}`, "later-read-probes": laterProbes, "later-read-ms": later?.ms ?? "no-reply", "later-read-deadline-ms": 1500 });
   }
 
   /** A second Manager, stopped while a models read waits for its start. A setup throw here names only this cell. */
@@ -233,7 +233,7 @@ try {
     const outcome = await held;
     const readsAfterStop = catalogReads.filter((at) => at >= stopBegan).length;
     console.log(`  stop during a held read: predecessor goals=${PREDECESSOR_GOALS}, stop ms=${stopMs}, held read=${outcome}, catalog reads after the stop began=${readsAfterStop}`);
-    check(STOPPED, readsAfterStop === 0, { "catalog-reads-after-stop": readsAfterStop, "held-read": outcome, "stop-ms": stopMs });
+    check(STOPPED, readsAfterStop === 0 && outcome === "unavailable", { "catalog-reads-after-stop": readsAfterStop, "held-read": outcome, "stop-ms": stopMs });
   }
 
   if (MAIN_PREDECESSOR_GOALS) await seedPredecessorGoals(workspaceRoot, space, MAIN_PREDECESSOR_GOALS);
@@ -307,7 +307,7 @@ try {
   if (woken < 2) notReached(BURST, "fewer than two held reads were released by the start with a catalog");
   else check(BURST, burstReads === 1, { "released-reads": woken, "slow-catalog-reads": burstReads });
   if (near.length === 0) notReached(NEAR, "no early read's budget ended just after the start settled");
-  else check(NEAR, nearSlowErrors === 0, { app: SLOW_APP, "near-reads": near.length, "error-row": nearSlowErrors ? "yes" : "no", "error-rows": nearSlowErrors, refused: nearRefused });
+  else check(NEAR, nearSlowErrors === 0 && nearRefused === near.length, { app: SLOW_APP, "near-reads": near.length, "error-row": nearSlowErrors ? "yes" : "no", "error-rows": nearSlowErrors, refused: nearRefused });
   await stopDuringHeldRead();
   await hungSharedProbe();
 } catch (error) {
