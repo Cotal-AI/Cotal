@@ -56,8 +56,13 @@ const UNPROVED_CELL =
   "a service home whose unit cannot be proved stopped is left untouched and the update exits as it did before";
 const UNREADABLE_CELL =
   "an unreadable supervisor receipt is reported after every other step without changing the update's exit";
+const SAME_SPACE_CELL =
+  "an unreadable receipt beside a real stopped unit in the same space is reported and that unit's home is still reseeded";
 const HOME_LINE = "service home reconciliation";
-const ALL_CELLS = [CONTROL_LABEL, SERVICE_SET_CELL, SERVICE_RUN_CELL, UNPROVED_CELL, UNREADABLE_CELL] as const;
+const DECODE_TEXT = "local record input is not valid UTF-8 JSON";
+// Hex-encoded "0" sorts before every other receipt file name, so this receipt is read first.
+const FIRST_BAD_RECEIPT = "0";
+const ALL_CELLS = [CONTROL_LABEL, SERVICE_SET_CELL, SERVICE_RUN_CELL, UNPROVED_CELL, UNREADABLE_CELL, SAME_SPACE_CELL] as const;
 
 const FAKE_SPACE = "svc-upgrade-space";
 const FAKE_DEFINITION = "svc-probe";
@@ -322,6 +327,7 @@ if (!requiredPaths.every((path) => existsSync(path))) {
   const savedXdgConfig = process.env.XDG_CONFIG_HOME;
   let realInstanceId = "";
   let removeRealUnit: (() => CliRun) | undefined;
+  let removeSameSpaceBad = (): void => {};
   let cleanupEnv: NodeJS.ProcessEnv = {};
 
   try {
@@ -557,6 +563,19 @@ if (!requiredPaths.every((path) => existsSync(path))) {
       realSetup = installRealUnit();
       if (realSetup === "ok") realHome = serviceSupervisorStore(FAKE_SPACE).read(realInstanceId)?.record.value.privateHome ?? "";
     }
+    // Beside the real unit, a receipt that does not parse and is read before it. It is removed after
+    // its cell, so the later cells and the unit's uninstall see only their own receipts.
+    let sameSpaceBad = false;
+    removeSameSpaceBad = () => {
+      const dir = serviceSupervisorStore(FAKE_SPACE).directory();
+      if (dir) rmSync(join(dir, `${spaceKey(FIRST_BAD_RECEIPT)}.json`), { force: true });
+    };
+    if (realHome) {
+      try {
+        const dir = serviceSupervisorStore(FAKE_SPACE).directory();
+        if (dir) { writeFileSync(join(dir, `${spaceKey(FIRST_BAD_RECEIPT)}.json`), "{", { mode: 0o600 }); sameSpaceBad = true; }
+      } catch { sameSpaceBad = false; }
+    }
 
     if (!setupOk) {
       recordNotReached(CONTROL_LABEL, `setup-failed-at=${setupStep}`);
@@ -604,7 +623,8 @@ if (!requiredPaths.every((path) => existsSync(path))) {
         const svcTreeAfter = fingerprintPrivateSystemdTree(privateHomeForCells);
         const svcSelAfter = readJsonFile<SelectionRecord>(join(svcSetsDir, "current.json"));
         const untouched = svcTreeAfter === svcTreeBefore && svcSelAfter?.version === oldVersion;
-        const quiet = !`${opUpdate.stdout}\n${opUpdate.stderr}`.includes(HOME_LINE);
+        const homeLines = opUpdate.stderr.split("\n").filter((text) => text.includes(HOME_LINE));
+        const quiet = !opUpdate.stdout.includes(HOME_LINE) && homeLines.every((text) => sameSpaceBad && text.includes(DECODE_TEXT));
         const unprovedDetail = `update-exit=${opUpdate.status ?? "null"}, home-unchanged=${svcTreeAfter === svcTreeBefore ? "yes" : "no"}, service-set=${classifyVersion(svcSelAfter?.version, oldVersion, currentVersion)}, home-line=${quiet ? "none" : "printed"}`;
         if (opUpdate.status === 0 && untouched && quiet) recordPass(UNPROVED_CELL, unprovedDetail);
         else recordFail(UNPROVED_CELL, unprovedDetail);
@@ -613,6 +633,7 @@ if (!requiredPaths.every((path) => existsSync(path))) {
         if (!realHome) {
           recordNeedsRealUnit(SERVICE_SET_CELL, `real-unit=${realSetup}`);
           recordNeedsRealUnit(SERVICE_RUN_CELL, `real-unit=${realSetup}`);
+          recordNeedsRealUnit(SAME_SPACE_CELL, `real-unit=${realSetup}`);
         } else {
           const realConfig = join(realHome, "config");
           const realSets = retentionSetsDir(realConfig, staged.cliEntry);
@@ -627,7 +648,12 @@ if (!requiredPaths.every((path) => existsSync(path))) {
           const rootDetail = `exit=${realRoot.status ?? "null"}, ext-root=${extRootMatchesVersion(realRoot.stdout, realSets, currentVersion) ? "current" : extRootMatchesVersion(realRoot.stdout, realSets, oldVersion) ? "old" : "other"}`;
           if (realRoot.status === 0 && extRootMatchesVersion(realRoot.stdout, realSets, currentVersion)) recordPass(SERVICE_RUN_CELL, rootDetail);
           else recordFail(SERVICE_RUN_CELL, rootDetail);
+          const badLines = homeLines.filter((text) => text.includes("✗") && text.includes(DECODE_TEXT)).length;
+          const sameDetail = `bad-receipt=${sameSpaceBad ? "written" : "not-written"}, update-exit=${opUpdate.status ?? "null"}, decode-lines=${badLines}, receipt=${classifyVersion(realReceipt?.seededGeneration, oldVersion, currentVersion)}`;
+          if (sameSpaceBad && opUpdate.status === 0 && badLines === 1 && realReceipt?.seededGeneration === currentVersion) recordPass(SAME_SPACE_CELL, sameDetail);
+          else recordFail(SAME_SPACE_CELL, sameDetail);
         }
+        removeSameSpaceBad();
 
         // An unreadable receipt in another recorded space: every other step still runs, the update
         // names it on stderr and exits as it did before. The readable stale home is handled as before.
@@ -647,7 +673,7 @@ if (!requiredPaths.every((path) => existsSync(path))) {
             makeEnv({ cotalHome: opCotalHome, xdgConfig: opXdgConfig, offline: true }),
           );
           const line = rerun.stderr.split("\n").find((text) => text.includes(HOME_LINE)) ?? "";
-          const reported = line.includes("✗") && line.includes("local record input is not valid UTF-8 JSON");
+          const reported = line.includes("✗") && line.includes(DECODE_TEXT);
           const reachedEnd = rerun.stdout.includes("connector integrations refreshed");
           const stillUntouched = fingerprintPrivateSystemdTree(privateHomeForCells) === svcTreeBefore;
           const detail = `update-exit=${rerun.status ?? "null"}, reported=${reported ? "yes" : "no"}, refresh-reached=${reachedEnd ? "yes" : "no"}, readable-home-unchanged=${stillUntouched ? "yes" : "no"}`;
@@ -657,6 +683,7 @@ if (!requiredPaths.every((path) => existsSync(path))) {
       }
     }
   } finally {
+    try { removeSameSpaceBad(); } catch { /* The private root is removed below. */ }
     if (realInstanceId && removeRealUnit) {
       const removed = removeRealUnit();
       if (removed.status !== 0) recordFail("cleanup: the real unit this suite installed is uninstalled", `exit=${removed.status ?? "null"}`);
