@@ -11,18 +11,19 @@
  * the ready line only, stderr is discarded, and the suites print closed labels.
  */
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { writeSecretFileAtomic } from "@cotal-ai/core";
+import { daemonPaths } from "../daemon/endpoint.js";
 
 const COTAL = join(fileURLToPath(new URL("../..", import.meta.url)), "bin", "dist", "cotal.js");
 const SERVE_READY_MS = 60_000;
-/** The updater ticks every 30 s from when it starts. One read lands between the first and second tick, the
- *  other after the second, so a record that moves the next attempt on each tick shows as an advance. */
-const FIRST_READ_MS = 40_000;
-const SECOND_READ_MS = 75_000;
+/** The updater ticks every 30 s from when it starts. The reads land after the first, second and third tick, so
+ *  a record that moves the next attempt on each tick shows as an advance, and a tick that is late shows in
+ *  a later read instead of passing for no advance. */
+const READ_AT_MS = [40_000, 75_000, 105_000] as const;
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 const yn = (value: boolean): "yes" | "no" => (value ? "yes" : "no");
@@ -70,6 +71,13 @@ export function openCell(): Cell {
 
 /** Write a record the way the product does, private to this user, so a read refuses it for its content and not its mode. */
 export const plant = (cell: Cell, name: string, text: string): void => writeSecretFileAtomic(join(cell.cotalHome, name), text);
+
+/** A planted record is gone or no longer holds what was planted: the daemon acted on it, which only a tick that ran can do.
+ *  Compared in memory and never printed. */
+export const touched = (cell: Cell, files: Record<string, string>): boolean =>
+  Object.entries(files).some(([name, text]) => {
+    try { return readFileSync(join(cell.cotalHome, name), "utf8") !== text; } catch { return true; }
+  });
 
 /** Remove the records an arm planted, so the next arm starts from the same home. */
 export const unplant = (cell: Cell, ...names: string[]): void => {
@@ -142,29 +150,34 @@ export async function readUpdate(cell: Cell, extra: readonly string[]): Promise<
 
 export interface Observation {
   readonly start: StartState;
-  readonly first?: UpdateRead;
-  readonly second?: UpdateRead;
+  readonly reads: readonly UpdateRead[];
 }
-export type Read = Observation & { readonly first: UpdateRead; readonly second: UpdateRead };
+export type Read = Observation;
 
-export const complete = (o: Observation): o is Read => o.start === "ready" && o.first !== undefined && o.second !== undefined;
-/** The next attempt moved later between the two reads: something rewrote it on a tick. */
-export const slides = (o: Read): boolean => o.first.nextAttempt !== undefined && o.second.nextAttempt !== undefined && o.second.nextAttempt > o.first.nextAttempt;
-/** Status reports no next attempt at both reads, which is how it shows a pause. */
-export const absent = (o: Read): boolean => o.first.nextAttempt === undefined && o.second.nextAttempt === undefined;
+/** A ready daemon and every read answered. */
+export const complete = (o: Observation): boolean => o.start === "ready" && o.reads.length === READ_AT_MS.length;
+const nexts = (o: Read): number[] => o.reads.flatMap((r) => (r.nextAttempt === undefined ? [] : [r.nextAttempt]));
+/** The next attempt moved later between two reads: something rewrote it on a tick. */
+export const slides = (o: Read): boolean => nexts(o).some((value, i, all) => i > 0 && value > all[i - 1]!);
+/** Status reports no next attempt at any read, which is how it shows a pause. */
+export const absent = (o: Read): boolean => nexts(o).length === 0;
+/** Status reports a next attempt at every read. */
+export const hasNext = (o: Read): boolean => nexts(o).length === o.reads.length;
 
 /** Hold a real `cotal daemon serve`, optionally change the home once it is ready, wait out two ticks, read status twice, and stop it. */
 export async function observeArm(cell: Cell, extra: readonly string[], whileRunning?: () => void): Promise<Observation> {
   const started = await startServe(cell, extra);
   try {
-    if (started.state !== "ready") return { start: started.state };
+    if (started.state !== "ready") return { start: started.state, reads: [] };
     const readyAt = Date.now();
     whileRunning?.();
-    await sleep(Math.max(0, readyAt + FIRST_READ_MS - Date.now()));
-    const first = await readUpdate(cell, extra);
-    await sleep(Math.max(0, readyAt + SECOND_READ_MS - Date.now()));
-    const second = await readUpdate(cell, extra);
-    return { start: "ready", ...(first ? { first } : {}), ...(second ? { second } : {}) };
+    const reads: UpdateRead[] = [];
+    for (const at of READ_AT_MS) {
+      await sleep(Math.max(0, readyAt + at - Date.now()));
+      const read = await readUpdate(cell, extra);
+      if (read) reads.push(read);
+    }
+    return { start: "ready", reads };
   } finally {
     await stop(started.child);
   }
@@ -173,11 +186,43 @@ export async function observeArm(cell: Cell, extra: readonly string[], whileRunn
 /** The closed label printed for an arm: booleans only, never a path, a value or a message. */
 export const label = (arm: string, o: Observation, control?: Read): string =>
   complete(o)
-    ? `${arm}: ready=yes, next-advances=${yn(slides(o))}, next-absent=${yn(absent(o))}${control ? `, reason-differs-from-control=${yn(o.second.lastResult !== control.second.lastResult)}` : ""}`
-    : `${arm}: ready=${yn(o.start === "ready")}, read=no`;
+    ? `${arm}: ready=yes, next-advances=${yn(slides(o))}, next-absent=${yn(absent(o))}${control ? `, reason-differs-from-control=${yn(reasonDiffers(o, control))}` : ""}`
+    : `${arm}: ready=${yn(o.start === "ready")}, reads=${o.reads.length}`;
 
-/** The reason status gives for the update differs from the control's. Compared, never printed. */
-export const reasonDiffers = (o: Read, control: Read): boolean => o.second.lastResult !== control.second.lastResult;
+/** The last reason status gave differs from the control's. Compared, printed as a label, and never graded. */
+const reasonDiffers = (o: Read, control: Read): boolean => o.reads.at(-1)?.lastResult !== control.reads.at(-1)?.lastResult;
+
+/** Why an arm that grades "the next attempt does not slide" is NOT REACHED rather than a pass: it showed no
+ *  slide across all the reads and left its record as planted, so no tick is shown to have acted on it. */
+export const NO_TICK_REASON = "no advance across three reads and the record untouched, so no tick is shown to have run";
+
+/** The folder the daemon's socket lives in, which the product fixes and a private Cotal home does not move. */
+export interface SocketFolder { readonly path: string; readonly existed: boolean }
+
+/** Record before the run whether the folder is already there. Never creates it. */
+export function noteSocketFolder(env: NodeJS.ProcessEnv): SocketFolder | undefined {
+  try {
+    const dir = daemonPaths(env, join(realpathSync(tmpdir()), "unused")).dir;
+    return dir === undefined ? undefined : { path: dir, existed: existsSync(dir) };
+  } catch {
+    return undefined;
+  }
+}
+
+/** Remove the folder after the run only when this run created it and it is empty. Returns the closed
+ *  line to print: nothing was left, or a fixed leftover line. */
+export function releaseSocketFolder(folder: SocketFolder | undefined): "left-none" | "left-existing" | "left-not-empty" | "unknown" {
+  if (!folder) return "unknown";
+  if (folder.existed) return "left-existing";
+  if (!existsSync(folder.path)) return "left-none";
+  try {
+    if (readdirSync(folder.path).length > 0) return "left-not-empty";
+    rmdirSync(folder.path);
+    return "left-none";
+  } catch {
+    return "left-not-empty";
+  }
+}
 
 export async function closeCell(cell: Cell): Promise<void> {
   for (const child of [...cell.children]) await stop(child);
