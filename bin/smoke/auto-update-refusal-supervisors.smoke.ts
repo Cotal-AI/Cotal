@@ -49,7 +49,7 @@ const facts = (record: AttemptRecord, before: number): string =>
   `failures=${record.failures} next_sec=${Math.round((record.next - before) / 1000)} deferred=${record.deferred !== undefined ? "yes" : "no"} interrupted=${record.linuxInterrupted === true ? "yes" : "no"} result=${JSON.stringify(record.result.slice(0, 80))}`;
 
 const LABELS = {
-  linuxSettle: "linux: the supervisor keeps a counted refusal's recorded result and does not mark it interrupted",
+  linuxSettle: "linux: the supervisor counts a refusal once, leaves it undeferred and does not mark it interrupted",
   launchdCount: "launchd: an updater that stopped on a refusal is counted as a failed attempt",
   launchdText: "launchd: the recorded result does not tell a person to run the update again",
   launchdSignal: "launchd: an updater ended by a signal is counted as a failed attempt",
@@ -110,8 +110,8 @@ async function linuxCell(): Promise<void> {
     if (cleanLinuxUpdate() !== "settled") return notReached(LABELS.linuxSettle, "the supervisor did not settle the unit");
     const record = readAttempt(cotal);
     check(LABELS.linuxSettle,
-      record.failures >= 1 && record.deferred === undefined && record.linuxInterrupted !== true
-        && record.result !== "Automatic updater ended before completing" && record.next >= before + UPDATE_HOUR_MS - 5_000,
+      record.failures === 1 && record.deferred === undefined && record.linuxInterrupted !== true
+        && record.next >= before + UPDATE_HOUR_MS - 5_000 && record.next < before + 24 * UPDATE_HOUR_MS - 60_000,
       facts(record, before));
   } catch (error) {
     notReached(LABELS.linuxSettle, `the supervisor could not start or settle its unit (${(error as { code?: string }).code ?? "no code"})`);
