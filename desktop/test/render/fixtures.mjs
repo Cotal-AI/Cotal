@@ -1,6 +1,6 @@
 // Only the native boundary is simulated. The built renderer and styles are unchanged.
 import assert from "node:assert/strict";
-import { STUCK_SERVICE_REASON } from "../../src/stuck-service.ts";
+import { STUCK_SERVICE_REASON } from "./stuck-service-reason.mjs";
 export function nativeStub(scenario) {
   const missing = (name, title, maker, source, extra = {}) => ({ name, title, maker, state: "missing", missing: [name === "hermes" ? "uv" : name], install: { source }, ...extra });
   const defaultApps = [
