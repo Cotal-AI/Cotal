@@ -122,7 +122,7 @@ test("the applied-update line says what Home says for a started-unconfirmed rece
 });
 
 // No verdict from the record until one status read has completed (answered, or ended by its own limit): until then the ordinary line.
-// The read limit these cases rely on is the existing one: a status read is cut off after 150 s (lib.rs timeout_seconds, enforced at app.rs run_request),
+// The read limit these cases rely on is the existing one: a status read is cut off after 150 s (lib.rs timeout_seconds, enforced at app.rs run_held),
 // and the cut-off arrives as an error, which counts as completed.
 test("until one status read has completed, a not-confirmed record shows the ordinary restarting line and no verdict", () => {
   for (const receipt of [windowsUnconfirmed, withServiceRecord(installed, { target: "0.198.0", outcome: "started-unconfirmed", code: 23 })!]) {

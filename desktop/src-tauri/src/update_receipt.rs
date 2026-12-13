@@ -47,27 +47,22 @@ pub enum Seen {
     /// A service answered, on another version. It is still the old one, which may be waiting on purpose for running agents,
     /// so it is not a replacement that failed to answer.
     OtherVersion,
-    /// No read was sent: every request slot was taken. This is never "did not answer".
-    SlotBusy,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Step { ReadAgain, ReadForSlot, Record, Done }
+pub enum Step { ReadAgain, Record, Done }
 
 /// Whether the deadline has come. No usable deadline counts as come, so a start-up with an unusable time reads once and records.
 pub fn deadline_come(now_ms: u64, until_ms: Option<u64>) -> bool {
     until_ms.map_or(true, |until| now_ms >= until)
 }
 
-/// What to do after a read. The wait ends at the deadline whatever a single read did. A slot refusal never records: at the
-/// deadline it asks for one more read that waits for a slot, and only a read actually sent can end in a record.
-pub fn after_read(seen: Seen, now_ms: u64, until_ms: Option<u64>, waited_for_slot: bool) -> Step {
+/// What to do after a read. The wait ends at the deadline whatever a single read did.
+pub fn after_read(seen: Seen, now_ms: u64, until_ms: Option<u64>) -> Step {
     match seen {
         Seen::Answered => Step::Done,
         _ if !deadline_come(now_ms, until_ms) => Step::ReadAgain,
         Seen::Silent => Step::Record,
         Seen::OtherVersion => Step::Done,
-        Seen::SlotBusy if waited_for_slot => Step::Done,
-        Seen::SlotBusy => Step::ReadForSlot,
     }
 }
 /// How long after an update result was written the background service may take to answer, and so how long Repair leaves it alone.
@@ -357,31 +352,22 @@ mod tests {
     #[test]
     fn the_wait_ends_at_the_deadline_whatever_a_single_read_did() {
         let until = Some(1_000);
-        assert_eq!(after_read(Seen::Answered, 5_000, until, false), Step::Done, "an answer ends it, even late");
-        assert_eq!(after_read(Seen::Silent, 999, until, false), Step::ReadAgain);
-        assert_eq!(after_read(Seen::SlotBusy, 999, until, false), Step::ReadAgain);
-        assert_eq!(after_read(Seen::Silent, 1_000, until, false), Step::Record);
-        assert_eq!(after_read(Seen::Silent, 9_000, until, false), Step::Record);
+        assert_eq!(after_read(Seen::Answered, 5_000, until), Step::Done, "an answer ends it, even late");
+        assert_eq!(after_read(Seen::Silent, 999, until), Step::ReadAgain);
+        assert_eq!(after_read(Seen::Silent, 1_000, until), Step::Record);
+        assert_eq!(after_read(Seen::Silent, 9_000, until), Step::Record);
     }
     #[test]
     fn an_old_service_that_still_answers_is_not_recorded_as_a_replacement_that_did_not() {
-        assert_eq!(after_read(Seen::OtherVersion, 999, Some(1_000), false), Step::ReadAgain);
-        assert_eq!(after_read(Seen::OtherVersion, 1_000, Some(1_000), false), Step::Done);
-        assert_eq!(after_read(Seen::OtherVersion, 0, None, false), Step::Done);
-    }
-    #[test]
-    fn a_refused_slot_is_not_a_service_that_did_not_answer() {
-        assert_eq!(after_read(Seen::SlotBusy, 1_000, Some(1_000), false), Step::ReadForSlot, "at the deadline one more read waits for a slot");
-        assert_eq!(after_read(Seen::SlotBusy, 1_000, Some(1_000), true), Step::Done, "a read that was never sent records nothing");
-        assert_eq!(after_read(Seen::Answered, 1_000, Some(1_000), true), Step::Done);
-        assert_eq!(after_read(Seen::Silent, 1_000, Some(1_000), true), Step::Record);
+        assert_eq!(after_read(Seen::OtherVersion, 999, Some(1_000)), Step::ReadAgain);
+        assert_eq!(after_read(Seen::OtherVersion, 1_000, Some(1_000)), Step::Done);
+        assert_eq!(after_read(Seen::OtherVersion, 0, None), Step::Done);
     }
     #[test]
     fn an_unusable_deadline_reads_once_and_records_at_once() {
         assert!(deadline_come(0, None));
-        assert_eq!(after_read(Seen::Silent, 0, None, false), Step::Record);
-        assert_eq!(after_read(Seen::Answered, 0, None, false), Step::Done);
-        assert_eq!(after_read(Seen::SlotBusy, 0, None, false), Step::ReadForSlot);
+        assert_eq!(after_read(Seen::Silent, 0, None), Step::Record);
+        assert_eq!(after_read(Seen::Answered, 0, None), Step::Done);
     }
     #[test]
     fn the_not_confirmed_record_names_its_outcome_and_code_as_fields() {
