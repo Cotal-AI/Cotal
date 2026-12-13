@@ -376,6 +376,8 @@ if (process.platform === "win32") {
         records = winRecords(dir);
         for (const record of records) for (const pid of [record.pid, record.ppid]) if (pid > 4 && pid !== process.pid && !tokens.has(pid)) tokens.set(pid, defaultStartToken(pid));
         for (const pid of keepers()) if (!keeperTokens.has(pid)) keeperTokens.set(pid, defaultStartToken(pid));
+        // cmd.exe's token is read while it waits for this file, so its exit afterwards is seen as a changed token.
+        if (options.detach && rootPid() !== undefined && tokens.get(rootPid()!) !== undefined && !existsSync(join(dir, "root-seen"))) writeFileSync(join(dir, "root-seen"), "1");
         const ready = records.length > 0 && (!options.orphan || keeperTokens.size > 0) && (!options.detach || rootGone());
         if (ready) { rootGoneBeforeStop ||= options.detach === true; markStarted(); }
         return ready || seen.endedAt !== undefined;
@@ -447,8 +449,11 @@ if (process.platform === "win32") {
       ``,
     ].join("\n"));
     writeFileSync(join(stubBin, "npm.cmd"), ["@echo off", `type nul>"%SMOKE_HANG_DIR%\\ran-as-batch"`,
-      `if exist "%SMOKE_HANG_DIR%\\detach" (`, `  start "" /b "%SMOKE_NODE%" "%~dp0hang.js" %*`, "  exit /b 0", ")",
-      `"%SMOKE_NODE%" "%~dp0hang.js" %*`, "exit /b %ERRORLEVEL%", ""].join("\r\n"));
+      // With detach, cmd.exe leaves the stand-in running and waits only until the suite has read cmd.exe's own start token,
+      // so its exit can be told apart from a pid that was never read.
+      `if exist "%SMOKE_HANG_DIR%\\detach" (`, `  start "" /b "%SMOKE_NODE%" "%~dp0hang.js" %*`, "  goto root_wait", ")",
+      `"%SMOKE_NODE%" "%~dp0hang.js" %*`, "exit /b %ERRORLEVEL%",
+      ":root_wait", `if exist "%SMOKE_HANG_DIR%\\root-seen" exit /b 0`, "ping -n 1 -w 100 127.0.0.1 >nul", "goto root_wait", ""].join("\r\n"));
     const control = await runWinCheck("control", false);
     const controlError = control.first !== "hung" && control.first.settled === "refused" ? control.first.error : undefined;
     const reached = softCheck("win32 hung npm: control: a stand-in npm.cmd that exits 1 is started through cmd.exe and the check refuses, so the check reaches npm", control.viaCmd && controlError !== undefined && !(controlError instanceof ReleaseCheckTimedOut));
