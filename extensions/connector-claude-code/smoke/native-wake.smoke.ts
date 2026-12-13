@@ -52,6 +52,10 @@ interface Api {
   plugin: { root: string; name: string };
   env: { get(name: string): Promise<string | undefined> };
   clock: { sleep(ms: number): Promise<void> };
+  state: {
+    get(ref: { plugin: string; key: string }): Promise<{ value: unknown; version: number }>;
+    set(ref: { plugin: string; key: string }, value: unknown): Promise<{ isSet: boolean; version: number }>;
+  };
   fs: { read(path: string): Promise<string> };
   process: { spawn(request: { argv: string[] }): Feed; run(argv: string[], options?: { stdin?: string; timeoutMs?: number }): Promise<{ exitCode: number; stdout: string }> };
   prompt: { submit(input: { text: string; asUser?: boolean }): Promise<{ drop?: string }> };
@@ -95,9 +99,21 @@ async function fixture(managed = false) {
   let dropped = false;
   let denied = false;
   let reads = 0;
+  // The hold's release at session.end reads and writes the plugin's saved state.
+  const saved = new Map<string, unknown>();
   const api: Api = {
     plugin: { root: "/cotal-plugin", name: "cotal" },
     clock: { async sleep() {} },
+    state: {
+      async get(ref) {
+        const key = `${ref.plugin}:${ref.key}`;
+        return saved.has(key) ? { value: saved.get(key), version: 1 } : { value: undefined, version: 0 };
+      },
+      async set(ref, value) {
+        saved.set(`${ref.plugin}:${ref.key}`, JSON.parse(JSON.stringify(value)));
+        return { isSet: true, version: 1 };
+      },
+    },
     env: { async get(name) { return managed && name === "COTAL_NAME" ? "managed-seat" : undefined; } },
     fs: { async read(path) {
       reads++;
