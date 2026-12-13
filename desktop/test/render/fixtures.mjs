@@ -2285,6 +2285,31 @@ export const scenarios = [
     const first = paints.findIndex(paint => paint.title === "Cotal couldn't finish updating");
     assert.ok(first > 0 && paints.slice(0, first).every(paint => paint.title !== "Cotal couldn't finish updating"), "the verdict follows an earlier state, it is not the first paint");
   } },
+  // macOS: the app stopped between writing "installing" and writing the result. At start-up the updater reads that record against the
+  // running version (update_receipt::finish_unrecorded), so the window gets the target installed, a failed install, or no record.
+  ...[["target", { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true, relaunchPending: true, reason: null }, /^(Restarting the background service…|Updated to Cotal 0\.156\.0\.)$/],
+    ["previous", { schema: 1, from: "0.156.0", target: "0.157.0", phase: "failed", reopen: true, relaunchPending: false, reason: null }, /^Cotal 0\.157\.0 couldn't finish installing\.$/],
+    ["newer", undefined, /^$/]].map(([running, receipt, applied]) => ({ name: `mac-unfinished-install-record-${running}`,
+    state: { installed: true, signedIn: true, connected: true, platform: "darwin", autoUpdates: false, appUpdate: running === "previous" ? { phase: "available", version: "0.157.0" } : { phase: "current" }, appReceipt: receipt },
+    expect: async page => {
+      await page.waitForTimeout(1500);
+      const seen = { word: await page.locator("#sidebar-status-word").textContent(), title: await page.locator("#connection-title").textContent(), description: await page.locator("#connection-description").textContent(), applied: await page.locator("#applied-update").textContent() };
+      console.log(`unfinished install record (${running} version running):`, JSON.stringify(seen));
+      assert.notEqual(seen.description, "Installing Cotal…", "an install the app did not finish is not shown as still running");
+      assert.match(seen.applied, applied);
+    } })),
+  // The record an unfinished install becomes when the app is still on the old version: failed, with no reason. Details stays closed and empty.
+  { name: "mac-unfinished-install-failed-no-reason", state: { installed: true, signedIn: true, connected: true, platform: "darwin", autoUpdates: false,
+      appUpdate: { phase: "available", version: "0.157.0" }, appReceipt: { schema: 1, from: "0.156.0", target: "0.157.0", phase: "failed", reopen: true, relaunchPending: false, reason: null } },
+    act: page => page.click("#view-settings"),
+    expect: async page => {
+      assert.equal(await page.locator("#applied-update").textContent(), "Cotal 0.157.0 couldn't finish installing.");
+      assert.equal(await page.locator("#applied-update-retry").textContent(), "Try again");
+      const details = { hidden: await page.locator("#details").isHidden(), text: await page.locator("#refusal-detail").textContent() };
+      assert.ok(details.hidden || details.text.trim() !== "", `no empty Details block: ${JSON.stringify(details)}`);
+      await page.click("#view-connection");
+      assert.ok(await page.locator("#details").isHidden() || (await page.locator("#refusal-detail").textContent()).trim() !== "", "no empty Details block on Home");
+    } },
   { name: "windows-update-ready-unconfirmed", state: { installed: true, signedIn: true, connected: true, platform: "win32",
     appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true, code: 23, outcome: "started-unconfirmed", continuity: { state: "unconfirmed" } } }, expect: async page => {
     assert.notEqual(await page.locator("#connection-title").textContent(), "Cotal is updating");
