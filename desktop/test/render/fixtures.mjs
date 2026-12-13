@@ -549,6 +549,10 @@ const auditAgents = [{ space: "acme-team", state: "read", agents: Array.from({ l
 const longAccountSpaces = Array.from({ length: 12 }, (_, index) => ({ space: `team-${index + 1}-${"nested-project-path-".repeat(5)}`, label: `Organization / engineering / projects / ${index + 1} / ${"long-unbroken-label".repeat(5)}`, idp: "https://cloud.cotal.ai/api/auth", mode: "user", kind: "team", role: "owner" }));
 const appState = (name, state, extra = {}) => ({ name, title: { claude: "Claude Code", codex: "Codex", opencode: "OpenCode", pi: "pi", jcode: "Jcode", hermes: "Hermes" }[name], maker: { claude: "Anthropic", codex: "OpenAI", opencode: "Anomaly", pi: "Earendil", jcode: "Jeremy Huang", hermes: "Nous Research" }[name], state, ...(state === "missing" ? { missing: [{ claude: "claude", codex: "codex", opencode: "opencode", pi: "pi", jcode: "jcode", hermes: "uv" }[name]] } : { version: "1.4.2" }), install: { source: { claude: "claude.ai", codex: "chatgpt.com", opencode: "opencode.ai", pi: "pi.dev", jcode: "jcode.sh", hermes: "astral.sh" }[name] }, ...(["claude", "codex"].includes(name) ? { signIn: true } : {}), ...extra });
 const connectedApps = { installed: true, signedIn: true, connected: true };
+const stuckOlderService = { ...connectedApps, platform: "darwin", version: "0.155.0",
+  account: { mode: "account", hostSupport: "supported", spaces: [{ space: "acme-team", desired: true, observed: "connected" }] },
+  generation: { installed: "0.156.0", running: "0.155.0", waiting: STUCK_SERVICE_REASON } };
+const runningWriter = { space: "acme-team", state: "read", agents: [{ name: "writer", lifecycleUid: "lc-writer", application: "codex", cwd: "/Users/test/work", startedAt: "2026-12-12T10:00:00.000Z", state: "running" }] };
 const accountOnly = { installed: true, signedIn: true, account: { mode: "account", hostSupport: "supported", spaces: [] } };
 const openApps = async page => { await page.click("#view-apps"); await page.locator("#apps-panel:not([hidden]) .app-row").first().waitFor(); };
 const installClaude = async page => { await openApps(page); await appButton(page, "Install: Claude Code").click(); };
@@ -4216,17 +4220,31 @@ export const scenarios = [
     await page.click("#refresh");
     await page.waitForFunction(() => document.querySelector("#connection-title").textContent === "This computer is connected");
   }, expect: async page => { assert.equal(await page.locator("#refresh").isVisible(), false); assert.equal(await page.locator("#dashboard").isVisible(), true); } },
-  // A released older service that cannot switch to the installed version by itself. Its card's button opens the same restart review as
-  // Settings, Background service, Restart: it names the running agents, sends nothing until confirmed, and never sends setup.
-  { name: "older-service-stuck-restart-opens-review", state: { ...connectedApps, platform: "darwin", version: "0.155.0",
-      account: { mode: "account", hostSupport: "supported", spaces: [{ space: "acme-team", desired: true, observed: "connected" }] },
-      generation: { installed: "0.156.0", running: "0.155.0", waiting: STUCK_SERVICE_REASON },
+  // The window's own attempt to bring an older service onto its version, as it is today: it sends setup by itself only when it knows
+  // that no agent runs. A running agent or an unreadable agent list sends nothing.
+  ...[
+    ["busy", { agents: [runningWriter] }, false],
+    ["inventory-unknown", { agents: [{ space: "acme-team", state: "unreadable" }] }, false],
+    ["idle", { agents: [], serviceBehind: true }, true],
+  ].map(([name, extra, sends]) => ({ name: `older-service-automatic-attempt-${name}`, state: { ...stuckOlderService, ...extra },
+    expect: async page => {
+      if (sends) await page.waitForFunction(() => (window.__renderState.setupRequests ?? []).length > 0, null, { timeout: 10_000 });
+      else await page.waitForTimeout(3000);
+      const sent = await page.evaluate(() => ({ setups: (window.__renderState.setupRequests ?? []).length, restarts: (window.__renderState.serviceRequests ?? []).filter(request => request.op === "restart").length }));
+      assert.equal(sent.restarts, 0, "the window never sends a restart by itself");
+      if (sends) assert.ok(sent.setups >= 1, "with no agent running, the window sends setup by itself, as it does today");
+      else assert.equal(sent.setups, 0, `${name}: nothing is sent by itself`);
+    } })),
+  // A released older service that cannot switch to the installed version by itself, with an agent running. Its card's button opens the
+  // same restart review as Settings, Background service, Restart: it names the running agent, sends nothing until confirmed, and never
+  // sends setup, which the running agent would refuse.
+  { name: "older-service-stuck-restart-opens-review", state: { ...stuckOlderService, agents: [runningWriter],
       servicePortrait: { availability: "running", version: "0.155.0", kind: "app", own: true, identityKnown: true, agents: ["writer in Acme"], lines: [{ id: "agent:writer", label: "writer in Acme", kind: "agent" }] } },
     act: async page => {
-      // No automatic action: with the stuck state loaded and nothing pressed, neither a restart nor a setup is sent.
+      // With an agent running, nothing is sent while nothing is pressed.
       await page.waitForTimeout(3000);
       const idle = await page.evaluate(() => ({ restarts: (window.__renderState.serviceRequests ?? []).filter(request => request.op === "restart").length, setups: (window.__renderState.setupRequests ?? []).length }));
-      assert.deepEqual(idle, { restarts: 0, setups: 0 }, "nothing is sent while nothing is pressed");
+      assert.deepEqual(idle, { restarts: 0, setups: 0 }, "nothing is sent while an agent runs and nothing is pressed");
       await page.click("#view-settings");
       await page.waitForFunction(() => document.querySelector("#settings-service-fix")?.textContent === "Restart background service");
       await page.click("#settings-service-fix");
@@ -4236,11 +4254,12 @@ export const scenarios = [
       await ask.waitFor({ state: "visible", timeout: 5000 });
       assert.equal(await ask.getByRole("heading", { name: "Restart the background service?", exact: true }).count(), 1);
       assert.deepEqual(await page.locator("#service-manage-agents li").allTextContents(), ["writer in Acme"]);
-      const before = await page.evaluate(() => ({ restarts: (window.__renderState.serviceRequests ?? []).filter(request => request.op === "restart"), setups: (window.__renderState.setupRequests ?? []).length }));
-      assert.deepEqual(before, { restarts: [], setups: 0 }, "nothing is sent before the restart is confirmed");
+      // An unconfirmed restart request only asks the service for its list, as Settings' own Restart does; it restarts nothing.
+      const before = await page.evaluate(() => ({ restarts: (window.__renderState.serviceRequests ?? []).filter(request => request.op === "restart" && request.confirm === true), setups: (window.__renderState.setupRequests ?? []).length }));
+      assert.deepEqual(before, { restarts: [], setups: 0 }, "nothing is restarted or set up before the restart is confirmed");
       await page.click("#service-manage-confirm");
-      await page.waitForFunction(() => (window.__renderState.serviceRequests ?? []).some(request => request.op === "restart"));
-      const sent = await page.evaluate(() => window.__renderState.serviceRequests.filter(request => request.op === "restart"));
+      await page.waitForFunction(() => (window.__renderState.serviceRequests ?? []).some(request => request.op === "restart" && request.confirm === true));
+      const sent = await page.evaluate(() => window.__renderState.serviceRequests.filter(request => request.op === "restart" && request.confirm === true));
       assert.deepEqual(sent, [{ op: "restart", confirm: true, agents: ["agent:writer"] }]);
       assert.equal(await page.evaluate(() => (window.__renderState.setupRequests ?? []).length), 0, "setup is never sent");
     } },
