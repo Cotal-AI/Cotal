@@ -44,19 +44,22 @@ try {
  const partNames = ["archives-view", "archives-cache", "reconcile-seed", "reconcile-verify", "reconcile-refresh", "reconcile-replay"];
  assert.deepEqual([...UPDATE_PARTS], partNames, "the part list is the six names");
  const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+ // A part's charge covers all the time inside it, so the floor for a charge is what the suite measured inside the timed work, not the wait it asked
+ // for: a timer can fire a millisecond early, and a loaded machine can fire it late. Rounding keeps that order.
+ const inner = async (ms: number): Promise<number> => { const from = performance.now(); await wait(ms); return performance.now() - from; };
  assert.doesNotThrow(() => { startUpdatePart("reconcile-seed")(); updateSnapshotEntries(3); }, "a part outside a timed update does nothing");
  // The suite times the first end itself, so the bound on a single charge is what this run measured, whatever the machine's load.
- let verifyMs = 0;
+ let verifyMs = 0, seedInnerMs = 0, verifyInnerMs = 0, cacheInnerMs = 0;
  await withUpdateTiming(async () => {
   updateStep("reconcile");
-  await timeUpdatePart("reconcile-seed", () => wait(30));
-  const verifyFrom = performance.now(); const end = startUpdatePart("reconcile-verify"); await wait(20); end(); verifyMs = performance.now() - verifyFrom; await wait(100); end();
-  await assert.rejects(timeUpdatePart("archives-cache", async () => { await wait(10); throw new Error("part failed"); }), /part failed/);
+  await timeUpdatePart("reconcile-seed", async () => { seedInnerMs = await inner(30); });
+  const verifyFrom = performance.now(); const end = startUpdatePart("reconcile-verify"); verifyInnerMs = await inner(20); end(); verifyMs = performance.now() - verifyFrom; await wait(100); end();
+  await assert.rejects(timeUpdatePart("archives-cache", async () => { cacheInnerMs = await inner(10); throw new Error("part failed"); }), /part failed/);
   updateSnapshotEntries(7); updateSnapshotEntries(5);
  });
  const parted = JSON.parse(readFileSync(path, "utf8")).lastAttemptTiming;
  assert.deepEqual(Object.keys(parted.partsMs), partNames, "every part name is present, in order");
- assert.ok(parted.partsMs["reconcile-seed"] >= 25 && parted.partsMs["reconcile-verify"] >= 15 && parted.partsMs["archives-cache"] >= 5, "a timed part is charged, also when it throws");
+ assert.ok(parted.partsMs["reconcile-seed"] >= Math.round(seedInnerMs) && parted.partsMs["reconcile-verify"] >= Math.round(verifyInnerMs) && parted.partsMs["archives-cache"] >= Math.round(cacheInnerMs), "a timed part is charged, also when it throws");
  assert.equal(parted.partsMs["archives-view"], 0, "a part this update did not reach is 0");
  assert.ok(parted.partsMs["reconcile-verify"] <= Math.round(verifyMs) + 1, "ending a part twice charges it once");
  assert.equal(parted.snapshotEntries, 12, "snapshot entries add up");
@@ -66,20 +69,22 @@ try {
  assert.equal("snapshotEntries" in JSON.parse(readFileSync(path, "utf8")).lastAttemptTiming, false, "an update that took no snapshot records no entry count");
  // The reconcile of a global update runs in a child process that leaves its parts for its parent to add. A child has no timed update
  // of its own, so it is called here outside one; inside a timed update the same call only charges that update.
- await withChildUpdateParts(async () => { await timeUpdatePart("reconcile-seed", () => wait(40)); await timeUpdatePart("reconcile-refresh", () => wait(20)); });
+ let childSeedMs = 0, childRefreshMs = 0;
+ await withChildUpdateParts(async () => { await timeUpdatePart("reconcile-seed", async () => { childSeedMs = await inner(40); }); await timeUpdatePart("reconcile-refresh", async () => { childRefreshMs = await inner(20); }); });
  const left = JSON.parse(readFileSync(path, "utf8")).lastAttemptTiming;
- assert.ok(left.partsHandoff && left.partsHandoff.partsMs["reconcile-seed"] >= 35 && left.partsHandoff.partsMs["reconcile-refresh"] >= 15, "the child leaves its parts in the attempt record");
+ assert.ok(left.partsHandoff && left.partsHandoff.partsMs["reconcile-seed"] >= Math.round(childSeedMs) && left.partsHandoff.partsMs["reconcile-refresh"] >= Math.round(childRefreshMs), "the child leaves its parts in the attempt record");
  assert.deepEqual(Object.keys(left.stepsMs), [...UPDATE_STEPS], "the child leaves the parent's record fields as they were");
+ let ownSeedMs = 0;
  await withUpdateTiming(async () => {
   updateStep("reconcile");
-  await timeUpdatePart("reconcile-seed", () => wait(10));
+  await timeUpdatePart("reconcile-seed", async () => { ownSeedMs = await inner(10); });
   // The child ran after this update began.
   const record = JSON.parse(readFileSync(path, "utf8"));
   record.lastAttemptTiming.partsHandoff = { at: Date.now() + 1, partsMs: { "reconcile-seed": 40, "reconcile-refresh": 20 } };
   writeFileSync(path, JSON.stringify(record));
  });
  const merged = JSON.parse(readFileSync(path, "utf8")).lastAttemptTiming;
- assert.ok(merged.partsMs["reconcile-seed"] >= 50 && merged.partsMs["reconcile-refresh"] === 20, "the parent adds the child's parts to its own");
+ assert.ok(merged.partsMs["reconcile-seed"] >= Math.round(ownSeedMs) + 40 && merged.partsMs["reconcile-refresh"] === 20, "the parent adds the child's parts to its own");
  assert.equal("partsHandoff" in merged, false, "the hand-off is not kept in the final record");
  writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, "utf8")), lastAttemptTiming: { ...merged, partsHandoff: { at: 1, partsMs: { "reconcile-seed": 99999 } } } }));
  await withUpdateTiming(async () => { updateStep("reconcile"); await timeUpdatePart("reconcile-seed", () => wait(5)); });
