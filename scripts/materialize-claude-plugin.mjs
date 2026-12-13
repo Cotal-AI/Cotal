@@ -76,8 +76,16 @@ function hookModulePaths(dir) {
   return [...found];
 }
 
+/** The types contract the manifest names, which Claude Code reads before it loads the hooks module. */
+function manifestPaths(dir) {
+  const manifest = join(dir, ".claude-plugin", "plugin.json");
+  if (!existsSync(manifest)) return [];
+  const { types } = JSON.parse(readFileSync(manifest, "utf8"));
+  return typeof types === "string" ? [types.replace(/^\.\//, "")] : [];
+}
+
 function verify(name, dir) {
-  for (const ref of [...referencedPaths(dir), ...hookModulePaths(dir)])
+  for (const ref of [...referencedPaths(dir), ...hookModulePaths(dir), ...manifestPaths(dir)])
     if (!existsSync(join(dir, ref))) throw new Error(`materialize-claude-plugin: ${name} references ${ref}, which is not in the plugin directory`);
   if (name === "cotal") {
     // The standalone constant also stamps the MCP server. The payload itself may be compressed.
