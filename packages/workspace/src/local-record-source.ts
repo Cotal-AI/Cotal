@@ -74,7 +74,7 @@ export function readLocalRecordSource(path: string, limit = LOCAL_INPUT_LIMIT, p
       });
     }
     if (before.size > limit) throw new CommandFailure("refused", "SCHEMA_INVALID", "local record input exceeds its byte limit", { target: { path } });
-    const bytes = Buffer.alloc(limit + 1);
+    const bytes = Buffer.alloc(Math.min(limit, before.size) + 1);
     let length = 0;
     while (length < bytes.length) { const count = readSync(fd, bytes, length, bytes.length - length, null); if (!count) break; length += count; }
     const after = fstatSync(fd);

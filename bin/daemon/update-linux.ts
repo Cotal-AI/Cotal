@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { closeSync, existsSync, ftruncateSync, lstatSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { openPrivateAppend, writeSecretFileAtomic, writeSecretFileCreateOnly } from "@cotal-ai/core";
-import { acquireLock, CommandFailure, homeCotalDir, readLocalRecordSource, readUpdateRecovery, UPDATE_DAY_MS, UPDATE_HOUR_MS } from "@cotal-ai/workspace";
+import { acquireLock, CommandFailure, homeCotalDir, readLocalRecordSource, readUpdateRecoveryState, UPDATE_DAY_MS, UPDATE_HOUR_MS } from "@cotal-ai/workspace";
 import { daemonUserServiceEnv } from "./endpoint.js";
 import { retireSystemdEnvironment, systemdEnvironmentProperties } from "./systemd-environment.js";
 
@@ -228,7 +228,7 @@ function settleLinuxUpdate(): "absent" | "pending" | "settled" {
   }
   if (!drained) throw custodyFailure(r, `${stateName}; the updater cgroup is not empty`, !!state);
   retireSystemdEnvironment(environmentFolder(), unit(r));
-  if (result === "success" && r.restoreOnly && !readUpdateRecovery()) {
+  if (result === "success" && r.restoreOnly && readUpdateRecoveryState().kind === "none") {
     writeSecretFileAtomic(attemptPath(), `${JSON.stringify({ ...attempt, linuxInterrupted: undefined, next: Date.now() })}\n`);
   }
   // The empty unit has lost its authority; retire the fence before collecting it.

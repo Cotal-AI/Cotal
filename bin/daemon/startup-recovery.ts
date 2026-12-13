@@ -36,6 +36,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import {
   acquireLock,
   acquireLockAsync,
+  boundedUpdateReason,
   claimUpdateClosureAccess,
   CommandFailure,
   homeCotalDir,
@@ -369,7 +370,8 @@ export function recordNativeStartupRollback(daemonHome: string | undefined): boo
   const temp = `${record}.${randomUUID()}`;
   try {
     checkDir(paths.state, process.getuid!());
-    const { previous, target, reason } = recovery;
+    const { previous, target } = recovery;
+    const reason = boundedUpdateReason(recovery.reason);
     writeFileSync(temp, `${JSON.stringify({ v: 1, previous, target, reason })}\n`, { flag: "wx", mode: 0o600, flush: true });
     renameSync(temp, record);
     syncStateDirectory(paths.state);
