@@ -139,7 +139,7 @@ try {
   ok((await kickNamed(a, `cotal:auth-scan:${a.space}`)) === 1, "exactly A's auth-ledger scanner connection was kicked");
   let fenced = await first.readiness();
   for (let i = 0; i < 50 && fenced.state !== "unavailable"; i++) { await wait(100); fenced = await first.readiness(); }
-  ok(fenced.state === "unavailable" && fenced.cause === scannerDeathCopy(a.space, "auth-ledger"), "A's handle reports unavailable with the scanner-death cause");
+  ok(fenced.state === "unavailable" && fenced.cause.startsWith(scannerDeathCopy(a.space, "auth-ledger", "").slice(0, -1)), "A's handle reports unavailable with the scanner-death cause");
   ok(JSON.stringify(fenced.context) === JSON.stringify(inputs[0].context), "the unavailable state names A's assigned context");
   let aDown = false;
   for (let i = 0; i < 50 && !aDown; i++) { aDown = (await health(first)) === undefined; if (!aDown) await wait(100); }

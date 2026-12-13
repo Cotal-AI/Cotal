@@ -370,7 +370,7 @@ try {
   const fence = await burst(a, 48, () => kick(a.acct, `cotal:auth-scan:${a.acct.space}`));
   let state = await a.service.readiness();
   for (let i = 0; i < 50 && state.state !== "unavailable"; i++) { await wait(100); state = await a.service.readiness(); }
-  ok(state.state === "unavailable" && state.cause === scannerDeathCopy(a.acct.space, "auth-ledger"), "A is fenced by its scanner's death", state);
+  ok(state.state === "unavailable" && state.cause.startsWith(scannerDeathCopy(a.acct.space, "auth-ledger", "").slice(0, -1)), "A is fenced by its scanner's death", state);
   ok(await until(async () => (await named(a.acct, a.issuerName)).conns.length === 0), "the fence closed A's issuer connection");
   const fenceClosed = (await named(a.acct, a.issuerName, "closed")).conns.filter((c) => !closedBeforeFence.has(c.cid));
   ok(fenceClosed.length >= 1 && fenceClosed.every((c) => c.reason === "Client Closed"), "A drained its issuer connection on the fence", fenceClosed.map((c) => c.reason));

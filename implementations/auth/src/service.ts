@@ -99,7 +99,7 @@ import { openServiceHostEffect, openServiceHostOperations, type ServiceHostEffec
 import { SERVICE_ENDPOINT_AUTHORITY_PATH, SERVICE_ENDPOINT_HOST_PATH, type ServiceAuthorityDoor } from "./service-endpoint-authority.js";
 import { openAuthLedgerScannerCandidate } from "./ledger-scanner.js";
 import { openRecordsScannerCandidate } from "./records-scanner.js";
-import { acquirePlaneClaim, makeDeliveryAdminPlaneOracle, scannerDeathCopy, planeClaimRefusal, type PlaneClaimHold, type PlaneLivenessOracle } from "./plane-claim.js";
+import { acquirePlaneClaim, makeDeliveryAdminPlaneOracle, scannerDeathCopy, standingLossCopy, planeClaimRefusal, type PlaneClaimHold, type PlaneLivenessOracle } from "./plane-claim.js";
 import { enumerateOperationIntents, resumeAgentTakeover, type EvictPrincipal } from "./credential-ledger.js";
 import { makeDeliveryAdminEvictor } from "./barrier-evict.js";
 import { withDeliveryAdminEndpoint } from "./delivery-admin.js";
@@ -381,9 +381,11 @@ export function serviceHostCalloutOf(host: ServiceEndpointHost): NativeServiceCa
 /** The context's custody callback is private. Failed construction unwinds from one place. */
 export async function openAuthAuthorityPlaneWithCustody(opts: OpenAuthAuthorityPlaneOptions, onConnection?: import("./authority-client.js").AuthorityClientOpts["onConnection"]): Promise<AuthAuthorityPlane> {
   const unwind: (() => Promise<unknown>)[] = [];
+  const teardown = { started: false };
   try {
-    return await buildAuthAuthorityPlane(opts, unwind, onConnection);
+    return await buildAuthAuthorityPlane(opts, unwind, teardown, onConnection);
   } catch (e) {
+    teardown.started = true;
     for (const close of unwind.reverse()) await close();
     throw e;
   }
@@ -416,7 +418,7 @@ function rootCredentialPlane(
 }
 
 /** The body of the plane opener, which owns the unwind of a failed construction. */
-async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwind: (() => Promise<unknown>)[], onConnection?: import("./authority-client.js").AuthorityClientOpts["onConnection"]): Promise<AuthAuthorityPlane> {
+async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwind: (() => Promise<unknown>)[], teardown: { started: boolean }, onConnection?: import("./authority-client.js").AuthorityClientOpts["onConnection"]): Promise<AuthAuthorityPlane> {
   const interactiveManagerSelection = runtimeSelection(opts);
   if (opts.registry !== undefined && opts.registryStore === undefined)
     throw new Error("auth-service: registry requires an explicitly assigned secret store");
@@ -504,19 +506,25 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
   // leave the plane half-running). First death wins: fence the guard with the ux state-3 copy,
   // close the sibling so a successor's reclaim isn't blocked by a half-dead pair, log loud.
   let serviceHost: ServiceHostOperations | undefined;
-  const fenceOnDeath = (role: "auth-ledger" | "records", sibling: () => Promise<void>) => {
-    const copy = scannerDeathCopy(space, role);
-    // A closing plane does not go fatal, but a service host call it is still draining stops here.
-    if (closing) { serviceHost?.trip(copy); return; }
+  const fencePlane = (copy: string, sibling?: () => Promise<void>) => {
+    // A closing plane or a failed open does not go fatal, but a service host call it is still draining stops here.
+    if (closing || teardown.started) { serviceHost?.trip(copy); return; }
+    // The first loss is the reason; a later one on a fenced plane adds no second fatal or line.
+    if (fatalReason !== undefined) return;
     hold?.fence(copy);
     fatalReason = fatalReason ?? copy;
     serviceHost?.trip(copy);
     fireFatal(copy);
     log(`auth-plane: ${copy}`);
-    void sibling().catch(() => {});
+    void sibling?.().catch(() => {});
   };
-  void ledgerCand.gone.then(() => fenceOnDeath("auth-ledger", () => recordsCand.close()));
-  void recordsCand.gone.then(() => fenceOnDeath("records", () => ledgerCand.close()));
+  const fenceOnDeath = (role: "auth-ledger" | "records", closeClass: string, sibling: () => Promise<void>) => fencePlane(scannerDeathCopy(space, role, closeClass), sibling);
+  // A standing client reconnects without limit, yet nats-core still closes it after repeated
+  // authorization errors; a plane serving without one would answer while its operations fail.
+  const fenceOnLoss = (client: { closeClass: Promise<string> }, label: string) => void client.closeClass.then((closeClass) => fencePlane(standingLossCopy(space, label, closeClass)));
+  void ledgerCand.closeClass.then((closeClass) => fenceOnDeath("auth-ledger", closeClass, () => recordsCand.close()));
+  void recordsCand.closeClass.then((closeClass) => fenceOnDeath("records", closeClass, () => ledgerCand.close()));
+  for (const [client, label] of [[writer, "cotal:auth-mint"], [remoteIssuer, "cotal:remote-manager-issuer"], [barrier, "cotal:auth-barrier"]] as const) fenceOnLoss(client, `${label}:${space}`);
   // A failed open closes the scanners deliberately, which must not fence like a mid-life death.
   unwind.push(async () => { closing = true; });
   opts.probePlaneDeath?.({ ledger: () => ledgerCand.close(), records: () => recordsCand.close() });
@@ -585,9 +593,11 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
   const labels = await openDisplayLabelService({ ...labelWiring, dir: opts.dir, issuer, registry: barrierReg,
     reader: () => reader.current(), refuse: () => refuseIfFenced(), sealOwed: () => displayLabelSealOwed(opts.identityRoot, space) }, opts.probeDisplayLabelWriter);
   unwind.push(labels.close);
+  fenceOnLoss(labels, `cotal:display-labels:${space}`);
   const { grant: authServeGrant } = await registerAuthSurface(labelWiring, opts.identityRoot, opts.identityStore);
   const authAdmin = await openAuthAdminListener({ ...labelWiring, reg: barrierReg, retirement, barrierFlight: retirementFlights, instanceId: authServeGrant.instanceId, epoch: authServeGrant.epoch, grant: authServeGrant, labels: labels.handlers });
   unwind.push(() => authAdmin.close());
+  fenceOnLoss(authAdmin, `cotal:auth-admin:${space}`);
   if (opts.registry !== undefined) {
     unwind.push(async () => { await registryHost?.close(); });
     await openAuthRegistry({
@@ -595,14 +605,7 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
       implementation: opts.registry, signal: registryFence.signal,
       ...(opts.registryCredentialTtlSeconds !== undefined ? { ttlSeconds: opts.registryCredentialTtlSeconds } : {}),
       onCustody: (handle) => { registryHost = handle; },
-      onFailure: (reason) => {
-        if (closing) return;
-        hold?.fence(reason);
-        fatalReason ??= reason;
-        serviceHost?.trip(reason);
-        fireFatal(reason);
-        log(`auth-plane: ${reason}`);
-      },
+      onFailure: (reason) => fencePlane(reason),
     });
   }
   const recordToolResultConsent = makeToolResultConsentRecorder(registryStores(registry).authKv, () => refuseIfFenced(), space);
@@ -648,14 +651,7 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
           if (!closing) schedulePrune(pruneRetryMs(e));
           return;
         }
-        const copy = `native-issuance cleanup failed: ${e.message}`;
-        // As for a scanner death: a closing plane does not go fatal, but a call it is draining stops.
-        if (closing) { serviceHost?.trip(copy); return; }
-        hold?.fence(copy);
-        fatalReason = fatalReason ?? copy;
-        serviceHost?.trip(copy);
-        fireFatal(copy);
-        log(`auth-plane: ${copy}`);
+        fencePlane(`native-issuance cleanup failed: ${e.message}`);
       });
     }, delayMs);
   };
@@ -746,6 +742,7 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
     const calloutLabel = `cotal:service-callout:${space}`;
     const cw = calloutWriter = await openAuthorityClient({ onConnection, server, space, dataAccount, label: calloutLabel, grants: (id) => serviceCalloutWriterGrants(space, id), log });
     unwind.push(() => cw.close());
+    fenceOnLoss(cw, calloutLabel);
     SERVICE_CALLOUTS.set(engine.handle, createNativeServiceCalloutAuthority({
       registry: await openLifecycleRegistry(cw.nc, space), reader: () => reader.current(), dataAccount,
       resolveAssignment: (witness) => engine.serviceBinding(witness), readClusterArtifact: readContractArtifact, assertOpen: () => refuseIfFenced(),
@@ -1012,6 +1009,8 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
     ...(verifyCallerPayload !== undefined ? { checkCallerPayload } : {}),
     refuse: refuseIfFenced,
   });
+  // A standing connection lost while the plane was still opening fails the open: the catch unwinds it.
+  if (fatalReason !== undefined) throw new EpEnvelopeError("unavailable", fatalReason);
   return {
     ...callout,
     openChatSession: async (args) => {

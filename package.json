@@ -644,6 +644,8 @@
     "smoke:remote-resume-completion": "tsx implementations/manager/smoke/remote-resume-completion.smoke.ts",
     "smoke:hosted-bootstrap-order": "tsx implementations/auth/smoke/hosted-bootstrap-order.smoke.ts",
     "smoke:auth-plane-native-connections": "tsx implementations/auth/smoke/auth-plane-native-connections.smoke.ts",
+    "smoke:auth-standing-connection-closed": "tsx implementations/auth/smoke/auth-standing-connection-closed.smoke.ts",
+    "smoke:auth-registry-executor-closed": "pnpm --filter @cotal-ai/auth... --filter @cotal-ai/registry... build && tsx implementations/auth/smoke/auth-registry-executor-closed.smoke.ts",
     "smoke:local-workers-native-connections": "tsx implementations/auth/smoke/local-workers-native-connections.smoke.ts",
     "smoke:manager-standing-renewal": "tsx implementations/auth/smoke/manager-standing-renewal.smoke.ts",
     "smoke:remote-run-admission": "tsx implementations/auth/smoke/remote-run-admission.smoke.ts",
