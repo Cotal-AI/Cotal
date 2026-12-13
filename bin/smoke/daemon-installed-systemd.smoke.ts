@@ -91,6 +91,15 @@ class ProofStep extends Error {
 function need(label: string, ok: boolean): asserts ok {
   if (!ok) throw new ProofStep(label);
 }
+/** Whether two paths name the same physical folder. Both must exist; a path that cannot be resolved is not the same. */
+function samePhysicalFolder(left: string, right: string): boolean {
+  try { return realpathSync.native(left) === realpathSync.native(right); }
+  catch { return false; }
+}
+/** The refusal the home check gives, built from the two paths this run knows (guidance.ts:79). Compared locally, never printed. */
+function homeCheckMessage(shellHome: string, serviceHome: string): string {
+  return `this shell resolves the daemon home to ${shellHome}, but the background service resolves it to ${serviceHome}. Nothing was registered.`;
+}
 /** One of a closed list, plus a number where the failure carries one. Never the message, which can hold a path or a value. */
 function proofErrorClass(error: unknown): string {
   if (error instanceof ProofStep) return `step ${error.label}`;
@@ -158,6 +167,11 @@ async function runCell(label: Cell, registry: string, currentRegistry?: string) 
   // A real install keeps its service in the Cotal home, where `cotal update` looks for it. The other cells use a separate daemon home.
   const explicitHome = refusedCopy ? undefined : daemonHome, machineHome = refusedCopy ? env.COTAL_HOME : daemonHome;
   if (refusedCopy) mkdirSync(machineHome, { mode: 0o700 });
+  // A person's shell has no COTAL_HOME. Set to a home the systemd user manager does not resolve, it makes `daemon install` refuse before
+  // it registers anything, so the one install of the proof that must get past that check runs on this copy, which leaves it out. HOME stays
+  // the isolated one, so the Cotal home is the same folder. Every other command of the proof keeps `env` as it is.
+  const installEnv: NodeJS.ProcessEnv = { ...env };
+  delete installEnv.COTAL_HOME;
   const cli = join(bin, "cotal"), paths = explicitHome ? daemonPathsFor(explicitHome, env) : daemonPaths(env, machineHome);
   const unit = daemonUnitName(explicitHome);
   const workerTag = createHash("sha256").update(paths.lock).digest("hex").slice(0, 12);
@@ -165,7 +179,7 @@ async function runCell(label: Cell, registry: string, currentRegistry?: string) 
   let fixtureText: string | undefined;
   const nativeState = () => systemctl(["show", unit, "--property=LoadState", "--value"], true);
   const cotal = async <T>(verb: string, args: string[] = [], startMayStillBePending = false): Promise<T | undefined> => {
-    if (refusedCopy) return cotalProof<T>(verb, args, startMayStillBePending);
+    if (refusedCopy) return cotalProof<T>(verb, args, startMayStillBePending, verb === "install" ? installEnv : env);
     const result = await exec(cli, ["daemon", verb, ...(explicitHome ? ["--daemon-home", explicitHome] : []), ...args, "--json"], { cwd: root, env, timeout: 160_000 })
       .then(({ stdout }) => ({ stdout, code: 0 }), error => ({ stdout: String(error.stdout ?? ""), code: error.code as string | number | undefined }));
     const doc = JSON.parse(result.stdout || "{}") as { result: T; outcome?: string; error?: { code?: string; cause?: { code?: string } } };
@@ -184,8 +198,8 @@ async function runCell(label: Cell, registry: string, currentRegistry?: string) 
     return doc.result;
   };
   /** `cotal daemon <verb>` for the proof: the same call as above, each way it can fail named by a fixed label, no message and no value. */
-  async function cotalProof<T>(verb: string, args: string[], startMayStillBePending: boolean): Promise<T | undefined> {
-    const result = await exec(cli, ["daemon", verb, ...args, "--json"], { cwd: root, env, timeout: 160_000 })
+  async function cotalProof<T>(verb: string, args: string[], startMayStillBePending: boolean, childEnv: NodeJS.ProcessEnv = env): Promise<T | undefined> {
+    const result = await exec(cli, ["daemon", verb, ...args, "--json"], { cwd: root, env: childEnv, timeout: 160_000 })
       .then(({ stdout }) => ({ stdout, code: 0 as string | number | undefined }), error => ({ stdout: String(error.stdout ?? ""), code: error.code as string | number | undefined }));
     const exitWord = typeof result.code === "number" ? String(result.code) : "without-exit-code";
     const raw = result.stdout.trim();
@@ -207,6 +221,32 @@ async function runCell(label: Cell, registry: string, currentRegistry?: string) 
     need(`${verb}-command-exit-${exitWord}-${closedWord(doc.outcome, OUTCOME_WORDS)}-${closedWord(doc.error?.code, ERROR_CODE_WORDS)}`, result.code === 0);
     need(`${verb}-outcome-${closedWord(doc.outcome, OUTCOME_WORDS)}`, doc.outcome === "ok");
     return doc.result;
+  }
+  /** The reply of one daemon command in the given environment, as the few fields the comparison needs. The message is returned to be compared, never printed. */
+  async function cotalReplyOnly(argv: string[], childEnv: NodeJS.ProcessEnv): Promise<{ exit: number | undefined; outcome?: string; code?: string; message?: string }> {
+    const result = await exec(cli, argv, { cwd: root, env: childEnv, timeout: 160_000 })
+      .then(({ stdout }) => ({ stdout, exit: 0 as number | undefined }), (error: { stdout?: string; code?: unknown }) => ({ stdout: String(error.stdout ?? ""), exit: typeof error.code === "number" ? error.code : undefined }));
+    let doc: { outcome?: unknown; error?: { code?: unknown; message?: unknown } } = {};
+    try { doc = JSON.parse(result.stdout.trim() || "{}"); } catch { /* an unreadable reply compares as no match */ }
+    return { exit: result.exit, ...(typeof doc.outcome === "string" ? { outcome: doc.outcome } : {}),
+      ...(typeof doc.error?.code === "string" ? { code: doc.error.code } : {}), ...(typeof doc.error?.message === "string" ? { message: doc.error.message } : {}) };
+  }
+  /** HOME of the systemd user manager, read from the manager itself as the product's home check reads it (guidance.ts:105-123). */
+  async function userManagerHome(): Promise<string | undefined> {
+    const out = await systemctl(["show-environment"]).catch(() => undefined);
+    const line = out?.split("\n").find(row => row.startsWith("HOME="));
+    return line === undefined ? undefined : line.slice("HOME=".length);
+  }
+  /** The Environment property of this proof's unit, by its exact name, as a map. Values are compared and never printed. */
+  async function unitEnvironment(): Promise<Map<string, string>> {
+    const raw = await systemctl(["show", unit, "--property=Environment", "--value"]);
+    const values = new Map<string, string>();
+    for (const word of raw.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) ?? []) {
+      const entry = word.replace(/^["']|["']$/g, "");
+      const at = entry.indexOf("=");
+      if (at > 0) values.set(entry.slice(0, at), entry.slice(at + 1));
+    }
+    return values;
   }
   async function install(version: string) {
     const flags = manager === "npm" ? ["install", "--global", "--prefix", prefix]
@@ -512,11 +552,40 @@ async function runCell(label: Cell, registry: string, currentRegistry?: string) 
     }
     fixtureText = `[Service]\n${isolated.map(([key, value]) => `Environment=${JSON.stringify(`${key}=${value}`)}`).join("\n")}\n`;
     writeFileSync(join(override, "fixture.conf"), fixtureText);
-    if (refusedCopy) stage("service-install");
+    if (refusedCopy) {
+      // Before the install: the folders the install and the service will use are the scratch ones, the Cotal home of a shell without
+      // COTAL_HOME is the same physical folder as the scratch machineHome, and the daemon's state, lock and socket lie under it.
+      stage("home-equality");
+      const shellHome = join(home, ".cotal");
+      need("cotal-home-same-physical-folder", samePhysicalFolder(shellHome, machineHome));
+      // What the command computes without the variable: the same state folder, lock and socket this proof uses to reach the daemon.
+      const fromHome = daemonPaths(installEnv, shellHome);
+      need("daemon-state-same-as-proof", fromHome.state === paths.state);
+      need("daemon-lock-same-as-proof", fromHome.lock === paths.lock);
+      need("daemon-socket-same-as-proof", fromHome.socket === paths.socket);
+      need("daemon-state-under-cotal-home", paths.state === join(machineHome, "daemon"));
+      // The refusal the card measured: the same install in the original configuration, COTAL_HOME set, once. It must be the home check's
+      // own refusal, shown by comparing the reply's message with the sentence built from the two paths this run knows: one boolean,
+      // and the message text itself is read here and nowhere else.
+      stage("original-configuration");
+      const managerHome = await userManagerHome();
+      const original = await cotalReplyOnly(["daemon", "install", "--json"], env);
+      const refused = original.exit === 2 && original.outcome === "refused" && original.code === "CONFLICT";
+      const sameSentence = refused && managerHome !== undefined && original.message === homeCheckMessage(machineHome, join(managerHome, ".cotal"));
+      console.log(`home-check-message=${sameSentence ? "yes" : "no"}`);
+      // Whatever it answered, it must have registered nothing: the run goes on to the install without the variable only from a clean state.
+      need("nothing-registered-by-the-original-install", !existsSync(source) && !existsSync(`${paths.state}/service-unit.json`));
+      stage("service-install");
+    }
     const installed = await cotal<{ unit: string }>("install", [], true);
     if (refusedCopy) {
       stage("unit-equality");
       need("unit-name-equal", installed === undefined || installed.unit === unit);
+      // The unit's effective environment, read from systemd for that one unit by its exact name: HOME and COTAL_HOME are the scratch paths.
+      stage("unit-environment");
+      const effective = await unitEnvironment();
+      need("unit-home-is-scratch-home", effective.get("HOME") === home);
+      need("unit-cotal-home-is-scratch-machine-home", effective.get("COTAL_HOME") === machineHome);
       await refusedCopyCell();
       return;
     }
