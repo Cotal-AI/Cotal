@@ -106,8 +106,11 @@ try {
   label('setup.intent-before', existsSync(intent) ? 'present' : 'absent');
   if (!connected.ok || !existsSync(intent)) { for (const name of Object.values(NAMES)) notReached(name, 'the fixture space did not connect to the service'); finish(); }
   await fixture.startManager();
-  const ready = await until(() => call('daemon', 'status'), reply => reply.ok && reply.result.managers?.some(item => item.space === space
-    && item.state === 'answering' && item.connectors?.some(connector => connector.state === 'available')), 120_000);
+  // The window's own rule for listing the row (launchReady, desktop/src/model.ts): answering, no connection problem, an
+  // instance id and at least one available connector, for this exact space.
+  const launchReady = (item) => item.space === space && item.state === 'answering' && item.connection === undefined
+    && typeof item.instanceId === 'string' && Array.isArray(item.connectors) && item.connectors.some(connector => connector?.state === 'available');
+  const ready = await until(() => call('daemon', 'status'), reply => reply.ok && reply.result.managers?.some(launchReady), 120_000);
   label('setup.connector-available', ready ? 'yes' : 'no');
   if (!ready) { for (const name of Object.values(NAMES)) notReached(name, 'the fixture space\'s Manager has no available agent program'); finish(); }
   const before = await call('daemon', 'service-status', '--space', space).catch(() => undefined);
