@@ -156,6 +156,8 @@ const LABELS = {
   ordinaryFailure: "control: an ordinary non-deferred failure backs off one hour then one day",
   refusalReason: "the counted refusal records the continuity check's own label, not a wait for agents",
   manualRun: "a manual update refused the same way leaves the attempt record as it was",
+  ancestorVersion: "a refusal before the preflight marker is recorded under the release it was scheduled for",
+  ancestorSecond: "that refusal counts again on the next attempt and backs off at least one day",
 } as const;
 
 try {
@@ -227,6 +229,45 @@ try {
       } catch {
         notReached(LABELS.refusalSecond);
       }
+    }
+  }
+
+  // Cells 7 & 8: a world-writable config ancestor is refused before the preflight marker (update.ts assertConfigAncestorProtected).
+  if (!existsSync(BIN)) {
+    notReached(LABELS.ancestorVersion);
+    notReached(LABELS.ancestorSecond);
+  } else {
+    const ancDir = join(scratch, "ancestor");
+    const ancHome = join(ancDir, "home");
+    const ancCotal = join(ancHome, ".cotal");
+    const ancXdg = join(ancDir, "xdg");
+    mkPrivate(ancDir, ancHome, ancCotal, ancXdg);
+    chmodSync(ancXdg, 0o777);
+    process.env.HOME = ancHome;
+    process.env.XDG_CONFIG_HOME = ancXdg;
+    seedCheck(ancCotal, "99.0.0");
+    writeAttempt(ancCotal, { version: "99.0.0", failures: 0, result: "due", next: 0 });
+    // Reached only when the updater stopped at that check: its fixed label is in the log the updater wrote.
+    const stopped = (): boolean => /config folder protection/.test(readFileSync(join(ancCotal, "update-attempt.log"), "utf8"));
+    let ancFirst: AttemptRecord | undefined;
+    try {
+      const first = await runDetachedTick(ancCotal, BIN);
+      const obs = observed(first.attempts, first.attempt, first.before);
+      if (first.reported < 1 || first.schedulerError || !stopped()) notReached(LABELS.ancestorVersion, obs);
+      else {
+        ancFirst = first.attempt;
+        check(LABELS.ancestorVersion, first.attempt.version === "99.0.0" && first.attempt.failures >= 1 && first.attempt.deferred === undefined, obs);
+      }
+    } catch { notReached(LABELS.ancestorVersion); }
+    if (ancFirst === undefined) notReached(LABELS.ancestorSecond);
+    else {
+      try {
+        writeAttempt(ancCotal, { ...ancFirst, next: 0 });
+        const second = await runDetachedTick(ancCotal, BIN);
+        const obs = observed(2, second.attempt, second.before);
+        if (second.reported < 1 || second.schedulerError || !stopped()) notReached(LABELS.ancestorSecond, obs);
+        else check(LABELS.ancestorSecond, second.attempt.failures >= 2 && second.attempt.deferred === undefined && second.attempt.next >= second.before + UPDATE_DAY_MS - 5_000, obs);
+      } catch { notReached(LABELS.ancestorSecond); }
     }
   }
 
