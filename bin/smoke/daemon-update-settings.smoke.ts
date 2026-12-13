@@ -6,7 +6,7 @@ import { mkdtempSync, mkdirSync, readFileSync, statSync, writeFileSync } from "n
 import { Readable, Writable } from "node:stream";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { readUpdateSettings, setUpdateSetting } from "@cotal-ai/workspace";
+import { readUpdateSettings, writeUpdateChoices } from "@cotal-ai/workspace";
 import { serveDaemon } from "../daemon/server.js";
 import { daemonPathsFor } from "../daemon/endpoint.js";
 import { parseRequest } from "../daemon/protocol.js";
@@ -42,7 +42,7 @@ try {
   }
   for (const auto of ["on", 1, null, [], {}]) assert.throws(() => parseDesktopRequest({ op: "update-policy", auto }));
   assert.throws(() => parseDesktopRequest({ op: "update-policy", path: "/foreign" }));
-  setUpdateSetting("notify", false);
+  writeUpdateChoices({ notify: false });
   for (const enabled of [false, true]) {
     const result = await desktopPolicy(enabled);
     check(result.ok && result.result.auto === enabled && result.result.notify === false, "desktop auto preference preserves independent notification choice");
@@ -52,11 +52,11 @@ try {
   const malformedPreference = '{"v":1,"auto":"off","notify":false}';
   writeFileSync(preferenceFile, malformedPreference, { mode: 0o600 });
   try {
-    for (const enabled of [undefined, true]) {
-      const result = await desktopPolicy(enabled);
-      check(!result.ok && result.error.code === "OPERATION_FAILED", "unreadable desktop policy refuses without assuming default-on");
-      check(readFileSync(preferenceFile, "utf8") === malformedPreference, "refused preference request does not overwrite malformed state");
-    }
+    const read = await desktopPolicy(undefined);
+    check(!read.ok && read.error.code === "OPERATION_FAILED", "an unreadable desktop policy read refuses, never showing a choice the person did not make");
+    check(readFileSync(preferenceFile, "utf8") === malformedPreference, "a policy read does not rewrite malformed state");
+    const chosen = await desktopPolicy(true);
+    check(chosen.ok && chosen.result.auto === true && chosen.result.notify === false, "an explicit choice over malformed state is saved and keeps the known sibling");
   } finally { writeFileSync(preferenceFile, savedPreference, { mode: 0o600 }); }
   for (const key of ["auto", "notify"] as const) for (const enabled of [false, true]) {
     const result = await updateViaDaemon({ paths }, { op: "update-settings", [key]: enabled });

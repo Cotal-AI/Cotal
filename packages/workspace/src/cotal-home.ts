@@ -29,7 +29,7 @@ export const homeRecordEntries: ReadonlySet<string> = new Set([
   ".update-closure.lock",
   "acp", "agent-skills.json", "app-identities", "catalog", "chat-sessions", "codex-replacement.json", "codex-selection.json", "codex-selection.json.lock", "current-mesh", "daemon", "idp-sessions.json", "idp-sessions.lock", "linear",
   "meshes", "onboarded.json", "prepared", "service-launchd", "services", "trusted-projects-seed.json",
-  "update-settings.json", "update-recovery.json", "update-check.json", "update-check.lock", "update-attempt.json", "update-attempt.log",
+  "update-settings.json", "update-settings.lock", "update-recovery.json", "update-check.json", "update-check.lock", "update-attempt.json", "update-attempt.log",
   "update-launchd.json", "update-launchd-result.json",
   "update-linux-environment",
   "update-linux.json",

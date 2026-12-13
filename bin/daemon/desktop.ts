@@ -5,7 +5,7 @@ import { defaultComputerName } from "./computer-name.js";
 import { computerName } from "./name-validation.js";
 import { arch, homedir, platform, release, totalmem } from "node:os";
 import type { Readable, Writable } from "node:stream";
-import { CommandFailure, homeCotalDir, isDiskFull, readLocalRecordSource, readMeshRegistry, readUpdateSettings, setUpdateSetting } from "@cotal-ai/workspace";
+import { CommandFailure, homeCotalDir, isDiskFull, readLocalRecordSource, readMeshRegistry, readUpdateChoices, UpdateSettingsRefusal, writeUpdateChoices, type UpdateChoices } from "@cotal-ai/workspace";
 import { loadIdpSession, normalizeIdpUrl, signedInMachineAccounts } from "@cotal-ai/auth";
 import { daemonConnectionLost, loginViaDaemon, updateViaDaemon, openVerified, queryDaemon, readLine, type QueryOptions } from "./client.js";
 import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES, EndpointRefusal } from "./endpoint.js";
@@ -780,8 +780,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
   let omittedRelativePathEntries: readonly string[] = [];
   try {
     if (req.op === "update-policy") {
-      const settings = req.auto !== undefined ? setUpdateSetting("auto", req.auto) : req.notify !== undefined ? setUpdateSetting("notify", req.notify) : readUpdateSettings();
-      emit({ v: 1, event: "result", ok: true, result: settings });
+      emit(updatePolicyFrame(req));
       return;
     }
     if (req.op === "about") {
@@ -939,6 +938,29 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
     } });
   }
 }
+
+/** The app's update preferences. A read answers only when every choice is known, so the app never shows a choice the
+ *  person did not make; otherwise it fails as an unreadable preference. A set names a refusal in a plain sentence. */
+function updatePolicyFrame(req: Extract<DesktopRequest, { readonly op: "update-policy" }>): unknown {
+  const known = (saved: UpdateChoices) => ({ v: 1, ...(saved.auto === "unknown" ? {} : { auto: saved.auto }), ...(saved.notify === "unknown" ? {} : { notify: saved.notify }) });
+  if (req.auto === undefined && req.notify === undefined) {
+    const saved = readUpdateChoices();
+    if (saved.auto === "unknown" || saved.notify === "unknown") throw new Error("update preferences could not be read");
+    return { v: 1, event: "result", ok: true, result: known(saved) };
+  }
+  try {
+    return { v: 1, event: "result", ok: true, result: known(writeUpdateChoices({ auto: req.auto, notify: req.notify }).saved) };
+  } catch (e) {
+    if (!(e instanceof UpdateSettingsRefusal)) throw e;
+    return { v: 1, event: "result", ok: false, error: { code: e.code, message: UPDATE_POLICY_REFUSALS[e.reason] } };
+  }
+}
+
+const UPDATE_POLICY_REFUSALS: Readonly<Record<UpdateSettingsRefusal["reason"], string>> = {
+  unreadable: "Cotal can't read its saved update settings on this computer, so your choice wasn't saved.",
+  unsupported: "These update settings were saved by a newer version of Cotal, so this version can't change them.",
+  busy: "Cotal was saving the update settings at the same moment, so your choice wasn't saved. Try again.",
+};
 
 /** Shared by the app adapter and the ordinary daemon CLI commands. */
 export async function exchangeDesktopRequest(
