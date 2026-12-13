@@ -205,7 +205,7 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
         linuxPending = custody === "pending";
         linuxUnresolved = undefined;
         if (linuxPending) return false;
-        if (custody === "settled") { state = JSON.parse(readFileSync(file, "utf8")) as Attempt; host.report(state.result); }
+        if (custody === "settled") { state = readAttempt(file); host.report(state.result); }
       } catch (error) {
         const reason = error instanceof Error ? error.message : linuxUpdateUnresolved;
         if (linuxUnresolved !== reason) host.report(reason);
