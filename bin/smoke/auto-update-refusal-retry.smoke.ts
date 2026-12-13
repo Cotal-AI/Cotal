@@ -159,7 +159,7 @@ const LABELS = {
   ancestorVersion: "a refusal before the preflight marker is recorded under the release it was scheduled for",
   ancestorSecond: "that refusal counts again on the next attempt and backs off at least one day",
   globalRoot: "npm failing to name its global root is counted as a failed attempt, not retried after a minute",
-  dateExcluded: "a release that npm's date filter excludes is counted as a failed attempt, not retried after a minute",
+  dateExcluded: "a release that npm's date filter excludes waits an hour without counting a failure, not a minute",
   signalDeath: "an updater ended by a signal during the preflight is counted as a failed attempt, not retried after a minute",
   manualBackoff: "a manual update under a recorded two-failure backoff exits and prints as it does with no record, and leaves the record as it was",
 } as const;
@@ -277,7 +277,7 @@ try {
 
   // Cells 9 & 10: refusals after the preflight marker, which record nothing themselves (update.ts after the release check).
   // The stub answers the release check, then fails at the step under test; the updater's own log must show that step.
-  const afterMarker = async (label: string, name: string, view: (dir: string) => string, reached: (cotal: string, dir: string) => boolean): Promise<void> => {
+  const afterMarker = async (label: string, name: string, view: (dir: string) => string, reached: (cotal: string, dir: string) => boolean, counted = true): Promise<void> => {
     if (!existsSync(BIN)) return notReached(label);
     const dir = join(scratch, name), home = join(dir, "home"), cotal = join(home, ".cotal"), xdg = join(dir, "xdg"), bin = join(dir, "bin");
     mkPrivate(dir, home, cotal, xdg, bin);
@@ -292,7 +292,7 @@ try {
       const run = await runDetachedTick(cotal, BIN);
       const obs = observed(run.attempts, run.attempt, run.before);
       if (run.reported < 1 || run.schedulerError || !reached(cotal, dir)) notReached(label, obs);
-      else check(label, run.attempt.failures >= 1 && run.attempt.deferred === undefined && run.attempt.next >= run.before + UPDATE_HOUR_MS - 5_000, obs);
+      else check(label, (counted ? run.attempt.failures >= 1 && run.attempt.deferred === undefined : run.attempt.failures === 0 && run.attempt.deferred !== undefined) && run.attempt.next >= run.before + UPDATE_HOUR_MS - 5_000 && run.attempt.next < run.before + UPDATE_DAY_MS - 60_000, obs);
     } catch { notReached(label); }
     finally { process.env.PATH = `${stubBin}${delimiter}${savedPath ?? ""}`; }
   };
@@ -300,7 +300,7 @@ try {
   const release = () => `printf '{"name":"cotal-ai","version":"99.0.0","dist":{"tarball":"https://registry.invalid/cotal-ai.tgz","integrity":"sha512-AAAA"}}\\n'; exit 0`;
   const excluded = () => `printf '{"error":{"code":"ETARGET","summary":"No matching version found for cotal-ai@99.0.0 with a date before 2020-01-01"}}\\n'; exit 1`;
   await afterMarker(LABELS.globalRoot, "global-root", release, logShows(/could not resolve npm's global root before install/));
-  await afterMarker(LABELS.dateExcluded, "date-excluded", excluded, logShows(/excludes this release/));
+  await afterMarker(LABELS.dateExcluded, "date-excluded", excluded, logShows(/excludes this release/), false);
   // The first call after the preflight marker ends the updater itself; the stub leaves a file first, since a killed updater logs nothing.
   const killsUpdater = (dir: string) => `: > "${join(dir, "killed")}"; kill -KILL $PPID; exit 1`;
   await afterMarker(LABELS.signalDeath, "signal-death", killsUpdater, (_cotal, dir) => existsSync(join(dir, "killed")));
