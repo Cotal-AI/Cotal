@@ -44,10 +44,11 @@ const row = (origin: string, slug: string) => ({
 });
 
 type Outcome =
-  | { reached: true; startedAt: number | undefined; disconnectedAt: number | undefined; repliedAt: number; readsInWindow: number }
+  | { reached: true; startedAt: number | undefined; disconnectedAt: number | undefined; repliedAt: number; readsInWindow: number; heartbeatsRefused: number }
   | { reached: false; reason: "the daemon did not become ready" | "the daemon run did not finish" | "the stand-in space was not accepted" | "the daemon did not enter its wait after a refused read" | "the daemon did not accept the request" | "the daemon did not ask for a start within 30 s of the enable" | "the daemon did not ask for the first start" | "the daemon did not ask to disconnect within 30 s of the disable"
     | "the write reached the host after the wait could have ended" | "the daemon made no read between the write and the reply" | "the first read after the write came after the wait could have ended"
-    | "the scheduled read did not reach the host while the write was held" };
+    | "the scheduled read did not reach the host while the write was held"
+    | "the rename did not reach the daemon while the read was held" | "the new poll's heartbeat was not refused once" | "the new poll's heartbeat was not seen" };
 
 /** How long the host keeps the scheduled read open after it has answered the write. The daemon needs only a few milliseconds to
  *  take the answer and end the wait; the read must end after that for the cell to mean what it says. A longer gap than the daemon
@@ -63,9 +64,11 @@ const SHORTEST_WAIT_MS = 2_500, WRITE_DEADLINE_MS = 2_000;
  *  the request is sent. `refuseAfterWrite` makes the host refuse every read of the list once it has taken the write, and the run then
  *  counts the reads the host sees in the 4 s that follow the first of them, instead of waiting for a start. `overlap` holds the answer to
  *  the write until the daemon's scheduled read of the list has reached the host, answers the write, and then ends that read after
- *  READ_OPEN_AFTER_WRITE_MS: with a plain 5xx answer ("refused") or by dropping its connection ("dropped"). All times are the host's own
+ *  READ_OPEN_AFTER_WRITE_MS: with a plain 5xx answer ("refused") or by dropping its connection ("dropped"). `rename` sends a rename of
+ *  the computer the moment the scheduled read is held, which makes the poll that ends the held read start the next poll at once, and
+ *  the host refuses that poll's heartbeat once ("heartbeat-refused") or answers it ("heartbeat-answered"). All times are the host's own
  *  clock, in this process, so a slow machine moves them together. */
-async function enable(refuse: boolean, refuseAfterWrite = false, disable = false, overlap?: "refused" | "dropped"): Promise<Outcome> {
+async function enable(refuse: boolean, refuseAfterWrite = false, disable = false, overlap?: "refused" | "dropped", rename?: "heartbeat-refused" | "heartbeat-answered"): Promise<Outcome> {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "enable-backoff-")));
   const previous = { home: process.env.HOME, config: process.env.XDG_CONFIG_HOME, cotal: process.env.COTAL_HOME };
   const machineHome = join(root, "cotal"), runtime = join(root, "rt");
@@ -79,6 +82,7 @@ async function enable(refuse: boolean, refuseAfterWrite = false, disable = false
   const seen: { lastRefusalAt?: number; refusalBeforeWrite?: number; writeAt?: number; reads: number[] } = { reads: [] };
   let origin = "";
   let answerWrite: (() => void) | undefined, heldRead: ServerResponse | undefined, overlapped = false;
+  let heartbeatsLeft = 0, heartbeatsRefused = 0, heartbeatsAfterWrite = 0, sendRename: (() => void) | undefined, renamed: Promise<boolean> | undefined;
   const bound = overlap ? setTimeout(() => answerWrite?.(), WRITE_HELD_BOUND_MS) : undefined;
   const server: Server = createServer((req: IncomingMessage, res: ServerResponse) => {
     res.setHeader("content-type", "application/json");
@@ -88,6 +92,8 @@ async function enable(refuse: boolean, refuseAfterWrite = false, disable = false
     const intent = url.match(/^\/api\/machines\/([0-9a-f-]+)\/spaces\/[A-Za-z0-9_-]+$/);
     if (listing && req.method === "PUT") {
       req.resume();
+      if (seen.writeAt !== undefined) heartbeatsAfterWrite += 1;
+      if (heartbeatsLeft > 0) { heartbeatsLeft -= 1; heartbeatsRefused += 1; res.writeHead(500); res.end("{}"); return; }
       res.end(JSON.stringify({ v: 1, machine: { id: listing[1], lastSeenAt: new Date().toISOString(), revision } }));
       return;
     }
@@ -97,6 +103,7 @@ async function enable(refuse: boolean, refuseAfterWrite = false, disable = false
       req.on("end", () => {
         enabled = (JSON.parse(raw) as { enabled?: boolean }).enabled === true; revision += 1; written = refuseAfterWrite;
         seen.refusalBeforeWrite = seen.lastRefusalAt; seen.writeAt = performance.now();
+        heartbeatsLeft = rename === "heartbeat-refused" ? 1 : 0;
         const answer = JSON.stringify({ v: 1, machineId: intent[1], revision });
         if (!overlap) { res.end(answer); return; }
         answerWrite = () => {
@@ -112,7 +119,7 @@ async function enable(refuse: boolean, refuseAfterWrite = false, disable = false
       return;
     }
     if (listing && req.method === "GET") {
-      if (overlap && answerWrite && req.headers["if-none-match"]) { heldRead = res; overlapped = true; answerWrite(); return; }
+      if (overlap && answerWrite && req.headers["if-none-match"]) { heldRead = res; overlapped = true; sendRename?.(); answerWrite(); return; }
       if (written) { seen.reads.push(performance.now()); res.writeHead(500); res.end("{}"); return; }
       // Only the poll's read carries the tag of the list it already holds. The enable's own reads send none.
       if (refusing && req.headers["if-none-match"]) { refused += 1; seen.lastRefusalAt = performance.now(); res.writeHead(500); res.end("{}"); return; }
@@ -144,6 +151,7 @@ async function enable(refuse: boolean, refuseAfterWrite = false, disable = false
       serviceAnswered: 0, socketsRecovered: 0, connectionsResumed: 0,
     };
     const paths = daemonPathsFor(machineHome, { XDG_RUNTIME_DIR: runtime });
+    if (rename) sendRename = () => { renamed ??= exchangeDesktopRequest({ paths }, { op: "name", name: "renamed-computer" }).then(answer => answer.ok === true, () => false); };
     daemon = await serveDaemon({ paths, version: "0.157.2", sessionDir: machineHome, log: () => {},
       worker: async (opts, home, services, notify) => createDaemonWorker(DAEMON_OWNER_PROTOCOLS, {
         opts, machineHome: home, services, counters, diskFull: createDiskFullState(notify), notifyStatusWatchers: notify,
@@ -171,18 +179,21 @@ async function enable(refuse: boolean, refuseAfterWrite = false, disable = false
       const { refusalBeforeWrite: refusal, writeAt: wrote } = seen;
       if (refusal === undefined || wrote === undefined || wrote - refusal >= WRITE_DEADLINE_MS) return { reached: false, reason: "the write reached the host after the wait could have ended" };
       if (overlap && !overlapped) return { reached: false, reason: "the scheduled read did not reach the host while the write was held" };
+      if (rename && !(renamed && await renamed)) return { reached: false, reason: "the rename did not reach the daemon while the read was held" };
+      if (rename === "heartbeat-refused" && heartbeatsRefused !== 1) return { reached: false, reason: "the new poll's heartbeat was not refused once" };
+      if (rename === "heartbeat-answered" && heartbeatsAfterWrite < 1) return { reached: false, reason: "the new poll's heartbeat was not seen" };
       if (refuseAfterWrite) {
         const first = seen.reads[0];
         if (first === undefined || first > repliedAt) return { reached: false, reason: "the daemon made no read between the write and the reply" };
         if (first - refusal >= SHORTEST_WAIT_MS) return { reached: false, reason: "the first read after the write came after the wait could have ended" };
         await sleep(Math.max(0, first + 4_000 - performance.now()));
-        return { reached: true, startedAt, disconnectedAt, repliedAt, readsInWindow: seen.reads.filter(at => at < first + 4_000).length };
+        return { reached: true, startedAt, disconnectedAt, repliedAt, readsInWindow: seen.reads.filter(at => at < first + 4_000).length, heartbeatsRefused };
       }
     }
     if (disable) {
       if (!await until(() => disconnectedAt !== undefined, 30_000)) return { reached: false, reason: "the daemon did not ask to disconnect within 30 s of the disable" };
     } else if (!await until(() => startedAt !== undefined, 30_000)) return { reached: false, reason: "the daemon did not ask for a start within 30 s of the enable" };
-    return { reached: true, startedAt, disconnectedAt, repliedAt, readsInWindow: 0 };
+    return { reached: true, startedAt, disconnectedAt, repliedAt, readsInWindow: 0, heartbeatsRefused };
   } catch { return { reached: false, reason: "the daemon run did not finish" }; }
   finally {
     clearTimeout(bound);
@@ -247,6 +258,28 @@ if (!overlapControlled) report(overlapLabel, "NOT REACHED", "the overlap control
 else if (!overlapDropped.reached) report(overlapLabel, "NOT REACHED", overlapDropped.reason);
 else if (startFirst(overlapDropped)) report(overlapLabel, "PASS", "the start came first");
 else report(overlapLabel, "FAIL", overlapDropped.startedAt === undefined ? "no start was asked for" : `the start was asked for ${Math.round(overlapDropped.startedAt - overlapDropped.repliedAt)} ms after the enable was answered`);
+
+// A rename of the computer while the scheduled read is held. The rename marks the owner so that the poll that ends the held read starts
+// the next poll at once, before the enable's continuation clears the wait, and the rename also makes that poll begin with a heartbeat.
+// The held read is answered with a plain refusal, which the daemon drops without setting a wait, so the next poll is the one that
+// matters (a dropped read sets its own wait and no next poll starts). In the control the host answers that heartbeat and the poll reads
+// the list, which starts the Manager before the enable is answered. In the other run the host refuses that heartbeat once, the poll sets
+// a wait after the clear, and the closing read is skipped. Both runs are NOT REACHED unless the rename reached the daemon while the
+// read was held and the heartbeat of the new poll was seen (control) or refused once (the run that can be red).
+const renameControl = await enable(true, false, false, "refused", "heartbeat-answered");
+const renameControlled = startFirst(renameControl);
+const renameControlName = "rename control: a rename while the read is held, with the new poll's heartbeat answered, leaves the start before the enable's answer";
+if (!controlled || !overlapControlled) report(renameControlName, "NOT REACHED", "the control did not show the start before the answer");
+else if (renameControlled) report(renameControlName, "PASS", "the start came first");
+else if (renameControl.reached) report(renameControlName, "NOT REACHED", "the enable was answered before the start although the new poll's heartbeat was answered, so the rename is not the cause the cell checks");
+else report(renameControlName, "NOT REACHED", renameControl.reason);
+
+const renameRefused = await enable(true, false, false, "refused", "heartbeat-refused");
+const renameLabel = "rename: a rename while the read is held, with the new poll's heartbeat refused, leaves the start before the enable's answer";
+if (!renameControlled) report(renameLabel, "NOT REACHED", "the rename control did not show the start before the answer");
+else if (!renameRefused.reached) report(renameLabel, "NOT REACHED", renameRefused.reason);
+else if (startFirst(renameRefused)) report(renameLabel, "PASS", "the start came first");
+else report(renameLabel, "FAIL", renameRefused.startedAt === undefined ? "no start was asked for" : `the start was asked for ${Math.round(renameRefused.startedAt - renameRefused.repliedAt)} ms after the enable was answered`);
 
 // The wait ends with the enable's write, so the closing read is made at once. A host that refuses it again sets the wait again and
 // the next read comes after it. The window starts at the host's own sight of that first read and lasts 4 s, which is shorter than the

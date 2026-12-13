@@ -92,8 +92,8 @@ async function runAccountSpaceIntent(
     if (enabled) reconciler.localAddition(space, account.ownerKey);
   });
   // The write was answered, so a wait left by an earlier refused read ends here and the closing settle reads at once. A poll that began
-  // during the write can still fail and set a new wait, so the wait is ended after that poll has.
-  await context.work;
+  // during the write can still fail and set a new wait, so the wait is ended after that poll has, and after any poll it starts in turn.
+  while (context.work) await context.work;
   context.retryAt = 0;
   await settlePoll(account.ownerKey);
   return true;
