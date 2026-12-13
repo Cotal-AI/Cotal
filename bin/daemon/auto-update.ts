@@ -68,8 +68,7 @@ interface UpdateHost {
 /** An automatic update runs without a person to act on a native filesystem error. */
 export function updateHandoffRefusal(platform: "Windows" | "launchd", error: unknown): string {
   if (isDiskFull(error)) return "The automatic update could not start because the disk is full. Free up space on this computer.";
-  const message = `${platform} automatic update handoff refused: ${error instanceof Error ? error.message : String(error)}`;
-  return platform === "launchd" ? `${message}. Run \`cotal update --self\`` : message;
+  return `${platform} automatic update handoff refused: ${error instanceof Error ? error.message : String(error)}`;
 }
 
 function automaticUpdateStatus(host: UpdateHost, state: Attempt, desktop: boolean, linuxUnresolved: string | undefined): DaemonUpdateStatus {

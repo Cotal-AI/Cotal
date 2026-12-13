@@ -196,6 +196,27 @@ export function recordUpdateDeferral(version: string, reason: string, registry =
   saveAttempt({ version, failures: Math.max(0, failures - (refundReplacement ? 1 : 0)), deferred: reason, result: reason, next: Date.now() + (registry ? 3600_000 : 60_000) });
 }
 
+export const updaterEndedBeforeCompleting = "Automatic updater ended before completing";
+
+/** Start an automatic attempt's accounting. The returned function counts the attempt as failed when it ended with a
+ *  failure and left the record the scheduler wrote untouched, so a refusal that records nothing itself is counted once,
+ *  under the release the scheduler targeted. An attempt that recorded a deferral, a failure or a result is left as it recorded it. */
+export function countUnrecordedFailure(): (failed: boolean) => void {
+  if (process.env.COTAL_AUTO_UPDATE !== "1") return () => {};
+  type Fields = { version?: string; failures?: number; result?: string; next?: number; deferred?: string };
+  const read = (): Fields | undefined => {
+    try { return readRecord("update-attempt.json") as Fields | undefined; } catch { return undefined; }
+  };
+  const outcome = ({ version, failures, result, next, deferred }: Fields) => JSON.stringify({ version, failures, result, next, deferred });
+  const before = read();
+  return (failed) => {
+    const after = read();
+    if (!failed || !before || !after || outcome(before) !== outcome(after)) return;
+    const failures = (before.failures ?? 0) + 1;
+    saveAttempt({ version: before.version, failures, result: updaterEndedBeforeCompleting, next: Date.now() + (failures >= 2 ? 86400_000 : 3600_000) });
+  };
+}
+
 /** Schedule the release that was actually observed, with no failures carried over from another release. */
 export function recordUpdateReleaseHold(version: string, next: number): void {
   const previous = readRecord("update-attempt.json") as { version?: string; failures?: number } | undefined;

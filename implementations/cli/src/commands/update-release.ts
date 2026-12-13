@@ -13,7 +13,7 @@ import { recordTelemetryFailure } from "../telemetry.js";
 import { c } from "../ui.js";
 import { updateCacheInstallKey } from "./update-caches.js";
 import { failUpdate } from "./update-failure-note.js";
-import { preflightDetail, recordUpdateStop } from "./update-refusal-record.js";
+import { recordUpdateStop } from "./update-refusal-record.js";
 import { type CommandResult, RegistryUnavailable, StagingTimeout, parseNpmVersion, failure, message, rawStagingDiagnostic } from "./update-process.js";
 import type { UpdateRuntime } from "./update.js";
 
@@ -78,7 +78,7 @@ export function reportRestartAdmission(error: unknown, targetVersion: string, rt
     rt.out(reason);
     return 0;
   }
-  recordUpdateStop(targetVersion, "waiting for agents to stop", error, false, `update admission refused: ${preflightDetail(error)}`);
+  recordUpdateStop(targetVersion, "waiting for agents to stop", error);
   failUpdate(rt, "update admission refused", `update admission refused: ${message(error)}`);
   return 1;
 }

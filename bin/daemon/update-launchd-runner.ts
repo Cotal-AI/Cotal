@@ -9,6 +9,8 @@ import { admitLaunchUpdate, launchUpdateResultPath, readLaunchUpdateResult } fro
 
 admitLaunchUpdate(process.argv[2] ?? "");
 const attemptPath = join(homeCotalDir(), "update-attempt.json");
+// A finished updater that recorded a typed wait is complete. Anything else that stopped is left for cleanLaunchUpdate to count.
+let done = true;
 try {
   if (!readUpdateSettings().auto || process.env.COTAL_NO_UPDATE_CHECK === "1") {
     const attempt = JSON.parse(readFileSync(attemptPath, "utf8"));
@@ -26,14 +28,17 @@ try {
         child.once("close", resolve);
       });
     } finally { closeSync(log); }
-    if (code !== 0) throw new Error(`updater exited with ${code ?? "a signal"}; inspect update-attempt.log`);
+    if (code !== 0) {
+      process.exitCode = 1;
+      const attempt = JSON.parse(readFileSync(attemptPath, "utf8"));
+      done = attempt.deferred !== undefined || attempt.next === Number.MAX_SAFE_INTEGER;
+    }
   }
-} catch (error) {
-  const attempt = JSON.parse(readFileSync(attemptPath, "utf8"));
-  writeSecretFileAtomic(attemptPath, `${JSON.stringify({ ...attempt, result: `launchd automatic update refused: ${error instanceof Error ? error.message : String(error)}. Run \`cotal update --self\``, next: Date.now() + UPDATE_HOUR_MS })}\n`);
+} catch {
   process.exitCode = 1;
+  done = false;
 } finally {
   const result = readLaunchUpdateResult();
   if (!result || result.pid !== process.pid) throw new Error("automatic update runner lost its result receipt");
-  writeSecretFileAtomic(launchUpdateResultPath(), `${JSON.stringify({ ...result, done: true })}\n`);
+  writeSecretFileAtomic(launchUpdateResultPath(), `${JSON.stringify({ ...result, done })}\n`);
 }
