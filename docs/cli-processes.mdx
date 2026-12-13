@@ -322,8 +322,10 @@ A retained native start, stop or reseed action is reported as partial by
 `service status`; it does not authorize another request. Native start and stop
 require the exact owned receipt and current native unit observation. An older
 private store is reseeded while the unit is stopped, with a separate retained
-action and refreshed generation/tree digest before start. An unconfirmed seed
-is never retried. An attributed systemd invocation can be stopped even when
+action and refreshed generation/tree digest before start. `cotal update`
+reseeds the same way each installed unit it can prove stopped. A unit it cannot
+prove stopped keeps its store until its next start. An unconfirmed seed is
+never retried. An attributed systemd invocation can be stopped even when
 systemd started it outside Cotal. `service status` shows a confirmed main-process
 exit without updating the instance record. A control command records a
 confirmed exit before acting on the stopped or failed unit. If the process
