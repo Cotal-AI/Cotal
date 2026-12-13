@@ -3,11 +3,12 @@ import { codeSpan, serviceWebSessionPath, readLocalRecordSource, WEB_SERVICE_ADA
 import * as prompts from "../lib/prompts.js";
 import { lstatSync, readlinkSync } from "node:fs";
 import type { ParsedArgs } from "@cotal-ai/core";
-import { ConfirmationRequired, CommandFailure, canonicalRoot, commandFailureReport, isCommandFailure, oneLine, presentationOf, processGroupMembers, processGroupOf, protectedLocalDirectory, renderReport, writeResult, type Report, type ServiceAdapterKernelStopPlan, type ServiceAdapterStopPlan } from "@cotal-ai/workspace";
+import { ConfirmationRequired, CommandFailure, canonicalRoot, commandFailureReport, homeCotalDir, isCommandFailure, oneLine, presentationOf, processGroupMembers, processGroupOf, protectedLocalDirectory, renderReport, writeResult, type Report, type ServiceAdapterKernelStopPlan, type ServiceAdapterStopPlan } from "@cotal-ai/workspace";
 import { reportOnInterrupt } from "../lib/interrupt-report.js";
 import { observeRecordedSupervisor, systemdServiceExit, systemdUserUnitDirectory } from "../lib/service-systemd.js";
 import { observeSystemdAttempt } from "../lib/service-systemd-attempt-read.js";
 import { inspectSystemdInstall } from "../lib/service-systemd-plan.js";
+import { assertSystemdUnitSources } from "../lib/service-systemd-unit.js";
 import { inspectLaunchdInstall } from "../lib/service-launchd-plan.js";
 import { installSystemdService } from "../lib/service-systemd-install.js";
 import { uninstallSystemdService } from "../lib/service-systemd-uninstall.js";
@@ -261,6 +262,8 @@ export async function serviceAction(args: ParsedArgs, space: string, root: strin
       try { cli = selfArgv(); }
       catch { throw new CommandFailure("refused", "UNSUPPORTED", "the native user unit requires a durable installed Cotal executable before allocating an instance"); }
       if (cli.length !== 2) throw new CommandFailure("refused", "UNSUPPORTED", "the native user unit cannot allocate from a transient loader or extra Node launch flags");
+      const launch = definition.record.value.launch;
+      if (launch.type === "process") assertSystemdUnitSources({ controlHome: homeCotalDir(), workingDirectory: launch.cwd, searchPath: process.env.PATH ?? "", cli });
     }
     const owned = selected ?? reserveStoppedServiceInstance(definition);
     let installed: ReturnType<typeof installSystemdService>;
