@@ -167,6 +167,10 @@ type UngatedExemption = { reason: string; recheckBy: string };
 // and Windows hand-off jobs have a time limit and a deadline the daemon settles by.
 // 37 → 36 on 2026-12-13: the automatic update hand-off time limit suite passes once both jobs end at the
 // hand-off limit and the daemon settles a stale hand-off as a counted failure, and is gated through a fragment.
+// 36 → 37 on 2026-12-13: the describe republish suite is a red reproduction, held out of the gate until
+// an unanswered describe backs off between its re-publishes.
+// 37 → 36 on 2026-12-13: the describe republish suite passes once the gap between re-publishes doubles
+// from 250 ms to 2 s, and is gated through a fragment.
 const EXPECTED_EXEMPTIONS = 36;
 // Reviewed 2026-12-01, when every date below fell due and reddened this gate. The entries written with
 // `standing` each name a tool, a login or an argument that no CI job supplies: the workflows install
