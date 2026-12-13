@@ -523,6 +523,7 @@ case "$1 $2" in
     [ "$mode" = mute ] && while [ ! -e "$HOME/.login-release" ]; do sleep 0.1; done
     echo "Starting local login server"; echo '${approval}'
     while [ ! -e "$HOME/.login-release" ]; do sleep 0.1; done
+    [ "$mode" = refuse ] && exit 1
     echo 0 > "$HOME/.status-code"
     [ "$mode" = linger ] && while [ ! -e "$HOME/.login-exit" ]; do sleep 0.1; done
     exit 0;;
@@ -641,6 +642,48 @@ async function cancelWrongStaleRepeated(target: Isolated, stand: StandIn, route:
   } finally { await end(stand, first); if (second) await end(stand, second); }
 }
 
+/** A login the maker refuses ends non-zero on its own: the original request fails, and nothing calls that cancelled. Guard, green today. */
+async function refusalIsNotCancelled(target: Isolated, stand: StandIn, route: string) {
+  const run = await begin(target, stand, "refuse");
+  try {
+    stand.release();
+    await settled(run, route);
+    const original = finalOf(run);
+    // The service route reports any failure as a generic OPERATION_FAILED (worker.ts:92), so only the failure itself is asserted.
+    check(original?.ok === false && original.error?.code === "OPERATION_FAILED", `${route}: a refused login fails: ${JSON.stringify(original)}`);
+    check(!run.frames.some(frame => frame.outcome === "cancelled"), `${route}: no frame calls a refusal cancelled`);
+  } finally { await end(stand, run); }
+}
+
+/** After the stop the status cannot be read: the answer is unknown, never cancelled and never signed in, with no second login. */
+async function unreadableAfterStop(target: Isolated, stand: StandIn, route: string) {
+  const before = stand.starts();
+  const run = await begin(target, stand, "silent");
+  try {
+    stand.status(2);
+    const attempt = attemptOf(run.frames) ?? "A".repeat(22);
+    const answer = await cancelAttempt(run, attempt);
+    check(answer.outcome === "unknown", `${route}: an unreadable status after the stop answers unknown: ${JSON.stringify(answer)}`);
+    check(answer.app?.state === "auth-unknown", `${route}: the row is unable to check, not signed out: ${JSON.stringify(answer)}`);
+    check(!alive(stand.pid()), `${route}: the login still ended`);
+    await settled(run, route);
+    check(stand.starts() === before + 1, `${route}: one login process, no retry`);
+  } finally { await end(stand, run); }
+}
+
+/** The app closing its end of the sidecar's input after the request is not a cancel: the sign-in keeps running. Guard, green today. */
+async function inputEndIsNotCancel(target: Isolated, stand: StandIn, route: string) {
+  const run = await begin(target, stand, "silent");
+  try {
+    run.child.stdin.end();
+    await delay(1500);
+    check(alive(stand.pid()), `${route}: the sign-in outlived the end of its input`);
+    stand.release();
+    await settled(run, route);
+    check((finalOf(run)?.result?.app as App | undefined)?.state === "signed-in", `${route}: it then completed normally: ${JSON.stringify(finalOf(run))}`);
+  } finally { await end(stand, run); }
+}
+
 /** Guard, green today: the bridge still refuses a second request line sent with the first, so a cancel is never a second request. */
 async function secondRequestLineStaysRefused(target: Isolated) {
   const both = spawn(node, [cli, "daemon", "desktop"], { env: smokeTelemetryEnv(target.env), cwd: target.dir, stdio: ["pipe", "pipe", "pipe"] });
@@ -667,6 +710,9 @@ async function codexCancelCells() {
   await cell("local: cancel of a login that ignores terminate", () => cancelSilentLogin(local, localStand, "local", "ignore"));
   await cell("local: completion races the cancel", () => cancelAfterCompletion(local, localStand, "local"));
   await cell("local: wrong, stale and repeated ids", () => cancelWrongStaleRepeated(local, localStand, "local"));
+  await cell("local: a refused login is not cancelled", () => refusalIsNotCancelled(local, localStand, "local"));
+  await cell("local: an unreadable status after the stop is unknown", () => unreadableAfterStop(local, localStand, "local"));
+  await cell("local: the end of the input is not a cancel", () => inputEndIsNotCancel(local, localStand, "local"));
   const service = isolated("cancel-service");
   const serviceStand = codexStandIn(service);
   recordService(service);
@@ -679,6 +725,9 @@ async function codexCancelCells() {
     await cell("service: cancel of a silent login", () => cancelSilentLogin(service, serviceStand, "service", "silent"));
     await cell("service: completion races the cancel", () => cancelAfterCompletion(service, serviceStand, "service"));
     await cell("service: wrong, stale and repeated ids", () => cancelWrongStaleRepeated(service, serviceStand, "service"));
+    await cell("service: a refused login is not cancelled", () => refusalIsNotCancelled(service, serviceStand, "service"));
+    await cell("service: an unreadable status after the stop is unknown", () => unreadableAfterStop(service, serviceStand, "service"));
+    await cell("service: the end of the input is not a cancel", () => inputEndIsNotCancel(service, serviceStand, "service"));
   } catch (error) {
     failed.push(`service: ${(error instanceof Error ? error.message : String(error)).split("\n")[0]}`);
   } finally { await running.stop(); }
