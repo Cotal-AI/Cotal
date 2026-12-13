@@ -180,6 +180,10 @@ type UngatedExemption = { reason: string; recheckBy: string };
 // 37 → 36 on 2026-12-13: the enable during back-off suite passed twice at the head that carries its fix, and is
 // gated through a fragment.
 // 36 on 2026-12-13: the models-during-boot suite was gated through a fragment when it landed with its fix.
+// 36 → 37 on 2026-12-13: the damaged update record suite is a red reproduction, held out of the gate until a damaged update recovery
+// record is read by one bounded classification and every discretionary write waits for it.
+// 37 → 36 on 2026-12-13: the damaged update record suite has no failing cell and no cell that is not reached once the admission cell grades the
+// largest admission the pre-install receipt can carry, and is gated through a fragment.
 const EXPECTED_EXEMPTIONS = 36;
 // Reviewed 2026-12-01, when every date below fell due and reddened this gate. The entries written with
 // `standing` each name a tool, a login or an argument that no CI job supplies: the workflows install

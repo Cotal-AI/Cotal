@@ -611,10 +611,10 @@ function checkUpdate(args: ParsedArgs, rt: UpdateRuntime): void {
   if (reconciliation.kind === "unreadable") {
     const missing = reconciliation.source === "manifest" && reconciliation.error === "the extensions inventory is missing";
     if (missing) extensions = null;
-    warnings.push({ code: missing ? "EXTENSION_INVENTORY_UNREADABLE" : "RECONCILIATION_UNREADABLE", target: null, message: missing ? `The extension inventory could not be read: ${reconciliation.error}. It was not repaired or treated as empty.` : `Reconciliation state could not be read: ${reconciliation.error}` });
+    warnings.push({ code: missing ? "EXTENSION_INVENTORY_UNREADABLE" : "RECONCILIATION_UNREADABLE", target: null, message: missing ? `The extension inventory could not be read: ${reconciliation.error}. It was not repaired or treated as empty.` : reconciliation.source === "receipt" ? reconciliation.error : `Reconciliation state could not be read: ${reconciliation.error}` });
   }
   if (reconciliation.kind === "seed") warnings.push({ code: "OPERATION_PARTIAL", target: null, message: reconciliation.instruction });
-  const manifestUnreadable = reconciliation.kind === "unreadable" && reconciliation.source === "manifest";
+  const nextHidden = reconciliation.kind === "unreadable" && reconciliation.source !== "seed";
   const result = { kind: "update-check", reconciliation, current, latest: latest.ok ? latest.version : null, updateAvailable: comparison === null ? null : comparison > 0, extensions, scope: "registry version and recorded installation versions", installationChanged: false, processesRestarted: false };
   writeResult(presentationOf(args.values), {
     command: "update", target: null, result, warnings,
@@ -623,10 +623,11 @@ function checkUpdate(args: ParsedArgs, rt: UpdateRuntime): void {
       remedy: reconciliation.kind === "seed" || reconciliation.kind === "unreadable" && reconciliation.source !== "receipt" ? reconciliation.instruction : latestVersionCheckRemedy(latest, extensions !== null && reconciliation.kind !== "unreadable"),
     } } : {}),
   }, (r) => ({ sections: [
-    ...(r.reconciliation.kind === "none" ? [] : [{ title: "Reconciliation", blocks: [{ kind: "lines" as const, lines: [r.reconciliation.instruction] }] }]),
+    // The warning already says it for a record that cannot be verified, so its section would print the sentence a second time.
+    ...(r.reconciliation.kind === "none" || r.reconciliation.kind === "unreadable" && r.reconciliation.source === "receipt" ? [] : [{ title: "Reconciliation", blocks: [{ kind: "lines" as const, lines: [r.reconciliation.instruction] }] }]),
     { title: "Update availability", blocks: [{ kind: "fields", rows: [["Running CLI", r.current], ["Registry latest", r.latest ?? "not established"], ["CLI update", r.updateAvailable === null ? { text: "unknown", tone: "waiting" } : r.updateAvailable ? { text: "available", tone: "waiting" } : comparison === 0 ? "matches latest tag" : "running version is ahead of latest tag"]] }] },
     { title: "Recorded extensions", blocks: [r.extensions === null ? { kind: "lines", lines: [{ text: "Inventory unavailable. No repair was attempted.", tone: "waiting" }] } : r.extensions.length ? { kind: "table", columns: [{ key: "package", label: "Package" }, { key: "version", label: "Recorded version" }, { key: "state", label: "Generation" }], rows: r.extensions.map((entry) => ({ package: entry.package, version: entry.version, state: !entry.firstParty ? { text: "third party", tone: "hint" } : entry.matchesCli ? { text: "matches running CLI", tone: "ok" } : { text: "differs from running CLI", tone: "waiting" } })) } : { kind: "lines", lines: ["No extensions in the recorded inventory."] }, { kind: "lines", lines: [{ text: "Version records only. Package contents, signatures and running processes were not checked. No installation was reconciled or restarted.", tone: "hint" }] }] },
-    ...(manifestUnreadable ? [] : [{ title: "Next", blocks: [{ kind: "commands" as const, items: [{ command: "cotal update", description: "Reconcile the current generation through the existing guarded updater" }, ...(r.updateAvailable ? [{ command: "cotal update --self", description: rt.checkout() ? "Install the verified latest CLI as a separate global copy and reconcile through it; this checkout does not change" : "Install the verified latest CLI and reconcile its generation" }] : []), { command: "cotal status", description: "Inspect this machine and its selected space" }] }] }]),
+    ...(nextHidden ? [] : [{ title: "Next", blocks: [{ kind: "commands" as const, items: [{ command: "cotal update", description: "Reconcile the current generation through the existing guarded updater" }, ...(r.updateAvailable ? [{ command: "cotal update --self", description: rt.checkout() ? "Install the verified latest CLI as a separate global copy and reconcile through it; this checkout does not change" : "Install the verified latest CLI and reconcile its generation" }] : []), { command: "cotal status", description: "Inspect this machine and its selected space" }] }] }]),
   ] }));
 }
 /** Injectable command body: production keeps one process seam; the smoke covers every decision branch. */

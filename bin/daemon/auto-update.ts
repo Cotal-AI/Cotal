@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { openPrivateAppend, writeSecretFileAtomic, writeSecretFileCreateOnly } from "@cotal-ai/core";
-import { homeCotalDir, isDiskFull, readUpdateFallback, type UpdateFallback, isWaitingRestore, isWorkflowUpdateWait, loadExtensionsManifest, logicalExecutionEntry, newerUpdate, readUpdateCheck, readUpdateRecovery, readUpdateSettings, recoveryDisposition, UPDATE_DAY_MS, UPDATE_HOUR_MS, waitingRestore } from "@cotal-ai/workspace";
+import { homeCotalDir, isDiskFull, readUpdateFallback, type UpdateFallback, type UpdateRecovery, isWaitingRestore, isWorkflowUpdateWait, loadExtensionsManifest, logicalExecutionEntry, newerUpdate, readUpdateCheck, readUpdateRecoveryState, isDamagedUpdateRecord, unverifiedUpdateRecord, readUpdateSettings, recoveryDisposition, UPDATE_DAY_MS, UPDATE_HOUR_MS, waitingRestore } from "@cotal-ai/workspace";
 import type { DaemonUpdateStatus } from "./protocol.js";
 import { checkInstalledRegistry } from "../update-registry.js";
 import { cleanWindowsUpdate, startWindowsUpdate } from "./update-windows.js";
@@ -89,7 +89,9 @@ function automaticUpdateStatus(host: UpdateHost, state: Attempt, desktop: boolea
         : "Automatic updates require the installed background service. Run `cotal daemon install`, or run `cotal update --self` manually.";
     }
     if (automatic && eligibility === "pending") reason = "verifying native service ownership";
-    const recovery = readUpdateRecovery();
+    const recoveryState = readUpdateRecoveryState();
+    const recovery = recoveryState.kind === "valid" ? recoveryState.record : undefined;
+    if (isDamagedUpdateRecord(recoveryState)) { automatic = false; paused = true; reason = unverifiedUpdateRecord; }
     const decision = recovery && recoveryDisposition(recovery);
     if (recovery && decision && !state.linuxInterrupted) {
       const waiting = decision.action === "restore" && isWaitingRestore(recovery);
@@ -180,6 +182,18 @@ function unresolvedAttempt(file: string, result: string): Attempt | undefined {
   return { ...recorded, result, next: Date.now() + UPDATE_HOUR_MS };
 }
 
+/** Whether the update recovery record cannot be verified. The automatic updater waits while it cannot: it settles nothing, repairs no attempt record
+ *  and starts nothing, because a record it cannot read may belong to an update that is still running. */
+function recordDamaged(): boolean {
+  return isDamagedUpdateRecord(readUpdateRecoveryState());
+}
+
+/** The record the updater decides from, read once: the valid record or none, and whether the record is damaged, which makes the updater wait. */
+function updaterRecovery(): { readonly damaged: boolean; readonly record: UpdateRecovery | undefined } {
+  const state = readUpdateRecoveryState();
+  return { damaged: isDamagedUpdateRecord(state), record: state.kind === "valid" ? state.record : undefined };
+}
+
 /** Schedule only the existing updater. Manager preparation holds its native empty-seat admission fence. */
 export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { status(): DaemonUpdateStatus; check(): Promise<DaemonUpdateStatus>; updating(): boolean; close(): Promise<void> } {
   const desktop = existsSync(fileURLToPath(new URL("../../desktop-runtime.json", import.meta.url)));
@@ -192,7 +206,7 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
   let linuxUnresolved: string | undefined;
   let child: ChildProcess | undefined, busy: Promise<void> | undefined, closed = false, launchdPending = process.platform === "darwin" && (existsSync(join(homeCotalDir(), "update-launchd.json")) || existsSync(join(homeCotalDir(), "update-launchd-result.json")));
   const persist = () => observeWrite(observe, home, () => writeSecretFileAtomic(file, `${JSON.stringify(state)}\n`));
-  try { if (!linuxPending && !windowsPending && !launchdPending) { state = observeWrite(observe, home, () => recoverAttempt(file, state, host.report)); persist(); } } catch (error) { host.report(`automatic update record repair will retry: ${String(error)}`); }
+  try { if (!linuxPending && !windowsPending && !launchdPending && !recordDamaged()) { state = observeWrite(observe, home, () => recoverAttempt(file, state, host.report)); persist(); } } catch (error) { host.report(`automatic update record repair will retry: ${String(error)}`); }
   const unresolvedCustody = (result: string): void => { const recorded = unresolvedAttempt(file, result); if (recorded) { state = recorded; persist(); } host.report(result); };
   const status = (): DaemonUpdateStatus => {
     if (!busy || linuxUnresolved) try { state = readAttempt(file); } catch { /* Keep the last validated state. */ }
@@ -253,12 +267,13 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
     return true;
   };
   const tick = async (): Promise<void> => {
-    if (closed || !settleHandoffs()) return;
+    if (closed || recordDamaged() || !settleHandoffs()) return;
     const settings = readUpdateSettings();
     state = observeWrite(observe, home, () => recoverAttempt(file, state, host.report));
     const refreshed = await refreshWorkflowAttempt(state, file, host.workflowWait);
     if (refreshed !== state) { state = refreshed; persist(); }
-    const recovery = readUpdateRecovery();
+    const { damaged, record: recovery } = updaterRecovery();
+    if (damaged) return;
     const decision = recovery && recoveryDisposition(recovery);
     const restoring = decision?.action === "restore" && (isWaitingRestore(recovery) || state.linuxInterrupted === true);
     const cached = !restoring && process.env.COTAL_NO_UPDATE_CHECK !== "1" && (settings.auto || settings.notify) ? await check() : readUpdateCheck();
