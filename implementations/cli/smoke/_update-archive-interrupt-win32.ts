@@ -157,7 +157,7 @@ async function reaction(signal: "SIGINT" | "SIGHUP"): Promise<void> {
   if (run.unknown) fail(tree, run.unknown);
   else check(run.exited === run.pinned, tree, `exited=${run.exited}/${run.pinned}`);
   check(run.folders.length === 0, `${signal}: no cotal-release-check folder is left after ${proof}`, `remaining=${run.folders.length}`);
-  check(run.exit?.code === 1 && run.answered === undefined, `${signal}: the driver ends with status 1, the status Windows gives a terminated process, and the check never answers`,
+  check(run.exit?.code === 1 && run.answered === undefined, `${signal}: the driver ends with status 1 and the check never answers`,
     run.exit === undefined ? "driver not shown ended" : `code=${run.exit.code ?? "null"}`);
 }
 
