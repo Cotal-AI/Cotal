@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createRequire } from "node:module";
 import { forTerminal } from "../src/model";
-import { appUpdateNotice, renderAppUpdate, appliedUpdateSummary, connectorRepairProgress, updateStillClosing, stoppedPartwayRecovery, type AppUpdate, type AppUpdateReceipt } from "../src/app-update";
+import { appUpdateNotice, renderAppUpdate, appliedUpdateProgress, appliedUpdateSummary, connectorRepairProgress, updateStillClosing, stoppedPartwayRecovery, type AppUpdate, type AppUpdateReceipt } from "../src/app-update";
 const { JSDOM } = createRequire(import.meta.url)("jsdom");
 
 for (const [state, automatic, expected] of [
@@ -52,6 +52,62 @@ test("Updated requires target service, readable agents and ready Manager invento
   assert.equal(appliedUpdateSummary(receipt, "0.164.9", { ...ready, agents: [{ state: "unreadable", space: "team" }] }), "Checking agent apps…");
   assert.equal(appliedUpdateSummary(receipt, "0.164.9", { ...ready, managers: [{ state: "starting" }] }), "Checking agent apps…");
   assert.equal(appliedUpdateSummary({ ...receipt, phase: "failed", reason: "Permission denied" }, "0.164.8", ready), "Cotal 0.164.9 couldn't finish installing.");
+});
+
+test("a space whose broker cannot be reached is offline after an update, not a step the update waits on", () => {
+  const receipt: AppUpdateReceipt = { schema: 1, from: "0.164.8", target: "0.164.9", phase: "installed", reopen: true };
+  const answering = (space: string, connection?: { state: string; reason: string }) => ({ space, state: "answering", instanceId: `${space}-1`, hostingIntent: true, connectors: [{ state: "available" }], ...(connection ? { connection } : {}) });
+  const status = (observed: string, connection: { state: string; reason: string }) => ({
+    state: "ready", version: "0.164.9", agents: [],
+    managers: [answering("done"), answering("team", connection)],
+    account: { mode: "account", spaces: [{ space: "done", desired: true, observed: "connected" }, { space: "team", desired: true, observed }] },
+  });
+  for (const [observed, reason] of [["offline", "this computer cannot look up cotal.cloud (ENOTFOUND)"], ["unreachable", "cotal.cloud is not answering"]]) {
+    const frame = status(observed!, { state: observed!, reason: reason! });
+    assert.equal(appliedUpdateProgress(receipt, frame), undefined, `${observed}: no step is left to wait on`);
+    assert.equal(appliedUpdateSummary(receipt, "0.164.9", frame), "Updated to Cotal 0.164.9.");
+  }
+  const frame = status("unreachable", { state: "unreachable", reason: "cotal.cloud is not answering" });
+  const later = { ...frame, managers: [...frame.managers, { space: "later", state: "starting", hostingIntent: true }], account: { mode: "account", spaces: [...frame.account.spaces, { space: "later", desired: true, observed: "starting" }] } };
+  assert.equal(appliedUpdateProgress(receipt, later)?.text, "Starting later (2 of 2)…", "another space still starting stays a step; the unreachable one is skipped and not counted");
+  const back = { ...frame, managers: [answering("done"), answering("team")], account: { mode: "account", spaces: frame.account.spaces.map(row => ({ ...row, observed: "connected" })) } };
+  assert.equal(appliedUpdateProgress(receipt, back), undefined, "the space comes back and nothing of the update returns");
+  assert.notEqual(appliedUpdateProgress(receipt, frame)?.failed, true, "an unreachable space is not Couldn't start");
+  const alone = { ...status("offline", { state: "offline", reason: "this computer cannot look up cotal.cloud (ENOTFOUND)" }), managers: [answering("team", { state: "offline", reason: "this computer cannot look up cotal.cloud (ENOTFOUND)" })], account: { mode: "account", spaces: [{ space: "team", desired: true, observed: "offline" }] } };
+  assert.equal(appliedUpdateProgress(receipt, alone), undefined, "a single offline space is the whole account");
+});
+
+test("after an update only the unreadable inventory the outage explains is skipped", () => {
+  const receipt: AppUpdateReceipt = { schema: 1, from: "0.164.8", target: "0.164.9", phase: "installed", reopen: true };
+  const connection = { state: "unreachable", reason: "cotal.cloud is not answering" };
+  const frame = (manager: Record<string, unknown>, agents: unknown[]) => ({
+    state: "ready", version: "0.164.9", agents,
+    managers: [{ space: "team", hostingIntent: true, connection, ...manager }],
+    account: { mode: "account", spaces: [{ space: "team", desired: true, observed: "unreachable" }] },
+  });
+  const cold = frame({ state: "starting" }, [{ space: "team", state: "unreadable", starting: true }]);
+  assert.equal(appliedUpdateProgress(receipt, cold), undefined, "a start that never ran has no inventory, and the outage says why");
+  assert.equal(appliedUpdateSummary(receipt, "0.164.9", cold), "Updated to Cotal 0.164.9.");
+  const live = { state: "answering", instanceId: "team-1", connectors: [{ state: "available" }] };
+  for (const message of ["Could not read agents for this space.", "Could not verify the retained Manager for this space."]) {
+    assert.equal(appliedUpdateProgress(receipt, frame(live, [{ space: "team", state: "unreadable", message }]))?.text, "Checking agent apps…", `a running Manager's failed read is not the outage: ${message}`);
+  }
+  const running = [{ space: "team", state: "read", agents: [{ name: "writer", application: "claude", cwd: "/work", startedAt: "2026-12-13T09:00:00Z", state: "running" }] }];
+  assert.equal(appliedUpdateProgress(receipt, frame(live, running)), undefined, "an inventory that was read does not hold the update");
+});
+
+test("a space that was unreachable and then starts again is a step again until it answers", () => {
+  const receipt: AppUpdateReceipt = { schema: 1, from: "0.164.8", target: "0.164.9", phase: "installed", reopen: true };
+  const frame = (observed: string, manager: Record<string, unknown>) => ({
+    state: "ready", version: "0.164.9", agents: [],
+    managers: [{ space: "team", hostingIntent: true, ...manager }],
+    account: { mode: "account", spaces: [{ space: "team", desired: true, observed }] },
+  });
+  const answering = { state: "answering", instanceId: "team-1", connectors: [{ state: "available" }] };
+  const outage = frame("unreachable", { ...answering, connection: { state: "unreachable", reason: "cotal.cloud is not answering" } });
+  const restarting = frame("starting", { state: "starting" });
+  const back = frame("connected", answering);
+  assert.deepEqual([outage, restarting, back].map(status => appliedUpdateProgress(receipt, status)?.text), [undefined, "Starting team…", undefined]);
 });
 
 test("a legacy occupied receipt describes the cause without instructing an agent stop", () => {
