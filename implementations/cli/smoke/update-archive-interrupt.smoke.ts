@@ -21,10 +21,14 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
-import { emitSentinel, skipSuite, smokeTelemetryOff } from "@cotal-ai/smoke-kit";
+import { emitSentinel, smokeTelemetryOff } from "@cotal-ai/smoke-kit";
 
 if (process.platform === "win32") {
-  skipSuite("POSIX SIGINT interrupt of detached release archive check requires Linux or macOS");
+  const { runWindowsInterruptCells } = await import("./_update-archive-interrupt-win32.js");
+  const { passed, failed } = await runWindowsInterruptCells();
+  console.log(`\nupdate-archive-interrupt.smoke: ${passed} passed, ${failed} failed`);
+  emitSentinel({ passed, failed });
+  process.exit(failed > 0 ? 1 : 0);
 }
 
 const FAKE_TARGET_VERSION = "99.0.0";
@@ -139,6 +143,27 @@ function findReleaseCheckFolders(baseDir: string, maxDepth = 3): string[] {
   };
   walk(baseDir, 0);
   return found;
+}
+
+/** One fixed-label line about a folder the interrupt left: how many entries of each kind it holds, and which archive check it belonged to
+ *  according to the stand-in's own record of the npm process named by its `.worker-<pid>` entry. No name, pid or path is printed. */
+function leftoverFolderLine(folder: string, recorded: readonly RecordedProcess[]): string {
+  let names: string[];
+  try {
+    names = readdirSync(folder);
+  } catch {
+    return "  leftover folder: entries=unreadable check=unknown";
+  }
+  const workers = names.filter((name) => /^\.worker-[1-9]\d*$/.test(name));
+  const counts = {
+    owner: names.filter((name) => name === ".owner").length,
+    worker: workers.length,
+    cacache: names.filter((name) => name === "_cacache").length,
+    other: names.length - names.filter((name) => name === ".owner" || name === "_cacache").length - workers.length,
+  };
+  const npm = workers.length === 1 ? recorded.find((row) => row.role === "npm" && row.pid === Number(workers[0]!.slice(".worker-".length))) : undefined;
+  const check = npm === undefined ? "unknown" : npm.target ? "target" : "recovery";
+  return `  leftover folder: owner=${counts.owner} worker=${counts.worker} cacache=${counts.cacache} other=${counts.other} check=${check}`;
 }
 
 async function waitFor(predicate: () => boolean, timeoutMs: number): Promise<boolean> {
@@ -394,6 +419,7 @@ async function runInterrupt(signal: "SIGINT" | "SIGTERM"): Promise<void> {
           recordPass(label(CACHE_FOLDER_CELL, signal), "remaining=0");
         } else {
           recordFail(label(CACHE_FOLDER_CELL, signal), `remaining=${remainingCaches.length}`);
+          for (const folder of remainingCaches) console.log(leftoverFolderLine(folder, recsAfter));
         }
 
         const status = { SIGINT: 130, SIGTERM: 143 }[signal];

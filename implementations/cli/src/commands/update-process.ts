@@ -381,8 +381,15 @@ function stopDetachedGroup(
   return stopping;
 }
 
+/** The only signal names libuv carries out on Windows, each as TerminateProcess with status 1. For any other name uv_kill returns ENOSYS. */
+const WINDOWS_TERMINATING_SIGNALS: readonly string[] = ["SIGINT", "SIGTERM", "SIGKILL", "SIGQUIT"];
+const WINDOWS_INTERRUPT_EXIT_CODE = 1;
+
 export function finishInterrupt(interrupted: (typeof FORWARDED_SIGNALS)[number], removeSignals?: () => void): Promise<void> | void {
   removeSignals?.();
+  // A signal ends the process through process.kill on itself. On Windows that throws ENOSYS for every name outside the list above, such
+  // as the SIGHUP of a console close, so the process ends here with the status TerminateProcess gives the others.
+  if (process.platform === "win32" && !WINDOWS_TERMINATING_SIGNALS.includes(interrupted)) process.exit(WINDOWS_INTERRUPT_EXIT_CODE);
   if (process.listenerCount(interrupted) === 0) {
     process.kill(process.pid, interrupted);
     setTimeout(() => process.exit(SIGNAL_EXIT_CODE[interrupted]), 100).unref();
