@@ -8,6 +8,7 @@ import { writeSecretFileCreateOnly } from "@cotal-ai/core";
 import { checkDir } from "./endpoint.js";
 import { processBirth } from "./lifetime.js";
 import { renderWindowsUpdateTask } from "./update-windows.js";
+import { WINDOWS_TASK_NO_LIMIT } from "./update-handoff-limit.js";
 import { managerTask, registerManagerTask, type ManagerTask } from "./manager-host-win32-task.js";
 import { listenManagerPipe, openManagerPipe } from "./manager-host-win32-pipe.js";
 import type { ManagerHost, ManagerIdentity, ManagerLaunch, ManagerLocation, ManagerTicket } from "./manager-host.js";
@@ -108,7 +109,7 @@ export const windowsManagerHost: ManagerHost = {
     if (!entry) throw new Error("Missing retained Manager entry");
     const action = join(dirname(entry), ...(entry.endsWith(".mjs") ? ["runtime", "dist"] : []), "daemon", "manager-custodian-start-win32.js");
     const task = { name: where.unit, argv: [launch.node, action, where.file, where.unit], cwd: home };
-    const bytes = renderWindowsUpdateTask(windowsUserSid(), task.argv, task.cwd);
+    const bytes = renderWindowsUpdateTask(windowsUserSid(), task.argv, task.cwd, WINDOWS_TASK_NO_LIMIT);
     const env = Object.fromEntries(Object.entries(launch.env).filter(([key, value]) => value !== undefined && /^(PATH|HOME|USERPROFILE|APPDATA|LOCALAPPDATA|TEMP|TMP|SYSTEMROOT|WINDIR|COMSPEC|PATHEXT|COTAL_\w+|DO_NOT_TRACK|NO_COLOR|\w*_PROXY|NODE_EXTRA_CA_CERTS)$/i.test(key)));
     return { ...launch, env, task, sha256: digest(bytes) } satisfies HostLaunch;
   },
@@ -117,7 +118,7 @@ export const windowsManagerHost: ManagerHost = {
     if (await managerTask(launch.task, "inspect")) throw new Error("The Windows Manager task name is already in use");
     rmSync(`${where.file}.failure`, { force: true });
     rmSync(`${where.file}.startup.log`, { force: true });
-    const bytes = renderWindowsUpdateTask(windowsUserSid(), launch.task.argv, launch.task.cwd);
+    const bytes = renderWindowsUpdateTask(windowsUserSid(), launch.task.argv, launch.task.cwd, WINDOWS_TASK_NO_LIMIT);
     if (digest(bytes) !== launch.sha256) throw new Error("The Manager task source does not match the launch receipt");
     writeSecretFileCreateOnly(sourcePath(where), bytes);
     await registerManagerTask(launch.task, sourcePath(where));

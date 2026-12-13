@@ -163,6 +163,10 @@ type UngatedExemption = { reason: string; recheckBy: string };
 // plugin's hooks module keeps a conversation under an app host held with no model turn.
 // 37 → 36 on 2026-12-12: the Claude held chat suite passes once the hooks module starts and renews the
 // hold, and is gated through a fragment.
+// 36 → 37 on 2026-12-12: the automatic update hand-off time limit suite is a red reproduction, held out of the gate until the macOS
+// and Windows hand-off jobs have a time limit and a deadline the daemon settles by.
+// 37 → 36 on 2026-12-13: the automatic update hand-off time limit suite passes once both jobs end at the
+// hand-off limit and the daemon settles a stale hand-off as a counted failure, and is gated through a fragment.
 const EXPECTED_EXEMPTIONS = 36;
 // Reviewed 2026-12-01, when every date below fell due and reddened this gate. The entries written with
 // `standing` each name a tool, a login or an argument that no CI job supplies: the workflows install
