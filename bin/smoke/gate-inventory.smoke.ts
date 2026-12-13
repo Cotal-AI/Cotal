@@ -171,6 +171,10 @@ type UngatedExemption = { reason: string; recheckBy: string };
 // an unanswered describe backs off between its re-publishes.
 // 37 → 36 on 2026-12-13: the describe republish suite passes once the gap between re-publishes doubles
 // from 250 ms to 2 s, and is gated through a fragment.
+// 36 → 37 on 2026-12-13: the enable during back-off suite is held out of the gate until two runs of it are
+// green, and is then gated through a fragment.
+// 37 → 36 on 2026-12-13: the enable during back-off suite passed twice at the head that carries its fix, and is
+// gated through a fragment.
 const EXPECTED_EXEMPTIONS = 36;
 // Reviewed 2026-12-01, when every date below fell due and reddened this gate. The entries written with
 // `standing` each name a tool, a login or an argument that no CI job supplies: the workflows install

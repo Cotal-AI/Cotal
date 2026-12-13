@@ -1266,6 +1266,7 @@
     "smoke:daemon-name": "tsx bin/smoke/daemon-name.smoke.ts",
     "smoke:daemon-setup-wait": "tsx bin/smoke/daemon-setup-wait.smoke.ts",
     "smoke:daemon-manager-start-admission": "tsx bin/smoke/daemon-manager-start-admission.smoke.ts",
+    "smoke:enable-during-backoff": "tsx bin/smoke/enable-during-backoff.smoke.ts",
     "smoke:daemon-manager-move": "tsx bin/smoke/daemon-manager-move.smoke.ts",
     "smoke:manager-unit-supervisor": "tsx bin/smoke/manager-unit-supervisor.smoke.ts",
     "smoke:manager-refused-prepare": "tsx bin/smoke/manager-refused-prepare.smoke.ts",
