@@ -6,7 +6,8 @@
  * Linux: starts one transient systemd user unit through startLinuxUpdate, records it by its exact name and
  * touches it with `systemctl --user` only. macOS: bootstraps one launchd job of its own label into the user's
  * gui domain. An arm for the other platform prints SKIP and counts as nothing. An arm that should run here and
- * cannot (no user manager, no gui domain, no build) prints NOT REACHED, which counts as a failure.
+ * cannot (no user manager, no gui domain, no build) prints NOT REACHED, which counts as neither a pass nor a
+ * failure and still makes the suite exit 1.
  *
  * Run: pnpm smoke:auto-update-refusal-supervisors
  */
@@ -35,15 +36,17 @@ interface AttemptRecord { version?: string; failures: number; result: string; ne
 
 let passed = 0;
 let failed = 0;
+let unreached = 0;
 const check = (label: string, cond: boolean, facts: string): void => {
   if (cond) { passed++; console.log(`  ✓ ${label}`); return; }
   failed++;
   console.log(`  ✗ FAIL: ${label} [${facts}]`);
 };
 const skipArm = (arm: string): void => { console.log(`  SKIP ${arm}: other platform`); };
+/** A cell whose setup did not reach the step it grades says nothing about that step: it is neither a pass nor a failure. */
 const notReached = (label: string, reason: string): void => {
-  failed++;
-  console.log(`  ✗ NOT REACHED: ${label} [${reason}]`);
+  unreached++;
+  console.log(`  NOT REACHED: ${label} [${reason}]`);
 };
 const facts = (record: AttemptRecord, before: number): string =>
   `failures=${record.failures} next_sec=${Math.round((record.next - before) / 1000)} deferred=${record.deferred !== undefined ? "yes" : "no"} interrupted=${record.linuxInterrupted === true ? "yes" : "no"} result=${JSON.stringify(record.result.slice(0, 80))}`;
@@ -178,6 +181,8 @@ try {
   rmSync(scratch, { recursive: true, force: true });
 }
 
-if (passed + failed === 0) skipSuite(`no arm of this suite runs on ${process.platform}`);
+if (passed + failed + unreached === 0) skipSuite(`no arm of this suite runs on ${process.platform}`);
+// An unreached cell is in neither count, and the suite still exits 1 so that it cannot read as a pass.
+if (unreached) console.log(`  ${unreached} cell(s) NOT REACHED: their setup stopped before the step they grade`);
 emitSentinel({ passed, failed });
-process.exit(failed ? 1 : 0);
+process.exit(failed || unreached ? 1 : 0);

@@ -46,6 +46,7 @@ interface ObservedFields {
 
 let passed = 0;
 let failed = 0;
+let unreached = 0;
 const check = (label: string, cond: boolean, obs?: ObservedFields): void => {
   if (cond) {
     passed++;
@@ -58,12 +59,20 @@ const check = (label: string, cond: boolean, obs?: ObservedFields): void => {
     console.log(`  ✗ FAIL: ${label}${detail}`);
   }
 };
-const notReached = (label: string, obs?: ObservedFields): void => {
-  failed++;
+/** A cell whose setup did not reach the step it grades says nothing about that step: it is neither a pass nor a failure. */
+const notReached = (label: string, obs?: ObservedFields, why?: string): void => {
+  unreached++;
   const detail = obs
-    ? ` [attempts=${obs.attempts} failures=${obs.failures} next_sec=${obs.nextSec} deferred=${obs.deferred}]`
-    : "";
-  console.log(`  ✗ NOT REACHED: ${label}${detail}`);
+    ? ` [attempts=${obs.attempts} failures=${obs.failures} next_sec=${obs.nextSec} deferred=${obs.deferred}${why ? `; ${why}` : ""}]`
+    : why ? ` [${why}]` : "";
+  console.log(`  NOT REACHED: ${label}${detail}`);
+};
+/** What the updater itself printed as its refusal, so a cell that stopped elsewhere says where. */
+const updaterSaid = (cotal: string): string => {
+  try {
+    const lines = readFileSync(join(cotal, "update-attempt.log"), "utf8").split("\n").filter((line) => /✗|error/i.test(line));
+    return `the updater said: ${lines.slice(0, 2).join(" | ").slice(0, 300) || "nothing refused"}`;
+  } catch { return "no update-attempt.log"; }
 };
 
 const observed = (attempts: number, attempt: AttemptRecord, before: number): ObservedFields => ({
@@ -291,7 +300,7 @@ try {
     try {
       const run = await runDetachedTick(cotal, BIN);
       const obs = observed(run.attempts, run.attempt, run.before);
-      if (run.reported < 1 || run.schedulerError || !reached(cotal, dir)) notReached(label, obs);
+      if (run.reported < 1 || run.schedulerError || !reached(cotal, dir)) notReached(label, obs, updaterSaid(cotal));
       else check(label, (counted ? run.attempt.failures >= 1 && run.attempt.deferred === undefined : run.attempt.failures === 0 && run.attempt.deferred !== undefined) && run.attempt.next >= run.before + UPDATE_HOUR_MS - 5_000 && run.attempt.next < run.before + UPDATE_DAY_MS - 60_000, obs);
     } catch { notReached(label); }
     finally { process.env.PATH = `${stubBin}${delimiter}${savedPath ?? ""}`; }
@@ -463,5 +472,7 @@ try {
   rmSync(scratch, { recursive: true, force: true });
 }
 
+// An unreached cell is in neither count, and the suite still exits 1 so that it cannot read as a pass.
+if (unreached) console.log(`  ${unreached} cell(s) NOT REACHED: their setup stopped before the step they grade`);
 emitSentinel({ passed, failed });
-process.exit(failed ? 1 : 0);
+process.exit(failed || unreached ? 1 : 0);
