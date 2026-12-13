@@ -800,4 +800,32 @@ for (const outcome of ["not-ready", "reconcile-failed", "activation-deferred"] a
   assert.equal(printsWaitLine("cotal-daemon.service: service is disabled; not started\n"), false, "it matches nothing but the wait line");
 }
 
+// A Manager that fails at start and is retried: the daemon sets a new start's reason to its placeholder, so the wait's
+// limit can land in a retry's start. The update then names the failure this wait observed, not the placeholder. The
+// script is the sequence the daemon writes (a start, its failure while restarting, the retry's start); the last frame
+// repeats, and nothing reports startup progress, so the limit always falls in the retry's start.
+{
+  const placeholder = "waiting for the hosted Manager to initialize and register";
+  const seatCap = "the manager seat-cap record /home/u/.cotal/daemon/manager.alpha.seat-cap.json is not valid JSON";
+  const lastExit = `Manager exited (code 1): 2026-12-13T19:00:00.000Z ✗ ${seatCap}`;
+  const frame = (state: string, restarts: number, reason: string, exit?: string): Reply => ({ ok: true, v: 1, id: null, result: {
+    state: "ready", protocol: 1, version: "2.0.0", pid: 1, startedAt: new Date().toISOString(), uptimeMs: 0,
+    managers: [{ space: "alpha", state, pid: 2, restarts, reason, ...(exit ? { lastExit: exit } : {}) }],
+  } } as unknown as Reply);
+  const failureOf = async (steps: Reply[]): Promise<string> => {
+    const run = scripted(steps);
+    try { await waitForInstalledDaemonGeneration("2.0.0", { installed: () => true, query: run.query, timeoutMs: 1200 }); }
+    catch (error) { return (error as Error).message; }
+    return "the wait settled";
+  };
+  const first = await failureOf([frame("starting", 0, placeholder)]);
+  assert.match(first, /hosted Manager alpha: starting \(waiting for the hosted Manager to initialize and register\)/, "a first start keeps the placeholder");
+  const unseen = await failureOf([frame("starting", 1, placeholder, lastExit)]);
+  assert.match(unseen, /hosted Manager alpha: starting \(waiting for the hosted Manager to initialize and register\)/,
+    "a retry whose failure this wait never observed keeps the placeholder");
+  const retried = await failureOf([frame("starting", 0, placeholder), frame("restarting", 1, seatCap, lastExit), frame("starting", 1, placeholder, lastExit)]);
+  assert.match(retried, /hosted Manager alpha: starting \(the manager seat-cap record .* is not valid JSON\)/,
+    "the update names the failure it observed while the Manager restarted, not the retry's placeholder");
+}
+
 emitSentinel({ passed: counted.cells(), failed: 0 });
