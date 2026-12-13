@@ -2,21 +2,22 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
+import { createSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
 import { systemdUserUnitDirectory } from "../../implementations/cli/src/lib/service-systemd.js";
 import { resolveNatsServer } from "../../implementations/cli/src/lib/nats-bin.js";
-import { daemonPathsFor } from "../daemon/endpoint.js";
+import { daemonPaths, daemonPathsFor, daemonUnitName } from "../daemon/endpoint.js";
 import { managerViaDaemon } from "../daemon/client.js";
 import { daemonManagerRoot } from "../daemon/manager-root.js";
 import { recordedSystemdArgv } from "../daemon/install-identity.js";
 import { recordedManagerInvocation } from "../daemon/manager-unit.js";
 import { isLinuxServiceNode, verifyLinuxServiceNode } from "../daemon/service-node.js";
+import { legacyStopConsentHint, waitForLegacySeats } from "../daemon/update-watcher-admission.js";
 import type { DaemonStatus } from "../daemon/protocol.js";
 import { installFixtureSeat } from "./_fixture-seat.mjs";
 import { withInstalledServiceSpace } from "./fixtures/installed-service-manager.js";
@@ -51,6 +52,38 @@ async function systemctl(args: string[], allowAbsent = false): Promise<string> {
 const unitDir = systemdUserUnitDirectory(systemEnv);
 const scratch = realpathSync(mkdtempSync(join(tmpdir(), "fx7404-")));
 let cleanupConfirmed = true;
+// The refused-copy proof installs a service under the default unit name, so it runs only when asked for, on a runner it can prove disposable.
+const proofRun = process.argv.includes("--pnpm-refused-copy-only");
+const proof = createSuite();
+let proofNotReached = false, proofReported = false, proofFinished = false;
+function reportProof(): void {
+  if (proofReported) return;
+  proofReported = true;
+  console.log(`pnpm-refused-copy cells: ${proof.passed()} passed, ${proof.failed()} failed`);
+}
+/** The one sentinel line of a proof run, printed once however the run ends. */
+function finishProof(): void {
+  if (proofFinished) return;
+  proofFinished = true;
+  if (proofNotReached) process.exitCode = 2;
+  proof.finish();
+}
+let proofStage = "pack";
+/** Names the step that begins, so the last label before a stop says where it stopped. */
+function stage(name: string, track = true): void {
+  if (track) proofStage = name;
+  console.log(`pnpm-refused-copy stage: ${name}`);
+}
+/** One of a closed list, plus a number where the failure carries one. Never the message, which can hold a path or a value. */
+function proofErrorClass(error: unknown): string {
+  const failure = (error ?? {}) as { code?: unknown; killed?: unknown; name?: unknown; message?: unknown };
+  if (failure.name === "AssertionError" || failure.code === "ERR_ASSERTION") return "assertion";
+  if (failure.code === "ENOENT") return "file-missing";
+  if (failure.killed === true || failure.code === "ETIMEDOUT") return "command-timeout";
+  if (typeof failure.code === "number") return `command-exit-nonzero ${failure.code}`;
+  const systemctlFailure = typeof failure.message === "string" ? /^systemctl .* failed \((\d+|unknown)\)$/.exec(failure.message) : null;
+  return systemctlFailure ? `systemctl-failed ${systemctlFailure[1]}` : "other";
+}
 const username = userInfo().username;
 const baseEnv = { ...bus, PATH: `${dirname(process.execPath)}:${process.env.PATH}`, USER: username, LOGNAME: username,
   CI: "true", TMPDIR: scratch };
@@ -94,23 +127,27 @@ async function scriptBlockedUpgrade(registry: string) {
   console.log(`PASS script-blocked npm update: cotal-ai@${target} in use and reconciled, direct JS entry retained`);
 }
 
-type Cell = "npm" | "pnpm" | "pnpm-supervise-only" | "npm-scripts-blocked";
+type Cell = "npm" | "pnpm" | "pnpm-supervise-only" | "npm-scripts-blocked" | "pnpm-refused-copy";
 
-async function runCell(label: Cell, registry: string) {
+async function runCell(label: Cell, registry: string, currentRegistry?: string) {
   const manager = label.startsWith("npm") ? "npm" : "pnpm";
-  const superviseOnly = label === "pnpm-supervise-only", scriptsBlocked = label === "npm-scripts-blocked";
+  const superviseOnly = label === "pnpm-supervise-only", scriptsBlocked = label === "npm-scripts-blocked", refusedCopy = label === "pnpm-refused-copy";
   const root = join(scratch, label), home = join(root, "home"), daemonHome = join(root, "daemon");
   const prefix = join(root, "prefix"), bin = join(prefix, "bin");
   for (const dir of [home, daemonHome, bin]) mkdirSync(dir, { recursive: true, mode: 0o700 });
   const env = cellEnvironment(home, bin, registry);
   if (manager === "pnpm") env.PNPM_HOME = prefix;
-  const cli = join(bin, "cotal"), paths = daemonPathsFor(daemonHome, env);
-  const unit = `cotal-daemon-${createHash("sha256").update(daemonHome).digest("hex").slice(0, 16)}.service`;
+  // A real install keeps its service in the Cotal home, where `cotal update` looks for it. The other cells use a separate daemon home.
+  const explicitHome = refusedCopy ? undefined : daemonHome, machineHome = refusedCopy ? env.COTAL_HOME : daemonHome;
+  if (refusedCopy) mkdirSync(machineHome, { mode: 0o700 });
+  const cli = join(bin, "cotal"), paths = explicitHome ? daemonPathsFor(explicitHome, env) : daemonPaths(env, machineHome);
+  const unit = daemonUnitName(explicitHome);
   const workerTag = createHash("sha256").update(paths.lock).digest("hex").slice(0, 12);
   const source = join(unitDir, unit), override = `${source}.d`;
+  let fixtureText: string | undefined;
   const nativeState = () => systemctl(["show", unit, "--property=LoadState", "--value"], true);
   const cotal = async <T>(verb: string, args: string[] = [], startMayStillBePending = false): Promise<T | undefined> => {
-    const result = await exec(cli, ["daemon", verb, "--daemon-home", daemonHome, ...args, "--json"], { cwd: root, env, timeout: 160_000 })
+    const result = await exec(cli, ["daemon", verb, ...(explicitHome ? ["--daemon-home", explicitHome] : []), ...args, "--json"], { cwd: root, env, timeout: 160_000 })
       .then(({ stdout }) => ({ stdout, code: 0 }), error => ({ stdout: String(error.stdout ?? ""), code: error.code as string | number | undefined }));
     const doc = JSON.parse(result.stdout || "{}") as { result: T; outcome?: string; error?: { code?: string; cause?: { code?: string } } };
     if (startMayStillBePending && doc.error?.code === "OPERATION_UNKNOWN" && existsSync(source)) {
@@ -130,12 +167,14 @@ async function runCell(label: Cell, registry: string) {
   async function install(version: string) {
     const flags = manager === "npm" ? ["install", "--global", "--prefix", prefix]
       : ["add", "--global", "--allow-build=cotal-ai", `--config.global-bin-dir=${bin}`, `--config.registry=${registry}`];
+    if (refusedCopy) stage("pnpm-install");
     console.log(`${manager} global: installing ${version}`);
     await exec(manager === "pnpm" ? pnpmExecutable : manager, [...flags, ...(scriptsBlocked ? ["--ignore-scripts"] : []), `cotal-ai@${version}`], { cwd: root, env, timeout: 300_000, maxBuffer: 8 * 1024 * 1024 });
+    if (refusedCopy) stage("cli-version");
     const installed = await exec(cli, ["--version"], { cwd: root, env, timeout: 30_000 });
     assert.equal(installed.stdout.split(/\r?\n/, 1)[0], `cotal-ai ${version}`);
   }
-  async function status(version: string) {
+  async function status(version: string, expectWorker = true) {
     const status = (await cotal<DaemonStatus>("status"))!;
     assert.equal(status.state, "ready");
     assert.equal(status.version, version);
@@ -144,26 +183,243 @@ async function runCell(label: Cell, registry: string) {
     assert.equal(await systemctl(["show", unit, "--property=MainPID", "--value"]), String(status.pid));
     if (expectRootNode) {
       const node = recordedSystemdArgv(readFileSync(source, "utf8"))[0]!;
-      assert.ok(isLinuxServiceNode(daemonHome, node));
-      verifyLinuxServiceNode(daemonHome, node);
+      assert.ok(isLinuxServiceNode(paths.state, node));
+      verifyLinuxServiceNode(paths.state, node);
       assert.equal(createHash("sha256").update(readFileSync(node)).digest("hex"), createHash("sha256").update(readFileSync(process.execPath)).digest("hex"), "the unit's private Node matches the root-owned Node");
     }
-    // A refused entry is named by path only. Print what the guard saw, so a failure names its cause.
-    const refused = /unprotected execution entry: (\S+)/.exec(status.runtimeNotice ?? "")?.[1];
-    if (refused) {
-      const path = lstatSync(refused, { throwIfNoEntry: false }) ? refused : refused.replace(/[.,;:]$/, "");
-      const info = lstatSync(path, { throwIfNoEntry: false });
-      const kind = !info ? "missing" : info.isSymbolicLink() ? `link to ${readlinkSync(path)}` : info.isDirectory() ? "directory" : "file";
-      console.error(`${manager} refused entry ${path}: ${kind}${info ? `, mode ${(info.mode & 0o7777).toString(8)}, uid ${info.uid}` : ""}; this process uid ${process.getuid?.()}, umask ${process.umask().toString(8)}`);
+    if (!expectWorker) return status;
+    if (refusedCopy) {
+      if (/unprotected execution entry/.test(status.runtimeNotice ?? "")) console.error(`${manager}: the service refused an entry of its private runtime copy`);
+    } else {
+      // A refused entry is named by path only. Print what the guard saw, so a failure names its cause.
+      const refused = /unprotected execution entry: (\S+)/.exec(status.runtimeNotice ?? "")?.[1];
+      if (refused) {
+        const path = lstatSync(refused, { throwIfNoEntry: false }) ? refused : refused.replace(/[.,;:]$/, "");
+        const info = lstatSync(path, { throwIfNoEntry: false });
+        const kind = !info ? "missing" : info.isSymbolicLink() ? `link to ${readlinkSync(path)}` : info.isDirectory() ? "directory" : "file";
+        console.error(`${manager} refused entry ${path}: ${kind}${info ? `, mode ${(info.mode & 0o7777).toString(8)}, uid ${info.uid}` : ""}; this process uid ${process.getuid?.()}, umask ${process.umask().toString(8)}`);
+      }
     }
     assert.equal(status.runtimeNotice, undefined);
     assert.equal(status.hostedHandoff, true, `${manager} uses a rolling worker`);
     return status.pid;
   }
-  console.log(`${label}: owns planned unit ${unit} for ${daemonHome}`);
-  assert.equal(await nativeState(), "not-found", "fixture service name is unused");
-  assert.ok(!existsSync(source) && !existsSync(override), "fixture service source is unused");
-  await install(versions[0]);
+  /** The installed CLI, its pnpm virtual store, and the `@clack` folder pnpm can leave writable by every account. */
+  function pnpmLayout() {
+    const globalRoot = join(prefix, "global", existsSync(join(prefix, "global/v11")) ? "v11" : "5");
+    const project = existsSync(join(globalRoot, "node_modules/cotal-ai")) ? globalRoot : join(globalRoot, readdirSync(globalRoot)[0]!);
+    const cotalRoot = realpathSync(join(project, "node_modules/cotal-ai"));
+    const store = existsSync(join(prefix, "store/v11/links")) ? join(prefix, "store/v11/links") : join(globalRoot, ".pnpm");
+    let world: string | undefined;
+    const find = (dir: string, depth: number): void => {
+      if (world || depth > 6) return;
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        if (entry.name === "@clack") { world = join(dir, entry.name); return; }
+        find(join(dir, entry.name), depth + 1);
+      }
+    };
+    find(store, 0);
+    return { cotalRoot, store, world };
+  }
+
+  /** Why this runner cannot host the proof, or undefined once the default unit, its endpoint and the runner are shown unused. */
+  async function unusedByOthers(): Promise<string | undefined> {
+    if (process.env.GITHUB_ACTIONS !== "true" || process.env.RUNNER_ENVIRONMENT !== "github-hosted") return "the runner is not a disposable hosted one";
+    try {
+      if (await nativeState() !== "not-found") return "the default service name is already in use";
+      if (existsSync(source) || existsSync(override)) return "the default service source already exists";
+      if (paths.dir && existsSync(paths.dir)) return "the default service endpoint already exists";
+      for (const pattern of ["cotal-daemon*.service", "cotal-manager-*.service"]) {
+        if ((await systemctl(["list-units", "--all", "--no-legend", "--plain", pattern])).trim()) return "another Cotal service unit is present";
+      }
+    } catch { return "the user manager could not be read"; }
+    return undefined;
+  }
+
+  /** Stops, disables and removes only what this proof installed, each shown to be this run's own: the unit source by its recorded
+   *  program path under the scratch folder, the worker and Manager units by their exact names and a started-from argument that is a
+   *  path under it, and the override by the one file this run wrote. A step that cannot be confirmed leaves everything in place. */
+  async function retireOwned(space: string | undefined): Promise<void> {
+    stage("cleanup", false);
+    const underScratch = (path: string): boolean => isAbsolute(path) && resolve(path) === path && path.startsWith(`${scratch}${sep}`);
+    const sourceIsOurs = (): boolean => {
+      try { return lstatSync(source).isFile() && recordedSystemdArgv(readFileSync(source, "utf8")).some(underScratch); }
+      catch { return false; }
+    };
+    const startedFromScratch = (pid: number): boolean => {
+      try { return readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").filter(Boolean).some(underScratch); }
+      catch { return false; }
+    };
+    let left = false;
+    try {
+      if (await nativeState() !== "not-found") {
+        if (existsSync(source) && sourceIsOurs()) await systemctl(["disable", "--now", unit]);
+        else left = true;
+      }
+      const tag = space === undefined ? undefined : createHash("sha256").update(JSON.stringify([machineHome, space])).digest("hex").slice(0, 20);
+      for (const prefix of [`cotal-daemon-worker-${workerTag}-`, ...(tag ? [`cotal-manager-${tag}-`] : [])]) {
+        // A list that cannot be read is unconfirmed, never an empty answer.
+        const rows = await systemctl(["list-units", "--all", "--no-legend", "--plain", `${prefix}*.service`]);
+        for (const name of rows.split("\n").map(row => row.trim().split(/\s+/)[0]!).filter(Boolean)) {
+          const exact = name.startsWith(prefix) && /^[0-9a-f-]+\.service$/.test(name.slice(prefix.length));
+          const pid = exact ? Number(await systemctl(["show", name, "--property=MainPID", "--value"])) : 0;
+          if (pid > 0 && startedFromScratch(pid)) await systemctl(["stop", name]);
+          else left = true;
+        }
+      }
+      if (!left) {
+        if (existsSync(source)) {
+          if (sourceIsOurs()) unlinkSync(source); else left = true;
+        }
+        if (existsSync(override)) {
+          const conf = join(override, "fixture.conf");
+          for (const entry of readdirSync(override)) {
+            const ours = entry === "fixture.conf" && fixtureText !== undefined && lstatSync(conf).isFile() && readFileSync(conf, "utf8") === fixtureText;
+            if (ours) unlinkSync(conf); else left = true;
+          }
+          if (!left) rmdirSync(override);
+        }
+        if (!left) {
+          await systemctl(["daemon-reload"]);
+          if (await nativeState() !== "not-found") left = true;
+        }
+      }
+    } catch { left = true; }
+    cleanupConfirmed = !left;
+    console.log(`pnpm-refused-copy cleanup: ${left ? "not confirmed" : "confirmed"}`);
+    if (left) process.exitCode = 1;
+  }
+
+  async function refusedCopyCell() {
+    const cells = proof;
+    const { cotalRoot, store, world } = pnpmLayout();
+    if (!world) throw new Error("the proof's folder to open is missing");
+    // The existing staging writes only these: the published bootstrap, the generation store beside the package, and
+    // the global update lock and child record in the package's node_modules folder.
+    const excluded = (path: string) => path === join(cotalRoot, "dist", "cotal.js") || path.startsWith(join(dirname(dirname(cotalRoot)), ".cotal-generations"))
+      || (dirname(path) === dirname(cotalRoot) && /^\.cotal-update[.-]/.test(basename(path)));
+    const storeSnapshot = () => {
+      const rows: string[] = [];
+      const walk = (dir: string) => {
+        for (const entry of readdirSync(dir, { withFileTypes: true })) {
+          const path = join(dir, entry.name);
+          if (excluded(path)) continue;
+          const info = lstatSync(path);
+          rows.push(`${path}:${(info.mode & 0o7777).toString(8)}:${entry.isFile() ? createHash("sha256").update(readFileSync(path)).digest("hex") : entry.isSymbolicLink() ? readlinkSync(path) : "dir"}`);
+          if (entry.isDirectory()) walk(path);
+        }
+      };
+      walk(store);
+      return rows.sort().join("\n");
+    };
+    const workerOrigin = async () => {
+      const rows = await systemctl(["list-units", "--state=active", "--no-legend", "--plain", `cotal-daemon-worker-${workerTag}-*.service`]);
+      const units = rows.split("\n").filter(Boolean).map(row => row.trim().split(/\s+/)[0]!);
+      if (units.length !== 1) return "none";
+      const pid = Number(await systemctl(["show", units[0]!, "--property=MainPID", "--value"]));
+      const argv = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").filter(Boolean);
+      const launcher = argv.find(arg => arg.endsWith(".mjs")) ?? "";
+      const runtimeDir = launcher ? dirname(launcher) : "";
+      const loaded = runtimeDir && existsSync(join(runtimeDir, "runtime", "dist", "cotal.js"));
+      return !runtimeDir.startsWith(join(machineHome, "daemon", "daemon-runtimes")) ? "elsewhere" : loaded ? "retained generation" : "pnpm virtual store copy";
+    };
+    /** Where the worker's native code is mapped from, and whether any link in its runtime resolves outside it. */
+    const workerNatives = async () => {
+      const rows = await systemctl(["list-units", "--state=active", "--no-legend", "--plain", `cotal-daemon-worker-${workerTag}-*.service`]);
+      const units = rows.split("\n").filter(Boolean).map(row => row.trim().split(/\s+/)[0]!);
+      if (units.length !== 1) return { natives: "none", links: "none" };
+      const pid = Number(await systemctl(["show", units[0]!, "--property=MainPID", "--value"]));
+      const argv = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").filter(Boolean);
+      const runtimeDir = dirname(argv.find(arg => arg.endsWith(".mjs")) ?? "/");
+      const mapped = [...new Set(readFileSync(`/proc/${pid}/maps`, "utf8").split("\n").map(line => line.slice(line.indexOf("/"))).filter(path => path.endsWith(".node")))];
+      const natives = !mapped.length ? "none" : mapped.every(path => path.startsWith(`${runtimeDir}/`)) ? "runtime only"
+        : mapped.some(path => path.startsWith(`${store}/`) || path.startsWith(`${prefix}/`)) ? "pnpm store" : "elsewhere";
+      let links = "inside runtime";
+      const walk = (dir: string): void => {
+        for (const entry of readdirSync(dir, { withFileTypes: true })) {
+          const path = join(dir, entry.name);
+          if (entry.isSymbolicLink()) { if (!realpathSync(path).startsWith(`${runtimeDir}/`)) links = "outside runtime"; }
+          else if (entry.isDirectory()) walk(path);
+        }
+      };
+      walk(join(runtimeDir, "runtime"));
+      return { natives, links };
+    };
+    const refused = await status(versions[0], false) as DaemonStatus;
+    cells.check("a 0777 store folder refuses the private runtime copy", /Private runtime copy refused/.test(refused.runtimeNotice ?? "") && refused.hostedHandoff !== true);
+    cells.check("the refused copy leaves no daemon runtime", !existsSync(join(machineHome, "daemon", "daemon-runtimes")) || readdirSync(join(machineHome, "daemon", "daemon-runtimes")).length === 0);
+    cells.check("the refused copy starts no worker", await workerOrigin() === "none");
+    stage("space-and-seat");
+    await withInstalledServiceSpace(`fx7695-${label}`, machineHome, root, ["supervise", "spawn"], async name => {
+      space = name;
+      const hosted = await managerViaDaemon({ paths }, { op: "manager-start", space: name });
+      assert.ok("space" in hosted && hosted.state === "answering" && hosted.pid && hosted.instanceId, "hosted Manager answers");
+      const seat = await installFixtureSeat({ root, runtime: cotalRoot, node: process.execPath, env, cwd: root, space: name });
+      const agent = await seat.spawn(hosted.instanceId);
+      const invocation = await systemctl(["show", unit, "--property=InvocationID", "--value"]);
+      const before = storeSnapshot();
+      // A registry whose latest release is the installed one: the update has nothing newer to install.
+      assert.ok(currentRegistry, "the refused-copy cell needs a registry offering only the installed release");
+      stage("first-update");
+      const staged = await exec(cli, ["update", "--self"], { cwd: root, env: { ...env, npm_config_registry: currentRegistry }, timeout: 600_000, maxBuffer: 8 * 1024 * 1024 })
+        .then(({ stdout, stderr }) => ({ code: 0, text: stdout + stderr }), (error: { code?: number; stdout?: string; stderr?: string }) => ({ code: error.code ?? 1, text: `${error.stdout ?? ""}${error.stderr ?? ""}` }));
+      cells.check("the explicit --self succeeds", staged.code === 0);
+      cells.check("the explicit --self stages the current version beside the running one", staged.text.includes(`installing cotal-ai@${versions[0]} beside the running version`));
+      cells.check("the explicit --self finishes with the version in use and reconciled", staged.text.includes(`cotal-ai@${versions[0]} in use and reconciled`));
+      // The staged copy is the running version, so no switch is due: nothing here may send a person to stop agents or wait for them.
+      cells.check("the explicit --self does not offer to stop agents to switch the service", !staged.text.includes(legacyStopConsentHint));
+      cells.check("the explicit --self does not say the service will switch after the agents finish", !staged.text.includes(waitForLegacySeats));
+      // The checks that follow an update find this installation's recorded service and its answering daemon, and say nothing about either.
+      cells.check("the explicit --self finds the recorded service", !staged.text.includes("no recorded user service"));
+      cells.check("the explicit --self does not report a service of another installation", !staged.text.includes("belongs to another Cotal installation"));
+      cells.check("the store keeps its other files, modes and links", storeSnapshot() === before);
+      cells.check("the refused folder keeps mode 0777", (lstatSync(world).mode & 0o777) === 0o777);
+      cells.check("the update did not restart the service", await systemctl(["show", unit, "--property=InvocationID", "--value"]) === invocation);
+      const during = await managerViaDaemon({ paths }, { op: "manager-status", space: name });
+      cells.check("the hosted Manager kept its process through the update", "pid" in during && during.pid === hosted.pid);
+      cells.check("the seat kept its process through the update", existsSync(`/proc/${agent.pid}`));
+      // The person restarts the service; it now selects the retained generation.
+      stage("restart");
+      await systemctl(["restart", unit]);
+      const after = await status(versions[0], false) as DaemonStatus;
+      cells.check("after a restart the private runtime is not refused", after.runtimeNotice === undefined);
+      cells.check("after a restart the service uses a rolling worker", after.hostedHandoff === true);
+      cells.check("after a restart the worker runs from the retained generation", await workerOrigin() === "retained generation");
+      const origin = await workerNatives();
+      cells.check("after a restart the worker maps its native code only from its runtime", origin.natives === "runtime only");
+      cells.check("after a restart no link in the worker runtime resolves outside it", origin.links === "inside runtime");
+      const restarted = await managerViaDaemon({ paths }, { op: "manager-start", space: name });
+      assert.ok("space" in restarted && restarted.state === "answering" && restarted.pid && restarted.instanceId, "hosted Manager answers after the restart");
+      await seat.stop(hosted.instanceId).catch(() => {});
+      const session = await seat.spawn(restarted.instanceId);
+      // A later upgrade now rolls the worker and keeps the hosted Manager.
+      stage("later-upgrade");
+      const upgrade = await exec(cli, ["update", "--self"], { cwd: root, env, timeout: 600_000, maxBuffer: 8 * 1024 * 1024 })
+        .then(({ stdout }) => ({ code: 0, text: stdout }), (error: { code?: number; stdout?: string }) => ({ code: error.code ?? 1, text: error.stdout ?? "" }));
+      cells.check("a later upgrade succeeds", upgrade.code === 0);
+      const rolled = await managerViaDaemon({ paths }, { op: "manager-status", space: name });
+      cells.check("a later upgrade keeps the hosted Manager", "pid" in rolled && rolled.pid === restarted.pid);
+      cells.check("a later upgrade keeps the hosted Manager answering", "state" in rolled && rolled.state === "answering");
+      cells.check("a later upgrade keeps the seat's session", existsSync(`/proc/${session.pid}`));
+      // status() asserts the version it is given, so an upgrade that did not roll the worker is recorded here, not thrown past the count line.
+      const rolledWorker = await status(versions[1], false).then(reply => (reply as DaemonStatus).version === versions[1], () => false);
+      cells.check("a later upgrade rolled the worker to the new version", rolledWorker);
+      await managerViaDaemon({ paths }, { op: "managers-stop" });
+    }, env.COTAL_HOME);
+    reportProof();
+  }
+  if (refusedCopy) {
+    console.log(`${label}: owns planned unit`);
+    stage("preconditions");
+    const reason = await unusedByOthers();
+    if (reason) { proofNotReached = true; console.log(`NOT REACHED pnpm-refused-copy: ${reason}`); console.log("pnpm-refused-copy cleanup: confirmed, nothing was installed"); return; }
+  } else {
+    console.log(`${label}: owns planned unit ${unit} for ${daemonHome}`);
+    assert.equal(await nativeState(), "not-found", "fixture service name is unused");
+    assert.ok(!existsSync(source) && !existsSync(override), "fixture service source is unused");
+  }
+  if (!refusedCopy) await install(versions[0]);
   if (scriptsBlocked) assertDirectNpmEntry(prefix);
   mkdirSync(unitDir, { recursive: true, mode: 0o700 });
   mkdirSync(override, { mode: 0o700 });
@@ -172,10 +428,21 @@ async function runCell(label: Cell, registry: string) {
   let space: string | undefined;
   cleanupConfirmed = false;
   try {
-    writeFileSync(join(override, "fixture.conf"), `[Service]\n${isolated.map(([key, value]) => `Environment=${JSON.stringify(`${key}=${value}`)}`).join("\n")}\n`);
+    if (refusedCopy) {
+      await install(versions[0]);
+      // Open the folder before the service first starts, as pnpm can leave it. A closure without it cannot show the proof.
+      stage("layout");
+      const { world } = pnpmLayout();
+      if (!world) { proofNotReached = true; console.log("NOT REACHED pnpm-refused-copy: the installed closure has no folder to open"); return; }
+      chmodSync(world, 0o777);
+    }
+    fixtureText = `[Service]\n${isolated.map(([key, value]) => `Environment=${JSON.stringify(`${key}=${value}`)}`).join("\n")}\n`;
+    writeFileSync(join(override, "fixture.conf"), fixtureText);
+    if (refusedCopy) stage("service-install");
     const installed = await cotal<{ unit: string }>("install", [], true);
     if (installed) assert.equal(installed.unit, unit);
-    const ownerBefore = await status(versions[0]);
+    if (refusedCopy) { await refusedCopyCell(); return; }
+    const ownerBefore = await status(versions[0]) as number;
     await withInstalledServiceSpace(`fx7404-${label}`, daemonHome, root, superviseOnly ? ["supervise"] : ["supervise", "spawn"], async name => {
       space = name;
       if (superviseOnly) {
@@ -229,7 +496,7 @@ async function runCell(label: Cell, registry: string) {
       } else {
         await systemctl(["restart", unit]);
       }
-      const after = { owner: await status(versions[1]), manager: (await start()).pid, workers: await workerPids() };
+      const after = { owner: await status(versions[1]) as number, manager: (await start()).pid, workers: await workerPids() };
       console.log(`${manager} ${versions[1]} PIDs: ${JSON.stringify(after)}`);
       assert.notEqual(before.owner, after.owner, `${manager} daemon owner was replaced`);
       assert.notEqual(before.manager, after.manager, `${manager} Manager was replaced`);
@@ -239,10 +506,10 @@ async function runCell(label: Cell, registry: string) {
   } catch (error) {
     const journal = await exec("/usr/bin/journalctl", ["--user", "--unit", unit, "--lines", "30", "--no-pager", "--output", "cat"], { env: systemEnv, timeout: 5000 })
       .then(result => result.stdout, () => "");
-    if (journal.includes(`ENOENT: no such file or directory, lstat '${join(daemonHome, "daemon")}'`)) {
+    if (!refusedCopy && journal.includes(`ENOENT: no such file or directory, lstat '${join(daemonHome, "daemon")}'`)) {
       console.error(`${unit}: the installed service tried to read its missing ${join(daemonHome, "daemon")} directory`);
     }
-    const logPath = join(daemonHome, "daemon.log");
+    const logPath = join(paths.state, "daemon.log");
     if (existsSync(logPath)) {
       const log = readFileSync(logPath, "utf8");
       for (const diagnostic of ["execution inventory link escapes its package", "unprotected execution entry", "ERR_MODULE_NOT_FOUND", "Could not launch the daemon worker", "Could not notify systemd"]) {
@@ -250,7 +517,7 @@ async function runCell(label: Cell, registry: string) {
       }
     }
     if (space) {
-      const logPath = join(daemonManagerRoot(space, daemonHome), "manager.log");
+      const logPath = join(daemonManagerRoot(space, machineHome), "manager.log");
       if (existsSync(logPath)) {
         const log = readFileSync(logPath, "utf8");
         const stages = [...log.matchAll(/manager startup: (requesting remote authority|activating registered instance|binding the service endpoint|reconciling predecessor goals)/g)];
@@ -263,20 +530,23 @@ async function runCell(label: Cell, registry: string) {
     }
     throw error;
   } finally {
-    if (await nativeState() !== "not-found") await systemctl(["disable", "--now", unit]);
-    await systemctl(["stop", `cotal-daemon-worker-${workerTag}-*.service`]);
-    if (space) {
-      const tag = createHash("sha256").update(JSON.stringify([daemonHome, space])).digest("hex").slice(0, 20);
-      await systemctl(["stop", `cotal-manager-${tag}-*.service`]);
+    if (refusedCopy) await retireOwned(space);
+    else {
+      if (await nativeState() !== "not-found") await systemctl(["disable", "--now", unit]);
+      await systemctl(["stop", `cotal-daemon-worker-${workerTag}-*.service`]);
+      if (space) {
+        const tag = createHash("sha256").update(JSON.stringify([daemonHome, space])).digest("hex").slice(0, 20);
+        await systemctl(["stop", `cotal-manager-${tag}-*.service`]);
+      }
+      rmSync(source, { force: true });
+      rmSync(override, { recursive: true, force: true });
+      await systemctl(["daemon-reload"]);
+      assert.equal(await nativeState(), "not-found");
+      if (paths.dir) rmSync(paths.dir, { recursive: true, force: true });
+      cleanupConfirmed = true;
     }
-    rmSync(source, { force: true });
-    rmSync(override, { recursive: true, force: true });
-    await systemctl(["daemon-reload"]);
-    assert.equal(await nativeState(), "not-found");
-    if (paths.dir) rmSync(paths.dir, { recursive: true, force: true });
-    cleanupConfirmed = true;
   }
-  if (!scriptsBlocked) console.log(superviseOnly ? `PASS ${label}: readiness refusal names the missing scope`
+  if (!scriptsBlocked && !refusedCopy) console.log(superviseOnly ? `PASS ${label}: readiness refusal names the missing scope`
     : `PASS ${manager} global: systemd active, expected runtime, Manager answering, ${versions.join(" → ")}`);
 }
 
@@ -290,25 +560,38 @@ try {
   process.env.PATH = `${tools}:${baseEnv.PATH}`;
   const packEnv = { ...baseEnv, HOME: join(scratch, "pack-home") };
   mkdirSync(packEnv.HOME, { mode: 0o700 });
+  if (proofRun) stage("pack");
   console.log("Packing both private service builds from this checkout");
   const packs = await packInstalledServiceBuilds(repo, scratch, packEnv, [...versions]);
   const registry = await installedServiceRegistry(packs);
+  const currentRegistry = proofRun ? await installedServiceRegistry(packs.filter(pack => pack.manifest.version === versions[0])) : undefined;
   try {
     const failures: unknown[] = [];
-    const cells: Cell[] = process.argv.includes("--script-blocked-only") ? ["npm-scripts-blocked"] : ["npm", "pnpm", "pnpm-supervise-only", "npm-scripts-blocked"];
+    const cells: Cell[] = proofRun ? ["pnpm-refused-copy"] : process.argv.includes("--script-blocked-only") ? ["npm-scripts-blocked"] : ["npm", "pnpm", "pnpm-supervise-only", "npm-scripts-blocked"];
     for (const label of cells) {
       try {
-        await runCell(label, registry.url);
+        await runCell(label, registry.url, currentRegistry?.url);
         if (label === "npm-scripts-blocked") await scriptBlockedUpgrade(registry.url);
       }
       catch (error) {
-        failures.push(error);
+        // The proof prints fixed labels only: an assertion, a command or an aggregate can carry values and paths.
+        if (label === "pnpm-refused-copy") {
+          console.error(`pnpm-refused-copy: stopped in stage ${proofStage}: ${proofErrorClass(error)}`);
+          if (!proofReported) { proof.check("the proof ran to its count line", false); reportProof(); }
+          else process.exitCode = 1;
+        } else failures.push(error);
         if (!cleanupConfirmed) break;
       }
     }
+    if (proofRun) finishProof();
     if (failures.length) throw new AggregateError(failures, "installed Linux service smoke failed");
-  } finally { await registry.close(); }
+  } finally { await registry.close(); await currentRegistry?.close(); }
+} catch (error) {
+  if (!proofRun) throw error;
+  console.error(`pnpm-refused-copy: the proof could not be set up or finished in stage ${proofStage}: ${proofErrorClass(error)}`);
+  process.exitCode = 2;
+  finishProof();
 } finally {
   if (cleanupConfirmed) rmSync(scratch, { recursive: true, force: true });
-  else console.error(`Native cleanup was not confirmed; fixture retained at ${scratch}`);
+  else console.error(proofRun ? "pnpm-refused-copy: the proof's folder was retained" : `Native cleanup was not confirmed; fixture retained at ${scratch}`);
 }
