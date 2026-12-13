@@ -406,8 +406,9 @@ function onArchiveInterrupt(signal: NodeJS.Signals): void {
 }
 
 async function interruptibleArchives(version: string, rt: UpdateRuntime, timed: boolean, cancel: ArchiveCancel): Promise<ReadonlySet<string>> {
-  // On Windows the check's npm calls take no stop yet, so catching the interrupt there would wait for npm instead of ending.
-  if (process.platform !== "linux" && process.platform !== "darwin") return checkReleaseArchives(version, rt, timed, cancel);
+  // Where the check's npm calls take no stop, catching the interrupt would wait for npm instead of ending. On Windows a stop ends the
+  // tree under cmd.exe, and only Ctrl-C (SIGINT) and a console close (SIGHUP) can arrive: Windows never raises SIGTERM.
+  if (process.platform !== "linux" && process.platform !== "darwin" && process.platform !== "win32") return checkReleaseArchives(version, rt, timed, cancel);
   if (liveArchiveChecks.size === 0) for (const signal of FORWARDED_SIGNALS) process.on(signal, onArchiveInterrupt);
   liveArchiveChecks.add(cancel);
   try { return await checkReleaseArchives(version, rt, timed, cancel); }
