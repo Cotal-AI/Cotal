@@ -232,12 +232,13 @@ inside another, so they are not summed. `reconcile-verify` runs inside `reconcil
 `cotal update --notify off` silences notices independently, and `--notify on` enables them.
 Both preferences can be read or changed even if the extension manifest is corrupt.
 Both `--auto` and `--notify` refuse `--on`, even with an empty value, without changing preferences.
-If `update-settings.json` contains damaged JSON or invalid settings, these preference commands
-save its contents in a private `update-settings.json.corrupt.<id>` copy in the same folder,
-report that path, and restore the defaults: automatic updates and notices on. A supplied
-`on` or `off` value is then saved. Bare `--auto` and `--notify` also recover the file.
-Filesystem read or write failures still stop the command. Background checks and desktop
-preference requests leave damaged settings unchanged until you run a CLI preference command.
+If `update-settings.json` cannot be read, Cotal treats each choice it cannot read as off. It does
+not check for updates or install them for that choice, and it does not change the file. Setting a
+preference with `cotal update --auto` or `--notify` and `on` or `off`, or from the desktop app,
+saves that choice. A damaged file is first copied to a private `update-settings.json.corrupt.<id>`
+in the same folder. The other choice keeps its saved value, or stays off if it could not be read.
+A file this account does not own, cannot read or can share with other accounts, and a file from a
+newer Cotal, are never changed. Reading a preference with bare `--auto` or `--notify` changes nothing.
 `COTAL_NO_UPDATE_CHECK=1` disables both checks and automatic installation for that process.
 
 On Windows, an interrupted helper in the same boot pauses automatic installation. Status and

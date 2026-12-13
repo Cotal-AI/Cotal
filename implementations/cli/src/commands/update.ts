@@ -19,6 +19,7 @@ import {
   isWaitingRestore, waitingRestore,
   clearUpdateRecovery,
   writeUpdateRecovery,
+  readUpdateChoices,
   readUpdateSettings,
   observeUpdateVersion,
   UPDATE_HOUR_MS,
@@ -32,7 +33,7 @@ import {
   recordUpdateReleaseHold,
   recordUpdateRefusal,
   recordUpdateReplacement,
-  setUpdateSetting, bindExtensionPeers, claimGlobalNpmUpdateLock,
+  writeUpdateChoices, bindExtensionPeers, claimGlobalNpmUpdateLock,
   logicalExecutionEntry,
   loadExtensionsManifest,
   CorruptExtensionsManifestError,
@@ -298,12 +299,12 @@ export async function update(args: ParsedArgs, rt: UpdateRuntime = updateRuntime
   if (args.values.auto || args.values.notify) {
     const key = args.values.auto ? "auto" : "notify";
     const value = args.positionals[0];
-    let recoveredBackup: string | undefined;
-    const current = readUpdateSettings(backup => {
-      recoveredBackup = backup;
-      if (!args.values.json) rt.err(`Damaged update settings saved to ${backup}; using defaults (automatic updates and notices on).`);
-    });
-    const settings = value === undefined ? current : setUpdateSetting(key, value === "on");
+    const before = readUpdateChoices();
+    const written = value === undefined ? undefined : writeUpdateChoices(key === "auto" ? { auto: value === "on" } : { notify: value === "on" });
+    const recoveredBackup = written?.backup;
+    const recoveredLine = recoveredBackup && `Damaged update settings were copied to ${recoveredBackup}. Each choice Cotal could not read stays off until you set it.`;
+    if (recoveredLine && !args.values.json) rt.err(recoveredLine);
+    const settings = written?.settings ?? readUpdateSettings();
     const disabledByEnv = rt.env.COTAL_NO_UPDATE_CHECK === "1";
     const desktop = key === "auto" && existsSync(join(cliPackageRoot(), "desktop-runtime.json"));
     const advice = desktop
@@ -318,10 +319,10 @@ export async function update(args: ParsedArgs, rt: UpdateRuntime = updateRuntime
       return;
     }
     const file = join(homeCotalDir(), "update-settings.json");
-    const warnings: OutputWarning[] = recoveredBackup
-      ? [{ code: "SETTINGS_RECOVERED", target: { file, backup: recoveredBackup }, message: `Damaged update settings saved to ${recoveredBackup}; using defaults (automatic updates and notices on).` }]
+    const warnings: OutputWarning[] = recoveredBackup && recoveredLine
+      ? [{ code: "SETTINGS_RECOVERED", target: { file, backup: recoveredBackup }, message: recoveredLine }]
       : [];
-    const noOp = value !== undefined && recoveredBackup === undefined && current[key] === settings[key];
+    const noOp = value !== undefined && recoveredBackup === undefined && before[key] === settings[key];
     writeResult(presentationOf(args.values), {
       command: "update",
       target: null,

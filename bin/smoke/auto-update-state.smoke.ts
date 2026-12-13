@@ -108,10 +108,10 @@ try {
  try {
   Object.defineProperty(process, "platform", { value: "darwin" });
   assert.equal(updater.status().automatic, process.env.COTAL_NO_UPDATE_CHECK !== "1", "macOS must schedule automatic installation");
-  const { setUpdateSetting } = await import("@cotal-ai/workspace");
-  setUpdateSetting("auto", false);
+  const { writeUpdateChoices } = await import("@cotal-ai/workspace");
+  writeUpdateChoices({ auto: false });
   assert.equal(updater.status().automatic, false, "macOS off switch disables scheduling");
-  setUpdateSetting("auto", true);
+  writeUpdateChoices({ auto: true });
   process.env.COTAL_NO_UPDATE_CHECK = "1";
   assert.equal(updater.status().automatic, false, "macOS environment opt-out disables scheduling");
   delete process.env.COTAL_NO_UPDATE_CHECK;
