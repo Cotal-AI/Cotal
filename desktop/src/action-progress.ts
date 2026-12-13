@@ -150,6 +150,9 @@ export async function showActionProgress<T>(message: string, run: () => Promise<
 
 export function hasPressedControl(): boolean { return pressed !== undefined; }
 
+/** Credit the next progress to `control` in place of the control that was pressed, when the pressed one is about to go. */
+export function creditPress(control: HTMLElement): void { pressed = control; }
+
 export function trackActionControls(): void {
   for (const event of ["click", "submit", "change", "keydown"]) document.addEventListener(event, rememberPress, true);
 }
