@@ -111,6 +111,8 @@ export interface CommandDispatcher {
   setModel?(model: string | undefined, variant: string | undefined): Promise<SetModelOutput>;
   /** Selectable model and variant IDs from this live harness, without provider configuration. */
   listModelChoices?(signal: AbortSignal): Promise<ModelChoice[]>;
+  /** Caller-safe reason the live catalog is unsupported, independent of model switching. */
+  modelChoicesUnsupported?(): string | undefined;
   /** What the connector provides to serve `steer` (SPEC 13.22): its map from a displayed run to the
    *  native turn and the harness's own guarded hand-over. A connector serves it only with a native
    *  expected-turn guard and native evidence that a success means the words were enqueued and that a

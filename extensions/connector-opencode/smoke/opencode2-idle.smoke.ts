@@ -1,4 +1,4 @@
-/** Real OpenCode 2.4.3, a private mesh and loopback model. Run: pnpm smoke:opencode2-idle:live. */
+/** A qualified OpenCode CLI, a private mesh and loopback model. Run: pnpm smoke:opencode2-idle:live. */
 import assert from "node:assert/strict";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
@@ -9,6 +9,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { CotalEndpoint, isReachable, mintLifecycleUid, seedChannelRegistry } from "@cotal-ai/core";
 import { awaitBrokerReady, emitSentinel, freePort, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import type { opencodeConnector as connectorType } from "../src/extension.js";
+import { qualifiedOpenCode2Version } from "../src/opencode-line.js";
 
 const bundle = new URL("../dist/index.js", import.meta.url).href;
 const { opencodeConnector } = await import(bundle) as { opencodeConnector: typeof connectorType };
@@ -137,7 +138,7 @@ async function main(): Promise<void> {
   let output = "";
   try {
     const version = execFileSync(bin, ["--version"], { cwd, env, encoding: "utf8" }).trim();
-    assert.match(version, /^(?:opencode\s+)?v?2\.4\.3$/, "the reload smoke needs OpenCode 2.4.3");
+    assert.ok(qualifiedOpenCode2Version(version), `the reload smoke needs a qualified OpenCode build (found ${version})`);
     console.log(`${bin} --version: ${version}`);
     model.listen(0, "127.0.0.1");
     await once(model, "listening");
