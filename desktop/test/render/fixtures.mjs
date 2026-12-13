@@ -1285,10 +1285,78 @@ export const scenarios = [
         assert.deepEqual(state.appApplies ?? [], [], "Download update never hands off to the installer");
       }
       else assert.deepEqual(state.appApplies, [{ explicit: true }], "the same operation as the Settings button");
+      if (phase === "failed") assert.equal((state.appChecks ?? []).filter(check => check.manual).length, 1, "Try again after a failed check checks again before it installs");
       assert.equal(state.browserOpens ?? 0, 0, "nothing opens in the browser");
       assert.equal(state.releaseReads ?? 0, 0, "the installer list is not read for a button that is not shown");
     },
   })),
+  // Try again after a failed check checks again first, in the same press: a confirmed candidate installs, "current" installs nothing,
+  // and a second failed check installs the held verified candidate. The press shows the check line while it runs.
+  ...[
+    ["settings", { phase: "ready", version: "0.161.0" }, true],
+    ["banner", { phase: "ready", version: "0.161.0" }, true],
+    ["settings", { phase: "current" }, false],
+    ["settings", { phase: "failed", version: "0.161.0", reason: "error sending request for url (http://127.0.0.1/latest.json)" }, true],
+    // The release is between publications: the updater keeps the verified candidate, and the retry installs it.
+    ["settings", { phase: "preparing", version: "0.161.0" }, true],
+  ].map(([place, after, applies]) => ({
+    name: `failed-check-try-again-${place}-then-${after.phase}`,
+    state: { installed: true, signedIn: true, connected: true, platform: "darwin", arch: "arm64", autoUpdates: false, update, nativeManualCheckHold: true,
+      appUpdate: { phase: "failed", version: "0.161.0", reason: "error sending request for url (http://127.0.0.1/latest.json)" },
+      appUpdateAfterCheck: after },
+    act: async page => {
+      await page.evaluate(() => {
+        window.__updateCalls = [];
+        const invoke = window.__TAURI_INTERNALS__.invoke;
+        window.__TAURI_INTERNALS__.invoke = (command, args) => {
+          if (command === "app_update_check" || command === "app_update_apply") window.__updateCalls.push({ command, ...args });
+          return invoke(command, args);
+        };
+      });
+      if (place === "settings") await page.click("#view-settings");
+      else await page.locator("#update-banner:visible").waitFor();
+    },
+    expect: async page => {
+      const button = page.locator(place === "settings" ? "#restart-update" : "#update-restart");
+      assert.equal(await button.textContent(), "Try again");
+      await button.click();
+      await page.waitForFunction(() => window.__updateCalls.length > 0);
+      const first = await page.evaluate(() => window.__updateCalls[0]);
+      console.log(`REPRO failed-check Try again (${place}, then ${after.phase}) first call:`, JSON.stringify(first));
+      assert.deepEqual(first, { command: "app_update_check", manual: true }, "a failed check is checked again before any install");
+      if (place === "settings") assert.equal(await page.locator("#settings-update-summary").textContent(), "Checking for updates…");
+      await page.evaluate(() => window.__releaseCheck());
+      if (applies) await page.waitForFunction(() => window.__updateCalls.some(call => call.command === "app_update_apply"));
+      else {
+        await page.waitForFunction(() => document.querySelector("#settings-update-summary").textContent === "Automatic updates are off. You are up to date.");
+        await page.waitForTimeout(300);
+      }
+      const calls = await page.evaluate(() => window.__updateCalls);
+      assert.deepEqual(calls, [{ command: "app_update_check", manual: true }, ...(applies ? [{ command: "app_update_apply", explicit: true }] : [])]);
+    },
+  })),
+  // Check now pressed while Try again's check runs is acknowledged once; the next Check now is a new check, not "already checking".
+  { name: "failed-check-try-again-check-now-acknowledged-once",
+    state: { installed: true, signedIn: true, connected: true, platform: "darwin", arch: "arm64", autoUpdates: false, update, nativeManualCheckHold: true,
+      appUpdate: { phase: "failed", version: "0.161.0", reason: "error sending request for url (http://127.0.0.1/latest.json)" }, appUpdateAfterCheck: { phase: "current" } },
+    act: page => page.click("#view-settings"),
+    expect: async page => {
+      const summary = page.locator("#settings-update-summary");
+      // The window's own automatic check at start is in appChecks too, so only manual checks are counted.
+      const manualChecks = () => page.evaluate(() => (window.__renderState.appChecks ?? []).filter(check => check.manual).length);
+      await page.click("#restart-update");
+      await page.waitForFunction(() => (window.__renderState.appChecks ?? []).filter(check => check.manual).length === 1);
+      await page.click("#check-updates");
+      assert.equal(await summary.textContent(), "Already checking for updates…");
+      assert.equal(await manualChecks(), 1, "Check now during the retry's check starts no second check");
+      await page.evaluate(() => window.__releaseCheck());
+      await page.waitForFunction(() => document.querySelector("#settings-update-summary").textContent === "Automatic updates are off. You are up to date.");
+      await page.click("#check-updates");
+      await page.waitForFunction(() => (window.__renderState.appChecks ?? []).filter(check => check.manual).length === 2);
+      assert.equal(await summary.textContent(), "Checking for updates…", "a new check after the retry's check ended is not already running");
+      await page.evaluate(() => window.__releaseCheck());
+      assert.deepEqual(await page.evaluate(() => window.__renderState.appApplies ?? []), []);
+    } },
   ...[
     ["available", "on", "Version 0.161.0 is available. Download update, or close the window to update automatically."],
     ["available", "off", "Version 0.161.0 is available. Automatic updates are off. Choose Download update."],
