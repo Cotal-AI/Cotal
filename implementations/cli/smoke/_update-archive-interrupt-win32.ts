@@ -102,7 +102,7 @@ async function withDriver(name: string, signal: "SIGINT" | "SIGHUP", act: (drive
   };
   const folders = (): string[] => readdirSync(dir).filter((entry) => entry.startsWith(FOLDER));
   const driver = spawn(process.execPath, ["--import", import.meta.resolve("tsx"), join(import.meta.dirname, "_update-archive-interrupt-driver.ts"), dir, signal], {
-    env: { ...process.env, PATH: `${bin}${delimiter}${process.env.PATH ?? ""}`, SMOKE_HANG_DIR: dir, SMOKE_NODE: process.execPath, TEMP: dir, TMP: dir, COTAL_HOME: join(root, "home"), ...smokeTelemetryOff },
+    env: { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), PATH: `${bin}${delimiter}${process.env.PATH ?? ""}`, SMOKE_HANG_DIR: dir, SMOKE_NODE: process.execPath, TEMP: dir, TMP: dir, COTAL_HOME: join(root, "home"), ...smokeTelemetryOff },
     stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
   });
   driver.stdout?.resume(); driver.stderr?.resume();
