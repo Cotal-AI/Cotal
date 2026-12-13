@@ -9,6 +9,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { saveIdpSession } from "@cotal-ai/auth";
+import { emitSentinel } from "@cotal-ai/smoke-kit";
 import { exchangeDesktopRequest } from "../daemon/desktop.js";
 import { createDiskFullState } from "../daemon/disk-state.js";
 import { daemonPathsFor } from "../daemon/endpoint.js";
@@ -20,8 +21,12 @@ import { DAEMON_OWNER_PROTOCOLS } from "../daemon/worker-protocol.js";
 for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_") && !["COTAL_TELEMETRY", "COTAL_SKIP_CONNECTOR_SEED"].includes(key)) delete process.env[key];
 
 let status = 0;
+let passed = 0;
+let failed = 0;
 const report = (cell: string, outcome: "PASS" | "FAIL" | "NOT REACHED", reason: string) => {
   console.log(`${outcome} ${cell}: ${reason}`);
+  if (outcome === "PASS") passed += 1;
+  if (outcome === "FAIL") failed += 1;
   if (outcome === "FAIL") status = Math.max(status, 1);
   if (outcome === "NOT REACHED") status = Math.max(status, 2);
 };
@@ -299,4 +304,5 @@ else if (!again.reached) report(loop, "NOT REACHED", again.reason);
 else if (again.readsInWindow === 1) report(loop, "PASS", "one read in the 4 s that follow the first read after the write");
 else report(loop, "FAIL", `${again.readsInWindow} reads in the 4 s that follow the first read after the write, expected 1`);
 
+emitSentinel({ passed, failed });
 process.exitCode = status;
