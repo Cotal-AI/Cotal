@@ -4,7 +4,8 @@
  *    is graded only with --real-systemd in a disposable account, where a missing unit is a failure;
  *    without the flag those cells are reported as not reached and the exit follows the graded cells;
  *  - a home whose unit cannot be proved stopped is left as it was, and the update exits as before;
- *  - an unreadable receipt is reported at the end with exit 1, after every readable home is handled.
+ *  - an unreadable receipt is reported on stderr after every other step, and the exit is unchanged:
+ *    an update run as the child of \`update --self\` that exits non-zero rolls the whole update back.
  *  Stages a real installed POSIX prefix in a private temp root, seeds homes at a lower version
  *  through the real CLI, upgrades the installed prefix and runs real operator `cotal update` offline.
  *  Never touches the network, never prints child output, and removes its private temp root.
@@ -54,7 +55,8 @@ const SERVICE_RUN_CELL =
 const UNPROVED_CELL =
   "a service home whose unit cannot be proved stopped is left untouched and the update exits as it did before";
 const UNREADABLE_CELL =
-  "an unreadable supervisor receipt is reported at the end with exit 1, and a readable stale home is still handled";
+  "an unreadable supervisor receipt is reported after every other step without changing the update's exit";
+const HOME_LINE = "service home reconciliation";
 const ALL_CELLS = [CONTROL_LABEL, SERVICE_SET_CELL, SERVICE_RUN_CELL, UNPROVED_CELL, UNREADABLE_CELL] as const;
 
 const FAKE_SPACE = "svc-upgrade-space";
@@ -602,8 +604,9 @@ if (!requiredPaths.every((path) => existsSync(path))) {
         const svcTreeAfter = fingerprintPrivateSystemdTree(privateHomeForCells);
         const svcSelAfter = readJsonFile<SelectionRecord>(join(svcSetsDir, "current.json"));
         const untouched = svcTreeAfter === svcTreeBefore && svcSelAfter?.version === oldVersion;
-        const unprovedDetail = `update-exit=${opUpdate.status ?? "null"}, home-unchanged=${svcTreeAfter === svcTreeBefore ? "yes" : "no"}, service-set=${classifyVersion(svcSelAfter?.version, oldVersion, currentVersion)}`;
-        if (opUpdate.status === 0 && untouched) recordPass(UNPROVED_CELL, unprovedDetail);
+        const quiet = !`${opUpdate.stdout}\n${opUpdate.stderr}`.includes(HOME_LINE);
+        const unprovedDetail = `update-exit=${opUpdate.status ?? "null"}, home-unchanged=${svcTreeAfter === svcTreeBefore ? "yes" : "no"}, service-set=${classifyVersion(svcSelAfter?.version, oldVersion, currentVersion)}, home-line=${quiet ? "none" : "printed"}`;
+        if (opUpdate.status === 0 && untouched && quiet) recordPass(UNPROVED_CELL, unprovedDetail);
         else recordFail(UNPROVED_CELL, unprovedDetail);
 
         // A stopped unit needs a real, loaded, inactive user unit, installed only with --real-systemd.
@@ -626,8 +629,8 @@ if (!requiredPaths.every((path) => existsSync(path))) {
           else recordFail(SERVICE_RUN_CELL, rootDetail);
         }
 
-        // An unreadable receipt in another recorded space: every other step still runs, then the
-        // update reports it and exits 1. The readable stale home above is handled as before.
+        // An unreadable receipt in another recorded space: every other step still runs, the update
+        // names it on stderr and exits as it did before. The readable stale home is handled as before.
         let unreadableReady = false;
         try {
           const badDir = serviceSupervisorStore(UNREADABLE_SPACE).directory(true);
@@ -643,12 +646,12 @@ if (!requiredPaths.every((path) => existsSync(path))) {
             workDir,
             makeEnv({ cotalHome: opCotalHome, xdgConfig: opXdgConfig, offline: true }),
           );
-          const said = `${rerun.stdout}\n${rerun.stderr}`;
-          const reported = said.includes("local record input is not valid UTF-8 JSON");
-          const reachedEnd = said.includes("connector integrations refreshed");
+          const line = rerun.stderr.split("\n").find((text) => text.includes(HOME_LINE)) ?? "";
+          const reported = line.includes("✗") && line.includes("local record input is not valid UTF-8 JSON");
+          const reachedEnd = rerun.stdout.includes("connector integrations refreshed");
           const stillUntouched = fingerprintPrivateSystemdTree(privateHomeForCells) === svcTreeBefore;
           const detail = `update-exit=${rerun.status ?? "null"}, reported=${reported ? "yes" : "no"}, refresh-reached=${reachedEnd ? "yes" : "no"}, readable-home-unchanged=${stillUntouched ? "yes" : "no"}`;
-          if (rerun.status === 1 && reported && reachedEnd && stillUntouched) recordPass(UNREADABLE_CELL, detail);
+          if (rerun.status === 0 && reported && reachedEnd && stillUntouched) recordPass(UNREADABLE_CELL, detail);
           else recordFail(UNREADABLE_CELL, detail);
         }
       }
