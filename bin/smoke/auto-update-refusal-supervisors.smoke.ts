@@ -1,0 +1,180 @@
+/**
+ * What the native supervisors do with an automatic updater that stopped on a refusal. The portable suite
+ * (smoke:auto-update-refusal-retry) uses the detached fixture, which neither settleLinuxUpdate nor the launchd
+ * runner and cleanLaunchUpdate ever see.
+ *
+ * Linux: starts one transient systemd user unit through startLinuxUpdate, records it by its exact name and
+ * touches it with `systemctl --user` only. macOS: bootstraps one launchd job of its own label into the user's
+ * gui domain. Each arm prints NOT REACHED where its platform or manager is absent, which counts as a failure.
+ *
+ * Run: pnpm smoke:auto-update-refusal-supervisors
+ */
+import "../../implementations/cli/smoke/update-isolation.js";
+import { createHash, randomBytes } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
+import { spawnSync } from "node:child_process";
+import { setTimeout as delay } from "node:timers/promises";
+import { emitSentinel, smokeTelemetryOff } from "@cotal-ai/smoke-kit";
+import { createSystemdSource } from "@cotal-ai/cli/service-systemd-files";
+import { UPDATE_HOUR_MS } from "@cotal-ai/workspace";
+import { cleanLinuxUpdate, linuxUpdateReceipt, startLinuxUpdate } from "../daemon/update-linux.js";
+import { cleanLaunchUpdate, readLaunchUpdateResult, renderUpdateLaunchAgent } from "../daemon/update-launchd.js";
+
+const savedEnv = { PATH: process.env.PATH, HOME: process.env.HOME, COTAL_HOME: process.env.COTAL_HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME };
+for (const key of Object.keys(process.env)) {
+  if (key.startsWith("COTAL_")) delete process.env[key];
+}
+Object.assign(process.env, smokeTelemetryOff);
+process.env.NO_COLOR = "1";
+process.env.COTAL_SKIP_CONNECTOR_SEED = "1";
+
+interface AttemptRecord { version?: string; failures: number; result: string; next: number; deferred?: string; linuxInterrupted?: boolean; }
+
+let passed = 0;
+let failed = 0;
+const check = (label: string, cond: boolean, facts: string): void => {
+  if (cond) { passed++; console.log(`  ✓ ${label}`); return; }
+  failed++;
+  console.log(`  ✗ FAIL: ${label} [${facts}]`);
+};
+const notReached = (label: string, reason: string): void => {
+  failed++;
+  console.log(`  ✗ NOT REACHED: ${label} [${reason}]`);
+};
+const facts = (record: AttemptRecord, before: number): string =>
+  `failures=${record.failures} next_sec=${Math.round((record.next - before) / 1000)} deferred=${record.deferred !== undefined ? "yes" : "no"} interrupted=${record.linuxInterrupted === true ? "yes" : "no"} result=${JSON.stringify(record.result.slice(0, 80))}`;
+
+const LABELS = {
+  linuxSettle: "linux: the supervisor keeps a counted refusal's recorded result and does not mark it interrupted",
+  launchdCount: "launchd: an updater that stopped on a refusal is counted as a failed attempt",
+  launchdText: "launchd: the recorded result does not tell a person to run the update again",
+  launchdSignal: "launchd: an updater ended by a signal is counted as a failed attempt",
+} as const;
+
+const BIN_RAW = join(import.meta.dirname, "..", "dist", "cotal.js");
+const BIN = existsSync(BIN_RAW) ? realpathSync.native(BIN_RAW) : BIN_RAW;
+const RUNNER = join(import.meta.dirname, "..", "dist", "daemon", "update-launchd-runner.js");
+const scratch = realpathSync.native(mkdtempSync(join(tmpdir(), "autoupd-refusal-sup-")));
+chmodSync(scratch, 0o700);
+
+const mkPrivate = (...dirs: string[]): void => {
+  for (const dir of dirs) { mkdirSync(dir, { recursive: true, mode: 0o700 }); chmodSync(dir, 0o700); }
+};
+const stubBin = join(scratch, "stub-bin");
+mkPrivate(stubBin);
+writeFileSync(join(stubBin, "npm"), '#!/bin/sh\nif [ "$1 $2 $3" = "view cotal-ai@latest version" ]; then printf \'"99.0.0"\\n\'; exit 0; fi\nif [ "$1" = "--version" ]; then printf \'10.0.0\\n\'; exit 0; fi\nexit 1\n', { mode: 0o755 });
+
+/** A private home whose Cotal folder holds a corrupt mesh record, so the real updater stops at its Manager continuity check. */
+const fixture = (name: string): string => {
+  const dir = join(scratch, name), home = join(dir, "home"), cotal = join(home, ".cotal"), xdg = join(dir, "xdg");
+  mkPrivate(dir, home, cotal, join(cotal, "meshes"), xdg);
+  writeFileSync(join(cotal, "meshes", "broken.json"), "{corrupt\n", { mode: 0o600 });
+  const now = Date.now();
+  writeFileSync(join(cotal, "update-check.json"), `${JSON.stringify({ v: 1, latest: "99.0.0", checkedAt: now, attemptedAt: now, firstSeenAt: now - 2 * UPDATE_HOUR_MS })}\n`, { mode: 0o600 });
+  Object.assign(process.env, { HOME: home, COTAL_HOME: cotal, XDG_CONFIG_HOME: xdg });
+  return cotal;
+};
+/** The record the scheduler writes before it hands the attempt to a supervisor. */
+const scheduled = (cotal: string): number => {
+  const before = Date.now();
+  writeFileSync(join(cotal, "update-attempt.json"), `${JSON.stringify({ version: "99.0.0", failures: 0, result: "updating to 99.0.0", next: before + UPDATE_HOUR_MS })}\n`, { mode: 0o600 });
+  return before;
+};
+const readAttempt = (cotal: string): AttemptRecord => JSON.parse(readFileSync(join(cotal, "update-attempt.json"), "utf8")) as AttemptRecord;
+const until = async (read: () => boolean, ms: number): Promise<boolean> => {
+  const end = Date.now() + ms;
+  while (Date.now() < end) { if (read()) return true; await delay(100); }
+  return false;
+};
+const run = (tool: string, args: string[]) => spawnSync(tool, args, { encoding: "utf8", timeout: 20_000 });
+
+async function linuxCell(): Promise<void> {
+  if (process.platform !== "linux") return notReached(LABELS.linuxSettle, "this host is not Linux");
+  if (!existsSync(BIN)) return notReached(LABELS.linuxSettle, "bin/dist/cotal.js is not built");
+  if (run("systemctl", ["--user", "show-environment"]).status !== 0) return notReached(LABELS.linuxSettle, "no systemd user manager answers systemctl --user");
+  const cotal = fixture("linux");
+  const before = scheduled(cotal);
+  let unit: string | undefined;
+  const ctl = (...args: string[]) => run("systemctl", ["--user", ...args]);
+  try {
+    startLinuxUpdate(process.execPath, BIN, "99.0.0", 0, false, 120_000);
+    unit = `cotal-update-${(JSON.parse(readFileSync(linuxUpdateReceipt(), "utf8")) as { id: string }).id}.service`;
+    const ended = await until(() => ["failed", "exited"].includes(ctl("show", "-p", "SubState", "--value", unit!).stdout.trim()), 90_000);
+    // Reached only when the updater ran, exited 1 and rewrote the record the scheduler left.
+    if (!ended || ctl("show", "-p", "ExecMainStatus", "--value", unit).stdout.trim() !== "1" || readAttempt(cotal).result === "updating to 99.0.0")
+      return notReached(LABELS.linuxSettle, "the transient updater did not exit 1 after rewriting its record");
+    if (cleanLinuxUpdate() !== "settled") return notReached(LABELS.linuxSettle, "the supervisor did not settle the unit");
+    const record = readAttempt(cotal);
+    check(LABELS.linuxSettle,
+      record.failures >= 1 && record.deferred === undefined && record.linuxInterrupted !== true
+        && record.result !== "Automatic updater ended before completing" && record.next >= before + UPDATE_HOUR_MS - 5_000,
+      facts(record, before));
+  } catch (error) {
+    notReached(LABELS.linuxSettle, `the supervisor could not start or settle its unit (${(error as { code?: string }).code ?? "no code"})`);
+  } finally {
+    if (unit) { ctl("stop", unit); ctl("reset-failed", unit); }
+  }
+}
+
+/** One launchd job of this suite's own label: the real runner starts `entry update --self`, and the real cleanLaunchUpdate settles it. */
+async function launchdRun(cotal: string, entry: string): Promise<{ record: AttemptRecord; before: number } | string> {
+  const uid = process.getuid!();
+  const label = `ai.cotal.update.${randomBytes(16).toString("hex")}`;
+  const argv = [process.execPath, realpathSync.native(RUNNER), label, entry];
+  const source = join(cotal, `${label}.plist`);
+  const text = renderUpdateLaunchAgent(label, argv, process.env);
+  const sha256 = createHash("sha256").update(text).digest("hex");
+  const before = scheduled(cotal);
+  createSystemdSource(source, text, sha256, true);
+  writeFileSync(join(cotal, "update-launchd.json"), `${JSON.stringify({ label, source, sha256, argv, failures: 0 })}\n`, { mode: 0o600 });
+  try {
+    if (run("/bin/launchctl", ["bootstrap", `gui/${uid}`, source]).status !== 0) return "launchctl cannot bootstrap a job into this account's gui domain";
+    if (!await until(() => readLaunchUpdateResult()?.done === true, 90_000)) return "the launchd runner did not finish";
+    if (cleanLaunchUpdate() === "pending") return "launchd still holds the updater job";
+    return { record: readAttempt(cotal), before };
+  } catch (error) {
+    return `the launchd job could not be settled (${(error as { code?: string }).code ?? "no code"})`;
+  } finally {
+    run("/bin/launchctl", ["bootout", `gui/${uid}/${label}`]);
+  }
+}
+
+async function launchdCells(): Promise<void> {
+  const all = [LABELS.launchdCount, LABELS.launchdText, LABELS.launchdSignal];
+  if (process.platform !== "darwin") return all.forEach(label => notReached(label, "this host is not macOS"));
+  if (!existsSync(BIN) || !existsSync(RUNNER)) return all.forEach(label => notReached(label, "bin/dist is not built"));
+
+  const refused = await launchdRun(fixture("launchd-refusal"), BIN);
+  const log = (): string => { try { return readFileSync(join(process.env.COTAL_HOME!, "update-attempt.log"), "utf8"); } catch { return ""; } };
+  // Reached only when the real updater stopped at the check the portable suite's refusal cells use.
+  if (typeof refused === "string" || !/running manager continuity check/.test(log())) {
+    const reason = typeof refused === "string" ? refused : "the updater did not stop at its continuity check";
+    notReached(LABELS.launchdCount, reason); notReached(LABELS.launchdText, reason);
+  } else {
+    check(LABELS.launchdCount, refused.record.failures >= 1 && refused.record.next >= refused.before + UPDATE_HOUR_MS - 5_000, facts(refused.record, refused.before));
+    check(LABELS.launchdText, !/cotal update --self/.test(refused.record.result), facts(refused.record, refused.before));
+  }
+
+  const cotal = fixture("launchd-signal");
+  const entry = join(scratch, "killed-updater.js");
+  writeFileSync(entry, 'process.kill(process.pid, "SIGKILL");\n', { mode: 0o600 });
+  const killed = await launchdRun(cotal, entry);
+  if (typeof killed === "string") notReached(LABELS.launchdSignal, killed);
+  else check(LABELS.launchdSignal, killed.record.failures >= 1 && killed.record.next >= killed.before + UPDATE_HOUR_MS - 5_000, facts(killed.record, killed.before));
+}
+
+try {
+  process.env.PATH = `${stubBin}${delimiter}${savedEnv.PATH ?? ""}`;
+  await linuxCell();
+  await launchdCells();
+} finally {
+  for (const [key, value] of Object.entries(savedEnv)) {
+    if (value === undefined) delete process.env[key]; else process.env[key] = value;
+  }
+  rmSync(scratch, { recursive: true, force: true });
+}
+
+emitSentinel({ passed, failed });
+process.exit(failed ? 1 : 0);
