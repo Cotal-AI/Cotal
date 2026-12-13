@@ -58,6 +58,7 @@ const LABELS = {
   launchdText: "launchd: the recorded result does not tell a person to run the update again",
   launchdSignal: "launchd: an updater ended by a signal is counted as a failed attempt",
   launchdSecond: "launchd: the second counted refusal waits a day and keeps the updater's own result",
+  launchdSignalSecond: "launchd: a second updater ended by a signal is counted and waits a day",
 } as const;
 
 const BIN_RAW = join(import.meta.dirname, "..", "dist", "cotal.js");
@@ -168,7 +169,7 @@ async function settle(ms: number): Promise<"failed" | "completed" | "absent" | u
 }
 
 async function launchdCells(): Promise<void> {
-  const all = [LABELS.launchdCount, LABELS.launchdText, LABELS.launchdSignal, LABELS.launchdSecond];
+  const all = [LABELS.launchdCount, LABELS.launchdText, LABELS.launchdSignal, LABELS.launchdSecond, LABELS.launchdSignalSecond];
   if (process.platform !== "darwin") return skipArm("launchd");
   if (!existsSync(BIN) || !existsSync(RUNNER)) return all.forEach(label => notReached(label, "bin/dist is not built"));
 
@@ -194,6 +195,11 @@ async function launchdCells(): Promise<void> {
   const killed = await launchdRun(cotal, entry);
   if (typeof killed === "string") notReached(LABELS.launchdSignal, killed);
   else check(LABELS.launchdSignal, killed.record.failures >= 1 && killed.record.next >= killed.before + UPDATE_HOUR_MS - 5_000, facts(killed.record, killed.before));
+
+  // Nothing counted the killed updater, so the settlement does, from the receipt's earlier failure: the second failure waits a day.
+  const killedAgain = await launchdRun(fixture("launchd-signal-second"), entry, 1);
+  if (typeof killedAgain === "string") notReached(LABELS.launchdSignalSecond, killedAgain);
+  else check(LABELS.launchdSignalSecond, killedAgain.record.failures === 2 && killedAgain.record.next >= killedAgain.before + 24 * UPDATE_HOUR_MS - 5_000, facts(killedAgain.record, killedAgain.before));
 }
 
 const stopped = (): void => {

@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { writeSecretFileAtomic } from "@cotal-ai/core";
 import { assertSystemdSource, createSystemdSource } from "@cotal-ai/cli/service-systemd-files";
 import { darwinLaunchdJob } from "@cotal-ai/seat";
-import { homeCotalDir, logicalExecutionEntry, readLocalRecordSource, UPDATE_HOUR_MS } from "@cotal-ai/workspace";
+import { homeCotalDir, logicalExecutionEntry, readLocalRecordSource, UPDATE_DAY_MS, UPDATE_HOUR_MS } from "@cotal-ai/workspace";
 import { daemonStartedByOwnedService } from "./install.js";
 import { daemonPaths } from "./endpoint.js";
 import { processBirth } from "./lifetime.js";
@@ -153,8 +153,12 @@ export function cleanLaunchUpdate(): "pending" | "failed" | "completed" | "absen
     if (!source) throw new Error("automatic update attempt record is missing");
     const attempt = JSON.parse(source.toString("utf8"));
     if (!Number.isInteger(attempt.failures) || attempt.failures < 0) throw new Error("automatic update failure budget is invalid");
-    // The receipt captures the prior count. Repeating after a partial cleanup cannot count twice.
-    writeSecretFileAtomic(attemptPath, `${JSON.stringify({ ...attempt, failures: launchUpdateFailureCount(attempt.failures, recorded.failures), result: expired ? UPDATE_HANDOFF_TIMEOUT : `launchd updater exited without confirming completion${UPDATE_RETRY_SUFFIX}`, next: Date.now() + UPDATE_HOUR_MS })}\n`);
+    // An updater that counted itself has recorded its own wait and result, and a repeated cleanup finds that count too: neither is rewritten.
+    // Otherwise the stop is counted here from the receipt's prior count, with the wait the count earns.
+    if (!(attempt.failures > recorded.failures)) {
+      const failures = launchUpdateFailureCount(attempt.failures, recorded.failures);
+      writeSecretFileAtomic(attemptPath, `${JSON.stringify({ ...attempt, failures, result: expired ? UPDATE_HANDOFF_TIMEOUT : `launchd updater exited without confirming completion${UPDATE_RETRY_SUFFIX}`, next: Date.now() + (failures >= 2 ? UPDATE_DAY_MS : UPDATE_HOUR_MS) })}\n`);
+    }
   }
   assertSystemdSource(recorded.source, recorded.sha256, true);
   rmSync(launchUpdateResultPath(), { force: true });
