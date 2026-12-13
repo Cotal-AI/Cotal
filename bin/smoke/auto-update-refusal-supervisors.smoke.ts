@@ -23,6 +23,7 @@ import { emitSentinel, skipSuite, smokeTelemetryOff } from "@cotal-ai/smoke-kit"
 // message, a stack or a path, since this suite runs in a public log. The platform modules load there too, so that a load failure is caught.
 type Linux = typeof import("../daemon/update-linux.js");
 type Launchd = typeof import("../daemon/update-launchd.js");
+let LaunchUpdateBudgetRefusal: Launchd["LaunchUpdateBudgetRefusal"];
 let UPDATE_HOUR_MS = 0;
 let updaterEndedBeforeCompleting = "";
 let createSystemdSource: typeof import("@cotal-ai/cli/service-systemd-files").createSystemdSource;
@@ -171,16 +172,12 @@ async function settle(ms: number): Promise<"failed" | "completed" | "absent" | u
   return undefined;
 }
 
-/** Like settle, but a refusal is an answer: a settlement that throws on every call once the runner has gone has refused, and keeps its receipt. */
+/** Like settle, but the settlement's own refusal of an unsafe count is an answer, told by its class and never by its message. Any other throw,
+ *  from a custody check that has not settled yet, is retried; one that never ends is not an answer, and is not reached. */
 async function settleOrRefuse(ms: number): Promise<"failed" | "completed" | "absent" | "refused" | undefined> {
-  let thrown = 0;
-  const runnerGone = (): boolean => {
-    try { const result = readLaunchUpdateResult(); if (!result) return true; process.kill(result.pid, 0); return false; }
-    catch (error) { return (error as { code?: string }).code === "ESRCH" || (error as { code?: string }).code === undefined; }
-  };
   for (const end = Date.now() + ms; Date.now() < end; await delay(500)) {
-    try { const answer = cleanLaunchUpdate(); if (answer !== "pending") return answer; thrown = 0; }
-    catch { thrown++; if (thrown >= 10 && runnerGone()) return "refused"; }
+    try { const answer = cleanLaunchUpdate(); if (answer !== "pending") return answer; }
+    catch (error) { if (error instanceof LaunchUpdateBudgetRefusal) return "refused"; }
   }
   return undefined;
 }
@@ -272,7 +269,7 @@ try {
   ({ createSystemdSource } = await import("@cotal-ai/cli/service-systemd-files"));
   ({ UPDATE_HOUR_MS, updaterEndedBeforeCompleting } = await import("@cotal-ai/workspace"));
   ({ cleanLinuxUpdate, linuxUpdateReceipt, startLinuxUpdate } = await import("../daemon/update-linux.js"));
-  ({ cleanLaunchUpdate, readLaunchUpdateResult, renderUpdateLaunchAgent } = await import("../daemon/update-launchd.js"));
+  ({ cleanLaunchUpdate, readLaunchUpdateResult, renderUpdateLaunchAgent, LaunchUpdateBudgetRefusal } = await import("../daemon/update-launchd.js"));
   step = "scratch";
   prepareScratch();
   process.env.PATH = `${stubBin}${delimiter}${savedEnv.PATH ?? ""}`;
