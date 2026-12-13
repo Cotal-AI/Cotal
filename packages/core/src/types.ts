@@ -198,7 +198,8 @@ export interface PresencePrompts {
  *  context and cost, `setModel` switches the model the harness runs, `sent` reads back what the
  *  owner sent it, `steer` hands the owner's words to the turn it is running, `options` reads the
  *  harness's settings, `setOption` changes one, `nativeControls` reads the harness's native controls
- *  and the state of an action, and `nativeActions` acts on one. False means that
+ *  and the state of an action, `nativeActions` acts on one, and `turnNow` stops the turn it is running
+ *  and starts one on its owner's words ahead of everything queued. False means that
  *  call answers `unimplemented`, or `supported: false` for `usage`.
  *  A process older than a flag omits it, which reads as false. */
 export interface PresenceAgentEndpoint {
@@ -209,6 +210,7 @@ export interface PresenceAgentEndpoint {
   setModel?: boolean;
   sent?: boolean;
   steer?: boolean;
+  turnNow?: boolean;
   options?: boolean;
   setOption?: boolean;
   nativeControls?: boolean;

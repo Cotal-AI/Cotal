@@ -398,6 +398,29 @@ describe('interrupt', () => {
     expect(await ask({ op: 'interrupt' })).toEqual({ id: 'r2', op: 'interrupt', outcome: 'interrupted' })
     expect(record.stops).toEqual(['b1', 'b2'])
   })
+  test('an interrupt naming the running turn\'s prompt aborts it', async ($, on) => {
+    mock.clock(on)
+    const { ask, record } = seat(on, { abort: completes($) })
+    await start($)
+    await $.turn.start({ text: 'hi', turnId: 't1' })
+    expect(await ask({ op: 'interrupt', prompt: 'p1' })).toEqual({ id: 'r1', op: 'interrupt', outcome: 'interrupted' })
+    expect(record.aborts).toEqual(['t1'])
+  })
+  test('an interrupt naming another prompt is idle and aborts nothing', async ($, on) => {
+    const { ask, record } = seat(on, { promptId: () => 'p2' })
+    await start($)
+    await $.turn.start({ text: 'the next turn', turnId: 't2' })
+    expect(await ask({ op: 'interrupt', prompt: 'p1' })).toEqual({ id: 'r1', op: 'interrupt', outcome: 'idle' })
+    expect(record.aborts).toHaveLength(0)
+  })
+  test('an interrupt naming a prompt once the turn ended is idle', async ($, on) => {
+    const { ask, record } = seat(on)
+    await start($)
+    await $.turn.start({ text: 'hi', turnId: 't1' })
+    await $.turn.complete({ turnId: 't1', answer: 'done', durationMs: 5, isAborted: false, reason: 'answer' })
+    expect(await ask({ op: 'interrupt', prompt: 'p1' })).toEqual({ id: 'r1', op: 'interrupt', outcome: 'idle' })
+    expect(record.aborts).toHaveLength(0)
+  })
   test('a turn that ends normally clears the mark before a later interrupt', async ($, on) => {
     mock.clock(on)
     const history: SessionMessage[] = []

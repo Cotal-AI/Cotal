@@ -243,7 +243,8 @@ export class EndpointPrincipalServe {
   /**
    * Set this process's `agentEndpoint` presence field (SPEC §6): the `agent` endpoint commands it
    * serves now. It shows under the same gate as `prompts`, and presence is written at once when the
-   * value changed. An absent `setModel`, `sent` or `steer` is written as false. `native`, when given,
+   * value changed. An absent `setModel`, `sent` or `steer` is written as false; `turnNow` is written
+   * only when given, and its absence reads as false. `native`, when given,
    * is the `nativeControls` counter written in the same presence record as the flags, so no reader
    * sees the flag without its counter or the counter without its flag; `null` removes it. Throws when
    * the `agent` endpoint is not served, and a TypeError for a flag that is not a boolean.
@@ -251,16 +252,19 @@ export class EndpointPrincipalServe {
   async setAgentEndpointPresence(served: PresenceAgentEndpoint, native?: PresenceNativeControls | null): Promise<void> {
     for (const k of ["interrupt", "turn", "images", "usage"] as const)
       if (typeof served?.[k] !== "boolean") throw new TypeError(`agentEndpoint.${k} must be a boolean`);
-    for (const k of ["setModel", "sent", "steer", "options", "setOption", "nativeControls", "nativeActions"] as const)
+    for (const k of ["setModel", "sent", "steer", "options", "setOption", "nativeControls", "nativeActions",
+      "turnNow"] as const)
       if (served[k] !== undefined && typeof served[k] !== "boolean") throw new TypeError(`agentEndpoint.${k} must be a boolean`);
     if (!this.delivery.principalServes.has(AGENT_ENDPOINT))
       throw new Error(`the agentEndpoint presence field belongs to a served "${AGENT_ENDPOINT}" endpoint: call servePrincipal first (SPEC §6)`);
     const was = this.agentEndpointPresence;
     const next = { interrupt: served.interrupt, turn: served.turn, images: served.images, usage: served.usage, setModel: served.setModel ?? false, sent: served.sent ?? false, steer: served.steer ?? false, options: served.options ?? false, setOption: served.setOption ?? false,
-      nativeControls: served.nativeControls ?? false, nativeActions: served.nativeActions ?? false };
+      nativeControls: served.nativeControls ?? false, nativeActions: served.nativeActions ?? false,
+      ...(served.turnNow !== undefined ? { turnNow: served.turnNow } : {}) };
     if (native !== undefined && native !== null && (!Number.isSafeInteger(native?.seq) || native.seq < 0)) throw new TypeError("nativeControls.seq must be a non-negative safe integer");
     const nativeNext = native === undefined ? this.nativePresence : native === null ? undefined : { seq: native.seq };
-    const sameFlags = was && (Object.keys(next) as (keyof PresenceAgentEndpoint)[]).every((k) => was[k] === next[k]);
+    const sameFlags = was && Object.keys(was).length === Object.keys(next).length
+      && (Object.keys(next) as (keyof PresenceAgentEndpoint)[]).every((k) => was[k] === next[k]);
     if (sameFlags && this.nativePresence?.seq === nativeNext?.seq) return;
     this.agentEndpointPresence = next;
     this.nativePresence = nativeNext;

@@ -330,7 +330,7 @@ export function createAppHost(o: AppHostOptions): AppHost {
       let hooks: ClaudeHooks | undefined;
       agent = new MeshAgent(config, env, {
         withholdProcessCwd: true,
-        ...(o.commands ? { commands: claudeCommands({ feed: () => o.commands, interrupting: () => hooks?.interrupting(agent!), warn, onStop: (stop) => agent!.once("stopping", stop), publishes: () => plane?.events !== undefined, steer: { armed: () => plane?.events !== undefined, openTurn: () => plane?.openTurn() } }) } : {}),
+        ...(o.commands ? { commands: claudeCommands({ feed: () => o.commands, interrupting: () => hooks?.interrupting(agent!), warn, onStop: (stop) => agent!.once("stopping", stop), publishes: () => plane?.events !== undefined, steer: { armed: () => plane?.events !== undefined, openTurn: () => plane?.openTurn() }, ...(eventPlaneArmed(config, env) ? { openTurn: () => plane?.openTurn() } : {}) }) } : {}),
       });
       const turns = o.commands ? commandTurns(agent) : undefined;
       agent.on("error", () => process.stderr.write("[cotal-connector] personal connection error; inspect cotal_connection_status\n"));
