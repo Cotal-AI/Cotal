@@ -118,15 +118,24 @@ try {
   const hosted = ready.result.managers.find(launchReady);
   label('setup.hosting-intent-before', existsSync(intent) ? 'present' : 'absent');
   if (!existsSync(intent)) { for (const name of Object.values(NAMES)) notReached(name, 'the fixture space\'s Manager has no hosting intent to withdraw'); finish(); }
-  /** The space's Manager in daemon status as a closed word: the same answering instance, another, a state word, absent or unreadable. */
+  /** The space's Manager in daemon status as a closed word. After a finished removal the daemon keeps the same
+   *  instance as a stopped row with no hosting intent, no pid and no registration cleanup (manager.ts disconnect), or
+   *  lists none: both read "removed". A pending or unconfirmed cleanup can also be stopped, so it reads apart. */
   const managerNow = async () => {
     const reply = await call('daemon', 'status');
     if (!reply.ok) return `unreadable ${closedKind(reply)} ${nativeCode(reply)}`;
-    const item = reply.result.managers?.find(entry => entry.space === space);
-    if (!item) return 'absent';
+    if (!Array.isArray(reply.result?.managers)) return 'malformed';
+    const rows = reply.result.managers.filter(entry => entry?.space === space);
+    if (rows.length === 0) return 'removed';
+    if (rows.length > 1) return 'several';
+    const item = rows[0];
     if (item.instanceId !== hosted.instanceId) return 'other-instance';
-    return item.state === 'answering' && item.connection === undefined ? 'same-answering'
-      : /^[a-z-]{1,32}$/.test(item.state ?? '') ? item.state : 'unclassified';
+    if (item.state === 'answering' && item.connection === undefined) return 'same-answering';
+    if (item.state === 'stopped') {
+      if (item.registrationCleanup !== undefined) return /^[a-z-]{1,32}$/.test(item.registrationCleanup) ? `stopped-cleanup-${item.registrationCleanup}` : 'stopped-cleanup-unclassified';
+      return item.hostingIntent === false && item.pid === undefined ? 'removed' : 'stopped-still-hosted';
+    }
+    return /^[a-z-]{1,32}$/.test(item.state ?? '') ? item.state : 'unclassified';
   };
 
   await run('/usr/bin/open', ['-n', app]);
@@ -186,13 +195,13 @@ try {
     await ax('press-named', 'AXButton', 'Remove');
     const progress = await until(async () => (await ax('dump')).nodes.some(node => node.text === `Removing ${space} from this computer…`), Boolean, 5_000);
     label('remove.progress', progress ? 'seen' : 'not-seen');
-    // A Manager whose cleanup is pending or refused stays in status, so "absent" there is the finished removal.
-    const gone = await until(managerNow, word => word === 'absent', 60_000);
+    // A pending, unknown or refused cleanup reads as its own word and fails; only "removed" is the finished removal.
+    const gone = await until(managerNow, word => word === 'removed', 60_000);
     const rows = await until(() => ax('count-named', 'AXButton', name), value => value.count === 0, 30_000);
     label('remove.manager', gone ?? await managerNow());
     label('remove.hosting-intent', existsSync(intent) ? 'present' : 'absent');
     label('remove.row', rows ? 'gone' : 'listed');
-    check(NAMES.remove, gone === 'absent' && !existsSync(intent) && rows !== undefined);
+    check(NAMES.remove, gone === 'removed' && !existsSync(intent) && rows !== undefined);
   }
 } catch (error) {
   label('setup.error', error instanceof Error ? error.name : 'thrown');
