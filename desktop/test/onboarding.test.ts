@@ -3077,7 +3077,8 @@ function removeQuestion(a: Awaited<ReturnType<typeof app>>) {
     region, part,
     text: () => region() ? [part("title")?.textContent, region()!.querySelector("p")?.textContent, [...region()!.querySelectorAll("button")].map(button => button.textContent)] : undefined,
     space: () => region()?.closest<HTMLElement>("[data-space]")?.dataset.space,
-    disconnects: () => a.calls.filter(call => call.op === "service-disconnect"),
+    // Requests are built in the page's realm, so they are compared as plain data, as other tests here do.
+    disconnects: () => JSON.parse(JSON.stringify(a.calls.filter(call => call.op === "service-disconnect"))) as Request[],
   };
 }
 const ASKED = (space: string) => [`Remove ${space} from this computer?`, "Its agents on this computer will stop.", ["Cancel", "Remove"]];
@@ -3199,11 +3200,14 @@ test("a status push while the question is open keeps it on the same space, or cl
       a.doc.querySelector<HTMLButtonElement>('#connected-spaces [data-space="team"] .space-actions button')!.click(); await settle();
       const before = a.doc.querySelector('#connected-spaces [data-space="team"]');
       ask.part("remove")!.focus();
-      if (change === "still-removable") { options.account = two([row("other"), row("team", { lastRefusal: "unreachable", observed: "unreachable" })]); }
+      // Reordering repaints every row and leaves the card's title, which takes focus whenever it changes, as it was.
+      if (change === "still-removable") options.account = two([row("other"), row("team")]);
       if (change === "gone") { options.account = two([row("other")]); managers.splice(0, 1); }
       if (change === "not-removable") options.account = two([row("team", { removal: { state: "running" } }), row("other")]);
+      const title = a.node("connection-title").textContent;
       await a.push();
       assert.notEqual(a.doc.querySelector('#connected-spaces [data-space="team"]'), before, `${change}: the push replaced the rows`);
+      if (change === "still-removable") assert.equal(a.node("connection-title").textContent, title, "the push left the card title as it was");
       if (change === "still-removable") {
         assert.deepEqual(ask.text(), ASKED("My team"), "the question stays open");
         assert.equal(ask.space(), "team", "on the same space, not on the row now in its place");
