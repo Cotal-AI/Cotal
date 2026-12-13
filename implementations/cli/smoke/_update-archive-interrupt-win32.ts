@@ -7,18 +7,23 @@
  * nothing here sends either. `process.kill` from another process is TerminateProcess on Windows and reaches no handler, so it cannot
  * stand in for a delivery. The one real delivery attempted is the probe: a Ctrl-Break sent to a child in its own process group through
  * PowerShell (Add-Type, no native addon), which reports NOT REACHED where the runner gives no console to share. It is information for
- * the question of SIGBREAK and does not count against the suite. It touches only the child it started.
+ * the question of SIGBREAK and is not counted. Its helper ends by a bounded self-exit and no pid is ever signalled for it.
+ *
+ * Every process of the npm tree is held by a read-only kernel handle from the moment it is first seen, so that its exit is shown by the
+ * handle and a pid that was reused or cannot be read is never taken for a process that exited. What cannot be shown is reported as unknown
+ * and fails the cell.
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import { defaultStartToken } from "@cotal-ai/workspace";
+import { win32ProcessBinding, type Win32ProcessPin } from "@cotal-ai/workspace";
 import { smokeTelemetryOff } from "@cotal-ai/smoke-kit";
 
 const REACH_MS = 30_000;
 const EXIT_MS = 20_000;
 const FOLDER = "cotal-release-check-";
+const PROBE_HELPER_MS = 15_000;
 const sleep = (ms: number): Promise<void> => new Promise((done) => setTimeout(done, ms));
 
 let passed = 0;
@@ -49,16 +54,42 @@ function writeStandIn(bin: string): void {
   writeFileSync(join(bin, "npm.cmd"), ["@echo off", `"%SMOKE_NODE%" "%~dp0hang.js" %*`, "exit /b %ERRORLEVEL%", ""].join("\r\n"));
 }
 
+const UNKNOWN_TREE = "unknown: a process of the npm tree could not be held by the suite, so its exit cannot be shown";
+
+interface Held { readonly pid: number; readonly pin: Win32ProcessPin }
+
+/** Count the held processes that have exited. A handle that cannot be read makes the answer unknown, never zero. */
+function drained(held: readonly Held[]): { exited: number; unknown: boolean } {
+  let exited = 0, unknown = false;
+  for (const { pin } of held) {
+    try { if (pin.exited()) exited++; } catch { unknown = true; }
+  }
+  return { exited, unknown };
+}
+
+interface DriverRun {
+  readonly reached: boolean;
+  readonly exit: Exit | undefined;
+  readonly pinned: number;
+  readonly exited: number;
+  readonly unknown: string | undefined;
+  readonly folders: string[];
+  readonly answered: string | undefined;
+}
+
 /** One driver run in its own folder. `act` runs once the check's npm tree is up and a private cache folder exists. */
-async function withDriver(name: string, signal: "SIGINT" | "SIGHUP", act: (driver: ChildProcess, exited: Promise<Exit>, dir: string) => Promise<void>): Promise<{
-  reached: boolean; exit: Exit | undefined; alive: number; recorded: number; folders: string[]; answered: string | undefined }> {
+async function withDriver(name: string, signal: "SIGINT" | "SIGHUP", act: (driver: ChildProcess, exited: Promise<Exit>, dir: string) => Promise<void>): Promise<DriverRun> {
   const root = mkdtempSync(join(tmpdir(), `update-archive-interrupt-${name}-`));
   const bin = join(root, "bin"), dir = join(root, "run");
   mkdirSync(bin); mkdirSync(dir);
   mkdirSync(join(root, "home"));
   writeStandIn(bin);
-  const tokens = new Map<number, string | undefined>();
-  const alive = (): number => [...tokens].filter(([pid, token]) => token !== undefined && defaultStartToken(pid) === token).length;
+  const held: Held[] = [];
+  let unknown: string | undefined;
+  const hold = (pid: number): void => {
+    if (pid <= 4 || pid === process.pid || held.some((entry) => entry.pid === pid)) return;
+    try { held.push({ pid, pin: win32ProcessBinding().pinProcess(pid) }); } catch { unknown = UNKNOWN_TREE; }
+  };
   const folders = (): string[] => readdirSync(dir).filter((entry) => entry.startsWith(FOLDER));
   const driver = spawn(process.execPath, ["--import", import.meta.resolve("tsx"), join(import.meta.dirname, "_update-archive-interrupt-driver.ts"), dir, signal], {
     env: { ...process.env, PATH: `${bin}${delimiter}${process.env.PATH ?? ""}`, SMOKE_HANG_DIR: dir, SMOKE_NODE: process.execPath, TEMP: dir, TMP: dir, COTAL_HOME: join(root, "home"), ...smokeTelemetryOff },
@@ -75,22 +106,24 @@ async function withDriver(name: string, signal: "SIGINT" | "SIGHUP", act: (drive
       try { return [JSON.parse(readFileSync(join(dir, entry), "utf8")) as { pid: number; ppid: number }]; } catch { return []; }
     });
     const reached = await until(() => {
-      for (const record of records()) for (const pid of [record.pid, record.ppid]) if (pid > 4 && pid !== process.pid && !tokens.has(pid)) tokens.set(pid, defaultStartToken(pid));
-      return exit !== undefined || (tokens.size >= 2 && [...tokens.values()].every((token) => token !== undefined) && folders().length > 0);
-    }, REACH_MS) && exit === undefined;
+      for (const record of records()) { hold(record.pid); hold(record.ppid); }
+      return exit !== undefined || unknown !== undefined || (held.length >= 2 && folders().length > 0);
+    }, REACH_MS) && exit === undefined && unknown === undefined;
     if (reached) {
       await act(driver, exited, dir);
       await Promise.race([exited, sleep(EXIT_MS)]);
-      await until(() => alive() === 0, 5000);
+      await until(() => drained(held).exited === held.length, 5000);
     }
+    const state = drained(held);
     const answered = existsSync(join(dir, "answered")) ? readFileSync(join(dir, "answered"), "utf8") : undefined;
-    return { reached, exit, alive: alive(), recorded: tokens.size, folders: folders(), answered };
+    return { reached, exit, pinned: held.length, exited: state.exited, unknown: unknown ?? (state.unknown ? UNKNOWN_TREE : undefined), folders: folders(), answered };
   } finally {
     writeFileSync(join(dir, "release"), "1");
     if (exit === undefined) driver.kill();
     await Promise.race([exited, sleep(5000)]);
-    await until(() => alive() === 0, 5000);
-    for (const [pid, token] of tokens) if (token !== undefined && defaultStartToken(pid) === token) { try { process.kill(pid, "SIGKILL"); } catch { /* it ended first */ } }
+    // No pid is signalled: the stand-in polls for `release` and exits by itself, and the driver is ended through its own child handle above.
+    await until(() => drained(held).exited === held.length, 5000);
+    for (const { pin } of held) { try { pin.close(); } catch { /* already closed */ } }
     try { rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* a file a leftover process still holds */ }
   }
 }
@@ -100,14 +133,17 @@ async function reaction(signal: "SIGINT" | "SIGHUP"): Promise<void> {
   const run = await withDriver(signal.toLowerCase(), signal, async (_driver, _exited, dir) => { writeFileSync(join(dir, "go"), "1"); });
   const control = `${signal}: control: the check's npm tree is running and its cache folder exists`;
   if (!run.reached) {
-    notReached(control, "the stand-in did not start or the driver ended first");
+    notReached(control, run.unknown ?? "the stand-in did not start or the driver ended first");
     return;
   }
-  pass(control);
-  console.log(`  driver exit (${signal}): code=${run.exit?.code ?? "null"}, signal=${run.exit?.signal ?? "null"}, answered=${run.answered ?? "no"}`);
-  check(run.alive === 0, `${signal}: no process of the npm tree is left, by pid and start token, after ${proof}`, `alive=${run.alive}, recorded=${run.recorded}`);
+  pass(control, `held=${run.pinned}`);
+  console.log(`  driver exit (${signal}): ${run.exit === undefined ? "not shown ended" : `code=${run.exit.code ?? "null"}, signal=${run.exit.signal ?? "null"}`}, answered=${run.answered ?? "no"}`);
+  const tree = `${signal}: every process of the npm tree is shown exited by its held handle after ${proof}`;
+  if (run.unknown) fail(tree, run.unknown);
+  else check(run.exited === run.pinned, tree, `exited=${run.exited}/${run.pinned}`);
   check(run.folders.length === 0, `${signal}: no cotal-release-check folder is left after ${proof}`, `remaining=${run.folders.length}`);
-  check(run.exit?.code === 1 && run.answered === undefined, `${signal}: the driver ends with status 1, the status Windows gives a terminated process, and the check never answers`, `code=${run.exit?.code ?? "null"}`);
+  check(run.exit?.code === 1 && run.answered === undefined, `${signal}: the driver ends with status 1, the status Windows gives a terminated process, and the check never answers`,
+    run.exit === undefined ? "driver not shown ended" : `code=${run.exit.code ?? "null"}`);
 }
 
 /** Another process's SIGTERM is TerminateProcess on Windows: the handler does not run, so the check's cache folder is left. */
@@ -133,7 +169,6 @@ const PROBE_SCRIPT = [
   `'@`,
   `$pid2 = [Probe]::Start($Node, '"' + $Node + '" "' + $Helper + '" "' + $Dir + '"')`,
   `if ($pid2 -lt 0) { Set-Content (Join-Path $Dir 'verdict') ('start-failed ' + $pid2); exit 0 }`,
-  `Set-Content (Join-Path $Dir 'helper-pid') $pid2`,
   `for ($i = 0; $i -lt 250 -and -not (Test-Path (Join-Path $Dir 'listening')); $i++) { Start-Sleep -Milliseconds 20 }`,
   `$err = [Probe]::Break($pid2)`,
   `if ($err -ne 0) { Set-Content (Join-Path $Dir 'verdict') ('no-console ' + $err); exit 0 }`,
@@ -147,7 +182,7 @@ const PROBE_HELPER = [
   `const dir = process.argv[2];`,
   `process.on("SIGBREAK", () => { fs.writeFileSync(join(dir, "got-break"), "1"); process.exit(0); });`,
   `fs.writeFileSync(join(dir, "listening"), "1");`,
-  `setTimeout(() => process.exit(2), 15000);`,
+  `setTimeout(() => process.exit(2), ${PROBE_HELPER_MS});`,
   ``,
 ].join("\n");
 
@@ -164,13 +199,12 @@ async function deliveryProbe(): Promise<void> {
     await Promise.race([done, sleep(30_000)]);
     const verdict = existsSync(join(dir, "verdict")) ? readFileSync(join(dir, "verdict"), "utf8").trim() : "none";
     console.log(`  delivery probe verdict: ${verdict}`);
-    if (verdict === "delivered") pass(label);
+    if (verdict === "delivered") console.log(`  delivery probe (not counted): ${label}: delivered`);
     else console.log(`  NOT REACHED ${label}: the runner gives the suite no console to share with a child`);
   } finally {
     powershell.kill();
-    const helperPid = existsSync(join(dir, "helper-pid")) ? Number(readFileSync(join(dir, "helper-pid"), "utf8").trim()) : 0;
-    if (helperPid > 4 && !existsSync(join(dir, "got-break"))) { try { process.kill(helperPid, "SIGKILL"); } catch { /* it ended first */ } }
-    await sleep(200);
+    // The helper is not a child of this suite, so it is never signalled: it ends on the Ctrl-Break, or by its own exit after PROBE_HELPER_MS.
+    if (!existsSync(join(dir, "got-break"))) await sleep(PROBE_HELPER_MS + 1000);
     try { rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* a file a leftover process still holds */ }
   }
 }
