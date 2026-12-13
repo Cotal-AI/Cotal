@@ -33,17 +33,8 @@ import { bootDeliveryDaemon } from "./_boot-delivery.js";
 if (process.platform !== "linux") skipSuite("the scripted claude seat runs on the Linux pty runtime");
 
 const here = dirname(fileURLToPath(import.meta.url));
-const root = realpathSync(mkdtempSync(join(tmpdir(), "cotal-claude-sleep-")));
-const home = join(root, "home"), profile = join(root, "profile"), bin = join(root, "bin");
-for (const dir of [home, profile, bin, join(root, ".cotal", "agents")]) mkdirSync(dir, { recursive: true, mode: 0o700 });
-const claude = join(bin, "claude");
-writeFileSync(claude, `#!/bin/sh\nexec "${process.execPath}" "${join(here, "claude-session-proof-seat.mjs")}" "$@"\n`);
-chmodSync(claude, 0o700);
-writeFileSync(join(root, ".mcp.json"), JSON.stringify({ mcpServers: { cotal: { command: "node", args: ["seat.cjs"] } } }));
-for (const seat of ["dozer", "slow-resume-seat", "stuck-resume-seat", "late-join-seat"])
-  writeFileSync(join(root, ".cotal", "agents", `${seat}.md`), `---\nname: ${seat}\nrole: worker\nsubscribe: [general]\nallowSubscribe: [general]\nallowPublish: [general]\n---\nClaude seat.\n`);
-Object.assign(process.env, { HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: profile, COTAL_HOME: join(root, "cotal-home"), PATH: [bin, process.env.PATH ?? ""].join(delimiter) });
-for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_") && key !== "COTAL_HOME") delete process.env[key];
+/** The scratch workspace, set inside the `try` below with the rest of the setup so a failing setup step ends as one failing check. */
+let root = "";
 
 let passed = 0, failed = 0;
 const check = (label: string, condition: boolean, detail?: unknown): void => {
@@ -59,11 +50,25 @@ async function until<T>(probe: () => T | undefined | false, ms: number): Promise
   return undefined;
 }
 type LogEntry = { seat?: string; pid?: number; at?: number; argv?: string[]; hook?: string; reply?: string; channel?: unknown; mcpStart?: boolean };
-/** What one log line is, with no content: its kind, its size and whether it carries `marker`. */
-const shape = (e: LogEntry, marker: string): string => {
-  const kind = e.argv ? "argv" : e.hook ?? (e.channel !== undefined ? "channel" : "unknown");
-  const body = e.reply ?? (e.channel !== undefined ? JSON.stringify(e.channel) : "");
-  return `${e.pid}:${kind}:${body.length}${body.includes(marker) ? ":marker" : ""}`;
+/** What one log line is, as a word from a closed set: the two hook names the checks read are shown, anything else is "other". */
+const kindOf = (e: LogEntry): string => {
+  if (e.argv) return "argv";
+  if (e.channel !== undefined) return "channel";
+  return e.hook === "SessionStart" || e.hook === "UserPromptSubmit" ? e.hook : "other";
+};
+/** A thrown value as a word from a fixed list, so no error text or constructor name reaches the output. */
+const errorCategory = (error: unknown): "assertion" | "timeout" | "parse" | "other" | "not-an-error" => {
+  if (!(error instanceof Error)) return "not-an-error";
+  if (error.name === "AssertionError") return "assertion";
+  if (error.name === "TimeoutError" || /timed? ?out/i.test(error.message)) return "timeout";
+  return error instanceof SyntaxError ? "parse" : "other";
+};
+/** What the log holds, with no content: how many lines of each kind and how many carry `marker`. */
+const shape = (entries: readonly LogEntry[], marker: string) => {
+  const kinds: Record<string, number> = {};
+  for (const e of entries) kinds[kindOf(e)] = (kinds[kindOf(e)] ?? 0) + 1;
+  const carrying = entries.filter((e) => (e.reply ?? (e.channel !== undefined ? JSON.stringify(e.channel) : "")).includes(marker)).length;
+  return { entries: entries.length, kinds, carryingMarker: carrying };
 };
 /** The log's complete lines only: a line still being written waits for the next read. */
 const logEntries = (): LogEntry[] => {
@@ -78,14 +83,29 @@ const flagOf = (argv: readonly string[] | undefined, name: string): string | und
 };
 
 const space = `claude-sleep-${randomUUID().slice(0, 8)}`;
-const auth = await createSpaceAuth(space);
-const broker = await bootBroker(auth);
-saveSpaceAuth(authDir(root), auth);
-const manager = new Manager({ space, servers: broker.servers, runtime: "pty", workspaceRoot: root });
+let startedBroker: Awaited<ReturnType<typeof bootBroker>> | undefined;
+let startedManager: Manager | undefined;
 let delivery: Awaited<ReturnType<typeof bootDeliveryDaemon>> | undefined;
 let peer: CotalEndpoint | undefined;
 let provisioner: CotalEndpoint | undefined;
 try {
+  root = realpathSync(mkdtempSync(join(tmpdir(), "cotal-claude-sleep-")));
+  const home = join(root, "home"), profile = join(root, "profile"), bin = join(root, "bin");
+  for (const dir of [home, profile, bin, join(root, ".cotal", "agents")]) mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const claude = join(bin, "claude");
+  writeFileSync(claude, `#!/bin/sh\nexec "${process.execPath}" "${join(here, "claude-session-proof-seat.mjs")}" "$@"\n`);
+  chmodSync(claude, 0o700);
+  writeFileSync(join(root, ".mcp.json"), JSON.stringify({ mcpServers: { cotal: { command: "node", args: ["seat.cjs"] } } }));
+  for (const seat of ["dozer", "slow-resume-seat", "stuck-resume-seat", "late-join-seat"])
+    writeFileSync(join(root, ".cotal", "agents", `${seat}.md`), `---\nname: ${seat}\nrole: worker\nsubscribe: [general]\nallowSubscribe: [general]\nallowPublish: [general]\n---\nClaude seat.\n`);
+  Object.assign(process.env, { HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: profile, COTAL_HOME: join(root, "cotal-home"), PATH: [bin, process.env.PATH ?? ""].join(delimiter) });
+  for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_") && key !== "COTAL_HOME") delete process.env[key];
+  const auth = await createSpaceAuth(space);
+  const broker = await bootBroker(auth);
+  startedBroker = broker;
+  saveSpaceAuth(authDir(root), auth);
+  const manager = new Manager({ space, servers: broker.servers, runtime: "pty", workspaceRoot: root });
+  startedManager = manager;
   await setupSpaceStreams({ servers: broker.servers, space, creds: await mintCreds(auth, newIdentity(), "provisioner") });
   delivery = await bootDeliveryDaemon({ space, servers: broker.servers, auth, reloadStoreIdentity: workspaceSecretStore(root).identity });
   await manager.start();
@@ -99,7 +119,7 @@ try {
   await peer.start();
 
   const spawned = await manager.startAgent({ name: "dozer", agent: "claude", events: false });
-  check("the Claude Code seat spawns", spawned.ok === true, spawned);
+  check("the Claude Code seat spawns", spawned.ok === true, { ok: spawned.ok === true });
   const seatRow = () => peer!.getRoster().find((p) => p.card.name === "dozer");
   await until(() => seatRow()?.status === "idle", 30_000);
   const firstArgv = logEntries().find((e) => e.seat === "dozer" && e.argv)?.argv;
@@ -111,34 +131,39 @@ try {
 
   const slept = await manager.sleep("dozer");
   const sleptData = slept.data as { sessionId?: string; lifecycleUid?: string } | undefined;
-  check("sleep succeeds with the session the launch pinned", slept.ok === true && pinned !== undefined && sleptData?.sessionId === pinned, { slept, pinned });
+  check("sleep succeeds with the session the launch pinned", slept.ok === true && pinned !== undefined && sleptData?.sessionId === pinned,
+    { ok: slept.ok === true, pinned: pinned !== undefined, sameSession: pinned !== undefined && sleptData?.sessionId === pinned });
   await until(() => seatRow()?.status === "asleep", 10_000);
-  check("peers read the seat as asleep", seatRow()?.status === "asleep", seatRow());
+  const sleepingRow = seatRow();
+  check("peers read the seat as asleep", sleepingRow?.status === "asleep", { present: sleepingRow !== undefined, asleep: sleepingRow?.status === "asleep" });
 
   await peer.unicastAttributed(seatRow()!.card.id, "DM_WHILE_CLAUDE_SLEPT");
   const before = logEntries().length;
   const woke = await manager.wake("dozer");
   const wokeData = woke.data as { sessionId?: string; lifecycleUid?: string; conversation?: string } | undefined;
   check("wake succeeds in the same conversation, session and lifecycle",
-    woke.ok === true && wokeData?.conversation === "same" && wokeData.sessionId === pinned && wokeData.lifecycleUid === sleptData?.lifecycleUid, woke);
+    woke.ok === true && wokeData?.conversation === "same" && wokeData.sessionId === pinned && wokeData.lifecycleUid === sleptData?.lifecycleUid,
+    { ok: woke.ok === true, sameConversation: wokeData?.conversation === "same", sameSession: wokeData?.sessionId === pinned, sameLifecycle: wokeData?.lifecycleUid === sleptData?.lifecycleUid });
 
   const woken = logEntries().slice(before).find((e) => e.seat === "dozer" && e.argv?.includes("--resume"));
   const wokenArgv = woken?.argv;
   const transcript = join(profile, "projects", root.replace(/[^A-Za-z0-9]/g, "-"), `${pinned}.jsonl`);
   check("the woken launch resumes the same transcript by path and does not fork",
-    flagOf(wokenArgv, "--resume") === transcript && !(wokenArgv ?? []).includes("--fork-session") && !(wokenArgv ?? []).includes("--session-id"), { wokenArgv, transcript });
+    flagOf(wokenArgv, "--resume") === transcript && !(wokenArgv ?? []).includes("--fork-session") && !(wokenArgv ?? []).includes("--session-id"),
+    { launched: wokenArgv !== undefined, resumesTranscript: flagOf(wokenArgv, "--resume") === transcript, forks: (wokenArgv ?? []).includes("--fork-session"), pinsSession: (wokenArgv ?? []).includes("--session-id") });
   // Only the relaunched program counts: a seat that never slept would take the same message itself. A
   // message waiting when the session starts rides the SessionStart reply, one that arrives later the
   // next UserPromptSubmit; either hands it to the relaunched program.
   const relayed = woken === undefined ? undefined : await until(() => logEntries().find((e) =>
     e.pid === woken.pid && (e.hook === "SessionStart" || e.hook === "UserPromptSubmit") && e.reply?.includes("DM_WHILE_CLAUDE_SLEPT")), 30_000);
   check("the message sent while the seat slept reaches the relaunched program", relayed !== undefined,
-    { wokenPid: woken?.pid, carriedBy: relayed?.hook, entries: logEntries().map((e) => shape(e, "DM_WHILE_CLAUDE_SLEPT")) });
+    { woken: woken !== undefined, carriedBy: relayed === undefined ? "none" : kindOf(relayed), ...shape(logEntries(), "DM_WHILE_CLAUDE_SLEPT") });
   // The Manager appends the notice to the woken seat's persona, which Claude Code receives as the
   // system-prompt file its argv names; the seat is running, so the launch's file is still there.
   const promptFile = flagOf(wokenArgv, "--append-system-prompt-file");
   const prompt = promptFile !== undefined && existsSync(promptFile) ? readFileSync(promptFile, "utf8") : "";
-  check("the woken seat's system prompt carries the asleep notice", /You were asleep from \S+ to \S+\./.test(prompt), { promptFile, prompt: prompt.slice(-300) });
+  check("the woken seat's system prompt carries the asleep notice", /You were asleep from \S+ to \S+\./.test(prompt),
+    { namedFile: promptFile !== undefined, fileRead: prompt !== "", notice: /You were asleep from \S+ to \S+\./.test(prompt) });
 
 
   // A slow host: the woken program starts its session 19 s after it begins, past 15 s and inside the
@@ -218,16 +243,16 @@ try {
 
   type Stop = (args: Record<string, unknown>, caller: string, admin: boolean) => Promise<{ ok: boolean; error?: string }>;
   const stopped = await (manager as unknown as { opStop: Stop }).opStop({ name: "dozer", graceful: true }, "operator", true);
-  check("the woken seat stops cleanly", stopped.ok === true, stopped);
+  check("the woken seat stops cleanly", stopped.ok === true, { ok: stopped.ok === true });
 } catch (error) {
-  check(`scenario threw: ${(error as Error).stack ?? String(error)}`, false);
+  check("scenario threw", false, { errorCategory: errorCategory(error) });
 } finally {
   await peer?.stop().catch(() => {});
   await provisioner?.stop().catch(() => {});
-  try { await manager.stop({ withAgents: true }); } catch { /* not started */ }
+  try { await startedManager?.stop({ withAgents: true }); } catch { /* not started */ }
   try { await delivery?.stop(); } catch { /* not started */ }
-  await broker.stop();
-  rmSync(root, { recursive: true, force: true });
+  try { await startedBroker?.stop(); } catch { /* not started */ }
+  if (root) rmSync(root, { recursive: true, force: true });
 }
 
 const EXPECTED_CHECKS = 12;
