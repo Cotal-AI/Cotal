@@ -3180,6 +3180,12 @@ test("Remove on the question sends one request for that space, shows its progres
     confirm.click(); confirm.click(); await settle();
     assert.equal(ask.region(), null, "the question closes when Remove is pressed");
     assert.match(a.doc.querySelector('[role="status"][data-action-progress]')?.textContent ?? "", /^Removing My team from this computer…$/, "the progress shows while the request runs");
+    const rowRemove = a.doc.querySelector<HTMLButtonElement>('#connected-spaces [data-space="team"] button[aria-label="Remove My team"]');
+    assert.ok(rowRemove, "the row keeps its Remove while the request runs");
+    assert.deepEqual([rowRemove.disabled, rowRemove.getAttribute("aria-busy"), rowRemove.hasAttribute("data-progress-control")], [true, "true", true],
+      "the progress is on the row's own Remove, which is disabled while the request runs");
+    rowRemove.click(); await settle();
+    assert.equal(ask.region(), null, "the busy row's Remove opens nothing");
     release(); await settle();
     assert.deepEqual(ask.disconnects(), [{ op: "service-disconnect", space: "team" }], "exactly one request, for exactly that space");
     assert.equal(disconnects, 1);

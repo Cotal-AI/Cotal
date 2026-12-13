@@ -353,6 +353,10 @@ export function nativeStub(scenario) {
         return ok({ state: "ready" });
       }
       if (request.op === "service-disconnect") {
+        if (state.holdDisconnect) {
+          state.accountRequests.push({ ...request });
+          await new Promise(resolve => { window.__releaseDisconnect = resolve; });
+        }
         if (state.accountAction) {
           state.accountRequests.push({ ...request });
           if (state.accountAction === "disconnect-busy") await new Promise(() => {});
@@ -2810,6 +2814,51 @@ export const scenarios = [
     state: { installed: true, signedIn: mode !== "signed-out", account: { mode: mode === "signed-out" ? "sign-in-required" : "account", hostSupport: "supported", spaces: mode === "unconnected" ? [] : [{ space: "acme-team", desired: true, observed: mode === "pending" ? "approval-pending" : "starting" }] } },
     expect: async page => { assert.equal(await page.locator("#running-agents").isVisible(), false); assert.equal(await page.locator("#view-apps").isVisible(), true); },
   })),
+  {
+    // A long list's last Remove: the removal's progress must show at the row the person confirmed it in, not at the top of
+    // the card, which is scrolled out of view. Run at 880 wide and again in a short window.
+    name: "remove-question-long-list-progress",
+    state: { installed: true, signedIn: true, connected: true, readyAccountSpaces: true, holdDisconnect: true, account: { mode: "account", hostSupport: "supported", spaces: Array.from({ length: 24 }, (_, index) => ({ space: `team-${index + 1}`, desired: true, observed: "connected" })) } },
+    expect: async page => {
+      const size = page.viewportSize();
+      for (const viewport of [{ width: 880, height: 660 }, { width: 560, height: 540 }]) {
+        await page.setViewportSize(viewport);
+        const space = "team-24";
+        const row = page.locator(`#connected-spaces [data-space="${space}"]`);
+        const remove = row.getByRole("button", { name: `Remove ${space}`, exact: true });
+        await row.scrollIntoViewIfNeeded();
+        await remove.click();
+        const question = row.locator(".remove-confirmation");
+        await question.getByRole("button", { name: "Cancel" }).waitFor();
+        await page.keyboard.press("Escape");
+        assert.equal(await question.count(), 0, "Escape closes the question");
+        await remove.click();
+        await question.getByRole("button", { name: "Remove", exact: true }).click();
+        await page.waitForFunction(() => window.__renderState.accountRequests.some(request => request.op === "service-disconnect"));
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        const seen = await page.evaluate(name => {
+          const inView = box => box.width > 0 && box.height > 0 && box.top >= 0 && box.bottom <= innerHeight && box.left >= 0 && box.right <= innerWidth;
+          const rowNow = document.querySelector(`#connected-spaces [data-space="${name}"]`);
+          const button = [...(rowNow?.querySelectorAll("button") ?? [])].find(item => item.getAttribute("aria-label") === `Remove ${name}`);
+          const spinner = button && getComputedStyle(button, "::after");
+          const box = button?.getBoundingClientRect();
+          return {
+            row: !!rowNow && inView(rowNow.getBoundingClientRect()),
+            button: !!button && inView(box),
+            busy: button?.getAttribute("aria-busy") === "true" && button.hasAttribute("data-progress-control") && button.disabled,
+            spinner: !!spinner && spinner.content !== "none" && parseFloat(spinner.width) > 0 && spinner.animationName !== "none",
+            requests: window.__renderState.accountRequests.filter(request => request.op === "service-disconnect").map(request => request.space),
+          };
+        }, space);
+        assert.deepEqual(seen, { row: true, button: true, busy: true, spinner: true, requests: [space] },
+          `${viewport.width}x${viewport.height}: the confirmed row stays in view and its Remove shows the progress, with one request for that space`);
+        await page.evaluate(() => window.__releaseDisconnect());
+        await page.reload();
+        await page.locator(`#connected-spaces [data-space="team-1"]`).waitFor();
+      }
+      await page.setViewportSize(size);
+    },
+  },
   ...[12, 30].map(count => ({
     name: `connected-long-spaces-${count}`,
     state: { installed: true, signedIn: true, connected: true, readyAccountSpaces: true, account: { mode: "account", hostSupport: "supported", spaces: Array.from({ length: count }, (_, index) => ({ space: `team-${index + 1}-${"nested-project-path-".repeat(5)}`, desired: true, observed: "connected" })) } },
