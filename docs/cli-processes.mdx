@@ -324,8 +324,9 @@ require the exact owned receipt and current native unit observation. An older
 private store is reseeded while the unit is stopped, with a separate retained
 action and refreshed generation/tree digest before start. `cotal update`
 reseeds the same way each installed unit it can prove stopped. A unit it cannot
-prove stopped keeps its store until its next start. An unconfirmed seed is
-never retried. An attributed systemd invocation can be stopped even when
+prove stopped keeps its store until its next start. A home it could not
+reseed is named under service home reconciliation, and the update still exits
+as it would have. An unconfirmed seed is never retried. An attributed systemd invocation can be stopped even when
 systemd started it outside Cotal. `service status` shows a confirmed main-process
 exit without updating the instance record. A control command records a
 confirmed exit before acting on the stopped or failed unit. If the process
