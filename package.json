@@ -1398,6 +1398,7 @@
     "smoke:ext-install-copies": "tsx implementations/cli/smoke/ext-install-copies.smoke.ts",
     "smoke:update-archive-check": "tsx implementations/cli/smoke/update-archive-check.smoke.ts",
     "smoke:service-home-connector-set": "tsx implementations/cli/smoke/service-home-connector-set.smoke.ts",
+    "smoke:service-unit-stale-start": "tsx implementations/cli/smoke/service-unit-stale-start.smoke.ts",
     "smoke:update-limits-freeze": "pnpm --filter @cotal-ai/core build && tsx implementations/cli/smoke/update-limits-freeze.smoke.ts",
     "smoke:update-waits-freeze": "pnpm --filter @cotal-ai/core --filter @cotal-ai/cli build && tsx bin/smoke/update-waits-freeze.smoke.ts",
     "smoke:ext-add-interrupt": "tsx implementations/cli/smoke/ext-add-interrupt.smoke.ts",
