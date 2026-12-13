@@ -1,10 +1,10 @@
 {
   "expected": {
-    "total": 1267,
+    "total": 1273,
     "honest-text": 77,
     "presence-only-glyph/count": 143,
     "command-ack": 25,
-    "non-render/control": 1022
+    "non-render/control": 1028
   },
   "classRationales": {
     "non-render/control": "This candidate handles presence state without making a human work-progress claim. Status tokens, routing, component inputs and presentation metadata are control data; exceptions that report a different kind of status carry an entry-specific reason."
@@ -8984,6 +8984,48 @@
       "anchor": "ered) port.receipt(ref, \"working\"); } };\n  return {\n    d",
       "class": "non-render/control",
       "rationale": "A delivery receipt kind: 'working' asks the broker to restart a copy's ack wait (JetStream's in-progress ack), not a presence state; nothing renders it."
+    },
+    {
+      "path": "extensions/connector-core/src/turn-now-keys.ts",
+      "kind": "status-token",
+      "anchor": "Promise<\"interrupted\" | \"idle\">, isRefusal: (e: unknow",
+      "class": "non-render/control",
+      "rationale": "The outcome of stopping the running turn for turn-now ('idle': no turn was running), not a presence state; nothing renders it."
+    },
+    {
+      "path": "extensions/connector-core/src/turn-now-keys.ts",
+      "kind": "status-token",
+      "anchor": "Promise<\"interrupted\" | \"idle\">;\n    try { asked = Pro",
+      "class": "non-render/control",
+      "rationale": "The outcome of stopping the running turn for turn-now ('idle': no turn was running), not a presence state; nothing renders it."
+    },
+    {
+      "path": "extensions/connector-core/src/turn-now-keys.ts",
+      "kind": "status-token",
+      "anchor": "urnNowStopped => (s === \"idle\" ? \"idle\" : \"interrupted",
+      "class": "non-render/control",
+      "rationale": "The outcome of stopping the running turn for turn-now ('idle': no turn was running), not a presence state; nothing renders it."
+    },
+    {
+      "path": "extensions/connector-core/src/turn-now-keys.ts",
+      "kind": "status-token",
+      "anchor": "pped => (s === \"idle\" ? \"idle\" : \"interrupted\"), (e): ",
+      "class": "non-render/control",
+      "rationale": "The outcome of stopping the running turn for turn-now ('idle': no turn was running), not a presence state; nothing renders it."
+    },
+    {
+      "path": "extensions/connector-core/src/turn-now-keys.ts",
+      "kind": "status-token",
+      "anchor": "Promise<\"interrupted\" | \"idle\">;\n  /** The harness ref",
+      "class": "non-render/control",
+      "rationale": "The outcome of stopping the running turn for turn-now ('idle': no turn was running), not a presence state; nothing renders it."
+    },
+    {
+      "path": "extensions/connector-core/src/turn-now-keys.ts",
+      "kind": "status-token",
+      "anchor": "pped> = Promise.resolve(\"idle\");\n    if (handle !== un",
+      "class": "non-render/control",
+      "rationale": "The outcome of stopping the running turn for turn-now ('idle': no turn was running), not a presence state; nothing renders it."
     }
   ]
 }
