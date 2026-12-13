@@ -1,5 +1,19 @@
 # @cotal-ai/auth
 
+## 0.205.2
+
+### Patch Changes
+
+- 2ab1231: The auth service's fence line now names the class of the last error its lost connection reported at close. It appends "Last connection error class: <class>." with authorization, authentication-expired, protocol, socket with a known socket code (or plain socket) or none, read from the error's type or code and never its text. That error can be older than the close itself, so the class is a lead for the next report and no proof of what closed the connection.
+- 2ab1231: An auth service whose registry registration connection closes now fences and shuts down cleanly instead of keeping its plane claim held. A closed registration connection fences the plane through the registry's own failure path. A stop whose exited status write was lost with that connection logs that the status is unconfirmed and still closes the connection and releases the claim; any other exited write failure still fails the stop and keeps the claim held.
+- 2ab1231: The auth service now stops instead of staying up with a broker connection it can no longer use. Its standing authority connections reconnect without limit, but the broker client still closes one after repeated authorization errors, and the service then kept answering `/health` while every mint failed with "closed connection". When the mint writer, remote-manager issuer, barrier, service callout writer, display-label or auth-admin connection ends closed, the plane fences as it does when a scanner connection is lost: requests refuse as unavailable, a single-space service exits non-zero and a hosted lane closes. Service host discovery keeps its existing closed state.
+- Updated dependencies [7c0e519]
+- Updated dependencies [64df901]
+- Updated dependencies [10f5d38]
+  - @cotal-ai/workspace@0.205.2
+  - @cotal-ai/core@0.205.2
+  - @cotal-ai/lang@0.205.2
+
 ## 0.205.1
 
 ### Patch Changes

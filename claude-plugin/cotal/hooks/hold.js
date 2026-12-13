@@ -70,7 +70,7 @@ async function read($) {
 }
 /** Whether this copy may act on the held attempt `state` records. */
 const owns = (state) => state.held && owned !== undefined && owned.session === state.session && owned.attempt === state.attempt;
-const write = ($, value) => $.state.set(HOLD, value);
+function write($, value) { return $.state.set(HOLD, value); }
 const sameHost = (a, b) => !!a && !!b && a.pid === b.pid && a.start === b.start;
 
 async function hostStopsIdle($) {
