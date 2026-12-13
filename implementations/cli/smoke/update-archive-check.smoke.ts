@@ -313,6 +313,13 @@ if (process.platform === "win32") {
     if (file === process.execPath && args?.[0] === "-e") helpers.count++;
     return (realSpawnSync as (...all: unknown[]) => unknown)(file, args, ...rest);
   }) as typeof childProcess.spawnSync;
+  const realSpawn = childProcess.spawn;
+  const cmdChildren: ChildProcess[] = [];
+  childProcess.spawn = ((file: string, ...rest: unknown[]) => {
+    const child = (realSpawn as (...all: unknown[]) => ChildProcess)(file, ...rest);
+    if (/(?:^|[\\/])cmd\.exe$/i.test(file)) cmdChildren.push(child);
+    return child;
+  }) as typeof childProcess.spawn;
   syncBuiltinESMExports();
 
   interface WinOptions {
@@ -321,7 +328,7 @@ if (process.platform === "win32") {
     /** The stand-in also leaves a process outside the tree it can be found by: its parent has exited. It holds the pipes and a file in the cache. */
     readonly orphan?: boolean;
     /** npm.cmd starts the stand-in with `start "" /b` and ends at once, so cmd.exe exits while the stand-in holds the pipes. The held stand-in
-     *  counts as started only once cmd.exe, found by its recorded pid and start token, has exited. */
+     *  counts as started only once the ChildProcess the check holds for cmd.exe has exited. */
     readonly detach?: boolean;
     /** The stand-in keeps starting children that exit at once, so a capture of its tree can race a member's exit. */
     readonly churn?: boolean;
@@ -357,6 +364,7 @@ if (process.platform === "win32") {
     const startedHung = new Promise<void>(done => { markStarted = done; });
     const work = () => options.work ? options.work(rt, startedHung) : checkReleaseArchives(VERSION, rt);
     helpers.count = 0;
+    cmdChildren.length = 0;
     const started = performance.now();
     const pending: Promise<WinSettled> = winOutcome(options.helper ? withWindowsUpdateIdentity(work) : work()).then(result => { seen.endedAt = performance.now(); return result; });
     const keepers = (): number[] => readdirSync(dir).filter(entry => entry.startsWith("keeper-")).map(entry => Number(entry.slice("keeper-".length)));
@@ -365,9 +373,10 @@ if (process.platform === "win32") {
     let stillAlive = -1;
     let left: string[] = [];
     let records: WinHung[] = [];
-    // cmd.exe is the stand-in's parent; it is seen gone only when its pid no longer carries the start token recorded for it.
+    // cmd.exe is seen gone through the ChildProcess runNpmAsync itself holds for it: its exit is what that call's stop reads, and it does not
+    // depend on a pid that Windows may keep readable while a handle to the exited process is open.
     const rootPid = (): number | undefined => records[0]?.ppid;
-    const rootGone = (): boolean => { const pid = rootPid(); const token = pid === undefined ? undefined : tokens.get(pid); return token !== undefined && defaultStartToken(pid!) !== token; };
+    const rootGone = (): boolean => { const cmd = cmdChildren[0]; return cmd !== undefined && (cmd.exitCode !== null || cmd.signalCode !== null); };
     let rootGoneBeforeStop = false;
     let rootAliveAfter: boolean | undefined;
     try {
@@ -376,8 +385,6 @@ if (process.platform === "win32") {
         records = winRecords(dir);
         for (const record of records) for (const pid of [record.pid, record.ppid]) if (pid > 4 && pid !== process.pid && !tokens.has(pid)) tokens.set(pid, defaultStartToken(pid));
         for (const pid of keepers()) if (!keeperTokens.has(pid)) keeperTokens.set(pid, defaultStartToken(pid));
-        // cmd.exe's token is read while it waits for this file, so its exit afterwards is seen as a changed token.
-        if (options.detach && rootPid() !== undefined && tokens.get(rootPid()!) !== undefined && !existsSync(join(dir, "root-seen"))) writeFileSync(join(dir, "root-seen"), "1");
         const ready = records.length > 0 && (!options.orphan || keeperTokens.size > 0) && (!options.detach || rootGone());
         if (ready) { rootGoneBeforeStop ||= options.detach === true; markStarted(); }
         return ready || seen.endedAt !== undefined;
@@ -400,7 +407,7 @@ if (process.platform === "win32") {
     }
     return { first, viaCmd: records.length > 0 && existsSync(join(dir, "ran-as-batch")), tracked: tokens.size > 0 && [...tokens.values()].every(token => token !== undefined),
       sawFolder: seen.folder, stillAlive, left, elapsed: seen.endedAt === undefined ? undefined : seen.endedAt - started, helpers: helpers.count, keepers: keeperTokens.size,
-      rootGoneBeforeStop, rootAliveAfter };
+      rootGoneBeforeStop, rootAliveAfter, cmdStarted: cmdChildren.length, recorded: records.length > 0 };
   };
   const refusalOf = (run: { first: WinSettled | "hung" }): Error | undefined => run.first !== "hung" && run.first.settled === "refused" ? run.first.error : undefined;
 
@@ -449,11 +456,8 @@ if (process.platform === "win32") {
       ``,
     ].join("\n"));
     writeFileSync(join(stubBin, "npm.cmd"), ["@echo off", `type nul>"%SMOKE_HANG_DIR%\\ran-as-batch"`,
-      // With detach, cmd.exe leaves the stand-in running and waits only until the suite has read cmd.exe's own start token,
-      // so its exit can be told apart from a pid that was never read.
-      `if exist "%SMOKE_HANG_DIR%\\detach" (`, `  start "" /b "%SMOKE_NODE%" "%~dp0hang.js" %*`, "  goto root_wait", ")",
-      `"%SMOKE_NODE%" "%~dp0hang.js" %*`, "exit /b %ERRORLEVEL%",
-      ":root_wait", `if exist "%SMOKE_HANG_DIR%\\root-seen" exit /b 0`, "ping -n 1 -w 100 127.0.0.1 >nul", "goto root_wait", ""].join("\r\n"));
+      `if exist "%SMOKE_HANG_DIR%\\detach" (`, `  start "" /b "%SMOKE_NODE%" "%~dp0hang.js" %*`, "  exit /b 0", ")",
+      `"%SMOKE_NODE%" "%~dp0hang.js" %*`, "exit /b %ERRORLEVEL%", ""].join("\r\n"));
     const control = await runWinCheck("control", false);
     const controlError = control.first !== "hung" && control.first.settled === "refused" ? control.first.error : undefined;
     const reached = softCheck("win32 hung npm: control: a stand-in npm.cmd that exits 1 is started through cmd.exe and the check refuses, so the check reaches npm", control.viaCmd && controlError !== undefined && !(controlError instanceof ReleaseCheckTimedOut));
@@ -479,6 +483,7 @@ if (process.platform === "win32") {
     }
   } finally {
     childProcess.spawnSync = realSpawnSync;
+    childProcess.spawn = realSpawn;
     syncBuiltinESMExports();
     rmSync(winRoot, { recursive: true, force: true });
   }
@@ -515,7 +520,7 @@ if (process.platform === "win32") {
       await recovery.settle();
     } });
     const cmdGone = "win32 cmd.exe gone first: the cells below";
-    if (!rootGone.rootGoneBeforeStop) notReached(cmdGone, "cmd.exe was not shown gone within 5 s of the stand-in starting, so the stop could not be placed after it");
+    if (!rootGone.rootGoneBeforeStop) notReached(cmdGone, !rootGone.recorded ? "the stand-in did not start" : rootGone.cmdStarted === 0 ? "the check started no cmd.exe, so there is no exit to wait for" : "the check's cmd.exe had not exited 5 s after the stand-in started, so the stop could not be placed after it");
     else {
       const rootGoneRefusal = refusalOf(rootGone);
       softCheck(`win32 cmd.exe gone first: a check whose pipes a process started by the batch still holds ends within ${BOUND_MS} ms`, rootGone.first !== "hung");
