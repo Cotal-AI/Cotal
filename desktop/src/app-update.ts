@@ -1,5 +1,5 @@
 import { agentInventory } from "./agents";
-import { launchReady, TEMPORARY_COPY, type ComputerAccount } from "./model";
+import { launchReady, networkState, TEMPORARY_COPY, type ComputerAccount } from "./model";
 
 export type AppUpdatePhase = "unconfigured" | "idle" | "checking" | "current" | "available" | "downloading" | "download-failed" | "ready" | "preparing" | "failed" | "installing";
 export interface AppUpdate {
@@ -172,15 +172,18 @@ export function appliedUpdateProgress(receipt: AppUpdateReceipt | undefined, sta
     return manager?.state !== "starting" && manager?.state !== "restarting" && (manager?.state === "refused" || rows.some(row => row.space === space && ["refused", "unavailable", "stopped"].includes(row.observed)));
   });
   if (failed) return { text: `Couldn't start ${failed}.`, failed: true };
-  const ready = (space: string) => managers.some(manager => manager.space === space && launchReady(manager));
+  const unreachable = (space: string) => rows.some(row => row.space === space && networkState(row.observed));
+  const ready = (space: string) => unreachable(space) || managers.some(manager => manager.space === space && launchReady(manager));
   const next = names.find(space => !ready(space));
   if (next) {
-    const position = names.length > 1 ? ` (${names.filter(ready).length + 1} of ${names.length})` : "";
+    const steps = names.filter(space => !unreachable(space));
+    const position = steps.length > 1 ? ` (${steps.filter(ready).length + 1} of ${steps.length})` : "";
     return { text: `Starting ${next}${position}…` };
   }
   const inventory = agentInventory(status);
   const inUse = (space: string) => names.length === 0 || names.includes(space);
-  if (!inventory.available || inventory.unreadable.some(inUse) || inventory.agents.some(agent => inUse(agent.space) && !ready(agent.space)) || !Array.isArray(status.managers) || (names.length === 0 && !managers.every(launchReady))) return { text: "Checking agent apps…" };
+  const outageExplains = (space: string) => unreachable(space) && inventory.starting.includes(space);
+  if (!inventory.available || inventory.unreadable.some(space => inUse(space) && !outageExplains(space)) || inventory.agents.some(agent => inUse(agent.space) && !ready(agent.space)) || !Array.isArray(status.managers) || (names.length === 0 && !managers.every(launchReady))) return { text: "Checking agent apps…" };
 }
 
 /** What the window says while an installed update waits for its background service. `waitedMs` is how long status requests

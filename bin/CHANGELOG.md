@@ -1,5 +1,37 @@
 # cotal-ai
 
+## 0.205.1
+
+### Patch Changes
+
+- 454a1ec: After an update, the desktop app now shows a space it can't reach as offline, instead of staying on "Starting <space>…" until the connection comes back. Settings reports the update as installed.
+- f57fe3b: After an update, the desktop app no longer shows "That didn't finish" when several of its start-up requests run at once. A request that finds the app busy now waits its turn instead of failing.
+- f47be59: In the desktop app, Try again after a failed update check or install now checks for updates first and then goes on in the same press. When the check confirms the update, or finds a newer one, it installs it. When the check finds you are up to date, it installs nothing. When the check fails again, it installs the update it already downloaded and verified. Install again after setup stopped partway follows the same rule.
+- 27007d6: On macOS, the desktop app no longer stays on "Installing Cotal…" after it stopped partway through installing an update. At the next start it reads the unfinished record against its own version: on the new version it shows the update as installed and waits for the background service as usual, on the old version it says the update couldn't finish installing and offers Try again, and after a newer build was installed by hand it shows nothing.
+- 67312ad: The automatic update's hand-off on macOS and Windows now stops after 30 minutes, as it already does on Linux, and counts the stopped attempt as a failure that the daemon retries once the hand-off is confirmed over. The Windows scheduled task gets a 30-minute execution limit, the macOS runner ends an updater that runs past it, and both hand-off receipts record the limit and a deadline. Past that deadline the daemon stops a live macOS job, and Task Scheduler stops the Windows helper at the task's limit. The daemon then records "Automatic update timed out; retrying automatically" and counts the failure. A Windows helper that ends before it confirms its job empty is counted once and recorded as "The last automatic update was interrupted." After two failed attempts at the same version, the status says so instead of promising a retry. A receipt written by an earlier release has no deadline and keeps its previous behavior. The Manager's own scheduled task is unchanged.
+- bc69d2a: On Linux and macOS, interrupting `cotal update --self` while it checks the release archives no longer leaves an npm process and a `cotal-release-check` folder behind. Ctrl-C, a termination or a hangup during that check now stops the check's npm process groups, removes their private caches, and then ends the command as the signal would have, before any installed package is replaced.
+- 9c0ee4d: On Windows, `cotal update --self` no longer waits without end when an npm call of the release archive check stops answering. The check's time limits now apply on Windows as on Linux and macOS: when one comes, or when Cotal stops checking the release being left, it ends the npm processes it captures under cmd.exe at that moment, reading cmd.exe's identity when the stop comes while Cotal still holds it as its child, removes the check's private cache and refuses with the existing timeout message. A process started after that capture which holds none of npm's output is neither ended nor detected. If the tree cannot be shown ended, or a process outside it still holds npm's output after a second, the update refuses and keeps the private cache; on Windows no later update removes that cache.
+- 757722b: On Windows, interrupting `cotal update --self` while it checks the release archives no longer leaves npm processes and a `cotal-release-check` folder behind. Ctrl-C or closing the console during that check now ends the npm processes it finds under cmd.exe and removes the check's private cache before the command ends, with exit status 1, before any installed package is replaced. Windows never sends a termination signal, and after a console close it gives the command only a few seconds, so the cleanup may not finish in that case.
+- Updated dependencies [e167d8e]
+- Updated dependencies [23ac908]
+- Updated dependencies [0a320f5]
+- Updated dependencies [bc69d2a]
+- Updated dependencies [aaba155]
+- Updated dependencies [9c0ee4d]
+- Updated dependencies [757722b]
+- Updated dependencies [a4449d2]
+  - @cotal-ai/core@0.205.1
+  - @cotal-ai/cli@0.205.1
+  - @cotal-ai/manager@0.205.1
+  - @cotal-ai/workspace@0.205.1
+  - @cotal-ai/connector-core@0.205.1
+  - @cotal-ai/auth@0.205.1
+  - @cotal-ai/delivery@0.205.1
+  - @cotal-ai/registry@0.205.1
+  - @cotal-ai/runtime@0.205.1
+  - @cotal-ai/owner-session@0.205.1
+  - @cotal-ai/seat@0.205.1
+
 ## 0.205.0
 
 ### Patch Changes

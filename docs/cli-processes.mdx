@@ -274,9 +274,11 @@ it does not query a launchd domain, load a job or enable autostart. An existing
 plist remains unattributed. With no instance it reports a possible stopped-ID
 allocation, not a plist. macOS install apply refuses, because it has no native
 controller or custody records.
-Linux bare install allocates that stopped full ID only after its source validation;
-it does not start a process. If later installation fails, the allocation is
-reported as a changed resource rather than hidden or retried.
+Linux bare install checks the PATH, working folder, controller home and CLI
+entry the unit would record, and that it can look inside the user unit folder,
+before it allocates that stopped full ID; it does not start a process. If later
+installation fails, the allocation is reported as a changed resource rather
+than hidden or retried.
 The unit environment pins an absolute-entry `PATH` from this invocation;
 relative or empty entries refuse rather than acquiring another working
 directory at boot. It requires a settled stopped instance, its current

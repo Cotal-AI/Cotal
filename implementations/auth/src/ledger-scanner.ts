@@ -152,6 +152,8 @@ export interface LedgerScannerCandidate {
   tuple: PlaneConnTuple;
   /** Resolves when the non-reconnecting connection is permanently gone (the fencing signal). */
   gone: Promise<void>;
+  /** The fixed class of the error that closed the connection. */
+  closeClass: Promise<string>;
   /** WINNER-ONLY, once: build the branded sealed scanner, its every scan wrapped in the plane
    *  guard (claim re-validated before AND after, inside the serialized critical section). */
   activate(guard: ScanGuard): AuthLedgerScanner;
@@ -185,6 +187,7 @@ export async function openAuthLedgerScannerCandidate(opts: {
   return {
     tuple: client.tuple,
     gone: client.gone,
+    closeClass: client.closeClass,
     activate: (guard: ScanGuard): AuthLedgerScanner => {
       if (closed) throw new EpEnvelopeError("failed-precondition", "this auth-ledger scanner candidate is closed (a losing plane open never activates)");
       if (activated) throw new EpEnvelopeError("failed-precondition", "this auth-ledger scanner candidate is already activated (one branded scanner per candidate)");

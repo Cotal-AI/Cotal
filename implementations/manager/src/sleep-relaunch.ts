@@ -36,7 +36,8 @@ import {
   userAuthStateDir,
 } from "@cotal-ai/workspace";
 import { authorizeNamedControl } from "./authorize.js";
-import { controlSession } from "./control-session.js";
+import { controlSessionBy } from "./control-session.js";
+import { SESSION_PROOF_MS } from "./session-recovery.js";
 import { launchFixedOptions, optInLaunchFields } from "./harness-resolution.js";
 import { seatModeRefusal } from "./harness-sessions.js";
 import { launchSpecForRun } from "./launch.js";
@@ -679,18 +680,22 @@ async function spawnWokenProcess(
   };
   deps.m["agents"].set(wakeEntry.name, managed);
   deps.parts.namesCapacity.placed(wakeEntry.name);
+  // Readiness keeps its original budget, from the moment this launch runs. The session proof may
+  // arrive until the end of that budget or 15 s after readiness ended, whichever is later.
+  const readyBy = performance.now() + readinessTimeoutMs;
   try {
     const pid = handle.pid;
     const boot = bootToken();
     const start = pid === undefined ? undefined : processStartToken(pid);
     if (pid !== undefined && boot && start) deps.recordPlacement({ pid, boot, start });
     await deps.m["recordSlotRuntime"](managed);
-    const readiness = await deps.m["awaitReadiness"](managed, readinessTimeoutMs, { joinedAfter, reapOnExit: false });
+    const readiness = await deps.m["awaitReadiness"](managed, Math.max(0, readyBy - performance.now()), { joinedAfter, reapOnExit: false });
     if (!readiness.ok) throw new Error(readiness.detail);
-    await deps.m["armSessionRecovery"](managed);
+    const proveBy = Math.max(readyBy, performance.now() + SESSION_PROOF_MS);
+    await deps.m["armSessionRecovery"](managed, proveBy);
     const expected = retainedSession ?? deps.m["readManagedSession"](managed);
     if (!managed.control) throw new Error(`${managed.name} has no authenticated session proof`);
-    const actual = await controlSession(managed.control);
+    const actual = await controlSessionBy(managed.control, proveBy);
     if (actual !== expected) {
       return stopFailedWake(deps, managed, `${managed.name} woke into conversation ${actual}, not ${expected}`, ownedFailureText);
     }

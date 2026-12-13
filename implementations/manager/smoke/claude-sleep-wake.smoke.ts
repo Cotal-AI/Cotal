@@ -8,6 +8,13 @@
  * starts the launch's real `cotal` MCP server, drives the plugin's real hook relay, and logs its
  * argv and every hook reply to `claude-log.jsonl` in the workspace.
  *
+ * Three more seats wake on a slow host: one whose woken program starts its session 19 s after it
+ * begins, inside the readiness budget the wake started with, wakes in the same conversation; one whose
+ * woken program launches its MCP server 20 s after it begins and starts its session 12 s after that
+ * launch wakes too, since the session proof keeps 15 s after a late join; one whose woken program
+ * never starts its session stays asleep, and the wake gives up by the later of the budget's end and
+ * 15 s after joining.
+ *
  * Run: pnpm smoke:manager-claude-sleep-wake
  */
 import { randomUUID } from "node:crypto";
@@ -15,7 +22,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { CotalEndpoint, createSpaceAuth, mintCreds, mintLifecycleUid, newIdentity, provisionAgent, setupSpaceStreams } from "@cotal-ai/core";
+import { CotalEndpoint, createSpaceAuth, mintCreds, mintLifecycleUid, newIdentity, provisionAgent, setupSpaceStreams, type ControlReply } from "@cotal-ai/core";
 import { skipSuite } from "@cotal-ai/smoke-kit";
 import { authDir, saveSpaceAuth, workspaceSecretStore } from "@cotal-ai/workspace";
 import { Manager } from "../dist/index.js";
@@ -33,7 +40,8 @@ const claude = join(bin, "claude");
 writeFileSync(claude, `#!/bin/sh\nexec "${process.execPath}" "${join(here, "claude-session-proof-seat.mjs")}" "$@"\n`);
 chmodSync(claude, 0o700);
 writeFileSync(join(root, ".mcp.json"), JSON.stringify({ mcpServers: { cotal: { command: "node", args: ["seat.cjs"] } } }));
-writeFileSync(join(root, ".cotal", "agents", "dozer.md"), "---\nname: dozer\nrole: worker\nsubscribe: [general]\nallowSubscribe: [general]\nallowPublish: [general]\n---\nClaude seat.\n");
+for (const seat of ["dozer", "slow-resume-seat", "stuck-resume-seat", "late-join-seat"])
+  writeFileSync(join(root, ".cotal", "agents", `${seat}.md`), `---\nname: ${seat}\nrole: worker\nsubscribe: [general]\nallowSubscribe: [general]\nallowPublish: [general]\n---\nClaude seat.\n`);
 Object.assign(process.env, { HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: profile, COTAL_HOME: join(root, "cotal-home"), PATH: [bin, process.env.PATH ?? ""].join(delimiter) });
 for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_") && key !== "COTAL_HOME") delete process.env[key];
 
@@ -50,16 +58,19 @@ async function until<T>(probe: () => T | undefined | false, ms: number): Promise
   }
   return undefined;
 }
-type LogEntry = { seat?: string; pid?: number; argv?: string[]; hook?: string; reply?: string; channel?: unknown };
+type LogEntry = { seat?: string; pid?: number; at?: number; argv?: string[]; hook?: string; reply?: string; channel?: unknown; mcpStart?: boolean };
 /** What one log line is, with no content: its kind, its size and whether it carries `marker`. */
 const shape = (e: LogEntry, marker: string): string => {
   const kind = e.argv ? "argv" : e.hook ?? (e.channel !== undefined ? "channel" : "unknown");
   const body = e.reply ?? (e.channel !== undefined ? JSON.stringify(e.channel) : "");
   return `${e.pid}:${kind}:${body.length}${body.includes(marker) ? ":marker" : ""}`;
 };
+/** The log's complete lines only: a line still being written waits for the next read. */
 const logEntries = (): LogEntry[] => {
   const path = join(root, "claude-log.jsonl");
-  return existsSync(path) ? readFileSync(path, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as LogEntry) : [];
+  if (!existsSync(path)) return [];
+  const text = readFileSync(path, "utf8");
+  return text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter(Boolean).map((line) => JSON.parse(line) as LogEntry);
 };
 const flagOf = (argv: readonly string[] | undefined, name: string): string | undefined => {
   const at = argv?.indexOf(name) ?? -1;
@@ -129,6 +140,82 @@ try {
   const prompt = promptFile !== undefined && existsSync(promptFile) ? readFileSync(promptFile, "utf8") : "";
   check("the woken seat's system prompt carries the asleep notice", /You were asleep from \S+ to \S+\./.test(prompt), { promptFile, prompt: prompt.slice(-300) });
 
+
+  // A slow host: the woken program starts its session 19 s after it begins, past 15 s and inside the
+  // one readiness budget the wake started with (the Manager's 30 s default for Claude Code).
+  const rowOf = (name: string) => peer!.getRoster().find((p) => p.card.name === name);
+  /** Spawn a seat, give it one turn so it has a conversation, and put it to sleep. */
+  const asleep = async (name: string): Promise<boolean> => {
+    const started = await manager.startAgent({ name, agent: "claude", events: false });
+    if (!started.ok || !(await until(() => rowOf(name)?.status === "idle", 30_000))) return false;
+    await peer!.unicastAttributed(rowOf(name)!.card.id, `TURN_${name}`);
+    if (!(await until(() => logEntries().some((e) => e.seat === name && e.hook === "UserPromptSubmit"), 20_000))) return false;
+    if (!(await until(() => rowOf(name)?.status === "idle", 15_000))) return false;
+    return (await manager.sleep(name)).ok === true;
+  };
+  /** Wake a seat and read its woken launch: when it began, and when its SessionStart fired, if it did. */
+  const wakeTimed = async (name: string) => {
+    const before = logEntries().length;
+    // A ceiling well past any readiness window, so a wake that never ends grades red here instead of
+    // hanging the suite.
+    const woke: ControlReply = await Promise.race([manager.wake(name), wait(120_000).then((): ControlReply => ({ ok: false, error: "the wake did not end within 120 s" }))]);
+    const endedAt = Date.now();
+    const launch = logEntries().slice(before).find((e) => e.seat === name && e.argv?.includes("--resume"));
+    // The scripted seat logs SessionStart only once its hook relay has returned, which can be after the
+    // Manager saw the session and ended the wake. A woken seat's entry is waited for; a refused one's
+    // is read as it stands.
+    const findStart = () => launch && logEntries().find((e) => e.pid === launch.pid && e.hook === "SessionStart");
+    const sessionStart = woke.ok === true ? await until(findStart, 10_000) : findStart();
+    const launches = logEntries().slice(before).filter((e) => e.seat === name && e.argv).length;
+    return { woke, launch, sessionStart, launches, endedAt };
+  };
+  const slowReady = await asleep("slow-resume-seat");
+  const slow = slowReady ? await wakeTimed("slow-resume-seat") : undefined;
+  const slowData = slow?.woke.ok === true ? slow.woke.data as { conversation?: string } | undefined : undefined;
+  const slowLate = slow?.launch?.at !== undefined && slow.sessionStart?.at !== undefined ? slow.sessionStart.at - slow.launch.at : undefined;
+  const slowShown = { ready: slowReady, woke: slow?.woke.ok === true, same: slowData?.conversation === "same", sessionStartAfterMs: slowLate ?? null };
+  console.log(`INFO slow wake ${JSON.stringify(slowShown)}`);
+  check("a woken seat whose session starts after 15 s, inside the readiness budget the wake started with, wakes in the same conversation",
+    slow !== undefined && slow.woke.ok === true && slowData?.conversation === "same" && slowLate !== undefined && slowLate > 15_000 && slowLate < 30_000, slowShown);
+
+  // A host slow to join and slow to open its session: the woken program launches its MCP server 20 s
+  // after it begins, inside the readiness budget, and starts its session 12 s after that launch, past
+  // the budget's end but inside 15 s of the join that follows the launch. The session proof keeps that
+  // 15 s.
+  const lateReady = await asleep("late-join-seat");
+  const late = lateReady ? await wakeTimed("late-join-seat") : undefined;
+  const lateData = late?.woke.ok === true ? late.woke.data as { conversation?: string } | undefined : undefined;
+  // The seat logs when it launches its MCP server; joining the mesh follows that launch, so this is the
+  // MCP server's launch time, an upper bound on how early the seat could have joined.
+  const mcpLaunchedAt = late?.launch && logEntries().find((e) => e.pid === late.launch!.pid && e.mcpStart)?.at;
+  const lateMcp = mcpLaunchedAt !== undefined && late?.launch?.at !== undefined ? mcpLaunchedAt - late.launch.at : undefined;
+  const lateSession = late?.launch?.at !== undefined && late.sessionStart?.at !== undefined ? late.sessionStart.at - late.launch.at : undefined;
+  const lateShown = { ready: lateReady, woke: late?.woke.ok === true, same: lateData?.conversation === "same", mcpLaunchedAfterMs: lateMcp ?? null, sessionStartAfterMs: lateSession ?? null };
+  console.log(`INFO late join wake ${JSON.stringify(lateShown)}`);
+  check("a woken seat that launches its MCP server late and starts its session within 15 s of that wakes in the same conversation",
+    late !== undefined && late.woke.ok === true && lateData?.conversation === "same" && lateMcp !== undefined && lateMcp < 30_000
+      && lateSession !== undefined && lateSession > 30_000 && mcpLaunchedAt !== undefined && late.sessionStart!.at! - mcpLaunchedAt < 15_000, lateShown);
+
+  // Control: a woken program that never starts its session. The wake must still end, refused, with
+  // the seat asleep and its woken program gone: a bound, never a wait for ever.
+  const stuckReady = await asleep("stuck-resume-seat");
+  const stuckAt = Date.now();
+  const stuck = stuckReady ? await wakeTimed("stuck-resume-seat") : undefined;
+  const stuckMs = Date.now() - stuckAt;
+  const stuckGone = stuck?.launch?.pid !== undefined && !existsSync(`/proc/${stuck.launch.pid}`);
+  const stuckAsleep = stuck !== undefined && await until(() => rowOf("stuck-resume-seat")?.status === "asleep", 15_000) === true;
+  // The woken program joins within a few seconds, so the proof's deadline is the readiness budget's
+  // end, 30 s after the launch; the refusal then waits only for the failed program's exit proof (at
+  // most 10 s).
+  const stuckFromLaunch = stuck?.launch?.at !== undefined ? stuck.endedAt - stuck.launch.at : undefined;
+  const stuckRefusedAsleep = stuck !== undefined && stuck.woke.ok === false && /stays asleep/.test(stuck.woke.error ?? "");
+  const stuckShown = { ready: stuckReady, refusedAsleep: stuckRefusedAsleep, asleep: stuckAsleep, gone: stuckGone, launches: stuck?.launches ?? 0, elapsedMs: stuckMs, fromLaunchMs: stuckFromLaunch ?? null };
+  console.log(`INFO stuck wake ${JSON.stringify(stuckShown)}`);
+  check("control: a woken seat whose session never starts is refused, stays asleep, and its woken program is gone",
+    stuckRefusedAsleep && stuckAsleep && stuckGone, stuckShown);
+  check("control: that refusal comes no later than 40 s after the woken program began (its 30 s budget and a 10 s exit proof)",
+    stuckFromLaunch !== undefined && stuckFromLaunch <= 40_000, { fromLaunchMs: stuckFromLaunch ?? null, elapsedMs: stuckMs });
+
   type Stop = (args: Record<string, unknown>, caller: string, admin: boolean) => Promise<{ ok: boolean; error?: string }>;
   const stopped = await (manager as unknown as { opStop: Stop }).opStop({ name: "dozer", graceful: true }, "operator", true);
   check("the woken seat stops cleanly", stopped.ok === true, stopped);
@@ -143,7 +230,7 @@ try {
   rmSync(root, { recursive: true, force: true });
 }
 
-const EXPECTED_CHECKS = 8;
+const EXPECTED_CHECKS = 12;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE: ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;

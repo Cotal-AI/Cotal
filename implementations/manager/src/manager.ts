@@ -1739,8 +1739,8 @@ export class Manager {
     return this.sessionRecovery.recordContinuityAtStop(a, boundary);
   }
 
-  protected armSessionRecovery(a: ManagedAgent): Promise<void> {
-    return this.sessionRecovery.armSessionRecovery(a);
+  protected armSessionRecovery(a: ManagedAgent, deadline?: number): Promise<void> {
+    return this.sessionRecovery.armSessionRecovery(a, deadline);
   }
 
   /** Why an inline seat's snapshot no longer matches its launch, or `undefined` when it does or the

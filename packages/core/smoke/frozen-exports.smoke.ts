@@ -112,6 +112,8 @@ c(`every exported array (${arrays}) and plain-object (${objects}) collection in 
 // entry functions live only there.
 // "./advisory-lock" is the lock the OpenCode launcher bundles to claim an agent's database, which
 // would otherwise bundle the barrel.
+// "./seat-store" is the per-lifecycle harness store directory helper the OpenCode launcher bundles
+// without pulling in the barrel.
 // "./contract-validator" is the interpreter a generated validator module imports at run time; a
 // browser target loads that module without the barrel, so its one function lives only there.
 // "./agent-contract" is the node-free reader surface of the agent endpoint for a browser: names,
@@ -130,6 +132,7 @@ c(`every exported array (${arrays}) and plain-object (${objects}) collection in 
     ["./loopback", { module: "loopback", additions: [] }],
     ["./subjects", { module: "subjects", additions: [] }],
     ["./advisory-lock", { module: "advisory-lock", additions: [] }],
+    ["./seat-store", { module: "seat-store", additions: [] }],
     ["./presence-ages", { module: "presence-ages", additions: [] }],
     ["./browser-control", { module: "browser-control", additions: ["browserServiceSurface", "openBrowserEndpointCaller", "openBrowserManagerCaller", "verifyGoalResultFact"] }],
     ["./browser-validators-build", { module: "browser-validators-build", additions: ["generateBrowserContracts"] }],

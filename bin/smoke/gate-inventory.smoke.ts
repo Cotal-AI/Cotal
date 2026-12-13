@@ -163,6 +163,14 @@ type UngatedExemption = { reason: string; recheckBy: string };
 // plugin's hooks module keeps a conversation under an app host held with no model turn.
 // 37 → 36 on 2026-12-12: the Claude held chat suite passes once the hooks module starts and renews the
 // hold, and is gated through a fragment.
+// 36 → 37 on 2026-12-12: the automatic update hand-off time limit suite is a red reproduction, held out of the gate until the macOS
+// and Windows hand-off jobs have a time limit and a deadline the daemon settles by.
+// 37 → 36 on 2026-12-13: the automatic update hand-off time limit suite passes once both jobs end at the
+// hand-off limit and the daemon settles a stale hand-off as a counted failure, and is gated through a fragment.
+// 36 → 37 on 2026-12-13: the describe republish suite is a red reproduction, held out of the gate until
+// an unanswered describe backs off between its re-publishes.
+// 37 → 36 on 2026-12-13: the describe republish suite passes once the gap between re-publishes doubles
+// from 250 ms to 2 s, and is gated through a fragment.
 // 36 → 37 on 2026-12-13: the automatic-update refusal retry suite is a red reproduction, held out of
 // the gate until deterministic refusals count as failures and back off instead of retrying every minute.
 // 37 → 38 on 2026-12-13: the automatic-update refusal supervisors suite starts a real systemd user unit or a

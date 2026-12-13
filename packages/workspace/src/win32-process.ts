@@ -104,16 +104,54 @@ export function windowsHolderEvidence(pid: number): { boot: number; start: strin
   }, pid);
 }
 
-/** A self-contained, read-only native query. Self-update runs it in a helper so npm can replace the addon.
+/** A self-contained native call. Self-update runs it in a helper so npm can replace the addon.
  * The callback must close over no values and return JSON data. */
-export function readWindowsBinding<A, T>(read: (binding: Win32ProcessBinding, args: A) => T, args: A): T {
+export function readWindowsBinding<A, T>(read: (binding: Win32ProcessBinding, args: A) => T, args: A, helperMs = 5_000): T {
   if (!outsideInstall.getStore()) return read(win32ProcessBinding(), args);
   const script = `const binding = require(process.argv[1]); process.stdout.write(JSON.stringify((${read.toString()})(binding, JSON.parse(process.argv[2]))));`;
   const result = spawnSync(process.execPath, ["-e", script, fileURLToPath(creationBindingUrl()), JSON.stringify(args)], {
-    timeout: 5_000, encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
+    timeout: helperMs, encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
   });
   if (result.error || result.status !== 0) throw new Error("could not read Windows identity through the update helper");
   return JSON.parse(result.stdout) as T;
+}
+
+/** How long the members of a stopped tree may take to exit once they were told to. */
+export const WINDOWS_TREE_END_DEADLINE_MS = 3_000;
+/** The helper's own limit under self-update: the exit deadline, plus up to three captures, plus a node start and the addon load on a
+ *  busy computer. When it comes first the stop is unconfirmed, so it is set well clear of the work it bounds. */
+export const WINDOWS_TREE_END_HELPER_MS = 15_000;
+const WINDOWS_TREE_CAPTURES = 3;
+
+/** End the process tree under `pid` through kernel handles captured from the root's creation token, never by a reusable pid or a
+ *  name. With no `token`, the root's token is read here, which is safe only while the caller holds the root as a child it has not
+ *  reaped. A capture that fails, as when a member exits or is born during it, is tried again up to `tries` times; one that still fails
+ *  ends nothing. True only when every captured member exited within `deadlineMs`. It runs in a self-update helper through its source
+ *  text, so it closes over nothing; that text must come from tsc output, since a loader that adds name helpers would break it. */
+export function endProcessTreeWith(binding: Pick<Win32ProcessBinding, "creationToken" | "processTree">, [pid, token, deadlineMs, tries]: [number, string | null, number, number]): boolean {
+  const pause = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  const root = token ?? binding.creationToken(pid);
+  if (root === undefined) return false;
+  let tree: Win32TreePin[] | undefined;
+  for (let attempt = 1; tree === undefined && attempt <= tries; attempt++) {
+    try { tree = binding.processTree(pid, root); }
+    catch { if (attempt < tries) pause(25); }
+  }
+  if (tree === undefined) return false;
+  try {
+    for (const member of [...tree].reverse()) if (!member.exited()) member.terminate();
+    const end = Date.now() + deadlineMs;
+    while (!tree.every((member) => member.exited()) && Date.now() < end) pause(20);
+    return tree.every((member) => member.exited());
+  } finally { for (const member of tree) member.close(); }
+}
+
+/** End the tree under `child`, which this process started and has not reaped, within the budget above. The child's handle keeps its pid
+ *  from being reused, so its identity can be read when the stop comes. A child that has exited, or a tree that cannot be shown ended, is false. */
+export function endWindowsProcessTree(child: { readonly pid?: number; readonly exitCode: number | null; readonly signalCode: NodeJS.Signals | null }): boolean {
+  if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return false;
+  try { return readWindowsBinding(endProcessTreeWith, [child.pid, null, WINDOWS_TREE_END_DEADLINE_MS, WINDOWS_TREE_CAPTURES] as [number, string | null, number, number], WINDOWS_TREE_END_HELPER_MS); }
+  catch { return false; }
 }
 
 /** One argument as the Microsoft C runtime parses it back, quoted the way libuv quotes a spawn's

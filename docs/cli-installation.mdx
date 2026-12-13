@@ -751,13 +751,14 @@ Each npm call of the release archive check also has a time limit, as a backstop 
 answering: 60 seconds for a package's metadata and 10 minutes for a group of archives. When it comes, Cotal stops
 the check's npm processes, removes the check's private cache, leaves the installation unchanged, names what npm was
 reading and exits with status 1. Run `cotal update --self` again.
-This limit applies on Linux and macOS. On Windows the check can still wait without end.
 These limits, the staging limits below, the target's two-minute pre-install check and each wait for an answer from the
 background service count the time the update runs. A pause while the computer sleeps or the update is stopped counts for
 at most two seconds, however long it lasts.
-On Linux and macOS, Cotal also stops checking the release being left if the target's check refuses or defers.
+Cotal also stops checking the release being left if the target's check refuses or defers.
 The same limits apply during rollback and interrupted-update recovery. A timeout pauses recovery.
 If Cotal cannot confirm that the npm processes stopped, it refuses the update and retains the private cache for later cleanup.
+On Windows no later update removes that cache. On Windows Cotal ends the npm processes it finds under cmd.exe when
+it stops the check. A process started after that, which holds none of npm's output, is neither ended nor detected.
 Entry version verification allows up to five minutes for a busy or slow machine. A verification
 timeout is reported separately from a wrong version or an entry that exits unsuccessfully.
 Cotal then installs the exact version it validated, resolves and verifies that

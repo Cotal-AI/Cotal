@@ -9,6 +9,10 @@ mod native_presence;
 #[cfg(feature = "desktop")]
 pub mod updater;
 #[cfg(any(test, feature = "desktop"))]
+mod read_limit;
+#[cfg(any(test, feature = "desktop"))]
+mod request_slots;
+#[cfg(any(test, feature = "desktop"))]
 mod update_view;
 pub mod linux_package;
 #[cfg(any(test, all(feature = "desktop", cotal_updater, not(target_os = "linux"))))]
