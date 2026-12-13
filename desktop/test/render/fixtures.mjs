@@ -1,5 +1,6 @@
 // Only the native boundary is simulated. The built renderer and styles are unchanged.
 import assert from "node:assert/strict";
+import { STUCK_SERVICE_REASON } from "../../src/stuck-service.ts";
 export function nativeStub(scenario) {
   const missing = (name, title, maker, source, extra = {}) => ({ name, title, maker, state: "missing", missing: [name === "hermes" ? "uv" : name], install: { source }, ...extra });
   const defaultApps = [
@@ -4215,6 +4216,34 @@ export const scenarios = [
     await page.click("#refresh");
     await page.waitForFunction(() => document.querySelector("#connection-title").textContent === "This computer is connected");
   }, expect: async page => { assert.equal(await page.locator("#refresh").isVisible(), false); assert.equal(await page.locator("#dashboard").isVisible(), true); } },
+  // A released older service that cannot switch to the installed version by itself. Its card's button opens the same restart review as
+  // Settings, Background service, Restart: it names the running agents, sends nothing until confirmed, and never sends setup.
+  { name: "older-service-stuck-restart-opens-review", state: { ...connectedApps, platform: "darwin", version: "0.155.0",
+      account: { mode: "account", hostSupport: "supported", spaces: [{ space: "acme-team", desired: true, observed: "connected" }] },
+      generation: { installed: "0.156.0", running: "0.155.0", waiting: STUCK_SERVICE_REASON },
+      servicePortrait: { availability: "running", version: "0.155.0", kind: "app", own: true, identityKnown: true, agents: ["writer in Acme"], lines: [{ id: "agent:writer", label: "writer in Acme", kind: "agent" }] } },
+    act: async page => {
+      // No automatic action: with the stuck state loaded and nothing pressed, neither a restart nor a setup is sent.
+      await page.waitForTimeout(3000);
+      const idle = await page.evaluate(() => ({ restarts: (window.__renderState.serviceRequests ?? []).filter(request => request.op === "restart").length, setups: (window.__renderState.setupRequests ?? []).length }));
+      assert.deepEqual(idle, { restarts: 0, setups: 0 }, "nothing is sent while nothing is pressed");
+      await page.click("#view-settings");
+      await page.waitForFunction(() => document.querySelector("#settings-service-fix")?.textContent === "Restart background service");
+      await page.click("#settings-service-fix");
+    },
+    expect: async page => {
+      const ask = page.locator("#service-manage-confirmation");
+      await ask.waitFor({ state: "visible", timeout: 5000 });
+      assert.equal(await ask.getByRole("heading", { name: "Restart the background service?", exact: true }).count(), 1);
+      assert.deepEqual(await page.locator("#service-manage-agents li").allTextContents(), ["writer in Acme"]);
+      const before = await page.evaluate(() => ({ restarts: (window.__renderState.serviceRequests ?? []).filter(request => request.op === "restart"), setups: (window.__renderState.setupRequests ?? []).length }));
+      assert.deepEqual(before, { restarts: [], setups: 0 }, "nothing is sent before the restart is confirmed");
+      await page.click("#service-manage-confirm");
+      await page.waitForFunction(() => (window.__renderState.serviceRequests ?? []).some(request => request.op === "restart"));
+      const sent = await page.evaluate(() => window.__renderState.serviceRequests.filter(request => request.op === "restart"));
+      assert.deepEqual(sent, [{ op: "restart", confirm: true, agents: ["agent:writer"] }]);
+      assert.equal(await page.evaluate(() => (window.__renderState.setupRequests ?? []).length), 0, "setup is never sent");
+    } },
   { name: "version-mismatch", state: { installed: true, signedIn: true, version: "old" }, expect: async page => {
     // The app is newer than the running service and no space is confirmed here. The word follows the spaces, so the main screen
     // does not say Cotal is updating or that agents keep running, and it offers no button; the card is in Settings.
