@@ -12,8 +12,8 @@
 // appears. A Cancel arm is not reachable until a warning exists, and is reported as such. A setup that did not hold
 // prints NOT REACHED with a closed label and is neither a pass nor a fail. Prints closed labels and numbers only.
 import { execFile } from 'node:child_process';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import { delimiter, dirname, join, resolve } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -43,16 +43,28 @@ const app = '/Applications/Cotal.app';
 const node = join(app, 'Contents/MacOS/cotal-node');
 const runtime = join(app, 'Contents/Resources/runtime');
 const cli = join(runtime, 'dist/cotal.js');
-const env = { ...process.env, PATH: [dirname(node), ...(process.env.PATH ?? '').split(delimiter).filter(Boolean)].join(delimiter), DO_NOT_TRACK: '1' };
+// The service unit pins the caller's PATH and refuses a relative entry (bin/daemon/desktop-path.ts pinnedPath), so only
+// absolute entries are kept, as mac-updater-proof.mjs does. The count of dropped entries is printed, never the entries.
+const rawPath = (process.env.PATH ?? '').split(delimiter).filter(entry => entry !== '');
+const env = { ...process.env, PATH: [dirname(node), ...rawPath.filter(entry => isAbsolute(entry))].join(delimiter), DO_NOT_TRACK: '1' };
 for (const key of Object.keys(env)) if (key.startsWith('COTAL_') || key.startsWith('TAURI_SIGNING_')) delete env[key];
+label('setup.path-relative-omitted', String(rawPath.filter(entry => !isAbsolute(entry)).length));
 const run = async (command, args, options = {}) => (await execute(command, args, { env, timeout: 180_000, maxBuffer: 4 * 1024 * 1024, ...options })).stdout;
+/** A CLI call's outcome as closed words: ok, or refused or failed with the envelope's error code, or a process or parse
+ *  failure when no envelope came back. Nothing the process printed is kept. */
 const call = async (...args) => {
   let raw;
   try { raw = await run(node, [cli, ...args, '--json']); }
-  catch (error) { if (typeof error.stdout === 'string' && error.stdout.trim()) raw = error.stdout; else throw error; }
-  const envelope = JSON.parse(raw);
-  return { ...envelope, ok: envelope.outcome === 'ok' };
+  catch (error) {
+    if (typeof error.stdout === 'string' && error.stdout.trim()) raw = error.stdout;
+    else return { ok: false, kind: error.killed ? 'process-timeout' : 'process-failure' };
+  }
+  let envelope;
+  try { envelope = JSON.parse(raw); } catch { return { ok: false, kind: 'parse-failure' }; }
+  const ok = envelope.outcome === 'ok';
+  return { ...envelope, ok, kind: ok ? 'ok' : `${envelope.outcome ?? 'unknown'}:${envelope.error?.code ?? 'no-code'}` };
 };
+const closedKind = (reply) => /^[a-z-]+(?::[A-Z_]+)?$/.test(reply?.kind ?? '') ? reply.kind : 'unclassified';
 const ax = async (operation, ...args) => JSON.parse(await run('/usr/bin/swift', [driver, app, operation, ...args], { timeout: 30_000 }));
 async function until(observe, accept, timeout) {
   const deadline = Date.now() + timeout;
@@ -69,10 +81,15 @@ try {
   if (!existsSync(builtApp)) { for (const name of Object.values(NAMES)) notReached(name, 'the built app is missing'); finish(); }
   if (existsSync(app)) { for (const name of Object.values(NAMES)) notReached(name, 'an app is already installed on this runner'); finish(); }
   await run('/usr/bin/ditto', [builtApp, app]);
-  const installed = await call('daemon', 'install').catch(() => undefined);
-  serviceInstalled = installed?.ok === true;
-  label('setup.service', serviceInstalled ? 'installed' : 'failed');
+  const installed = await call('daemon', 'install');
+  serviceInstalled = installed.ok;
+  label('setup.service', serviceInstalled ? 'installed' : `failed ${closedKind(installed)}`);
   if (!serviceInstalled) { for (const name of Object.values(NAMES)) notReached(name, 'the isolated daemon service did not install'); finish(); }
+  // As mac-updater-proof.mjs does: the installed service answers status at the app's own version before anything else.
+  const version = JSON.parse(readFileSync(join(runtime, 'package.json'), 'utf8')).version;
+  const answering = await until(() => call('daemon', 'status'), reply => reply.ok && reply.result?.version === version, 60_000);
+  label('setup.service-answering', answering ? 'yes' : 'no');
+  if (!answering) { for (const name of Object.values(NAMES)) notReached(name, 'the installed service did not answer at the app\'s version'); finish(); }
   const fixtureRoot = resolve(fileURLToPath(new URL('../..', import.meta.url)));
   const workspace = await import(pathToFileURL(join(runtime, 'node_modules/@cotal-ai/workspace/dist/index.js')).href);
   const { createFixtureSpace } = await import(pathToFileURL(join(fixtureRoot, 'bin/smoke/_fixture-space.mjs')).href);
@@ -84,10 +101,10 @@ try {
   // (launchReady, desktop/src/model.ts). The shared fixture's own connector needs only node, which the app's runtime has.
   await installFixtureSeat({ root: join(root, 'fixture'), runtime, node, env, cwd: fixture.participant, space });
   const intent = join(home, 'daemon', workspace.spaceSegment(space), 'service-connect.json');
-  const connected = await call('daemon', 'service-connect', '--space', space).catch(() => undefined);
-  label('setup.space-connected', connected?.ok === true ? 'yes' : 'no');
+  const connected = await call('daemon', 'service-connect', '--space', space);
+  label('setup.space-connected', connected.ok ? 'yes' : `no ${closedKind(connected)}`);
   label('setup.intent-before', existsSync(intent) ? 'present' : 'absent');
-  if (connected?.ok !== true || !existsSync(intent)) { for (const name of Object.values(NAMES)) notReached(name, 'the fixture space did not connect to the service'); finish(); }
+  if (!connected.ok || !existsSync(intent)) { for (const name of Object.values(NAMES)) notReached(name, 'the fixture space did not connect to the service'); finish(); }
   await fixture.startManager();
   const ready = await until(() => call('daemon', 'status'), reply => reply.ok && reply.result.managers?.some(item => item.space === space
     && item.state === 'answering' && item.connectors?.some(connector => connector.state === 'available')), 120_000);
