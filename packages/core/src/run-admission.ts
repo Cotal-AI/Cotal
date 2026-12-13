@@ -35,7 +35,7 @@ import {
   type IssuedSubjectPermissions,
 } from "./issued-authority.js";
 import { chatSubject, token } from "./subjects.js";
-import { isStreamNotFound } from "./jetstream-missing.js";
+import { readStream } from "./stream-read.js";
 import { channelRoute } from "./plugin-channel-route.js";
 import { spaceResourceCreationConfig } from "./space-resource-creation.js";
 
@@ -362,10 +362,7 @@ export async function ensureAdmissionStore(jsm: JetStreamManager, _kvm: Kvm, spa
   // replacement leaves no marker for the deletion-marker read to catch. The three immutability
   // flags close rollup, message delete and purge; write-once closes the rest, so the admission a
   // host reads is the one that was admitted, and each run and each marker still gets its one write.
-  const existing = await jsm.streams.info(stream).catch(error => {
-    if (!isStreamNotFound(error)) throw error;
-    return undefined;
-  });
+  const existing = await readStream(jsm, stream);
   if (existing === undefined) {
     await jsm.streams.add(spaceResourceCreationConfig({ kind: "kv", stream, ...definition, verification: "admission" }));
   }

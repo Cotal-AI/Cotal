@@ -12,6 +12,7 @@ import {
   type JetStreamClient,
   type JetStreamManager,
   type StreamConfig,
+  type StreamInfo,
 } from "@nats-io/jetstream";
 import { nanos, type NatsConnection } from "@nats-io/transport-node";
 import { dialerFor, isPublishPermissionDenied } from "./endpoint.js";
@@ -50,6 +51,8 @@ import {
 } from "./subjects.js";
 import { requireBrokerFloor } from "./broker-floor.js";
 import { isStreamNotFound } from "./jetstream-missing.js";
+import { readStream } from "./stream-read.js";
+import { addUnlessSettled } from "./settled-adds.js";
 import { createEndpointStreams } from "./endpoint-binding.js";
 import { spacePluginStreams } from "./space-deletion-targets.js";
 import {
@@ -228,8 +231,9 @@ export async function ensureMembershipStore(
 ): Promise<void> {
   const definition = membershipStoreDefinition(space);
   const stream = `KV_${definition.bucket}`;
-  await kvm.create(definition.bucket, definition.createOptions);
-  let { config } = await jsm.streams.info(stream);
+  const found = await readStream(jsm, stream);
+  if (found === undefined) await kvm.create(definition.bucket, definition.createOptions);
+  let { config } = found ?? await jsm.streams.info(stream);
   const drift: string[] = [];
   if (config.storage !== MEMBERSHIP_STORAGE)
     drift.push(
@@ -303,7 +307,7 @@ async function createSpaceStreamsReading(
         if (!isStreamNotFound(e)) throw e;
       }
     }
-    await jsm.streams.add(definition);
+    await addUnlessSettled(jsm, definition);
   }
   return found;
 }
@@ -587,20 +591,36 @@ async function awaitTtlCanaryExpiry(
  * no-op. The transition is proof of enforcement rather than config: the false-green store leaves the canary
  * present and causes a named {@link TtlPersistenceError}, which `cotal up` surfaces. Successful canaries
  * self-delete through the policy they verify. */
-export async function reconcileBucketTtl(
+export function reconcileBucketTtl(
   jsm: JetStreamManager,
   js: Pick<JetStreamClient, "publish">,
   streamName: string,
   bucket: string,
   ttlMs: number,
 ): Promise<TtlReconciled | undefined> {
+  return reconcileTtl(jsm, js, streamName, bucket, ttlMs);
+}
+
+/** {@link reconcileBucketTtl} from `read`, the caller's own read of this stream taken with the canary
+ *  subject as `subjects_filter` and with no change made to it since. It answers the config and the
+ *  canary count together, so a settled bucket costs that one request. Every read made after a change
+ *  is fresh. */
+async function reconcileTtl(
+  jsm: JetStreamManager,
+  js: Pick<JetStreamClient, "publish">,
+  streamName: string,
+  bucket: string,
+  ttlMs: number,
+  read?: StreamInfo,
+): Promise<TtlReconciled | undefined> {
   const wantNs = nanos(ttlMs);
   const canarySubject = `$KV.${bucket}.${TTL_RECONCILE_CANARY_KEY}`;
-  const info = await jsm.streams.info(streamName);
+  const info = read ?? await jsm.streams.info(streamName);
   // A prior attempt may have left its durable canary behind. Reissue the desired config in case the
   // store recovered, then prove it. Never accept the matching in-memory config on its own.
   if (info.config.max_age === wantNs) {
-    if (await ttlCanaryCount(jsm, streamName, canarySubject) === 0) return undefined;
+    const pending = read ? read.state.subjects?.[canarySubject] ?? 0 : await ttlCanaryCount(jsm, streamName, canarySubject);
+    if (pending === 0) return undefined;
     const dupNs = Math.min(info.config.duplicate_window ?? wantNs, wantNs);
     await jsm.streams.update(streamName, { max_age: wantNs, duplicate_window: dupNs });
     await js.publish(canarySubject, new TextEncoder().encode("cotal ttl enforcement canary"));
@@ -875,8 +895,9 @@ export async function ensureArtifactStore(nc: NatsConnection, space: string): Pr
   // `implementations/cli/src/lib/restore-streams.ts` each run `jetstreamManager(nc)` on this same
   // connection before they reach here, so a repeat here only adds a request to a call that answers it.
   const jsm = await jetstreamManager(nc, { checkAPI: false });
-  await new Objm(jetstream(nc, { checkAPI: false })).create(bucket, definition.createOptions);
-  let { config } = await jsm.streams.info(stream);
+  const found = await readStream(jsm, stream);
+  if (found === undefined) await new Objm(jetstream(nc, { checkAPI: false })).create(bucket, definition.createOptions);
+  let { config } = found ?? await jsm.streams.info(stream);
   // LEGACY RECONCILE, and only the legacy value. A store created by the code that set a 4 GiB cap is
   // still holding 4 GiB of the broker's `max_file_store` reserved against it, so leaving it alone
   // would leave the defect in place on every existing mesh. Update it to -1 and READ IT BACK: an
@@ -961,6 +982,23 @@ export function assertArtifactStoreConfig(config: StreamConfig, space: string): 
     );
 }
 
+/** Create the TTL'd buckets that are missing and answer one read of each, taken with the canary subject
+ *  as `subjects_filter` so it serves the config check and the canary check of {@link reconcileTtl}. A
+ *  bucket this call creates is read again after the create. */
+async function ensureTtlBuckets(jsm: JetStreamManager, kvm: Kvm, space: string): Promise<Map<string, StreamInfo>> {
+  const reads = new Map<string, StreamInfo>();
+  for (const [bucket, ttl, storage] of ttlBuckets(space)) {
+    const canary = { subjects_filter: `$KV.${bucket}.${TTL_RECONCILE_CANARY_KEY}` };
+    let read = await readStream(jsm, `KV_${bucket}`, canary);
+    if (read === undefined) {
+      await kvm.create(bucket, { ttl, storage });
+      read = await jsm.streams.info(`KV_${bucket}`, canary);
+    }
+    reads.set(bucket, read);
+  }
+  return reads;
+}
+
 export async function setupSpaceStreams(opts: {
   servers: string;
   space: string;
@@ -1003,10 +1041,10 @@ export async function setupSpaceStreams(opts: {
     // cannot be created on this path without also being reconciled on the upgrade path; the
     // channel/members/acl registries below are durable config and carry no TTL.
     const kvm = new Kvm(js);
-    for (const [bucket, ttl, storage] of ttlBuckets(opts.space)) await kvm.create(bucket, { ttl, storage });
+    const ttlReads = await ensureTtlBuckets(jsm, kvm, opts.space);
     // The channel, durable-membership and read-ACL registries are privileged-write durable
     // config without TTL. Agents cannot create them; delivery re-auths against the read-ACL rows.
-    for (const definition of spaceRegistryStreamConfigs(opts.space)) await jsm.streams.add(definition);
+    for (const definition of spaceRegistryStreamConfigs(opts.space)) await addUnlessSettled(jsm, definition);
     // Derived channel-membership feed (broker CONNZ ∪ members registry): privileged-write (the
     // `membership-rw` cred), admin/observer-read, no TTL (the daemon prunes departed agents). Its
     // one-key-per-agent history and native value-size ceiling bound it without a storage reservation.
@@ -1027,7 +1065,7 @@ export async function setupSpaceStreams(opts: {
     // Same list as `reconcileSpaceTtls`, from one source: two copies would let a fourth TTL'd bucket
     // be added to the create path and silently miss the upgrade path, which is this defect exactly.
     await Promise.all(
-      ttlBuckets(opts.space).map(([bucket, ttl]) => reconcileBucketTtl(jsm, js, `KV_${bucket}`, bucket, ttl)),
+      ttlBuckets(opts.space).map(([bucket, ttl]) => reconcileTtl(jsm, js, `KV_${bucket}`, bucket, ttl, ttlReads.get(bucket))),
     );
     // Artifact Object Store (SPEC section 5): the bytes an `artifact` reference part points at.
     // Create-or-VERIFY, drift fails loud - see ensureArtifactStore for why create alone is not enough.

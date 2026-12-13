@@ -14,6 +14,7 @@ import { drainAndClose } from "./connection-cleanup.js";
 import { dialerFor } from "./endpoint-dial.js";
 import { standaloneConnectOpts } from "./standalone-connect.js";
 import { isStreamNotFound } from "./jetstream-missing.js";
+import { readStream } from "./stream-read.js";
 import { artifactAttachBucket, artifactPossessBucket, artifactReserveBucket } from "./subjects.js";
 
 /** Largest serialized index row. A row is one small JSON record keyed by digest, channel and
@@ -57,8 +58,9 @@ export function assertArtifactIndexStoreConfig(config: StreamConfig, bucket: str
 export async function ensureArtifactIndexStores(jsm: JetStreamManager, kvm: Kvm, space: string): Promise<void> {
   for (const bucket of artifactIndexBuckets(space)) {
     const definition = artifactIndexStoreDefinition(bucket);
-    await kvm.create(definition.bucket, definition.createOptions);
-    const { config } = await jsm.streams.info(`KV_${bucket}`);
+    const found = await readStream(jsm, `KV_${bucket}`);
+    if (found === undefined) await kvm.create(definition.bucket, definition.createOptions);
+    const { config } = found ?? await jsm.streams.info(`KV_${bucket}`);
     assertArtifactIndexStoreConfig(config, bucket);
   }
 }

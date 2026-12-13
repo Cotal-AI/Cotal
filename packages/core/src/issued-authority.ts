@@ -36,6 +36,7 @@ import { isCasLoss, decodeRecordJson } from "./endpoint-records.js";
 import { assertGeneration, callerTokens, type EpCaller } from "./endpoint-subjects.js";
 export { assertGeneration, isIssuedCaller, EP_RAIL_V1, type IssuedCaller } from "./endpoint-subjects.js";
 import type { IssuedCaller } from "./endpoint-subjects.js";
+import { readStream } from "./stream-read.js";
 import { subjectMatches, token } from "./subjects.js";
 import { acceptedBucket, acceptedKey, assertIssuedSpace, closed, issuedCallerOfToken, listingAcceptedMaterial, refSnapshot, type IssuedAuthorityRef } from "./issued-accepted.js";
 export { acceptedBucket, acceptedKey, assertIssuedSpace, issuedCallerOfToken, readAcceptedRow } from "./issued-accepted.js";
@@ -644,7 +645,7 @@ export async function ensureIssuedStores(jsm: JetStreamManager, kvm: Kvm, space:
   // never read as that generation's row.
   for (const { bucket, createOptions, hardenAfterCreate: shape } of issuedStoreDefinitions(space)) {
     const stream = `KV_${bucket}`;
-    const found = await jsm.streams.info(stream).catch(() => undefined);
+    const found = await readStream(jsm, stream);
     if (found === undefined) {
       await kvm.create(bucket, createOptions);
       const created = (await jsm.streams.info(stream)).config;

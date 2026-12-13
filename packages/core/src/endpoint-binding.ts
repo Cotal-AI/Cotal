@@ -37,6 +37,8 @@ import { epjStreamName, epfStreamName, canonDurable, IDEMPOTENCY_HORIZON_MS_DEFA
 import { recordsBucket } from "./endpoint-records.js";
 import { AUTHORITY_STORE_IMMUTABLE_FLAGS, WRITE_ONCE_PER_KEY, ensureIssuedStores, issuedStoreStreamNames } from "./issued-authority.js";
 import { admissionBucket, ensureAdmissionStore } from "./run-admission.js";
+import { readStream } from "./stream-read.js";
+import { addUnlessSettled } from "./settled-adds.js";
 
 // Re-exported so the binding module presents the complete §13.12 name table even though the
 // journal/records helpers own the definitions their own logic is written against.
@@ -368,7 +370,7 @@ export async function createEndpointStreams(
   space: string,
   opts: EndpointStreamOptions = {},
 ): Promise<void> {
-  for (const definition of endpointDataStreamConfigs(space, opts)) await jsm.streams.add(definition);
+  for (const definition of endpointDataStreamConfigs(space, opts)) await addUnlessSettled(jsm, definition);
   await ensureContractStore(jsm, space);
   await ensureAuthorityStores(jsm, kvm, space);
   // The issued-authority stores (SPEC 13.15) and the run admission store (SPEC 14.8) join the
@@ -462,7 +464,7 @@ export async function ensureContractStore(jsm: JetStreamManager, space: string):
   const definition = endpointContractStreamConfig(space);
   const name = definition.name;
   const hardening = WRITE_ONCE_PER_KEY;
-  const existing = await jsm.streams.info(name).catch(() => undefined);
+  const existing = await readStream(jsm, name);
   let settled = existing;
   if (existing === undefined) {
     await jsm.streams.add(definition);
@@ -535,7 +537,7 @@ export async function ensureAuthorityStores(jsm: JetStreamManager, kvm: Kvm, spa
   const recordBucket = definitions.records.bucket;
   const recordStream = `KV_${recordBucket}`;
   // A store found here is verified from that read; one this call created is read back.
-  const foundRecords = await jsm.streams.info(recordStream).catch(() => undefined);
+  const foundRecords = await readStream(jsm, recordStream);
   if (foundRecords === undefined) {
     await kvm.create(recordBucket, definitions.records.createOptions);
     const recordConfig = (await jsm.streams.info(recordStream)).config;
@@ -546,7 +548,7 @@ export async function ensureAuthorityStores(jsm: JetStreamManager, kvm: Kvm, spa
 
   const authBucket = definitions.auth.bucket;
   const authStream = `KV_${authBucket}`;
-  const foundAuth = await jsm.streams.info(authStream).catch(() => undefined);
+  const foundAuth = await readStream(jsm, authStream);
   if (foundAuth === undefined) await kvm.create(authBucket, definitions.auth.createOptions);
   const authCfg = (foundAuth ?? await jsm.streams.info(authStream)).config as StreamConfig & { allow_msg_ttl?: boolean };
   assertAuthStoreConfig(authCfg, space);
@@ -567,7 +569,7 @@ export async function createSessionsStore(jsm: JetStreamManager, kvm: Kvm, space
   const definition = endpointSessionStoreDefinition(space);
   const bucket = definition.bucket;
   const stream = `KV_${bucket}`;
-  const found = await jsm.streams.info(stream).catch(() => undefined);
+  const found = await readStream(jsm, stream);
   if (found === undefined) await kvm.create(bucket, definition.createOptions);
   const cfg = (found ?? await jsm.streams.info(stream)).config as StreamConfig & { allow_msg_ttl?: boolean };
   assertSessionsStoreConfig(cfg, space);
