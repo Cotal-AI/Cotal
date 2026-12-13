@@ -1,20 +1,23 @@
 /** Live shipped-CLI regression for credentials exported before a local identity reset. */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import { assertSmokeSandboxDown, emitSentinel, freePort, recordSmokeSandbox, type SmokeSandboxAnchor } from "@cotal-ai/smoke-kit";
+import { shellPath } from "@cotal-ai/workspace";
 
 const repo = resolve(import.meta.dirname, "../../..");
 const cliPath = join(repo, "bin/cotal.ts");
 const tsx = import.meta.resolve("tsx");
 const base = mkdtempSync(join(tmpdir(), "cotal-reset-credential-"));
-const home = join(base, "home"), root = join(base, "project"), keys = join(base, "keys"), xdg = join(base, "xdg");
-for (const dir of [home, root, keys, xdg]) mkdirSync(dir, { mode: 0o700 });
-const env = { ...process.env };
+const home = join(base, "home"), root = join(base, "project"), keys = join(base, "keys"), xdg = join(base, "xdg"), launcher = join(base, "launcher");
+for (const dir of [home, root, keys, xdg, launcher]) mkdirSync(dir, { mode: 0o700 });
+// A remedy printed for another folder names the `cotal` on PATH, else this process's own node and loader, so the children run with a launcher first on PATH.
+writeFileSync(join(launcher, "cotal"), `#!/bin/sh\nexec ${shellPath(process.execPath)} --import ${shellPath(tsx)} ${shellPath(cliPath)} "$@"\n`, { mode: 0o700 });
+const env: NodeJS.ProcessEnv = { ...process.env };
 for (const key of Object.keys(env)) if (key.startsWith("COTAL_")) delete env[key];
-Object.assign(env, { COTAL_HOME: home, XDG_CONFIG_HOME: xdg, COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_TELEMETRY: "off" });
+Object.assign(env, { COTAL_HOME: home, XDG_CONFIG_HOME: xdg, COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_TELEMETRY: "off", PATH: `${launcher}${delimiter}${process.env.PATH ?? ""}` });
 let anchor: SmokeSandboxAnchor | undefined;
 type Envelope = { outcome?: string; target?: { space?: string; path?: string }; error?: { code?: string; message?: string; remedy?: string }; warnings?: { code: string; message: string }[]; result?: { lifecycleUid?: string; items?: { text: string }[]; grants?: { read: string[]; post: string[]; role: string | null } } };
 function cli(cwd: string, ...args: string[]) {
