@@ -76,15 +76,24 @@ try {
   const fixtureRoot = resolve(fileURLToPath(new URL('../..', import.meta.url)));
   const workspace = await import(pathToFileURL(join(runtime, 'node_modules/@cotal-ai/workspace/dist/index.js')).href);
   const { createFixtureSpace } = await import(pathToFileURL(join(fixtureRoot, 'bin/smoke/_fixture-space.mjs')).href);
+  const { installFixtureSeat } = await import(pathToFileURL(join(fixtureRoot, 'bin/smoke/_fixture-seat.mjs')).href);
   const home = workspace.homeCotalDir();
   fixture = await createFixtureSpace({ root: join(root, 'fixture'), machineHome: home, runtime, node, env });
   const space = fixture.space;
+  // The window lists a space without an account only while its Manager has an agent program it can start
+  // (launchReady, desktop/src/model.ts). The shared fixture's own connector needs only node, which the app's runtime has.
+  await installFixtureSeat({ root: join(root, 'fixture'), runtime, node, env, cwd: fixture.participant, space });
   const intent = join(home, 'daemon', workspace.spaceSegment(space), 'service-connect.json');
   const connected = await call('daemon', 'service-connect', '--space', space).catch(() => undefined);
-  const before = await call('daemon', 'service-status', '--space', space).catch(() => undefined);
   label('setup.space-connected', connected?.ok === true ? 'yes' : 'no');
   label('setup.intent-before', existsSync(intent) ? 'present' : 'absent');
   if (connected?.ok !== true || !existsSync(intent)) { for (const name of Object.values(NAMES)) notReached(name, 'the fixture space did not connect to the service'); finish(); }
+  await fixture.startManager();
+  const ready = await until(() => call('daemon', 'status'), reply => reply.ok && reply.result.managers?.some(item => item.space === space
+    && item.state === 'answering' && item.connectors?.some(connector => connector.state === 'available')), 120_000);
+  label('setup.connector-available', ready ? 'yes' : 'no');
+  if (!ready) { for (const name of Object.values(NAMES)) notReached(name, 'the fixture space\'s Manager has no available agent program'); finish(); }
+  const before = await call('daemon', 'service-status', '--space', space).catch(() => undefined);
 
   await run('/usr/bin/open', ['-n', app]);
   const shown = await until(() => ax('describe'), value => value.visible, 120_000);
@@ -93,7 +102,13 @@ try {
   const name = `Remove ${space}`;
   const counted = await until(() => ax('count-named', 'AXButton', name), value => value.count === 1, 120_000);
   label('setup.remove-buttons', counted ? '1' : 'not-1');
-  if (!counted) { for (const n of Object.values(NAMES)) notReached(n, `${name} is not exposed as exactly one enabled button`); finish(); }
+  if (!counted) {
+    // A missing row and a button the accessibility tree does not expose are different setup failures.
+    const tree = await ax('dump').catch(() => undefined);
+    label('setup.space-row', tree?.nodes.some(node => node.text === space) ? 'present' : 'absent');
+    for (const n of Object.values(NAMES)) notReached(n, `${name} is not exposed as exactly one enabled button`);
+    finish();
+  }
 
   await ax('press-named', 'AXButton', name);
   await delay(3000);

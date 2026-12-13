@@ -141,6 +141,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
   control-feedback:
+    if: '!inputs.remove_warning_native'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
