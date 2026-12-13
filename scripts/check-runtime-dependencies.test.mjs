@@ -52,6 +52,28 @@ test('auditor rejects dev-only, optional-only and unknown computed loads in buil
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+// Guard: on main the numbered-6 and unnumbered assertions fail, the first printing the expression
+// (0,import_node_path6.join)(__dirname,"..",win32CreationAsset) where [] is expected; the 7, other-asset and other-module ones pass.
+test('guard: a bundler alias number does not change a computed-load classification', () => {
+  const audit = expression => {
+    const root = mkdtempSync(join(tmpdir(), 'runtime-deps-'));
+    try {
+      mkdirSync(join(root, 'dist'));
+      writeFileSync(join(root, 'package.json'), JSON.stringify({ name: '@cotal-ai/connector-claude-code' }));
+      writeFileSync(join(root, 'dist', 'hook.cjs'), `require(${expression});`);
+      return auditPackage(root).violations.map(row => row.expression);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  };
+  const load = (alias, asset) => `(0,${alias}.join)(__dirname,"..",${asset})`;
+  assert.deepEqual(audit(load('import_node_path6', 'win32CreationAsset')), []);
+  assert.deepEqual(audit(load('import_node_path7', 'win32CreationAsset')), []);
+  assert.deepEqual(audit(load('import_node_path', 'win32CreationAsset')), []);
+  const otherAsset = load('import_node_path6', 'otherAsset');
+  assert.deepEqual(audit(otherAsset), [otherAsset]);
+  const otherModule = load('import_node_fs6', 'win32CreationAsset');
+  assert.deepEqual(audit(otherModule), [otherModule]);
+});
+
 test('missing or unparsable built output refuses instead of an empty audit', () => {
   const root = mkdtempSync(join(tmpdir(), 'runtime-deps-'));
   try {
