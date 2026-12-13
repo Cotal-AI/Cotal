@@ -20,7 +20,13 @@ const lockReceipt = (waitMs = 100) => acquireLock(`${linuxUpdateReceipt()}.lock`
   onTimeout: () => new CommandFailure("refused", "LIFECYCLE_BLOCKED", "The background service is still checking automatic updater custody. Wait for it to finish, then run `cotal update --self`."),
 });
 const cgroup = (pid: number) => /^0::(\/[^\n]+)$/m.exec(readFileSync(`/proc/${pid}/cgroup`, "utf8"))?.[1];
-const boot = () => readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+const BOOT_ID = /^(?!0{8}-0{4}-0{4}-0{4}-0{12}$)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const boot = () => {
+  let id: string;
+  try { id = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim(); } catch { throw new Error(linuxUpdateUnresolved); }
+  if (!BOOT_ID.test(id)) throw new Error(linuxUpdateUnresolved);
+  return id;
+};
 const native = (tool: string, args: string[], env = daemonUserServiceEnv(), timeout = 8000) => execFileSync(tool, ["--user", tool === "busctl" ? "--no-pager" : "--no-ask-password", ...args], {
   env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout, killSignal: "SIGKILL", maxBuffer: 64 * 1024,
 }).trim();
@@ -51,7 +57,7 @@ function receipt(): Receipt | undefined {
   const bytes = readLocalRecordSource(linuxUpdateReceipt(), 4096, true);
   if (!bytes) return;
   const r = JSON.parse(bytes.toString()) as Receipt;
-  if (!r || !/^[a-f0-9]{32}$/.test(r.id) || !/^[a-f0-9-]{36}$/.test(r.boot) || !/^\/user\.slice\/user-\d+\.slice\/user@\d+\.service\/app\.slice$/.test(r.slice) ||
+  if (!r || typeof r.id !== "string" || typeof r.boot !== "string" || typeof r.slice !== "string" || !/^[a-f0-9]{32}$/.test(r.id) || !BOOT_ID.test(r.boot) || !/^\/user\.slice\/user-\d+\.slice\/user@\d+\.service\/app\.slice$/.test(r.slice) ||
       typeof r.version !== "string" || !Number.isSafeInteger(r.failures) || r.failures < 0 || !Number.isSafeInteger(r.limitMs) || r.limitMs <= 0 || typeof r.restoreOnly !== "boolean" ||
       r.deadline !== undefined && !Number.isFinite(r.deadline)) throw new Error(linuxUpdateUnresolved);
   return r;
@@ -209,7 +215,7 @@ function settleLinuxUpdate(): "absent" | "pending" | "settled" {
     }
   }
   if (!terminal && state?.get("Result") !== "timeout" && (r.deadline === undefined || Date.now() <= r.deadline)) return "pending";
-  const attempt = JSON.parse(readFileSync(attemptPath(), "utf8")) as Attempt;
+  const attempt = settledAttempt(r, sameBoot);
   const result = trustedResult ? state?.get("Result") : undefined;
   if (!terminal && result !== "timeout") throw custodyFailure(r, `${stateName}; the updater is still present past its runtime limit`, true);
   let drained: boolean;
@@ -238,7 +244,28 @@ function stoppedChangedUnit(r: Receipt, state: Map<string, string>, terminal: bo
     ["", group(r)].includes(state.get("ControlGroup") ?? "unknown") && groupEmpty(r);
 }
 
-function recordInterruption(r: Receipt, reason: string, attempt = JSON.parse(readFileSync(attemptPath(), "utf8")) as Attempt): void {
+/** The attempt record, read as a private bounded regular file without following a link. Only the reader's absent result
+ *  (no source bytes) beside a receipt from an earlier boot gives a base that carries the receipt's version, so the
+ *  interruption is counted from the receipt's own failures. A present value must be an object with a safe failure count,
+ *  a string result and a finite next time. A link, an unreadable or malformed record, or an absence on the same boot is
+ *  unresolved. */
+function settledAttempt(r: Receipt, sameBoot: boolean): Attempt {
+  let bytes: Buffer | undefined, value: unknown;
+  try {
+    bytes = readLocalRecordSource(attemptPath(), 64 * 1024, true);
+    if (bytes) value = JSON.parse(bytes.toString());
+  } catch { throw new Error(linuxUpdateUnresolved); }
+  if (!bytes) {
+    if (sameBoot) throw new Error(linuxUpdateUnresolved);
+    return { version: r.version, failures: 0, result: "", next: 0 };
+  }
+  const attempt = value as Attempt | null;
+  if (!attempt || typeof attempt !== "object" || !Number.isSafeInteger(attempt.failures) || attempt.failures < 0 || typeof attempt.result !== "string" || !Number.isFinite(attempt.next)) throw new Error(linuxUpdateUnresolved);
+  return attempt;
+}
+
+function recordInterruption(r: Receipt, reason: string, attempt: Attempt): void {
+  if (!Number.isSafeInteger(r.failures + 1)) throw new Error(linuxUpdateUnresolved);
   const failures = Math.max(attempt.failures, (attempt.version === r.version ? r.failures : 0) + 1);
   if (attempt.result === reason && attempt.failures === failures) return;
   writeSecretFileAtomic(attemptPath(), `${JSON.stringify({ ...attempt, failures, deferred: undefined, linuxInterrupted: true, result: reason, next: Date.now() + (failures >= 2 ? UPDATE_DAY_MS : UPDATE_HOUR_MS) })}\n`);
