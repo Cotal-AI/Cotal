@@ -224,17 +224,17 @@ mod tests {
         });
     }
 
-    // Red before the change: the request is built from its wire form, which main does not accept, so the parse below panics.
-    // A cancel must not wait in the line behind reads or behind the sign-in's own slot.
+    // Red before the change: main's closed request list has no cancel, so the parse panics. After it, a cancel that names no
+    // active attempt is an ordinary request: with every slot taken it gets none and does not wait, so the lane is not a general
+    // exemption. The admitted case for a matching active attempt needs the attempt table's shape and is left to that commit.
     #[test]
-    fn a_cancel_of_a_sign_in_takes_no_slot_when_every_slot_is_taken() {
+    fn a_cancel_that_names_no_active_attempt_gets_no_free_pass() {
         runtime().block_on(async {
             let slots = RequestSlots::new(4);
             let _held = fill(&slots).await;
-            let cancel: DesktopRequest = serde_json::from_str(&format!(r#"{{"op":"agent-app-sign-in-cancel","name":"codex","attempt":"{}"}}"#, "A".repeat(22)))
+            let cancel: DesktopRequest = serde_json::from_str(&format!(r#"{{"op":"agent-app-sign-in-cancel","name":"codex","attempt":"{}"}}"#, "Z".repeat(22)))
                 .expect("the cancel request is part of the closed request list");
-            assert!(matches!(slots.take(&cancel).await, Ok(None)), "a cancel must answer while every slot is taken");
-            assert!(matches!(slots.try_take(&cancel), Ok(Some(_))), "and be admitted when asked without waiting");
+            assert!(matches!(slots.try_take(&cancel), Ok(None)), "a cancel naming no active attempt must not bypass the slots");
         });
     }
 

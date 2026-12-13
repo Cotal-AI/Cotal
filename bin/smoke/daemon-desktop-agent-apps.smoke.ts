@@ -44,7 +44,7 @@ for (const tool of ["sh", "bash", "zsh", "mkdir", "cat", "chmod", "touch", "rm",
   if (found) symlinkSync(found, join(sys, tool));
 }
 
-interface Frame { v: number; event: string; ok?: boolean; name?: string; line?: string; attempt?: string; result?: Record<string, unknown>; error?: { code: string; message: string; remedy?: string; native?: { code: string; detail?: unknown } } }
+interface Frame { v: number; event: string; ok?: boolean; name?: string; line?: string; attempt?: string; outcome?: string; app?: App; result?: Record<string, unknown>; error?: { code: string; message: string; remedy?: string; native?: { code: string; detail?: unknown } } }
 interface App { name: string; title: string; maker?: string; state: string; version?: string; missing?: string[]; install?: { source: string; needs?: string[] }; signIn?: true }
 
 function isolated(name: string) {
@@ -500,7 +500,8 @@ function startRequest(target: Isolated, body: Record<string, unknown>) {
     }
   });
   const closed = once(child, "close");
-  child.stdin.end(`${JSON.stringify(body)}\n`);
+  child.stdin.on("error", () => undefined);
+  child.stdin.write(`${JSON.stringify(body)}\n`);
   return { child, frames, closed };
 }
 type Started = ReturnType<typeof startRequest>;
@@ -545,7 +546,13 @@ type StandIn = ReturnType<typeof codexStandIn>;
 
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 const attemptOf = (frames: Frame[]) => frames.find(frame => frame.event === "agent-app-progress" && typeof frame.attempt === "string")?.attempt;
-const cancelAttempt = async (target: Isolated, attempt: string) => resultOf(await request(target, { op: "agent-app-sign-in-cancel", name: "codex", attempt }, 30_000));
+/** The cancel is a control line on the original sidecar's own stdin, after its one request: no second helper and no file.
+ *  The line's shape and the `agent-app-cancel` answer frame are this commit's proposal; the product commit sets both. */
+const cancelAttempt = async (run: Started, attempt: string) => {
+  run.child.stdin.write(`${JSON.stringify({ op: "agent-app-sign-in-cancel", name: "codex", attempt })}\n`);
+  return await waitFor(() => run.frames.find(frame => frame.event === "agent-app-cancel" && frame.attempt === attempt), `a cancel answer for ${attempt}`);
+};
+const finalOf = (run: Started) => run.frames.findLast(frame => frame.event === "result");
 const settled = async (run: Started, what: string) => {
   await Promise.race([run.closed, delay(20_000, undefined, { ref: false }).then(() => { throw new Error(`${what}: the original sign-in request never settled`); })]);
 };
@@ -579,11 +586,13 @@ async function cancelSilentLogin(target: Isolated, stand: StandIn, route: string
   const run = await begin(target, stand, mode);
   try {
     const attempt = attemptOf(run.frames) ?? "A".repeat(22);
-    const answer = await cancelAttempt(target, attempt);
-    check(answer.ok === true && answer.result?.outcome === "cancelled", `${route}/${mode}: cancel answers cancelled: ${JSON.stringify(answer)}`);
-    check((answer.result?.app as App | undefined)?.state === "signed-out", `${route}/${mode}: the fresh check reads signed out: ${JSON.stringify(answer)}`);
+    const answer = await cancelAttempt(run, attempt);
+    check(answer.outcome === "cancelled", `${route}/${mode}: cancel answers cancelled: ${JSON.stringify(answer)}`);
+    check(answer.app?.state === "signed-out", `${route}/${mode}: the fresh check reads signed out: ${JSON.stringify(answer)}`);
     check(!alive(stand.pid()), `${route}/${mode}: the login ended before the answer`);
     await settled(run, `${route}/${mode}`);
+    const original = finalOf(run);
+    check(run.frames.filter(frame => frame.event === "result").length === 1 && original?.ok === true && (original.result?.app as App | undefined)?.state === answer.app?.state, `${route}/${mode}: one settled outcome on both frames: ${JSON.stringify(run.frames.slice(-2))}`);
     check(stand.starts() === before + 1, `${route}/${mode}: one login process, no second sign-in`);
   } finally { await end(stand, run); }
 }
@@ -595,10 +604,11 @@ async function cancelAfterCompletion(target: Isolated, stand: StandIn, route: st
     const attempt = attemptOf(run.frames) ?? "A".repeat(22);
     stand.release();
     await waitFor(() => stand.read(".status-code") === "0" || undefined, `${route}: the account became signed in`);
-    const answer = await cancelAttempt(target, attempt);
-    check(answer.ok === true && answer.result?.outcome === "completed", `${route}: a cancel that raced a completed sign-in answers completed: ${JSON.stringify(answer)}`);
-    check((answer.result?.app as App | undefined)?.state === "signed-in", `${route}: the row reads signed in, never cancelled: ${JSON.stringify(answer)}`);
+    const answer = await cancelAttempt(run, attempt);
+    check(answer.outcome === "completed", `${route}: a cancel that raced a completed sign-in answers completed: ${JSON.stringify(answer)}`);
+    check(answer.app?.state === "signed-in", `${route}: the row reads signed in, never cancelled: ${JSON.stringify(answer)}`);
     await settled(run, route);
+    check((finalOf(run)?.result?.app as App | undefined)?.state === "signed-in", `${route}: the original request settles on the same outcome: ${JSON.stringify(finalOf(run))}`);
     check(!alive(stand.pid()), `${route}: the lingering login ended`);
   } finally { await end(stand, run); }
 }
@@ -609,8 +619,8 @@ async function cancelWrongStaleRepeated(target: Isolated, stand: StandIn, route:
   let second: Started | undefined;
   try {
     const attemptA = attemptOf(first.frames) ?? "A".repeat(22);
-    const wrong = await cancelAttempt(target, "Z".repeat(22));
-    check(wrong.ok === true && wrong.result?.outcome === "not-found", `${route}: an unknown attempt is not-found: ${JSON.stringify(wrong)}`);
+    const wrong = await cancelAttempt(first, "Z".repeat(22));
+    check(wrong.outcome === "not-found", `${route}: an unknown attempt is not-found: ${JSON.stringify(wrong)}`);
     check(alive(stand.pid()), `${route}: the unknown cancel left the login running`);
     stand.release();
     await settled(first, route);
@@ -618,16 +628,28 @@ async function cancelWrongStaleRepeated(target: Isolated, stand: StandIn, route:
     const started = stand.starts();
     second = startRequest(target, { op: "agent-app-sign-in", name: "codex" });
     await waitFor(() => stand.pid() || undefined, `${route}: the successor login started`);
-    const stale = await cancelAttempt(target, attemptA);
-    check(stale.ok === true && stale.result?.outcome === "not-found", `${route}: a stale id after settlement is not-found: ${JSON.stringify(stale)}`);
+    const stale = await cancelAttempt(second, attemptA);
+    check(stale.outcome === "not-found", `${route}: a stale id on the successor's helper is not-found: ${JSON.stringify(stale)}`);
     check(alive(stand.pid()), `${route}: the stale cancel left the successor running`);
     const attemptB = attemptOf(second.frames) ?? "B".repeat(22);
-    const done = await cancelAttempt(target, attemptB);
-    check(done.ok === true && done.result?.outcome === "cancelled", `${route}: the successor's own cancel answers cancelled: ${JSON.stringify(done)}`);
-    const again = await cancelAttempt(target, attemptB);
-    check(again.ok === true && ["cancelled", "not-found"].includes(String(again.result?.outcome)), `${route}: a repeat gets the first answer or not-found: ${JSON.stringify(again)}`);
+    second.child.stdin.write(`${JSON.stringify({ op: "agent-app-sign-in-cancel", name: "codex", attempt: attemptB })}\n`);
+    second.child.stdin.write(`${JSON.stringify({ op: "agent-app-sign-in-cancel", name: "codex", attempt: attemptB })}\n`);
+    await settled(second, route);
+    const answers = second.frames.filter(frame => frame.event === "agent-app-cancel" && frame.attempt === attemptB).map(frame => frame.outcome);
+    check(answers[0] === "cancelled" && answers.every(outcome => outcome === "cancelled" || outcome === "not-found"), `${route}: the first answer is cancelled and a repeat adds none else: ${JSON.stringify(answers)}`);
     check(stand.starts() === started + 1, `${route}: a repeat starts no second login`);
   } finally { await end(stand, first); if (second) await end(stand, second); }
+}
+
+/** Guard, green today: the bridge still refuses a second request line sent with the first, so a cancel is never a second request. */
+async function secondRequestLineStaysRefused(target: Isolated) {
+  const both = spawn(node, [cli, "daemon", "desktop"], { env: smokeTelemetryEnv(target.env), cwd: target.dir, stdio: ["pipe", "pipe", "pipe"] });
+  let out = "";
+  both.stdout.on("data", (chunk: Buffer) => { out += chunk; });
+  both.stdin.on("error", () => undefined);
+  both.stdin.end(`${JSON.stringify({ op: "agent-apps" })}\n${JSON.stringify({ op: "agent-app-sign-in-cancel", name: "codex", attempt: "A".repeat(22) })}\n`);
+  await once(both, "close");
+  check(out.includes("BAD_REQUEST"), `two request lines in the first write are still refused: ${out.slice(0, 160)}`);
 }
 
 /** Local management before any space: the first bridge owns the attempt; the service route: the service's worker does. */
@@ -639,6 +661,7 @@ async function codexCancelCells() {
   };
   const local = isolated("cancel-local");
   const localStand = codexStandIn(local);
+  await cell("local: a second request line in the first write stays refused", () => secondRequestLineStaysRefused(local));
   await cell("local: the attempt id comes before vendor output", () => attemptBeforeVendorOutput(local, localStand, "local"));
   await cell("local: cancel of a silent login", () => cancelSilentLogin(local, localStand, "local", "silent"));
   await cell("local: cancel of a login that ignores terminate", () => cancelSilentLogin(local, localStand, "local", "ignore"));

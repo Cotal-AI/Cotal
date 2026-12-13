@@ -1719,6 +1719,7 @@ const codexCancelScenarios = [
     assert.deepEqual(await page.evaluate(() => window.__renderState.cancelRequests), [{ name: "codex", attempt: "A".repeat(22) }], "one cancel, naming the attempt the progress carried");
     assert.equal(await signInRequests(page), 1, "no second sign-in");
     assert.equal(await appButton(page, "Sign in: Codex").count(), 0, "Sign in is not offered while the attempt runs");
+    assert.equal(await appButton(page, "Open sign-in page: Codex").count(), 0, "the approval link is suppressed while Cancelling…");
   } },
   // Red today: a cancel that raced a completed sign-in reads signed in, never cancelled.
   { name: "codex-cancel-racing-completion-reads-signed-in", state: codexBefore("signed-out", { signInGate: true, signInAttempt: "A".repeat(22), cancelOutcome: "completed", cancelEnds: "signed-in" }), act: openAppsBeforeSpace, expect: async page => {
@@ -1740,19 +1741,31 @@ const codexCancelScenarios = [
     assert.equal(await codexRow(page).getAttribute("data-state"), "warn");
     assert.equal(await appButton(page, "Sign in: Codex").isEnabled(), true);
     assert.equal(await codexRow(page).locator(".app-pill").count(), 0);
+    assert.equal(await page.locator("#apps-message").textContent(), "Sign-in cancelled.", "said only because the stop was confirmed");
     assert.equal(await signInRequests(page), 1, "no second sign-in");
   } },
-  // Red today: a cancel whose reply is lost is never reported as cancelled, and starts no second sign-in. No list read is
-  // asserted: while the original attempt runs the row is busy and no competing read starts.
-  { name: "codex-cancel-lost-reply-is-not-cancelled", state: codexBefore("signed-out", { signInGate: true, signInAttempt: "A".repeat(22), cancelLost: true }), act: openAppsBeforeSpace, expect: async page => {
-    await startCodexSignIn(page);
-    await cancelButton(page).click();
-    await page.waitForFunction(() => (window.__renderState.cancelRequests ?? []).length === 1);
-    await page.waitForTimeout(600);
-    assert.equal(/cancelled/i.test(await codexRow(page).locator(".app-status").textContent()), false);
-    assert.equal(/cancelled/i.test(await page.locator("#apps-message").textContent()), false);
-    assert.equal(await signInRequests(page), 1, "the sign-in is not replayed");
-  } },
+  // Red today: a cancel that cannot be delivered or confirmed says so promptly and never stays on Cancelling…, and is not
+  // called cancelled; no second sign-in starts. Failed stop, unknown and not-found answer the same sentence on the row.
+  ...[["lost", { cancelLost: true }], ["failed-stop", { cancelOutcome: "failed-to-stop", cancelEnds: "auth-unknown" }], ["unknown", { cancelOutcome: "unknown", cancelEnds: "auth-unknown" }]].map(([kind, flags]) => (
+    { name: `codex-cancel-${kind}-is-not-cancelled`, state: codexBefore("signed-out", { signInGate: true, signInAttempt: "A".repeat(22), ...flags }), act: openAppsBeforeSpace, expect: async page => {
+      await startCodexSignIn(page);
+      await cancelButton(page).click();
+      await page.waitForFunction(() => (window.__renderState.cancelRequests ?? []).length === 1);
+      await codexRow(page).getByText("Cotal couldn’t confirm that sign-in stopped.", { exact: true }).waitFor({ timeout: 5000 });
+      assert.equal(await codexRow(page).getByText("Cancelling…", { exact: true }).count(), 0, "never an indefinite Cancelling…");
+      assert.equal(/cancelled/i.test(await page.locator("#apps-message").textContent()), false, "not called cancelled");
+      assert.equal(await signInRequests(page), 1, "the sign-in is not replayed");
+    } })),
+  // Red today: a refusal and a not-found answer are told apart from a failed stop: neither is "cancelled" nor the failure sentence.
+  ...[["refusal", "refused"], ["not-found", "not-found"]].map(([kind, outcome]) => (
+    { name: `codex-cancel-${kind}-is-distinct`, state: codexBefore("signed-out", { signInGate: true, signInAttempt: "A".repeat(22), cancelOutcome: outcome }), act: openAppsBeforeSpace, expect: async page => {
+      await startCodexSignIn(page);
+      await cancelButton(page).click();
+      await codexSettled(page).waitFor();
+      await page.waitForTimeout(400);
+      assert.equal(await page.locator("#apps-message").textContent() === "Sign-in cancelled.", false, `${kind} is not reported as cancelled`);
+      assert.equal(await codexRow(page).getByText("Cotal couldn’t confirm that sign-in stopped.", { exact: true }).count(), 0, `${kind} is not the failed-stop sentence`);
+    } })),
 ];
 export const scenarios = [
   ...earlyWindowRenderScenarios,
