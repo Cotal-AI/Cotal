@@ -107,6 +107,13 @@ function previewOf(text: string): string | undefined {
 const isRunToken = (s: unknown): s is string =>
   typeof s === "string" && /^[^\s\p{C}]+$/u.test(s) && Array.from(s).length <= AGENT_SENT_RUN_ID_MAX;
 
+/** Whether a late `run` report may land on `kept`. A steer's run is the one it was for, fixed at
+ *  admission, so a report may only add the message its words show as, once. */
+function runLands(kept: Row | undefined, run: SentRun): boolean {
+  if (kept?.kind !== "steer") return true;
+  return run.messageId !== undefined && kept.run?.messageId === undefined && kept.run?.threadId === run.threadId && kept.run?.runId === run.runId;
+}
+
 export interface SentStoreOptions {
   /** Whether the seat's connection authenticates its owner. Otherwise the store keeps nothing. */
   authed: boolean;
@@ -227,10 +234,7 @@ export function createSentStore(o: SentStoreOptions): SentStore {
 
   const reports: SentReports = {
     run(id, run) {
-      if (!isRunToken(run?.threadId) || !isRunToken(run?.runId) || (run.messageId !== undefined && !isRunToken(run.messageId))) return;
-      // A steer's run is the one it was for, fixed at admission: a report only names its words' message.
-      const kept = rows.get(id);
-      if (kept?.kind === "steer" && (run.messageId === undefined || kept.run?.messageId !== undefined || kept.run?.threadId !== run.threadId || kept.run?.runId !== run.runId)) return;
+      if (!isRunToken(run?.threadId) || !isRunToken(run?.runId) || (run.messageId !== undefined && !isRunToken(run.messageId)) || !runLands(rows.get(id), run)) return;
       late(id, (r) => { r.run = { threadId: run.threadId, runId: run.runId, ...(run.messageId !== undefined ? { messageId: run.messageId } : {}) }; });
     },
     output(id, output) {
