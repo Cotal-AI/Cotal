@@ -3198,7 +3198,7 @@ test("a status push while the question is open keeps it on the same space, or cl
   const two = (spaces: Record<string, unknown>[]) => ({ mode: "account", hostSupport: "supported", spaces });
   const row = (space: string, extra: Record<string, unknown> = {}) => ({ space, desired: true, observed: "not-requested", lastRefusal: "Manager is not answering", ...extra });
   const manager = (space: string) => ({ space, state: "restarting", restarts: 1, hostingIntent: true, exitsInARow: 1 });
-  for (const change of ["still-removable", "gone", "not-removable"] as const) {
+  for (const change of ["still-removable", "still-removable-title-change", "gone", "not-removable"] as const) {
     const options: Parameters<typeof app>[0] = { installed: true, account: two([row("team"), row("other")]) };
     const managers = [manager("team"), manager("other")];
     const a = await app(options, managers);
@@ -3207,18 +3207,21 @@ test("a status push while the question is open keeps it on the same space, or cl
       a.doc.querySelector<HTMLButtonElement>('#connected-spaces [data-space="team"] .space-actions button')!.click(); await settle();
       const before = a.doc.querySelector('#connected-spaces [data-space="team"]');
       ask.part("remove")!.focus();
-      // Reordering repaints every row and leaves the card's title, which takes focus whenever it changes, as it was.
+      // Reordering repaints every row and leaves the card's title as it was. The title-change arm is the case that failed at
+      // the first fix head: the space's new state also changes the card's title, which moved focus off the question.
       if (change === "still-removable") options.account = two([row("other"), row("team")]);
+      if (change === "still-removable-title-change") options.account = two([row("other"), row("team", { lastRefusal: "unreachable", observed: "unreachable" })]);
       if (change === "gone") { options.account = two([row("other")]); managers.splice(0, 1); }
       if (change === "not-removable") options.account = two([row("team", { removal: { state: "running" } }), row("other")]);
       const title = a.node("connection-title").textContent;
       await a.push();
       assert.notEqual(a.doc.querySelector('#connected-spaces [data-space="team"]'), before, `${change}: the push replaced the rows`);
       if (change === "still-removable") assert.equal(a.node("connection-title").textContent, title, "the push left the card title as it was");
-      if (change === "still-removable") {
-        assert.deepEqual(ask.text(), ASKED("My team"), "the question stays open");
-        assert.equal(ask.space(), "team", "on the same space, not on the row now in its place");
-        assert.equal(a.doc.activeElement, ask.part("remove"), "with the same focus");
+      if (change === "still-removable-title-change") assert.notEqual(a.node("connection-title").textContent, title, "the push changed the card title");
+      if (change.startsWith("still-removable")) {
+        assert.deepEqual(ask.text(), ASKED("My team"), `${change}: the question stays open`);
+        assert.equal(ask.space(), "team", `${change}: on the same space, not on the row now in its place`);
+        assert.equal(a.doc.activeElement, ask.part("remove"), `${change}: with the same focus`);
         ask.part("remove")!.click(); await settle();
         assert.deepEqual(ask.disconnects(), [{ op: "service-disconnect", space: "team" }]);
       } else {
