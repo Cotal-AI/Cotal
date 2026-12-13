@@ -10,7 +10,7 @@ import { isTrustedProject } from "@cotal-ai/workspace";
 import type { ForkProvenance, FreeSlotCause, ManagedAgent, ManagerResumeAgent } from "./manager.js";
 import type { AgentHandle, ExecutionRuntime } from "./runtime/index.js";
 import { writeContinuityAssignment } from "./launch.js";
-import { controlSession } from "./control-session.js";
+import { controlSession, controlSessionBy } from "./control-session.js";
 import { launchPinOf, pinsSession } from "./launch-pin.js";
 import { RESTART_WORK_EXIT_MS, withTimeout } from "./manager-timeout.js";
 import type { Manager } from "./manager.js";
@@ -19,6 +19,9 @@ import type { ManagerParts } from "./manager-parts.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 
 const SESSION_RESTART_LIMIT = 3;
+/** How long a session proof waits after readiness: on its own, or as the floor a wake keeps when its
+ *  readiness ended late in its budget. */
+export const SESSION_PROOF_MS = 15_000;
 const SESSION_RESTART_WINDOW_MS = 120_000;
 
 type Readiness = { ok: true; operator?: string } | { ok: false; uncertain?: boolean; running?: boolean; deliberate?: boolean; detail: string };
@@ -244,14 +247,13 @@ export class SessionRecovery {
     }
   }
 
-  async awaitManagedSessionState(a: ManagedAgent): Promise<{ sessionId: string; status: "running" | "quit" }> {
-    const deadline = Date.now() + 15_000;
+  async awaitManagedSessionState(a: ManagedAgent, deadline = performance.now() + SESSION_PROOF_MS): Promise<{ sessionId: string; status: "running" | "quit" }> {
     let last = "session state not written yet";
     let prompt: { connector: string; prompt: string; cwd: string } | undefined;
     const promptFailure = (): string | undefined => prompt
       ? `${prompt.connector} is waiting at prompt ${JSON.stringify(prompt.prompt)} for directory ${JSON.stringify(prompt.cwd)}`
       : undefined;
-    while (Date.now() < deadline) {
+    while (performance.now() < deadline) {
       try {
         const state = this.readManagedSessionState(a);
         if (state.status === "prompt") prompt = state;
@@ -268,21 +270,24 @@ export class SessionRecovery {
   /** Bind a continuation-capable connector only after its process is ready. The file proves the
    *  latest in-process session (including Pi /resume); the authenticated socket proves this process
    *  owns that session now. Presence may lead session_start by milliseconds, so both proofs are
-   *  awaited within a bounded readiness window rather than read once. */
-  async armSessionRecovery(a: ManagedAgent): Promise<void> {
+   *  awaited within a bounded readiness window rather than read once. `deadline`, on the monotonic
+   *  clock (`performance.now()`), is when a wake's proofs must arrive by, when the caller has one: the
+   *  end of its readiness budget or 15 s after readiness ended, whichever is later. Both proofs share
+   *  what is left of it, and a reply after it proves nothing. */
+  async armSessionRecovery(a: ManagedAgent, deadline?: number): Promise<void> {
     if (!a.restart || !a.control) return;
-    const state = await this.awaitManagedSessionState(a);
+    const state = await this.awaitManagedSessionState(a, deadline);
     if (state.status !== "running") throw new Error("connector reported a deliberate quit before readiness completed");
     // A Claude Code seat proves its session through its host's own SessionStart, which must name the
     // session the launch pinned; the state file alone is not that proof, and no pin is no proof.
     if (!pinsSession(a.agent)) {
-      await this.awaitRecoveredSession(a, state.sessionId);
+      await this.awaitRecoveredSession(a, state.sessionId, a.handle, a.control, deadline);
       a.restart.armed = true;
       return;
     }
     const pinned = launchPinOf(a.control);
     if (pinned === undefined) throw new Error("its launch's session was not recorded before it started");
-    await this.awaitRecoveredSession(a, pinned);
+    await this.awaitRecoveredSession(a, pinned, a.handle, a.control, deadline);
     a.restart.armed = true;
   }
 
@@ -307,14 +312,17 @@ export class SessionRecovery {
     expected: string,
     handle: AgentHandle = a.handle,
     control: ControlEndpoint | undefined = a.control,
+    budget?: number,
   ): Promise<void> {
-    const deadline = Date.now() + 15_000;
+    // A caller's budget is a hard end: a reply after it proves nothing. With none, the 15 s bounds only
+    // when a new query may start, as it always has.
+    const deadline = budget ?? performance.now() + SESSION_PROOF_MS;
     let last = "control endpoint not ready";
-    while (Date.now() < deadline) {
+    while (performance.now() < deadline) {
       if (handle.status() === "exited") throw new Error("replacement process exited before reporting its session");
       if (control) {
         try {
-          const reported = await controlSession(control);
+          const reported = budget === undefined ? await controlSession(control) : await controlSessionBy(control, budget);
           if (reported !== expected) throw new Error(`replacement reported session ${reported}, expected ${expected}`);
           return;
         } catch (error) {

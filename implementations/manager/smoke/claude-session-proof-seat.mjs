@@ -8,12 +8,20 @@
 //   picker-*     holds at a session picker, as `--resume` with no id or `--continue` does, and picks a
 //                new session once the suite writes `go-<name>`;
 //   stray-*      starts at once, but its SessionStart names a session other than the launch's;
+//   slow-resume-*  starts at once, but a launch that resumes a session fires SessionStart 19 s after
+//                it began, as a slow host can: past 15 s, and well inside a 30 s readiness budget;
+//   stuck-resume-* starts at once, but a launch that resumes a session never fires SessionStart;
+//   late-join-*  a launch that resumes a session launches its MCP server (which then joins the mesh)
+//                20 s after it began, then fires SessionStart 12 s after that launch, as a host slow to
+//                start and slow to open its session can: past the 30 s readiness budget, inside 15 s of
+//                the launch, and so inside 15 s of the join that follows it;
 //   any other    starts at once and, on each `claude/channel` notification, writes a user row to its
 //                transcript, fires UserPromptSubmit and Stop, and logs what the hook handed it. Once the
 //                suite writes `switch-<name>` it switches to a new session, as `/clear` does: a
 //                SessionStart with source "clear" under a new id.
 // Every run appends its argv and each hook reply to `claude-log.jsonl` in the working folder, each line
-// tagged with the run's pid so a reader can tell one launch of a seat from the next.
+// tagged with the run's pid so a reader can tell one launch of a seat from the next, and with the time
+// it was written.
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
@@ -22,7 +30,7 @@ import { createInterface } from "node:readline";
 
 const args = process.argv.slice(2);
 const flag = (name) => { const at = args.indexOf(name); return at < 0 ? undefined : args[at + 1]; };
-const log = (entry) => appendFileSync(join(process.cwd(), "claude-log.jsonl"), `${JSON.stringify({ seat: process.env.COTAL_NAME, pid: process.pid, ...entry })}\n`);
+const log = (entry) => appendFileSync(join(process.cwd(), "claude-log.jsonl"), `${JSON.stringify({ seat: process.env.COTAL_NAME, pid: process.pid, at: Date.now(), ...entry })}\n`);
 log({ argv: args });
 
 const config = flag("--mcp-config");
@@ -54,6 +62,9 @@ const row = (text) => {
   appendFileSync(transcript, `${JSON.stringify({ type: "user", sessionId, cwd: process.cwd(), message: { role: "user", content: text } })}\n`, { mode: 0o600 });
 };
 
+const lateJoin = name.startsWith("late-join-") && resumed;
+if (lateJoin) await new Promise((resolve) => setTimeout(resolve, 20_000));
+log({ mcpStart: true }); // the MCP server's launch; the seat joins the mesh after it
 const mcp = spawn(server.command, server.args ?? [], { env: process.env, stdio: ["pipe", "pipe", "inherit"] });
 const send = (message) => mcp.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
 let started = false;
@@ -88,9 +99,11 @@ const start = () => {
   turn();
 };
 const go = join(process.cwd(), `go-${name}`);
-const timer = name === "never-start" ? undefined : held
+const stuck = name === "never-start" || (name.startsWith("stuck-resume-") && resumed);
+const delay = name.startsWith("slow-resume-") && resumed ? 19_000 : lateJoin ? 12_000 : 0;
+const timer = stuck ? undefined : held
   ? setInterval(() => { if (existsSync(go)) { clearInterval(timer); start(); } }, 100)
-  : setTimeout(start, 0);
+  : setTimeout(start, delay);
 const switchTo = join(process.cwd(), `switch-${name}`);
 const switching = setInterval(() => {
   if (!started || !existsSync(switchTo)) return;
