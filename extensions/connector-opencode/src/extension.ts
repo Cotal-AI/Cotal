@@ -8,6 +8,7 @@ import { listOpenCode2Models } from "./catalog2.js";
 import { runCatalogCommand } from "./catalog-command.js";
 import { openCodeCommandCatalog } from "./command-catalog.js";
 import { applyOpenCodeConfig } from "./launch-config.js";
+import { withoutSeatOwnEnv } from "./seat-own-env.js";
 import { opencodeLine } from "./opencode-line.js";
 import { assertContinuationLaunch, mintSessionStatePath } from "./session-continuation.js";
 import { OPENCODE_READINESS_TIMEOUT_MS } from "./startup.js";
@@ -27,11 +28,11 @@ const SERVE_SHIM = fileURLToPath(new URL("./serve.js", import.meta.url));
 const CATALOG_VERSION_TIMEOUT_MS = 5_000;
 const CATALOG_MODELS_TIMEOUT_MS = 10_000;
 
-function discoveryEnv(): NodeJS.ProcessEnv {
-  const env = { ...process.env };
-  delete env.OPENCODE_CONFIG_CONTENT;
-  for (const k of Object.keys(env)) if (k.startsWith("COTAL_")) delete env[k];
-  return env;
+/** The environment OpenCode runs with: a launch, the command catalog and the model listing all take this
+ *  one, so a model is listed only when a seat would hold the key it needs. It carries none of the names a
+ *  launch sets for the seat itself. */
+function seatProviderEnv(envAllow: readonly string[] | undefined): Record<string, string> {
+  return withoutSeatOwnEnv(launchEnv({ providerKeys: MODEL_PROVIDER_KEYS, envAllow }));
 }
 
 function execErrorMessage(e: unknown): string {
@@ -86,10 +87,9 @@ function parseModels(stdout: string): ModelInfo[] {
 }
 
 async function listOpenCodeModels(opts: ModelCatalogOpts = {}): Promise<ModelCatalog> {
-  const env = discoveryEnv();
-  // The file a launch runs: the operator pin, then the path boot resolved, then the bare name. The
-  // pin is read here because discoveryEnv strips every COTAL_* key, which is what keeps a catalog
-  // probe from looking like a managed seat. A later PATH change cannot pick a different file.
+  const env = seatProviderEnv(opts.envAllow);
+  // The file a launch runs: the operator pin, then the path boot resolved, then the bare name. A later
+  // PATH change cannot pick a different file.
   const bin = process.env.COTAL_OPENCODE_BIN?.trim() || opts.resolvedBinaries?.opencode || "opencode";
   // Detect the line first (same rule launch.ts uses), on that file, before running any 2.x-incompatible
   // subcommand: `opencode models --pure --verbose` exits 1 on 2.x with the help text rather than a
@@ -151,7 +151,7 @@ export const opencodeConnector: Connector = {
   supportsTurnRelay: true,
   listModels: listOpenCodeModels,
   // Seats of both lines run both, and both lines list them before launch (command-catalog.ts).
-  commands: { targets: ["command", "skill"], list: (o) => openCodeCommandCatalog(o, launchEnv({ providerKeys: MODEL_PROVIDER_KEYS, envAllow: o.envAllow })) },
+  commands: { targets: ["command", "skill"], list: (o) => openCodeCommandCatalog(o, seatProviderEnv(o.envAllow)) },
   // DECLARING THIS IS WHAT MAKES `--events` REACHABLE. Both the CLI and the manager refuse an armed
   // launch whose connector does not implement it, before anything is provisioned, rather than mint a
   // grant nothing will ever publish to. A connector that emits and does not say so here is refused
@@ -195,7 +195,7 @@ export const opencodeConnector: Connector = {
     // child has exited.
     const artifacts: string[] = [];
     const env: Record<string, string> = {
-      ...launchEnv({ providerKeys: MODEL_PROVIDER_KEYS, envAllow: opts.envAllow }),
+      ...seatProviderEnv(opts.envAllow),
       ...aclEnv(opts),
       COTAL_SPACE: opts.space,
       ...nameEnv(opts),
