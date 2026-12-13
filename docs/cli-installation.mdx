@@ -218,7 +218,7 @@ The scheduler preserves a damaged attempt record in `update-attempt.json.corrupt
 After a failed installation, automatic updates wait before trying again. After two failures
 for the same release, automatic installation waits for a newer release or a manual update.
 An automatic attempt that stops before it replaces anything, for a reason it did not record as a wait,
-counts as a failed attempt and waits the same way, including when the updater is ended by a signal.
+counts as a failed attempt and waits the same way.
 A wait that can end by itself, such as a workflow in progress, a hand-off under way or a release that
 npm's date filter excludes, is not counted. An attempt that waits for the registry or an excluded release
 is retried after an hour, and a workflow in progress is retried after a minute.
