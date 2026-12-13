@@ -356,7 +356,7 @@ function checkForeignUp(a: { entry: string; execution: string; set: string }, ab
   /** `up -f` from a fresh root, of a manifest that declares user auth and an agent, beside the record. */
   function foreignManifestUp(): ReturnType<typeof spawnSync> {
     const port = join(scratch, "idp-port"), jwks = JSON.stringify({ keys: [generateKeyPairSync("ed25519").publicKey.export({ format: "jwk" })] });
-    const idp = spawn(process.execPath, ["-e", IDP_SERVER], { env: { ...process.env, JWKS: jwks, PORT_FILE: port }, stdio: "ignore" });
+    const idp = spawn(process.execPath, ["-e", IDP_SERVER], { env: { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), JWKS: jwks, PORT_FILE: port }, stdio: "ignore" });
     try {
       for (let i = 0; i < 400 && !existsSync(port); i++) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
       const idpUrl = `http://127.0.0.1:${read(port, "the IdP's port").toString("utf8")}/auth`;
