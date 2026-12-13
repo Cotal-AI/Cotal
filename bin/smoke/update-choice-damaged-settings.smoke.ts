@@ -20,7 +20,8 @@
  * both, the mark is gone and no second backup appears.
  *
  * An unreadable file, a v2 file and a held settings lock are refused on every write route with the file unchanged, and
- * the app route names each in its plain sentence, compared and never echoed. The app route's read answers only when
+ * both app routes, the desktop policy route and the daemon settings request, name each in its plain sentence, compared
+ * and never echoed. The app route's read answers only when
  * every choice is known; otherwise it fails as today. A plain option query must leave a damaged or marked file as it was. Mixed versions: the released readers are represented by
  * their accept rule copied from source text (cotal-ai@0.167.0 updates.ts:60, cotal-ai@0.205.0 updates.ts:104), not by
  * running those releases; a mark left beside a true by a released spreading writer reads as that true.
@@ -253,9 +254,11 @@ async function guardedArm(route: Route, state: Guarded): Promise<void> {
     await withDaemon(route, h, label, () => {
       const reply = choose(h, route, route.field, false);
       const inPlace = fingerprint(h.settings) === initial, backups = backupsOf(h.cotalHome, undefined).count;
-      const sentence = route.via === "desktop" ? reply.message === state.sentence ? "plain" : "other" : "n/a";
+      // Both app routes show the refusal's own plain sentence: the desktop policy route and, through the daemon, the
+      // daemon settings request. The app shows the message and ignores the code, so the daemon route's code is printed,
+      // not pinned.
+      const sentence = route.via === "cli" ? "n/a" : reply.message === state.sentence ? "plain" : "other";
       console.log(`    ${route.name} ${state.name}: ok=${reply.ok} code=${reply.code} sentence=${sentence} originalInPlace=${inPlace ? "yes" : "no"} backups=${backups}`);
-      // The daemon route's code is the daemon request's own refusal mapping, so only the CLI and app codes are pinned.
       check(label, reply.ok === "no" && inPlace && backups === 0 && (route.via === "daemon" || reply.code === state.code) && sentence !== "other");
     });
   } finally {
