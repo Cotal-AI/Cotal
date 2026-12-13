@@ -67,11 +67,20 @@ const notReached = (label: string, obs?: ObservedFields, why?: string): void => 
     : why ? ` [${why}]` : "";
   console.log(`  NOT REACHED: ${label}${detail}`);
 };
-/** What the updater itself printed as its refusal, so a cell that stopped elsewhere says where. */
+/** Where the updater stopped, named by a closed label. The log can hold npm's own output and paths under the home, so no line of it is printed. */
+const STOPS: readonly [RegExp, string][] = [
+  [/could not resolve npm's global root before install/, "stopped at npm's global root"],
+  [/excludes this release/, "stopped at the date filter"],
+  [/update preflight failed/, "stopped at the release preflight"],
+  [/npm dependency check was terminated/, "stopped at the dependency check"],
+  [/running manager continuity check|installed daemon preflight|update admission refused/, "stopped at a continuity or admission check"],
+  [/config folder protection/, "stopped at the config folder check"],
+  [/could not establish the invoked install prefix|could not verify npm's selected global root/, "stopped at the install prefix"],
+];
 const updaterSaid = (cotal: string): string => {
   try {
-    const lines = readFileSync(join(cotal, "update-attempt.log"), "utf8").split("\n").filter((line) => /✗|error/i.test(line));
-    return `the updater said: ${lines.slice(0, 2).join(" | ").slice(0, 300) || "nothing refused"}`;
+    const log = readFileSync(join(cotal, "update-attempt.log"), "utf8");
+    return `the updater ${STOPS.find(([pattern]) => pattern.test(log))?.[1] ?? "named no known stop"}`;
   } catch { return "no update-attempt.log"; }
 };
 
