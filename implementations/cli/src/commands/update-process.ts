@@ -312,6 +312,9 @@ interface ArchiveGroupReader {
   start(pid: number): string | undefined;
 }
 
+/** The most times one inspection of an archive group lists it, while a listed member's start token cannot be read. */
+const ARCHIVE_GROUP_LISTINGS = 3;
+
 function archiveGroupCustody(child: ChildProcess, pgid: number, reader: ArchiveGroupReader) {
   const known = new Map<number, string>();
   let exited = false;
@@ -319,17 +322,26 @@ function archiveGroupCustody(child: ChildProcess, pgid: number, reader: ArchiveG
   const leaderStart = reader.start(pgid);
   if (leaderStart === undefined) throw new ArchiveStopUnconfirmed();
   const inspect = () => {
-    const members = reader.members(pgid);
-    const leaderOwned = !exited && child.exitCode === null && child.signalCode === null &&
-      reader.start(pgid) === leaderStart;
+    let members: number[] = [];
     let owned = false;
-    for (const pid of members) {
-      const token = reader.start(pid);
-      if (token === undefined) continue;
-      if (leaderOwned) known.set(pid, token);
-      if (known.get(pid) === token) owned = true;
+    // A member that exits between its listing and its token read leaves nothing to end, so a pid whose token cannot be read makes the group
+    // be listed again. Only the latest listing counts: a pid it holds is a member whether or not it was read before, and one that cannot be
+    // read adds no ownership, so the stop stays unconfirmed while it is listed.
+    for (let listing = 1; listing <= ARCHIVE_GROUP_LISTINGS; listing++) {
+      members = reader.members(pgid);
+      const leaderOwned = !exited && child.exitCode === null && child.signalCode === null &&
+        reader.start(pgid) === leaderStart;
+      owned = false;
+      let unread = false;
+      for (const pid of members) {
+        const token = reader.start(pid);
+        if (token === undefined) { unread = true; continue; }
+        if (leaderOwned) known.set(pid, token);
+        if (known.get(pid) === token) owned = true;
+      }
+      if (!exited && !leaderOwned) throw new ArchiveStopUnconfirmed();
+      if (!unread) break;
     }
-    if (!exited && !leaderOwned) throw new ArchiveStopUnconfirmed();
     return { members, owned };
   };
   inspect();

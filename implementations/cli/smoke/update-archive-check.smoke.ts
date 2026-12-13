@@ -736,6 +736,90 @@ process.exit(1);
     }
   });
   check("recycled leader token: real exit observed and stop unconfirmed", recycled.exited && recycled.result !== "hung" && recycled.result.stopUnconfirmed === true);
+
+  // A member that exits between the moment the group is listed and the moment its start token is read has left no process behind. After the TERM
+  // the reader below reports an exited helper process of the cell's own as a member, and what the next listings hold depends on the plan:
+  // "stale-once" lists it once, "stale-always" lists it in every listing, and "stale-then-live" lists it once and then, in every later listing,
+  // a live helper process of the cell's own that the cell holds by its child handle. After the plan the real group is read, which ends from
+  // the TERM. The start token is read with the reader the product uses by default.
+  type StalePlan = "stale-once" | "stale-always" | "stale-then-live";
+  const staleRun = (name: string, plan: StalePlan) => withHungNpm(name, async dir => {
+    const gone = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
+    const stalePid = gone.pid;
+    await new Promise<void>(done => gone.once("exit", () => done()));
+    const live = plan === "stale-then-live" ? spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" }) : undefined;
+    const usable = stalePid !== undefined && stalePid > 1 && defaultStartToken(stalePid) === undefined;
+    const listing = (index: number): number[] | undefined =>
+      stalePid === undefined ? undefined : plan === "stale-once" ? (index === 0 ? [stalePid] : undefined) : plan === "stale-always" ? [stalePid]
+        : live?.pid === undefined ? undefined : index === 0 ? [stalePid] : [live.pid];
+    const planned = plan === "stale-once" ? 1 : 2;
+    let term = false, injections = 0;
+    const kill = process.kill;
+    process.kill = (pid, signal) => {
+      if (pid < 0 && signal === "SIGTERM") term = true;
+      return kill(pid, signal);
+    };
+    let ownedCache: string | undefined;
+    const seen: { call?: CommandResult } = {};
+    const rt = { npmAsync: async (args: string[], cache?: string, forward?: boolean, stop?: AbortSignal) => {
+      ownedCache = cache;
+      const call = seen.call = await runNpmAsync(args, cache, forward, stop, {
+        members: pgid => {
+          const planned = usable && term ? listing(injections) : undefined;
+          if (planned === undefined) return processGroupMembers(pgid);
+          injections++;
+          return planned;
+        },
+        start: defaultStartToken,
+      });
+      return call;
+    }, archiveViewLimitMs: 2000 } as unknown as UpdateRuntime;
+    const pending = outcomeOf(checkReleaseArchives(VERSION, rt));
+    try {
+      const result = await within(pending);
+      assert(ownedCache);
+      const retained = existsSync(join(ownedCache, ".owner"));
+      const liveAlive = live === undefined ? undefined : live.exitCode === null && live.signalCode === null;
+      const groupGone = await waitFor(() => aliveIn(hungChildren(dir)) === 0, BOUND_MS);
+      rmSync(ownedCache, { recursive: true, force: true });
+      return { result, pending, retained, groupGone, usable, injections, planned, liveAlive, call: seen.call };
+    } finally {
+      process.kill = kill;
+      if (live && live.exitCode === null && live.signalCode === null) {
+        live.kill();
+        await new Promise<void>(done => live.once("exit", () => done()));
+      }
+    }
+  });
+  type StaleRun = Awaited<ReturnType<typeof staleRun>>;
+  /** The reason a stale-member cell was not put to the code, or undefined when it was. Fixed words; nothing a child printed. */
+  const staleNotReached = (run: StaleRun): string | undefined =>
+    !run.usable ? "the exited helper's start token was still readable" : run.injections < run.planned ? "the listings after the TERM were not all consulted"
+      : run.result === "hung" ? "the check did not end" : run.call === undefined ? "npm was not called" : undefined;
+
+  const staleMember = await staleRun("stale-member", "stale-once");
+  const staleCell = "stale group member listed once after the stop";
+  const staleWhy = staleNotReached(staleMember) ?? (!staleMember.groupGone ? "the group still had a live member" : undefined);
+  if (staleWhy !== undefined) notReached(staleCell, staleWhy);
+  else {
+    softCheck(`${staleCell}: the stop is confirmed, since no process of the group is left`, staleMember.call!.stopped === true && staleMember.call!.stopUnconfirmed !== true);
+    softCheck(`${staleCell}: the private cache is removed, not retained`, !staleMember.retained);
+  }
+  // The other direction of the same rule. This cell was never red: the code already held it. A member that every listing holds is taken for a
+  // live one even though its start token cannot be read, so the stop stays unconfirmed and the cache stays.
+  const listedMember = await staleRun("listed-member", "stale-always");
+  const listedCell = "group member with an unreadable start token that every listing holds";
+  const listedWhy = staleNotReached(listedMember);
+  if (listedWhy !== undefined) notReached(listedCell, listedWhy);
+  else softCheck(`${listedCell}: the stop stays unconfirmed and the private cache is retained`, listedMember.call!.stopUnconfirmed === true && listedMember.retained);
+  // A live process that only the second and later listings hold. The first listing has the exited member, whose start token cannot be read,
+  // and every listing after it has a process that is running. The stop may not be confirmed while that process runs, so it ends unconfirmed
+  // once the grace is spent, and the private cache has to stay.
+  const onlySecond = await staleRun("only-second-listing", "stale-then-live");
+  const onlySecondCell = "live member that only the later listings hold";
+  const onlySecondWhy = staleNotReached(onlySecond) ?? (onlySecond.liveAlive !== true ? "the live helper process had ended" : undefined);
+  if (onlySecondWhy !== undefined) notReached(onlySecondCell, onlySecondWhy);
+  else softCheck(`${onlySecondCell}: the stop is not confirmed and the private cache is retained`, onlySecond.call!.stopUnconfirmed === true && onlySecond.retained);
   const redFailures: string[] = [];
   if (!(unknown.alive > 0 && unknown.retained)) redFailures.push("unknown group members: retain owner record while a member lives");
   if (recycled.signals.includes("SIGKILL")) redFailures.push("recycled leader token: no SIGKILL");
