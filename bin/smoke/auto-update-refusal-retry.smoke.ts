@@ -160,6 +160,8 @@ const LABELS = {
   ancestorSecond: "that refusal counts again on the next attempt and backs off at least one day",
   globalRoot: "npm failing to name its global root is counted as a failed attempt, not retried after a minute",
   dateExcluded: "a release that npm's date filter excludes is counted as a failed attempt, not retried after a minute",
+  signalDeath: "an updater ended by a signal during the preflight is counted as a failed attempt, not retried after a minute",
+  manualBackoff: "a manual update under a recorded two-failure backoff exits and prints as it does with no record, and leaves the record as it was",
 } as const;
 
 try {
@@ -275,12 +277,12 @@ try {
 
   // Cells 9 & 10: refusals after the preflight marker, which record nothing themselves (update.ts after the release check).
   // The stub answers the release check, then fails at the step under test; the updater's own log must show that step.
-  const afterMarker = async (label: string, name: string, view: string, reach: RegExp): Promise<void> => {
+  const afterMarker = async (label: string, name: string, view: (dir: string) => string, reached: (cotal: string, dir: string) => boolean): Promise<void> => {
     if (!existsSync(BIN)) return notReached(label);
     const dir = join(scratch, name), home = join(dir, "home"), cotal = join(home, ".cotal"), xdg = join(dir, "xdg"), bin = join(dir, "bin");
     mkPrivate(dir, home, cotal, xdg, bin);
     const stub = join(bin, "npm");
-    writeFileSync(stub, `#!/bin/sh\nif [ "$1 $2 $3" = "view cotal-ai@latest version" ]; then printf '"99.0.0"\\n'; exit 0; fi\nif [ "$1" = "--version" ]; then printf '10.0.0\\n'; exit 0; fi\nif [ "$1 $2" = "view cotal-ai@99.0.0" ]; then ${view}; fi\nif [ "$1 $2" = "cache add" ]; then exit 0; fi\nexit 1\n`, { mode: 0o755 });
+    writeFileSync(stub, `#!/bin/sh\nif [ "$1 $2 $3" = "view cotal-ai@latest version" ]; then printf '"99.0.0"\\n'; exit 0; fi\nif [ "$1" = "--version" ]; then printf '10.0.0\\n'; exit 0; fi\nif [ "$1 $2" = "view cotal-ai@99.0.0" ]; then ${view(dir)}; fi\nif [ "$1 $2" = "cache add" ]; then exit 0; fi\nexit 1\n`, { mode: 0o755 });
     process.env.HOME = home;
     process.env.XDG_CONFIG_HOME = xdg;
     process.env.PATH = `${bin}${delimiter}${savedPath ?? ""}`;
@@ -289,15 +291,19 @@ try {
     try {
       const run = await runDetachedTick(cotal, BIN);
       const obs = observed(run.attempts, run.attempt, run.before);
-      if (run.reported < 1 || run.schedulerError || !reach.test(readFileSync(join(cotal, "update-attempt.log"), "utf8"))) notReached(label, obs);
+      if (run.reported < 1 || run.schedulerError || !reached(cotal, dir)) notReached(label, obs);
       else check(label, run.attempt.failures >= 1 && run.attempt.deferred === undefined && run.attempt.next >= run.before + UPDATE_HOUR_MS - 5_000, obs);
     } catch { notReached(label); }
     finally { process.env.PATH = `${stubBin}${delimiter}${savedPath ?? ""}`; }
   };
-  const release = `printf '{"name":"cotal-ai","version":"99.0.0","dist":{"tarball":"https://registry.invalid/cotal-ai.tgz","integrity":"sha512-AAAA"}}\\n'; exit 0`;
-  const excluded = `printf '{"error":{"code":"ETARGET","summary":"No matching version found for cotal-ai@99.0.0 with a date before 2020-01-01"}}\\n'; exit 1`;
-  await afterMarker(LABELS.globalRoot, "global-root", release, /could not resolve npm's global root before install/);
-  await afterMarker(LABELS.dateExcluded, "date-excluded", excluded, /excludes this release/);
+  const logShows = (pattern: RegExp) => (cotal: string): boolean => pattern.test(readFileSync(join(cotal, "update-attempt.log"), "utf8"));
+  const release = () => `printf '{"name":"cotal-ai","version":"99.0.0","dist":{"tarball":"https://registry.invalid/cotal-ai.tgz","integrity":"sha512-AAAA"}}\\n'; exit 0`;
+  const excluded = () => `printf '{"error":{"code":"ETARGET","summary":"No matching version found for cotal-ai@99.0.0 with a date before 2020-01-01"}}\\n'; exit 1`;
+  await afterMarker(LABELS.globalRoot, "global-root", release, logShows(/could not resolve npm's global root before install/));
+  await afterMarker(LABELS.dateExcluded, "date-excluded", excluded, logShows(/excludes this release/));
+  // The first call after the preflight marker ends the updater itself; the stub leaves a file first, since a killed updater logs nothing.
+  const killsUpdater = (dir: string) => `: > "${join(dir, "killed")}"; kill -KILL $PPID; exit 1`;
+  await afterMarker(LABELS.signalDeath, "signal-death", killsUpdater, (_cotal, dir) => existsSync(join(dir, "killed")));
 
   // Cell 6: a manual update --self with the same corrupt registry record writes nothing to the attempt record.
   if (!existsSync(BIN)) notReached(LABELS.manualRun);
@@ -329,6 +335,40 @@ try {
       const after = outcome(), same = after === before;
       check(LABELS.manualRun, same);
       if (!same) console.log(`    manual-run facts: outcome-fields-unchanged=${same} deferred-written=${after.includes('"deferred"')}`);
+    }
+  }
+
+  // Cell 12: the same manual run under a recorded two-failure backoff behaves as it does with no record at all.
+  if (!existsSync(BIN)) notReached(LABELS.manualBackoff);
+  else {
+    const dir = join(scratch, "manual-backoff"), home = join(dir, "home"), cotal = join(home, ".cotal"), xdg = join(dir, "xdg");
+    mkPrivate(dir, home, cotal, join(cotal, "meshes"), xdg);
+    writeFileSync(join(cotal, "meshes", "broken.json"), "{corrupt\n", { mode: 0o600 });
+    seedCheck(cotal, "99.0.0");
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => key !== "COTAL_AUTO_UPDATE"));
+    const manual = () => spawnSync(process.execPath, [BIN, "update", "--self"], {
+      cwd: dir, encoding: "utf8", timeout: 120_000,
+      env: { ...env, ...smokeTelemetryOff, HOME: home, COTAL_HOME: cotal, XDG_CONFIG_HOME: xdg, NO_COLOR: "1", COTAL_SKIP_CONNECTOR_SEED: "1" },
+    });
+    const shape = (text: string | null): string => (text ?? "").replace(/\d+(?:\.\d+)?/g, "#");
+    const outcome = () => {
+      const { version, failures, result, next, deferred } = readAttempt(cotal);
+      return JSON.stringify({ version, failures, result, next, deferred });
+    };
+    const attemptFile = join(cotal, "update-attempt.json");
+    const capped: AttemptRecord = { version: "99.0.0", failures: 2, result: "version 99.0.0 failed twice; waiting for a newer version or manual update", next: Date.now() + UPDATE_DAY_MS };
+    writeAttempt(cotal, capped);
+    const before = outcome();
+    const withRecord = manual();
+    const after = outcome();
+    rmSync(attemptFile);
+    const bare = manual();
+    // Reached only when both runs stopped at the continuity check, so the record could have been consulted.
+    if ([withRecord, bare].some(result => result.status === null || result.status === 0 || !/running manager continuity check/.test(result.stderr ?? ""))) notReached(LABELS.manualBackoff);
+    else {
+      const same = withRecord.status === bare.status && shape(withRecord.stderr) === shape(bare.stderr) && shape(withRecord.stdout) === shape(bare.stdout) && after === before;
+      check(LABELS.manualBackoff, same);
+      if (!same) console.log(`    manual-backoff facts: exit ${withRecord.status} vs ${bare.status}, stdout-same=${shape(withRecord.stdout) === shape(bare.stdout)} stderr-same=${shape(withRecord.stderr) === shape(bare.stderr)} record-same=${after === before}`);
     }
   }
 
