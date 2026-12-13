@@ -3077,8 +3077,9 @@ function removeQuestion(a: Awaited<ReturnType<typeof app>>) {
     region, part,
     text: () => region() ? [part("title")?.textContent, region()!.querySelector("p")?.textContent, [...region()!.querySelectorAll("button")].map(button => button.textContent)] : undefined,
     space: () => region()?.closest<HTMLElement>("[data-space]")?.dataset.space,
-    // Requests are built in the page's realm, so they are compared as plain data, as other tests here do.
-    disconnects: () => JSON.parse(JSON.stringify(a.calls.filter(call => call.op === "service-disconnect"))) as Request[],
+    // Requests are built in the page's realm, whose prototype a strict deep comparison rejects. A copy in this realm keeps
+    // every key, an undefined one included, so the count, the keys and the target are still compared exactly.
+    disconnects: () => a.calls.filter(call => call.op === "service-disconnect").map(call => ({ ...call })),
   };
 }
 const ASKED = (space: string) => [`Remove ${space} from this computer?`, "Its agents on this computer will stop.", ["Cancel", "Remove"]];
