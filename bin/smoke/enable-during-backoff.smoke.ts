@@ -48,7 +48,7 @@ type Outcome =
   | { reached: false; reason: "the daemon did not become ready" | "the daemon run did not finish" | "the stand-in space was not accepted" | "the daemon did not enter its wait after a refused read" | "the daemon did not accept the request" | "the daemon did not ask for a start within 30 s of the enable" | "the daemon did not ask for the first start" | "the daemon did not ask to disconnect within 30 s of the disable"
     | "the write reached the host after the wait could have ended" | "the daemon made no read between the write and the reply" | "the first read after the write came after the wait could have ended"
     | "the scheduled read did not reach the host while the write was held"
-    | "the rename did not reach the daemon while the read was held" | "the new poll's heartbeat was not refused once" | "the new poll's heartbeat was not seen" };
+    | "the rename did not reach the daemon while the read was held" | "the rename was not answered before the held read ended" | "the new poll's heartbeat was not refused once" | "the new poll's heartbeat was not seen" };
 
 /** How long the host keeps the scheduled read open after it has answered the write. The daemon needs only a few milliseconds to
  *  take the answer and end the wait; the read must end after that for the cell to mean what it says. A longer gap than the daemon
@@ -83,6 +83,7 @@ async function enable(refuse: boolean, refuseAfterWrite = false, disable = false
   let origin = "";
   let answerWrite: (() => void) | undefined, heldRead: ServerResponse | undefined, overlapped = false;
   let heartbeatsLeft = 0, heartbeatsRefused = 0, heartbeatsAfterWrite = 0, sendRename: (() => void) | undefined, renamed: Promise<boolean> | undefined;
+  let readEndedAt: number | undefined, renameAnsweredAt: number | undefined;
   const bound = overlap ? setTimeout(() => answerWrite?.(), WRITE_HELD_BOUND_MS) : undefined;
   const server: Server = createServer((req: IncomingMessage, res: ServerResponse) => {
     res.setHeader("content-type", "application/json");
@@ -110,6 +111,7 @@ async function enable(refuse: boolean, refuseAfterWrite = false, disable = false
           answerWrite = undefined;
           res.end(answer);
           setTimeout(() => {
+            readEndedAt = performance.now();
             if (overlap === "dropped") heldRead?.socket?.destroy();
             else { heldRead?.writeHead(500); heldRead?.end("{}"); }
           }, READ_OPEN_AFTER_WRITE_MS);
@@ -151,7 +153,7 @@ async function enable(refuse: boolean, refuseAfterWrite = false, disable = false
       serviceAnswered: 0, socketsRecovered: 0, connectionsResumed: 0,
     };
     const paths = daemonPathsFor(machineHome, { XDG_RUNTIME_DIR: runtime });
-    if (rename) sendRename = () => { renamed ??= exchangeDesktopRequest({ paths }, { op: "name", name: "renamed-computer" }).then(answer => answer.ok === true, () => false); };
+    if (rename) sendRename = () => { renamed ??= exchangeDesktopRequest({ paths }, { op: "name", name: "renamed-computer" }).then(answer => { if (answer.ok === true) renameAnsweredAt = performance.now(); return answer.ok === true; }, () => false); };
     daemon = await serveDaemon({ paths, version: "0.157.2", sessionDir: machineHome, log: () => {},
       worker: async (opts, home, services, notify) => createDaemonWorker(DAEMON_OWNER_PROTOCOLS, {
         opts, machineHome: home, services, counters, diskFull: createDiskFullState(notify), notifyStatusWatchers: notify,
@@ -180,6 +182,7 @@ async function enable(refuse: boolean, refuseAfterWrite = false, disable = false
       if (refusal === undefined || wrote === undefined || wrote - refusal >= WRITE_DEADLINE_MS) return { reached: false, reason: "the write reached the host after the wait could have ended" };
       if (overlap && !overlapped) return { reached: false, reason: "the scheduled read did not reach the host while the write was held" };
       if (rename && !(renamed && await renamed)) return { reached: false, reason: "the rename did not reach the daemon while the read was held" };
+      if (rename && (renameAnsweredAt === undefined || (readEndedAt !== undefined && renameAnsweredAt > readEndedAt))) return { reached: false, reason: "the rename was not answered before the held read ended" };
       if (rename === "heartbeat-refused" && heartbeatsRefused !== 1) return { reached: false, reason: "the new poll's heartbeat was not refused once" };
       if (rename === "heartbeat-answered" && heartbeatsAfterWrite < 1) return { reached: false, reason: "the new poll's heartbeat was not seen" };
       if (refuseAfterWrite) {
