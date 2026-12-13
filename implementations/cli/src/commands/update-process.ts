@@ -300,7 +300,7 @@ export function releaseChildGate(
 
 const STOP_GRACE_MS = 2000;
 const STOP_REAP_MS = 1000;
-const FORWARDED_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+export const FORWARDED_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 const SIGNAL_EXIT_CODE: Record<(typeof FORWARDED_SIGNALS)[number], number> = { SIGHUP: 129, SIGINT: 130, SIGTERM: 143 };
 
 class ArchiveStopUnconfirmed extends Error {
@@ -381,7 +381,7 @@ function stopDetachedGroup(
   return stopping;
 }
 
-function finishInterrupt(interrupted: (typeof FORWARDED_SIGNALS)[number], removeSignals?: () => void): Promise<void> | void {
+export function finishInterrupt(interrupted: (typeof FORWARDED_SIGNALS)[number], removeSignals?: () => void): Promise<void> | void {
   removeSignals?.();
   if (process.listenerCount(interrupted) === 0) {
     process.kill(process.pid, interrupted);
