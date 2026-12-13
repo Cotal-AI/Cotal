@@ -205,10 +205,10 @@ export class HarnessResolution {
   readCatalog(connector: ExecutionConnector, binaries: Readonly<Record<string, string>> | undefined, envAllow: readonly string[] | undefined, refresh = false, join = false): Promise<ModelCatalog> {
     const harness = catalogKey(binaries, envAllow);
     // With `join`, a read shares one in flight for the same files and names: models reads held for the
-    // Manager's start wake together and each is bounded by its own budget. Any other read, and a
-    // refresh, runs its own, so a probe that never settles costs only the reads that joined it.
-    // That probe's entry stays pending: nothing removes it until another read for this connector
-    // replaces it, so later joining reads share it and are refused when their budget is spent.
+    // Manager's start wake together and each is bounded by its own budget. A held read also shares a
+    // refresh in flight. Any other models read, and a refresh, runs its own. A probe that never settles
+    // stays the kept entry until another read for this connector replaces it: until then, joining reads
+    // share it and are refused when their budget is spent, and `catalogRefusal` waits on it too.
     const kept = this.catalogs.get(connector.name);
     if (join && !refresh && kept?.pending && kept.harness === harness) return kept.read;
     const read = readModelCatalog(connector, { refresh, resolvedBinaries: binaries, ...(envAllow ? { envAllow } : {}) });
