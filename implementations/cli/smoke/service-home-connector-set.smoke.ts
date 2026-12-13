@@ -1,13 +1,14 @@
 /** After a global upgrade of `cotal-ai`, operator `cotal update` reconciles each recorded systemd
  *  service home it may write, and never fails or stops because a service runs:
- *  - a stopped unit's home is reseeded to the current generation (needs a real user systemd unit:
- *    NOT REACHED without one, never a pass; the hosted linux-systemd job carries the real proof);
+ *  - a stopped unit's home is reseeded to the current generation. That needs a real user unit, so it
+ *    is graded only with --real-systemd in a disposable account, where a missing unit is a failure;
+ *    without the flag those cells are reported as not reached and the exit follows the graded cells;
  *  - a home whose unit cannot be proved stopped is left as it was, and the update exits as before;
  *  - an unreadable receipt is reported at the end with exit 1, after every readable home is handled.
  *  Stages a real installed POSIX prefix in a private temp root, seeds homes at a lower version
  *  through the real CLI, upgrades the installed prefix and runs real operator `cotal update` offline.
  *  Never touches the network, never prints child output, and removes its private temp root.
- *  Run: pnpm smoke:service-home-connector-set
+ *  Run: pnpm smoke:service-home-connector-set [--real-systemd]
  */
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -27,7 +28,7 @@ import {
 import { tmpdir } from "node:os";
 import { delimiter, isAbsolute, join, resolve } from "node:path";
 import { emitSentinel, skipSuite, smokeTelemetryOff } from "@cotal-ai/smoke-kit";
-import { SEEDED_EXTENSIONS, spaceKey } from "@cotal-ai/workspace";
+import { SEEDED_EXTENSIONS, recordMesh, removeMesh, spaceKey } from "@cotal-ai/workspace";
 import { serviceDefinitionStore } from "../src/lib/service-definitions.js";
 import { processServiceHost } from "../src/lib/service-instances.js";
 import { fingerprintPrivateSystemdTree } from "../src/lib/service-private-tree.js";
@@ -49,7 +50,7 @@ const CONTROL_LABEL =
 const SERVICE_SET_CELL =
   "a stopped unit's service home connector set is reconciled to the current generation by operator update";
 const SERVICE_RUN_CELL =
-  "a service command with COTAL_SKIP_CONNECTOR_SEED=1 runs in that reseeded service home after operator update";
+  "a command with COTAL_SKIP_CONNECTOR_SEED=1 resolves the current connector set in that reseeded service home";
 const UNPROVED_CELL =
   "a service home whose unit cannot be proved stopped is left untouched and the update exits as it did before";
 const UNREADABLE_CELL =
@@ -62,6 +63,8 @@ const FAKE_EXTENSION_PKG = "cotal-svc-probe-ext";
 const FAKE_EXTENSION_CMD = "svc-probe";
 const UNREADABLE_SPACE = "svc-unreadable-space";
 const UNREADABLE_RECEIPT = "unreadable-receipt";
+const REAL_DEFINITION = "svc-real";
+const REAL_SYSTEMD = process.argv.includes("--real-systemd");
 const CMD_TIMEOUT_MS = 60_000;
 
 interface CliRun {
@@ -98,6 +101,12 @@ function recordFail(label: string, detail?: string): void {
 function recordNotReached(label: string, reason: string): void {
   failed++;
   console.log(`  ✗ NOT REACHED: ${label} (${reason})`);
+}
+
+/** A cell that needs a real stopped user unit: graded only with --real-systemd. */
+function recordNeedsRealUnit(label: string, reason: string): void {
+  if (REAL_SYSTEMD) recordFail(label, reason);
+  else console.log(`  - NOT REACHED: ${label} (${reason}; pass --real-systemd in a disposable account)`);
 }
 
 function pickOlderVersion(current: string): string {
@@ -309,6 +318,9 @@ if (!requiredPaths.every((path) => existsSync(path))) {
 
   const savedCotalHome = process.env.COTAL_HOME;
   const savedXdgConfig = process.env.XDG_CONFIG_HOME;
+  let realInstanceId = "";
+  let removeRealUnit: (() => CliRun) | undefined;
+  let cleanupEnv: NodeJS.ProcessEnv = {};
 
   try {
     for (const dir of [
@@ -335,6 +347,11 @@ if (!requiredPaths.every((path) => existsSync(path))) {
     const staged = stageInstalledPrefix(repo, prefixDir, oldVersion);
     const searchPath = buildAbsoluteSearchPath(staged.prefixBin);
 
+    // Without --real-systemd no child can reach the account's user manager, so no unit is ever
+    // observed and the suite reads and writes nothing outside its private root.
+    const runtimeEnv: NodeJS.ProcessEnv = REAL_SYSTEMD
+      ? { XDG_RUNTIME_DIR: `/run/user/${process.getuid!()}`, DBUS_SESSION_BUS_ADDRESS: `unix:path=/run/user/${process.getuid!()}/bus` }
+      : { XDG_RUNTIME_DIR: opRuntimeDir };
     const makeEnv = (overrides: {
       cotalHome: string;
       xdgConfig: string;
@@ -348,7 +365,7 @@ if (!requiredPaths.every((path) => existsSync(path))) {
       XDG_DATA_HOME: opXdgData,
       XDG_STATE_HOME: opXdgState,
       XDG_CACHE_HOME: opXdgCache,
-      XDG_RUNTIME_DIR: opRuntimeDir,
+      ...runtimeEnv,
       TMPDIR: childTmp,
       TMP: childTmp,
       TEMP: childTmp,
@@ -361,6 +378,36 @@ if (!requiredPaths.every((path) => existsSync(path))) {
       ...(overrides.offline ? { npm_config_offline: "true" } : {}),
       ...smokeTelemetryOff,
     });
+
+    cleanupEnv = makeEnv({ cotalHome: opCotalHome, xdgConfig: opXdgConfig, skipSeed: true });
+
+    // `cotal service install` and `uninstall` resolve the space through the mesh registry. The space
+    // is registered only around those two commands, so the update itself sees no registered space.
+    const withSpace = <T>(run: () => T): T => {
+      recordMesh({ space: FAKE_SPACE, server: "nats://127.0.0.1:1", root: workDir, mode: "open", origin: "manual", ts: new Date().toISOString() });
+      try { return run(); } finally { removeMesh(FAKE_SPACE); }
+    };
+    removeRealUnit = () => withSpace(() => runInstalledCli(staged.cliEntry, ["service", "uninstall", REAL_DEFINITION, "--space", FAKE_SPACE, "--instance", realInstanceId, "--yes"], workDir, cleanupEnv));
+
+    const installRealUnit = (): string => {
+      try {
+        const defStore = serviceDefinitionStore(FAKE_SPACE);
+        defStore.commit(REAL_DEFINITION, undefined, {
+          schemaVersion: 1, space: FAKE_SPACE, root: workDir,
+          launch: { type: "process", executable: process.execPath, args: ["-e", "setTimeout(() => {}, 1000)"], cwd: workDir },
+          readiness: { type: "process", timeoutMs: 1000 },
+        });
+        const definition = defStore.read(REAL_DEFINITION);
+        if (!definition) return "definition-unreadable";
+        realInstanceId = reserveStoppedServiceInstance(definition).name;
+        const installed = withSpace(() => runInstalledCli(staged.cliEntry, ["service", "install", REAL_DEFINITION, "--space", FAKE_SPACE, "--instance", realInstanceId, "--json"], workDir, cleanupEnv));
+        if (installed.status !== 0) return `install-exit-${installed.status ?? "null"}`;
+        const receipt = serviceSupervisorStore(FAKE_SPACE).read(realInstanceId)?.record.value;
+        return receipt?.seededGeneration === oldVersion ? "ok" : "receipt-not-old-generation";
+      } catch (error) {
+        return `setup-threw-${error instanceof Error ? error.name : "unknown"}`;
+      }
+    };
 
     // Record the systemd service definition, stopped instance, private home, environment, and unit
     // using the CLI's own store and rendering primitives.
@@ -500,6 +547,15 @@ if (!requiredPaths.every((path) => existsSync(path))) {
       setupOk = false;
     }
 
+    // A real unit, installed by the old CLI through `cotal service install`, so its receipt, private
+    // seed and enabled unit are the product's own. It is never started: inactive and loaded.
+    let realHome = "";
+    let realSetup = "not-requested";
+    if (setupOk && REAL_SYSTEMD) {
+      realSetup = installRealUnit();
+      if (realSetup === "ok") realHome = serviceSupervisorStore(FAKE_SPACE).read(realInstanceId)?.record.value.privateHome ?? "";
+    }
+
     if (!setupOk) {
       recordNotReached(CONTROL_LABEL, `setup-failed-at=${setupStep}`);
       for (const cell of ALL_CELLS.slice(1)) recordNotReached(cell, "pre-upgrade-setup-not-reached");
@@ -550,11 +606,25 @@ if (!requiredPaths.every((path) => existsSync(path))) {
         if (opUpdate.status === 0 && untouched) recordPass(UNPROVED_CELL, unprovedDetail);
         else recordFail(UNPROVED_CELL, unprovedDetail);
 
-        // A stopped unit needs a real, loaded, inactive user unit at the manager's own unit directory.
-        // This suite never installs one into the account's user manager, so the reseed and the
-        // command in that home are graded only where that proof exists: the hosted linux-systemd job.
-        recordNotReached(SERVICE_SET_CELL, "needs-a-real-stopped-user-unit");
-        recordNotReached(SERVICE_RUN_CELL, "needs-a-real-stopped-user-unit");
+        // A stopped unit needs a real, loaded, inactive user unit, installed only with --real-systemd.
+        if (!realHome) {
+          recordNeedsRealUnit(SERVICE_SET_CELL, `real-unit=${realSetup}`);
+          recordNeedsRealUnit(SERVICE_RUN_CELL, `real-unit=${realSetup}`);
+        } else {
+          const realConfig = join(realHome, "config");
+          const realSets = retentionSetsDir(realConfig, staged.cliEntry);
+          const realSel = readJsonFile<SelectionRecord>(join(realSets, "current.json"));
+          const realStamp = readStampForSelection(realSel, realSets, currentVersion);
+          const realReceipt = serviceSupervisorStore(FAKE_SPACE).read(realInstanceId)?.record.value;
+          const setDetail = `update-exit=${opUpdate.status ?? "null"}, service-set=${classifyVersion(realSel?.version, oldVersion, currentVersion)}, stamp=${classifyVersion(realStamp?.generation, oldVersion, currentVersion)}, receipt=${classifyVersion(realReceipt?.seededGeneration, oldVersion, currentVersion)}`;
+          if (opUpdate.status === 0 && realSel?.version === currentVersion && realStamp?.generation === currentVersion && realReceipt?.seededGeneration === currentVersion) recordPass(SERVICE_SET_CELL, setDetail);
+          else recordFail(SERVICE_SET_CELL, setDetail);
+          const realRoot = runInstalledCli(staged.cliEntry, ["ext", "root"], workDir,
+            makeEnv({ cotalHome: realHome, xdgConfig: realConfig, skipSeed: true }));
+          const rootDetail = `exit=${realRoot.status ?? "null"}, ext-root=${extRootMatchesVersion(realRoot.stdout, realSets, currentVersion) ? "current" : extRootMatchesVersion(realRoot.stdout, realSets, oldVersion) ? "old" : "other"}`;
+          if (realRoot.status === 0 && extRootMatchesVersion(realRoot.stdout, realSets, currentVersion)) recordPass(SERVICE_RUN_CELL, rootDetail);
+          else recordFail(SERVICE_RUN_CELL, rootDetail);
+        }
 
         // An unreadable receipt in another recorded space: every other step still runs, then the
         // update reports it and exits 1. The readable stale home above is handled as before.
@@ -584,6 +654,10 @@ if (!requiredPaths.every((path) => existsSync(path))) {
       }
     }
   } finally {
+    if (realInstanceId && removeRealUnit) {
+      const removed = removeRealUnit();
+      if (removed.status !== 0) recordFail("cleanup: the real unit this suite installed is uninstalled", `exit=${removed.status ?? "null"}`);
+    }
     if (savedCotalHome === undefined) delete process.env.COTAL_HOME;
     else process.env.COTAL_HOME = savedCotalHome;
     if (savedXdgConfig === undefined) delete process.env.XDG_CONFIG_HOME;
