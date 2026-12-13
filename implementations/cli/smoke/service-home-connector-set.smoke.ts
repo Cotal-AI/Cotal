@@ -1,9 +1,11 @@
-/** After a global upgrade of `cotal-ai`, operator `cotal update` must also reconcile a recorded
- *  systemd service home's connector set rather than leaving it on the previous generation, where
- *  any command started with `COTAL_SKIP_CONNECTOR_SEED=1` refuses because no current connector set
- *  exists. Stages a real installed POSIX prefix in a private temp root, seeds operator and service
- *  homes at a lower version through the real CLI, upgrades the installed prefix, runs real operator
- *  `cotal update` offline, and checks the service home's connector set and command execution.
+/** After a global upgrade of `cotal-ai`, operator `cotal update` reconciles each recorded systemd
+ *  service home it may write, and never fails or stops because a service runs:
+ *  - a stopped unit's home is reseeded to the current generation (needs a real user systemd unit:
+ *    NOT REACHED without one, never a pass; the hosted linux-systemd job carries the real proof);
+ *  - a home whose unit cannot be proved stopped is left as it was, and the update exits as before;
+ *  - an unreadable receipt is reported at the end with exit 1, after every readable home is handled.
+ *  Stages a real installed POSIX prefix in a private temp root, seeds homes at a lower version
+ *  through the real CLI, upgrades the installed prefix and runs real operator `cotal update` offline.
  *  Never touches the network, never prints child output, and removes its private temp root.
  *  Run: pnpm smoke:service-home-connector-set
  */
@@ -25,7 +27,7 @@ import {
 import { tmpdir } from "node:os";
 import { delimiter, isAbsolute, join, resolve } from "node:path";
 import { emitSentinel, skipSuite, smokeTelemetryOff } from "@cotal-ai/smoke-kit";
-import { SEEDED_EXTENSIONS } from "@cotal-ai/workspace";
+import { SEEDED_EXTENSIONS, spaceKey } from "@cotal-ai/workspace";
 import { serviceDefinitionStore } from "../src/lib/service-definitions.js";
 import { processServiceHost } from "../src/lib/service-instances.js";
 import { fingerprintPrivateSystemdTree } from "../src/lib/service-private-tree.js";
@@ -45,14 +47,21 @@ if (process.platform !== "linux") {
 const CONTROL_LABEL =
   "control: pre-upgrade service command runs and operator update reconciles the operator home to the current generation";
 const SERVICE_SET_CELL =
-  "service home connector set is reconciled to the current generation after operator update";
+  "a stopped unit's service home connector set is reconciled to the current generation by operator update";
 const SERVICE_RUN_CELL =
-  "service command with COTAL_SKIP_CONNECTOR_SEED=1 runs in the service home after operator update";
+  "a service command with COTAL_SKIP_CONNECTOR_SEED=1 runs in that reseeded service home after operator update";
+const UNPROVED_CELL =
+  "a service home whose unit cannot be proved stopped is left untouched and the update exits as it did before";
+const UNREADABLE_CELL =
+  "an unreadable supervisor receipt is reported at the end with exit 1, and a readable stale home is still handled";
+const ALL_CELLS = [CONTROL_LABEL, SERVICE_SET_CELL, SERVICE_RUN_CELL, UNPROVED_CELL, UNREADABLE_CELL] as const;
 
 const FAKE_SPACE = "svc-upgrade-space";
 const FAKE_DEFINITION = "svc-probe";
 const FAKE_EXTENSION_PKG = "cotal-svc-probe-ext";
 const FAKE_EXTENSION_CMD = "svc-probe";
+const UNREADABLE_SPACE = "svc-unreadable-space";
+const UNREADABLE_RECEIPT = "unreadable-receipt";
 const CMD_TIMEOUT_MS = 60_000;
 
 interface CliRun {
@@ -271,9 +280,7 @@ const requiredPaths = [
 ];
 
 if (!requiredPaths.every((path) => existsSync(path))) {
-  recordNotReached(CONTROL_LABEL, "missing-built-cli");
-  recordNotReached(SERVICE_SET_CELL, "missing-built-cli");
-  recordNotReached(SERVICE_RUN_CELL, "missing-built-cli");
+  for (const cell of ALL_CELLS) recordNotReached(cell, "missing-built-cli");
   console.log("  leftover-recorded-pids: 0");
   console.log(`\nservice-home-connector-set.smoke: ${passed} passed, ${failed} failed`);
   emitSentinel({ passed, failed });
@@ -364,6 +371,8 @@ if (!requiredPaths.every((path) => existsSync(path))) {
     let serviceConfig = "";
     let opSetsDir = "";
     let svcSetsDir = "";
+    let privateHomeForCells = "";
+    let svcTreeBefore = "";
     let setupOk = false;
 
     try {
@@ -479,6 +488,8 @@ if (!requiredPaths.every((path) => existsSync(path))) {
 
       opSetsDir = retentionSetsDir(opXdgConfig, staged.cliEntry);
       svcSetsDir = retentionSetsDir(serviceConfig, staged.cliEntry);
+      privateHomeForCells = privateHome;
+      svcTreeBefore = treeSha;
       const opSelOld = readJsonFile<SelectionRecord>(join(opSetsDir, "current.json"));
       const svcSelOld = readJsonFile<SelectionRecord>(join(svcSetsDir, "current.json"));
       if (opSelOld?.version !== oldVersion || svcSelOld?.version !== oldVersion) {
@@ -491,8 +502,7 @@ if (!requiredPaths.every((path) => existsSync(path))) {
 
     if (!setupOk) {
       recordNotReached(CONTROL_LABEL, `setup-failed-at=${setupStep}`);
-      recordNotReached(SERVICE_SET_CELL, "pre-upgrade-setup-not-reached");
-      recordNotReached(SERVICE_RUN_CELL, "pre-upgrade-setup-not-reached");
+      for (const cell of ALL_CELLS.slice(1)) recordNotReached(cell, "pre-upgrade-setup-not-reached");
     } else {
       // Simulate the global upgrade of the installed prefix from oldVersion to currentVersion.
       setPackageVersion(join(staged.installedDir, "package.json"), currentVersion);
@@ -527,62 +537,49 @@ if (!requiredPaths.every((path) => existsSync(path))) {
           `op-root-exit=${opRootAfter.status ?? "null"}`,
         ].join(", ");
         recordNotReached(CONTROL_LABEL, detail);
-        recordNotReached(SERVICE_SET_CELL, "operator-update-control-not-reached");
-        recordNotReached(SERVICE_RUN_CELL, "operator-update-control-not-reached");
+        for (const cell of ALL_CELLS.slice(1)) recordNotReached(cell, "operator-update-control-not-reached");
       } else {
         recordPass(CONTROL_LABEL, "pre-run-exit=0, update-exit=0, op-set=current");
 
-        // Cell 1: check the service home's connector set selection, stamp, and `ext root`.
+        // The recorded unit was never loaded by a user manager, so nothing can prove it stopped.
+        // The update must leave its home exactly as it was and still exit 0.
+        const svcTreeAfter = fingerprintPrivateSystemdTree(privateHomeForCells);
         const svcSelAfter = readJsonFile<SelectionRecord>(join(svcSetsDir, "current.json"));
-        const svcStampCurrent = readStampForSelection(svcSelAfter, svcSetsDir, currentVersion);
-        const svcRootAfter = runInstalledCli(
-          staged.cliEntry,
-          ["ext", "root"],
-          workDir,
-          makeEnv({ cotalHome: opCotalHome, xdgConfig: serviceConfig, skipSeed: true }),
-        );
+        const untouched = svcTreeAfter === svcTreeBefore && svcSelAfter?.version === oldVersion;
+        const unprovedDetail = `update-exit=${opUpdate.status ?? "null"}, home-unchanged=${svcTreeAfter === svcTreeBefore ? "yes" : "no"}, service-set=${classifyVersion(svcSelAfter?.version, oldVersion, currentVersion)}`;
+        if (opUpdate.status === 0 && untouched) recordPass(UNPROVED_CELL, unprovedDetail);
+        else recordFail(UNPROVED_CELL, unprovedDetail);
 
-        if (svcSelAfter === undefined || svcRootAfter.status !== 0) {
-          recordNotReached(
-            SERVICE_SET_CELL,
-            `service-selection-readable=${svcSelAfter !== undefined ? "yes" : "no"}, svc-root-exit=${svcRootAfter.status ?? "null"}`,
+        // A stopped unit needs a real, loaded, inactive user unit at the manager's own unit directory.
+        // This suite never installs one into the account's user manager, so the reseed and the
+        // command in that home are graded only where that proof exists: the hosted linux-systemd job.
+        recordNotReached(SERVICE_SET_CELL, "needs-a-real-stopped-user-unit");
+        recordNotReached(SERVICE_RUN_CELL, "needs-a-real-stopped-user-unit");
+
+        // An unreadable receipt in another recorded space: every other step still runs, then the
+        // update reports it and exits 1. The readable stale home above is handled as before.
+        let unreadableReady = false;
+        try {
+          const badDir = serviceSupervisorStore(UNREADABLE_SPACE).directory(true);
+          if (!badDir) throw new Error("no-supervisor-directory");
+          writeFileSync(join(badDir, `${spaceKey(UNREADABLE_RECEIPT)}.json`), "{", { mode: 0o600 });
+          unreadableReady = true;
+        } catch { unreadableReady = false; }
+        if (!unreadableReady) recordNotReached(UNREADABLE_CELL, "unreadable-receipt-not-written");
+        else {
+          const rerun = runInstalledCli(
+            staged.cliEntry,
+            ["update"],
+            workDir,
+            makeEnv({ cotalHome: opCotalHome, xdgConfig: opXdgConfig, offline: true }),
           );
-        } else {
-          const svcSetClass = classifyVersion(svcSelAfter.version, oldVersion, currentVersion);
-          const svcStampClass = classifyVersion(svcStampCurrent?.generation, oldVersion, currentVersion);
-          const svcRootIsCurrent = extRootMatchesVersion(svcRootAfter.stdout, svcSetsDir, currentVersion);
-          const svcRootIsOld = extRootMatchesVersion(svcRootAfter.stdout, svcSetsDir, oldVersion);
-          const svcRootClass = svcRootIsCurrent ? "current" : svcRootIsOld ? "old" : "other";
-          const detail = `service-set=${svcSetClass}, current-stamp=${svcStampClass}, ext-root=${svcRootClass}`;
-          if (svcSetClass === "current" && svcStampClass === "current" && svcRootIsCurrent) {
-            recordPass(SERVICE_SET_CELL, detail);
-          } else {
-            recordFail(SERVICE_SET_CELL, detail);
-          }
-        }
-
-        // Cell 2: run the installed extension command in the service home with COTAL_SKIP_CONNECTOR_SEED=1.
-        const postRun = runInstalledCli(
-          staged.cliEntry,
-          [FAKE_EXTENSION_CMD],
-          workDir,
-          makeEnv({ cotalHome: opCotalHome, xdgConfig: serviceConfig, skipSeed: true }),
-        );
-        const combined = `${postRun.stdout}\n${postRun.stderr}`;
-        const refusedNoCurrentSet =
-          combined.includes(`No current connector set for ${currentVersion}`) &&
-          combined.includes("ext seed --repair");
-        const refusedBadSelection = combined.includes("invalid previous connector retention selection");
-
-        if (refusedBadSelection) {
-          recordNotReached(SERVICE_RUN_CELL, "invalid-previous-connector-retention-selection");
-        } else if (postRun.status === 0) {
-          recordPass(SERVICE_RUN_CELL, "exit=0, refused-no-current-set=no");
-        } else {
-          recordFail(
-            SERVICE_RUN_CELL,
-            `exit=${postRun.status ?? "null"}, refused-no-current-set=${refusedNoCurrentSet ? "yes" : "no"}`,
-          );
+          const said = `${rerun.stdout}\n${rerun.stderr}`;
+          const reported = said.includes("local record input is not valid UTF-8 JSON");
+          const reachedEnd = said.includes("connector integrations refreshed");
+          const stillUntouched = fingerprintPrivateSystemdTree(privateHomeForCells) === svcTreeBefore;
+          const detail = `update-exit=${rerun.status ?? "null"}, reported=${reported ? "yes" : "no"}, refresh-reached=${reachedEnd ? "yes" : "no"}, readable-home-unchanged=${stillUntouched ? "yes" : "no"}`;
+          if (rerun.status === 1 && reported && reachedEnd && stillUntouched) recordPass(UNREADABLE_CELL, detail);
+          else recordFail(UNREADABLE_CELL, detail);
         }
       }
     }
