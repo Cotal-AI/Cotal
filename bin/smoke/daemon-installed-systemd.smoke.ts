@@ -543,7 +543,8 @@ async function runCell(label: Cell, registry: string, currentRegistry?: string) 
     // What the service space grants the CLI actor, as this call passes it: the scope words, whether the seat's CLI home is given (which also
     // gives the actor every channel), and nothing read from the machine. It is printed so a refused spawn can be read against it.
     const grantedScope = ["supervise", "spawn"];
-    const seatCliHome: string | undefined = undefined;
+    const seatCliHome: string | undefined = machineHome;
+    const effectiveScope = seatCliHome === undefined ? grantedScope : [...grantedScope, "run", "role:default"];
     await withInstalledServiceSpace(`fx7695-${label}`, machineHome, root, grantedScope, async name => {
       stage("callback-entry");
       space = name;
@@ -563,8 +564,8 @@ async function runCell(label: Cell, registry: string, currentRegistry?: string) 
       stage("fixture-ext-add");
       const seat = await installFixtureSeat({ root, runtime: cotalRoot, node: process.execPath, env, cwd: root, space: name })
         .catch((error: unknown) => { throw fixtureStep("ext-add", error); });
-      // Without the seat's CLI home the service space gives the actor no channel and only the scope words passed above.
-      console.log(`fixture-grant: scope-has-run=${yesNoWord(grantedScope.includes("run"))} scope-has-spawn=${yesNoWord(grantedScope.includes("spawn"))} channels=${seatCliHome === undefined ? "none" : "all"} seat-cli-home=${yesNoWord(seatCliHome !== undefined)}`);
+      // With the seat's CLI home the service space adds run, role:default and every channel to the scope words passed above; without it, none.
+      console.log(`fixture-grant: scope-has-run=${yesNoWord(effectiveScope.includes("run"))} scope-has-role-default=${yesNoWord(effectiveScope.includes("role:default"))} scope-has-spawn=${yesNoWord(effectiveScope.includes("spawn"))} channels=${seatCliHome === undefined ? "none" : "all"} seat-cli-home=${yesNoWord(seatCliHome !== undefined)}`);
       stage("spawn");
       const agent = await seat.spawn(instance)
         .catch((error: unknown) => { throw fixtureStep("spawn", error, existsSync(join(root, "fixture-seat-ready.json"))); });
