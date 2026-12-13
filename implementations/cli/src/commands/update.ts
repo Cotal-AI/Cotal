@@ -108,7 +108,7 @@ import {
   waitForReleasePreflight,
 } from "./update-release.js";
 import { admitReconciliation, refusal, reportRunningManagers } from "./update-continuity.js";
-import { recordUpdateStop } from "./update-refusal-record.js";
+import { preflightDetail, recordUpdateStop } from "./update-refusal-record.js";
 export { hasUnreadMappedUpdateManager, isStoppedLocalMesh, reportRunningManagers, readUpdateManagerContinuity, readManagerContinuity, printLegacyReport } from "./update-continuity.js";
 
 export { parseNpmVersion, installedUpdatePrefix, verifyGlobalEntry } from "./update-process.js";
@@ -916,10 +916,6 @@ export function verifyCurrentExtension(entry: InstalledExtension, generation: st
   return undefined;
 }
 
-function preflightDetail(error: unknown): string {
-  return message(error).replace(/[\r\n\u001b]+/g, " ").replace(/(?:[A-Za-z]:[\\/]|\/)[^\s,;"']+/g, "<config path>").slice(0, 500);
-}
-
 /** The refusal for a release archive check whose npm call ran out of time. Nothing was replaced, the automatic path records why, and the person is told to run the update again. */
 function reportArchiveStop(error: ReleaseCheckTimedOut | ReleaseCheckStopUnconfirmed, targetVersion: string, rt: UpdateRuntime): number {
   recordUpdateDeferral(targetVersion, error instanceof ReleaseCheckTimedOut ? "release archive check timed out" : "npm process group could not be confirmed stopped");
@@ -945,7 +941,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
   try {
     if (!rt.prepareExecution && await rt.reportRunningManager(target) === "legacy") { recordUpdateDeferral(targetVersion, "waiting for agents to stop"); return 1; }
   } catch (e) {
-    if (isCommandFailure(e) && e.native?.code === "GENERATION_PENDING") return reportRestartAdmission(e, targetVersion, rt); recordUpdateStop(targetVersion, "waiting for agents to stop", e);
+    if (isCommandFailure(e) && e.native?.code === "GENERATION_PENDING") return reportRestartAdmission(e, targetVersion, rt); recordUpdateStop(targetVersion, "waiting for agents to stop", e, false, `running Manager continuity check: ${preflightDetail(e)}`);
     failUpdate(rt, "running manager continuity check", c.red(`✗ running manager continuity check: ${refusal(e)}`));
     return 1;
   }

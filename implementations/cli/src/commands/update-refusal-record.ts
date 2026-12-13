@@ -1,4 +1,5 @@
 import { CorruptExtensionsManifestError, isCommandFailure, isConnectRefusal, isMeshRegistryError, recordUpdateCompletion, recordUpdateDeferral } from "@cotal-ai/workspace";
+import { message } from "./update-process.js";
 
 /** Refusal codes no later attempt can clear by itself: each needs a person, a configuration change or a new release. */
 const STANDING = new Set(["USAGE_INVALID", "SCHEMA_INVALID", "PERMISSION_DENIED", "UNSUPPORTED"]);
@@ -13,7 +14,11 @@ export function standingUpdateRefusal(error: unknown): boolean {
 
 /** Record why an automatic update stopped before replacement. A standing refusal is recorded as a failed attempt, so
  *  the scheduler counts it and backs off as it does for any failure; anything else stays the existing deferral. */
-export function recordUpdateStop(version: string, reason: string, error: unknown, registry = false): void {
+export function recordUpdateStop(version: string, reason: string, error: unknown, registry = false, standingReason = reason): void {
   if (!standingUpdateRefusal(error)) { recordUpdateDeferral(version, reason, registry); return; }
-  if (process.env.COTAL_AUTO_UPDATE === "1") recordUpdateCompletion(version, reason, false);
+  if (process.env.COTAL_AUTO_UPDATE === "1") recordUpdateCompletion(version, standingReason, false);
+}
+
+export function preflightDetail(error: unknown): string {
+  return message(error).replace(/[\r\n\u001b]+/g, " ").replace(/(?:[A-Za-z]:[\\/]|\/)[^\s,;"']+/g, "<config path>").slice(0, 500);
 }

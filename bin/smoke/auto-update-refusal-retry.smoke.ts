@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { mock } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { spawnSync } from "node:child_process";
 import { emitSentinel, smokeTelemetryOff } from "@cotal-ai/smoke-kit";
 import { isWorkflowUpdateWait, UPDATE_DAY_MS, UPDATE_HOUR_MS, workflowUpdateWait } from "@cotal-ai/workspace";
 import { automaticUpdates } from "../daemon/auto-update.js";
@@ -153,6 +154,8 @@ const LABELS = {
   refusalSecond: "second deterministic refusal counts as two failures and backs off at least one day without deferring",
   workflowWait: "control: a real workflow wait still retries at 60 seconds without counting a failure",
   ordinaryFailure: "control: an ordinary non-deferred failure backs off one hour then one day",
+  refusalReason: "the counted refusal records the continuity check's own label, not a wait for agents",
+  manualRun: "a manual update refused the same way leaves the attempt record as it was",
 } as const;
 
 try {
@@ -192,11 +195,17 @@ try {
             && first.attempt.next >= first.before + UPDATE_HOUR_MS - 5_000,
           obs1,
         );
+        check(
+          LABELS.refusalReason,
+          first.attempt.result.startsWith("running Manager continuity check: ") && !first.attempt.result.includes("waiting for agents"),
+          obs1,
+        );
       }
     } catch {
       notReached(LABELS.refusalFirst);
     }
 
+    if (!firstReached) notReached(LABELS.refusalReason);
     if (!firstReached || firstAttempt === undefined) {
       notReached(LABELS.refusalSecond);
     } else {
@@ -219,6 +228,28 @@ try {
         notReached(LABELS.refusalSecond);
       }
     }
+  }
+
+  // Cell 6: a manual update --self with the same corrupt registry record writes nothing to the attempt record.
+  if (!existsSync(BIN)) notReached(LABELS.manualRun);
+  else {
+    const manDir = join(scratch, "manual");
+    const manHome = join(manDir, "home");
+    const manCotal = join(manHome, ".cotal");
+    const manMeshes = join(manCotal, "meshes");
+    const manXdg = join(manDir, "xdg");
+    mkPrivate(manDir, manHome, manCotal, manMeshes, manXdg);
+    writeFileSync(join(manMeshes, "broken.json"), "{corrupt\n", { mode: 0o600 });
+    seedCheck(manCotal, "99.0.0");
+    writeAttempt(manCotal, { version: "99.0.0", failures: 0, result: "due", next: 12345 });
+    const before = readFileSync(join(manCotal, "update-attempt.json"));
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => key !== "COTAL_AUTO_UPDATE"));
+    const run = spawnSync(process.execPath, [BIN, "update", "--self"], {
+      cwd: manDir, encoding: "utf8", timeout: 120_000,
+      env: { ...env, ...smokeTelemetryOff, HOME: manHome, COTAL_HOME: manCotal, XDG_CONFIG_HOME: manXdg, NO_COLOR: "1", COTAL_SKIP_CONNECTOR_SEED: "1" },
+    });
+    if (run.status === null || run.status === 0) notReached(LABELS.manualRun);
+    else check(LABELS.manualRun, readFileSync(join(manCotal, "update-attempt.json")).equals(before));
   }
 
   // Cell 3: control — real workflow wait from prepare() still schedules a 60-second retry with failures=0.
