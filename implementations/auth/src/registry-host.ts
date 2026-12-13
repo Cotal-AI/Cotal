@@ -1,5 +1,6 @@
 import { Kvm } from "@nats-io/kv";
 import type { NatsConnection } from "@nats-io/transport-node";
+import { ClosedConnectionError, RequestError } from "@nats-io/transport-node";
 import {
   CotalEndpoint, DEV_OWNER, EpEnvelopeError, REGISTRY_ENDPOINT, SERVICE_EXITED, SERVICE_READY,
   authorizeServeGrant, epAuthBucket, mintCreds, newIdentity, principalKey, recordsBucket,
@@ -12,6 +13,63 @@ import { makeDeliveryAdminPrincipalOracle } from "./plane-claim.js";
 import { claimRegistryIdentity } from "./registry-state.js";
 import { contractArtifactReader, registerSelfAuthorizedInstance, selfNameAuthority } from "./service-registration.js";
 import { dataAccountAuth, type ServiceKeys } from "./store.js";
+
+/** How long the close waits for an executor whose request was just rejected to finish closing. */
+const EXECUTOR_CLOSE_SETTLE_MS = 1_000;
+
+/** Write EXITED for a stopping registry. A write lost with its own executor may or may not have reached
+ *  the broker, so it is logged as unconfirmed and not rethrown. Any other failure is rethrown unchanged,
+ *  whatever happens to the connection afterwards. */
+async function publishExited(write: (state: string) => Promise<void>, executor: AuthorityClient | undefined, ended: () => boolean, log: (line: string) => void): Promise<void> {
+  try { await write(SERVICE_EXITED); }
+  catch (error) {
+    // Two loss shapes only, in nats-core 3.4.0: the connection was already closed when the write was
+    // sent, or the request was rejected by that connection's own close, whose RequestError becomes the
+    // cause (muxsubscription.js:76-80, request.js:106-118). A permission denial, no-responders or any
+    // cause type this client does not produce today is not a loss and is rethrown.
+    const loss = error instanceof ClosedConnectionError || (error instanceof RequestError && error.cause instanceof RequestError);
+    if (!loss || !executor) throw error;
+    // nats-core rejects the requests a connection held just before its terminal close resolves.
+    let settle: ReturnType<typeof setTimeout> | undefined;
+    try { await Promise.race([executor.closeClass, new Promise((r) => { settle = setTimeout(r, EXECUTOR_CLOSE_SETTLE_MS); })]); }
+    finally { clearTimeout(settle); }
+    if (!ended()) throw error;
+    log("registry: the exited status is unconfirmed because the registration connection closed during the stop");
+  }
+}
+
+/** Register the registry's serving instance over its executor, reconciling a held gate through the
+ *  delivery oracle and evictor. `available` is checked around every oracle call, so a fence or close
+ *  stops a reconciliation in flight. */
+async function registerRegistryInstance(executor: AuthorityClient, o: {
+  server: string; space: string; dataAccount: ServiceKeys["dataAccount"]; log: (line: string) => void;
+  onConnection?: AuthorityClientOpts["onConnection"]; instanceId: string; serveIdentityId: string;
+  cluster: ReturnType<typeof registryClusterArtifacts>; artifacts: unknown[]; available: () => void;
+}) {
+  const { server, space, dataAccount, log, onConnection, available } = o;
+  const principalOracle = makeDeliveryAdminPrincipalOracle({ server, space, dataAccount, log, onConnection });
+  const evict = makeDeliveryAdminHolderEvictor({ server, space, dataAccount, log, onConnection });
+  return await registerSelfAuthorizedInstance(executor.nc, {
+    space, endpoint: REGISTRY_ENDPOINT, instanceId: o.instanceId,
+    principal: principalKey(DEV_OWNER, o.serveIdentityId).key,
+    clusterDigest: o.cluster.closureDigest, artifacts: o.artifacts,
+    recovery: {
+      probeHolder: async (principal) => {
+        available();
+        const result = await principalOracle(principal);
+        available();
+        return { state: result.state, detail: result.note ?? `delivery principal sweep complete=${String(result.sweepComplete)}` };
+      },
+      evictHolders: async (holders) => {
+        available();
+        const result = await evict(holders);
+        available();
+        return result.map((r) => r.verifiedGone);
+      },
+      log,
+    },
+  }, registerServiceInstance);
+}
 
 /** This is opened only under the auth lane's held plane claim. The factory gets no signing key. */
 export async function openAuthRegistry(opts: {
@@ -42,7 +100,8 @@ export async function openAuthRegistry(opts: {
   let executor: AuthorityClient | undefined;
   let reader: CotalEndpoint | undefined, serverEndpoint: CotalEndpoint | undefined;
   let readerNc: NatsConnection | undefined, servingNc: NatsConnection | undefined;
-  let closing = false, ready = false;
+  let closing = false, ready = false, executorEnded = false, executorClosing = false;
+  let publicationFailure: { error: unknown } | undefined; // kept, so a retried close fails the same way and the claim stays held
   let writeStatus: ((state: string) => Promise<void>) | undefined;
   const refuse = (): void => {
     controller.abort();
@@ -58,7 +117,9 @@ export async function openAuthRegistry(opts: {
   };
   const onAbort = (): void => {
     refuse();
-    // A plane fence must also stop registration/issuance already in progress during startup.
+    // A plane fence must also stop registration/issuance already in progress during startup. That close
+    // is the fence's own, not a second loss.
+    executorClosing = true;
     void executor?.close().catch(failure);
   };
   signal.addEventListener("abort", onAbort, { once: true });
@@ -76,9 +137,14 @@ export async function openAuthRegistry(opts: {
       await Promise.all([...handles].map((h) => h.stop()));
       const failed = stopped.find((r): r is PromiseRejectedResult => r.status === "rejected");
       if (failed) throw failed.reason;
-      if (ready && !signal.aborted) { await writeStatus!(SERVICE_EXITED); ready = false; }
+      if (publicationFailure) throw publicationFailure.error;
+      // Kept before teardown, which runs whatever the publication did, so a teardown that throws cannot drop it.
+      if (ready && !signal.aborted) publicationFailure = await publishExited(writeStatus!, executor, () => executorEnded, log).then(() => undefined, (error: unknown) => ({ error }));
+      ready = false;
+      executorClosing = true;
       await executor?.close();
       signal.removeEventListener("abort", onAbort);
+      if (publicationFailure) throw publicationFailure.error;
     })().catch((error) => { closingPromise = undefined; throw error; });
   };
   opts.onCustody({ refuse, close });
@@ -94,29 +160,10 @@ export async function openAuthRegistry(opts: {
       grants: (id) => registrationExecutorGrants(space, id, REGISTRY_ENDPOINT, instanceId),
       onRenewalFailure: () => failure(new Error("registry registration credential renewal failed")),
     });
+    // A terminal close not caused by this close is a loss: while serving it fences through the registry's path.
+    void executor.closeClass.then(() => { executorEnded = !executorClosing; if (!closing && !executorClosing) failure(new Error("registry registration connection closed")); });
     available();
-    const principalOracle = makeDeliveryAdminPrincipalOracle({ server, space, dataAccount, log, onConnection });
-    const evict = makeDeliveryAdminHolderEvictor({ server, space, dataAccount, log, onConnection });
-    const registration = await registerSelfAuthorizedInstance(executor.nc, {
-      space, endpoint: REGISTRY_ENDPOINT, instanceId,
-      principal: principalKey(DEV_OWNER, serveIdentity.id).key,
-      clusterDigest: cluster.closureDigest, artifacts,
-      recovery: {
-        probeHolder: async (principal) => {
-          available();
-          const result = await principalOracle(principal);
-          available();
-          return { state: result.state, detail: result.note ?? `delivery principal sweep complete=${String(result.sweepComplete)}` };
-        },
-        evictHolders: async (holders) => {
-          available();
-          const result = await evict(holders);
-          available();
-          return result.map((r) => r.verifiedGone);
-        },
-        log,
-      },
-    }, registerServiceInstance);
+    const registration = await registerRegistryInstance(executor, { server, space, dataAccount, log, onConnection, instanceId, serveIdentityId: serveIdentity.id, cluster, artifacts, available });
     available();
     const kvm = new Kvm(executor.nc);
     const records = await kvm.open(recordsBucket(space));

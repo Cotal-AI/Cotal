@@ -222,7 +222,9 @@ The full auth service can be hosted the same way. `cotal auth-service --spaces <
 claim, callout, connections, connect limits and capability, and serves that space's exchange and JWKS
 on listeners of its own, so one space's request never reaches another space's keys. A lane hosts
 service endpoints only when its manifest entry sets `serviceEndpoints`. A fence or a lost
-broker connection stops that space's lane alone. Callout replica hosts listing the same spaces add
+broker connection stops that space's lane alone. A standing authority connection that the broker
+client closes for good fences the plane as a lost scanner connection does, except service host
+discovery, which stays closed until the plane opens again. Callout replica hosts listing the same spaces add
 event loops for connect bursts, since one process answers callouts on one thread. Removing a space
 from every host's manifest and waiting for each host's `<manifest>.applied` stops all minting and
 connect authorization for it while the other spaces keep serving.
