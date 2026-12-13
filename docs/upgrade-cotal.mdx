@@ -566,6 +566,8 @@ An unavailable launchd inspection keeps generation activation fenced and retries
 If the runner exits without a result, the daemon confirms the job has stopped, removes its owned
 job, records one failed attempt, and retries within the normal failure budget after one hour.
 It never starts another updater while the native job or runner is present.
+The job has the same 30-minute limit as on Linux. After it, the daemon stops the job and counts a
+failed attempt, and the next scheduled attempt retries.
 A failed initial handoff reports its reason and `cotal update --self`; no detached child is substituted.
 User logout and system shutdown can still interrupt the update.
 A Mac on a version before this one needs one `cotal update --self`, and updates itself from then on.
@@ -577,6 +579,8 @@ user's interactive token at least privilege. It runs the guarded updater inside 
 The helper retains that job until native accounting reports no active members and a complete empty
 process list. A failed or timed-out drain does not admit another automatic update. The task has no
 recurring trigger or failure restart, and cleanup checks the recorded source and action before deletion.
+The task has the same 30-minute limit as on Linux. After it, Task Scheduler stops the helper, which ends
+the updater with its job, and the daemon counts a failed attempt. When the helper confirmed its job empty, the next scheduled attempt retries.
 After a successful install and confirmed job drain, the helper records the installed release and
 leaves the background service, its Managers, and its agents running. The service uses the installed
 release the next time it starts. Automatic updates do not enable a service you stopped. If an
