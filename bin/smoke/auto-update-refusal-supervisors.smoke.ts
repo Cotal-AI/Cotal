@@ -59,6 +59,9 @@ const LABELS = {
   launchdSignal: "launchd: an updater ended by a signal is counted as a failed attempt",
   launchdSecond: "launchd: the second counted refusal waits a day and keeps the updater's own result",
   launchdSignalSecond: "launchd: a second updater ended by a signal is counted and waits a day",
+  launchdUnsafeCount: "launchd: a recorded count that is not a safe integer is refused, and the receipt and the record stay",
+  launchdBadResult: "launchd: a recorded result that is not a string is repaired by the settlement, not kept",
+  launchdBadNext: "launchd: a recorded next attempt that is not a finite number is repaired by the settlement, not kept",
 } as const;
 
 const BIN_RAW = join(import.meta.dirname, "..", "dist", "cotal.js");
@@ -134,7 +137,7 @@ async function linuxCell(): Promise<void> {
 }
 
 /** One launchd job of this suite's own label: the real runner starts `entry update --self`, and the real cleanLaunchUpdate settles it. */
-async function launchdRun(cotal: string, entry: string, earlier = 0): Promise<{ record: AttemptRecord; before: number } | string> {
+async function launchdRun(cotal: string, entry: string, earlier = 0, settleWith: (ms: number) => Promise<string | undefined> = settle): Promise<{ record: AttemptRecord; before: number; settled: string } | string> {
   const uid = process.getuid!();
   const label = `ai.cotal.update.${randomBytes(16).toString("hex")}`;
   const argv = [process.execPath, realpathSync.native(RUNNER), label, entry];
@@ -149,9 +152,9 @@ async function launchdRun(cotal: string, entry: string, earlier = 0): Promise<{ 
     // Before the runner admits itself there is no result file, and the settlement would read that as a dead updater.
     if (!await until(() => { try { return readLaunchUpdateResult() !== undefined; } catch { return false; } }, 30_000)) return "the launchd runner did not start";
     // The runner leaves `done` false on a refusal or a signal, so only the settlement says the job has ended. Its first answer is kept: it removes its receipt.
-    const settled = await settle(90_000);
+    const settled = await settleWith(90_000);
     if (settled === undefined) return "launchd still holds the updater job";
-    return { record: readAttempt(cotal), before };
+    return { record: readAttempt(cotal), before, settled };
   } catch (error) {
     return `the launchd job could not be settled (${(error as { code?: string }).code ?? "no code"})`;
   } finally {
@@ -168,8 +171,51 @@ async function settle(ms: number): Promise<"failed" | "completed" | "absent" | u
   return undefined;
 }
 
+/** Like settle, but a refusal is an answer: a settlement that throws on every call once the runner has gone has refused, and keeps its receipt. */
+async function settleOrRefuse(ms: number): Promise<"failed" | "completed" | "absent" | "refused" | undefined> {
+  let thrown = 0;
+  const runnerGone = (): boolean => {
+    try { const result = readLaunchUpdateResult(); if (!result) return true; process.kill(result.pid, 0); return false; }
+    catch (error) { return (error as { code?: string }).code === "ESRCH" || (error as { code?: string }).code === undefined; }
+  };
+  for (const end = Date.now() + ms; Date.now() < end; await delay(500)) {
+    try { const answer = cleanLaunchUpdate(); if (answer !== "pending") return answer; thrown = 0; }
+    catch { thrown++; if (thrown >= 10 && runnerGone()) return "refused"; }
+  }
+  return undefined;
+}
+
+/** An updater that writes the given attempt record text itself, then exits 1: what a settlement meets when the record is not one the scheduler wrote. */
+function plantingUpdater(name: string, recordText: string): string {
+  const entry = join(scratch, `${name}.js`);
+  writeFileSync(entry, `require("node:fs").writeFileSync(require("node:path").join(process.env.COTAL_HOME, "update-attempt.json"), ${JSON.stringify(recordText)});\nprocess.exit(1);\n`, { mode: 0o600 });
+  return entry;
+}
+
+/** The three records the settlement must not preserve as they are. Each ends as the record before the preservation rule ended: the unsafe count as a refusal, the others as a repaired record. */
+async function plantedRecordCells(): Promise<void> {
+  const flags = (cotal: string, run: { record: AttemptRecord; before: number; settled: string }): string =>
+    `outcome=${run.settled} receipt=${existsSync(join(cotal, "update-launchd.json")) ? "kept" : "removed"} result_string=${typeof run.record.result === "string" ? "yes" : "no"} next_finite=${Number.isFinite(run.record.next) ? "yes" : "no"} failures=${String(run.record.failures)}`;
+  const raw = (cotal: string): string => { try { return readFileSync(join(cotal, "update-attempt.json"), "utf8"); } catch { return ""; } };
+
+  const unsafeCotal = fixture("launchd-unsafe-count");
+  const unsafe = await launchdRun(unsafeCotal, plantingUpdater("plant-unsafe", '{"version":"99.0.0","failures":9007199254740992,"result":"x","next":1}'), 1, settleOrRefuse);
+  if (typeof unsafe === "string") notReached(LABELS.launchdUnsafeCount, unsafe);
+  else check(LABELS.launchdUnsafeCount, unsafe.settled === "refused" && existsSync(join(unsafeCotal, "update-launchd.json")) && raw(unsafeCotal).includes("9007199254740992"), flags(unsafeCotal, unsafe));
+
+  const repaired = async (label: string, name: string, recordText: string): Promise<void> => {
+    const cotal = fixture(name);
+    const run = await launchdRun(cotal, plantingUpdater(`plant-${name}`, recordText), 0, settleOrRefuse);
+    if (typeof run === "string") return notReached(label, run);
+    check(label, run.settled === "failed" && typeof run.record.result === "string" && Number.isFinite(run.record.next)
+      && run.record.next >= run.before + UPDATE_HOUR_MS - 5_000 && !existsSync(join(cotal, "update-launchd.json")), flags(cotal, run));
+  };
+  await repaired(LABELS.launchdBadResult, "launchd-bad-result", '{"version":"99.0.0","failures":1,"result":5,"next":1}');
+  await repaired(LABELS.launchdBadNext, "launchd-bad-next", '{"version":"99.0.0","failures":1,"result":"x","next":null}');
+}
+
 async function launchdCells(): Promise<void> {
-  const all = [LABELS.launchdCount, LABELS.launchdText, LABELS.launchdSignal, LABELS.launchdSecond, LABELS.launchdSignalSecond];
+  const all = [LABELS.launchdCount, LABELS.launchdText, LABELS.launchdSignal, LABELS.launchdSecond, LABELS.launchdSignalSecond, LABELS.launchdUnsafeCount, LABELS.launchdBadResult, LABELS.launchdBadNext];
   if (process.platform !== "darwin") return skipArm("launchd");
   if (!existsSync(BIN) || !existsSync(RUNNER)) return all.forEach(label => notReached(label, "bin/dist is not built"));
 
@@ -200,6 +246,8 @@ async function launchdCells(): Promise<void> {
   const killedAgain = await launchdRun(fixture("launchd-signal-second"), entry, 1);
   if (typeof killedAgain === "string") notReached(LABELS.launchdSignalSecond, killedAgain);
   else check(LABELS.launchdSignalSecond, killedAgain.record.failures === 2 && killedAgain.record.next >= killedAgain.before + 24 * UPDATE_HOUR_MS - 5_000, facts(killedAgain.record, killedAgain.before));
+
+  await plantedRecordCells();
 }
 
 const stopped = (): void => {
