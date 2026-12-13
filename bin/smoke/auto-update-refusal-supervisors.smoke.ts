@@ -49,7 +49,7 @@ const notReached = (label: string, reason: string): void => {
   console.log(`  NOT REACHED: ${label} [${reason}]`);
 };
 const facts = (record: AttemptRecord, before: number): string =>
-  `failures=${record.failures} next_sec=${Math.round((record.next - before) / 1000)} deferred=${record.deferred !== undefined ? "yes" : "no"} interrupted=${record.linuxInterrupted === true ? "yes" : "no"} result=${JSON.stringify(record.result.slice(0, 80))}`;
+  `failures=${record.failures} next_sec=${Math.round((record.next - before) / 1000)} deferred=${record.deferred !== undefined ? "yes" : "no"} interrupted=${record.linuxInterrupted === true ? "yes" : "no"} fixed_result=${record.result === updaterEndedBeforeCompleting ? "yes" : "no"}`;
 
 const LABELS = {
   linuxSettle: "linux: the supervisor counts a refusal once, leaves it undeferred and does not mark it interrupted",
