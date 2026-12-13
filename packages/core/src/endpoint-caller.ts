@@ -45,6 +45,10 @@ export interface ResolvedCommand {
   capability: string;
   /** The action marker from the digest-verified cluster declaration, when present. */
   action?: true;
+  /** Set when a browser host pinned this command from an earlier document of the same cluster than
+   *  the one served (SPEC 13.7 "Tolerated output", rule 4): the responder decides whether it still
+   *  honors these pins, and refuses before any effect when it does not. */
+  fallback?: true;
 }
 
 /** An endpoint's resolved invocation surface: every command the caller may see, with recompiled
@@ -188,7 +192,12 @@ export async function describeEndpoint(
 /** The describe answer shape a caller reads (a subset — the fields the resolver needs). */
 interface DescribeAnswer {
   public: boolean;
-  descriptor: { endpoint: string; owner: string; clusters: { digest: string; commands: string[]; document?: Record<string, unknown> }[] };
+  /** Read off the wire unvalidated: a reader type-checks any field before it relies on it. `urn` and
+   *  `revision` are absent from a responder that predates them. */
+  descriptor: {
+    endpoint: string; owner: string; protocol?: { v?: unknown };
+    clusters: { digest: string; urn?: unknown; revision?: unknown; commands: string[]; document?: Record<string, unknown> }[];
+  };
 }
 
 /** How many times a call is re-issued after a `not-executed` bind refusal. Every

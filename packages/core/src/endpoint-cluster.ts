@@ -21,7 +21,8 @@
  */
 import { contractDigest, isContractDigest } from "./canonical.js";
 import { parseClosureManifest, type ContractClosureManifest } from "./contract-manifest.js";
-import { ContractInvalidError, singleDocumentClosure } from "./schema-profile.js";
+import { assertClosureProfile, ContractInvalidError, MAX_TOLERATED_OUTPUTS, singleDocumentClosure } from "./schema-profile.js";
+import { earlierOutputDelta, toleratedOutputGrammar } from "./contract-tolerance.js";
 import { endpointToken, assertCommandToken, assertBoundedOwner, isEpAuthzMode, isPrincipalAuthority, type EpAuthzMode, type PrincipalAuthority } from "./endpoint-subjects.js";
 import type { EpClass } from "./endpoint-envelope.js";
 
@@ -80,6 +81,9 @@ export interface ClusterCommand {
   /** CLOSURE digests of the input/output schema bundles (§13.7: what `op` pins). */
   inputDigest: string;
   outputDigest: string;
+  /** Earlier output closure digests this ephemeral command still answers in (SPEC 13.7 "Tolerated
+   *  output"): 1 to {@link MAX_TOLERATED_OUTPUTS}, distinct, never `outputDigest`. Absent when none. */
+  toleratedOutputDigests?: string[];
   traits?: string[];
   /** The ACTION COMPOSITE marker. Present only as `true`; absence means "not an action". It is a
    *  command marker and NOT a class — an action command's submissions are `journal`,
@@ -118,6 +122,9 @@ export function buildClusterDocument(
     capability: string;
     input: unknown;
     output: unknown;
+    /** Earlier output schema roots the command still answers in. Each is checked against `output`
+     *  here, so a built document never lists a digest its author cannot prove. */
+    toleratedOutputs?: ReadonlyArray<unknown>;
   }>,
 ): ClusterDocument {
   return {
@@ -134,8 +141,24 @@ export function buildClusterDocument(
       capability: r.capability,
       inputDigest: singleDocumentClosure(r.input).closureDigest,
       outputDigest: singleDocumentClosure(r.output).closureDigest,
+      ...(r.toleratedOutputs?.length ? { toleratedOutputDigests: toleratedOutputDigestsOf(r.name, r.output, r.toleratedOutputs) } : {}),
     })),
   };
+}
+
+/** Prove each earlier root against the served output and return their closure digests, sorted. The
+ *  count is bounded first, and both sides pass the profile before the comparison walks them. */
+function toleratedOutputDigestsOf(command: string, output: unknown, earlier: ReadonlyArray<unknown>): string[] {
+  if (earlier.length > MAX_TOLERATED_OUTPUTS) throw new ContractInvalidError(`command "${command}" lists ${earlier.length} earlier outputs; at most ${MAX_TOLERATED_OUTPUTS} (SPEC 13.7)`);
+  assertClosureProfile({ root: output });
+  const digests = earlier.map((root) => {
+    const digest = assertClosureProfile({ root });
+    earlierOutputDelta(output, root, `command "${command}" earlier output ${digest}`);
+    return digest;
+  });
+  const sorted = [...new Set(digests)].sort();
+  if (sorted.length !== digests.length) throw new ContractInvalidError(`command "${command}" lists one earlier output twice`);
+  return sorted;
 }
 
 /** The two-digest §13.7 content addressing for a single-document cluster: the document, its root
@@ -211,6 +234,7 @@ export function parseClusterDocument(raw: unknown): ClusterDocument {
     if (typeof cmd.capability !== "string" || !CAPABILITY.test(cmd.capability)) invalid(`command "${name}" capability is not a bounded capability token`);
     if (!isContractDigest(cmd.inputDigest)) invalid(`command "${name}" inputDigest is not a sha256 closure digest`);
     if (!isContractDigest(cmd.outputDigest)) invalid(`command "${name}" outputDigest is not a sha256 closure digest`);
+    const toleratedOutputDigests = cmd.toleratedOutputDigests === undefined ? undefined : toleratedOutputGrammar(name, cmd);
     let traits: string[] | undefined;
     if (cmd.traits !== undefined) {
       if (!Array.isArray(cmd.traits)) invalid(`command "${name}" traits is not an array`);
@@ -270,6 +294,7 @@ export function parseClusterDocument(raw: unknown): ClusterDocument {
       ...(modes ? { modes } : {}),
       ...(authorities ? { authorities } : {}),
       capability: cmd.capability, inputDigest: cmd.inputDigest, outputDigest: cmd.outputDigest,
+      ...(toleratedOutputDigests ? { toleratedOutputDigests } : {}),
       ...(traits ? { traits } : {}),
       ...(action ? { action } : {}),
       ...(admissionCeiling ? { admissionCeiling } : {}),
@@ -324,7 +349,9 @@ export interface DescribeDescriptor {
   owner: string;
   endpointType?: string;
   protocol: { v: 1 };
-  clusters: { digest: string; commands: string[]; document?: Record<string, unknown> }[];
+  /** Each served cluster: its closure digest, its document's `urn` and `revision`, the visible
+   *  command names, and the verified document inline when the answer carries it (SPEC 13.7). */
+  clusters: { digest: string; urn: string; revision: number; commands: string[]; document?: Record<string, unknown> }[];
 }
 
 function deepFreeze<T>(v: T): T {
@@ -356,6 +383,8 @@ export function deriveDescriptor(
     protocol: { v: 1 as const },
     clusters: clusters.map((c) => ({
       digest: c.digest,
+      urn: c.document.urn,
+      revision: c.document.revision,
       commands: c.document.commands.map((cmd) => cmd.name),
       document: structuredClone(c.raw),
     })),

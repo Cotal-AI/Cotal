@@ -4,6 +4,8 @@
 // grades nothing: every cell is decided by the harness.
 import * as control from "@cotal-ai/core/browser-control";
 import { contracts } from "virtual:manager-contracts";
+import { contracts as earlierContracts } from "virtual:manager-contracts-earlier";
+import { contracts as staleContracts } from "virtual:manager-contracts-stale";
 
 const phase = sessionStorage.getItem("phase") === "reload" ? "reload" : "first";
 const violations = [];
@@ -29,12 +31,12 @@ const authorityOf = async (instanceId) => {
 };
 const claimsOf = (bearer) => JSON.parse(atob(bearer.split(".")[1].replace(/-/g, "+").replace(/_/g, "/")));
 let acquired = 0;
-const open = async (instanceId, first) => {
+const open = async (instanceId, first, set = contracts) => {
   let pending = first ?? await authorityOf(instanceId);
   const claims = claimsOf(pending.bearer);
   return control.openBrowserManagerCaller({
     servers: cfg.wsServers, space: cfg.space, owner: claims.sub, actor: claims.act.actor, lifecycleUid: claims.act.lifecycleUid,
-    instanceId, contracts, deadlineMs: 20_000,
+    instanceId, contracts: set, deadlineMs: 20_000,
     acquire: async () => { acquired++; const ready = pending; pending = undefined; return ready ?? authorityOf(instanceId); },
   });
 };
@@ -109,6 +111,21 @@ if (phase === "first") {
     return replyOf(await a.followGoal("spawn", { name: "decoy", cwd: cfg.cwd, events: false }, { id: decoyGoal, deadlineMs: 60_000 }));
   });
   obs.forge = (await post("/control/forge-report", {})).body;
+  // A host built against the previous Manager revision, then one whose goal-result output is stale.
+  let earlier, stale;
+  await step("earlierOpen", async () => {
+    earlier = await open(cfg.instances.a, undefined, earlierContracts);
+    return { ...described(earlier), fallback: [...earlier.service.commands.values()].filter((c) => c.fallback === true).length };
+  });
+  await step("earlierRead", async () => replyOf(await earlier.invoke("list-personas")));
+  await step("earlierSpawn", async () => replyOf(await earlier.followGoal("spawn", { name: "later", cwd: cfg.cwd, events: false }, { id: newGoalId(), deadlineMs: 60_000 })));
+  obs.afterEarlierSpawn = await (await fetch("/control/launches")).json();
+  await step("staleOpen", async () => described(stale = await open(cfg.instances.a, undefined, staleContracts)));
+  await step("staleRead", async () => replyOf(await stale.invoke("list-personas")));
+  await step("staleGoalResult", async () => replyOf(await stale.reconcileGoal(newGoalId())));
+  await step("staleSpawn", async () => replyOf(await stale.followGoal("spawn", { name: "stale", cwd: cfg.cwd, events: false }, { id: newGoalId(), deadlineMs: 20_000 })));
+  obs.afterStaleSpawn = await (await fetch("/control/launches")).json();
+  await close(earlier); await close(stale);
   await step("stopB", () => post("/control/stop-b", {}));
   await step("unavailable", async () => replyOf(await b.invoke("list-personas", undefined, { deadlineMs: 3_000 })));
   await close(a); await close(b);

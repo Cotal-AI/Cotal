@@ -91,5 +91,5 @@ new registration, such as a freeze another barrier then aborted, also answers `c
 witness unchanged: if the instance still shows the witness you sent, replay the same request. A
 register held inside the native barrier, or while another invocation of the same request is still
 running, answers 503; replay the same request. Once a service has activated, its registration
-can no longer change. Commands must be ephemeral and declare
-no governed trait.
+can no longer change. Commands must be ephemeral, declare
+no governed trait and list no `toleratedOutputDigests`.

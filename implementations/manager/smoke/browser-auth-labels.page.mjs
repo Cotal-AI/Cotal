@@ -3,6 +3,7 @@ import { openBrowserEndpointCaller, unansweredRequest } from "@cotal-ai/core/bro
 import { userInboxConnId } from "@cotal-ai/core/subjects";
 import { contracts } from "virtual:auth-contracts";
 import { contracts as oldContracts } from "virtual:old-auth-contracts";
+import { contracts as newerContracts } from "virtual:newer-auth-contracts";
 import { batchCalls } from "./browser-auth-labels-batch.page.mjs";
 import { attemptRetirement } from "./browser-auth-labels-retirement.page.mjs";
 import { checkOpenBudget } from "./browser-auth-labels-open.page.mjs";
@@ -89,8 +90,15 @@ async function exercise() {
   const cfg = await (await fetch("/config")).json();
   const allowed = await observe(() => session("allowed", cfg, async ({ options, sent }) => {
     const mismatch = await observe(async () => {
-      await openBrowserEndpointCaller({ ...options, contracts: oldContracts });
+      await openBrowserEndpointCaller({ ...options, contracts: newerContracts });
       return { opened: true };
+    });
+    // A host holding only an earlier auth revision opens on it (SPEC 13.7 "Tolerated output", rule 4).
+    const fallback = await observe(async () => {
+      const old = await openBrowserEndpointCaller({ ...options, contracts: oldContracts });
+      const commands = [...old.service.commands.values()];
+      return { opened: true, names: commands.map(c => c.command).sort(), fallback: commands.every(c => c.fallback === true),
+        labelList: await observe(() => old.invoke("label-list", { channel: cfg.channel })) };
     });
     const before = { ...sent };
     const caller = await openBrowserEndpointCaller({ ...options, contracts });
@@ -106,7 +114,7 @@ async function exercise() {
     const batch = await batchCalls(caller, options.nc, cfg, sent, observe);
     const retirement = await observe(() => attemptRetirement(options.nc, cfg, options.caller, caller));
     const openBudget = await checkOpenBudget({ ...options, contracts });
-    return { mismatch, before, caller: caller.caller, calls: edits, sent, batch, retirement, openBudget, invalidNames, responder: caller.service.responder };
+    return { mismatch, fallback, before, caller: caller.caller, calls: edits, sent, batch, retirement, openBudget, invalidNames, responder: caller.service.responder };
   }));
   const denied = {};
   for (const kind of ["no-tags", "no-read"]) {

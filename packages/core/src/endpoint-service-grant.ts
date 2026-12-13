@@ -40,6 +40,8 @@ export interface EpCommandAuthority {
   capability: string;
   inputDigest: string;
   outputDigest: string;
+  /** Earlier output digests the declaration lists (SPEC 13.7 "Tolerated output"); absent when none. */
+  toleratedOutputDigests?: readonly string[];
   /** Declared trait URNs (§13.7), out of the digest-verified cluster bytes; empty when the
    *  declaration carries none. Governed entries (`ai.cotal.guarded`/`ai.cotal.priced`) are
    *  what the serve boundary's pre-effect gate keys on; the rest are vocabulary. */
@@ -144,7 +146,7 @@ export function authorizeTrustedServeSnapshot(args: {
   for (const n of [args.epoch, args.registrationRevision, args.nameAuthorityRevision])
     if (!Number.isSafeInteger(n) || n < 0) throw new EpEnvelopeError("internal", "trusted serve snapshot coordinates must be unsigned integers");
   const pools = [...(args.pools ?? [])].map(assertPoolToken).sort();
-  const surface = Object.freeze(Object.fromEntries(Object.entries(args.surface).map(([name, value]) => [name, Object.freeze({ ...value, modes: Object.freeze([...value.modes]), traits: Object.freeze([...value.traits]), ...(value.authorities !== undefined ? { authorities: Object.freeze([...value.authorities]) } : {}) })]))) as Readonly<Record<string, EpCommandAuthority>>;
+  const surface = Object.freeze(Object.fromEntries(Object.entries(args.surface).map(([name, value]) => [name, Object.freeze({ ...value, modes: Object.freeze([...value.modes]), traits: Object.freeze([...value.traits]), ...(value.authorities !== undefined ? { authorities: Object.freeze([...value.authorities]) } : {}), ...(value.toleratedOutputDigests !== undefined ? { toleratedOutputDigests: Object.freeze([...value.toleratedOutputDigests]) } : {}) })]))) as Readonly<Record<string, EpCommandAuthority>>;
   const journalClass = args.journalClass ?? commands.some((name) => surface[name].class === "journal");
   const grant: EpServeGrant = Object.freeze({
     space: args.space,
@@ -340,6 +342,7 @@ async function verifiedServeSurface(
         capability: cmd.capability,
         inputDigest: cmd.inputDigest,
         outputDigest: cmd.outputDigest,
+        ...(cmd.toleratedOutputDigests !== undefined ? { toleratedOutputDigests: Object.freeze([...cmd.toleratedOutputDigests]) as readonly string[] } : {}),
         traits: Object.freeze([...(cmd.traits ?? [])]) as readonly string[],
       });
       commands.push(cmd.name);

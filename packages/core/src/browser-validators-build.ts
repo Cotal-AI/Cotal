@@ -1,16 +1,19 @@
 /** Build-time generator for the fixed, digest-checked contracts a browser host supports. */
 import { singleDocumentClosure, compileContract } from "./schema-profile.js";
+import { earlierOutputDelta, toleratedOutputGrammar } from "./contract-tolerance.js";
 
 export interface BrowserContractSource {
   /** Label recorded beside the cluster, such as its endpoint release. */
   label: string;
   clusterDigest: string;
-  document: { urn: string; revision: number; commands: Array<{ name: string; inputDigest: string; outputDigest: string; action?: true }> };
+  document: { urn: string; revision: number; commands: Array<{ name: string; class?: string; inputDigest: string; outputDigest: string; toleratedOutputDigests?: readonly string[]; action?: true }> };
   roots: unknown[];
 }
 
 /** Generate a module using the same node-free interpreter as runtime validation.
- * Schemas are JSON data. No schema text becomes executable code and no runtime code is generated. */
+ * Schemas are JSON data. No schema text becomes executable code and no runtime code is generated.
+ * Each earlier output a command lists is checked against its served output when any source holds its
+ * root, after every source's roots are collected (SPEC 13.7 "Tolerated output"). */
 export function generateBrowserContracts(sources: readonly BrowserContractSource[]): { text: string; clusters: number; closures: number } {
   if (sources.length === 0) throw new Error("no contract sources");
   const clusters = new Map<string, { labels: string[]; document: BrowserContractSource["document"] }>();
@@ -34,6 +37,8 @@ export function generateBrowserContracts(sources: readonly BrowserContractSource
     if (closureDigest !== digest) throw new Error(`closure ${digest} compiles as ${closureDigest}`);
     validators.push(`  ${JSON.stringify(digest)}: prepareContractValidator(${literal({ root })}),`);
   }
+  // After every root has compiled, so the comparison walks only profile-checked schemas.
+  for (const { document } of sources) assertEarlierOutputs(document, roots);
   const clusterRows = [...clusters].sort(([a], [b]) => a.localeCompare(b))
     .map(([digest, c]) => `  ${JSON.stringify(digest)}: ${literal({ sources: c.labels, ...c.document })},`);
   const text = [
@@ -48,4 +53,15 @@ export function generateBrowserContracts(sources: readonly BrowserContractSource
     "",
   ].join("\n");
   return { text, clusters: clusters.size, closures: roots.size };
+}
+
+/** Check each command's list as the cluster parser does, then prove each listed earlier output whose
+ *  root the generator holds; one it does not hold is not this host's to read, and is never fetched. */
+function assertEarlierOutputs(document: BrowserContractSource["document"], roots: ReadonlyMap<string, unknown>): void {
+  for (const command of document.commands) {
+    if (command.toleratedOutputDigests === undefined) continue;
+    for (const digest of toleratedOutputGrammar(command.name, command))
+      if (roots.has(digest))
+        earlierOutputDelta(roots.get(command.outputDigest), roots.get(digest), `${document.urn}@${document.revision} command "${command.name}" earlier output ${digest}`);
+  }
 }

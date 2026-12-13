@@ -262,7 +262,19 @@ function assertAdmittedVocabulary(doc: unknown, label: string): void {
   atSchema(doc, "");
 }
 
-
+/** True iff a `$ref` or `$dynamicRef` keyword sits at any schema position of `doc`, by the same
+ *  positions the vocabulary walk uses. Instance data under `const`, `enum`, `default` or `examples`
+ *  is not searched, and neither is a property merely named `$ref`. */
+export function schemaHasReference(doc: unknown): boolean {
+  const at = (d: unknown): boolean => {
+    if (d === null || typeof d !== "object" || Array.isArray(d)) return false;
+    return Object.entries(d as Record<string, unknown>).some(([k, v]) => k === "$ref" || k === "$dynamicRef"
+      || (SCHEMA_VALUED_KEYS.includes(k) && at(v))
+      || (SCHEMA_VALUED_MAP_KEYS.includes(k) && v !== null && typeof v === "object" && !Array.isArray(v) && Object.values(v).some(at))
+      || (SCHEMA_VALUED_LIST_KEYS.includes(k) && Array.isArray(v) && v.some(at)));
+  };
+  return at(doc);
+}
 
 /** Enforce the D27 profile on one document: size, depth, vocabulary, and reference closure.
  *  Returns the digest-refs the document makes (for closure walking). */
@@ -329,7 +341,7 @@ export function assertCompiledContract(c: unknown, what: string): CompiledContra
  *  member against its digest key (fail-loud `contract-invalid`, so a mis-assembled bundle can
  *  neither register nor poison the compiled cache), and returns the closure identity — the
  *  §13.7 manifest digest. */
-function assertClosureProfile(bundle: SchemaBundle): string {
+export function assertClosureProfile(bundle: SchemaBundle): string {
   const members = bundle.members ?? {};
   for (const d of Object.keys(members)) {
     if (!isContractDigest(d)) throw new ContractInvalidError(`bundle member key ${JSON.stringify(d)} is not a sha256 digest`);
@@ -432,25 +444,36 @@ export function createCompiledContractCache(capacity: number = SCHEMA_PROFILE.co
   };
 }
 
-type ContractPair = Readonly<{ input: CompiledContract; output: CompiledContract }>;
+type ContractPair = Readonly<{ input: CompiledContract; output: CompiledContract; toleratedOutputs?: readonly CompiledContract[] }>;
+
+/** The most earlier outputs one command may list (SPEC 13.7 "Tolerated output"). It bounds the
+ *  validators a responder compiles; it is not a promise to keep that many revisions. */
+export const MAX_TOLERATED_OUTPUTS = 16;
 
 /** A service's compiled command contracts and the §13.7 artifacts its registration publishes,
  *  from its command rows. The frozen `contracts` table compiles and freezes a command's pair on
  *  its first access and keeps it, so a module can build its table at load while a process that only
- *  reads digests pays no validator preparation. `artifactValues()` returns each distinct schema root followed
- *  by its closure manifest. */
-export function serviceContractTable(rows: ReadonlyArray<{ name: string; input: unknown; output: unknown }>): {
+ *  reads digests pays no validator preparation. A row's `toleratedOutputs`, the earlier output schemas
+ *  it still answers in (SPEC 13.7), compile into the pair the same way. `artifactValues()` returns each
+ *  distinct served schema root followed by its closure manifest; no caller fetches an earlier one. */
+export function serviceContractTable(rows: ReadonlyArray<{ name: string; input: unknown; output: unknown; toleratedOutputs?: readonly unknown[] }>): {
   contracts: Readonly<Record<string, ContractPair>>;
   artifactValues: () => unknown[];
 } {
   const contracts: Record<string, ContractPair> = Object.create(null);
   for (const row of rows) {
+    if ((row.toleratedOutputs?.length ?? 0) > MAX_TOLERATED_OUTPUTS)
+      throw new ContractInvalidError(`command "${row.name}" lists ${row.toleratedOutputs!.length} earlier outputs; at most ${MAX_TOLERATED_OUTPUTS} (SPEC 13.7)`);
     let pair: ContractPair | undefined;
     Object.defineProperty(contracts, row.name, {
       enumerable: true,
       get: () => {
         if (!pair) {
-          pair = Object.freeze({ input: compileContract({ root: row.input as Record<string, unknown> }), output: compileContract({ root: row.output as Record<string, unknown> }) });
+          const earlier = (row.toleratedOutputs ?? []).map((root) => compileContract({ root }));
+          pair = Object.freeze({
+            input: compileContract({ root: row.input as Record<string, unknown> }), output: compileContract({ root: row.output as Record<string, unknown> }),
+            ...(earlier.length > 0 ? { toleratedOutputs: Object.freeze(earlier) } : {}),
+          });
         }
         return pair;
       },

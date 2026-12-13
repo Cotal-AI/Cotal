@@ -42,7 +42,8 @@ try {
     publish: { allow: { mode: "patterns", patterns: [`cotal.${space}.ep.v1.inst.manager.${instanceId}.*.${owner}.alice.>`] }, deny: [] },
     subscribe: { allow: { mode: "none" }, deny: [] },
   } }); await issued.release(prepared, async () => {});
-  const contract = { class: "ephemeral" as const, inputDigest: contractDigest({ input: true }), outputDigest: contractDigest({ output: true }) };
+  const contract = { class: "ephemeral" as const, inputDigest: contractDigest({ input: true }), outputDigest: contractDigest({ output: true }),
+    toleratedOutputDigests: [contractDigest({ earlierOutput: true })] };
   const observations = new Map<string, ObservedRunRequest>();
   const sub = nc.subscribe(`cotal.${space}.ep.v1.inst.manager.${instanceId}.>`, { callback: (_e, m) => {
     const o = observedRunRequest(m.subject, m.data); if (o) observations.set(m.subject, o);
@@ -70,6 +71,12 @@ try {
   await assert.rejects(forward("run-start-keyed", { op: { endpoint: "manager", command: "run-start-keyed", inputDigest: contractDigest({ old: true }), outputDigest: contract.outputDigest } }));
   await assert.rejects(forward("run-start-keyed", {}, { accountPublicKey: `A${"B".repeat(55)}` }));
   console.log("PASS semantic conflict, wrong epoch/contract/account reject at actual issuer boundary");
+  // SPEC 13.7 "Tolerated output": the gate honors a listed earlier output digest as the responder does.
+  const statusOp = (outputDigest: string) => ({ op: { endpoint: "manager", command: "run-submission-status", inputDigest: contract.inputDigest, outputDigest } });
+  const tolerated = await forward("run-submission-status", statusOp(contract.toleratedOutputDigests[0]!));
+  assert.equal(tolerated.view.runId, first.view.runId);
+  await assert.rejects(forward("run-submission-status", statusOp(contractDigest({ unlisted: true }))));
+  console.log("PASS a listed earlier output pin is admitted and an unlisted one refused");
   live = false; await assert.rejects(forward("run-submission-status")); live = true;
   await issued.retire({ space, ...caller }); await assert.rejects(forward("run-start-keyed"));
   console.log("PASS stale source and revoked caller refuse even existing keyed binding");

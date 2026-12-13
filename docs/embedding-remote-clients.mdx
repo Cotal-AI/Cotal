@@ -254,7 +254,12 @@ compiles no code: the host passes validators it generated at build time with
 `generateBrowserContracts` from `@cotal-ai/core/browser-validators-build` (Node only). The generator
 takes each cluster document with its recorded digest and schema roots, recomputes every digest and
 refuses a mismatch or a missing root before writing anything. It supports single-document closures
-only, so a command whose closure spans several documents refuses. The generated module imports
+only, so a command whose closure spans several documents refuses. For a command that lists earlier
+outputs, the generator also checks each listed schema it was given against the served one
+([tolerated outputs](control-discovery.mdx#tolerated-outputs)). When an endpoint describes a cluster
+the host has no contracts for, the caller uses the host's highest earlier revision of the same
+cluster URN, and each command the endpoint no longer honors refuses `contract-mismatch` before it
+runs. The generated module imports
 `@cotal-ai/core/contract-validator` and prepares its fixed schemas with the same interpreter as Node.
 The host's bundler must resolve this entry from where it writes the module. Neither the module nor
 the interpreter generates code at runtime.
@@ -297,8 +302,8 @@ after an edit commits, the same error code can carry `executed`. For an `error-r
 `reply.error.outcome`. If no reply arrives by the deadline, `invoke` throws `deadline-exceeded`
 with `outcome: "unknown"` on the exception. If either form reports `unknown`, list the channel's
 current labels before deciding what to do. Do not resend the edit blindly. The top-level
-`refused-before-effect` is specific to a verified instance/epoch bind refusal. A cluster mismatch
-throws `unsupported-version` before any command is sent. An older Auth service without display
+`refused-before-effect` is specific to a verified instance/epoch bind refusal. A cluster with no
+usable host revision throws `unsupported-version` before any command is sent. An older Auth service without display
 labels throws `unimplemented`; update the Auth service.
 
 `label-purge` takes `{ channel }` and returns `{ channel, result }`. It requires a signed-in caller
@@ -364,7 +369,10 @@ accepted goal back through the Manager's `goal-result` command, and `verifyGoalR
 the returned fact, including its outcome digest, through Web Crypto. Nothing here retries. Three
 outcomes stay distinct: an error reply is a refusal; a goal accepted but not seen to finish answers
 outcome `unknown` and is read back, never submitted again; a request no instance answered throws
-the stock unanswered error (`unansweredRequest`).
+the stock unanswered error (`unansweredRequest`). When the host opened on an earlier revision of the
+Manager cluster, `followGoal` first reads `goal-result` for an unused goal id. If that read fails,
+it throws with outcome `not-executed` and submits nothing: `failed-precondition` when the Manager
+does not serve this host's `goal-result` contract, otherwise the read's own error.
 
 ### Agent contract in a browser [#agent-contract-in-a-browser]
 
