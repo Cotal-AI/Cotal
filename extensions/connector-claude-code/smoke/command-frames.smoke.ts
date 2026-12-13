@@ -159,6 +159,6 @@ refuses("a state answer whose turns are negative", { id: ID, op: "state", runnin
 refuses("a state answer whose session is not a session id", { id: ID, op: "state", running: false, turns: 0, session: "sdk-session" });
 refuses("a state answer with an unknown field", { id: ID, op: "state", running: false, turns: 0, session: SESSION, path: "/x" });
 
-check("ran 32 accepted and 60 refused frames", accepted === 32 && refused === 60, { accepted, refused });
+check("ran 32 accepted and 64 refused frames", accepted === 32 && refused === 64, { accepted, refused });
 console.log(`command-frames.smoke: ${accepted} accepted, ${refused} refused`);
 finish();
