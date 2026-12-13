@@ -74,8 +74,17 @@ function stage(name: string, track = true): void {
   if (track) proofStage = name;
   console.log(`pnpm-refused-copy stage: ${name}`);
 }
+/** A failed step of the proof, named by one fixed label. Thrown by `need`, so the stop line says which step, with no value. */
+class ProofStep extends Error {
+  constructor(readonly label: string) { super(label); }
+}
+/** The one assertion a labelled step makes: true, or the proof stops on that label and nothing else is said. */
+function need(label: string, ok: boolean): asserts ok {
+  if (!ok) throw new ProofStep(label);
+}
 /** One of a closed list, plus a number where the failure carries one. Never the message, which can hold a path or a value. */
 function proofErrorClass(error: unknown): string {
+  if (error instanceof ProofStep) return `step ${error.label}`;
   const failure = (error ?? {}) as { code?: unknown; killed?: unknown; name?: unknown; message?: unknown };
   if (failure.name === "AssertionError" || failure.code === "ERR_ASSERTION") return "assertion";
   if (failure.code === "ENOENT") return "file-missing";
@@ -147,6 +156,7 @@ async function runCell(label: Cell, registry: string, currentRegistry?: string) 
   let fixtureText: string | undefined;
   const nativeState = () => systemctl(["show", unit, "--property=LoadState", "--value"], true);
   const cotal = async <T>(verb: string, args: string[] = [], startMayStillBePending = false): Promise<T | undefined> => {
+    if (refusedCopy) return cotalProof<T>(verb, args, startMayStillBePending);
     const result = await exec(cli, ["daemon", verb, ...(explicitHome ? ["--daemon-home", explicitHome] : []), ...args, "--json"], { cwd: root, env, timeout: 160_000 })
       .then(({ stdout }) => ({ stdout, code: 0 }), error => ({ stdout: String(error.stdout ?? ""), code: error.code as string | number | undefined }));
     const doc = JSON.parse(result.stdout || "{}") as { result: T; outcome?: string; error?: { code?: string; cause?: { code?: string } } };
@@ -164,6 +174,25 @@ async function runCell(label: Cell, registry: string, currentRegistry?: string) 
     assert.equal(doc.outcome, "ok", `${manager} daemon ${verb}: ${doc.error?.code ?? "no result"}/${doc.error?.cause?.code ?? ""}`);
     return doc.result;
   };
+  /** `cotal daemon <verb>` for the proof: the same call as above, each way it can fail named by a fixed label, no message and no value. */
+  async function cotalProof<T>(verb: string, args: string[], startMayStillBePending: boolean): Promise<T | undefined> {
+    const result = await exec(cli, ["daemon", verb, ...args, "--json"], { cwd: root, env, timeout: 160_000 })
+      .then(({ stdout }) => ({ stdout, code: 0 as string | number | undefined }), error => ({ stdout: String(error.stdout ?? ""), code: error.code as string | number | undefined }));
+    let doc: { result: T; outcome?: string; error?: { code?: string } };
+    try { doc = JSON.parse(result.stdout || "{}"); } catch { throw new ProofStep(`${verb}-reply-not-json`); }
+    if (startMayStillBePending && doc.error?.code === "OPERATION_UNKNOWN" && existsSync(source)) {
+      const deadline = Date.now() + 40_000;
+      for (;;) {
+        const state = await systemctl(["show", unit, "--property=ActiveState", "--value"]);
+        if (state === "active") return;
+        need(`${verb}-unit-start-pending-${state === "activating" ? "timed-out" : "not-activating"}`, state === "activating" && Date.now() < deadline);
+        await delay(500);
+      }
+    }
+    need(`${verb}-command-exit-${typeof result.code === "number" ? result.code : "without-exit-code"}`, result.code === 0);
+    need(`${verb}-outcome-not-ok`, doc.outcome === "ok");
+    return doc.result;
+  }
   async function install(version: string) {
     const flags = manager === "npm" ? ["install", "--global", "--prefix", prefix]
       : ["add", "--global", "--allow-build=cotal-ai", `--config.global-bin-dir=${bin}`, `--config.registry=${registry}`];
@@ -174,7 +203,34 @@ async function runCell(label: Cell, registry: string, currentRegistry?: string) 
     const installed = await exec(cli, ["--version"], { cwd: root, env, timeout: 30_000 });
     assert.equal(installed.stdout.split(/\r?\n/, 1)[0], `cotal-ai ${version}`);
   }
+  /** The proof's status read: what it checks is named step by step, by closed words and numbers only. */
+  async function statusProof(version: string, expectWorker: boolean) {
+    const status = await cotalProof<DaemonStatus>("status", [], false);
+    need("status-reply-empty", status !== undefined);
+    need("status-state-not-ready", status.state === "ready");
+    need("status-version-differs", status.version === version);
+    need("unit-not-active", await systemctl(["is-active", unit]) === "active");
+    need("unit-source-differs", await systemctl(["show", unit, "--property=FragmentPath", "--value"]) === source);
+    need("unit-main-pid-differs", await systemctl(["show", unit, "--property=MainPID", "--value"]) === String(status.pid));
+    if (expectRootNode) {
+      let node: string;
+      try { node = recordedSystemdArgv(readFileSync(source, "utf8"))[0]!; } catch { throw new ProofStep("service-node-not-recorded"); }
+      let recognised = false;
+      try { recognised = isLinuxServiceNode(paths.state, node); } catch { throw new ProofStep("service-node-not-readable"); }
+      need("service-node-not-recognised", recognised);
+      try { verifyLinuxServiceNode(paths.state, node); } catch { throw new ProofStep("service-node-not-verified"); }
+      let same = false;
+      try { same = createHash("sha256").update(readFileSync(node)).digest("hex") === createHash("sha256").update(readFileSync(process.execPath)).digest("hex"); } catch { throw new ProofStep("service-node-not-readable"); }
+      need("service-node-differs-from-system-node", same);
+    }
+    if (!expectWorker) return status;
+    if (/unprotected execution entry/.test(status.runtimeNotice ?? "")) console.error(`${manager}: the service refused an entry of its private runtime copy`);
+    need("runtime-notice-present", status.runtimeNotice === undefined);
+    need("no-rolling-worker", status.hostedHandoff === true);
+    return status.pid;
+  }
   async function status(version: string, expectWorker = true) {
+    if (refusedCopy) return statusProof(version, expectWorker);
     const status = (await cotal<DaemonStatus>("status"))!;
     assert.equal(status.state, "ready");
     assert.equal(status.version, version);
@@ -316,7 +372,8 @@ async function runCell(label: Cell, registry: string, currentRegistry?: string) 
     const workerOrigin = async () => {
       const rows = await systemctl(["list-units", "--state=active", "--no-legend", "--plain", `cotal-daemon-worker-${workerTag}-*.service`]);
       const units = rows.split("\n").filter(Boolean).map(row => row.trim().split(/\s+/)[0]!);
-      if (units.length !== 1) return "none";
+      if (units.length === 0) return "none";
+      if (units.length > 1) return "ambiguous";
       const pid = Number(await systemctl(["show", units[0]!, "--property=MainPID", "--value"]));
       const argv = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").filter(Boolean);
       const launcher = argv.find(arg => arg.endsWith(".mjs")) ?? "";
@@ -328,7 +385,8 @@ async function runCell(label: Cell, registry: string, currentRegistry?: string) 
     const workerNatives = async () => {
       const rows = await systemctl(["list-units", "--state=active", "--no-legend", "--plain", `cotal-daemon-worker-${workerTag}-*.service`]);
       const units = rows.split("\n").filter(Boolean).map(row => row.trim().split(/\s+/)[0]!);
-      if (units.length !== 1) return { natives: "none", links: "none" };
+      if (units.length === 0) return { natives: "none", links: "none" };
+      if (units.length > 1) return { natives: "ambiguous", links: "ambiguous" };
       const pid = Number(await systemctl(["show", units[0]!, "--property=MainPID", "--value"]));
       const argv = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").filter(Boolean);
       const runtimeDir = dirname(argv.find(arg => arg.endsWith(".mjs")) ?? "/");
@@ -346,6 +404,7 @@ async function runCell(label: Cell, registry: string, currentRegistry?: string) 
       walk(join(runtimeDir, "runtime"));
       return { natives, links };
     };
+    stage("first-status");
     const refused = await status(versions[0], false) as DaemonStatus;
     cells.check("a 0777 store folder refuses the private runtime copy", /Private runtime copy refused/.test(refused.runtimeNotice ?? "") && refused.hostedHandoff !== true);
     cells.check("the refused copy leaves no daemon runtime", !existsSync(join(machineHome, "daemon", "daemon-runtimes")) || readdirSync(join(machineHome, "daemon", "daemon-runtimes")).length === 0);
@@ -440,8 +499,13 @@ async function runCell(label: Cell, registry: string, currentRegistry?: string) 
     writeFileSync(join(override, "fixture.conf"), fixtureText);
     if (refusedCopy) stage("service-install");
     const installed = await cotal<{ unit: string }>("install", [], true);
+    if (refusedCopy) {
+      stage("unit-equality");
+      need("unit-name-equal", installed === undefined || installed.unit === unit);
+      await refusedCopyCell();
+      return;
+    }
     if (installed) assert.equal(installed.unit, unit);
-    if (refusedCopy) { await refusedCopyCell(); return; }
     const ownerBefore = await status(versions[0]) as number;
     await withInstalledServiceSpace(`fx7404-${label}`, daemonHome, root, superviseOnly ? ["supervise"] : ["supervise", "spawn"], async name => {
       space = name;
