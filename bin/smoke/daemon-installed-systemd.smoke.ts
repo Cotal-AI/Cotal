@@ -74,6 +74,15 @@ function stage(name: string, track = true): void {
   if (track) proofStage = name;
   console.log(`pnpm-refused-copy stage: ${name}`);
 }
+/** The outcomes and error codes the product's JSON can carry (packages/workspace/src/output.ts). Any other string is the word "other". */
+const OUTCOME_WORDS = ["ok", "no-op", "refused", "unknown", "partial", "failed"] as const;
+const ERROR_CODE_WORDS = ["USAGE_INVALID", "SCHEMA_INVALID", "PERMISSION_DENIED", "AUTH_REQUIRED", "TARGET_UNAVAILABLE", "TARGET_NOT_FOUND", "TARGET_AMBIGUOUS",
+  "DEPENDENCY_UNAVAILABLE", "UNSUPPORTED", "CONFLICT", "LIFECYCLE_BLOCKED", "OPERATION_UNKNOWN", "OPERATION_PARTIAL", "OPERATION_FAILED"] as const;
+/** A value of a reply as one closed word: itself when it is on the list, "missing" when absent, otherwise "other". Never the raw text. */
+function closedWord(value: unknown, words: readonly string[]): string {
+  if (value === undefined) return "missing";
+  return typeof value === "string" && words.includes(value) ? value : "other";
+}
 /** A failed step of the proof, named by one fixed label. Thrown by `need`, so the stop line says which step, with no value. */
 class ProofStep extends Error {
   constructor(readonly label: string) { super(label); }
@@ -178,8 +187,14 @@ async function runCell(label: Cell, registry: string, currentRegistry?: string) 
   async function cotalProof<T>(verb: string, args: string[], startMayStillBePending: boolean): Promise<T | undefined> {
     const result = await exec(cli, ["daemon", verb, ...args, "--json"], { cwd: root, env, timeout: 160_000 })
       .then(({ stdout }) => ({ stdout, code: 0 as string | number | undefined }), error => ({ stdout: String(error.stdout ?? ""), code: error.code as string | number | undefined }));
-    let doc: { result: T; outcome?: string; error?: { code?: string } };
-    try { doc = JSON.parse(result.stdout || "{}"); } catch { throw new ProofStep(`${verb}-reply-not-json`); }
+    const exitWord = typeof result.code === "number" ? String(result.code) : "without-exit-code";
+    const raw = result.stdout.trim();
+    if (raw === "") throw new ProofStep(`${verb}-reply-absent-exit-${exitWord}`);
+    let parsed: unknown;
+    try { parsed = JSON.parse(raw); } catch { throw new ProofStep(`${verb}-reply-not-json-exit-${exitWord}`); }
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new ProofStep(`${verb}-reply-not-an-object-exit-${exitWord}`);
+    if (Object.keys(parsed).length === 0) throw new ProofStep(`${verb}-reply-empty-object-exit-${exitWord}`);
+    const doc = parsed as { result?: T; outcome?: unknown; error?: { code?: unknown } };
     if (startMayStillBePending && doc.error?.code === "OPERATION_UNKNOWN" && existsSync(source)) {
       const deadline = Date.now() + 40_000;
       for (;;) {
@@ -189,8 +204,8 @@ async function runCell(label: Cell, registry: string, currentRegistry?: string) 
         await delay(500);
       }
     }
-    need(`${verb}-command-exit-${typeof result.code === "number" ? result.code : "without-exit-code"}`, result.code === 0);
-    need(`${verb}-outcome-not-ok`, doc.outcome === "ok");
+    need(`${verb}-command-exit-${exitWord}-${closedWord(doc.outcome, OUTCOME_WORDS)}-${closedWord(doc.error?.code, ERROR_CODE_WORDS)}`, result.code === 0);
+    need(`${verb}-outcome-${closedWord(doc.outcome, OUTCOME_WORDS)}`, doc.outcome === "ok");
     return doc.result;
   }
   async function install(version: string) {
