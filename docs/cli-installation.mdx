@@ -217,11 +217,13 @@ the command installs and starts nothing.
 The scheduler preserves a damaged attempt record in `update-attempt.json.corrupt.<id>` and schedules a retry.
 After a failed installation, automatic updates wait before trying again. After two failures
 for the same release, automatic installation waits for a newer release or a manual update.
-An automatic attempt that stops before it replaces anything, for a reason it did not record as a wait,
+An automatic attempt that stops before it replaces anything and records no outcome of its own
 counts as a failed attempt and waits the same way.
 A wait that can end by itself, such as a workflow in progress, a hand-off under way or a release that
 npm's date filter excludes, is not counted. An attempt that waits for the registry or an excluded release
 is retried after an hour, and a workflow in progress is retried after a minute.
+A refusal at the running Manager and restart admission checks that is not a permission, schema, usage
+or unsupported refusal is retried after a minute and is not counted.
 A manual update is never delayed or refused by these records.
 `cotal update --auto` and `cotal daemon status` show why there is no scheduled attempt.
 Every manual and automatic update also records how long it took in `update-attempt.json`, under
