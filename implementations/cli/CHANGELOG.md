@@ -1,5 +1,22 @@
 # @cotal-ai/cli
 
+## 0.205.1
+
+### Patch Changes
+
+- 23ac908: `cotal service install` now refuses a PATH, working folder or CLI entry the unit cannot use before it creates a service instance, so the first attempt names the reason and leaves nothing behind.
+- 0a320f5: `cotal up` in a new folder no longer puts its records in an ancestor folder whose `.cotal` is empty. It makes the folder's own `.cotal` and says it is using the folder as its own project root, as it already does under the home folder; `up -f` and `up --restore` there refuse until the folder is prepared. An ancestor `.cotal` that holds personas, a channels file or a space's records is still the project root, and `up` now says on stderr, before it starts anything, when it uses a project root in a folder above, naming `--root <dir>` to choose another.
+- bc69d2a: On Linux and macOS, interrupting `cotal update --self` while it checks the release archives no longer leaves an npm process and a `cotal-release-check` folder behind. Ctrl-C, a termination or a hangup during that check now stops the check's npm process groups, removes their private caches, and then ends the command as the signal would have, before any installed package is replaced.
+- 9c0ee4d: On Windows, `cotal update --self` no longer waits without end when an npm call of the release archive check stops answering. The check's time limits now apply on Windows as on Linux and macOS: when one comes, or when Cotal stops checking the release being left, it ends the npm processes it captures under cmd.exe at that moment, reading cmd.exe's identity when the stop comes while Cotal still holds it as its child, removes the check's private cache and refuses with the existing timeout message. A process started after that capture which holds none of npm's output is neither ended nor detected. If the tree cannot be shown ended, or a process outside it still holds npm's output after a second, the update refuses and keeps the private cache; on Windows no later update removes that cache.
+- 757722b: On Windows, interrupting `cotal update --self` while it checks the release archives no longer leaves npm processes and a `cotal-release-check` folder behind. Ctrl-C or closing the console during that check now ends the npm processes it finds under cmd.exe and removes the check's private cache before the command ends, with exit status 1, before any installed package is replaced. Windows never sends a termination signal, and after a console close it gives the command only a few seconds, so the cleanup may not finish in that case.
+- a4449d2: On Windows, `cotal update` no longer stops on a remote user-auth space when no Manager runs on this computer. It now asks the Windows process listing whether a `cotal manager start` or `cotal supervise` process of this install may serve that space, as Linux and macOS already did, and when none does it names the space and goes on with the update. A Manager recorded on this computer, or a supervisor of the space that is running, is still read for custody, and a process listing that cannot be read still stops the update with its reason.
+- Updated dependencies [e167d8e]
+- Updated dependencies [9c0ee4d]
+  - @cotal-ai/core@0.205.1
+  - @cotal-ai/workspace@0.205.1
+  - @cotal-ai/owner-session@0.205.1
+  - @cotal-ai/seat@0.205.1
+
 ## 0.205.0
 
 ### Patch Changes
