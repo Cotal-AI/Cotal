@@ -69,6 +69,15 @@ test("a refusal shows its first line, and its installer output as detail", () =>
   assert.equal(refusalMessage(new Error("")), "The operation could not finish");
 });
 
+// Red before the change: a row whose sign-in is being cancelled shows the app owner's `Cancelling…` and offers no action,
+// where main reads the row's account state and offers Sign in. The activity kind is cast so this compiles on main.
+test("a sign-in being cancelled shows Cancelling… and no action", () => {
+  const view = rowView(app("codex", "signed-out"), { kind: "cancelling" } as unknown as Parameters<typeof rowView>[1], "linux");
+  assert.equal(view.status, "Cancelling…");
+  assert.equal(view.tone, "busy");
+  assert.equal(view.action, undefined);
+});
+
 // Red before the change: the sentence says "Codex is ready." for a confirmed account status alone. Wording beyond
 // "Signed in" is the app owner's and is not asserted. The two "is ready." lines in the test below pin today's wording
 // and must change with the product commit.

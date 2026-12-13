@@ -200,6 +200,17 @@ export function nativeStub(scenario) {
         }
         return listing;
       }
+      if (request.op === "agent-app-sign-in-cancel") {
+        (state.cancelRequests ??= []).push({ name: request.name, attempt: request.attempt });
+        if (state.cancelHold) await new Promise(() => {});
+        if (state.cancelLost) return fail("OPERATION_UNKNOWN", "The service disconnected before returning the cancel result.");
+        const apps = state.agentApps ?? defaultApps;
+        const app = { ...apps.find(item => item.name === request.name), state: state.cancelEnds ?? "signed-out", version: "2.1.332" };
+        state.agentApps = apps.map(item => item.name === request.name ? app : item);
+        state.signInEnds = app.state;
+        window.__finishSignIn?.();
+        return ok({ outcome: state.cancelOutcome ?? "cancelled", attempt: request.attempt, app });
+      }
       if (request.op === "agent-app-install" || request.op === "agent-app-sign-in") {
         state.appActions = [...(state.appActions ?? []), `${request.op}:${request.name}`];
         const installing = request.op === "agent-app-install";
@@ -222,7 +233,7 @@ export function nativeStub(scenario) {
           state.agentApps = state.agentApps.map(item => item.name === "codex" ? app : item);
           return ok({ app });
         }
-        for (const line of installing ? state.installLines ?? ["Downloading the installer from its maker", "Installing native build latest…"] : state.signInLines ?? ["Opening browser to sign in…", "If the browser didn't open, visit:", "https://claude.ai/oauth/authorize?code=true"]) send({ v: 1, event: "agent-app-progress", name: request.name, line });
+        for (const line of installing ? state.installLines ?? ["Downloading the installer from its maker", "Installing native build latest…"] : state.signInLines ?? ["Opening browser to sign in…", "If the browser didn't open, visit:", "https://claude.ai/oauth/authorize?code=true"]) send({ v: 1, event: "agent-app-progress", name: request.name, line, ...(!installing && state.signInAttempt ? { attempt: state.signInAttempt } : {}) });
         if (installing ? state.appInstallHold : state.signInHold) await new Promise(() => {});
         if (!installing && state.signInGate) await new Promise(resolve => { window.__finishSignIn = resolve; });
         if (!installing && state.signInFails) return fail("OPERATION_FAILED", "The sign-in did not finish.");
@@ -1686,10 +1697,68 @@ const codexSignInScenarios = [
     assert.equal(await signInRequests(page), 0);
   } },
 ];
+// Cancelling one Codex sign-in attempt. The control's name is the app owner's: only that the row has a Cancel button while
+// a login runs, that pressing it shows `Cancelling…` before any answer, and what is sent, is asserted here.
+const cancelButton = page => page.getByRole("button", { name: /^Cancel/ });
+const codexCancelScenarios = [
+  // Red today: a running sign-in has no cancel control.
+  { name: "codex-cancel-control-while-signing-in", state: codexBefore("signed-out", { signInGate: true, signInAttempt: "A".repeat(22) }), act: openAppsBeforeSpace, expect: async page => {
+    await startCodexSignIn(page);
+    assert.equal(await cancelButton(page).count(), 1, "one cancel control while the login runs");
+    await finishCodexSignIn(page);
+    assert.equal(await cancelButton(page).count(), 0, "no cancel control once the attempt ended");
+  } },
+  // Red today: pressing Cancel shows `Cancelling…` at once, with the answer held, and a second press sends nothing.
+  { name: "codex-cancel-shows-cancelling-at-once", state: codexBefore("signed-out", { signInGate: true, signInAttempt: "A".repeat(22), cancelHold: true }), act: openAppsBeforeSpace, expect: async page => {
+    await startCodexSignIn(page);
+    await cancelButton(page).click();
+    await codexRow(page).getByText("Cancelling…", { exact: true }).waitFor({ timeout: 2000 });
+    assert.equal(await cancelButton(page).isDisabled(), true, "the control is disabled while it waits");
+    await cancelButton(page).evaluate(button => { button.click(); button.click(); });
+    await page.waitForTimeout(300);
+    assert.deepEqual(await page.evaluate(() => window.__renderState.cancelRequests), [{ name: "codex", attempt: "A".repeat(22) }], "one cancel, naming the attempt the progress carried");
+    assert.equal(await signInRequests(page), 1, "no second sign-in");
+    assert.equal(await appButton(page, "Sign in: Codex").count(), 0, "Sign in is not offered while the attempt runs");
+  } },
+  // Red today: a cancel that raced a completed sign-in reads signed in, never cancelled.
+  { name: "codex-cancel-racing-completion-reads-signed-in", state: codexBefore("signed-out", { signInGate: true, signInAttempt: "A".repeat(22), cancelOutcome: "completed", cancelEnds: "signed-in" }), act: openAppsBeforeSpace, expect: async page => {
+    await startCodexSignIn(page);
+    await cancelButton(page).click();
+    await codexSettled(page).waitFor();
+    await page.waitForTimeout(400);
+    assert.match(await codexRow(page).locator(".app-status").textContent(), /Signed in/);
+    assert.equal(/cancel/i.test(await codexRow(page).locator(".app-status").textContent()), false, "the row does not say cancelled");
+    assert.equal(/cancel/i.test(await page.locator("#apps-message").textContent()), false, "the notice does not say cancelled");
+    assert.equal(await signInRequests(page), 1);
+  } },
+  // Red today: after a cancel the row offers Sign in again, reads signed out, and starts no second login by itself.
+  { name: "codex-cancel-ends-signed-out", state: codexBefore("signed-out", { signInGate: true, signInAttempt: "A".repeat(22) }), act: openAppsBeforeSpace, expect: async page => {
+    await startCodexSignIn(page);
+    await cancelButton(page).click();
+    await codexSettled(page).waitFor();
+    await page.waitForTimeout(400);
+    assert.equal(await codexRow(page).getAttribute("data-state"), "warn");
+    assert.equal(await appButton(page, "Sign in: Codex").isEnabled(), true);
+    assert.equal(await codexRow(page).locator(".app-pill").count(), 0);
+    assert.equal(await signInRequests(page), 1, "no second sign-in");
+  } },
+  // Red today: a cancel whose reply is lost is never reported as cancelled, and starts no second sign-in. No list read is
+  // asserted: while the original attempt runs the row is busy and no competing read starts.
+  { name: "codex-cancel-lost-reply-is-not-cancelled", state: codexBefore("signed-out", { signInGate: true, signInAttempt: "A".repeat(22), cancelLost: true }), act: openAppsBeforeSpace, expect: async page => {
+    await startCodexSignIn(page);
+    await cancelButton(page).click();
+    await page.waitForFunction(() => (window.__renderState.cancelRequests ?? []).length === 1);
+    await page.waitForTimeout(600);
+    assert.equal(/cancelled/i.test(await codexRow(page).locator(".app-status").textContent()), false);
+    assert.equal(/cancelled/i.test(await page.locator("#apps-message").textContent()), false);
+    assert.equal(await signInRequests(page), 1, "the sign-in is not replayed");
+  } },
+];
 export const scenarios = [
   ...earlyWindowRenderScenarios,
   ...appsScenarios,
   ...codexSignInScenarios,
+  ...codexCancelScenarios,
   ...[false, true].map(confirm => ({
     name: `custody-recovery-${confirm ? "confirm" : "cancel"}`,
     state: { installed: true, signedIn: true, connected: true, readyAccountSpaces: true, account: { mode: "account", hostSupport: "supported", spaces: [{ space: "acme-team", desired: true, observed: "connected", lastRefusal: "The local space connection is held by https://old.example/api/auth.", custodyRecovery: { holder: "https://old.example/api/auth", candidate: "b".repeat(64) } }] } },

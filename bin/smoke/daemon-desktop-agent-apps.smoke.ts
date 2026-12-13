@@ -44,7 +44,7 @@ for (const tool of ["sh", "bash", "zsh", "mkdir", "cat", "chmod", "touch", "rm",
   if (found) symlinkSync(found, join(sys, tool));
 }
 
-interface Frame { v: number; event: string; ok?: boolean; name?: string; line?: string; result?: Record<string, unknown>; error?: { code: string; message: string; remedy?: string; native?: { code: string; detail?: unknown } } }
+interface Frame { v: number; event: string; ok?: boolean; name?: string; line?: string; attempt?: string; result?: Record<string, unknown>; error?: { code: string; message: string; remedy?: string; native?: { code: string; detail?: unknown } } }
 interface App { name: string; title: string; maker?: string; state: string; version?: string; missing?: string[]; install?: { source: string; needs?: string[] }; signIn?: true }
 
 function isolated(name: string) {
@@ -367,6 +367,7 @@ async function foreignOwnerCells() {
 const focused = new Map([
   ["--owned-install", ownedInstall], ["--deferred-pickup", checkAgainAfterSeat],
   ["--startup-during-install", startupDuringInstall], ["--bridge-crash", bridgeDeathDuringInstall],
+  ["--codex-cancel", codexCancelCells],
 ]).get(process.argv[2] ?? "");
 
 try {
@@ -484,6 +485,183 @@ async function codexSignInCells() {
   check((await listed()).state === "signed-out", "a fresh bridge lists a signed-out account");
 }
 
+const ATTEMPT = /^[A-Za-z0-9_-]{22}$/;
+
+/** A request whose frames can be read while it runs, for a sign-in that is still waiting on its browser. */
+function startRequest(target: Isolated, body: Record<string, unknown>) {
+  const child = spawn(node, [cli, "daemon", "desktop"], { env: smokeTelemetryEnv(target.env), cwd: target.dir, stdio: ["pipe", "pipe", "pipe"] });
+  const frames: Frame[] = [];
+  let buffer = "";
+  child.stdout.on("data", (chunk: Buffer) => {
+    buffer += chunk;
+    for (let newline; (newline = buffer.indexOf("\n")) !== -1; buffer = buffer.slice(newline + 1)) {
+      const line = buffer.slice(0, newline).trim();
+      if (line) frames.push(JSON.parse(line) as Frame);
+    }
+  });
+  const closed = once(child, "close");
+  child.stdin.end(`${JSON.stringify(body)}\n`);
+  return { child, frames, closed };
+}
+type Started = ReturnType<typeof startRequest>;
+
+/** A stand-in `codex` steered by files under HOME. `login` records its pid and each start, then by `.login-mode`: `silent`
+ *  waits for `.login-release`; `mute` prints nothing until released; `ignore` also ignores a terminate signal; `linger`
+ *  writes the signed-in marker on release and then stays alive until `.login-exit`. Fixture evidence, never OpenAI's. */
+function codexStandIn(target: Isolated) {
+  const approval = new URL(`https://auth.openai.com/oauth/authorize?response_type=code&client_id=fixture&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback&code_challenge_method=S256&code_challenge=${"a".repeat(43)}&state=${"b".repeat(32)}`).href;
+  mkdirSync(join(target.home, ".local", "bin"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(target.home, ".local", "bin", "codex"), `#!/bin/sh
+mode=$(cat "$HOME/.login-mode" 2>/dev/null)
+case "$1 $2" in
+  "--version ") echo "codex-cli 0.1.0";;
+  "login status") exit "$(cat "$HOME/.status-code" 2>/dev/null || echo 1)";;
+  "login ")
+    echo "$$" > "$HOME/.login-pid"; echo x >> "$HOME/.login-starts"
+    [ "$mode" = ignore ] && trap '' TERM
+    [ "$mode" = mute ] && while [ ! -e "$HOME/.login-release" ]; do sleep 0.1; done
+    echo "Starting local login server"; echo '${approval}'
+    while [ ! -e "$HOME/.login-release" ]; do sleep 0.1; done
+    echo 0 > "$HOME/.status-code"
+    [ "$mode" = linger ] && while [ ! -e "$HOME/.login-exit" ]; do sleep 0.1; done
+    exit 0;;
+  *) exit 2;;
+esac
+`, { mode: 0o700 });
+  const file = (name: string) => join(target.home, name);
+  const read = (name: string) => existsSync(file(name)) ? readFileSync(file(name), "utf8").trim() : "";
+  return {
+    mode: (value: string) => writeFileSync(file(".login-mode"), `${value}\n`),
+    status: (code: number) => writeFileSync(file(".status-code"), `${code}\n`),
+    release: () => writeFileSync(file(".login-release"), "\n"),
+    exit: () => writeFileSync(file(".login-exit"), "\n"),
+    reset: () => { for (const name of [".login-release", ".login-exit", ".login-pid"]) rmSync(file(name), { force: true }); },
+    read,
+    starts: () => read(".login-starts").split("\n").filter(Boolean).length,
+    pid: () => Number(read(".login-pid")) || 0,
+  };
+}
+type StandIn = ReturnType<typeof codexStandIn>;
+
+const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+const attemptOf = (frames: Frame[]) => frames.find(frame => frame.event === "agent-app-progress" && typeof frame.attempt === "string")?.attempt;
+const cancelAttempt = async (target: Isolated, attempt: string) => resultOf(await request(target, { op: "agent-app-sign-in-cancel", name: "codex", attempt }, 30_000));
+const settled = async (run: Started, what: string) => {
+  await Promise.race([run.closed, delay(20_000, undefined, { ref: false }).then(() => { throw new Error(`${what}: the original sign-in request never settled`); })]);
+};
+const begin = async (target: Isolated, stand: StandIn, mode: string) => {
+  stand.mode(mode); stand.status(1); stand.reset();
+  const run = startRequest(target, { op: "agent-app-sign-in", name: "codex" });
+  await waitFor(() => stand.pid() || undefined, `${mode}: the login started`);
+  return run;
+};
+const end = async (stand: StandIn, run: Started) => {
+  const pid = stand.pid();
+  stand.exit(); stand.release(); run.child.kill("SIGKILL");
+  const gone = Date.now() + 8_000;
+  while (pid && alive(pid) && Date.now() < gone) await delay(100);
+};
+
+/** The attempt id comes first, once the request is accepted, while the login has printed nothing. */
+async function attemptBeforeVendorOutput(target: Isolated, stand: StandIn, route: string) {
+  stand.mode("mute"); stand.status(1); stand.reset();
+  const run = startRequest(target, { op: "agent-app-sign-in", name: "codex" });
+  try {
+    const progress = await waitFor(() => run.frames.find(frame => frame.event === "agent-app-progress"), `${route}: a progress frame while the login prints nothing`);
+    check(typeof progress.attempt === "string" && ATTEMPT.test(progress.attempt), `${route}: the first progress frame carries the attempt id: ${JSON.stringify(progress)}`);
+    check(stand.read(".login-release") === "", `${route}: the login was still mute`);
+  } finally { await end(stand, run); }
+}
+
+/** A silent login: only this attempt ends, one login process ever, and the answer comes after it settled. */
+async function cancelSilentLogin(target: Isolated, stand: StandIn, route: string, mode: "silent" | "ignore") {
+  const before = stand.starts();
+  const run = await begin(target, stand, mode);
+  try {
+    const attempt = attemptOf(run.frames) ?? "A".repeat(22);
+    const answer = await cancelAttempt(target, attempt);
+    check(answer.ok === true && answer.result?.outcome === "cancelled", `${route}/${mode}: cancel answers cancelled: ${JSON.stringify(answer)}`);
+    check((answer.result?.app as App | undefined)?.state === "signed-out", `${route}/${mode}: the fresh check reads signed out: ${JSON.stringify(answer)}`);
+    check(!alive(stand.pid()), `${route}/${mode}: the login ended before the answer`);
+    await settled(run, `${route}/${mode}`);
+    check(stand.starts() === before + 1, `${route}/${mode}: one login process, no second sign-in`);
+  } finally { await end(stand, run); }
+}
+
+/** Completion races the cancel: the account is already signed in when the cancel arrives, so signed in wins. */
+async function cancelAfterCompletion(target: Isolated, stand: StandIn, route: string) {
+  const run = await begin(target, stand, "linger");
+  try {
+    const attempt = attemptOf(run.frames) ?? "A".repeat(22);
+    stand.release();
+    await waitFor(() => stand.read(".status-code") === "0" || undefined, `${route}: the account became signed in`);
+    const answer = await cancelAttempt(target, attempt);
+    check(answer.ok === true && answer.result?.outcome === "completed", `${route}: a cancel that raced a completed sign-in answers completed: ${JSON.stringify(answer)}`);
+    check((answer.result?.app as App | undefined)?.state === "signed-in", `${route}: the row reads signed in, never cancelled: ${JSON.stringify(answer)}`);
+    await settled(run, route);
+    check(!alive(stand.pid()), `${route}: the lingering login ended`);
+  } finally { await end(stand, run); }
+}
+
+/** A wrong id, a stale id after settlement and a repeat each end nothing that is running. */
+async function cancelWrongStaleRepeated(target: Isolated, stand: StandIn, route: string) {
+  const first = await begin(target, stand, "silent");
+  let second: Started | undefined;
+  try {
+    const attemptA = attemptOf(first.frames) ?? "A".repeat(22);
+    const wrong = await cancelAttempt(target, "Z".repeat(22));
+    check(wrong.ok === true && wrong.result?.outcome === "not-found", `${route}: an unknown attempt is not-found: ${JSON.stringify(wrong)}`);
+    check(alive(stand.pid()), `${route}: the unknown cancel left the login running`);
+    stand.release();
+    await settled(first, route);
+    stand.reset(); stand.status(1);
+    const started = stand.starts();
+    second = startRequest(target, { op: "agent-app-sign-in", name: "codex" });
+    await waitFor(() => stand.pid() || undefined, `${route}: the successor login started`);
+    const stale = await cancelAttempt(target, attemptA);
+    check(stale.ok === true && stale.result?.outcome === "not-found", `${route}: a stale id after settlement is not-found: ${JSON.stringify(stale)}`);
+    check(alive(stand.pid()), `${route}: the stale cancel left the successor running`);
+    const attemptB = attemptOf(second.frames) ?? "B".repeat(22);
+    const done = await cancelAttempt(target, attemptB);
+    check(done.ok === true && done.result?.outcome === "cancelled", `${route}: the successor's own cancel answers cancelled: ${JSON.stringify(done)}`);
+    const again = await cancelAttempt(target, attemptB);
+    check(again.ok === true && ["cancelled", "not-found"].includes(String(again.result?.outcome)), `${route}: a repeat gets the first answer or not-found: ${JSON.stringify(again)}`);
+    check(stand.starts() === started + 1, `${route}: a repeat starts no second login`);
+  } finally { await end(stand, first); if (second) await end(stand, second); }
+}
+
+/** Local management before any space: the first bridge owns the attempt; the service route: the service's worker does. */
+async function codexCancelCells() {
+  const failed: string[] = [];
+  const cell = async (name: string, run: () => Promise<void>) => {
+    try { await run(); console.log(`daemon-desktop-agent-apps: ${name} passed`); }
+    catch (error) { failed.push(`${name}: ${(error instanceof Error ? error.message : String(error)).split("\n")[0]}`); }
+  };
+  const local = isolated("cancel-local");
+  const localStand = codexStandIn(local);
+  await cell("local: the attempt id comes before vendor output", () => attemptBeforeVendorOutput(local, localStand, "local"));
+  await cell("local: cancel of a silent login", () => cancelSilentLogin(local, localStand, "local", "silent"));
+  await cell("local: cancel of a login that ignores terminate", () => cancelSilentLogin(local, localStand, "local", "ignore"));
+  await cell("local: completion races the cancel", () => cancelAfterCompletion(local, localStand, "local"));
+  await cell("local: wrong, stale and repeated ids", () => cancelWrongStaleRepeated(local, localStand, "local"));
+  const service = isolated("cancel-service");
+  const serviceStand = codexStandIn(service);
+  recordService(service);
+  const native = fakeSystemd(service);
+  const running = launchService(service);
+  try {
+    native.setState("active");
+    await waitFor(() => running.status().catch(() => undefined), "the owned service endpoint");
+    await cell("service: the attempt id comes before vendor output", () => attemptBeforeVendorOutput(service, serviceStand, "service"));
+    await cell("service: cancel of a silent login", () => cancelSilentLogin(service, serviceStand, "service", "silent"));
+    await cell("service: completion races the cancel", () => cancelAfterCompletion(service, serviceStand, "service"));
+    await cell("service: wrong, stale and repeated ids", () => cancelWrongStaleRepeated(service, serviceStand, "service"));
+  } catch (error) {
+    failed.push(`service: ${(error instanceof Error ? error.message : String(error)).split("\n")[0]}`);
+  } finally { await running.stop(); }
+  if (failed.length) throw new Error(`${failed.length} Codex cancel cells failed:\n${failed.join("\n")}`);
+}
+
 async function standardCells() {
   await codexConsoleCells();
   const approval = new URL("https://auth.openai.com/oauth/authorize");
@@ -598,6 +776,7 @@ async function standardCells() {
     await checkAgainAfterSeat();
     await startupDuringInstall();
     await bridgeDeathDuringInstall();
+    await codexCancelCells();
   }
 }
 

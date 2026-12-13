@@ -565,6 +565,27 @@ mod tests {
         );
     }
 
+    // Red before the change: main's closed request list has no such request, so the first parse panics.
+    #[test]
+    fn a_sign_in_cancel_names_an_app_and_a_daemon_attempt_and_nothing_else() {
+        let attempt = "A".repeat(22);
+        let valid = serde_json::json!({"op": "agent-app-sign-in-cancel", "name": "codex", "attempt": attempt});
+        let request: DesktopRequest = serde_json::from_value(valid.clone()).expect("the cancel request is part of the closed request list");
+        assert!(request.validate().is_ok());
+        assert_eq!(serde_json::to_value(request).unwrap(), valid);
+        for input in [
+            r#"{"op":"agent-app-sign-in-cancel","name":"codex"}"#,
+            r#"{"op":"agent-app-sign-in-cancel","attempt":"AAAAAAAAAAAAAAAAAAAAAA"}"#,
+            r#"{"op":"agent-app-sign-in-cancel","name":"codex","attempt":"AAAAAAAAAAAAAAAAAAAAAA","path":"/foreign"}"#,
+        ] {
+            assert!(serde_json::from_str::<DesktopRequest>(input).is_err(), "{input}");
+        }
+        for (name, attempt, ok) in [("codex", "A".repeat(22), true), ("Codex", "A".repeat(22), false), ("codex", "A".repeat(21), false), ("codex", "A".repeat(23), false), ("codex", format!("{}!", "A".repeat(21)), false), ("", "A".repeat(22), false)] {
+            let request: DesktopRequest = serde_json::from_value(serde_json::json!({"op": "agent-app-sign-in-cancel", "name": name, "attempt": attempt})).expect("the cancel request is part of the closed request list");
+            assert_eq!(request.validate().is_ok(), ok, "{name}");
+        }
+    }
+
     #[test]
     fn logout_fix_permissions_crosses_native_request_boundary() {
         assert_native_logout_forwards("fixPermissions", true);
