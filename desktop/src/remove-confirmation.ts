@@ -2,6 +2,7 @@
  *  script confirm as Cancel without showing it, so the question is part of the page.
  *  The question holds the space it was opened for, never a row node: a status push replaces every row. */
 import { removeConfirmationCopy as copy } from "./surface-copy";
+import { creditPress } from "./action-progress";
 
 type Part = "title" | "cancel" | "remove";
 interface Pending { readonly space: string; readonly shown: string; readonly onRemove: (space: string) => void; region?: HTMLElement }
@@ -56,8 +57,11 @@ function cancelRemoval(): void {
 function commit(entry: Pending): void {
   if (pending !== entry) return;
   pending = undefined;
-  entry.onRemove(entry.space);
+  // The question goes, and its label is not one a repaint can find again; the row's own Remove carries the progress.
+  const remove = rowRemove(entry.space);
+  if (remove) creditPress(remove);
   entry.region?.remove();
+  entry.onRemove(entry.space);
 }
 
 /** Ask before removing `space`, shown as `shown`. Remove calls `onRemove` once; Cancel and Escape call nothing. */
