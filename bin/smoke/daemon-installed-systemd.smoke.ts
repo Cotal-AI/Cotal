@@ -231,11 +231,30 @@ async function runCell(label: Cell, registry: string, currentRegistry?: string) 
     return { exit: result.exit, ...(typeof doc.outcome === "string" ? { outcome: doc.outcome } : {}),
       ...(typeof doc.error?.code === "string" ? { code: doc.error.code } : {}), ...(typeof doc.error?.message === "string" ? { message: doc.error.message } : {}) };
   }
-  /** HOME of the systemd user manager, read from the manager itself as the product's home check reads it (guidance.ts:105-123). */
-  async function userManagerHome(): Promise<string | undefined> {
-    const out = await systemctl(["show-environment"]).catch(() => undefined);
-    const line = out?.split("\n").find(row => row.startsWith("HOME="));
-    return line === undefined ? undefined : line.slice("HOME=".length);
+  /** The home the systemd user manager's environment gives the service, resolved the way the product's home check resolves it
+   *  (guidance.ts:105-123 and :180-189): its COTAL_HOME when it has one, otherwise its HOME with ".cotal" under it. Undefined when the
+   *  environment cannot be read or resolved with certainty: a name that appears twice, a line with no name, a value written in systemd's
+   *  escaped form, a path that is not absolute. The proof stops on undefined and never guesses. */
+  async function userManagerServiceHome(): Promise<string | undefined> {
+    let out: string;
+    try { out = await systemctl(["show-environment"]); } catch { return undefined; }
+    const values = new Map<string, string>();
+    for (const row of out.split("\n")) {
+      if (row === "") continue;
+      const at = row.indexOf("=");
+      if (at < 1) return undefined;
+      const name = row.slice(0, at);
+      if (name !== "HOME" && name !== "COTAL_HOME") continue;
+      if (values.has(name)) return undefined;
+      const value = row.slice(at + 1);
+      if (value.startsWith("$'")) return undefined;
+      values.set(name, value);
+    }
+    const absolute = (value: string): boolean => isAbsolute(value) && value.length <= 4096 && !/[\u0000-\u001f\u007f]/u.test(value);
+    const override = values.get("COTAL_HOME");
+    if (override !== undefined) return absolute(override) ? override : undefined;
+    const managerHome = values.get("HOME");
+    return managerHome !== undefined && absolute(managerHome) ? join(managerHome, ".cotal") : undefined;
   }
   /** The Environment property of this proof's unit, by its exact name, as a map. Values are compared and never printed. */
   async function unitEnvironment(): Promise<Map<string, string>> {
@@ -564,16 +583,23 @@ async function runCell(label: Cell, registry: string, currentRegistry?: string) 
       need("daemon-lock-same-as-proof", fromHome.lock === paths.lock);
       need("daemon-socket-same-as-proof", fromHome.socket === paths.socket);
       need("daemon-state-under-cotal-home", paths.state === join(machineHome, "daemon"));
-      // The refusal the card measured: the same install in the original configuration, COTAL_HOME set, once. It must be the home check's
-      // own refusal, shown by comparing the reply's message with the sentence built from the two paths this run knows: one boolean,
-      // and the message text itself is read here and nowhere else.
+      // The refusal the card measured, asked for without installing anything: the same command in the original configuration, COTAL_HOME
+      // set, as a dry run. The home check runs before the dry branch (command.ts:526 before :532) and a dry run writes nothing, so a reply
+      // that is anything other than the check's own refusal stops the proof before the one real install. The reply's message is read here
+      // and nowhere else, to compare it with the sentence the product builds from the two paths; one yes or no is printed.
       stage("original-configuration");
-      const managerHome = await userManagerHome();
-      const original = await cotalReplyOnly(["daemon", "install", "--json"], env);
+      const serviceHome = await userManagerServiceHome();
+      if (serviceHome === undefined) {
+        proofNotReached = true;
+        console.log("NOT REACHED pnpm-refused-copy: the user manager's home cannot be resolved with certainty");
+        return;
+      }
+      const original = await cotalReplyOnly(["daemon", "install", "--dry-run", "--json"], env);
       const refused = original.exit === 2 && original.outcome === "refused" && original.code === "CONFLICT";
-      const sameSentence = refused && managerHome !== undefined && original.message === homeCheckMessage(machineHome, join(managerHome, ".cotal"));
+      const sameSentence = refused && original.message === homeCheckMessage(machineHome, serviceHome);
       console.log(`home-check-message=${sameSentence ? "yes" : "no"}`);
-      // Whatever it answered, it must have registered nothing: the run goes on to the install without the variable only from a clean state.
+      need("home-check-message", sameSentence);
+      // The proof made the override folder and its one file before this step, so what a dry run could have written is the unit source and the receipt.
       need("nothing-registered-by-the-original-install", !existsSync(source) && !existsSync(`${paths.state}/service-unit.json`));
       stage("service-install");
     }
