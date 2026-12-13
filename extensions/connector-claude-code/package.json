@@ -47,6 +47,7 @@
     "native",
     ".mcp.json",
     "hooks",
+    "types",
     "monitors",
     ".claude-plugin",
     "skills-plugin"
