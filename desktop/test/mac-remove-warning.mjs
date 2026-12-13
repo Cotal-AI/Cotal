@@ -3,14 +3,14 @@
 // $RUNNER_TEMP/remove-warning-build/Cotal.app.
 //
 // The fixture is one disposable user-auth space (bin/smoke/_fixture-space.mjs) whose Manager an isolated daemon service
-// hosts. The cell presses the one enabled button named "Remove <fixture space>" once, through the accessibility driver,
-// and reads three things: whether any warning appeared in the app's window, whether the space's hosting intent file is
-// still there, and the space's Manager in `daemon status`. It reads the effect only: nothing in the app or the daemon
-// counts requests.
+// hosts. Through the accessibility driver the cell presses the one enabled button named "Remove <fixture space>", then
+// on the question in the window: Cancel, then Escape, then Remove. After each it reads whether the question is shown,
+// where focus is, whether the space's hosting intent file is still there, and the space's Manager in `daemon status`.
+// It reads effects only: nothing in the app or the daemon counts requests, so the count of removal requests is the
+// desktop unit tests' to prove.
 //
-// Red today: the app asks with window.confirm, which this web view answers as Cancel with no panel, so no warning
-// appears. A Cancel arm is not reachable until a warning exists, and is reported as such. A setup that did not hold
-// prints NOT REACHED with a closed label and is neither a pass nor a fail. Prints closed labels and numbers only.
+// An arm that cannot open the question is NOT REACHED, never a pass. A setup that did not hold prints NOT REACHED with
+// a closed label and is neither a pass nor a fail. Prints closed labels and numbers only.
 import { execFile } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
@@ -22,12 +22,15 @@ const execute = promisify(execFile);
 const WARNING = (space) => `Remove ${space} from this computer?`;
 let passed = 0, failed = 0, unreached = 0;
 const label = (name, value) => console.log(`${name}: ${value}`);
-const check = (name, ok) => { if (ok) passed++; else failed++; console.log(`${ok ? 'PASS' : 'FAIL'} ${name}`); };
-const notReached = (name, why) => { unreached++; console.log(`NOT REACHED ${name}: ${why}`); };
+const graded = new Set();
+const check = (name, ok) => { graded.add(name); if (ok) passed++; else failed++; console.log(`${ok ? 'PASS' : 'FAIL'} ${name}`); };
+const notReached = (name, why) => { graded.add(name); unreached++; console.log(`NOT REACHED ${name}: ${why}`); };
 const NAMES = {
   warning: 'one press of Remove shows a warning naming the space before anything is removed',
   untouched: 'the press alone leaves the space\'s Manager hosted',
   cancel: 'Cancel on the warning leaves the space\'s Manager hosted',
+  escape: 'Escape on the warning leaves the space\'s Manager hosted',
+  remove: 'Remove on the warning removes the space and shows it gone',
 };
 
 if (process.platform !== 'darwin' || process.env.RUNNER_ENVIRONMENT !== 'github-hosted' || !process.env.RUNNER_TEMP) {
@@ -141,27 +144,59 @@ try {
     finish();
   }
 
-  await ax('press-named', 'AXButton', name);
-  await delay(3000);
+  const question = async () => (await ax('dump')).nodes.some(node => node.text.includes(WARNING(space)));
+  const focusName = async () => { const focused = await ax('focused'); return focused.role === 'AXButton' ? focused.name : 'other'; };
+  const unchanged = async () => existsSync(intent) && await managerNow() === 'same-answering';
+  /** Press the row's Remove and wait for the question. Any arm that cannot open it is NOT REACHED, never a pass. */
+  const open = async () => { await ax('press-named', 'AXButton', name); return await until(question, Boolean, 10_000) !== undefined; };
+
+  const warned = await open();
   const after = await ax('dump');
   writeFileSync(join(out, 'after-press.json'), JSON.stringify(after.nodes.map(node => ({ role: node.role, text: node.text })), null, 2));
-  const warned = after.nodes.some(node => node.text.includes(WARNING(space)));
   const manager = await managerNow();
   label('press.warning', warned ? 'shown' : 'none');
   label('press.hosting-intent', existsSync(intent) ? 'present' : 'absent');
   label('press.manager', manager);
   check(NAMES.warning, warned);
-  if (warned) {
-    check(NAMES.untouched, existsSync(intent) && manager === 'same-answering');
-    notReached(NAMES.cancel, 'the warning has no Cancel this cell presses yet');
-  } else {
+  if (!warned) {
     label('press.unchanged', existsSync(intent) && manager === 'same-answering' ? 'yes' : 'no');
     notReached(NAMES.untouched, 'no warning appeared, so the press did nothing a person could see');
-    notReached(NAMES.cancel, 'no warning appeared, so there was no Cancel or Remove to press');
+    for (const n of [NAMES.cancel, NAMES.escape, NAMES.remove]) notReached(n, 'no warning appeared, so there was no Cancel or Remove to press');
+    finish();
+  }
+  label('press.focus', await focusName());
+  check(NAMES.untouched, existsSync(intent) && manager === 'same-answering');
+
+  // Cancel, then Escape: each closes the question, leaves the Manager hosted and returns focus to the row's Remove.
+  for (const [arm, close] of [['cancel', () => ax('press-named', 'AXButton', 'Cancel')], ['escape', () => ax('escape')]]) {
+    if (arm === 'escape' && !(await open())) { notReached(NAMES.escape, 'the question did not open again'); continue; }
+    await close();
+    const closed = await until(question, shown => !shown, 10_000) !== undefined;
+    const focus = await focusName();
+    const kept = await unchanged();
+    label(`${arm}.question`, closed ? 'closed' : 'open');
+    label(`${arm}.focus`, focus === name ? 'row-remove' : focus === 'other' ? 'other' : 'another-button');
+    label(`${arm}.manager`, await managerNow());
+    check(NAMES[arm], closed && kept && focus === name);
+  }
+
+  // The question's own Remove: the space's Manager is withdrawn and its cleanup finishes, and the row goes.
+  if (!(await open())) notReached(NAMES.remove, 'the question did not open again');
+  else {
+    await ax('press-named', 'AXButton', 'Remove');
+    const progress = await until(async () => (await ax('dump')).nodes.some(node => node.text === `Removing ${space} from this computer…`), Boolean, 5_000);
+    label('remove.progress', progress ? 'seen' : 'not-seen');
+    // A Manager whose cleanup is pending or refused stays in status, so "absent" there is the finished removal.
+    const gone = await until(managerNow, word => word === 'absent', 60_000);
+    const rows = await until(() => ax('count-named', 'AXButton', name), value => value.count === 0, 30_000);
+    label('remove.manager', gone ?? await managerNow());
+    label('remove.hosting-intent', existsSync(intent) ? 'present' : 'absent');
+    label('remove.row', rows ? 'gone' : 'listed');
+    check(NAMES.remove, gone === 'absent' && !existsSync(intent) && rows !== undefined);
   }
 } catch (error) {
   label('setup.error', error instanceof Error ? error.name : 'thrown');
-  for (const name of Object.values(NAMES)) notReached(name, 'the cell stopped before it could read the app');
+  for (const name of Object.values(NAMES)) if (!graded.has(name)) notReached(name, 'the cell stopped before it could read the app');
 } finally {
   try { await ax('quit'); } catch { /* the app may not have started */ }
   try { if (serviceInstalled) await call('daemon', 'uninstall', '--yes'); } catch { /* reported by the runner's own teardown */ }

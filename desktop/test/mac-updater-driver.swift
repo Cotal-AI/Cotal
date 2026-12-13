@@ -133,6 +133,23 @@ case "count-named", "press-named":
         guard matches.count == 1 else { fail("expected one enabled \(role) named \(name), found \(matches.count)") }
         output(press(matches[0]))
     }
+case "focused":
+    // The app's focused control, by role and accessible name, to read where focus went.
+    guard AXIsProcessTrusted() else { fail("Accessibility permission is required") }
+    guard let focused = attribute(app, "AXFocusedUIElement"), CFGetTypeID(focused) == AXUIElementGetTypeID() else { output(["pid": pid, "role": "", "name": ""]); exit(0) }
+    let target = focused as! AXUIElement
+    output(["pid": pid, "role": attribute(target, "AXRole") as? String ?? "", "name": attribute(target, "AXDescription") as? String ?? attribute(target, "AXTitle") as? String ?? ""])
+case "escape":
+    // One Escape key press to the app, as a person's keyboard sends it, to whatever has focus there.
+    guard AXIsProcessTrusted() else { fail("Accessibility permission is required") }
+    _ = running.activate(options: [.activateIgnoringOtherApps])
+    Thread.sleep(forTimeInterval: 0.15)
+    for down in [true, false] {
+        guard let event = CGEvent(keyboardEventSource: nil, virtualKey: 53, keyDown: down) else { fail("cannot create key event") }
+        event.postToPid(pid)
+        Thread.sleep(forTimeInterval: 0.05)
+    }
+    output(["pid": pid, "key": "Escape"])
 case "quit": guard running.terminate() else { fail("native terminate request refused") }; output(true)
 case "dump":
     output(["pid": pid, "nodes": nodes(app).map { ["id": attribute($0, "AXDOMIdentifier") as? String ?? "", "text": text($0), "role": attribute($0, "AXRole") as? String ?? ""] }])
