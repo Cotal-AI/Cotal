@@ -11,25 +11,20 @@
  *  Never touches the network, never prints child output, and removes its private temp root.
  *  Run: pnpm smoke:service-home-connector-set [--real-systemd]
  */
-import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import {
   chmodSync,
-  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
-  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
-  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, isAbsolute, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { emitSentinel, skipSuite, smokeTelemetryOff } from "@cotal-ai/smoke-kit";
-import { SEEDED_EXTENSIONS, recordMesh, removeMesh, spaceKey } from "@cotal-ai/workspace";
+import { recordMesh, removeMesh, spaceKey } from "@cotal-ai/workspace";
 import { serviceDefinitionStore } from "../src/lib/service-definitions.js";
 import { processServiceHost } from "../src/lib/service-instances.js";
 import { fingerprintPrivateSystemdTree } from "../src/lib/service-private-tree.js";
@@ -41,6 +36,22 @@ import {
   renderSystemdServiceUnit,
   systemdServiceUnitName,
 } from "../src/lib/service-systemd-unit.js";
+import {
+  buildAbsoluteSearchPath,
+  classifyVersion,
+  type CliRun,
+  extRootMatchesVersion,
+  pickOlderVersion,
+  readJsonFile,
+  readStampForSelection,
+  removeBootstrapDirs,
+  retentionSetsDir,
+  runInstalledCli,
+  type SelectionRecord,
+  setPackageVersion,
+  stageInstalledPrefix,
+  writeDeliberateRemovalBootstrap,
+} from "./fixtures/installed-prefix.js";
 
 if (process.platform !== "linux") {
   skipSuite("service-home connector set reconciliation requires Linux systemd service-home layout");
@@ -72,25 +83,6 @@ const UNREADABLE_SPACE = "svc-unreadable-space";
 const UNREADABLE_RECEIPT = "unreadable-receipt";
 const REAL_DEFINITION = "svc-real";
 const REAL_SYSTEMD = process.argv.includes("--real-systemd");
-const CMD_TIMEOUT_MS = 60_000;
-
-interface CliRun {
-  readonly status: number | null;
-  readonly stdout: string;
-  readonly stderr: string;
-}
-
-interface SelectionRecord {
-  readonly v?: unknown;
-  readonly entry?: unknown;
-  readonly version?: unknown;
-  readonly root?: unknown;
-}
-
-interface StampRecord {
-  readonly generation?: unknown;
-  readonly writtenBy?: unknown;
-}
 
 let passed = 0;
 let failed = 0;
@@ -116,85 +108,6 @@ function recordNeedsRealUnit(label: string, reason: string): void {
   else console.log(`  - NOT REACHED: ${label} (${reason}; pass --real-systemd in a disposable account)`);
 }
 
-function pickOlderVersion(current: string): string {
-  const parts = current.split(".").map((segment) => Number.parseInt(segment, 10));
-  const major = parts[0] ?? 0;
-  const minor = parts[1] ?? 0;
-  if (major === 0 && minor <= 199) return "0.0.1";
-  return "0.199.6";
-}
-
-function setPackageVersion(pkgJsonPath: string, version: string): void {
-  const doc = JSON.parse(readFileSync(pkgJsonPath, "utf8")) as Record<string, unknown>;
-  doc.version = version;
-  writeFileSync(pkgJsonPath, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o644 });
-}
-
-function stageInstalledPrefix(repo: string, prefixDir: string, version: string): {
-  readonly installedDir: string;
-  readonly cliPkgDir: string;
-  readonly cliEntry: string;
-  readonly prefixBin: string;
-} {
-  const installedDir = join(prefixDir, "lib", "node_modules", "cotal-ai");
-  const modulesDir = join(installedDir, "node_modules");
-  const scopeDir = join(modulesDir, "@cotal-ai");
-  const cliPkgDir = join(scopeDir, "cli");
-  const prefixBin = join(prefixDir, "bin");
-  for (const dir of [cliPkgDir, prefixBin]) {
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-  }
-  const binSource = join(repo, "bin");
-  for (const name of ["dist", "package.json"]) {
-    cpSync(join(binSource, name), join(installedDir, name), { recursive: true });
-  }
-  const workspaceModules = join(binSource, "node_modules");
-  for (const name of readdirSync(workspaceModules)) {
-    if (name.startsWith(".") || name === "@cotal-ai") continue;
-    symlinkSync(join(workspaceModules, name), join(modulesDir, name), "dir");
-  }
-  const workspaceScope = join(workspaceModules, "@cotal-ai");
-  for (const name of readdirSync(workspaceScope)) {
-    if (name.startsWith(".") || name === "cli") continue;
-    symlinkSync(join(workspaceScope, name), join(scopeDir, name), "dir");
-  }
-  const cliSource = join(repo, "implementations", "cli");
-  for (const name of ["dist", "package.json", "cotal-skills"]) {
-    const src = join(cliSource, name);
-    if (existsSync(src)) cpSync(src, join(cliPkgDir, name), { recursive: true });
-  }
-  symlinkSync(join(cliSource, "node_modules"), join(cliPkgDir, "node_modules"), "dir");
-  setPackageVersion(join(installedDir, "package.json"), version);
-  setPackageVersion(join(cliPkgDir, "package.json"), version);
-  const cliEntry = realpathSync(join(installedDir, "dist", "cotal.js"));
-  symlinkSync(cliEntry, join(prefixBin, "cotal"));
-  return { installedDir, cliPkgDir, cliEntry, prefixBin };
-}
-
-function writeDeliberateRemovalBootstrap(xdgConfig: string, version: string): void {
-  const cotalCfg = join(xdgConfig, "cotal");
-  const seedDir = join(cotalCfg, "seed");
-  const extDir = join(cotalCfg, "extensions");
-  mkdirSync(seedDir, { recursive: true, mode: 0o700 });
-  mkdirSync(extDir, { recursive: true, mode: 0o700 });
-  const builtins = Object.keys(SEEDED_EXTENSIONS);
-  const authority = `${JSON.stringify({ everSeeded: builtins })}\n`;
-  writeFileSync(join(seedDir, "authority.json"), authority, { mode: 0o600 });
-  writeFileSync(join(seedDir, "authority.bak.json"), authority, { mode: 0o600 });
-  writeFileSync(
-    join(seedDir, "witness.json"),
-    `${JSON.stringify({ initialized: true, firstGeneration: version })}\n`,
-    { mode: 0o600 },
-  );
-  writeFileSync(join(extDir, "extensions.json"), `${JSON.stringify({ extensions: [] })}\n`, { mode: 0o600 });
-}
-
-function removeBootstrapDirs(xdgConfig: string): void {
-  for (const name of ["seed", "extensions"]) {
-    rmSync(join(xdgConfig, "cotal", name), { recursive: true, force: true });
-  }
-}
-
 function writeProbeExtension(dir: string, version: string): void {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   writeFileSync(
@@ -217,72 +130,6 @@ function writeProbeExtension(dir: string, version: string): void {
     ].join("\n"),
     { mode: 0o644 },
   );
-}
-
-function retentionSetsDir(xdgConfig: string, cliEntry: string): string {
-  const key = createHash("sha256").update(cliEntry).digest("hex");
-  return join(xdgConfig, "cotal", "installs", key, "sets");
-}
-
-function readJsonFile<T>(filePath: string): T | undefined {
-  try {
-    return JSON.parse(readFileSync(filePath, "utf8")) as T;
-  } catch {
-    return undefined;
-  }
-}
-
-function buildAbsoluteSearchPath(prefixBin: string): string {
-  const inherited = (process.env.PATH ?? "/usr/bin:/bin")
-    .split(delimiter)
-    .filter((segment) => segment.length > 0 && isAbsolute(segment));
-  return [prefixBin, ...inherited].join(delimiter);
-}
-
-function runInstalledCli(
-  cliEntry: string,
-  args: readonly string[],
-  cwd: string,
-  env: NodeJS.ProcessEnv,
-): CliRun {
-  const res = spawnSync(process.execPath, [cliEntry, ...args], {
-    cwd,
-    env: { ...env, ...smokeTelemetryOff },
-    encoding: "utf8",
-    timeout: CMD_TIMEOUT_MS,
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  return {
-    status: res.status,
-    stdout: res.stdout ?? "",
-    stderr: res.stderr ?? "",
-  };
-}
-
-function classifyVersion(observed: unknown, oldVersion: string, currentVersion: string): string {
-  if (observed === currentVersion) return "current";
-  if (observed === oldVersion) return "old";
-  if (typeof observed === "string" && observed.length > 0) return "other";
-  return "unreadable";
-}
-
-function extRootMatchesVersion(stdout: string, setsDir: string, version: string): boolean {
-  const line = stdout.trim().split(/\r?\n/)[0] ?? "";
-  const expectedPrefix = `${join(setsDir, version)}/`;
-  return line.startsWith(expectedPrefix) && line.endsWith("/extensions");
-}
-
-function readStampForSelection(
-  selection: SelectionRecord | undefined,
-  setsDir: string,
-  expectedVersion: string,
-): StampRecord | undefined {
-  if (!selection || selection.version !== expectedVersion || typeof selection.root !== "string") {
-    return undefined;
-  }
-  const expectedPrefix = `${join(setsDir, expectedVersion)}/`;
-  if (!selection.root.startsWith(expectedPrefix)) return undefined;
-  return readJsonFile<StampRecord>(join(selection.root, "seed", "stamp.json"));
 }
 
 const repo = resolve(import.meta.dirname, "../../..");
