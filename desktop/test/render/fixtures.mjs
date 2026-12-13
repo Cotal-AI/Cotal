@@ -1006,15 +1006,22 @@ export const scenarios = [
       assert.equal(await rows.count(), saved.length);
       for (let index = 0; index < saved.length; index++) {
         assert.equal(await rows.nth(index).locator("small").last().textContent(), text);
-        assert.deepEqual(await rows.nth(index).locator("button").allTextContents(), label === "Remove" ? [label] : [label, "Remove"]);
+        assert.deepEqual(await rows.nth(index).locator(".space-actions button").allTextContents(), label === "Remove" ? [label] : [label, "Remove"]);
       }
       assert.doesNotMatch(await page.locator("main").textContent(), /`|\bcotal [a-z]|https?:\/\/|held by|inspect |\bManager\b/);
       const statusReads = await page.evaluate(() => window.__renderState.statusRequests ?? 0);
       if (label === "Remove") {
-        let asked = "";
-        page.once("dialog", dialog => { asked = dialog.message(); return dialog.dismiss(); });
-        await rows.first().locator("button").click();
-        assert.equal(asked, "Remove Acme team from this computer? Its agents on this computer stop.");
+        const dialogs = [];
+        page.on("dialog", dialog => { dialogs.push(dialog.type()); return dialog.dismiss(); });
+        await rows.first().locator(".space-actions button").click();
+        const question = rows.first().locator(".remove-confirmation");
+        assert.equal(await question.locator("h3").textContent(), "Remove Acme team from this computer?");
+        assert.equal(await question.locator("p").textContent(), "Its agents on this computer will stop.");
+        assert.deepEqual(await question.locator("button").allTextContents(), ["Cancel", "Remove"]);
+        assert.equal(await question.getByRole("button", { name: "Cancel" }).evaluate(button => button === document.activeElement), true, "Cancel has focus");
+        await question.getByRole("button", { name: "Cancel" }).click();
+        assert.equal(await question.count(), 0, "Cancel closes the question");
+        assert.deepEqual(dialogs, [], "the question is in the window, never a script dialog");
         assert.equal(await page.evaluate(() => window.__renderState.accountRequests.filter(row => row.op === "service-disconnect").length), 0, "Cancel removes nothing");
         return;
       }
