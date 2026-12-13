@@ -4235,6 +4235,24 @@ export const scenarios = [
       if (sends) assert.ok(sent.setups >= 1, "with no agent running, the window sends setup by itself, as it does today");
       else assert.equal(sent.setups, 0, `${name}: nothing is sent by itself`);
     } })),
+  // With no running agent known, the card's button sends setup, as it does today; the review is only for running agents. The agent list
+  // is unreadable here, so the window's own attempt stays off (it needs a known count of 0) and the setup counted comes from the press.
+  // A known count of 0 takes the same branch of the button (stuckServiceWithAgents is false for 0 and for unknown), but there the
+  // window's own setup would race the press.
+  { name: "older-service-stuck-press-without-agents-sends-setup", state: { ...stuckOlderService, agents: [{ space: "acme-team", state: "unreadable" }],
+      servicePortrait: { availability: "running", version: "0.155.0", kind: "app", own: true, identityKnown: true, agents: [], lines: [] } },
+    act: async page => {
+      await page.waitForTimeout(3000);
+      assert.equal(await page.evaluate(() => (window.__renderState.setupRequests ?? []).length), 0, "nothing is sent before the press");
+      await page.click("#view-settings");
+      await page.waitForFunction(() => document.querySelector("#settings-service-fix")?.textContent === "Restart background service", null, { timeout: 10_000 });
+      await page.click("#settings-service-fix");
+    },
+    expect: async page => {
+      await page.waitForFunction(() => (window.__renderState.setupRequests ?? []).length > 0, null, { timeout: 10_000 });
+      assert.equal(await page.locator("#service-manage-confirmation").isVisible(), false, "no review without a running agent");
+      assert.equal(await page.evaluate(() => (window.__renderState.serviceRequests ?? []).filter(request => request.op === "restart").length), 0, "no restart request");
+    } },
   // A released older service that cannot switch to the installed version by itself, with an agent running. Its card's button opens the
   // same restart review as Settings, Background service, Restart: it names the running agent, sends nothing until confirmed, and never
   // sends setup, which the running agent would refuse.
