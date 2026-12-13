@@ -294,13 +294,14 @@ try {
   }
 
   // Cells 9 & 10: refusals after the preflight marker, which record nothing themselves (update.ts after the release check).
-  // The stub answers the release check, then fails at the step under test; the updater's own log must show that step.
+  // The stub answers the release check for the target and for the installed release, whose recovery archives a source checkout also checks,
+  // then fails at the step under test; the updater's own log must show that step.
   const afterMarker = async (label: string, name: string, view: (dir: string) => string, reached: (cotal: string, dir: string) => boolean, counted = true): Promise<void> => {
     if (!existsSync(BIN)) return notReached(label);
     const dir = join(scratch, name), home = join(dir, "home"), cotal = join(home, ".cotal"), xdg = join(dir, "xdg"), bin = join(dir, "bin");
     mkPrivate(dir, home, cotal, xdg, bin);
     const stub = join(bin, "npm");
-    writeFileSync(stub, `#!/bin/sh\nif [ "$1 $2 $3" = "view cotal-ai@latest version" ]; then printf '"99.0.0"\\n'; exit 0; fi\nif [ "$1" = "--version" ]; then printf '10.0.0\\n'; exit 0; fi\nif [ "$1 $2" = "view cotal-ai@99.0.0" ]; then ${view(dir)}; fi\nif [ "$1 $2" = "cache add" ]; then exit 0; fi\nexit 1\n`, { mode: 0o755 });
+    writeFileSync(stub, `#!/bin/sh\nif [ "$1 $2 $3" = "view cotal-ai@latest version" ]; then printf '"99.0.0"\\n'; exit 0; fi\nif [ "$1" = "--version" ]; then printf '10.0.0\\n'; exit 0; fi\nif [ "$1 $2" = "view cotal-ai@99.0.0" ]; then ${view(dir)}; fi\nif [ "$1" = "view" ]; then case "$2" in cotal-ai@*) v=$(printf %s "$2" | sed 's/^cotal-ai@//'); printf '{"name":"cotal-ai","version":"%s","dist":{"tarball":"https://registry.invalid/cotal-ai.tgz","integrity":"sha512-AAAA"}}\\n' "$v"; exit 0;; esac; fi\nif [ "$1 $2" = "cache add" ]; then exit 0; fi\nexit 1\n`, { mode: 0o755 });
     process.env.HOME = home;
     process.env.XDG_CONFIG_HOME = xdg;
     process.env.PATH = `${bin}${delimiter}${savedPath ?? ""}`;
