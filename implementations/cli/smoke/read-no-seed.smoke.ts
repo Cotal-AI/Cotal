@@ -68,7 +68,8 @@ function sandbox() {
   const receipt = join(home, ".cotal", "update-recovery.json");
   const json = () => { const r = run(["version", "--json"]); return { ...r, doc: JSON.parse(r.stdout) }; };
   check("version without a recovery receipt is complete", json().doc.completeness === "complete");
-  writeFileSync(receipt, "{}");
+  // The reader takes a recovery record only when it is owner-private, as the product writes it.
+  writeFileSync(receipt, "{}", { mode: 0o600 });
   const partial = json();
   check("unreadable update recovery makes the version envelope partial", partial.status === 4 && partial.stderr === "" && partial.doc.outcome === "partial"
     && partial.doc.completeness === "partial" && partial.doc.error?.code === "OPERATION_PARTIAL" && partial.doc.warnings.some((w: { code: string }) => w.code === "RECONCILIATION_UNREADABLE"));
@@ -91,7 +92,8 @@ function sandbox() {
     writeFileSync(receipt, body);
     const { status, doc } = json();
     const first = doc.result.reconciliation.instruction;
-    check(`version gives ${label} recovery before extension repair`, status === 4 && first.includes(label === "active" ? "Wait for it to finish" : "update --self")
+    // A damaged record gets the one sentence every reader of it uses, which names no command.
+    check(`version gives ${label} recovery before extension repair`, status === 4 && first.includes(label === "active" ? "Wait for it to finish" : "couldn't verify the last update")
       && inventoryOnly.includes("ext seed --repair") && doc.error.remedy === `${first} If the inventory is still unreadable after update recovery: ${inventoryOnly}`
       && readFileSync(receipt, "utf8") === body && readFileSync(manifest, "utf8") === "{}");
   }
