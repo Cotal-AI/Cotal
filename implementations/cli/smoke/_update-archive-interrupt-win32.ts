@@ -58,6 +58,12 @@ function writeStandIn(bin: string): void {
   writeFileSync(join(bin, "npm.cmd"), ["@echo off", `"%SMOKE_NODE%" "%~dp0hang.js" %*`, "exit /b %ERRORLEVEL%", ""].join("\r\n"));
 }
 
+/** A folder that cannot be removed fails the suite with a fixed line; the error text is not printed. */
+function removeFolder(path: string, name: string): void {
+  try { rmSync(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); }
+  catch { fail("folder not removed", `${name}: the folder is left in place`); }
+}
+
 const UNKNOWN_TREE = "unknown: a process of the npm tree could not be held by the suite, so its exit cannot be shown";
 
 interface Held { readonly pid: number; readonly pin: Win32ProcessPin }
@@ -132,7 +138,7 @@ async function withDriver(name: string, signal: "SIGINT" | "SIGHUP", act: (drive
     const end = drained(held);
     const gone = exit !== undefined && unknown === undefined && !end.unknown && end.exited === held.length;
     for (const { pin } of held) { try { pin.close(); } catch { /* already closed */ } }
-    if (gone) { try { rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* a file a leftover process still holds */ } }
+    if (gone) removeFolder(root, name);
     else fail("cleanup not proven", `${name}: the folder is left in place`);
   }
 }
@@ -214,7 +220,7 @@ async function deliveryProbe(): Promise<void> {
     powershell.kill();
     // The helper is not a child of this suite, so it is never signalled: it ends on the Ctrl-Break, or by its own exit after PROBE_HELPER_MS.
     if (!existsSync(join(dir, "got-break"))) await sleep(PROBE_HELPER_MS + 1000);
-    try { rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* a file a leftover process still holds */ }
+    removeFolder(dir, "delivery probe");
   }
 }
 
