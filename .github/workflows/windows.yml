@@ -90,6 +90,8 @@ jobs:
         run: pnpm smoke:windows
       - name: Update crash and npm descendant barriers
         run: pnpm smoke:update-concurrency
+      - name: Release archive check with an npm.cmd that never exits
+        run: pnpm smoke:update-archive-check
       - name: Native daemon transport and update continuity
         run: pnpm exec tsx bin/smoke/daemon-transport.smoke.ts
       - name: Native connector retention across updates

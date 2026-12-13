@@ -245,10 +245,8 @@ function limitText(ms: number): string {
 /** Run one npm call of the check with its limit. When the limit comes the call and every other call of the check are stopped, and the result
  *  says which call ran out of time. A call that the check's own stop ended returns as stopped without a timeout of its own. */
 async function limitedNpm(rt: UpdateRuntime, args: string[], cache: string, cancel: ArchiveCancel, kind: "view" | "cache", specs: readonly string[], timeouts: { timedOut?: ReleaseCheckTimedOut }): Promise<CommandResult> {
-  // The limits apply on Linux and macOS only. On Windows npm runs as npm.cmd under cmd.exe, so ending the child ends nothing below it: the
-  // real npm keeps running and the call never closes, and a slow healthy call would be refused after it had finished anyway. Windows
-  // therefore behaves as before: no timer and no abort signal, so neither a limit nor the stop of an unwanted check reaches the call.
-  if (process.platform !== "linux" && process.platform !== "darwin") return rt.npmAsync(args, cache);
+  // The limits apply where a stop can end the whole npm tree: the process group on Linux and macOS, the tree under cmd.exe on Windows.
+  if (process.platform !== "linux" && process.platform !== "darwin" && process.platform !== "win32") return rt.npmAsync(args, cache);
   const limit = (kind === "view" ? rt.archiveViewLimitMs : rt.archiveCacheLimitMs) ?? (kind === "view" ? ARCHIVE_VIEW_LIMIT_MS : ARCHIVE_CACHE_LIMIT_MS);
   const timer = runningTimer(limit, () => {
     timeouts.timedOut ??= new ReleaseCheckTimedOut(`npm was still reading ${readingDetail(kind, specs)} after ${limitText(limit)}, so the release check was stopped`);
@@ -344,7 +342,7 @@ async function cacheReleaseArchives(version: string, rt: UpdateRuntime, cache: s
  *  A private cache forces a registry read without changing the installed packages or running scripts. */
 export async function checkReleaseArchives(version: string, rt: UpdateRuntime, timed = true, cancel: ArchiveCancel = archiveCancel()): Promise<ReadonlySet<string>> {
   const timeouts: { timedOut?: ReleaseCheckTimedOut } = {};
-  let retainCache = false;
+  let retainCache = false, refused = false;
   const cache = mkdtempSync(join(tmpdir(), "cotal-release-check-"));
   const options = ["--cache", cache, "--logs-max=0", "--update-notifier=false", "--fetch-retries=2", "--fetch-retry-mintimeout=1000", "--fetch-retry-maxtimeout=2000", "--fetch-timeout=15000", "--prefer-online"];
   const pending = new Set(["cotal-ai"]);
@@ -362,10 +360,13 @@ export async function checkReleaseArchives(version: string, rt: UpdateRuntime, t
     await part("archives-cache", () => cacheReleaseArchives(version, rt, cache, options, names, cancel, timeouts));
     return pending;
   } catch (error) {
+    refused = true;
     retainCache = error instanceof ReleaseCheckStopUnconfirmed;
     throw error;
   } finally {
-    if (!retainCache) rmSync(cache, { recursive: true, force: true, maxRetries: 3 });
+    // A cache that cannot be removed, such as a file Windows still holds just after a stop, never replaces the check's own refusal.
+    try { if (!retainCache) rmSync(cache, { recursive: true, force: true, maxRetries: 3 }); }
+    catch (cause) { if (!refused) throw cause; }
   }
 }
 
