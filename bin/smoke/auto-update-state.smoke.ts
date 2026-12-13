@@ -45,10 +45,12 @@ try {
  assert.deepEqual([...UPDATE_PARTS], partNames, "the part list is the six names");
  const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
  assert.doesNotThrow(() => { startUpdatePart("reconcile-seed")(); updateSnapshotEntries(3); }, "a part outside a timed update does nothing");
+ // The suite times the first end itself, so the bound on a single charge is what this run measured, whatever the machine's load.
+ let verifyMs = 0;
  await withUpdateTiming(async () => {
   updateStep("reconcile");
   await timeUpdatePart("reconcile-seed", () => wait(30));
-  const end = startUpdatePart("reconcile-verify"); await wait(20); end(); end();
+  const verifyFrom = performance.now(); const end = startUpdatePart("reconcile-verify"); await wait(20); end(); verifyMs = performance.now() - verifyFrom; await wait(100); end();
   await assert.rejects(timeUpdatePart("archives-cache", async () => { await wait(10); throw new Error("part failed"); }), /part failed/);
   updateSnapshotEntries(7); updateSnapshotEntries(5);
  });
@@ -56,7 +58,7 @@ try {
  assert.deepEqual(Object.keys(parted.partsMs), partNames, "every part name is present, in order");
  assert.ok(parted.partsMs["reconcile-seed"] >= 25 && parted.partsMs["reconcile-verify"] >= 15 && parted.partsMs["archives-cache"] >= 5, "a timed part is charged, also when it throws");
  assert.equal(parted.partsMs["archives-view"], 0, "a part this update did not reach is 0");
- assert.ok(parted.partsMs["reconcile-verify"] < 40, "ending a part twice charges it once");
+ assert.ok(parted.partsMs["reconcile-verify"] <= Math.round(verifyMs) + 1, "ending a part twice charges it once");
  assert.equal(parted.snapshotEntries, 12, "snapshot entries add up");
  assert.deepEqual(Object.keys(parted).filter(key => !["partsMs", "snapshotEntries"].includes(key)).sort(), ["exitCode", "startedAt", "stepsMs", "totalMs"], "the existing fields are unchanged");
  assert.deepEqual(Object.keys(parted.stepsMs), [...UPDATE_STEPS], "the step names are unchanged");
