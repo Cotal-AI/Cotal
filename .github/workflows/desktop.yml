@@ -859,6 +859,8 @@ jobs:
         run: pnpm exec tsx bin/smoke/daemon-worker-start-progress.smoke.ts
       - name: Verify the Linux start caller follows native progress
         run: pnpm exec tsx bin/smoke/daemon-systemd-start-observer.smoke.ts
+      - name: Verify cotal update reseeds a stopped service unit's home
+        run: pnpm exec tsx implementations/cli/smoke/service-home-connector-set.smoke.ts --real-systemd
       - name: Verify the real per-user daemon service
         if: inputs.real_service
         env:
