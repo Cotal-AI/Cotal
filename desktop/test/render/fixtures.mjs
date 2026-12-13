@@ -2562,6 +2562,66 @@ export const scenarios = [
       assert.deepEqual(await page.locator(".connection-card button:visible").allTextContents(), []);
     }
   } })),
+  ...[
+    ["offline", "No internet connection", "Cotal reconnects by itself when this computer is back online.", "this computer cannot look up cotal.cloud (ENOTFOUND)", "No internet connection", ["done", "research"]],
+    ["unreachable", "Can't reach your space", "Cotal reconnects by itself when the space answers again.", "cotal.cloud is not answering", "Can't reach this space", ["research"]],
+  ].map(([kind, title, description, reason, row, lost]) => {
+    const ready = space => ({ space, state: "answering", instanceId: `${space}-1`, hostingIntent: true, connectors: [{ agent: "claude", state: "available" }] });
+    const managers = lost.length === 1 ? [ready("done"), { ...ready("research"), connection: { state: kind, reason } }] : lost.map(space => ({ ...ready(space), connection: { state: kind, reason } }));
+    const spaces = lost.length === 1 ? [{ space: "done", desired: true, observed: "connected" }, { space: "research", desired: true, observed: kind }] : lost.map(space => ({ space, desired: true, observed: kind }));
+    return { name: `update-${kind}-space`, state: {
+      installed: true, signedIn: true, connected: true,
+      appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true },
+      account: { mode: "account", hostSupport: "supported", spaces },
+      managers,
+    }, expect: async page => {
+      for (const space of lost) assert.equal(await page.locator(`[data-space="${space}"] small`).last().textContent(), `${row}: ${reason}`, "a row shows the outage at once");
+      assert.equal(await page.locator("#connection-title").textContent(), "Cotal is updating", "before 60 s the held surface is on screen");
+      assert.equal(await page.locator("#connection-description").textContent(), "Restarting the background service…", "the held surface is the one painted before the first status");
+      assert.equal(await page.locator("#sidebar-status-word").textContent(), "Working", "the word is held with it");
+      await page.evaluate(() => { const now = Date.now; Date.now = () => now() + 61_000; window.__pushStatus(); });
+      await page.waitForFunction(() => document.querySelector("#connection-title")?.textContent !== "Cotal is updating", null, { timeout: 5000 });
+      const main = await page.locator("main").innerText();
+      assert.doesNotMatch(main, /Starting (research|done)|Cotal is updating|Couldn't start|Checking agent apps/, "an unreachable space is not an update step");
+      assert.equal(await page.locator("#connection-title").textContent(), title);
+      assert.equal(await page.locator("#connection-description").textContent(), description);
+      assert.equal(await page.locator("#sidebar-status-word").textContent(), "Reconnecting");
+      for (const space of lost) assert.equal(await page.locator(`[data-space="${space}"] small`).last().textContent(), `${row}: ${reason}`);
+      assert.equal(await page.locator("#recovery-panel").isHidden(), true, "automatic reconnect must not show a Setup action");
+      await page.click("#view-settings");
+      assert.equal(await page.locator("#applied-update").textContent(), "Updated to Cotal 0.156.0.", "the update is installed and the space is offline");
+      await page.click("#view-connection");
+      await page.evaluate(() => {
+        const state = window.__renderState;
+        state.account.spaces.forEach(item => { item.observed = "starting"; });
+        state.managers.forEach(item => { item.state = "starting"; delete item.connection; });
+        window.__pushStatus();
+      });
+      await page.waitForFunction(() => document.querySelector("#connection-title")?.textContent === "This computer is starting", null, { timeout: 5000 });
+      assert.equal(await page.locator("#sidebar-status-word").textContent(), "Reconnecting");
+      assert.doesNotMatch(await page.locator("main").innerText(), /Starting (research|done)|Cotal is updating|Couldn't start|Checking agent apps/, "a space that starts again after the outage is not an update step");
+      await page.evaluate(() => {
+        const state = window.__renderState;
+        state.account.spaces.forEach(item => { item.observed = "connected"; });
+        state.managers.forEach(item => { item.state = "answering"; });
+        window.__pushStatus();
+      });
+      await page.waitForFunction(() => document.querySelector("#connection-title")?.textContent === "This computer is connected", null, { timeout: 5000 });
+      assert.equal(await page.locator("#sidebar-status-word").textContent(), "Working");
+      assert.doesNotMatch(await page.locator("main").innerText(), /Starting |Cotal is updating|Couldn't start|Checking agent apps/, "nothing about the update comes back when the space answers");
+    } };
+  }),
+  { name: "update-unreachable-space-unreadable-agents", state: {
+    installed: true, signedIn: true, connected: true,
+    appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true },
+    account: { mode: "account", hostSupport: "supported", spaces: [{ space: "research", desired: true, observed: "unreachable" }] },
+    managers: [{ space: "research", state: "answering", instanceId: "research-1", hostingIntent: true, connectors: [{ agent: "claude", state: "available" }], connection: { state: "unreachable", reason: "cotal.cloud is not answering" } }],
+    agents: [{ space: "research", state: "unreadable" }],
+  }, expect: async page => {
+    assert.equal(await page.locator("#connection-title").textContent(), "Cotal is updating", "a running Manager whose agents cannot be read is still an update step");
+    assert.equal(await page.locator("#connection-description").textContent(), "Checking agent apps…");
+    assert.doesNotMatch(await page.locator("main").innerText(), /Couldn't start|Starting research/);
+  } },
   ...["checking", "current", "downloading", "ready", "preparing", "unconfigured", "failed", "off"].map(phase => ({
     name: `app-updater-${phase}`,
     state: { installed: true, signedIn: true, connected: true, autoUpdates: phase !== "off", update,
