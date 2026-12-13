@@ -7,6 +7,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { saveIdpSession } from "@cotal-ai/auth";
+import { emitSentinel } from "@cotal-ai/smoke-kit";
 import type { createAccountReconciler } from "../daemon/account-reconcile.js";
 import { daemonPathsFor } from "../daemon/endpoint.js";
 import { managerStatusScopeRefusal } from "../daemon/manager-start-failure.js";
@@ -15,8 +16,12 @@ import { serveDaemon } from "../daemon/server.js";
 for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_") && !["COTAL_TELEMETRY", "COTAL_SKIP_CONNECTOR_SEED"].includes(key)) delete process.env[key];
 
 let status = 0;
+let passed = 0;
+let failed = 0;
 const report = (cell: string, outcome: "PASS" | "FAIL" | "NOT REACHED", reason: string) => {
   console.log(`${outcome} ${cell}: ${reason}`);
+  if (outcome === "PASS") passed += 1;
+  if (outcome === "FAIL") failed += 1;
   if (outcome === "FAIL") status = Math.max(status, 1);
   if (outcome === "NOT REACHED") status = Math.max(status, 2);
 };
@@ -250,4 +255,5 @@ cell("log: a slug with a line break gives one line that does not name it", unsaf
   run => run.lines.length === 1 && run.lines[0] === sentence("a space") ? { pass: "one line, the fixed text for an unnamed space" }
     : { fail: `${run.lines.length} lines, or a line that is not the fixed text for an unnamed space` });
 
+emitSentinel({ passed, failed });
 process.exitCode = status;
