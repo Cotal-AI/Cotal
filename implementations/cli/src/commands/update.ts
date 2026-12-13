@@ -73,6 +73,7 @@ import { failUpdate, stagedRefusalReason } from "./update-failure-note.js";
 import { c } from "../ui.js";
 import { refreshOwnedCompletions } from "../lib/completion-install.js";
 import { onFlag } from "../lib/control.js";
+import { reconcileServiceHomes } from "../lib/service-home-reconcile.js";
 import { ownStdoutErrors } from "../lib/stdout-owner.js";
 import {
   type CommandResult,
@@ -179,6 +180,8 @@ export interface UpdateRuntime {
   /** Bring the entries client setup wrote in ACP clients to this release, once the operator
    *  extensions that provide them are current. Return completed refreshes and report individual failures. */
   refreshClients(onFailure?: (problem: string, error?: unknown) => void): Promise<readonly string[]>;
+  /** Bring recorded service homes whose units are proved stopped to this release; pass each refused home to `report`. */
+  reconcileServiceHomes?(report: (error: unknown) => void): void;
   reportRunningManager(target: Record<string, unknown>): Promise<"none" | "legacy">;
   /** Authenticate and retain an installed same-version repair before its connector writes. */
   prepareReconciliation?(target: Record<string, unknown>): Promise<void>;
@@ -253,6 +256,7 @@ export const updateRuntime: UpdateRuntime = {
   preflightReplacement: async () => { assertReadableSeedState(); },
   refreshConnectors: async (report, selfUpdate) => { await refreshConnectorInstalls(report, selfUpdate); },
   refreshClients: refreshClientInstalls,
+  reconcileServiceHomes,
   reconcile: async (selfUpdate) => {
     await runSeed({ verify: true }, selfUpdate);
     const completion = refreshOwnedCompletions();
@@ -794,7 +798,11 @@ async function reconcileCurrent(
   } finally {
     releaseMutation();
   }
-  return finish(extensionsCurrent && await refreshClients(rt), false, latest);
+  const clientsCurrent = extensionsCurrent && await refreshClients(rt);
+  // After every other step, and never in the exit: an `update --self` parent restores the previous
+  // release when this child exits non-zero. A home left stale still refuses its unit's start.
+  rt.reconcileServiceHomes?.((e) => rt.err(c.red(`✗ service home reconciliation: ${refusal(e)}`)));
+  return finish(clientsCurrent, false, latest);
 }
 
 function reportManagedPiUpdate(rt: UpdateRuntime): void {
