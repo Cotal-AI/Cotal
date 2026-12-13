@@ -29,6 +29,7 @@
   "implementations/auth/smoke/auth-service-multi-space.smoke.ts": 1,
   "implementations/auth/smoke/callout-load.smoke.ts": 1,
   "implementations/auth/smoke/conditional-dlv-chat.smoke.ts": 1,
+  "implementations/auth/smoke/credential-reissue-rehearsal.ts": 2,
   "implementations/auth/smoke/deny-new.smoke.ts": 2,
   "implementations/auth/smoke/descendant-deny.smoke.ts": 1,
   "implementations/auth/smoke/display-labels-live.smoke.ts": 2,
