@@ -333,6 +333,8 @@ try {
       assert.equal(count('/update.tar.gz'), downloads, 'The held verified bytes are not downloaded again');
       record('failed check retried before install', { recheck, ...retried, firstCheck });
     }
+    // The feed serves the release again for every later check; the Apple silicon leg ends with it dropping connections.
+    mode = 'valid';
   }
   const retryInstalled = !hiddenApply;
   const windowSamples = [];
