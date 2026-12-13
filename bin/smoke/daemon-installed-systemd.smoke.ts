@@ -100,6 +100,62 @@ function samePhysicalFolder(left: string, right: string): boolean {
 function homeCheckMessage(shellHome: string, serviceHome: string): string {
   return `this shell resolves the daemon home to ${shellHome}, but the background service resolves it to ${serviceHome}. Nothing was registered.`;
 }
+/** The native refusal codes an endpoint answer can carry (packages/workspace/src/output.ts:44) and the states a hosted Manager reports. */
+const NATIVE_WORDS = ["permission-denied", "unauthenticated", "not-found", "unavailable", "bad-request", "failed-precondition", "unimplemented", "already-exists", "expired"] as const;
+const MANAGER_STATE_WORDS = ["starting", "answering", "restarting", "refused", "stopping", "stopped"] as const;
+/** The outcomes a native cause can name: whether the refused command ran. */
+const CAUSE_OUTCOME_WORDS = ["not-executed", "executed"] as const;
+const yesNoWord = (value: boolean): string => value ? "yes" : "no";
+/** Whether a command's whole output is one JSON object. For `ext add` this reads "no" for every failure, because that command has no
+ *  JSON output at all, so the word separates nothing there; it is kept so the line has the same shape as the spawn's. */
+function printsJson(output: unknown): boolean {
+  try {
+    const parsed: unknown = JSON.parse(String(output ?? "").trim());
+    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed);
+  } catch { return false; }
+}
+/** The class of the first line a command wrote to stderr, from a closed set. This is the one exception to "a class comes from a typed
+ *  condition, never from message text": `ext add` gives no typed condition (no JSON reply, exit 1 for every failure), so the only thing
+ *  there is to tell its failures apart is that line. It is read here, matched against fixed patterns, and never printed or returned:
+ *  module-not-found (Node could not load a file the generated entry imports), extension-import-failed (the entry threw for another
+ *  reason), npm-install-failed, usage, empty, other. */
+function stderrClass(output: unknown): string {
+  // eslint-disable-next-line no-control-regex
+  const first = String(output ?? "").replace(/\u001b\[[0-9;]*m/g, "").split("\n").map(row => row.trim()).find(row => row !== "");
+  if (first === undefined) return "empty";
+  if (/cannot find (module|package)|ERR_MODULE_NOT_FOUND/i.test(first)) return "module-not-found";
+  if (/failed to import/i.test(first)) return "extension-import-failed";
+  if (/npm (install failed|error|ERR!)|extension set npm install failed/i.test(first)) return "npm-install-failed";
+  if (/\busage\b|unsupported extension spec/i.test(first)) return "usage";
+  return "other";
+}
+/** A failure of one of the fixture seat's two commands, named by the operation, the exit and the closed words of the reply it printed.
+ *  The fixture wraps the failure with its output and arguments; they are read here only to pick closed words and are never printed. */
+function fixtureStep(op: "ext-add" | "spawn", error: unknown, readyFilePresent?: boolean): ProofStep {
+  const seen = (error as { observation?: { code?: unknown; signal?: unknown; stdout?: unknown; stderr?: unknown } } | null)?.observation;
+  if (seen !== undefined && seen !== null) {
+    const exit = typeof seen.code === "number" ? String(seen.code) : seen.signal ? "signal" : "no-exit-code";
+    // `ext add` has no --json and no typed reply: all it gives is its exit code, and on a failure one line on stderr. That line is the only
+    // thing there is to classify, so for this one command it is sorted into a closed set and never printed.
+    if (op === "ext-add") return new ProofStep(`fixture-ext-add-command-exit-${exit}-stdout-json-${yesNoWord(printsJson(seen.stdout))}-stderr-${stderrClass(seen.stderr)}`);
+    let doc: { outcome?: unknown; error?: { code?: unknown; cause?: { code?: unknown; outcome?: unknown; detail?: unknown } } } = {};
+    try {
+      const parsed: unknown = JSON.parse(String(seen.stdout ?? "").trim() || "{}");
+      if (typeof parsed === "object" && parsed !== null) doc = parsed as typeof doc;
+    } catch { /* a reply that is not JSON compares as missing */ }
+    const cause = doc.error?.cause;
+    // The cause's outcome says whether the refused command ran at all, and whether it carries a detail is a presence test only:
+    // the detail's request and intent are neither read nor printed.
+    return new ProofStep(`fixture-${op}-command-exit-${exit}-${closedWord(doc.outcome, OUTCOME_WORDS)}-${closedWord(doc.error?.code, ERROR_CODE_WORDS)}-${closedWord(cause?.code, NATIVE_WORDS)}`
+      + `-outcome-${closedWord(cause?.outcome, CAUSE_OUTCOME_WORDS)}-detail-${yesNoWord(cause?.detail !== undefined && cause.detail !== null)}`);
+  }
+  // The fixture stops before any command when a dependency file of the runtime is in neither layout; it names which one by a fixed label.
+  const label = (error as { fixtureLabel?: unknown } | null)?.fixtureLabel;
+  if (label === "fixture-core-missing" || label === "fixture-connector-core-missing") return new ProofStep(label);
+  const name = (error as { name?: unknown } | null)?.name;
+  if (name === "AssertionError") return new ProofStep(`fixture-${op}-assertion${readyFilePresent === undefined ? "" : readyFilePresent ? "-ready-file-present" : "-ready-file-absent"}`);
+  return new ProofStep(`fixture-${op}-${name === "SyntaxError" ? "reply-not-json" : "other"}`);
+}
 /** One of a closed list, plus a number where the failure carries one. Never the message, which can hold a path or a value. */
 function proofErrorClass(error: unknown): string {
   if (error instanceof ProofStep) return `step ${error.label}`;
@@ -484,13 +540,37 @@ async function runCell(label: Cell, registry: string, currentRegistry?: string) 
     cells.check("the refused copy leaves no daemon runtime", !existsSync(join(machineHome, "daemon", "daemon-runtimes")) || readdirSync(join(machineHome, "daemon", "daemon-runtimes")).length === 0);
     cells.check("the refused copy starts no worker", await workerOrigin() === "none");
     stage("space-and-seat");
-    await withInstalledServiceSpace(`fx7695-${label}`, machineHome, root, ["supervise", "spawn"], async name => {
+    // What the service space grants the CLI actor, as this call passes it: the scope words, whether the seat's CLI home is given (which also
+    // gives the actor every channel), and nothing read from the machine. It is printed so a refused spawn can be read against it.
+    const grantedScope = ["supervise", "spawn"];
+    const seatCliHome: string | undefined = undefined;
+    await withInstalledServiceSpace(`fx7695-${label}`, machineHome, root, grantedScope, async name => {
+      stage("callback-entry");
       space = name;
+      stage("manager-start");
       const hosted = await managerViaDaemon({ paths }, { op: "manager-start", space: name });
-      assert.ok("space" in hosted && hosted.state === "answering" && hosted.pid && hosted.instanceId, "hosted Manager answers");
-      const seat = await installFixtureSeat({ root, runtime: cotalRoot, node: process.execPath, env, cwd: root, space: name });
-      const agent = await seat.spawn(hosted.instanceId);
+      need("manager-start-reply-has-no-space", "space" in hosted);
+      need(`manager-start-state-${closedWord(hosted.state, MANAGER_STATE_WORDS)}`, hosted.state === "answering");
+      const instance = hosted.instanceId;
+      need("manager-start-reply-has-no-pid", typeof hosted.pid === "number" && hosted.pid > 0);
+      need("manager-start-reply-has-no-instance", typeof instance === "string" && instance !== "");
+      // The fixture seat takes the core and connector-core packages from under the runtime (npm layout) or beside it (pnpm layout).
+      // Both forms are looked up here and only whether each exists is printed.
+      const yesNo = (found: boolean): string => found ? "yes" : "no";
+      const nested = (dependency: string): boolean => existsSync(join(cotalRoot, "node_modules", "@cotal-ai", dependency, "dist", "index.js"));
+      const beside = (dependency: string): boolean => existsSync(join(dirname(cotalRoot), "@cotal-ai", dependency, "dist", "index.js"));
+      console.log(`fixture-resolution: cli-entry=${yesNo(existsSync(join(cotalRoot, "dist", "cotal.js")))} core-nested=${yesNo(nested("core"))} core-beside=${yesNo(beside("core"))} connector-core-nested=${yesNo(nested("connector-core"))} connector-core-beside=${yesNo(beside("connector-core"))}`);
+      stage("fixture-ext-add");
+      const seat = await installFixtureSeat({ root, runtime: cotalRoot, node: process.execPath, env, cwd: root, space: name })
+        .catch((error: unknown) => { throw fixtureStep("ext-add", error); });
+      // Without the seat's CLI home the service space gives the actor no channel and only the scope words passed above.
+      console.log(`fixture-grant: scope-has-run=${yesNoWord(grantedScope.includes("run"))} scope-has-spawn=${yesNoWord(grantedScope.includes("spawn"))} channels=${seatCliHome === undefined ? "none" : "all"} seat-cli-home=${yesNoWord(seatCliHome !== undefined)}`);
+      stage("spawn");
+      const agent = await seat.spawn(instance)
+        .catch((error: unknown) => { throw fixtureStep("spawn", error, existsSync(join(root, "fixture-seat-ready.json"))); });
+      stage("invocation-id");
       const invocation = await systemctl(["show", unit, "--property=InvocationID", "--value"]);
+      stage("snapshot");
       const before = storeSnapshot();
       // A registry whose latest release is the installed one: the update has nothing newer to install.
       assert.ok(currentRegistry, "the refused-copy cell needs a registry offering only the installed release");
@@ -539,7 +619,7 @@ async function runCell(label: Cell, registry: string, currentRegistry?: string) 
       const rolledWorker = await status(versions[1], false).then(reply => (reply as DaemonStatus).version === versions[1], () => false);
       cells.check("a later upgrade rolled the worker to the new version", rolledWorker);
       await managerViaDaemon({ paths }, { op: "managers-stop" });
-    }, env.COTAL_HOME);
+    }, env.COTAL_HOME, seatCliHome);
     reportProof();
   }
   if (refusedCopy) {

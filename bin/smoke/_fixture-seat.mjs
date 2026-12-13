@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { smokeTelemetryEnv, smokeTelemetryOff } from '@cotal-ai/smoke-kit';
@@ -22,8 +22,17 @@ export async function installFixtureSeat({ root, runtime, node, env: callerEnv, 
   const launchCommand = process.platform === 'win32' ? join(connector, 'seat.cmd') : node;
   const launchArgs = process.platform === 'win32' ? [] : [join(connector, 'seat.mjs')];
   mkdirSync(connector, { recursive: true });
-  const core = pathToFileURL(join(runtime, 'node_modules', '@cotal-ai', 'core', 'dist', 'index.js')).href;
-  const connectorCore = pathToFileURL(join(runtime, 'node_modules', '@cotal-ai', 'connector-core', 'dist', 'index.js')).href;
+  // A package's dependencies sit under it in the npm layout and beside it in the pnpm layout. The nested file is used when it exists,
+  // the one beside the package when it does not, and the fixture stops with a fixed label, never a path, when neither is there.
+  const dependencyUrl = (name, missingLabel) => {
+    const nested = join(runtime, 'node_modules', '@cotal-ai', name, 'dist', 'index.js');
+    const beside = join(dirname(runtime), '@cotal-ai', name, 'dist', 'index.js');
+    const found = existsSync(nested) ? nested : existsSync(beside) ? beside : undefined;
+    if (found === undefined) throw Object.assign(new Error(missingLabel), { fixtureLabel: missingLabel });
+    return pathToFileURL(found).href;
+  };
+  const core = dependencyUrl('core', 'fixture-core-missing');
+  const connectorCore = dependencyUrl('connector-core', 'fixture-connector-core-missing');
   writeFileSync(join(connector, 'package.json'), JSON.stringify({ name: 'cotal-fixture-seat', version: '1.0.0', type: 'module', main: 'index.js', peerDependencies: { '@cotal-ai/core': '>=0.1.0' } }));
   writeFileSync(join(connector, 'seat.mjs'), `import {CotalEndpoint,partsToText} from ${JSON.stringify(core)};import {appendFileSync,readFileSync,writeFileSync,existsSync} from 'node:fs';import {execFile} from 'node:child_process';import {setTimeout as delay} from 'node:timers/promises';
 const readText=p=>readFileSync(p,'utf8').replace(/\\r\\n/g,'\\n');
