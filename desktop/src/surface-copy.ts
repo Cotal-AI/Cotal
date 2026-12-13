@@ -6,7 +6,12 @@ import type { SurfaceState, SurfaceWord } from "./model.js";
 export const SURFACE_DOT: Record<SurfaceWord, "ok" | "waiting" | "problem"> = { Working: "ok", Reconnecting: "waiting", "Needs you": "problem" };
 
 /** The one question every Remove on a space row asks, before it removes. */
-export const removeQuestion = (space: string): string => `Remove ${space} from this computer? Its agents on this computer stop.`;
+export const removeConfirmationCopy = {
+  title: (space: string): string => `Remove ${space} from this computer?`,
+  body: "Its agents on this computer will stop.",
+  cancel: "Cancel",
+  remove: "Remove",
+} as const;
 
 /** The one button on the main screen that opens the space row a person has to act on. */
 export const OPEN_ROW_LABEL = "Show this space";
