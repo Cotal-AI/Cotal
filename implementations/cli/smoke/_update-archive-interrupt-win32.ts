@@ -24,6 +24,9 @@ const REACH_MS = 30_000;
 const EXIT_MS = 20_000;
 const FOLDER = "cotal-release-check-";
 const PROBE_HELPER_MS = 15_000;
+/** The stand-in ends itself this long after it starts, whether or not the suite releases it. The longest a run measures after the stand-in
+ *  is up is EXIT_MS plus three waits of 5 s, so this is well beyond it. */
+const STAND_IN_LIFE_MS = 90_000;
 const sleep = (ms: number): Promise<void> => new Promise((done) => setTimeout(done, ms));
 
 let passed = 0;
@@ -47,7 +50,8 @@ function writeStandIn(bin: string): void {
     `const { join } = require("node:path");`,
     `const dir = process.env.SMOKE_HANG_DIR;`,
     `fs.writeFileSync(join(dir, "hung-" + process.pid), JSON.stringify({ pid: process.pid, ppid: process.ppid }));`,
-    `while (!fs.existsSync(join(dir, "release"))) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);`,
+    `const end = Date.now() + ${STAND_IN_LIFE_MS};`,
+    `while (!fs.existsSync(join(dir, "release")) && Date.now() < end) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);`,
     `process.exit(1);`,
     ``,
   ].join("\n"));
@@ -101,10 +105,10 @@ async function withDriver(name: string, signal: "SIGINT" | "SIGHUP", act: (drive
     driver.once("close", (code, sig) => { exit = { code, signal: sig }; done(exit); });
     driver.once("error", () => { exit = { code: null, signal: null }; done(exit); });
   });
+  const records = (): { pid: number; ppid: number }[] => readdirSync(dir).filter((entry) => entry.startsWith("hung-")).flatMap((entry) => {
+    try { return [JSON.parse(readFileSync(join(dir, entry), "utf8")) as { pid: number; ppid: number }]; } catch { return []; }
+  });
   try {
-    const records = (): { pid: number; ppid: number }[] => readdirSync(dir).filter((entry) => entry.startsWith("hung-")).flatMap((entry) => {
-      try { return [JSON.parse(readFileSync(join(dir, entry), "utf8")) as { pid: number; ppid: number }]; } catch { return []; }
-    });
     const reached = await until(() => {
       for (const record of records()) { hold(record.pid); hold(record.ppid); }
       return exit !== undefined || unknown !== undefined || (held.length >= 2 && folders().length > 0);
@@ -121,10 +125,15 @@ async function withDriver(name: string, signal: "SIGINT" | "SIGHUP", act: (drive
     writeFileSync(join(dir, "release"), "1");
     if (exit === undefined) driver.kill();
     await Promise.race([exited, sleep(5000)]);
-    // No pid is signalled: the stand-in polls for `release` and exits by itself, and the driver is ended through its own child handle above.
+    // No pid is signalled: the stand-in polls for `release`, and ends itself after STAND_IN_LIFE_MS if it never comes; the driver is ended
+    // through its own child handle. The folder is deleted only once the driver and every held process are shown exited.
+    for (const record of records()) { hold(record.pid); hold(record.ppid); }
     await until(() => drained(held).exited === held.length, 5000);
+    const end = drained(held);
+    const gone = exit !== undefined && unknown === undefined && !end.unknown && end.exited === held.length;
     for (const { pin } of held) { try { pin.close(); } catch { /* already closed */ } }
-    try { rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* a file a leftover process still holds */ }
+    if (gone) { try { rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* a file a leftover process still holds */ } }
+    else fail("cleanup not proven", `${name}: the folder is left in place`);
   }
 }
 
