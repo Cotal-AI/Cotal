@@ -81,3 +81,8 @@ export function keepRemovalConfirmation(repaint: () => void): void {
   if (!entry || pending !== entry || entry.region?.isConnected) return;
   if (!attach(entry, focus)) pending = undefined;
 }
+
+/** Whether the person is on the open question, which a repaint has kept valid. */
+export function removalHasFocus(): boolean {
+  return !!pending?.region?.isConnected && pending.region.contains(document.activeElement);
+}

@@ -16,7 +16,7 @@ import { reportFirstPaint } from "./first-paint";
 import { cancelledWatchRecovery, reportReadFailure, servicePowerUnconfirmed, silentManagerRefusal, stopOutcomeView } from "./model";
 import { holdSurface, holdDueAt, observeSilence, silenceDueAt, type Held, type Silence } from "./surface-hold";
 import { OPEN_ROW_LABEL, ROW_COPY, SURFACE_COPY, SURFACE_DOT, surfaceOf, type SurfaceCause } from "./surface-copy";
-import { confirmRemoval, keepRemovalConfirmation } from "./remove-confirmation";
+import { confirmRemoval, keepRemovalConfirmation, removalHasFocus } from "./remove-confirmation";
 import { bindServiceManagement, clearServiceReview, readServiceLines, renderServiceManagement, servicePowerShown, type ServiceLine } from "./service-manage";
 import "./style.css";
 import "./components.css";
@@ -1163,7 +1163,8 @@ function showStage(next: Stage, focus = false): void {
   if (view !== lastView) {
     const changed = lastView !== "";
     lastView = view;
-    if (!appsOpen && !settingsOpen && (focus || changed && initialized)) el("connection-title").focus({ preventScroll: true });
+    // A status push does not take focus from an open Remove question: its Escape works only while it has focus.
+    if (!appsOpen && !settingsOpen && (focus || changed && initialized && !removalHasFocus())) el("connection-title").focus({ preventScroll: true });
     announce(title);
   }
   buttons();

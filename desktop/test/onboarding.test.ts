@@ -3229,6 +3229,41 @@ test("a status push while the question is open keeps it on the same space, or cl
   }
 });
 
+test("a status push that changes the card's title keeps focus on the open question, so Escape still cancels it, and leaves focus the person moved elsewhere", async () => {
+  const account = (team: Record<string, unknown>) => ({ mode: "account", hostSupport: "supported", spaces: [
+    { space: "team", desired: true, observed: "not-requested", lastRefusal: "Manager is not answering", ...team },
+    { space: "other", desired: true, observed: "not-requested", lastRefusal: "Manager is not answering" },
+  ] });
+  const managers = [{ space: "team", state: "restarting", restarts: 1, hostingIntent: true, exitsInARow: 1 }, { space: "other", state: "restarting", restarts: 1, hostingIntent: true, exitsInARow: 1 }];
+  for (const focus of ["question", "outside"] as const) {
+    const options: Parameters<typeof app>[0] = { installed: true, account: account({}) };
+    const a = await app(options, managers);
+    const ask = removeQuestion(a);
+    const rowRemove = (space: string) => a.doc.querySelector<HTMLButtonElement>(`#connected-spaces [data-space="${space}"] .space-actions button`)!;
+    try {
+      rowRemove("team").click(); await settle();
+      const outside = rowRemove("other");
+      if (focus === "outside") outside.focus();
+      options.account = account({ lastRefusal: "unreachable", observed: "unreachable" });
+      await a.push();
+      assert.equal(a.node("announcer").textContent, a.node("connection-title").textContent, `${focus}: the card's title is still announced`);
+      assert.equal(ask.space(), "team", `${focus}: the question stays open on its space`);
+      if (focus === "outside") {
+        // The control: with focus outside the question, the card's own rule moves it to the title, so this push does change the card.
+        assert.equal(a.doc.activeElement, a.node("connection-title"), "focus outside the question follows the card's title");
+        assert.notEqual(ask.region()?.contains(a.doc.activeElement), true, "focus the person moved away is not pulled back into the question");
+        assert.equal(ask.disconnects().length, 0);
+        continue;
+      }
+      assert.equal(a.doc.activeElement, ask.part("cancel"), "the question keeps focus through the title change");
+      pressEscape(a, a.doc.activeElement!); await settle();
+      assert.equal(ask.region(), null, "Escape closes the question");
+      assert.deepEqual(ask.disconnects(), [], "Escape sends nothing");
+      assert.equal(a.doc.activeElement, rowRemove("team"), "focus returns to that row's Remove");
+    } finally { a.dom.window.close(); }
+  }
+});
+
 test("a space whose machine service is still registering does not ask the space owner for anything on its row", async () => {
   const account = { mode: "account", hostSupport: "supported", spaces: [
     { space: "team", desired: true, observed: "starting", machineService: "registering" },
