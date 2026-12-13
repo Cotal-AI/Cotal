@@ -65,6 +65,8 @@ const call = async (...args) => {
   return { ...envelope, ok, kind: ok ? 'ok' : `${envelope.outcome ?? 'unknown'}:${envelope.error?.code ?? 'no-code'}` };
 };
 const closedKind = (reply) => /^[a-z-]+(?::[A-Z_]+)?$/.test(reply?.kind ?? '') ? reply.kind : 'unclassified';
+/** The envelope's native cause code (error.cause.code), which tells apart states that share one error code. */
+const nativeCode = (reply) => { const code = reply?.error?.cause?.code; return typeof code === 'string' && /^[A-Z_]{1,64}$/.test(code) ? code : 'none'; };
 const ax = async (operation, ...args) => JSON.parse(await run('/usr/bin/swift', [driver, app, operation, ...args], { timeout: 30_000 }));
 async function until(observe, accept, timeout) {
   const deadline = Date.now() + timeout;
@@ -101,8 +103,13 @@ try {
   // (launchReady, desktop/src/model.ts). The shared fixture's own connector needs only node, which the app's runtime has.
   await installFixtureSeat({ root: join(root, 'fixture'), runtime, node, env, cwd: fixture.participant, space });
   const intent = join(home, 'daemon', workspace.spaceSegment(space), 'service-connect.json');
+  // Stock setup asks for registration and connects only once it is registered (bin/daemon/setup.ts requestRegistration).
+  const registration = await call('daemon', 'register', '--space', space);
+  const outcome = registration.ok && /^[a-z-]{1,32}$/.test(registration.result?.outcome ?? '') ? registration.result.outcome : undefined;
+  label('setup.space-registered', outcome === 'registered' ? 'yes' : `no ${outcome ?? `${closedKind(registration)} ${nativeCode(registration)}`}`);
+  if (outcome !== 'registered') { for (const name of Object.values(NAMES)) notReached(name, 'the fixture space did not register this service'); finish(); }
   const connected = await call('daemon', 'service-connect', '--space', space);
-  label('setup.space-connected', connected.ok ? 'yes' : `no ${closedKind(connected)}`);
+  label('setup.space-connected', connected.ok ? 'yes' : `no ${closedKind(connected)} ${nativeCode(connected)}`);
   label('setup.intent-before', existsSync(intent) ? 'present' : 'absent');
   if (!connected.ok || !existsSync(intent)) { for (const name of Object.values(NAMES)) notReached(name, 'the fixture space did not connect to the service'); finish(); }
   await fixture.startManager();
