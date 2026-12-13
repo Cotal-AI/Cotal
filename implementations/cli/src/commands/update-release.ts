@@ -13,7 +13,7 @@ import { recordTelemetryFailure } from "../telemetry.js";
 import { c } from "../ui.js";
 import { updateCacheInstallKey } from "./update-caches.js";
 import { failUpdate } from "./update-failure-note.js";
-import { type CommandResult, RegistryUnavailable, StagingTimeout, parseNpmVersion, failure, message, rawStagingDiagnostic } from "./update-process.js";
+import { type CommandResult, FORWARDED_SIGNALS, RegistryUnavailable, StagingTimeout, finishInterrupt, parseNpmVersion, failure, message, rawStagingDiagnostic } from "./update-process.js";
 import type { UpdateRuntime } from "./update.js";
 
 export const MISSING_NPM_REMEDY = "Install npm or add it to this command's PATH, then retry.";
@@ -379,7 +379,7 @@ export async function checkReleaseArchives(version: string, rt: UpdateRuntime, t
  *  the caller has already decided without the check's answer. Call it on every path out. */
 export function startRecoveryArchiveCheck(version: string, rt: UpdateRuntime): { wait(): Promise<void>; settle(): Promise<void> } {
   const cancel = archiveCancel();
-  const outcome = checkReleaseArchives(version, rt, false, cancel).then(() => undefined, (error: unknown) => ({ error }));
+  const outcome = interruptibleArchives(version, rt, false, cancel).then(() => undefined, (error: unknown) => ({ error }));
   let accepted = false;
   return {
     async wait() { accepted = true; const failed = await outcome; if (failed) throw failed.error; },
@@ -391,6 +391,37 @@ export function startRecoveryArchiveCheck(version: string, rt: UpdateRuntime): {
       if (!accepted && failed?.error instanceof ReleaseCheckStopUnconfirmed) throw failed.error;
     },
   };
+}
+
+/** The archive checks of an update that are running now, and the signal that interrupted them. An interrupt that nothing else in this
+ *  process handles stops every one; once each has stopped its npm processes and removed its private cache, the process ends as the
+ *  signal would have ended it. From the replacement on the update handles interrupts itself, and then this leaves the signal alone. */
+const liveArchiveChecks = new Set<ArchiveCancel>();
+let archiveInterrupt: (typeof FORWARDED_SIGNALS)[number] | undefined;
+
+function onArchiveInterrupt(signal: NodeJS.Signals): void {
+  if (process.listenerCount(signal) > 1 || !(FORWARDED_SIGNALS as readonly string[]).includes(signal)) return;
+  archiveInterrupt ??= signal as (typeof FORWARDED_SIGNALS)[number];
+  for (const cancel of liveArchiveChecks) cancel.stop();
+}
+
+async function interruptibleArchives(version: string, rt: UpdateRuntime, timed: boolean, cancel: ArchiveCancel): Promise<ReadonlySet<string>> {
+  // On Windows the check's npm calls take no stop yet, so catching the interrupt there would wait for npm instead of ending.
+  if (process.platform !== "linux" && process.platform !== "darwin") return checkReleaseArchives(version, rt, timed, cancel);
+  if (liveArchiveChecks.size === 0) for (const signal of FORWARDED_SIGNALS) process.on(signal, onArchiveInterrupt);
+  liveArchiveChecks.add(cancel);
+  try { return await checkReleaseArchives(version, rt, timed, cancel); }
+  finally {
+    liveArchiveChecks.delete(cancel);
+    // An interrupted check never answers: the last one to finish its cleanup ends the process for all of them.
+    if (liveArchiveChecks.size > 0) { if (archiveInterrupt) await new Promise<never>(() => {}); }
+    else {
+      for (const signal of FORWARDED_SIGNALS) process.off(signal, onArchiveInterrupt);
+      const signal = archiveInterrupt;
+      archiveInterrupt = undefined;
+      if (signal) await finishInterrupt(signal);
+    }
+  }
 }
 
 export class ReleaseNotAvailable extends Error {
@@ -504,7 +535,7 @@ export async function waitForReleasePreflight(version: string, current: string, 
     try {
       if (!releasePackages) {
         updateStep("archives");
-        releasePackages = await checkReleaseArchives(version, rt);
+        releasePackages = await interruptibleArchives(version, rt, true, archiveCancel());
         if (!prepareExtensions()) return "refused";
         rt.out(`Checking installed extension dependencies for ${version}`);
       }
