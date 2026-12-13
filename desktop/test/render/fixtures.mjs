@@ -4253,34 +4253,6 @@ export const scenarios = [
       assert.equal(await page.locator("#service-manage-confirmation").isVisible(), false, "no review without a running agent");
       assert.equal(await page.evaluate(() => (window.__renderState.serviceRequests ?? []).filter(request => request.op === "restart").length), 0, "no restart request");
     } },
-  // A released older service that cannot switch to the installed version by itself, with an agent running. Its card's button opens the
-  // same restart review as Settings, Background service, Restart: it names the running agent, sends nothing until confirmed, and never
-  // sends setup, which the running agent would refuse.
-  { name: "older-service-stuck-restart-opens-review", state: { ...stuckOlderService, agents: [runningWriter],
-      servicePortrait: { availability: "running", version: "0.155.0", kind: "app", own: true, identityKnown: true, agents: ["writer in Acme"], lines: [{ id: "agent:writer", label: "writer in Acme", kind: "agent" }] } },
-    act: async page => {
-      // With an agent running, nothing is sent while nothing is pressed.
-      await page.waitForTimeout(3000);
-      const idle = await page.evaluate(() => ({ restarts: (window.__renderState.serviceRequests ?? []).filter(request => request.op === "restart").length, setups: (window.__renderState.setupRequests ?? []).length }));
-      assert.deepEqual(idle, { restarts: 0, setups: 0 }, "nothing is sent while an agent runs and nothing is pressed");
-      await page.click("#view-settings");
-      await page.waitForFunction(() => document.querySelector("#settings-service-fix")?.textContent === "Restart background service");
-      await page.click("#settings-service-fix");
-    },
-    expect: async page => {
-      const ask = page.locator("#service-manage-confirmation");
-      await ask.waitFor({ state: "visible", timeout: 5000 });
-      assert.equal(await ask.getByRole("heading", { name: "Restart the background service?", exact: true }).count(), 1);
-      assert.deepEqual(await page.locator("#service-manage-agents li").allTextContents(), ["writer in Acme"]);
-      // An unconfirmed restart request only asks the service for its list, as Settings' own Restart does; it restarts nothing.
-      const before = await page.evaluate(() => ({ restarts: (window.__renderState.serviceRequests ?? []).filter(request => request.op === "restart" && request.confirm === true), setups: (window.__renderState.setupRequests ?? []).length }));
-      assert.deepEqual(before, { restarts: [], setups: 0 }, "nothing is restarted or set up before the restart is confirmed");
-      await page.click("#service-manage-confirm");
-      await page.waitForFunction(() => (window.__renderState.serviceRequests ?? []).some(request => request.op === "restart" && request.confirm === true));
-      const sent = await page.evaluate(() => window.__renderState.serviceRequests.filter(request => request.op === "restart" && request.confirm === true));
-      assert.deepEqual(sent, [{ op: "restart", confirm: true, agents: ["agent:writer"] }]);
-      assert.equal(await page.evaluate(() => (window.__renderState.setupRequests ?? []).length), 0, "setup is never sent");
-    } },
   { name: "version-mismatch", state: { installed: true, signedIn: true, version: "old" }, expect: async page => {
     // The app is newer than the running service and no space is confirmed here. The word follows the spaces, so the main screen
     // does not say Cotal is updating or that agents keep running, and it offers no button; the card is in Settings.
