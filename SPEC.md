@@ -374,8 +374,11 @@ where `channel` is the plugin channel, `message` is the post's `id` and `seq` is
 stream sequence. Its `id`, which is also its JetStream message id, is
 `plugin-mention.<seq>.<id>.<principal>.<lifecycleUid>`, with `<principal>` the target's
 `<owner>.<actor>` and `<lifecycleUid>` the target's lifecycle from the ACL row, so a fan-out
-redelivered after a crash sends a duplicate the DM stream drops. The notice carries no authority:
-`readPluginMentionHistory` (§7.1) authorizes the caller again before it returns the post.
+redelivered after a crash sends a duplicate the DM stream drops. A receiver MUST treat a DM as a plugin
+mention notice only when its sender is the principal that holds the space's delivery lease, as for an
+anycast notice (§8.1); a DM from anyone else that carries the data part is an ordinary DM. The notice
+carries no authority: `readPluginMentionHistory` (§7.1) authorizes the caller again before it returns
+the post.
 
 A message delivered both live and durable is **one logical delivery**: receivers MUST deduplicate
 by `id` across classes (§8); the durable copy owns ack/commit; and a previously seen `id` MUST NOT
@@ -9622,6 +9625,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-12-09 | **A receiver checks the sender of a plugin mention notice (§4), additive.** A receiver treats a DM as a plugin mention notice only when its sender is the principal that holds the space's delivery lease, and handles a DM from anyone else as an ordinary DM, as for an anycast notice. |
 | 2026-12-09 | **The plugin channel rail is written down (§7.1), additive.** In a space whose route is enabled, read ACL entries cover a channel only on their own rail and, for a plugin channel, only for the same literal plugin id. Plugin channel joins, mention notices and history reads need both the live and the issued read list. The section states live delivery, replay and deduplication on a plugin channel, the two new `readHistory` refusals, the withheld `durableJoin`, the drop of `ext` names on CHAT, and the refusals on a changed route. |
 | 2026-12-09 | **Plugin channel mention notices and mention history (§3, §4, §7, §7.1, §8), additive.** The delivery daemon sends a target of a mention on a plugin channel a `cotalPluginMention` DM that carries the channel, the post's `id` and its EXT stream sequence and no content, and the `readPluginMentionHistory` op of the `delivery` control service returns that post after authorizing the caller again. The `ext` subject kind, the `EXT_<space>` stream, the `=plugin-channel-space` routing key, history reads on EXT, and the cases where a plugin channel differs from a CHAT channel (no durable copy, per-channel config ignored, the mention notice's stream sequence) are written down. |
 | 2026-12-01 | **Saved-session handles bind the native store, and replies keep native details on the host (§13.22), clarification.** A connector's `sessions.list` names the store it read and each record's revision. A handle binds both, and `spawn` refuses one whose store or revision changed. A request claims a handle before the Manager reads the store again and checks claim and expiry after, so two requests at once launch one seat. Connector rejection text, its `supported: false` reason, titles that show native details and filesystem diagnostics stay off the wire. A cursor is checked before its `cwd`, and a full table refuses `resource-exhausted` instead of dropping a live handle or cursor. A preserved-Manager resume rechecks the seat mode before each launch. Only a connector that implements `Connector.sessions` lists sessions. Revision 59's schemas and digests are unchanged. |
