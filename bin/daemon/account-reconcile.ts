@@ -1,9 +1,10 @@
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { mkSecretDir, writeSecretFileAtomic, type AuthSpaceCatalogAccount } from "@cotal-ai/core";
 import { importAccountComputerSpace, type SpaceCatalogSnapshot } from "@cotal-ai/cli/space-catalog";
 import type { ServiceConnections } from "./service.js";
-import type { HostedManager } from "./protocol.js";
+import { isDaemonSpaceName, type HostedManager } from "./protocol.js";
 import { cloudAliasOwnerKeys, cloudAliasRegistration, cloudSuccessorOwnerKey, findMesh, homeCotalDir, meshesDir, readMeshRegistry, recordMeshes, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import { observeWrite, writeDirectory, type ObserveWrite } from "./write-observation.js";
 import { foldManagerAuthorityRoute, knownMachineAccounts } from "@cotal-ai/auth";
@@ -169,19 +170,79 @@ export function holdOfflineAccountWithdrawal(home: string, space: string): void 
   saveAccountSpaces(file, saved);
 }
 
+/** A failed attempt holds a space for 30 s. The hold keeps the list row the attempt failed with, in the same record, so no
+ *  path can set or clear the time without the row. A hold is keyed by the space's name alone, as it has always been. */
+interface Holds {
+  set(space: string, failedWith?: string): void;
+  clear(space: string): void;
+  active(space: string): boolean;
+  /** Whether the list now carries a held space as served in a row that differs from the one it failed with. The same row again, or a
+   *  row that still marks it unavailable, keeps the hold. */
+  endedBy(row: { slug: string }, signature: string): boolean;
+}
+
+type HeldRow = { id: string; slug: string; registration?: unknown };
+
+function createHolds(): Holds {
+  const held = new Map<string, { until: number; failedWith?: string }>();
+  return {
+    set: (space, failedWith) => {
+      const now = Date.now();
+      for (const [key, hold] of held) if (hold.until <= now) held.delete(key);
+      held.set(space, { until: now + 30_000, ...(failedWith !== undefined ? { failedWith } : {}) });
+    },
+    clear: space => { held.delete(space); },
+    active: space => {
+      const hold = held.get(space);
+      if (!hold) return false;
+      if (Date.now() < hold.until) return true;
+      held.delete(space);
+      return false;
+    },
+    endedBy: (row, signature) => {
+      const failedWith = held.get(row.slug)?.failedWith;
+      return failedWith !== undefined && !("unavailable" in row) && failedWith !== signature;
+    },
+  };
+}
+
+/** What the wanted list says about one space's row: its binding revision, its id, a digest of its registration and whether it is
+ *  served. The digest stays in memory. The role is left out because starting a Manager never reads it. */
+const rowSignature = (row: HeldRow, bindingRevisions: Record<string, number>) =>
+  `${bindingRevisions[row.id]}:${row.id}:${row.registration === undefined ? "" : createHash("sha256").update(JSON.stringify(row.registration)).digest("hex")}:${"unavailable" in row ? "unavailable" : "ready"}`;
+
+/** Ends the holds on spaces an account leaves, except those another account still wants or has saved. */
+function releaseHolds(holds: Holds, spaces: Iterable<string>, owner: string, desiredByOwner: Map<string, Set<string>>, saved: Saved): void {
+  for (const space of spaces) {
+    const savedByOther = saved.spaces[space] !== undefined && saved.spaces[space]!.owner !== owner;
+    const wantedByOther = [...desiredByOwner].some(([key, wanted]) => key !== owner && wanted.has(space));
+    if (!savedByOther && !wantedByOther) holds.clear(space);
+  }
+}
+
+/** Replaces what an account wants. A space the new list drops, that nothing saved, loses its hold: no later list asks about it. */
+function replaceDesired(owner: string, desired: Set<string>, desiredByOwner: Map<string, Set<string>>, saved: Saved, holds: Holds): void {
+  releaseHolds(holds, [...(desiredByOwner.get(owner) ?? [])].filter(space => !desired.has(space) && saved.spaces[space] === undefined), owner, desiredByOwner, saved);
+  desiredByOwner.set(owner, desired);
+}
+
+/** The name goes in only when it is a space name the daemon accepts anywhere else; the account host's text never reaches the log raw. */
+const didNotStart = (space: string) => `daemon: the Manager for ${isDaemonSpaceName(space) ? space : "a space"} did not start; trying again when the list changes or in 30 seconds`;
+
 function clearOwnerState(
   owner: string,
   saved: Saved,
   refusals: Map<string, string>,
-  retryAt: Map<string, number>,
+  holds: Holds,
   managerOnly: Set<string>,
   desiredByOwner: Map<string, Set<string>>,
   persist: () => void,
 ): void {
   let changed = false;
+  releaseHolds(holds, desiredByOwner.get(owner) ?? [], owner, desiredByOwner, saved);
   for (const [space, state] of Object.entries(saved.spaces)) {
     if (state.owner !== owner) continue;
-    delete saved.spaces[space]; refusals.delete(space); retryAt.delete(space); managerOnly.delete(space); changed = true;
+    delete saved.spaces[space]; refusals.delete(space); holds.clear(space); managerOnly.delete(space); changed = true;
   }
   desiredByOwner.delete(owner);
   if (changed) persist();
@@ -198,7 +259,7 @@ function transferSpaceCustody(
   signedIn: Set<string>,
   desiredByOwner: Map<string, Set<string>>,
   refusals: Map<string, string>,
-  retryAt: Map<string, number>,
+  holds: Holds,
   persist: () => void,
   observe?: ObserveWrite,
 ): void {
@@ -211,7 +272,7 @@ function transferSpaceCustody(
   if (!signedIn.has(account.ownerKey) || !account.issuer || !account.sub || !desiredByOwner.get(account.ownerKey)?.has(space))
     throw new Error("Sign in again and refresh your spaces before moving this connection.");
   moveCatalogOwner(space, prior.owner, account.ownerKey, observe);
-  prior.owner = account.ownerKey; persist(); conflicts.delete(space); refusals.delete(space); retryAt.delete(space);
+  prior.owner = account.ownerKey; persist(); conflicts.delete(space); refusals.delete(space); holds.clear(space);
 }
 
 type ReportSpace = { id: string; slug: string };
@@ -280,20 +341,20 @@ async function disconnectAccountSpace(services: ServiceConnections, managers: Ma
 }
 
 /** Reconcile through the same checked service and Manager operations as local setup. */
-async function askForApprovalAgain(services: ServiceConnections, space: string, refusals: Map<string, string>, retryAt: Map<string, number>) {
+async function askForApprovalAgain(services: ServiceConnections, space: string, refusals: Map<string, string>, holds: Holds) {
   const result = await services.register(space, undefined, true);
-  if (result.outcome === "approval-required" || result.outcome === "pending") { refusals.delete(space); retryAt.delete(space); }
+  if (result.outcome === "approval-required" || result.outcome === "pending") { refusals.delete(space); holds.clear(space); }
   return result;
 }
 
-export function createAccountReconciler(home: string, services: ServiceConnections, managers: Managers, observe?: ObserveWrite, notify = () => {}) {
+export function createAccountReconciler(home: string, services: ServiceConnections, managers: Managers, observe?: ObserveWrite, notify = () => {}, log: (line: string) => void = () => {}) {
   const file = join(home, "daemon", "account-spaces.json"), saved = readSavedSpaces(file);
   const persist = () => saveAccountSpaces(file, saved, observe);
   const refusals = new Map<string, string>();
   const removing = new Set<string>();
   const attemptedSessions = new WeakMap<RemovalAttempt, AbortSignal | undefined>();
   const report = createHostingReport(saved, managers);
-  const retryAt = new Map<string, number>();
+  const holds = createHolds();
   const managerOnly = new Set<string>();
   const conflicts = new Map<string, { owner: string; candidate: string; holder: string }>();
   const health = new Map<string, number>();
@@ -314,7 +375,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
     if (owner) desiredByOwner.set(owner, new Set([...(desiredByOwner.get(owner) ?? []), space]));
     clearCompletedLocalWithdrawal(home, space);
     const state = saved.spaces[space];
-    if (state) { delete state.removedAt; delete state.removalAttempt; persist(); retryAt.delete(space); }
+    if (state) { delete state.removedAt; delete state.removalAttempt; persist(); holds.clear(space); }
   };
   const desiredByOwner = new Map<string, Set<string>>();
   const desiredAll = () => new Set([...desiredByOwner.values()].flatMap(set => [...set]));
@@ -323,7 +384,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
     delete saved.spaces[space];
     try { persist(); }
     catch (error) { saved.spaces[space] = state; throw error; }
-    refusals.delete(space); retryAt.delete(space); managerOnly.delete(space);
+    refusals.delete(space); holds.clear(space); managerOnly.delete(space);
   };
   const mayAttempt = (attempt: RemovalAttempt, signal?: AbortSignal) => !attemptedSessions.has(attempt) || attemptedSessions.get(attempt) !== signal;
   const autoRemove = async (space: string, state: ManagedSpace, signal?: AbortSignal) => {
@@ -356,7 +417,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
     if (state.removalAttempt && !retryStalePair(home, space, state.removalAttempt, mayAttempt(state.removalAttempt, signal))) return;
     try { await disconnect(space); }
     catch {
-      refusals.set(space, DISCONNECT_REFUSED); retryAt.set(space, Date.now() + 30_000);
+      refusals.set(space, DISCONNECT_REFUSED); holds.set(space);
       await autoRemove(space, state, signal);
       return;
     }
@@ -367,17 +428,17 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
     if (!current()) return;
     if (snapshot.spaces.some(row => !Number.isSafeInteger(bindingRevisions[row.id]) || bindingRevisions[row.id]! <= 0 || bindingRevisions[row.id]! > revision)) throw new Error("invalid binding revisions");
     const desired = new Set(snapshot.spaces.map(row => row.slug));
-    desiredByOwner.set(account.ownerKey, desired);
+    replaceDesired(account.ownerKey, desired, desiredByOwner, saved, holds);
     const failures = report.desired(account.ownerKey, snapshot.spaces);
     const login = loadIdpSession(home, account.idpUrl);
     const session = login?.sub ? managerLogin(account.idpUrl, login.sub, login.token).session : undefined;
     for (const [space, state] of Object.entries(saved.spaces)) {
-      if (state.owner !== account.ownerKey || desired.has(space) || withdrawn(home, space, state.owner, state.id, state.revision, session) || Date.now() < (retryAt.get(space) ?? 0)) continue;
+      if (state.owner !== account.ownerKey || desired.has(space) || withdrawn(home, space, state.owner, state.id, state.revision, session) || holds.active(space)) continue;
       if (state.removedAt !== undefined) { if (fresh) { delete saved.spaces[space]; persist(); } continue; }
       await removeUndesired(space, state, signal);
     }
     await reconcileDesiredSpaces({ account, snapshot, bindingRevisions, fresh, signal, session, failures, saved, persist, conflicts,
-      refusals, retryAt, managerOnly, managers, services, home, observe, connectedHere, disconnect });
+      refusals, holds, managerOnly, managers, services, home, observe, connectedHere, disconnect, log });
   });
   const repairRemoval = (space: string, withdrawnOnly: boolean) => serial(async () => {
     const state = saved.spaces[space];
@@ -417,16 +478,16 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
       ...(progress ? { removal: progress } : {}), ...(lastRefusal ? { lastRefusal } : {}), ...(deferred ? { windowsActivationDeferred: true as const } : {}), custodyRecovery: recoveryFor(space) };
   };
   return { apply, localRemoval, localAddition, serial, repairRemoval,
-    askAgain: (space: string) => serial(() => askForApprovalAgain(services, space, refusals, retryAt)),
+    askAgain: (space: string) => serial(() => askForApprovalAgain(services, space, refusals, holds)),
     attemptedRemoval: (space: string) => saved.spaces[space]?.removalAttempt !== undefined,
     accountHealth(owner: string, answering: boolean) { health.set(owner, answering ? 0 : (health.get(owner) ?? 0) + 1); },
     transfer: (space: string, account: AuthSpaceCatalogAccount, expectedHolder: string, signal: AbortSignal) => serial(async () => {
-      transferSpaceCustody(space, account, expectedHolder, signal, saved, conflicts, recoverable, signedIn, desiredByOwner, refusals, retryAt, persist, observe);
+      transferSpaceCustody(space, account, expectedHolder, signal, saved, conflicts, recoverable, signedIn, desiredByOwner, refusals, holds, persist, observe);
     }),
     hostedManagers: (rows: readonly ReportSpace[]) => answeringManagers(managers, rows), managerStartFailures: (account: AuthSpaceCatalogAccount, rows: readonly ReportSpace[], computer: string) => report.managerStartFailures(account.ownerKey, rows, computer, row => movedToCurrentCloud(saved.spaces[row.slug], account, row)),
     custody: (owner: string) => accountCustody(saved, owner),
-    retainAccounts(owners: string[]) { signedIn = new Set(owners); for (const key of desiredByOwner.keys()) if (!signedIn.has(key)) { desiredByOwner.delete(key); report.forget(key); } },
-    logoutOwner: (owner: string) => { clearOwnerState(owner, saved, refusals, retryAt, managerOnly, desiredByOwner, persist); report.forget(owner); },
+    retainAccounts(owners: string[]) { signedIn = new Set(owners); for (const [key, spaces] of desiredByOwner) if (!signedIn.has(key)) { releaseHolds(holds, spaces, key, desiredByOwner, saved); desiredByOwner.delete(key); report.forget(key); } },
+    logoutOwner: (owner: string) => { clearOwnerState(owner, saved, refusals, holds, managerOnly, desiredByOwner, persist); report.forget(owner); },
     spacesForOwner: (owner: string): string[] => Object.entries(saved.spaces).filter(([, state]) => state.owner === owner && state.removedAt === undefined).map(([space]) => space),
     ownerForSpace: (space: string): string | undefined => saved.spaces[space]?.owner,
     view: () => {
@@ -438,12 +499,12 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
 }
 
 async function reconcileDesiredSpaces({ account, snapshot, bindingRevisions, fresh, signal, session, failures, saved, persist, conflicts,
-  refusals, retryAt, managerOnly, managers, services, home, observe, connectedHere, disconnect }: {
+  refusals, holds, managerOnly, managers, services, home, observe, connectedHere, disconnect, log }: {
   account: AuthSpaceCatalogAccount; snapshot: SpaceCatalogSnapshot; bindingRevisions: Record<string, number>; fresh: boolean; signal?: AbortSignal;
   session?: string; failures: Map<string, ManagerStartFailureCode>; saved: Saved; persist: () => void;
-  conflicts: Map<string, { owner: string; candidate: string; holder: string }>; refusals: Map<string, string>; retryAt: Map<string, number>;
+  conflicts: Map<string, { owner: string; candidate: string; holder: string }>; refusals: Map<string, string>; holds: Holds;
   managerOnly: Set<string>; managers: Managers; services: ServiceConnections; home: string; observe?: ObserveWrite;
-  connectedHere: (space: string) => boolean; disconnect: (space: string) => Promise<void>;
+  connectedHere: (space: string) => boolean; disconnect: (space: string) => Promise<void>; log: (line: string) => void;
 }) {
     for (const row of snapshot.spaces) {
       signal?.throwIfAborted();
@@ -465,7 +526,9 @@ async function reconcileDesiredSpaces({ account, snapshot, bindingRevisions, fre
         catch { refusals.set(row.slug, "local removal could not stop the space; inspect daemon status"); }
         continue;
       }
-      if (Date.now() < (retryAt.get(row.slug) ?? 0)) continue;
+      // Taken before the import below, which replaces row.registration with its checked copy: a hold must compare the row as the list sent it.
+      const signature = rowSignature(row, bindingRevisions);
+      if (holds.active(row.slug) && !holds.endedBy(row, signature)) continue;
       let awaitingManager = true;
       try {
         if ("unavailable" in row) throw new ManagerStartupError("space-unavailable", "account space is currently unavailable");
@@ -478,13 +541,13 @@ async function reconcileDesiredSpaces({ account, snapshot, bindingRevisions, fre
         const check = await checkHostingPrerequisite(row.slug, home, observe);
         failures.delete(row.id);
         const manager = await ensureHostedManager(row.slug, managers);
-        if (isManagerStatusScopeRefused(manager)) { failures.set(row.id, "permission-denied"); retryAt.set(row.slug, Date.now() + 30_000); continue; }
+        if (isManagerStatusScopeRefused(manager)) { failures.set(row.id, "permission-denied"); holds.set(row.slug, signature); log(didNotStart(row.slug)); continue; }
         if (manager.state !== "answering") throw new Error("Manager is not answering");
         awaitingManager = false;
         if (!manager.connectors?.some(connector => connector.state === "available")) throw new Error("no available application");
         if (check.outcome === "unsupported-by-space") {
           managerOnly.add(row.slug);
-          refusals.delete(row.slug); retryAt.delete(row.slug);
+          refusals.delete(row.slug); holds.clear(row.slug);
           continue;
         }
         managerOnly.delete(row.slug);
@@ -495,7 +558,7 @@ async function reconcileDesiredSpaces({ account, snapshot, bindingRevisions, fre
           const registered = await services.register(row.slug);
           if (registered.outcome === "approval-required" || registered.outcome === "pending") {
             // The owner's approval is not this computer's to give. Ask again later, refuse nothing.
-            refusals.delete(row.slug); retryAt.set(row.slug, Date.now() + 30_000);
+            refusals.delete(row.slug); holds.set(row.slug);
             continue;
           }
           if (registered.outcome !== "registered") throw new Error("reason" in registered && closedProposalReason(registered.reason) ? registered.reason : registered.outcome);
@@ -503,10 +566,11 @@ async function reconcileDesiredSpaces({ account, snapshot, bindingRevisions, fre
           if (connected.state !== "connected") throw new Error(connected.state);
         }
         signal?.throwIfAborted();
-        refusals.delete(row.slug); conflicts.delete(row.slug); retryAt.delete(row.slug);
+        refusals.delete(row.slug); conflicts.delete(row.slug); holds.clear(row.slug);
       } catch (error) {
         const safe = error instanceof Error && /^[a-z -]{1,100}$/i.test(error.message) ? error.message : "space connection refused; inspect daemon status";
-        refusals.set(row.slug, safe); retryAt.set(row.slug, Date.now() + 30_000);
+        refusals.set(row.slug, safe); holds.set(row.slug, signature);
+        if (awaitingManager) log(didNotStart(row.slug));
         if (awaitingManager && !managers.hasLiveChild(row.slug) && (error instanceof ManagerStartupError || !managers.startupFailure(row.slug)))
           failures.set(row.id, managerStartupCode(error));
       }

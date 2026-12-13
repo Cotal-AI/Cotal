@@ -103,6 +103,7 @@ try {
     'seeded-connectors/claude/.claude-plugin/plugin.json',
     'seeded-connectors/claude/.mcp.json',
     'seeded-connectors/claude/hooks/hooks.json',
+    'seeded-connectors/claude/types/index.d.ts',
     'seeded-connectors/claude/dist/mcp.cjs',
     'seeded-connectors/claude/dist/seat.cjs',
     'seeded-connectors/claude/dist/hook.cjs',

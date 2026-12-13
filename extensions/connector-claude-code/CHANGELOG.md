@@ -1,5 +1,32 @@
 # @cotal-ai/connector-claude-code
 
+## 0.205.2
+
+### Patch Changes
+
+- 76bea31: Fix the Claude Code hooks module so that Claude Code loads it. In 0.205.0 and 0.205.1 Claude Code refused the whole module at start, so none of its hooks ran: a connected conversation got no native turns, steering, interrupts or incoming-message delivery. The hold's state write is now a plain function, and the plugin declares its saved state in `types/index.d.ts`, which the installed plugin carries.
+
+## 0.205.1
+
+No changes in this release.
+
+## 0.205.0
+
+### Patch Changes
+
+- ff0264f: A Claude Code conversation in an app that stops idle sessions, such as Orca or T3 Code, now stays held while it has a Cotal connection or a request waiting for approval, with no turn spent on it. The plugin used to ask Claude to start a silent hold as a background command, ask it again every 110 minutes, and keep a turn from ending until it did; when Claude did not, the app stopped the session and the connection ended. The plugin's hooks module now starts the hold itself when the connection opens or the request is left pending, and before Claude Code's 2-hour limit for a background command it starts the next hold and stops the current one. It stops the hold with Claude Code's task stop, which shows Claude nothing, when the conversation disconnects, the session ends, or the request is decided; a background command that ended by itself would start a turn. Claude is told nothing about it, and the Stop hook no longer blocks a turn for it.
+
+## 0.204.0
+
+### Patch Changes
+
+- 98e6b79: An agent holding the `artifacts` capability can now fetch a file attached in a channel it reads with the new `cotal_artifact_fetch` tool, which saves it in the agent's workspace. The tool takes the artifact's digest and channel. It checks the bytes against the digest before writing anything, and saves the file privately at `.cotal/attachments/<digest>/<name>` under the session's workspace root. A symbolic link or another user's file on the way is refused, and the attachments folder holds an ignore file so fetched files stay out of the workspace's commits. A PNG, JPEG, GIF or WebP image of up to 2 MiB also comes back as an image in hosts that show tool images: Claude Code, Codex, Jcode and pi. OpenCode and Hermes give the path. A session started outside a manager has no workspace root, and the tool refuses there.
+  
+  Each connector now passes the workspace root to every managed session, including one with events off. Only `COTAL_EVENTS` turns on the event plane, as before.
+  
+  For integrators, `@cotal-ai/core` adds `beginPut` and `commitPut`, the two ends of an artifact put for a caller that hashes the bytes itself and sends them to the upload link, such as a browser. `putArtifact` is unchanged and now uses them. Tool results in `@cotal-ai/connector-core` can carry images.
+- 258e0f5: A Claude Code turn that ends on an error now ends its run turn as blocked with Claude's error, instead of done. Claude reports a failed turn with its `StopFailure` hook, and the connector used to treat it like any other idle, so a workflow task whose model did not exist read as succeeded. `AgentPresence.setStatus` now takes the failure text, and the turn boundary yields `blocked` with that text as its note. The error also comes from `last_assistant_message` when Claude sends no `error_details`, as Claude 2.1.340 does for an unknown model.
+
 ## 0.203.6
 
 No changes in this release.

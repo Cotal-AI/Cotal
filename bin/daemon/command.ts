@@ -52,7 +52,7 @@ import { nativeDaemonLog } from "./native-log.js";
 import { readReceipt, unitReceiptFile } from "./install-receipt.js";
 import { readWorkerStartup, recordWorkerStartup, WorkerLaunchFailure } from "./worker-startup-report.js";
 import type { DaemonPeerLifetime } from "./lifetime.js";
-import { isWaitingRestore, isWorkflowUpdateWait, linuxUpdateActivationFenced, liveUpdateClosureOwner, readUpdateRecovery } from "@cotal-ai/workspace";
+import { isDamagedUpdateRecord, isWaitingRestore, isWorkflowUpdateWait, linuxUpdateActivationFenced, liveUpdateClosureOwner, readUpdateRecovery, readUpdateRecoveryState, unverifiedUpdateRecord } from "@cotal-ai/workspace";
 import type { ConnectCheckResult, DaemonStatus, RegisterResult, ServiceConnectionResult } from "./protocol.js";
 import { HostedWorkflowsActive } from "./manager-children.js";
 
@@ -765,8 +765,9 @@ async function prepareDaemonStartup(args: ParsedArgs) {
     automaticCustodyPaused = disposition === "paused" || disposition === "pending";
   }
   const { finishNativeStartupRollback, recordNativeStartupRollback, withNativeStartupRecoveryReconcile } = await import("./startup-recovery.js");
-  const deferredRecovery = readUpdateRecovery();
-  automaticCustodyPaused ||= linuxUpdateActivationFenced(deferredRecovery);
+  const recoveryState = readUpdateRecoveryState();
+  const deferredRecovery = recoveryState.kind === "valid" ? recoveryState.record : undefined;
+  automaticCustodyPaused ||= isDamagedUpdateRecord(recoveryState) || linuxUpdateActivationFenced(deferredRecovery);
   const observedLiveUpdater = !automaticCustodyPaused && deferredRecovery !== undefined && liveUpdateClosureOwner(deferredRecovery);
   const recoveryRuntime = { ...updateRuntime, recoverExecution: recoverExecutionUpdate };
   const daemonHomeRaw = (args.values as { "daemon-home"?: string })["daemon-home"];
@@ -921,7 +922,9 @@ async function serve(args: ParsedArgs): Promise<void> {
     if (observedLiveUpdater) {
       recoveryTimer = setInterval(() => {
         if (closed || recoveryBusy) return;
-        const record = readUpdateRecovery();
+        const watched = readUpdateRecoveryState();
+        if (isDamagedUpdateRecord(watched)) { clearInterval(recoveryTimer); process.stderr.write(`daemon: ${unverifiedUpdateRecord}\n`); return; }
+        const record = watched.kind === "valid" ? watched.record : undefined;
         if (!record) { clearInterval(recoveryTimer); return; }
         if (linuxUpdateActivationFenced(record)) { clearInterval(recoveryTimer); return; }
         if (liveUpdateClosureOwner(record)) return;
@@ -940,10 +943,13 @@ async function serve(args: ParsedArgs): Promise<void> {
             await updates?.close();
             await running.close(retainManagers);
             resolve();
+          } else if (isDamagedUpdateRecord(readUpdateRecoveryState())) {
+            process.stderr.write(`daemon: ${unverifiedUpdateRecord}\n`);
           } else if (readUpdateRecovery()) {
             process.stderr.write("daemon: interrupted update remains paused; read daemon status and run `cotal update --self`\n");
           } else process.stderr.write("daemon: updater completed; no interrupted-update recovery remains\n");
         }).catch((error: unknown) => {
+          if (isDamagedUpdateRecord(readUpdateRecoveryState())) { process.stderr.write(`daemon: ${unverifiedUpdateRecord}\n`); return; }
           process.stderr.write(`daemon: guarded interrupted-update recovery refused: ${error instanceof Error ? error.message : String(error)}; run \`cotal update --self\`\n`);
         }).finally(() => { if (retainManagers) { running.abortHostedHandoff(); return; } return running.abortGenerationRestart().catch((error: unknown) => {
           process.stderr.write(`daemon: interrupted-update admission release refused: ${error instanceof Error ? error.message : String(error)}\n`);
@@ -951,11 +957,11 @@ async function serve(args: ParsedArgs): Promise<void> {
       }, 1000);
       recoveryTimer.unref();
     }
-    void ownership.then(observation => {
+    void ownership.then(() => {
       if (closed) return;
-      const verified = observation.state === "owned";
+      // A request can replace an unfinished startup check, so the watcher reads the current answer.
       stopWatching = watchDaemonGeneration(binVersion(), async (version) => {
-        if (!verified) throw new Error("no verified native launch marker; automatic activation is unavailable; use the installed CLI to restart this daemon");
+        if (!owned) throw new Error("no verified native launch marker; automatic activation is unavailable; use the installed CLI to restart this daemon");
         // The service restart stops every process of this service, the daemon's own update included.
         if (updates?.updating() && !(await import("./update-scope.js")).automaticUpdateOutsideDaemon()) throw new Error("this daemon's update is still finishing");
         planUninstall(paths, home);
@@ -966,7 +972,7 @@ async function serve(args: ParsedArgs): Promise<void> {
         await updates?.close();
         await running.close(retainManagers);
         resolve();
-      }, (line) => process.stderr.write(`${line}\n`), (version, reason) => running.generationPending(version, reason), verified, workflowWait);
+      }, (line) => process.stderr.write(`${line}\n`), (version, reason) => running.generationPending(version, reason), () => owned, workflowWait);
     });
     const stop = () => { closed = true; clearInterval(recoveryTimer); provenance.abort(); stopWatching(); void updates!.close().then(() => running.close(nativeLaunchd)).then(resolve, reject); };
     void running.stopped.then(stop, reject);

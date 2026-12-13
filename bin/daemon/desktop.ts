@@ -5,7 +5,8 @@ import { defaultComputerName } from "./computer-name.js";
 import { computerName } from "./name-validation.js";
 import { arch, homedir, platform, release, totalmem } from "node:os";
 import type { Readable, Writable } from "node:stream";
-import { CommandFailure, homeCotalDir, isDiskFull, readLocalRecordSource, readMeshRegistry, readUpdateSettings, setUpdateSetting } from "@cotal-ai/workspace";
+import { CommandFailure, homeCotalDir, isDiskFull, readLocalRecordSource, readMeshRegistry, readUpdateChoices, writeUpdateChoices, type UpdateChoices } from "@cotal-ai/workspace";
+import { isUpdateSettingsRefusalSentence, updateSettingsRefusalSentence } from "./update-settings-refusals.js";
 import { loadIdpSession, normalizeIdpUrl, signedInMachineAccounts } from "@cotal-ai/auth";
 import { daemonConnectionLost, loginViaDaemon, updateViaDaemon, openVerified, queryDaemon, readLine, type QueryOptions } from "./client.js";
 import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES, EndpointRefusal } from "./endpoint.js";
@@ -780,8 +781,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
   let omittedRelativePathEntries: readonly string[] = [];
   try {
     if (req.op === "update-policy") {
-      const settings = req.auto !== undefined ? setUpdateSetting("auto", req.auto) : req.notify !== undefined ? setUpdateSetting("notify", req.notify) : readUpdateSettings();
-      emit({ v: 1, event: "result", ok: true, result: settings });
+      emit(updatePolicyFrame(req));
       return;
     }
     if (req.op === "about") {
@@ -920,7 +920,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
     const native = refusal?.reason ? { code: "NOT_ANSWERING", detail: { waitSeconds, startupReason: refusal.reason } } : e instanceof CommandFailure ? e.native : undefined;
     const baseMessage = notAnswering ? `Cotal asked the background service on this computer to start, and it ${waitSeconds !== undefined ? `did not answer within ${waitSeconds} seconds.` : "has not answered."}${refusal ? ` It refused to start: ${refusal.message}` : ""}`
       : e instanceof CommandFailure && (e.code === "CONFLICT" || req.op === "setup" || req.op === "install" || req.op === "remove-service" || req.op === "restart" || req.op === "service" || req.op.startsWith("agent-app") || req.op.startsWith("repair-")) ? e.message
-      : e instanceof CommandFailure && req.op === "update-settings" && e.native?.code === "OPERATION_FAILED" ? e.message
+      : e instanceof CommandFailure && req.op === "update-settings" && (e.native?.code === "OPERATION_FAILED" || isUpdateSettingsRefusalSentence(e.message)) ? e.message
       : code === "NOT_RUNNING" ? (stoppedByYou
         ? "You stopped the background service. Start it to run agents on this computer again."
         : stoppedService
@@ -937,6 +937,24 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
     emit({ v: 1, event: "result", ok: false, error: { code, message, ...(stoppedService ? { detail: { installed: true, ...(stoppedByYou ? { stopped: "by-you" } : {}), ...(stoppedAccount ? { account: stoppedAccount } : {}) } } : e instanceof EndpointRefusal && e.runtimeCause ? { detail: { runtimeCause: e.runtimeCause } } : {}),
       ...(e instanceof CommandFailure && (req.op === "setup" || req.op === "install" || req.op === "restart" || req.op === "remove-service" || req.op === "service" || req.op.startsWith("agent-app") || req.op.startsWith("repair-")) ? { remedy: notAnswering ? "choose Repair." : e.remedy, native } : {}),
     } });
+  }
+}
+
+/** The app's update preferences. A read answers only when every choice is known, so the app never shows a choice the
+ *  person did not make; otherwise it fails as an unreadable preference. A set names a refusal in a plain sentence. */
+function updatePolicyFrame(req: Extract<DesktopRequest, { readonly op: "update-policy" }>): unknown {
+  const known = (saved: UpdateChoices) => ({ v: 1, ...(saved.auto === "unknown" ? {} : { auto: saved.auto }), ...(saved.notify === "unknown" ? {} : { notify: saved.notify }) });
+  if (req.auto === undefined && req.notify === undefined) {
+    const saved = readUpdateChoices();
+    if (saved.auto === "unknown" || saved.notify === "unknown") throw new Error("update preferences could not be read");
+    return { v: 1, event: "result", ok: true, result: known(saved) };
+  }
+  try {
+    return { v: 1, event: "result", ok: true, result: known(writeUpdateChoices({ auto: req.auto, notify: req.notify }).saved) };
+  } catch (e) {
+    const message = updateSettingsRefusalSentence(e);
+    if (message === undefined || !(e instanceof CommandFailure)) throw e;
+    return { v: 1, event: "result", ok: false, error: { code: e.code, message } };
   }
 }
 

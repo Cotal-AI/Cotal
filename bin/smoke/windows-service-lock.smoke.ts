@@ -19,6 +19,7 @@ import { restartDesktopService } from "../daemon/service-manage.js";
 import { startInstalled, stopInstalled } from "../daemon/service-stop.js";
 import { windowsGenerationLifecycle } from "../daemon/update-generation-win32.js";
 import { cleanWindowsUpdate, renderWindowsUpdateTask } from "../daemon/update-windows.js";
+import { WINDOWS_TASK_NO_LIMIT } from "../daemon/update-handoff-limit.js";
 import { captureWindowsAutomaticActivation } from "../daemon/update-windows-activation.js";
 import { withTaskScheduler } from "./fixtures/windows-service-scheduler.js";
 
@@ -244,7 +245,8 @@ async function interruptedActivation(home: string) {
   const nonce = randomBytes(16).toString("hex"), name = `cotal-update-${nonce}`;
   const source = join(home, `${name}.xml`);
   const argv = [process.execPath, join(home, "unused-helper.js"), nonce, home];
-  const bytes = renderWindowsUpdateTask(sid, argv, home);
+  // A receipt with no limit fields stands for a task registered before limits existed.
+  const bytes = renderWindowsUpdateTask(sid, argv, home, WINDOWS_TASK_NO_LIMIT);
   const bootId = win32ProcessBinding().bootId();
   const now = Date.now();
   // The staged install finished and drained; the captured owner lifetime is no longer live.

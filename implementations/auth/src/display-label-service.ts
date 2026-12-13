@@ -90,7 +90,7 @@ export async function openDisplayLabelService(wiring: Wiring, probe?: (nc: NatsC
       [DISPLAY_LABEL_LIST_MANY]: labelListHandler(deps, labels, true),
       [DISPLAY_LABEL_PURGE]: labelPurgeHandler(deps, client.nc),
     };
-    return { handlers, close: client.close };
+    return { handlers, close: client.close, closeClass: client.closeClass };
   } catch (error) { await client.close(); throw error; }
 }
 

@@ -8,7 +8,7 @@ import { claimGlobalNpmUpdateLock } from "@cotal-ai/workspace";
 import { submitSystemdUnitControl } from "@cotal-ai/cli";
 import { update, updateRuntime, installedCliVersion, localUpdateManagers, readManagerContinuity, readUpdateManagerContinuity, updateManagerPin, repairInstallModes, verifyGlobalEntry } from "@cotal-ai/cli/update";
 import { withIdpSessionDir, withRemoteExchangeRetry } from "@cotal-ai/auth";
-import { brokerAddressKey, assertRecordIdentity, CommandFailure, homeCotalDir, isWaitingRestore, readUpdateRecovery, claimUpdateClosureAccess, recordUpdateActivation, writeUpdateRecovery, resolveControlTarget, type UpdateAdmission } from "@cotal-ai/workspace";
+import { brokerAddressKey, assertRecordIdentity, CommandFailure, homeCotalDir, isDamagedUpdateRecord, isWaitingRestore, readUpdateRecovery, readUpdateRecoveryState, unverifiedUpdateRecord, claimUpdateClosureAccess, recordUpdateActivation, writeUpdateRecovery, resolveControlTarget, type UpdateAdmission } from "@cotal-ai/workspace";
 import { askManager } from "@cotal-ai/workspace/control";
 import { daemonPaths, daemonUserServiceEnv, EndpointRefusal, type DaemonPaths } from "./endpoint.js";
 import { managerViaDaemon, pendingHostedWorkflow, queryDaemon } from "./client.js";
@@ -530,6 +530,9 @@ async function legacyAgentBlock(space: string, instanceId: string, agentCount: n
 }
 
 const composed: Command = { ...command, async run(args) {
+  const recoveryState = readUpdateRecoveryState();
+  if (isDamagedUpdateRecord(recoveryState) && args.values.check !== true && !args.values.auto && !args.values.notify)
+    throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", unverifiedUpdateRecord);
   const bounded = boundedLinuxUpdater(process.env.COTAL_UPDATE_PARENT ? process.ppid : process.pid);
   if (process.platform === "linux" && !bounded && args.values.check !== true && !args.values.auto && !args.values.notify) recheckLinuxUpdate();
   const finishRollback = args.values.check !== true && !args.values.auto && !args.values.notify && !process.env.COTAL_UPDATE_PARENT;
@@ -559,7 +562,7 @@ const composed: Command = { ...command, async run(args) {
   let admission: UpdateAdmission | undefined;
   const staged = Boolean(logicalExecutionEntry() && !updateRuntime.checkout() && (process.platform === "linux" || process.platform === "darwin"));
   const standaloneReconcile = args.values.self !== true && !process.env.COTAL_UPDATE_PARENT;
-  const recoveryAdmission = readUpdateRecovery(), inheritedAdmission = journaledAdmission(recoveryAdmission, updateRuntime.version());
+  const recoveryAdmission = recoveryState.kind === "valid" ? recoveryState.record : undefined, inheritedAdmission = journaledAdmission(recoveryAdmission, updateRuntime.version());
   if (inheritedAdmission && process.env.COTAL_UPDATE_PARENT === String(process.ppid) && recoveryAdmission?.owner?.pid === process.ppid) {
     const release = claimUpdateClosureAccess(); release();
     admission = inheritedAdmission;
@@ -684,6 +687,9 @@ const composed: Command = { ...command, async run(args) {
         return { entry: execution.entry, get journal() { return execution.journal; }, preflight: execution.preflight, restore: execution.restore, verify: execution.verify, complete: execution.complete, discard: execution.discard, publish() {
           const recovery = readUpdateRecovery();
           if (!recovery || !admission) throw new Error("target admission has no bound update transaction");
+          // writeUpdateRecovery measures the whole record before it writes. This runs after the snapshot and the attempt count, so a refusal here
+          // would leave them. The admission it adds comes from the target's pre-install receipt, whose output the parent stops reading at 1 MiB, so
+          // it cannot pass the record limit.
           writeUpdateRecovery({ ...recovery, admission });
           recordUpdateActivation(logicalExecutionEntry()!, version, admission.disposition === "deferred" ? admission.reason : undefined);
           execution.publish();

@@ -1,5 +1,33 @@
 # @cotal-ai/core
 
+## 0.205.2
+
+### Patch Changes
+
+- 10f5d38: Setting up the streams of a space that already exists sends 34 requests to the broker where it sent 45, for a space without plugin channels. Setup reads each of the space's 33 streams once. For 12 of them it sends a create only when the read does not show the config the stream should have, and the broker still refuses one that differs. The other streams are created only when they are absent. A read the broker refuses or does not answer is an error, and is not taken for a missing stream.
+
+## 0.205.1
+
+### Patch Changes
+
+- e167d8e: An endpoint describe that gets no reply now waits longer between its repeat requests, so a 10 second wait sends about 8 requests where it sent about 40. The gap starts at 250 ms and doubles up to 2 seconds inside the same deadline, so a manager that registers late is still found, at most 2 seconds after it registers.
+
+## 0.205.0
+
+### Minor Changes
+
+- ac4e910: `fetchArtifact`, `beginPut` and `commitPut` can now be cancelled with an `AbortSignal`, passed as `{ signal }` in a new optional last argument. Once the signal aborts, the call rejects with the signal's reason, sends no further endpoint call or `fetch-chunk`, and stops a range request that the store has not answered. A call without a signal behaves as before.
+
+## 0.204.0
+
+### Minor Changes
+
+- 98e6b79: An agent holding the `artifacts` capability can now fetch a file attached in a channel it reads with the new `cotal_artifact_fetch` tool, which saves it in the agent's workspace. The tool takes the artifact's digest and channel. It checks the bytes against the digest before writing anything, and saves the file privately at `.cotal/attachments/<digest>/<name>` under the session's workspace root. A symbolic link or another user's file on the way is refused, and the attachments folder holds an ignore file so fetched files stay out of the workspace's commits. A PNG, JPEG, GIF or WebP image of up to 2 MiB also comes back as an image in hosts that show tool images: Claude Code, Codex, Jcode and pi. OpenCode and Hermes give the path. A session started outside a manager has no workspace root, and the tool refuses there.
+  
+  Each connector now passes the workspace root to every managed session, including one with events off. Only `COTAL_EVENTS` turns on the event plane, as before.
+  
+  For integrators, `@cotal-ai/core` adds `beginPut` and `commitPut`, the two ends of an artifact put for a caller that hashes the bytes itself and sends them to the upload link, such as a browser. `putArtifact` is unchanged and now uses them. Tool results in `@cotal-ai/connector-core` can carry images.
+
 ## 0.203.6
 
 No changes in this release.

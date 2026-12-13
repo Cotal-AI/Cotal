@@ -159,6 +159,31 @@ type UngatedExemption = { reason: string; recheckBy: string };
 // pre-install check and the daemon client's reply wait count only the time the update ran.
 // 37 → 36 on 2026-12-12: the update waits freeze suite passes once those waits count a pause for at most two
 // seconds, and is gated through a fragment.
+// 36 → 37 on 2026-12-12: the Claude held chat suite is a red reproduction, held out of the gate until the
+// plugin's hooks module keeps a conversation under an app host held with no model turn.
+// 37 → 36 on 2026-12-12: the Claude held chat suite passes once the hooks module starts and renews the
+// hold, and is gated through a fragment.
+// 36 → 37 on 2026-12-12: the automatic update hand-off time limit suite is a red reproduction, held out of the gate until the macOS
+// and Windows hand-off jobs have a time limit and a deadline the daemon settles by.
+// 37 → 36 on 2026-12-13: the automatic update hand-off time limit suite passes once both jobs end at the
+// hand-off limit and the daemon settles a stale hand-off as a counted failure, and is gated through a fragment.
+// 36 → 37 on 2026-12-13: the describe republish suite is a red reproduction, held out of the gate until
+// an unanswered describe backs off between its re-publishes.
+// 37 → 36 on 2026-12-13: the describe republish suite passes once the gap between re-publishes doubles
+// from 250 ms to 2 s, and is gated through a fragment.
+// 36 → 37 on 2026-12-13: the opencode models and launch environment suite is a red reproduction, held out of the gate until
+// the model listing builds its environment the way the launch does.
+// 37 → 36 on 2026-12-13: the opencode models and launch environment suite passes once the model listing is read with the
+// environment a seat is launched with, and is gated through a fragment.
+// 36 → 37 on 2026-12-13: the enable during back-off suite is held out of the gate until two runs of it are
+// green, and is then gated through a fragment.
+// 37 → 36 on 2026-12-13: the enable during back-off suite passed twice at the head that carries its fix, and is
+// gated through a fragment.
+// 36 on 2026-12-13: the models-during-boot suite was gated through a fragment when it landed with its fix.
+// 36 → 37 on 2026-12-13: the damaged update record suite is a red reproduction, held out of the gate until a damaged update recovery
+// record is read by one bounded classification and every discretionary write waits for it.
+// 37 → 36 on 2026-12-13: the damaged update record suite has no failing cell and no cell that is not reached once the admission cell grades the
+// largest admission the pre-install receipt can carry, and is gated through a fragment.
 const EXPECTED_EXEMPTIONS = 36;
 // Reviewed 2026-12-01, when every date below fell due and reddened this gate. The entries written with
 // `standing` each name a tool, a login or an argument that no CI job supplies: the workflows install

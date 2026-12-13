@@ -93,6 +93,8 @@ export async function openAgentEndpoint(
   let steer: SteerAttachment | undefined;
   const steerFor: SteerAttachment = {
     served: () => steer?.served() ?? false,
+    reach: () => steer?.reach(),
+    as: () => steer?.as(),
     steer: (req, budget, signal) => steer!.steer(req, budget, signal),
     detach: () => steer?.detach(),
   };
@@ -100,7 +102,7 @@ export async function openAgentEndpoint(
     ...desk.handlers(), ...lane.handlers, ...naming.handlers, model.handler, model.choices,
     ...store.handlers, steerHandler(steerFor), ...optionHandlers(options), ...nativeHandlers(native),
   ] });
-  steer = steerLane.attach(opts.dispatcher?.steer);
+  steer = steerLane.attach(opts.dispatcher?.steer, store.serves ? store : undefined);
   const detachOptions = options.attach(opts.dispatcher?.options, () => showOptions());
   const detachNative = native.attach(opts.dispatcher?.native, authed, () => onNative());
   desk.served(serve.ready);
@@ -111,7 +113,9 @@ export async function openAgentEndpoint(
     // The native flags and the native counter go out in one presence record (SPEC §6), so no reader
     // sees the flag without its counter or a counter beside a false flag.
     const nativeFlagsNow = native.flags();
-    ep.setAgentEndpointPresence({ ...servedCommands(opts.dispatcher), sent: store.serves, steer: steerFor.served(), ...options.flags(), ...nativeFlagsNow },
+    const reach = steerFor.reach();
+    const steerAs = steerFor.as();
+    ep.setAgentEndpointPresence({ ...servedCommands(opts.dispatcher), sent: store.serves, steer: steerFor.served(), ...(reach ? { steerReach: reach } : {}), ...(steerAs ? { steerAs } : {}), ...options.flags(), ...nativeFlagsNow },
       nativeFlagsNow.nativeControls ? { seq: native.seq } : null).catch((e) => warn(`presence does not show what the agent endpoint serves: ${(e as Error).message}`));
     // The settings counter is shown exactly while the flag says `options` is served (SPEC §6).
     showOptions();

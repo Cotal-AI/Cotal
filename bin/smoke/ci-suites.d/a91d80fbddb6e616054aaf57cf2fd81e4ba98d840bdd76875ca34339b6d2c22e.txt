@@ -1,0 +1,4 @@
+# What a steer leaves in the read-back store: a row at the hand-over, a settle that moves the row and
+# the seq a page watches, a dropped steer whose words stay readable, and the store's room and reserve.
+# The real lane and store, no broker.
+smoke:steer-sent

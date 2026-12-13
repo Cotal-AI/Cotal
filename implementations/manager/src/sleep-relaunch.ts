@@ -36,7 +36,8 @@ import {
   userAuthStateDir,
 } from "@cotal-ai/workspace";
 import { authorizeNamedControl } from "./authorize.js";
-import { controlSession } from "./control-session.js";
+import { controlSessionBy } from "./control-session.js";
+import { SESSION_PROOF_MS } from "./session-recovery.js";
 import { launchFixedOptions, optInLaunchFields } from "./harness-resolution.js";
 import { seatModeRefusal } from "./harness-sessions.js";
 import { launchSpecForRun } from "./launch.js";
@@ -371,14 +372,20 @@ export async function relaunchSleepingSeat(
   let persisted = sleepInfo.sessionDigest !== undefined;
   let tempDir: string | undefined;
   let wakeEntry: ManagerResumeAgent;
+  // A Codex seat recovered after a Manager restart has the digest but not the rollout's path, so
+  // whether its conversation is still there is unknown. Its host resumes the recorded thread by id
+  // in the seat's own Codex home and refuses any other thread, so that resume is the check: no
+  // lookup decides fresh, and a refused resume leaves the seat asleep.
+  const resumeById = sessionFile === undefined && persisted && record.agent.launch.connector === "codex";
   try {
     if (sessionFile !== undefined) {
       persisted = existsSync(sessionFile);
       if (!persisted && record.agent.launch.connector === "claude") return claudeConversationGone(name, sleepInfo.sessionId);
       if (!persisted) conversation = "fresh";
-    } else if (persisted && record.agent.launch.connector === "claude") {
+    } else if (persisted && (record.agent.launch.connector === "claude" || resumeById)) {
       // The path is not kept across a Manager restart, so a Claude Code wake cannot tell its recorded
       // conversation is still there; the connector's reopen checks the transcript and refuses by name.
+      // A Codex wake reopens by id (resumeById).
     } else if (persisted && !sessionExistsOnHost(sleepInfo.sessionId)) {
       conversation = "fresh";
       persisted = false;
@@ -411,11 +418,11 @@ export async function relaunchSleepingSeat(
   }
 
   try {
-    const reply = await spawnWokenProcess(deps, record, wakeEntry, origSource, persisted);
+    const reply = await spawnWokenProcess(deps, record, wakeEntry, origSource, persisted, resumeById);
     if (!reply.ok) {
       // Only a proved exit permits a fresh-conversation retry within this wake. A Claude Code seat never
       // starts a new conversation in place of one it had.
-      if (reply.code === "OPERATION_FAILED" && conversation === "same" && persisted && !deps.m["agents"].has(name) && record.agent.launch.connector !== "claude") {
+      if (reply.code === "OPERATION_FAILED" && conversation === "same" && persisted && !resumeById && !deps.m["agents"].has(name) && record.agent.launch.connector !== "claude") {
         let disappeared: boolean;
         try {
           disappeared = sessionFile ? !existsSync(sessionFile) : !sessionExistsOnHost(sleepInfo.sessionId);
@@ -603,6 +610,7 @@ async function spawnWokenProcess(
   wakeEntry: ManagerResumeAgent,
   origSource: ManagerResumeAgent["launch"]["source"],
   persistedSession: boolean,
+  ownedFailureText = false,
 ): Promise<{ ok: true } | WakeRelaunchFailure> {
   const prepared = await prepareWakeStart(deps, record, wakeEntry, origSource, persistedSession);
   if (!prepared.ok) return prepared;
@@ -672,38 +680,45 @@ async function spawnWokenProcess(
   };
   deps.m["agents"].set(wakeEntry.name, managed);
   deps.parts.namesCapacity.placed(wakeEntry.name);
+  // Readiness keeps its original budget, from the moment this launch runs. The session proof may
+  // arrive until the end of that budget or 15 s after readiness ended, whichever is later.
+  const readyBy = performance.now() + readinessTimeoutMs;
   try {
     const pid = handle.pid;
     const boot = bootToken();
     const start = pid === undefined ? undefined : processStartToken(pid);
     if (pid !== undefined && boot && start) deps.recordPlacement({ pid, boot, start });
     await deps.m["recordSlotRuntime"](managed);
-    const readiness = await deps.m["awaitReadiness"](managed, readinessTimeoutMs, { joinedAfter, reapOnExit: false });
+    const readiness = await deps.m["awaitReadiness"](managed, Math.max(0, readyBy - performance.now()), { joinedAfter, reapOnExit: false });
     if (!readiness.ok) throw new Error(readiness.detail);
-    await deps.m["armSessionRecovery"](managed);
+    const proveBy = Math.max(readyBy, performance.now() + SESSION_PROOF_MS);
+    await deps.m["armSessionRecovery"](managed, proveBy);
     const expected = retainedSession ?? deps.m["readManagedSession"](managed);
     if (!managed.control) throw new Error(`${managed.name} has no authenticated session proof`);
-    const actual = await controlSession(managed.control);
+    const actual = await controlSessionBy(managed.control, proveBy);
     if (actual !== expected) {
-      return stopFailedWake(deps, managed, `${managed.name} woke into conversation ${actual}, not ${expected}`);
+      return stopFailedWake(deps, managed, `${managed.name} woke into conversation ${actual}, not ${expected}`, ownedFailureText);
     }
     managed.launch.sessionId = actual;
   } catch (error) {
-    return stopFailedWake(deps, managed, rejectionText(error));
+    return stopFailedWake(deps, managed, rejectionText(error), ownedFailureText);
   }
   return { ok: true };
 }
 
-async function stopFailedWake(deps: WokenLaunchDeps, managed: ManagedAgent, detail: string): Promise<WakeRelaunchFailure> {
+/** `ownedText`: the reply carries only the Manager's own text, and the detail, which can hold the
+ *  seat's output, is written nowhere: not to the reply, a log or the failure details. */
+async function stopFailedWake(deps: WokenLaunchDeps, managed: ManagedAgent, detail: string, ownedText = false): Promise<WakeRelaunchFailure> {
   managed.terminalizing = true;
+  const shown = ownedText ? `${managed.name}'s wake did not finish` : detail;
   try {
     managed.handle.stop({ graceful: false });
     await deps.m["awaitHandleExit"](managed.handle);
     deps.m["agents"].delete(managed.name);
-    const reply = { ok: false, code: "OPERATION_FAILED", error: `${detail}; its process has exited and it stays asleep` } as const;
-    wakeFailureDetails.set(reply, detail);
+    const reply = { ok: false, code: "OPERATION_FAILED", error: `${shown}; its process has exited and it stays asleep` } as const;
+    wakeFailureDetails.set(reply, shown);
     return reply;
   } catch (error) {
-    return { ok: false, code: "OPERATION_UNKNOWN", error: `${detail}; custody was kept because exit was not confirmed (${rejectionText(error)})` };
+    return { ok: false, code: "OPERATION_UNKNOWN", error: `${shown}; custody was kept because exit was not confirmed${ownedText ? "" : ` (${rejectionText(error)})`}` };
   }
 }

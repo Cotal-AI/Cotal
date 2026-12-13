@@ -157,6 +157,42 @@ function isSettled(record: OpenCode2Record, turnEnded: boolean): boolean {
   return message.time.streamed !== undefined;
 }
 
+/** The records of `messages` in session order, each with whether a later `idle` has ended its turn. A fork's
+ *  notice maps to nothing and is not a position: it has a fixed id that sorts above every id written after it,
+ *  which would leave every later record behind the cursor. */
+function orderedRecords(list: OpenCode2Message[]): Array<{ record: OpenCode2Record; turnEnded: boolean }> {
+  const messages = list.filter((m) => !isForkNotice(m)).sort((a, b) => compareIds(a.id, b.id));
+  const lastIdle = messages.findLast((m) => m.type === "idle")?.id;
+  const ordered: Array<{ record: OpenCode2Record; turnEnded: boolean }> = [];
+  for (const message of messages) {
+    const turnEnded = lastIdle !== undefined && compareIds(message.id, lastIdle) < 0;
+    const content = message.type === "assistant" ? (message.content ?? []) : [];
+    if (message.type === "assistant") ordered.push({ record: { message, index: -2 }, turnEnded });
+    if (content.length === 0) ordered.push({ record: { message, index: -1 }, turnEnded });
+    content.forEach((element, index) => {
+      if (element.type === "tool") ordered.push({ record: { message, index, element, call: true }, turnEnded });
+      ordered.push({ record: { message, index, element }, turnEnded });
+    });
+  }
+  return ordered;
+}
+
+/** The position of the last record of `messages` a read would hand over now: the end of their settled run from
+ *  the front, as {@link OpenCode2SessionSource.read} stops at the first record that is not settled, except that it
+ *  stops before a tool's call whose result is not settled yet. A position between the two would leave the result
+ *  to be read with no call before it. Undefined when the first record is not settled or there is none. */
+export function settledPosition(messages: OpenCode2Message[]): string | undefined {
+  const ordered = orderedRecords(messages);
+  let last: string | undefined;
+  for (const [i, { record, turnEnded }] of ordered.entries()) {
+    if (!isSettled(record, turnEnded)) break;
+    const result = record.call ? ordered[i + 1] : undefined;
+    if (record.call && (result === undefined || !isSettled(result.record, result.turnEnded))) break;
+    last = cursorOf(record);
+  }
+  return last;
+}
+
 interface OpenCode2SessionSourceOptions {
   page: FetchMessagePage;
   /** Called once per cursor whose record is no longer in the session, which is what a revert does.
@@ -196,24 +232,8 @@ export class OpenCode2SessionSource implements OrderedSource<OpenCode2Record> {
     }
   }
 
-  /** The records in session order, each with whether a later `idle` has ended its turn. A fork's notice maps to
-   *  nothing and is not a position: it has a fixed id that sorts above every id written after it, which would leave
-   *  every later record behind the cursor. */
   private async ordered(from: string | undefined): Promise<Array<{ record: OpenCode2Record; turnEnded: boolean }>> {
-    const messages = (await this.messages(from)).filter((m) => !isForkNotice(m)).sort((a, b) => compareIds(a.id, b.id));
-    const lastIdle = messages.findLast((m) => m.type === "idle")?.id;
-    const ordered: Array<{ record: OpenCode2Record; turnEnded: boolean }> = [];
-    for (const message of messages) {
-      const turnEnded = lastIdle !== undefined && compareIds(message.id, lastIdle) < 0;
-      const content = message.type === "assistant" ? (message.content ?? []) : [];
-      if (message.type === "assistant") ordered.push({ record: { message, index: -2 }, turnEnded });
-      if (content.length === 0) ordered.push({ record: { message, index: -1 }, turnEnded });
-      content.forEach((element, index) => {
-        if (element.type === "tool") ordered.push({ record: { message, index, element, call: true }, turnEnded });
-        ordered.push({ record: { message, index, element }, turnEnded });
-      });
-    }
-    return ordered;
+    return orderedRecords(await this.messages(from));
   }
 
   compare(a: string, b: string): number {

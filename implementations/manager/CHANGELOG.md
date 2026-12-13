@@ -1,5 +1,47 @@
 # @cotal-ai/manager
 
+## 0.205.2
+
+### Patch Changes
+
+- 68b29ba: A models read sent while the Manager is still starting waits for the start to finish, within the read's own deadline, and then answers with each application's models. When the start takes longer than that deadline, the read is refused with the same retry answer a spawn gets.
+- Updated dependencies [7c0e519]
+- Updated dependencies [64df901]
+- Updated dependencies [10f5d38]
+  - @cotal-ai/workspace@0.205.2
+  - @cotal-ai/core@0.205.2
+  - @cotal-ai/seat@0.205.2
+
+## 0.205.1
+
+### Patch Changes
+
+- aaba155: Waking a sleeping agent on a slow computer no longer fails when its session takes more than 15 seconds to start. The wake now gives the agent until the end of its start time, or 15 seconds after it joins if that is later, to confirm its session. An agent that joins but never confirms its session is reported when that time ends: about 30 seconds after the wake for Claude Code and Pi, 35 for Codex and 125 for OpenCode, where it was about 17.
+- Updated dependencies [e167d8e]
+- Updated dependencies [9c0ee4d]
+  - @cotal-ai/core@0.205.1
+  - @cotal-ai/workspace@0.205.1
+  - @cotal-ai/seat@0.205.1
+
+## 0.205.0
+
+### Patch Changes
+
+- Updated dependencies [ac4e910]
+  - @cotal-ai/core@0.205.0
+  - @cotal-ai/workspace@0.205.0
+  - @cotal-ai/seat@0.205.0
+
+## 0.204.0
+
+### Patch Changes
+
+- b0510c0: A sleeping Codex agent woken after its Manager restarted now continues the same conversation instead of starting a new one. A restarted Manager does not keep the path of the saved conversation, and it looked for the conversation only where Pi saves them, so every Codex wake after a restart reported a fresh conversation. It now asks Codex to reopen the recorded thread by its ID in the agent's own Codex home and reports the same conversation only once the woken agent confirms that thread. When Codex cannot reopen it, the wake refuses, no new conversation starts, and the agent stays asleep with its messages kept.
+- Updated dependencies [98e6b79]
+  - @cotal-ai/core@0.204.0
+  - @cotal-ai/workspace@0.204.0
+  - @cotal-ai/seat@0.204.0
+
 ## 0.203.6
 
 ### Patch Changes

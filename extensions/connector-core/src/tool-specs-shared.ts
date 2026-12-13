@@ -12,6 +12,9 @@ export interface ToolResult {
   text: string;
   isError?: boolean;
   structured?: Record<string, unknown>;
+  /** Images to show the model beside the text, base64 with their media type. A host that takes no
+   *  tool images shows the text only, so the text must say where the image is. */
+  images?: { data: string; mimeType: string }[];
 }
 
 export const ok = (text: string): ToolResult => ({ text });

@@ -5,7 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { runningTimer, type RunningTimer } from "@cotal-ai/core";
-import { cmdSpawnSpec, beginGlobalUpdateChild, defaultStartToken, processGroupMembers, processStartToken } from "@cotal-ai/workspace";
+import { cmdSpawnSpec, beginGlobalUpdateChild, defaultStartToken, endWindowsProcessTree, processGroupMembers, processStartToken } from "@cotal-ai/workspace";
 import { withInstallUmask } from "../lib/install-umask.js";
 import { npmInvocation, npmLifecycleEnvironment, npmUpdateChildEnvironment } from "../lib/npm-invocation.js";
 import { compareSemver } from "../seed/reconcile.js";
@@ -300,7 +300,7 @@ export function releaseChildGate(
 
 const STOP_GRACE_MS = 2000;
 const STOP_REAP_MS = 1000;
-const FORWARDED_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+export const FORWARDED_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 const SIGNAL_EXIT_CODE: Record<(typeof FORWARDED_SIGNALS)[number], number> = { SIGHUP: 129, SIGINT: 130, SIGTERM: 143 };
 
 class ArchiveStopUnconfirmed extends Error {
@@ -312,6 +312,9 @@ interface ArchiveGroupReader {
   start(pid: number): string | undefined;
 }
 
+/** The most times one inspection of an archive group lists it, while a listed member's start token cannot be read. */
+const ARCHIVE_GROUP_LISTINGS = 3;
+
 function archiveGroupCustody(child: ChildProcess, pgid: number, reader: ArchiveGroupReader) {
   const known = new Map<number, string>();
   let exited = false;
@@ -319,17 +322,26 @@ function archiveGroupCustody(child: ChildProcess, pgid: number, reader: ArchiveG
   const leaderStart = reader.start(pgid);
   if (leaderStart === undefined) throw new ArchiveStopUnconfirmed();
   const inspect = () => {
-    const members = reader.members(pgid);
-    const leaderOwned = !exited && child.exitCode === null && child.signalCode === null &&
-      reader.start(pgid) === leaderStart;
+    let members: number[] = [];
     let owned = false;
-    for (const pid of members) {
-      const token = reader.start(pid);
-      if (token === undefined) continue;
-      if (leaderOwned) known.set(pid, token);
-      if (known.get(pid) === token) owned = true;
+    // A member that exits between its listing and its token read leaves nothing to end, so a pid whose token cannot be read makes the group
+    // be listed again. Only the latest listing counts: a pid it holds is a member whether or not it was read before, and one that cannot be
+    // read adds no ownership, so the stop stays unconfirmed while it is listed.
+    for (let listing = 1; listing <= ARCHIVE_GROUP_LISTINGS; listing++) {
+      members = reader.members(pgid);
+      const leaderOwned = !exited && child.exitCode === null && child.signalCode === null &&
+        reader.start(pgid) === leaderStart;
+      owned = false;
+      let unread = false;
+      for (const pid of members) {
+        const token = reader.start(pid);
+        if (token === undefined) { unread = true; continue; }
+        if (leaderOwned) known.set(pid, token);
+        if (known.get(pid) === token) owned = true;
+      }
+      if (!exited && !leaderOwned) throw new ArchiveStopUnconfirmed();
+      if (!unread) break;
     }
-    if (!exited && !leaderOwned) throw new ArchiveStopUnconfirmed();
     return { members, owned };
   };
   inspect();
@@ -381,8 +393,15 @@ function stopDetachedGroup(
   return stopping;
 }
 
-function finishInterrupt(interrupted: (typeof FORWARDED_SIGNALS)[number], removeSignals?: () => void): Promise<void> | void {
+/** The only signal names libuv carries out on Windows, each as TerminateProcess with status 1. For any other name uv_kill returns ENOSYS. */
+const WINDOWS_TERMINATING_SIGNALS: readonly string[] = ["SIGINT", "SIGTERM", "SIGKILL", "SIGQUIT"];
+const WINDOWS_INTERRUPT_EXIT_CODE = 1;
+
+export function finishInterrupt(interrupted: (typeof FORWARDED_SIGNALS)[number], removeSignals?: () => void): Promise<void> | void {
   removeSignals?.();
+  // A signal ends the process through process.kill on itself. On Windows that throws ENOSYS for every name outside the list above, such
+  // as the SIGHUP of a console close, so the process ends here with the status TerminateProcess gives the others.
+  if (process.platform === "win32" && !WINDOWS_TERMINATING_SIGNALS.includes(interrupted)) process.exit(WINDOWS_INTERRUPT_EXIT_CODE);
   if (process.listenerCount(interrupted) === 0) {
     process.kill(process.pid, interrupted);
     setTimeout(() => process.exit(SIGNAL_EXIT_CODE[interrupted]), 100).unref();
@@ -392,7 +411,8 @@ function finishInterrupt(interrupted: (typeof FORWARDED_SIGNALS)[number], remove
 }
 
 /** Run npm and wait for it. `stop` ends the call from outside: where the call has its own process group (POSIX, with a cache) the whole group
- *  is stopped, SIGTERM then SIGKILL, and the call returns only once the group is gone; elsewhere only the child process is stopped. A stopped
+ *  is stopped, SIGTERM then SIGKILL, and the call returns only once the group is gone; on Windows the tree under the cmd.exe child is
+ *  ended from cmd.exe's identity, read when the stop comes while this call still holds it; elsewhere only the child process is stopped. A stopped
  *  call returns with `stopped` set, and an aborted signal given up front starts nothing. */
 export async function runNpmAsync(args: string[], cache?: string, stopOnSignal = false, stop?: AbortSignal, groupReader: ArchiveGroupReader = { members: processGroupMembers, start: defaultStartToken }): Promise<CommandResult> {
   let interrupted: (typeof FORWARDED_SIGNALS)[number] | undefined;
@@ -452,14 +472,19 @@ export async function runNpmAsync(args: string[], cache?: string, stopOnSignal =
     if (stop) {
       const stopChild = (): void => {
         stoppedByCaller = true;
-        if (child.exitCode !== null || child.signalCode !== null) return;
+        if (child.exitCode !== null || child.signalCode !== null) {
+          // cmd.exe is gone and there is no root left to end a tree from; something it started may still hold the pipes.
+          if (process.platform === "win32") closeAfterTreeEnd(child, rejectClose);
+          return;
+        }
         if (launch && child.pid !== undefined && child.pid > 1 && inspect) stopping ??= stopDetachedGroup(child, child.pid, "release-check", "SIGTERM", rejectClose, inspect);
-        else if (launch) {
+        else if (launch || (process.platform === "win32" && !endWindowsProcessTree(child))) {
           child.stdout?.destroy();
           child.stderr?.destroy();
           child.unref();
           rejectClose(new ArchiveStopUnconfirmed());
         }
+        else if (process.platform === "win32") closeAfterTreeEnd(child, rejectClose);
         else child.kill();
       };
       if (stop.aborted) stopChild();
@@ -467,7 +492,8 @@ export async function runNpmAsync(args: string[], cache?: string, stopOnSignal =
         stop.addEventListener("abort", stopChild, { once: true });
         removeStop = () => stop.removeEventListener("abort", stopChild);
         child.once("exit", () => {
-          removeStop?.();
+          // On Windows a stop after cmd.exe's exit still has work to do while the pipes stay open, so it stays armed until the call returns.
+          if (process.platform !== "win32") removeStop?.();
           if (!stopping && inspect) {
             try {
               if (inspect().members.length) throw new ArchiveStopUnconfirmed();
@@ -504,6 +530,24 @@ export async function runNpmAsync(args: string[], cache?: string, stopOnSignal =
     removeSignals?.();
     npm?.config?.dispose();
   }
+}
+
+/** How long the pipes of a stopped Windows call may stay open after cmd.exe has exited. */
+const WINDOWS_PIPE_GRACE_MS = 1000;
+
+/** A process the stop could not end, such as one whose parent exited earlier or one started after cmd.exe was gone, can still hold the
+ *  pipes, and then the call would never close. Once cmd.exe has exited, the pipes get a short grace; still open, the stop is unconfirmed.
+ *  Armed only by a stop, never at every exit, so a healthy call whose output is still draining is not refused. */
+function closeAfterTreeEnd(child: ChildProcess, rejectClose: (error: unknown) => void): void {
+  const unconfirmed = () => {
+    child.stdout?.destroy();
+    child.stderr?.destroy();
+    child.unref();
+    rejectClose(new ArchiveStopUnconfirmed());
+  };
+  const afterExit = () => { const timer = setTimeout(unconfirmed, WINDOWS_PIPE_GRACE_MS); child.once("close", () => clearTimeout(timer)); };
+  if (child.exitCode !== null || child.signalCode !== null) afterExit();
+  else child.once("exit", afterExit);
 }
 
 export function runNpm(args: string[], inherit = false): CommandResult {

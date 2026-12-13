@@ -1,0 +1,157 @@
+/**
+ * `turn-now` on the structured Claude Code seat (SPEC 13.22, revision 13), with the shipped command
+ * lane, the real `StructuredSeat`, and this suite as Claude Code: it answers the seat's control
+ * requests and writes the replay and result frames the pinned CLI writes. No broker and no Claude.
+ *
+ * Covered: presence shows `turnNow` for the seat. A running turn is named by its replayed user UUID;
+ * `turn-now` stops that turn with Claude's interrupt, and the owner's words start once its terminal
+ * frame arrives, ahead of an older queued turn. A turn that ended before the stop is not stopped, and
+ * the interrupt names no later turn. A stop Claude refuses leaves the words queued behind the running
+ * turn, and they start when it ends. With no turn running nothing is stopped.
+ *
+ * Run: pnpm smoke:claude-structured-turn-now
+ */
+import { EventEmitter } from "node:events";
+import { performance } from "node:perf_hooks";
+import type { AgentConfig, CommandDispatch, MeshAgent } from "@cotal-ai/connector-core";
+import { createSuite } from "@cotal-ai/smoke-kit";
+// The built lane, so its `CommandRefused` is the class the seat throws.
+import { createCommandLane, servedCommands, type CommandLane } from "../../connector-core/dist/agent-commands.js";
+import { StructuredSeat } from "../src/structured-seat.js";
+import { ClaudeControlRefused, type ClaudeStructuredTransport } from "../src/structured-transport.js";
+import type { StructuredPrompts } from "../src/structured-prompts.js";
+
+const { check, finish } = createSuite();
+const flush = async () => { for (let i = 0; i < 50; i++) await new Promise((r) => setImmediate(r)); };
+const THREAD = "thread-1";
+let env = 0;
+let keySeq = 0;
+
+/** Claude Code as the suite plays it: every frame the seat writes, and the control requests it asks. */
+class FakeClaude {
+  readonly sent: Record<string, unknown>[] = [];
+  readonly asked: Record<string, unknown>[] = [];
+  refuseInterrupt = false;
+  seat!: StructuredSeat;
+  readonly transport = {
+    send: async (frame: Record<string, unknown>) => { this.sent.push(frame); },
+    ask: async (request: Record<string, unknown>) => {
+      this.asked.push(request);
+      if (request.subtype === "interrupt" && this.refuseInterrupt) throw new ClaudeControlRefused("busy");
+      return {};
+    },
+  } as unknown as ClaudeStructuredTransport;
+  /** The user frames the seat wrote, by their text. */
+  users(): string[] {
+    return this.sent.filter((f) => f.type === "user").map((f) => ((f.message as { content: { text?: string }[] }).content[0]?.text ?? ""));
+  }
+  last(): string { return String(this.sent.filter((f) => f.type === "user").at(-1)?.uuid); }
+  replay(uuid = this.last()): void { this.seat.frame({ type: "user", uuid, isReplay: true, session_id: THREAD, parent_tool_use_id: null }); }
+  result(subtype = "success"): void { this.seat.frame({ type: "result", subtype, uuid: `r-${Math.random()}`, session_id: THREAD, parent_tool_use_id: null }); }
+}
+
+function rig() {
+  const claude = new FakeClaude();
+  const bus = new EventEmitter();
+  let lane!: CommandLane;
+  const agent = Object.assign(bus, {
+    config: { reasoningEvents: false } as AgentConfig,
+    dispatchNextCommand: (): Promise<CommandDispatch> => lane.dispatchNext(),
+    inboxWake: () => false,
+    takeChosen: async () => [],
+    holdInFlight: () => true,
+    releaseInFlight: () => {},
+    drainInboxDeliveries: () => {},
+    reportSentRun: () => {},
+    setStatus: async () => {},
+  }) as unknown as MeshAgent;
+  // Defined after the copy: Object.assign would read a getter before the lane exists.
+  Object.defineProperty(agent, "queuedCommands", { get: () => lane.queued });
+  const prompts = { request() {}, cancel() {}, observed() {}, finish() {} } as unknown as StructuredPrompts;
+  const seat = new StructuredSeat(agent, claude.transport, prompts, THREAD, undefined, () => { throw new Error("fatal"); }, () => {}, () => {});
+  claude.seat = seat;
+  lane = createCommandLane(seat, () => bus.emit("command"));
+  seat.open({ commands: [], models: [] });
+  return { claude, seat, lane };
+}
+
+const handler = (lane: CommandLane, command: string) => lane.handlers.find((h) => h.command === command)!.handler;
+const ctx = (args: Record<string, unknown>) => ({
+  endpoint: "agent", request: { id: `env${++env}`, args, deadlineMs: 20_000 }, principal: { owner: "u_a", actor: "agent" },
+  caller: { owner: "u_a", actor: "web", uid: "u1" }, authority: "owner", receivedAtMonotonicMs: performance.now(),
+  replyFits: () => true, signal: new AbortController().signal,
+}) as never;
+type Answer = { id: string; stopped: string; where: string; ahead?: number; as: string };
+const now = (lane: CommandLane, text: string) => handler(lane, "turn-now")(ctx({ text, key: `structured-key-${String(++keySeq).padStart(6, "0")}` })) as Promise<Answer>;
+const turn = (lane: CommandLane, text: string) => handler(lane, "turn")(ctx({ text })) as { id: string };
+
+// ── presence ──
+{
+  const { seat } = rig();
+  check("presence shows turnNow for the structured seat", servedCommands(seat).turnNow === true, servedCommands(seat));
+}
+
+// ── a running turn is stopped, and the words start next, ahead of an older queued turn ──
+{
+  const { claude, seat, lane } = rig();
+  turn(lane, "running");
+  await flush();
+  claude.replay();
+  await flush();
+  const running = claude.last();
+  check("the running turn is named by its replayed user UUID", seat.running() === running, seat.running());
+  turn(lane, "older");
+  const p = now(lane, "mine");
+  await flush();
+  check("turn-now asks Claude Code to interrupt", claude.asked.some((r) => r.subtype === "interrupt"), claude.asked);
+  check("nothing new is written while the stop is in flight", claude.users().join() === "running", claude.users());
+  claude.result("error_during_execution");
+  await flush();
+  const a = await p;
+  check("the answer says interrupted, as user", a.stopped === "interrupted" && a.as === "user", a);
+  claude.replay();
+  await flush();
+  check("the owner's words start before the older queued turn", claude.users().join() === "running,mine", claude.users());
+}
+
+// ── a turn that ended before the stop is not stopped, and no later turn is hit ──
+{
+  const { claude, seat, lane } = rig();
+  turn(lane, "first");
+  await flush();
+  claude.replay();
+  await flush();
+  const handle = claude.last();
+  claude.result();
+  await flush();
+  check("the first turn ended, so none runs", claude.users().join() === "first");
+  const p = now(lane, "late");
+  await flush();
+  const a = await p;
+  check("with no turn running nothing is stopped", a.stopped === "idle" && !claude.asked.some((r) => r.subtype === "interrupt"), { a, asked: claude.asked });
+  await flush();
+  claude.replay();
+  await flush();
+  const stale = await seat.interrupt(handle);
+  check("an interrupt that names an ended turn answers idle and leaves the new turn running", stale === "idle" && seat.running() === claude.last() && !claude.asked.some((r) => r.subtype === "interrupt"), { stale, asked: claude.asked });
+}
+
+// ── a stop Claude refuses leaves the words queued behind the running turn ──
+{
+  const { claude, lane } = rig();
+  claude.refuseInterrupt = true;
+  turn(lane, "running");
+  await flush();
+  claude.replay();
+  await flush();
+  const a = await now(lane, "wait");
+  check("a refused stop answers refused, queued, one ahead", a.stopped === "refused" && a.where === "queued" && a.ahead === 1, a);
+  check("the running turn keeps running", claude.users().join() === "running");
+  claude.result();
+  await flush();
+  check("the words start when that turn ends", claude.users().join() === "running,wait", claude.users());
+  claude.replay();
+  await flush();
+}
+
+finish();

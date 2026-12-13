@@ -1,5 +1,30 @@
 # @cotal-ai/connector-opencode
 
+## 0.205.2
+
+### Patch Changes
+
+- 6a069e9: A forked OpenCode 2.x agent whose saved position is the fork notice publishes its activity: the turn it left open is closed as the session recorded it, and later turns are published as they happen. Turns written while it was stuck are not replayed.
+- 60e2766: The OpenCode model list is read with the environment a seat is launched with: the seat's OS allow-list, the provider keys OpenCode is given (`OPENCODE_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `NOUS_API_KEY`) and the names listed in `spawn.env`, so `cotal models` offers a model only when a seat would hold the key it needs. A name in the Manager's environment that is not on that list, such as another provider's key or an `OPENCODE_` setting, reaches neither the list nor a seat until it is named in `spawn.env`. A launch sets `OPENCODE_CONFIG_CONTENT`, `OPENCODE_SERVER_USERNAME` and `OPENCODE_DB` for each seat itself, so a `spawn.env` entry for one of them reaches neither the list nor the seat.
+
+## 0.205.1
+
+No changes in this release.
+
+## 0.205.0
+
+No changes in this release.
+
+## 0.204.0
+
+### Patch Changes
+
+- 98e6b79: An agent holding the `artifacts` capability can now fetch a file attached in a channel it reads with the new `cotal_artifact_fetch` tool, which saves it in the agent's workspace. The tool takes the artifact's digest and channel. It checks the bytes against the digest before writing anything, and saves the file privately at `.cotal/attachments/<digest>/<name>` under the session's workspace root. A symbolic link or another user's file on the way is refused, and the attachments folder holds an ignore file so fetched files stay out of the workspace's commits. A PNG, JPEG, GIF or WebP image of up to 2 MiB also comes back as an image in hosts that show tool images: Claude Code, Codex, Jcode and pi. OpenCode and Hermes give the path. A session started outside a manager has no workspace root, and the tool refuses there.
+  
+  Each connector now passes the workspace root to every managed session, including one with events off. Only `COTAL_EVENTS` turns on the event plane, as before.
+  
+  For integrators, `@cotal-ai/core` adds `beginPut` and `commitPut`, the two ends of an artifact put for a caller that hashes the bytes itself and sends them to the upload link, such as a browser. `putArtifact` is unchanged and now uses them. Tool results in `@cotal-ai/connector-core` can carry images.
+
 ## 0.203.6
 
 No changes in this release.

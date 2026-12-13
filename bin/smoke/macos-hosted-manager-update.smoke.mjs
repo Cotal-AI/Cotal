@@ -454,7 +454,7 @@ try {
   } else {
     await observeUpdate(reader, peer, report.before, startScheduler);
     assert.match(report.scheduler.result, /waiting for idle Managers: running agents remain/);
-    writeFileSync(join(cotalHome, 'update-settings.json'), JSON.stringify({ v: 1, auto: false, notify: true }));
+    writeFileSync(join(cotalHome, 'update-settings.json'), JSON.stringify({ v: 1, auto: false, notify: true }), { mode: 0o600 });
 
     report.update = await observeUpdate(reader, peer, report.before, () => cli('update', '--self'));
     console.log('OCCUPIED MANUAL UPDATE', JSON.stringify(report.update));

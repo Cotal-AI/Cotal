@@ -71,6 +71,7 @@ class FakeSeat implements SessionTransport {
   await tick(); await tick();
   const st = s.state();
   check("serves comes from presence", st.serves.turn && st.serves.interrupt && !st.serves.images && !st.serves.setModel && st.serves.prompts && st.serves.endpoint, st.serves);
+  check("serves shows no turn-now when presence omits it", st.serves.turnNow === false, st.serves);
   check("a failed payload history keeps the event transcript and says why", st.frames.length === 2 && st.payloadsUnread === "this sign-in may not read the payload rail", st);
   seat.emit(f("events", 2));
   seat.emit(f("events", 3));
@@ -191,6 +192,14 @@ class FakeSeat implements SessionTransport {
   check("a reply naming an id an earlier item has does not resolve with the earlier item", repeat instanceof Error && /already has/.test((repeat as Error).message), repeat);
   check("...the earlier item keeps its label and state, and the new turn shows as lost",
     first.id === ID && s.state().sent.find((i) => i.id === ID)?.label === "first" && s.state().sent.find((i) => i.id === ID)?.state.kind === "started" && byLabel("second, same id")?.state.kind === "lost", s.state().sent);
+  s.close();
+}
+
+{
+  const seat = new FakeSeat({ turnNow: true });
+  const s = openSession(seat);
+  await tick(); await tick();
+  check("serves shows turn-now when presence carries it", s.state().serves.turnNow === true, s.state().serves);
   s.close();
 }
 

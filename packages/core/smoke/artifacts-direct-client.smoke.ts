@@ -10,6 +10,8 @@
  *  - `fetchArtifact` by range links: a redirect, a `200`, a wrong `Content-Range`, an over-long body and
  *    a short body are each refused; a `404` says the store no longer holds the bytes; no error carries
  *    the link;
+ *  - cancelling: an abort while a range link hangs, an abort between chunks, and an already-aborted
+ *    signal each reject with the signal's reason and send nothing more;
  *  - the material fingerprint and kinds a direct store declares: two lists that a separator-joined
  *    form would confuse digest differently, and a kind list must be non-empty, unique and kind names.
  */
@@ -19,7 +21,7 @@ import type { AddressInfo } from "node:net";
 import {
   ARTIFACTS_CONTRACTS, ARTIFACTS_FETCH_BEGIN_COMMAND, ARTIFACTS_FETCH_CHUNK_COMMAND, ARTIFACTS_PUT_BEGIN_COMMAND, ARTIFACTS_PUT_CHUNK_COMMAND, ARTIFACTS_PUT_COMMIT_COMMAND,
 } from "../src/artifacts-contract.js";
-import { fetchArtifact, putArtifact, type ArtifactsCaller } from "../src/artifacts-client.js";
+import { beginPut, commitPut, fetchArtifact, putArtifact, type ArtifactsCaller } from "../src/artifacts-client.js";
 import { EP_UNDECLARED_ARG, EpEnvelopeError } from "../src/endpoint-error.js";
 import { artifactMaterialFingerprint, isArtifactStoreMaterialKinds } from "../src/artifact-store.js";
 
@@ -189,6 +191,73 @@ const refusals: [string, Handler, RegExp][] = [
 for (const [label, answer, want] of refusals) {
   const r = await fetchWith(answer);
   check(`fetch refuses ${label}, by name, with no link in the error`, want.test(r) && !/SECRETSIG|signature=/.test(r), r);
+}
+
+// ---- cancelling with a signal ----
+{
+  // A store that takes the range request and never answers it.
+  let ranges = 0;
+  const held: ServerResponse[] = [];
+  const ctl = new AbortController();
+  const reason = new Error("the caller gave up");
+  handler = (_q, _b, res) => { ranges++; held.push(res); setTimeout(() => ctl.abort(reason), 50); };
+  const ep = fakeEndpoint({ head: { size: content.length }, chunk: (a) => rangeOf(a.offset as number, Math.min(1000, content.length - (a.offset as number))) });
+  const started = Date.now();
+  const r = await fetchArtifact(ep, cdigest, "c", { signal: ctl.signal }).then(() => "ok", (e: unknown) => e);
+  const took = Date.now() - started;
+  for (const res of held) res.destroy();
+  check("an abort while a range link hangs rejects at once with the signal's reason, and asks for no other range",
+    r === reason && took < 5_000 && ranges === 1 && ep.calls.filter((c) => c.command === ARTIFACTS_FETCH_CHUNK_COMMAND).length === 1, { r, took, ranges });
+}
+{
+  // The first fetch-chunk's reply aborts the signal as the client reads it, so the abort lands after that
+  // call has settled and before the next one would be sent.
+  const ctl = new AbortController();
+  const reason = new Error("stop after the first chunk");
+  const calls: string[] = [];
+  const ep: ArtifactsCaller = {
+    space: "s",
+    async invokeService(_e, command, args = {}) {
+      calls.push(command);
+      if (command === ARTIFACTS_FETCH_BEGIN_COMMAND) return { reply: { ok: true, data: { name: "f", mediaType: "x/y", size: content.length } } } as never;
+      const offset = args.offset as number;
+      const data = { data: content.subarray(offset, offset + 1000).toString("base64"), complete: false };
+      return { get reply() { ctl.abort(reason); return { ok: true, data }; } } as never;
+    },
+  };
+  const r = await fetchArtifact(ep, cdigest, "c", { signal: ctl.signal }).then(() => "ok", (e: unknown) => e);
+  check("an abort between chunks rejects with the signal's reason and sends no further fetch-chunk",
+    r === reason && calls.filter((c) => c === ARTIFACTS_FETCH_CHUNK_COMMAND).length === 1, { r, calls });
+}
+{
+  // A fetch-chunk that never answers: the abort does not wait for it.
+  const ctl = new AbortController();
+  const reason = new Error("stop while the chunk is in flight");
+  const calls: string[] = [];
+  const ep: ArtifactsCaller = {
+    space: "s",
+    async invokeService(_e, command) {
+      calls.push(command);
+      if (command === ARTIFACTS_FETCH_BEGIN_COMMAND) return { reply: { ok: true, data: { name: "f", mediaType: "x/y", size: content.length } } } as never;
+      setTimeout(() => ctl.abort(reason), 20);
+      return new Promise<never>(() => {});
+    },
+  };
+  const r = await fetchArtifact(ep, cdigest, "c", { signal: ctl.signal }).then(() => "ok", (e: unknown) => e);
+  check("an abort while a fetch-chunk is in flight rejects with the signal's reason without waiting for its reply",
+    r === reason && calls.filter((c) => c === ARTIFACTS_FETCH_CHUNK_COMMAND).length === 1, { r, calls });
+}
+{
+  const reason = new Error("aborted before the call");
+  const signal = AbortSignal.abort(reason);
+  const ep = fakeEndpoint({ begin: () => ({ uploadId: "f".repeat(32) }), commit: () => receipt, head: { size: content.length } });
+  const got = await Promise.all([
+    beginPut(ep, { name: "f", mediaType: "x/y", size: bytes.length, digest }, { signal }),
+    commitPut(ep, "f".repeat(32), { signal }),
+    fetchArtifact(ep, cdigest, "c", { signal }),
+  ].map((p) => p.then(() => "ok", (e: unknown) => e)));
+  check("an already-aborted signal makes beginPut, commitPut and fetchArtifact reject with its reason without calling the endpoint",
+    got.every((e) => e === reason) && ep.calls.length === 0, { got, calls: ep.calls });
 }
 
 // ---- the material fingerprint and kinds ----

@@ -284,8 +284,9 @@ export const codexConnector: Connector = {
             "event write-ahead log has nowhere to live that a later start would look. Refusing rather " +
             "than defaulting to the working directory.",
         );
-      env.COTAL_WORKSPACE_ROOT = opts.workspaceRoot;
     }
+    // The workspace root rides with or without events (attachments are saved there); only COTAL_EVENTS arms.
+    if (opts.workspaceRoot) env.COTAL_WORKSPACE_ROOT = opts.workspaceRoot;
 
     // An agent file carries identity (read in-session via COTAL_AGENT_FILE) plus persona (the
     // host injects it as thread developerInstructions).

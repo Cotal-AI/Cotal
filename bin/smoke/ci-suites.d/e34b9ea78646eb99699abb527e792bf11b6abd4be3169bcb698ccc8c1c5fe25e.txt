@@ -1,0 +1,2 @@
+# An unanswered describe is re-published with a doubling gap inside its deadline, counted on a private broker.
+smoke:describe-republish

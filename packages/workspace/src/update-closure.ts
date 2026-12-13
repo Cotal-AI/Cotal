@@ -5,7 +5,7 @@ import { lstatSync, readFileSync, rmSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 import { writeSecretFileAtomic } from "@cotal-ai/core";
 import { homeCotalDir } from "./cotal-home.js";
-import { readUpdateRecovery, type UpdateRecovery } from "./updates.js";
+import { readUpdateRecovery, UPDATE_RECOVERY_LIMIT, type UpdateRecovery } from "./updates.js";
 import { acquireLock, inspectLock, processStartToken, WaitBudget, type HeldLock } from "./advisory-lock.js";
 import { nativeWin32CreationToken } from "./win32-process.js";
 import { liveWindowsUpdateClosureOwner } from "./update-closure-win32.js";
@@ -45,7 +45,7 @@ function abandonedForeignUpdate(record: UpdateRecovery): boolean {
       if (!start || start === owner.start) return false;
     }
     protectedLocalDirectory(homeCotalDir());
-    const bytes = readLocalRecordSource(join(homeCotalDir(), "update-recovery.json"), 256 * 1024, true);
+    const bytes = readLocalRecordSource(join(homeCotalDir(), "update-recovery.json"), UPDATE_RECOVERY_LIMIT, true);
     return !!bytes && JSON.stringify(JSON.parse(bytes.toString("utf8"))) === JSON.stringify(record) && foreignUpdateInstallation(record);
   } catch { return false; }
 }

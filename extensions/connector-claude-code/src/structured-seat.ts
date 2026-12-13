@@ -143,9 +143,17 @@ export class StructuredSeat implements CommandDispatcher {
     return this.submit(turn, []);
   }
 
-  async interrupt(): Promise<"idle" | "interrupted"> {
+  /** The running turn's user UUID, once Claude Code replayed it and while no stop is asked. */
+  running(): string | undefined {
     const target = this.turnState;
-    if (!target) return "idle";
+    return target?.acknowledged && !target.terminal && !target.interrupted ? target.uuid : undefined;
+  }
+
+  /** With `handle`, stops that turn only: the check and the interrupt frame are one step in this
+   *  process, and the CLI takes frames in the order they are written, so a later turn is never hit. */
+  async interrupt(handle?: unknown): Promise<"idle" | "interrupted"> {
+    const target = this.turnState;
+    if (!target || (handle !== undefined && target.uuid !== handle)) return "idle";
     if (target.interrupted) throw new Error("Claude Code is already stopping this turn.");
     target.interrupted = true;
     let timer: NodeJS.Timeout | undefined;

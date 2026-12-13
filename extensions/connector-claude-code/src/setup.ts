@@ -31,7 +31,7 @@ type PluginEntry = Record<string, unknown>;
 
 /** What the `cotal` plugin carries from this package. */
 const COTAL_ASSETS = [
-  join(".claude-plugin", "plugin.json"), ".mcp.json", "hooks", "monitors", "dist/seat.cjs", "dist/mcp.cjs", "dist/docs-bundle.bin", "dist/docs-index.bin", "dist/hook.cjs", "dist/monitor.cjs", "dist/command-reader.cjs",
+  join(".claude-plugin", "plugin.json"), ".mcp.json", "hooks", "types", "monitors", "dist/seat.cjs", "dist/mcp.cjs", "dist/docs-bundle.bin", "dist/docs-index.bin", "dist/hook.cjs", "dist/monitor.cjs", "dist/command-reader.cjs",
   ...(process.platform === "win32" ? [win32CreationAsset] : []),
 ] as const;
 

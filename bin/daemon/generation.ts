@@ -123,12 +123,14 @@ async function runInstalledSeed(flags: readonly string[], failure: string): Prom
   });
 }
 
-/** Poll cheap package metadata. Expensive validation and activation attempts back off on failure. */
-export function watchDaemonGeneration(version: string, changed: (version: string) => Promise<void>, report: (line: string) => void, pending: (version: string | undefined, reason?: string) => void = () => {}, activate = true, workflowWait?: () => Promise<string | undefined>): () => void {
+/** Poll cheap package metadata. Expensive validation and activation attempts back off on failure.
+ *  `activate` may be a function, read at each poll, so ownership verified after the watch began counts. */
+export function watchDaemonGeneration(version: string, changed: (version: string) => Promise<void>, report: (line: string) => void, pending: (version: string | undefined, reason?: string) => void = () => {}, activate: boolean | (() => boolean) = true, workflowWait?: () => Promise<string | undefined>): () => void {
+  const mayActivate = typeof activate === "function" ? activate : () => activate;
   const file = packageFile();
   const entry = join(dirname(file), "dist", "cotal.js");
   const initialProbeMs = 5000, maxProbeMs = 60_000;
-  let busy = false, closed = false, candidate: string | undefined;
+  let busy = false, closed = false, candidate: string | undefined, candidateActivates = false;
   let retryAt = 0, delay = 5000, lastReport = "";
   let probeMs = initialProbeMs;
   let nextWorkflowRead = 0;
@@ -174,14 +176,15 @@ export function watchDaemonGeneration(version: string, changed: (version: string
         return;
       }
     } catch { pending(next, "activation authority is unreadable; current generation remains loaded"); return; }
-    if (candidate !== next) {
-      candidate = next; retryAt = 0; delay = 5000; probeMs = initialProbeMs;
-      const reason = activate ? "verifying the installed entry" : "no verified native launch marker; automatic activation is unavailable; use the installed CLI to restart this daemon";
+    const activates = mayActivate();
+    if (candidate !== next || candidateActivates !== activates) {
+      candidate = next; candidateActivates = activates; retryAt = 0; delay = 5000; probeMs = initialProbeMs;
+      const reason = activates ? "verifying the installed entry" : "no verified native launch marker; automatic activation is unavailable; use the installed CLI to restart this daemon";
       pending(next, reason);
       announce(`daemon: installed CLI generation changed to ${next}; ${reason}`);
       return;
     }
-    if (!activate || Date.now() < retryAt) return;
+    if (!activates || Date.now() < retryAt) return;
     busy = true;
     const child = spawn(process.execPath, [entry, "--version"], { env: { ...process.env, COTAL_SKIP_CONNECTOR_SEED: "1" }, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
     let output = "", settled = false, timedOut = false;

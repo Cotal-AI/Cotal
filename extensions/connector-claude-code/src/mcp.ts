@@ -13,7 +13,6 @@ import type { Readable, Writable } from "node:stream";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import {
-  ApprovalRequired,
   configFromEnv,
   envFlag,
   eventPlaneArmed,
@@ -49,7 +48,7 @@ import type { ModDelta } from "./command-frames.js";
 import { claudeCommands, commandTurns } from "./commands.js";
 import { TURN_IMAGES_ENV } from "./turn-images.js";
 import { endHost, recordHost } from "./once-exit.js";
-import { holdAdvice, holdCommand, hosted, markNeeded } from "./sdk-hold.js";
+import { connectNeeds, hosted, markNeeded } from "./sdk-hold.js";
 import { claudeForkSource, type ClaudeTurnState } from "./fork-source.js";
 import { claudeLocalStore } from "./saved-session-record.js";
 import { processRuntime } from "@cotal-ai/core";
@@ -94,10 +93,10 @@ async function serveLocal(desktop: boolean): Promise<void> {
   const feed = desktop ? undefined : await openWakeFeed(process.ppid);
   const commands = desktop ? undefined : await openCommandFeed(process.ppid, { warn: (msg) => void process.stderr.write(`[cotal-connector] ${msg}\n`) });
   // A host that runs Claude Code for the person may stop an idle session, so each session this
-  // server follows a pending request or holds a connection for is marked for the Stop hook until
-  // the request ends and the connection closes (`sdk-hold.ts`).
+  // server follows a pending request or holds a connection for is marked until the request ends
+  // and the connection closes; the hold the hooks module runs for it lasts that long (`sdk-hold.ts`).
   const holds = !desktop && hosted(process.env);
-  const holdFor = (session: string) => holdAdvice(holdCommand(process.execPath, process.argv[1] ?? "", session));
+  const needs = connectNeeds();
   const host = createAppHost({
     cotal: () => readCliRecord(dirname(process.argv[1] ?? "")),
     // Claude Desktop's working directory is not the person's project, so the mesh is found from a
@@ -109,25 +108,22 @@ async function serveLocal(desktop: boolean): Promise<void> {
     ...(feed ? { turn: (session, id, text) => feed.sendTurn(session, id, text) } : {}),
     participate: (connection) => connection.agent.participateInTurns(),
     ...(commands ? { commands } : {}),
-    ...(holds ? { following: (session: string, on: boolean) => markNeeded(session, "request", on) } : {}),
+    ...(holds ? { following: (session: string, on: boolean) => needs.following(session, on) } : {}),
   });
-  feed?.onNative((event) => host.nativeEvent(event));
+  feed?.onNative(async (event) => {
+    await host.nativeEvent(event);
+    // A session's end closes its connection and drops its request inside the host, so its hold ends too.
+    if (holds && event.hook_event_name === "SessionEnd" && typeof event.session_id === "string" && event.agent_id === undefined) {
+      markNeeded(event.session_id, "connection", false);
+      markNeeded(event.session_id, "request", false);
+    }
+  });
   let rearm: (connection?: GatewayConnection, fireNow?: boolean) => void = () => {};
   const gateway: typeof host = holds ? {
     ...host,
-    async open(...args) {
-      let connection: GatewayConnection;
-      try { connection = await host.open(...args); }
-      catch (e) {
-        // The person may take hours to decide, and only this process hears the decision.
-        const session = e instanceof ApprovalRequired ? host.awaiting(e.pending.approval.id) : undefined;
-        if (!(e instanceof ApprovalRequired) || !session) throw e;
-        throw new ApprovalRequired(e.pending, e.space, [e.reason, holdFor(session)].filter(Boolean).join("\n"));
-      }
-      const session = host.sessionFor(connection.id);
-      if (session) markNeeded(session, "connection", true);
-      return connection;
-    },
+    // The host's request ends inside its open (app-host.ts stopWatch), before the connection is
+    // known here, so the need is carried across that step.
+    open: (...args) => needs.open(() => host.open(...args), (connection) => host.sessionFor(connection.id)),
     async close(account, id) {
       const session = host.sessionFor(id);
       try { return await host.close(account, id); }
@@ -178,7 +174,7 @@ async function serveLocal(desktop: boolean): Promise<void> {
               const reader = feed.supportsInline(session)
                 ? "The Cotal incoming-message reader is connected with complete short-message delivery. New messages can start a turn, subject to Claude's Stop and organization policies."
                 : "The Cotal incoming-message reader is connected in notification-only mode. Read messages with cotal_inbox; reload the Cotal plugin to enable complete short-message delivery.";
-              return holds ? `${reader}\n${holdFor(session)}` : reader;
+              return reader;
             },
           },
         }
@@ -314,7 +310,7 @@ async function startSession(
   // directory comes from that session's SessionStart hook instead.
   const warn = (msg: string): void => void process.stderr.write(`[cotal-connector] ${msg}\n`);
   // The command mod's socket opens below, once the session's teardown is in place.
-  const commands = sessionCommands(env, claude, () => agent, warn, () => events !== undefined, () => plane?.openTurn());
+  const commands = sessionCommands(env, claude, () => agent, warn, () => events !== undefined, () => plane?.openTurn(), eventPlaneArmed(config, env));
   const agent: MeshAgent = new MeshAgent(config, env, {
     withholdProcessCwd: true,
     onceClaimBound: true,
@@ -445,12 +441,13 @@ async function startSession(
 /** A session's command mod: the dispatcher its agent serves, and the mod's socket behind it, which
  *  `open` opens for the named Claude Code process. With none named, the dispatcher refuses. */
 function sessionCommands(env: NodeJS.ProcessEnv, claude: Pick<ClaudeHooks, "interrupting">, agent: () => MeshAgent, warn: (msg: string) => void, publishes: () => boolean,
-  openTurn: ClaudeEventPlane["openTurn"]) {
+  openTurn: ClaudeEventPlane["openTurn"], armed: boolean) {
   let feed: CommandFeed | undefined;
   return {
     dispatcher: claudeCommands({
       feed: () => feed, interrupting: () => claude.interrupting(agent()), warn, publishes,
       steer: { armed: publishes, openTurn },
+      ...(armed ? { openTurn } : {}),
       imageDir: env[TURN_IMAGES_ENV] || undefined, onStop: (stop) => agent().once("stopping", stop),
       models: {
         catalog: () => listClaudeModels({ resolvedBinaries: { claude: env[CLAUDE_RESOLVED_BIN_ENV]?.trim() || "claude" } }),
