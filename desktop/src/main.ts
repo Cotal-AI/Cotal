@@ -16,7 +16,6 @@ import { reportFirstPaint } from "./first-paint";
 import { cancelledWatchRecovery, reportReadFailure, servicePowerUnconfirmed, silentManagerRefusal, stopOutcomeView } from "./model";
 import { holdSurface, holdDueAt, observeSilence, silenceDueAt, type Held, type Silence } from "./surface-hold";
 import { OPEN_ROW_LABEL, ROW_COPY, SURFACE_COPY, removeQuestion, SURFACE_DOT, surfaceOf, type SurfaceCause } from "./surface-copy";
-import { STUCK_SERVICE_REASON } from "./stuck-service";
 import { bindServiceManagement, clearServiceReview, readServiceLines, renderServiceManagement, servicePowerShown, type ServiceLine } from "./service-manage";
 import "./style.css";
 import "./components.css";
@@ -1604,12 +1603,6 @@ async function applyStatus(status: Record<string, unknown>, current: () => boole
  *  service does not report them. */
 function runningAgentNames(): string[] | undefined { return runningAgentNamesInSpaces(serviceStatus ?? {}); }
 function runningAgents(): number | undefined { return runningAgentNames()?.length; }
-/** A released older service that cannot switch to this app's version by itself, with agents known to be running. Setup would be
- *  refused for those agents, so the card's button opens the background service's own restart review instead. */
-function stuckServiceWithAgents(): boolean {
-  const generation = serviceStatus?.generation as { installed?: unknown; waiting?: unknown } | undefined;
-  return generation?.installed === appVersion && generation?.waiting === STUCK_SERVICE_REASON && (runningAgents() ?? 0) > 0;
-}
 /** An updated app restarts the older background service into its own version, the daemon's idle
  *  restart, only while no agent runs on this computer. */
 function updateService(): void {
@@ -2034,13 +2027,7 @@ el("login-form").addEventListener("submit", (event) => {
 });
 // The Settings copy of the service button runs the main window's recovery, then shows it there.
 el("settings-service-fix").addEventListener("click", () => {
-  if (el("settings-service-fix").dataset.action === "connect") {
-    if (busy) return;
-    // The same review as Settings, Background service, Restart: it names the agents and restarts only once they are confirmed.
-    if (stuckServiceWithAgents()) { el<HTMLButtonElement>("restart-service").click(); return; }
-    selectView("view-connection"); el<HTMLButtonElement>("connect").click();
-    return;
-  }
+  if (el("settings-service-fix").dataset.action === "connect") { if (!busy) { selectView("view-connection"); el<HTMLButtonElement>("connect").click(); } return; }
   if (el<HTMLButtonElement>("recover").disabled || el("recovery-panel").hidden) return;
   selectView("view-connection");
   el("recover").click();
