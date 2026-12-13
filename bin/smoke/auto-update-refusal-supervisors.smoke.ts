@@ -20,7 +20,7 @@ import { spawnSync } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import { emitSentinel, skipSuite, smokeTelemetryOff } from "@cotal-ai/smoke-kit";
 import { createSystemdSource } from "@cotal-ai/cli/service-systemd-files";
-import { UPDATE_HOUR_MS } from "@cotal-ai/workspace";
+import { UPDATE_HOUR_MS, updaterEndedBeforeCompleting } from "@cotal-ai/workspace";
 import { cleanLinuxUpdate, linuxUpdateReceipt, startLinuxUpdate } from "../daemon/update-linux.js";
 import { cleanLaunchUpdate, readLaunchUpdateResult, renderUpdateLaunchAgent } from "../daemon/update-launchd.js";
 
@@ -56,6 +56,7 @@ const LABELS = {
   launchdCount: "launchd: an updater that stopped on a refusal is counted as a failed attempt",
   launchdText: "launchd: the recorded result does not tell a person to run the update again",
   launchdSignal: "launchd: an updater ended by a signal is counted as a failed attempt",
+  launchdSecond: "launchd: the second counted refusal waits a day and keeps the updater's own result",
 } as const;
 
 const BIN_RAW = join(import.meta.dirname, "..", "dist", "cotal.js");
@@ -81,10 +82,10 @@ const fixture = (name: string): string => {
   Object.assign(process.env, { HOME: home, COTAL_HOME: cotal, XDG_CONFIG_HOME: xdg });
   return cotal;
 };
-/** The record the scheduler writes before it hands the attempt to a supervisor. */
-const scheduled = (cotal: string): number => {
+/** The record the scheduler writes before it hands the attempt to a supervisor, after `failures` earlier failed attempts. */
+const scheduled = (cotal: string, failures = 0): number => {
   const before = Date.now();
-  writeFileSync(join(cotal, "update-attempt.json"), `${JSON.stringify({ version: "99.0.0", failures: 0, result: "updating to 99.0.0", next: before + UPDATE_HOUR_MS })}\n`, { mode: 0o600 });
+  writeFileSync(join(cotal, "update-attempt.json"), `${JSON.stringify({ version: "99.0.0", failures, result: "updating to 99.0.0", next: before + UPDATE_HOUR_MS })}\n`, { mode: 0o600 });
   return before;
 };
 const readAttempt = (cotal: string): AttemptRecord => JSON.parse(readFileSync(join(cotal, "update-attempt.json"), "utf8")) as AttemptRecord;
@@ -124,20 +125,23 @@ async function linuxCell(): Promise<void> {
 }
 
 /** One launchd job of this suite's own label: the real runner starts `entry update --self`, and the real cleanLaunchUpdate settles it. */
-async function launchdRun(cotal: string, entry: string): Promise<{ record: AttemptRecord; before: number } | string> {
+async function launchdRun(cotal: string, entry: string, earlier = 0): Promise<{ record: AttemptRecord; before: number } | string> {
   const uid = process.getuid!();
   const label = `ai.cotal.update.${randomBytes(16).toString("hex")}`;
   const argv = [process.execPath, realpathSync.native(RUNNER), label, entry];
   const source = join(cotal, `${label}.plist`);
   const text = renderUpdateLaunchAgent(label, argv, process.env);
   const sha256 = createHash("sha256").update(text).digest("hex");
-  const before = scheduled(cotal);
+  const before = scheduled(cotal, earlier);
   createSystemdSource(source, text, sha256, true);
-  writeFileSync(join(cotal, "update-launchd.json"), `${JSON.stringify({ label, source, sha256, argv, failures: 0 })}\n`, { mode: 0o600 });
+  writeFileSync(join(cotal, "update-launchd.json"), `${JSON.stringify({ label, source, sha256, argv, failures: earlier })}\n`, { mode: 0o600 });
   try {
     if (run("/bin/launchctl", ["bootstrap", `gui/${uid}`, source]).status !== 0) return "launchctl cannot bootstrap a job into this account's gui domain";
-    if (!await until(() => readLaunchUpdateResult()?.done === true, 90_000)) return "the launchd runner did not finish";
-    if (cleanLaunchUpdate() === "pending") return "launchd still holds the updater job";
+    // Before the runner admits itself there is no result file, and the settlement would read that as a dead updater.
+    if (!await until(() => { try { return readLaunchUpdateResult() !== undefined; } catch { return false; } }, 30_000)) return "the launchd runner did not start";
+    // The runner leaves `done` false on a refusal or a signal, so only the settlement says the job has ended. Its first answer is kept: it removes its receipt.
+    const settled = await settle(90_000);
+    if (settled === undefined) return "launchd still holds the updater job";
     return { record: readAttempt(cotal), before };
   } catch (error) {
     return `the launchd job could not be settled (${(error as { code?: string }).code ?? "no code"})`;
@@ -146,8 +150,17 @@ async function launchdRun(cotal: string, entry: string): Promise<{ record: Attem
   }
 }
 
+/** Settle the recorded job as the daemon does, until it is no longer pending. A custody observation that disagrees while the job exits is retried. */
+async function settle(ms: number): Promise<"failed" | "completed" | "absent" | undefined> {
+  for (const end = Date.now() + ms; Date.now() < end; await delay(500)) {
+    try { const answer = cleanLaunchUpdate(); if (answer !== "pending") return answer; }
+    catch { /* observed again on the next poll */ }
+  }
+  return undefined;
+}
+
 async function launchdCells(): Promise<void> {
-  const all = [LABELS.launchdCount, LABELS.launchdText, LABELS.launchdSignal];
+  const all = [LABELS.launchdCount, LABELS.launchdText, LABELS.launchdSignal, LABELS.launchdSecond];
   if (process.platform !== "darwin") return skipArm("launchd");
   if (!existsSync(BIN) || !existsSync(RUNNER)) return all.forEach(label => notReached(label, "bin/dist is not built"));
 
@@ -161,6 +174,11 @@ async function launchdCells(): Promise<void> {
     check(LABELS.launchdCount, refused.record.failures >= 1 && refused.record.next >= refused.before + UPDATE_HOUR_MS - 5_000, facts(refused.record, refused.before));
     check(LABELS.launchdText, !/cotal update --self/.test(refused.record.result), facts(refused.record, refused.before));
   }
+
+  const second = await launchdRun(fixture("launchd-second"), BIN, 1);
+  const secondLog = (): string => { try { return readFileSync(join(process.env.COTAL_HOME!, "update-attempt.log"), "utf8"); } catch { return ""; } };
+  if (typeof second === "string" || !/running manager continuity check/.test(secondLog())) notReached(LABELS.launchdSecond, typeof second === "string" ? second : "the updater did not stop at its continuity check");
+  else check(LABELS.launchdSecond, second.record.failures === 2 && second.record.next >= second.before + 24 * UPDATE_HOUR_MS - 5_000 && second.record.result === updaterEndedBeforeCompleting, facts(second.record, second.before));
 
   const cotal = fixture("launchd-signal");
   const entry = join(scratch, "killed-updater.js");
