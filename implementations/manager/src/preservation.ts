@@ -1,4 +1,4 @@
-import { EpEnvelopeError, principalKey, rejectionText, STANDING_RENEWABLE_TTL_SEC } from "@cotal-ai/core";
+import { EpEnvelopeError, principalKey, rejectionText, removeSeatStore, STANDING_RENEWABLE_TTL_SEC } from "@cotal-ai/core";
 import type { CotalEndpoint } from "@cotal-ai/core";
 import { LEGACY_MANAGER_RESUME_MAX_AGENTS } from "@cotal-ai/workspace";
 import { existsSync, lstatSync, readdirSync } from "node:fs";
@@ -498,6 +498,7 @@ export class Preservation {
       managed.filter((a) => !a.suppressCleanup).map((a) => {
         // Retired here on every mesh, the open mesh included, which runs no teardown of its own.
         const settled = a.launch.source.kind !== "inline" || this.dropInlineSnapshot(a.name, a.lifecycleUid);
+        removeSeatStore(this.config.workspaceRoot, a.lifecycleUid);
         return this.deprovision({ ...this.parts.seatStop.teardownTarget(a), ...(settled ? { snapshotSettled: true as const } : {}) }).catch((e) => console.error(`deprovision ${a.name} (${a.id}) on shutdown: ${rejectionText(e)}`));
       }),
     );

@@ -158,8 +158,9 @@ export const jcodeConnector: Connector = {
       if (!opts.workspaceRoot)
         throw new Error("jcode connector: events require a workspace root for durable AG-UI state");
       env.COTAL_EVENTS = "1";
-      env.COTAL_WORKSPACE_ROOT = opts.workspaceRoot;
     }
+    // The workspace root rides with or without events (attachments are saved there); only COTAL_EVENTS arms.
+    if (opts.workspaceRoot) env.COTAL_WORKSPACE_ROOT = opts.workspaceRoot;
 
     if (opts.prompt !== undefined) {
       const prompt = opts.prompt.trim();

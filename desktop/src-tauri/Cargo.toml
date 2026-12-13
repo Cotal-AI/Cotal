@@ -25,6 +25,7 @@ tauri-build = { version = "2", features = [], optional = true }
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+semver = "1"
 url = "2"
 tauri = { version = "2", features = ["tray-icon", "image-png"], optional = true }
 tauri-plugin-shell = { version = "2", optional = true }
@@ -44,6 +45,9 @@ libc = "0.2"
 core-foundation = "0.10"
 security-framework = "3"
 security-framework-sys = "2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "time", "sync", "test-util"] }
 
 [profile.release]
 strip = true

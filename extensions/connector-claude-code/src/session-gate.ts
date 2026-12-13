@@ -1,0 +1,68 @@
+/** The sleep side of a launched Claude Code seat's control socket: which conversation the seat holds
+ *  (`session`) and the cooperative gate the Manager raises before it stops the seat to sleep
+ *  (`quiesce`). The seat's lifecycle hooks are the only source of both, so this wraps the hook handler
+ *  and watches the main session's events on their way through. */
+import { lstatSync } from "node:fs";
+import { basename, isAbsolute } from "node:path";
+import type { HookHandle, MeshAgent, QuiesceReply } from "@cotal-ai/connector-core";
+import { isClaudeSessionId } from "./saved-session-record.js";
+
+export interface SessionGate {
+  /** The hook handler to serve: it records the main session's state, then hands the event on. */
+  handle: HookHandle;
+  /** The session the last main SessionStart named, or undefined before one: the state file the launch
+   *  wrote is not an observation of the host. */
+  session(): string | undefined;
+  quiesce(): QuiesceReply;
+}
+
+const OPENS_TURN = new Set(["UserPromptSubmit", "PreToolUse"]);
+const ENDS_TURN = new Set(["Stop", "StopFailure", "SessionEnd"]);
+
+export function createSessionGate(agent: MeshAgent, next: HookHandle): SessionGate {
+  let current: { id: string; transcript: string } | undefined;
+  let turnOpen = false;
+  const handle: HookHandle = async (seat, ev, ctx) => {
+    const main = ev.agent_id === undefined;
+    const event = ev.hook_event_name ?? "";
+    if (main && event === "SessionStart") current = sessionOf(ev) ?? current;
+    if (main && OPENS_TURN.has(event)) turnOpen = true;
+    try {
+      return await next(seat, ev, ctx);
+    } finally {
+      if (main && ENDS_TURN.has(event)) turnOpen = false;
+    }
+  };
+  const quiesce = (): QuiesceReply => {
+    const held = current;
+    if (!held) return { ok: false, reason: "Claude session is not ready" };
+    if (!agent.quiesced) {
+      const refused = refusal(agent, turnOpen);
+      if (refused) return { ok: false, reason: refused };
+      agent.quiesce();
+    }
+    // A session that never wrote its transcript has nothing to reopen: the Manager wakes it under the
+    // same id with no transcript named.
+    const file = lstatSync(held.transcript, { throwIfNoEntry: false });
+    return { ok: true, sessionId: held.id, ...(file !== undefined && file.isFile() && file.size > 0 ? { sessionFile: held.transcript } : {}) };
+  };
+  return { handle, session: () => current?.id, quiesce };
+}
+
+/** The main session a SessionStart names, when its transcript path is that session's own file. */
+function sessionOf(ev: Record<string, unknown>): { id: string; transcript: string } | undefined {
+  const id = ev.session_id;
+  const transcript = ev.transcript_path;
+  if (!isClaudeSessionId(id) || typeof transcript !== "string" || !isAbsolute(transcript) || basename(transcript) !== `${id}.jsonl`) return undefined;
+  return { id, transcript };
+}
+
+/** Why the seat cannot be quiesced now. */
+function refusal(agent: MeshAgent, turnOpen: boolean): string | undefined {
+  if (agent.stopping) return "the seat is stopping";
+  if (turnOpen) return "Claude turn is active";
+  const held = agent.quiesceTurnRefusalReason();
+  if (held) return held;
+  if (agent.queuedCommands > 0) return "owner command is in flight";
+  return undefined;
+}

@@ -1,0 +1,80 @@
+/** Reopen one managed seat's own Claude Code conversation after sleep, or continue it after a crash.
+ *  The launch resumes the transcript by its absolute path, without `--fork-session`, so the session
+ *  keeps its id. Anything that does not pin that one file in this seat's project folder refuses the
+ *  launch by name: neither path starts an empty conversation in its place, because a missing file does
+ *  not prove the seat never wrote one.
+ *
+ *  The checks are made once, before Claude starts, by the OS account that runs the seat. Every process
+ *  of that account is trusted, as it is for every connector's session files: the checks do not isolate
+ *  seats sharing an account, and do not fix which bytes Claude later reads. */
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
+import { join } from "node:path";
+import type { LaunchOpts } from "@cotal-ai/core";
+import { claudeLocalStore, exactClaudeTranscript, isClaudeSessionId, ownsClaudeProject } from "./saved-session-record.js";
+
+/** Bound on the transcript read that proves it belongs to this session and folder. */
+const MAX_REOPEN_BYTES = 64 * 1024 * 1024;
+
+/** The argv that reopens `opts.reopenSession` or continues `opts.continueSession`, or nothing when
+ *  the launch does neither. */
+export function reopenArgs(opts: LaunchOpts, env: NodeJS.ProcessEnv): string[] {
+  const continuing = opts.continueSession !== undefined;
+  const id = opts.reopenSession ?? opts.continueSession;
+  if (id === undefined) return [];
+  const refuse = (why: string): never => {
+    throw new Error(`claude connector: cannot ${continuing ? "continue" : "reopen"} session ${JSON.stringify(id)}: ${why}; refusing rather than start an empty conversation`);
+  };
+  if (opts.resume !== undefined || opts.carried || (continuing && opts.reopenSession !== undefined))
+    return refuse("the launch neither forks, carries nor names a second session");
+  if (opts.prompt !== undefined || opts.firstCommand !== undefined) return refuse("the session already ran its first turn, so the launch carries no initial prompt");
+  if (!isClaudeSessionId(id)) return refuse("it is not a Claude session id");
+  const cwd = opts.cwd;
+  if (!cwd) return refuse("the launch names no working folder");
+  const store = claudeLocalStore(cwd, env);
+  if (!store?.initialized) return refuse(`Claude Code keeps no project folder for ${cwd} that this connector can pin`);
+  return ["--resume", transcriptFor(store.project, cwd, id, refuse)];
+}
+
+/** The transcript to resume, checked under the account's trust as the module comment says. */
+function transcriptFor(project: string, cwd: string, id: string, refuse: (why: string) => never): string {
+  const path = join(project, `${id}.jsonl`);
+  try {
+    if (realpathSync(cwd) !== cwd) return refuse(`${cwd} is not a canonical folder`);
+    const folder = lstatSync(project, { bigint: true, throwIfNoEntry: false });
+    if (!folder) return refuse(`no transcript at ${path}`);
+    if (realpathSync(project) !== project) return refuse(`${project} is not the seat's own project folder`);
+    if (!ownsClaudeProject(folder)) return refuse(`${project} is not a folder only this user can write`);
+    const entry = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+    if (!entry) return refuse(`no transcript at ${path}`);
+    if (!entry.isFile() || entry.nlink !== 1n) return refuse(`${path} is not a plain file`);
+    if (entry.size === 0n || entry.size > BigInt(MAX_REOPEN_BYTES)) return refuse(`${path} is empty or larger than ${MAX_REOPEN_BYTES} bytes`);
+    if (!exactClaudeTranscript(readExact(path, entry.size), cwd, id)) return refuse(`${path} is not a conversation of this session in ${cwd}`);
+    return path;
+  } catch (e) {
+    if ((e as Error).message.startsWith("claude connector:")) throw e;
+    return refuse(`${path} cannot be read (${(e as NodeJS.ErrnoException).code ?? (e as Error).message})`);
+  }
+}
+
+/** The whole file through one descriptor that refuses a link swapped in after the check, read only
+ *  when the opened object is a regular file with one link, owned by this user and not writable by its
+ *  group or others. */
+function readExact(path: string, size: bigint): string {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+  try {
+    const opened = fstatSync(fd, { bigint: true });
+    if (!opened.isFile() || opened.nlink !== 1n) throw new Error("the transcript is not a plain file");
+    if (process.getuid && opened.uid !== BigInt(process.getuid())) throw new Error("the transcript is not this user's");
+    if ((opened.mode & 0o022n) !== 0n) throw new Error("the transcript is writable by others");
+    if (opened.size !== size) throw new Error("the transcript changed while it was read");
+    const bytes = Buffer.allocUnsafe(Number(size));
+    for (let offset = 0; offset < bytes.length;) {
+      const count = readSync(fd, bytes, offset, bytes.length - offset, offset);
+      if (!count) throw new Error("the transcript ended while it was read");
+      offset += count;
+    }
+    return bytes.toString("utf8");
+  } finally {
+    closeSync(fd);
+  }
+}

@@ -1739,8 +1739,8 @@ export class Manager {
     return this.sessionRecovery.recordContinuityAtStop(a, boundary);
   }
 
-  protected armSessionRecovery(a: ManagedAgent): Promise<void> {
-    return this.sessionRecovery.armSessionRecovery(a);
+  protected armSessionRecovery(a: ManagedAgent, deadline?: number): Promise<void> {
+    return this.sessionRecovery.armSessionRecovery(a, deadline);
   }
 
   /** Why an inline seat's snapshot no longer matches its launch, or `undefined` when it does or the
@@ -2174,8 +2174,8 @@ export class Manager {
     return this.seatCustody.reserveCustody(runtime);
   }
 
-  protected spawnCustodied(runtime: ExecutionRuntime, name: string, spec: LaunchSpec, cwd: string, reserved: RuntimeReference | undefined): Promise<AgentHandle> {
-    return this.seatCustody.spawnCustodied(runtime, name, spec, cwd, reserved);
+  protected spawnCustodied(runtime: ExecutionRuntime, name: string, spec: LaunchSpec, cwd: string, reserved: RuntimeReference | undefined, connector?: string): Promise<AgentHandle> {
+    return this.seatCustody.spawnCustodied(runtime, name, spec, cwd, reserved, false, connector);
   }
 
   /** Keep launch provenance independent of status and runtime wire contracts: {@link watchConnectorHolder}. */

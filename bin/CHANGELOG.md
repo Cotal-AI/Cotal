@@ -1,5 +1,178 @@
 # cotal-ai
 
+## 0.205.1
+
+### Patch Changes
+
+- 454a1ec: After an update, the desktop app now shows a space it can't reach as offline, instead of staying on "Starting <space>…" until the connection comes back. Settings reports the update as installed.
+- f57fe3b: After an update, the desktop app no longer shows "That didn't finish" when several of its start-up requests run at once. A request that finds the app busy now waits its turn instead of failing.
+- f47be59: In the desktop app, Try again after a failed update check or install now checks for updates first and then goes on in the same press. When the check confirms the update, or finds a newer one, it installs it. When the check finds you are up to date, it installs nothing. When the check fails again, it installs the update it already downloaded and verified. Install again after setup stopped partway follows the same rule.
+- 27007d6: On macOS, the desktop app no longer stays on "Installing Cotal…" after it stopped partway through installing an update. At the next start it reads the unfinished record against its own version: on the new version it shows the update as installed and waits for the background service as usual, on the old version it says the update couldn't finish installing and offers Try again, and after a newer build was installed by hand it shows nothing.
+- 67312ad: The automatic update's hand-off on macOS and Windows now stops after 30 minutes, as it already does on Linux, and counts the stopped attempt as a failure that the daemon retries once the hand-off is confirmed over. The Windows scheduled task gets a 30-minute execution limit, the macOS runner ends an updater that runs past it, and both hand-off receipts record the limit and a deadline. Past that deadline the daemon stops a live macOS job, and Task Scheduler stops the Windows helper at the task's limit. The daemon then records "Automatic update timed out; retrying automatically" and counts the failure. A Windows helper that ends before it confirms its job empty is counted once and recorded as "The last automatic update was interrupted." After two failed attempts at the same version, the status says so instead of promising a retry. A receipt written by an earlier release has no deadline and keeps its previous behavior. The Manager's own scheduled task is unchanged.
+- bc69d2a: On Linux and macOS, interrupting `cotal update --self` while it checks the release archives no longer leaves an npm process and a `cotal-release-check` folder behind. Ctrl-C, a termination or a hangup during that check now stops the check's npm process groups, removes their private caches, and then ends the command as the signal would have, before any installed package is replaced.
+- 9c0ee4d: On Windows, `cotal update --self` no longer waits without end when an npm call of the release archive check stops answering. The check's time limits now apply on Windows as on Linux and macOS: when one comes, or when Cotal stops checking the release being left, it ends the npm processes it captures under cmd.exe at that moment, reading cmd.exe's identity when the stop comes while Cotal still holds it as its child, removes the check's private cache and refuses with the existing timeout message. A process started after that capture which holds none of npm's output is neither ended nor detected. If the tree cannot be shown ended, or a process outside it still holds npm's output after a second, the update refuses and keeps the private cache; on Windows no later update removes that cache.
+- 757722b: On Windows, interrupting `cotal update --self` while it checks the release archives no longer leaves npm processes and a `cotal-release-check` folder behind. Ctrl-C or closing the console during that check now ends the npm processes it finds under cmd.exe and removes the check's private cache before the command ends, with exit status 1, before any installed package is replaced. Windows never sends a termination signal, and after a console close it gives the command only a few seconds, so the cleanup may not finish in that case.
+- Updated dependencies [e167d8e]
+- Updated dependencies [23ac908]
+- Updated dependencies [0a320f5]
+- Updated dependencies [bc69d2a]
+- Updated dependencies [aaba155]
+- Updated dependencies [9c0ee4d]
+- Updated dependencies [757722b]
+- Updated dependencies [a4449d2]
+  - @cotal-ai/core@0.205.1
+  - @cotal-ai/cli@0.205.1
+  - @cotal-ai/manager@0.205.1
+  - @cotal-ai/workspace@0.205.1
+  - @cotal-ai/connector-core@0.205.1
+  - @cotal-ai/auth@0.205.1
+  - @cotal-ai/delivery@0.205.1
+  - @cotal-ai/registry@0.205.1
+  - @cotal-ai/runtime@0.205.1
+  - @cotal-ai/owner-session@0.205.1
+  - @cotal-ai/seat@0.205.1
+
+## 0.205.0
+
+### Patch Changes
+
+- Updated dependencies [ac4e910]
+  - @cotal-ai/core@0.205.0
+  - @cotal-ai/connector-core@0.205.0
+  - @cotal-ai/auth@0.205.0
+  - @cotal-ai/cli@0.205.0
+  - @cotal-ai/delivery@0.205.0
+  - @cotal-ai/manager@0.205.0
+  - @cotal-ai/registry@0.205.0
+  - @cotal-ai/runtime@0.205.0
+  - @cotal-ai/owner-session@0.205.0
+  - @cotal-ai/workspace@0.205.0
+  - @cotal-ai/seat@0.205.0
+
+## 0.204.0
+
+### Patch Changes
+
+- 58771fa: The background service now activates a newer installed version when its ownership check at start was replaced by a request that arrived in the first seconds. Before, the service kept the answer of the replaced check for as long as it ran, reported "no verified native launch marker" for every newer version and stayed on the old one. The desktop app's read of its app list on load could cause this on macOS and Windows.
+- d270616: On Linux, installing, starting, stopping, repairing and checking the background service, and updating Cotal, work when the systemd user environment is larger than 64 KiB. Before, these commands said the systemd user manager did not answer, although it had. The user manager's environment is now read up to 8 MiB, the same bound hosted Managers use.
+- Updated dependencies [98e6b79]
+- Updated dependencies [258e0f5]
+- Updated dependencies [b0510c0]
+- Updated dependencies [d270616]
+  - @cotal-ai/core@0.204.0
+  - @cotal-ai/connector-core@0.204.0
+  - @cotal-ai/manager@0.204.0
+  - @cotal-ai/cli@0.204.0
+  - @cotal-ai/auth@0.204.0
+  - @cotal-ai/delivery@0.204.0
+  - @cotal-ai/registry@0.204.0
+  - @cotal-ai/runtime@0.204.0
+  - @cotal-ai/owner-session@0.204.0
+  - @cotal-ai/workspace@0.204.0
+  - @cotal-ai/seat@0.204.0
+
+## 0.203.6
+
+### Patch Changes
+
+- ca770f2: An update no longer stops at the target's pre-install check, or at a wait for the background service, because the computer slept or froze while it ran. The pre-install check's two-minute limit and the daemon client's waits to connect to the background service and for its reply now count only the time the command runs, as the release check and staging limits already do; each limit and its message are otherwise unchanged.
+  
+  The daemon client's waits are shared, so the change reaches every command that talks to the background service: the update and its rollback and recovery, `cotal daemon` setup, status, start, stop, repair, install and uninstall, sign-in and sign-out, the space connect, register and service commands, hosted Manager requests, the desktop app's requests, and the status note other commands print. A one-second probe of whether the service still answers can take up to two seconds longer when the computer pauses during it; nothing else about those probes changes.
+- @cotal-ai/connector-core@0.203.6
+  - @cotal-ai/auth@0.203.6
+  - @cotal-ai/cli@0.203.6
+  - @cotal-ai/delivery@0.203.6
+  - @cotal-ai/manager@0.203.6
+  - @cotal-ai/registry@0.203.6
+  - @cotal-ai/runtime@0.203.6
+  - @cotal-ai/core@0.203.6
+  - @cotal-ai/owner-session@0.203.6
+  - @cotal-ai/seat@0.203.6
+  - @cotal-ai/workspace@0.203.6
+
+## 0.203.5
+
+### Patch Changes
+
+- e15515a: A hosted Manager that does not confirm a rollback no longer stops the background service from checking it or from starting Managers in other spaces. The service keeps reading each Manager's agents and connection, asks again for the rollback with a growing delay, and holds other spaces only while the update that started the rollback is still running.
+- b811ff7: A failed update now reports its reason in telemetry when telemetry is on: the event carries a fixed reason for the failure, with no values. The update names that reason where its own code decides to fail, such as "staged pre-install check refused" or "update snapshot refused", and never reads it from printed text, which can hold package names, hosts and other program output. A staged timeout is named as a timeout only when the updater stopped the step itself. A failure with no named reason sends its error code only.
+- Updated dependencies [8ce1c0d]
+- Updated dependencies [b811ff7]
+- Updated dependencies [e2b2354]
+  - @cotal-ai/manager@0.203.5
+  - @cotal-ai/cli@0.203.5
+  - @cotal-ai/core@0.203.5
+  - @cotal-ai/connector-core@0.203.5
+  - @cotal-ai/auth@0.203.5
+  - @cotal-ai/delivery@0.203.5
+  - @cotal-ai/registry@0.203.5
+  - @cotal-ai/runtime@0.203.5
+  - @cotal-ai/owner-session@0.203.5
+  - @cotal-ai/workspace@0.203.5
+  - @cotal-ai/seat@0.203.5
+
+## 0.203.4
+
+### Patch Changes
+
+- 060783a: On Linux, a hosted Manager unit now takes stop and lifecycle requests only from the background service that runs it. Other processes on the computer can still read its status.
+- Updated dependencies [1a0f8f3]
+- Updated dependencies [e4f71bc]
+- Updated dependencies [9e47591]
+  - @cotal-ai/auth@0.203.4
+  - @cotal-ai/core@0.203.4
+  - @cotal-ai/manager@0.203.4
+  - @cotal-ai/cli@0.203.4
+  - @cotal-ai/seat@0.203.4
+  - @cotal-ai/connector-core@0.203.4
+  - @cotal-ai/delivery@0.203.4
+  - @cotal-ai/registry@0.203.4
+  - @cotal-ai/runtime@0.203.4
+  - @cotal-ai/owner-session@0.203.4
+  - @cotal-ai/workspace@0.203.4
+
+## 0.203.3
+
+### Patch Changes
+
+- 04db6ef: Take back the 0.203.2 change that pinned a Linux hosted Manager to the background service process running it. After an update over a running service, the hosted Manager could stay at `starting` instead of answering. This release restores the 0.203.1 behaviour.
+- @cotal-ai/connector-core@0.203.3
+  - @cotal-ai/auth@0.203.3
+  - @cotal-ai/cli@0.203.3
+  - @cotal-ai/delivery@0.203.3
+  - @cotal-ai/manager@0.203.3
+  - @cotal-ai/registry@0.203.3
+  - @cotal-ai/runtime@0.203.3
+  - @cotal-ai/core@0.203.3
+  - @cotal-ai/owner-session@0.203.3
+  - @cotal-ai/seat@0.203.3
+  - @cotal-ai/workspace@0.203.3
+
+## 0.203.2
+
+### Patch Changes
+
+- ae3a700: `cotal daemon setup --space <space>` run from a source checkout on macOS now starts the space's Manager. The background service no longer tries to copy a checkout, whose dependencies are links out of it, into a private runtime; its Managers run from the checkout, as they already do on Linux. When setup's Manager start does not answer, the message now ends: "The background service <unit> answered. Setup could not confirm an answering Manager for <space> on this computer."
+- 1d074ab: A Linux hosted Manager now accepts stop and lifecycle requests only from the background service process that the systemd user manager reports as running it. The unit is pinned to that service when it starts, checks both the service manager and the daemon's lifetime record for each request, forwards only the requests the daemon sends, and moves to a restarted service only after the previous process has ended. A unit that cannot be pinned still starts, answers status reads and stops through systemd.
+- Updated dependencies [7758150]
+- Updated dependencies [1e28747]
+- Updated dependencies [b1a565f]
+- Updated dependencies [3e62e37]
+- Updated dependencies [2ec9033]
+- Updated dependencies [ff442e1]
+- Updated dependencies [b4031a7]
+  - @cotal-ai/core@0.203.2
+  - @cotal-ai/workspace@0.203.2
+  - @cotal-ai/manager@0.203.2
+  - @cotal-ai/cli@0.203.2
+  - @cotal-ai/connector-core@0.203.2
+  - @cotal-ai/auth@0.203.2
+  - @cotal-ai/delivery@0.203.2
+  - @cotal-ai/registry@0.203.2
+  - @cotal-ai/runtime@0.203.2
+  - @cotal-ai/owner-session@0.203.2
+  - @cotal-ai/seat@0.203.2
+
 ## 0.203.1
 
 ### Patch Changes

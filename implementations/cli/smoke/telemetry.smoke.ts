@@ -11,7 +11,7 @@
  */
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { createServer as createSocketServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -87,6 +87,36 @@ function sandbox(projectName = "project") {
   };
   const settings = () => JSON.parse(readFileSync(settingsPath, "utf8")) as Body;
   return { home, project, env, settingsPath, run, settings };
+}
+/** The text of each string or template literal that starts with `✗ `, with each interpolation as `${}`. */
+function failureLiterals(source: string): string[] {
+  const read = (at: number): { text: string; end: number } => {
+    const quote = source[at]!;
+    let text = "", i = at + 1;
+    while (i < source.length && source[i] !== quote) {
+      if (source[i] === "\\") { text += source[i + 1]; i += 2; continue; }
+      if (quote === "`" && source[i] === "$" && source[i + 1] === "{") {
+        let depth = 1;
+        i += 2;
+        while (depth > 0 && i < source.length) {
+          const ch = source[i]!;
+          if (ch === "\"" || ch === "'" || ch === "`") { i = read(i).end; continue; }
+          if (ch === "{") depth++;
+          else if (ch === "}") depth--;
+          i++;
+        }
+        text += "${}";
+        continue;
+      }
+      text += source[i++];
+    }
+    return { text, end: i + 1 };
+  };
+  const found: string[] = [];
+  for (let i = 0; i < source.length; i++) {
+    if ((source[i] === "\"" || source[i] === "`") && source.startsWith("✗ ", i + 1)) found.push(read(i).text.slice(2));
+  }
+  return found;
 }
 const shown = (r: { status: number | null; stdout: string; stderr: string }) => ({ status: r.status, stdout: r.stdout.slice(0, 400), stderr: r.stderr.slice(0, 400) });
 const keysOf = (body: Body | undefined) => (body ? Object.keys(body).sort().join(",") : "");
@@ -378,6 +408,106 @@ if (process.platform !== "win32") {
     event?.outcome === "refused" && event.errorCode === "SCHEMA_INVALID" &&
     event.errorMessage === "the mesh registry could not be read during the Manager continuity check" &&
     event.errorStack === null && !JSON.stringify(r.sent).includes(name), shown(r));
+}
+
+{
+  // An update child whose parent pid is not its launcher refuses before it reads npm or the network.
+  // Nothing records a failure on that path, so the event carries the line the person saw.
+  const s = sandbox(), version = (JSON.parse(readFileSync(join(dirname(BIN), "..", "package.json"), "utf8")) as { version: string }).version;
+  const r = await s.run(["update"], { COTAL_UPDATE_TARGET_VERSION: version, COTAL_UPDATE_PARENT: "1", npm_config_offline: "true" });
+  const event = r.sent.find(row => row.event === "command" && row.command === "update");
+  const line = "invalid global update child binding: parent pid does not match the launching process; refusing to mutate extensions";
+  check("a failed update without a recorded failure reports the fixed reason for the line it printed",
+    r.status === 1 && r.stderr.includes(line) && event?.outcome === "error" && event.exitCode === 1 &&
+    event.errorCode === "OPERATION_FAILED" && event.errorMessage === "invalid global update child binding" && event.errorStack === null,
+    { ...shown(r), code: event?.errorCode, diagnostic: event?.errorMessage });
+}
+
+for (const unmatched of [false, true]) {
+  // The printed line carries a private-scope package and a registry host without a scheme, which
+  // the generic masker cannot recognise. The event carries a fixed reason or none, never the line.
+  const s = sandbox();
+  const fixture = ["--import", import.meta.resolve("tsx"), join(import.meta.dirname, "update-printed-reason.fixture.ts")];
+  mkdirSync(s.env.XDG_CONFIG_HOME, { mode: 0o700 });
+  const r = await s.run([], { COTAL_TELEMETRY: "regular", SMOKE_PRINTED_REASON: unmatched ? "unmatched" : "mapped", APPDATA: s.home, LOCALAPPDATA: s.home }, fixture);
+  const event = r.sent.find(row => row.event === "command" && row.command === "update"), sent = JSON.stringify(r.sent);
+  check(unmatched ? "a failed update whose printed line has no known reason sends its code only" : "a failed update sends the fixed reason of its printed line's leading words and none of its values",
+    r.status === 1 && r.stderr.includes("@private-scope/agent-tools from registry.internal:4873") &&
+    r.stderr.includes(unmatched ? "✗ @cotal-ai/fixture-extension: could not verify" : "✗ could not read installed extensions: connector installs: staged pre-install check refused:") &&
+    event?.outcome === "error" && event.exitCode === 1 && event.errorCode === "OPERATION_FAILED" && event.errorStack === null &&
+    event.errorMessage === (unmatched ? null : "could not read installed extensions") &&
+    !sent.includes("private-scope") && !sent.includes("registry.internal"),
+    { ...shown(r), code: event?.errorCode, diagnostic: event?.errorMessage });
+}
+
+{
+  // The same visible staged refusal from the parent's own timeout and from a child's stderr. Only a type the
+  // parent set selects the timeout reason; words a child printed select nothing beyond the first level.
+  const events: Record<string, Record<string, unknown> | undefined> = {};
+  const line = "staged pre-install check refused: selected execution did not confirm cotal-ai@99.0.0: entry verification timed out after 300 seconds; no installed packages were replaced";
+  let sameLine = true;
+  for (const source of ["parent", "child"]) {
+    const s = sandbox();
+    const fixture = ["--import", import.meta.resolve("tsx"), join(import.meta.dirname, "update-staged-reason.fixture.ts")];
+    mkdirSync(s.env.XDG_CONFIG_HOME, { mode: 0o700 });
+    const r = await s.run([], { COTAL_TELEMETRY: "regular", SMOKE_STAGED_SOURCE: source, APPDATA: s.home, LOCALAPPDATA: s.home }, fixture);
+    sameLine &&= r.status === 1 && r.stderr.includes(line);
+    events[source] = r.sent.find(row => row.event === "command" && row.command === "update");
+  }
+  check("a staged timeout's reason comes from the parent's typed timeout, never from the same words on a child's stderr",
+    sameLine && events.parent?.errorCode === "OPERATION_FAILED" && events.child?.errorCode === "OPERATION_FAILED" &&
+    events.parent?.errorMessage === "staged pre-install check refused: entry verification timed out" &&
+    events.child?.errorMessage === "staged pre-install check refused",
+    { sameLine, parent: events.parent?.errorMessage, child: events.child?.errorMessage });
+}
+
+{
+  // A line whose leading words come from a value (here the daemon's generation wait) cannot select a reason,
+  // even when it starts with another failure's opening words.
+  const s = sandbox();
+  const fixture = ["--import", import.meta.resolve("tsx"), join(import.meta.dirname, "update-value-reason.fixture.ts")];
+  mkdirSync(s.env.XDG_CONFIG_HOME, { mode: 0o700 });
+  const r = await s.run([], { COTAL_TELEMETRY: "regular", APPDATA: s.home, LOCALAPPDATA: s.home }, fixture);
+  const event = r.sent.find(row => row.event === "command" && row.command === "update");
+  check("a failed update whose last line is a value sends its code only, whatever words the value starts with",
+    r.status === 1 && r.stderr.includes("update snapshot refused: fixture daemon text that a value carried") &&
+    event?.errorCode === "OPERATION_FAILED" && event.errorMessage === null && !JSON.stringify(r.sent).includes("fixture daemon text"),
+    { ...shown(r), code: event?.errorCode, diagnostic: event?.errorMessage });
+}
+
+{
+  // Every `✗` failure line the update commands print is printed by `failUpdate` with its fixed reason, named
+  // where the update decided, or is named here as code only, so a new failure line cannot ship without a
+  // decision. A reason is a string literal, or one of two shapes that choose between literals by an error's
+  // type; nothing else may select one.
+  const codeOnly = new Map([
+    ["update.ts: ${}", "a refusal printed alone; its own failure code is recorded, or the code alone is sent"],
+    ["update.ts: ${}: ${}", "starts with an operator extension's package name and carries its check's output"],
+    ["update.ts: ${}. No global install was attempted.", "the release check's message, which can carry npm output; no typed subtype is kept"],
+    ["update.ts: ${}. No global install was attempted. Free space on the temporary filesystem, then run `cotal update --self` again.", "the release check's message, which can carry npm output; no typed subtype is kept"],
+  ]);
+  const reason = /failUpdate\(rt, (?:"[^"\\`$]+"|stagedRefusalReason\(error\)|error instanceof ReleaseCheckTimedOut \? "[^"\\`$]+" : "[^"\\`$]+"), /;
+  const dir = join(import.meta.dirname, "..", "src", "commands");
+  const files = readdirSync(dir).filter(name => /^update(?:-[\w-]+)?\.ts$/.test(name) && name !== "update-failure-note.ts");
+  const missing: string[] = [], computed: string[] = [], used = new Set<string>();
+  let named = 0;
+  for (const name of files) {
+    readFileSync(join(dir, name), "utf8").split("\n").forEach((line, i) => {
+      const calls = line.split("failUpdate(").length - 1;
+      if (calls > 0 && !line.includes("import ")) {
+        named += calls;
+        if (calls !== 1 || !reason.test(line)) computed.push(`${name}:${i + 1}: ${line.trim()}`);
+      }
+      for (const text of failureLiterals(line)) {
+        if (calls > 0) continue;
+        if (codeOnly.has(`${name}: ${text}`) && line.includes("rt.err(")) used.add(`${name}: ${text}`);
+        else missing.push(`${name}:${i + 1}: ✗ ${text}`);
+      }
+    });
+  }
+  const stale = [...codeOnly.keys()].filter(key => !used.has(key));
+  check("every update failure line is printed with a fixed reason named where the update decided, or is named as code only",
+    named > 30 && missing.length === 0 && computed.length === 0 && stale.length === 0, { missing, computed, stale, named });
 }
 
 for (const denied of [false, true]) {

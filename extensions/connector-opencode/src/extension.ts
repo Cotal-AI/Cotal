@@ -210,7 +210,7 @@ export const opencodeConnector: Connector = {
     // `COTAL_WORKSPACE_ROOT` rides with it because the emitter's write-ahead log has to live
     // somewhere a LATER start will look, and there is no safe default: a log written under the
     // launch cwd is invisible to the next start, which then reads an already-published thread as
-    // virgin and republishes sequences the stream has already seen. Sent only when events are on.
+    // virgin and republishes sequences the stream has already seen.
     //
     // This is deliberately NOT folded into `COTAL_OPENCODE_HOME` below, which falls back to the
     // process cwd. That fallback is safe for a SQLite file and a pidfile, which only ever have to be
@@ -224,8 +224,9 @@ export const opencodeConnector: Connector = {
             "event write-ahead log has nowhere to live that a later start would look. Refusing rather " +
             "than defaulting to the working directory.",
         );
-      env.COTAL_WORKSPACE_ROOT = opts.workspaceRoot;
     }
+    // The workspace root rides with or without events (attachments are saved there); only COTAL_EVENTS arms.
+    if (opts.workspaceRoot) env.COTAL_WORKSPACE_ROOT = opts.workspaceRoot;
     if (opts.role) env.COTAL_ROLE = opts.role;
     if (opts.id) env.COTAL_ID = opts.id;
     if (opts.lifecycleUid) env.COTAL_LIFECYCLE_UID = opts.lifecycleUid;
@@ -247,7 +248,7 @@ export const opencodeConnector: Connector = {
     }
     // Where launch.ts roots this agent's SQLite DB + serve pidfile. Pin it to the manager's
     // workspace root so a per-agent launch cwd (which the manager can point at any repo) doesn't
-    // drop `.cotal/opencode/<name>` into the target tree. Standalone `cotal spawn` has no manager
+    // drop the seat's store (core seat-store) into the target tree. Standalone `cotal spawn` has no manager
     // workspace → root it at the launch dir (this process's cwd, which the child inherits), the
     // prior behavior. launch.ts requires this env (no silent cwd fallback).
     env.COTAL_OPENCODE_HOME = opts.workspaceRoot ?? process.cwd();

@@ -83,7 +83,8 @@ const HANDWRITTEN = eventChannel({ owner: "local", actor: "someone_elses_seat" }
   const e = env({ events: false, allowPublish: ["general", HANDWRITTEN] });
   check("a hand-written event-channel grant does NOT override an explicit opt-out", e.COTAL_EVENTS === undefined,
     { COTAL_EVENTS: e.COTAL_EVENTS, allowPublish: HANDWRITTEN });
-  check("and it does not smuggle the workspace root in either", e.COTAL_WORKSPACE_ROOT === undefined, e.COTAL_WORKSPACE_ROOT);
+  check("the workspace root still rides, as the attachment save location, and does not arm the plane",
+    e.COTAL_WORKSPACE_ROOT === WS && e.COTAL_EVENTS === undefined, { root: e.COTAL_WORKSPACE_ROOT, events: e.COTAL_EVENTS });
 }
 
 // ---- THE WAL HOME: an absent workspace root REFUSES, it does not fall back ---------------------

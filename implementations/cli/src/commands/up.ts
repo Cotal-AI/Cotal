@@ -177,6 +177,7 @@ import {
   folderNamedSpace,
   recordsNameNoSpace,
   inheritedMachineHomeRoot,
+  emptyAncestorRoot,
   assertFreshTeamBootOwnership,
   publicExchangeArgs,
   serviceEndpointsArgs,
@@ -207,6 +208,7 @@ import {
 } from "./up-detach.js";
 import { holdForegroundListener, recordForegroundUpStop } from "./up-foreground-listener.js";
 import { createUpControlDirectory, removeEmptyRecords, withUpProjectTrust } from "./up-project-trust.js";
+import { noteFoundRoot, noteSplitRoot } from "./up-root-notice.js";
 import { controllerStackNative, manifestFileRefusal, upManifest } from "./up-manifest.js";
 import {
   printRestoreReceipt,
@@ -452,6 +454,7 @@ export async function up(args: ParsedArgs, inheritedLock?: MaintenanceLock, fres
     const pin = args.values.file ? undefined : await localTlsDial(args.values.server as string | undefined, args.values.host as string | undefined);
     const root = args.values.root === undefined ? undefined : preparedUpRoot(String(args.values.root));
     const fresh = args.values.root === undefined ? freshFolderRoot(args.values) : undefined;
+    const skipped = fresh && !inheritedMachineHomeRoot() ? emptyAncestorRoot() : undefined;
     checkNewUpSpace(args.values.space, root ?? fresh);
     // Validate a seed before writing stack records only on the route that uses it.
     if (typeof args.values.channels === "string" && args.values.file) recordOperationWarning({ code: "MANIFEST_CHANNEL_SEED_IGNORED", target: null, message: "--channels is not used with -f. Set channels and defaults in the manifest." }, { echo: args.values.json !== true });
@@ -462,7 +465,8 @@ export async function up(args: ParsedArgs, inheritedLock?: MaintenanceLock, fres
     // every later step uses this folder. A run that stops before writing there removes it again.
     if (fresh) {
       createUpControlDirectory(fresh);
-      for (const line of hang("", `made ${join(fresh, ".cotal")} for this folder's records; the machine's home .cotal was not used`, terminalWidth(process.stderr), c.dim)) console.error(line);
+      if (skipped) noteSplitRoot(args.values.json === true);
+      else for (const line of hang("", `made ${join(fresh, ".cotal")} for this folder's records; the machine's home .cotal was not used`, terminalWidth(process.stderr), c.dim)) console.error(line);
     }
     const previousCwd = process.cwd();
     // Path flags still mean paths relative to the invoking directory, not the selected root.
@@ -527,6 +531,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
     __ordinaryResumeAttempt?: string;
     __invokedRoot?: string;
     __folderNamed?: boolean;
+    __rootNoted?: boolean;
   };
   if (freshTeamBoot && (!values.file || values.restore || values.__restoreAttempt || values.__ordinaryResumeAttempt || values["rotate-sys"] || values["no-manager"])) throw new CommandFailure("refused", "USAGE_INVALID", "fresh team boot accepts one manifest and its selected lifetime, not a restore, rotation or manager-free override");
   if (values["manager-name"] !== undefined && (values.restore || values.file || values["no-manager"])) throw new CommandFailure("refused", "USAGE_INVALID", "--manager-name names the manager a plain `cotal up` starts; it cannot be combined with --restore, --file or --no-manager");
@@ -534,6 +539,9 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
   // `space create` and `down` refuse a root other local accounts can write, so `up` refuses it too,
   // before anything is written: a stack started there could not be stopped from it.
   protectedLocalDirectory(canonicalRoot(cotalRoot()), "the project root");
+  // A restore or a recorded maintenance attempt acts on this root before the split below can run.
+  const restoreQuiet = restoreSink !== undefined || (values.__restoreAttempt !== undefined && restoreSinks.has(values.__restoreAttempt));
+  if (values.restore !== undefined || (!values.file && readMaintenanceJournal(cotalRoot()))) noteFoundRoot(values, invokedFrom, restoreQuiet);
   if (values.restore !== undefined) {
     if (values.file || values.channels)
       throw new Error("--restore cannot be combined with --file/-f or --channels");
@@ -1034,6 +1042,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
     } else {
       ensureRootForSpace(spaceForRoot, values.root !== undefined || values.json === true || values.plain === true);
     }
+    noteFoundRoot(values, invokedFrom, restoreQuiet);
   }
   // A running manager keeps the name it started with.
   const managerName = values["manager-name"] === undefined ? undefined : assertManagerName(values["manager-name"]);
@@ -1085,7 +1094,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
   // `quiet` suppresses the serving/inheriting lines until that commit (or a dry-run announce).
   // An unprepared manifest preview reads no home policy: applying from this folder would first
   // require its own project root, while dry-run must write nothing to create one.
-  const previewRoot = values.file && values["dry-run"] && !values.root && inheritedMachineHomeRoot() ? process.cwd() : undefined;
+  const previewRoot = values.file && values["dry-run"] && !values.root && (inheritedMachineHomeRoot() || emptyAncestorRoot()) ? process.cwd() : undefined;
   const meshRoot = previewRoot ?? cotalRoot();
   const ownerHome = legacyStackOtherHome(meshRoot);
   if (ownerHome !== undefined) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "this folder's running stack belongs to another Cotal home; nothing was started", { target: { root: meshRoot, home: ownerHome }, remedy: stackHomeRemedy(ownerHome) });

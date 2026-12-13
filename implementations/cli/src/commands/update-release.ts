@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isIP, SocketAddress } from "node:net";
 import { join } from "node:path";
+import { runningTimer } from "@cotal-ai/core";
 import { isCommandFailure, isReleaseExtension, oneLine, processStartToken, recordUpdateDeferral, timeUpdatePart, updateStep, type OutputWarning } from "@cotal-ai/workspace";
 import { displayRemedy } from "../lib/self-exec.js";
 import { releaseArchiveMetadata } from "../lib/release-archive.js";
@@ -11,7 +12,8 @@ import { readStamp } from "../seed/authority.js";
 import { recordTelemetryFailure } from "../telemetry.js";
 import { c } from "../ui.js";
 import { updateCacheInstallKey } from "./update-caches.js";
-import { type CommandResult, RegistryUnavailable, StagingTimeout, parseNpmVersion, failure, message, rawStagingDiagnostic } from "./update-process.js";
+import { failUpdate } from "./update-failure-note.js";
+import { type CommandResult, FORWARDED_SIGNALS, RegistryUnavailable, StagingTimeout, finishInterrupt, parseNpmVersion, failure, message, rawStagingDiagnostic } from "./update-process.js";
 import type { UpdateRuntime } from "./update.js";
 
 export const MISSING_NPM_REMEDY = "Install npm or add it to this command's PATH, then retry.";
@@ -76,7 +78,7 @@ export function reportRestartAdmission(error: unknown, targetVersion: string, rt
     return 0;
   }
   recordUpdateDeferral(targetVersion, "waiting for agents to stop");
-  rt.err(`update admission refused: ${message(error)}`);
+  failUpdate(rt, "update admission refused", `update admission refused: ${message(error)}`);
   return 1;
 }
 
@@ -94,7 +96,7 @@ export async function handleLatestVersionFailure(latest: LatestVersionFailure, c
     recordTelemetryFailure("failed", "DEPENDENCY_UNAVAILABLE", "npm is not on PATH");
     if (rt.env.COTAL_AUTO_UPDATE === "1") recordUpdateDeferral(current, "waiting for npm availability", true);
     reportConnectorAccessRestored(rt, permissionsRestored);
-    rt.err(c.red(`✗ cotal-ai version check failed: ${latest.error}. ${MISSING_NPM_REMEDY}`));
+    failUpdate(rt, "cotal-ai version check failed", c.red(`✗ cotal-ai version check failed: ${latest.error}. ${MISSING_NPM_REMEDY}`));
     return 1;
   }
   if (latest.offline) {
@@ -112,14 +114,14 @@ export async function handleLatestVersionFailure(latest: LatestVersionFailure, c
     recordTelemetryFailure("failed", "OPERATION_FAILED", latest.npmResult
       ? "npm could not read the latest release version"
       : "npm returned an invalid latest release version");
-    rt.err(c.red(`✗ cotal-ai version check failed: ${oneLine(latest.error.split(/\r?\n/, 1)[0]!)}`));
+    failUpdate(rt, "cotal-ai version check failed", c.red(`✗ cotal-ai version check failed: ${oneLine(latest.error.split(/\r?\n/, 1)[0]!)}`));
     return 1;
   }
   if (rt.env.COTAL_AUTO_UPDATE === "1") recordUpdateDeferral(current, "waiting for registry availability", true);
   else {
     const setting = await npmProxyRefusal(latest.npmResult, rt);
     if (setting === "environment") {
-      rt.err("The npm proxy refused the connection (ECONNREFUSED). The update did not start. Check HTTP_PROXY and HTTPS_PROXY, then retry.");
+      failUpdate(rt, "The npm proxy refused the connection (ECONNREFUSED)", "The npm proxy refused the connection (ECONNREFUSED). The update did not start. Check HTTP_PROXY and HTTPS_PROXY, then retry.");
       return 1;
     }
     if (setting) {
@@ -243,21 +245,19 @@ function limitText(ms: number): string {
 /** Run one npm call of the check with its limit. When the limit comes the call and every other call of the check are stopped, and the result
  *  says which call ran out of time. A call that the check's own stop ended returns as stopped without a timeout of its own. */
 async function limitedNpm(rt: UpdateRuntime, args: string[], cache: string, cancel: ArchiveCancel, kind: "view" | "cache", specs: readonly string[], timeouts: { timedOut?: ReleaseCheckTimedOut }): Promise<CommandResult> {
-  // The limits apply on Linux and macOS only. On Windows npm runs as npm.cmd under cmd.exe, so ending the child ends nothing below it: the
-  // real npm keeps running and the call never closes, and a slow healthy call would be refused after it had finished anyway. Windows
-  // therefore behaves as before: no timer and no abort signal, so neither a limit nor the stop of an unwanted check reaches the call.
-  if (process.platform !== "linux" && process.platform !== "darwin") return rt.npmAsync(args, cache);
+  // The limits apply where a stop can end the whole npm tree: the process group on Linux and macOS, the tree under cmd.exe on Windows.
+  if (process.platform !== "linux" && process.platform !== "darwin" && process.platform !== "win32") return rt.npmAsync(args, cache);
   const limit = (kind === "view" ? rt.archiveViewLimitMs : rt.archiveCacheLimitMs) ?? (kind === "view" ? ARCHIVE_VIEW_LIMIT_MS : ARCHIVE_CACHE_LIMIT_MS);
-  const timer = setTimeout(() => {
+  const timer = runningTimer(limit, () => {
     timeouts.timedOut ??= new ReleaseCheckTimedOut(`npm was still reading ${readingDetail(kind, specs)} after ${limitText(limit)}, so the release check was stopped`);
     cancel.stop();
-  }, limit);
+  });
   try {
     const result = await rt.npmAsync(args, cache, false, cancel.signal);
     if (result.stopUnconfirmed) throw new ReleaseCheckStopUnconfirmed();
     return cancel.signal.aborted ? { ...result, stopped: true } : result;
   }
-  finally { clearTimeout(timer); }
+  finally { timer.clear(); }
 }
 
 /** npm processes running at once while release packages are read and downloaded, counting the target's check and the check of the
@@ -342,7 +342,7 @@ async function cacheReleaseArchives(version: string, rt: UpdateRuntime, cache: s
  *  A private cache forces a registry read without changing the installed packages or running scripts. */
 export async function checkReleaseArchives(version: string, rt: UpdateRuntime, timed = true, cancel: ArchiveCancel = archiveCancel()): Promise<ReadonlySet<string>> {
   const timeouts: { timedOut?: ReleaseCheckTimedOut } = {};
-  let retainCache = false;
+  let retainCache = false, refused = false;
   const cache = mkdtempSync(join(tmpdir(), "cotal-release-check-"));
   const options = ["--cache", cache, "--logs-max=0", "--update-notifier=false", "--fetch-retries=2", "--fetch-retry-mintimeout=1000", "--fetch-retry-maxtimeout=2000", "--fetch-timeout=15000", "--prefer-online"];
   const pending = new Set(["cotal-ai"]);
@@ -360,10 +360,13 @@ export async function checkReleaseArchives(version: string, rt: UpdateRuntime, t
     await part("archives-cache", () => cacheReleaseArchives(version, rt, cache, options, names, cancel, timeouts));
     return pending;
   } catch (error) {
+    refused = true;
     retainCache = error instanceof ReleaseCheckStopUnconfirmed;
     throw error;
   } finally {
-    if (!retainCache) rmSync(cache, { recursive: true, force: true, maxRetries: 3 });
+    // A cache that cannot be removed, such as a file Windows still holds just after a stop, never replaces the check's own refusal.
+    try { if (!retainCache) rmSync(cache, { recursive: true, force: true, maxRetries: 3 }); }
+    catch (cause) { if (!refused) throw cause; }
   }
 }
 
@@ -376,7 +379,7 @@ export async function checkReleaseArchives(version: string, rt: UpdateRuntime, t
  *  the caller has already decided without the check's answer. Call it on every path out. */
 export function startRecoveryArchiveCheck(version: string, rt: UpdateRuntime): { wait(): Promise<void>; settle(): Promise<void> } {
   const cancel = archiveCancel();
-  const outcome = checkReleaseArchives(version, rt, false, cancel).then(() => undefined, (error: unknown) => ({ error }));
+  const outcome = interruptibleArchives(version, rt, false, cancel).then(() => undefined, (error: unknown) => ({ error }));
   let accepted = false;
   return {
     async wait() { accepted = true; const failed = await outcome; if (failed) throw failed.error; },
@@ -388,6 +391,38 @@ export function startRecoveryArchiveCheck(version: string, rt: UpdateRuntime): {
       if (!accepted && failed?.error instanceof ReleaseCheckStopUnconfirmed) throw failed.error;
     },
   };
+}
+
+/** The archive checks of an update that are running now, and the signal that interrupted them. An interrupt that nothing else in this
+ *  process handles stops every one; once each has stopped its npm processes and removed its private cache, the process ends as the
+ *  signal would have ended it. From the replacement on the update handles interrupts itself, and then this leaves the signal alone. */
+const liveArchiveChecks = new Set<ArchiveCancel>();
+let archiveInterrupt: (typeof FORWARDED_SIGNALS)[number] | undefined;
+
+function onArchiveInterrupt(signal: NodeJS.Signals): void {
+  if (process.listenerCount(signal) > 1 || !(FORWARDED_SIGNALS as readonly string[]).includes(signal)) return;
+  archiveInterrupt ??= signal as (typeof FORWARDED_SIGNALS)[number];
+  for (const cancel of liveArchiveChecks) cancel.stop();
+}
+
+async function interruptibleArchives(version: string, rt: UpdateRuntime, timed: boolean, cancel: ArchiveCancel): Promise<ReadonlySet<string>> {
+  // Where the check's npm calls take no stop, catching the interrupt would wait for npm instead of ending. On Windows a stop ends the
+  // npm processes it finds under cmd.exe, and only Ctrl-C (SIGINT) and a console close (SIGHUP) can arrive: Windows never raises SIGTERM.
+  if (process.platform !== "linux" && process.platform !== "darwin" && process.platform !== "win32") return checkReleaseArchives(version, rt, timed, cancel);
+  if (liveArchiveChecks.size === 0) for (const signal of FORWARDED_SIGNALS) process.on(signal, onArchiveInterrupt);
+  liveArchiveChecks.add(cancel);
+  try { return await checkReleaseArchives(version, rt, timed, cancel); }
+  finally {
+    liveArchiveChecks.delete(cancel);
+    // An interrupted check never answers: the last one to finish its cleanup ends the process for all of them.
+    if (liveArchiveChecks.size > 0) { if (archiveInterrupt) await new Promise<never>(() => {}); }
+    else {
+      for (const signal of FORWARDED_SIGNALS) process.off(signal, onArchiveInterrupt);
+      const signal = archiveInterrupt;
+      archiveInterrupt = undefined;
+      if (signal) await finishInterrupt(signal);
+    }
+  }
 }
 
 export class ReleaseNotAvailable extends Error {
@@ -501,7 +536,7 @@ export async function waitForReleasePreflight(version: string, current: string, 
     try {
       if (!releasePackages) {
         updateStep("archives");
-        releasePackages = await checkReleaseArchives(version, rt);
+        releasePackages = await interruptibleArchives(version, rt, true, archiveCancel());
         if (!prepareExtensions()) return "refused";
         rt.out(`Checking installed extension dependencies for ${version}`);
       }

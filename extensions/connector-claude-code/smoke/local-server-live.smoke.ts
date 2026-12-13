@@ -63,7 +63,7 @@ const plugin = (name: string, recorded: boolean, cli = CLI) => {
   const dist = join(dir, name, "dist");
   mkdirSync(dist, { recursive: true });
   copyFileSync(MCP, join(dist, "mcp.cjs"));
-  // An installed plugin carries its monitor beside the server, which names it as the hold.
+  // An installed plugin carries its monitor beside the server: the native reader and the hold.
   copyFileSync(MONITOR, join(dist, "monitor.cjs"));
   if (recorded) writeFileSync(join(dist, "cli.json"), JSON.stringify({ argv: [process.execPath, cli] }));
   return join(dist, "mcp.cjs");
@@ -257,13 +257,14 @@ try {
     for (const r of [readA, readB]) r.p.kill("SIGTERM");
 
     // A host that runs Claude Code for the person, such as T3 Code or Orca, stops an idle session's
-    // process, so there connect asks the conversation to keep a silent hold running as a background task.
-    check("a Code session's connect asks for no hold", !connectedB.includes("--hold"), connectedB);
+    // process. The plugin's hooks module keeps a hold running there (held-chat.smoke.ts); nothing asks
+    // the conversation to run anything, and no Stop hook holds a turn open for it.
+    const keepAlive = /--hold|hold ended|run it again|run_in_background|stay reachable|keep(?:s)? (?:the session|it) running/i;
+    check("a Code session's connect asks for no hold", !keepAlive.test(connectedB), connectedB);
     const codeC = await serve(installed, [], root, { CLAUDE_CODE_ENTRYPOINT: "sdk-ts" });
     const sessionC = bindSession(root), readC = reader(sessionC);
     const connectedC = await codeC.call("cotal_connect", { name: "claude_sdk", space, context: sessionC });
-    const hold = /timeout set to 7200000: (.+ --hold [A-Za-z0-9_-]+)\n/.exec(connectedC)?.[1];
-    check("an Agent SDK host's connect asks for a hold of this conversation", connectedC.includes("Connected as claude_sdk") && hold?.endsWith(` --hold ${sessionC}`) === true, connectedC);
+    check("an Agent SDK host's connect asks the model to run nothing", connectedC.includes("Connected as claude_sdk") && !keepAlive.test(connectedC), connectedC);
     const idC = /connection_id: ([0-9a-f-]{36})/.exec(connectedC)![1]!;
     // The plugin's Stop hook, as Claude Code runs it when this conversation's turn would end.
     const stop = (fields: object = {}, entrypoint = "sdk-ts") => {
@@ -271,32 +272,27 @@ try {
         input: JSON.stringify({ hook_event_name: "Stop", session_id: sessionC, ...fields }), encoding: "utf8", timeout: 10_000 });
       return r.stdout.trim();
     };
-    const blocked = stop();
-    check("a turn that would end with a connection and no hold continues to start one",
-      /"decision":"block"/.test(blocked) && blocked.includes(`--hold ${sessionC}`), blocked);
-    check("  but not once a block already continued it", stop({ stop_hook_active: true }) === "");
-    check("  and not in Claude Code's own terminal", stop({}, "cli") === "");
-    check("  while a host that reports a name of its own is asked as well", /"decision":"block"/.test(stop({}, "orca")));
-    // Its own process group, which Claude Code stops whole, as it does a background command.
-    const holding = spawn("sh", ["-c", hold!], { env, stdio: ["ignore", "pipe", "pipe"], detached: true });
+    check("a turn ends freely with a connection open", stop() === "", stop());
+    check("  under a host that reports a name of its own too", stop({}, "orca") === "", stop({}, "orca"));
+    // The hold the hooks module would start for this conversation runs silently while it is connected.
+    const holding = spawn(process.execPath, [MONITOR, "--hold", sessionC], { env, stdio: ["ignore", "pipe", "pipe"] });
     children.push(holding);
-    let holdOut = "", holdErr = "";
-    holding.stderr!.on("data", (d: Buffer) => { holdErr += d.toString(); });
+    let holdOut = "";
     holding.stdout!.on("data", (d: Buffer) => { holdOut += d.toString(); });
     await sleep(2_000);
-    check("  and that hold runs silently", holding.exitCode === null && holdOut === "", `${hold}\n${holdOut}${holdErr}`);
-    check("a turn ends freely while its hold runs", stop() === "");
-    process.kill(-holding.pid!, "SIGTERM");
-    await new Promise((r) => holding.exitCode === null ? holding.once("exit", r) : r(undefined));
-    await sleep(500);
-    check("once the hold is gone, the next turn asks for another", /"decision":"block"/.test(stop()));
-    check("a conversation that disconnected is not asked", (await codeC.call("cotal_disconnect", { connection_id: idC })).includes("Disconnected") && stop() === "");
+    check("  and a hold of a connected conversation runs silently", holding.exitCode === null && holdOut === "", holdOut);
+    const neededNow = () => spawnSync(process.execPath, [MONITOR, "--hold-needed", sessionC], { cwd: dir, env, encoding: "utf8", timeout: 10_000 }).status;
+    check("  and the hold check answers that the connected conversation needs it", neededNow() === 0);
+    check("a conversation disconnects", (await codeC.call("cotal_disconnect", { connection_id: idC })).includes("Disconnected"));
+    check("  and the hold check then answers that it does not", neededNow() === 1);
+    check("  while its hold, which the hooks module stops, has printed nothing", holdOut === "", holdOut);
+    holding.kill("SIGTERM");
     codeC.p.stdin!.end();
     check("  and the server closes cleanly", await within(codeC.exited) === 0 && identities(space).length === 0);
 
     // The person may take hours to decide on a signed-in request, and only this server hears the
-    // decision. So a pending result asks for the hold too, before any connection exists. The CLI is
-    // a stand-in that answers every call as an authority whose person has not decided.
+    // decision. A pending result under such a host asks for no hold either. The CLI is a stand-in that
+    // answers every call as an authority whose person has not decided.
     const undecided = join(dir, "undecided-cli.cjs");
     const approval = "b".repeat(26);
     writeFileSync(undecided, `console.log(JSON.stringify({ok:false,pending:true,requestId:"request-undecided-0123456789012345",` +
@@ -304,15 +300,11 @@ try {
     const codeD = await serve(plugin("undecided", true, undecided), [], root, { CLAUDE_CODE_ENTRYPOINT: "orca", CLAUDE_AGENT_SDK_VERSION: "0.3.319" });
     const sessionD = bindSession(root);
     const waitingD = await codeD.call("cotal_connect", { name: "claude_waiting", space, context: sessionD });
-    check("a pending request under such a host asks for a hold of this conversation",
-      waitingD.includes("Permission approval required") && waitingD.includes(`https://authority.example/approve/${approval}`) && waitingD.includes(` --hold ${sessionD}`), waitingD);
-    const waitingStop = stop({ session_id: sessionD }, "orca");
-    check("  and a turn that would end while the person decides continues to start one",
-      /"decision":"block"/.test(waitingStop) && waitingStop.includes(`--hold ${sessionD}`), waitingStop);
-    check("  while a session that asked for nothing ends its turn freely", stop({ session_id: sessionC }, "orca") === "");
+    check("a pending request under such a host shows the approval link and asks for no hold",
+      waitingD.includes("Permission approval required") && waitingD.includes(`https://authority.example/approve/${approval}`) && !keepAlive.test(waitingD), waitingD);
+    check("  and a turn that would end while the person decides ends freely", stop({ session_id: sessionD }, "orca") === "", stop({ session_id: sessionD }, "orca"));
     codeD.p.kill("SIGTERM");
     await codeD.exited;
-    check("  and not once the server that followed the request is gone", stop({ session_id: sessionD }, "orca") === "");
     readC.p.kill("SIGTERM");
 
     // Desktop chat supplies no native session, so even with this one mesh running it opens nothing.

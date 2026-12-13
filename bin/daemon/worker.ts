@@ -337,7 +337,7 @@ export async function createDaemonWorker(ownerProtocols: readonly number[], { op
   };
   const login = opts.login ?? createLoginCoordinator({ sessionDir: machineHome });
   const managers = createManagers(machineHome, opts.version, opts.sessionDir, () => notifyStatusWatchers(), { failed: observeDiskFull, wrote: diskFull.wrote }, opts.independentManagerUnits ? paths : undefined, control);
-  const reconciler = createAccountReconciler(machineHome, services, managers, observeDiskFull, notifyStatusWatchers);
+  const reconciler = createAccountReconciler(machineHome, services, managers, observeDiskFull, notifyStatusWatchers, log);
   const account = createAccountComputer(machineHome, opts.version, reconciler, () => notifyStatusWatchers(), serviceCloudRepair({ paths: opts.paths, daemonHome: opts.sessionDir, version: opts.version }, log, () => account), observeDiskFull, log);
   const startedAt = new Date();
   let generation: DaemonStatus["generation"];

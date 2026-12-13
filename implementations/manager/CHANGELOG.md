@@ -1,5 +1,85 @@
 # @cotal-ai/manager
 
+## 0.205.1
+
+### Patch Changes
+
+- aaba155: Waking a sleeping agent on a slow computer no longer fails when its session takes more than 15 seconds to start. The wake now gives the agent until the end of its start time, or 15 seconds after it joins if that is later, to confirm its session. An agent that joins but never confirms its session is reported when that time ends: about 30 seconds after the wake for Claude Code and Pi, 35 for Codex and 125 for OpenCode, where it was about 17.
+- Updated dependencies [e167d8e]
+- Updated dependencies [9c0ee4d]
+  - @cotal-ai/core@0.205.1
+  - @cotal-ai/workspace@0.205.1
+  - @cotal-ai/seat@0.205.1
+
+## 0.205.0
+
+### Patch Changes
+
+- Updated dependencies [ac4e910]
+  - @cotal-ai/core@0.205.0
+  - @cotal-ai/workspace@0.205.0
+  - @cotal-ai/seat@0.205.0
+
+## 0.204.0
+
+### Patch Changes
+
+- b0510c0: A sleeping Codex agent woken after its Manager restarted now continues the same conversation instead of starting a new one. A restarted Manager does not keep the path of the saved conversation, and it looked for the conversation only where Pi saves them, so every Codex wake after a restart reported a fresh conversation. It now asks Codex to reopen the recorded thread by its ID in the agent's own Codex home and reports the same conversation only once the woken agent confirms that thread. When Codex cannot reopen it, the wake refuses, no new conversation starts, and the agent stays asleep with its messages kept.
+- Updated dependencies [98e6b79]
+  - @cotal-ai/core@0.204.0
+  - @cotal-ai/workspace@0.204.0
+  - @cotal-ai/seat@0.204.0
+
+## 0.203.6
+
+### Patch Changes
+
+- @cotal-ai/core@0.203.6
+  - @cotal-ai/seat@0.203.6
+  - @cotal-ai/workspace@0.203.6
+
+## 0.203.5
+
+### Patch Changes
+
+- 8ce1c0d: A managed Claude Code seat can now sleep and wake in the same conversation. Each managed launch chooses the session id Claude runs under and records it before the program starts, and the Manager holds the seat to that conversation: a wake resumes its transcript by path without forking, and refuses by name when the transcript is missing or belongs to another session or folder, so no wake starts an empty conversation in its place. A seat whose conversation Claude has not confirmed, that was opened at Claude's session picker or with a bare continue, or whose conversation changed inside the seat, keeps running but refuses to sleep and is retired rather than restarted if it exits. The transcript is checked before Claude opens it, as the operating-system account that runs the seat; every process of that account is trusted. A Claude Code seat preserved by an earlier version resumes as before, in a new conversation.
+- Updated dependencies [e2b2354]
+  - @cotal-ai/core@0.203.5
+  - @cotal-ai/workspace@0.203.5
+  - @cotal-ai/seat@0.203.5
+
+## 0.203.4
+
+### Patch Changes
+
+- e4f71bc: An OpenCode agent's session database is now removed when the agent is stopped or retired, and a new agent with the same name no longer opens an earlier agent's database. Each agent keeps its database under `<workspace>/.cotal/seat-stores/<lifecycle>/`, which a restart, a wake or a resume of that agent reopens. The Manager removes the folder when it retires the agent, including a run-once helper that finished, a shutdown and a sleeping agent that is retired, and `cotal spawn` removes it when its foreground agent exits. Startup logs move to `<workspace>/.cotal/opencode-boot/<name>.<token>.log` and stay after the database is removed. Folders left under `.cotal/opencode/<name>/` by earlier versions are not removed. A launch with no lifecycle, such as an example that runs the launcher by hand, still keeps one database per name there.
+- Updated dependencies [e4f71bc]
+- Updated dependencies [9e47591]
+  - @cotal-ai/core@0.203.4
+  - @cotal-ai/seat@0.203.4
+  - @cotal-ai/workspace@0.203.4
+
+## 0.203.3
+
+### Patch Changes
+
+- @cotal-ai/core@0.203.3
+  - @cotal-ai/seat@0.203.3
+  - @cotal-ai/workspace@0.203.3
+
+## 0.203.2
+
+### Patch Changes
+
+- 1e28747: `cotal models` no longer reports a failed read for an agent application that is not installed. An application whose program is not on the manager's PATH is listed with `supported: false` and the PATH reason in `unavailable`, adds no `MODEL_CATALOG_UNREADABLE` warning and does not make the read partial, so a computer with only some applications installed gets exit 0. When no application lists a catalog, the report ends with one sentence naming them. A logged-out or broken application, a program that moved on PATH and a PATH the manager could not read stay failed reads with exit 4, and `--harness` naming a missing application is still refused with exit 2.
+- b1a565f: A once spawn that fails no longer logs "cannot transition cancelling -> cancelling". The failed spawn and its seat's exit both cancel the spawn's task, and the Manager now runs those cancels one after another, so the second finds the task already cancelled instead of trying to move it to `cancelling` again.
+- 3e62e37: A once task whose helper is despawned now names who asked: its cancel carries `requester`, and a helper stopped because its parent left names that parent as `parent`. The manager no longer logs that such a task waits for its deadline terminal, since the helper's proved exit already cancels it.
+- ff442e1: Stopping an agent now also stops the agents it started, and theirs. Before, `cotal stop`, `cotal stop --self` and `cotal_despawn` freed the agent's seat before its process exited, so the manager's exit watcher found no seat and skipped the reap, and the agent's helpers kept running and kept their seats until each was stopped by hand. The stop now reaps them itself, the same way an agent's own exit or the end of a once task does: each helper is stopped hard and keeps its seat until its exit is proven, and its `seat reaped:` line names the agent that left.
+- Updated dependencies [7758150]
+  - @cotal-ai/core@0.203.2
+  - @cotal-ai/workspace@0.203.2
+  - @cotal-ai/seat@0.203.2
+
 ## 0.203.1
 
 ### Patch Changes

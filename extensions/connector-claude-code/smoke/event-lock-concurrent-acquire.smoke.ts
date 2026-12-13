@@ -39,6 +39,10 @@ import { StreamJournal } from "../src/claude-stream.js";
 import { createClaudeEventPlane } from "../src/claude-events.js";
 import { createClaudeHandle } from "../src/hooks.js";
 
+// Cell 5 reads a seat's config from the environment. Drop the runner's COTAL_ keys at module scope
+// before that read, so the seat gets only what the cell sets.
+for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
+
 const { check, finish, failed } = createSuite();
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -156,7 +160,6 @@ try {
   const realWrite = process.stderr.write;
   process.stderr.write = ((chunk: unknown) => { stderrLines.push(String(chunk)); return true; }) as typeof process.stderr.write;
   const saved = { ...process.env };
-  for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
   Object.assign(process.env, {
     COTAL_NAME: "Seat", COTAL_ID: "seat", COTAL_SPACE: SPACE, COTAL_SERVERS: servers,
     COTAL_ROLE: "generalist", COTAL_EVENTS: "1", COTAL_WORKSPACE_ROOT: join(dir, "ws"),

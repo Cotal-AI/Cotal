@@ -58,8 +58,14 @@ export async function supervisorLaunchPins(deps: PinDeps): Promise<PinResult> {
   return { pins: undefined, reason: last };
 }
 
+const WORKER_UNIT = /^cotal-daemon-worker-[a-f0-9]+-[a-f0-9]+\.service$/;
+
+/** The worker unit this process claims to run as: the owner's variable, or, since a rolling worker's
+ *  `serve` entry removes that variable so no child inherits it, the unit its own cgroup names. Either
+ *  is only a claim; `pinsFrom` proves it against the service manager. */
 async function placement(deps: PinDeps): Promise<{ worker: ServiceRead | undefined }> {
-  const worker = deps.env.COTAL_DAEMON_WORKER_UNIT;
+  const leaf = deps.ownGroup()?.split("/").at(-1);
+  const worker = deps.env.COTAL_DAEMON_WORKER_UNIT ?? (leaf && WORKER_UNIT.test(leaf) ? leaf : undefined);
   return { worker: worker ? await deps.service(worker) : undefined };
 }
 
@@ -81,12 +87,17 @@ function pinsFrom(deps: PinDeps, { worker }: { worker: ServiceRead | undefined }
 
 /** The daemon's launch order for a pinned unit: the pin read (started earlier, beside the rest of the
  *  start) is awaited before the launch admission is taken, so a slow read holds no other space's
- *  launch. Undefined when the admission is busy; the caller schedules a retry, as before. */
-export async function launchPinned<T>(pins: Promise<string[]>, acquire: () => (() => void) | undefined, launch: (args: string[]) => Promise<T>): Promise<T | undefined> {
+ *  launch. Undefined when the admission is busy; the caller schedules a retry, as before. A launch
+ *  that completes synchronously releases the admission before anything else runs, so a concurrent
+ *  start never finds it held; only a launch that waits holds it while it waits. */
+export async function launchPinned<T>(pins: Promise<string[]>, acquire: () => (() => void) | undefined, launch: (args: string[]) => T | Promise<T>): Promise<T | undefined> {
   const args = await pins;
   const release = acquire();
   if (!release) return undefined;
-  try { return await launch(args); } finally { release(); }
+  let launched: T | Promise<T>;
+  try { launched = launch(args); } catch (error) { release(); throw error; }
+  if (!(launched instanceof Promise)) { release(); return launched; }
+  try { return await launched; } finally { release(); }
 }
 
 /** The launch arguments for the pins, or none. */

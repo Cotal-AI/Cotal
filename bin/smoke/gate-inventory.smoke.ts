@@ -127,6 +127,62 @@ type UngatedExemption = { reason: string; recheckBy: string };
 // gate until an application that is not installed no longer makes `cotal models` partial.
 // 37 → 36 on 2026-12-11: the models missing-application suite passes once an application whose program
 // is not on PATH reads as unavailable, and is gated through a fragment.
+// 36 → 37 on 2026-12-11: the supervisor worker environment suite is a red reproduction, held out of the
+// gate until a daemon worker started by the real serve entry reads its hosted Manager launch pins.
+// 37 → 38 on 2026-12-11: the concurrent Manager launch suite is a red reproduction, held out of the gate
+// until two hosted Manager starts at the same moment both launch.
+// 38 → 36 on 2026-12-11: the supervisor worker environment and concurrent Manager launch suites pass
+// once a rolling worker reads its launch pins and a synchronous launch releases the admission, and are
+// gated through fragments.
+// 36 → 37 on 2026-12-11: the refused rollback suite is a red reproduction, held out of the gate until a
+// hosted Manager that refused one rollback is still observed by later health checks.
+// 37 → 38 on 2026-12-11: the refused rollback pending suite is a red reproduction, held out of the gate
+// until one refused rollback no longer leaves the whole service in a pending transition.
+// 38 → 39 on 2026-12-11: the lost rollback suite is a red reproduction, held out of the gate until a
+// hosted Manager whose rollback was lost is rolled back by a later health check.
+// 39 → 40 on 2026-12-11: the rollback retry suite is a red reproduction, held out of the gate until a lost
+// rollback is retried on its own schedule and only an update's transition blocks other spaces.
+// 40 → 36 on 2026-12-11: the refused abort, refused rollback, lost abort and rollback retry suites pass
+// once an unconfirmed rollback is retried on its own backoff and health checks read under a pending
+// transition, and are gated through fragments.
+// 36 → 37 on 2026-12-12: the rollback settlement suite is a red reproduction, held out of the gate until
+// a kept rollback ends with its Manager's exit and an ended owner's rollback stays service-wide until
+// it is confirmed.
+// 37 → 36 on 2026-12-12: the rollback settlement suite passes once a Manager's exit ends its kept
+// rollback and a prepared restart holds starts until its last owner releases it or ends, and is gated
+// through a fragment.
+// 36 → 38 on 2026-12-12: the running timer and update limits freeze suites are red reproductions, held out
+// of the gate until the update's time limits count only the time the update ran.
+// 38 → 36 on 2026-12-12: the running timer and update limits freeze suites pass once those limits count a
+// pause for at most two seconds, and are gated through fragments.
+// 36 → 37 on 2026-12-12: the update waits freeze suite is a red reproduction, held out of the gate until the
+// pre-install check and the daemon client's reply wait count only the time the update ran.
+// 37 → 36 on 2026-12-12: the update waits freeze suite passes once those waits count a pause for at most two
+// seconds, and is gated through a fragment.
+// 36 → 37 on 2026-12-12: the Claude held chat suite is a red reproduction, held out of the gate until the
+// plugin's hooks module keeps a conversation under an app host held with no model turn.
+// 37 → 36 on 2026-12-12: the Claude held chat suite passes once the hooks module starts and renews the
+// hold, and is gated through a fragment.
+// 36 → 37 on 2026-12-12: the automatic update hand-off time limit suite is a red reproduction, held out of the gate until the macOS
+// and Windows hand-off jobs have a time limit and a deadline the daemon settles by.
+// 37 → 36 on 2026-12-13: the automatic update hand-off time limit suite passes once both jobs end at the
+// hand-off limit and the daemon settles a stale hand-off as a counted failure, and is gated through a fragment.
+// 36 → 37 on 2026-12-13: the describe republish suite is a red reproduction, held out of the gate until
+// an unanswered describe backs off between its re-publishes.
+// 37 → 36 on 2026-12-13: the describe republish suite passes once the gap between re-publishes doubles
+// from 250 ms to 2 s, and is gated through a fragment.
+// 36 → 37 on 2026-12-13: the enable during back-off suite is held out of the gate until two runs of it are
+// green, and is then gated through a fragment.
+// 37 → 36 on 2026-12-13: the enable during back-off suite passed twice at the head that carries its fix, and is
+// gated through a fragment.
+// 36 → 37 on 2026-12-13: the models-during-boot suite is a red reproduction, held out of the gate until
+// a models read answered while the Manager is still starting carries no error row it does not show once started.
+// 37 → 36 on 2026-12-13: the models-during-boot suite passes once a models read waits for the Manager's
+// start within its own deadline, and is gated through a fragment.
+// 36 → 37 on 2026-12-13: the models-during-boot suite is held out of the gate until its start with seeded
+// predecessor goals has passed twice, so its boot window does not depend on the machine's load.
+// 37 → 36 on 2026-12-13: the models-during-boot suite passed twice once a held models read is refused on a
+// stop or a spent budget and shares catalog reads in flight, and is gated through a fragment.
 const EXPECTED_EXEMPTIONS = 36;
 // Reviewed 2026-12-01, when every date below fell due and reddened this gate. The entries written with
 // `standing` each name a tool, a login or an argument that no CI job supplies: the workflows install

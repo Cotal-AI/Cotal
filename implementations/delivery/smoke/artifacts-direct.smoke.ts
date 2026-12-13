@@ -23,7 +23,7 @@ import {
   ARTIFACT_ATTACHMENT_TTL_MS, artifactAttachBucket, artifactPossessBucket, artifactReserveBucket, composeSpaceAuth, confirmAttach, CotalEndpoint,
   createBrokerAuth, createSpaceAccountAuth, DEV_OWNER, fetchArtifact, idFromCreds, isReachable, listArtifacts, mintConnectionEvictorCreds, mintCreds,
   mintLifecycleUid, mintMembershipObserverCreds, newIdentity, pinArtifact, provisionAgentDurables, putArtifact, serverConfig, setupSpaceStreams,
-  type SecretStore,
+  beginPut, commitPut, type SecretStore,
 } from "@cotal-ai/core";
 import {
   ARTIFACT_DATA_CREDS_KIND, ARTIFACT_SWEEPER_CREDS_KIND, DAEMON_ENDPOINT_BOOTSTRAPS, bootstrapDaemonEndpoint, connectionEvictorCredsKey,
@@ -39,7 +39,7 @@ import { DigestLocks } from "../src/artifact-verbs.js";
 import { pickFreePort } from "./_free-port.js";
 import { bindReference } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 28;
+const EXPECTED_CELLS = 29;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -370,6 +370,18 @@ try {
     const back = await refusal(renewDaemonEndpoint({ auth, servers, space, store, log: () => {} }, DAEMON_ENDPOINT_BOOTSTRAPS[ARTIFACTS_ENDPOINT]!()));
     const afterBack = await fetchArtifact(bob, theirs.digest, channel).then((r) => sha(r.bytes), (e: Error) => `!${e.message}`);
     check("putting the original store back binds again, and the artifact is still there", back === "ok" && afterBack === theirs.digest, { back, afterBack });
+  }
+
+  // ---- beginPut and commitPut: the caller hashes, PUTs to the link itself as a browser does, and commits ----
+  {
+    const bytes = randomBytes(5000);
+    const begun = await beginPut(alice, { name: "begun.bin", mediaType: "application/octet-stream", size: bytes.byteLength, digest: sha(bytes) });
+    const headers = { ...begun.upload?.headers };
+    delete headers["content-length"];
+    const sent = begun.upload !== undefined ? (await fetch(begun.upload.url, { method: "PUT", headers, body: new Blob([bytes]) })).status : undefined;
+    const committed = await commitPut(alice, begun.uploadId);
+    check("beginPut returns an upload link on a direct store, and commitPut commits the bytes PUT there",
+      begun.upload !== undefined && sent !== undefined && sent < 300 && committed.digest === sha(bytes) && committed.size === bytes.byteLength, { link: begun.upload !== undefined, sent, committed });
   }
 
   // ---- no link anywhere ----

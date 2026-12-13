@@ -10,7 +10,8 @@ import { isTrustedProject } from "@cotal-ai/workspace";
 import type { ForkProvenance, FreeSlotCause, ManagedAgent, ManagerResumeAgent } from "./manager.js";
 import type { AgentHandle, ExecutionRuntime } from "./runtime/index.js";
 import { writeContinuityAssignment } from "./launch.js";
-import { controlSession } from "./control-session.js";
+import { controlSession, controlSessionBy } from "./control-session.js";
+import { launchPinOf, pinsSession } from "./launch-pin.js";
 import { RESTART_WORK_EXIT_MS, withTimeout } from "./manager-timeout.js";
 import type { Manager } from "./manager.js";
 import type { ManagerConfig } from "./manager-config.js";
@@ -18,6 +19,9 @@ import type { ManagerParts } from "./manager-parts.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 
 const SESSION_RESTART_LIMIT = 3;
+/** How long a session proof waits after readiness: on its own, or as the floor a wake keeps when its
+ *  readiness ended late in its budget. */
+export const SESSION_PROOF_MS = 15_000;
 const SESSION_RESTART_WINDOW_MS = 120_000;
 
 type Readiness = { ok: true; operator?: string } | { ok: false; uncertain?: boolean; running?: boolean; deliberate?: boolean; detail: string };
@@ -37,7 +41,7 @@ export interface SessionRecoveryDeps {
   runtimeFor: (kind?: string) => ExecutionRuntime;
   reserveCustody: (runtime: ExecutionRuntime) => RuntimeReference | Promise<RuntimeReference> | undefined;
   recordSlotCustody: (agent: { name: string; id: string; lifecycleUid: string }, reference: RuntimeReference) => Promise<void>;
-  spawnCustodied: (runtime: ExecutionRuntime, name: string, spec: LaunchSpec, cwd: string, reserved: RuntimeReference | undefined) => Promise<AgentHandle>;
+  spawnCustodied: (runtime: ExecutionRuntime, name: string, spec: LaunchSpec, cwd: string, reserved: RuntimeReference | undefined, connector: string) => Promise<AgentHandle>;
   awaitReadiness: (agent: ManagedAgent, timeoutMs: number, opts: { reapOnExit?: boolean; joinedAfter?: number }) => Promise<Readiness>;
   recordSlotRuntime: (agent: ManagedAgent) => Promise<void>;
   refreshSeatRecord: (agent: ManagedAgent) => void;
@@ -63,7 +67,7 @@ export function sessionRecoveryDeps(m: Manager): SessionRecoveryDeps {
     runtimeFor: (kind) => m["runtimeFor"](kind),
     reserveCustody: (runtime) => m["reserveCustody"](runtime),
     recordSlotCustody: (agent, reference) => m["recordSlotCustody"](agent, reference),
-    spawnCustodied: (runtime, name, spec, cwd, reserved) => m["spawnCustodied"](runtime, name, spec, cwd, reserved),
+    spawnCustodied: (runtime, name, spec, cwd, reserved, connector) => m["spawnCustodied"](runtime, name, spec, cwd, reserved, connector),
     awaitReadiness: (agent, timeoutMs, opts) => m["awaitReadiness"](agent, timeoutMs, opts),
     recordSlotRuntime: (agent) => m["recordSlotRuntime"](agent),
     refreshSeatRecord: (agent) => m["refreshSeatRecord"](agent),
@@ -129,6 +133,9 @@ export class SessionRecovery {
         );
       }
     }
+    // Claude Code seats were preserved with no session pointer before its connector recorded one, and
+    // resumed in a new conversation; they still do.
+    if (connector.name === "claude") return undefined;
     if (connector.name !== "pi" && connector.name !== "smoke-pi-recovery")
       throw new Error(
         `retained ${connector.name} agent ${entry.name} has no sessionId in its older inventory; refusing to resume fresh and lose its context`,
@@ -211,6 +218,15 @@ export class SessionRecovery {
     const state = this.readManagedSessionState(a);
     if (state.status === "prompt")
       throw new Error(`${state.connector} is waiting at prompt ${JSON.stringify(state.prompt)} for directory ${JSON.stringify(state.cwd)}`);
+    // A Claude Code seat is held to the session its launch pinned and its host proved. Its state file
+    // is writable by any process of the account and follows /clear and /resume, so a change there is
+    // refused, not followed, and a seat with no captured pin has no session to hold it to.
+    if (!pinsSession(a.agent)) return state.sessionId;
+    const pinned = launchPinOf(a.control);
+    if (pinned === undefined)
+      throw new Error(`${a.name}'s session was not recorded before it started, so a Claude Code seat cannot be held to it`);
+    if (state.sessionId !== pinned)
+      throw new Error(`${a.name}'s recorded session changed from ${pinned} to ${state.sessionId}, and a Claude Code seat is held to the session it started with`);
     return state.sessionId;
   }
 
@@ -231,14 +247,13 @@ export class SessionRecovery {
     }
   }
 
-  async awaitManagedSessionState(a: ManagedAgent): Promise<{ sessionId: string; status: "running" | "quit" }> {
-    const deadline = Date.now() + 15_000;
+  async awaitManagedSessionState(a: ManagedAgent, deadline = performance.now() + SESSION_PROOF_MS): Promise<{ sessionId: string; status: "running" | "quit" }> {
     let last = "session state not written yet";
     let prompt: { connector: string; prompt: string; cwd: string } | undefined;
     const promptFailure = (): string | undefined => prompt
       ? `${prompt.connector} is waiting at prompt ${JSON.stringify(prompt.prompt)} for directory ${JSON.stringify(prompt.cwd)}`
       : undefined;
-    while (Date.now() < deadline) {
+    while (performance.now() < deadline) {
       try {
         const state = this.readManagedSessionState(a);
         if (state.status === "prompt") prompt = state;
@@ -255,13 +270,41 @@ export class SessionRecovery {
   /** Bind a continuation-capable connector only after its process is ready. The file proves the
    *  latest in-process session (including Pi /resume); the authenticated socket proves this process
    *  owns that session now. Presence may lead session_start by milliseconds, so both proofs are
-   *  awaited within a bounded readiness window rather than read once. */
-  async armSessionRecovery(a: ManagedAgent): Promise<void> {
+   *  awaited within a bounded readiness window rather than read once. `deadline`, on the monotonic
+   *  clock (`performance.now()`), is when a wake's proofs must arrive by, when the caller has one: the
+   *  end of its readiness budget or 15 s after readiness ended, whichever is later. Both proofs share
+   *  what is left of it, and a reply after it proves nothing. */
+  async armSessionRecovery(a: ManagedAgent, deadline?: number): Promise<void> {
     if (!a.restart || !a.control) return;
-    const state = await this.awaitManagedSessionState(a);
+    const state = await this.awaitManagedSessionState(a, deadline);
     if (state.status !== "running") throw new Error("connector reported a deliberate quit before readiness completed");
-    await this.awaitRecoveredSession(a, state.sessionId);
+    // A Claude Code seat proves its session through its host's own SessionStart, which must name the
+    // session the launch pinned; the state file alone is not that proof, and no pin is no proof.
+    if (!pinsSession(a.agent)) {
+      await this.awaitRecoveredSession(a, state.sessionId, a.handle, a.control, deadline);
+      a.restart.armed = true;
+      return;
+    }
+    const pinned = launchPinOf(a.control);
+    if (pinned === undefined) throw new Error("its launch's session was not recorded before it started");
+    await this.awaitRecoveredSession(a, pinned, a.handle, a.control, deadline);
     a.restart.armed = true;
+  }
+
+  /** Arm a freshly spawned seat. A launch whose spec names no state file never gets here (a Claude
+   *  Code seat opened at its session picker), so it is armed as a connector without continuation is.
+   *  A Claude Code seat whose host has not proved its session, because it sits at a screen before its
+   *  first SessionStart or started another session, keeps running unarmed: it refuses sleep and is
+   *  retired rather than restarted if it exits. Any other failure stops the seat, as before. */
+  async armAtSpawn(a: ManagedAgent): Promise<boolean> {
+    try {
+      await this.armSessionRecovery(a);
+      return true;
+    } catch (error) {
+      if (!pinsSession(a.agent)) throw error;
+      console.error(`! ${a.name}: its Claude Code session is not proved (${rejectionText(error)}); it keeps running, cannot sleep, and is retired rather than restarted if it exits`);
+      return false;
+    }
   }
 
   async awaitRecoveredSession(
@@ -269,14 +312,17 @@ export class SessionRecovery {
     expected: string,
     handle: AgentHandle = a.handle,
     control: ControlEndpoint | undefined = a.control,
+    budget?: number,
   ): Promise<void> {
-    const deadline = Date.now() + 15_000;
+    // A caller's budget is a hard end: a reply after it proves nothing. With none, the 15 s bounds only
+    // when a new query may start, as it always has.
+    const deadline = budget ?? performance.now() + SESSION_PROOF_MS;
     let last = "control endpoint not ready";
-    while (Date.now() < deadline) {
+    while (performance.now() < deadline) {
       if (handle.status() === "exited") throw new Error("replacement process exited before reporting its session");
       if (control) {
         try {
-          const reported = await controlSession(control);
+          const reported = budget === undefined ? await controlSession(control) : await controlSessionBy(control, budget);
           if (reported !== expected) throw new Error(`replacement reported session ${reported}, expected ${expected}`);
           return;
         } catch (error) {
@@ -344,7 +390,7 @@ export class SessionRecovery {
         if (this.deps.agentFor(a.name) !== a || a.terminalizing || this.deps.maintenanceState() !== "active") return;
         const harness = this.parts.harnessResolution.launchHarness(connector);
         if ("refusal" in harness) throw new Error(harness.refusal);
-        const continueSession = connector.supportsSessionContinuation ? this.readManagedSession(a) : undefined;
+        const continueSession = connector.supportsSessionContinuation && restart.sessionStatePath !== undefined ? this.readManagedSession(a) : undefined;
         // The seat starts again under the name it last showed, which `set-name` may have changed since
         // launch, and on the model it runs, which `set-model` may have switched. A seat labels itself
         // at its first launch only.
@@ -370,7 +416,7 @@ export class SessionRecovery {
           discardLaunchArtifacts(spec.artifacts); // No spawn was attempted, so no child can use them.
           return;
         }
-        const handle = await this.deps.spawnCustodied(runtime, a.name, spec, a.launch.cwd, custody);
+        const handle = await this.deps.spawnCustodied(runtime, a.name, spec, a.launch.cwd, custody, a.agent);
         replacement = handle;
         restart.sessionStatePath = spec.sessionStatePath ?? restart.sessionStatePath;
         if (continueSession !== undefined) {
@@ -405,7 +451,7 @@ export class SessionRecovery {
         restart.recovering = false;
         this.deps.refreshSeatRecord(a);
         if (continueSession !== undefined)
-          console.error(`! ${a.name}: recovered Pi session ${continueSession} after crash (${restart.crashes.length}/${limit})`);
+          console.error(`! ${a.name}: recovered ${a.agent === "claude" ? "Claude Code" : "Pi"} session ${continueSession} after crash (${restart.crashes.length}/${limit})`);
         else
           console.error(`! ${a.name}: restarted under the same lifecycle after crash (${restart.crashes.length}/${limit})`);
         this.deps.watchExit(a);
@@ -415,7 +461,8 @@ export class SessionRecovery {
         let tail = "";
         try { tail = await this.deps.tail((replacement ?? a.handle).attach()); }
         catch (error) { console.error(`! ${a.name}: last output unavailable: ${rejectionText(error)}`); }
-        console.error(`! ${a.name}: ${supervised ? "supervised restart" : "Pi session recovery"} failed: ${rejectionText(error)}${tail ? ` - last output: ${tail}` : ""} - retiring the managed seat`);
+        const recovery = supervised ? "supervised restart" : a.agent === "claude" ? "Claude Code session recovery" : "Pi session recovery";
+        console.error(`! ${a.name}: ${recovery} failed: ${rejectionText(error)}${tail ? ` - last output: ${tail}` : ""} - retiring the managed seat`);
         // The replacement may be alive but unable to prove readiness. Stop it BEFORE
         // retiring credentials/durables; otherwise an untracked process survives under torn auth.
         try { replacement?.stop({ graceful: false }); } catch { /* terminal cleanup continues */ }

@@ -53,6 +53,7 @@ A manager on another Cotal release can refuse an argument its contract does not 
 | [`cotal_describe`](#cotal_describe)                   | describe an endpoint                   | none; reads an endpoint's registered command surface                                                     |
 | [`cotal_invoke`](#cotal_invoke)                       | invoke an endpoint command             | whatever the named command does                                                                          |
 | [`cotal_reconnect`](#cotal_reconnect)                 | reconnect to the mesh                  | tears down and rebuilds your own mesh connection                                                         |
+| [`cotal_artifact_fetch`](#cotal_artifact_fetch)       | fetch an attached artifact             | saves a file in your workspace                                                                           |
 
 ## `cotal_orientation`
 
@@ -522,6 +523,21 @@ Tear down and rebuild this session's mesh connection in-process: the manual reco
 * The tool result is authoritative over any prose about the outcome.
 
 No arguments.
+
+## `cotal_artifact_fetch`
+
+*fetch an attached artifact*
+
+Fetch an artifact attached in a channel you may read, and save it in your workspace. Give its digest (`sha256:<64 hex>`) and the channel. The bytes are checked against the digest before anything is written. The file is saved private to you at `.cotal/attachments/<hex>/<name>` under your workspace, and the reply gives its path, name, media type and size. An image (PNG, JPEG, GIF or WebP) up to 2 MiB is also returned as an image where your host shows tool images; otherwise read it from the path.
+
+* **Side-effect:** saves a file in your workspace.
+* **Available:** capability-gated: only for personas declaring `capabilities: [artifacts]`, with no open-mode exception, since open mode serves no [artifacts](artifacts.mdx) endpoint. A session started outside a manager has no workspace root, so the tool refuses there.
+* The file lands at `<workspace>/.cotal/attachments/<hex>/<name>`, where `<hex>` is the digest without its `sha256:` prefix and `<name>` is the artifact's name reduced to one safe file name. The workspace is the root the manager launched you in, usually your project folder. The attachments folder carries its own `.gitignore`, so `git add -A` does not pick up fetched files. Fetching the same artifact again writes the same file. An image of up to 2 MiB comes back as an image in Claude Code, Codex, Jcode and pi; other hosts, and larger images, give only the path.
+
+| Argument  | Type   | Required | Meaning                                                               |
+| --------- | ------ | -------- | --------------------------------------------------------------------- |
+| `digest`  | string | yes      | The artifact's digest, `sha256:` and 64 lowercase hex digits.         |
+| `channel` | string | yes      | The channel the artifact is attached in; you must be able to read it. |
 
 ***
 

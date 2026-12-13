@@ -324,9 +324,25 @@ async function applyAppUpdate(explicit = false, tick = false, pressed = false): 
     showStage(stage);
   }
 }
+/** Try again after a failure checks first, in the same press. The check's answer decides: a confirmed or newer candidate installs,
+ *  "current" installs nothing, and a check that fails again installs the verified candidate the updater still holds. */
+async function checkBeforeRetry(): Promise<boolean> {
+  if (appApplyRunning || appCheckRunning || manualCheckRunning || appMoveRunning || busy || loginActive || setupActive) return false;
+  const endProgress = beginActionProgress(progressCopy.checkUpdates, "settings-update-summary");
+  manualCheckRunning = true;
+  renderSettings();
+  try { await checkAppUpdates(true); }
+  catch { /* The held candidate is still verified, so a second failure does not trap the person. */ }
+  finally { endProgress(); manualCheckRunning = false; acknowledgedCheck = false; renderSettings(); }
+  return appUpdate?.phase !== "current";
+}
+async function retryAppUpdate(): Promise<void> {
+  if (appUpdate?.phase === "failed" && !await checkBeforeRetry()) return;
+  await applyAppUpdate(true, false, true);
+}
 async function chooseAppUpdate(): Promise<void> {
   if (appUpdate?.phase !== "download-failed" && (appUpdate?.phase !== "available" || updateStillClosing(appliedUpdate) || updateStoppedPartway(appliedUpdate))) {
-    await applyAppUpdate(true, false, true);
+    await retryAppUpdate();
     return;
   }
   if (appApplyRunning || appCheckRunning || manualCheckRunning || appMoveRunning || busy || loginActive || setupActive || !appUpdate.version || appUpdate.moveRequired) return;
@@ -352,11 +368,13 @@ async function reinstallAfterStop(pressed = false): Promise<void> {
   try {
     // A check or another app operation already running answers first; starting now would be refused.
     for (let waited = 0; (appCheckRunning || manualCheckRunning || appApplyRunning || busy || !appPlatform) && waited < 60_000; waited += 250) await new Promise(resolve => setTimeout(resolve, 250));
-    if (!appUpdate?.version || !["available", "ready", "failed"].includes(appUpdate.phase)) {
+    // After a failure the check runs first; if it fails again or the release is between publications, the held candidate is used.
+    const failed = appUpdate?.phase === "failed";
+    if (!appUpdate?.version || !["available", "ready"].includes(appUpdate.phase)) {
       appUpdate = await invoke<AppUpdate>("app_update_check", { manual: true });
       showStage(stage);
     }
-    if (appUpdate?.version && ["available", "ready", "failed"].includes(appUpdate.phase)) {
+    if (appUpdate?.version && ["available", "ready", "failed", ...(failed ? ["preparing"] : [])].includes(appUpdate.phase)) {
       // The check may have overlapped a status read that holds `busy`; wait it out again before applying.
       for (let waited = 0; (appCheckRunning || manualCheckRunning || appApplyRunning || busy || loginActive || setupActive) && waited < 60_000; waited += 250) await new Promise(resolve => setTimeout(resolve, 250));
       await applyAppUpdate(true, false, pressed);
@@ -392,13 +410,11 @@ async function checkAppUpdates(manual = false): Promise<void> {
     // A completed check starts the move over: whatever stopped the last one may be fixed now.
     moveNext = "move"; moveReason = "";
     if (installerOnly() && appVersion) {
-      await readUpdatePolicy();
       await checkRelease();
       if (!releaseCheck?.failure) interval = APP_CHECK_INTERVAL;
     } else if (appUpdate.phase === "unconfigured") interval = 86_400_000;
     else if (["current", "available", "ready"].includes(appUpdate.phase)) interval = APP_CHECK_INTERVAL;
     if (appUpdate.phase === "current" && (appliedUpdate?.phase === "failed" || appliedUpdate?.target !== appVersion)) appliedUpdate = undefined;
-    if (appUpdaterConfigured()) await readUpdatePolicy();
   } catch (error) {
     if (manual) throw error;
     text("settings-message", error instanceof Error ? error.message : String(error));
@@ -409,6 +425,9 @@ async function checkAppUpdates(manual = false): Promise<void> {
     if (!manual) acknowledgedCheck = false;
     renderSettings();
   }
+  // The preference read may wait for a request slot behind a long operation. It is not a check, so it must not make Check now
+  // answer that one is already running; the automatic apply below still waits for it.
+  if ((installerOnly() && appVersion) || appUpdaterConfigured()) { await readUpdatePolicy(); renderSettings(); }
   if (!manual && (appUpdate?.phase === "available" || occupiedUpdateReadyToRetry())) await applyAppUpdate(false, appliedUpdate?.phase === "failed");
 }
 let daemonVersion = "Unavailable";
@@ -2512,7 +2531,7 @@ el("restart-update").addEventListener("click", () => void chooseAppUpdate());
 el("update-restart").addEventListener("click", () => void chooseAppUpdate());
 el("applied-update-retry").addEventListener("click", () => {
   if (el<HTMLButtonElement>("applied-update-retry").disabled) return;
-  if (el("applied-update-retry").dataset.action === "retry") void applyAppUpdate(true, false, true);
+  if (el("applied-update-retry").dataset.action === "retry") void retryAppUpdate();
   else void openBrowser(el<HTMLAnchorElement>("setup-installer").href).catch(refusal);
 });
 el("move-update").addEventListener("click", () => void moveForUpdate("move-update"));

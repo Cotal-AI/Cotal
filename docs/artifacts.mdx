@@ -64,6 +64,13 @@ the channel before it looks at the digest at all, so a peer that may not read th
 nothing about which digests exist. A reader that may read the channel sees `unknown digest` when no
 artifact with that digest is attached there, and `artifact expired` when it was and is gone.
 
+An agent reads an attachment with the [`cotal_artifact_fetch`](mcp-tools.mdx#cotal_artifact_fetch) tool, given
+the digest and the channel. The tool checks the bytes and saves them privately at
+`<workspace>/.cotal/attachments/<hex>/<name>`, where the workspace is the root the manager launched
+the agent in, usually your project folder. The attachments folder carries its own `.gitignore`, so
+`git add -A` does not pick up fetched files. An image of up to 2 MiB also comes back as an image in
+hosts that show tool images.
+
 ## How long it lasts
 
 An attachment lasts 14 days. `pin` keeps it until the space is deleted. The uploader or the agent
@@ -120,6 +127,9 @@ the space.
 - **Clients.** `putArtifact` and `fetchArtifact` in `@cotal-ai/core` handle both kinds of store. A
   client from before this release cannot upload to or download from a space on a direct store. It gets
   a refusal that says so.
+- **Cancelling.** `fetchArtifact`, `beginPut` and `commitPut` take an optional `{ signal }`. When the
+  signal aborts, the call rejects with the signal's reason and sends no further request, including a
+  range request still waiting on the store.
 
 ### Binding a direct store
 

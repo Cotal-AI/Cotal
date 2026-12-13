@@ -13,10 +13,12 @@ import type { MeshAgent } from "./agent.js";
 import type { AgentConfig } from "./config.js";
 import { stalledInboxNotice } from "./tool-specs-inbox.js";
 
-function toContent(r: ToolResult) {
-  const content = [{ type: "text" as const, text: r.text }];
+/** A tool result as MCP content: its text, its structured data as text too, and its images. */
+function toolResultContent(r: ToolResult) {
+  const content: ({ type: "text"; text: string } | { type: "image"; data: string; mimeType: string })[] = [{ type: "text" as const, text: r.text }];
   // Structured content rides with its JSON as text too, for clients that read only the text.
   if (r.structured) content.push({ type: "text" as const, text: JSON.stringify(r.structured) });
+  for (const image of r.images ?? []) content.push({ type: "image" as const, data: image.data, mimeType: image.mimeType });
   const structured = r.structured ? { structuredContent: r.structured } : {};
   return r.isError ? { content, ...structured, isError: true as const } : { content, ...structured };
 }
@@ -36,7 +38,7 @@ export function registerCotalTools(server: McpServer, agent: MeshAgent, config: 
       { title: spec.title, description: spec.description, inputSchema: spec.schema, annotations: spec.annotations },
       async (args: Record<string, unknown>, extra) => {
         const input = inboxScope && spec.name === "cotal_inbox" ? { ...args, scope: inboxScope } : args;
-        const result = toContent(await spec.run(agent, config, input, inboxScope ? { signal: extra.signal } : undefined));
+        const result = toolResultContent(await spec.run(agent, config, input, inboxScope ? { signal: extra.signal } : undefined));
         if (source === "claude-code" && spec.name !== "cotal_inbox") {
           const notice = stalledInboxNotice(agent);
           if (notice) result.content.push({ type: "text", text: notice });

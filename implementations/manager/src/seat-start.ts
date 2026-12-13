@@ -93,6 +93,38 @@ export class SeatStart {
   // at use, so a field the Manager assigns later is current and a method a test replaces on the
   // Manager is the one that runs.
   private get auth() { return this.state.auth; }
+
+  /** Arm a spawned seat's restart, binding a continuation seat to the host session it proves. A
+   *  launch whose spec names no state file cannot prove a session (a Claude Code seat opened at its
+   *  session picker), so it is armed as a connector without continuation is. Returns why the session
+   *  could not be bound, and the caller stops the seat. */
+  private async armSpawnedSeat(managed: ManagedAgent, connector: { supportsSessionContinuation?: boolean }, exact: boolean, reopenSession: string | undefined, cwd: string): Promise<string | undefined> {
+    const restart = managed.restart;
+    if (restart === undefined) return undefined;
+    if (!connector.supportsSessionContinuation || restart.sessionStatePath === undefined) {
+      restart.armed = true;
+      return undefined;
+    }
+    try {
+      const proved = await this.sessionRecovery.armAtSpawn(managed);
+      // The capability flags are only a claim. An exact seat is recorded once the connector
+      // has proved its session over its authenticated control endpoint, never before.
+      if (exact && !restart.armed)
+        throw new Error("continuity: exact needs the connector to prove its session over an authenticated control endpoint, and it supplied none");
+      if (proved) managed.launch.sessionId = this.sessionRecovery.readManagedSession(managed);
+      if (reopenSession !== undefined && managed.launch.sessionId !== reopenSession)
+        throw new Error(`continuity: exact asked for session ${reopenSession}, the connector bound ${managed.launch.sessionId}`);
+      if (exact) {
+        const sessionId = managed.launch.sessionId;
+        if (sessionId === undefined) throw new Error("continuity: exact needs the connector to prove its session, and it has not");
+        managed.continuity = { space: this.config.space, name: managed.name, connector: managed.agent, cwd };
+        this.sessionRecovery.recordContinuity(managed, sessionId);
+      }
+      return undefined;
+    } catch (error) {
+      return `${managed.name} joined, but its exact host session could not be bound for supervised recovery: ${rejectionText(error)}`;
+    }
+  }
   private awaitReadiness(...args: Parameters<Manager["awaitReadiness"]>): ReturnType<Manager["awaitReadiness"]> { return this.deps.awaitReadiness(...args); }
   private awaitStartupOutcome(...args: Parameters<Manager["awaitStartupOutcome"]>): ReturnType<Manager["awaitStartupOutcome"]> { return this.deps.awaitStartupOutcome(...args); }
   private capabilityRefusal(...args: Parameters<Manager["capabilityRefusal"]>): ReturnType<Manager["capabilityRefusal"]> { return this.deps.capabilityRefusal(...args); }
@@ -1005,7 +1037,7 @@ export class SeatStart {
         clearStagedForkSource(launchOpts, hostFields, opts);
         if (carried) this.transcripts!.consume(opts.resumeClaim!, opts.resume!);
         spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: this.managerInstanceId, ...modelPolicyEnv(cotalConfig, role) };
-        handle = await this.seatCustody.spawnCustodied(runtime, name, spec, cwd, custody, localLaunch);
+        handle = await this.seatCustody.spawnCustodied(runtime, name, spec, cwd, custody, localLaunch, agent);
       }
       if (onceTask && !handle.waitForExit)
         throw new Error(`once: runtime "${handle.kind}" cannot prove the seat's exit, which is what ends its task when the seat goes first`);
@@ -1186,28 +1218,11 @@ export class SeatStart {
         }
       }
       if (managed.restart) {
-        if (connector.supportsSessionContinuation) {
-          try {
-            await this.sessionRecovery.armSessionRecovery(managed);
-            // The capability flags are only a claim. An exact seat is recorded once the connector
-            // has proved its session over its authenticated control endpoint, never before.
-            if (exact && !managed.restart.armed)
-              throw new Error("continuity: exact needs the connector to prove its session over an authenticated control endpoint, and it supplied none");
-            managed.launch.sessionId = this.sessionRecovery.readManagedSession(managed);
-            if (reopenSession !== undefined && managed.launch.sessionId !== reopenSession)
-              throw new Error(`continuity: exact asked for session ${reopenSession}, the connector bound ${managed.launch.sessionId}`);
-            if (exact) {
-              managed.continuity = { space: this.config.space, name, connector: agent, cwd };
-              this.sessionRecovery.recordContinuity(managed, managed.launch.sessionId);
-            }
-          } catch (error) {
-            const detail = `${managed.name} joined, but its exact host session could not be bound for supervised recovery: ${rejectionText(error)}`;
-            this.stopAndTrack(managed, "session-bind-failed");
-            await hooks?.onOutcome?.({ kind: "failed", data: { error: detail } });
-            return { ok: false, error: detail };
-          }
-        } else {
-          managed.restart.armed = true;
+        const unbound = await this.armSpawnedSeat(managed, connector, exact, reopenSession, cwd);
+        if (unbound !== undefined) {
+          this.stopAndTrack(managed, "session-bind-failed");
+          await hooks?.onOutcome?.({ kind: "failed", data: { error: unbound } });
+          return { ok: false, error: unbound };
         }
         if (managed.restart.policy) {
           try {
