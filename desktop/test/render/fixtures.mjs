@@ -1342,14 +1342,17 @@ export const scenarios = [
     act: page => page.click("#view-settings"),
     expect: async page => {
       const summary = page.locator("#settings-update-summary");
+      // The window's own automatic check at start is in appChecks too, so only manual checks are counted.
+      const manualChecks = () => page.evaluate(() => (window.__renderState.appChecks ?? []).filter(check => check.manual).length);
       await page.click("#restart-update");
-      await page.waitForFunction(() => (window.__renderState.appChecks ?? []).length === 1);
+      await page.waitForFunction(() => (window.__renderState.appChecks ?? []).filter(check => check.manual).length === 1);
       await page.click("#check-updates");
       assert.equal(await summary.textContent(), "Already checking for updates…");
+      assert.equal(await manualChecks(), 1, "Check now during the retry's check starts no second check");
       await page.evaluate(() => window.__releaseCheck());
       await page.waitForFunction(() => document.querySelector("#settings-update-summary").textContent === "Automatic updates are off. You are up to date.");
       await page.click("#check-updates");
-      await page.waitForFunction(() => (window.__renderState.appChecks ?? []).length === 2);
+      await page.waitForFunction(() => (window.__renderState.appChecks ?? []).filter(check => check.manual).length === 2);
       assert.equal(await summary.textContent(), "Checking for updates…", "a new check after the retry's check ended is not already running");
       await page.evaluate(() => window.__releaseCheck());
       assert.deepEqual(await page.evaluate(() => window.__renderState.appApplies ?? []), []);
