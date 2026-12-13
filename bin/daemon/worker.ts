@@ -15,6 +15,7 @@ import { withIdpSessionDir } from "@cotal-ai/auth";
 import { createHostedManagers, HostedManagerRefusal } from "./manager.js";
 import { HostedWorkflowsActive } from "./manager-children.js";
 import { daemonStatusFrame, diskFullRefusal, updateDaemonSettings } from "./disk-state.js";
+import { updateSettingsRefusalSentence } from "./update-settings-refusals.js";
 import { writeDirectory } from "./write-observation.js";
 import { serviceRequest } from "./service-request.js";
 import { createAccountReconciler } from "./account-reconcile.js";
@@ -48,6 +49,9 @@ export function managerResultError(op: string, error: unknown, log: (message: st
     };
   }
   if (error instanceof HostedManagerRefusal) return { code: error.code, message: error.message.slice(0, 1500), remedy: error.remedy.slice(0, 1500) };
+  // A refused update choice keeps this request's code and carries the app's plain sentence, never the raw cause.
+  const settingsSentence = op === "update-settings" ? updateSettingsRefusalSentence(error) : undefined;
+  if (settingsSentence !== undefined) return { code: "MANAGER_UNAVAILABLE" as const, message: settingsSentence };
   if (op !== "agent-stop" && op !== "agent-terminal") return managerUnavailable(op, cause);
   const failure = isConnectRefusal(error) ? error.failure() : error;
   if (!isCommandFailure(failure)) return managerUnavailable(op, cause);
