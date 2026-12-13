@@ -498,7 +498,8 @@ unchanged and exits with status 1. Run it again.
 Cotal also stops checking the release being left if the target's check refuses or defers.
 The same limits apply during rollback and interrupted-update recovery. A timeout pauses recovery.
 If Cotal cannot confirm that the npm processes stopped, it refuses the update and retains the private cache for later cleanup.
-On Windows no later update removes that cache.
+On Windows no later update removes that cache. On Windows Cotal ends the npm processes it finds under cmd.exe when
+it stops the check. A process started after that, which holds none of npm's output, is neither ended nor detected.
 If npm's install reports `ETARGET` for the selected latest `cotal-ai` version, the command
 reports that the release is still arriving and exits 0 without replacing packages or rolling back.
 This is a deferred update, not confirmation that the new version was installed. The next automatic

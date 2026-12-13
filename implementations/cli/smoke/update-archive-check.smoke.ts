@@ -320,8 +320,11 @@ if (process.platform === "win32") {
     readonly answer?: boolean;
     /** The stand-in also leaves a process outside the tree it can be found by: its parent has exited. It holds the pipes and a file in the cache. */
     readonly orphan?: boolean;
-    /** npm.cmd starts the stand-in with `start "" /b` and ends at once, so cmd.exe exits while the stand-in holds the pipes. */
+    /** npm.cmd starts the stand-in with `start "" /b` and ends at once, so cmd.exe exits while the stand-in holds the pipes. The held stand-in
+     *  counts as started only once cmd.exe, found by its recorded pid and start token, has exited. */
     readonly detach?: boolean;
+    /** The stand-in keeps starting children that exit at once, so a capture of its tree can race a member's exit. */
+    readonly churn?: boolean;
     /** Run the check as `cotal update --self` does, with native calls in a helper process. */
     readonly helper?: boolean;
     readonly npm?: UpdateRuntime["npmAsync"];
@@ -337,6 +340,7 @@ if (process.platform === "win32") {
     if (options.answer) writeFileSync(join(dir, "answer"), "1");
     if (options.orphan) writeFileSync(join(dir, "orphan"), "1");
     if (options.detach) writeFileSync(join(dir, "detach"), "1");
+    if (options.churn) writeFileSync(join(dir, "churn"), "1");
     const saved = { PATH: process.env.PATH, SMOKE_HANG_DIR: process.env.SMOKE_HANG_DIR, SMOKE_NODE: process.env.SMOKE_NODE, TEMP: process.env.TEMP, TMP: process.env.TMP };
     process.env.PATH = `${stubBin}${delimiter}${saved.PATH ?? ""}`;
     process.env.SMOKE_HANG_DIR = dir;
@@ -361,17 +365,25 @@ if (process.platform === "win32") {
     let stillAlive = -1;
     let left: string[] = [];
     let records: WinHung[] = [];
+    // cmd.exe is the stand-in's parent; it is seen gone only when its pid no longer carries the start token recorded for it.
+    const rootPid = (): number | undefined => records[0]?.ppid;
+    const rootGone = (): boolean => { const pid = rootPid(); const token = pid === undefined ? undefined : tokens.get(pid); return token !== undefined && defaultStartToken(pid!) !== token; };
+    let rootGoneBeforeStop = false;
+    let rootAliveAfter: boolean | undefined;
     try {
       const watching = pollFor(() => {
         seen.folder ||= folders().length > 0;
         records = winRecords(dir);
         for (const record of records) for (const pid of [record.pid, record.ppid]) if (pid > 4 && pid !== process.pid && !tokens.has(pid)) tokens.set(pid, defaultStartToken(pid));
         for (const pid of keepers()) if (!keeperTokens.has(pid)) keeperTokens.set(pid, defaultStartToken(pid));
-        if (records.length > 0 && (!options.orphan || keeperTokens.size > 0)) markStarted();
-        return (records.length > 0 && (!options.orphan || keeperTokens.size > 0)) || seen.endedAt !== undefined;
+        const ready = records.length > 0 && (!options.orphan || keeperTokens.size > 0) && (!options.detach || rootGone());
+        if (ready) { rootGoneBeforeStop ||= options.detach === true; markStarted(); }
+        return ready || seen.endedAt !== undefined;
       }, BOUND_MS);
       first = await Promise.race([pending, sleep(BOUND_MS).then(() => "hung" as const)]);
       await watching;
+      const root = rootPid(), rootToken = root === undefined ? undefined : tokens.get(root);
+      if (first !== "hung" && rootToken !== undefined) rootAliveAfter = defaultStartToken(root!) === rootToken;
       if (first !== "hung") {
         await pollFor(() => alive() === 0, 5000);
         stillAlive = alive();
@@ -385,7 +397,8 @@ if (process.platform === "win32") {
       for (const [key, value] of Object.entries(saved)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
     }
     return { first, viaCmd: records.length > 0 && existsSync(join(dir, "ran-as-batch")), tracked: tokens.size > 0 && [...tokens.values()].every(token => token !== undefined),
-      sawFolder: seen.folder, stillAlive, left, elapsed: seen.endedAt === undefined ? undefined : seen.endedAt - started, helpers: helpers.count, keepers: keeperTokens.size };
+      sawFolder: seen.folder, stillAlive, left, elapsed: seen.endedAt === undefined ? undefined : seen.endedAt - started, helpers: helpers.count, keepers: keeperTokens.size,
+      rootGoneBeforeStop, rootAliveAfter };
   };
   const refusalOf = (run: { first: WinSettled | "hung" }): Error | undefined => run.first !== "hung" && run.first.settled === "refused" ? run.first.error : undefined;
 
@@ -410,8 +423,16 @@ if (process.platform === "win32") {
       `  spawn(process.execPath, ["-e", middle, join(__dirname, "keeper.js"), cache], { stdio: "inherit", windowsHide: true });`,
       `}`,
       `fs.writeFileSync(join(dir, "hung-" + process.pid), JSON.stringify({ pid: process.pid, ppid: process.ppid }));`,
-      `while (!fs.existsSync(join(dir, "release"))) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);`,
-      `process.exit(1);`,
+      // Children that exit at once, started without pause: a snapshot of this tree keeps naming members that are already gone.
+      `if (fs.existsSync(join(dir, "churn"))) {`,
+      `  const timer = setInterval(() => {`,
+      `    if (fs.existsSync(join(dir, "release"))) { clearInterval(timer); setTimeout(() => process.exit(1), 200); return; }`,
+      `    for (let i = 0; i < 4; i++) spawn(process.execPath, ["-e", ""], { stdio: "ignore", windowsHide: true });`,
+      `  }, 5);`,
+      `} else {`,
+      `  while (!fs.existsSync(join(dir, "release"))) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);`,
+      `  process.exit(1);`,
+      `}`,
       ``,
     ].join("\n"));
     writeFileSync(join(stubBin, "keeper.js"), [
@@ -481,12 +502,32 @@ if (process.platform === "win32") {
       softCheck("win32 process outside the tree: the private cache the process still uses is kept", orphan.sawFolder && orphan.left.length === 1);
     }
 
-    // npm.cmd starts the held process with `start "" /b` and ends, so cmd.exe is gone before the limit and there is no root to end a tree from.
-    const rootGone = await runWinCheck("root-gone", true, { detach: true });
-    const rootGoneRefusal = refusalOf(rootGone);
-    softCheck(`win32 cmd.exe gone first: a check whose pipes a process started by the batch still holds ends within ${BOUND_MS} ms`, rootGone.first !== "hung");
-    softCheck("win32 cmd.exe gone first: the refusal says the npm processes could not be confirmed stopped", rootGoneRefusal?.message === "npm process group could not be confirmed stopped");
-    softCheck("win32 cmd.exe gone first: the private cache is kept", rootGone.sawFolder && rootGone.left.length === 1);
+    // npm.cmd starts the held process with `start "" /b` and ends, so cmd.exe is gone before the stop and there is no root to end a tree
+    // from. The limit is far off; the check of the release being left is stopped only once cmd.exe is shown gone, or after 5 s at most.
+    const rootGone = await runWinCheck("root-gone", true, { detach: true, limits: { view: 120_000, cache: 120_000 }, work: async (rt, started) => {
+      const recovery = startRecoveryArchiveCheck("8.8.8", rt);
+      await Promise.race([started, sleep(5000)]);
+      await recovery.settle();
+    } });
+    const cmdGone = "win32 cmd.exe gone first: the cells below";
+    if (!rootGone.rootGoneBeforeStop) notReached(cmdGone, "cmd.exe was not shown gone within 5 s of the stand-in starting, so the stop could not be placed after it");
+    else {
+      const rootGoneRefusal = refusalOf(rootGone);
+      softCheck(`win32 cmd.exe gone first: a check whose pipes a process started by the batch still holds ends within ${BOUND_MS} ms`, rootGone.first !== "hung");
+      softCheck("win32 cmd.exe gone first: the refusal says the npm processes could not be confirmed stopped", rootGoneRefusal?.message === "npm process group could not be confirmed stopped");
+      softCheck("win32 cmd.exe gone first: the private cache is kept", rootGone.sawFolder && rootGone.left.length === 1);
+    }
+
+    // A tree whose capture keeps failing ends nothing, and the stop is unconfirmed while cmd.exe still runs. Whether a capture fails is a
+    // race, so the cell grades only a run where it did: a timeout refusal means the capture succeeded, and then the cell was not reached.
+    const churn = await runWinCheck("capture-race", true, { churn: true });
+    const churnRefusal = refusalOf(churn);
+    const captureFailed = churnRefusal?.message === "npm process group could not be confirmed stopped" && churn.rootAliveAfter === true;
+    if (!captureFailed) notReached("win32 capture that keeps failing", churnRefusal instanceof ReleaseCheckTimedOut ? "the tree was captured and ended on this run" : "the stop did not end unconfirmed with cmd.exe still running");
+    else {
+      softCheck(`win32 capture that keeps failing: the check still ends within ${BOUND_MS} ms`, churn.first !== "hung");
+      softCheck("win32 capture that keeps failing: the private cache is kept", churn.sawFolder && churn.left.length === 1);
+    }
 
     const abandoned = await runWinCheck("abandoned", true, { limits: { view: 120_000, cache: 120_000 }, work: async (rt, started) => {
       const recovery = startRecoveryArchiveCheck("8.8.8", rt);

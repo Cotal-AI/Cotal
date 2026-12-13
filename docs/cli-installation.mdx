@@ -749,7 +749,8 @@ at most two seconds, however long it lasts.
 Cotal also stops checking the release being left if the target's check refuses or defers.
 The same limits apply during rollback and interrupted-update recovery. A timeout pauses recovery.
 If Cotal cannot confirm that the npm processes stopped, it refuses the update and retains the private cache for later cleanup.
-On Windows no later update removes that cache.
+On Windows no later update removes that cache. On Windows Cotal ends the npm processes it finds under cmd.exe when
+it stops the check. A process started after that, which holds none of npm's output, is neither ended nor detected.
 Entry version verification allows up to five minutes for a busy or slow machine. A verification
 timeout is reported separately from a wrong version or an entry that exits unsuccessfully.
 Cotal then installs the exact version it validated, resolves and verifies that
