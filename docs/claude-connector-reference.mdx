@@ -862,10 +862,25 @@ plugin's note, with the model's next request: after the turn's next tool call, o
 which the mod then holds open for one more request. The note begins `Cotal: your owner sent this`,
 and the mod adds a line to the session's system prompt that says such a note is the person's own
 message. The event
-plane shows the words as a user message inside the run. A steer never starts a turn: an interrupt or
-an error that ends the turn first drops the words it had not taken, and the seat's log says so. A
-run that a background task's notification began, and one that was open when the session's MCP server
-restarted, name no prompt, so a steer on either is refused.
+plane shows the words as a user message inside the run. A steer never starts a turn.
+
+The mod answers a steer `queued` once it holds the words in its own list, which is not yet the turn.
+The agent then answers the steer `pending`, an `unavailable` refusal with outcome `unknown` and a
+`steer-state` detail whose state is `pending`, and asks the mod to settle the words. The mod answers
+that request once Claude Code accepted the words as a row for the turn's next request (`appended`) or
+the turn ended without accepting them (`dropped`). Claude Code reports the acceptance and nothing
+later, so no report says that a request of the turn carried the row. A later request under the same
+key then reads `delivered` for words Claude Code accepted, and `refused` with `failed-precondition`
+for words that were dropped. An interrupt or an
+error that ends the turn drops the words it had not taken, and the seat's log says so too. A mod that holds no such steer
+leaves the words `unknown`, and so does a reader that leaves with the settle parked. At most five
+steers wait at once, and a sixth is refused `resource-exhausted` and not executed. A waiting steer
+ends when the turn ends, the reader leaves or the connection closes, and the agent sets no time limit
+of its own on the wait, so a turn that never ends keeps its steers waiting. Each settle moves
+the steer's row in `sent`, with its words, so a page sees the change without asking for the key.
+Presence shows `steerReach` as `tool-boundary` and `steerAs` as `note`. A run that a background task's
+notification began, and one that was open when the session's MCP server restarted, name no prompt, so
+a steer on either is refused.
 
 `usage` reports what Claude Code's status line shows: the input tokens of the last response over the
 model's context window, and the session's cost in US dollars as `/cost` totals it. Before the first

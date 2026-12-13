@@ -109,6 +109,9 @@ console.log("\nCodex answer codes, on a stub driver");
   check("an answer naming no turn is unknown", (await outcome("t1", async () => undefined)) === "unknown");
   check("a transport error is unknown", (await outcome("t1", () => Promise.reject(new Error("app-server gone (turn/steer)")))) === "unknown");
   check("a thread that changed after the target was resolved is refused, and nothing is sent", (await outcome("t2", async () => "turn_1")) === "refused-unsent");
+  const settled = codexSteer({ armed: true, openRun: () => target, driver: () => ({ thread: "t1", steerTurn: async () => "turn_1" }) });
+  check("Codex's steer resolves with nothing held back: the words are in the turn when it does, never pending", (await settled.steer(target, { id: "s", text: "x" }) as unknown) === undefined);
+  check("and names no reach and no mode: nothing in this code or its notes measures when Codex reads pending input", (settled as { reach?: string }).reach === undefined && (settled as { as?: string }).as === undefined);
   const d = codexSteer({ armed: true, openRun: () => target, driver: () => ({ thread: "t2", steerTurn: async () => "turn_1" }) });
   let refused = false;
   try { d.steerTarget({ threadId: "t1", runId: "r1" }); } catch (e) { refused = e instanceof SteerRefused; }

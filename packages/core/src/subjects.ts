@@ -589,6 +589,9 @@ const AGENT_ENDPOINT_FLAGS: readonly (keyof PresenceAgentEndpoint)[] = ["interru
 /** A flag a newer process adds: absent from an older one's record, and a boolean where present. */
 const AGENT_ENDPOINT_LATER_FLAGS: readonly (keyof PresenceAgentEndpoint)[] = ["setModel", "sent", "steer", "options", "setOption", "nativeControls", "nativeActions",
   "turnNow"];
+/** A member a newer process adds that is one word. A reader keeps a word it does not know, as it does
+ *  for `attention`, so a newer process never hides its row from an older reader. */
+const AGENT_ENDPOINT_LATER_WORDS: readonly (keyof PresenceAgentEndpoint)[] = ["steerReach", "steerAs"];
 
 function presenceRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -657,6 +660,8 @@ function presenceRowProblem(value: unknown, key: string): string | undefined {
     for (const k of AGENT_ENDPOINT_FLAGS) if (typeof value.agentEndpoint[k] !== "boolean") return `agentEndpoint.${k}`;
     for (const k of AGENT_ENDPOINT_LATER_FLAGS)
       if (value.agentEndpoint[k] !== undefined && typeof value.agentEndpoint[k] !== "boolean") return `agentEndpoint.${k}`;
+    for (const k of AGENT_ENDPOINT_LATER_WORDS)
+      if (value.agentEndpoint[k] !== undefined && typeof value.agentEndpoint[k] !== "string") return `agentEndpoint.${k}`;
   }
   return undefined;
 }

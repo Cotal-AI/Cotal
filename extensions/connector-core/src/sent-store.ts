@@ -26,14 +26,18 @@ export const SENT_ITEM_REPLY_CEILING = 524288;
 /**
  * Admission stops while fewer than this many `seq` steps remain below `MAX_SAFE_INTEGER`, so every
  * step an admitted item can still need fits: a take and an end for each of 9 unfinished entries, two
- * late reports for each of the 128 kept items, and two steps for each of revision 9's 5 steers.
+ * late reports for each of the 128 kept items, and two steps for each of revision 9's 5 steers. The
+ * steer lane holds at most that many steers waiting at once (`STEER_PENDING_MAX`), plus the one being
+ * handed over. A steer's row takes no late `run` or `output` report, so the two steps the reserve
+ * keeps for each kept row cover the one step that settles it.
  */
 export const SENT_SEQ_RESERVE = 9 * 2 + AGENT_SENT_ITEMS_MAX * 2 + 5 * 2;
 
 /** What the lane tells the store. */
 export type SentAdmission =
   | { kind: "turn"; id: string; text: string; images: number; published: boolean }
-  | { kind: "command"; id: string; target: CommandTarget; name: string; args: string };
+  | { kind: "command"; id: string; target: CommandTarget; name: string; args: string }
+  | { kind: "steer"; id: string; text: string; key: string; run: { threadId: string; runId: string } };
 
 /** The store's view of what a seat may report late about one item: the run its turn shows in, and
  *  a command's answer. */
@@ -57,7 +61,7 @@ interface Row {
   id: string;
   n: number;
   at: string;
-  kind: "turn" | "command";
+  kind: "turn" | "command" | "steer";
   state: CommandState;
   text?: Body;
   output?: Body;
@@ -66,6 +70,7 @@ interface Row {
   lateAfterStop: number;
   turn?: { preview?: string; images: number; published: boolean };
   command?: { target: CommandTarget; name: string; args: boolean };
+  steer?: { preview: string; key: string };
 }
 
 const enc = new TextEncoder();
@@ -186,15 +191,18 @@ export function createSentStore(o: SentStoreOptions): SentStore {
     if (inReserve() || seq + 1 + SENT_SEQ_RESERVE > seqMax) return false;
     return step(() => {
       makeRoom(1, 0);
-      const raw = item.kind === "turn" ? item.text : item.args;
+      const raw = item.kind === "command" ? item.args : item.text;
       const stored = raw !== "" ? store(raw) : undefined;
+      // A steer is handed to a running turn at once, so it is never queued and has no cancel.
       const row: Row = {
-        id: item.id, n: ++accepted, at: now().toISOString(), kind: item.kind, state: { kind: "queued" }, lateAfterStop: 0,
+        id: item.id, n: ++accepted, at: now().toISOString(), kind: item.kind, state: { kind: item.kind === "steer" ? "taken" : "queued" }, lateAfterStop: 0,
         ...(stored ? { text: { text: stored.text, bytes: stored.bytes, of: stored.of } } : {}),
+        ...(item.kind === "steer" ? { run: { threadId: item.run.threadId, runId: item.run.runId } } : {}),
       };
       // The preview is taken from the same normalised original the body is stored from.
       if (item.kind === "turn")
         row.turn = { ...(stored ? { preview: previewOf(stored.normalised) } : {}), images: item.images, published: item.published };
+      else if (item.kind === "steer") row.steer = { preview: previewOf(stored!.normalised)!, key: item.key };
       else row.command = { target: item.target, name: item.name, args: raw !== "" };
       rows.set(row.id, row);
     });
@@ -241,6 +249,7 @@ export function createSentStore(o: SentStoreOptions): SentStore {
       const t = r.turn!;
       return { ...base, kind: "turn", ...(t.preview !== undefined ? { preview: t.preview } : {}), ...(t.images > 0 ? { images: t.images } : {}), ...(t.published ? { published: true as const } : {}) };
     }
+    if (r.kind === "steer") return { ...base, kind: "steer", preview: r.steer!.preview, key: r.steer!.key };
     const c = r.command!;
     return { ...base, kind: "command", target: c.target, name: c.name, ...(c.args ? { args: true as const } : {}), ...(r.output ? { output: { bytes: r.output.of } } : {}) };
   }
@@ -261,7 +270,7 @@ export function createSentStore(o: SentStoreOptions): SentStore {
     const r = rows.get(id);
     if (!r) throw new EpEnvelopeError("not-found", `this agent keeps no sent item ${id}`, undefined, "not-executed");
     const out = fitDetail({ runtime: runtimeOf(ctx), seq, id, state: r.state }, { output: r.output, text: r.text }, (data) => ctx.replyFits(data, SENT_ITEM_REPLY_CEILING));
-    const defect = sentItemDefect(out, id, r.turn?.preview);
+    const defect = sentItemDefect(out, id, r.turn?.preview ?? r.steer?.preview);
     if (defect) throw new EpEnvelopeError("internal", `this agent's read-back item failed its own check: ${defect}`, undefined, "not-executed");
     return out;
   }

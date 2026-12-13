@@ -9,15 +9,21 @@
  * nothing to name, so steer is unsupported then.
  *
  * What the mod answers, measured on Claude Code 2.1.333:
- * - `queued` after it put the words in its queue for that turn, under the guard. The turn takes
- *   them as this plugin's note with its next request: after its next tool call, or at its end,
- *   which the mod holds open for them. Claude Code offers a plugin no other door into a running
- *   turn: a prompt submitted inside one waits for the turn to end.
+ * - `queued` after it put the words in its own list for that turn, under the guard. That is not yet
+ *   the turn's queue: the turn takes them as this plugin's note with its next request, after its
+ *   next tool call or at its end, which the mod holds open for them. Claude Code offers a plugin no
+ *   other door into a running turn: a prompt submitted inside one waits for the turn to end.
  * - `refused` from a check made before the queue: no main turn runs, the turn began with another
  *   prompt, or the turn is ending. Nothing was queued.
  * - Anything else, a late answer and a closed socket leave the outcome unknown.
+ *
+ * So `steer` resolves once the mod holds the words, and says they are pending: it asks the mod to
+ * `settle` them, a request the mod parks until Claude Code accepted the words as a row for the turn's
+ * next request (`appended`, which does not say a request carried it) or the
+ * turn ended without them (`dropped`). A mod that does not hold the steer, a reader that leaves with
+ * the settle parked and a failed mod leave the words unknown, never appended.
  */
-import { SteerRefused, type DisplayedRun, type SteerDispatcher } from "@cotal-ai/connector-core";
+import { SteerRefused, type DisplayedRun, type SteerDispatcher, type SteerPending } from "@cotal-ai/connector-core";
 import type { CommandFeed } from "./command-feed.js";
 
 /** The prompt a displayed run began with, on the session the event plane reads. */
@@ -42,6 +48,8 @@ export interface ClaudeSteerHost {
  *  connected, it names that as its `unsupported` cause. */
 export function claudeSteer(host: ClaudeSteerHost): SteerDispatcher<ClaudeSteerTarget> {
   return {
+    reach: "tool-boundary",
+    as: "note",
     unsupported: () => {
       if (!host.armed()) return "this Claude Code seat publishes no activity, so no run is displayed for a steer to name";
       const feed = host.feed();
@@ -53,13 +61,21 @@ export function claudeSteer(host: ClaudeSteerHost): SteerDispatcher<ClaudeSteerT
       if (open.threadId !== run.threadId || open.runId !== run.runId) throw new SteerRefused("the run open now is another one");
       return open;
     },
-    async steer(target, { text }): Promise<void> {
+    async steer(target, { text }): Promise<SteerPending> {
       const feed = host.feed();
       if (!feed || feed.unsupported() !== undefined) throw new SteerRefused("the command mod does not serve this session now");
       const answer = await feed.request({ op: "steer", text, prompt: target.promptId });
-      if (answer.op === "steer" && answer.outcome === "queued") return;
+      if (answer.op === "steer" && answer.outcome === "queued") return { pending: settled(feed, answer.id) };
       if (answer.op === "steer") throw new SteerRefused(answer.reason);
       throw new Error(answer.op === "error" ? `the command mod failed: ${answer.reason}` : `the command mod answered a steer request with ${answer.op}`);
     },
   };
+}
+
+/** Ask the mod what became of the words it queued under request `steer`, once it knows. */
+async function settled(feed: CommandFeed, steer: string): Promise<"appended" | "dropped"> {
+  const answer = await feed.request({ op: "settle", steer });
+  if (answer.op === "settle" && (answer.outcome === "appended" || answer.outcome === "dropped")) return answer.outcome;
+  if (answer.op === "settle") throw new Error("the command mod holds no such steer, so it cannot say whether the turn took the words");
+  throw new Error(answer.op === "error" ? `the command mod failed: ${answer.reason}` : `the command mod answered a settle request with ${answer.op}`);
 }
