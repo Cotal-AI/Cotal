@@ -172,7 +172,7 @@ const LABELS = {
   refusalSecond: "second deterministic refusal counts as two failures and backs off at least one day without deferring",
   workflowWait: "control: a real workflow wait still retries at 60 seconds without counting a failure",
   ordinaryFailure: "control: an ordinary non-deferred failure backs off one hour then one day",
-  refusalReason: "the counted refusal records the continuity check's own label, not a wait for agents",
+  refusalReason: "the counted refusal records the updater's fixed sentence, not a wait for agents",
   manualRun: "a manual update refused the same way leaves the attempt record as it was",
   ancestorVersion: "a refusal before the preflight marker is recorded under the release it was scheduled for",
   ancestorSecond: "that refusal counts again on the next attempt and backs off at least one day",
@@ -221,7 +221,7 @@ try {
         );
         check(
           LABELS.refusalReason,
-          first.attempt.result.startsWith("running Manager continuity check: ") && !first.attempt.result.includes("waiting for agents"),
+          first.attempt.result === "Automatic updater ended before completing" && !first.attempt.result.includes("waiting for agents"),
           obs1,
         );
       }
