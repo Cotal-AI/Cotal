@@ -1,5 +1,14 @@
 # @cotal-ai/delivery
 
+## 0.205.1
+
+### Patch Changes
+
+- Updated dependencies [e167d8e]
+- Updated dependencies [9c0ee4d]
+  - @cotal-ai/core@0.205.1
+  - @cotal-ai/workspace@0.205.1
+
 ## 0.205.0
 
 ### Patch Changes

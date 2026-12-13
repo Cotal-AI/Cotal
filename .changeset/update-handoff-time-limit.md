@@ -1,5 +1,0 @@
----
-"cotal-ai": patch
----
-
-The automatic update's hand-off on macOS and Windows now stops after 30 minutes, as it already does on Linux, and counts the stopped attempt as a failure that the daemon retries once the hand-off is confirmed over. The Windows scheduled task gets a 30-minute execution limit, the macOS runner ends an updater that runs past it, and both hand-off receipts record the limit and a deadline. Past that deadline the daemon stops a live macOS job, and Task Scheduler stops the Windows helper at the task's limit. The daemon then records "Automatic update timed out; retrying automatically" and counts the failure. A Windows helper that ends before it confirms its job empty is counted once and recorded as "The last automatic update was interrupted." After two failed attempts at the same version, the status says so instead of promising a retry. A receipt written by an earlier release has no deadline and keeps its previous behavior. The Manager's own scheduled task is unchanged.

@@ -1,5 +1,11 @@
 # @cotal-ai/core
 
+## 0.205.1
+
+### Patch Changes
+
+- e167d8e: An endpoint describe that gets no reply now waits longer between its repeat requests, so a 10 second wait sends about 8 requests where it sent about 40. The gap starts at 250 ms and doubles up to 2 seconds inside the same deadline, so a manager that registers late is still found, at most 2 seconds after it registers.
+
 ## 0.205.0
 
 ### Minor Changes
