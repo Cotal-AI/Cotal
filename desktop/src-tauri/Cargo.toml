@@ -46,5 +46,8 @@ core-foundation = "0.10"
 security-framework = "3"
 security-framework-sys = "2"
 
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "time", "sync", "test-util"] }
+
 [profile.release]
 strip = true

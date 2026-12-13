@@ -410,13 +410,11 @@ async function checkAppUpdates(manual = false): Promise<void> {
     // A completed check starts the move over: whatever stopped the last one may be fixed now.
     moveNext = "move"; moveReason = "";
     if (installerOnly() && appVersion) {
-      await readUpdatePolicy();
       await checkRelease();
       if (!releaseCheck?.failure) interval = APP_CHECK_INTERVAL;
     } else if (appUpdate.phase === "unconfigured") interval = 86_400_000;
     else if (["current", "available", "ready"].includes(appUpdate.phase)) interval = APP_CHECK_INTERVAL;
     if (appUpdate.phase === "current" && (appliedUpdate?.phase === "failed" || appliedUpdate?.target !== appVersion)) appliedUpdate = undefined;
-    if (appUpdaterConfigured()) await readUpdatePolicy();
   } catch (error) {
     if (manual) throw error;
     text("settings-message", error instanceof Error ? error.message : String(error));
@@ -427,6 +425,9 @@ async function checkAppUpdates(manual = false): Promise<void> {
     if (!manual) acknowledgedCheck = false;
     renderSettings();
   }
+  // The preference read may wait for a request slot behind a long operation. It is not a check, so it must not make Check now
+  // answer that one is already running; the automatic apply below still waits for it.
+  if ((installerOnly() && appVersion) || appUpdaterConfigured()) { await readUpdatePolicy(); renderSettings(); }
   if (!manual && (appUpdate?.phase === "available" || occupiedUpdateReadyToRetry())) await applyAppUpdate(false, appliedUpdate?.phase === "failed");
 }
 let daemonVersion = "Unavailable";

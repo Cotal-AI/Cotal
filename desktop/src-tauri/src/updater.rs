@@ -56,7 +56,7 @@ mod configured {
     use super::UpdateView;
     use crate::update_view::{Cache, UpdateReasonCode};
     use crate::update_check_time::{cached_success, last_success};
-    use crate::{app::RequestSlots, app_activity::Activity, DesktopRequest};
+    use crate::{app_activity::Activity, read_limit::limited, request_slots::{begin_automatic, Begin, RequestSlots}, DesktopRequest};
     use std::{fs, io::{Read, Write}, sync::Mutex, time::{Duration, SystemTime, UNIX_EPOCH}};
     use tauri::{AppHandle, Emitter, Manager};
     use tauri_plugin_updater::{Error, Update, UpdaterBuilder, UpdaterExt};
@@ -318,36 +318,29 @@ mod configured {
         Ok(state.service.lock().map_err(|_| "The update record is unavailable.")?.clone())
     }
     fn now_ms() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64 }
-    /// One status read through the app's own request path, and what it showed.
-    async fn read_status(app: &AppHandle, target: &str, wait_for_slot: bool) -> Seen {
+    /// One status read through the app's own request path, and what it showed. It waits for a slot like any other request,
+    /// outside its five seconds and outside the handover deadline; the five seconds start once it has one.
+    async fn read_status(app: &AppHandle, target: &str) -> Seen {
         let slots = app.state::<RequestSlots>();
-        let sent = if wait_for_slot {
-            tokio::time::timeout(Duration::from_secs(30), crate::app::run_request_waiting(app, &slots, DesktopRequest::Status {})).await
-        } else {
-            tokio::time::timeout(Duration::from_secs(5), crate::app::run_request(app, &slots, DesktopRequest::Status {}, None)).await
-        };
-        match sent {
-            Err(_) => Seen::Silent,
-            Ok(Err(reason)) if reason == crate::app::SLOTS_BUSY => Seen::SlotBusy,
-            Ok(Err(_)) => Seen::Silent,
+        let Ok(_permit) = slots.take(&DesktopRequest::Status {}).await else { return Seen::Silent };
+        match tokio::time::timeout(Duration::from_secs(5), crate::app::run_held(app, DesktopRequest::Status {}, None, None)).await {
             Ok(Ok(frame)) if frame["ok"].as_bool() == Some(true) => if frame["result"]["version"].as_str() == Some(target) { Seen::Answered } else { Seen::OtherVersion },
-            Ok(Ok(_)) => Seen::Silent,
+            _ => Seen::Silent,
         }
     }
     /// After an update this app finished, wait for the new background service to answer. The wait ends at the deadline the
-    /// guard uses, whatever a single read does. At it, a service that never answered is recorded as started but not confirmed.
-    /// A refusal for lack of a request slot is not an unanswered read. One read at a time, a pause between, so the
-    /// window's own requests always find a slot.
+    /// guard uses once the read that holds a slot has finished; a read that waits for a slot counts from when it gets one, so
+    /// with every slot held a "did not answer" record is written late, and it is still true. At the deadline, a service that
+    /// never answered is recorded as started but not confirmed.
+    /// One read at a time, a pause between, so the window's own requests always find a slot.
     pub fn watch_service(app: AppHandle) {
         let Some(Watch { target, until }) = app.state::<Updates>().watch.lock().ok().and_then(|mut watch| watch.take()) else { return };
         tauri::async_runtime::spawn(async move {
-            let mut waited_for_slot = false;
             loop {
-                let seen = read_status(&app, &target, waited_for_slot).await;
-                match after_read(seen, now_ms(), until, waited_for_slot) {
+                let seen = read_status(&app, &target).await;
+                match after_read(seen, now_ms(), until) {
                     Step::Done => return,
                     Step::ReadAgain => tokio::time::sleep(Duration::from_secs(1)).await,
-                    Step::ReadForSlot => waited_for_slot = true,
                     Step::Record => {
                         let record = not_confirmed(&target);
                         if let Ok(mut held) = app.state::<Updates>().service.lock() { *held = Some(record.clone()); }
@@ -403,10 +396,17 @@ mod configured {
     #[cfg(target_os = "windows")]
     const ALLOW_AUTOMATIC_RETAINED_HANDOFF: bool = false;
 
+    /// The slot an automatic update check needs for its reads, taken without waiting. `None`: every slot is taken, the check
+    /// skips this round and the next scheduled one runs as usual.
+    fn automatic_slot(app: &AppHandle) -> Result<Option<crate::request_slots::Hold>, String> {
+        app.state::<RequestSlots>().try_take(&automatic_request()).map_err(|error| error.to_string())
+    }
+    fn automatic_request() -> DesktopRequest { DesktopRequest::UpdatePolicy { auto: None, notify: None } }
+
+    /// Reads the agent inventory under the slot the caller holds.
     #[cfg(target_os = "windows")]
     async fn windows_active_agents(app: &AppHandle) -> Result<Option<crate::update_receipt::AgentInventoryWait>, String> {
-        let slots = app.state::<RequestSlots>();
-        let frame = crate::app::run_request(app, &slots, DesktopRequest::Status {}, None).await?;
+        let frame = crate::app::run_held(app, DesktopRequest::Status {}, None, None).await?;
         // Stock status alone is not retained admission. Until the native preflight is
         // available, this switch cannot authorize skipping the existing check.
         #[cfg(target_os = "windows")]
@@ -429,9 +429,9 @@ mod configured {
         crate::update_receipt::clear_failed(&receipt_path(app)?)
     }
 
+    /// Reads the automatic update preference under the slot the caller holds.
     async fn automatic(app: &AppHandle) -> Result<bool, String> {
-        let slots = app.state::<RequestSlots>();
-        let frame = crate::app::run_request(app, &slots, DesktopRequest::UpdatePolicy { auto: None, notify: None }, None).await?;
+        let frame = crate::app::run_held(app, DesktopRequest::UpdatePolicy { auto: None, notify: None }, None, None).await?;
         if frame["ok"].as_bool() != Some(true) { return Err("The automatic update preference could not be read.".into()); }
         frame["result"]["auto"].as_bool().ok_or_else(|| "The automatic update preference is unavailable.".into())
     }
@@ -511,10 +511,18 @@ mod configured {
     }
 
     pub async fn apply(app: AppHandle, state: &Updates, explicit: bool) -> Result<UpdateView, String> {
-        let _gate = match state.gate.try_lock() {
-            Ok(guard) => guard,
-            Err(_) if !explicit => return with_pending(state, |pending| pending.view.clone()),
-            Err(_) => return waiting(&app, state, "A desktop update check or download is already running."),
+        // An automatic apply finds out before it takes the gate whether it may read at all, so a skipped round never holds the
+        // gate against a check the person starts. The slot is held for the reads only, not for the download.
+        let (slot, _gate) = if explicit {
+            match state.gate.try_lock() {
+                Ok(guard) => (None, guard),
+                Err(_) => return waiting(&app, state, "A desktop update check or download is already running."),
+            }
+        } else {
+            match begin_automatic(&app.state::<RequestSlots>(), &automatic_request(), &state.gate).map_err(|error| error.to_string())? {
+                Begin::Go { _slot, _gate } => (Some(_slot), _gate),
+                Begin::Skip | Begin::GateBusy => return with_pending(state, |pending| pending.view.clone()),
+            }
         };
         #[cfg(target_os = "windows")]
         with_pending(state, |pending| {
@@ -526,13 +534,20 @@ mod configured {
         if !explicit && !unprivileged_replacement(&app)? {
             return waiting(&app, state, "This app needs administrator permission to update. Update from Settings or use the installer.");
         }
-        if !explicit && !automatic(&app).await? { return waiting(&app, state, "Automatic updates are off. No app files were changed."); }
+        if !explicit {
+            let enabled = limited(automatic(&app)).await
+                .ok_or("The automatic update preference did not answer within five seconds. No app files were changed.")??;
+            if !enabled { return waiting(&app, state, "Automatic updates are off. No app files were changed."); }
+        }
         #[cfg(target_os = "windows")]
         if !explicit {
-            if let Some(reason) = windows_active_agents(&app).await? {
+            let reason = limited(windows_active_agents(&app)).await
+                .ok_or("The background service status did not answer within five seconds. No app files were changed.")??;
+            if let Some(reason) = reason {
                 return waiting_for_agents(&app, state, reason);
             }
         }
+        drop(slot);
         let recovery_reason = receipt_path(&app).and_then(|path| crate::update_receipt::read(&path))?.filter(crate::update_receipt::stopped_partway).and_then(|receipt| receipt.reason);
         if recovery_reason.is_none() { clear_failed_receipt(&app)?; }
         *state.receipt.lock().map_err(|_| "Desktop update result is unavailable.")? = None;
@@ -576,22 +591,31 @@ mod configured {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
             if !explicit && windows(&app, false).await? { return publish(&app, state); }
+            let reads = if explicit { None } else {
+                match automatic_slot(&app)? {
+                    Some(slot) => Some(slot),
+                    None => return publish(&app, state),
+                }
+            };
             if !explicit {
-                let enabled = tokio::time::timeout(Duration::from_secs(5), automatic(&app)).await
-                    .map_err(|_| "The automatic update preference did not answer within five seconds. No app files were changed.".to_string())??;
+                let enabled = limited(automatic(&app)).await
+                    .ok_or("The automatic update preference did not answer within five seconds. No app files were changed.")??;
                 if !enabled { return waiting(&app, state, "Automatic updates are off. No app files were changed."); }
             }
             #[cfg(target_os = "windows")]
             if !explicit {
-                let reason = tokio::time::timeout(Duration::from_secs(5), windows_active_agents(&app)).await
-                    .map_err(|_| {
+                let reason = match limited(windows_active_agents(&app)).await {
+                    Some(reason) => reason?,
+                    None => {
                         reason_code = Some(UpdateReasonCode::StatusTimeout);
-                        "The background service status did not answer within five seconds. No app files were changed.".to_string()
-                    })??;
+                        return Err("The background service status did not answer within five seconds. No app files were changed.".into());
+                    }
+                };
                 if let Some(reason) = reason {
                     return waiting_for_agents(&app, state, reason);
                 }
             }
+            drop(reads);
             crate::native_presence::updater_location(&app, explicit)?;
             if !explicit && !unprivileged_replacement(&app)? {
                 return waiting(&app, state, "This app needs administrator permission to update. Use Restart to update or the installer.");

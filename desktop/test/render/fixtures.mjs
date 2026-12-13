@@ -106,7 +106,13 @@ export function nativeStub(scenario) {
       if (command !== "daemon_request") throw new Error(`Unexpected native command: ${command}`);
       const request = args.request; let index = 0;
       (state.daemonOps ??= []).push(request.op);
-      // run_request refuses every request while setup is interrupted or running, before it starts a bridge (app.rs).
+      // A request that finds every slot taken waits in the app for one (request_slots.rs). The window sees a slow answer, never a refusal.
+      if (state.slotWait === request.op && !state.slotWaited) {
+        state.slotWaited = true; state.slotWaiting = true;
+        await new Promise(resolve => { window.__releaseSlot = resolve; });
+        state.slotWaiting = false; state.slotResolved = true;
+      }
+      // run_held refuses every request while setup is interrupted or running, before it starts a bridge (app.rs).
       if (state.holdInterruptedPortrait && request.op === "service") await new Promise(resolve => { window.__releaseInterruptedPortrait = resolve; });
       if (["SETUP_INTERRUPTED", "SETUP_RUNNING"].includes(state.statusRefusal?.code)) return fail(state.statusRefusal.code, state.statusRefusal.message);
       if (request.op === "status" && state.powerRequests?.length) state.powerStatusReads = (state.powerStatusReads ?? 0) + 1;
@@ -4521,6 +4527,25 @@ export const scenarios = [
     await page.evaluate(() => window.__emitTauri("desktop-tray-open", null));
     await page.evaluate(() => window.__emitTauri("desktop-shown", null));
     assert.equal(await page.evaluate(() => window.__renderState.statusRequests), afterStart, "status-watch stays open across hide, tray open, and show without polling status");
+  } },
+  // After an update the window starts five requests at once against four slots. The app holds the fifth until one finishes: no card, no word, and it resolves.
+  // This is a guard, not the proof of the fix: the stub only delays the answer in the page, so it passes without the Rust change.
+  // The proof is the request_slots tests in desktop/src-tauri/src/request_slots.rs, which were red before the fix.
+  { name: "start-up-request-waits-for-a-slot", state: { installed: true, signedIn: true, connected: true, slotWait: "spaces",
+    appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true } }, expect: async page => {
+    await page.waitForFunction(() => window.__renderState.slotWaiting === true);
+    assert.notEqual(await page.locator("#connection-title").textContent(), "That didn't finish", "no card while the request waits");
+    assert.equal(await page.locator("#recovery-panel").isHidden(), true, "no Try again card while it waits");
+    assert.equal(await page.locator("#details").isHidden(), true, "no Details while it waits");
+    await page.evaluate(() => window.__releaseSlot());
+    await page.waitForFunction(() => window.__renderState.slotResolved === true && typeof window.__pushStatus === "function" && !document.querySelector(".app").classList.contains("loading"));
+    await page.evaluate(() => window.__pushStatus());
+    await page.waitForTimeout(300);
+    assert.equal(await page.locator("#space option[value='acme-team']").count(), 1, "the held request resolved and filled the space list");
+    assert.notEqual(await page.locator("#connection-title").textContent(), "That didn't finish");
+    assert.equal(await page.locator("#recovery-panel").isHidden(), true, "no Try again card");
+    assert.equal(await page.locator("#details").isHidden(), true, "no Details");
+    assert.doesNotMatch((await page.locator("#refusal-detail").textContent()) ?? "", /Too many app requests/);
   } },
 ];
 
