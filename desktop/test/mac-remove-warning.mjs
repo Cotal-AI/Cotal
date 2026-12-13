@@ -2,11 +2,11 @@
 // anything is removed. Run by desktop.yml with remove_warning_native set, after the app is built into
 // $RUNNER_TEMP/remove-warning-build/Cotal.app.
 //
-// The fixture is one disposable user-auth space (bin/smoke/_fixture-space.mjs) connected to an isolated daemon service.
-// The cell presses the one enabled button named "Remove <fixture space>" once, through the accessibility driver, and
-// reads three things: whether any warning appeared in the app's window, whether the fixture's connection intent file
-// is still there, and what `daemon service-status` says for the space. It reads the effect only: nothing in the app or
-// the daemon counts requests.
+// The fixture is one disposable user-auth space (bin/smoke/_fixture-space.mjs) whose Manager an isolated daemon service
+// hosts. The cell presses the one enabled button named "Remove <fixture space>" once, through the accessibility driver,
+// and reads three things: whether any warning appeared in the app's window, whether the space's hosting intent file is
+// still there, and the space's Manager in `daemon status`. It reads the effect only: nothing in the app or the daemon
+// counts requests.
 //
 // Red today: the app asks with window.confirm, which this web view answers as Cancel with no panel, so no warning
 // appears. A Cancel arm is not reachable until a warning exists, and is reported as such. A setup that did not hold
@@ -26,8 +26,8 @@ const check = (name, ok) => { if (ok) passed++; else failed++; console.log(`${ok
 const notReached = (name, why) => { unreached++; console.log(`NOT REACHED ${name}: ${why}`); };
 const NAMES = {
   warning: 'one press of Remove shows a warning naming the space before anything is removed',
-  untouched: 'the press alone leaves the space connected',
-  cancel: 'Cancel on the warning leaves the space connected',
+  untouched: 'the press alone leaves the space\'s Manager hosted',
+  cancel: 'Cancel on the warning leaves the space\'s Manager hosted',
 };
 
 if (process.platform !== 'darwin' || process.env.RUNNER_ENVIRONMENT !== 'github-hosted' || !process.env.RUNNER_TEMP) {
@@ -102,16 +102,6 @@ try {
   // The window lists a space without an account only while its Manager has an agent program it can start
   // (launchReady, desktop/src/model.ts). The shared fixture's own connector needs only node, which the app's runtime has.
   await installFixtureSeat({ root: join(root, 'fixture'), runtime, node, env, cwd: fixture.participant, space });
-  const intent = join(home, 'daemon', workspace.spaceSegment(space), 'service-connect.json');
-  // Stock setup asks for registration and connects only once it is registered (bin/daemon/setup.ts requestRegistration).
-  const registration = await call('daemon', 'register', '--space', space);
-  const outcome = registration.ok && /^[a-z-]{1,32}$/.test(registration.result?.outcome ?? '') ? registration.result.outcome : undefined;
-  label('setup.space-registered', outcome === 'registered' ? 'yes' : `no ${outcome ?? `${closedKind(registration)} ${nativeCode(registration)}`}`);
-  if (outcome !== 'registered') { for (const name of Object.values(NAMES)) notReached(name, 'the fixture space did not register this service'); finish(); }
-  const connected = await call('daemon', 'service-connect', '--space', space);
-  label('setup.space-connected', connected.ok ? 'yes' : `no ${closedKind(connected)} ${nativeCode(connected)}`);
-  label('setup.intent-before', existsSync(intent) ? 'present' : 'absent');
-  if (!connected.ok || !existsSync(intent)) { for (const name of Object.values(NAMES)) notReached(name, 'the fixture space did not connect to the service'); finish(); }
   await fixture.startManager();
   // The window's own rule for listing the row (launchReady, desktop/src/model.ts): answering, no connection problem, an
   // instance id and at least one available connector, for this exact space.
@@ -120,7 +110,21 @@ try {
   const ready = await until(() => call('daemon', 'status'), reply => reply.ok && reply.result.managers?.some(launchReady), 120_000);
   label('setup.connector-available', ready ? 'yes' : 'no');
   if (!ready) { for (const name of Object.values(NAMES)) notReached(name, 'the fixture space\'s Manager has no available agent program'); finish(); }
-  const before = await call('daemon', 'service-status', '--space', space).catch(() => undefined);
+  // The daemon writes the hosting intent when the Manager answers, and a removal withdraws it (bin/daemon/manager.ts disconnect).
+  const intent = join(home, 'daemon', workspace.spaceSegment(space), 'manager-host.json');
+  const hosted = ready.result.managers.find(launchReady);
+  label('setup.hosting-intent-before', existsSync(intent) ? 'present' : 'absent');
+  if (!existsSync(intent)) { for (const name of Object.values(NAMES)) notReached(name, 'the fixture space\'s Manager has no hosting intent to withdraw'); finish(); }
+  /** The space's Manager in daemon status as a closed word: the same answering instance, another, a state word, absent or unreadable. */
+  const managerNow = async () => {
+    const reply = await call('daemon', 'status');
+    if (!reply.ok) return `unreadable ${closedKind(reply)} ${nativeCode(reply)}`;
+    const item = reply.result.managers?.find(entry => entry.space === space);
+    if (!item) return 'absent';
+    if (item.instanceId !== hosted.instanceId) return 'other-instance';
+    return item.state === 'answering' && item.connection === undefined ? 'same-answering'
+      : /^[a-z-]{1,32}$/.test(item.state ?? '') ? item.state : 'unclassified';
+  };
 
   await run('/usr/bin/open', ['-n', app]);
   const shown = await until(() => ax('describe'), value => value.visible, 120_000);
@@ -142,17 +146,16 @@ try {
   const after = await ax('dump');
   writeFileSync(join(out, 'after-press.json'), JSON.stringify(after.nodes.map(node => ({ role: node.role, text: node.text })), null, 2));
   const warned = after.nodes.some(node => node.text.includes(WARNING(space)));
-  const status = await call('daemon', 'service-status', '--space', space).catch(() => undefined);
+  const manager = await managerNow();
   label('press.warning', warned ? 'shown' : 'none');
-  label('press.intent', existsSync(intent) ? 'present' : 'absent');
-  label('press.status', status ? (status.ok ? 'connected' : 'not-connected') : 'unreadable');
-  label('press.status-before', before?.ok ? 'connected' : 'not-connected');
+  label('press.hosting-intent', existsSync(intent) ? 'present' : 'absent');
+  label('press.manager', manager);
   check(NAMES.warning, warned);
   if (warned) {
-    check(NAMES.untouched, existsSync(intent) && status?.ok === true);
+    check(NAMES.untouched, existsSync(intent) && manager === 'same-answering');
     notReached(NAMES.cancel, 'the warning has no Cancel this cell presses yet');
   } else {
-    label('press.unchanged', existsSync(intent) && status?.ok === before?.ok ? 'yes' : 'no');
+    label('press.unchanged', existsSync(intent) && manager === 'same-answering' ? 'yes' : 'no');
     notReached(NAMES.untouched, 'no warning appeared, so the press did nothing a person could see');
     notReached(NAMES.cancel, 'no warning appeared, so there was no Cancel or Remove to press');
   }
