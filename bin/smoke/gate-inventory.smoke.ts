@@ -165,7 +165,9 @@ type UngatedExemption = { reason: string; recheckBy: string };
 // hold, and is gated through a fragment.
 // 36 → 37 on 2026-12-13: the automatic-update refusal retry suite is a red reproduction, held out of
 // the gate until deterministic refusals count as failures and back off instead of retrying every minute.
-const EXPECTED_EXEMPTIONS = 37;
+// 37 → 38 on 2026-12-13: the automatic-update refusal supervisors suite starts a real systemd user unit or a
+// real launchd job, which no CI job provides.
+const EXPECTED_EXEMPTIONS = 38;
 // Reviewed 2026-12-01, when every date below fell due and reddened this gate. The entries written with
 // `standing` each name a tool, a login or an argument that no CI job supplies: the workflows install
 // no codex, pi, orca, jcode, opencode or hermes CLI and hold no model login, and none passes an
