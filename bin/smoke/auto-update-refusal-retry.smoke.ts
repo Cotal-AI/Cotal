@@ -248,7 +248,8 @@ try {
       cwd: manDir, encoding: "utf8", timeout: 120_000,
       env: { ...env, ...smokeTelemetryOff, HOME: manHome, COTAL_HOME: manCotal, XDG_CONFIG_HOME: manXdg, NO_COLOR: "1", COTAL_SKIP_CONNECTOR_SEED: "1" },
     });
-    if (run.status === null || run.status === 0) notReached(LABELS.manualRun);
+    // Reached only when the manual run stopped at the continuity check, the site the automatic run records.
+    if (run.status === null || run.status === 0 || !/running manager continuity check/.test(run.stderr ?? "")) notReached(LABELS.manualRun);
     else check(LABELS.manualRun, readFileSync(join(manCotal, "update-attempt.json")).equals(before));
   }
 
