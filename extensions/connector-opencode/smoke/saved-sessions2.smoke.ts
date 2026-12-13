@@ -12,7 +12,8 @@
  * takes another turn, a capture at its old revision is refused. A state file that names another
  * address or is readable by others is refused. After the service stops, the listing is unsupported.
  *
- * Run: OPENCODE_BIN=/abs/path/to/opencode tsx extensions/connector-opencode/smoke/saved-sessions2.smoke.ts
+ * Run: COTAL_OPENCODE_BIN=/abs/path/to/opencode pnpm smoke:opencode2-saved-sessions
+ * Set COTAL_OPENCODE_VERSION when testing a build other than 2.4.3.
  */
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { promisify } from "node:util";
@@ -25,13 +26,14 @@ import type { LaunchOpts } from "@cotal-ai/core";
 import { createSuite, skipSuite } from "@cotal-ai/smoke-kit";
 import { approvedForkLaunch, forkApprovedOpenCodeSession } from "../src/approved-fork2.js";
 import { privateOpenCodeApi } from "../src/opencode2-http.js";
-import { qualifiedOpenCode2Version } from "../src/opencode-line.js";
 import { captureOpenCodeSavedSession, listOpenCodeSavedSessions } from "../src/saved-sessions2.js";
 import { opencodeConnector } from "../src/extension.js";
 
 if (process.platform !== "linux") skipSuite("OpenCode saved sessions are offered on Linux only");
-if (!process.env.OPENCODE_BIN) skipSuite("set OPENCODE_BIN to a qualified OpenCode executable");
-const bin = resolve(process.env.OPENCODE_BIN!);
+const configuredBin = process.env.COTAL_OPENCODE_BIN || process.env.OPENCODE_BIN;
+if (!configuredBin) skipSuite("set COTAL_OPENCODE_BIN to a qualified OpenCode executable");
+const bin = resolve(configuredBin!);
+const expectedVersion = process.env.COTAL_OPENCODE_VERSION || "2.4.3";
 const { check, finish } = createSuite();
 const sha = (b: Uint8Array | string) => createHash("sha256").update(b).digest("hex");
 
@@ -78,7 +80,7 @@ const stateFile = join(operator.XDG_STATE_HOME, "opencode", "service.json");
 let dest: ReturnType<typeof spawn> | undefined;
 try {
   const version = (await oc(["--version"], cwd)).trim();
-  check("the installed OpenCode is qualified", qualifiedOpenCode2Version(version) !== undefined, version);
+  check("the installed OpenCode matches the requested version", version.replace(/^(?:opencode\s+)?v?/i, "") === expectedVersion, version);
   const none = await listOpenCodeSavedSessions({ cwd });
   check("with no service running the listing is unsupported and starts none",
     !none.supported && !existsSync(stateFile) && (await oc(["service", "status"], cwd)).trim() === "stopped", none);
