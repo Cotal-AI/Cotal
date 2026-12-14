@@ -3317,9 +3317,12 @@ export const scenarios = [
       };
       state.holdSelectionStatus = true;
     });
-    page.once("dialog", dialog => dialog.accept());
+    const dialogs = [];
+    page.on("dialog", dialog => { dialogs.push(dialog.type()); return dialog.dismiss(); });
     await page.getByRole("button", { name: "Remove Acme team", exact: true }).click();
+    await page.locator(".remove-confirmation").getByRole("button", { name: "Remove", exact: true }).click();
     await page.waitForFunction(() => window.__renderState.removeReplySent);
+    assert.deepEqual(dialogs, [], "Remove asks in the window, never with a script dialog");
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   }, expect: async page => {
     const row = page.getByTestId("connected-space-row");
@@ -4634,7 +4637,13 @@ export const scenarios = [
     assert.equal(await page.locator("#repair-progress").getAttribute("data-action-progress"), "", "the repair line carries the progress");
     await page.evaluate(() => window.__finishRepairPlan());
   } },
-  { name: "disconnected", state: { installed: true, signedIn: true, connected: true }, act: async page => { page.once("dialog", dialog => dialog.accept()); await page.click("#connected-spaces button"); }, expect: async page => { assert.equal(await page.locator("#notice").isVisible(), false); assert.equal(await page.locator("#spaces-heading").isVisible(), false); assert.equal(await page.locator(".connected-spaces-scroll").isVisible(), false); assert.equal(await page.locator("#another-space").textContent(), "Add a space"); } },
+  { name: "disconnected", state: { installed: true, signedIn: true, connected: true }, act: async page => {
+    const dialogs = [];
+    page.on("dialog", dialog => { dialogs.push(dialog.type()); return dialog.dismiss(); });
+    await page.click("#connected-spaces button");
+    await page.locator(".remove-confirmation").getByRole("button", { name: "Remove", exact: true }).click();
+    assert.deepEqual(dialogs, [], "Remove asks in the window, never with a script dialog");
+  }, expect: async page => { assert.equal(await page.locator("#notice").isVisible(), false); assert.equal(await page.locator("#spaces-heading").isVisible(), false); assert.equal(await page.locator(".connected-spaces-scroll").isVisible(), false); assert.equal(await page.locator("#another-space").textContent(), "Add a space"); } },
   { name: "notice", state: { waiting: true, copyFailure: true }, prepare: page => page.click("#login"), act: page => page.click("#copy-code") },
   { name: "details-open", state: { noApp: true }, prepare: connect, act: page => page.locator("#details summary").click() },
   { name: "audit-service-install", state: { installWait: true }, act: page => page.click("#login"), expect: async page => { assert.equal(await page.locator("#connection-title").textContent(), "Preparing your sign-in"); assert.equal(await page.getByRole("status").filter({ hasText: /^Preparing the background service…$/ }).count(), 1); } },
