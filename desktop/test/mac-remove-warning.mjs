@@ -153,6 +153,27 @@ try {
     finish();
   }
 
+  // Home, read in one accessibility snapshot. The texts are the app's (desktop/src/surface-copy.ts "not-set-up" title and
+  // main.ts #another-space, which reads "Add a space" with no space left); this fixture has no account and one Manager.
+  const HOME = { connected: 'This computer is connected', removed: 'This computer is not set up', add: 'Add a space' };
+  const readHome = async () => {
+    const read = await ax('home', 'connection-title', 'another-space');
+    // The title marks part of itself in its own element, so its text can arrive in parts; spacing is not compared.
+    const words = (value) => typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : undefined;
+    const title = { text: words(read.ids['connection-title']?.text) }, add = { ...read.ids['another-space'], text: words(read.ids['another-space']?.text) };
+    return {
+      visible: read.visible === true,
+      title: title.text === HOME.connected ? 'connected' : title.text === HOME.removed ? 'not-set-up' : title.text === undefined ? 'absent' : 'other',
+      add: add.text === undefined ? 'absent' : add.text === HOME.add && add.enabled === true ? 'add-a-space-enabled' : 'other',
+      listed: read.texts.some(text => text === space),
+      progress: read.texts.some(text => text === `Removing ${space} from this computer…`),
+    };
+  };
+  const before = await readHome();
+  label('setup.home-title', before.title);
+  label('setup.space-listed', before.listed ? 'yes' : 'no');
+  if (!before.visible || before.title !== 'connected' || !before.listed) { for (const n of Object.values(NAMES)) notReached(n, 'Home did not show this space as connected before the press'); finish(); }
+
   const question = async () => (await ax('dump')).nodes.some(node => node.text.includes(WARNING(space)));
   const focusName = async () => { const focused = await ax('focused'); return focused.role === 'AXButton' ? focused.name : 'other'; };
   const unchanged = async () => existsSync(intent) && await managerNow() === 'same-answering';
@@ -197,11 +218,17 @@ try {
     label('remove.progress', progress ? 'seen' : 'not-seen');
     // A pending, unknown or refused cleanup reads as its own word and fails; only "removed" is the finished removal.
     const gone = await until(managerNow, word => word === 'removed', 60_000);
-    const rows = await until(() => ax('count-named', 'AXButton', name), value => value.count === 0, 30_000);
+    // A busy row's Remove is disabled, so no enabled Remove is not evidence the row left. Home must show the removed state
+    // itself, in one read: its title and its Add a space, the space's name gone and no removal still in progress.
+    const settled = await until(readHome, read => read.visible && read.title === 'not-set-up' && read.add === 'add-a-space-enabled' && !read.listed && !read.progress, 30_000);
+    const after = settled ?? await readHome().catch(() => undefined);
     label('remove.manager', gone ?? await managerNow());
     label('remove.hosting-intent', existsSync(intent) ? 'present' : 'absent');
-    label('remove.row', rows ? 'gone' : 'listed');
-    check(NAMES.remove, gone === 'removed' && !existsSync(intent) && rows !== undefined);
+    label('remove.home', !after ? 'unreadable' : !after.visible ? 'not-visible' : after.title);
+    label('remove.add', after?.add ?? 'unreadable');
+    label('remove.space-listed', after ? (after.listed ? 'yes' : 'no') : 'unreadable');
+    label('remove.progress-pending', after ? (after.progress ? 'yes' : 'no') : 'unreadable');
+    check(NAMES.remove, gone === 'removed' && !existsSync(intent) && settled !== undefined);
   }
 } catch (error) {
   label('setup.error', error instanceof Error ? error.name : 'thrown');

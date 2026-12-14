@@ -133,6 +133,17 @@ case "count-named", "press-named":
         guard matches.count == 1 else { fail("expected one enabled \(role) named \(name), found \(matches.count)") }
         output(press(matches[0]))
     }
+case "home":
+    // One read of the app: whether its window is visible, the text of the DOM ids named, whether each of those is enabled
+    // (absent when it is not exposed), and every node's text, so the cell compares them in the same moment.
+    guard AXIsProcessTrusted() else { fail("Accessibility permission is required") }
+    let all = nodes(app)
+    var ids: [String: Any] = [:]
+    for id in CommandLine.arguments.dropFirst(3) {
+        let matches = all.filter { (attribute($0, "AXDOMIdentifier") as? String) == id }
+        ids[id] = matches.count == 1 ? ["text": text(matches[0]), "enabled": attribute(matches[0], "AXEnabled") as? Bool ?? false] : ["count": matches.count]
+    }
+    output(["pid": pid, "visible": visible(), "ids": ids, "texts": all.map { text($0) }])
 case "focused":
     // The app's focused control, by role and accessible name, to read where focus went.
     guard AXIsProcessTrusted() else { fail("Accessibility permission is required") }
