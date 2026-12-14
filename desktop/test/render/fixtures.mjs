@@ -31,6 +31,8 @@ export function nativeStub(scenario) {
   const manager = () => ({ space: "acme-team", state: "answering", instanceId: "machine-1", connectors: [{ agent: "claude", state: "available" }, { agent: "codex", state: "available" }] });
   window.isTauri = true;
   window.__renderState = state;
+  // Setup ends for a window that opened while it ran: from here every request is answered as it would be after it.
+  if (state.earlySetup) window.__endSetup = after => { state.statusRefusal = after.statusRefusal; Object.assign(state, after); };
   // A cell can model an app that already tried to finish a stopped update once in an earlier session.
   if (state.finishedStoppedUpdate) localStorage.setItem("finished-stopped-update", state.finishedStoppedUpdate);
   // Every sidebar word and connection title the window painted, in order, from before its first paint: a state that was painted and then gone is still seen.
@@ -60,7 +62,17 @@ export function nativeStub(scenario) {
         if (state.appUpdateAfterCheck && args?.manual === true) state.appUpdate = state.appUpdateAfterCheck;
         return state.appUpdate ?? { phase: "unconfigured" };
       }
-      if (command === "app_update_receipt") return state.appReceipt;
+      // A window opened while setup still runs: the result is handed out once, as the native updater does, and
+      // only once setup has ended. A cell can count every request for it.
+      if (command === "app_update_receipt") {
+        if (!state.earlySetup && !state.countReceiptReads) return state.appReceipt;
+        state.receiptReads ??= { running: 0, ended: 0 };
+        if (state.statusRefusal?.code === "SETUP_RUNNING") { state.receiptReads.running++; return undefined; }
+        state.receiptReads.ended++;
+        if (state.receiptTaken) return undefined;
+        state.receiptTaken = true;
+        return state.appReceipt;
+      }
       if (command === "app_update_service_record") return state.serviceRecord ?? null;
       if (command === "app_platform") return state.platform ?? "darwin";
       if (command === "linux_package_format") return state.linuxPackage ?? null;
@@ -131,7 +143,7 @@ export function nativeStub(scenario) {
         if (request.ownership) return ok({ ownership: state.serviceOwner && state.appManagement === "other-copy"
           ? { state: "another-installation", owner: { kind: state.serviceOwner.kind } } : { state: "same-installation" } });
         if (state.loading) await new Promise(() => {});
-        return ok({ version: "0.156.0", machine: state.aboutMachine ?? "Studio-Mac", platform: state.platform ?? "darwin", arch: state.arch ?? "arm64", memoryBytes: 36 * 1024 ** 3 });
+        return ok({ version: state.aboutVersion ?? "0.156.0", machine: state.aboutMachine ?? "Studio-Mac", platform: state.platform ?? "darwin", arch: state.arch ?? "arm64", memoryBytes: 36 * 1024 ** 3 });
       }
       if (request.op === "command-line") return ok({ launchers: [] });
       if (request.op === "update-policy") { if (state.policyError) throw new Error("Preference unavailable"); if (request.auto !== undefined) state.autoUpdates = request.auto; if (request.notify !== undefined) state.update = { ...state.update, notify: request.notify }; return ok({ auto: state.autoUpdates !== false, notify: state.update?.notify !== false }); }
@@ -1076,8 +1088,93 @@ const appsScenarios = [
     assert.equal(await page.locator('[data-app="pi"] .app-action button').count(), 0);
   } },
 ];
+// A window opened while setup still runs, then setup ends: with success, with code 23 (the new background service
+// did not answer) and with code 25 (setup stopped partway: the previous app, the same update still offered, the
+// automatic finish already used). Each early window must end where a window opened after the same setup is,
+// told only by what it already sees: being shown again, and three of its own status reads over 599 seconds.
+// Automatic updates are off so that hiding the window, which may apply an update, cannot start one.
+// It asks for the result once, after setup ended, and starts no update, setup or installer by itself.
+const setupEnd = {
+  success: { installed: true, signedIn: true, connected: true, version: "0.161.0", aboutVersion: "0.161.0", appUpdate: { phase: "current" },
+    appReceipt: { schema: 1, from: "0.156.0", target: "0.161.0", phase: "installed", reopen: true } },
+  "code-23": { installed: true, signedIn: true, connected: true, aboutVersion: "0.161.0", appUpdate: { phase: "current" },
+    statusRefusal: { code: "NOT_RUNNING", message: "The service did not answer." },
+    appReceipt: { schema: 1, from: "0.156.0", target: "0.161.0", phase: "installed", reopen: true, code: 23, outcome: "started-unconfirmed" } },
+  "code-25": { installed: true, signedIn: true, connected: true, appUpdate: { phase: "available", version: "0.161.0" },
+    statusRefusal: { code: "SETUP_INTERRUPTED", message: "Run the installer again to finish updating Cotal." },
+    appReceipt: { schema: 1, from: "0.156.0", target: "0.161.0", phase: "failed", reopen: true, code: 25,
+      reason: "Setup code 25: Setup could not replace a file and stopped partway. Run the installer again to finish." } },
+};
+const shownAgainThreeTimes = async page => {
+  for (let i = 0; i < 3; i++) {
+    const before = await page.evaluate(() => window.__renderState.daemonOps.length);
+    await page.evaluate(i => {
+      if (i) window.__renderState.fixedDateNow += 199_666;
+      window.__emitTauri("desktop-hidden", null);
+      window.__emitTauri("desktop-shown", null);
+    }, i);
+    await page.waitForFunction(count => window.__renderState.daemonOps.length > count, before, { timeout: 5000 });
+    await page.waitForTimeout(150);
+  }
+};
+const endsWhereAFreshWindowIs = {
+  success: async page => {
+    assert.match(await page.locator("#applied-update").textContent(), /0\.161\.0/);
+    assert.equal(await page.locator("#version").textContent(), "v0.161.0");
+    assert.doesNotMatch(await page.locator("#machine-details").textContent(), /setup is incomplete/);
+  },
+  "code-23": async page => {
+    assert.equal(await page.locator("#connection-title").textContent(), "Cotal couldn't finish updating");
+    assert.deepEqual(await page.locator("#recovery-panel").getByRole("button").allTextContents(), ["Repair"], "one button");
+  },
+  "code-25": async page => {
+    await page.waitForFunction(() => document.querySelector("#recover")?.textContent === "Install again", null, { timeout: 5000 });
+    assert.match(await page.locator("main").innerText(), /Cotal 0\.161\.0 stopped partway through installing, so its background service is off\. Install again finishes the update\./);
+    assert.equal(await page.locator("#setup-installer").isVisible(), false, "no installer beside Install again");
+  },
+};
+const startedNothing = async page => {
+  const seen = await page.evaluate(() => ({ applies: window.__renderState.appApplies ?? [], urls: window.__renderState.openedUrls ?? [],
+    setups: (window.__renderState.daemonOps ?? []).filter(op => op === "setup" || op === "install") }));
+  assert.deepEqual(seen, { applies: [], urls: [], setups: [] }, "nothing started by the window on its own");
+};
+const setupEndScenarios = Object.entries(setupEnd).flatMap(([end, after]) => [
+  { name: `setup-ended-before-window-${end}`,
+    state: { platform: "win32", arch: "x64", autoUpdates: false, update: { ...update, automatic: false }, recordApplyVersion: true, fixedDateNow: true, finishedStoppedUpdate: "0.161.0", countReceiptReads: true, ...after },
+    expect: async page => {
+      await shownAgainThreeTimes(page);
+      await endsWhereAFreshWindowIs[end](page);
+      assert.deepEqual(await page.evaluate(() => window.__renderState.receiptReads), { running: 0, ended: 1 });
+      await startedNothing(page);
+      if (end === "code-25") {
+        await page.click("#recover");
+        await page.waitForFunction(() => (window.__renderState.appApplies ?? []).length === 1, null, { timeout: 5000 });
+        assert.deepEqual(await page.evaluate(() => window.__renderState.appApplies), [{ explicit: true, version: "0.161.0" }], "one press, one apply");
+        assert.equal(await page.evaluate(() => (window.__renderState.openedUrls ?? []).length), 0);
+      }
+    } },
+  { name: `setup-ended-after-window-${end}`,
+    state: { installed: true, signedIn: true, connected: true, platform: "win32", arch: "x64", autoUpdates: false, update: { ...update, automatic: false }, recordApplyVersion: true, fixedDateNow: true,
+      finishedStoppedUpdate: "0.161.0", earlySetup: true, appUpdate: after.appUpdate,
+      statusRefusal: { code: "SETUP_RUNNING", message: "Cotal is being updated. This window updates when it finishes." } },
+    expect: async page => {
+      await page.waitForFunction(() => document.querySelector("#connection-title")?.textContent === "Cotal is updating", null, { timeout: 5000 });
+      await page.evaluate(after => window.__endSetup(after), after);
+      await shownAgainThreeTimes(page);
+      await endsWhereAFreshWindowIs[end](page);
+      assert.deepEqual(await page.evaluate(() => window.__renderState.receiptReads), { running: 0, ended: 1 }, "the result is asked for once, after setup ended");
+      await startedNothing(page);
+      if (end === "code-25") {
+        await page.click("#recover");
+        await page.waitForFunction(() => (window.__renderState.appApplies ?? []).length === 1, null, { timeout: 5000 });
+        assert.deepEqual(await page.evaluate(() => window.__renderState.appApplies), [{ explicit: true, version: "0.161.0" }], "one press, one apply");
+        assert.equal(await page.evaluate(() => (window.__renderState.openedUrls ?? []).length), 0);
+      }
+    } },
+]);
 export const scenarios = [
   ...appsScenarios,
+  ...setupEndScenarios,
   ...[false, true].map(confirm => ({
     name: `custody-recovery-${confirm ? "confirm" : "cancel"}`,
     state: { installed: true, signedIn: true, connected: true, readyAccountSpaces: true, account: { mode: "account", hostSupport: "supported", spaces: [{ space: "acme-team", desired: true, observed: "connected", lastRefusal: "The local space connection is held by https://old.example/api/auth.", custodyRecovery: { holder: "https://old.example/api/auth", candidate: "b".repeat(64) } }] } },
