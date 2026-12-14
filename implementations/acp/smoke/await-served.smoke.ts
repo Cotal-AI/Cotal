@@ -6,9 +6,13 @@
  * as it is for a seat that never serves it. The two choices a person makes on a running thread that end in
  * a refusal, a model switch and a seat setting, wait for the seat's card for a bounded time before they
  * read it, and then act on what it says: the switch reaches `set-model`, the setting reaches `set-option`.
- * A seat that never shows a card is refused, once the wait has passed, with a sentence that says it is
- * still starting and to try again in a moment, for a switch and for a setting each. A card that is shown
- * keeps the sentences it had.
+ * A seat that never shows a card is refused with a sentence that names only what is known of it, for a
+ * switch and for a setting each, chosen from the seat's presence when the wait ends: asleep (refused at
+ * once); not shown by the roster, so Cotal cannot reach it (refused at once); live, awake, and the same
+ * process that started less than 20 seconds before the call began, so it started recently (refused once the
+ * wait has passed); or anything else, which is the unreachable sentence (refused once the wait has passed).
+ * A start time that is in the future or missing, or a different process by the end, is no evidence that it
+ * started recently. A card that is shown keeps the sentences it had.
  * Controls: a seat whose card is shown from the start is switched at once, and a card that is shown and
  * says `setModel` false reaches the seat and is refused with its cause at once, one with no `setModel`
  * flag is refused at once with nothing called, and so is one that says `setOption` false.
@@ -46,6 +50,9 @@ class FakeMesh implements Partial<Mesh> {
   serving: PresenceAgentEndpoint | undefined = SHOWN;
   /** The roster no longer shows the seat, as when it went offline. */
   gone = false;
+  live: "idle" | "asleep" = "idle";
+  /** When the seat's process started, as its presence says. Undefined: the presence carries no runtime. */
+  startedAt: number | undefined;
   private listeners: ((f: SeatFrame) => void)[] = [];
   async catalogs() { return CATALOGS; }
   async managers() { return [{ instanceId: "m1", host: "here", local: true, live: true }]; }
@@ -88,7 +95,10 @@ class FakeMesh implements Partial<Mesh> {
   async input() {}
   followFrames(on: (f: SeatFrame) => void) { this.listeners.push(on); return () => (this.listeners = this.listeners.filter((l) => l !== on)); }
   async frameHistory() { return { frames: [] }; }
-  presence() { return this.gone ? undefined : { status: "idle" as const }; }
+  presence() {
+    if (this.gone) return undefined;
+    return { status: this.live, ...(this.startedAt !== undefined ? { runtime: { id: "rt", startedAt: this.startedAt, source: "endpoint-process" as const } } : {}) };
+  }
   shownName() { return undefined; }
   followRoster() { return () => {}; }
   condition() { return undefined; }
@@ -128,8 +138,13 @@ async function outcome(p: Promise<unknown>, capMs = 45_000): Promise<Outcome> {
 }
 const callsOf = (space: FakeMesh, command: string) => space.calls.filter((x) => x.command === command);
 const TODAY = "whose connector cannot switch the model of a running agent";
-const STARTING_MODEL = "is still starting, so its model cannot be switched yet. Try again in a moment.";
-const STARTING_SETTING = "is still starting, so this setting cannot be changed yet. Try again in a moment.";
+/** One sentence per case, for a model switch and for a setting. `<seat>` is the seat's name, `s1` here. */
+const RECENT_MODEL = "s1 started recently. Try changing the model again in a moment.";
+const RECENT_SETTING = "s1 started recently. Try changing this setting again in a moment.";
+const ASLEEP_MODEL = "s1 is asleep. You can change the model when it is awake.";
+const ASLEEP_SETTING = "s1 is asleep. You can change this setting when it is awake.";
+const UNREACHABLE_MODEL = "Cotal couldn't reach s1 to change the model. Try again in a moment.";
+const UNREACHABLE_SETTING = "Cotal couldn't reach s1 to change this setting. Try again in a moment.";
 const CANNOT = "this agent's connector cannot switch its model now: the command mod is not running in this Claude Code session";
 /** How long a refusal for a seat that never shows a card must have waited: well under the 20 s the spawn path waits for a turn. */
 const WAITED_MS = 10_000;
@@ -155,18 +170,60 @@ try {
     conn.close();
   }
 
-  console.log("\na seat that never shows a card, side by side");
+  console.log("\na seat with no card that started a second ago, and one that started a minute ago, side by side");
   {
-    const modelSpace = new FakeMesh();
-    const optionSpace = new FakeMesh();
-    const [a, b] = await Promise.all([running(modelSpace), running(optionSpace)]);
-    modelSpace.serving = undefined;
-    optionSpace.serving = undefined;
-    const [model, option] = await Promise.all([outcome(a.set("model", "codex/mini")), outcome(b.set("seat.collaboration-mode", "plan"))]);
-    check("a model switch is refused, only after it waited, with the sentence for a seat that is still starting, and set-model is never called", !model.ok && model.ms >= WAITED_MS && model.code === -32602 && model.message.includes(STARTING_MODEL) && !model.message.includes("/despawn") && callsOf(modelSpace, "set-model").length === 0, { model, calls: callsOf(modelSpace, "set-model") });
-    check("a seat setting is refused, only after it waited, with the sentence for a seat that is still starting, and set-option is never called", !option.ok && option.ms >= WAITED_MS && option.code === -32602 && option.message.includes(STARTING_SETTING) && callsOf(optionSpace, "set-option").length === 0, { option, calls: callsOf(optionSpace, "set-option") });
-    a.conn.close();
-    b.conn.close();
+    const spaces = [new FakeMesh(), new FakeMesh(), new FakeMesh(), new FakeMesh()] as const;
+    const [youngModel, youngOption, oldModel, oldOption] = await Promise.all(spaces.map((s) => running(s)));
+    for (const s of spaces) s.serving = undefined;
+    spaces[0].startedAt = Date.now() - 1_000;
+    spaces[1].startedAt = Date.now() - 1_000;
+    spaces[2].startedAt = Date.now() - 60_000;
+    spaces[3].startedAt = Date.now() - 60_000;
+    const [yM, yO, oM, oO] = await Promise.all([
+      outcome(youngModel!.set("model", "codex/mini")), outcome(youngOption!.set("seat.collaboration-mode", "plan")),
+      outcome(oldModel!.set("model", "codex/mini")), outcome(oldOption!.set("seat.collaboration-mode", "plan")),
+    ]);
+    check("a model switch for a seat that started a second ago is refused, only after it waited, with the started-recently sentence, and set-model is never called", !yM.ok && yM.ms >= WAITED_MS && yM.code === -32602 && yM.message.includes(RECENT_MODEL) && !yM.message.includes("/despawn") && callsOf(spaces[0], "set-model").length === 0, { yM, calls: callsOf(spaces[0], "set-model") });
+    check("a seat setting for a seat that started a second ago is refused, only after it waited, with the started-recently sentence, and set-option is never called", !yO.ok && yO.ms >= WAITED_MS && yO.code === -32602 && yO.message.includes(RECENT_SETTING) && callsOf(spaces[1], "set-option").length === 0, { yO, calls: callsOf(spaces[1], "set-option") });
+    check("a model switch for a live seat that started a minute ago is refused, after the same wait, with the unreachable sentence and not the started-recently one", !oM.ok && oM.ms >= WAITED_MS && oM.code === -32602 && oM.message.includes(UNREACHABLE_MODEL) && !oM.message.includes("started recently") && callsOf(spaces[2], "set-model").length === 0, { oM, calls: callsOf(spaces[2], "set-model") });
+    check("a seat setting for a live seat that started a minute ago is refused, after the same wait, with the unreachable sentence and not the started-recently one", !oO.ok && oO.ms >= WAITED_MS && oO.code === -32602 && oO.message.includes(UNREACHABLE_SETTING) && !oO.message.includes("started recently") && callsOf(spaces[3], "set-option").length === 0, { oO, calls: callsOf(spaces[3], "set-option") });
+    for (const t of [youngModel, youngOption, oldModel, oldOption]) t!.conn.close();
+  }
+
+  console.log("\na live seat with no card whose start time is missing or in the future, and one whose presence changes while it waits");
+  {
+    const missing = new FakeMesh();
+    const future = new FakeMesh();
+    const sleeps = new FakeMesh();
+    const swapped = new FakeMesh();
+    const [a, b, c, d] = await Promise.all([running(missing), running(future), running(sleeps), running(swapped)]);
+    for (const s of [missing, future, sleeps, swapped]) s.serving = undefined;
+    future.startedAt = Date.now() + 60_000;
+    sleeps.startedAt = Date.now() - 1_000;
+    swapped.startedAt = Date.now() - 1_000;
+    setTimeout(() => { sleeps.live = "asleep"; }, 1_000);
+    setTimeout(() => { swapped.startedAt = Date.now() - 500; }, 1_000);
+    const [m, f, s, w] = await Promise.all([
+      outcome(a.set("model", "codex/mini")), outcome(b.set("model", "codex/mini")), outcome(c.set("model", "codex/mini")), outcome(d.set("model", "codex/mini")),
+    ]);
+    check("a model switch for a seat whose presence dates no start is refused with the unreachable sentence and not the started-recently one", !m.ok && m.message.includes(UNREACHABLE_MODEL) && !m.message.includes("started recently") && callsOf(missing, "set-model").length === 0, { m });
+    check("a model switch for a seat whose start time is in the future is refused with the unreachable sentence and not the started-recently one", !f.ok && f.message.includes(UNREACHABLE_MODEL) && !f.message.includes("started recently") && callsOf(future, "set-model").length === 0, { f });
+    check("a seat that started recently and is asleep when the wait ends is refused with the asleep sentence, and asleep wins", !s.ok && s.code === -32602 && s.message.includes(ASLEEP_MODEL) && !s.message.includes("started recently") && callsOf(sleeps, "set-model").length === 0, { s });
+    check("a seat that started recently and is a different process when the wait ends is refused with the unreachable sentence, and the old start is not carried over", !w.ok && w.code === -32602 && w.message.includes(UNREACHABLE_MODEL) && !w.message.includes("started recently") && callsOf(swapped, "set-model").length === 0, { w });
+    for (const t of [a, b, c, d]) t.conn.close();
+  }
+
+  console.log("\na seat that is asleep");
+  {
+    const space = new FakeMesh();
+    const { conn, set } = await running(space);
+    space.serving = undefined;
+    space.live = "asleep";
+    space.startedAt = Date.now() - 1_000;
+    const [model, option] = await Promise.all([outcome(set("model", "codex/mini")), outcome(set("seat.collaboration-mode", "plan"))]);
+    check("a model switch for a seat that is asleep is refused at once with the asleep sentence, even when it started a second ago, and nothing is called", !model.ok && model.code === -32602 && model.ms < 5_000 && model.message.includes(ASLEEP_MODEL) && callsOf(space, "set-model").length === 0, { model });
+    check("a seat setting for a seat that is asleep is refused at once with the asleep sentence, and nothing is called", !option.ok && option.code === -32602 && option.ms < 5_000 && option.message.includes(ASLEEP_SETTING) && callsOf(space, "set-option").length === 0, { option });
+    conn.close();
   }
 
   console.log("\na seat the roster no longer shows");
@@ -175,8 +232,9 @@ try {
     const { conn, set } = await running(space);
     space.serving = undefined;
     space.gone = true;
-    const switched = await outcome(set("model", "codex/mini"));
-    check("a model switch on a seat that is offline is refused at once, with nothing called", !switched.ok && switched.code === -32602 && switched.ms < 5_000 && callsOf(space, "set-model").length === 0, { switched });
+    const [model, option] = await Promise.all([outcome(set("model", "codex/mini")), outcome(set("seat.collaboration-mode", "plan"))]);
+    check("a model switch on a seat that is offline is refused at once with the unreachable sentence, and nothing is called", !model.ok && model.code === -32602 && model.ms < 5_000 && model.message.includes(UNREACHABLE_MODEL) && callsOf(space, "set-model").length === 0, { model });
+    check("a seat setting on a seat that is offline is refused at once with the unreachable sentence, and nothing is called", !option.ok && option.code === -32602 && option.ms < 5_000 && option.message.includes(UNREACHABLE_SETTING) && callsOf(space, "set-option").length === 0, { option });
     conn.close();
   }
 
