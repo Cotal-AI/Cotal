@@ -36,6 +36,7 @@ import { agent, methods, PROTOCOL_VERSION, RequestError, type AgentApp, type Age
 import { TERMINAL_AUTH } from "./auth-method.js";
 import { FrameMapper, type RunSignal } from "./frames.js";
 import { switchSeat } from "./model-switch.js";
+import { awaitServed } from "./seat-card.js";
 import { answer, permissionRequest, plainOptions, PromptFollower } from "./prompts.js";
 import { neutralise as shown } from "@cotal-ai/owner-session";
 import { deregisterRemedy, LaunchListsRefused, NoLaunchManager, NoManagerRegistered, SignInRequired, type ManagerChoice, type Mesh, type SeatFrame, type SeatList, type SeatRef, type SeatRow } from "@cotal-ai/workspace/owner-session";
@@ -79,9 +80,6 @@ export const START_MS = 30_000;
 /** How long a seat must stay stopped, with no run open, before a later prompt answers. Presence and
  *  the last frames travel separately, so this lets the last frames arrive first. */
 export const SETTLE_MS = 2_000;
-/** How long a seat spawned for a prompt with images may take to serve its agent endpoint, which
- *  carries the images. */
-const SERVE_MS = 20_000;
 /** How long a prompt's answer waits for the seat's usage after its turn. A client such as T3 Code
  *  files a turn's usage only when it arrives before the prompt answers; a later one still goes. */
 const USAGE_MS = 3_000;
@@ -1052,8 +1050,8 @@ function threadHandlers(b: Bridge, offers: Offers, runTurn: ReturnType<typeof tu
         if (!images.length) return;
         // A seat can serve its endpoint before its harness takes turns, as a Claude Code seat does
         // until its command mod connects, so wait for `turn` before the one read that picks the path.
-        for (const until = Date.now() + SERVE_MS; !m.served(seat)?.turn; await new Promise((r) => setTimeout(r, WATCH_MS)))
-          if (Date.now() > until) throw new Error(`${seat.name} started but does not take a turn on its agent endpoint, so it cannot take the prompt's images`);
+        if (!(await awaitServed(m, seat, (card) => card?.turn === true))?.turn)
+          throw new Error(`${seat.name} started but does not take a turn on its agent endpoint, so it cannot take the prompt's images`);
         return takeTurn(m, seat, text, images, signal);
       });
       // The seat's own commands can be read once it runs.

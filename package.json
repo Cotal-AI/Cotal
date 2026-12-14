@@ -321,6 +321,7 @@
     "smoke:e2e:acl": "tsx packages/core/smoke/e2e-acl.smoke.ts",
     "smoke:agent-file": "tsx packages/core/smoke/agent-file.smoke.ts",
     "smoke:acp-space-reads": "tsx implementations/acp/smoke/space-reads.smoke.ts",
+    "smoke:acp-await-served": "pnpm --filter @cotal-ai/workspace build && tsx implementations/acp/smoke/await-served.smoke.ts",
     "smoke:acp-seat-options": "pnpm --filter @cotal-ai/workspace build && tsx implementations/acp/smoke/seat-options.smoke.ts",
     "smoke:acp-session-ops": "pnpm --filter @cotal-ai/workspace build && tsx implementations/acp/smoke/session-ops.smoke.ts",
     "smoke:acp-load-sent": "pnpm --filter @cotal-ai/workspace build && tsx implementations/acp/smoke/load-sent.smoke.ts",

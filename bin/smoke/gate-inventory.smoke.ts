@@ -193,6 +193,9 @@ type UngatedExemption = { reason: string; recheckBy: string };
 // whether its mod is still expected to say hello.
 // 38 → 36 on 2026-12-14: the turn readiness suite and the Claude command awaiting suite read green at the commit that carries their fix,
 // and are gated through fragments.
+// 36 → 37 on 2026-12-13: the ACP await-served suite is a red reproduction, held out of the gate until a model switch and a seat
+// setting wait a bounded time for a seat's card before they read it.
+// 37 → 36 on 2026-12-14: the ACP await-served suite read 8 of 8 at the head that carries its fix, and is gated through a fragment.
 const EXPECTED_EXEMPTIONS = 36;
 // Reviewed 2026-12-01, when every date below fell due and reddened this gate. The entries written with
 // `standing` each name a tool, a login or an argument that no CI job supplies: the workflows install
