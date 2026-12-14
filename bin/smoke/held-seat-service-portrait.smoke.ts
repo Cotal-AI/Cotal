@@ -172,7 +172,8 @@ const portrait = async (): Promise<{ availability: string; agents: number | null
 };
 
 try {
-  closeParticipant = await prepareUpdateParticipant({ env: fixtureEnv as Record<string, string>, project, cotalHome, report, label: "held-portrait" });
+  // The daemon started with a daemon home reads its sign-in sessions from that home, so the fixture saves its session there.
+  closeParticipant = await prepareUpdateParticipant({ env: fixtureEnv as Record<string, string>, project, cotalHome, report, label: "held-portrait", sessionHome: daemonHome });
   const space = (report.participant as { space?: string } | undefined)?.space;
   if (!space || !/^[A-Za-z0-9_-]{1,64}$/.test(space)) throw new NotReached(LINES[0]);
   const connector = writeStandInConnector(join(root, "connector"), {
@@ -198,6 +199,9 @@ try {
   // What the last status read looked like, as numbers and words. Status is read without --space: with it, a space that has no Manager row is a refusal and not a row.
   const lastStatus: { exit: number | "timeout" | "none"; outcome: string; code: string; causeCode: string; resultObject: boolean; managerRows: number | null; keys: string } =
     { exit: "none", outcome: "absent", code: "absent", causeCode: "absent", resultObject: false, managerRows: null, keys: "" };
+  // Only a Manager that has not answered yet is worth waiting for. Setup names that as LIFECYCLE_BLOCKED with the Manager's state as its cause (setup.ts, managerNotAnswering);
+  // any other refusal is a prerequisite that waiting does not change, so status is read once and the run says so.
+  const waitsForManager = !settled(managerRow) && setupEnvelope?.error?.code === "LIFECYCLE_BLOCKED" && ["STARTING", "RESTARTING", "STOPPING"].includes(setupEnvelope?.error?.cause?.code);
   if (!settled(managerRow)) {
     await until(async () => {
       polls++;
@@ -214,7 +218,7 @@ try {
       const rows = Array.isArray(status?.managers) ? status.managers as Array<{ space?: string; state?: string; instanceId?: string }> : undefined;
       lastStatus.managerRows = rows?.length ?? null;
       managerRow = rows?.find((row) => row.space === space);
-      return settled(managerRow);
+      return settled(managerRow) || !waitsForManager;
     }, SETUP_BUDGET_MS);
   }
   const instanceId = settled(managerRow) ? managerRow!.instanceId : undefined;
