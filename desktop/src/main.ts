@@ -137,6 +137,26 @@ const busyCheckMessage = "Finish the current operation, then check for updates a
 const updatingCheckMessage = "An app update or move is already in progress.";
 let nextAppApplyTick = 0;
 let appliedUpdate: AppUpdateReceipt | undefined;
+/** The update result as the app hands it to this window: deferred while a setup holds its mutex ("held") or the app
+ *  cannot tell ("unknown", never completion), else one outcome taken once and kept for this app process. An outcome
+ *  taken when the app opened is "startup"; any other is "late", and a late outcome is shown but never acted on. */
+type ResultOutcome = { attempt?: string; taken: "startup" | "late"; result: AppUpdateReceipt | null | { unreadable: true } };
+type ResultAnswer = { deferred: "held" | "unknown" } | ResultOutcome;
+/** Consecutive unknown answers or failed asks. Held answers are a setup that runs and never count. */
+let resultMisses = 0;
+/** The card for a result the window could not learn: after three misses ("bound", with Check again) or an unreadable
+ *  record (a final answer). */
+let resultCard: "bound" | "unreadable" | undefined;
+let resultChecking = false;
+let resultAsking = false;
+/** An app that hands over the bare record it took when it opened does so once; later bare answers say nothing new. */
+let bareResultSeen = false;
+/** The about answer was refused while setup ran, so version, platform and computer details wait for the bridge. */
+let aboutMissing = false;
+/** The attempt this window last showed. Kept in session storage too, for presentation only: a reload does not show the
+ *  same attempt twice. Nothing is dispatched from it, and nothing is removed because of it. */
+let shownAttempt: string | undefined;
+const SHOWN_RESULT = "shown-update-result";
 let retriedOccupiedUpdate: AppUpdateReceipt | undefined;
 let automaticAgentWait: { version: string; afterFrame: number; retried: boolean } | undefined;
 let statusFrameNumber = 0;
@@ -556,7 +576,8 @@ function renderSettings(skipPortraitLoad = false): void {
   // The code-24 row carries its one action with it, on the screen that shows it (rule 0).
   const receiptFailed = appliedUpdate?.phase === "failed" || appliedUpdate?.phase === "installed" && appVersion !== appliedUpdate.target;
   const retryUpdate = receiptFailed && Boolean(appUpdate?.version && ["available", "ready", "failed"].includes(appUpdate.phase));
-  el("applied-update-retry").hidden = !applied || onCard || !receiptFailed;
+  // While setup runs the app's own version is not known yet, so a missing version is not a mismatch to repair.
+  el("applied-update-retry").hidden = !applied || onCard || !receiptFailed || problem === "SETUP_RUNNING";
   text("applied-update-retry", retryUpdate ? "Try again" : "Download installer");
   el("applied-update-retry").dataset.action = retryUpdate ? "retry" : "installer";
   const checking = manualCheckRunning || (appCheckRunning && acknowledgedCheck);
@@ -1069,13 +1090,17 @@ function showStage(next: Stage, focus = false): void {
   const networkLoss = surface.cause === "offline" || surface.cause === "unreachable";
   const silenceCard = silenceMemory !== undefined && (surface.cause === "service-silent" || surface.cause === "service-unreachable");
   // An update's own verdict is the answer for its state, so "That didn't finish" never replaces it.
-  const fixCard = updating ? updating.failed ? { title: surface.title, description: updating.text, action: "repair", label: "Repair" } : undefined
+  const resultView = resultCard === undefined ? undefined : {
+    title: surface.title, description: "Cotal couldn't read the update result.",
+    action: resultCard === "bound" ? "result" : "none", label: resultChecking ? "Checking the update result…" : "Check again", busy: resultChecking,
+  };
+  const fixCard = resultView ?? (updating ? updating.failed ? { title: surface.title, description: updating.text, action: "repair", label: "Repair" } : undefined
     : issue === "RETRY" ? refusalView(issue, applications)
     : silenceCard ? surface.cause === "service-silent" ? { title: surface.title, description: surface.description, action: "repair", label: "Repair" } : undefined
     : surface.cause === "start-stuck" && !problem ? { title: surface.title, description: surface.description, action: "repair", label: "Repair" }
-    : issue && !networkLoss && !needsSignIn ? (issue === "SETUP_INTERRUPTED" ? stoppedPartwayRecovery(stoppedUpdate, appUpdate, reinstallRunning) : undefined) ?? refusalView(issue, applications) : undefined;
+    : issue && !networkLoss && !needsSignIn ? (issue === "SETUP_INTERRUPTED" ? stoppedPartwayRecovery(stoppedUpdate, appUpdate, reinstallRunning) : undefined) ?? refusalView(issue, applications) : undefined);
   // Reconnecting never shows a button on the computer card. The card for something the person just pressed shows under any word.
-  const recovery = surface.word === "Reconnecting" && issue !== "RETRY" ? undefined : fixCard;
+  const recovery = resultView ?? (surface.word === "Reconnecting" && issue !== "RETRY" ? undefined : fixCard);
   if (updating) {
     title = surface.title;
     description = surface.description;
@@ -2088,6 +2113,8 @@ el("recover").addEventListener("click", () => {
   if (recovery === "login") { beginSignIn(); if (retryProvider) el<HTMLInputElement>("provider").value = retryProvider; el<HTMLFormElement>("login-form").requestSubmit(); }
   else if (recovery === "repair") void action(progressCopy.planRepair, () => openRepair(problem === "SAVED_SERVICE_IDENTITY" ? selectedSpace() : undefined));
   else if (recovery === "installer") void openBrowser(el<HTMLAnchorElement>("setup-installer").href).catch(refusal);
+  // Asks for the update result once. It checks for no update and installs, applies or starts nothing.
+  else if (recovery === "result") void checkUpdateResult();
   // Setup stopped partway: check for an update if none is held, then apply the verified version offered.
   else if (recovery === "reinstall") void reinstallAfterStop(true);
   else if (recovery === "connect") el<HTMLButtonElement>("connect").click();
@@ -2636,6 +2663,91 @@ function receiveLinks(urls: string[]): void {
     notice(""); showStage("welcome");
   } catch (error) { refusal(error); }
 }
+/** The app's own facts from an about answer: version, platform and the computer details line. */
+function showAbout(info: Record<string, unknown>): void {
+  appVersion = String(info.version);
+  appPlatform = String(info.platform); appArch = String(info.arch);
+  renderComputerName(String(info.machine)); text("version", `v${String(info.version)}`);
+  const os = ({ darwin: "macOS", win32: "Windows", linux: "Linux" } as Record<string, string>)[String(info.platform)] ?? String(info.platform);
+  const arch = info.platform === "darwin" && info.arch === "arm64" ? "Apple silicon" : ({ x64: "64-bit Intel / AMD", arm64: "ARM64", ia32: "32-bit Intel" } as Record<string, string>)[String(info.arch)] ?? String(info.arch);
+  text("machine-details", `${os} · ${arch} · ${Math.round(Number(info.memoryBytes) / 1024 ** 3)} GB`);
+}
+function readShownResult(): string | undefined {
+  try { return sessionStorage.getItem(SHOWN_RESULT) ?? undefined; } catch { return undefined; }
+}
+/** Three consecutive answers that could not say end the wait: the window stops saying the update is installing. */
+function missUpdateResult(): void {
+  resultMisses++;
+  if (resultMisses >= 3 && resultCard !== "unreadable") {
+    resultCard = "bound";
+    if (problem === "SETUP_RUNNING") problem = undefined;
+  }
+}
+/** One ask for the update result. Returns an outcome this window has not shown, or nothing. */
+async function askUpdateResult(): Promise<ResultOutcome | undefined> {
+  let answer: ResultAnswer | AppUpdateReceipt | null | undefined;
+  try { answer = await invoke<ResultAnswer | AppUpdateReceipt | null | undefined>("app_update_receipt"); }
+  catch { missUpdateResult(); return; }
+  if (answer && "deferred" in answer) {
+    if (answer.deferred === "unknown") missUpdateResult();
+    else { resultMisses = 0; if (resultCard === "bound") resultCard = undefined; }
+    return;
+  }
+  resultMisses = 0;
+  if (resultCard === "bound") resultCard = undefined;
+  // An app without the outcome envelope answers the bare record it took when it opened, once.
+  if (!(answer && "taken" in answer)) {
+    if (bareResultSeen) return;
+    bareResultSeen = true;
+    return { taken: "startup", result: answer ?? null };
+  }
+  const outcome: ResultOutcome = answer;
+  if (outcome.attempt !== undefined && (outcome.attempt === shownAttempt || outcome.attempt === readShownResult())) return;
+  return outcome;
+}
+/** After setup ended for a window that saw it run: read what was refused meanwhile, once, and the status again. */
+async function recoverAfterSetup(): Promise<void> {
+  if (problem === "SETUP_RUNNING") problem = undefined;
+  if (aboutMissing) {
+    try { showAbout(await request({ op: "about" })); aboutMissing = false; }
+    catch { /* Still refused: the details keep saying setup is incomplete. */ }
+  }
+  void refreshOwnership();
+  await refresh();
+}
+/** Shows an outcome once. `recover` re-reads what setup kept from this window first, so the result is read against the
+ *  version the app reports. Nothing is applied here: only a start-up outcome may run the start-up finish, in start(). */
+async function presentUpdateResult(outcome: ResultOutcome, recover: boolean): Promise<void> {
+  if (recover) await recoverAfterSetup();
+  if (outcome.attempt !== undefined) shownAttempt = outcome.attempt;
+  const result = outcome.result;
+  if (result && "unreadable" in result) { resultCard = "unreadable"; appliedUpdate = undefined; }
+  else {
+    resultCard = undefined;
+    appliedUpdate = withServiceRecord(result ?? undefined, await invoke<ServiceRecord | null>("app_update_service_record").catch(() => null));
+    if (updateStoppedPartway(appliedUpdate)) stoppedUpdate = appliedUpdate;
+    if (appliedUpdate?.phase === "failed") nextAppApplyTick = Date.now() + 600_000;
+  }
+  renderSettings();
+  showStage(stage);
+  if (outcome.attempt !== undefined) try { sessionStorage.setItem(SHOWN_RESULT, outcome.attempt); } catch { /* Presentation only. */ }
+}
+/** The window's own ask on its tick and on Check again. Cheap once settled: the app hands back what it kept. */
+async function learnUpdateResult(): Promise<void> {
+  if (resultAsking) return;
+  resultAsking = true;
+  try {
+    const outcome = await askUpdateResult();
+    if (outcome) await presentUpdateResult(outcome, true);
+    else showStage(stage);
+  } finally { resultAsking = false; }
+}
+async function checkUpdateResult(): Promise<void> {
+  if (resultChecking) return;
+  resultChecking = true;
+  showStage(stage);
+  try { await learnUpdateResult(); } finally { resultChecking = false; showStage(stage); }
+}
 async function start(): Promise<void> {
   showStage("welcome");
   if (!isTauri()) {
@@ -2654,6 +2766,8 @@ async function start(): Promise<void> {
     if (poll) { clearTimeout(poll); poll = undefined; }
     tickRunning = true;
     try {
+      // Every tick asks for the update result, so a window that settled still sees a later setup and its end.
+      await learnUpdateResult();
       if (!busy && !appApplyRunning) {
         lastTickAt = Date.now();
         if (!watchActive) await refresh(false, true);
@@ -2665,6 +2779,7 @@ async function start(): Promise<void> {
     }
   };
   let interrupted: DaemonRefusal | undefined;
+  let recoverAtStart: ResultOutcome | undefined;
   try {
     await startPresence(notice, { settings: openSettings, dashboard: () => openDashboard(true), repair: () => { if (!busy) { selectView("view-connection"); void action(progressCopy.planRepair, openRepair); } } });
     await listen("desktop-stop-service", () => { if (!stopNames) void stopBackgroundService(); });
@@ -2679,20 +2794,16 @@ async function start(): Promise<void> {
     catch (error) {
       if (!(error instanceof DaemonRefusal && (error.code === "SETUP_INTERRUPTED" || error.code === "SETUP_RUNNING"))) throw error;
       interrupted = error;
+      aboutMissing = true;
       text("machine-details", "Computer information is unavailable while setup is incomplete.");
       appPlatform = await invoke<string>("app_platform").catch(() => "");
     }
     if (info) {
-    appVersion = String(info.version);
-    appPlatform = String(info.platform); appArch = String(info.arch);
+    showAbout(info);
     // The download button names this copy's own package from the first render, not only after Check now.
     if (appPlatform === "linux") await readLinuxPackage();
     // One computer runs one Cotal: the terminal's cotal moves onto this app's command.
     if (["linux", "darwin", "win32"].includes(appPlatform)) void commandLinePrepared.then(adoptTerminalCommand);
-    renderComputerName(String(info.machine)); text("version", `v${String(info.version)}`);
-    const os = ({ darwin: "macOS", win32: "Windows", linux: "Linux" } as Record<string, string>)[String(info.platform)] ?? String(info.platform);
-    const arch = info.platform === "darwin" && info.arch === "arm64" ? "Apple silicon" : ({ x64: "64-bit Intel / AMD", arm64: "ARM64", ia32: "32-bit Intel" } as Record<string, string>)[String(info.arch)] ?? String(info.arch);
-    text("machine-details", `${os} · ${arch} · ${Math.round(Number(info.memoryBytes) / 1024 ** 3)} GB`);
     }
     // The updater's record that it started the new service and it never answered. An event reaches a window that is
     // listening; the read below reaches one that opened after the record was written, and one that was reloaded.
@@ -2723,13 +2834,15 @@ async function start(): Promise<void> {
       if (windowHidden && initialized && !watchActive && !tickRunning && Date.now() - lastTickAt >= 1000) void tick();
     });
     try {
-      appliedUpdate = await invoke<AppUpdateReceipt | undefined>("app_update_receipt") ?? undefined;
-      appliedUpdate = withServiceRecord(appliedUpdate, await invoke<ServiceRecord | null>("app_update_service_record").catch(() => null));
-      if (updateStoppedPartway(appliedUpdate)) stoppedUpdate = appliedUpdate;
-      if (appliedUpdate?.phase === "failed") nextAppApplyTick = Date.now() + 600_000;
+      const first = await askUpdateResult();
+      // A result that setup finished between the refused about and this read is shown once the window has started,
+      // with the about read again; it is late, so nothing is acted on.
+      if (first && first.taken === "late" && aboutMissing) recoverAtStart = first;
+      else if (first) await presentUpdateResult(first, false);
       // Setup stopped partway, so the background service is off: finish the update once by itself, with
-      // the card showing its progress. Once per stopped version, so a second stop waits for the button.
-      if (stoppedUpdate && interrupted?.code === "SETUP_INTERRUPTED" && localStorage.getItem("finished-stopped-update") !== stoppedUpdate.target) {
+      // the card showing its progress. Once per stopped version, so a second stop waits for the button. Only an
+      // outcome the app took when it opened: a result learned later offers Install again and does nothing by itself.
+      if (first?.taken === "startup" && stoppedUpdate && interrupted?.code === "SETUP_INTERRUPTED" && localStorage.getItem("finished-stopped-update") !== stoppedUpdate.target) {
         localStorage.setItem("finished-stopped-update", stoppedUpdate.target);
         void reinstallAfterStop();
       }
@@ -2765,6 +2878,7 @@ async function start(): Promise<void> {
   if (!interrupted) void refreshOwnership();
   if (ready) startStatusWatch();
   schedulePoll();
+  if (recoverAtStart) void presentUpdateResult(recoverAtStart, true);
 }
 const details = el<HTMLDetailsElement>("details");
 const controlFeedback = new WeakMap<HTMLElement, ReturnType<typeof setTimeout>>();
