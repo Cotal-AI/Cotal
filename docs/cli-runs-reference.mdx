@@ -112,7 +112,11 @@ source is the recorded program, so no `--file` is taken. Supplying it refuses `U
 (exit 1) before mesh preparation, with a JSON refusal under `--json`; omit `--file` to resume the
 recorded program. A run recorded `completed` or `failed` is
 refused `LIFECYCLE_BLOCKED` (exit 2) and gets no new activation, because nothing is left to continue;
-the next step is `cotal run show <runId>`. Neither takes `--endpoint`: the manager records
+the next step is `cotal run show <runId>`. A hosted run is resumed by the caller that started it. A resume from any other caller is
+refused, and the refusal says to resume the run from the caller that started it, or to start the run
+again. For a signed in user or an agent, the same caller means the same actor and the same lifecycle. For the operator of a static mesh it means
+the same actor, because every operator command gets a new lifecycle. A Manager that restarts leaves a run started with `--local` to
+its starter, who resumes it from a terminal with `cotal run resume <run> --local`. Neither takes `--endpoint`: the manager records
 its runs under its own endpoint, and naming another is refused. Bare `run` lists the run records and
 `show` renders one run's durable records; both only inspect. When it reads through a manager,
 `show` reads the journal in pages, each one reply, so a journal larger than the broker's payload
