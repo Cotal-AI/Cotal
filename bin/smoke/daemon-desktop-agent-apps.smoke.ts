@@ -828,6 +828,7 @@ async function serviceBothReplyOrders() {
       order = next; seen.length = 0; stand.mode("silent"); stand.status(1); stand.reset();
       const run = startRequest(target, { op: "agent-app-sign-in", name: "codex" });
       try {
+        await waitFor(() => run.frames.find(frame => frame.event === "agent-app-progress"), `${next}: any progress frame from the service`);
         await waitFor(() => attemptOf(run.frames), `${next}: the attempt id from the service's progress`);
         const answered = await cancelAttempt(run, attempt);
         check(answered.outcome === "cancelled", `${next}: one cancel answer whichever frame came first: ${JSON.stringify(answered)}`);
@@ -884,6 +885,7 @@ async function serviceNotFoundThenConfirmed() {
       mode = next; stand.mode("silent"); stand.status(1); stand.reset();
       const run = startRequest(target, { op: "agent-app-sign-in", name: "codex" });
       try {
+        await waitFor(() => run.frames.find(frame => frame.event === "agent-app-progress"), `${next}: any progress frame from the service`);
         await waitFor(() => attemptOf(run.frames), `${next}: the attempt id from the service's progress`);
         run.child.stdin.write(`${JSON.stringify({ op: "agent-app-sign-in-cancel", name: "codex", attempt })}\n`);
         await settled(run, next);
