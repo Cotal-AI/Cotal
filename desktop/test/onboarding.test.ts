@@ -3596,6 +3596,8 @@ for (const [shape, member] of malformedHeld) {
       assert.equal(occurrences(row, UNCHECKED), 1);
       assert.ok(!row.includes(heldLabel) && !row.includes(otherHeldLabel) && !row.includes(NONE), "all or nothing: no label of a bad read is shown, not even a good row's");
       await a.click("restart-service");
+      assert.equal(a.node("service-manage-confirmation").hidden, false, "a malformed member is asked about, never taken as no held seat");
+      assert.equal(a.calls.some(r => r.op === "restart" && r.confirm === true), false, "nothing is confirmed before the person confirms");
       assert.equal(occurrences(visibleText(a.node("service-manage-confirmation")), UNCHECKED), 1);
       assert.equal(a.node("service-manage-agents").textContent, "");
       await a.click("service-manage-confirm");
@@ -3654,6 +3656,8 @@ for (const [op, open] of [["restart", "restart-service"], ["remove-service", "re
       const a = await stoppedSettings({ ...reply, heldAgents: { state: "unknown" } });
       try {
         await a.click(open);
+        assert.equal(a.node("service-manage-confirmation").hidden, false, "an unchecked held state is asked about, never taken as no held seat");
+        assert.equal(a.calls.some(r => r.op === op && r.confirm === true), false, "nothing is confirmed before the person confirms");
         assert.equal(occurrences(panelOf(a), sentence), 1);
         if (sentence === UNCHECKED) assert.ok(!panelOf(a).includes("any other agents"));
         assert.ok(!panelOf(a).includes(NONE));
