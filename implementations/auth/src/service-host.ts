@@ -20,9 +20,8 @@ import { serveCallout } from "./callout-authority.js";
 import { ConnectLimiter, type ConnectLimits } from "./connect-limit.js";
 import { createIdpBridge } from "./idp.js";
 import { pinnedJwksResolver } from "./issuer.js";
-import { classifyRemoteRetainedAgentRefusal, completeRemoteRetainedAgentRefusal, completeRemoteRetainedAgentValidation, retainedAgentRefusalAuditLine } from "./retained-manager-validation.js";
+import { settleRetainedAgentValidation } from "./retained-agent-settlement.js";
 import { type ObserveManagerGate } from "./managed-agent-enrollment.js";
-import { validateRetainedManagedAgent } from "./continuity.js";
 import { openAuthorityClient, platformReadinessGrants, type AuthorityClient } from "./authority-client.js";
 import { type ServiceEndpointHost } from "./service-host-contract.js";
 import { serviceEndpointsOption } from "./own-broker-caller-payload.js";
@@ -822,25 +821,9 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
     const platformControl = o.platformControl;
     const host = platformControl?.host;
     // The human route's retained-validation composition, for the platform holder.
-    const validateRetainedForHolder = async (holder: Extract<ManagerAuthorityHolder, { holder: "platform" }>, request: RemoteRetainedAgentValidationRequest) => {
-      const retained = await plane.validateRetainedAgent({ ...holder, request });
-      const refusalReason = await classifyRemoteRetainedAgentRefusal(dir, retained.target, plane.readRetainedLifecycleHead);
-      if (refusalReason !== undefined) {
-        const refusal = completeRemoteRetainedAgentRefusal(retained, holder.owner, refusalReason);
-        log(retainedAgentRefusalAuditLine(refusal));
-        return refusal;
-      }
-      const authority = await validateRetainedManagedAgent({
-        store: secrets,
-        dir,
-        space,
-        owner: retained.target.owner,
-        actor: retained.target.actor,
-        actorToken: retained.actorToken,
-        sentinelCreds: retained.sentinelCreds,
-      });
-      return completeRemoteRetainedAgentValidation(retained, holder.owner, authority);
-    };
+    const validateRetainedForHolder = async (holder: Extract<ManagerAuthorityHolder, { holder: "platform" }>, request: RemoteRetainedAgentValidationRequest) =>
+      settleRetainedAgentValidation({ store: secrets, dir, space, readLifecycleHead: plane.readRetainedLifecycleHead, log },
+        await plane.validateRetainedAgent({ ...holder, request }), holder.owner);
     const refuseUnlessReady = () => {
       if (state !== "ready" || closePromise !== undefined)
         throw new EpEnvelopeError("unavailable", "auth-service context is not ready");

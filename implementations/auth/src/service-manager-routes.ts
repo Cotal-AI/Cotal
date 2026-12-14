@@ -4,7 +4,7 @@ import { validateRetainedManagedAgent } from "./continuity.js";
 import { deriveOwnerForIdpSubject } from "./derive.js";
 import { verifyIdpToken } from "./idp.js";
 import { findInteractiveActor, ledgerAuthorizeGrant } from "./ledger.js";
-import { classifyRemoteRetainedAgentRefusal, completeRemoteRetainedAgentRefusal, completeRemoteRetainedAgentValidation, retainedAgentRefusalAuditLine } from "./retained-manager-validation.js";
+import { settleRetainedAgentValidation } from "./retained-agent-settlement.js";
 import { readJsonBody, REFUSAL_STATUS, refuseCapability, refuseExchange, RequestBodyError, send, sendRequestError } from "./service-http.js";
 import type { ExchangePolicy } from "./service-exchange-routes.js";
 import type { HandlerCtx, ManagedLifecycleActivationRequest, ManagedLifecycleActivationResult } from "./service.js";
@@ -40,24 +40,7 @@ export async function dispatchManagerAuthorityRequest(
       scope: row.scope ?? [],
       request: body.request as RemoteRetainedAgentValidationRequest,
     });
-    if (ctx.readRetainedLifecycleHead !== undefined) {
-      const refusalReason = await classifyRemoteRetainedAgentRefusal(ctx.dir, retained.target, ctx.readRetainedLifecycleHead);
-      if (refusalReason !== undefined) {
-        const refusal = completeRemoteRetainedAgentRefusal(retained, owner, refusalReason);
-        console.error(retainedAgentRefusalAuditLine(refusal));
-        return refusal;
-      }
-    }
-    const authority = await validateRetainedManagedAgent({
-      store: ctx.secrets,
-      dir: ctx.dir,
-      space: ctx.space,
-      owner: retained.target.owner,
-      actor: retained.target.actor,
-      actorToken: retained.actorToken,
-      sentinelCreds: retained.sentinelCreds,
-    });
-    return completeRemoteRetainedAgentValidation(retained, owner, authority);
+    return settleRetainedAgentValidation({ store: ctx.secrets, dir: ctx.dir, space: ctx.space, readLifecycleHead: ctx.readRetainedLifecycleHead, log: line => console.error(line) }, retained, owner);
   }
   if (request.kind === "manager-goal-index-scan")
     return ctx.scanManagerGoalIndex({ owner, scope: row.scope ?? [], request: body.request as import("@cotal-ai/core").RemoteManagerGoalIndexScanRequest });
