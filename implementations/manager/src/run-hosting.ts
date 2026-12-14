@@ -48,6 +48,8 @@ import {
   type InterruptedRunRecovery, type InterruptedRunRecoveryRead,
 } from "./interrupted-run-recovery.js";
 import { interruptedRunRetryWaitMs, interruptedRunStoppedLine, retryInterruptedRun } from "./interrupted-run-retry.js";
+import type { HostedRun } from "./hosted-run.js";
+import { startedBy } from "./run-resume-caller.js";
 import { credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import { jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { Kvm, type KV } from "@nats-io/kv";
@@ -168,34 +170,6 @@ export interface RunHostingContext {
 /** The signerless callback set. RunHosting is remote exactly when ALL four are supplied; a partial
  *  set refuses construction, and nothing falls back to a local signer or a bare connection. */
 const REMOTE_CALLBACKS = ["admitRun", "issueAttempt", "issueOperator", "renewRun"] as const;
-
-interface HostedRun {
-  readonly runId: string;
-  readonly takeoverId: string;
-  readonly epoch: number;
-  /** The attempt's journal fencing token, set with the epoch at launch. */
-  readonly fencingToken?: number;
-  readonly identity: Identity;
-  readonly mediatorIdentity: Identity;
-  placements: readonly { endpoint: string; instanceId: string }[];
-  /** The caller the run was admitted for, set at launch: whose grant the run's own caller is
-   *  checked against ({@link RunHosting.admittedCaller}). */
-  caller?: EpCaller;
-  /** The run's admission, set at launch: what bounds the run's spawns ({@link RunHosting.runAdmission}). */
-  admission?: RunAdmission;
-  /** Set once the connection is up; a slot reserved before that holds neither. */
-  nc?: NatsConnection;
-  mediatorNc?: NatsConnection;
-  drive?: RunHostDrive;
-  activated?: boolean;
-  outcome?: RunHostOutcome;
-  /** The current credential, re-minted in place by the renewal loop; the authenticator reads it
-   *  on every (re)connect. Undefined on an open mesh. */
-  creds?: string;
-  mediatorCreds?: string;
-  /** Signerless renewal refused or unadoptable: last-good stays in place, nothing is minted. */
-  renewalDebt?: { at: number; reason: string };
-}
 
 const DEFAULT_CHECKPOINT_TIMEOUT = "1h";
 const TAKE_BACK_RETRY_DELAYS_MS = [1_000, 5_000, 30_000] as const;
@@ -743,11 +717,13 @@ export class RunHosting {
    *  arriving during it is a conflict rather than a second attempt. */
   async resume(args: { runId: string; timeout?: string }, ctx?: EpServeContext): Promise<{ runId: string }> {
     this.assertReconciled();
-    return await this.resumeRun(args, this.served(ctx, "run-resume"));
+    return await this.resumeRun(args, this.served(ctx, "run-resume"), undefined, ctx?.subject.caller);
   }
 
+  /** `caller` is the resuming caller of a served request, and is absent for the Manager's own recovery and boot take-back, which
+   *  continue a run on nobody's request. A signerless host leaves the comparison to the issuing host, which resolves the evidence. */
   private async resumeRun(args: { runId: string; timeout?: string }, served?: string,
-    previous?: Pick<RunStatusValue, "holder" | "epoch" | "fencingToken">): Promise<{ runId: string }> {
+    previous?: Pick<RunStatusValue, "holder" | "epoch" | "fencingToken">, caller?: EpCaller): Promise<{ runId: string }> {
     const host = this.host();
     const slot = this.claim(args.runId, [], previous !== undefined);
     let found: { status: RunStatusValue | undefined; activation: RunJournalActivation | undefined; program: RunProgramValue | undefined; admission: RunAdmissionView } | undefined;
@@ -766,6 +742,8 @@ export class RunHosting {
       });
       if (found === undefined)
         throw new EpEnvelopeError("not-found", `run ${args.runId}: no record on endpoint ${this.ctx.endpoint}; a run that was never started cannot be resumed`);
+      if (caller !== undefined && !this.remote && !await startedBy(this.ctx, found.admission.admission.caller, caller))
+        throw new EpEnvelopeError("permission-denied", `run ${args.runId} was started by another caller. Resume it from the caller that started it, or start the run again.`, undefined, "not-executed");
       if (previous !== undefined && (found.status?.state !== "released" || [found.status, found.activation].some(record =>
         record?.holder !== previous.holder || record.epoch !== previous.epoch || record.fencingToken !== previous.fencingToken)))
         throw new EpEnvelopeError("conflict", `run ${args.runId}: its released attempt no longer holds the journal`);
@@ -974,6 +952,12 @@ export class RunHosting {
           }
           if (admission.revoked !== undefined) {
             this.ctx.log(`! run ${runId} stays parked: revoked by ${admission.revoked.by} (${admission.revoked.reason})`);
+            continue;
+          }
+          // A run started with --local was admitted by its starter's own terminal, not by an issued caller of this host. Its starter
+          // resumes it from a terminal, so a restart leaves it alone. Only an operator admission is skipped: an issued one is taken back.
+          if (admission.admission.provenance.kind === "operator") {
+            this.ctx.log(`! run ${runId} stays parked: it was started with --local; resume it from a terminal with \`cotal run resume ${runId} --local\``);
             continue;
           }
           const activation = await this.withOperator({ runId }, async (reader, _kv, takeoverId) =>

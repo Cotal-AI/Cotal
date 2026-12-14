@@ -51,6 +51,7 @@ import {
   isIssuedCaller,
   isUserNkey,
   issuedPermitsSubject,
+  issuedSpawnerStanding,
   parseEpSubject,
   parseEndpointRequest,
   checkRequestSubjectAgreement,
@@ -759,6 +760,8 @@ async function authorizeServedRunCaller(args: {
   operation: RunRequestOperation;
   /** The admission's owner for a resume; the manager's registered owner for an answer. */
   runOwner: string;
+  /** For a resume, the caller the run's admission names. The resuming caller must be that caller, compared as the check below says. */
+  starter?: import("@cotal-ai/core").EpCaller;
   space: string;
   endpoint: string;
   instanceId: string;
@@ -806,6 +809,20 @@ async function authorizeServedRunCaller(args: {
     const resolved = await args.issued.resolve(ref, args.sourceIsLive);
     if (!issuedPermitsSubject(resolved.evidence.permissions.publish, args.served))
       throw new EpEnvelopeError("permission-denied", `the caller's issued ceiling does not permit this ${command} subject`);
+    // A resume is for the caller that started the run. An issued caller, or a signed in user's, is that caller with the same owner,
+    // actor and lifecycle uid. The operator of a static mesh mints a new instrument for every command, so its uid is never the
+    // starter's, and an instrument is compared by owner and actor alone. The kind is read from the evidence this host resolved above,
+    // never from a field the caller sends. An instrument with the starter's owner and actor passes whatever kind the starter was.
+    // That is accepted: on static auth the actor is computed by the client (staticOperatorActor) and minting an instrument takes the
+    // mesh operator's static credential, which already holds full authority over the mesh. This comparison prevents mistakes. It is
+    // not a boundary between that operator and its own runs, and nobody should read it as one.
+    if (args.starter !== undefined) {
+      const s = args.starter;
+      const same = caller.owner === s.owner && caller.actor === s.actor
+        && (caller.uid === s.uid || issuedSpawnerStanding(resolved.evidence) === "instrument");
+      if (!same)
+        throw new EpEnvelopeError("permission-denied", `run ${args.operation.runId} was started by another caller. Resume it from the caller that started it, or start the run again.`, undefined, "not-executed");
+    }
     return;
   }
   if (command === "run-answer" && caller.owner === args.runOwner && args.isLiveManagedActor(caller.owner, caller.actor, caller.uid)) return;
@@ -868,12 +885,12 @@ export async function authorizeRemoteRunAttempt(args: {
       throw new EpEnvelopeError("permission-denied", `run ${runId} was admitted on another manager instance or endpoint`);
     return view.admission;
   };
-  const served = (subject: string, operation: RunRequestOperation, runOwner: string) => {
+  const served = (subject: string, operation: RunRequestOperation, runOwner: string, starter?: import("@cotal-ai/core").EpCaller) => {
     if (args.issued === undefined || args.sourceIsLive === undefined || args.isLiveManagedActor === undefined || args.takeObserved === undefined ||
         args.registeredCommand === undefined)
       throw new EpEnvelopeError("internal", "a served run request needs the issued store, the actor ledger, the observed requests and the registered declarations on the issuing host");
     return authorizeServedRunCaller({
-      served: subject, operation, runOwner, space: r.space, endpoint: args.endpoint, instanceId: r.instanceId, processEpoch: r.processEpoch,
+      served: subject, operation, runOwner, ...(starter !== undefined ? { starter } : {}), space: r.space, endpoint: args.endpoint, instanceId: r.instanceId, processEpoch: r.processEpoch,
       registrationRevision: gate.registrationRevision,
       issued: args.issued, sourceIsLive: args.sourceIsLive, isLiveManagedActor: args.isLiveManagedActor, takeObserved: args.takeObserved,
       registeredCommand: args.registeredCommand,
@@ -882,7 +899,7 @@ export async function authorizeRemoteRunAttempt(args: {
   if (r.attempt) {
     const a = r.attempt;
     const admission = await admitted(a.runId);
-    if (a.served !== undefined) await served(a.served, { command: "run-resume", runId: a.runId }, admission.caller.owner);
+    if (a.served !== undefined) await served(a.served, { command: "run-resume", runId: a.runId }, admission.caller.owner, admission.caller);
     const status = await args.readRunStatus(a.runId);
     if (status?.state === "completed" || status?.state === "failed")
       throw new EpEnvelopeError("failed-precondition", `run ${a.runId} is ${status.state}; a terminal run gets no new attempt`);
