@@ -58,7 +58,7 @@ const bundle = build({ root: fileURLToPath(new URL("..", import.meta.url)), logL
   const entry = output.output.find(file => file.type === "chunk" && file.isEntry);
   assert.ok(entry && "code" in entry); return entry.code;
 });
-async function app(options: { commandLineUnavailable?: boolean; takeCommandLineNote?: () => boolean; homeStatus?: Record<string, unknown>; serviceControl?: (request: Request) => Record<string, unknown> | undefined; relocated?: string; moveFails?: string; openFails?: string; installCode?: string; logoutError?: Frame["error"] | ((r: Request & Record<string, unknown>) => Frame["error"] | undefined); repairPlan?: Record<string, unknown>; repairApply?: Record<string, unknown>; removedAccount?: boolean; managerRefused?: boolean; seedFailed?: boolean; seedRepairFails?: boolean; managerStarting?: { reason: string; startedAgoMs: number }; recovery?: boolean; browserFailureAt?: number; copyFailure?: boolean; appReceipt?: AppUpdateReceipt; serviceRecord?: { target: string; outcome: string; code: number } | null; platform?: string; appVersion?: string; update?: UpdateStatus; nativeCheckError?: boolean; nativeCheckPending?: boolean; policyError?: boolean; policyPending?: boolean; policyHold?: boolean; appUpdate?: AppUpdate; autoUpdates?: boolean; registryLatest?: string; personal?: boolean; label?: string; kind?: string; account?: Record<string, unknown>; provider?: string; link?: string; installed?: boolean; installNotAnswering?: string | boolean; connected?: boolean; count?: number; serviceState?: string; loginReason?: string; setupCode?: string; statusError?: boolean | string; interrupted?: boolean; interruptedAbout?: boolean; runningAbout?: boolean; setup?: { phase: "running" | "ready" | "ended"; mutex: "held" | "released" | "unknown" }; loadedReceipt?: AppUpdateReceipt; agentsRead?: boolean; unreadableResult?: boolean; deliveryFailures?: { count: number; when: "before-take" | "after-take" }; storageFrom?: { local: Record<string, string>; session: Record<string, string> }; retainedOutcome?: { result: unknown }; sessionStorageThrows?: boolean; holdResultRead?: boolean; applyRefusedReason?: string; setupEndsAtFirstRead?: Record<string, unknown>; finishedStoppedUpdate?: string; mismatch?: boolean; loading?: boolean; otherProviderFailed?: boolean; ownProviderFailed?: boolean; oldDaemon?: boolean; switched?: boolean; credentialsKept?: { space: string; path: string; reason: string }[] } = {}, managerRows?: Record<string, unknown>[]) {
+async function app(options: { commandLineUnavailable?: boolean; takeCommandLineNote?: () => boolean; homeStatus?: Record<string, unknown>; serviceControl?: (request: Request) => Record<string, unknown> | undefined; relocated?: string; moveFails?: string; openFails?: string; installCode?: string; logoutError?: Frame["error"] | ((r: Request & Record<string, unknown>) => Frame["error"] | undefined); repairPlan?: Record<string, unknown>; repairApply?: Record<string, unknown>; removedAccount?: boolean; managerRefused?: boolean; seedFailed?: boolean; seedRepairFails?: boolean; managerStarting?: { reason: string; startedAgoMs: number }; recovery?: boolean; browserFailureAt?: number; copyFailure?: boolean; appReceipt?: AppUpdateReceipt; serviceRecord?: { target: string; outcome: string; code: number } | null; platform?: string; appVersion?: string; update?: UpdateStatus; nativeCheckError?: boolean; nativeCheckPending?: boolean; policyError?: boolean; policyPending?: boolean; policyHold?: boolean; appUpdate?: AppUpdate; autoUpdates?: boolean; registryLatest?: string; personal?: boolean; label?: string; kind?: string; account?: Record<string, unknown>; provider?: string; link?: string; installed?: boolean; installNotAnswering?: string | boolean; connected?: boolean; count?: number; serviceState?: string; loginReason?: string; setupCode?: string; statusError?: boolean | string; interrupted?: boolean; interruptedAbout?: boolean; runningAbout?: boolean; setup?: { phase: "running" | "ready" | "ended"; mutex: "held" | "released" | "unknown" }; loadedReceipt?: AppUpdateReceipt; agentsRead?: boolean; unreadableResult?: boolean; deliveryFailures?: { count: number; when: "before-take" | "after-take" }; storageFrom?: { local: Record<string, string>; session: Record<string, string> }; retainedOutcome?: { result: unknown; taken?: "startup" | "late" }; sessionStorageThrows?: boolean; holdResultRead?: boolean; legacyStartup?: boolean; applyRefusedReason?: string; setupEndsAtFirstRead?: Record<string, unknown>; finishedStoppedUpdate?: string; mismatch?: boolean; loading?: boolean; otherProviderFailed?: boolean; ownProviderFailed?: boolean; oldDaemon?: boolean; switched?: boolean; credentialsKept?: { space: string; path: string; reason: string }[] } = {}, managerRows?: Record<string, unknown>[]) {
   const html = readFileSync(new URL("../index.html", import.meta.url), "utf8").replace(/<script\b[^>]*><\/script>/g, "");
   const dom = new JSDOM(html, { url: "http://localhost/", pretendToBeVisual: true, runScripts: "outside-only" });
   const win = dom.window, doc = win.document as Document;
@@ -97,7 +97,7 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
   // failed: asks that rejected.
   const startupTake = options.setup?.mutex === "released" && !options.setupEndsAtFirstRead && !options.retainedOutcome;
   let attempts = options.retainedOutcome ? 1 : 0;
-  let retained: unknown = options.retainedOutcome ? { attempt: "attempt-1", taken: "late", result: options.retainedOutcome.result } : undefined;
+  let retained: unknown = options.retainedOutcome ? { attempt: "attempt-1", taken: options.retainedOutcome.taken ?? "late", result: options.retainedOutcome.result } : undefined;
   let failuresLeft = options.deliveryFailures?.count ?? 0;
   const receiptReads = { deferred: 0, held: 0, unknown: 0, taken: options.retainedOutcome ? 1 : 0, delivered: 0, after: 0, failed: 0, loaded: 0 };
   let releaseLogin: (() => void) | undefined, releaseSetup: (() => void) | undefined, releaseResultRead: (() => void) | undefined;
@@ -153,13 +153,24 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
         // A cell can hold one read open, to see what the window shows while it waits for the answer.
         if (options.holdResultRead) { options.holdResultRead = false; await new Promise<void>(resolve => { releaseResultRead = resolve; }); }
         // An older result the app took at start-up, before it saw this setup's mutex.
-        if (options.loadedReceipt) { const loaded = options.loadedReceipt; options.loadedReceipt = undefined; receiptReads.loaded++; return loaded; }
+        if (options.loadedReceipt) {
+          const loaded = options.loadedReceipt; options.loadedReceipt = undefined; receiptReads.loaded++;
+          return options.legacyStartup ? loaded : { attempt: "attempt-0", taken: "startup", result: loaded };
+        }
         // Setup ends between the refused about and the window's first request for the result.
         if (options.setupEndsAtFirstRead) { const after = options.setupEndsAtFirstRead; options.setupEndsAtFirstRead = undefined; moveSetup({ phase: "ended", mutex: "released" }, after as Partial<typeof options>); }
+        // A record taken at process open: today's app hands it over bare (legacyStartup, the controls of today's
+        // reader); under the agreed contract it is { attempt, taken: "startup", result }, retained like a late one.
         if (startupTake) {
-          if (receiptReads.taken > 0) { receiptReads.after++; return null; }
-          receiptReads.taken++; receiptReads.delivered++;
-          return options.appReceipt ?? null;
+          if (options.legacyStartup) {
+            if (receiptReads.taken > 0) { receiptReads.after++; return null; }
+            receiptReads.taken++; receiptReads.delivered++;
+            return options.appReceipt ?? null;
+          }
+          if (retained === undefined) { receiptReads.taken++; attempts++; retained = { attempt: `attempt-${attempts}`, taken: "startup", result: options.appReceipt ?? null }; }
+          if (receiptReads.delivered > 0) receiptReads.after++;
+          receiptReads.delivered++;
+          return retained;
         }
         if (options.setup.mutex !== "released") {
           receiptReads.deferred++; receiptReads[options.setup.mutex]++;
@@ -1264,14 +1275,14 @@ const startedNothing = (a: SetupApp, end?: SetupEnd, openedAfterSetup = false) =
   assert.equal(a.calls.some(call => call.op === "setup" || call.op === "install"), false, "no setup or install request");
   assert.deepEqual(a.urls, [], "no installer opened");
 };
-const fresh = async (end: SetupEnd) => {
-  const a = await app({ platform: "win32", finishedStoppedUpdate: finishUsed(end), setup: ended, ...setupEnds[end] });
+const fresh = async (end: SetupEnd, legacyStartup = false) => {
+  const a = await app({ platform: "win32", finishedStoppedUpdate: finishUsed(end), setup: ended, legacyStartup, ...setupEnds[end] });
   if (setupEnds[end].connected) a.connect();
   await shownAndFocused(a); await ownTicks(a);
   return a;
 };
 const expectedAfter = async (end: SetupEnd) => {
-  const a = await fresh(end);
+  const a = await fresh(end, true);
   try { return { view: seen(a), applies: [...a.applyArgs] }; } finally { a.dom.window.close(); }
 };
 type AppOptions = NonNullable<Parameters<typeof app>[0]>;
@@ -1289,13 +1300,16 @@ const noSecondTake = async (a: SetupApp) => {
   assert.equal(a.receiptReads.after, 0, "no request for the result after it was taken: focus, tick and an update check ask nothing");
 };
 
-// Controls: a window opened after setup ended.
-for (const end of Object.keys(setupEnds) as SetupEnd[]) {
-  test(`control: a window opened after setup ended (${end}) takes the result once and shows it`, async () => {
-    const a = await fresh(end);
+// A window opened after setup ended, under today's bare start-up answer (legacy, labelled: these are the controls
+// of today's reader) and under the agreed start-up envelope { attempt, taken: "startup", result } (the contract the
+// product must meet). Only a start-up result keeps the start-up finish for code 25.
+for (const legacy of [true, false]) for (const end of Object.keys(setupEnds) as SetupEnd[]) {
+  test(`${legacy ? "control (today's bare start-up answer)" : "start-up envelope"}: a window opened after setup ended (${end}) takes the result once and shows it`, async () => {
+    const a = await fresh(end, legacy);
     try {
       assert.deepEqual({ deferred: a.receiptReads.deferred, taken: a.receiptReads.taken }, { deferred: 0, taken: 1 });
       if (end === "success") assert.match(seen(a).applied ?? "", /0\.199\.0/);
+      if (end === "no result") assert.equal(seen(a).applied, null, "no result shows no result row");
       if (end === "code 23") assert.equal(seen(a).recover, "Repair");
       if (end === "code 25, finish used") assert.equal(seen(a).recover, "Install again");
       // Unused, the window finishes the update once by itself, and the card shows that update installing.
@@ -1535,6 +1549,8 @@ for (const sessionStorageThrows of [false, true]) test(`late code 25 offers Inst
     retainedOutcome: { result: setupEnds["code 25, finish unused"].appReceipt } });
   try {
     await ownTicks(reloaded); await shownAndFocused(reloaded);
+    assert.ok(reloaded.receiptReads.delivered >= 1, "the reloaded window received the retained late outcome");
+    assert.equal(reloaded.receiptReads.taken, 1, "and nothing was taken again");
     assert.deepEqual(reloaded.applyArgs, [], "a reload does not act on the result again: it was taken late");
     if (!sessionStorageThrows) assert.doesNotMatch(reloaded.doc.body.textContent ?? "", /stopped partway through installing/, "and does not show it again");
   } finally { reloaded.dom.window.close(); }
@@ -1585,9 +1601,12 @@ test("three unknown answers in a row show the sentence and an action that asks f
   try {
     a.connect();
     a.moveSetup({ phase: "ended", mutex: "unknown" }, setupEnds.success);
-    for (let i = 0; i < 2; i++) { a.advance(60_000); await a.quietTick(); }
+    // Count answers, not ticks: tick until two unknown answers have reached the window, at most ten ticks.
+    for (let i = 0; i < 10 && a.receiptReads.unknown < 2; i++) { a.advance(60_000); await a.quietTick(); }
+    assert.equal(a.receiptReads.unknown, 2, "two unknown answers reached the window");
     assert.doesNotMatch(a.doc.body.textContent ?? "", /Cotal couldn't read the update result/, "not after two");
     a.advance(60_000); await a.quietTick();
+    assert.equal(a.receiptReads.unknown, 3, "the third unknown answer reached the window");
     assert.match(a.doc.body.textContent ?? "", /Cotal couldn't read the update result\./);
     assert.notEqual(a.node("connection-title").textContent, "Cotal is updating");
     assert.doesNotMatch(a.doc.body.textContent ?? "", /Updated to Cotal/);
