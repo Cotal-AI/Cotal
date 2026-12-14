@@ -300,7 +300,7 @@ async function submit(op: "restart" | "remove-service", lines?: readonly Service
     }
     review = undefined;
     if (op === "remove-service" && (result?.state === "removed" || result?.state === "absent")) {
-      outcome = { sentence: result.state === "absent" ? "No background service is set up." : "The background service is removed. Agents won't run on this computer until you set it up again.", label: "Set up again", fix: "setup" };
+      outcome = { sentence: result.state === "absent" ? "No background service is set up." : "The background service is removed.", label: "Set up again", fix: "setup" };
       deps!.disconnected();
     } else if (result?.state === "kept") outcome = { sentence: "Another copy of Cotal runs the background service, so it was not removed.", label: "Repair", fix: "repair" };
     else outcome = undefined;

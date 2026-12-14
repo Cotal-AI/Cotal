@@ -2633,6 +2633,31 @@ test("Settings Remove warning names what keeps running", async () => {
   } finally { a.dom.window.close(); }
 });
 
+// After Remove, the outcome says only what happened. Removal stops the Manager units it finds and does not end an agent held outside
+// the service, so the outcome makes no claim about agents, whether a held agent was read, read as none, or could not be read. The
+// service reply's display-only `heldAgents` member carries that held state; Set up again stays, and the approval ids are unchanged.
+for (const [held, heldAgents] of [
+  ["one held agent", { state: "read", agents: [{ id: "held:team:uid0", label: "builder in My team" }] }],
+  ["no held agent", { state: "read", agents: [] }],
+  ["the held state unknown", { state: "unknown" }],
+] as const) {
+  test(`Remove with ${held}: the outcome says the service is removed and nothing about agents, with Set up again`, async () => {
+    let removed = false;
+    const a = await app({ installed: true, connected: true, serviceControl: r => r.op === "service"
+      ? (removed ? { availability: "absent", version: null, kind: null, own: false, identityKnown: true, agents: [], lines: [], heldAgents } : { ...runningService, availability: "stopped", agents: [reviewer.label], lines: [reviewer], heldAgents })
+      : r.op === "remove-service" ? (r.confirm === true ? (removed = true, { state: "removed", unit: "test-service" }) : { state: "needs-confirm", agents: [reviewer.label], lines: [reviewer] }) : undefined });
+    try {
+      await a.click("view-settings");
+      await a.click("remove-service");
+      await a.click("service-manage-confirm");
+      assert.deepEqual(JSON.parse(JSON.stringify(a.calls.filter(r => r.op === "remove-service"))), [{ op: "remove-service", confirm: true, agents: [reviewer.id] }], "one confirmed Remove with the reviewed id");
+      assert.equal(a.node("service-portrait").textContent, "The background service is removed.", "the outcome makes no claim about agents");
+      assert.equal(a.node("service-manage-action").textContent, "Set up again");
+      assert.equal(a.node("service-manage-action").hidden, false);
+    } finally { a.dom.window.close(); }
+  });
+}
+
 test("Settings keeps the service state, version and agent list visible after Restart", async () => {
   const a = await app({ installed: true, connected: true, serviceControl: r => r.op === "service" ? { ...runningService, agents: [reviewer.label], lines: [reviewer] } : r.op === "restart" ? { state: "restarted" } : undefined });
   try {
