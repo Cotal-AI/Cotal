@@ -132,16 +132,18 @@ async function app(list: List, learned: Learned = "initial", sameVersion = false
     await advance(1_000);
     node<HTMLButtonElement>("view-apps").click(); await advance(1_000);
     if (learned === "focus") {
-      // The window re-reads the list on focus; wait until that read has answered before anything is asserted, so a cell neither
-      // looks too early nor leaves the read running after it ends.
+      // The window re-reads the list on focus. Wait, within a bound, until the panel shows what that read said: Fix in Connection
+      // once a blocked list has been applied. If it never does, the cell's own check says what was found.
       const before = calls.filter(call => call.op === "agent-apps").length;
       blocked = true; win.dispatchEvent(new win.Event("focus"));
-      for (let step = 0; step < 30 && calls.filter(call => call.op === "agent-apps").length === before; step++) await advance(1_000);
-      await advance(1_000);
+      for (let step = 0; step < 30 && (calls.filter(call => call.op === "agent-apps").length === before || node("apps-fix-connection").hidden); step++) await advance(1_000);
     }
     if (onDetail) { node("app-list").querySelector<HTMLButtonElement>('[data-app="jcode"] .app-open')?.click(); await settle(); }
   };
-  return { dom, node, advance, card, ops, openApps, calls, unblock: () => { blocked = false; } };
+  /** End the window with nothing of its own still running: let pending replies and their renders finish, then close it. A read
+   *  left running after the cell ends would act on a closed window and could fail the next cell for this one's reason. */
+  const end = async () => { await advance(2_000); await settle(); dom.window.close(); };
+  return { dom, node, advance, card, ops, openApps, calls, end, unblock: () => { blocked = false; } };
 }
 
 /** Prints what a cell compares as one FAILED line the run's receipt keeps, then fails as before. */
@@ -186,7 +188,7 @@ for (const [cause, input] of groups) {
           assert.deepEqual({ title: a.card().title, recover: a.card().recover }, { title: before.title, recover: before.recover });
           assert.deepEqual(a.ops(sinceStatus).filter(op => MUTATIONS.includes(op) || op === "repair-plan"), []);
         });
-      } finally { a.dom.window.close(); }
+      } finally { await a.end(); }
     });
   }
 }
@@ -205,7 +207,7 @@ for (const [cause, input] of groups) {
         assert.equal(a.card().repairOpen, true, "the review opens");
         assert.match(a.node("repair-panel").textContent ?? "", /runs a different version than this app/, "the plan's version step is shown");
       });
-    } finally { a.dom.window.close(); }
+    } finally { await a.end(); }
   });
 
   test(`${cause}: a newer supported list retires the card`, async () => {
@@ -222,7 +224,7 @@ for (const [cause, input] of groups) {
         assert.notEqual(a.card().title, RECOVERY[input].title, "the stale card is gone");
         assert.equal(a.node<HTMLButtonElement>("apps-fix-connection").hidden, true);
       });
-    } finally { a.dom.window.close(); }
+    } finally { await a.end(); }
   });
 }
 
@@ -241,13 +243,13 @@ test("an older-service list from a service on the app's own version: the same ca
     });
     await a.advance(61_000);
     check("same version, after an unchanged status", a, since, () => assert.deepEqual(a.ops(since).filter(op => MUTATIONS.includes(op)), []));
-  } finally { a.dom.window.close(); }
+  } finally { await a.end(); }
 });
 
 // Controls: the card only fills an empty card on a settled, ready Home. A Home already saying something else keeps saying it.
 for (const [input, home] of [["older-service", "starting"], ["version-conflict", "starting"], ["older-service", "first-run"], ["version-conflict", "first-run"]] as const) {
   test(`control: ${input}, pressed while Home ${home === "starting" ? "has its agent host starting" : "has no account yet"}: Home keeps what it said`, async () => {
-    const expected = await (async () => { const b = await app(input, "initial", false, home); try { await b.advance(2_000); return { word: b.node("sidebar-status-word").textContent, title: b.card().title, recover: b.card().recover, signIn: !b.node("sign-in-panel").hidden }; } finally { b.dom.window.close(); } })();
+    const expected = await (async () => { const b = await app(input, "initial", false, home); try { await b.advance(2_000); return { word: b.node("sidebar-status-word").textContent, title: b.card().title, recover: b.card().recover, signIn: !b.node("sign-in-panel").hidden }; } finally { await b.end(); } })();
     const a = await app(input, "initial", false, home);
     try {
       await a.openApps(false);
@@ -259,7 +261,7 @@ for (const [input, home] of [["older-service", "starting"], ["version-conflict",
           "the same word, card and sign-in as before the press");
         assert.notEqual(a.card().title, RECOVERY[input].title);
       });
-    } finally { a.dom.window.close(); }
+    } finally { await a.end(); }
   });
 }
 
@@ -277,7 +279,7 @@ for (const list of ["other-copy-app", "other-copy-cli"] as const) {
           assert.deepEqual(a.card().recover, { label: "Repair", action: "repair", disabled: false });
           assert.deepEqual(a.ops(since).filter(op => MUTATIONS.includes(op)), []);
         });
-      } finally { a.dom.window.close(); }
+      } finally { await a.end(); }
     });
   }
 }
@@ -295,6 +297,6 @@ for (const onDetail of [false, true]) for (const width of [560, 880]) {
         const install = [...root.querySelectorAll<HTMLButtonElement>(".app-action button")].find(button => button.textContent === "Install" || button.getAttribute("aria-label") === "Install: Jcode");
         assert.ok(install && !install.disabled, "Install is offered and enabled");
       });
-    } finally { a.dom.window.close(); }
+    } finally { await a.end(); }
   });
 }
