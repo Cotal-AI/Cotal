@@ -491,6 +491,7 @@ const ATTEMPT = /^[A-Za-z0-9_-]{22}$/;
 function startRequest(target: Isolated, body: Record<string, unknown>) {
   const child = spawn(node, [cli, "daemon", "desktop"], { env: smokeTelemetryEnv(target.env), cwd: target.dir, stdio: ["pipe", "pipe", "pipe"] });
   const frames: Frame[] = [];
+  const diagnostics = { text: "", code: undefined as number | null | undefined };
   let buffer = "";
   child.stdout.on("data", (chunk: Buffer) => {
     buffer += chunk;
@@ -499,10 +500,11 @@ function startRequest(target: Isolated, body: Record<string, unknown>) {
       if (line) frames.push(JSON.parse(line) as Frame);
     }
   });
-  const closed = once(child, "close");
+  child.stderr.on("data", (chunk: Buffer) => { diagnostics.text += chunk; });
+  const closed = once(child, "close").then(([code]) => { diagnostics.code = code as number | null; });
   child.stdin.on("error", () => undefined);
   child.stdin.write(`${JSON.stringify(body)}\n`);
-  return { child, frames, closed };
+  return { child, frames, closed, diagnostics };
 }
 type Started = ReturnType<typeof startRequest>;
 
@@ -681,6 +683,59 @@ async function inputEndIsNotCancel(target: Isolated, stand: StandIn, route: stri
     stand.release();
     await settled(run, route);
     check((finalOf(run)?.result?.app as App | undefined)?.state === "signed-in", `${route}: it then completed normally: ${JSON.stringify(finalOf(run))}`);
+  } finally { await end(stand, run); }
+}
+
+/** The sidecar ended the way Rust expects of a completed request: by itself, with status 0, nothing on stderr, and no
+ *  unhandled rejection from a reader that was closed on purpose. */
+const endedCleanly = (run: Started, route: string, what: string) => {
+  check(run.diagnostics.code === 0, `${route}: ${what}: the sidecar exited 0 on its own, not by a kill or a timeout: ${String(run.diagnostics.code)}`);
+  check(!/unhandled|rejection|ERR_STREAM|Error:/i.test(run.diagnostics.text), `${route}: ${what}: nothing unhandled on stderr: ${run.diagnostics.text.slice(0, 200)}`);
+};
+
+/** The app's side of the input stays open the whole time, as Rust holds it until the request returns. Normal completion and a
+ *  refusal with no Cancel must settle and exit by themselves: settlement waits on neither end of input nor a pending read. */
+async function settlesWithoutWaitingOnInput(target: Isolated, stand: StandIn, route: string) {
+  for (const [mode, ok] of [["silent", true], ["refuse", false]] as const) {
+    const run = await begin(target, stand, mode);
+    try {
+      stand.release();
+      await settled(run, `${route}/${mode}`);
+      const result = finalOf(run);
+      check(run.frames.filter(frame => frame.event === "result").length === 1, `${route}/${mode}: exactly one result frame`);
+      check(result?.ok === ok, `${route}/${mode}: the one result is ${ok ? "signed in" : "the refusal"}: ${JSON.stringify(result)}`);
+      endedCleanly(run, route, mode);
+    } finally { await end(stand, run); }
+  }
+}
+
+/** A cancel whose reader-close rejection arrives after the sign-in already confirmed must not replace that result or
+ *  escape as an unhandled rejection: the confirmed result stays the one result and the sidecar still exits 0. */
+async function readerCloseDoesNotReplaceResult(target: Isolated, stand: StandIn, route: string) {
+  const run = await begin(target, stand, "linger");
+  try {
+    stand.release();
+    await waitFor(() => stand.read(".status-code") === "0" || undefined, `${route}: the account became signed in`);
+    run.child.stdin.write(`${JSON.stringify({ op: "agent-app-sign-in-cancel", name: "codex", attempt: attemptOf(run.frames) ?? "A".repeat(22) })}\n`);
+    stand.exit();
+    await settled(run, route);
+    check(run.frames.filter(frame => frame.event === "result").length === 1, `${route}: exactly one result frame`);
+    check((finalOf(run)?.result?.app as App | undefined)?.state === "signed-in", `${route}: the confirmed sign-in is the one result: ${JSON.stringify(finalOf(run))}`);
+    endedCleanly(run, route, "reader closed on purpose");
+  } finally { await end(stand, run); }
+}
+
+/** The end of the app's input after a Cancel was already sent changes nothing: the cancel still settles once, then the sidecar exits. */
+async function inputEndsAfterCancel(target: Isolated, stand: StandIn, route: string) {
+  const run = await begin(target, stand, "silent");
+  try {
+    const attempt = await waitFor(() => attemptOf(run.frames), `${route}: the attempt id`);
+    run.child.stdin.write(`${JSON.stringify({ op: "agent-app-sign-in-cancel", name: "codex", attempt })}\n`);
+    run.child.stdin.end();
+    await settled(run, route);
+    check(run.frames.filter(frame => frame.event === "result").length === 1, `${route}: exactly one result frame`);
+    check(!alive(stand.pid()), `${route}: the login ended`);
+    endedCleanly(run, route, "input ended after the cancel");
   } finally { await end(stand, run); }
 }
 
@@ -888,6 +943,9 @@ async function codexCancelCells() {
   await cell("local: an unreadable status after the stop is unknown", () => unreadableAfterStop(local, localStand, "local"));
   await cell("local: the end of the input is not a cancel", () => inputEndIsNotCancel(local, localStand, "local"));
   await cell("local: completion with the input held open and no Cancel", () => completionWithInputHeldOpen(local, localStand, "local"));
+  await cell("local: completion and refusal settle without waiting on the input", () => settlesWithoutWaitingOnInput(local, localStand, "local"));
+  await cell("local: a reader closed on purpose does not replace a confirmed result", () => readerCloseDoesNotReplaceResult(local, localStand, "local"));
+  await cell("local: the end of the input after a cancel changes nothing", () => inputEndsAfterCancel(local, localStand, "local"));
   await cell("local: a cancel before the login is spawned", () => cancelBeforeSpawn(local, localStand, "local"));
   await cell("local: not-found and a malformed line leave a later confirmed sign-in", () => laterConfirmedSignInWins(local, localStand, "local"));
   await cell("service route: both reply orders on one connection, both ids matched", serviceBothReplyOrders);
@@ -908,6 +966,9 @@ async function codexCancelCells() {
     await cell("service: an unreadable status after the stop is unknown", () => unreadableAfterStop(service, serviceStand, "service"));
     await cell("service: the end of the input is not a cancel", () => inputEndIsNotCancel(service, serviceStand, "service"));
     await cell("service: completion with the input held open and no Cancel", () => completionWithInputHeldOpen(service, serviceStand, "service"));
+    await cell("service: completion and refusal settle without waiting on the input", () => settlesWithoutWaitingOnInput(service, serviceStand, "service"));
+    await cell("service: a reader closed on purpose does not replace a confirmed result", () => readerCloseDoesNotReplaceResult(service, serviceStand, "service"));
+    await cell("service: the end of the input after a cancel changes nothing", () => inputEndsAfterCancel(service, serviceStand, "service"));
     await cell("service: a cancel before the login is spawned", () => cancelBeforeSpawn(service, serviceStand, "service"));
     await cell("service: not-found and a malformed line leave a later confirmed sign-in", () => laterConfirmedSignInWins(service, serviceStand, "service"));
   } catch (error) {
