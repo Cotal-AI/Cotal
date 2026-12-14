@@ -6,6 +6,7 @@
 import { randomBytes } from "node:crypto";
 import { deflateSync } from "node:zlib";
 import { AGENT_CONTRACTS, type ModelChoicesOutput, type NativeActionOutput, type NativeControlsOutput, type NativeKind, type SentItem, type SentItemOutput, type SentOutput, type UsageOutput } from "@cotal-ai/core";
+import { STEER_STATE_DETAIL, steerState } from "@cotal-ai/owner-session";
 import { AgentCallFailed, type Mesh, type SeatFrame, type SeatRef } from "../../src/owner-session/index.js";
 import type { Harness } from "./harnesses.js";
 import { HERMES_NATIVE_CELLS } from "./native-hermes.js";
@@ -76,13 +77,76 @@ export function redPng(): string {
 
 const failCode = (e: unknown): string | undefined => (e instanceof AgentCallFailed ? e.code : undefined);
 const message = (e: unknown): string => (e instanceof Error ? e.message : String(e)).slice(0, 300);
-/** Call an agent command; undefined plus the refusal when the seat refused. */
-export async function call<T>(p: SeatProbe, command: string, args: Record<string, unknown> = {}): Promise<{ ok: true; data: T } | { ok: false; code?: string; error: string }> {
+/** Call an agent command; undefined plus the refusal (with details and outcome) when the seat refused. */
+export async function call<T>(p: SeatProbe, command: string, args: Record<string, unknown> = {}): Promise<{ ok: true; data: T } | { ok: false; code?: string; error: string; details?: readonly unknown[]; outcome?: string }> {
   try {
     return { ok: true, data: (await p.mesh.agentCall(p.seat, command, args)) as T };
   } catch (e) {
-    return { ok: false, code: failCode(e), error: message(e) };
+    return {
+      ok: false,
+      code: failCode(e),
+      error: message(e),
+      ...(e instanceof AgentCallFailed && e.details !== undefined ? { details: e.details } : {}),
+      ...(e instanceof AgentCallFailed && e.outcome !== undefined ? { outcome: e.outcome } : {}),
+    };
   }
+}
+
+interface ValidatedSteerDetail {
+  readonly kind: typeof STEER_STATE_DETAIL;
+  readonly id: string;
+  readonly state: "handed-over" | "pending" | "delivered" | "refused" | "unknown";
+  readonly code?: "failed-precondition";
+}
+
+const STEER_DETAIL_KEYS = new Set(["kind", "id", "state", "code"]);
+const STEER_DETAIL_STATES = new Set(["handed-over", "pending", "delivered", "refused", "unknown"]);
+
+/** A seat that consumes steers only at a tool boundary or end of turn needs a bounded mock reply so
+ *  the turn can reach that boundary inside `ctx.turnMs`; other seats keep `HOLD` so the turn stays open. */
+const steerTurnDirective = (served: { readonly steerReach?: "next-request" | "tool-boundary" }): string =>
+  served.steerReach === "tool-boundary" ? "SLOW:30" : "SLOW:30 HOLD";
+
+function validatedSteerStateDetail(details: readonly unknown[] | undefined): ValidatedSteerDetail | undefined {
+  if (!Array.isArray(details)) return undefined;
+  for (const raw of details) {
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const d = raw as Record<string, unknown>;
+    if (d.kind !== STEER_STATE_DETAIL) continue;
+    if (!Object.keys(d).every((k) => STEER_DETAIL_KEYS.has(k))) return undefined;
+    if (typeof d.id !== "string" || d.id.length === 0) return undefined;
+    if (typeof d.state !== "string" || !STEER_DETAIL_STATES.has(d.state)) return undefined;
+    if (d.code !== undefined && d.code !== "failed-precondition") return undefined;
+    if (steerState(d as { readonly kind: string; readonly [key: string]: unknown }) === undefined) return undefined;
+    return {
+      kind: STEER_STATE_DETAIL,
+      id: d.id,
+      state: d.state as ValidatedSteerDetail["state"],
+      ...(d.code === "failed-precondition" ? { code: d.code } : {}),
+    };
+  }
+  return undefined;
+}
+
+async function waitPendingSteer(p: SeatProbe, id: string, key: string, ms: number): Promise<"started" | "refused" | "unknown" | "unsettled"> {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    const item = await call<SentItemOutput>(p, "sent-item", { id });
+    if (item.ok && item.data.id === id && item.data.state.kind !== "taken") {
+      if (item.data.state.kind === "started") return "started";
+      if (item.data.state.kind === "refused") return "refused";
+      return "unknown";
+    }
+    const list = await call<SentOutput>(p, "sent");
+    const row = list.ok ? list.data.items.find((i) => i.kind === "steer" && i.id === id && i.key === key) : undefined;
+    if (row && row.status !== "taken") {
+      if (row.status === "started") return "started";
+      if (row.status === "refused") return "refused";
+      return "unknown";
+    }
+    await sleep(150);
+  }
+  return "unsettled";
 }
 
 /** Text the seat's runs published since `since` (index into frames), by run. */
@@ -393,13 +457,24 @@ export const CELLS: [number, string, Cell][] = [
     await sleep(1500);
     const noRunFromIdle = runStarts(p, atIdle).length === 0;
     const at = p.frames().length;
-    await call(p, "turn", { text: p.harness.prompt("Count slowly to 100, then stop.", "SLOW:30 HOLD") });
+    await call(p, "turn", { text: p.harness.prompt("Count slowly to 100, then stop.", steerTurnDirective(served)) });
     const runFrame = await until(() => p.frames().slice(at).find((f) => f.plane === "events" && f.events.some((e) => e.type === "RUN_STARTED")), ctx.turnMs);
     if (!runFrame) return cell(14, "steer", "fail", "the long turn never started a run");
     const t = token("STEER");
     const key = steerKey();
-    const steered = await call<{ delivered: string }>(p, "steer", { text: p.harness.prompt(`Also include ${t} in your reply.`, `ECHO:${t}`), run: { threadId: runFrame.threadId, runId: runFrame.runId }, key });
-    const landed = steered.ok && (p.providerSaw ? Boolean(await until(() => p.providerSaw!(0).some((x) => x.includes(t)) || undefined, ctx.turnMs)) : Boolean(await until(() => anyRunHas(p, at, t), ctx.turnMs)));
+    const steered = await call<{ id: string; delivered: string }>(p, "steer", { text: p.harness.prompt(`Also include ${t} in your reply.`, `ECHO:${t}`), run: { threadId: runFrame.threadId, runId: runFrame.runId }, key });
+    const pendingDetail = !steered.ok && steered.code === "unavailable" ? validatedSteerStateDetail(steered.details) : undefined;
+    let settledViaPending: "started" | "refused" | "unknown" | "unsettled" | undefined;
+    if (pendingDetail?.state === "pending") {
+      settledViaPending = await waitPendingSteer(p, pendingDetail.id, key, ctx.turnMs);
+      if (settledViaPending === "unsettled") {
+        await call(p, "interrupt");
+        await until(() => idle(p), 30_000);
+        return cell(14, "steer", "no-evidence", `NOT REACHED: steer-pending-unsettled id=${pendingDetail.id}`);
+      }
+    }
+    const accepted = steered.ok || settledViaPending === "started";
+    const landed = accepted && (p.providerSaw ? Boolean(await until(() => p.providerSaw!(0).some((x) => x.includes(t)) || undefined, ctx.turnMs)) : Boolean(await until(() => anyRunHas(p, at, t), ctx.turnMs)));
     const runsAfterSteer = new Set(runStarts(p, at)).size;
     await call(p, "interrupt");
     await until(() => idle(p), 30_000);
@@ -407,9 +482,10 @@ export const CELLS: [number, string, Cell][] = [
     // Revision 8 reserves a `steer` kind in `sent` and revision 9 does not require an agent to list
     // one, so a listing is reported, not required.
     const s = await call<SentOutput>(p, "sent");
-    const found = s.ok && s.data.items.some((i) => i.kind === "steer" && i.key === key);
+    const found = s.ok && s.data.items.some((i) => i.kind === "steer" && i.key === key && (pendingDetail === undefined || i.id === pendingDetail.id));
     const ok = !idleRefusal.ok && noRunFromIdle && landed && runsAfterSteer === 1 && !stale.ok;
-    return cell(14, "steer", ok ? "pass" : "fail", `idle: ${idleRefusal.ok ? "accepted" : idleRefusal.code}, no run started: ${noRunFromIdle}; steer: ${steered.ok ? steered.data.delivered : steered.error}, landed: ${landed}, runs: ${runsAfterSteer}; stale: ${stale.ok ? "accepted" : stale.code}; listed in sent: ${found}`);
+    const steerLabel = steered.ok ? steered.data.delivered : pendingDetail?.state === "pending" ? `pending->${settledViaPending}` : steered.error;
+    return cell(14, "steer", ok ? "pass" : "fail", `idle: ${idleRefusal.ok ? "accepted" : idleRefusal.code}, no run started: ${noRunFromIdle}; steer: ${steerLabel}, landed: ${landed}, runs: ${runsAfterSteer}; stale: ${stale.ok ? "accepted" : stale.code}; listed in sent: ${found}`);
   }],
 
   [15, "options list; set-option changes a setting with its effect", async (p, ctx) => {
@@ -486,6 +562,60 @@ export const CELLS: [number, string, Cell][] = [
     const p = await ctx.respawn({ name: "claude-structured-proof" });
     try { return await structuredLaunchProof(p, ctx); }
     finally { await p.mesh.despawn(p.seat).catch(() => {}); }
+  }],
+  [29, "steer same-key replay returns the same id and current state with no second delivery", async (p, ctx) => {
+    const served = p.mesh.served(p.seat);
+    if (!served?.steer) {
+      const probe = await call(p, "steer", { text: "x", run: { threadId: "t", runId: "r" }, key: steerKey() });
+      return notServed(29, "steer replay", probe.ok ? "presence says not served, yet steer answered" : `${probe.code}: ${probe.error}`);
+    }
+    const at = p.frames().length;
+    await call(p, "turn", { text: p.harness.prompt("Count slowly to 100, then stop.", steerTurnDirective(served)) });
+    const runFrame = await until(() => p.frames().slice(at).find((f) => f.plane === "events" && f.events.some((e) => e.type === "RUN_STARTED")), ctx.turnMs);
+    if (!runFrame) return cell(29, "steer replay", "fail", "the long turn never started a run");
+    const t = token("STEER-REPLAY");
+    const key = steerKey();
+    const args = { text: p.harness.prompt(`Also include ${t} in your reply.`, `ECHO:${t}`), run: { threadId: runFrame.threadId, runId: runFrame.runId }, key };
+    const first = await call<{ id: string; delivered: string }>(p, "steer", args);
+    const firstDetail = !first.ok && first.code === "unavailable" ? validatedSteerStateDetail(first.details) : undefined;
+    const firstId = first.ok ? first.data.id : firstDetail?.state === "pending" ? firstDetail.id : undefined;
+    if (!firstId) {
+      await call(p, "interrupt");
+      await until(() => idle(p), 30_000);
+      return cell(29, "steer replay", "fail", `initial steer refused: ${first.ok ? "missing id" : `${first.code}: ${first.error}`}`);
+    }
+    const replay = await call<{ id: string; delivered: string }>(p, "steer", args);
+    const replayDetail = !replay.ok && replay.code === "unavailable" ? validatedSteerStateDetail(replay.details) : undefined;
+    const replaySameId = replay.ok ? replay.data.id === firstId : replayDetail?.id === firstId;
+    const replayStateOk = replay.ok
+      ? replay.data.delivered === "running-turn"
+      : replayDetail?.state === "pending" || replayDetail?.state === "handed-over";
+    let settledOk = replay.ok;
+    let postSettleOk = replay.ok;
+    if (!replay.ok && replayDetail?.state === "pending") {
+      const settled = await waitPendingSteer(p, firstId, key, ctx.turnMs);
+      if (settled === "unsettled") {
+        await call(p, "interrupt");
+        await until(() => idle(p), 30_000);
+        return cell(29, "steer replay", "no-evidence", `NOT REACHED: steer-replay-pending-unsettled id=${firstId}`);
+      }
+      settledOk = settled === "started";
+      const after = await call<{ id: string; delivered: string }>(p, "steer", args);
+      postSettleOk = after.ok && after.data.id === firstId && after.data.delivered === "running-turn";
+    }
+    const sawReceipt = p.providerSaw
+      ? Boolean(await until(() => p.providerSaw!(0).some((x) => x.includes(t)) || undefined, ctx.turnMs))
+      : Boolean(await until(() => anyRunHas(p, at, t), ctx.turnMs));
+    await sleep(300);
+    const deliveries = p.providerSaw ? p.providerSaw(0).filter((x) => x.includes(t)).length : (sawReceipt ? 1 : 0);
+    const runsAfterSteer = new Set(runStarts(p, at)).size;
+    const s = await call<SentOutput>(p, "sent");
+    const sentRows = s.ok ? s.data.items.filter((i) => i.kind === "steer" && i.key === key) : [];
+    const sentSingle = !s.ok || (sentRows.length <= 1 && (sentRows.length === 0 || sentRows[0]!.id === firstId));
+    await call(p, "interrupt");
+    await until(() => idle(p), 30_000);
+    const ok = replaySameId && replayStateOk && settledOk && postSettleOk && sawReceipt && deliveries === 1 && runsAfterSteer === 1 && sentSingle;
+    return cell(29, "steer replay", ok ? "pass" : "fail", `sameId=${replaySameId} replayStateOk=${replayStateOk} settled=${settledOk} postSettle=${postSettleOk} deliveries=${deliveries} runs=${runsAfterSteer} sentRows=${sentRows.length}`);
   }],
 ];
 
