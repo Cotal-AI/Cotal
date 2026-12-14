@@ -695,13 +695,18 @@ async function settlesWithoutWaitingOnInput(target: Isolated, stand: StandIn, ro
 }
 
 /** A cancel whose reader-close rejection arrives after the sign-in already confirmed must not replace that result or
- *  escape as an unhandled rejection: the confirmed result stays the one result and the sidecar still exits 0. */
+ *  escape as an unhandled rejection: the confirmed result stays the one result and the sidecar still exits 0.
+ *  The login stays alive until the sidecar has answered the cancel, so the cancel is read first and the login exit
+ *  comes second. A run where the login exits first and no cancel was read proves nothing, so it fails the cell. */
 async function readerCloseDoesNotReplaceResult(target: Isolated, stand: StandIn, route: string) {
   const run = await begin(target, stand, "linger");
   try {
     stand.release();
     await waitFor(() => stand.read(".status-code") === "0" || undefined, `${route}: the account became signed in`);
-    run.child.stdin.write(`${JSON.stringify({ op: "agent-app-sign-in-cancel", name: "codex", attempt: attemptOf(run.frames) ?? "A".repeat(22) })}\n`);
+    const attempt = attemptOf(run.frames) ?? "A".repeat(22);
+    run.child.stdin.write(`${JSON.stringify({ op: "agent-app-sign-in-cancel", name: "codex", attempt })}\n`);
+    await waitFor(() => run.frames.find(frame => frame.event === "agent-app-cancel" && frame.attempt === attempt), `${route}: the sidecar to read the cancel while the login was alive (exit first, no cancel read)`);
+    console.log(`daemon-desktop-agent-apps: ${route}: reader closed on purpose: order run: the cancel was read, then the login exited`);
     stand.exit();
     await settled(run, route);
     check(run.frames.filter(frame => frame.event === "result").length === 1, `${route}: exactly one result frame`);
