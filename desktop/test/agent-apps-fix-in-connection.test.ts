@@ -199,6 +199,8 @@ for (const [cause, input] of groups) {
     try {
       await a.openApps(false);
       a.node<HTMLButtonElement>("apps-fix-connection").click(); await a.advance(1_000);
+      // The card must be there first, so its absence afterwards means it was retired, not that it never showed.
+      check(`${input}, before the supported list`, a, 0, () => assert.equal(a.card().title, RECOVERY[input].title, "the card shows before the newer list"));
       a.unblock();
       a.node<HTMLButtonElement>("view-apps").click(); await a.advance(1_000);
       a.node<HTMLButtonElement>("view-connection").click(); await a.advance(1_000);
