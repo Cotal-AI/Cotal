@@ -5336,6 +5336,55 @@ export const scenarios = [
     assert.deepEqual(confirmed, [["agent 1 in Acme"]], "only the first list was confirmed");
   } },
 
+  // Cancel returns focus to the button that asked the question: Remove's Cancel lands on Remove, and Enter then does not
+  // open Restart. Running and stopped, 0 and 1 names, by Enter and by pointer, and after a changed list asks again.
+  // Cancel sends nothing and leaves the approval ids alone.
+  ...["running", "stopped"].flatMap(availability => [0, 1].flatMap(count => ["enter", "pointer"].map(how => ({
+    name: `service-remove-cancel-returns-to-remove-${availability}-${count}-${how}`, state: { installed: true, connected: true, signedIn: true,
+      ...(availability === "stopped" ? { serviceStopped: true } : {}),
+      servicePortrait: { availability, version: "0.185.3", kind: "app", own: true, agents: Array.from({ length: count }, (_, index) => `agent ${index + 1} in Acme`) } }, act: async page => {
+      await page.click("#view-settings");
+      await page.click("#remove-service");
+      await page.locator("#service-manage-confirmation").waitFor();
+    }, expect: async page => {
+      const before = await page.evaluate(() => (window.__renderState.serviceRequests ?? []).filter(request => request.op !== "service").length);
+      if (how === "enter") await page.locator("#service-manage-cancel").press("Enter");
+      else await page.locator("#service-manage-cancel").click();
+      await page.locator("#service-manage-confirmation").waitFor({ state: "hidden" });
+      assert.equal(await page.evaluate(() => document.activeElement?.id), "remove-service", "focus returns to Remove");
+      await page.keyboard.press("Enter");
+      await page.locator("#service-manage-confirmation").waitFor();
+      assert.equal(await page.locator("#service-manage-title").textContent(), "Remove the background service?", "Enter asks Remove again, not Restart");
+      assert.equal(await page.evaluate(() => (window.__renderState.serviceRequests ?? []).filter(request => request.op !== "service").length), before, "Cancel and re-opening send nothing");
+    } })))),
+  { name: "service-remove-cancel-returns-to-remove-changed-list", state: { installed: true, connected: true, signedIn: true,
+    servicePortrait: { availability: "running", version: "0.185.3", kind: "app", own: true, agents: ["agent 1 in Acme"] } }, act: async page => {
+    await page.click("#view-settings");
+    await page.click("#remove-service");
+    await page.locator("#service-manage-confirmation").waitFor();
+    await page.evaluate(() => { window.__renderState.servicePortrait = { ...window.__renderState.servicePortrait, agents: ["agent 1 in Acme", "agent 2 in Acme"] }; });
+    await page.keyboard.press("Tab");
+    await page.keyboard.press("Enter");
+    await page.locator("#service-manage-agents li").nth(1).waitFor();
+  }, expect: async page => {
+    await page.locator("#service-manage-cancel").press("Enter");
+    await page.locator("#service-manage-confirmation").waitFor({ state: "hidden" });
+    assert.equal(await page.evaluate(() => document.activeElement?.id), "remove-service", "focus returns to Remove after a changed list");
+    const confirmed = await page.evaluate(() => (window.__renderState.serviceRequests ?? []).filter(request => request.op === "remove-service" && request.confirm === true).map(request => request.agents));
+    assert.deepEqual(confirmed, [["agent 1 in Acme"]], "only the first list was confirmed, and Cancel sent nothing more");
+  } },
+  // Control: Restart's Cancel still returns to Restart.
+  { name: "service-restart-cancel-returns-to-restart", state: { installed: true, connected: true, signedIn: true,
+    servicePortrait: { availability: "running", version: "0.185.3", kind: "app", own: true, agents: ["agent 1 in Acme"] } }, act: async page => {
+    await page.click("#view-settings");
+    await page.click("#restart-service");
+    await page.locator("#service-manage-confirmation").waitFor();
+  }, expect: async page => {
+    await page.locator("#service-manage-cancel").press("Enter");
+    await page.locator("#service-manage-confirmation").waitFor({ state: "hidden" });
+    assert.equal(await page.evaluate(() => document.activeElement?.id), "restart-service", "focus returns to Restart");
+  } },
+
 ];
 
 // Audit regressions use the same real UI entry points as the original fixtures.

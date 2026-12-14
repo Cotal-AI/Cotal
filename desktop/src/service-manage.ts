@@ -361,7 +361,10 @@ export function bindServiceManagement(next: Deps): void {
     revealInScroller(node("service-manage-confirmation"));
   });
   node("service-manage-confirm").addEventListener("click", () => { if (review) void submit(review.op, review.lines); });
-  node("service-manage-cancel").addEventListener("click", () => { review = undefined; paint(); node("restart-service").focus(); });
+  node("service-manage-cancel").addEventListener("click", () => {
+    const asked = review?.op === "remove-service" ? "remove-service" : "restart-service";
+    review = undefined; paint(); node(asked).focus();
+  });
   node("service-manage-action").addEventListener("click", () => {
     const fix = offeredFix();
     if (fix) void next.action(fix === "check" ? progressCopy.readService : fix === "start" ? progressCopy.startService : fix === "setup" ? progressCopy.installService : progressCopy.planRepair, () => perform(fix));
