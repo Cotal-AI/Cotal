@@ -23,7 +23,10 @@
  *    action once, otherwise NOT REACHED; where reached, PASS (control: at main a held seat is not read at all).
  *  - T4e each reply equals the no-seat control's reply: PASS where its action was reached.
  *  - M18 a cleanup record and a remote Manager identity that disagree: NOT REACHED (the fixture needs the identity's keys).
- *  Expected at main: 8 passed (M15 to M17 and T4a to T4e), 14 failed (M1 to M14), 1 not reached (M18).
+ *  - T4f, T4g a bare remove with no managed agent asks and removes nothing, beside a held seat and beside a held state that could not be read: FAIL at main,
+ *    where the bare remove takes the one-step path (read from manageDesktopService, not yet run); each is graded only where T4h reached one step.
+ *  - T4h a bare remove with no held seat removes in one step: PASS (control). T4i a bare stop with a held seat asks and stops nothing: PASS (control), or NOT REACHED if refused.
+ *  Expected at main: 10 passed (M15 to M17 and T4a to T4e, T4h, T4i), 16 failed (M1 to M14, T4f, T4g), 1 not reached (M18).
  * A cell whose setup did not produce what it says reads NOT REACHED, which is neither passed nor failed.
  */
 import { spawn, spawnSync } from "node:child_process";
@@ -65,6 +68,10 @@ const LINES = [
   "T4c one confirmation of Remove with a held seat reaches the removal once",
   "T4d one confirmation of Stop with a held seat reaches the stop once",
   "T4e the reply of Restart, Remove and Stop is the one a home with no held seat gives",
+  "T4f a bare remove with a held seat and no managed agent asks and removes nothing",
+  "T4g a bare remove beside a held state that could not be read asks and removes nothing",
+  "T4h a bare remove with no held seat is unchanged: it removes in one step",
+  "T4i a bare stop with a held seat asks and stops nothing",
 ] as const;
 type Line = typeof LINES[number];
 const graded = new Map<Line, boolean>();
@@ -302,6 +309,38 @@ async function cases(): Promise<void> {
     const withoutUnit = (frame: Frame | undefined): string => JSON.stringify({ ...(frame?.result ?? {}), unit: undefined });
     const differing = [...replies].filter(([, [free, withSeat]]) => withoutUnit(free) !== withoutUnit(withSeat)).map(([op]) => op);
     grade(LINES[22], differing.length === 0, { compared: replies.size, differing: differing.join("+") || "none" });
+  }
+
+  // The no-held fast path: a bare remove with no managed agent removes in one step (manageDesktopService). A held seat, and a held state that could not be read,
+  // take the confirmation path instead; a home with no held seat keeps the one step. Each is graded only where its own control removed in one step.
+  const bareRemove = (name: string, testCase: Case): { frame: Frame | undefined; removed: boolean } | undefined => {
+    const setup = place(name, testCase);
+    if (!setup.installed) return undefined;
+    const before = operations(setup).length;
+    const frame = ask(setup, { op: "remove-service" });
+    return { frame, removed: operations(setup).slice(before).includes("disable") };
+  };
+  const control = bareRemove("bare-remove-free", { registrations: [A], seats: [] });
+  const oneStep = control !== undefined && control.frame?.ok === true && control.frame.result?.state === "removed" && control.removed;
+  if (control === undefined) notReached(LINES[25], "setup-did-not-hold");
+  else grade(LINES[25], oneStep, { state: String(control.frame?.result?.state ?? "absent"), removed: control.removed });
+  for (const [line, name, testCase] of [
+    [LINES[23], "bare-remove-held", { registrations: [A], seats: [held()] }],
+    [LINES[24], "bare-remove-unread", { registrations: [A], seats: [{ child: "gone", unreadable: true }] }],
+  ] as [Line, string, Case][]) {
+    if (!oneStep) { notReached(line, "the-control-without-a-held-seat-did-not-remove-in-one-step"); continue; }
+    const got = bareRemove(name, testCase);
+    if (got === undefined) { notReached(line, "setup-did-not-hold"); continue; }
+    grade(line, got.frame?.ok === true && got.frame.result?.state === "needs-confirm" && !got.removed, { state: String(got.frame?.result?.state ?? "absent"), removed: got.removed });
+  }
+  const bareStop = place("bare-stop", { registrations: [A], seats: [held()] });
+  if (!bareStop.installed) notReached(LINES[26], "setup-did-not-hold");
+  else {
+    const before = operations(bareStop).length;
+    const reply = ask(bareStop, { op: "stop" });
+    const stopped = operations(bareStop).slice(before).includes("stop");
+    if (reply?.ok !== true) notReached(LINES[26], "the-bare-stop-was-refused-and-not-asked");
+    else grade(LINES[26], reply.result?.state === "needs-confirm" && !stopped, { state: String(reply.result?.state ?? "absent"), stopped });
   }
 }
 
