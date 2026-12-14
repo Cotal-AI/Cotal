@@ -1,10 +1,12 @@
 /** Participant-side construction and result-binding cells for remote retained validation. */
 import assert from "node:assert/strict";
-import { mintLifecycleUid, newIdentity, type RemoteRetainedAgentValidationResult } from "@cotal-ai/core";
+import { mintLifecycleUid, newIdentity, type RemoteRetainedAgentRefusalResult, type RemoteRetainedAgentValidationResult } from "@cotal-ai/core";
 import {
   currentRegistrationProof,
   remoteRetainedAgentValidationRequest,
   retainedAgentAuthority,
+  retainedAgentValidationAnswer,
+  RetainedAgentRefusalError,
 } from "../src/remote-authority.js";
 
 let pass = 0;
@@ -102,7 +104,39 @@ await rejects("unknown result fields are refused", () => retainedAgentAuthority(
 await rejects("unknown authority fields are refused", () => retainedAgentAuthority({ ...result, authority: { ...authority, credential: "leak" } } as never, request), /invalid or replacement authority/);
 await rejects("non-string authority entries are refused", () => retainedAgentAuthority({ ...result, authority: { ...authority, scope: ["role:worker", 7] } } as never, request), /invalid or replacement authority/);
 
-const expected = 21;
+const refusalBase: RemoteRetainedAgentRefusalResult = {
+  v: 1,
+  kind: "manager-retained-agent-refusal",
+  space: request.space,
+  owner,
+  actor: request.actor,
+  instanceId: request.instanceId,
+  managerLifecycleUid: request.managerLifecycleUid,
+  requestId: request.requestId,
+  registrationProof: request.registrationProof,
+  serveEpoch: request.serveEpoch,
+  target,
+  reason: "retired",
+};
+for (const reason of ["revoked", "retired", "superseded", "unknown-lifecycle"] as const) {
+  await cell(`typed refusal ${reason} binds coordinates and throws RetainedAgentRefusalError`, () => {
+    const refusal: RemoteRetainedAgentRefusalResult = { ...refusalBase, reason };
+    const answer = retainedAgentValidationAnswer(refusal, request);
+    assert.equal(answer.ok, false);
+    if (answer.ok) return;
+    assert.deepEqual(answer.refusal, refusal);
+    assert.throws(
+      () => retainedAgentAuthority(refusal, request),
+      (e: unknown) => e instanceof RetainedAgentRefusalError && e.reason === reason && e.lifecycleUid === target.lifecycleUid && e.seat === `${owner}.${target.actor}`,
+    );
+  });
+}
+await rejects("typed refusal rejects an unknown reason", () => retainedAgentValidationAnswer({ ...refusalBase, reason: "bogus" } as never, request), /invalid refusal reason/);
+await rejects("typed refusal rejects a different request id", () => retainedAgentValidationAnswer({ ...refusalBase, requestId: `req${mintLifecycleUid()}` }, request), /different lifecycle or target/);
+await rejects("typed refusal rejects a foreign owner", () => retainedAgentValidationAnswer({ ...refusalBase, owner: `u_${"b".repeat(26)}` }, request), /different lifecycle or target/);
+await rejects("typed refusal rejects unknown fields", () => retainedAgentValidationAnswer({ ...refusalBase, actorToken: "leak" } as never, request), /non-closed result/);
+
+const expected = 29;
 if (pass !== expected || fail !== 0) {
   console.error(`remote retained authority smoke failed: ${pass}/${expected} passed, ${fail} failed`);
   process.exit(1);

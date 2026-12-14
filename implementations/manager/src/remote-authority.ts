@@ -24,6 +24,7 @@ import {
   remoteManagerParticipationAuthorizationRequest as coreParticipationAuthorizationRequest,
   remoteManagerParticipationAuthorized as coreParticipationAuthorized,
   REMOTE_MANAGER_IDENTITY_NAMES,
+  REMOTE_RETAINED_AGENT_REFUSAL_REASONS,
   type Identity,
   type RemoteManagerAdminAuthorizationRequest,
   type RemoteManagerAdminAuthorizationResult,
@@ -41,8 +42,10 @@ import {
   type RemoteManagedAgentPrepareRetirementResult,
   type RemoteManagedAgentRuntimeRequest,
   type RemoteManagedAgentRuntimeResult,
+  type RemoteRetainedAgentRefusalReason,
+  type RemoteRetainedAgentRefusalResult,
+  type RemoteRetainedAgentValidationAnswer,
   type RemoteRetainedAgentValidationRequest,
-  type RemoteRetainedAgentValidationResult,
   type RemoteRunAdmissionRequest,
   type RemoteRunAdmissionResult,
   type RemoteRunAttemptRequest,
@@ -516,20 +519,53 @@ export function currentRegistrationProof(material: RemoteManagerAuthorityMateria
   return proof;
 }
 
-/** Bind a host result back to every request coordinate before Manager consumes its authority row. */
-export function retainedAgentAuthority(
-  result: RemoteRetainedAgentValidationResult,
+const RETAINED_VALIDATION_COORDINATE_KEYS = [
+  "actor", "instanceId", "kind", "managerLifecycleUid", "owner",
+  "registrationProof", "requestId", "serveEpoch", "space", "target", "v",
+] as const;
+
+/** Typed refusal returned by the host for a retained-agent validation request. Callers inspect
+ *  `reason` and `lifecycleUid` directly rather than matching on error text. */
+export class RetainedAgentRefusalError extends Error {
+  readonly seat: string;
+  readonly lifecycleUid: string;
+  readonly reason: RemoteRetainedAgentRefusalReason;
+  constructor(readonly refusal: RemoteRetainedAgentRefusalResult) {
+    const seat = `${refusal.target.owner}.${refusal.target.actor}`;
+    super(`retained agent validation refused for ${seat} (lifecycle ${refusal.target.lifecycleUid}): ${refusal.reason}`);
+    this.name = "RetainedAgentRefusalError";
+    this.seat = seat;
+    this.lifecycleUid = refusal.target.lifecycleUid;
+    this.reason = refusal.reason;
+  }
+}
+
+function sameRetainedValidationCoordinates(
+  result: RemoteRetainedAgentValidationAnswer,
   request: RemoteRetainedAgentValidationRequest,
-): RetainedAgentAuthority {
-  exactKeys(result, [
-    "actor", "authority", "instanceId", "kind", "managerLifecycleUid", "owner",
-    "registrationProof", "requestId", "serveEpoch", "space", "target", "v",
-  ], "manager retained-agent validation");
-  if (result.v !== 1 || result.kind !== "manager-retained-agent-validation" ||
-      result.space !== request.space || result.actor !== request.actor || result.instanceId !== request.instanceId ||
-      result.managerLifecycleUid !== request.managerLifecycleUid || result.requestId !== request.requestId ||
-      result.registrationProof !== request.registrationProof || result.serveEpoch !== request.serveEpoch ||
-      JSON.stringify(result.target) !== JSON.stringify(request.target) || result.owner !== request.target.owner)
+): boolean {
+  return result.v === 1 &&
+    result.space === request.space && result.actor === request.actor && result.instanceId === request.instanceId &&
+    result.managerLifecycleUid === request.managerLifecycleUid && result.requestId === request.requestId &&
+    result.registrationProof === request.registrationProof && result.serveEpoch === request.serveEpoch &&
+    JSON.stringify(result.target) === JSON.stringify(request.target) && result.owner === request.target.owner;
+}
+
+/** Bind a host retained-validation answer (authority or closed typed refusal) to every request coordinate. */
+export function retainedAgentValidationAnswer(
+  result: RemoteRetainedAgentValidationAnswer,
+  request: RemoteRetainedAgentValidationRequest,
+): { ok: true; authority: RetainedAgentAuthority } | { ok: false; refusal: RemoteRetainedAgentRefusalResult } {
+  if (result !== null && typeof result === "object" && !Array.isArray(result) && result.kind === "manager-retained-agent-refusal") {
+    exactKeys(result, [...RETAINED_VALIDATION_COORDINATE_KEYS, "reason"], "manager retained-agent validation");
+    if (!sameRetainedValidationCoordinates(result, request))
+      throw new Error("manager retained-agent validation returned different lifecycle or target coordinates");
+    if (typeof result.reason !== "string" || !(REMOTE_RETAINED_AGENT_REFUSAL_REASONS as readonly string[]).includes(result.reason))
+      throw new Error("manager retained-agent validation returned an invalid refusal reason");
+    return { ok: false, refusal: result };
+  }
+  exactKeys(result, [...RETAINED_VALIDATION_COORDINATE_KEYS, "authority"], "manager retained-agent validation");
+  if (result.kind !== "manager-retained-agent-validation" || !sameRetainedValidationCoordinates(result, request))
     throw new Error("manager retained-agent validation returned different lifecycle or target coordinates");
   const authority = result.authority;
   if (!authority || typeof authority !== "object" || Array.isArray(authority) ||
@@ -543,7 +579,18 @@ export function retainedAgentAuthority(
       (authority.parent !== undefined && typeof authority.parent !== "string"))
     throw new Error("manager retained-agent validation returned an invalid or replacement authority");
   parseOptionalRootExpiresAt(authority.rootExpiresAt, "retained agent authority");
-  return authority;
+  return { ok: true, authority };
+}
+
+/** Bind a host result back to every request coordinate before Manager consumes its authority row.
+ *  Throws {@link RetainedAgentRefusalError} on a closed typed refusal. */
+export function retainedAgentAuthority(
+  result: RemoteRetainedAgentValidationAnswer,
+  request: RemoteRetainedAgentValidationRequest,
+): RetainedAgentAuthority {
+  const answer = retainedAgentValidationAnswer(result, request);
+  if (!answer.ok) throw new RetainedAgentRefusalError(answer.refusal);
+  return answer.authority;
 }
 
 export function remoteManagerGoalIndexScanRequest(

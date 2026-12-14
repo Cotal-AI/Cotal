@@ -4,12 +4,12 @@ import { validateRetainedManagedAgent } from "./continuity.js";
 import { deriveOwnerForIdpSubject } from "./derive.js";
 import { verifyIdpToken } from "./idp.js";
 import { findInteractiveActor, ledgerAuthorizeGrant } from "./ledger.js";
-import { completeRemoteRetainedAgentValidation } from "./retained-manager-validation.js";
+import { classifyRemoteRetainedAgentRefusal, completeRemoteRetainedAgentRefusal, completeRemoteRetainedAgentValidation, retainedAgentRefusalAuditLine } from "./retained-manager-validation.js";
 import { readJsonBody, REFUSAL_STATUS, refuseCapability, refuseExchange, RequestBodyError, send, sendRequestError } from "./service-http.js";
 import type { ExchangePolicy } from "./service-exchange-routes.js";
 import type { HandlerCtx, ManagedLifecycleActivationRequest, ManagedLifecycleActivationResult } from "./service.js";
 
-type ManagerAuthorityDispatchCtx = Pick<HandlerCtx, "space" | "dir" | "secrets" | "managerServiceAuthority" | "maintainRemoteManager" | "validateRetainedAgent" | "enrollManagedAgent" | "prepareManagedAgentRetirement" | "scanManagerGoalIndex" | "authorizeManagerAdmin" | "authorizeManagerParticipation" | "admitManagerRun" | "submitManagerRun" | "issueManagerRunAttempt" | "revokeManagerRun" | "cancelManagerRun">;
+type ManagerAuthorityDispatchCtx = Pick<HandlerCtx, "space" | "dir" | "secrets" | "managerServiceAuthority" | "maintainRemoteManager" | "validateRetainedAgent" | "readRetainedLifecycleHead" | "enrollManagedAgent" | "prepareManagedAgentRetirement" | "scanManagerGoalIndex" | "authorizeManagerAdmin" | "authorizeManagerParticipation" | "admitManagerRun" | "submitManagerRun" | "issueManagerRunAttempt" | "revokeManagerRun" | "cancelManagerRun">;
 
 /** Dispatch one already-authenticated manager-authority body through the fixed host validator. */
 export async function dispatchManagerAuthorityRequest(
@@ -40,6 +40,14 @@ export async function dispatchManagerAuthorityRequest(
       scope: row.scope ?? [],
       request: body.request as RemoteRetainedAgentValidationRequest,
     });
+    if (ctx.readRetainedLifecycleHead !== undefined) {
+      const refusalReason = await classifyRemoteRetainedAgentRefusal(ctx.dir, retained.target, ctx.readRetainedLifecycleHead);
+      if (refusalReason !== undefined) {
+        const refusal = completeRemoteRetainedAgentRefusal(retained, owner, refusalReason);
+        console.error(retainedAgentRefusalAuditLine(refusal));
+        return refusal;
+      }
+    }
     const authority = await validateRetainedManagedAgent({
       store: ctx.secrets,
       dir: ctx.dir,

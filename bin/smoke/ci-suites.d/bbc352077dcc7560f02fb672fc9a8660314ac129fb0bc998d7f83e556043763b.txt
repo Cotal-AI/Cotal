@@ -1,0 +1,2 @@
+# Durable create-only managed-agent revoke tombstones and retained-agent typed revoked refusals.
+smoke:revoke-tombstone:auth

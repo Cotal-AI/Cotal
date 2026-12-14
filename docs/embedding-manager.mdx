@@ -275,10 +275,18 @@ A host that resumes retained managed actors also implements
 `remoteAuthority.validateRetainedAgent`. The participant sends back the actor token and sentinel it
 already holds, plus the `nextRegistrationProof` returned by the activation response. That proof is
 host-issued after registration and binds the manager owner, actor, lifecycle, identity nkeys, current
-registration revision, and serving epoch. The host checks it against the current open manager gate,
-validates the retained secrets against its current managed row, and returns only the non-secret
-authority shape. The manager binds every result coordinate and the returned authority back to its
-inventory before use. Do not copy the provider's `issuer.json` or `callout.json` into the participant
+registration revision, and serving epoch. The host checks that proof against the current open manager gate and owner scope. When the retained
+secrets match the current managed row at the target lifecycle, the host returns the non-secret
+`manager-retained-agent-validation` authority shape. When the host can confirm from its ledger and
+lifecycle registry that the target lifecycle is revoked, superseded, retired or absent from both stores, it
+returns a closed `manager-retained-agent-refusal` answer with the echoed coordinates and `reason`
+set to `revoked`, `superseded`, `retired`, or `unknown-lifecycle`. Token mismatches at the target lifecycle,
+contradictions between the ledger and the registry, active or retiring heads with no ledger row,
+and registry read faults stay untyped refusals so a damaged local token or a registry fault never
+stops a live seat. If the entire actor ledger directory is lost, a seat that never activated has no
+lifecycle head and no tombstone, so retained validation reports `unknown-lifecycle` and stops the
+seat; a seat whose lifecycle head is still `active` or `retiring` stays untyped. The manager binds
+every result coordinate back to its inventory before it acts on the answer. Do not copy the provider's `issuer.json` or `callout.json` into the participant
 store. Both contain private signing or exchange authority.
 
 The same composition supplies `remoteAuthority.agentBearerExchangeUrl`, the pinned public auth-service
