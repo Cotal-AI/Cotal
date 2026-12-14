@@ -91,17 +91,20 @@ if (subcommand === "tool-seat") {
     await mesh.start();
     trace({ kind: "tool-joined", runCapability: config.capabilities?.includes("run"), managerPinned: !!config.managerInstanceId });
     if (tool) trace({ kind: "tool-guidance", truthful: tool.description.includes("managed agent on a user-auth mesh") && !tool.description.includes("static authentication with issued caller authority") });
-    if (["toolask", "toolasklost", "toolaskstop"].includes(config.name)) {
+    if (["toolask", "toolasklost", "toolaskstop", "toolaskcold", "toolaskidle"].includes(config.name)) {
       if (config.name === "toolask") {
         mesh.ep.tap(() => trace({ kind: "tool-ask-notice" }), {
           subject: turnNoticeFilter(config.space, config.managerInstanceId!, mesh.ep.serviceRailCaller()),
         });
       }
       let args: Record<string, unknown> | undefined;
+      let goalIds: string[] = [];
       await waitFor(() => {
-        const relay = mesh.peekPendingTurns()?.text.match(/command="run-answer", self=true and args=(\{.*\})\.$/m)?.[1];
-        if (!relay) return false;
+        const peek = mesh.peekPendingTurns();
+        const relay = peek?.text.match(/command="run-answer", self=true and args=(\{.*\})\.$/m)?.[1];
+        if (!relay || !peek) return false;
         args = JSON.parse(relay.replace("<json record>", '{"estimate":7}'));
+        goalIds = peek.goalIds;
         return true;
       });
       const describe = specs.find((s) => s.name === "cotal_describe")!;
@@ -110,8 +113,21 @@ if (subcommand === "tool-seat") {
       trace({ kind: "tool-ask-pulled", args });
       const ready = `answer-${config.name}`;
       await waitFor(() => existsSync(process.env.MC_CONTROL!) && readFileSync(process.env.MC_CONTROL!, "utf8") === ready);
+      if (config.name === "toolaskcold") {
+        // Simulate a restarted MCP/tool process whose in-memory activeTurns map is empty while the
+        // hosting Manager still holds the pending ask relay.
+        (mesh as unknown as { activeTurns: Map<string, unknown> }).activeTurns.clear();
+      } else if (config.name === "toolaskidle") {
+        // Surface the relayed ask and end the host turn (working -> idle), firing onTurnBoundary.
+        mesh.commitSurfacedTurns(goalIds);
+        await mesh.setStatus("working");
+        await mesh.setStatus("idle");
+        const settleEnd = Date.now() + 2_000;
+        while (mesh.activeTurnCount() > 0 && Date.now() < settleEnd) await new Promise((r) => setTimeout(r, 50));
+      }
+      const activeBeforeAnswer = mesh.activeTurnCount();
       const answer = await invoke.run(mesh, config, parseToolArgs(invoke, { endpoint: "manager", command: "run-answer", self: true, args, timeoutMs: 4000 }));
-      trace({ kind: "tool-ask-answer", describeOk: described.isError !== true, hasRunTool: !!tool, ...answer });
+      trace({ kind: "tool-ask-answer", describeOk: described.isError !== true, hasRunTool: !!tool, activeBeforeAnswer, ...answer });
       if (config.name === "toolaskstop") {
         // The first refusal dropped the cached bearer. The same answer now needs a fresh exchange.
         const fresh = await invoke.run(mesh, config, parseToolArgs(invoke, { endpoint: "manager", command: "run-answer", self: true, args, timeoutMs: 4000 }));
@@ -422,6 +438,7 @@ try {
   writeFileSync(join(root, ".cotal", "agents", "owned.md"), "---\nname: owned\nagent: u4-seat\ncapabilities: [spawn]\nsubscribe: []\nallowSubscribe: []\nallowPublish: []\n---\nNative owned seat.\n");
   const callArgs = { store: hostStore, dir: hostDir };
   const servedAnswers: string[] = [];
+  const authorityOperatorCalls: Array<{ instance: string; runId?: string; answering: boolean }> = [];
   const receivedAnswers: Array<{ instance: string; subject: EpServeContext["subject"] }> = [];
   const receivedPeerPulls: string[] = [];
   const callAuthority = (request: Parameters<NonNullable<typeof cotalAuthProvider.managerServiceAuthority>>[0]["request"]) => cotalAuthProvider.managerServiceAuthority!({ ...callArgs, request });
@@ -466,6 +483,13 @@ try {
       runHosting: remote.remoteRunHosting({ state, owner, registrationProof: proof, accountPublicKey: standing.accountPublicKey, processEpoch: registered.processEpoch,
         requestRunAdmission: (request) => cotalAuthProvider.requestRemoteRunAdmission!({ ...callArgs, request }),
         requestRunAttempt: (request) => {
+          if (request.operator) {
+            authorityOperatorCalls.push({
+              instance: state.instanceId,
+              runId: request.operator.runId ?? request.operator.answers?.runId,
+              answering: request.operator.answers !== undefined,
+            });
+          }
           if (request.operator?.served) servedAnswers.push(request.operator.served);
           return cotalAuthProvider.requestRemoteRunAttempt!({ ...callArgs, request });
         }, call: callAuthority,
@@ -729,6 +753,47 @@ try {
   const askJournal = (await status(askRun)).journal as Array<{ step?: string; answer?: { value?: { estimate?: number }; by?: string } }>;
   check("the run records the matching typed answer under the managed seat's name",
     askJournal.some((row) => row.step === "/ask:size#0" && row.answer?.by === "toolask" && row.answer.value?.estimate === 7));
+  for (const [actor, label] of [
+    ["toolaskcold", "a managed seat with empty in-memory activeTurns routes its first self run-answer to its hosting Manager"],
+    ["toolaskidle", "a managed seat whose host turn ended (working->idle) still routes its first self run-answer to its hosting Manager"],
+  ] as const) {
+    writeAskPersona(root, actor);
+    const beforeServed = servedAnswers.length;
+    const beforeReceived = receivedAnswers.length;
+    const beforeAuthority = authorityOperatorCalls.length;
+    const runId = await start(askSource(actor, state.instanceId, "60s"));
+    await until(() => !!askTrace(actor, "tool-ask-pulled"), `${actor} pulled its relayed ask`);
+    writeFileSync(controlPath, `answer-${actor}`);
+    await until(() => !!askTrace(actor, "tool-ask-answer"), `${actor} attempted its unpinned self run-answer`);
+    const reply = askTrace(actor, "tool-ask-answer")!;
+    const receivedForSeat = receivedAnswers.slice(beforeReceived).filter(({ subject }) => subject.caller.actor === actor && subject.caller.uid === reply.uid);
+    const receivedOnHost = receivedForSeat.filter(({ instance }) => instance === state.instanceId);
+    const receivedOnSibling = receivedForSeat.filter(({ instance }) => instance === stateB.instanceId);
+    const authCalls = authorityOperatorCalls.slice(beforeAuthority).filter((c) => c.runId === runId);
+    const authOnHost = authCalls.filter((c) => c.instance === state.instanceId).length;
+    const authOnSibling = authCalls.filter((c) => c.instance === stateB.instanceId).length;
+    const servedInstOnHost = servedAnswers.slice(beforeServed).some((subject) => {
+      const route = parseEpSubject(subject);
+      return route?.plane === "request" && route.route === "inst" && route.instanceId === state.instanceId &&
+        route.command === "run-answer" && route.target?.mode === "self" && route.caller.owner === owner &&
+        route.caller.actor === actor && route.caller.uid === reply.uid;
+    });
+    cell(label,
+      reply.isError !== true &&
+      String(reply.text).includes(`answered by instance ${state.instanceId}`) &&
+      servedInstOnHost &&
+      receivedOnHost.length === 1 &&
+      receivedOnHost[0]?.subject.route === "inst" &&
+      receivedOnSibling.length === 0 &&
+      authOnHost >= 2 &&
+      authOnSibling === 0,
+      { reply, receivedOnHost: receivedOnHost.length, receivedOnSibling: receivedOnSibling.length, routes: receivedForSeat.map((r) => `${r.instance}:${r.subject.route}`), authOnHost, authOnSibling });
+    if (reply.isError !== true) {
+      await until(async () => ((await status(runId)).status as { state?: string }).state === "completed", `${actor} ask run completed`);
+    } else {
+      drives.get(runId)?.release(`${actor} ask answer failed in red cell`);
+    }
+  }
   const timerNc = await connect({ servers, ...standaloneConnectOpts({ creds: delivery.ep.wireCreds(), tls: false }), maxReconnectAttempts: 0 });
   connections.push(timerNc);
   timerWriter = await hostTimerWriter(timerNc, space, { pollMs: 1000 });

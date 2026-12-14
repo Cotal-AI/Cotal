@@ -55,6 +55,15 @@ export interface ActiveTurn {
   surfaced: boolean;
 }
 
+/** Whether a relayed turn carries an unexpired `ask` or `checkpoint` pause token. */
+export function hasOpenPauseToken(turn: Pick<ActiveTurn, "payload" | "deadlineAt">, now = Date.now()): boolean {
+  if (turn.deadlineAt !== undefined && turn.deadlineAt <= now) return false;
+  try {
+    const p = JSON.parse(turn.payload) as { ask?: { token?: unknown }; checkpoint?: { token?: unknown } } | null;
+    return typeof p?.ask?.token === "string" || typeof p?.checkpoint?.token === "string";
+  } catch { return false; }
+}
+
 /** Largest epoch-ms a `Date` can hold; past it `toISOString()` throws. */
 const MAX_DATE_MS = 8.64e15;
 
@@ -101,7 +110,7 @@ function renderPauseAnswer(p: { run?: unknown; step?: unknown }, value: string):
     + ` with endpoint="manager", command="run-answer", self=true and args=`
     + `{"runId":${JSON.stringify(p.run)},"stepKey":${JSON.stringify(p.step)},"value":${value}}.`
     + `\nReplace ${value} with your answer. This route uses your own seat identity and needs no run grant or run-status read.`
-    + ` Do not use cotal_yield to answer this request: yielding or ending your host turn submits no value and can withdraw your answer authorization.`;
+    + ` Do not use cotal_yield to answer this request: yielding submits no value and withdraws your answer authorization; ending your host turn submits no value either.`;
 }
 
 /** An escalated `checkpoint` relayed as a turn: the question, the record wanted when the pause
@@ -188,6 +197,8 @@ export class AgentTurns {
   private pullTrouble?: string;
   /** A requested pull still needs to run after an in-flight pull or an offline binding. */
   private turnPullAgain = false;
+  /** The currently running pull, so a caller refreshing before a pause check can await it. */
+  private turnPollInFlight?: Promise<void>;
 
   private turnRelayAuthorized(): boolean {
     return this.config.turnRelay !== false || this.nativeTurnLeaseValid();
@@ -316,8 +327,19 @@ export class AgentTurns {
    *  dropped. Only a manager-launched seat (`hasTurnRelay`) pulls; any failure to reach the
    *  launching manager is passed to {@link turnPullFailed}. */
   async pollTurns(): Promise<void> {
-    if (!this.turnRelayAuthorized() || !this._connected || this._stopping || this.turnPollBusy || this.quiesced) return;
+    if (!this.turnRelayAuthorized() || !this._connected || this._stopping || this.quiesced) return;
+    if (this.turnPollBusy) {
+      await this.turnPollInFlight;
+      return;
+    }
     this.turnPollBusy = true;
+    const run = this.runTurnPoll();
+    this.turnPollInFlight = run;
+    try { await run; }
+    finally { if (this.turnPollInFlight === run) this.turnPollInFlight = undefined; }
+  }
+
+  private async runTurnPoll(): Promise<void> {
     this.turnPullAgain = false;
     this.yieldedSincePull.clear();
     try {
@@ -355,6 +377,7 @@ export class AgentTurns {
       }
     } finally {
       this.turnPollBusy = false;
+      this.turnPollInFlight = undefined;
       if (this.turnPullAgain) this.requestTurnPull();
     }
   }
