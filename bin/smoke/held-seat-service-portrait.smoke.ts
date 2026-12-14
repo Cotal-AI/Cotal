@@ -162,19 +162,31 @@ try {
   // Setup refuses a Manager that is not answering yet and names its state in the error's cause code, so the Manager is read again by status within a budget.
   const settled = (row: { state?: string; instanceId?: string } | undefined): boolean => row?.state === "answering" && typeof row.instanceId === "string";
   let polls = 0;
+  // What the last status read looked like, as numbers and words. Status is read without --space: with it, a space that has no Manager row is a refusal and not a row.
+  const lastStatus: { exit: number | "timeout" | "none"; resultObject: boolean; managerRows: number | null; keys: string } = { exit: "none", resultObject: false, managerRows: null, keys: "" };
   if (!settled(managerRow)) {
     await until(async () => {
       polls++;
-      const status = json((await run(["daemon", "status", "--space", space, "--json", "--daemon-home", daemonHome], 30_000)).stdout)?.result;
-      managerRow = (status?.managers as Array<{ space?: string; state?: string; instanceId?: string }> | undefined)?.find((row) => row.space === space);
+      const read = await run(["daemon", "status", "--json", "--daemon-home", daemonHome], 30_000);
+      const envelope = json(read.stdout);
+      const status = envelope?.result;
+      lastStatus.exit = read.timeout ? "timeout" : read.exit ?? "none";
+      lastStatus.resultObject = status !== null && typeof status === "object" && !Array.isArray(status);
+      lastStatus.keys = lastStatus.resultObject ? Object.keys(status).filter((key) => /^[A-Za-z][A-Za-z0-9]{0,30}$/.test(key)).sort().slice(0, 40).join(",") : "";
+      const rows = Array.isArray(status?.managers) ? status.managers as Array<{ space?: string; state?: string; instanceId?: string }> : undefined;
+      lastStatus.managerRows = rows?.length ?? null;
+      managerRow = rows?.find((row) => row.space === space);
       return settled(managerRow);
     }, SETUP_BUDGET_MS);
   }
   const instanceId = settled(managerRow) ? managerRow!.instanceId : undefined;
   const answering = instanceId !== undefined;
   const managerWord = closedWord(managerRow?.state, ["answering", "starting", "restarting", "refused", "stopping", "stopped"]);
-  const setupCode = closedWord(setupEnvelope?.error?.cause?.code ?? setupEnvelope?.error?.code, ["STARTING", "RESTARTING", "REFUSED", "STOPPING", "STOPPED", "LIFECYCLE_BLOCKED",
-    "DEPENDENCY_UNAVAILABLE", "AUTH_REQUIRED", "TARGET_NOT_FOUND", "UNSUPPORTED", "CONFLICT", "USAGE_INVALID", "PERMISSION_DENIED", "NOT_USER_AUTH", "NO_AVAILABLE_CONNECTOR"]);
+  // A code is a fixed label, so it is printed when it has a code's shape; any other value, which could be text, prints as `other`.
+  const codeWord = (value: unknown): string => value === undefined || value === null ? "absent" : typeof value === "string" && /^[A-Z][A-Z_-]{0,39}$/.test(value) ? value : "other";
+  const setupCode = codeWord(setupEnvelope?.error?.code);
+  const setupCauseCode = codeWord(setupEnvelope?.error?.cause?.code);
+  const setupOutcome = closedWord(setupEnvelope?.outcome, ["ok", "no-op", "refused", "unknown", "partial", "failed"]);
   const spawned = answering ? await run(["spawn", "--harness", "held-portrait-stand-in", "--on", instanceId!, "--name", seatName, "--detach", "--no-events", "--space", space, "--json"]) : undefined;
   const appeared = spawned?.exit === 0 && await until(() => existsSync(join(root, "seat.pid")), 30_000);
   seatPid = appeared ? Number(readFileSync(join(root, "seat.pid"), "utf8")) : undefined;
@@ -182,7 +194,8 @@ try {
   const entries = await drainSeats(seatRoot).catch(() => []);
   const custodied = entries.filter((entry) => entry.state === "live-child").length;
   grade(LINES[0], userctl(["show-environment"])?.status === 0 && answering && appeared === true && seatStart !== undefined && custodied === 1,
-    { userManager: true, installed, setupExit: setupRun.timeout ? "timeout" : setupRun.exit, setupCode, managerState: managerWord, statusPolls: polls, hostedManager: answering,
+    { userManager: true, installed, setupExit: setupRun.timeout ? "timeout" : setupRun.exit, setupOutcome, setupCode, setupCauseCode, managerState: managerWord, statusPolls: polls,
+      statusExit: lastStatus.exit, statusResultObject: lastStatus.resultObject, statusManagerRows: lastStatus.managerRows, statusKeys: lastStatus.keys, hostedManager: answering,
       seatStarted: appeared === true, censusEntries: entries.length, custodied });
   need(LINES[0]);
   grade(LINES[1], named, { installed, receiptNamesUnit: receipt?.unit === unitName, loaded: unitState === "loaded", fileListed: listUnitFiles().includes(unitName) });
