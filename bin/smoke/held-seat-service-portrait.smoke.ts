@@ -88,8 +88,12 @@ if (unitsBefore === undefined) { console.log(GATED); process.exit(0); }
 
 const unitDirectory = join(process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config"), "systemd", "user");
 const listUnitFiles = (): string[] => { try { return readdirSync(unitDirectory).filter((name) => /^cotal-/.test(name)).sort(); } catch { return []; } };
+/** A unit file name is printed as one of the two forms the product's own check accepts (`isOwnedUnitName`), with the hash replaced by its length, and any other name as `other`. */
+const unitFileForm = (name: string): string =>
+  /^cotal-daemon\.service$/.test(name) ? "cotal-daemon.service" : /^cotal-daemon-[0-9a-f]{16}\.service$/.test(name) ? "cotal-daemon-<16 hex>.service"
+    : /^cotal-[0-9a-f]{64}\.service$/.test(name) ? "cotal-<64 hex>.service" : "other";
 const printListing = (when: string, files: string[], seats: string[] | undefined): void =>
-  console.log(`INFO ${when}: unit files named cotal-* ${files.length} [${files.map((f) => f.replace(/[0-9a-f]{16}/, "<hex16>").replace(/[0-9a-f]{64}/, "<hex64>")).join(", ")}], cotal-seat units ${seats?.length ?? "unread"}`);
+  console.log(`INFO ${when}: unit files named cotal-* ${files.length} [${files.map(unitFileForm).join(", ")}], cotal-seat units ${seats?.length ?? "unread"}`);
 const filesBefore = listUnitFiles();
 printListing("before", filesBefore, unitsBefore);
 
@@ -111,9 +115,28 @@ const run = (argv: string[], timeoutMs = 120_000): Promise<BoundedCommandResult>
 const json = (text: string): any => { try { return JSON.parse(text); } catch { return undefined; } };
 /** A value printed only if it is one of a closed list: `absent` for no value and `other` for any value outside the list. */
 const closedWord = (value: unknown, words: readonly string[]): string => value === undefined || value === null ? "absent" : typeof value === "string" && words.includes(value) ? value : "other";
-/** A code is a fixed label, so it is printed when it has a code's shape; any other value, which could be text, prints as `other`. */
-const codeWord = (value: unknown): string => value === undefined || value === null ? "absent" : typeof value === "string" && /^[A-Z][A-Z_-]{0,39}$/.test(value) ? value : "other";
 const OUTCOMES = ["ok", "no-op", "refused", "unknown", "partial", "failed"] as const;
+/** The envelope's own error codes (packages/workspace/src/output.ts: USAGE_CODES, BOUNDARY_CODES and the three operation codes). */
+const ERROR_CODES = ["USAGE_INVALID", "SCHEMA_INVALID", "PERMISSION_DENIED", "AUTH_REQUIRED", "TARGET_UNAVAILABLE", "TARGET_NOT_FOUND", "TARGET_AMBIGUOUS", "DEPENDENCY_UNAVAILABLE",
+  "UNSUPPORTED", "CONFLICT", "LIFECYCLE_BLOCKED", "OPERATION_UNKNOWN", "OPERATION_PARTIAL", "OPERATION_FAILED"] as const;
+/** The native codes the setup and status paths put under `error.cause.code` (bin/daemon/setup.ts, command.ts, guidance.ts, and the endpoint's refusals). Any other value prints as `other`. */
+const CAUSE_CODES = ["ACCOUNT_DESIRED", "ANOTHER_INSTALLATION", "BAD_FIELD", "CREDENTIAL_EXPIRED", "IDP_MISMATCH", "LOCAL-STATE-ERROR", "NO_AVAILABLE_CONNECTOR", "NOT_ANSWERING",
+  "NOT_REGISTERED", "NOT_REQUESTED", "NOT_SIGNED_IN", "NOT_USER_AUTH", "RUNNING_WITHOUT_UNIT", "UNAVAILABLE", "WORKER_LAUNCH_FAILED", "NOT_RUNNING", "NO_RUNTIME_DIR",
+  "PEER_NOT_LOCK_OWNER", "PEER_UID_MISMATCH", "UNSUPPORTED_PLATFORM", "STARTING", "ANSWERING", "RESTARTING", "REFUSED", "STOPPING", "STOPPED"] as const;
+/** The top-level fields of the daemon's status result (bin/daemon/protocol.ts, `DaemonStatus`). A key outside this list is counted and not named. */
+const STATUS_KEYS = ["logoutCleanupProgress", "serviceIdentityRepair", "hostedHandoff", "runtimeNotice", "vitals", "vitalsError", "computer", "computerNameWarning", "diskFull", "update",
+  "account", "reconnectNotSaved", "generation", "managers", "agents", "state", "protocol", "version", "pid", "startedAt", "uptimeMs"] as const;
+/** The status result's key names from the list above, sorted, and how many keys fell outside it. */
+const statusKeyNames = (status: object): string => {
+  const keys = Object.keys(status);
+  const known = keys.filter((key) => (STATUS_KEYS as readonly string[]).includes(key)).sort();
+  return `${known.join(",")}${keys.length > known.length ? `+${keys.length - known.length}-unlisted` : ""}`;
+};
+/** The availability words of a service portrait (desktop/src/service-manage.ts, `ServicePortrait`) and the states of the stop and start replies (bin/daemon/desktop.ts). */
+const AVAILABILITY = ["running", "stopped", "absent", "unknown"] as const;
+const POWER_STATES = ["needs-confirm", "stopped", "start-requested"] as const;
+const errorCode = (value: unknown): string => closedWord(value, ERROR_CODES);
+const causeCode = (value: unknown): string => closedWord(value, CAUSE_CODES);
 /** The step words setup puts first on each progress line it writes to stderr. */
 const SETUP_STEPS = ["service", "account", "discover", "sign-in", "connect", "manager", "register", "connectors"] as const;
 /** The last setup step that wrote a progress line, as one of those words: where setup had got to, with no other text read or printed. */
@@ -184,10 +207,10 @@ try {
       lastStatus.exit = read.timeout ? "timeout" : read.exit ?? "none";
       // A refusal and an answered empty list are different: the first has an error and a null result, the second a result with no row.
       lastStatus.outcome = closedWord(envelope?.outcome, OUTCOMES);
-      lastStatus.code = codeWord(envelope?.error?.code);
-      lastStatus.causeCode = codeWord(envelope?.error?.cause?.code);
+      lastStatus.code = errorCode(envelope?.error?.code);
+      lastStatus.causeCode = causeCode(envelope?.error?.cause?.code);
       lastStatus.resultObject = status !== null && typeof status === "object" && !Array.isArray(status);
-      lastStatus.keys = lastStatus.resultObject ? Object.keys(status).filter((key) => /^[A-Za-z][A-Za-z0-9]{0,30}$/.test(key)).sort().slice(0, 40).join(",") : "";
+      lastStatus.keys = lastStatus.resultObject ? statusKeyNames(status) : "";
       const rows = Array.isArray(status?.managers) ? status.managers as Array<{ space?: string; state?: string; instanceId?: string }> : undefined;
       lastStatus.managerRows = rows?.length ?? null;
       managerRow = rows?.find((row) => row.space === space);
@@ -198,8 +221,8 @@ try {
   const answering = instanceId !== undefined;
   const managerWord = closedWord(managerRow?.state, ["answering", "starting", "restarting", "refused", "stopping", "stopped"]);
   // The two fields are read separately: a known boundary code at the top is never replaced by an unlisted cause code beneath it.
-  const setupCode = codeWord(setupEnvelope?.error?.code);
-  const setupCauseCode = codeWord(setupEnvelope?.error?.cause?.code);
+  const setupCode = errorCode(setupEnvelope?.error?.code);
+  const setupCauseCode = causeCode(setupEnvelope?.error?.cause?.code);
   const setupOutcome = closedWord(setupEnvelope?.outcome, OUTCOMES);
   const setupStep = lastSetupStep(setupRun.stderr);
   const spawned = answering ? await run(["spawn", "--harness", "held-portrait-stand-in", "--on", instanceId!, "--name", seatName, "--detach", "--no-events", "--space", space, "--json"]) : undefined;
@@ -223,12 +246,12 @@ try {
   const stopped = confirmed?.ok === true && confirmed.result?.state === "stopped";
   const alive = seatStart !== undefined && processStartToken(seatPid!) === seatStart;
   const held = await until(async () => (await heldNow()) === 1, 15_000);
-  grade(LINES[2], stopped && alive && held, { stopReply: stopped ? "stopped" : confirmed?.ok === true ? String(confirmed.result?.state ?? "other").replace(/[^a-z-]/g, "") : "refused", seatAlive: alive, heldCount: await heldNow() });
+  grade(LINES[2], stopped && alive && held, { stopReply: confirmed?.ok === true ? closedWord(confirmed.result?.state, POWER_STATES) : "refused", seatAlive: alive, heldCount: await heldNow() });
   need(LINES[2]);
 
   const stoppedView = await portrait();
   const heldCount = await heldNow();
-  grade(LINES[3], stoppedView.agents !== null && stoppedView.agents >= heldCount, { availability: stoppedView.availability.replace(/[^a-z-]/g, ""), portraitAgents: stoppedView.agents, heldCount });
+  grade(LINES[3], stoppedView.agents !== null && stoppedView.agents >= heldCount, { availability: closedWord(stoppedView.availability, AVAILABILITY), portraitAgents: stoppedView.agents, heldCount });
 
   const shown = stoppedView.raw === undefined ? "other" : await settingsAgentsLine(stoppedView.raw);
   grade(LINES[4], shown !== "none-running" && shown !== "other", { settingsAgentsLine: shown, heldCount });
