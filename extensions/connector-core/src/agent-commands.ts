@@ -64,6 +64,12 @@ export interface CommandDispatcher {
    *  {@link unsupported} answers may have changed, and the agent then republishes the commands its
    *  presence says it serves. */
   watch?(changed: () => void): void;
+  /** True while {@link unsupported} names a cause the harness is expected to clear on its own, such as
+   *  an extension that has not connected yet. The agent shows no `agentEndpoint` presence for it, up
+   *  to {@link FIRST_COMMAND_READY_MS}, so a caller that reads the first card does not take a false that
+   *  is about to change for a final one. Call `changed` when it turns false. Without it, never.
+   *  Not part of the connector authoring contract; a connector outside this repository must not rely on it yet. */
+  awaiting?(): boolean;
   /** Every command and skill the harness runs now, each named as {@link dispatch} names it. A
    *  rejection is the caller's error reply. */
   list(): Promise<CommandEntry[]>;
