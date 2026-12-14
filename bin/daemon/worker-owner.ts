@@ -444,6 +444,15 @@ async function closeWorkers(retiring: Set<Peer>, generations: Map<string, Genera
   }));
 }
 
+/** Tell the old worker to abort each restart it admitted, and forget those admissions. */
+async function abortAdmissions(control: ReturnType<typeof controls<Peer>>, admissions: Map<string, Peer>, from: Peer): Promise<void> {
+  for (const [owner, holder] of admissions) {
+    if (holder !== from) continue;
+    await control.call("abort-restart", [owner]);
+    admissions.delete(owner);
+  }
+}
+
 export async function createWorkerOwner(options: Options): Promise<DaemonRequestWorker> {
   const { opts, machineHome, services, notify } = options;
   const log = opts.log ?? (() => {});
@@ -512,11 +521,7 @@ export async function createWorkerOwner(options: Options): Promise<DaemonRequest
       switchingWriter = true;
       await control.call("quiesce");
       if (closed || active !== from) throw new Error("The serving daemon worker changed during activation");
-      for (const [owner, holder] of admissions) {
-        if (holder !== from) continue;
-        await control.call("abort-restart", [owner]);
-        admissions.delete(owner);
-      }
+      await abortAdmissions(control, admissions, from);
       await control.call("revoke");
       writer = next;
       await next.calls.call("reconcile", [next.generation.token]);
