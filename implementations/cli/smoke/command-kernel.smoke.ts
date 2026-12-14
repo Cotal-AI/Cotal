@@ -1237,6 +1237,25 @@ if (process.platform !== "win32") {
   assert.ok(!failing.events.some((event) => event.includes("✓ connector integrations refreshed")));
 }
 
+// --- a deferred integration refresh is shown, not called refreshed, and never fails the update -----
+for (const reason of ["executable-missing", "marketplace-protected", "config-protected"] as const) {
+  const sentence = `Claude integration refresh deferred because of ${reason}.`;
+  const deferring = updateRuntime({});
+  // Read through `unknown`: the runtime's refresh returns the pass's deferrals under the deferral contract.
+  (deferring.rt as unknown as { refreshConnectors: (report: (line: string) => void, selfUpdate: boolean) => Promise<unknown> }).refreshConnectors = async (report) => {
+    report("Independent plugin: repaired");
+    return { deferred: [{ connector: "claude-code", reason, message: sentence }] };
+  };
+  const code = await executeUpdate(false, deferring.rt);
+  assert.equal(code, 0, `${reason}: a deferral never makes the update fail, so no repair or rollback follows`);
+  assert.ok(deferring.events.some((event) => event.includes("✓ Independent plugin: repaired")), `${reason}: other refreshes are still reported`);
+  assert.ok(deferring.events.some((event) => event.includes(sentence)), `${reason}: the deferral is shown`);
+  assert.ok(!deferring.events.some((event) => event.includes("✓ connector integrations refreshed")), `${reason}: the pass is not reported as refreshed`);
+  const incomplete = deferring.events.filter((event) => event.includes("Connector refresh incomplete."));
+  assert.equal(incomplete.length, 1, `${reason}: the pass says it is incomplete, once`);
+  assert.ok(!incomplete[0]!.includes("✓") && !/\d|refreshed/.test(incomplete[0]!.replace("Connector refresh incomplete.", "")), `${reason}: with no check mark, count or claim that others refreshed`);
+}
+
 // --- a running legacy manager is reported, then blocks an update before replay --------------------
 {
   const legacy = updateRuntime({ reportRunningManager: async () => "legacy" });

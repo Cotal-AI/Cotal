@@ -179,8 +179,9 @@ export interface UpdateRuntime {
   adoptUpdateChild?(): Promise<boolean | void>;
   /** The native updater can survive its daemon's restart and verify automatic activation. */
   automaticGenerationWait?: boolean;
-  /** Bring what connectors installed in their harnesses to this release; report each completed refresh. */
-  refreshConnectors(report: (line: string) => void, selfUpdate: boolean): Promise<void>;
+  /** Bring what connectors installed in their harnesses to this release; report each completed refresh, and return the
+   *  refreshes that deferred, which change nothing and never fail the update. */
+  refreshConnectors(report: (line: string) => void, selfUpdate: boolean): Promise<void | { deferred?: readonly { message: string }[] }>;
   /** Bring the entries client setup wrote in ACP clients to this release, once the operator
    *  extensions that provide them are current. Return completed refreshes and report individual failures. */
   refreshClients(onFailure?: (problem: string, error?: unknown) => void): Promise<readonly string[]>;
@@ -256,7 +257,7 @@ export const updateRuntime: UpdateRuntime = {
     } catch { return false; }
   },
   preflightReplacement: async () => { assertReadableSeedState(); },
-  refreshConnectors: async (report, selfUpdate) => { await refreshConnectorInstalls(report, selfUpdate); },
+  refreshConnectors: async (report, selfUpdate) => ({ deferred: (await refreshConnectorInstalls(report, selfUpdate)).deferred }),
   refreshClients: refreshClientInstalls,
   reconcile: async (selfUpdate) => {
     await runSeed({ verify: true }, selfUpdate);
@@ -825,8 +826,12 @@ async function reconcileCurrent(
   try {
     rt.out("Refreshing connector integrations");
     const refreshStarted = Date.now();
-    await timeUpdatePart("reconcile-refresh", () => rt.refreshConnectors((line) => rt.out(c.green(`✓ ${line}`)), selfUpdate));
-    rt.out(`✓ connector integrations refreshed (${((Date.now() - refreshStarted) / 1000).toFixed(1)} s)`);
+    const pass = await timeUpdatePart("reconcile-refresh", () => rt.refreshConnectors((line) => rt.out(c.green(`✓ ${line}`)), selfUpdate));
+    const deferred = pass?.deferred ?? [];
+    // A deferral changed nothing, so the pass is not reported as refreshed; the update still succeeds.
+    for (const deferral of deferred) rt.out(c.yellow(deferral.message));
+    if (deferred.length) rt.out(c.yellow("Connector refresh incomplete."));
+    else rt.out(`✓ connector integrations refreshed (${((Date.now() - refreshStarted) / 1000).toFixed(1)} s)`);
   } catch (e) {
     failUpdate(rt, "connector installs", c.red(`✗ connector installs: ${message(e)}`));
     if (isCommandFailure(e)) recordOperationContext({ reportedFailure: { outcome: e.outcome, code: e.code } });

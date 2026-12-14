@@ -369,7 +369,9 @@ async function reconcileWriting(mode: Mode, generation: string, automatic: boole
         releaseMutation();
         releaseMutation = () => {};
         const { refreshConnectorInstalls } = await import("../commands/setup.js");
-        for (const line of await refreshConnectorInstalls(undefined, selfUpdate)) console.error(c.dim(`→ ${line}`));
+        const pass = await refreshConnectorInstalls(undefined, selfUpdate);
+        for (const line of pass.lines) console.error(c.dim(`→ ${line}`));
+        for (const deferral of pass.deferred) console.error(c.yellow(deferral.message));
         releaseMutation = claimExtensionMutation({ waitMs: 30000 });
         if (JSON.stringify(loadExtensionsManifest()) !== before)
           throw new Error("installed extensions changed during connector refresh; retry the upgrade before committing its generation");
