@@ -759,6 +759,55 @@ async function cancelBeforeSpawn(target: Isolated, stand: StandIn, route: string
   } finally { await end(stand, run); }
 }
 
+/** A cancel that names the previous sign-in's attempt has no effect at all on the one now running: it is answered not-found,
+ *  the new sign-in gets its own id, and it then completes as if nothing had been sent. Nothing is stopped, replayed or called cancelled. */
+async function staleCancelChangesNothing(target: Isolated, stand: StandIn, route: string) {
+  const first = await begin(target, stand, "silent");
+  let second: Started | undefined;
+  try {
+    const attemptA = await waitFor(() => attemptOf(first.frames), `${route}: the first sign-in's attempt id`);
+    stand.release();
+    await settled(first, route);
+    stand.reset(); stand.status(1);
+    const started = stand.starts();
+    second = startRequest(target, { op: "agent-app-sign-in", name: "codex" });
+    await waitFor(() => stand.pid() || undefined, `${route}: the successor login started`);
+    const attemptB = await waitFor(() => attemptOf(second!.frames), `${route}: the successor's attempt id`);
+    check(attemptB !== attemptA, `${route}: the successor has its own attempt id`);
+    const stale = await cancelAttempt(second, attemptA);
+    check(stale.outcome === "not-found", `${route}: the previous attempt's cancel is not-found: ${JSON.stringify(stale)}`);
+    check(alive(stand.pid()), `${route}: the stale cancel left the successor's login running`);
+    check(!second.frames.some(frame => frame.event === "result"), `${route}: the stale cancel settled nothing`);
+    stand.release();
+    await settled(second, route);
+    check(second.frames.filter(frame => frame.event === "result").length === 1, `${route}: exactly one result frame`);
+    check((finalOf(second)?.result?.app as App | undefined)?.state === "signed-in", `${route}: the successor completed as it would have anyway: ${JSON.stringify(finalOf(second))}`);
+    check(!second.frames.some(frame => frame.outcome === "cancelled"), `${route}: nothing was called cancelled`);
+    check(stand.starts() === started + 1, `${route}: the stale cancel started no second login`);
+  } finally { await end(stand, first); if (second) await end(stand, second); }
+}
+
+/** A cancel sent after the one result frame is already out, while the sidecar is closing: it may be answered or never read,
+ *  but it cannot replace the result, call anything cancelled, start a second login or make the sidecar exit badly. */
+async function cancelAfterResultFrame(target: Isolated, stand: StandIn, route: string) {
+  const run = await begin(target, stand, "silent");
+  try {
+    const attempt = await waitFor(() => attemptOf(run.frames), `${route}: the attempt id`);
+    const started = stand.starts();
+    stand.release();
+    await waitFor(() => finalOf(run), `${route}: the one result frame`);
+    run.child.stdin.write(`${JSON.stringify({ op: "agent-app-sign-in-cancel", name: "codex", attempt })}\n`);
+    await settled(run, route);
+    check(run.frames.filter(frame => frame.event === "result").length === 1, `${route}: still exactly one result frame: ${JSON.stringify(run.frames.map(frame => frame.event))}`);
+    check((finalOf(run)?.result?.app as App | undefined)?.state === "signed-in", `${route}: the confirmed sign-in is still the one result: ${JSON.stringify(finalOf(run))}`);
+    check(!run.frames.some(frame => frame.outcome === "cancelled"), `${route}: nothing was called cancelled after completion`);
+    const answers = run.frames.filter(frame => frame.event === "agent-app-cancel").map(frame => frame.outcome);
+    check(answers.every(outcome => outcome === "completed" || outcome === "not-found"), `${route}: a late cancel is answered completed or not-found, or not at all: ${JSON.stringify(answers)}`);
+    check(stand.starts() === started, `${route}: the late cancel started no login`);
+    endedCleanly(run, route, "a cancel after the result frame");
+  } finally { await end(stand, run); }
+}
+
 /** Not-found, a lost delivery and a failed stop each leave the attempt running, and a later confirmed sign-in is what shows. */
 async function laterConfirmedSignInWins(target: Isolated, stand: StandIn, route: string) {
   const run = await begin(target, stand, "linger");
@@ -962,7 +1011,7 @@ async function secondRequestLineStaysRefused(target: Isolated) {
   check(out.includes("BAD_REQUEST"), `two request lines in the first write are still refused: ${out.slice(0, 160)}`);
 }
 
-const CODEX_CANCEL_CELLS = 31;
+const CODEX_CANCEL_CELLS = 35;
 
 /** Local management before any space: the first bridge owns the attempt; the service route: the service's worker does. */
 async function codexCancelCells() {
@@ -985,6 +1034,8 @@ async function codexCancelCells() {
   await cell("local: cancel of a login that ignores terminate", () => cancelSilentLogin(local, localStand, "local", "ignore"));
   await cell("local: completion races the cancel", () => cancelAfterCompletion(local, localStand, "local"));
   await cell("local: wrong, stale and repeated ids", () => cancelWrongStaleRepeated(local, localStand, "local"));
+  await cell("local: a stale cancel changes nothing", () => staleCancelChangesNothing(local, localStand, "local"));
+  await cell("local: a cancel after the result frame changes nothing", () => cancelAfterResultFrame(local, localStand, "local"));
   await cell("local: a refused login is not cancelled", () => refusalIsNotCancelled(local, localStand, "local"));
   await cell("local: an unreadable status after the stop is unknown", () => unreadableAfterStop(local, localStand, "local"));
   await cell("local: the end of the input is not a cancel", () => inputEndIsNotCancel(local, localStand, "local"));
@@ -1009,6 +1060,8 @@ async function codexCancelCells() {
     await cell("service: cancel of a silent login", () => cancelSilentLogin(service, serviceStand, "service", "silent"));
     await cell("service: completion races the cancel", () => cancelAfterCompletion(service, serviceStand, "service"));
     await cell("service: wrong, stale and repeated ids", () => cancelWrongStaleRepeated(service, serviceStand, "service"));
+    await cell("service: a stale cancel changes nothing", () => staleCancelChangesNothing(service, serviceStand, "service"));
+    await cell("service: a cancel after the result frame changes nothing", () => cancelAfterResultFrame(service, serviceStand, "service"));
     await cell("service: a refused login is not cancelled", () => refusalIsNotCancelled(service, serviceStand, "service"));
     await cell("service: an unreadable status after the stop is unknown", () => unreadableAfterStop(service, serviceStand, "service"));
     await cell("service: the end of the input is not a cancel", () => inputEndIsNotCancel(service, serviceStand, "service"));
