@@ -294,8 +294,8 @@ async function submit(op: "restart" | "remove-service", lines?: readonly Service
       outcome = undefined;
       paint();
       node("service-manage-title").focus();
-      // Remove keeps its own scrolling; a Restart asked again comes fully into view.
-      if (op === "restart") revealInScroller(node("service-manage-confirmation"));
+      // A question asked again comes fully into view.
+      revealInScroller(node("service-manage-confirmation"));
       return;
     }
     review = undefined;
@@ -358,6 +358,7 @@ export function bindServiceManagement(next: Deps): void {
     outcome = undefined;
     paint();
     node("service-manage-title").focus();
+    revealInScroller(node("service-manage-confirmation"));
   });
   node("service-manage-confirm").addEventListener("click", () => { if (review) void submit(review.op, review.lines); });
   node("service-manage-cancel").addEventListener("click", () => { review = undefined; paint(); node("restart-service").focus(); });

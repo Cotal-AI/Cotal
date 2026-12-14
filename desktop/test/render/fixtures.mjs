@@ -568,6 +568,34 @@ const auditAgents = [{ space: "acme-team", state: "read", agents: Array.from({ l
 const longAccountSpaces = Array.from({ length: 12 }, (_, index) => ({ space: `team-${index + 1}-${"nested-project-path-".repeat(5)}`, label: `Organization / engineering / projects / ${index + 1} / ${"long-unbroken-label".repeat(5)}`, idp: "https://cloud.cotal.ai/api/auth", mode: "user", kind: "team", role: "owner" }));
 const appState = (name, state, extra = {}) => ({ name, title: { claude: "Claude Code", codex: "Codex", opencode: "OpenCode", pi: "pi", jcode: "Jcode", hermes: "Hermes" }[name], maker: { claude: "Anthropic", codex: "OpenAI", opencode: "Anomaly", pi: "Earendil", jcode: "Jeremy Huang", hermes: "Nous Research" }[name], state, ...(state === "missing" ? { missing: [{ claude: "claude", codex: "codex", opencode: "opencode", pi: "pi", jcode: "jcode", hermes: "uv" }[name]] } : { version: "1.4.2" }), install: { source: { claude: "claude.ai", codex: "chatgpt.com", opencode: "opencode.ai", pi: "pi.dev", jcode: "jcode.sh", hermes: "astral.sh" }[name] }, ...(["claude", "codex"].includes(name) ? { signIn: true } : {}), ...extra });
 const connectedApps = { installed: true, signedIn: true, connected: true };
+/** The Remove question as a person sees it on opening: the heading focused and the heading, its sentence, the first and last
+ *  names and both buttons wholly inside the window and every ancestor that clips. */
+async function expectRemoveInView(page, count) {
+  const shown = (selector, nth = 0) => page.evaluate(([selector, nth]) => {
+    const all = document.querySelectorAll(selector);
+    const element = all[nth < 0 ? all.length + nth : nth];
+    const box = element.getBoundingClientRect();
+    let top = Math.max(box.top, 0), bottom = Math.min(box.bottom, window.innerHeight), left = Math.max(box.left, 0), right = Math.min(box.right, window.innerWidth);
+    for (let node = element.parentElement; node; node = node.parentElement) {
+      const style = getComputedStyle(node);
+      if (!/(auto|scroll|hidden|clip)/.test(style.overflowY + style.overflowX)) continue;
+      const clip = node.getBoundingClientRect();
+      top = Math.max(top, clip.top); bottom = Math.min(bottom, clip.bottom); left = Math.max(left, clip.left); right = Math.min(right, clip.right);
+    }
+    return box.height > 0 && bottom - top >= box.height - 0.5 && right - left >= box.width - 0.5;
+  }, [selector, nth]);
+  assert.equal(await page.evaluate(() => document.activeElement?.id), "service-manage-title", "the heading has focus");
+  assert.equal(await page.locator("#service-manage-title").textContent(), "Remove the background service?");
+  assert.equal(await shown("#service-manage-title"), true, "the heading is in view on opening");
+  assert.equal(await shown("#service-manage-copy"), true, "its sentence is in view on opening");
+  if (count > 0) {
+    assert.equal(await shown("#service-manage-agents li", 0), true, "the first name is in view on opening");
+    assert.equal(await shown("#service-manage-agents li", -1), true, "the last name is in view on opening");
+  }
+  assert.equal(await shown("#service-manage-confirm"), true, "Remove is in view on opening");
+  assert.equal(await shown("#service-manage-cancel"), true, "Cancel is in view on opening");
+}
+
 const stuckOlderService = { ...connectedApps, platform: "darwin", version: "0.155.0",
   account: { mode: "account", hostSupport: "supported", spaces: [{ space: "acme-team", desired: true, observed: "connected" }] },
   generation: { installed: "0.156.0", running: "0.155.0", waiting: STUCK_SERVICE_REASON } };
@@ -5216,6 +5244,97 @@ export const scenarios = [
       assert.deepEqual(await mutations(), [], "Cancel confirms nothing");
     } };
   })),
+
+  // Remove the background service opens its question with the heading, its sentence, every listed name and both buttons in
+  // view, as Restart and Stop do, whether the service runs or is stopped and whatever the list; and again when a changed
+  // list asks once more. Measured against the window and every clipping ancestor before any scrolling click. Cancel and
+  // the question's approval ids are unchanged.
+  ...["running", "stopped"].flatMap(availability => [0, 1, 2].map(count => {
+    const names = Array.from({ length: count }, (_, index) => `agent ${index + 1} in Acme`);
+    return { name: `service-remove-confirmation-in-view-${availability}-${count}`, state: { installed: true, connected: true, signedIn: true,
+      ...(availability === "stopped" ? { serviceStopped: true } : {}),
+      servicePortrait: { availability, version: "0.185.3", kind: "app", own: true, agents: names } }, act: async page => {
+      await page.click("#view-settings");
+      await page.click("#remove-service");
+      await page.locator("#service-manage-confirmation").waitFor();
+      await page.waitForTimeout(120);
+    }, expect: async page => {
+      await expectRemoveInView(page, count);
+      const before = await page.evaluate(() => (window.__renderState.serviceRequests ?? []).filter(request => request.op === "remove-service").length);
+      await page.locator("#service-manage-cancel").press("Enter");
+      await page.locator("#service-manage-confirmation").waitFor({ state: "hidden" });
+      assert.equal(await page.evaluate(() => (window.__renderState.serviceRequests ?? []).filter(request => request.op === "remove-service").length), before, "Cancel sends nothing");
+    } };
+  })),
+  // A tall list: 24 names fit the room, so the whole question shows on opening; a review that changes from 50 names to 24
+  // shows the whole question again. Measured on opening, before any key, after a real pointer press.
+  { name: "service-remove-confirmation-in-view-24", state: { installed: true, connected: true, signedIn: true,
+    servicePortrait: { availability: "running", version: "0.185.3", kind: "app", own: true, agents: Array.from({ length: 24 }, (_, index) => `agent ${index + 1} in Acme`) } }, act: async page => {
+    await page.click("#view-settings");
+    await page.click("#remove-service");
+    await page.locator("#service-manage-confirmation").waitFor();
+    await page.waitForTimeout(120);
+  }, expect: async page => {
+    await expectRemoveInView(page, 24);
+    await page.keyboard.press("Tab");
+    assert.equal(await page.evaluate(() => document.activeElement?.id), "service-manage-confirm", "the first Tab reaches Remove");
+    await page.keyboard.press("Tab");
+    assert.equal(await page.evaluate(() => document.activeElement?.id), "service-manage-cancel", "the second Tab reaches Cancel");
+  } },
+  // These two re-ask cases press the old question's Remove to send the changed answer, and that click already scrolls the
+  // panel into view before the question is asked again. They are controls that must stay in view, not coverage of the
+  // re-ask's own reveal. On main, changed-list passes at both widths, and 50-to-24 passes at 880 but fails at 560; both
+  // passes come from that scroll.
+  { name: "service-remove-confirmation-in-view-50-to-24", state: { installed: true, connected: true, signedIn: true,
+    servicePortrait: { availability: "running", version: "0.185.3", kind: "app", own: true, agents: Array.from({ length: 50 }, (_, index) => `agent ${index + 1} in Acme`) } }, act: async page => {
+    await page.click("#view-settings");
+    await page.click("#remove-service");
+    await page.locator("#service-manage-confirmation").waitFor();
+    await page.evaluate(() => { window.__renderState.servicePortrait = { ...window.__renderState.servicePortrait, agents: window.__renderState.servicePortrait.agents.slice(0, 24) }; });
+    await page.locator("#service-manage-confirm").click();
+    await page.waitForFunction(() => document.querySelectorAll("#service-manage-agents li").length === 24);
+    await page.waitForTimeout(120);
+  }, expect: async page => {
+    await expectRemoveInView(page, 24);
+    const confirmed = await page.evaluate(() => (window.__renderState.serviceRequests ?? []).filter(request => request.op === "remove-service" && request.confirm === true).map(request => request.agents.length));
+    assert.deepEqual(confirmed, [50], "only the 50-name list was confirmed");
+  } },
+  // The list grows from one name to 24 between the question and the answer, and the answer is given from the keyboard, so
+  // nothing scrolls the panel before the re-ask: the re-asked question must come into view on its own.
+  { name: "service-remove-confirmation-in-view-1-to-24", state: { installed: true, connected: true, signedIn: true,
+    servicePortrait: { availability: "running", version: "0.185.3", kind: "app", own: true, agents: ["agent 1 in Acme"] } }, act: async page => {
+    await page.click("#view-settings");
+    await page.click("#remove-service");
+    await page.locator("#service-manage-confirmation").waitFor();
+    await page.evaluate(() => { window.__renderState.servicePortrait = { ...window.__renderState.servicePortrait, agents: Array.from({ length: 24 }, (_, index) => `agent ${index + 1} in Acme`) }; });
+    await page.keyboard.press("Tab");
+    assert.equal(await page.evaluate(() => document.activeElement?.id), "service-manage-confirm", "Tab reaches Remove");
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(() => document.querySelectorAll("#service-manage-agents li").length === 24);
+    await page.waitForTimeout(120);
+  }, expect: async page => {
+    await expectRemoveInView(page, 24);
+    const removals = () => page.evaluate(() => (window.__renderState.serviceRequests ?? []).filter(request => request.op === "remove-service" && request.confirm === true).map(request => request.agents));
+    assert.deepEqual(await removals(), [["agent 1 in Acme"]], "only the one-name list was confirmed");
+    await page.locator("#service-manage-cancel").press("Enter");
+    await page.locator("#service-manage-confirmation").waitFor({ state: "hidden" });
+    assert.deepEqual(await removals(), [["agent 1 in Acme"]], "Cancel sends no second removal");
+  } },
+  { name: "service-remove-confirmation-in-view-changed-list", state: { installed: true, connected: true, signedIn: true,
+    servicePortrait: { availability: "running", version: "0.185.3", kind: "app", own: true, agents: ["agent 1 in Acme"] } }, act: async page => {
+    await page.click("#view-settings");
+    await page.click("#remove-service");
+    await page.locator("#service-manage-confirmation").waitFor();
+    // The list changes before the answer: the service asks again with two names.
+    await page.evaluate(() => { window.__renderState.servicePortrait = { ...window.__renderState.servicePortrait, agents: ["agent 1 in Acme", "agent 2 in Acme"] }; });
+    await page.locator("#service-manage-confirm").click();
+    await page.locator("#service-manage-agents li").nth(1).waitFor();
+    await page.waitForTimeout(120);
+  }, expect: async page => {
+    await expectRemoveInView(page, 2);
+    const confirmed = await page.evaluate(() => (window.__renderState.serviceRequests ?? []).filter(request => request.op === "remove-service" && request.confirm === true).map(request => request.agents));
+    assert.deepEqual(confirmed, [["agent 1 in Acme"]], "only the first list was confirmed");
+  } },
 
 ];
 
