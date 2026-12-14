@@ -1,14 +1,16 @@
 import { EpEnvelopeError, principalKey, rejectionText, removeSeatStore, STANDING_RENEWABLE_TTL_SEC } from "@cotal-ai/core";
-import type { CotalEndpoint } from "@cotal-ai/core";
+import type { CotalEndpoint, RuntimeReference } from "@cotal-ai/core";
+import { bootToken, identityVerdict, readRecord, recordPath } from "@cotal-ai/seat";
 import { LEGACY_MANAGER_RESUME_MAX_AGENTS } from "@cotal-ai/workspace";
 import { existsSync, lstatSync, readdirSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { credRenewIntervalMs } from "./credential-renewal.js";
 import { optInLaunchFields } from "./harness-resolution.js";
 import { inlineSnapshotPath } from "./launch.js";
 import { withTimeout } from "./manager-timeout.js";
 import type { Manager, ManagerPreservationPlan, ManagerPreserveFailure, ManagerPreserveOptions, ManagerPreserveResult, ManagerResumeAgent, ManagerResumeInventory } from "./manager.js";
 import { checkSeatRecordLaunch, checkV2SeatRecordLaunch, HeldSeatRecordError, parseResumeControlArgs, readReleasedSeatReference, readSeatRecord, reportHeldSeatRecord, seatRecordPath, writeReleasedSeatReference, writeSeatRecord } from "./resume.js";
+import { custodyRoot } from "./runtime/custodial-pty.js";
 import { requireRuntimeReap } from "./runtime/index.js";
 import type { AgentHandle } from "./runtime/index.js";
 import type { ManagedAgent } from "./seat-types.js";
@@ -19,6 +21,28 @@ import type { ManagerStartState } from "./manager-start-state.js";
 function wideCutRefusal(count: number, acceptsWideResume: boolean): string | undefined {
   if (!acceptsWideResume && count > LEGACY_MANAGER_RESUME_MAX_AGENTS)
     return `this preserving command did not declare support for inventories over ${LEGACY_MANAGER_RESUME_MAX_AGENTS} seats. No seats were stopped. Run \`cotal down --preserve-state\` with a release that supports wide inventories.`;
+}
+
+function custodianProvedGoneOrExited(reference: RuntimeReference): boolean {
+  if (reference.kind !== "pty") return true;
+  if (process.platform !== "linux") return false;
+  let file: string;
+  try {
+    file = recordPath(custodyRoot(), reference.id);
+  } catch {
+    return false;
+  }
+  if (existsSync(join(dirname(file), "exit.json"))) return true;
+  let rec: ReturnType<typeof readRecord>;
+  try {
+    rec = readRecord(file);
+  } catch {
+    return false;
+  }
+  const boot = bootToken();
+  if (rec.bootId === undefined || boot === undefined || rec.custodianStart === undefined) return false;
+  if (rec.bootId !== boot) return true;
+  return identityVerdict(rec.custodianPid, rec.custodianStart) === "gone";
 }
 
 /** What {@link Preservation} reads from the Manager. Every entry is read at use, so a field the Manager
@@ -618,6 +642,10 @@ export class Preservation {
     try {
       handle = await runtime.adopt(reference);
     } catch (e) {
+      if (!custodianProvedGoneOrExited(reference)) {
+        console.error(`! ${name}: the released seat was not adopted (${rejectionText(e)}); leaving its record for a later start`);
+        return;
+      }
       try {
         await requireRuntimeReap(runtime, reference);
       } catch {
