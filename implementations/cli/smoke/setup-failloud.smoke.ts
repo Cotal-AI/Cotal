@@ -34,6 +34,15 @@ mkdirSync(join(tmp, "cotal", "extensions"), { recursive: true });
 const writeManifest = (extensions: unknown[]) => writeFileSync(manifestPath, JSON.stringify({ extensions }));
 const launch = () => ({ command: "true", args: [] });
 
+type Deferral = { connector: string; reason: string; message: string };
+/** The pass's result as the deferral contract defines it; read through `unknown` so this file typechecks on either side of it. */
+const passOf = (result: unknown) => result as { lines: string[]; deferred: Deferral[] };
+
+function unregisterRefresh(name: string): void {
+  registry.unregister("connector", name);
+  registry.unregister("connector-setup", name);
+}
+
 function registerRefresh(name: string, run: () => Promise<string> | string): void {
   const connector: Connector = { kind: "connector", name, setup: { kind: "connector-setup", name }, buildLaunch: launch };
   const provider: ConnectorSetupProvider = {
@@ -88,6 +97,49 @@ try {
     message: "rejected-refresh: ownership refused\nUse the owning home.",
   });
   assert.deepEqual(reported, ["Refresh working-refresh: repaired"], "a later provider still refreshes and reports its result");
+
+  // A deferred integration refresh is neither a failure nor a refresh: it never rejects the pass, and the
+  // pass returns it with its closed cause so the update can say so instead of reporting it refreshed.
+  writeManifest([]);
+  unregisterRefresh("rejected-refresh");
+  for (const reason of ["executable-missing", "marketplace-protected", "config-protected"] as const) {
+    const sentence = `Claude integration refresh deferred because of ${reason}.`;
+    unregisterRefresh("deferring-refresh");
+    registerRefresh("deferring-refresh", () => { throw Object.assign(new Error(sentence), { name: "ConnectorRefreshDeferredError", reason }); });
+    const lines: string[] = [];
+    const reportedPass = passOf(await refreshConnectorInstalls((line) => lines.push(line)));
+    assert.deepEqual(reportedPass.deferred, [{ connector: "deferring-refresh", reason, message: sentence }], `${reason}: the explicit pass returns the deferral`);
+    assert.ok(!lines.some((line) => line.includes(sentence)), `${reason}: the deferral is not reported as a refresh`);
+    assert.ok(lines.includes("Refresh working-refresh: repaired"), `${reason}: the other provider still refreshes`);
+    const migration = passOf(await refreshConnectorInstalls());
+    assert.deepEqual(migration.deferred, [{ connector: "deferring-refresh", reason, message: sentence }], `${reason}: migration does not stop at a deferral`);
+    assert.ok(migration.lines.includes("Refresh working-refresh: repaired"), `${reason}: migration continues past a deferral`);
+  }
+  unregisterRefresh("deferring-refresh");
+
+  // The deferral is caught per provider: a deferral before a real failure, and after one, neither skips the other nor
+  // hides the failure, and each provider runs once. Providers run in name order, so the two orders are two name pairs.
+  for (const [first, second] of [["a-deferring", "b-failing"], ["a-failing", "b-deferring"]] as const) {
+    const calls: string[] = [];
+    for (const name of [first, second]) registerRefresh(name, () => {
+      calls.push(name);
+      if (name.endsWith("deferring")) throw Object.assign(new Error(`${name} deferred.`), { name: "ConnectorRefreshDeferredError", reason: "executable-missing" });
+      throw new Error(`${name} broke`);
+    });
+    const failing = first.endsWith("failing") ? first : second;
+    await assert.rejects(refreshConnectorInstalls(() => {}), (error: Error) => error.message.split("\n").includes(`${failing}: ${failing} broke`),
+      `${first} then ${second}: the real failure still fails the explicit pass`);
+    assert.ok(calls.includes(first) && calls.includes(second), `${first} then ${second}: the explicit pass runs both providers`);
+    assert.equal(calls.splice(0).length, 2, `${first} then ${second}: each provider runs once`);
+    await assert.rejects(refreshConnectorInstalls(), new Error(`${failing} broke`), `${first} then ${second}: migration still stops at the real failure`);
+    assert.ok(calls.includes(failing), `${first} then ${second}: migration reaches the failing provider`);
+    assert.equal(new Set(calls).size, calls.length, `${first} then ${second}: no provider runs twice in migration`);
+    if (first.endsWith("deferring")) assert.deepEqual(calls, [first, second], "a deferral before it does not stop migration");
+    for (const name of [first, second]) unregisterRefresh(name);
+  }
+
+  const plain = passOf(await refreshConnectorInstalls(() => {}));
+  assert.deepEqual(plain.deferred, [], "control: no deferral when every refresh finishes");
 
   const calls: string[] = [], problems: string[] = [];
   const invalid = new Error("invalid settings");

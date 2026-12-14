@@ -57,3 +57,4 @@ export {
 } from "./prompt-desk.js";
 export { registerOnceExit } from "./once.js";
 export { isConfigPermissionError, isConfigProtected, isDirectoryProtected } from "./setup-permissions.js";
+export { ConnectorRefreshDeferredError, type RefreshDeferralReason } from "./refresh-deferral.js";

@@ -116,6 +116,12 @@ export interface ConnectorSetupProvider extends Extension {
   /** Read-only health of what this provider installs, for `cotal status` and the setup card. A
    * property so a narrowed `input` fails to compile, as {@link ConnectorSetupAction.run} explains. */
   readonly status?: (input: ConnectorStatusInput) => readonly ConnectorStatusRow[];
+  /** Whether {@link refresh} has work to do: `true` when an installed integration is stale or its installed files are
+   * missing, `false` when every one is current or none is installed, `undefined` when it cannot tell. An automatic
+   * update or service start runs the refresh only on `true`; `undefined` starts nothing and writes nothing. Read-only and
+   * synchronous: it starts no process, writes nothing, takes no lock, never throws and never waits. A property for the
+   * reason {@link status} is one. */
+  readonly refreshOwed?: (input: ConnectorStatusInput) => boolean | undefined;
 }
 
 /** The setup surface of an application people drive Cotal agents from, such as an ACP client, rather
