@@ -324,8 +324,17 @@ A retained native start, stop or reseed action is reported as partial by
 `service status`; it does not authorize another request. Native start and stop
 require the exact owned receipt and current native unit observation. An older
 private store is reseeded while the unit is stopped, with a separate retained
-action and refreshed generation/tree digest before start. An unconfirmed seed
-is never retried. An attributed systemd invocation can be stopped even when
+action and refreshed generation/tree digest before start. Each connector set in
+the store, and the rest of it, is bounded on its own, and the whole store again,
+so the set an update leaves beside the new one fits. A reseed is refused before
+its action exists when the store has no room for another set as large as its
+largest. An unconfirmed seed is not retried, except one case: a reseed left
+unknown for the generation the running CLI has, with no live seed writer in its
+store, is finished on the next start, and its settled stamp is read again before
+the receipt changes. A reseed also points the unit at the stable `cotal` entry its
+new seed was made for, replacing the unit file only while it holds the recorded
+bytes, so a unit installed from an earlier release runs the program its receipt
+names. An attributed systemd invocation can be stopped even when
 systemd started it outside Cotal. `service status` shows a confirmed main-process
 exit without updating the instance record. A control command records a
 confirmed exit before acting on the stopped or failed unit. If the process
