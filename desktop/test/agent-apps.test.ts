@@ -130,7 +130,7 @@ function panelBundle(): Promise<string> {
 
 interface World { listed: AgentApp[]; requests: string[]; service?: { state: "pending"; reason: "unconfirmed" }; release: (() => void)[] }
 /** Requests a case holds until it calls `world.release`, and requests the service refuses. */
-interface Control { hold?: string[]; fail?: string[] }
+interface Control { hold?: string[]; fail?: string[]; installAs?: AgentApp["state"] }
 
 /** The panel over a service that lists `initial` until a case changes `world.listed`. An install of Claude Code ends signed out, as the service reports it. */
 async function openPanel(initial: AgentApp[], service?: World["service"], control: Control = {}) {
@@ -148,7 +148,7 @@ async function openPanel(initial: AgentApp[], service?: World["service"], contro
       if (control.fail?.includes(request.op)) return { v: 1, event: "result", ok: false, error: { code: "OPERATION_FAILED", message: "it stopped" } };
       const found = world.listed.find(item => item.name === request.name)!;
       const installing = request.op === "agent-app-install";
-      const state = installing ? (request.name === "claude" ? "signed-out" : "installed") : "signed-in";
+      const state = installing ? (control.installAs ?? (request.name === "claude" ? "signed-out" : "installed")) : "signed-in";
       return reply({ app: { ...found, state }, ...(installing && world.service ? { serviceRefresh: world.service } : {}) });
     },
   };
@@ -300,4 +300,33 @@ for (const [action, label, op, line] of [
       } finally { await closeAfterRelease(dom, world); }
     });
   }
+}
+
+// Guards, green before any Jcode status read exists: the daemon declares no sign-in check for Jcode, so a Jcode row never reads signed out, and nothing offers or
+// starts a sign-in for it. They name the behaviour to keep until a status read and a sign-in flow are both ready.
+const jcodeRow = (state: AgentApp["state"]) => app("jcode", state, { title: "Jcode" });
+
+test("guard, green before the change: a Jcode row with no sign-in check reads Installed and offers no action", () => {
+  const view = rowView(jcodeRow("installed"), undefined, "linux");
+  assert.equal(view.tone, "installed");
+  assert.equal(view.status, "Installed");
+  assert.equal(view.action, undefined);
+});
+
+test("guard, green before the change: a Jcode row that could not be checked offers Check again and never Sign in", () => {
+  const view = rowView(jcodeRow("auth-unknown"), undefined, "linux");
+  assert.deepEqual(view.action, { kind: "check-again", label: "Check again" });
+  assert.notEqual(view.action?.kind, "sign-in");
+});
+
+for (const installedAs of ["installed", "auth-unknown"] as const) {
+  test(`guard, green before the change: Install on Jcode answered ${installedAs} starts no sign-in and shows no Sign in button`, async () => {
+    const { dom, world, shown, press } = await openPanel(apps(["claude", "signed-in", "Claude Code"], ["jcode", "missing", "Jcode"]), undefined, { installAs: installedAs });
+    try {
+      press("Install: Jcode"); await settle();
+      assert.deepEqual(world.requests, ["agent-apps", "agent-app-install:jcode"]);
+      shown();
+      assert.equal(dom.window.document.querySelector('#app-list button[aria-label="Sign in: Jcode"]'), null);
+    } finally { await closeAfterRelease(dom, world); }
+  });
 }
