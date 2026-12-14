@@ -631,6 +631,9 @@ async function expectRemoveInView(page, count) {
   assert.equal(await shown("#service-manage-cancel"), true, "Cancel is in view on opening");
 }
 
+/** A press's ownership read starts at the press; waiting for it is bounded so a missing read fails in seconds, not at the
+ *  default 30 s, which would keep the dispatch's many cases inside its time limit. Later assertions keep their own waits. */
+const PRESS_READ = { timeout: 5000, polling: 20 };
 const stuckOlderService = { ...connectedApps, platform: "darwin", version: "0.155.0",
   account: { mode: "account", hostSupport: "supported", spaces: [{ space: "acme-team", desired: true, observed: "connected" }] },
   generation: { installed: "0.156.0", running: "0.155.0", waiting: STUCK_SERVICE_REASON } };
@@ -5377,7 +5380,7 @@ export const scenarios = [
     }, expect: async page => {
       const before = await page.evaluate(() => ({ reads: window.__renderState.ownershipReads ?? 0, ops: (window.__renderState.daemonOps ?? []).length }));
       await page.locator("#apps-fix-connection").click();
-      await page.waitForFunction(reads => (window.__renderState.ownershipReads ?? 0) > reads && !document.querySelector("[data-action-progress]"), before.reads);
+      await page.waitForFunction(reads => (window.__renderState.ownershipReads ?? 0) > reads && !document.querySelector("[data-action-progress]"), before.reads, PRESS_READ);
       assert.equal(await page.getByRole("tab", { name: "Home" }).getAttribute("aria-selected"), "true", "Home is selected");
       assert.equal(await page.evaluate(() => document.activeElement?.id), "connection-title", "the heading has focus");
       if (other) {
@@ -5556,7 +5559,7 @@ export const scenarios = [
         const before = await page.evaluate(() => ({ reads: window.__renderState.ownershipReads ?? 0, ops: (window.__renderState.daemonOps ?? []).length }));
         if (press === "enter") { await page.locator("#apps-fix-connection").focus(); await page.keyboard.press("Enter"); }
         else await page.locator("#apps-fix-connection").click();
-        await page.waitForFunction(reads => (window.__renderState.ownershipReads ?? 0) > reads, before.reads);
+        await page.waitForFunction(reads => (window.__renderState.ownershipReads ?? 0) > reads, before.reads, PRESS_READ);
         assert.deepEqual(await page.locator("[data-action-progress]:visible").allTextContents(), ["Checking your connection…"], "one visible line while the answer is held");
         assert.equal(await page.evaluate(() => document.activeElement?.id), "connection-title", "the heading has focus while held");
         if (press === "pointer-leave") await page.click("#view-settings");
@@ -5606,7 +5609,7 @@ export const scenarios = [
     }, expect: async page => {
       const before = await page.evaluate(() => ({ reads: window.__renderState.ownershipReads ?? 0, setups: (window.__renderState.setupRequests ?? []).length, ops: (window.__renderState.daemonOps ?? []).length }));
       await page.locator("#apps-fix-connection").click();
-      await page.waitForFunction(reads => (window.__renderState.ownershipReads ?? 0) > reads && !document.querySelector("[data-action-progress]"), before.reads);
+      await page.waitForFunction(reads => (window.__renderState.ownershipReads ?? 0) > reads && !document.querySelector("[data-action-progress]"), before.reads, PRESS_READ);
       await page.waitForTimeout(3000);
       assert.equal(await page.evaluate(() => (window.__renderState.setupRequests ?? []).length) - before.setups, 0, "no setup after the press, whatever the answer");
       assert.equal(await page.evaluate(() => window.__renderState.ownershipReads) - before.reads, 1, "one ownership read");
@@ -5628,7 +5631,7 @@ export const scenarios = [
       const reads = await page.evaluate(() => window.__renderState.ownershipReads ?? 0);
       if (then === "stale-after-list") await page.evaluate(() => { window.__renderState.holdOwnership = true; });
       await page.locator("#apps-fix-connection").click();
-      if (then === "stale-after-list") await page.waitForFunction(reads => (window.__renderState.ownershipReads ?? 0) > reads && typeof window.__releaseOwnership === "function", reads);
+      if (then === "stale-after-list") await page.waitForFunction(reads => (window.__renderState.ownershipReads ?? 0) > reads && typeof window.__releaseOwnership === "function", reads, PRESS_READ);
       else await page.waitForFunction(() => !document.querySelector("[data-action-progress]"));
     }, expect: async page => {
       const unknownTitle = "Cotal couldn’t check which copy runs the background service";
@@ -5669,7 +5672,7 @@ export const scenarios = [
     await page.locator("#apps-owner.warning").waitFor();
     const reads = await page.evaluate(() => window.__renderState.ownershipReads ?? 0);
     await page.locator("#apps-fix-connection").click();
-    await page.waitForFunction(reads => (window.__renderState.ownershipReads ?? 0) > reads && !document.querySelector("[data-action-progress]"), reads);
+    await page.waitForFunction(reads => (window.__renderState.ownershipReads ?? 0) > reads && !document.querySelector("[data-action-progress]"), reads, PRESS_READ);
   }, expect: async page => {
     assert.equal(await page.locator("#connection-title").textContent(), "Another copy of Cotal runs the background service", "the press proved another copy");
     const before = await page.evaluate(() => ({ reads: window.__renderState.ownershipReads ?? 0, setups: (window.__renderState.setupRequests ?? []).length }));
