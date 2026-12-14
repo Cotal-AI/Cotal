@@ -35,7 +35,7 @@ export const progressCopy = {
   moveApp: "Moving Cotal to Applications…",
   openApp: "Opening Cotal…",
   readApps: "Checking your agent apps…",
-  installAgentApp: (maker: string) => `Installing from ${maker}…`,
+  installAgentApp: (title: string, maker: string) => `Installing ${title} from ${maker}…`,
   replaceCodex: "Checking Codex…",
   signInAgentApp: (title: string) => `Sign in to ${title} in your browser.`,
   openCodexFolder: "Opening Windows…",
