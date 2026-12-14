@@ -9,13 +9,21 @@ export function normalizeManagerMaxAgents(value = DEFAULT_MANAGER_MAX_AGENTS): n
   throw new Error(`maxAgents must be a whole number from 1 to ${MAX_MANAGER_MAX_AGENTS}`);
 }
 
-/** `root` checked as the Manager's `agentFolders`: an absolute path outside the workspace root, since
- *  a folder inside it would put agents back in the Manager's state. */
-export function checkAgentFolders(workspaceRoot: string, root: string | undefined): string | undefined {
-  if (root === undefined) return undefined;
-  if (!isAbsolute(root) || !isOutside(workspaceRoot, root))
+/** What a daemon-hosted Manager takes from its host. */
+export interface ManagerHostingOptions {
+  /** The machine daemon's command for repairing host setup. Absent outside daemon hosting. */
+  machineSetupCommand?: string;
+  /** Where seats launched with no `cwd` get their own folders ({@link ManagerConfig.agentFolders}). */
+  agentFolders?: string;
+}
+
+/** The hosting settings for a Manager in `workspaceRoot`. `agentFolders` must be an absolute path
+ *  outside the workspace root, since a folder inside it would put agents back in the Manager's state. */
+export function hostingSettings(workspaceRoot: string, opts: ManagerHostingOptions): Pick<ManagerConfig, "machineSetupCommand" | "agentFolders"> {
+  const root = opts.agentFolders;
+  if (root !== undefined && (!isAbsolute(root) || !isOutside(workspaceRoot, root)))
     throw new Error(`agentFolders must be an absolute path outside the workspace root ${workspaceRoot}, not ${JSON.stringify(root)}`);
-  return root;
+  return { machineSetupCommand: opts.machineSetupCommand, agentFolders: root };
 }
 
 /** What the Manager knows about itself from construction: its identity, its operator settings and its
