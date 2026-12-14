@@ -398,12 +398,17 @@ for (const review of ["initial-pending", "initial-settled", "settings-initial", 
         // The held apply's outcome still arrives, once, with its heading and rows.
         await a.repair.releaseApply();
         // A full result has a heading and no rows (repair.ts resultScreen), and its button goes Home.
+        const delivered = { open: a.card().repairOpen, heading: a.node("repair-title").textContent, home: a.node("repair-apply").textContent,
+          homeShown: !a.node("repair-apply").hidden, applies: a.ops().filter(op => op === "repair-apply").length };
+        // One short line the receipt keeps (it keeps lines starting "  panes"), whether the cell passes or fails.
+        console.log(`  panes apply-held delivered outcome: ${JSON.stringify(delivered)}`);
         check("apply-held, outcome delivered", a, since, () => {
-          assert.equal(a.card().repairOpen, true, "the outcome is on screen");
-          assert.notEqual(a.node("repair-title").textContent, "Repair this computer", "the heading is the outcome's line");
-          assert.equal(a.node("repair-apply").textContent, "Home");
+          assert.equal(delivered.open, true, "the outcome is on screen");
+          // The full result's line is its one fixed step (repair.ts:121, :137).
+          assert.equal(delivered.heading, "The background service was restarted on this version.", "the outcome's own line");
+          assert.deepEqual({ home: delivered.home, homeShown: delivered.homeShown }, { home: "Home", homeShown: true });
           assert.equal(a.ops(since).filter(op => op === "repair-apply").length, 0, "no second apply");
-          assert.equal(a.ops().filter(op => op === "repair-apply").length, 1, "the held apply, once");
+          assert.equal(delivered.applies, 1, "the held apply, once");
         });
       }
       check(`${review}, counts`, a, 0, () => assert.equal(a.ops().filter(op => op === "repair-apply").length, before.applies, "no apply beyond the review's own"));
