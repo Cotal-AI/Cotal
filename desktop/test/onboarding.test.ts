@@ -98,7 +98,7 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
   const startupTake = options.setup?.mutex === "released" && !options.setupEndsAtFirstRead && !options.retainedOutcome;
   let attempts = options.retainedOutcome ? 1 : 0;
   let retained: unknown = options.retainedOutcome ? { attempt: "attempt-1", taken: options.retainedOutcome.taken ?? "late", result: options.retainedOutcome.result } : undefined;
-  let failuresLeft = options.deliveryFailures?.count ?? 0;
+  let failuresLeft = options.deliveryFailures?.count ?? 0, startupSuperseded = false;
   const receiptReads = { deferred: 0, held: 0, unknown: 0, taken: options.retainedOutcome ? 1 : 0, delivered: 0, after: 0, failed: 0, loaded: 0 };
   let releaseLogin: (() => void) | undefined, releaseSetup: (() => void) | undefined, releaseResultRead: (() => void) | undefined;
   let releaseOwnership: (() => void) | undefined;
@@ -161,7 +161,7 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
         if (options.setupEndsAtFirstRead) { const after = options.setupEndsAtFirstRead; options.setupEndsAtFirstRead = undefined; moveSetup({ phase: "ended", mutex: "released" }, after as Partial<typeof options>); }
         // A record taken at process open: today's app hands it over bare (legacyStartup, the controls of today's
         // reader); under the agreed contract it is { attempt, taken: "startup", result }, retained like a late one.
-        if (startupTake) {
+        if (startupTake && options.setup.mutex === "released" && !startupSuperseded) {
           if (options.legacyStartup) {
             if (receiptReads.taken > 0) { receiptReads.after++; return null; }
             receiptReads.taken++; receiptReads.delivered++;
@@ -174,7 +174,9 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
         }
         if (options.setup.mutex !== "released") {
           receiptReads.deferred++; receiptReads[options.setup.mutex]++;
+          // A setup that holds the mutex again drops what was kept, a start-up result included; its end is a new, late attempt.
           if (options.setup.mutex === "held" && retained !== undefined) { retained = undefined; receiptReads.delivered = 0; }
+          if (options.setup.mutex === "held") startupSuperseded = true;
           return { deferred: options.setup.mutex };
         }
         if (receiptReads.delivered > 0) receiptReads.after++;
@@ -1296,8 +1298,13 @@ const noSecondTake = async (a: SetupApp) => {
   await shownAndFocused(a); await ownTicks(a);
   await a.emit("desktop-open-settings");
   if (!a.node("check-updates").hidden) await a.click("check-updates");
+  // A settled window keeps asking on its existing tick, so that it can see a later setup; asking again is not taking
+  // again, and the same attempt is not acted on twice.
+  const applied = seen(a).applied, applies = a.applyArgs.length;
+  await ownTicks(a);
   assert.equal(a.receiptReads.taken, 1, "the result is taken once");
-  assert.equal(a.receiptReads.after, 0, "no request for the result after it was taken: focus, tick and an update check ask nothing");
+  assert.equal(seen(a).applied, applied, "the same attempt is not presented again");
+  assert.equal(a.applyArgs.length, applies, "and not applied again");
 };
 
 // A window opened after setup ended, under today's bare start-up answer (legacy, labelled: these are the controls
@@ -1648,6 +1655,54 @@ test("a later setup returns the window to waiting, and its identical result is a
     assert.equal(seen(a).recover, "Repair", "the second, identical result is presented");
     startedNothing(a);
   } finally { a.dom.window.close(); }
+});
+
+// A window that settled on a result keeps asking on its existing tick, so a setup that starts later is seen: the
+// window goes back to waiting, and that setup's end is a new, late attempt that is presented and dispatches nothing.
+// First start: a start-up result, then a later setup.
+test("a window settled on a start-up result sees a later setup and presents its end as a late attempt, dispatching nothing", async () => {
+  const a = await fresh("success");
+  try {
+    a.connect();
+    await ownTicks(a);
+    assert.match(seen(a).applied ?? "", /0\.199\.0/);
+    a.moveSetup({ phase: "running", mutex: "held" }, readyHeld);
+    await ownTicks(a);
+    assert.ok(a.receiptReads.held >= 1, "the settled window asked again and saw the setup");
+    assert.equal(a.node("connection-title").textContent, "Cotal is updating");
+    a.moveSetup(ended, setupEnds["code 23"]);
+    await ownTicks(a); await shownAndFocused(a);
+    assert.equal(a.receiptReads.taken, 2, "the later setup's result is a new take");
+    assert.equal(seen(a).recover, "Repair", "and is presented");
+    startedNothing(a);
+  } finally { a.dom.window.close(); }
+});
+
+// A start-up code 25 finished once, then a later setup ending in code 25 for the same version: the late result offers
+// Install again and applies nothing, and a reload of that window applies nothing either. No duplicate apply.
+test("a start-up code 25 finished once and a later late code 25 apply exactly once in all, across a reload", async () => {
+  const a = await fresh("code 25, finish unused");
+  let kept: ReturnType<SetupApp["storage"]>;
+  try {
+    await ownTicks(a);
+    assert.deepEqual(a.applyArgs, [{ explicit: true }], "the start-up finish, once");
+    a.moveSetup({ phase: "running", mutex: "held" }, { ...readyHeld, interrupted: false, interruptedAbout: false });
+    await ownTicks(a);
+    a.moveSetup(ended, { ...setupEnds["code 25, finish used"], appUpdate: { phase: "available", version: earlyTarget } as AppUpdate });
+    await ownTicks(a); await shownAndFocused(a);
+    assert.equal(a.receiptReads.taken, 2);
+    assert.equal(seen(a).recover, "Install again", "the late code 25 is offered, not acted on");
+    assert.deepEqual(a.applyArgs, [{ explicit: true }], "no second apply");
+    kept = a.storage();
+  } finally { a.dom.window.close(); }
+  const reloaded = await app({ platform: "win32", installed: true, connected: true, agentsRead: true, appVersion: "0.198.0", interrupted: true, interruptedAbout: true,
+    setup: ended, storageFrom: kept!, appUpdate: { phase: "available", version: earlyTarget } as AppUpdate,
+    retainedOutcome: { result: setupEnds["code 25, finish used"].appReceipt, taken: "late" } });
+  try {
+    await ownTicks(reloaded); await shownAndFocused(reloaded);
+    assert.ok(reloaded.receiptReads.delivered >= 1, "the reload received the retained late outcome");
+    assert.deepEqual(reloaded.applyArgs, [], "a reload applies nothing");
+  } finally { reloaded.dom.window.close(); }
 });
 
 // Native behaviour the renderer cannot show; these wait for the native function and the hosted desktop job.
