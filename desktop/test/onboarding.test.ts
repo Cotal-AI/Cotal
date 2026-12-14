@@ -1751,21 +1751,46 @@ test("a status push while a later setup holds the mutex keeps the window saying 
   } finally { a.dom.window.close(); }
 });
 
-// A held answer is only the update's own state: a problem already standing on the card is not replaced by it.
-test("a held answer does not replace a problem already standing on the card", async () => {
+// A stopped service with no problem of its own on the card: a later setup that holds its mutex shows the update in
+// progress, which is correct; it is not a higher-priority problem that the update must leave in place.
+test("a later setup that holds its mutex shows the update in progress over a stopped service with no problem of its own", async () => {
   const a = await fresh("success");
   try {
     a.connect();
     await ownTicks(a);
     await a.stop();
     for (let i = 0; i < 2; i++) { a.advance(60_000); await a.quietTick(); }
-    const standing = a.node("connection-title").textContent;
-    assert.notEqual(standing, "Cotal is updating");
+    const before = a.node("connection-title").textContent;
+    assert.notEqual(before, "Cotal is updating", `before the setup the window shows its own state (${before})`);
+    assert.equal(seen(a).recover, null, "with no action");
+    const held = a.receiptReads.held;
     a.moveSetup({ phase: "running", mutex: "held" }, {});
     for (let i = 0; i < 2; i++) { a.advance(60_000); await a.quietTick(); }
-    assert.ok(a.receiptReads.held >= 1);
-    assert.equal(a.node("connection-title").textContent, standing, "the standing problem stays");
+    assert.ok(a.receiptReads.held >= held + 1, "the window asked and was told held");
+    assert.equal(a.node("connection-title").textContent, "Cotal is updating");
     startedNothing(a);
+  } finally { a.dom.window.close(); }
+});
+
+// A problem of higher priority already on the card, another copy running the background service, stays with its
+// Repair while a later setup holds its mutex.
+test("a held answer does not replace a higher-priority problem already standing on the card", async () => {
+  const a = await app({ platform: "win32", setup: ended, ...setupEnds.success, recovery: true });
+  try {
+    a.connect();
+    await ownTicks(a);
+    await a.finishOwnership();
+    for (let i = 0; i < 2; i++) { a.advance(60_000); await a.quietTick(); }
+    assert.equal(a.node("connection-title").textContent, "Another copy of Cotal runs the background service");
+    assert.equal(seen(a).recover, "Repair");
+    const held = a.receiptReads.held;
+    a.moveSetup({ phase: "running", mutex: "held" }, {});
+    for (let i = 0; i < 2; i++) { a.advance(60_000); await a.quietTick(); }
+    assert.ok(a.receiptReads.held >= held + 1, "the window asked and was told held");
+    assert.equal(a.node("connection-title").textContent, "Another copy of Cotal runs the background service", "the standing problem stays");
+    assert.equal(seen(a).recover, "Repair", "with its Repair");
+    assert.equal(a.calls.some(call => ["repair-plan", "repair-apply", "setup", "install"].includes(call.op)), false, "no plan, apply or setup");
+    assert.deepEqual(a.applyArgs, []);
   } finally { a.dom.window.close(); }
 });
 
