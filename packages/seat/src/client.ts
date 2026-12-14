@@ -1,6 +1,7 @@
 import { connect, type Socket } from "node:net";
 import {
   FrameReader,
+  RELEASE_REPLY_MS,
   encodeFrame,
   type ClientRequest,
   type SeatExit,
@@ -24,6 +25,13 @@ interface Pending {
   resolve: (reply: ServerReply) => void;
   reject: (err: Error) => void;
 }
+
+/** What a confirmed release learned. Only `held` says the seat waits for the next claim; anything the
+ *  custodian did not say, including an answer in the shape that predates the hold, is not held. */
+export type ReleaseOutcome =
+  | { state: "held"; gen: number }
+  | { state: "not-held"; gen?: number; reason: string }
+  | { state: "no-reply"; reason: string };
 
 export class SeatClient {
   private sock: Socket | undefined;
@@ -202,6 +210,31 @@ export class SeatClient {
       sock.end(encodeFrame({ id: this.nextId++, op: "release", gen: this.gen }));
     }
     this.close();
+  }
+
+  /** {@link release}, waiting at most `timeoutMs` for the custodian to say whether the seat is held, then
+   *  closing. A seat this client never claimed is not held; an answer that does not come in time is no
+   *  reply. Neither is ever read as held. */
+  async releaseConfirmed(timeoutMs = RELEASE_REPLY_MS): Promise<ReleaseOutcome> {
+    if (this.lost || this.closed || !this.sock || this.gen === undefined) {
+      this.close();
+      return { state: "not-held", reason: this.lost ? this.lost.message : "this client holds no generation of the seat" };
+    }
+    const gen = this.gen;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), timeoutMs); });
+    try {
+      const reply = await Promise.race([this.request({ op: "release", gen }), late]);
+      if (reply === undefined) return { state: "no-reply", reason: `the custodian did not answer within ${timeoutMs} ms` };
+      if (!reply.ok) return { state: "not-held", gen, reason: reply.error };
+      if (reply.op !== "release") return { state: "not-held", gen, reason: "unexpected release reply" };
+      return reply.held === true ? { state: "held", gen: reply.gen } : { state: "not-held", gen: reply.gen, reason: "the custodian did not say the seat is held" };
+    } catch (e) {
+      return { state: "no-reply", reason: (e as Error).message };
+    } finally {
+      clearTimeout(timer);
+      this.close();
+    }
   }
 
   close(): void {

@@ -101,6 +101,12 @@ that returns without reaping, no longer leaves a custodian holding memory for a 
 will never come back. The bound is resolved by the launcher and carried in the launch payload,
 because the custodian's own environment is scrubbed.
 
+A seat launched with an assignment and `holdLifecycleUid` is held when its holder releases it at the
+current generation: the bound is not armed, `hold.json` (0600) beside the custody record shows the
+instance, lifecycle, generation and release time, and only the next claim from a controller whose
+`hello` names that assignment ends the hold. The file is for readers only. A holder that goes away
+without a release leaves the bound running, as for any other seat.
+
 Every custodian carries `--cotal-run <marker>` on its argv and `COTAL_RUN` in its environment.
 `COTAL_RUN` names the run when a caller sets one, otherwise the launching pid does.
 `censusCustodians(run?)` reads that marker back out of `/proc/<pid>/cmdline`, which is

@@ -656,7 +656,13 @@ manager left under a detached custodian, but it starts no new custodian. A Manag
 daemon runs as a service unit of its own on Linux starts its terminal seats under custodians, and
 reports `custodied` only while every live seat has one. While any seat runs in its process, it
 reports `legacy`. A seat whose custodian socket path would be longer than a Unix socket allows
-starts in the Manager's process and is listed as not held. An incompatible native
+starts in the Manager's process and is listed as not held. A Manager started that way that stops on its own hands
+each custodied seat to its custodian, which keeps the agent running until the next Manager of the
+same instance takes it back, however long that takes. A Manager that crashes or is killed hands
+nothing over: its seats are not held, and they stop ten minutes later. When an owner revokes an agent, it is cut off
+from the mesh at once, but its process keeps running on this machine until that Manager starts
+again, a person runs `cotal manager seats --stop-held <seat-id>`, or the machine restarts. Until
+then it can still act on local files with no supervisor. An incompatible native
 `@lydell/node-pty` or ConPTY ABI break remains an explicit per-seat maintenance cut.
 
 

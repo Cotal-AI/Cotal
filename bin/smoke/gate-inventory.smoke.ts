@@ -89,6 +89,7 @@ const UNGATED: Record<string, UngatedExemption> = {
   "smoke:claude-plugin-refresh:live": standing("drives the real claude CLI on PATH against a scratch Claude config"),
   "smoke:claude-registration-home:live": standing("drives the real claude CLI against isolated profiles and Cotal homes"),
   "smoke:manager-hosted-custody-scope:live": standing("starts real systemd user scopes, so it runs only under a real user service manager on a disposable hosted runner, which no CI job provides"),
+  "smoke:manager-hosted-custody-stop-held-retire:live": standing("starts real systemd user scopes and needs a machine to itself, so it runs only under a real user service manager on a test machine, which no CI job provides"),
   "smoke:manager-hosted-custody-long-home": standing("reads this login's user service manager to show a hosted Manager starts a seat whose socket path would be 109 bytes in its own process, which no CI job provides"),
   "smoke:error-turn-publishes": standing("drives a real Claude Code seat through a real Manager and needs a claude program and a nats-server on PATH; where either is missing it prints a skip and exits 0 without running a cell, so it cannot be a gated fragment"),
   "smoke:manager-hosted-custody-handover:live": standing("starts real systemd user scopes, so it runs only under a real user service manager on a disposable hosted runner, which no CI job provides"),

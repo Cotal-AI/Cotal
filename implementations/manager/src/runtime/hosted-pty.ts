@@ -62,7 +62,9 @@ function scopeUnitName(lifecycleUid: string, id: string): string {
 /**
  * The pty runtime of a Manager the machine daemon runs as a service unit of its own (Linux). Each
  * terminal seat is started under a custodian in a systemd user scope of its own, outside the Manager's
- * unit, so the Manager's own stop releases it and the next Manager of the same instance adopts it.
+ * unit, so the Manager's own stop releases it and the next Manager of the same instance adopts it. Its
+ * custodian holds a released seat with no time bound until then; a Manager that ends without a release
+ * leaves its seats to the custodian's unattended clock.
  *
  * A seat this runtime cannot hold that way starts in the Manager's process, as the built-in pty
  * runtime starts every seat, and its handle has no `release`, so a stop ends it as before:
@@ -132,7 +134,7 @@ export class HostedPtyRuntime implements CustodialRuntime {
         program: scope.runner,
         args: ["--user", "--scope", "--quiet", "--collect", `--unit=${unit}`, "--"],
         env: scope.env,
-      });
+      }, lifecycleUid);
     } catch (error) {
       if (error instanceof SpawnRefused) throw error;
       throw new Error(`${name} was not started: systemd-run could not start its custodian in a scope of its own (${rejectionText(error)}).`, { cause: error });
