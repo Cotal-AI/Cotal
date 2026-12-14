@@ -1,6 +1,12 @@
 /** OpenCode 2.x setup owns one completed session, never a refused attempt (#3329).
  *  Drives the shipped plugin bundle, a controlled host context, and a private broker observed by an
- *  independent endpoint. No model or OpenCode process is used. Run: pnpm smoke:opencode-setup-guard. */
+ *  independent endpoint. No model or OpenCode process is used. Run: pnpm smoke:opencode-setup-guard.
+ *
+ *  With --overlap only the overlapped reload arm runs: pnpm smoke:opencode-setup-overlap. Live OpenCode 2.4.3 was measured
+ *  serialized, with a gap of about 2 ms between the end of the old cleanup and the next setup, and no run has shown a real
+ *  overlap. The arm states a requirement and does not reproduce a fault: a setup that arrives while the old teardown runs
+ *  today returns nothing, and the seat exits after the unload grace. It is held out of the gate until a product change
+ *  or a measured overlap decides what it should grade. */
 import { createRequire } from "node:module";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
@@ -8,7 +14,7 @@ import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CotalEndpoint, isReachable } from "@cotal-ai/core";
+import { CotalEndpoint, isReachable, mintLifecycleUid } from "@cotal-ai/core";
 import { killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { fakeOpenCode2Context, type FakeOpenCode2Context } from "./_boot-plugin.js";
 import { pickFreePort } from "./_free-port.js";
@@ -23,12 +29,17 @@ const until = async (predicate: () => boolean): Promise<boolean> => {
   for (let i = 0; i < 100 && !predicate(); i++) await sleep(50);
   return predicate();
 };
-let passed = 0, failed = 0;
+let passed = 0, failed = 0, unreached = 0;
 function check(name: string, condition: boolean): void {
   if (condition) { passed++; console.log(`  ✓ ${name}`); }
   else { failed++; console.log(`  ✗ ${name}`); }
 }
-const EXPECTED = 19;
+/** A cell whose setup did not reach the step it grades says nothing about that step: it counts as neither a pass nor a failure. */
+function notReached(names: readonly string[], why: string): void {
+  for (const name of names) { unreached++; console.log(`  NOT REACHED: ${name} [${why}]`); }
+}
+const overlapOnly = process.argv.includes("--overlap");
+const EXPECTED = overlapOnly ? 3 : 23;
 const root = mkdtempSync(join(tmpdir(), `${SMOKE_BROKER_TOKEN}oc-setup-guard-`));
 const port = await pickFreePort();
 const servers = `nats://127.0.0.1:${port}`;
@@ -39,10 +50,13 @@ const contexts: FakeOpenCode2Context[] = [];
 const native = createServer((req, res) => {
   if (req.method === "POST" && req.url === "/api/session") {
     res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data: { id: "ses_guard" } }));
+  } else if (req.method === "GET" && req.url === "/api/session/ses_guard") {
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data: { id: "ses_guard" } }));
   } else res.writeHead(404).end();
 });
 const cleanups: Array<() => Promise<void>> = [];
 const present = new Map<string, string>();
+const history = new Map<string, string[]>();
 let observer: CotalEndpoint | undefined;
 const context = () => { const ctx = fakeOpenCode2Context(); contexts.push(ctx); return ctx; };
 function launch(name: string): void {
@@ -92,15 +106,135 @@ async function checkReplacementGrace(): Promise<void> {
   }
 }
 
-try {
-  native.listen(0, "127.0.0.1");
-  await once(native, "listening");
-  for (let i = 0; i < 100 && !(await isReachable(servers)); i++) await sleep(50);
-  observer = new CotalEndpoint({ space, servers, card: { name: "observer", kind: "agent", id: "observer" }, channels: [] });
-  observer.on("error", () => {});
-  observer.on("presence", (event: { type: string; presence: { card: { name: string } } }) => present.set(event.presence.card.name, event.type));
-  await observer.start();
+const RELOAD = {
+  order: "serialized reload: the observer sees the seat leave and then rejoin",
+  quiet: "serialized reload: the seat does not exit within six seconds",
+} as const;
+const OVERLAP = {
+  hooks: "overlapped reload: the replacement setup registers its hooks",
+  quiet: "overlapped reload: the seat does not exit within six seconds of the old teardown ending",
+  rejoin: "overlapped reload: the observer sees the seat rejoin after it left",
+} as const;
+const COPIES = {
+  refused: "two module copies: the second copy's setup is refused and registers nothing",
+  stays: "two module copies: the first copy's seat stays on the mesh",
+} as const;
 
+/** The labels an arm has already graded, so that a later stop does not report them a second time. */
+const reported = new Set<string>();
+const grade = (label: string, condition: boolean): void => { reported.add(label); check(label, condition); };
+type Teardown = () => Promise<void>;
+const slots = globalThis as { __cotalOpencodeSetup?: unknown; __cotalOpencodeReload?: ReturnType<typeof setTimeout> };
+const launchCustody = Symbol.for("cotal.opencode2.launch");
+/** The last step an arm reached, in fixed words, so that a NOT REACHED line says where it stopped without printing anything a child wrote. */
+let stage = "no step";
+/** An OpenCode 2.4.3 seat server: the launch is retained across a reload, so a second setup reattaches to the first one's session.
+ *  The lifecycle UID is a real token, one per arm, and the same for both setups of an arm. */
+function reloadLaunch(name: string): void {
+  launch(name);
+  Object.assign(process.env, { COTAL_OPENCODE_LINE: "2", COTAL_LIFECYCLE_UID: mintLifecycleUid(), COTAL_OPENCODE_VERSION: "opencode v2.4.3" });
+}
+const rejoined = (name: string, from: number): boolean => {
+  const seen = (history.get(name) ?? []).slice(from);
+  const left = seen.indexOf("offline");
+  return left >= 0 && seen.slice(left + 1).some(type => type !== "offline");
+};
+const online = (name: string): boolean => present.get(name) !== undefined && present.get(name) !== "offline";
+
+/** Run one arm with process.exit stubbed. Whatever the arm leaves behind is released before the real exit comes back,
+ *  so an armed exit timer cannot fire into the next arm. Nothing the plugin or the host printed is shown. */
+async function arm(name: string, labels: readonly string[], body: (exits: (number | string | null | undefined)[], own: (ctx: FakeOpenCode2Context) => FakeOpenCode2Context, teardowns: Teardown[]) => Promise<void>): Promise<void> {
+  fresh(); delete (globalThis as unknown as Record<symbol, unknown>)[launchCustody];
+  stage = "no step";
+  reloadLaunch(name);
+  const exits: (number | string | null | undefined)[] = [];
+  const mine: FakeOpenCode2Context[] = [];
+  const teardowns: Teardown[] = [];
+  const exit = process.exit;
+  process.exit = ((code?: number | string | null) => { exits.push(code); }) as typeof process.exit;
+  try { await body(exits, ctx => (mine.push(ctx), ctx), teardowns); }
+  catch { notReached(labels.filter(label => !reported.has(label)), `the arm stopped after: ${stage}`); }
+  finally {
+    for (const ctx of mine) ctx.end();
+    for (const stop of teardowns.reverse()) { try { await stop(); } catch { /* released on a best-effort basis */ } }
+    clearTimeout(slots.__cotalOpencodeReload);
+    delete slots.__cotalOpencodeReload;
+    delete slots.__cotalOpencodeSetup;
+    delete (globalThis as unknown as Record<symbol, unknown>)[launchCustody];
+    process.exit = exit;
+    reported.clear();
+  }
+}
+/** R1, the control: the host awaits the old cleanup before it sets up again. */
+async function checkSerializedReload(): Promise<void> {
+  await arm("Reload", Object.values(RELOAD), async (exits, own, teardowns) => {
+    const first = own(context());
+    const stop = await plugin.setup(first);
+    if (typeof stop !== "function") throw new Error("not reached");
+    stage = "the first setup returned a teardown";
+    if (!(await until(() => online("Reload")))) throw new Error("not reached");
+    stage = "the first seat was online";
+    const from = history.get("Reload")?.length ?? 0;
+    first.end();
+    await stop();
+    stage = "the old teardown returned";
+    const second = own(context());
+    const next = await plugin.setup(second);
+    if (typeof next === "function") teardowns.push(next);
+    stage = typeof next === "function" ? "the second setup returned a teardown" : "the second setup returned nothing";
+    await until(() => rejoined("Reload", from));
+    await sleep(6_000);
+    grade(RELOAD.order, typeof next === "function" && rejoined("Reload", from));
+    grade(RELOAD.quiet, exits.length === 0);
+  });
+}
+
+/** R2, the overlap: the host asks for the old cleanup and sets up again without waiting for it. */
+async function checkOverlappedReload(): Promise<void> {
+  await arm("Overlap", Object.values(OVERLAP), async (exits, own, teardowns) => {
+    const first = own(context());
+    const stop = await plugin.setup(first);
+    if (typeof stop !== "function") throw new Error("not reached");
+    stage = "the first setup returned a teardown";
+    if (!(await until(() => online("Overlap")))) throw new Error("not reached");
+    stage = "the first seat was online";
+    const from = history.get("Overlap")?.length ?? 0;
+    first.end();
+    const closing = stop();
+    const second = own(context());
+    const next = await plugin.setup(second);
+    if (typeof next === "function") teardowns.push(next);
+    stage = typeof next === "function" ? "the second setup returned a teardown" : "the second setup returned nothing";
+    await closing;
+    stage = "the old teardown returned";
+    await sleep(6_000);
+    grade(OVERLAP.hooks, typeof next === "function" && second.sessionHooks.size > 0);
+    grade(OVERLAP.quiet, exits.length === 0);
+    grade(OVERLAP.rejoin, rejoined("Overlap", from));
+  });
+}
+
+/** R3, two module copies: the guard lives on globalThis, so a second copy of the bundle meets the first one's state. */
+async function checkTwoModuleCopies(): Promise<void> {
+  await arm("Copies", Object.values(COPIES), async (_exits, own, teardowns) => {
+    const { default: other } = await import(`${bundleUrl}?second-copy`) as typeof import("../src/plugin.entry.js");
+    stage = "the second module copy was imported";
+    const first = own(context());
+    const stop = await plugin.setup(first);
+    if (typeof stop !== "function") throw new Error("not reached");
+    stage = "the first setup returned a teardown";
+    if (!(await until(() => online("Copies")))) throw new Error("not reached");
+    stage = "the first seat was online";
+    teardowns.push(stop);
+    const second = own(context());
+    const refused = await other.setup(second);
+    grade(COPIES.refused, refused === undefined && second.sessionHooks.size === 0);
+    grade(COPIES.stays, online("Copies"));
+  });
+}
+
+/** Every arm of the gated script. The overlapped reload arm is not one of them. */
+async function checkGated(): Promise<void> {
   launch("Validation"); fresh();
   delete process.env.COTAL_OPENCODE_SERVER_URL;
   delete process.env.OPENCODE_SERVER_PASSWORD;
@@ -175,8 +309,26 @@ try {
   check("replacement teardown takes only its session offline", typeof replacement === "function" && await until(() => present.get("Replacement") === "offline"));
 
   await checkReplacementGrace();
+  await checkSerializedReload();
+  await checkTwoModuleCopies();
+}
 
-  if (passed + failed !== EXPECTED) throw new Error(`ran ${passed + failed} cells, expected ${EXPECTED}`);
+try {
+  native.listen(0, "127.0.0.1");
+  await once(native, "listening");
+  for (let i = 0; i < 100 && !(await isReachable(servers)); i++) await sleep(50);
+  observer = new CotalEndpoint({ space, servers, card: { name: "observer", kind: "agent", id: "observer" }, channels: [] });
+  observer.on("error", () => {});
+  observer.on("presence", (event: { type: string; presence: { card: { name: string } } }) => {
+    present.set(event.presence.card.name, event.type);
+    history.set(event.presence.card.name, [...(history.get(event.presence.card.name) ?? []), event.type]);
+  });
+  await observer.start();
+
+  if (overlapOnly) await checkOverlappedReload();
+  else await checkGated();
+
+  if (passed + failed + unreached !== EXPECTED) throw new Error(`ran ${passed + failed + unreached} cells, expected ${EXPECTED}`);
 } catch (error) { failed++; console.error(error); }
 finally {
   native.closeAllConnections();
@@ -188,5 +340,5 @@ finally {
   try { await observer?.stop(); }
   finally { await killAndAwaitExit(broker); releaseBroker(); rmSync(root, { recursive: true, force: true }); }
 }
-console.log(`setup-guard: ${passed} passed, ${failed} failed`);
-process.exit(failed ? 1 : 0);
+console.log(`setup-guard: ${passed} passed, ${failed} failed${unreached ? `, ${unreached} not reached` : ""}`);
+process.exit(failed || unreached ? 1 : 0);
