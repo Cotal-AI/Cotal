@@ -274,6 +274,7 @@ export class AgentApps {
       try {
         const result = await appRequest(this.host.request, { op: "agent-apps", ...(!observeOnly && (refresh || this.waitingForAgents) ? { refresh: true } : {}) }, undefined, backgroundRead ?? false);
         if (!refresh && (this.checkingAgain || this.actionsStarted !== sentAfter)) return;
+        const listedBefore = this.apps?.find(item => item.name === "codex");
         this.apps = orderedApps(result.apps ?? []); this.error = undefined;
         // A finished update's result stands until a list is accepted; from then on the row reads what the list says.
         for (const [name, activity] of this.activity) if (activity.kind === "updated") this.activity.delete(name);
@@ -284,6 +285,16 @@ export class AgentApps {
           const next = rowView(app, undefined, this.host.platform()).action?.kind;
           if (activity.action === "sign-in" && next === "check-again" && app.state === "auth-unknown") continue;
           if (next !== activity.action) this.activity.delete(app.name);
+        }
+        // A replace prompt or a failed update gives way to the update's verified copy, or to a verification pending in a folder
+        // the previous list did not have pending; Windows folders compare without regard to letter case.
+        const codex = this.apps.find(item => item.name === "codex");
+        const recovery = this.activity.get("codex")?.kind;
+        if (codex && (recovery === "replace-required" || recovery === "update-failed")) {
+          const previousPending = listedBefore?.pendingCodexUpdate;
+          const pending = codex.pendingCodexUpdate;
+          const newlyPending = typeof pending === "string" && pending.length > 0 && (typeof previousPending !== "string" || pending.toLowerCase() !== previousPending.toLowerCase());
+          if (codex.selectedByUpdate === true && codex.state !== "missing" || newlyPending) this.activity.delete("codex");
         }
         this.retireClaim();
         this.management = result.management;
