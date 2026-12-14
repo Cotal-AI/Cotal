@@ -1,6 +1,7 @@
 /** Keep the latest completed ownership observation for this window. A failed or superseded read
  * cannot replace the warning it shows, and daemon status replies never supply it. Only the current
- * read publishes, after it is no longer pending: `changed` when the warning flips, then `settled`. */
+ * read publishes, after it is no longer pending: `changed` when the warning flips, then `settled`.
+ * An inspection is the same read without `settled`, so a person's check starts nothing by itself. */
 export function desktopOwnershipReader(read: () => Promise<Record<string, unknown>>, changed: () => void, settled: () => void = () => {}) {
   let generation = 0;
   let anotherInstallation: boolean | undefined;
@@ -9,7 +10,7 @@ export function desktopOwnershipReader(read: () => Promise<Record<string, unknow
   let outcome: "confirmed" | "other" | "unknown" | undefined;
   let pending = false;
   let retried = false;
-  async function refresh(): Promise<void> {
+  async function refresh(observeOnly = false): Promise<void> {
     const current = ++generation;
     pending = true;
     let answered = false, flipped = false;
@@ -27,7 +28,7 @@ export function desktopOwnershipReader(read: () => Promise<Record<string, unknow
       if (current === generation) {
         pending = false;
         if (flipped) changed();
-        if (answered) settled();
+        if (answered && !observeOnly) settled();
       }
     }
   }
@@ -38,5 +39,11 @@ export function desktopOwnershipReader(read: () => Promise<Record<string, unknow
     if (outcome === "unknown" && retry && !retried) { retried = true; void refresh(); }
     return outcome === "confirmed";
   }
-  return Object.assign(refresh, { anotherInstallation: () => anotherInstallation, confirmed, pending: () => pending });
+  return Object.assign(() => refresh(), {
+    anotherInstallation: () => anotherInstallation, confirmed, pending: () => pending,
+    /** Read ownership to show what is true now, without the follow-up a settled answer starts. */
+    inspect: () => refresh(true),
+    /** Whether the latest finished read was failed or unreadable. */
+    unknown: () => !pending && outcome === "unknown",
+  });
 }
