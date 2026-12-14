@@ -90,8 +90,13 @@ async function ask(testCase: Case, index: number): Promise<{ facts: Facts; accou
   const env = { ...hostEnv, HOME: home, COTAL_HOME: join(home, "state"), XDG_CONFIG_HOME: join(home, "config"), COTAL_SKIP_CONNECTOR_SEED: "1",
     COTAL_TELEMETRY: "off", COTAL_NO_PROMPT: "1", COTAL_SEAT_ROOT: root, NO_COLOR: "1" };
   const run = spawnSync(process.execPath, [bin, "manager", "seats", "--json"], { cwd: scratch, env, encoding: "utf8", timeout: 30_000 });
+  // A census over a store with a refused record still prints its entries and ends as a partial outcome, so the entries are read whenever
+  // they are printed, and only a run that printed none is a census that failed.
   let entries: Array<{ id: string; state: string }> | undefined;
-  if (run.status === 0) { try { entries = (JSON.parse(run.stdout) as { result: { entries: Array<{ id: string; state: string }> } }).result.entries; } catch { entries = undefined; } }
+  try {
+    const listed = (JSON.parse(run.stdout) as { result: { entries?: Array<{ id: string; state: string }> } | null }).result?.entries;
+    entries = Array.isArray(listed) ? listed : undefined;
+  } catch { entries = undefined; }
   const read = await readHeldSeats();
   const keptIds = new Set(read.seats.map((seat) => seat.id));
   const facts: Facts = { drained, census: entries === undefined ? "failed" : counts(entries.map((entry) => entry.state)), kept: read.seats.length, unreadable: read.unreadable !== undefined };
