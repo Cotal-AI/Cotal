@@ -5516,36 +5516,40 @@ export const scenarios = [
     } }))),
 
   // After an unreadable or rejected check, a newer supported list brings back Install and retires only the app-specific
-  // unknown-owner prompt; an ownership answer that still says another copy keeps that warning; the list starts no ownership
-  // read or setup; and the check's stale answer, arriving after the list, does not bring the app's advice back.
-  ...["rejected", "malformed"].flatMap(answer => ["supported", "still-other", "stale-after-list"].map(then => ({ name: `agent-apps-fix-connection-unknown-then-${then}-${answer}`,
+  // unknown-owner prompt. A list that merely says another copy is no ownership evidence: Home keeps the unknown-owner card,
+  // not a confirmed owner. A list starts no ownership read or setup, and the check's stale answer, released only after the
+  // list, does not bring the app's advice back.
+  ...["rejected", "malformed"].flatMap(answer => ["supported", "list-says-other", "stale-after-list"].map(then => ({ name: `agent-apps-fix-connection-unknown-then-${then}-${answer}`,
     state: { ...connectedApps, platform: "darwin", agentApps: noApps, ownerChangesOnInstall: true }, act: async page => {
       await openApps(page);
       await appButton(page, "Install: Claude Code").click();
       await page.locator("#apps-owner.warning").waitFor();
       await page.evaluate(answer => { window.__renderState.ownershipAnswer = answer; }, answer);
+      const reads = await page.evaluate(() => window.__renderState.ownershipReads ?? 0);
       if (then === "stale-after-list") await page.evaluate(() => { window.__renderState.holdOwnership = true; });
       await page.locator("#apps-fix-connection").click();
-      if (then !== "stale-after-list") await page.waitForFunction(() => !document.querySelector("[data-action-progress]"));
+      if (then === "stale-after-list") await page.waitForFunction(reads => (window.__renderState.ownershipReads ?? 0) > reads && typeof window.__releaseOwnership === "function", reads);
+      else await page.waitForFunction(() => !document.querySelector("[data-action-progress]"));
     }, expect: async page => {
       const unknownTitle = "Cotal couldn’t check which copy runs the background service";
       if (then !== "stale-after-list") assert.equal(await page.locator("#connection-title").textContent(), unknownTitle, "the unreadable check is shown first");
+      else assert.equal(await page.evaluate(() => typeof window.__releaseOwnership), "function", "the press's ownership read is held before the list");
       const before = await page.evaluate(() => ({ reads: window.__renderState.ownershipReads ?? 0, setups: (window.__renderState.setupRequests ?? []).length }));
-      await page.evaluate(still => {
+      await page.evaluate(says => {
         const state = window.__renderState;
-        if (still) { state.appManagement = "other-copy"; state.serviceOwner = { kind: "app" }; }
+        if (says) { state.appManagement = "other-copy"; state.serviceOwner = { kind: "app" }; }
         else { state.appManagement = "service"; delete state.serviceOwner; }
         state.agentApps = state.agentApps.map(app => app.name === "claude" ? { ...app, state: "missing", missing: ["claude"] } : app);
-      }, then === "still-other");
+      }, then === "list-says-other");
       await openApps(page);
-      await page.waitForFunction(still => still ? !!document.querySelector("#apps-owner.warning") : document.querySelector("#apps-owner").hidden, then === "still-other");
+      await page.waitForFunction(says => says ? !!document.querySelector("#apps-owner.warning") : document.querySelector("#apps-owner").hidden, then === "list-says-other");
       if (then === "stale-after-list") {
         await page.evaluate(() => window.__releaseOwnership());
         await page.waitForFunction(() => !document.querySelector("[data-action-progress]"));
       }
       await page.click("#view-connection");
       const title = await page.locator("#connection-title").textContent();
-      if (then === "still-other") assert.equal(title, "Another copy of Cotal runs the background service", "a still-other answer keeps the other-copy warning");
+      if (then === "list-says-other") assert.equal(title, unknownTitle, "a list is no ownership evidence: the unknown-owner card stays");
       else {
         assert.notEqual(title, unknownTitle, "the supported list retired the app-specific unknown prompt");
         assert.notEqual(title, "Another copy of Cotal runs the background service");
@@ -5556,6 +5560,32 @@ export const scenarios = [
       assert.equal(await page.evaluate(() => (window.__renderState.setupRequests ?? []).length) - before.setups, 0, "the list authorizes no setup");
       assert.equal(await page.evaluate(() => window.__renderState.ownershipReads ?? 0) - before.reads, 0, "a list is not an ownership check");
     } }))),
+
+  // Positive control: the press gets a real answer that another copy runs the service. A later supported list brings back
+  // Install, and the independently proved warning on Home stays.
+  { name: "agent-apps-fix-connection-proved-other-then-supported-list", state: { ...connectedApps, platform: "darwin", agentApps: noApps, ownerChangesOnInstall: true }, act: async page => {
+    await openApps(page);
+    await appButton(page, "Install: Claude Code").click();
+    await page.locator("#apps-owner.warning").waitFor();
+    const reads = await page.evaluate(() => window.__renderState.ownershipReads ?? 0);
+    await page.locator("#apps-fix-connection").click();
+    await page.waitForFunction(reads => (window.__renderState.ownershipReads ?? 0) > reads && !document.querySelector("[data-action-progress]"), reads);
+  }, expect: async page => {
+    assert.equal(await page.locator("#connection-title").textContent(), "Another copy of Cotal runs the background service", "the press proved another copy");
+    const before = await page.evaluate(() => ({ reads: window.__renderState.ownershipReads ?? 0, setups: (window.__renderState.setupRequests ?? []).length }));
+    await page.evaluate(() => {
+      const state = window.__renderState;
+      state.appManagement = "service";
+      state.agentApps = state.agentApps.map(app => app.name === "claude" ? { ...app, state: "missing", missing: ["claude"] } : app);
+    });
+    await openApps(page);
+    await page.waitForFunction(() => document.querySelector("#apps-owner").hidden);
+    assert.equal(await appButton(page, "Install: Claude Code").isEnabled(), true, "Install is back");
+    await page.click("#view-connection");
+    assert.equal(await page.locator("#connection-title").textContent(), "Another copy of Cotal runs the background service", "the proved warning stays");
+    assert.equal(await page.evaluate(() => (window.__renderState.setupRequests ?? []).length) - before.setups, 0);
+    assert.equal(await page.evaluate(() => window.__renderState.ownershipReads ?? 0) - before.reads, 0, "a list is not an ownership check");
+  } },
 
 ];
 
