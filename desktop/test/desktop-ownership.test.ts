@@ -49,3 +49,65 @@ test("an unknown ownership state is ignored", async () => {
   assert.equal(refresh.anotherInstallation(), true);
   assert.equal(changes, 1);
 });
+
+// Fix in Connection reads ownership to show what is true now, without the automatic follow-up a settled answer starts: an
+// inspection publishes a changed warning as a refresh does, keeps the same generation, and never calls `settled`.
+type Inspecting = { inspect?: () => Promise<void>; unknown?: () => boolean };
+const malformed = { ownership: { state: "something-else" } };
+
+test("an inspection publishes a changed answer and never calls settled", async () => {
+  let answer: Record<string, unknown> = another;
+  let changes = 0, settles = 0;
+  const refresh = desktopOwnershipReader(async () => answer, () => { changes++; }, () => { settles++; });
+  await refresh();
+  assert.deepEqual([changes, settles], [1, 1], "a plain read settles");
+  const reader = refresh as typeof refresh & Inspecting;
+  assert.equal(typeof reader.inspect, "function", "the reader offers an inspection");
+  answer = same;
+  await reader.inspect!();
+  assert.equal(refresh.anotherInstallation(), false);
+  assert.deepEqual([changes, settles], [2, 1], "the inspection published the change and did not settle");
+});
+
+test("an inspection and a plain read share one generation, so only the latest one publishes", async () => {
+  let resolveInspection!: (answer: typeof another) => void;
+  const answers: Promise<Record<string, unknown>>[] = [new Promise(resolve => { resolveInspection = resolve; }), Promise.resolve(same)];
+  let changes = 0, settles = 0;
+  const refresh = desktopOwnershipReader(() => answers.shift()!, () => { changes++; }, () => { settles++; });
+  const reader = refresh as typeof refresh & Inspecting;
+  assert.equal(typeof reader.inspect, "function", "the reader offers an inspection");
+  const inspection = reader.inspect!();
+  await refresh();
+  resolveInspection(another);
+  await inspection;
+  assert.equal(refresh.anotherInstallation(), false, "the superseded inspection is ignored");
+  assert.deepEqual([changes, settles], [1, 1]);
+});
+
+test("an unreadable or rejected inspection leaves the last answer and reports unknown until a read answers", async () => {
+  let answer: Record<string, unknown> | Error = another;
+  const refresh = desktopOwnershipReader(async () => { if (answer instanceof Error) throw answer; return answer; }, () => {});
+  const reader = refresh as typeof refresh & Inspecting;
+  assert.equal(typeof reader.unknown, "function", "the reader says whether its last answer was unreadable");
+  await refresh();
+  assert.equal(reader.unknown!(), false);
+  for (const next of [malformed, new Error("rejected")]) {
+    answer = next;
+    await reader.inspect!();
+    assert.equal(refresh.anotherInstallation(), true, "the last readable answer stands");
+    assert.equal(reader.unknown!(), true);
+  }
+  answer = same;
+  await reader.inspect!();
+  assert.equal(reader.unknown!(), false);
+});
+
+test("control: a plain read that answers settles once, and an unreadable one does too", async () => {
+  let answer: Record<string, unknown> = same;
+  let settles = 0;
+  const refresh = desktopOwnershipReader(async () => answer, () => {}, () => { settles++; });
+  await refresh();
+  answer = malformed;
+  await refresh();
+  assert.equal(settles, 2);
+});
