@@ -799,8 +799,11 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
     const { paths, home } = target;
     if (req.op === "log") { emit({ v: 1, event: "result", ok: true, result: readServiceLogTail(paths.state) }); return; }
     if (req.op === "agent-apps" || req.op === "agent-app-install" || req.op === "agent-app-sign-in") {
+      const named = req.op === "agent-apps" ? {} : { name: req.name };
+      let attempt: string | undefined;
       const result = await desktopAppRequest({ paths, home, version: opts.version, peerUid: opts.peerUid, peerPid: opts.peerPid }, req,
-        line => emit({ v: 1, event: "agent-app-progress", ...(req.op === "agent-apps" ? {} : { name: req.name }), line }));
+        line => emit({ v: 1, event: "agent-app-progress", ...named, ...(attempt ? { attempt } : {}), line }),
+        minted => { attempt = minted; emit({ v: 1, event: "agent-app-progress", ...named, attempt: minted }); });
       emit({ v: 1, event: "result", ok: true, result });
       return;
     }

@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import type { Socket } from "node:net";
 import { CommandFailure, isCommandFailure } from "@cotal-ai/workspace";
 import { agentApps, agentAppRequest, type AgentAppRequest, type AgentAppResult, type AppManagement, type ServiceAppResult } from "./desktop-agent-apps.js";
@@ -6,7 +6,7 @@ import { ClosedPeerRefusal, EmptyLifetimeRefusal, openVerified, queryDaemon, typ
 import { DAEMON_PROTOCOL_VERSION, EndpointRefusal, ensureStateDir, MAX_LINE_BYTES } from "./endpoint.js";
 import { installationOwner, installedDaemonIdentity, installedDaemonActivity, nativeDaemonPresence, preflightInstalledDaemon } from "./install.js";
 import { excludeLifetime, processBirth, readLifetimeRecord } from "./lifetime.js";
-import { encode, type DaemonResponse } from "./protocol.js";
+import { encode, isAttemptId, type DaemonResponse } from "./protocol.js";
 import { withAppMutation } from "./agent-app-admission.js";
 import { discoverDesktopApplicationPath, serviceApplicationPath } from "./desktop-path.js";
 
@@ -99,9 +99,10 @@ function replyFailure(code: string): CommandFailure {
   return new CommandFailure("failed", "OPERATION_FAILED", "The agent app operation could not finish.");
 }
 
-function exchange(socket: Socket, req: AgentAppRequest, appVersion: string, progress: (line: string) => void): Promise<ServiceAppResult> {
+function exchange(socket: Socket, req: AgentAppRequest, appVersion: string, progress: (line: string) => void, onAttempt?: (attempt: string) => void): Promise<ServiceAppResult> {
   return new Promise((resolve, reject) => {
     const id = randomUUID();
+    let attempt: string | undefined;
     const finish = (error?: Error, result?: ServiceAppResult) => {
       clearTimeout(timeout);
       socket.destroy();
@@ -125,8 +126,15 @@ function exchange(socket: Socket, req: AgentAppRequest, appVersion: string, prog
         }
         if (frame.ok !== true) return lost();
         if ("event" in frame) {
-          if (frame.event !== "agent-app-progress" || typeof frame.line !== "string") return lost();
-          progress(frame.line);
+          if (frame.event !== "agent-app-progress") return lost();
+          if (frame.line !== undefined && typeof frame.line !== "string") return lost();
+          if (frame.attempt !== undefined) {
+            // Only the requested sign-in has an attempt, and it keeps the one it first named.
+            if (req.op !== "agent-app-sign-in" || !isAttemptId(frame.attempt) || (attempt !== undefined && frame.attempt !== attempt)) return lost();
+            if (attempt === undefined) { attempt = frame.attempt; onAttempt?.(attempt); }
+          }
+          if (typeof frame.line === "string") progress(frame.line);
+          else if (frame.attempt === undefined) return lost();
         } else {
           const result = frame.result as ServiceAppResult;
           if (!result || typeof result !== "object") return lost();
@@ -240,7 +248,7 @@ async function startedService(target: Target): Promise<Generation | undefined> {
   return current.generation;
 }
 
-export async function desktopAppRequest(target: Target, req: AgentAppRequest, progress: Progress): Promise<AgentAppResult> {
+export async function desktopAppRequest(target: Target, req: AgentAppRequest, progress: Progress, onAttempt?: (attempt: string) => void): Promise<AgentAppResult> {
   if (req.op === "agent-apps") {
     try { return await listApps(target, req, progress); }
     catch (error) {
@@ -254,7 +262,7 @@ export async function desktopAppRequest(target: Target, req: AgentAppRequest, pr
   if (selected.management === "service") {
     try {
       await serviceInventory(target, false, selected.generation);
-      return publicResult(await exchange(selected.socket, req, selected.protocolVersion, progress));
+      return publicResult(await exchange(selected.socket, req, selected.protocolVersion, progress, onAttempt));
     } finally { selected.socket.destroy(); }
   }
   if (selected.management !== "local") throw new AppOwnerRefusal(selected.management, selected.serviceOwner);
@@ -266,6 +274,8 @@ export async function desktopAppRequest(target: Target, req: AgentAppRequest, pr
       throw new AppOwnerRefusal("checking");
     }
     if (admitted.management !== "local") throw new AppOwnerRefusal(admitted.management, admitted.serviceOwner);
+    // The bridge owns a local sign-in, so it names the attempt once, before the login can print anything.
+    if (req.op === "agent-app-sign-in") onAttempt?.(randomBytes(16).toString("base64url").slice(0, 22));
     return publicResult(await agentAppRequest(req, "local", progress));
   });
 }

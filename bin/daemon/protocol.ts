@@ -330,7 +330,7 @@ export type DaemonResponse =
   | (Envelope & { readonly ok: false; readonly error: { readonly code: ProtocolErrorCode | import("@cotal-ai/workspace").CommandFailure["code"]; readonly message: string; readonly file?: string; readonly remedy?: string; readonly outcome?: "failed" | "refused" | "unknown" | "partial"; readonly changed?: readonly LogoutChange[]; readonly agents?: readonly LogoutRunningAgent[]; readonly detail?: Record<string, unknown> } })
   | (Envelope & { readonly ok: true; readonly event: "login-prompt"; readonly attempt: string; readonly prompt: LoginPrompt })
   | (Envelope & { readonly ok: true; readonly event: "login-result"; readonly attempt: string; readonly result: LoginResult })
-  | (Envelope & { readonly ok: true; readonly event: "agent-app-progress"; readonly line: string })
+  | (Envelope & { readonly ok: true; readonly event: "agent-app-progress"; readonly name?: string; readonly attempt?: string; readonly line?: string })
   | (Envelope & { readonly ok: true; readonly event: "logout-cleanup" })
   | (Envelope & { readonly ok: true; readonly event: "status"; readonly result: DaemonStatus });
 
@@ -338,6 +338,7 @@ const ENVELOPE_KEYS = new Set(["v", "id", "op", "ack"]);
 const ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 /** An attempt id is daemon-minted: 22 characters of base64url. */
 const ATTEMPT_PATTERN = /^[A-Za-z0-9_-]{22}$/;
+export const isAttemptId = (value: unknown): value is string => typeof value === "string" && ATTEMPT_PATTERN.test(value);
 const MAX_CLIENT_ID = 128;
 /** A space name as it appears in a subject token. */
 export const SPACE_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
