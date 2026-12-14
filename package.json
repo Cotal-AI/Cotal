@@ -557,6 +557,7 @@
     "smoke:opencode2-options": "tsx extensions/connector-opencode/smoke/opencode2-options.smoke.ts",
     "smoke:opencode2-stream": "tsx extensions/connector-opencode/smoke/stream2.smoke.ts",
     "smoke:opencode-setup-guard": "pnpm --filter @cotal-ai/connector-opencode build && tsx extensions/connector-opencode/smoke/setup-guard.smoke.ts",
+    "smoke:opencode-setup-overlap": "pnpm --filter @cotal-ai/connector-opencode build && tsx extensions/connector-opencode/smoke/setup-guard.smoke.ts --overlap",
     "smoke:attach": "pnpm --filter @cotal-ai/seat --filter @cotal-ai/core --filter @cotal-ai/workspace --filter @cotal-ai/manager --filter @cotal-ai/cmux --filter @cotal-ai/tmux build && tsx implementations/manager/smoke/attach.smoke.ts",
     "smoke:mesh-attach": "tsx implementations/manager/smoke/mesh-attach.smoke.ts",
     "smoke:mesh-attach-plane": "tsx implementations/manager/smoke/mesh-attach-plane.smoke.ts",
