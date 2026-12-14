@@ -461,11 +461,11 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
             if (missing) return missing;
             const reply = await agent.run("status", { runId: a.runId, endpoint: a.endpoint }, a.instance);
             if (!reply.ok) return err(renderRunRefusal("status", reply));
-            const v = reply.data as { runId: string; endpoint: string; status?: { state: string; holder: string; epoch: number }; journal: Array<{ n: number; kind: string; holder?: string; epoch?: number; replayedTo?: number; step?: string; outcome?: string; asks?: string; addressee?: string }> };
+            const v = reply.data as { runId: string; endpoint: string; status?: { state: string; holder: string; epoch: number }; journal: Array<{ n: number; kind: string; holder?: string; epoch?: number; replayedTo?: number; step?: string; outcome?: string; asks?: string; addressee?: string; errorMessage?: string }> };
             const head = `run ${v.runId} on ${v.endpoint}: ${v.status ? `${v.status.state}, holder ${v.status.holder}, epoch ${v.status.epoch}` : "(no status)"}`;
             const lines = v.journal.map((r) => r.kind === "activation"
               ? `#${r.n}  activation  holder=${r.holder} epoch=${r.epoch} replayedTo=${r.replayedTo}`
-              : `#${r.n}  step  ${r.step}  ${r.outcome}${r.asks !== undefined ? `\n      asks: ${r.asks}${r.addressee !== undefined ? ` (escalates to ${r.addressee})` : ""}` : ""}`);
+              : `#${r.n}  step  ${r.step}  ${r.outcome}${r.asks !== undefined ? `\n      asks: ${r.asks}${r.addressee !== undefined ? ` (escalates to ${r.addressee})` : ""}` : ""}${r.errorMessage ? `\n      error: ${r.errorMessage}` : ""}`);
             return ok([head, ...(lines.length ? lines : ["(no journal records: never started, or retired)"])].join("\n"));
           }
           const missing = need("runId", "answer") ?? need("stepKey", "answer");
