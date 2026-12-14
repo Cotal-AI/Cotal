@@ -128,7 +128,7 @@ async function app(list: List, learned: Learned = "initial", sameVersion = false
       if (r.op === "repair-plan") { planReplies++; if (holdPlan) await new Promise<void>(resolve => planWaiters.push(resolve)); return ok(nextPlan()); }
       if (r.op === "repair-apply") {
         if (holdApply) await new Promise<void>(resolve => applyWaiters.push(resolve));
-        if (applyRefusal) { const native = applyRefusal; applyRefusal = undefined; return { v: 1, event: "result", ok: false, error: { code: "CONFLICT", message: "The plan changed.", native } } satisfies Frame; }
+        if (applyRefusal) { const native = applyRefusal; applyRefusal = undefined; return { v: 1, event: "result", ok: false, error: { code: "CONFLICT", message: "The plan changed.", native: { code: native } } } satisfies Frame; }
         return ok(applyResult);
       }
       return { v: 1, event: "result", ok: false, error: { code: "UNKNOWN_OP", message: "not simulated" } } satisfies Frame;
