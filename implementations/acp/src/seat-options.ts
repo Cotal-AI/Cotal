@@ -26,6 +26,7 @@ import { RequestError, type ClientCapabilities, type SessionConfigOption } from 
 import { AGENT_CMD_OPTIONS, AGENT_CMD_SET_OPTION } from "@cotal-ai/core";
 import { AgentCallFailed, type Mesh, type SeatRef } from "@cotal-ai/workspace/owner-session";
 import { MAX_CHOICES } from "./options.js";
+import { awaitServed } from "./seat-card.js";
 
 /** The prefix of a seat option's config id. */
 export const SEAT_OPTION_PREFIX = "seat.";
@@ -170,7 +171,9 @@ export class OptionWatch {
  */
 export async function setSeatOption(m: Mesh, seat: SeatRef, configId: string, value: string | boolean): Promise<OptionsReply> {
   const id = configId.slice(SEAT_OPTION_PREFIX.length);
-  if (m.served(seat)?.setOption !== true) throw RequestError.invalidParams(undefined, `${seat.name} does not take changes to its settings from here`);
+  const card = await awaitServed(m, seat);
+  if (card === undefined) throw RequestError.invalidParams(undefined, `${seat.name} is still starting, so this setting cannot be changed yet. Try again in a moment.`);
+  if (card.setOption !== true) throw RequestError.invalidParams(undefined, `${seat.name} does not take changes to its settings from here`);
   try {
     return (await m.agentCall(seat, AGENT_CMD_SET_OPTION, { id, value })) as OptionsReply;
   } catch (e) {
