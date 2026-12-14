@@ -297,7 +297,12 @@ async function cases(): Promise<void> {
     replies.set(op, [free.frame, withSeat.frame]);
   }
   if (replies.size === 0) notReached(LINES[22], "no-control-reached-its-action");
-  else grade(LINES[22], [...replies.values()].every(([free, withSeat]) => JSON.stringify(free?.result) === JSON.stringify(withSeat?.result)), { compared: replies.size });
+  else {
+    // The unit name is a hash of the daemon home's path (daemonUnitName), and the two setups sit in different folders, so it is left out of the comparison.
+    const withoutUnit = (frame: Frame | undefined): string => JSON.stringify({ ...(frame?.result ?? {}), unit: undefined });
+    const differing = [...replies].filter(([, [free, withSeat]]) => withoutUnit(free) !== withoutUnit(withSeat)).map(([op]) => op);
+    grade(LINES[22], differing.length === 0, { compared: replies.size, differing: differing.join("+") || "none" });
+  }
 }
 
 try { await cases(); }
