@@ -5,6 +5,7 @@ import type { LogicPort } from "./agent-port.js";
 import { CHANNEL_CATCHUP_AGE_MS, afterRecallMark, MAX_INBOX, TAKE_WAIT_MS, TAKE_RETRY_MS, MAX_IN_FLIGHT, MAX_AHEAD, CLASSIFICATION_CAP, FOCUS_EXCLUSION_CAP, IDLESS_READS, PROTECTED_DISPOSITION_CAP, handOver, idlessDigest, ingestDedupKey } from "./agent-inbox-model.js";
 import { InboxCommits, safeAck } from "./agent-inbox-commits.js";
 import type { AgentInboxDeps, InboxItem, InboxSnapshot, Pending, IdlessTally, IdlessCopy, RecallMark, InboxScope, ExactDrainResult, DeliveryNotice } from "./agent-inbox-model.js";
+import type { AgentInboxHandoffState } from "./agent-handoff.js";
 export { deliveryNoticeOf, afterRecallMark, MAX_INBOX } from "./agent-inbox-model.js";
 export type { InboxItem, InboxSnapshot, InboxScope, ExactDrainResult, RecallMark, DeliveryNotice } from "./agent-inbox-model.js";
 
@@ -296,6 +297,7 @@ export class AgentInbox {
     if (existing) {
       if (delivery.durable) {
         existing.ack = delivery.ack;
+        existing.nak = delivery.nak;
         // A fresh copy is a fresh ownership: a hold that outlived the copy it renewed keeps this one.
         this.own(existing, delivery.redelivery);
         if (delivery.take) existing.take = delivery.take;
@@ -401,11 +403,14 @@ export class AgentInbox {
 
   private buffer(
     item: InboxItem,
-    delivery: Pick<Delivery, "ack" | "redelivery" | "take">,
+    delivery: Pick<Delivery, "ack" | "redelivery" | "take"> & { nak?: Delivery["nak"]; durable?: boolean },
     pullOnly: boolean,
     idless?: { digest: string; copy: IdlessCopy },
   ): void {
-    const pending: Pending = { item, ack: delivery.ack, pullOnly, receivedAt: Date.now(), arrival: this.arrivals++ };
+    const pending: Pending = {
+      item, ack: delivery.ack, ...(delivery.durable && delivery.nak ? { nak: delivery.nak } : {}),
+      pullOnly, receivedAt: Date.now(), arrival: this.arrivals++,
+    };
     this.own(pending, delivery.redelivery);
     if (idless) pending.idless = { tally: this.focusIdless, ...idless };
     if (delivery.take) {
@@ -1426,5 +1431,31 @@ export class AgentInbox {
     }
     items.sort((a, b) => a.ts - b.ts);
     return { items, droppedChannels };
+  }
+
+  exportHandoffState(surfacedIds: readonly string[]): AgentInboxHandoffState {
+    return {
+      handledIds: [...this.handledIds],
+      handledIdsPrev: [...this.handledIdsPrev],
+      attention: this._attention,
+      channelModes: [...this.channelModes.entries()],
+      ...(this.focusSince !== undefined ? { focusSince: this.focusSince } : {}),
+      recallCursor: { ...this._recallCursor },
+      aheadDelivered: [...this.aheadDelivered],
+      surfacedIds: [...surfacedIds],
+    };
+  }
+
+  importHandoffState(state: AgentInboxHandoffState): void {
+    this.handledIds = new Set(state.handledIds);
+    this.handledIdsPrev = new Set(state.handledIdsPrev);
+    this._attention = state.attention;
+    this.channelModes = new Map(state.channelModes);
+    this.focusSince = state.focusSince;
+    this._recallCursor = { ...state.recallCursor };
+    this.aheadDelivered = new Set(state.aheadDelivered);
+    for (const id of state.surfacedIds) {
+      if (id) this.inFlightIds.set(id, (this.inFlightIds.get(id) ?? 0) + 1);
+    }
   }
 }

@@ -4,6 +4,8 @@ import {
   type CotalEndpoint, type LaunchSpec, type LifecycleStateTransport, type StaticManagedSlotRow,
 } from "@cotal-ai/core";
 import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, retainConnectorSeat } from "@cotal-ai/workspace";
+import { triggerLiveConnectorMove } from "./connector-live-move.js";
+import { adoptRetainedControlEndpoint } from "./control-custody.js";
 import { isCustodialRuntime, removeOwned, requireRuntimeReap, RuntimeReapUnproven, watchProvedExit, type AgentHandle, type ExecutionRuntime } from "./runtime/index.js";
 import type { RuntimeReference } from "@cotal-ai/core";
 import type { ManagedAgent, ManagerResumeAgent, SupervisedRestart } from "./manager.js";
@@ -44,6 +46,7 @@ export interface SeatCustodyDeps {
   resumeEntryOf: (agent: ManagedAgent) => ManagerResumeAgent;
   inventoryReferenceError: (entry: ManagerResumeAgent) => string | undefined;
   registerAgent: (name: string, agent: ManagedAgent) => void;
+  agents: () => Map<string, ManagedAgent>;
   agentFor: (name: string) => ManagedAgent | undefined;
   watchExit: (agent: ManagedAgent) => void;
   bindOnceSeat: (agent: ManagedAgent) => Promise<void>;
@@ -64,6 +67,7 @@ export function seatCustodyDeps(m: Manager): SeatCustodyDeps {
     resumeEntryOf: (agent) => m["resumeEntryOf"](agent),
     inventoryReferenceError: (entry) => m["inventoryReferenceError"](entry),
     registerAgent: (name, agent) => { m["agents"].set(name, agent); },
+    agents: () => m["agents"],
     agentFor: (name) => m["agents"].get(name),
     watchExit: (agent) => m["watchExit"](agent),
     bindOnceSeat: (agent) => m["bindOnceSeat"](agent),
@@ -322,6 +326,15 @@ export class SeatCustody {
     } catch (error) {
       return `the seat ${row.runtime.kind}:${row.runtime.id} could not be adopted: ${rejectionText(error)}`;
     }
+    const adoptedControl = await adoptRetainedControlEndpoint({
+      root: this.config.workspaceRoot,
+      space: this.config.space,
+      name: entry.name,
+      lifecycleUid: entry.identity.lifecycleUid,
+      instanceId: this.managerInstanceId,
+      expectedSessionId: entry.launch.sessionId,
+    });
+    const controlPath = agentLifecycleSecretFilePaths(this.config.workspaceRoot, this.config.space, entry.name, entry.identity.lifecycleUid).control;
     const managed: ManagedAgent = {
       name: entry.name,
       ...(entry.displayName !== undefined ? { displayName: entry.displayName } : {}),
@@ -331,12 +344,13 @@ export class SeatCustody {
       seed,
       ...(entry.identity.issued ? { issued: entry.identity.issued } : {}),
       lifecycleUid: entry.identity.lifecycleUid,
-      secretPaths: { creds: entry.identity.credential.path },
+      secretPaths: { creds: entry.identity.credential.path, control: controlPath },
       spawner: entry.spawner,
       authorityParent: entry.authorityParent,
       startedAt: Date.parse(entry.startedAt),
       // The runtime names an adopted handle by what it holds; the record names the seat.
       handle: { ...adopted, name: entry.name },
+      ...(adoptedControl ? { control: adoptedControl.control } : {}),
       launch: {
         runtime: entry.launch.runtime,
         source: entry.launch.source,
@@ -372,6 +386,15 @@ export class SeatCustody {
     }
     console.error(`! ${entry.name}: adopted the seat its previous manager left (${row.runtime.kind}:${row.runtime.id})`);
     await this.deps.bindOnceSeat(managed);
+    if (managed.control) {
+      void triggerLiveConnectorMove({
+        ep: this.deps.endpoint(),
+        agents: this.deps.agents(),
+        managerInstanceId: this.managerInstanceId,
+        expectedGeneration: this.config.expectedConnectorGeneration,
+        agent: managed,
+      });
+    }
     // A credential that came close to its expiry while no manager ran is renewed now, not at the
     // next pass.
     const health = inspectCredHealth(stored).state;

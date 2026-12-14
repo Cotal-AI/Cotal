@@ -4,6 +4,7 @@ import { hostname } from "node:os";
 import { join, resolve } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { bootToken, processStartToken } from "@cotal-ai/seat";
+import { removeRetainedControlRecord, writeRetainedControlRecord } from "./control-custody.js";
 import {
   SpawnRefused,
   DEV_OWNER,
@@ -624,6 +625,18 @@ async function spawnWokenProcess(
     return { ok: false, code: "OPERATION_UNKNOWN", error: `could not confirm ${wakeEntry.name}'s wake process did not start; custody was kept (${wakeFailureCause(error)})` };
   }
   const idObj = record.agent.identity;
+  let controlPath: string | undefined;
+  if (spec.control) {
+    removeRetainedControlRecord(deps.config.workspaceRoot, deps.config.space, wakeEntry.name, idObj.lifecycleUid);
+    controlPath = writeRetainedControlRecord(deps.config.workspaceRoot, {
+      version: 1,
+      space: deps.config.space,
+      name: wakeEntry.name,
+      lifecycleUid: idObj.lifecycleUid,
+      instanceId: deps.state.managerInstanceId!,
+      control: spec.control,
+    });
+  }
   const managed: ManagedAgent = {
     name: wakeEntry.name,
     ...(wakeEntry.displayName !== undefined ? { displayName: wakeEntry.displayName } : {}),
@@ -634,10 +647,10 @@ async function spawnWokenProcess(
     ...(idObj.mode === "static" && idObj.issued ? { issued: idObj.issued } : {}),
     lifecycleUid: idObj.lifecycleUid,
     secretPaths: idObj.mode === "user"
-      ? { actorToken: idObj.actorToken.path, sentinelCreds: idObj.sentinelCredential.path, health: idObj.health.path }
+      ? { actorToken: idObj.actorToken.path, sentinelCreds: idObj.sentinelCredential.path, ...(controlPath ? { control: controlPath } : {}), health: idObj.health.path }
       : idObj.mode === "static"
-        ? { creds: idObj.credential.path }
-        : undefined,
+        ? { creds: idObj.credential.path, ...(controlPath ? { control: controlPath } : {}) }
+        : controlPath ? { control: controlPath } : undefined,
     userOwner: idObj.mode === "user" ? idObj.owner : undefined,
     spawner: wakeEntry.spawner,
     authorityParent: wakeEntry.authorityParent,

@@ -1,9 +1,11 @@
 import { EpEnvelopeError, principalKey, rejectionText, removeSeatStore, STANDING_RENEWABLE_TTL_SEC } from "@cotal-ai/core";
 import type { CotalEndpoint, RuntimeReference } from "@cotal-ai/core";
 import { bootToken, identityVerdict, readRecord, recordPath } from "@cotal-ai/seat";
-import { LEGACY_MANAGER_RESUME_MAX_AGENTS } from "@cotal-ai/workspace";
+import { agentLifecycleSecretFilePaths, LEGACY_MANAGER_RESUME_MAX_AGENTS } from "@cotal-ai/workspace";
 import { existsSync, lstatSync, readdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { triggerLiveConnectorMove } from "./connector-live-move.js";
+import { adoptRetainedControlEndpoint } from "./control-custody.js";
 import { credRenewIntervalMs } from "./credential-renewal.js";
 import { optInLaunchFields } from "./harness-resolution.js";
 import { inlineSnapshotPath } from "./launch.js";
@@ -665,6 +667,15 @@ export class Preservation {
       };
     }
     const launch = record.agent.launch;
+    const adoptedControl = await adoptRetainedControlEndpoint({
+      root: this.config.workspaceRoot,
+      space: this.config.space,
+      name,
+      lifecycleUid: identity.lifecycleUid,
+      instanceId: this.managerInstanceId,
+      expectedSessionId: launch.sessionId,
+    });
+    const controlPath = agentLifecycleSecretFilePaths(this.config.workspaceRoot, this.config.space, name, identity.lifecycleUid).control;
     const agent: ManagedAgent = {
       name,
       ...(record.agent.displayName !== undefined ? { displayName: record.agent.displayName } : {}),
@@ -676,12 +687,14 @@ export class Preservation {
       secretPaths: {
         actorToken: identity.actorToken.path,
         sentinelCreds: identity.sentinelCredential.path,
+        control: controlPath,
         health: identity.health.path,
       },
       spawner: record.agent.spawner,
       authorityParent: record.agent.authorityParent,
       startedAt: Date.parse(record.agent.startedAt) || Date.now(),
       handle,
+      ...(adoptedControl ? { control: adoptedControl.control } : {}),
       launch: {
         source: launch.source,
         runtime: launch.runtime,
@@ -704,5 +717,14 @@ export class Preservation {
     };
     this.agents.set(name, agent);
     this.watchExit(agent);
+    if (agent.control) {
+      void triggerLiveConnectorMove({
+        ep: this.ep,
+        agents: this.agents,
+        managerInstanceId: this.managerInstanceId,
+        expectedGeneration: this.config.expectedConnectorGeneration,
+        agent,
+      });
+    }
   }
 }

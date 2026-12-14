@@ -60,6 +60,28 @@ export class CodexSentRuns {
     bound(this.runs);
   }
 
+  exportHandoff(): {
+    turns: Array<[string, { id: string; at: number }]>;
+    runs: Array<[string, { run: SentRunReport; at: number }]>;
+  } {
+    this.prune();
+    return {
+      turns: [...this.turns.entries()].map(([k, v]) => [k, { ...v }]),
+      runs: [...this.runs.entries()].map(([k, v]) => [k, { run: { ...v.run }, at: v.at }]),
+    };
+  }
+
+  restoreHandoff(state: {
+    turns: ReadonlyArray<readonly [string, { id: string; at: number }]>;
+    runs: ReadonlyArray<readonly [string, { run: SentRunReport; at: number }]>;
+  }): void {
+    this.turns.clear();
+    this.runs.clear();
+    for (const [k, v] of state.turns) this.turns.set(k, { ...v });
+    for (const [k, v] of state.runs) this.runs.set(k, { run: { ...v.run }, at: v.at });
+    this.prune();
+  }
+
   private prune(): void {
     const old = this.now() - SENT_RUN_WAIT_MS;
     for (const [k, v] of this.turns) if (v.at < old) this.turns.delete(k);
