@@ -22,6 +22,14 @@ func text(_ element: AXUIElement) -> String {
     }
     return children(element).map(text).filter { !$0.isEmpty }.joined(separator: " ")
 }
+/** A control's accessible name: the first non-empty of its description and title, else its children's text. An empty
+ *  description must not hide a title, so presses and focus reads both use this one reader. */
+func accessibleName(_ element: AXUIElement) -> String {
+    for name in ["AXDescription", "AXTitle"] {
+        if let value = attribute(element, name) as? String, !value.isEmpty { return value }
+    }
+    return children(element).map(text).filter { !$0.isEmpty }.joined(separator: " ")
+}
 func nodes(_ element: AXUIElement, _ depth: Int = 0) -> [AXUIElement] {
     guard depth < 40 else { fail("AX depth exceeded") }
     return [element] + children(element).flatMap { nodes($0, depth + 1) }
@@ -127,12 +135,12 @@ case "count-named", "press-named":
     guard CommandLine.arguments.count == 5 else { fail("expected a role and an accessible name") }
     guard AXIsProcessTrusted() else { fail("Accessibility permission is required") }
     let role = CommandLine.arguments[3], name = CommandLine.arguments[4]
-    let matches = nodes(app).filter { attribute($0, "AXRole") as? String == role && (attribute($0, "AXDescription") as? String ?? attribute($0, "AXTitle") as? String) == name && attribute($0, "AXEnabled") as? Bool == true }
-    if operation == "count-named" { output(["pid": pid, "count": matches.count]) }
-    else {
-        guard matches.count == 1 else { fail("expected one enabled \(role) named \(name), found \(matches.count)") }
-        output(press(matches[0]))
-    }
+    let named = nodes(app).filter { attribute($0, "AXRole") as? String == role && accessibleName($0) == name }
+    let enabled = named.filter { attribute($0, "AXEnabled") as? Bool == true }
+    // "count" stays the enabled matches; "matches" counts them all, so a disabled match reads apart from a missing one.
+    if operation == "count-named" { output(["pid": pid, "count": enabled.count, "matches": named.count]) }
+    else if named.count == 1 && enabled.count == 1 { output(["pressed": true, "matches": 1, "enabled": 1, "action": press(enabled[0])]) }
+    else { output(["pressed": false, "matches": named.count, "enabled": enabled.count]) }
 case "home":
     // One read of the app: whether its window is visible, the text of the DOM ids named, whether each of those is enabled
     // (absent when it is not exposed), and every node's text, so the cell compares them in the same moment.
@@ -149,7 +157,7 @@ case "focused":
     guard AXIsProcessTrusted() else { fail("Accessibility permission is required") }
     guard let focused = attribute(app, "AXFocusedUIElement"), CFGetTypeID(focused) == AXUIElementGetTypeID() else { output(["pid": pid, "role": "", "name": ""]); exit(0) }
     let target = focused as! AXUIElement
-    output(["pid": pid, "role": attribute(target, "AXRole") as? String ?? "", "name": attribute(target, "AXDescription") as? String ?? attribute(target, "AXTitle") as? String ?? ""])
+    output(["pid": pid, "role": attribute(target, "AXRole") as? String ?? "", "name": accessibleName(target)])
 case "escape":
     // One Escape key press to the app, as a person's keyboard sends it, to whatever has focus there.
     guard AXIsProcessTrusted() else { fail("Accessibility permission is required") }

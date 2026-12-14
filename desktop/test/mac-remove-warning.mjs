@@ -82,6 +82,8 @@ async function until(observe, accept, timeout) {
 }
 
 let fixture, serviceInstalled = false;
+/** The step the cell is in, printed with any error so a stop is never silent. */
+let stage = 'setup';
 try {
   if (!existsSync(builtApp)) { for (const name of Object.values(NAMES)) notReached(name, 'the built app is missing'); finish(); }
   if (existsSync(app)) { for (const name of Object.values(NAMES)) notReached(name, 'an app is already installed on this runner'); finish(); }
@@ -175,12 +177,27 @@ try {
   if (!before.visible || before.title !== 'connected' || !before.listed) { for (const n of Object.values(NAMES)) notReached(n, 'Home did not show this space as connected before the press'); finish(); }
 
   const question = async () => (await ax('dump')).nodes.some(node => node.text.includes(WARNING(space)));
-  const focusName = async () => { const focused = await ax('focused'); return focused.role === 'AXButton' ? focused.name : 'other'; };
+  /** Where focus is, as a closed word: the row's Remove, the question's Cancel or Remove, another button, a non-button, or none. */
+  const focusWord = async () => {
+    const focused = await ax('focused').catch(() => undefined);
+    if (!focused) return 'unreadable';
+    if (!focused.role) return 'none';
+    if (focused.role !== 'AXButton') return 'not-a-button';
+    return focused.name === name ? 'row-remove' : focused.name === 'Cancel' ? 'cancel' : focused.name === 'Remove' ? 'question-remove' : focused.name ? 'another-button' : 'unnamed-button';
+  };
+  /** Press one enabled button by its exact accessible name, and print the step with its match counts. */
+  const pressStep = async (step, label_) => {
+    const result = await ax('press-named', 'AXButton', label_).catch(() => undefined);
+    const word = !result ? 'unreadable' : result.pressed ? 'pressed' : result.matches === 0 ? 'no-match' : result.enabled === 0 ? 'disabled' : 'several';
+    label(`${step}.press`, `${word} matches=${result?.matches ?? 'n/a'} enabled=${result?.enabled ?? 'n/a'}`);
+    return word === 'pressed';
+  };
   const unchanged = async () => existsSync(intent) && await managerNow() === 'same-answering';
   /** Press the row's Remove and wait for the question. Any arm that cannot open it is NOT REACHED, never a pass. */
-  const open = async () => { await ax('press-named', 'AXButton', name); return await until(question, Boolean, 10_000) !== undefined; };
+  const open = async (step) => await pressStep(step, name) && await until(question, Boolean, 10_000) !== undefined;
 
-  const warned = await open();
+  stage = 'open';
+  const warned = await open('open');
   const after = await ax('dump');
   writeFileSync(join(out, 'after-press.json'), JSON.stringify(after.nodes.map(node => ({ role: node.role, text: node.text })), null, 2));
   const manager = await managerNow();
@@ -194,32 +211,41 @@ try {
     for (const n of [NAMES.cancel, NAMES.escape, NAMES.remove]) notReached(n, 'no warning appeared, so there was no Cancel or Remove to press');
     finish();
   }
-  label('press.focus', await focusName());
-  check(NAMES.untouched, existsSync(intent) && manager === 'same-answering');
+  const initialFocus = await focusWord();
+  label('press.focus', initialFocus);
+  check(NAMES.untouched, existsSync(intent) && manager === 'same-answering' && initialFocus === 'cancel');
 
   // Cancel, then Escape: each closes the question, leaves the Manager hosted and returns focus to the row's Remove.
-  for (const [arm, close] of [['cancel', () => ax('press-named', 'AXButton', 'Cancel')], ['escape', () => ax('escape')]]) {
-    if (arm === 'escape' && !(await open())) { notReached(NAMES.escape, 'the question did not open again'); continue; }
-    await close();
+  for (const arm of ['cancel', 'escape']) {
+    stage = arm;
+    if (arm === 'escape') {
+      if (!(await open('escape.open'))) { notReached(NAMES.escape, 'the question did not open again'); continue; }
+      const reopened = await focusWord();
+      label('escape.focus-before', reopened);
+      if (reopened !== 'cancel') { notReached(NAMES.escape, 'Escape goes to the focused control, and Cancel did not have focus'); continue; }
+      await ax('escape');
+    } else if (!(await pressStep('cancel', 'Cancel'))) { notReached(NAMES.cancel, 'there was not one enabled Cancel to press'); continue; }
     const closed = await until(question, shown => !shown, 10_000) !== undefined;
-    const focus = await focusName();
+    const focus = await focusWord();
     const kept = await unchanged();
     label(`${arm}.question`, closed ? 'closed' : 'open');
-    label(`${arm}.focus`, focus === name ? 'row-remove' : focus === 'other' ? 'other' : 'another-button');
+    label(`${arm}.focus`, focus);
     label(`${arm}.manager`, await managerNow());
-    check(NAMES[arm], closed && kept && focus === name);
+    check(NAMES[arm], closed && kept && focus === 'row-remove');
   }
 
   // The question's own Remove: the space's Manager is withdrawn and its cleanup finishes, and the row goes.
-  if (!(await open())) notReached(NAMES.remove, 'the question did not open again');
+  stage = 'remove';
+  if (!(await open('remove.open'))) notReached(NAMES.remove, 'the question did not open again');
+  else if (!(await pressStep('remove', 'Remove'))) notReached(NAMES.remove, 'there was not one enabled Remove on the question to press');
   else {
-    await ax('press-named', 'AXButton', 'Remove');
     const progress = await until(async () => (await ax('dump')).nodes.some(node => node.text === `Removing ${space} from this computer…`), Boolean, 5_000);
     label('remove.progress', progress ? 'seen' : 'not-seen');
     // A pending, unknown or refused cleanup reads as its own word and fails; only "removed" is the finished removal.
     const gone = await until(managerNow, word => word === 'removed', 60_000);
     // A busy row's Remove is disabled, so no enabled Remove is not evidence the row left. Home must show the removed state
     // itself, in one read: its title and its Add a space, the space's name gone and no removal still in progress.
+    stage = 'home';
     const settled = await until(readHome, read => read.visible && read.title === 'not-set-up' && read.add === 'add-a-space-enabled' && !read.listed && !read.progress, 30_000);
     const after = settled ?? await readHome().catch(() => undefined);
     label('remove.manager', gone ?? await managerNow());
@@ -231,7 +257,7 @@ try {
     check(NAMES.remove, gone === 'removed' && !existsSync(intent) && settled !== undefined);
   }
 } catch (error) {
-  label('setup.error', error instanceof Error ? error.name : 'thrown');
+  label('setup.error', `${error instanceof Error ? error.name : 'thrown'} stage=${stage}`);
   for (const name of Object.values(NAMES)) if (!graded.has(name)) notReached(name, 'the cell stopped before it could read the app');
 } finally {
   try { await ax('quit'); } catch { /* the app may not have started */ }
