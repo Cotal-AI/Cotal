@@ -334,10 +334,10 @@ async function cases(): Promise<void> {
     const frame = ask(setup, { op: "remove-service" });
     return { frame, removed: operations(setup).slice(before).includes("disable") };
   };
-  const control = bareRemove("bare-remove-free", { registrations: [A], seats: [] });
-  const oneStep = control !== undefined && control.frame?.ok === true && control.frame.result?.state === "removed" && control.removed;
-  if (control === undefined) notReached(LINES[25], "setup-did-not-hold");
-  else grade(LINES[25], oneStep, { state: String(control.frame?.result?.state ?? "absent"), removed: control.removed });
+  const oneStepRemove = bareRemove("bare-remove-free", { registrations: [A], seats: [] });
+  const oneStep = oneStepRemove !== undefined && oneStepRemove.frame?.ok === true && oneStepRemove.frame.result?.state === "removed" && oneStepRemove.removed;
+  if (oneStepRemove === undefined) notReached(LINES[25], "setup-did-not-hold");
+  else grade(LINES[25], oneStep, { state: String(oneStepRemove.frame?.result?.state ?? "absent"), removed: oneStepRemove.removed });
   for (const [line, name, testCase] of [
     [LINES[23], "bare-remove-held", { registrations: [A], seats: [held()] }],
     [LINES[24], "bare-remove-unread", { registrations: [A], seats: [{ child: "gone", unreadable: true }] }],
