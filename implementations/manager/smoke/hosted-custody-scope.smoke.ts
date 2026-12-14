@@ -9,6 +9,7 @@
  *
  * Lines:
  *  - control: this process runs in a unit of this login's user service manager;
+ *  - control: the custody root makes the seat's socket path 108 bytes, so the seat is carried at the limit;
  *  - the Pi seat runs and reads idle on the mesh;
  *  - the seat's parent is not this process, and has a custody reference;
  *  - the seat's scope unit `cotal-seat-<lifecycle>-<seat id>.scope` is active, and the custodian runs in its
@@ -32,7 +33,7 @@ import {
   invokeCommand, issuedUserCaller, mintCreds, mintLifecycleUid, newIdentity, resolveService, setupSpaceStreams, standaloneConnectOpts,
   type AgentHandle, type Presence,
 } from "@cotal-ai/core";
-import { processStartToken, processStatFields } from "@cotal-ai/seat";
+import { MAX_SOCKET_PATH, processStartToken, processStatFields, seatId, socketPath } from "@cotal-ai/seat";
 import { seatsOutsideCustodyLines } from "@cotal-ai/workspace/control";
 import "../../../extensions/pi/dist/index.js";
 import * as authPkg from "../../auth/dist/index.js";
@@ -50,6 +51,7 @@ process.execArgv = [];
 
 const LINES = [
   "control: this process runs in a unit of this login's user service manager",
+  "control: the custody root makes the seat's socket path 108 bytes, the longest a Unix socket holds",
   "the Pi seat runs and reads idle on the mesh",
   "the seat's parent is not this process, and has a custody reference",
   "the seat's scope unit is active, and the custodian runs in its control group, which is not this process's",
@@ -101,10 +103,15 @@ grade(LINES[0], true, { inUserUnit });
 
 const scratch = mkdtempSync(join(tmpdir(), "cotal-hosted-custody-scope-"));
 const saved = { HOME: process.env.HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, COTAL_HOME: process.env.COTAL_HOME, PATH: process.env.PATH, COTAL_SEAT_ROOT: process.env.COTAL_SEAT_ROOT };
-const home = join(scratch, "home"), config = join(scratch, "config"), cotalHome = join(scratch, "cotal-home"), seatRoot = join(scratch, "seats");
+// A custody root that makes `<root>/<32 hex>/seat.sock` the longest path a Unix socket holds: 43 bytes follow the root.
+const seatRoot = join(scratch, "s".repeat(Math.max(1, MAX_SOCKET_PATH - 43 - Buffer.byteLength(scratch) - 1)));
+const home = join(scratch, "home"), config = join(scratch, "config"), cotalHome = join(scratch, "cotal-home");
 for (const dir of [home, config, cotalHome, seatRoot]) mkdirSync(dir, { recursive: true, mode: 0o700 });
 Object.assign(process.env, { HOME: home, XDG_CONFIG_HOME: config, COTAL_HOME: cotalHome, COTAL_SEAT_ROOT: seatRoot });
 process.env.PATH = [piBinDir, saved.PATH ?? ""].join(delimiter);
+const socketBytes = Buffer.byteLength(socketPath(seatRoot, seatId()));
+console.log(`socketBytes ${socketBytes}`);
+grade(LINES[1], socketBytes === MAX_SOCKET_PATH, { socketBytes, limit: MAX_SOCKET_PATH });
 
 async function startMockModel(): Promise<{ url: string; close(): Promise<void> }> {
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
@@ -159,6 +166,7 @@ let fatal = false;
 type Held = { handle: AgentHandle & { reference?: { kind: string; id: string } }; lifecycleUid: string };
 
 try {
+  if (graded.get(LINES[1]) !== true) throw Object.assign(new Error("precondition"), { code: "NOT_REACHED" });
   writeFileSync(join(acc.stateDir, "idp.json"), JSON.stringify({ ver: 1, url: `${origin}/api/auth`, issuer: origin, audience: origin, jwksUri: `${origin}/api/auth/jwks` }), { mode: 0o600 });
   const userRoot = realpathSync(mkdtempSync(join(scratch, "ws-user-")));
   const controlRoot = realpathSync(mkdtempSync(join(scratch, "ws-ctl-")));
@@ -209,7 +217,7 @@ try {
   const spawned = await invokeCommand(callerNc, acc.space, svc, "spawn", { name, agent: "pi", model: "mock/gpt-6.2-sol", events: false }, { deadlineMs: 30_000 });
   const idle = spawned.reply.ok === true && await until(() => agents().get(name)?.handle.status() === "running" &&
     m.manager["ep"].getRoster().some((p: Presence) => p.card.name === name && p.status === "idle"), 30_000);
-  grade(LINES[1], idle, { spawned: spawned.reply.ok === true, idle });
+  grade(LINES[2], idle, { spawned: spawned.reply.ok === true, idle });
 
   if (idle) {
     const held = agents().get(name)!;
@@ -217,29 +225,31 @@ try {
     const start = pid === undefined ? undefined : processStartToken(pid);
     const parent = pid === undefined ? undefined : Number(processStatFields(pid)?.[1]);
     const reference = held.handle.reference;
-    grade(LINES[2], reference !== undefined && parent !== undefined && parent > 1 && parent !== process.pid, { reference: reference !== undefined, parentIsManager: parent === process.pid });
+    grade(LINES[3], reference !== undefined && parent !== undefined && parent > 1 && parent !== process.pid, { reference: reference !== undefined, parentIsManager: parent === process.pid });
 
     const unit = reference ? `cotal-seat-${held.lifecycleUid}-${reference.id}.scope` : undefined;
     const active = unit ? unitProperty(unit, "ActiveState") : undefined;
     const group = unit ? unitProperty(unit, "ControlGroup") : undefined;
     const custodianGroup = parent !== undefined ? cgroupOf(parent) : undefined;
-    if (graded.get(LINES[2]) === true)
-      grade(LINES[3], active === "active" && group !== undefined && group === custodianGroup && custodianGroup !== own,
+    if (graded.get(LINES[3]) === true)
+      grade(LINES[4], active === "active" && group !== undefined && group === custodianGroup && custodianGroup !== own,
         { active: active ?? null, sameGroup: group !== undefined && group === custodianGroup, ownGroup: custodianGroup === own });
 
     const status = (m.manager as unknown as { managerStatusData(owner: undefined): { custody: string; stopImpact: unknown } }).managerStatusData(undefined);
     const outside = seatsOutsideCustodyLines([{ space: acc.space, status }]);
-    grade(LINES[4], status.custody === "custodied" && outside.length === 0, { custody: status.custody, outside: outside.length });
+    grade(LINES[5], status.custody === "custodied" && outside.length === 0, { custody: status.custody, outside: outside.length });
 
     await m.manager.stop({ withAgents: true });
     mgrStopped = true;
     const gone = pid === undefined || start === undefined ? false : await until(() => processStartToken(pid) !== start, 15_000);
     const listed = unit !== undefined && (await until(() => !(seatUnits() ?? [unit]).includes(unit), 15_000) ? false : true);
-    grade(LINES[5], gone && !listed, { gone, listed });
+    grade(LINES[6], gone && !listed, { gone, listed });
   }
 } catch (error) {
-  fatal = true;
-  console.log(`FATAL ${error instanceof Error ? error.name : "error"}`);
+  if ((error as { code?: unknown } | undefined)?.code !== "NOT_REACHED") {
+    fatal = true;
+    console.log(`FATAL ${error instanceof Error ? error.name : "error"}`);
+  }
 } finally {
   await callerNc?.drain().catch(() => callerNc?.close());
   if (!mgrStopped) await mgr?.manager.stop({ withAgents: true }).catch(() => {});
@@ -254,7 +264,7 @@ try {
 }
 
 const unitsAfter = seatUnits();
-grade(LINES[6], unitsAfter !== undefined && unitsAfter.length === unitsBefore.length, { before: unitsBefore.length, after: unitsAfter?.length ?? null });
+grade(LINES[7], unitsAfter !== undefined && unitsAfter.length === unitsBefore.length, { before: unitsBefore.length, after: unitsAfter?.length ?? null });
 
 let passed = 0, failed = 0, notReached = 0;
 for (const line of LINES) {

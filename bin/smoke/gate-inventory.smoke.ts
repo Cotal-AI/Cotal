@@ -207,7 +207,11 @@ type UngatedExemption = { reason: string; recheckBy: string };
 // superseded, unknown-lifecycle) and untyped invariants, and is gated through a fragment.
 // 40 → 39 on 2026-12-14: the revoke tombstone suite passes all six cells once managed-agent revoke writes a
 // create-only tombstone and retained validation reads it, and is gated through a fragment.
-const EXPECTED_EXEMPTIONS = 39;
+// 39 → 40 on 2026-12-14: the hosted custody long-home suite reads the login's user service manager, which no CI job
+// provides.
+// 40 → 38 on 2026-12-14: the seat record overwrite suite read 4 of 4 and the seats-outside-custody suite 5 of 5 at
+// the head that carries them, and both are gated through fragments.
+const EXPECTED_EXEMPTIONS = 38;
 // Reviewed 2026-12-01, when every date below fell due and reddened this gate. The entries written with
 // `standing` each name a tool, a login or an argument that no CI job supplies: the workflows install
 // no codex, pi, orca, jcode, opencode or hermes CLI and hold no model login, and none passes an
@@ -241,8 +245,7 @@ const UNGATED: Record<string, UngatedExemption> = {
   "smoke:claude-plugin-refresh:live": standing("drives the real claude CLI on PATH against a scratch Claude config"),
   "smoke:claude-registration-home:live": standing("drives the real claude CLI against isolated profiles and Cotal homes"),
   "smoke:manager-hosted-custody-scope:live": standing("starts real systemd user scopes, so it runs only under a real user service manager on a disposable hosted runner, which no CI job provides"),
-  "smoke:manager-seat-record-overwrite": rerunOwed("has no measured pass at this branch's head; gated through a ci-suites.d fragment once it has one"),
-  "smoke:seats-outside-custody": rerunOwed("has no measured pass at this branch's head; gated through a ci-suites.d fragment once it has one"),
+  "smoke:manager-hosted-custody-long-home": standing("reads this login's user service manager to show a hosted Manager starts a seat whose socket path would be 109 bytes in its own process, which no CI job provides"),
   "smoke:claude-command-mod": { reason: BROKEN + " run on 2026-12-08 with Claude Code 2.1.330 and with 2.1.332 on PATH: 80 of 83 cells pass and three steer cells fail (#12656); it needs a Claude Code CLI on PATH for `claude plugin test`, which no CI job installs for it", recheckBy: "2026-12-22" },
   "smoke:first-command:live": standing("drives the real claude, opencode, pi and codex CLIs on PATH with the operator's own logins; the broker-free arms are gated as smoke:first-command and smoke:command-catalogs"),
   "smoke:live-conformance:live": standing("drives every installed harness CLI (codex, opencode, pi, hermes, claude, jcode) through real seats; run by packages/workspace/smoke/live-conformance/run.sh on a machine that has them"),
