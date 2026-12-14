@@ -2693,7 +2693,7 @@ export const scenarios = [
     }, expect: async page => {
       for (const space of lost) assert.equal(await page.locator(`[data-space="${space}"] small`).last().textContent(), `${row}: ${reason}`, "a row shows the outage at once");
       assert.equal(await page.locator("#connection-title").textContent(), "Cotal is updating", "before 60 s the held surface is on screen");
-      assert.equal(await page.locator("#connection-description").textContent(), "Restarting the background service…", "the held surface is the one painted before the first status");
+      assert.equal(await page.locator("#connection-description").textContent(), "Checking the background service…", "the held surface is the one painted before the first status");
       assert.equal(await page.locator("#sidebar-status-word").textContent(), "Working", "the word is held with it");
       await page.evaluate(() => { const now = Date.now; Date.now = () => now() + 61_000; window.__pushStatus(); });
       await page.waitForFunction(() => document.querySelector("#connection-title")?.textContent !== "Cotal is updating", null, { timeout: 5000 });
