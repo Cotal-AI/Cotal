@@ -9,15 +9,19 @@
  * never typed: the seat stays held, untouched, for a later start. No process is started: the runtime and the
  * Manager's hooks are fakes, and the records live under a temporary workspace root.
  *
- * Lines (T1 to T4 one per typed reason, U1 and U2 guards):
+ * Lines (T1 to T4 one per typed reason, P1, U1 and U2 guards):
  *  - Tn a typed refusal: the seat is claimed, stopped, deprovisioned, and its record and reference removed;
+ *  - P1 a typed refusal of a seat with a live retained control endpoint sends that endpoint no request;
  *  - U1 guard: an untyped refusal leaves the seat unclaimed, running, and its record and reference on disk;
  *  - U2 guard: a timeout reading the authority does the same.
  */
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { REMOTE_RETAINED_AGENT_REFUSAL_REASONS, type AgentHandle, type RemoteRetainedAgentRefusalResult } from "@cotal-ai/core";
+import { CONTROL_PROTOCOL_VERSION, REMOTE_RETAINED_AGENT_REFUSAL_REASONS, type AgentHandle, type ControlEndpoint, type RemoteRetainedAgentRefusalResult } from "@cotal-ai/core";
+import { startControlServer, type MeshAgent } from "@cotal-ai/connector-core";
+import { makeSeatRoot } from "@cotal-ai/smoke-kit";
+import { writeRetainedControlRecord } from "../src/control-custody.js";
 import { Preservation, type PreservationDeps } from "../src/preservation.js";
 import { RetainedAgentRefusalError } from "../src/remote-authority.js";
 import { readReleasedSeatReference, readSeatRecord, removeReleasedSeatReference, removeSeatRecord, writeReleasedSeatReference, writeSeatRecord } from "../src/resume.js";
@@ -121,6 +125,26 @@ try {
     grade(line, seat.claims === 1 && seat.stops === 1 && !seat.running && deprovisions === 1 && !disk.record && !disk.reference && !adopted,
       { claims: seat.claims, stops: seat.stops, deprovisions, ...disk, adopted });
   }
+  if (process.platform === "linux") {
+    const line = "P1 a typed refusal of a seat with a live retained control endpoint sends that endpoint no request";
+    lines.push(line);
+    const name = `probed_${i}`, uid = uidOf(i++);
+    const socketDir = makeSeatRoot("cotal-atr-ctl-");
+    const control: ControlEndpoint = { path: join(socketDir, "c.sock"), token: "p1-control-key", version: CONTROL_PROTOCOL_VERSION };
+    let connections = 0, sessionReads = 0;
+    const server = startControlServer({} as MeshAgent, control, async () => ({}), { onSession: () => { sessionReads++; return "p1-session"; } });
+    server.on("connection", () => { connections++; });
+    await new Promise<void>((resolve, reject) => { server.once("listening", () => resolve()); server.once("error", reject); });
+    try {
+      writeRetainedControlRecord(root, { version: 1, space, name, lifecycleUid: uid, instanceId: "refusal-instance", control });
+      const { seat, deprovisions, adopted } = await start(name, uid, refusalOf(name, uid, "revoked"));
+      grade(line, connections === 0 && seat.stops === 1 && deprovisions === 1 && !adopted,
+        { connections, sessionReads, stops: seat.stops, deprovisions, adopted });
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      rmSync(socketDir, { recursive: true, force: true });
+    }
+  } else console.log(`P1 not run on ${process.platform}: the control endpoint is a Linux socket here`);
   const guards: Array<[string, Error]> = [
     ["U1 guard: an untyped refusal leaves the seat unclaimed, running, and its record and reference on disk", new Error("agent exchange refused: unknown agent or wrong secret")],
     ["U2 guard: a timeout reading the authority does the same", Object.assign(new Error("the retained-agent validation timed out"), { code: "ETIMEDOUT" })],
@@ -143,4 +167,4 @@ try {
 let passed = 0, failed = 0;
 for (const line of lines) { if (graded.get(line)) passed++; else failed++; }
 console.log(`adopt typed refusal: ${passed} passed, ${failed} failed`);
-process.exitCode = failed === 0 && !fatal && lines.length === REMOTE_RETAINED_AGENT_REFUSAL_REASONS.length + 2 ? 0 : 1;
+process.exitCode = failed === 0 && !fatal && lines.length === REMOTE_RETAINED_AGENT_REFUSAL_REASONS.length + 2 + (process.platform === "linux" ? 1 : 0) ? 0 : 1;
