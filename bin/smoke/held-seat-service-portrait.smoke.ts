@@ -16,12 +16,13 @@
  *  - S1  after the bridge stop the reply says stopped, the seat's process is alive by its recorded pid and start
  *        token, and the held census lists exactly one held seat;
  *  - S2  the service portrait at that moment lists at least as many agents as the held census does;
+ *  - S2b the words Settings shows for that portrait do not say that no agents are running while a seat is held;
  *  - S3  the next start adopts the seat: the same process, and the portrait lists it;
  *  - G   guard: the login has as many `cotal-seat-*` units after the run as before it.
  *
- * Predicted at main: R0, R0b and S1 pass. S2 fails: the stopped portrait is built from live Manager units
- * only, so a held seat's Manager, which is stopped, adds no line. S3 is not predicted, since what the next start
- * does with the held seat is what it measures.
+ * Predicted at main: R0, R0b and S1 pass. S2 and S2b fail: the stopped portrait is built from live Manager units
+ * only, so a held seat's Manager, which is stopped, adds no line, and Settings then says no agents are running.
+ * S3 is not predicted, since what the next start does with the held seat is what it measures.
  *
  * Every printed value is a fixed label, a count or a word from a closed list. The unit-file directory listing
  * names files only. Nothing printed names a seat, a space, an identity or a path.
@@ -32,17 +33,28 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpath
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { pathToFileURL } from "node:url";
 import { drainSeats, processStartToken } from "@cotal-ai/seat";
 import { runBounded, writeStandInConnector, type BoundedCommandResult } from "@cotal-ai/smoke-kit";
 import { prepareUpdateParticipant } from "../../implementations/auth/smoke/update-participant.fixture.js";
 
 const repo = resolve(import.meta.dirname, "../..");
 const cli = join(repo, "bin", "dist", "cotal.js");
+// The desktop file reads `document` only inside its functions, and this tree has no DOM library, so it is loaded by a
+// computed path the typecheck does not follow, and only by the cell that needs the words Settings shows.
+const settingsAgentsLine = async (portrait: unknown): Promise<"none-running" | "lists-agents" | "other"> => {
+  const { servicePortraitCopy } = await import(pathToFileURL(join(repo, "desktop/src/service-manage.ts")).href) as {
+    servicePortraitCopy(value: unknown): { agents: string | null };
+  };
+  const agents = servicePortraitCopy(portrait).agents;
+  return agents === "No agents are running." ? "none-running" : agents === "Agents running now:" ? "lists-agents" : "other";
+};
 const LINES = [
   "R0 control: a user service manager answers, and the stand-in seat runs under a custodian with one census entry",
   "R0b control: the daemon unit this suite installed is the one named from its daemon home",
   "S1 after the bridge stop the reply says stopped, the seat's process is alive by its recorded pid and start token, and the held census lists one held seat",
   "S2 the service portrait at that moment lists at least as many agents as the held census does",
+  "S2b the words Settings shows for that portrait do not say that no agents are running while a seat is held",
   "S3 the next start adopts the seat: the same process, and the portrait lists it",
   "G guard: the login has as many cotal-seat units after the run as before it",
 ] as const;
@@ -117,9 +129,9 @@ let seatStart: string | undefined;
 const report: Record<string, unknown> = {};
 
 const heldNow = async (): Promise<number> => (await drainSeats(seatRoot).catch(() => [])).filter((entry) => entry.state === "held").length;
-const portrait = async (): Promise<{ availability: string; agents: number | null }> => {
+const portrait = async (): Promise<{ availability: string; agents: number | null; raw: unknown }> => {
   const value = (await bridge({ op: "service" }))?.result;
-  return { availability: typeof value?.availability === "string" ? value.availability : "unread", agents: Array.isArray(value?.agents) ? value.agents.length : null };
+  return { availability: typeof value?.availability === "string" ? value.availability : "unread", agents: Array.isArray(value?.agents) ? value.agents.length : null, raw: value };
 };
 
 try {
@@ -169,11 +181,14 @@ try {
   const heldCount = await heldNow();
   grade(LINES[3], stoppedView.agents !== null && stoppedView.agents >= heldCount, { availability: stoppedView.availability.replace(/[^a-z-]/g, ""), portraitAgents: stoppedView.agents, heldCount });
 
+  const shown = stoppedView.raw === undefined ? "other" : await settingsAgentsLine(stoppedView.raw);
+  grade(LINES[4], shown !== "none-running" && shown !== "other", { settingsAgentsLine: shown, heldCount });
+
   const started = await bridge({ op: "start" });
   const back = await until(async () => (await portrait()).availability === "running", 60_000);
   const sameProcess = seatStart !== undefined && processStartToken(seatPid!) === seatStart;
   const after = await portrait();
-  grade(LINES[4], started?.ok === true && back && sameProcess && (after.agents ?? 0) >= 1, { startReply: started?.ok === true ? "accepted" : "refused", serviceBack: back, sameProcess, portraitAgents: after.agents });
+  grade(LINES[5], started?.ok === true && back && sameProcess && (after.agents ?? 0) >= 1, { startReply: started?.ok === true ? "accepted" : "refused", serviceBack: back, sameProcess, portraitAgents: after.agents });
 } catch (error) {
   if (!(error instanceof NotReached)) { fatal = true; console.log(`FATAL ${error instanceof Error ? error.name : "error"}`); }
 } finally {
@@ -193,7 +208,7 @@ try {
   const files = listUnitFiles();
   const seats = seatUnits();
   printListing("after", files, seats);
-  grade(LINES[5], seats !== undefined && seats.length === unitsBefore.length && files.length === filesBefore.length && !files.includes(unitName),
+  grade(LINES[6], seats !== undefined && seats.length === unitsBefore.length && files.length === filesBefore.length && !files.includes(unitName),
     { seatUnitsBefore: unitsBefore.length, seatUnitsAfter: seats?.length ?? null, unitFilesBefore: filesBefore.length, unitFilesAfter: files.length });
   rmSync(root, { recursive: true, force: true });
 }
