@@ -308,6 +308,10 @@ const spawnHandler = async (ctx: EpServeContext): Promise<unknown> => {
   // this endpoint only mirrors that it is raised at accept, before a seat exists.
   if (typeof args.agent === "string" && args.agent.startsWith("unknown"))
     throw new EpEnvelopeError("failed-precondition", `unknown agent type "${args.agent}"`);
+  // The key-shape refusal the connectors raise through `connectorLaunchOptions` (launch.ts), worded as it words it.
+  for (const key of Object.keys((args.launchOptions ?? {}) as Record<string, unknown>))
+    if (!/^[A-Za-z][A-Za-z0-9_-]*$/.test(key))
+      throw new EpEnvelopeError("failed-precondition", `${String(args.agent ?? "claude")} connector: launch option key ${JSON.stringify(key)} is not a valid flag name`);
   if (args.cwd !== undefined &&
       (typeof args.cwd !== "string" || !existsSync(args.cwd) || !statSync(args.cwd).isDirectory()))
     throw new EpEnvelopeError("failed-precondition", `cwd is not an existing directory: ${JSON.stringify(args.cwd)}`);
@@ -1609,34 +1613,39 @@ log("winner", out.index);
   rmSync(aliasLink, { force: true });
 }
 
-// ── 11) `agent` and `launchOptions` on a spawn: the same accept path as `cotal_spawn`, no new authority ──
+// ── 11) `agent` and `launchOptions` on a spawn: the Manager's own accept path, and launchOptions only on an operator admission ──
 {
-  console.log("• 11 — agent and launchOptions travel to the manager; a hosted or user-auth run refuses launchOptions");
-  type Refusal = { code?: string; kind?: string; message?: string; detail?: { code?: string } } | undefined;
+  console.log("• 11 — agent and launchOptions reach the manager; launchOptions are refused unless the admission is the operator's");
+  type Refusal = { code?: string; kind?: string; message?: string } | undefined;
   const refusal = (p: Promise<unknown>): Promise<Refusal> =>
     withDeadline(p.then(() => undefined, (x: unknown) => x as Refusal), 20_000, "the spawn");
   const OPTIONS = { model_reasoning_effort: "high" };
-  const hostedAs = (runId: string, delegation: boolean): MeshHandler => new MeshHandler(
+  const ISSUED_REF = { space: SPACE, owner: "local", actor: "starter", uid: "u".repeat(26), generation: "g1" };
+  const withAdmission = (runId: string, admission: () => Promise<unknown>): MeshHandler => new MeshHandler(
     nc, kv, js, jsm,
     { space: SPACE, endpoint: EP, runId, caller: CALLER, instanceId: DRIVER_IID, epoch: 1, holder: HOLDER, defaultCheckpointTimeout: "1h" },
     new EpfSettleWatcher(jsm, SPACE, 3_000),
     () => Date.now(),
-    {
-      pauses: {}, waits: {}, authority: {},
-      admission: async () => ({
-        revoked: undefined,
-        admission: {
-          provenance: { kind: "issued", ref: { space: SPACE, owner: "local", actor: "starter", uid: "u".repeat(26), generation: "g1" }, resolvedRevision: 1 },
-          ...(delegation ? { delegation: { scope: [], allowSubscribe: [], allowPublish: [] } } : {}),
-        },
-      }),
-    } as never,
+    { pauses: {}, waits: {}, authority: {}, admission } as never,
   );
+  const operator = (runId: string) => withAdmission(runId, async () => ({
+    revoked: undefined, admission: { provenance: { kind: "operator", by: "operator", reason: "cotal run start --local" } },
+  }));
+  const issued = (runId: string, delegation: boolean) => withAdmission(runId, async () => ({
+    revoked: undefined,
+    admission: {
+      provenance: { kind: "issued", ref: ISSUED_REF, resolvedRevision: 1 },
+      ...(delegation ? { delegation: { scope: [], allowSubscribe: [], allowPublish: [] } } : {}),
+    },
+  }));
+  const spawnWith = (h: MeshHandler, tag: string, req: Record<string, unknown>) =>
+    h.spawn({ persona: "builder", ...req } as never, stepCtx(token(tag)).ctx);
+  const names = (r: Refusal, ...words: string[]) => r?.code === "L4000" && r?.kind === "spawn" && words.every((w) => String(r?.message).includes(w));
 
-  const open = token("ag1");
-  await withDeadline(mk("sp-11a").spawn({ persona: "builder", agent: "codex", launchOptions: OPTIONS } as never, stepCtx(open).ctx), 20_000, "the open local spawn");
-  const sent = spawnArgsSeen.get(open);
-  c("an open local run's spawn hands the manager its agent type", sent?.agent === "codex", sent);
+  const op = token("ag1");
+  await withDeadline(spawnWith(operator("sp-11a"), "ag1", { agent: "codex", launchOptions: OPTIONS }), 20_000, "the operator spawn");
+  const sent = spawnArgsSeen.get(op);
+  c("an operator run's spawn hands the manager its agent type", sent?.agent === "codex", sent);
   c("and its launchOptions", JSON.stringify(sent?.launchOptions) === JSON.stringify(OPTIONS), sent);
 
   const plain = token("ag2");
@@ -1645,46 +1654,50 @@ log("winner", out.index);
   c("a spawn naming neither sends neither key", plainSent !== undefined && !("agent" in plainSent) && !("launchOptions" in plainSent), plainSent);
 
   const allocBefore = allocations.length;
-  const unknown = await refusal(mk("sp-11c").spawn({ persona: "builder", agent: "unknownzzz" } as never, stepCtx(token("ag3")).ctx));
+  const unknown = await refusal(spawnWith(mk("sp-11c"), "ag3", { agent: "unknownzzz" }));
   c("an unknown agent type is refused at accept as the host declining the request: L4000, kind spawn, naming the type",
-    unknown?.code === "L4000" && unknown?.kind === "spawn" && String(unknown?.message).includes("unknownzzz"), unknown);
+    names(unknown, "unknownzzz"), unknown);
   c("and no seat was allocated for it", allocations.length === allocBefore, allocations.length - allocBefore);
 
-  const invokesBefore = spawnInvokes.length;
-  const allocBeforeHosted = allocations.length;
-  const hosted = await refusal(hostedAs("sp-11d", false).spawn({ persona: "builder", launchOptions: OPTIONS } as never, stepCtx(token("ag4")).ctx));
-  c("a hosted run refuses launchOptions as L4000 and says why: no connector has a key allowlist yet",
-    hosted?.code === "L4000" && hosted?.kind === "spawn" && /launchOptions/.test(String(hosted?.message)) && /allowlist/.test(String(hosted?.message)), hosted);
-  c("and the refusal comes before anything is submitted or allocated",
-    spawnInvokes.length === invokesBefore && allocations.length === allocBeforeHosted,
-    { invokes: spawnInvokes.length - invokesBefore, allocations: allocations.length - allocBeforeHosted });
-  const userAuth = await refusal(hostedAs("sp-11e", true).spawn({ persona: "builder", launchOptions: OPTIONS } as never, stepCtx(token("ag5")).ctx));
-  c("a user-auth run, whose admission carries a delegation, refuses it the same way",
-    userAuth?.code === "L4000" && userAuth?.kind === "spawn" && /launchOptions/.test(String(userAuth?.message)) && /allowlist/.test(String(userAuth?.message)), userAuth);
-  const hostedAgent = token("ag6");
-  await withDeadline(hostedAs("sp-11f", false).spawn({ persona: "builder", agent: "codex" } as never, stepCtx(hostedAgent).ctx), 20_000, "the hosted agent spawn");
-  c("a hosted run may still name an agent type, which grants nothing a cotal_spawn does not", spawnArgsSeen.get(hostedAgent)?.agent === "codex", spawnArgsSeen.get(hostedAgent));
+  const invokes0 = spawnInvokes.length;
+  const alloc0 = allocations.length;
+  const badKey = await refusal(spawnWith(operator("sp-11d"), "ag4", { launchOptions: { "bad key=1": "x" } }));
+  c("on an operator run the Manager refuses a bad key as it does a direct cotal_spawn: L4000, kind spawn, its own sentence",
+    names(badKey, "launch option key", "is not a valid flag name"), badKey);
+  c("and it was the Manager that refused: the request reached it and bound no seat",
+    spawnInvokes.length === invokes0 + 1 && allocations.length === alloc0, { invokes: spawnInvokes.length - invokes0, allocations: allocations.length - alloc0 });
 
-  const before = allocations.length;
-  const out = await withDeadline(driven({
-    space: SPACE, endpoint: EP, kv, runId: "sp-11g", lease: lease(),
-    source: `const d = await spawn("builder", { agent: "codex", launchOptions: { model_reasoning_effort: "high" } });\nlog("spawned", d.agent);`,
-    handler: mk("sp-11g"),
-  }), 30_000, "the run that names an agent and launchOptions");
-  c("a program that names both completes", out?.status === "completed", JSON.stringify(out));
-  const driven11 = allocations.slice(before).find((a) => a.persona === "builder");
-  const seen11 = driven11 === undefined ? undefined : spawnArgsSeen.get(driven11.goalId);
-  c("and its manager submission carries both", seen11?.agent === "codex" && JSON.stringify(seen11?.launchOptions) === JSON.stringify(OPTIONS), seen11);
-  const rows = await journalEntries("sp-11g", "spawn");
-  c("the journal holds both in clear, so no secret belongs in either",
-    rows.some((e) => JSON.stringify(e).includes('"agent":"codex"') && JSON.stringify(e).includes('"model_reasoning_effort":"high"')),
-    rows.map((e) => JSON.stringify(e.external)));
+  const invokes1 = spawnInvokes.length;
+  const alloc1 = allocations.length;
+  const reason = ["launchOptions", "allowlist"];
+  const withDelegation = await refusal(spawnWith(issued("sp-11e", true), "ag5", { launchOptions: OPTIONS }));
+  c("an issued admission with a delegation refuses launchOptions as L4000 naming launchOptions and the allowlist", names(withDelegation, ...reason), withDelegation);
+  const noDelegation = await refusal(spawnWith(issued("sp-11f", false), "ag6", { launchOptions: OPTIONS }));
+  c("an issued admission without one refuses them the same way", names(noDelegation, ...reason), noDelegation);
+  const unreadable = await refusal(spawnWith(withAdmission("sp-11g", async () => { throw new Error("admission store unreadable"); }), "ag7", { launchOptions: OPTIONS }));
+  c("an admission that cannot be read refuses them: L4000, kind spawn, naming launchOptions", names(unreadable, "launchOptions"), unreadable);
+  const noReader = await refusal(spawnWith(mk("sp-11h"), "ag8", { launchOptions: OPTIONS }));
+  c("a handler with no admission reader refuses them", names(noReader, ...reason), noReader);
+  const later = await refusal(spawnWith(withAdmission("sp-11i", async () => ({ revoked: undefined, admission: { provenance: { kind: "delegated-later" } } })), "ag9", { launchOptions: OPTIONS }));
+  c("a provenance kind this host does not know refuses them: only the operator kind is allowed", names(later, ...reason), later);
+  c("and none of those five refusals submitted a request or allocated a seat",
+    spawnInvokes.length === invokes1 && allocations.length === alloc1, { invokes: spawnInvokes.length - invokes1, allocations: allocations.length - alloc1 });
+
+  const hostedAgent = token("ag10");
+  await withDeadline(spawnWith(issued("sp-11j", false), "ag10", { agent: "codex" }), 20_000, "the issued agent spawn");
+  c("an issued run may still name an agent type, which grants what cotal_spawn grants", spawnArgsSeen.get(hostedAgent)?.agent === "codex", spawnArgsSeen.get(hostedAgent));
+
+  const stepped = stepCtx(token("ag11"));
+  await withDeadline(operator("sp-11k").spawn({ persona: "builder", agent: "codex", launchOptions: OPTIONS } as never, stepped.ctx), 20_000, "the journalled operator spawn");
+  const recorded = JSON.stringify(stepped.bound);
+  c("the facts the step binds into its journal row hold both in clear, so no secret belongs in either",
+    recorded.includes("codex") && recorded.includes("model_reasoning_effort") && recorded.includes("high"), stepped.bound);
 }
 
 await serve2.stop();
 await Promise.allSettled(terminals);
 await nc.drain().catch(() => undefined);
-const EXPECTED_CELLS = 124;
+const EXPECTED_CELLS = 127;
 const ran = ok + fail;
 console.log(`mesh-spawn.smoke: ${ok} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {
