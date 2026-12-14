@@ -215,13 +215,17 @@ export class StatusAndModels {
       }
       const refusal = await refusalOf(connector);
       if (!connector.listModels) return { ok: true, data: { agent: connector.name, supported: false, models: [], ...refusal } };
+      // A failed read has no row to carry the launch refusal, so its error names it: fixing the read
+      // alone would not let a spawn start.
+      const withRefusal = (error: string) =>
+        refusal.launchUnavailable ? `${error}. A spawn there is also refused: ${refusal.launchUnavailable}` : error;
       try {
         const result = await readWithinBudget(requested, () => one(connector));
-        if ("readError" in result) return { ok: false, code: "internal", error: result.readError };
-        return result.error ? { ok: false, error: result.error } : { ok: true, data: { ...result, ...refusal } };
+        if ("readError" in result) return { ok: false, code: "internal", error: withRefusal(result.readError) };
+        return result.error ? { ok: false, error: withRefusal(result.error) } : { ok: true, data: { ...result, ...refusal } };
       } catch (e) {
         if (held && e instanceof ProbeBudgetSpent) throw bootRefusal();
-        return { ok: false, code: "internal", error: rejectionText(e) };
+        return { ok: false, code: "internal", error: withRefusal(rejectionText(e)) };
       }
     }
 

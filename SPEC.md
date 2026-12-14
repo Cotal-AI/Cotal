@@ -1476,8 +1476,9 @@ the connector cannot launch on this host now, which the Manager refuses a `spawn
 launch. The Manager MUST set it on every row whose connector gives such a reason, MUST omit it
 otherwise, and MUST still list the catalog beside it. A connector whose launch check throws instead
 of answering fails every `spawn` there before launch, so the Manager MUST set `launchUnavailable` to
-that failure's text and MUST still list the catalog. The row stays open, so a revision 65 reader
-accepts it. It changes no other command or grant.
+that failure's text and MUST still list the catalog. A `models` read of one connector that fails
+returns no row, so its error MUST also name that connector's reason when there is one. The row stays
+open, so a revision 65 reader accepts it. It changes no other command or grant.
 
 On such a runtime, a caller-supplied persona `config` override MUST be refused before resolving,
 checking or reading its host path. Every path shape MUST receive `failed-precondition` and the

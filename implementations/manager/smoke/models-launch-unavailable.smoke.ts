@@ -109,6 +109,12 @@ try {
   const oneThrown = await readModels({ agent: "preflight-throws" });
   check("a one-application read of a connector whose preflight throws keeps its catalog and names the failure",
     oneThrown.ok && (oneThrown.data as ConnectorModelCatalog).launchUnavailable === THROWN && (oneThrown.data as ConnectorModelCatalog).models.length === 1, oneThrown);
+  const oneAbsent = await readModels({ agent: "signed-out-absent" });
+  check("a one-application read of an application that is not installed and refused names the PATH reason and the refusal",
+    !oneAbsent.ok && oneAbsent.error?.includes(ABSENT) === true && oneAbsent.error.includes(REASON), oneAbsent);
+  const oneUnreadable = await readModels({ agent: "signed-out-unreadable" });
+  check("a one-application read whose catalog read fails names the read's error and the refusal",
+    !oneUnreadable.ok && oneUnreadable.error?.includes("fixture catalog is unreadable") === true && oneUnreadable.error.includes(REASON), oneUnreadable);
 
   const exhausted = await readModels({}, 1_000, performance.now());
   check("with no time left to read catalogs, the rows still name the reason a spawn is refused with",
