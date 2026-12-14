@@ -58,7 +58,7 @@ const bundle = build({ root: fileURLToPath(new URL("..", import.meta.url)), logL
   const entry = output.output.find(file => file.type === "chunk" && file.isEntry);
   assert.ok(entry && "code" in entry); return entry.code;
 });
-async function app(options: { commandLineUnavailable?: boolean; takeCommandLineNote?: () => boolean; homeStatus?: Record<string, unknown>; serviceControl?: (request: Request) => Record<string, unknown> | undefined; relocated?: string; moveFails?: string; openFails?: string; installCode?: string; logoutError?: Frame["error"] | ((r: Request & Record<string, unknown>) => Frame["error"] | undefined); repairPlan?: Record<string, unknown>; repairApply?: Record<string, unknown>; removedAccount?: boolean; managerRefused?: boolean; seedFailed?: boolean; seedRepairFails?: boolean; managerStarting?: { reason: string; startedAgoMs: number }; recovery?: boolean; browserFailureAt?: number; copyFailure?: boolean; appReceipt?: AppUpdateReceipt; serviceRecord?: { target: string; outcome: string; code: number } | null; platform?: string; appVersion?: string; update?: UpdateStatus; nativeCheckError?: boolean; nativeCheckPending?: boolean; policyError?: boolean; policyPending?: boolean; policyHold?: boolean; appUpdate?: AppUpdate; autoUpdates?: boolean; registryLatest?: string; personal?: boolean; label?: string; kind?: string; account?: Record<string, unknown>; provider?: string; link?: string; installed?: boolean; installNotAnswering?: string | boolean; connected?: boolean; count?: number; serviceState?: string; loginReason?: string; setupCode?: string; statusError?: boolean | string; interrupted?: boolean; interruptedAbout?: boolean; runningAbout?: boolean; setup?: { phase: "running" | "ready" | "ended"; mutex: "held" | "released" | "unknown" }; finishedStoppedUpdate?: string; mismatch?: boolean; loading?: boolean; otherProviderFailed?: boolean; ownProviderFailed?: boolean; oldDaemon?: boolean; switched?: boolean; credentialsKept?: { space: string; path: string; reason: string }[] } = {}, managerRows?: Record<string, unknown>[]) {
+async function app(options: { commandLineUnavailable?: boolean; takeCommandLineNote?: () => boolean; homeStatus?: Record<string, unknown>; serviceControl?: (request: Request) => Record<string, unknown> | undefined; relocated?: string; moveFails?: string; openFails?: string; installCode?: string; logoutError?: Frame["error"] | ((r: Request & Record<string, unknown>) => Frame["error"] | undefined); repairPlan?: Record<string, unknown>; repairApply?: Record<string, unknown>; removedAccount?: boolean; managerRefused?: boolean; seedFailed?: boolean; seedRepairFails?: boolean; managerStarting?: { reason: string; startedAgoMs: number }; recovery?: boolean; browserFailureAt?: number; copyFailure?: boolean; appReceipt?: AppUpdateReceipt; serviceRecord?: { target: string; outcome: string; code: number } | null; platform?: string; appVersion?: string; update?: UpdateStatus; nativeCheckError?: boolean; nativeCheckPending?: boolean; policyError?: boolean; policyPending?: boolean; policyHold?: boolean; appUpdate?: AppUpdate; autoUpdates?: boolean; registryLatest?: string; personal?: boolean; label?: string; kind?: string; account?: Record<string, unknown>; provider?: string; link?: string; installed?: boolean; installNotAnswering?: string | boolean; connected?: boolean; count?: number; serviceState?: string; loginReason?: string; setupCode?: string; statusError?: boolean | string; interrupted?: boolean; interruptedAbout?: boolean; runningAbout?: boolean; setup?: { phase: "running" | "ready" | "ended"; mutex: "held" | "released" | "unknown" }; loadedReceipt?: AppUpdateReceipt; setupEndsAtFirstRead?: Record<string, unknown>; finishedStoppedUpdate?: string; mismatch?: boolean; loading?: boolean; otherProviderFailed?: boolean; ownProviderFailed?: boolean; oldDaemon?: boolean; switched?: boolean; credentialsKept?: { space: string; path: string; reason: string }[] } = {}, managerRows?: Record<string, unknown>[]) {
   const html = readFileSync(new URL("../index.html", import.meta.url), "utf8").replace(/<script\b[^>]*><\/script>/g, "");
   const dom = new JSDOM(html, { url: "http://localhost/", pretendToBeVisual: true, runScripts: "outside-only" });
   const win = dom.window, doc = win.document as Document;
@@ -88,7 +88,7 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
   // setup mutex is held, or cannot be told apart from held, the update result is deferred, which is not the
   // same as no result; once the mutex is gone it is taken once, atomically, and never again.
   let receiptTaken = false;
-  const receiptReads = { deferred: 0, taken: 0, after: 0 };
+  const receiptReads = { deferred: 0, taken: 0, after: 0, loaded: 0 };
   let releaseLogin: (() => void) | undefined, releaseSetup: (() => void) | undefined;
   let releaseOwnership: (() => void) | undefined;
   let holdManualCheck = false;
@@ -134,6 +134,10 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
       }
       if (cmd === "app_update_receipt") {
         if (!options.setup) return options.appReceipt;
+        // An older result the app took at start-up, before it saw this setup's mutex.
+        if (options.loadedReceipt) { const loaded = options.loadedReceipt; options.loadedReceipt = undefined; receiptReads.loaded++; return loaded; }
+        // Setup ends between the refused about and the window's first request for the result.
+        if (options.setupEndsAtFirstRead) { const after = options.setupEndsAtFirstRead; options.setupEndsAtFirstRead = undefined; moveSetup({ phase: "ended", mutex: "released" }, after as Partial<typeof options>); }
         if (options.setup.mutex !== "released") { receiptReads.deferred++; return { deferred: true }; }
         if (receiptTaken) { receiptReads.after++; return null; }
         receiptTaken = true; receiptReads.taken++;
@@ -330,11 +334,11 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
   const pauseAutomaticCheck = () => { holdAutomaticCheck = true; };
   const finishAutomaticCheck = async () => { assert.ok(releaseAutomaticCheck); holdAutomaticCheck = false; releaseAutomaticCheck(); await settle(); };
   // Setup moves on. The window is told nothing: it learns only through what it already does.
-  const moveSetup = (setup: NonNullable<typeof options.setup>, after: Partial<typeof options> = {}) => {
+  function moveSetup(setup: NonNullable<typeof options.setup>, after: Partial<typeof options> = {}) {
     Object.assign(options, after, { setup });
     if (after.installed !== undefined) installed = after.installed;
     if (after.connected) managers.set(manager.space, manager);
-  };
+  }
   // The window's own poll with no new status frame pushed first.
   const quietTick = async () => { await tick?.(); await settle(); };
   return { moveSetup, quietTick, receiptReads, finishPolicy, finishOwnership, pauseCheck, finishCheck, pauseAutomaticCheck, finishAutomaticCheck, failApply, returnApply, holdApply, push: async () => { pushWatchStatus?.(); await settle(); }, dom, doc, node, click, calls, urls, nativeCalls, checkArgs, applyArgs, moveArgs, options, connect: () => { managers.set(manager.space, manager); }, arm: () => { installed = true; stopped = false; stoppedByYou = false; }, stop: () => { stopped = true; stoppedByYou = false; pushWatchStatus = undefined; closeWatch?.({ v: 1, event: "result", ok: true, result: { closed: true, watchMode: "push" } }); closeWatch = undefined; return new Promise(resolve => realTimeout(resolve, 0)); }, stopByYou: () => { stopped = true; stoppedByYou = true; pushWatchStatus = undefined; closeWatch?.({ v: 1, event: "result", ok: true, result: { closed: true, watchMode: "push" } }); closeWatch = undefined; return new Promise(resolve => realTimeout(resolve, 0)); }, emit: async (event: string, payload: unknown = null) => { fire(event, payload); await settle(); }, copied: () => copied, advance: (ms: number) => { now += ms; clock?.(); }, tick: async () => { pushWatchStatus?.(); await tick?.(); await settle(); }, login: async () => { assert.ok(releaseLogin); releaseLogin(); await settle(); }, setup: async () => { assert.ok(releaseSetup); releaseSetup(); await settle(); } };
@@ -1298,6 +1302,63 @@ test("opened after ready with the mutex still held, then released with no new st
     assert.deepEqual(seen(a), expected.view);
     startedNothing(a, "success");
     await noSecondTake(a);
+  } finally { a.dom.window.close(); }
+});
+
+// Never seeing SETUP_RUNNING: the window opens after the handover is ready, with a successful about, a valid
+// version and a live pushed status, while the mutex is still held and no result is written. And the same from a
+// window opened during the copy, whose version is missing until the bridge answers. After the release no new
+// status frame is needed: the tick learns it even while the push watch is active.
+const readyLive = { installed: true, connected: true, appVersion: earlyTarget, statusError: false, interrupted: false, interruptedAbout: false,
+  appUpdate: { phase: "current" } as AppUpdate, appReceipt: undefined };
+for (const opened of ["after ready", "during the copy"] as const) {
+  test(`opened ${opened} with a live pushed status, released with no new status frame, shows the success`, async () => {
+    const expected = await expectedAfter("success");
+    const a = await early(opened === "after ready" ? { phase: "ready", mutex: "held" } : { phase: "running", mutex: "held" }, "success",
+      opened === "after ready" ? readyLive : {});
+    try {
+      if (opened === "during the copy") { a.moveSetup({ phase: "ready", mutex: "held" }, readyLive); await ownTicks(a); }
+      assert.ok(a.calls.some(call => call.op === "status-watch"), "the push watch is live before the release");
+      assert.equal(a.receiptReads.taken, 0, "nothing is taken while the mutex is held");
+      a.moveSetup(ended, setupEnds.success);
+      await ownTicks(a); await shownAndFocused(a); await a.push();
+      assert.deepEqual(seen(a), expected.view);
+      startedNothing(a, "success");
+      await noSecondTake(a);
+    } finally { a.dom.window.close(); }
+  });
+}
+
+// Zero deferral: about is refused as setup running at start-up, setup ends before the window's first request for the
+// result, and that first read is already the final result while the version is still unknown. The version is
+// recovered from the bridge and the result is not fetched a second time.
+for (const end of ["success", "code 23"] as const) {
+  test(`setup ends between the refused about and the first result read (${end}): version recovered, no second fetch`, async () => {
+    const expected = await expectedAfter(end);
+    const a = await early({ phase: "running", mutex: "held" }, end, { setupEndsAtFirstRead: setupEnds[end] });
+    try {
+      assert.equal(a.receiptReads.taken, 1, "the first read is the final result");
+      await ownTicks(a); await shownAndFocused(a);
+      assert.deepEqual(seen(a), expected.view);
+      startedNothing(a, end);
+      await noSecondTake(a);
+    } finally { a.dom.window.close(); }
+  });
+}
+
+// The app took an older success at start-up (updater.rs:142 ran before this setup's mutex existed), then about is
+// refused as setup running, so the version is missing. The window says the update is installing and offers no
+// installer beside it (main.ts:552 reads a missing version as a mismatch).
+test("an older success taken at start-up shows no Download installer beside Installing Cotal while setup runs", async () => {
+  const a = await early({ phase: "running", mutex: "held" }, "success",
+    { loadedReceipt: { schema: 1, from: "0.197.0", target: "0.198.0", phase: "installed", reopen: true } as AppUpdateReceipt });
+  try {
+    await ownTicks(a);
+    assert.equal(a.receiptReads.loaded, 1);
+    assert.equal(a.node("connection-description").textContent, "Installing Cotal…");
+    const retry = a.node("applied-update-retry");
+    assert.ok(retry.hidden || retry.textContent !== "Download installer", "no Download installer while setup runs");
+    startedNothing(a);
   } finally { a.dom.window.close(); }
 });
 
