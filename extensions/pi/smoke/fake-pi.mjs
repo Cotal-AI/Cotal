@@ -1,4 +1,4 @@
-import { appendFileSync, readFileSync } from "node:fs";
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 
 const log = (entry) => appendFileSync(process.env.FAKE_PI_LOG, JSON.stringify(entry) + "\n");
 log({
@@ -24,10 +24,13 @@ if (process.env.FAKE_PI_STUBBORN === "1") {
 // "catalog" replays pi's recorded answers: the models reply, then each selected model's levels.
 const recorded = mode === "catalog" ? JSON.parse(readFileSync(process.env.FAKE_PI_REPLY, "utf8")) : undefined;
 let selected;
+// FAKE_PI_MODELS_SEQUENCE names a file holding a list of answers to get_available_models, one per ask in order, the last repeating.
+const sequence = process.env.FAKE_PI_MODELS_SEQUENCE ? JSON.parse(readFileSync(process.env.FAKE_PI_MODELS_SEQUENCE, "utf8")) : undefined;
+let modelAsks = 0;
 function catalogAnswer({ id, type, provider, modelId }) {
   const answer = (fields) => ({ id, type: "response", command: type, ...fields });
   if (type === process.env.FAKE_PI_REFUSE) return answer({ success: false, error: process.env.FAKE_PI_REFUSE_ERROR ?? `Unknown command: ${type}` });
-  if (type === "get_available_models") return { ...recorded.models, id };
+  if (type === "get_available_models") return { ...(sequence ? sequence[Math.min(modelAsks++, sequence.length - 1)] : recorded.models), id };
   if (type === "set_model") {
     const key = `${provider}/${modelId}`;
     if (!(key in recorded.levels)) return answer({ success: false, error: `Model not found: ${key}` });
@@ -47,6 +50,8 @@ process.stdin.on("data", (d) => {
     const command = JSON.parse(buf.slice(0, nl));
     buf = buf.slice(nl + 1);
     log({ command });
+    // A test's own switch of the installed release: when pi is asked for its models, the file the test names takes the value it names.
+    if (command.type === "get_available_models" && process.env.FAKE_PI_SWITCH_FILE) writeFileSync(process.env.FAKE_PI_SWITCH_FILE, `${process.env.FAKE_PI_SWITCH_TO ?? ""}\n`);
     if (mode === "catalog") process.stdout.write(JSON.stringify(catalogAnswer(command)) + "\n");
     else if (mode === "reply") process.stdout.write(JSON.stringify({ ...JSON.parse(readFileSync(process.env.FAKE_PI_REPLY, "utf8")), id: command.id }) + "\n");
     else if (mode === "garbage") process.stdout.write("pi: not a protocol record\n");

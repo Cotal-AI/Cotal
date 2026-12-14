@@ -27,6 +27,8 @@ import {
 } from "@cotal-ai/connector-core";
 import { piCommandCatalog } from "./command-catalog.js";
 import { PI_THINKING_LEVELS } from "./model-switch.js";
+import { readLevels } from "./model-levels.js";
+import { selectPiInstall, UNCONFIRMED } from "./pi-install.js";
 import { askLaunchRefusal, PI_FIXED_OPTIONS } from "./options.js";
 import { askPi, type PiAsk, type PiRpcResponse } from "./rpc-once.js";
 import { approvedPiSnapshot, approvedPiSource, checkPiResumeSource, listPiSavedSessions } from "./saved-sessions.js";
@@ -56,57 +58,71 @@ export const PI_PROVIDER_KEYS = [
 const refused = (command: string, reply: PiRpcResponse): string =>
   `pi refused ${command}: ${typeof reply.error === "string" ? reply.error : "no reason given"}`;
 
-/** The thinking levels pi lists for one model once it is selected. A pi older than the command
- *  answers it with its own "Unknown command" error: that install has no catalog to list, so the
- *  levels are `unlisted` with the reason. Any other failure throws, as a failed read. */
-async function thinkingLevels(ask: PiAsk, provider: string, modelId: string): Promise<{ levels: string[] } | { unlisted: string }> {
-  const id = `${provider}/${modelId}`;
-  const selected = await ask({ type: "set_model", provider, modelId });
-  if (selected.success !== true) throw new Error(refused(`set_model for ${id}`, selected));
-  const reply = await ask({ type: "get_available_thinking_levels" });
-  if (reply.success !== true && reply.error === "Unknown command: get_available_thinking_levels")
-    return { unlisted: `${refused(`get_available_thinking_levels for ${id}`, reply)} (pi 0.81.0 added it)` };
-  if (reply.success !== true) throw new Error(refused(`get_available_thinking_levels for ${id}`, reply));
-  const levels = reply.data?.levels;
-  if (!Array.isArray(levels) || !levels.every((level) => typeof level === "string"))
-    throw new Error(`pi answered get_available_thinking_levels for ${id} without a level list`);
-  return { levels };
-}
+type ListedModel = { provider?: unknown; id?: unknown; name?: unknown; reasoning?: unknown; thinkingLevelMap?: unknown };
 
-/** Map pi's answers to the catalog. The ids are `provider/id`, the form pi's `--model` takes, so a
- *  model offered by two providers stays two choices. A model's variants are the thinking levels pi
- *  lists for it, so the catalog offers what pi itself would run. A reply that names no model a seat
- *  could run throws, and the manager reports a failed read. */
-async function piCatalog(ask: PiAsk): Promise<ModelCatalog> {
+/** The model descriptors pi lists. This is the only command the read sends: selecting a model makes pi
+ *  save it as the person's default, and nothing here reads a model by selecting it. */
+async function listedModels(ask: PiAsk): Promise<ListedModel[]> {
   const reply = await ask({ type: "get_available_models" });
   if (reply.success !== true) throw new Error(refused("get_available_models", reply));
   const entries = reply.data?.models;
   if (!Array.isArray(entries)) throw new Error("pi answered get_available_models without a models list");
-  const models: ModelInfo[] = [];
-  for (const m of entries as { provider?: unknown; id?: unknown; name?: unknown }[]) {
+  return entries as ListedModel[];
+}
+
+/** How long an empty answer waits before pi is asked once more: a pi that has not finished reading its
+ *  providers can answer with a list that is empty only so far. */
+const EMPTY_RECHECK_MS = 750;
+
+/** The models pi lists, once each by `provider/id`, the form pi's `--model` takes, so a model offered by
+ *  two providers stays two choices and a pair pi lists twice is one. A list that is empty twice in a row
+ *  is an empty list; any failure throws, and the manager reports a failed read. */
+async function piModels(ask: PiAsk): Promise<(ListedModel & { provider: string; id: string })[]> {
+  let entries = await listedModels(ask);
+  if (entries.length === 0) {
+    await new Promise((done) => setTimeout(done, EMPTY_RECHECK_MS));
+    entries = await listedModels(ask);
+  }
+  const seen = new Set<string>();
+  const models: (ListedModel & { provider: string; id: string })[] = [];
+  for (const m of entries) {
     if (typeof m?.provider !== "string" || !m.provider || typeof m.id !== "string" || !m.id)
       throw new Error("pi answered get_available_models with a model that has no provider or id");
-    const listed = await thinkingLevels(ask, m.provider, m.id);
-    if ("unlisted" in listed) return { models: [], unavailable: listed.unlisted };
-    models.push({
-      id: `${m.provider}/${m.id}`,
-      provider: m.provider,
-      ...(typeof m.name === "string" && m.name ? { name: m.name } : {}),
-      ...(listed.levels.length ? { variants: listed.levels.map((name) => ({ name })) } : {}),
-    });
+    if (seen.has(`${m.provider}/${m.id}`)) continue;
+    seen.add(`${m.provider}/${m.id}`);
+    models.push({ ...m, provider: m.provider, id: m.id });
   }
-  if (models.length === 0)
-    throw new Error("pi returned no models; check the model definitions and sign-in for the intended provider on the machine running pi");
-  return { source: "pi --mode rpc get_available_models", models };
+  return models;
 }
 
 export async function listPiModels(opts: ModelCatalogOpts = {}): Promise<ModelCatalog> {
   // `--offline` skips startup network work, such as an OAuth refresh that stopping pi mid-request would lose.
   // The spawn.env names a launch gets, such as PI_CODING_AGENT_DIR, so pi lists what a seat reaches.
   const env = launchEnv({ providerKeys: PI_PROVIDER_KEYS, envAllow: opts.envAllow });
-  const answer = await askPi({ bin: opts.resolvedBinaries?.pi ?? "pi", args: ["--no-session", "--offline"], env, boundMs: 6_000 }, piCatalog);
+  const bin = opts.resolvedBinaries?.pi ?? "pi";
+  // The installation is read before pi is asked and again once the levels are read: a launcher can select another release in between, and
+  // models from one release are never paired with the levels of another.
+  const selected = selectPiInstall(bin);
+  const answer = await askPi({ bin, args: ["--no-session", "--offline"], env, boundMs: 6_000 }, piModels);
   if ("failed" in answer) throw new Error(answer.failed);
-  return answer.reply;
+  // A model's variants are the thinking levels pi lists for it, so the catalog offers what pi itself would run.
+  const read = await readLevels(bin, answer.reply, selected);
+  const after = selectPiInstall(bin);
+  const held = "why" in selected || ("stamp" in after && after.stamp === selected.stamp);
+  const levels = held ? read.levels : answer.reply.map(() => ({ why: UNCONFIRMED }));
+  const reasons = new Set<string>();
+  const models: ModelInfo[] = answer.reply.map((m, at) => {
+    const listed = levels[at]!;
+    if ("why" in listed) reasons.add(listed.why);
+    return {
+      id: `${m.provider}/${m.id}`,
+      provider: m.provider,
+      ...(typeof m.name === "string" && m.name ? { name: m.name } : {}),
+      ...(!("why" in listed) && listed.length ? { variants: listed.map((name) => ({ name })) } : {}),
+    };
+  });
+  const unlisted = reasons.size ? ` (thinking levels not listed: ${[...reasons].join("; ")})` : "";
+  return { source: `pi --mode rpc get_available_models${unlisted}`, models };
 }
 
 export const piConnector: Connector = {
