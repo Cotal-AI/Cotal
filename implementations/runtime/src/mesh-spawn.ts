@@ -36,7 +36,7 @@ import {
   spawnDespawnTarget,
   WAIT_POLL_MS,
 } from "./mesh-handler-shared.js";
-import type { MeshHandler } from "./mesh-handler.js";
+import type { MeshHandler, RunMeshServices } from "./mesh-handler.js";
 
 /** How many incomplete presence scans the worktree guard tolerates before it fails loudly. */
 const WORKTREE_SCAN_ATTEMPTS = 5;
@@ -77,6 +77,8 @@ export function spawnArgs(req: SpawnRequest): Record<string, unknown> {
     // answers about the DRIVER's filesystem, which is a different host's answer to the question.
     ...(req.cwd !== undefined ? { cwd: req.cwd } : {}),
     ...(req.role !== undefined ? { role: req.role } : {}),
+    ...(req.agent !== undefined ? { agent: req.agent } : {}),
+    ...(req.launchOptions !== undefined ? { launchOptions: req.launchOptions } : {}),
     ...(req.join !== undefined && req.join.length > 0 ? { subscribe: req.join.map((c) => c.channel) } : {}),
     ...(req.supervise !== undefined ? { supervise: readSupervise(req.supervise, req.persona) } : {}),
     ...(req.events !== undefined ? { events: req.events } : {}),
@@ -151,6 +153,7 @@ export interface MeshSpawnDeps {
   now: (...args: Parameters<MeshHandler["now"]>) => ReturnType<MeshHandler["now"]>;
   presenceRows: (...args: Parameters<MeshHandler["presenceRows"]>) => ReturnType<MeshHandler["presenceRows"]>;
   roster: () => MeshHandler["roster"];
+  services: () => RunMeshServices | undefined;
   worktreeHolders: () => MeshHandler["worktreeHolders"];
 }
 
@@ -275,6 +278,17 @@ export class MeshSpawn {
     this.worktreeHolders.set(worktree, { pending: goalId });
   }
 
+  /** True only for an operator's admission driven by a local `cotal run`, which holds the space signer.
+   *  Every other answer is false: another provenance, a Manager's drive, an unreadable admission, no reader. */
+  private async operatorDrive(): Promise<boolean> {
+    if (this.binding.drive !== "local") return false;
+    try {
+      return (await this.deps.services()?.admission())?.admission.provenance.kind === "operator";
+    } catch {
+      return false;
+    }
+  }
+
   /**
    * `spawn` is the manager's spawn ACTION, submitted under the step's own identity.
    *
@@ -333,6 +347,12 @@ export class MeshSpawn {
     if (req.runtime !== undefined && (typeof req.runtime !== "string" || req.runtime.trim() === ""))
       throw new EffectError("L4000", "spawn",
         `spawn(${req.persona}) runtime must be a non-empty runtime name; refusing ${JSON.stringify(req.runtime)} rather than launching on the manager's own runtime`);
+    // No connector has an allowlist of option keys, so launchOptions pass only on an operator's run that a
+    // local `cotal run` drives. Anything else is refused, never passed on and never dropped.
+    if (req.launchOptions !== undefined && !(await this.operatorDrive()))
+      throw new EffectError("L4000", "spawn",
+        `spawn(${req.persona}) names launchOptions, and this step is not driven by the operator's own \`cotal run\`: no connector has an allowlist of option keys yet, so launchOptions are refused rather than passed to the connector`,
+        { reason: "launch-options-not-by-admitted-caller" });
 
     // A recorded goalId is a previous attempt's ACCEPTANCE: the submission landed and its
     // identity was bound before the crash. Go straight back to the terminal. An entry that says

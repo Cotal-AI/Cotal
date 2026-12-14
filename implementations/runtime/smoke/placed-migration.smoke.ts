@@ -24,7 +24,7 @@ function fresh(): Probe {
   return new MeshHandler(null as never, null as never, null as never, null as never, {
     space: "placedmigration", endpoint: "manager", runId: RUN,
     caller: { owner: "local", actor: "wf_probe", uid: "c".repeat(26) },
-    instanceId: "d".repeat(26), epoch: 1, holder: { id: "probe", lifecycleUid: "h".repeat(26) }, defaultCheckpointTimeout: "1m",
+    instanceId: "d".repeat(26), epoch: 1, holder: { id: "probe", lifecycleUid: "h".repeat(26) }, defaultCheckpointTimeout: "1m", drive: "local",
   }, {} as never, () => 100, undefined, {} as never) as unknown as Probe;
 }
 let pass = 0, fail = 0;

@@ -146,6 +146,10 @@ export interface SpawnRequest {
   readonly worktree?: string;
   readonly join?: readonly ChannelHandleValue[];
   readonly role?: string;
+  /** The agent type this seat runs, as `cotal_spawn` names it. Omitted, the manager's default applies. */
+  readonly agent?: string;
+  /** Options handed to that agent's connector. Only an operator-admitted run may send them. */
+  readonly launchOptions?: Readonly<Record<string, unknown>>;
   readonly permits?: Readonly<Record<string, unknown>>;
   readonly supervise?: Readonly<Record<string, unknown>>;
   /** What a fork does with this agent: spawn a fresh one, or reuse the original. Default respawn. */

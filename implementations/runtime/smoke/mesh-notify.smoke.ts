@@ -81,7 +81,7 @@ const kv = await openRecordsBucket(nc, SPACE);
 const NOW = Date.now();
 const handler = new MeshHandler(
   nc, kv, js, jsm,
-  { space: SPACE, endpoint: EP, runId: RUN, caller: CALLER, instanceId: IID, epoch: EPOCH, holder: HOLDER, defaultCheckpointTimeout: "1h" },
+  { space: SPACE, endpoint: EP, runId: RUN, caller: CALLER, instanceId: IID, epoch: EPOCH, holder: HOLDER, defaultCheckpointTimeout: "1h", drive: "local" },
   new EpfSettleWatcher(jsm, SPACE, 3_000),
   () => NOW,
 );
@@ -166,7 +166,7 @@ const filed = async (agent: string) => await listRunNotices(kv, EP, RUN, agent);
   // so the one effect whose whole design is "re-running is safe" wedged the run permanently.
   const moving = new MeshHandler(
     nc, kv, js, jsm,
-    { space: SPACE, endpoint: EP, runId: RUN, caller: CALLER, instanceId: IID, epoch: EPOCH, holder: HOLDER, defaultCheckpointTimeout: "1h" },
+    { space: SPACE, endpoint: EP, runId: RUN, caller: CALLER, instanceId: IID, epoch: EPOCH, holder: HOLDER, defaultCheckpointTimeout: "1h", drive: "local" },
     new EpfSettleWatcher(jsm, SPACE, 3_000),
     () => Date.now(),
   );

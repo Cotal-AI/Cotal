@@ -27,7 +27,7 @@ Effects obey the [await rule](#the-await-rule-l2013).
 | Effect | Call | Returns |
 | --- | --- | --- |
 | `participant` | `await participant({ name? })` | an admitted personal native session handle |
-| `spawn` | `await spawn(persona, { name?, cwd?, placement?, worktree?, join?, role?, permits?, supervise?, onFork?, events?, runtime? })` | `{ agent, persona, worktree?, role? }` |
+| `spawn` | `await spawn(persona, { name?, cwd?, placement?, worktree?, join?, role?, agent?, launchOptions?, permits?, supervise?, onFork?, events?, runtime? })` | `{ agent, persona, worktree?, role? }` |
 | `turn` | `await turn(agent, { name, deadline? })` | `{ status: "done" \| "blocked" \| "handoff", to?, note?, at }` |
 | `ask` | `await ask(agent, { name, schema, deadline?, attempts? })` | the record the agent published |
 | `checkpoint` | `await checkpoint(name, prompt, { schema?, timeout?, onExpiry?, to? })` | a resolved or expired result, as described below |
@@ -67,6 +67,13 @@ agents cannot share a worktree, as reported by L3022 or L4008.
 On the mesh host, `cwd` requires an existing absolute directory and
 `placement: { endpoint, instanceId }` on the run's bound endpoint. The serving manager
 canonicalizes the directory. `worktree` is a separate logical identity.
+
+`agent` picks the agent type for this seat and `launchOptions` passes options to its connector, as
+`cotal_spawn` does. `launchOptions` run only when the operator's own `cotal run` drives the step; a
+Manager's drive, an issued run and any run whose admission cannot be read refuse them with L4000,
+naming `launchOptions` and the allowlist, and the options are never dropped. Do not put a secret in
+`agent` or `launchOptions`. The step's input hash covers both, so a secret with few possible values
+can be recovered from its hash, and the options are written into the connector's configuration.
 
 The host meters `permits: { turns?, wallClock? }`. Violations raise L4001.
 `supervise: { restarts, window? }` restarts the process under the same handle until its budget

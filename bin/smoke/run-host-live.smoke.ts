@@ -37,7 +37,7 @@ const {
   mintGeneration, mintAcceptedToken, withIssuerSession, readRunAdmission, EP_UNBOUND_CALLER_AUTHORITY,
   issuedPermitsSubject, issuedPermitsPattern, chatSubject, registry, eventChannel, LEASE_TTL_MS,
   instanceOnlyManagerCapabilities, runCallerCapabilities, createRunAdmission, admissionBucket,
-  activateRun, createRunSpec, recordRunProgram, readRunRecord, startTimerWriter, writeRunStatus,
+  activateRun, createRunSpec, recordRunProgram, readRunRecord, startTimerWriter, writeRunStatus, replayRunJournal,
 } = await import("../../packages/core/dist/index.js");
 const { jetstream, jetstreamManager } = await import("@nats-io/jetstream");
 type EpCallerT = import("@cotal-ai/core").EpCaller;
@@ -144,9 +144,13 @@ const envFor = (o: LaunchOptsT): Record<string, string> => ({
   PATH: process.env.PATH ?? "",
   ...(o.lifecycleUid ? { COTAL_LIFECYCLE_UID: o.lifecycleUid } : {}),
 });
+const launchSeen: { name: string; launchOptions: unknown }[] = [];
 const runAnswerStub: ConnectorT = {
   kind: "connector", name: "run-answer-stub", requires: ["node"], eventChannel,
-  buildLaunch: (o): LaunchSpecT => ({ command: "node", args: [stub], env: envFor(o) }),
+  buildLaunch: (o): LaunchSpecT => {
+    if (o.launchOptions !== undefined) launchSeen.push({ name: o.name, launchOptions: o.launchOptions });
+    return { command: "node", args: [stub], env: envFor(o) };
+  },
 };
 registry.register(runAnswerStub);
 
@@ -1136,6 +1140,101 @@ try {
       oldSpawn.ok === false && String(oldSpawn.error).includes(`run ${oldId}'s admission records caller uid`) && String(oldSpawn.error).includes("Start the run again"), oldSpawn);
   }
 
+  console.log("A7b. a workflow spawn's launchOptions run on the operator's own --local start and resume, and not on a drive the Manager hosts");
+  {
+    const OPTS = '{ probe: "probe-value" }';
+    const START = `const h = await spawn({ name: "opt-start", prompt: "You answer." }, { events: false, launchOptions: ${OPTS} });\nlog("seat", h.agent);\n`;
+    const PARKED = (name: string) => `await checkpoint("approve", "Ship it?");\nconst h = await spawn({ name: "${name}", prompt: "You answer." }, { events: false, launchOptions: ${OPTS} });\nlog("seat", h.agent);\n`;
+    const files = { start: join(wsA, "opts-start.cotal.js"), resume: join(wsA, "opts-resume.cotal.js"), hosted: join(wsA, "opts-hosted.cotal.js") };
+    writeFileSync(files.start, START);
+    writeFileSync(files.resume, PARKED("opt-resume"));
+    writeFileSync(files.hosted, PARKED("opt-hosted"));
+    const LOGS: string[] = [];
+    const realLog = console.log;
+    const cliB = async (positionals: string[], values: Record<string, string | boolean> = {}): Promise<string> => {
+      LOGS.length = 0;
+      await runWorkflow({ values: { server: brokerA.servers, space: spaceA, local: true, ...values }, positionals, raw: [] });
+      return LOGS.join("\n");
+    };
+    const admit = { "admit-read": "none", "admit-publish": "none" };
+    const startedId = () => /starting run (run-[0-9a-f]+) on endpoint/.exec(LOGS.join("\n"))?.[1] ?? "";
+    const parkedRun = async (file: string): Promise<{ id: string; orphan: Promise<unknown> }> => {
+      const orphan = cliB(["start"], { file, ...admit }).catch(() => undefined);
+      let id = "";
+      for (let i = 0; i < 100 && id === ""; i++) { await wait(100); id = startedId(); }
+      for (let i = 0; i < 50 && !(await cliB(["journal", id]).catch(() => "")).includes("asks        Ship it?"); i++) await wait(200);
+      return { id, orphan };
+    };
+    process.env.COTAL_DEFAULT_AGENT = "run-answer-stub";
+    console.log = (...a: unknown[]) => { LOGS.push(a.map(String).join(" ")); };
+    let startOut = "", resumeOut = "", hostedId = "";
+    let starterNc: Awaited<ReturnType<typeof connect>> | undefined;
+    let hostedReply: ReplyT | undefined;
+    let hostedView: RunStatusViewT | undefined;
+    try {
+      startOut = await cliB(["start"], { file: files.start, ...admit }).then((out) => out, (e: Error) => `threw: ${e.message}`);
+      const own = await parkedRun(files.resume);
+      const resumed = cliB(["resume", own.id], { file: files.resume }).then((out) => out, (e: Error) => `threw: ${e.message}`);
+      for (let i = 0; i < 30; i++) await wait(100);
+      await cliB(["answer", own.id, "/checkpoint:approve#0"], { by: "dana", value: '"yes"' });
+      resumeOut = await Promise.race([resumed, deadline(30_000, "the operator's own resume did not end", { ref: false })]);
+      await Promise.race([own.orphan, deadline(15_000, undefined, { ref: false })]);
+      const hosted = await parkedRun(files.hosted);
+      hostedId = hosted.id;
+      // The resuming caller is the run's own: the operator's admission names the process that started the run, and the cell reads it
+      // and resumes as that caller (same owner, actor and lifecycle uid) with an issued credential, so the manager accepts the resume.
+      // Who may resume a run is graded by run-resume-modes, not here.
+      const readerNc = await connect({ servers: brokerA.servers, ...standaloneConnectOpts({ creds: await mintCreds(auth, newIdentity(), "run-mediator", { runMediator: { endpoint: "manager", runId: hostedId, takeoverId: newTakeoverId(), instanceId: mintLifecycleUid(), epoch: 1 } }), tls: false }), maxReconnectAttempts: 0 });
+      let starter: EpCallerT;
+      try { starter = (await readRunAdmission(await jetstreamManager(readerNc), spaceA, "manager", hostedId)).admission.caller; } finally { await readerNc.close(); }
+      const starterIssued = { generation: mintGeneration(Math.floor(Date.now() / 1000) + 172_800), acceptedToken: mintAcceptedToken() };
+      const starterCaller = { owner: starter.owner, actor: starter.actor, uid: starter.uid, generation: starterIssued.generation } as EpCallerT;
+      const starterCreds = await withIssuerSession({ servers: brokerA.servers, space: spaceA, auth, tls: false }, (s) =>
+        mintCreds(auth, newIdentity(), "agent", { principal: { owner: starter.owner, actor: starter.actor }, lifecycleUid: starter.uid, capabilities: ["run", "role:worker"], allowPublish: [eventChannel({ owner: starter.owner, actor: starter.actor })], expiresInSeconds: 3600, issued: starterIssued, issuance: { mode: "issue", store: s.store, accepted: s.accepted, sources: [] } }));
+      starterNc = await connect({ servers: brokerA.servers, ...standaloneConnectOpts({ creds: starterCreds, tls: false }), maxReconnectAttempts: 0 });
+      const serviceC = await resolveService(starterNc, spaceA, "manager", starterCaller, { deadlineMs: 10_000 });
+      const callC = async (command: string, args?: Record<string, unknown>): Promise<ReplyT> =>
+        (await invokeCommand(starterNc!, spaceA, serviceC, command, args, { deadlineMs: 30_000, currentEpoch: async () => serviceC.responder.epoch })).reply;
+      await waitForRunGate(callC);
+      hostedReply = await callC("run-resume", { runId: hostedId });
+      await cliB(["answer", hostedId, "/checkpoint:approve#0"], { by: "dana", value: '"yes"' });
+      hostedView = await until(async () => {
+        const r = await callC("run-status", { runId: hostedId });
+        const v = r.ok ? r.data as RunStatusViewT : undefined;
+        return stateOf(v) === "completed" || stateOf(v) === "failed" ? v : undefined;
+      }, 30_000);
+      await Promise.race([hosted.orphan, deadline(15_000, undefined, { ref: false })]);
+    } finally {
+      console.log = realLog;
+      delete process.env.COTAL_DEFAULT_AGENT;
+      process.exitCode = undefined;
+      await starterNc?.drain().catch(() => starterNc?.close());
+    }
+    const seen = (name: string) => launchSeen.filter((s) => s.name.includes(name));
+    c("the operator's own --local start passes a spawn's launchOptions to the connector",
+      startOut.includes(": completed") && seen("opt-start").length === 1 && JSON.stringify(seen("opt-start")[0]?.launchOptions) === JSON.stringify({ probe: "probe-value" }), { startOut, seen: seen("opt-start") });
+    c("the operator's own --local resume passes them too",
+      resumeOut.includes(": completed") && seen("opt-resume").length === 1 && JSON.stringify(seen("opt-resume")[0]?.launchOptions) === JSON.stringify({ probe: "probe-value" }), { resumeOut, seen: seen("opt-resume") });
+    const hostedRows = (hostedView?.journal ?? []).filter((r) => r.kind === "step" && (r as { effect?: string }).effect === "spawn");
+    const hostedRow = hostedRows.at(-1) as { status?: string; errorCode?: string; errorMessage?: string } | undefined;
+    c("a drive the Manager hosts of that operator run reaches the spawn step and it ends refused: the run settles with a failed spawn row",
+      hostedReply?.ok === true && hostedRow?.status === "failed" && hostedRow?.errorCode === "L4000" && /launchOptions/.test(hostedRow?.errorMessage ?? ""),
+      { hostedId, resume: hostedReply?.ok, state: hostedView?.status?.state, rows: hostedRows });
+    c("and the connector never received the options from that drive", seen("opt-hosted").length === 0, seen("opt-hosted"));
+    const journalTakeover = newTakeoverId();
+    const journalNc = await connect({ servers: brokerA.servers, ...standaloneConnectOpts({ creds: await mintCreds(auth, newIdentity(), "run-operator", { runOperator: { endpoint: "manager", runId: hostedId, takeoverId: journalTakeover } }), tls: false }), maxReconnectAttempts: 0 });
+    let recorded: { code?: string; detail?: { reason?: string } } | undefined;
+    try {
+      const back = await replayRunJournal(jetstream(journalNc), await jetstreamManager(journalNc), spaceA, hostedId, journalTakeover);
+      const rows = back.records.map((r) => r.record).filter((r) => r.kind === "step")
+        .map((r) => (r as { entry: { kind?: string; state?: string; error?: { code?: string; detail?: { reason?: string } } } }).entry)
+        .filter((e) => e.kind === "spawn" && e.state === "settled");
+      recorded = rows.at(-1)?.error;
+    } finally { await journalNc.drain().catch(() => journalNc.close()); }
+    c("the refusal the Manager's drive recorded carries the typed reason in the run's own journal",
+      recorded?.code === "L4000" && recorded.detail?.reason === "launch-options-not-by-admitted-caller", recorded);
+  }
+
   console.log("A8. the launch deadline a client uses outlives the manager's activation wait");
   c("RUN_LAUNCH_DEADLINE_MS > RUN_ACTIVATION_WAIT_MS, so the manager's own \"still launching\" refusal is what a slow activation reads as",
     RUN_LAUNCH_DEADLINE_MS > RUN_ACTIVATION_WAIT_MS, { RUN_LAUNCH_DEADLINE_MS, RUN_ACTIVATION_WAIT_MS });
@@ -1354,6 +1453,22 @@ try {
     recorded.stderr === "" && recordedResult.outcome === "ok" && recordedResult.target?.space === spaceB
       && recordedResult.result?.view?.runId === recordedId && recordedResult.result.view.endpoint === "custom"
       && recordedResult.result.view.journal.some((row: RunJournalRowT) => row.kind === "activation" && row.epoch === 1), recorded);
+  const optionsFile = join(wsB, "opts-open.cotal.js");
+  writeFileSync(optionsFile, 'const h = await spawn({ name: "opt-open", prompt: "You answer." }, { events: false, launchOptions: { probe: "probe-value" } });\nlog("seat", h.agent);\n');
+  console.log = (...a: unknown[]) => { LOGS.push(a.map(String).join(" ")); };
+  console.error = (...a: unknown[]) => { LOGS.push(a.map(String).join(" ")); };
+  process.exit = ((code?: number) => { throw new Error(`exit ${code}: ${LOGS.join("\n")}`); }) as never;
+  let openResume = "";
+  try {
+    openResume = await cli(["resume", recordedId], { local: true, endpoint: "custom", file: optionsFile }).then((out) => out, (e: Error) => `threw: ${e.message}`);
+  } finally {
+    console.log = realLog;
+    console.error = realError;
+    process.exit = realExit;
+    process.exitCode = undefined;
+  }
+  c("B8. `cotal run resume --local` of a recorded run on an open mesh is refused before any drive, and no seat is started for a spawn that names launchOptions",
+    openResume.startsWith("threw:") && launchSeen.filter((s) => s.name.includes("opt-open")).length === 0, openResume);
 } catch (e) {
   fail++;
   console.log("  ✗ FAIL: phase B threw", (e as Error).stack ?? String(e));
@@ -1380,7 +1495,7 @@ await successorRelay?.close();
   if (stillUp.running.length) console.log(`  ! seat processes still running after SIGKILL: ${stillUp.running.join(", ")}`);
 }
 
-const EXPECTED_CELLS = 122;
+const EXPECTED_CELLS = 128;
 if (pass + fail !== EXPECTED_CELLS) {
   console.log(`SUITE INCOMPLETE — ran ${pass + fail} of ${EXPECTED_CELLS} cells; a partial run is not a pass`);
   fail += 1;

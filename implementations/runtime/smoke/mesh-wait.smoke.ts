@@ -129,7 +129,7 @@ const pastDue = async (token: string): Promise<boolean> => {
 };
 const handler = new MeshHandler(
   nc, kv, js, jsm,
-  { space: SPACE, endpoint: EP, runId: "r-wait", caller: CALLER, instanceId: IID, epoch: EPOCH, holder: HOLDER, defaultCheckpointTimeout: "1h" },
+  { space: SPACE, endpoint: EP, runId: "r-wait", caller: CALLER, instanceId: IID, epoch: EPOCH, holder: HOLDER, defaultCheckpointTimeout: "1h", drive: "local" },
   new EpfSettleWatcher(jsm, SPACE, 3_000),
   now,
 );
@@ -809,7 +809,7 @@ log("released", r.index);
   }) as typeof jsm;
   const brokenHandler = new MeshHandler(
     nc, kv, js, brokenJsm,
-    { space: SPACE, endpoint: EP, runId: "r-firefail", caller: CALLER, instanceId: IID, epoch: EPOCH, holder: HOLDER, defaultCheckpointTimeout: "1h" },
+    { space: SPACE, endpoint: EP, runId: "r-firefail", caller: CALLER, instanceId: IID, epoch: EPOCH, holder: HOLDER, defaultCheckpointTimeout: "1h", drive: "local" },
     new EpfSettleWatcher(jsm, SPACE, 3_000),
     now,
   );
@@ -850,7 +850,7 @@ log("released", r.index);
   }) as typeof js;
   const loudHandler = new MeshHandler(
     nc, kv, brokenJs, jsm,
-    { space: SPACE, endpoint: EP, runId: "r-loudcancel", caller: CALLER, instanceId: IID, epoch: EPOCH, holder: HOLDER, defaultCheckpointTimeout: "1h" },
+    { space: SPACE, endpoint: EP, runId: "r-loudcancel", caller: CALLER, instanceId: IID, epoch: EPOCH, holder: HOLDER, defaultCheckpointTimeout: "1h", drive: "local" },
     new EpfSettleWatcher(jsm, SPACE, 3_000),
     now,
   );
@@ -891,7 +891,7 @@ log("released", r.index);
   });
   const late = new MeshHandler(
     nc, slowKv, js, jsm,
-    { space: SPACE, endpoint: EP, runId: "r-wait-due", caller: CALLER, instanceId: IID, epoch: EPOCH, holder: HOLDER, defaultCheckpointTimeout: "1h" },
+    { space: SPACE, endpoint: EP, runId: "r-wait-due", caller: CALLER, instanceId: IID, epoch: EPOCH, holder: HOLDER, defaultCheckpointTimeout: "1h", drive: "local" },
     new EpfSettleWatcher(jsm, SPACE, 3_000),
     now,
   );
@@ -934,7 +934,7 @@ log("released", r.index);
     const { ctx: k, cancel } = ctx(id);
     const racing = new MeshHandler(
       nc, pauses, js, cancelOnOpen(() => cancel("the other branch won")),
-      { space: SPACE, endpoint: EP, runId: "r-wait-due", caller: CALLER, instanceId: IID, epoch: EPOCH, holder: HOLDER, defaultCheckpointTimeout: "1h" },
+      { space: SPACE, endpoint: EP, runId: "r-wait-due", caller: CALLER, instanceId: IID, epoch: EPOCH, holder: HOLDER, defaultCheckpointTimeout: "1h", drive: "local" },
       new EpfSettleWatcher(jsm, SPACE, 3_000),
       now,
     );

@@ -377,13 +377,13 @@ const serve = serveEndpoint(nc, SPACE, grant, defs, { public: true }, {
 
 const mk = (runId: string): MeshHandler => new MeshHandler(
   nc, kv, js, jsm,
-  { space: SPACE, endpoint: EP, runId, caller: CALLER, instanceId: "i".repeat(26), epoch: 1, holder: HOLDER, defaultCheckpointTimeout: "1h" },
+  { space: SPACE, endpoint: EP, runId, caller: CALLER, instanceId: "i".repeat(26), epoch: 1, holder: HOLDER, defaultCheckpointTimeout: "1h", drive: "local" },
   new EpfSettleWatcher(jsm, SPACE, 3_000),
   () => Date.now(),
 );
 const pollingHandler = (runId: string, notices: string[], lag: LoopLagObserver = loopLag()): MeshHandler => new MeshHandler(
   nc, kv, js, jsm,
-  { space: SPACE, endpoint: EP, runId, caller: CALLER, instanceId: "i".repeat(26), epoch: 1, holder: HOLDER, defaultCheckpointTimeout: "1h" },
+  { space: SPACE, endpoint: EP, runId, caller: CALLER, instanceId: "i".repeat(26), epoch: 1, holder: HOLDER, defaultCheckpointTimeout: "1h", drive: "local" },
   new EpfSettleWatcher(jsm, SPACE, 3_000), () => Date.now(), undefined, lag, (note) => notices.push(note),
 );
 const stepCtx = (requestId: string, opts: { resume?: Record<string, unknown>; key?: Record<string, unknown> } = {}) => {
