@@ -1239,6 +1239,7 @@ export class MeshHandler {
     now: (...args) => this.now(...args),
     presenceRows: (...args) => this.presenceRows(...args),
     roster: () => this.roster,
+    services: () => this.services,
     worktreeHolders: () => this.worktreeHolders,
   });
 

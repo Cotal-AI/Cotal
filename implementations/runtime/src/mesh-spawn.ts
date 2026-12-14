@@ -36,7 +36,7 @@ import {
   spawnDespawnTarget,
   WAIT_POLL_MS,
 } from "./mesh-handler-shared.js";
-import type { MeshHandler } from "./mesh-handler.js";
+import type { MeshHandler, RunMeshServices } from "./mesh-handler.js";
 
 /** How many incomplete presence scans the worktree guard tolerates before it fails loudly. */
 const WORKTREE_SCAN_ATTEMPTS = 5;
@@ -77,6 +77,8 @@ export function spawnArgs(req: SpawnRequest): Record<string, unknown> {
     // answers about the DRIVER's filesystem, which is a different host's answer to the question.
     ...(req.cwd !== undefined ? { cwd: req.cwd } : {}),
     ...(req.role !== undefined ? { role: req.role } : {}),
+    ...(req.agent !== undefined ? { agent: req.agent } : {}),
+    ...(req.launchOptions !== undefined ? { launchOptions: req.launchOptions } : {}),
     ...(req.join !== undefined && req.join.length > 0 ? { subscribe: req.join.map((c) => c.channel) } : {}),
     ...(req.supervise !== undefined ? { supervise: readSupervise(req.supervise, req.persona) } : {}),
     ...(req.events !== undefined ? { events: req.events } : {}),
@@ -151,6 +153,7 @@ export interface MeshSpawnDeps {
   now: (...args: Parameters<MeshHandler["now"]>) => ReturnType<MeshHandler["now"]>;
   presenceRows: (...args: Parameters<MeshHandler["presenceRows"]>) => ReturnType<MeshHandler["presenceRows"]>;
   roster: () => MeshHandler["roster"];
+  services: () => RunMeshServices | undefined;
   worktreeHolders: () => MeshHandler["worktreeHolders"];
 }
 
@@ -294,6 +297,15 @@ export class MeshSpawn {
    * request and are enforced where they bind (`permits` at `turn`, `supervise` as the manager's
    * restart budget on the spawn submission, an `onFork` at fork adoption).
    */
+  /** True only for an admission whose provenance is the operator's. Every other answer is false. */
+  private async operatorAdmitted(): Promise<boolean> {
+    try {
+      return (await this.deps.services()?.admission())?.admission.provenance.kind === "operator";
+    } catch {
+      return false;
+    }
+  }
+
   async spawn(req: SpawnRequest, ctx: EffectContext): Promise<AgentHandleValue> {
     if (ctx.signal.cancelled) throw new Cancelled(ctx.signal.reason ?? "cancelled");
     const goalId = ctx.requestId;
@@ -333,6 +345,11 @@ export class MeshSpawn {
     if (req.runtime !== undefined && (typeof req.runtime !== "string" || req.runtime.trim() === ""))
       throw new EffectError("L4000", "spawn",
         `spawn(${req.persona}) runtime must be a non-empty runtime name; refusing ${JSON.stringify(req.runtime)} rather than launching on the manager's own runtime`);
+    // No connector has an allowlist of option keys, so launchOptions pass only on a run an operator admitted.
+    // Anything else is refused: another provenance, an admission that cannot be read, no admission reader.
+    if (req.launchOptions !== undefined && !(await this.operatorAdmitted()))
+      throw new EffectError("L4000", "spawn",
+        `spawn(${req.persona}) names launchOptions, and this run was not admitted by an operator: no connector has an allowlist of option keys yet, so launchOptions are refused rather than passed to the connector`);
 
     // A recorded goalId is a previous attempt's ACCEPTANCE: the submission landed and its
     // identity was bound before the crash. Go straight back to the terminal. An entry that says
