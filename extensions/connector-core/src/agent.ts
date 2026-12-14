@@ -1114,10 +1114,16 @@ export class MeshAgent extends EventEmitter {
     const seatRead = endpoint === BASELINE_LIFECYCLE_ENDPOINT &&
       command === "inspect" && typeof args?.name === "string";
     const user = this.config.userAuth;
-    const pauseAnswer = (user?.bearerCmd !== undefined || user?.managerBearer !== undefined) &&
+    const pauseCandidate = (user?.bearerCmd !== undefined || user?.managerBearer !== undefined) &&
       this.config.managerInstanceId !== undefined && endpoint === BASELINE_LIFECYCLE_ENDPOINT && command === "run-answer" && opts.target?.mode === "self" &&
       opts.instanceId === undefined && opts.classInstanceId === undefined && args?.amend !== true &&
-      (args?.endpoint === undefined || args.endpoint === endpoint) && this.turns.hasPendingPause(args?.runId, args?.stepKey);
+      (args?.endpoint === undefined || args.endpoint === endpoint) &&
+      typeof args?.runId === "string" && typeof args?.stepKey === "string";
+    let pauseAnswer = pauseCandidate && this.turns.hasPendingPause(args?.runId, args?.stepKey);
+    if (pauseCandidate && !pauseAnswer) {
+      await this.turns.pollTurns().catch(() => {});
+      pauseAnswer = this.turns.hasPendingPause(args?.runId, args?.stepKey);
+    }
     if (pauseAnswer) ownerInstance = this.config.managerInstanceId;
     let selected: Presence | undefined;
     let dropBearer: (() => void) | undefined;
