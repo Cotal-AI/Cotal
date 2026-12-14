@@ -181,6 +181,7 @@ const LABELS = {
   globalRoot: "npm failing to name its global root is not typed as standing, so it keeps its sixty second deferral and counts no failure",
   dateExcluded: "a release that npm's date filter excludes waits an hour without counting a failure, not a minute",
   signalDeath: "an updater ended by a signal during the preflight carries no standing type, so it keeps its sixty second deferral and counts no failure",
+  killBeforeStart: "an updater ended at its first registry call, twice for one release, leaves the third automatic attempt free to start",
   manualBackoff: "a manual update under a recorded two-failure backoff exits and prints as it does with no record, and leaves the record as it was",
   unsafeCount: "an automatic update that stops while the recorded count is not a safe integer leaves that count as it was and exits as it would otherwise",
 } as const;
@@ -328,6 +329,40 @@ try {
   // The first call after the preflight marker ends the updater itself; the stub leaves a file first, since a killed updater logs nothing.
   const killsUpdater = (dir: string) => `: > "${join(dir, "killed")}"; kill -KILL $PPID; exit 1`;
   await afterMarker(LABELS.signalDeath, "signal-death", killsUpdater, (_cotal, dir) => existsSync(join(dir, "killed")), "minute");
+
+  // An updater ended at its first registry call has written nothing of its own. Two such ends must not close automatic installation: a third attempt starts.
+  // The ending here is graded on the fixture's settlement. A shipped Linux, macOS or Windows settlement counts an ended updater by its own rules, so a pass here says nothing about one.
+  if (process.platform === "win32") skipArm(LABELS.killBeforeStart, "its npm stub is a POSIX shell script");
+  else if (!existsSync(BIN)) notReached(LABELS.killBeforeStart, undefined, "the CLI is not built");
+  else {
+    const dir = join(scratch, "kill-before-start"), home = join(dir, "home"), cotal = join(home, ".cotal"), xdg = join(dir, "xdg"), bin = join(dir, "bin");
+    const marker = join(dir, "reached");
+    mkPrivate(dir, home, cotal, xdg, bin);
+    // The marker is left only when the stub's parent is the updater, and the stub prints nothing from the process listing.
+    writeFileSync(join(bin, "npm"), `#!/bin/sh\nif [ "$1 $2 $3" = "view cotal-ai@latest version" ]; then case "$(ps -o args= -p $PPID 2>/dev/null)" in *"update --self"*) echo reached >> "${marker}"; kill -KILL $PPID;; esac; exit 1; fi\nif [ "$1" = "--version" ]; then printf '10.0.0\\n'; exit 0; fi\nexit 1\n`, { mode: 0o755 });
+    process.env.HOME = home;
+    process.env.XDG_CONFIG_HOME = xdg;
+    process.env.PATH = `${bin}${delimiter}${savedPath ?? ""}`;
+    seedCheck(cotal, "99.0.0");
+    writeAttempt(cotal, { version: "99.0.0", failures: 0, result: "due", next: 0 });
+    const reached = (): number => { try { return readFileSync(marker, "utf8").split("\n").filter(Boolean).length; } catch { return 0; } };
+    try {
+      const first = await runDetachedTick(cotal, BIN);
+      if (first.schedulerError || reached() !== 1) notReached(LABELS.killBeforeStart, undefined, "the first updater was not ended at its first registry call");
+      else {
+        writeAttempt(cotal, { ...first.attempt, next: 0 });
+        const second = await runDetachedTick(cotal, BIN);
+        if (second.schedulerError || reached() !== 2) notReached(LABELS.killBeforeStart, undefined, "the second updater was not ended at its first registry call");
+        else {
+          writeAttempt(cotal, { ...second.attempt, next: 0 });
+          const third = await runDetachedTick(cotal, BIN);
+          check(LABELS.killBeforeStart, reached() === 3 && third.attempts === 1 && third.attempt.failures === 0 && third.attempt.deferred === undefined,
+            observed(first.attempts + second.attempts + third.attempts, third.attempt, third.before));
+        }
+      }
+    } catch { notReached(LABELS.killBeforeStart, undefined, "the three attempts could not be driven"); }
+    finally { process.env.PATH = `${stubBin}${delimiter}${savedPath ?? ""}`; }
+  }
 
   // Cell 6: a manual update --self with the same corrupt registry record writes nothing to the attempt record.
   if (!existsSync(BIN)) notReached(LABELS.manualRun);

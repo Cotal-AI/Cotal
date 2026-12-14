@@ -222,6 +222,8 @@ a permission problem or an unsupported installation, counts as a failed attempt 
 Once the update has begun its checks, any other stop that records nothing is tried again after a minute
 and is not counted. A release that npm's date filter excludes, and an attempt that waits for the registry,
 are retried after an hour and are not counted. A workflow in progress is retried after a minute.
+Under systemd, an updater ended by a signal, or by a kill for lack of memory, that had recorded nothing
+is not counted and is tried again after an hour.
 A manual update is never delayed or refused by these records.
 `cotal update --auto` and `cotal daemon status` show why there is no scheduled attempt.
 Every manual and automatic update also records how long it took in `update-attempt.json`, under

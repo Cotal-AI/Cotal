@@ -223,7 +223,7 @@ function settleLinuxUpdate(): "absent" | "pending" | "settled" {
   catch { throw custodyFailure(r, `${stateName}; updater cgroup could not be inspected`, !!state); }
   // An updater that stopped before replacement and counted itself needs no interruption: no recovery journal is open to fence.
   const counted = attempt.version === r.version && attempt.failures > r.failures && readUpdateRecoveryState().kind === "none";
-  if (result === "timeout" || !trustedResult || result !== "success" && (!drained || !attempt.deferred && attempt.next !== Number.MAX_SAFE_INTEGER && !counted)) {
+  if (result === "timeout" || !trustedResult || result !== "success" && (!drained || !attempt.deferred && attempt.next !== Number.MAX_SAFE_INTEGER && !counted && !killedBeforeWriting(r, attempt, result))) {
     const reason = result === "timeout" || attempt.result.startsWith(linuxUpdateTimeout)
       ? `${linuxUpdateTimeout}${drained ? "; updater stopped" : ""}` : updaterEndedBeforeCompleting;
     recordInterruption(r, reason, attempt);
@@ -238,6 +238,12 @@ function settleLinuxUpdate(): "absent" | "pending" | "settled" {
   if (state) try { native("systemctl", [state.get("ActiveState") === "failed" ? "reset-failed" : "stop", unit(r)]); }
   catch { /* An empty transient unit can also disappear when its user manager exits. */ }
   return "settled";
+}
+
+/** An updater ended by a signal or by the kernel's memory kill while the record is still the scheduler's and no replacement began: the record has this
+ *  receipt's version and count and no deferral, and no recovery journal was written. Nothing is left to fence, and the end is not a failed attempt. */
+function killedBeforeWriting(r: Receipt, attempt: Attempt, result: string | undefined): boolean {
+  return (result === "signal" || result === "oom-kill") && attempt.version === r.version && attempt.failures === r.failures && !attempt.deferred && readUpdateRecoveryState().kind === "none";
 }
 
 /** A stopped owned unit can have changed runtime policy, but it cannot run update work. */

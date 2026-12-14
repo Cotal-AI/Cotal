@@ -48,8 +48,12 @@ const failureLimit = (version: string) => `version ${version} failed twice; wait
 /** A timeout result kept once the attempts are capped: one that promises a retry is not, since none follows. */
 const keptWhenCapped = (result: string) => result.startsWith(linuxUpdateTimeout) && !result.endsWith(UPDATE_RETRY_SUFFIX);
 
-function settledAttempt(before: Attempt, recorded: Attempt, ended: { code: number | null; output: string }, target: string): Attempt {
-  if (ended.code === 0 || recorded.deferred || recorded.result === waitingRestore) return recorded;
+/** An updater ended by a signal that wrote nothing: the record is still the one the scheduler persisted. */
+const endedBySignalUntouched = (before: Attempt, recorded: Attempt, signal: NodeJS.Signals | null): boolean =>
+  signal !== null && recorded.version === before.version && recorded.failures === before.failures && recorded.result === before.result && recorded.next === before.next;
+
+function settledAttempt(before: Attempt, recorded: Attempt, ended: { code: number | null; signal: NodeJS.Signals | null; output: string }, target: string): Attempt {
+  if (ended.code === 0 || recorded.deferred || recorded.result === waitingRestore || endedBySignalUntouched(before, recorded, ended.signal)) return recorded;
   const failures = Math.max(recorded.failures, (before.version === recorded.version ? before.failures : 0) + 1);
   const result = failures >= 2 ? failureLimit(recorded.version ?? target) : recorded.result === before.result
     ? `updater ended with ${ended.code ?? "a signal"}: ${ended.output.trim().split("\n").filter(Boolean).slice(-3).join(" ").slice(0, 400)}`
@@ -134,7 +138,7 @@ function linuxHandoff(host: UpdateHost, state: Attempt, latest: string, restore:
 }
 
 function spawnDetachedFixtureUpdater(observe: ObserveWrite | undefined, home: string, onSpawn: (child: ChildProcess) => void) {
-  return new Promise<{ code: number | null; output: string }>(resolve => {
+  return new Promise<{ code: number | null; signal: NodeJS.Signals | null; output: string }>(resolve => {
     const logPath = join(home, "update-attempt.log");
     const outputFd = observeWrite(observe, home, () => openPrivateAppend(logPath));
     let child: ChildProcess;
@@ -145,8 +149,8 @@ function spawnDetachedFixtureUpdater(observe: ObserveWrite | undefined, home: st
     } finally { closeSync(outputFd); }
     onSpawn(child);
     const readOutput = () => { try { return readFileSync(logPath, "utf8").slice(-4000); } catch { return "update log unavailable"; } };
-    child.once("error", error => resolve({ code: null, output: error.message }));
-    child.once("close", code => resolve({ code, output: readOutput() }));
+    child.once("error", error => resolve({ code: null, signal: null, output: error.message }));
+    child.once("close", (code, signal) => resolve({ code, signal, output: readOutput() }));
   });
 }
 
