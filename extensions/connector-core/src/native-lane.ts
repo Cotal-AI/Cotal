@@ -88,7 +88,7 @@ export interface NativeDispatcher {
   /** The actions the connector can carry out. Absent or empty: `native-action` is `unimplemented`. A
    *  row may offer only an action of its own kind that is listed here. */
   readonly actions?: ReadonlySet<NativeActionName>;
-  /** Why the connector serves no native controls now, or undefined while it does. */
+  /** Caller-safe reason the connector serves no native controls now, or undefined while it does. */
   unsupported?(): string | undefined;
   /** Called once when the lane attaches the dispatcher: the connector calls `changed` after each native
    *  change it can detect. Every earlier revision is then stale and every cursor is forgotten. */
@@ -265,13 +265,14 @@ export class NativeLane {
   }
 
   /** The refusals every command shares, in order: the agent itself, another runtime, nothing served,
-   *  a stopping serve. A connector's own `unsupported()` cause is not repeated to the caller. */
+   *  a stopping serve. */
   private gate(c: NativeCaller, runtimeId: string, what: string): NativeFailure | undefined {
     if (c.self) return fail("permission-denied", `an agent never ${what} its own native controls`);
     if (runtimeId !== c.runtimeId) return fail("failed-precondition", "the runtime named is not the one serving this request; read presence and ask the current runtime");
     const d = this.dispatcher;
     if (!this.authed) return fail("unimplemented", "native controls are served only where the mesh authenticates the agent's owner");
-    if (d?.unsupported?.() !== undefined) return fail("unimplemented", "this agent's connector serves no native controls now");
+    const cause = d?.unsupported?.();
+    if (cause !== undefined) return fail("unimplemented", cause);
     if (!this.flags().nativeControls) return fail("unimplemented", "this agent's connector serves no native controls");
     if (this.attached === 0) return fail("unavailable", "this agent is stopping");
     return undefined;

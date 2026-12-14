@@ -5,7 +5,7 @@ import type { OpenCode2Event } from "./opencode2-types.js";
 import { openCodeCheckpointRows, openCodeHistoryRows } from "./native-history2.js";
 import { array, byTitle, identity, nativeHeaders, object, page, safeName, time } from "./native-rows2.js";
 import { nativeShellStop, runningShellId } from "./native-shell-stop2.js";
-import { qualifiedOpenCode2Version } from "./opencode-line.js";
+import { qualifiedOpenCode2Version, unqualifiedOpenCode2 } from "./opencode-line.js";
 
 interface Deps {
   api: OpenCodeApi;
@@ -21,7 +21,7 @@ interface Deps {
   running(): boolean;
 }
 
-/** These read routes are qualified for managed seats on OpenCode 2.4.3. */
+/** Read routes for qualified managed seats. */
 const ROUTES = {
   mcp: ["/api/mcp"],
   extensions: ["/api/plugin", "/api/skill"],
@@ -33,7 +33,6 @@ const ROUTES = {
 type Kind = keyof typeof ROUTES;
 type Header = ReturnType<typeof nativeHeaders>;
 
-export { qualifiedOpenCode2Version } from "./opencode-line.js";
 const GOAL_STATUS = "/api/rpc/opencode.goal/get";
 const JOBS = "/api/experimental/job";
 const JOB_EVENT = "experimental.job.updated";
@@ -71,7 +70,7 @@ export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; eve
     dispatcher: {
       kinds,
       ...(stop ? { actions: stop.actions, act: stop.act } : {}),
-      unsupported: () => version ? undefined : "OpenCode native controls require a qualified OpenCode 2.x build",
+      unsupported: () => version ? undefined : unqualifiedOpenCode2(deps.version),
       watchNative: (watch) => { changed = watch; },
       async read(query) {
         if (!kinds.has(query.kind)) throw new Error("OpenCode does not serve this native view");

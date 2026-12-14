@@ -1,4 +1,5 @@
-/** Real OpenCode 2.4.3, a private mesh and loopback model. Run: pnpm smoke:opencode2-idle:live. */
+/** A real OpenCode CLI, private mesh and loopback model. Set COTAL_OPENCODE_BIN and
+ * COTAL_OPENCODE_VERSION to test a specific build. Run: pnpm smoke:opencode2-idle:live. */
 import assert from "node:assert/strict";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
@@ -7,14 +8,21 @@ import { createServer } from "node:http";
 import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { CotalEndpoint, isReachable, mintLifecycleUid, seedChannelRegistry } from "@cotal-ai/core";
+import { controlCall } from "@cotal-ai/core/control-exchange";
 import { awaitBrokerReady, emitSentinel, freePort, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import type { opencodeConnector as connectorType } from "../src/extension.js";
+import { compactOpenCode2 } from "../src/compact2.js";
+import { listOpenCode2ModelChoices } from "../src/model-choices2.js";
+import { opencodeNative2 } from "../src/native2.js";
+import { privateOpenCodeApi } from "../src/opencode2-http.js";
 
 const bundle = new URL("../dist/index.js", import.meta.url).href;
 const { opencodeConnector } = await import(bundle) as { opencodeConnector: typeof connectorType };
 
 const brokerBin = process.env.NATS_SERVER_BIN || "nats-server";
-const bin = process.env.OPENCODE_BIN ? resolve(process.env.OPENCODE_BIN) : "opencode";
+const configuredBin = process.env.COTAL_OPENCODE_BIN || process.env.OPENCODE_BIN;
+const bin = configuredBin ? resolve(configuredBin) : "opencode";
+const expectedVersion = process.env.COTAL_OPENCODE_VERSION || "2.4.3";
 const refuseInstructions = process.argv.includes("--instruction-404");
 const commandFirst = process.argv.includes("--command-first");
 const personaMarker = "The violet compass points to Wednesday.";
@@ -137,7 +145,7 @@ async function main(): Promise<void> {
   let output = "";
   try {
     const version = execFileSync(bin, ["--version"], { cwd, env, encoding: "utf8" }).trim();
-    assert.match(version, /^(?:opencode\s+)?v?2\.4\.3$/, "the reload smoke needs OpenCode 2.4.3");
+    assert.equal(version.replace(/^(?:opencode\s+)?v?/i, ""), expectedVersion);
     console.log(`${bin} --version: ${version}`);
     model.listen(0, "127.0.0.1");
     await once(model, "listening");
@@ -222,9 +230,27 @@ async function main(): Promise<void> {
     assert.equal(switched.status, 204);
     await dm("IDLE_PROBE_SWITCHED");
     assertInstructions("IDLE_PROBE_SWITCHED", "alternate");
+    const native = privateOpenCodeApi(`http://127.0.0.1:${servePort}`, auth);
+    const signal = AbortSignal.timeout(100_000);
+    const rootSession = () => ({ id: session, directory: cwd });
+    const { dispatcher } = opencodeNative2({ api: native, version, signal, profileOwned: true,
+      session: () => session, sessionReady: async () => session, localDirectory: () => cwd, running: () => false });
+    assert.equal((await dispatcher.read({ kind: "sessions", limit: 1 })).items.length, 1);
+    console.log("native controls: the real server returned the owned session");
+    const models = await listOpenCode2ModelChoices(native, rootSession, signal);
+    assert.ok(models.some(({ model }) => model === "smoke/echo") && models.some(({ model }) => model === "smoke/alternate"));
+    console.log("model choices: both configured models were listed");
+    const fork = (request: Record<string, unknown>, maxReplyBytes: number) => controlCall(launch.control!,
+      { op: "fork-source", directory: cwd, ...request }, { timeoutMs: 8_000, maxReplyBytes }).then(text => JSON.parse(text));
+    const source = await fork({}, 1024);
+    assert.equal(source.ok, true);
+    assert.equal(source.sessionId, session);
+    const capture = await fork({ revision: source.revision }, 2_900_000);
+    assert.ok(capture.ok && capture.revision === source.revision && capture.snapshot);
+    console.log("fork source: the running seat returned the snapshot for the prepared revision");
     const beforeCompact = requests.length;
-    const compacted = await api(`/api/session/${session}/compact`, "POST", {});
-    assert.ok(compacted.ok, `OpenCode accepted compaction: ${compacted.status}`);
+    assert.equal((await compactOpenCode2(native, () => session, signal)).output, "Conversation compacted.");
+    console.log("Compact: the real server confirmed completion");
     await until(() => requests.slice(beforeCompact).some(isCompactionRequest), "the model received the compaction summary prompt");
     const compactDeadline = Date.now() + 20_000;
     for (;;) {
@@ -296,4 +322,4 @@ process.once("exit", () => {
 }
 
 await main();
-emitSentinel({ passed: 4, failed: 0 });
+emitSentinel({ passed: refuseInstructions || commandFirst ? 1 : 7, failed: 0 });
