@@ -510,6 +510,55 @@ function readJsonOrEmpty(path: string): Record<string, unknown> {
   catch { return {}; }
 }
 
+/** Whether the saved update settings turn automatic updates on, by the rules of the shared reader
+ *  (packages/workspace/src/update-settings.ts, readUpdateSettings): a private regular file this account owns, of strict
+ *  UTF-8 JSON with no repeated name, version 1, and `auto` the boolean true; no file at all is the default, on. The bootstrap cannot load
+ *  that reader before it hands off, so it keeps this copy; bin/smoke/execution-fallback-settings.smoke.ts holds the two to
+ *  the same answer for every file it saves. Anything else, an error included, is off, and nothing here waits on the
+ *  settings lock. It is called only on Linux and macOS: guardExecutionStart returns at once unless nativeOwnerStart
+ *  (:500) holds, and that requires one of the two. */
+function savedAutomaticUpdates(home: string): boolean {
+  try {
+    if (typeof process.getuid !== "function") return false;
+    let fd: number;
+    try { fd = openSync(join(home, "update-settings.json"), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
+    catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT"; }
+    let bytes: Buffer;
+    try {
+      const info = fstatSync(fd);
+      if (!info.isFile() || info.uid !== process.getuid() || (info.mode & 0o077) !== 0 || info.size > 8192) return false;
+      bytes = readFileSync(fd);
+    } finally { closeSync(fd); }
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    const record = object(JSON.parse(text));
+    // A repeated member name in any object, by the scan of hasDuplicateNames (packages/core/src/endpoint-journal.ts).
+    const stack: (Set<string> | null)[] = [];
+    let expectName = false;
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      if (ch === "\"") {
+        let j = i + 1, escaped = false;
+        while (j < text.length && text[j] !== "\"") { if (text[j] === "\\") { escaped = true; j++; } j++; }
+        if (j >= text.length) break;
+        const top = stack[stack.length - 1];
+        if (expectName && top instanceof Set) {
+          const name = escaped ? JSON.parse(text.slice(i, j + 1)) as string : text.slice(i + 1, j);
+          if (top.has(name)) return false;
+          top.add(name);
+          expectName = false;
+        }
+        i = j;
+      } else if (ch === "{") { stack.push(new Set()); expectName = true; }
+      else if (ch === "[") { stack.push(null); expectName = false; }
+      else if (ch === "}" || ch === "]") { stack.pop(); expectName = false; }
+      else if (ch === ",") expectName = stack[stack.length - 1] instanceof Set;
+    }
+    if (record.v !== 1 || record.auto !== true) return false;
+    const marks = record.unknown;
+    return marks === undefined || (Array.isArray(marks) && new Set(marks).size === marks.length && marks.every(name => name === "auto" || name === "notify"));
+  } catch { return false; }
+}
+
 /** failures 2 is the cap the automatic update already honours, so the same version is not installed
  *  again by itself. The record keeps every field it had, except a wait for agents, which this outcome ends. */
 function recordFallback(failed: string, previous: string | undefined, reason: string): void {
@@ -517,7 +566,7 @@ function recordFallback(failed: string, previous: string | undefined, reason: st
   const now = Date.now();
   const existing = readJsonOrEmpty(path);
   delete existing.deferred;
-  const automatic = readJsonOrEmpty(join(home, "update-settings.json")).auto !== false;
+  const automatic = savedAutomaticUpdates(home);
   const back = `Cotal ${failed} did not start, so Cotal went back to ${previous}. `;
   const result = previous === undefined ? `Cotal ${failed} did not start, and Cotal could not go back: ${reason}.`
     : back + (automatic ? `It will not install ${failed} again by itself; a newer version will be taken when there is one.`
