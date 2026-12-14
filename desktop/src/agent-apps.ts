@@ -115,7 +115,8 @@ export function renderRow(row: HTMLElement, app: AgentApp, view: RowView, act: (
   }
   renderExtra(row.children[2] as HTMLElement, view);
   const holder = row.children[1] as HTMLElement;
-  const key = view.action ? `${view.action.kind}:${view.action.label}` : "";
+  // The button is bound to this app object, so it is rebuilt when the app it names, installs or installs from changes.
+  const key = view.action ? JSON.stringify([view.action.kind, view.action.label, app.title, app.install?.source, app.package]) : "";
   if (holder.dataset.key === key) return;
   holder.dataset.key = key;
   const focused = holder.contains(document.activeElement);
@@ -134,7 +135,7 @@ function renderDetail(body: HTMLElement, heading: HTMLElement, app: AgentApp, vi
   // The state's own words are the facts below; the row's sentence shows only for an action, a source or a blocker. A running
   // action's sentence is the panel's progress line, so the detail does not repeat it.
   const status = view.tone !== "busy" && (active || view.tone === "missing" || view.tone === "off" || app.pendingCodexUpdate) ? view.status : undefined;
-  const key = JSON.stringify([app.name, app.maker, installation, account, status, view.tone, view.line, view.detail, view.action, disabled]);
+  const key = JSON.stringify([app.name, app.title, app.maker, app.install?.source, app.package, installation, account, status, view.tone, view.line, view.detail, view.action, disabled]);
   if (body.dataset.key === key) return;
   body.dataset.key = key; body.dataset.state = view.tone;
   const text = (className: string, value: string) => { const node = document.createElement("p"); node.className = className; node.textContent = value; return node; };
