@@ -1711,9 +1711,18 @@ test("a window settled on a start-up result sees a later setup and presents its 
     assert.ok(a.receiptReads.held >= 1, "the settled window asked again and saw the setup");
     assert.equal(a.node("connection-title").textContent, "Cotal is updating");
     a.moveSetup(ended, setupEnds["code 23"]);
-    await ownTicks(a); await shownAndFocused(a);
+    // The window's own learning, with no status push: its ticks, being shown, and focus from the tray.
+    await ownTicks(a);
+    await a.emit("desktop-shown"); await a.emit("desktop-tray-open");
+    a.advance(60_000); await a.quietTick();
     assert.equal(a.receiptReads.taken, 2, "the later setup's result is a new take");
     assert.equal(seen(a).recover, "Repair", "and is presented");
+    startedNothing(a);
+    // Then a status push that answers ready at the target version retires Repair, as a real matching answer does.
+    await a.push();
+    assert.equal(seen(a).recover, null, "Repair is not kept after a matching ready answer");
+    assert.equal(a.node("connection-title").textContent, "This computer is connected");
+    assert.equal(a.receiptReads.taken, 2);
     startedNothing(a);
   } finally { a.dom.window.close(); }
 });
