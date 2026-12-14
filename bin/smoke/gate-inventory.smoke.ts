@@ -102,6 +102,7 @@ const UNGATED: Record<string, UngatedExemption> = {
   "smoke:retained-reads:live": standing("takes three normal packed closures and a new private root as arguments"),
   "smoke:manager-unit-supervisor:live": standing("starts a throwaway systemd user service and real transient hosted Manager units, and needs a systemd user manager on cgroup v2 and python3, which no CI job provides"),
   "smoke:auto-update-linux-timeout": standing("starts real transient systemd user units and needs --real-systemd in a disposable account with a systemd user manager"),
+  "smoke:auto-update-refusal-supervisors": standing("starts a real transient systemd user unit on Linux and a real launchd job in the gui domain on macOS, and skips the arm of the other platform"),
   "smoke:deleted-manager-entry": standing("needs an installed cotal-ai directory and an approved nats-server (COTAL_DELETED_MANAGER_INSTALL, COTAL_DELETED_MANAGER_BROKER)"),
   "smoke:backup-restore:live": { reason: "passes every assertion it reaches but ran 3600 s alone in a private home without finishing, still in a scenario that starts a mesh in open mode; the CI smoke shards already carry 42 to 44 of their 60 minutes by their recorded costs", recheckBy: "2027-01-15" },
   "smoke:backup-faults:live": { reason: "passes, in 1289 s alone in a private home; the CI smoke shards already carry 42 to 44 of their 60 minutes by their recorded costs, so it does not fit one", recheckBy: "2027-01-15" },

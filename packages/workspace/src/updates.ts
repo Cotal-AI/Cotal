@@ -289,6 +289,46 @@ export function recordUpdateDeferral(version: string, reason: string, registry =
   saveAttempt({ version, failures: Math.max(0, failures - (refundReplacement ? 1 : 0)), deferred: reason, result: reason, next: Date.now() + (registry ? 3600_000 : 60_000) });
 }
 
+export const updaterEndedBeforeCompleting = "Automatic updater ended before completing";
+
+type AttemptFields = { version?: string; failures?: number; result?: string; next?: number; deferred?: string };
+const readAttempt = (): AttemptFields | undefined => {
+  try { return readRecord("update-attempt.json") as AttemptFields | undefined; } catch { return undefined; }
+};
+const outcomeOf = ({ version, failures, result, next, deferred }: AttemptFields) => JSON.stringify({ version, failures, result, next, deferred });
+let startWait: string | undefined;
+
+/** The deferral an automatic update writes when its checks begin. It is the sixty second wait a stop that records nothing
+ *  keeps, and the update remembers it so its boundary can tell this record from one a stop wrote. */
+export function recordUpdateStartWait(version: string): void {
+  if (process.env.COTAL_AUTO_UPDATE !== "1") return;
+  recordUpdateDeferral(version, "waiting for update preflight");
+  const written = readAttempt();
+  startWait = written && outcomeOf(written);
+}
+
+/** Start an automatic attempt's accounting. The returned function counts an attempt that ended with a failure, stood
+ *  until a person acts and left the record as the scheduler wrote it or as the update's start wrote it. It is counted
+ *  once, under the release the scheduler targeted. Any other end changes nothing. An attempt that recorded a deferral,
+ *  a failure or a result is left as it recorded it. */
+export function countUnrecordedFailure(): (failed: boolean, standing: boolean) => void {
+  if (process.env.COTAL_AUTO_UPDATE !== "1") return () => {};
+  const before = readAttempt();
+  startWait = undefined;
+  return (failed, standing) => {
+    const after = readAttempt();
+    if (!failed || !standing || !before || !after) return;
+    const now = outcomeOf(after);
+    if (now !== outcomeOf(before) && now !== startWait) return;
+    // This runs in an update's failure path and never throws. A count that is not a safe integer at or above 0 is left as it is, with nothing written.
+    const earlier = before.failures ?? 0;
+    if (!Number.isSafeInteger(earlier) || earlier < 0) return;
+    const failures = earlier + 1;
+    if (!Number.isSafeInteger(failures)) return;
+    saveAttempt({ version: before.version, failures, result: updaterEndedBeforeCompleting, next: Date.now() + (failures >= 2 ? 86400_000 : 3600_000) });
+  };
+}
+
 /** Schedule the release that was actually observed, with no failures carried over from another release. */
 export function recordUpdateReleaseHold(version: string, next: number): void {
   const previous = readRecord("update-attempt.json") as { version?: string; failures?: number } | undefined;
