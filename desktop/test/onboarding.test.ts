@@ -1389,7 +1389,9 @@ for (const end of ["success", "code 23"] as const) {
 // installer beside it (main.ts:552 reads a missing version as a mismatch).
 test("an older success taken at start-up shows no Download installer beside Installing Cotal while setup runs", async () => {
   const a = await early({ phase: "running", mutex: "held" }, "success",
-    { loadedReceipt: { schema: 1, from: "0.197.0", target: "0.198.0", phase: "installed", reopen: true } as AppUpdateReceipt });
+    // The updater has not answered a check yet (the shipped setup-running fixture's "idle"); a check that reads current
+    // would drop the older result by itself (main.ts:418) and hide what the window shows before it.
+    { loadedReceipt: { schema: 1, from: "0.197.0", target: "0.198.0", phase: "installed", reopen: true } as AppUpdateReceipt, appUpdate: { phase: "idle" } as AppUpdate });
   try {
     await ownTicks(a);
     assert.equal(a.receiptReads.loaded, 1);
