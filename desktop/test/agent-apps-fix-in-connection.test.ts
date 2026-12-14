@@ -1,0 +1,247 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+import { build } from "vite";
+import { COTAL_CLOUD_IDP, type Frame, type Request } from "../src/model.ts";
+
+// Agent apps can't manage apps because the background service is older or a different version, and offers Fix in Connection.
+// On Linux a compatible older service is "ready" for the window (bin/daemon/desktop.ts:571-583), so Connection says it is
+// connected. The press must end on a recovery the person can act on. The built renderer runs as it ships; only the native
+// boundary and the clock are simulated.
+const { JSDOM } = createRequire(import.meta.url)("jsdom");
+const settle = async () => { for (let i = 0; i < 25; i++) await new Promise<void>(resolve => setImmediate(resolve)); };
+const bundle = build({ root: fileURLToPath(new URL("..", import.meta.url)), logLevel: "silent", build: { write: false } }).then(output => {
+  assert.ok(!Array.isArray(output) && "output" in output);
+  const entry = output.output.find(file => file.type === "chunk" && file.isEntry);
+  assert.ok(entry && "code" in entry); return entry.code;
+});
+
+const APP = "0.207.0", OLDER = "0.206.0";
+/** The recovery card for each window input, in the app owner's words. */
+const RECOVERY = {
+  "older-service": { title: "The background service is too old to manage agent apps", description: "Repair checks the service and shows you what you can change.", label: "Repair", action: "repair" },
+  "version-conflict": { title: "The app and background service are different versions", description: "Repair checks the service and shows you what you can change.", label: "Repair", action: "repair" },
+} as const;
+const OTHER_COPY_TITLE = "Another copy of Cotal runs the background service";
+const manager = { space: "team", state: "answering", instanceId: "m1", hostingIntent: true, connectors: [{ agent: "claude", state: "available" }] };
+const account = { idpUrl: COTAL_CLOUD_IDP, sub: "user-1", mode: "account", hostSupport: "supported", spaces: [{ space: "team", desired: true, observed: "connected" }] };
+const apps = [
+  { name: "codex", title: "Codex", maker: "OpenAI", state: "signed-out", version: "0.156.1", install: { source: "chatgpt.com" }, signIn: true },
+  { name: "jcode", title: "Jcode", maker: "Jeremy Huang", state: "missing", missing: ["jcode"], install: { source: "jcode.sh" } },
+];
+/** A plan as bin/daemon/repair.ts:309-314 builds it for a service this copy owns that runs another version. */
+const versionPlan = { digest: "d".repeat(64), steps: [
+  { step: "service-owner", outcome: "ok", found: "This copy of Cotal runs the background service." },
+  { step: "service-running", outcome: "fix", found: "The background service runs a different version than this app.", change: "Restart the background service when no agent is running." },
+] };
+
+/** What the agent-apps list answers. The two blocked inputs are what the window receives for three daemon causes: missing pickup
+ *  support and UNKNOWN_OP both become "older-service" (desktop-app-routing.ts:135, :97), CONFLICT "version-conflict" (:96). */
+type List = "older-service" | "version-conflict" | "other-copy-app" | "other-copy-cli" | "service";
+/** "initial": the list is blocked from the first read. "focus": it is first supported, and a read on window focus learns the block. */
+type Learned = "initial" | "focus";
+
+const MUTATIONS = ["setup", "install", "restart", "start", "stop", "repair-apply", "service-disconnect"];
+
+async function app(list: List, learned: Learned = "initial") {
+  const html = readFileSync(new URL("../index.html", import.meta.url), "utf8").replace(/<script\b[^>]*><\/script>/g, "");
+  const dom = new JSDOM(html, { url: "http://localhost/", pretendToBeVisual: true, runScripts: "outside-only" });
+  const win = dom.window, doc = win.document as Document;
+  const calls: Request[] = [];
+  let now = Date.now(), nextTimer = 0;
+  const timers = new Map<number, { at: number; every?: number; fn: (...args: unknown[]) => void; args: unknown[] }>();
+  win.Date.now = () => now;
+  win.setTimeout = (fn: (...args: unknown[]) => void, ms = 0, ...args: unknown[]) => { timers.set(++nextTimer, { at: now + Number(ms), fn, args }); return nextTimer; };
+  win.setInterval = (fn: (...args: unknown[]) => void, ms = 0, ...args: unknown[]) => { timers.set(++nextTimer, { at: now + Number(ms), every: Math.max(1, Number(ms)), fn, args }); return nextTimer; };
+  win.clearTimeout = win.clearInterval = (id: number) => { timers.delete(id); };
+  const advance = async (ms: number) => {
+    const end = now + ms;
+    for (let fired = 0; ; fired++) {
+      if (fired >= 5000) throw new Error(`the window's timers fired 5000 times before ${ms} ms passed`);
+      const due = [...timers.entries()].filter(([, t]) => t.at <= end).sort(([a, x], [b, y]) => x.at - y.at || a - b)[0];
+      if (!due) break;
+      const [id, timer] = due;
+      now = Math.max(now, timer.at);
+      if (timer.every) timer.at = now + timer.every; else timers.delete(id);
+      timer.fn(...timer.args);
+      await settle();
+    }
+    now = end;
+  };
+  Object.defineProperty(win.navigator, "clipboard", { value: { writeText: async () => {} } });
+  win.HTMLImageElement.prototype.decode = async () => {};
+  win.matchMedia = (query: string) => ({ matches: false, media: query, onchange: null, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {}, dispatchEvent: () => false });
+  const other = list === "other-copy-app" || list === "other-copy-cli";
+  let blocked = learned === "initial";
+  const listAnswer = () => {
+    if (list === "service" || !blocked) return { apps, management: "service", serviceAppPickup: true };
+    if (other) return { apps, management: "other-copy", serviceOwner: { kind: list === "other-copy-app" ? "app" : "cli" } };
+    return { apps, management: list };
+  };
+  const callbacks = new Map<number, (frame: unknown) => void>(); let next = 0;
+  const ok = (result: Record<string, unknown>): Frame => ({ v: 1, event: "result", ok: true, result });
+  // A compatible older service on Linux: ready, the window does not ask for an update (desktop.ts:578, main.ts:1664).
+  const status = () => ({ state: "ready", version: OLDER, compatibleServiceVersion: true, pid: 4242, startedAt: "2026-12-14T08:00:00.000Z",
+    managers: [manager], account, agents: [{ space: "team", state: "read", agents: [] }] });
+  win.isTauri = true;
+  win.__TAURI_INTERNALS__ = {
+    transformCallback(fn: (frame: unknown) => void) { callbacks.set(++next, fn); return next; }, unregisterCallback() {},
+    async invoke(cmd: string, args: { request?: Request & { ownership?: boolean } } = {}) {
+      if (cmd === "plugin:event|listen") return ++next;
+      if (cmd === "desktop_presence") return { loginEnabled: false, relocationOffer: false, pinOffer: false, pinMessage: "" };
+      if (cmd === "take_command_line_note") return false;
+      if (cmd === "app_update_check" || cmd === "app_update_apply") return { phase: "unconfigured" };
+      if (cmd === "app_update_receipt" || cmd === "app_update_service_record") return null;
+      if (cmd === "app_platform") return "linux";
+      if (cmd === "open_browser") return null;
+      if (cmd !== "daemon_request") return null;
+      const r = args.request!; calls.push(r);
+      if (r.op === "about" && r.ownership) return ok({ ownership: other ? { state: "another-installation", owner: { kind: list === "other-copy-app" ? "app" : "cli" } } : { state: "same-installation" } });
+      if (r.op === "about") return ok({ version: APP, machine: "My computer", platform: "linux", arch: "x64", memoryBytes: 16 * 1024 ** 3 });
+      if (r.op === "command-line") return ok({ launchers: [] });
+      if (r.op === "update-policy") return ok({ auto: true, notify: true });
+      if (r.op === "update-latest") return ok({ version: APP, checkedAt: now });
+      if (r.op === "name") return ok({ computer: "My computer" });
+      if (r.op === "spaces") return ok({ signedInProviders: [COTAL_CLOUD_IDP], spaces: [{ space: "team", label: "My team", mode: "user", idp: COTAL_CLOUD_IDP, catalogId: "sp_team", kind: "team", role: "owner" }] });
+      if (r.op === "agent-apps") return ok(listAnswer());
+      if (r.op === "status") return ok(status());
+      if (r.op === "status-watch") { callbacks.get((args as { onEvent?: { id: number } }).onEvent?.id ?? -1)?.({ message: { v: 1, event: "status", ok: true, watchMode: "push", result: status() }, index: 0 }); return await new Promise<Frame>(() => {}); }
+      if (r.op === "repair-plan") return ok(versionPlan);
+      return { v: 1, event: "result", ok: false, error: { code: "UNKNOWN_OP", message: "not simulated" } } satisfies Frame;
+    },
+  };
+  win.eval(await bundle); await settle();
+  const node = <T extends HTMLElement = HTMLElement>(id: string) => doc.getElementById(id) as T;
+  const ops = (since = 0) => calls.slice(since).map(call => call.op === "about" && (call as { ownership?: boolean }).ownership ? "ownership" : call.op);
+  const card = () => ({
+    tab: ["view-connection", "view-apps", "view-settings"].find(id => node(id).getAttribute("aria-selected") === "true"),
+    title: node("connection-title").textContent, description: node("connection-description").textContent,
+    recover: node("recovery-panel").hidden || node<HTMLButtonElement>("recover").hidden ? null
+      : { label: node("recover").textContent, action: node("recover").dataset.action, disabled: node<HTMLButtonElement>("recover").disabled },
+    focused: doc.activeElement?.id ?? null, repairOpen: !node("repair-panel").hidden,
+  });
+  /** Open Agent apps, learn the list as the case says, and optionally open an app's detail. */
+  const openApps = async (onDetail: boolean) => {
+    await advance(1_000);
+    node<HTMLButtonElement>("view-apps").click(); await advance(1_000);
+    if (learned === "focus") { blocked = true; win.dispatchEvent(new win.Event("focus")); await advance(1_000); }
+    if (onDetail) { node("app-list").querySelector<HTMLButtonElement>('[data-app="jcode"] .app-open')?.click(); await settle(); }
+  };
+  return { dom, node, advance, card, ops, openApps, calls, unblock: () => { blocked = false; } };
+}
+
+/** Prints what a cell compares as one FAILED line the run's receipt keeps, then fails as before. */
+function check(label: string, a: Awaited<ReturnType<typeof app>>, since: number, assertion: () => void): void {
+  try { assertion(); }
+  catch (error) {
+    console.log(`  FAILED: ${label}: ${error instanceof Error ? error.message.split("\n")[0] : String(error)} ${JSON.stringify({ card: a.card(), opsSincePress: a.ops(since) }).slice(0, 1200)}`);
+    throw error;
+  }
+}
+
+const groups: [string, "older-service" | "version-conflict"][] = [
+  ["an older service (missing app pickup support or UNKNOWN_OP; the window receives both as older-service)", "older-service"],
+  ["a different service version (CONFLICT; the window receives version-conflict)", "version-conflict"],
+];
+for (const [cause, input] of groups) {
+  for (const onDetail of [false, true]) for (const learned of ["initial", "focus"] as const) for (const width of [560, 880]) {
+    test(`${cause}, from ${onDetail ? "an app's detail" : "the list"}, ${learned === "focus" ? "learned on focus" : "from the first read"}, at ${width} px: Fix in Connection ends on Repair`, async () => {
+      const a = await app(input, learned);
+      try {
+        a.dom.window.resizeTo?.(width, 660);
+        await a.openApps(onDetail);
+        const fix = a.node<HTMLButtonElement>("apps-fix-connection");
+        check("Fix in Connection is offered", a, 0, () => assert.equal(fix.hidden, false));
+        const since = a.calls.length;
+        fix.click(); await a.advance(1_000);
+        const expected = RECOVERY[input];
+        check(`${input} after the press`, a, since, () => {
+          const seen = a.card();
+          assert.equal(seen.tab, "view-connection");
+          assert.equal(seen.focused, "connection-title", "the heading has focus");
+          assert.deepEqual({ title: seen.title, description: seen.description }, { title: expected.title, description: expected.description });
+          assert.deepEqual(seen.recover, { label: expected.label, action: expected.action, disabled: false });
+          assert.deepEqual(a.ops(since).filter(op => op === "agent-apps" || op === "ownership" || op === "repair-plan" || MUTATIONS.includes(op)), [], "the press reads nothing and starts nothing");
+        });
+        // The card stays while the status says the same.
+        const before = a.card(), sinceStatus = a.calls.length;
+        await a.advance(61_000);
+        check("the card survives an unchanged status", a, sinceStatus, () => {
+          assert.deepEqual({ title: a.card().title, recover: a.card().recover }, { title: before.title, recover: before.recover });
+          assert.deepEqual(a.ops(sinceStatus).filter(op => MUTATIONS.includes(op) || op === "repair-plan"), []);
+        });
+      } finally { a.dom.window.close(); }
+    });
+  }
+}
+
+for (const [cause, input] of groups) {
+  test(`${cause}: Repair, pressed on that card, plans once with a version step and applies nothing`, async () => {
+    const a = await app(input);
+    try {
+      await a.openApps(false);
+      a.node<HTMLButtonElement>("apps-fix-connection").click(); await a.advance(1_000);
+      const since = a.calls.length;
+      a.node<HTMLButtonElement>("recover").click(); await a.advance(1_000);
+      check(`${input}, Repair pressed`, a, since, () => {
+        assert.equal(a.ops(since).filter(op => op === "repair-plan").length, 1, "one plan");
+        assert.deepEqual(a.ops(since).filter(op => MUTATIONS.includes(op)), [], "nothing is applied or started");
+        assert.equal(a.card().repairOpen, true, "the review opens");
+        assert.match(a.node("repair-panel").textContent ?? "", /runs a different version than this app/, "the plan's version step is shown");
+      });
+    } finally { a.dom.window.close(); }
+  });
+
+  test(`${cause}: a newer supported list retires the card`, async () => {
+    const a = await app(input);
+    try {
+      await a.openApps(false);
+      a.node<HTMLButtonElement>("apps-fix-connection").click(); await a.advance(1_000);
+      a.unblock();
+      a.node<HTMLButtonElement>("view-apps").click(); await a.advance(1_000);
+      a.node<HTMLButtonElement>("view-connection").click(); await a.advance(1_000);
+      check(`${input}, after a supported list`, a, 0, () => {
+        assert.notEqual(a.card().title, RECOVERY[input].title, "the stale card is gone");
+        assert.equal(a.node<HTMLButtonElement>("apps-fix-connection").hidden, true);
+      });
+    } finally { a.dom.window.close(); }
+  });
+}
+
+// Controls: another copy reaches Repair through the ownership read, as today. The press is not held to the no-read rule here.
+for (const list of ["other-copy-app", "other-copy-cli"] as const) {
+  for (const onDetail of [false, true]) {
+    test(`control: another copy (${list === "other-copy-app" ? "the Cotal app" : "a command-line install"}), from ${onDetail ? "an app's detail" : "the list"}: Fix in Connection reaches Repair`, async () => {
+      const a = await app(list);
+      try {
+        await a.openApps(onDetail);
+        const since = a.calls.length;
+        a.node<HTMLButtonElement>("apps-fix-connection").click(); await a.advance(1_000);
+        check(`${list} after the press`, a, since, () => {
+          assert.equal(a.card().title, OTHER_COPY_TITLE);
+          assert.deepEqual(a.card().recover, { label: "Repair", action: "repair", disabled: false });
+          assert.deepEqual(a.ops(since).filter(op => MUTATIONS.includes(op)), []);
+        });
+      } finally { a.dom.window.close(); }
+    });
+  }
+}
+
+// Controls: a supported service offers no Fix in Connection, and the row keeps its Install.
+for (const onDetail of [false, true]) for (const width of [560, 880]) {
+  test(`control: a supported service, from ${onDetail ? "an app's detail" : "the list"}, at ${width} px: no Fix in Connection and Install stays`, async () => {
+    const a = await app("service");
+    try {
+      a.dom.window.resizeTo?.(width, 660);
+      await a.openApps(onDetail);
+      check("supported", a, 0, () => {
+        assert.equal(a.node<HTMLButtonElement>("apps-fix-connection").hidden, true);
+        const root = onDetail ? a.node("app-detail-body") : a.node("app-list").querySelector('[data-app="jcode"]')!;
+        const install = [...root.querySelectorAll<HTMLButtonElement>(".app-action button")].find(button => button.textContent === "Install" || button.getAttribute("aria-label") === "Install: Jcode");
+        assert.ok(install && !install.disabled, "Install is offered and enabled");
+      });
+    } finally { a.dom.window.close(); }
+  });
+}
