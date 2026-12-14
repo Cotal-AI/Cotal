@@ -117,6 +117,7 @@ const UNGATED: Record<string, UngatedExemption> = {
   // a belief about which fields matter and could be wrong in the same direction as the mapper.
   "smoke:agui-map:real": standing("names an operator's own uncommittable session JSONL (COTAL_AGUI_SESSION); the fixture arm is gated as smoke:agui-map"),
   "smoke:held-seat-readers": { reason: BROKEN + " a test, predicted red for two cells until `cotal doctor` and the stopped service's agent list say what the custody census says about a refused record; it writes synthetic records into a scratch store and needs no service manager", recheckBy: "2026-12-28" },
+  "smoke:held-seat-service-portrait": { reason: BROKEN + " a test, predicted red for one cell until the stopped service's agent list says what the held census says; it installs a daemon unit and starts a custodied seat, so it runs only on a disposable Linux machine with a user service manager and prints one gated line anywhere else", recheckBy: "2026-12-28" },
   "smoke:seed-tarball:live": { reason: BROKEN + " run on 2026-12-14 at f17d698501 on a hosted runner: the suite ended on ENOENT for extensions/extensions.json of a connector copy that `ext remove` had replaced, because it reads `ext root` before the remove; it needs a machine with no other Manager visible and does not fit a shard", recheckBy: "2026-12-22" },
   // `smoke:user-spawn:live` left this list when it was gated: it had thrown at section B1e on a
   // missing explicit `tls` and stopped after 14 of its 66 cells, and being ungated is why nobody

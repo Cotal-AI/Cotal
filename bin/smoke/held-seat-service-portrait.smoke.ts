@@ -1,0 +1,208 @@
+/**
+ * What a person is told about their agents while the background service is stopped and a held seat
+ * still runs (`bin/smoke/held-seat-service-portrait.smoke.ts`).
+ *
+ * A real daemon is installed as a user service under a daemon home of its own, hosts a Manager, and starts one
+ * model-free stand-in seat under a custodian. The service is stopped through the bridge request Settings sends,
+ * and the suite reads what the bridge says about the service, the held census and the seat's process.
+ *
+ * It runs only on a disposable Linux machine whose user service manager answers: the hosted `linux-cell` with
+ * `user_scope`. Anywhere else it prints one gated line and exits 0. The stand-in uses fixture credentials issued by
+ * a local fixture auth service. No real harness login and no real account token is on the machine.
+ *
+ * Lines (a line after one it depends on that did not pass is NOT REACHED, which is neither passed nor failed):
+ *  - R0  control: a user service manager answers, and the stand-in seat runs under a custodian with one census entry;
+ *  - R0b control: the daemon unit this suite installed is the one named from its daemon home;
+ *  - S1  after the bridge stop the reply says stopped, the seat's process is alive by its recorded pid and start
+ *        token, and the held census lists exactly one held seat;
+ *  - S2  the service portrait at that moment lists at least as many agents as the held census does;
+ *  - S3  the next start adopts the seat: the same process, and the portrait lists it;
+ *  - G   guard: the login has as many `cotal-seat-*` units after the run as before it.
+ *
+ * Predicted at main: R0, R0b and S1 pass. S2 fails: the stopped portrait is built from live Manager units
+ * only, so a held seat's Manager, which is stopped, adds no line. S3 is not predicted, since what the next start
+ * does with the held seat is what it measures.
+ *
+ * Every printed value is a fixed label, a count or a word from a closed list. The unit-file directory listing
+ * names files only. Nothing printed names a seat, a space, an identity or a path.
+ */
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { drainSeats, processStartToken } from "@cotal-ai/seat";
+import { runBounded, writeStandInConnector, type BoundedCommandResult } from "@cotal-ai/smoke-kit";
+import { prepareUpdateParticipant } from "../../implementations/auth/smoke/update-participant.fixture.js";
+
+const repo = resolve(import.meta.dirname, "../..");
+const cli = join(repo, "bin", "dist", "cotal.js");
+const LINES = [
+  "R0 control: a user service manager answers, and the stand-in seat runs under a custodian with one census entry",
+  "R0b control: the daemon unit this suite installed is the one named from its daemon home",
+  "S1 after the bridge stop the reply says stopped, the seat's process is alive by its recorded pid and start token, and the held census lists one held seat",
+  "S2 the service portrait at that moment lists at least as many agents as the held census does",
+  "S3 the next start adopts the seat: the same process, and the portrait lists it",
+  "G guard: the login has as many cotal-seat units after the run as before it",
+] as const;
+type Line = typeof LINES[number];
+const graded = new Map<Line, boolean>();
+const grade = (line: Line, ok: boolean, facts: Record<string, boolean | number | string | null>): void => {
+  graded.set(line, ok);
+  console.log(`${ok ? "PASS" : "FAIL"} ${line} ${JSON.stringify(facts)}`);
+};
+const passed = (line: Line): boolean => graded.get(line) === true;
+class NotReached extends Error {}
+const need = (line: Line): void => { if (!passed(line)) throw new NotReached(line); };
+
+const GATED = "GATED the suite needs a Linux machine whose user service manager answers; nothing was started";
+const hosted = process.env.GITHUB_ACTIONS === "true" && process.env.RUNNER_ENVIRONMENT === "github-hosted";
+const uid = typeof process.getuid === "function" ? process.getuid() : -1;
+if (process.platform !== "linux" || !hosted || uid <= 0 || !process.env.XDG_RUNTIME_DIR) {
+  console.log(GATED);
+  process.exit(0);
+}
+const systemctl = ["/usr/bin/systemctl", "/bin/systemctl"].find((path) => existsSync(path));
+const userEnv: NodeJS.ProcessEnv = { PATH: "/usr/bin:/bin", XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR,
+  ...(process.env.DBUS_SESSION_BUS_ADDRESS ? { DBUS_SESSION_BUS_ADDRESS: process.env.DBUS_SESSION_BUS_ADDRESS } : {}) };
+const userctl = (args: string[]) => systemctl ? spawnSync(systemctl, ["--user", ...args], { env: userEnv, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 10_000 }) : undefined;
+const seatUnits = (): string[] | undefined => {
+  const listed = userctl(["list-units", "--all", "--no-legend", "--plain", "cotal-seat-*"]);
+  return listed?.status === 0 ? listed.stdout.split("\n").map((row) => row.trim().split(/\s+/)[0] ?? "").filter(Boolean).sort() : undefined;
+};
+const unitsBefore = seatUnits();
+if (unitsBefore === undefined) { console.log(GATED); process.exit(0); }
+
+const unitDirectory = join(process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config"), "systemd", "user");
+const listUnitFiles = (): string[] => { try { return readdirSync(unitDirectory).filter((name) => /^cotal-/.test(name)).sort(); } catch { return []; } };
+const printListing = (when: string, files: string[], seats: string[] | undefined): void =>
+  console.log(`INFO ${when}: unit files named cotal-* ${files.length} [${files.map((f) => f.replace(/[0-9a-f]{16}/, "<hex16>").replace(/[0-9a-f]{64}/, "<hex64>")).join(", ")}], cotal-seat units ${seats?.length ?? "unread"}`);
+const filesBefore = listUnitFiles();
+printListing("before", filesBefore, unitsBefore);
+
+// The installed unit carries no COTAL_HOME and no COTAL_SEAT_ROOT, so the daemon and its Manager use the account's
+// default Cotal home and its seats folder. That is only safe on a disposable account, so a home that already exists is
+// left alone and the suite stops.
+const cotalHome = join(homedir(), ".cotal");
+if (existsSync(cotalHome)) { console.log(GATED); process.exit(0); }
+const root = realpathSync(mkdtempSync(join(tmpdir(), "cotal-held-portrait-")));
+const daemonHome = join(root, "daemon-home");
+const seatRoot = join(cotalHome, "seats");
+const project = join(root, "project");
+const fixtureEnv: NodeJS.ProcessEnv = { ...process.env, HOME: homedir(), COTAL_HOME: cotalHome, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config"),
+  TMPDIR: root, DO_NOT_TRACK: "1", COTAL_TELEMETRY: "off", COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1" };
+delete fixtureEnv.COTAL_SEAT_ROOT; delete fixtureEnv.GH_TOKEN; delete fixtureEnv.GITHUB_TOKEN;
+for (const dir of [daemonHome, join(project, ".cotal")]) mkdirSync(dir, { recursive: true, mode: 0o700 });
+
+const run = (argv: string[], timeoutMs = 120_000): Promise<BoundedCommandResult> => runBounded(process.execPath, [cli, ...argv], { cwd: project, env: fixtureEnv, timeoutMs });
+const json = (text: string): any => { try { return JSON.parse(text); } catch { return undefined; } };
+const bridge = async (body: Record<string, unknown>): Promise<any> => {
+  const out = await runBounded("/bin/sh", ["-c", 'printf \'%s\\n\' "$2" | "$0" "$1" daemon desktop --daemon-home "$3"', process.execPath, cli, JSON.stringify(body), daemonHome],
+    { cwd: project, env: fixtureEnv, timeoutMs: 175_000 });
+  return out.stdout.split("\n").map(json).find((row) => row?.event === "result");
+};
+const until = async (read: () => Promise<boolean> | boolean, budgetMs: number): Promise<boolean> => {
+  const deadline = Date.now() + budgetMs;
+  do { if (await read()) return true; await sleep(500); } while (Date.now() < deadline);
+  return read();
+};
+const unitName = `cotal-daemon-${createHash("sha256").update(daemonHome).digest("hex").slice(0, 16)}.service`;
+const seatName = "held_portrait_seat";
+let closeParticipant: (() => Promise<void>) | undefined;
+let installed = false;
+let fatal = false;
+let seatPid: number | undefined;
+let seatStart: string | undefined;
+const report: Record<string, unknown> = {};
+
+const heldNow = async (): Promise<number> => (await drainSeats(seatRoot).catch(() => [])).filter((entry) => entry.state === "held").length;
+const portrait = async (): Promise<{ availability: string; agents: number | null }> => {
+  const value = (await bridge({ op: "service" }))?.result;
+  return { availability: typeof value?.availability === "string" ? value.availability : "unread", agents: Array.isArray(value?.agents) ? value.agents.length : null };
+};
+
+try {
+  closeParticipant = await prepareUpdateParticipant({ env: fixtureEnv as Record<string, string>, project, cotalHome, report, label: "held-portrait" });
+  const space = (report.participant as { space?: string } | undefined)?.space;
+  if (!space || !/^[A-Za-z0-9_-]{1,64}$/.test(space)) throw new NotReached(LINES[0]);
+  const connector = writeStandInConnector(join(root, "connector"), {
+    harness: "held-portrait-stand-in", packageName: "cotal-held-portrait-stand-in", version: "0.0.0", coreEntry: join(repo, "packages/core/dist/index.js"),
+    env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: process.env.HOME! },
+    afterStart: `import('node:fs').then(({ writeFileSync }) => writeFileSync(${JSON.stringify(join(root, "seat.pid"))}, String(process.pid), { mode: 0o600 }));`,
+  });
+  const added = await run(["ext", "add", connector]);
+  const plan = json((await run(["daemon", "install", "--dry-run", "--json", "--daemon-home", daemonHome])).stdout)?.result;
+  const planned = plan?.unit === unitName && plan?.state === "would-install";
+  if (added.exit !== 0 || !planned) throw new NotReached(LINES[0]);
+  const install = await run(["daemon", "install", "--json", "--daemon-home", daemonHome]);
+  installed = install.exit === 0;
+  const receipt = json(existsSync(join(daemonHome, "service-unit.json")) ? readFileSync(join(daemonHome, "service-unit.json"), "utf8") : "{}");
+  const unitState = userctl(["show", unitName, "--property=LoadState", "--value"])?.stdout.trim();
+  const named = installed && receipt?.unit === unitName && unitState === "loaded" && listUnitFiles().includes(unitName);
+  const setup = json((await run(["daemon", "setup", "--space", space, "--json", "--daemon-home", daemonHome])).stdout)?.result;
+  const instanceId = typeof setup?.manager?.instanceId === "string" ? setup.manager.instanceId : undefined;
+  const answering = setup?.manager?.state === "answering" && instanceId !== undefined;
+  const spawned = answering ? await run(["spawn", "--harness", "held-portrait-stand-in", "--on", instanceId!, "--name", seatName, "--detach", "--no-events", "--space", space, "--json"]) : undefined;
+  const appeared = spawned?.exit === 0 && await until(() => existsSync(join(root, "seat.pid")), 30_000);
+  seatPid = appeared ? Number(readFileSync(join(root, "seat.pid"), "utf8")) : undefined;
+  seatStart = seatPid ? processStartToken(seatPid) : undefined;
+  const entries = await drainSeats(seatRoot).catch(() => []);
+  const custodied = entries.filter((entry) => entry.state === "live-child").length;
+  grade(LINES[0], userctl(["show-environment"])?.status === 0 && answering && appeared === true && seatStart !== undefined && custodied === 1,
+    { userManager: true, hostedManager: answering, seatStarted: appeared === true, censusEntries: entries.length, custodied });
+  need(LINES[0]);
+  grade(LINES[1], named, { installed, receiptNamesUnit: receipt?.unit === unitName, loaded: unitState === "loaded", fileListed: listUnitFiles().includes(unitName) });
+  need(LINES[1]);
+  printListing("after install", listUnitFiles(), seatUnits());
+
+  const first = await bridge({ op: "stop" });
+  const confirmed = first?.ok === true && first.result?.state === "needs-confirm"
+    ? await bridge({ op: "stop", confirm: true, agents: (first.result.lines ?? []).map((line: { id: string }) => line.id) }) : first;
+  const stopped = confirmed?.ok === true && confirmed.result?.state === "stopped";
+  const alive = seatStart !== undefined && processStartToken(seatPid!) === seatStart;
+  const held = await until(async () => (await heldNow()) === 1, 15_000);
+  grade(LINES[2], stopped && alive && held, { stopReply: stopped ? "stopped" : confirmed?.ok === true ? String(confirmed.result?.state ?? "other").replace(/[^a-z-]/g, "") : "refused", seatAlive: alive, heldCount: await heldNow() });
+  need(LINES[2]);
+
+  const stoppedView = await portrait();
+  const heldCount = await heldNow();
+  grade(LINES[3], stoppedView.agents !== null && stoppedView.agents >= heldCount, { availability: stoppedView.availability.replace(/[^a-z-]/g, ""), portraitAgents: stoppedView.agents, heldCount });
+
+  const started = await bridge({ op: "start" });
+  const back = await until(async () => (await portrait()).availability === "running", 60_000);
+  const sameProcess = seatStart !== undefined && processStartToken(seatPid!) === seatStart;
+  const after = await portrait();
+  grade(LINES[4], started?.ok === true && back && sameProcess && (after.agents ?? 0) >= 1, { startReply: started?.ok === true ? "accepted" : "refused", serviceBack: back, sameProcess, portraitAgents: after.agents });
+} catch (error) {
+  if (!(error instanceof NotReached)) { fatal = true; console.log(`FATAL ${error instanceof Error ? error.name : "error"}`); }
+} finally {
+  // Everything below touches only what this run created, by an exact recorded name or pid and start token.
+  if (installed) {
+    const gone = spawnSync(process.execPath, [cli, "daemon", "uninstall", "--yes", "--json", "--daemon-home", daemonHome], { cwd: project, env: fixtureEnv, encoding: "utf8", timeout: 120_000 });
+    console.log(`INFO uninstall by the recorded unit: ${gone.status === 0 ? "done" : "refused"}`);
+  }
+  for (const entry of await drainSeats(seatRoot).catch(() => [])) {
+    if (entry.childPid !== undefined && entry.state !== "drained") {
+      const start = processStartToken(entry.childPid);
+      if (start !== undefined && entry.childPid === seatPid && start === seatStart) { try { process.kill(entry.childPid, "SIGTERM"); } catch { /* already gone */ } }
+    }
+  }
+  await until(() => seatUnits()?.length === unitsBefore.length, 30_000);
+  await closeParticipant?.().catch(() => undefined);
+  const files = listUnitFiles();
+  const seats = seatUnits();
+  printListing("after", files, seats);
+  grade(LINES[5], seats !== undefined && seats.length === unitsBefore.length && files.length === filesBefore.length && !files.includes(unitName),
+    { seatUnitsBefore: unitsBefore.length, seatUnitsAfter: seats?.length ?? null, unitFilesBefore: filesBefore.length, unitFilesAfter: files.length });
+  rmSync(root, { recursive: true, force: true });
+}
+
+console.log("INFO the stand-in used fixture credentials; no real harness login and no real account token was on this machine");
+let ok = 0, failed = 0, notReached = 0;
+for (const line of LINES) {
+  const value = graded.get(line);
+  if (value === undefined) { notReached++; console.log(`NOT REACHED ${line}`); } else if (value) ok++; else failed++;
+}
+console.log(`held-seat-service-portrait: ${ok} passed, ${failed} failed, ${notReached} not reached`);
+process.exitCode = failed === 0 && notReached === 0 && !fatal ? 0 : 1;
