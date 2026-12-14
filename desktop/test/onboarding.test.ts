@@ -183,6 +183,9 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
       }
       assert.equal(cmd, "daemon_request"); const r = args.request! as Request & { ownership?: boolean }; calls.push(r);
       if (options.setup?.phase === "running") return { v: 1, event: "result", ok: false, error: { code: "SETUP_RUNNING", message: "Cotal is being updated. This window updates when it finishes." } } satisfies Frame;
+      // After a setup that stopped partway the app refuses every bridge request, the update preference included
+      // (app.rs run_held), until the update is finished.
+      if (options.setup && options.interrupted) return { v: 1, event: "result", ok: false, error: { code: "SETUP_INTERRUPTED", message: "Run the installer again to finish updating Cotal." } } satisfies Frame;
       const ok = (result: Record<string, unknown>): Frame => ({ v: 1, event: "result", ok: true, result });
       const serviceControl = options.serviceControl?.(r);
       if (serviceControl) return ok(serviceControl);
