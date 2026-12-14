@@ -1686,12 +1686,6 @@ log("winner", out.index);
   const hostedAgent = token("ag10");
   await withDeadline(spawnWith(issued("sp-11j", false), "ag10", { agent: "codex" }), 20_000, "the issued agent spawn");
   c("an issued run may still name an agent type, which grants what cotal_spawn grants", spawnArgsSeen.get(hostedAgent)?.agent === "codex", spawnArgsSeen.get(hostedAgent));
-
-  // HELD, no cell: whether the journal must hold `agent` and `launchOptions` in clear is an open question to
-  // the access reviewer. A journal entry is built by `Journal.begin` (packages/lang/src/journal.ts:578-590) with
-  // `inputHash` and no input, and `Journal.bind` (:622-630) writes `external`; nothing binds either key today.
-  // Until the reviewer says a record in clear is required, rather than "no secrets in these keys", a cell here
-  // would pin a product change nobody asked for.
 }
 
 await serve2.stop();
