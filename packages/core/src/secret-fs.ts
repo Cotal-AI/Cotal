@@ -14,6 +14,7 @@ import {
   constants,
   fchmodSync,
   fstatSync,
+  fsyncSync,
   ftruncateSync,
   linkSync,
   lstatSync,
@@ -249,11 +250,20 @@ function writePrivate(path: string, data: string | Buffer, exclusive: boolean): 
  * a crash mid-write leaves the previous file intact. Use this for a read-modify-write of a shared secret
  * file (e.g. the IdP session cache). NB: this closes torn-file/partial-write hazards; a lost update
  * under two truly-concurrent writers to the same file is a rarer residual that would need file locking.
+ *
+ * A crash of this process leaves the previous file whole. Power loss does too, because the temp's bytes
+ * are flushed before the rename. A flush the filesystem reports it cannot do (`EINVAL`, `ENOTSUP`,
+ * `EOPNOTSUPP`, `ENOSYS`) is skipped and the write goes on; any other flush error throws before the rename.
+ * The folder is flushed after the rename and a failure there is ignored, since the new record is already
+ * published: on a filesystem that does not flush folders, or on Windows where this is skipped, the rename
+ * itself may not survive power loss. On macOS Node's `fsync` asks the drive to flush (libuv
+ * `uv__fs_fsync`, `src/unix/fs.c`: `F_FULLFSYNC`, then `F_BARRIERFSYNC`, then `fsync`).
  */
 export function writeSecretFileAtomic(path: string, data: string | Buffer): void {
   const tmp = `${path}.${process.pid}.${Date.now()}.tmp`;
   try {
     writeSecretFile(tmp, data); // 0o600 at create + win32 ACL harden on the TEMP; the ACL rides the rename
+    flushFile(tmp);
     renameSync(tmp, path);
   } catch (e) {
     try {
@@ -262,6 +272,28 @@ export function writeSecretFileAtomic(path: string, data: string | Buffer): void
       /* ignore — surface the original write/rename error */
     }
     throw e;
+  }
+  if (!isWin) flushFolder(dirname(path));
+}
+
+const NO_FILE_FLUSH = new Set(["EINVAL", "ENOTSUP", "EOPNOTSUPP", "ENOSYS"]);
+
+/** Windows flushes a file only through a handle that can write to it, so the file opens read-write. */
+function flushFile(path: string): void {
+  try {
+    const fd = openSync(path, constants.O_RDWR);
+    try { fsyncSync(fd); } finally { closeSync(fd); }
+  } catch (e) {
+    if (!NO_FILE_FLUSH.has((e as NodeJS.ErrnoException).code ?? "")) throw e;
+  }
+}
+
+function flushFolder(dir: string): void {
+  try {
+    const fd = openSync(dir, constants.O_RDONLY);
+    try { fsyncSync(fd); } finally { closeSync(fd); }
+  } catch {
+    /* the record is published; only its survival of a power cut is in question */
   }
 }
 
