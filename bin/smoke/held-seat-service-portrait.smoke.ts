@@ -24,6 +24,9 @@
  * only, so a held seat's Manager, which is stopped, adds no line, and Settings then says no agents are running.
  * S3 is not predicted, since what the next start does with the held seat is what it measures.
  *
+ * A value import from `bin/daemon` beside the auth fixture loads the auth package twice, once built and once from source, and both copies register
+ * the auth service, so the process ends at import before any cell prints a line. A typecheck cannot see it, since it loads neither copy.
+ *
  * Every printed value is a fixed label, a count or a word from a closed list. The unit-file directory listing
  * names files only. Nothing printed names a seat, a space, an identity or a path.
  */
