@@ -189,6 +189,8 @@ export function nativeStub(scenario) {
         const app = { ...apps.find(item => item.name === request.name), state: installing && request.name === "claude" ? "signed-out" : installing ? "installed" : "signed-in", version: "2.1.332" };
         delete app.missing;
         state.agentApps = apps.map(item => item.name === request.name ? app : item);
+        // The sign-in answer says signed in; the list read after it says this instead (a state, or "absent").
+        if (!installing && state.listedAfterSignIn) state.agentApps = state.listedAfterSignIn === "absent" ? apps.filter(item => item.name !== request.name) : apps.map(item => item.name === request.name ? { ...app, state: state.listedAfterSignIn } : item);
         if (installing && state.ownerChangesOnInstall) {
           state.appManagement = "other-copy";
           state.serviceOwner = { kind: "app" };
@@ -885,6 +887,26 @@ const appsScenarios = [
     await page.waitForFunction(() => document.querySelector("#apps-message")?.textContent === "");
     assert.deepEqual((await page.evaluate(() => window.__renderState.appsRequests)).at(-1), true);
   } },
+  // A sign-in notice is about one app. The stub answers the sign-in as signed in, then lists the app as `listed`.
+  ...["signed-out", "auth-unknown", "missing", "absent", "signed-in"].flatMap(listed => ["refresh", "reopen"].map(how => ({
+    name: `agent-apps-sign-in-notice-${listed}-on-${how}`,
+    state: { ...connectedApps, agentApps: [appState("claude", "signed-in"), appState("codex", "signed-out")], listedAfterSignIn: listed },
+    act: async page => {
+      await openApps(page);
+      await appButton(page, "Sign in: Codex").click();
+      await page.waitForFunction(() => document.querySelector("#apps-message")?.textContent === "Codex is ready.");
+      const asked = (await page.evaluate(() => window.__renderState.appsRequests)).length;
+      if (how === "refresh") await page.click("#apps-refresh");
+      else { await page.click("#view-connection"); await openApps(page); }
+      await page.waitForFunction(n => window.__renderState.appsRequests.length > n, asked);
+      await page.waitForFunction(() => !document.querySelector("#apps-refresh").disabled);
+    },
+    expect: async page => {
+      const kept = listed === "signed-in";
+      assert.equal(await page.locator("#apps-message").textContent(), kept ? "Codex is ready." : "");
+      assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), ["agent-app-sign-in:codex"]);
+    },
+  }))),
   ...[
     ["agent-apps-install-other-owner", "app", "the Cotal app"],
     ["agent-apps-install-command-line-owner", "cli", "a command-line install of Cotal"],
