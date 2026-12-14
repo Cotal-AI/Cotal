@@ -1623,7 +1623,13 @@ log("winner", out.index);
     () => Date.now(),
     {
       pauses: {}, waits: {}, authority: {},
-      admission: async () => ({ revoked: undefined, admission: delegation ? { delegation: { scope: [], allowSubscribe: [], allowPublish: [] } } : {} }),
+      admission: async () => ({
+        revoked: undefined,
+        admission: {
+          provenance: { kind: "issued", ref: { space: SPACE, owner: "local", actor: "starter", uid: "u".repeat(26), generation: "g1" }, resolvedRevision: 1 },
+          ...(delegation ? { delegation: { scope: [], allowSubscribe: [], allowPublish: [] } } : {}),
+        },
+      }),
     } as never,
   );
 
