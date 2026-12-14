@@ -114,11 +114,13 @@ for (const [from, target] of [["0.205.0", "0.205.1"], ["0.205.0", "0.206.0"]] as
   }
 }
 
-// After the first reply the window says what it says today, whichever way the reply went.
+// After the first reply the window says what it says today for each kind of reply.
 for (const [reply, home] of [
   ["idle-target", /^(?!Checking the background service).*$/],
   ["unknown-inventory", /^Checking agent apps…$/],
-  ["older", /^Restarting the background service…$/],
+  // An older idle service gets the window's one automatic setup after the reply (the stub answers it UNKNOWN_OP, so the service
+  // stays older); the interval then holds the next attempt, so Home and Settings say the service is being checked.
+  ["older", /^Checking the background service…$/],
   ["not-running", /^Restarting the background service…$/],
 ] as const) {
   test(`control: after the first reply (${reply}), Home says what it says today`, async () => {
@@ -128,8 +130,11 @@ for (const [reply, home] of [
       const now = a.node("connection-description").textContent ?? "";
       shown(`Home after the reply (${reply})`, [now]);
       assert.match(now, home);
-      // An older idle service may get today's one automatic setup after the reply; that is not this change's to judge.
       assert.equal(a.count("restart"), 0, "no restart is sent");
+      if (reply === "older") {
+        assert.equal(a.count("setup"), 1, "one automatic setup, and no second within the interval");
+        assert.equal(a.node("settings-update-summary").textContent, CHECKING, "Settings says what Home says");
+      }
     } finally { a.dom.window.close(); }
   });
 }
