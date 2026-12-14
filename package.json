@@ -350,6 +350,7 @@
     "smoke:seat-creds-renewal": "tsx extensions/connector-core/smoke/seat-creds-renewal.smoke.ts",
     "smoke:doctor-auth": "tsx implementations/cli/smoke/doctor-auth.smoke.ts",
     "smoke:doctor-held-seats": "pnpm --filter @cotal-ai/seat build && tsx implementations/cli/smoke/doctor-held-seats.smoke.ts",
+    "smoke:held-seat-readers": "pnpm --filter cotal-ai... build && tsx implementations/cli/smoke/held-seat-readers.smoke.ts",
     "smoke:doctor-unbounded": "tsx implementations/cli/smoke/doctor-unbounded.smoke.ts",
     "smoke:no-space-next": "tsx implementations/cli/smoke/no-space-next.smoke.ts",
     "smoke:doctor-superseded": "tsx implementations/cli/smoke/doctor-superseded.smoke.ts",
