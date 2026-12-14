@@ -7,8 +7,11 @@
  * from this process's own `/proc/<pid>/stat` and no other process is read. Nothing printed names a seat, a space or an identity:
  * states, counts and closed words only.
  *
- * The held evidence is a display-only member `heldAgents` on the `service` reply, never part of `agents` or `lines`:
- *   absent | { state: "read", agents: [{ id, label }] } | { state: "unknown" }.
+ * The held evidence is a display-only member `heldAgents` on the `service` reply, never part of `agents` or `lines`, a closed union that carries no
+ * entry, id or label:
+ *   absent (a legacy daemon) | { state: "known", count: 0..MAX_HELD_AGENTS } | { state: "unknown" }, with no other key and no count on unknown.
+ * MAX_HELD_AGENTS is the aggregate bound across the login's spaces and is MAX_MANAGER_MAX_AGENTS, imported and never copied; the daemon never clamps, and
+ * emits unknown over it.
  * The seat root is `<HOME>/.cotal/seats` of the bridge's own environment, the root a hosted Manager always uses, since the daemon's
  * `COTAL_SEAT_ROOT` never reaches it.
  *
@@ -26,7 +29,9 @@
  *  - T4f, T4g a bare remove with no managed agent asks and removes nothing, beside a held seat and beside a held state that could not be read: FAIL at main,
  *    where the bare remove takes the one-step path (read from manageDesktopService, not yet run); each is graded only where T4h reached one step.
  *  - T4h a bare remove with no held seat removes in one step: PASS (control). T4i a bare stop with a held seat asks and stops nothing: PASS (control), or NOT REACHED if refused.
- *  Expected at main: 10 passed (M15 to M17 and T4a to T4e, T4h, T4i), 16 failed (M1 to M14, T4f, T4g), 1 not reached (M18).
+ *  - M19 a Manager holding MAX_HELD_AGENTS seats reads known with that count, and M20 more than that across two spaces reads unknown: FAIL at main (no member).
+ *    T4j and T4k a bare stop and a bare restart beside a held state that could not be read ask and act on nothing: PASS (controls).
+ *  Expected at main: 12 passed (M15 to M17, T4a to T4e, T4h to T4k), 18 failed (M1 to M14, T4f, T4g, M19, M20), 1 not reached (M18).
  * A cell whose setup did not produce what it says reads NOT REACHED, which is neither passed nor failed.
  */
 import { spawn, spawnSync } from "node:child_process";
@@ -37,7 +42,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { bootToken, processStartToken, seatId } from "@cotal-ai/seat";
 import { smokeTelemetryOff } from "@cotal-ai/smoke-kit";
-import { spaceSegment } from "@cotal-ai/workspace";
+import { MAX_MANAGER_MAX_AGENTS, spaceSegment } from "@cotal-ai/workspace";
 
 if (process.platform !== "linux") {
   console.log("GATED the suite drives the Linux recording systemd stand-in; nothing was started");
@@ -45,18 +50,18 @@ if (process.platform !== "linux") {
 }
 
 const LINES = [
-  "M1 a held seat of the home's registered Manager is listed once in heldAgents, with its typed label and a held: id",
-  "M2 the same lifecycle recorded twice is listed once",
-  "M3 a held seat no registration carries, after a complete read of the home, is left out: read, with no agent",
+  "M1 a held seat of the home's registered Manager is counted once: known, count 1, and no name and no id anywhere in the reply",
+  "M2 the same lifecycle recorded twice is counted once",
+  "M3 a held seat no registration carries, after a complete read of the home, is not counted: known, count 0",
   "M4 a held seat that matches none, beside a registration with no instance id, is unknown",
   "M5 a held seat beside a refused custody record is unknown",
   "M6 a refused custody record alone is unknown",
   "M7 a held seat whose instance two registrations carry is unknown",
-  "M8 an ended seat is left out: read, with no agent",
-  "M9 a record whose child is gone is left out: read, with no agent",
-  "M10 an unknown member carries only its state: no name, no count and no id anywhere in the reply",
+  "M8 an ended seat is not counted: known, count 0",
+  "M9 a record whose child is gone is not counted: known, count 0",
+  "M10 an unknown member carries only its state: no count, no name and no id anywhere in the reply",
   "M11 a COTAL_SEAT_ROOT in the daemon's environment makes the member unknown",
-  "M12 more custody records than the cap makes the member unknown",
+  "M12 more custody records than MAX_HELD_AGENTS makes the member unknown",
   "M13 a hold file over the size cap makes the member unknown",
   "M14 a hold file that blocks a read makes the member unknown within the bound",
   "M15 a Stop preview is answered while a portrait read is blocked",
@@ -72,6 +77,10 @@ const LINES = [
   "T4g a bare remove beside a held state that could not be read asks and removes nothing",
   "T4h a bare remove with no held seat is unchanged: it removes in one step",
   "T4i a bare stop with a held seat asks and stops nothing",
+  "M19 a Manager holding MAX_HELD_AGENTS seats reads known with that count",
+  "M20 more than MAX_HELD_AGENTS held across two spaces reads unknown, never a lower count",
+  "T4j a bare stop beside a held state that could not be read asks and stops nothing",
+  "T4k a bare restart beside a held state that could not be read asks and restarts nothing",
 ] as const;
 type Line = typeof LINES[number];
 const graded = new Map<Line, boolean>();
@@ -82,7 +91,10 @@ const grade = (line: Line, ok: boolean, facts: Record<string, boolean | number |
 };
 const notReached = (line: Line, why: string): void => { reasons.set(line, why); };
 
+const MAX_HELD_AGENTS = MAX_MANAGER_MAX_AGENTS;
 const LIFECYCLE = "stoppedportraitlifecycleuid1";
+/** A distinct lifecycle token (26 to 32 lowercase letters and digits) per number. */
+const lifecycleOf = (n: number): string => `stoppedportraitlifecycle${String(n).padStart(4, "0")}`;
 const INSTANCE = "stopped-portrait-instance-a";
 const OTHER_INSTANCE = "stopped-portrait-instance-b";
 const SEAT = "synthetic-seat";
@@ -187,9 +199,11 @@ const operations = (setup: Setup): string[] => {
 const held = (instanceId = INSTANCE, lifecycleUid = LIFECYCLE): Held => ({ child: "live", hold: { state: "held", instanceId, lifecycleUid } });
 const A: Registration = { space: "space-a", instanceId: INSTANCE, title: TITLE };
 
-type Member = { state?: unknown; agents?: Array<{ id?: unknown; label?: unknown }> } | undefined;
+type Member = { state?: unknown; count?: unknown } | undefined;
 const memberOf = (frame: Frame | undefined): Member => (frame?.result?.heldAgents ?? undefined) as Member;
-const kind = (member: Member): string => member === undefined ? "absent" : member.state === "read" ? `read-${member.agents?.length ?? "x"}` : member.state === "unknown" ? "unknown" : "other";
+const kind = (member: Member): string => member === undefined ? "absent" : member.state === "known" ? `known-${typeof member.count === "number" ? member.count : "x"}` : member.state === "unknown" ? "unknown" : "other";
+const isKnown = (member: Member, count: number): boolean => member?.state === "known" && member.count === count && Object.keys(member).length === 2;
+const isUnknown = (member: Member): boolean => member?.state === "unknown" && Object.keys(member).length === 1;
 
 const countOf = (value: unknown): number => (Array.isArray(value) ? value.length : -1);
 const facts = (frame: Frame | undefined): Record<string, string | number> => ({ availability: String(frame?.result?.availability ?? "absent"), member: kind(memberOf(frame)),
@@ -224,8 +238,8 @@ async function cases(): Promise<void> {
   if (!m1) for (const line of [LINES[0], LINES[15], LINES[16]]) notReached(line, "setup-did-not-hold");
   else {
     const member = memberOf(m1.frame);
-    const one = member?.state === "read" && member.agents?.length === 1;
-    grade(LINES[0], one && member!.agents![0]!.label === LABEL && String(member!.agents![0]!.id).startsWith("held:"), facts(m1.frame));
+    const text = JSON.stringify(m1.frame.result);
+    grade(LINES[0], isKnown(member, 1) && !text.includes(SEAT) && !text.includes(LABEL) && !text.includes("held:") && !text.includes(LIFECYCLE), { ...facts(m1.frame), named: text.includes(SEAT), heldId: text.includes("held:") });
     const before = snapshot(m1.setup.seatRoot);
     const again = ask(m1.setup, { op: "service" });
     const afterRead = snapshot(m1.setup.seatRoot);
@@ -235,17 +249,17 @@ async function cases(): Promise<void> {
   }
 
   const grid: Array<[Line, Case, (member: Member) => boolean]> = [
-    [LINES[1], { registrations: [A], seats: [held(), held()] }, (m) => m?.state === "read" && m.agents?.length === 1],
-    [LINES[2], { registrations: [A], seats: [held(OTHER_INSTANCE, "stoppedportraitlifecycleuid2")] }, (m) => m?.state === "read" && m.agents?.length === 0],
-    [LINES[3], { registrations: [A, { space: "space-b" }], seats: [held(OTHER_INSTANCE, "stoppedportraitlifecycleuid2")] }, (m) => m?.state === "unknown"],
-    [LINES[4], { registrations: [A], seats: [held(), { child: "gone", unreadable: true }] }, (m) => m?.state === "unknown"],
-    [LINES[5], { registrations: [A], seats: [{ child: "gone", unreadable: true }] }, (m) => m?.state === "unknown"],
-    [LINES[6], { registrations: [A, { space: "space-b", instanceId: INSTANCE, title: "Beta" }], seats: [held()] }, (m) => m?.state === "unknown"],
-    [LINES[7], { registrations: [A], seats: [{ child: "gone", hold: { state: "ended", instanceId: INSTANCE } }] }, (m) => m?.state === "read" && m.agents?.length === 0],
-    [LINES[8], { registrations: [A], seats: [{ child: "gone", hold: { state: "held", instanceId: INSTANCE } }] }, (m) => m?.state === "read" && m.agents?.length === 0],
-    [LINES[10], { registrations: [A], seats: [held()], extraEnv: { COTAL_SEAT_ROOT: "/var/empty/not-the-managers-root" } }, (m) => m?.state === "unknown"],
-    [LINES[11], { registrations: [A], seats: [held()], filler: 70 }, (m) => m?.state === "unknown"],
-    [LINES[12], { registrations: [A], seats: [{ child: "live", hold: { state: "held", instanceId: INSTANCE }, padHold: 70 * 1024 }] }, (m) => m?.state === "unknown"],
+    [LINES[1], { registrations: [A], seats: [held(), held()] }, (m) => isKnown(m, 1)],
+    [LINES[2], { registrations: [A], seats: [held(OTHER_INSTANCE, "stoppedportraitlifecycleuid2")] }, (m) => isKnown(m, 0)],
+    [LINES[3], { registrations: [A, { space: "space-b" }], seats: [held(OTHER_INSTANCE, "stoppedportraitlifecycleuid2")] }, (m) => isUnknown(m)],
+    [LINES[4], { registrations: [A], seats: [held(), { child: "gone", unreadable: true }] }, (m) => isUnknown(m)],
+    [LINES[5], { registrations: [A], seats: [{ child: "gone", unreadable: true }] }, (m) => isUnknown(m)],
+    [LINES[6], { registrations: [A, { space: "space-b", instanceId: INSTANCE, title: "Beta" }], seats: [held()] }, (m) => isUnknown(m)],
+    [LINES[7], { registrations: [A], seats: [{ child: "gone", hold: { state: "ended", instanceId: INSTANCE } }] }, (m) => isKnown(m, 0)],
+    [LINES[8], { registrations: [A], seats: [{ child: "gone", hold: { state: "held", instanceId: INSTANCE } }] }, (m) => isKnown(m, 0)],
+    [LINES[10], { registrations: [A], seats: [held()], extraEnv: { COTAL_SEAT_ROOT: "/var/empty/not-the-managers-root" } }, (m) => isUnknown(m)],
+    [LINES[11], { registrations: [A], seats: [held()], filler: MAX_HELD_AGENTS }, (m) => isUnknown(m)],
+    [LINES[12], { registrations: [A], seats: [{ child: "live", hold: { state: "held", instanceId: INSTANCE }, padHold: 70 * 1024 }] }, (m) => isUnknown(m)],
   ];
   const outcomes = new Map<Line, Frame>();
   for (const [index, [line, testCase, check]] of grid.entries()) {
@@ -261,7 +275,7 @@ async function cases(): Promise<void> {
   else {
     const member = memberOf(unreadReply);
     const text = JSON.stringify(unreadReply);
-    grade(LINES[9], member?.state === "unknown" && Object.keys(member as object).length === 1 && !text.includes(SEAT) && !text.includes("held:"), { member: kind(member), keys: Object.keys(member ?? {}).length, named: text.includes(SEAT), heldId: text.includes("held:") });
+    grade(LINES[9], isUnknown(member) && !text.includes(SEAT) && !text.includes("held:"), { member: kind(member), keys: Object.keys(member ?? {}).length, named: text.includes(SEAT), heldId: text.includes("held:") });
   }
 
   // M14 and M15: a hold file that blocks a read (a FIFO with no writer). The member is unknown inside the bound, and a Stop preview on the same home is answered meanwhile.
@@ -273,7 +287,7 @@ async function cases(): Promise<void> {
     const preview = await askAsync(slow, { op: "stop" }, 15_000);
     const slowReply = await reading;
     // The 8 s here is a wall-clock cut with slack: it shows the member is unknown and the reply came back well inside it, and it does not measure the 2 s timer of the read.
-    grade(LINES[13], memberOf(slowReply.frame)?.state === "unknown" && slowReply.ms !== undefined && slowReply.ms < 8_000, { member: kind(memberOf(slowReply.frame)), answeredWithinBound: slowReply.ms !== undefined && slowReply.ms < 8_000 });
+    grade(LINES[13], isUnknown(memberOf(slowReply.frame)) && slowReply.ms !== undefined && slowReply.ms < 8_000, { member: kind(memberOf(slowReply.frame)), answeredWithinBound: slowReply.ms !== undefined && slowReply.ms < 8_000 });
     // One request is one process here, so this shows the portrait read holds no lock a Stop needs; it does not show one event loop serving both.
     grade(LINES[14], preview.frame?.ok === true && preview.frame.result?.state === "needs-confirm" && preview.ms !== undefined && preview.ms < 8_000, { state: String(preview.frame?.result?.state ?? "absent"), answeredWithinBound: preview.ms !== undefined && preview.ms < 8_000 });
   }
@@ -341,6 +355,37 @@ async function cases(): Promise<void> {
     const stopped = operations(bareStop).slice(before).includes("stop");
     if (reply?.ok !== true) notReached(LINES[26], "the-bare-stop-was-refused-and-not-asked");
     else grade(LINES[26], reply.result?.state === "needs-confirm" && !stopped, { state: String(reply.result?.state ?? "absent"), stopped });
+  }
+
+  // The bound. M19 and M20 are the two sides of MAX_HELD_AGENTS; the measuring step prints, for the 120-record read, the milliseconds the whole bridge request took
+  // (a node start included, so it is a ceiling for the read's own 2 s timer and not a measurement of it) and the bytes of the custody files the read had to open.
+  const bytesOf = (root: string): number => readdirSync(root).reduce((total, entry) => total + readdirSync(join(root, entry)).reduce((sum, file) => sum + lstatSync(join(root, entry, file)).size, 0), 0);
+  const manySeats = (count: number, first = 0): Held[] => Array.from({ length: count }, (_, n) => held(INSTANCE, lifecycleOf(first + n)));
+  const full = place("held-max", { registrations: [A], seats: manySeats(MAX_HELD_AGENTS) });
+  if (!full.installed) notReached(LINES[27], "setup-did-not-hold");
+  else {
+    const started = Date.now();
+    const reply = ask(full, { op: "service" });
+    const ms = Date.now() - started;
+    console.log(`INFO measure records=${MAX_HELD_AGENTS} ms=${ms} bytes=${bytesOf(full.seatRoot)}`);
+    grade(LINES[27], reply?.result?.availability === "stopped" && isKnown(memberOf(reply), MAX_HELD_AGENTS), facts(reply));
+  }
+  // Two spaces, each with its own registration, holding one more seat than the bound in total. The records cap is read first and also reads unknown here: the cell
+  // shows that no lower count is ever shown, not which of the two bounds fired.
+  const B: Registration = { space: "space-b", instanceId: OTHER_INSTANCE, title: "Beta" };
+  const across = portrait("held-across", { registrations: [A, B], seats: [...manySeats(MAX_HELD_AGENTS - 59, 0), ...Array.from({ length: 60 }, (_, n) => held(OTHER_INSTANCE, lifecycleOf(500 + n)))] });
+  if (!across) notReached(LINES[28], "setup-did-not-hold");
+  else grade(LINES[28], isUnknown(memberOf(across.frame)), facts(across.frame));
+
+  // The other two guards of the bare path, each beside a held state that could not be read: Stop always asks, and Restart asks when it is not confirmed.
+  for (const [line, op, action] of [[LINES[29], "stop", "stop"], [LINES[30], "restart", "restart"]] as const) {
+    const setup = place(`bare-${op}-unread`, { registrations: [A], seats: [{ child: "gone", unreadable: true }] });
+    if (!setup.installed) { notReached(line, "setup-did-not-hold"); continue; }
+    const before = operations(setup).length;
+    const reply = ask(setup, { op });
+    const acted = operations(setup).slice(before).includes(action);
+    if (reply?.ok !== true) notReached(line, "the-bare-request-was-refused-and-not-asked");
+    else grade(line, reply.result?.state === "needs-confirm" && !acted, { state: String(reply.result?.state ?? "absent"), acted });
   }
 }
 
