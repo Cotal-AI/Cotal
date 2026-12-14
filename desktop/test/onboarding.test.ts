@@ -58,7 +58,7 @@ const bundle = build({ root: fileURLToPath(new URL("..", import.meta.url)), logL
   const entry = output.output.find(file => file.type === "chunk" && file.isEntry);
   assert.ok(entry && "code" in entry); return entry.code;
 });
-async function app(options: { commandLineUnavailable?: boolean; takeCommandLineNote?: () => boolean; homeStatus?: Record<string, unknown>; serviceControl?: (request: Request) => Record<string, unknown> | undefined; relocated?: string; moveFails?: string; openFails?: string; installCode?: string; logoutError?: Frame["error"] | ((r: Request & Record<string, unknown>) => Frame["error"] | undefined); repairPlan?: Record<string, unknown>; repairApply?: Record<string, unknown>; removedAccount?: boolean; managerRefused?: boolean; seedFailed?: boolean; seedRepairFails?: boolean; managerStarting?: { reason: string; startedAgoMs: number }; recovery?: boolean; browserFailureAt?: number; copyFailure?: boolean; appReceipt?: AppUpdateReceipt; serviceRecord?: { target: string; outcome: string; code: number } | null; platform?: string; appVersion?: string; update?: UpdateStatus; nativeCheckError?: boolean; nativeCheckPending?: boolean; policyError?: boolean; policyPending?: boolean; policyHold?: boolean; appUpdate?: AppUpdate; autoUpdates?: boolean; registryLatest?: string; personal?: boolean; label?: string; kind?: string; account?: Record<string, unknown>; provider?: string; link?: string; installed?: boolean; installNotAnswering?: string | boolean; connected?: boolean; count?: number; serviceState?: string; loginReason?: string; setupCode?: string; statusError?: boolean | string; interrupted?: boolean; interruptedAbout?: boolean; runningAbout?: boolean; setup?: { phase: "running" | "ready" | "ended"; mutex: "held" | "released" | "unknown" }; loadedReceipt?: AppUpdateReceipt; agentsRead?: boolean; unreadableResult?: boolean; deliveryFailures?: { count: number; when: "before-take" | "after-take" }; storageFrom?: { local: Record<string, string>; session: Record<string, string> }; retainedOutcome?: { result: unknown }; sessionStorageThrows?: boolean; applyRefusedReason?: string; setupEndsAtFirstRead?: Record<string, unknown>; finishedStoppedUpdate?: string; mismatch?: boolean; loading?: boolean; otherProviderFailed?: boolean; ownProviderFailed?: boolean; oldDaemon?: boolean; switched?: boolean; credentialsKept?: { space: string; path: string; reason: string }[] } = {}, managerRows?: Record<string, unknown>[]) {
+async function app(options: { commandLineUnavailable?: boolean; takeCommandLineNote?: () => boolean; homeStatus?: Record<string, unknown>; serviceControl?: (request: Request) => Record<string, unknown> | undefined; relocated?: string; moveFails?: string; openFails?: string; installCode?: string; logoutError?: Frame["error"] | ((r: Request & Record<string, unknown>) => Frame["error"] | undefined); repairPlan?: Record<string, unknown>; repairApply?: Record<string, unknown>; removedAccount?: boolean; managerRefused?: boolean; seedFailed?: boolean; seedRepairFails?: boolean; managerStarting?: { reason: string; startedAgoMs: number }; recovery?: boolean; browserFailureAt?: number; copyFailure?: boolean; appReceipt?: AppUpdateReceipt; serviceRecord?: { target: string; outcome: string; code: number } | null; platform?: string; appVersion?: string; update?: UpdateStatus; nativeCheckError?: boolean; nativeCheckPending?: boolean; policyError?: boolean; policyPending?: boolean; policyHold?: boolean; appUpdate?: AppUpdate; autoUpdates?: boolean; registryLatest?: string; personal?: boolean; label?: string; kind?: string; account?: Record<string, unknown>; provider?: string; link?: string; installed?: boolean; installNotAnswering?: string | boolean; connected?: boolean; count?: number; serviceState?: string; loginReason?: string; setupCode?: string; statusError?: boolean | string; interrupted?: boolean; interruptedAbout?: boolean; runningAbout?: boolean; setup?: { phase: "running" | "ready" | "ended"; mutex: "held" | "released" | "unknown" }; loadedReceipt?: AppUpdateReceipt; agentsRead?: boolean; unreadableResult?: boolean; deliveryFailures?: { count: number; when: "before-take" | "after-take" }; storageFrom?: { local: Record<string, string>; session: Record<string, string> }; retainedOutcome?: { result: unknown }; sessionStorageThrows?: boolean; holdResultRead?: boolean; applyRefusedReason?: string; setupEndsAtFirstRead?: Record<string, unknown>; finishedStoppedUpdate?: string; mismatch?: boolean; loading?: boolean; otherProviderFailed?: boolean; ownProviderFailed?: boolean; oldDaemon?: boolean; switched?: boolean; credentialsKept?: { space: string; path: string; reason: string }[] } = {}, managerRows?: Record<string, unknown>[]) {
   const html = readFileSync(new URL("../index.html", import.meta.url), "utf8").replace(/<script\b[^>]*><\/script>/g, "");
   const dom = new JSDOM(html, { url: "http://localhost/", pretendToBeVisual: true, runScripts: "outside-only" });
   const win = dom.window, doc = win.document as Document;
@@ -100,7 +100,7 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
   let retained: unknown = options.retainedOutcome ? { attempt: "attempt-1", taken: "late", result: options.retainedOutcome.result } : undefined;
   let failuresLeft = options.deliveryFailures?.count ?? 0;
   const receiptReads = { deferred: 0, held: 0, unknown: 0, taken: options.retainedOutcome ? 1 : 0, delivered: 0, after: 0, failed: 0, loaded: 0 };
-  let releaseLogin: (() => void) | undefined, releaseSetup: (() => void) | undefined;
+  let releaseLogin: (() => void) | undefined, releaseSetup: (() => void) | undefined, releaseResultRead: (() => void) | undefined;
   let releaseOwnership: (() => void) | undefined;
   let holdManualCheck = false;
   let releaseManualCheck: (() => void) | undefined;
@@ -150,6 +150,8 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
       }
       if (cmd === "app_update_receipt") {
         if (!options.setup) return options.appReceipt;
+        // A cell can hold one read open, to see what the window shows while it waits for the answer.
+        if (options.holdResultRead) { options.holdResultRead = false; await new Promise<void>(resolve => { releaseResultRead = resolve; }); }
         // An older result the app took at start-up, before it saw this setup's mutex.
         if (options.loadedReceipt) { const loaded = options.loadedReceipt; options.loadedReceipt = undefined; receiptReads.loaded++; return loaded; }
         // Setup ends between the refused about and the window's first request for the result.
@@ -386,8 +388,10 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
   }
   // The window's own poll with no new status frame pushed first.
   const quietTick = async () => { await tick?.(); await settle(); };
+  const holdNextResultRead = () => { options.holdResultRead = true; };
+  const finishResultRead = async () => { assert.ok(releaseResultRead, "a result read is held"); const release = releaseResultRead; releaseResultRead = undefined; release(); await settle(); };
   const storage = () => ({ local: { ...win.localStorage }, session: options.sessionStorageThrows ? {} : { ...win.sessionStorage } }) as { local: Record<string, string>; session: Record<string, string> };
-  return { moveSetup, quietTick, receiptReads, storage, finishPolicy, finishOwnership, pauseCheck, finishCheck, pauseAutomaticCheck, finishAutomaticCheck, failApply, returnApply, holdApply, push: async () => { pushWatchStatus?.(); await settle(); }, dom, doc, node, click, calls, urls, nativeCalls, checkArgs, applyArgs, moveArgs, options, connect: () => { managers.set(manager.space, manager); }, arm: () => { installed = true; stopped = false; stoppedByYou = false; }, stop: () => { stopped = true; stoppedByYou = false; pushWatchStatus = undefined; closeWatch?.({ v: 1, event: "result", ok: true, result: { closed: true, watchMode: "push" } }); closeWatch = undefined; return new Promise(resolve => realTimeout(resolve, 0)); }, stopByYou: () => { stopped = true; stoppedByYou = true; pushWatchStatus = undefined; closeWatch?.({ v: 1, event: "result", ok: true, result: { closed: true, watchMode: "push" } }); closeWatch = undefined; return new Promise(resolve => realTimeout(resolve, 0)); }, emit: async (event: string, payload: unknown = null) => { fire(event, payload); await settle(); }, copied: () => copied, advance: (ms: number) => { now += ms; clock?.(); }, tick: async () => { pushWatchStatus?.(); await tick?.(); await settle(); }, login: async () => { assert.ok(releaseLogin); releaseLogin(); await settle(); }, setup: async () => { assert.ok(releaseSetup); releaseSetup(); await settle(); } };
+  return { moveSetup, quietTick, holdNextResultRead, finishResultRead, receiptReads, storage, finishPolicy, finishOwnership, pauseCheck, finishCheck, pauseAutomaticCheck, finishAutomaticCheck, failApply, returnApply, holdApply, push: async () => { pushWatchStatus?.(); await settle(); }, dom, doc, node, click, calls, urls, nativeCalls, checkArgs, applyArgs, moveArgs, options, connect: () => { managers.set(manager.space, manager); }, arm: () => { installed = true; stopped = false; stoppedByYou = false; }, stop: () => { stopped = true; stoppedByYou = false; pushWatchStatus = undefined; closeWatch?.({ v: 1, event: "result", ok: true, result: { closed: true, watchMode: "push" } }); closeWatch = undefined; return new Promise(resolve => realTimeout(resolve, 0)); }, stopByYou: () => { stopped = true; stoppedByYou = true; pushWatchStatus = undefined; closeWatch?.({ v: 1, event: "result", ok: true, result: { closed: true, watchMode: "push" } }); closeWatch = undefined; return new Promise(resolve => realTimeout(resolve, 0)); }, emit: async (event: string, payload: unknown = null) => { fire(event, payload); await settle(); }, copied: () => copied, advance: (ms: number) => { now += ms; clock?.(); }, tick: async () => { pushWatchStatus?.(); await tick?.(); await settle(); }, login: async () => { assert.ok(releaseLogin); releaseLogin(); await settle(); }, setup: async () => { assert.ok(releaseSetup); releaseSetup(); await settle(); } };
 }
 
 const installerStatus: UpdateStatus = { channel: "desktop", current: "0.164.7", latest: "0.165.0", lastCheck: "2026-11-14T07:00:00Z", lastResult: "available", automatic: false, notify: true };
@@ -1509,6 +1513,7 @@ for (const sessionStorageThrows of [false, true]) test(`late code 25 offers Inst
   let kept: ReturnType<SetupApp["storage"]>;
   try {
     await ownTicks(a); await shownAndFocused(a);
+    assert.deepEqual({ taken: a.receiptReads.taken, delivered: a.receiptReads.delivered > 0 }, { taken: 1, delivered: true }, "the late result was taken and reached the window");
     assert.equal(seen(a).recover, "Install again");
     assert.deepEqual(a.applyArgs, [], "no unsolicited dispatch");
     kept = a.storage();
@@ -1538,6 +1543,7 @@ test("late code 25: no apply over many ticks, one press sends one, and a refused
   try {
     for (let i = 0; i < 5; i++) { a.advance(60_000); await a.quietTick(); }
     await shownAndFocused(a);
+    assert.deepEqual({ taken: a.receiptReads.taken, delivered: a.receiptReads.delivered > 0 }, { taken: 1, delivered: true }, "the late result was taken and reached the window");
     assert.deepEqual(a.applyArgs, [], "no unsolicited dispatch");
     assert.equal(seen(a).recover, "Install again");
     await a.click("recover");
@@ -1557,6 +1563,8 @@ test("a setup that holds its mutex for many ticks is waited for, with no warning
     await shownAndFocused(a);
     assert.equal(a.node("connection-title").textContent, "Cotal is updating");
     assert.doesNotMatch(a.doc.body.textContent ?? "", /Cotal couldn't read the update result/);
+    assert.ok(a.receiptReads.held >= 10, `the window asked on its own ticks and was told held each time (${a.receiptReads.held} held answers)`);
+    assert.equal(a.receiptReads.unknown, 0);
     assert.equal(a.receiptReads.taken, 0);
   } finally { a.dom.window.close(); }
 });
@@ -1573,11 +1581,18 @@ test("three unknown answers in a row show the sentence and an action that asks f
     assert.notEqual(a.node("connection-title").textContent, "Cotal is updating");
     assert.doesNotMatch(a.doc.body.textContent ?? "", /Updated to Cotal/);
     assert.equal(a.node("recovery-panel").hidden, false, "an action is offered");
+    assert.equal(a.node("recover").textContent, "Check again");
     a.moveSetup(ended, setupEnds.success);
-    const asked = a.receiptReads.delivered + a.receiptReads.unknown;
-    await a.click("recover");
-    assert.ok(a.receiptReads.delivered + a.receiptReads.unknown > asked, "the action asks for the result again, not only the status");
-    assert.equal(a.receiptReads.taken, 1);
+    const checks = a.checkArgs.length, calls = a.calls.length;
+    a.holdNextResultRead();
+    a.node<HTMLButtonElement>("recover").click(); await settle();
+    // One observation: it says so at once and cannot be pressed again while it runs.
+    assert.equal(a.node("recover").textContent, "Checking the update result…");
+    assert.equal(a.node<HTMLButtonElement>("recover").disabled, true);
+    await a.finishResultRead();
+    assert.equal(a.receiptReads.taken, 1, "the action read the result");
+    assert.equal(a.checkArgs.length, checks, "it does not check for updates");
+    assert.equal(a.calls.slice(calls).some(call => ["install", "setup", "start"].includes(call.op)), false, "it starts nothing");
     assert.match(seen(a).applied ?? "", /0\.199\.0/);
     startedNothing(a);
   } finally { a.dom.window.close(); }
