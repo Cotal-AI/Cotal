@@ -36,8 +36,8 @@
  */
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { promises as fsp, chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { cpus, loadavg, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { bootToken, processStartToken, seatId } from "@cotal-ai/seat";
@@ -360,15 +360,35 @@ async function cases(): Promise<void> {
   // The bound. M19 and M20 are the two sides of MAX_HELD_AGENTS; the measuring step prints, for the 120-record read, the milliseconds the whole bridge request took
   // (a node start included, so it is a ceiling for the read's own 2 s timer and not a measurement of it) and the bytes of the custody files the read had to open.
   const bytesOf = (root: string): number => readdirSync(root).reduce((total, entry) => total + readdirSync(join(root, entry)).reduce((sum, file) => sum + lstatSync(join(root, entry, file)).size, 0), 0);
+  const filesOf = (root: string): number => readdirSync(root).reduce((total, entry) => total + readdirSync(join(root, entry)).length, 0);
   const manySeats = (count: number, first = 0): Held[] => Array.from({ length: count }, (_, n) => held(INSTANCE, lifecycleOf(first + n)));
   const full = place("held-max", { registrations: [A], seats: manySeats(MAX_HELD_AGENTS) });
   if (!full.installed) notReached(LINES[27], "setup-did-not-hold");
   else {
+    const loadBefore = loadavg()[0]!;
     const started = Date.now();
     const reply = ask(full, { op: "service" });
     const ms = Date.now() - started;
-    console.log(`INFO measure records=${MAX_HELD_AGENTS} ms=${ms} bytes=${bytesOf(full.seatRoot)}`);
+    // The load is the machine's 1-minute load average and its core count, read before and after the request, so a receipt says how loaded the run was; the figures are numbers only.
+    console.log(`INFO measure records=${MAX_HELD_AGENTS} ms=${ms} bytes=${bytesOf(full.seatRoot)} files=${filesOf(full.seatRoot)} load1-before=${loadBefore.toFixed(2)} load1-after=${loadavg()[0]!.toFixed(2)} cores=${cpus().length}`);
     grade(LINES[27], reply?.result?.availability === "stopped" && isKnown(memberOf(reply), MAX_HELD_AGENTS), facts(reply));
+    // A PROXY for the read's I/O, since the read does not exist at main: the same file work it would do over these 120 records, in this process, with fs.promises: one stat and one bounded read
+    // (at most 64 KiB) of each record and of each hold file. It is not the product's read and not its 2 s timer; it shows what the file work costs on this machine at this load. Five passes, the
+    // slowest printed, so one cold pass does not hide behind a warm one.
+    const passes: number[] = [];
+    for (let pass = 0; pass < 5; pass++) {
+      const begun = Date.now();
+      let read = 0;
+      for (const entry of readdirSync(full.seatRoot)) {
+        for (const file of ["record.json", "hold.json"]) {
+          const handle = await fsp.open(join(full.seatRoot, entry, file), "r");
+          try { const info = await handle.stat(); const buffer = Buffer.alloc(Math.min(info.size, 64 * 1024)); read += (await handle.read(buffer, 0, buffer.length, 0)).bytesRead; } finally { await handle.close(); }
+        }
+      }
+      passes.push(Date.now() - begun);
+      if (pass === 0) console.log(`INFO proxy-read records=${MAX_HELD_AGENTS} bytes-read=${read}`);
+    }
+    console.log(`INFO proxy-read passes-ms=${passes.join(",")} slowest-ms=${Math.max(...passes)} limit-ms=2000 load1=${loadavg()[0]!.toFixed(2)} cores=${cpus().length}`);
   }
   // Two spaces, each with its own registration, holding one more seat than the bound in total. The records cap is read first and also reads unknown here: the cell
   // shows that no lower count is ever shown, not which of the two bounds fired.
