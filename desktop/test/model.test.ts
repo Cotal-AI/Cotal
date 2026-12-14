@@ -247,7 +247,7 @@ test("expired credentials and pending approval refusals map to their recovery ac
   });
   assert.deepEqual(refusalView("SERVICE_STOPPED"), {
     title: "The background service is stopped",
-    description: "You stopped the background service. Start it to run agents on this computer again.",
+    description: "Start it to manage agents on this computer.",
     action: "start",
     label: "Start service",
   });

@@ -2118,7 +2118,7 @@ test("Start service starts a stopped background service and leaves no notice", a
     await a.stopByYou();
     await a.tick();
     assert.equal(a.node("recover").textContent, "Start service");
-    assert.equal(a.node("connection-description").textContent, "You stopped the background service. Start it to run agents on this computer again.");
+    assert.equal(a.node("connection-description").textContent, "Start it to manage agents on this computer.");
     assert.equal(a.node("details").hidden, true);
     assert.equal(a.node<HTMLButtonElement>("connect").disabled, true);
     const from = a.calls.length;
@@ -2194,7 +2194,7 @@ test("a stop the person made reads Service stopped in the window and the tray", 
     await a.stopByYou();
     await a.tick();
     assert.equal(a.node("connection-title").textContent, "The background service is stopped");
-    assert.equal(a.node("connection-description").textContent, "You stopped the background service. Start it to run agents on this computer again.");
+    assert.equal(a.node("connection-description").textContent, "Start it to manage agents on this computer.");
     assert.equal(a.node("sidebar-status-word").textContent, "Needs you");
     assert.equal(a.node("recover").textContent, "Start service");
   } finally { a.dom.window.close(); }
