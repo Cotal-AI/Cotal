@@ -189,7 +189,7 @@ export class AgentApps {
   apps: AgentApp[] | undefined;
   management: AppResult["management"];
   private serviceOwner: ServiceOwner | undefined;
-  private installedBeforeOwnerChanged: { title: string; uv: boolean } | undefined;
+  private installedBeforeOwnerChanged: { name: string; package?: string; title: string; uv: boolean } | undefined;
   get readOnly(): boolean { return this.unknownChange || !!this.error || this.management !== undefined && this.management !== "local" && this.management !== "service"; }
   get showCheckAgain(): boolean { return this.unknownChange || !!this.error || !this.readOnly || this.management === "no-user-services"; }
   get showFixConnection(): boolean { return this.readOnly && !this.showCheckAgain && this.management !== "checking"; }
@@ -299,7 +299,10 @@ export class AgentApps {
         this.retireClaim();
         this.management = result.management;
         this.serviceOwner = result.serviceOwner;
-        if (this.management !== "other-copy") this.installedBeforeOwnerChanged = undefined;
+        // The install's own sentence stands only while another copy runs the service and the same app is still installed.
+        const claimed = this.installedBeforeOwnerChanged;
+        const stillInstalled = claimed && this.apps.some(item => item.name === claimed.name && item.package === claimed.package && item.state !== "missing");
+        if (this.management !== "other-copy" || !stillInstalled) this.installedBeforeOwnerChanged = undefined;
         if (observeOnly) { this.unknownChange = false; this.message = ""; }
         if (this.readOnly) {
           if (this.servicePending) this.message = "";
@@ -388,7 +391,8 @@ export class AgentApps {
       if (result.serviceOwner) {
         this.management = "other-copy";
         this.serviceOwner = result.serviceOwner;
-        this.installedBeforeOwnerChanged = { title, uv: !!app && usesUv(app) };
+        const installedPackage = result.app?.package ?? app?.package;
+        this.installedBeforeOwnerChanged = { name, ...(installedPackage ? { package: installedPackage } : {}), title, uv: !!app && usesUv(app) };
         this.servicePending = this.waitingForAgents = false;
         this.host.announce(this.ownerMessage);
         return;
