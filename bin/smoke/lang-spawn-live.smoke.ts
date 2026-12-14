@@ -139,7 +139,7 @@ try {
 
   const mk = (runId: string) => new MeshHandler(
     nc, kv, js, jsm,
-    { space: SPACE, endpoint: "manager", runId, caller: CALLER, instanceId: "i".repeat(26), epoch: 1, holder: { id: "cli-run", lifecycleUid: "u_langspawn" }, defaultCheckpointTimeout: "1h" },
+    { space: SPACE, endpoint: "manager", runId, caller: CALLER, instanceId: "i".repeat(26), epoch: 1, holder: { id: "cli-run", lifecycleUid: "u_langspawn" }, defaultCheckpointTimeout: "1h", drive: "local" },
     new EpfSettleWatcher(jsm, SPACE, 3_000),
     () => Date.now(),
   );

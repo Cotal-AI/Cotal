@@ -56,7 +56,7 @@ try {
       space: SPACE, endpoint: EP, runId: run,
       caller: { owner: "local", actor: "wf_migration", uid: "a".repeat(26) },
       instanceId: "i".repeat(26), epoch: 1,
-      holder: { id: "manager", lifecycleUid: "u_migration" }, defaultCheckpointTimeout: "1h",
+      holder: { id: "manager", lifecycleUid: "u_migration" }, defaultCheckpointTimeout: "1h", drive: "local",
     }, new EpfSettleWatcher(jsm, SPACE, 3_000), Date.now);
     const source = kind === "sleep" ? 'await sleep("30m");' : 'await wait(message(channel("general")), { timeout: "30m" });';
     const drive = startRun(js, jsm, {

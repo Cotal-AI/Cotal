@@ -147,7 +147,7 @@ try {
   const authority = createRunScopeAuthority(planes, waiting, lease);
   const admission = () => readRunAdmission(jsm, SPACE, EP, waiting);
   const waitHost = createRunWaitHost(planes, authority, admission);
-  const handler = { ...createRunEffectHost(planes, { space: SPACE, endpoint: EP, runId: waiting, caller: { owner, actor: "cli", uid: caller.uid }, instanceId: state.instanceId, epoch: 1, holder: { id: lease.holder, lifecycleUid: state.lifecycleUid }, defaultCheckpointTimeout: "1h" }, authority, admission) };
+  const handler = { ...createRunEffectHost(planes, { space: SPACE, endpoint: EP, runId: waiting, caller: { owner, actor: "cli", uid: caller.uid }, instanceId: state.instanceId, epoch: 1, holder: { id: lease.holder, lifecycleUid: state.lifecycleUid }, defaultCheckpointTimeout: "1h", drive: "local" }, authority, admission) };
   let fetched = false, fetchRefusal = "";
   handler.wait = async (_request, ctx) => {
     await ctx.bind({ waitChannel: "build" });

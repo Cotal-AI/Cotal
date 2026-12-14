@@ -181,7 +181,7 @@ const driver = async (runId: string, takeoverId: string, epoch = EPOCH, holder =
   const authority = createRunScopeAuthority(hostPlanes, runId, { holder, epoch, fencingToken, takeoverId });
   const handler = { ...createRunEffectHost(hostPlanes, {
     space: S, endpoint: EP, runId, caller: runDriverCaller(runId), instanceId: IID, epoch,
-    holder: { id: holder, lifecycleUid: "u_rdauth" }, defaultCheckpointTimeout: "1h",
+    holder: { id: holder, lifecycleUid: "u_rdauth" }, defaultCheckpointTimeout: "1h", drive: "local",
   }, authority, admissionOf(hostPlanes, runId)) };
   const kv = runRecordView(rawKv, createRunRecordHost(hostPlanes, EP, runId), S);
   return { nc, js, jsm, kv, rawKv, hostPlanes, handler };
@@ -237,7 +237,7 @@ try {
   const kv = await openRecordsBucket(nc, S);
   const handler = new MeshHandler(
     nc, kv, js, jsm,
-    { space: S, endpoint: EP, runId: "run-admin", caller: runDriverCaller("run-admin"), instanceId: IID, epoch: EPOCH, holder: { id: "cli", lifecycleUid: "u_rdauth" }, defaultCheckpointTimeout: "1h" },
+    { space: S, endpoint: EP, runId: "run-admin", caller: runDriverCaller("run-admin"), instanceId: IID, epoch: EPOCH, holder: { id: "cli", lifecycleUid: "u_rdauth" }, defaultCheckpointTimeout: "1h", drive: "local" },
     new EpfSettleWatcher(jsm, S, 1_000),
     () => Date.now(),
   );
@@ -646,7 +646,7 @@ const A = await driver(RUN_A, TK_A);
   const trusted = parent.hostPlanes;
   const handler = new MeshHandler(trusted.nc, trusted.kv, trusted.js, trusted.jsm, {
     space: S, endpoint: EP, runId: parentId, caller: runDriverCaller(parentId), instanceId: IID, epoch: EPOCH,
-    holder: { id: "manager", lifecycleUid: "u_rdauth" }, defaultCheckpointTimeout: "1h",
+    holder: { id: "manager", lifecycleUid: "u_rdauth" }, defaultCheckpointTimeout: "1h", drive: "local",
   }, new EpfSettleWatcher(trusted.jsm, S));
   await createRunSpec(parent.kv, EP, parentId, { pins, createdAt: pins.startedAt });
   await recordRunProgram(parent.kv, EP, { v: 1, run: parentId, source, at: pins.startedAt });
@@ -724,7 +724,7 @@ const A = await driver(RUN_A, TK_A);
     const watcher = new EpfSettleWatcher((ref) => inner.readSettle(ref.token), 50);
     const handler = new MeshHandler(hostPlanes.nc, hostPlanes.kv, hostPlanes.js, hostPlanes.jsm, {
       space: S, endpoint: EP, runId, caller: runDriverCaller(runId), instanceId: IID, epoch: EPOCH,
-      holder: { id: "manager", lifecycleUid: "u_rdauth" }, defaultCheckpointTimeout: "1h",
+      holder: { id: "manager", lifecycleUid: "u_rdauth" }, defaultCheckpointTimeout: "1h", drive: "local",
     }, watcher, () => Date.now(), { pauses, waits, authority, admission: admissionOf(hostPlanes, runId) });
     const driven = startRun(drvJs, drvJsm, {
       space: S, endpoint: EP, runId,
@@ -964,7 +964,7 @@ const A = await driver(RUN_A, TK_A);
   const planes = { ...H.hostPlanes, kv: slowKv };
   const authority = createRunScopeAuthority(planes, runId, lease(takeover, 1));
   const binding = { space: S, endpoint: EP, runId, caller: runDriverCaller(runId), instanceId: IID,
-    epoch: EPOCH, holder: { id: "manager", lifecycleUid: "u_rdauth" }, defaultCheckpointTimeout: "1h" };
+    epoch: EPOCH, holder: { id: "manager", lifecycleUid: "u_rdauth" }, defaultCheckpointTimeout: "1h", drive: "local" };
   const effectHost = createRunEffectHost(planes, binding, authority, admissionOf(planes, runId));
   let token: string | undefined;
   const handler = { ...effectHost, sleep(req: Parameters<typeof effectHost.sleep>[0], ctx: Parameters<typeof effectHost.sleep>[1]) {
@@ -1007,7 +1007,7 @@ const A = await driver(RUN_A, TK_A);
     const planes = { ...H.hostPlanes, kv: slowKv };
     const authority = createRunScopeAuthority(planes, runId, lease(takeover, 1));
     const binding = { space: S, endpoint: EP, runId, caller: runDriverCaller(runId), instanceId: IID,
-      epoch: EPOCH, holder: { id: "manager", lifecycleUid: "u_rdauth" }, defaultCheckpointTimeout: "1h" };
+      epoch: EPOCH, holder: { id: "manager", lifecycleUid: "u_rdauth" }, defaultCheckpointTimeout: "1h", drive: "local" };
     const effectHost = createRunEffectHost(planes, binding, authority, admissionOf(planes, runId));
     let why = "";
     const handler = { ...effectHost, async wait(req: Parameters<typeof effectHost.wait>[0], ctx: Parameters<typeof effectHost.wait>[1]) {
@@ -1103,7 +1103,7 @@ const A = await driver(RUN_A, TK_A);
     const Q = await driver(runPost, takeoverPost);
     const handler = new MeshHandler(
       Q.hostPlanes.nc, Q.hostPlanes.kv, Q.hostPlanes.js, Q.hostPlanes.jsm,
-      { space: S, endpoint: EP, runId: runPost, caller: runDriverCaller(runPost), instanceId: IID, epoch: EPOCH, holder: { id: "manager", lifecycleUid: "u_rdauth" }, defaultCheckpointTimeout: "1h" },
+      { space: S, endpoint: EP, runId: runPost, caller: runDriverCaller(runPost), instanceId: IID, epoch: EPOCH, holder: { id: "manager", lifecycleUid: "u_rdauth" }, defaultCheckpointTimeout: "1h", drive: "local" },
       new EpfSettleWatcher(Q.hostPlanes.jsm, S, 1_000),
       () => Date.now(),
     );

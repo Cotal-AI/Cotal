@@ -359,7 +359,7 @@ export const cotalLangRunHost: RunHost = {
     const handler = createRunEffectHost(mediator, {
       space: planes.space, endpoint: req.endpoint, runId: req.runId,
       caller: runDriverCaller(req.runId, admitted.caller.owner), instanceId: req.instanceId, epoch: req.epoch,
-      holder: req.holder, defaultCheckpointTimeout: req.defaultCheckpointTimeout,
+      holder: req.holder, defaultCheckpointTimeout: req.defaultCheckpointTimeout, drive: "hosted",
     }, authority, admission, cancellationObserved);
     const records = createRunRecordHost(mediator, req.endpoint, req.runId);
     const driveReq = {

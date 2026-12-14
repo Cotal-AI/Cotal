@@ -120,7 +120,7 @@ const brokerFired = async (token: string, epoch = EPOCH): Promise<boolean> => {
 const NOW = Date.now(); // real schedules need real wall-clock deadlines
 const binding = {
   space: SPACE, endpoint: EP, runId: "r-cp", caller: CALLER, instanceId: IID, epoch: EPOCH, holder: HOLDER,
-  defaultCheckpointTimeout: "1h",
+  defaultCheckpointTimeout: "1h", drive: "local",
 };
 const handler = new MeshHandler(nc, kv, js, jsm, binding, new EpfSettleWatcher(jsm, SPACE, 3_000), () => NOW);
 const deps = { kv, js, jsm, space: SPACE, endpoint: EP };

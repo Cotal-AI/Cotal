@@ -183,7 +183,7 @@ const ctxOf = (requestId: string) => ({
 const handlerWith = (lag?: LoopLagObserver, clock: () => number = () => Date.now(), onStarved?: (note: string) => void) =>
   new MeshHandler(
     nc, kv, js, jsm,
-    { space: SPACE, endpoint: EP, runId: "r-starve", caller: CALLER, instanceId: IID, epoch: EPOCH, holder: HOLDER, defaultCheckpointTimeout: "1h" },
+    { space: SPACE, endpoint: EP, runId: "r-starve", caller: CALLER, instanceId: IID, epoch: EPOCH, holder: HOLDER, defaultCheckpointTimeout: "1h", drive: "local" },
     new EpfSettleWatcher(jsm, SPACE, 1_000),
     clock,
     undefined,
@@ -390,7 +390,7 @@ const handlerWith = (lag?: LoopLagObserver, clock: () => number = () => Date.now
   const absorbed: string[] = [];
   const handler = new MeshHandler(
     nc, kv, js, latePlane,
-    { space: SPACE, endpoint: EP, runId: "r-starve", caller: CALLER, instanceId: IID, epoch: EPOCH, holder: HOLDER, defaultCheckpointTimeout: "1h" },
+    { space: SPACE, endpoint: EP, runId: "r-starve", caller: CALLER, instanceId: IID, epoch: EPOCH, holder: HOLDER, defaultCheckpointTimeout: "1h", drive: "local" },
     new EpfSettleWatcher(latePlane, SPACE, 300),
     () => Date.now(),
     undefined,
@@ -550,7 +550,7 @@ const handlerWith = (lag?: LoopLagObserver, clock: () => number = () => Date.now
   const boom = new Error("the endpoint's fact stream is gone");
   const faulted = new MeshHandler(
     nc, kv, js, jsm,
-    { space: SPACE, endpoint: EP, runId: "r-starve", caller: CALLER, instanceId: IID, epoch: EPOCH, holder: HOLDER, defaultCheckpointTimeout: "1h" },
+    { space: SPACE, endpoint: EP, runId: "r-starve", caller: CALLER, instanceId: IID, epoch: EPOCH, holder: HOLDER, defaultCheckpointTimeout: "1h", drive: "local" },
     { awaitSettle: () => Promise.reject(boom) },
     () => Date.now(),
     undefined,

@@ -521,7 +521,7 @@ const CLI_IID = "c".repeat(26);
 const CLI_HOLDER = { id: "cli-run-3f9ab210", lifecycleUid: "u_cli_meshspawn" };
 const mkAs = (runId: string, holder: { id: string; lifecycleUid: string }, instanceId: string): MeshHandler => new MeshHandler(
   nc, kv, js, jsm,
-  { space: SPACE, endpoint: EP, runId, caller: CALLER, instanceId, epoch: 1, holder, defaultCheckpointTimeout: "1h" },
+  { space: SPACE, endpoint: EP, runId, caller: CALLER, instanceId, epoch: 1, holder, defaultCheckpointTimeout: "1h", drive: "local" },
   new EpfSettleWatcher(jsm, SPACE, 3_000),
   () => Date.now(),
 );
@@ -1623,7 +1623,7 @@ log("winner", out.index);
   const ISSUED_REF = { space: SPACE, owner: "local", actor: "starter", uid: "u".repeat(26), generation: "g1" };
   const withAdmission = (runId: string, admission: () => Promise<unknown>, drive: "local" | "hosted" = "local"): MeshHandler => new MeshHandler(
     nc, kv, js, jsm,
-    { space: SPACE, endpoint: EP, runId, caller: CALLER, instanceId: DRIVER_IID, epoch: 1, holder: HOLDER, defaultCheckpointTimeout: "1h", drive } as never,
+    { space: SPACE, endpoint: EP, runId, caller: CALLER, instanceId: DRIVER_IID, epoch: 1, holder: HOLDER, defaultCheckpointTimeout: "1h", drive },
     new EpfSettleWatcher(jsm, SPACE, 3_000),
     () => Date.now(),
     { pauses: {}, waits: {}, authority: {}, admission } as never,

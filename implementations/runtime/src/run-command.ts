@@ -469,7 +469,7 @@ async function drive(
     const handler = createRunEffectHost(mediator, {
       space: planes.space, endpoint, runId, caller: runDriverCaller(runId), instanceId: who.instanceId,
       epoch, holder: { id: who.id, lifecycleUid: who.lifecycleUid },
-      defaultCheckpointTimeout: values.timeout ?? "1h",
+      defaultCheckpointTimeout: values.timeout ?? "1h", drive: "local",
     }, authority, () => readRunAdmission(mediator.jsm, planes.space, endpoint, runId));
     const req = {
       space: planes.space,

@@ -81,6 +81,14 @@ export interface MeshHandlerBinding {
    * deadline is the authority from then on, so changing this never moves a pause already taken.
    */
   readonly defaultCheckpointTimeout: string;
+  /**
+   * Who drives this handler: `local` for a `cotal run` process that mints its own driver credentials
+   * from the space signer, `hosted` for a Manager's drive. REQUIRED with no default, so a third place
+   * that builds a binding fails to typecheck until it says which it is. Each site passes a literal; it
+   * is never read from the program, the journal, the admission or the wire. An embedder that opens its
+   * own driver planes already holds that authority.
+   */
+  readonly drive: "local" | "hosted";
 }
 /** How the handler learns that a checkpoint settled. Injected so a test can drive it directly. */
 export interface SettleWatcher {

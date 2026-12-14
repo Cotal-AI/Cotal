@@ -124,7 +124,7 @@ const waitPast = async (deadline: number) => {
 };
 const handler = new MeshHandler(
   nc, kv, js, jsm,
-  { space: SPACE, endpoint: EP, runId: "r-sleep", caller: CALLER, instanceId: IID, epoch: EPOCH, holder: HOLDER, defaultCheckpointTimeout: "1h" },
+  { space: SPACE, endpoint: EP, runId: "r-sleep", caller: CALLER, instanceId: IID, epoch: EPOCH, holder: HOLDER, defaultCheckpointTimeout: "1h", drive: "local" },
   new EpfSettleWatcher(jsm, SPACE, 3_000),
   () => CLOCK,
 );
@@ -154,7 +154,7 @@ const TOKEN = "cnRlc3Rfc2xlZXBfdG9rZW5fMDAwMQ";
 // A 1ms relative sleep has elapsed before the first mint can be considered.
 {
   const binding = { space: SPACE, endpoint: EP, runId: "r-sleep", caller: CALLER,
-    instanceId: IID, epoch: EPOCH, holder: HOLDER, defaultCheckpointTimeout: "1h" };
+    instanceId: IID, epoch: EPOCH, holder: HOLDER, defaultCheckpointTimeout: "1h", drive: "local" };
   let reads = 0;
   let afterRead: (() => void) | undefined;
   const slowKv = new Proxy(kv, {
@@ -275,7 +275,7 @@ const TOKEN = "cnRlc3Rfc2xlZXBfdG9rZW5fMDAwMQ";
   const TOKEN2 = "cnRlc3RfYXR0YWNoX3Rva2VuXzAwMDI";
   const live = new MeshHandler(
     nc, kv, js, jsm,
-    { space: SPACE, endpoint: EP, runId: "r-sleep", caller: CALLER, instanceId: IID, epoch: EPOCH, holder: HOLDER, defaultCheckpointTimeout: "1h" },
+    { space: SPACE, endpoint: EP, runId: "r-sleep", caller: CALLER, instanceId: IID, epoch: EPOCH, holder: HOLDER, defaultCheckpointTimeout: "1h", drive: "local" },
     new EpfSettleWatcher(jsm, SPACE, 3_000),
     () => Date.now(),
   );
@@ -324,7 +324,7 @@ const TOKEN = "cnRlc3Rfc2xlZXBfdG9rZW5fMDAwMQ";
   const TOKEN3 = "cnRlc3Rfb3ZlcmR1ZV90b2tlbl8wMDAz";
   const live = new MeshHandler(
     nc, kv, js, jsm,
-    { space: SPACE, endpoint: EP, runId: "r-sleep", caller: CALLER, instanceId: IID, epoch: EPOCH, holder: HOLDER, defaultCheckpointTimeout: "1h" },
+    { space: SPACE, endpoint: EP, runId: "r-sleep", caller: CALLER, instanceId: IID, epoch: EPOCH, holder: HOLDER, defaultCheckpointTimeout: "1h", drive: "local" },
     new EpfSettleWatcher(jsm, SPACE, 3_000),
     () => Date.now(),
   );
