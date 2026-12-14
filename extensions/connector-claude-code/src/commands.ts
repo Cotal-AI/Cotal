@@ -82,6 +82,7 @@ export function claudeCommands(o: ClaudeCommandsOptions): CommandDispatcher {
       return o.publishes?.() === true;
     },
     unsupported,
+    awaiting: () => o.feed()?.awaiting() ?? false,
     watch(changed) {
       const stop = o.feed()?.watch(changed);
       if (stop) o.onStop?.(stop);
