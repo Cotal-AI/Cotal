@@ -1295,6 +1295,8 @@
     "smoke:daemon-stop": "pnpm --dir bin build && tsx bin/smoke/daemon-stop.smoke.ts",
     "smoke:daemon-service-manage": "pnpm --dir bin build && tsx bin/smoke/daemon-service-manage.smoke.ts",
     "smoke:daemon-name": "tsx bin/smoke/daemon-name.smoke.ts",
+    "smoke:daemon-handoff-protocol": "tsx bin/smoke/daemon-handoff-protocol.smoke.ts",
+    "smoke:daemon-hold-record": "tsx bin/smoke/daemon-hold-record.smoke.ts",
     "smoke:daemon-setup-wait": "tsx bin/smoke/daemon-setup-wait.smoke.ts",
     "smoke:daemon-manager-start-admission": "tsx bin/smoke/daemon-manager-start-admission.smoke.ts",
     "smoke:enable-during-backoff": "tsx bin/smoke/enable-during-backoff.smoke.ts",
