@@ -213,7 +213,7 @@ if (args.includes("--published-watcher")) {
       }, { v: 1, previous: "0.192.0", target: "0.192.1", installed: "0.192.1", phase: "verified-ready",
         reason: "fixture updater ended after reconciliation", recordedAt: new Date().toISOString(), execution: join(root, "execution.json"), snapshot,
         admission: { disposition: "deferred", occupied: 1, hostedSpaces: ["alpha"], reason },
-      }, []);
+      }, [], root);
     } finally { release(); }
   } else releaseWatcherActivation(entry, "0.192.1");
   let occupied = true;
