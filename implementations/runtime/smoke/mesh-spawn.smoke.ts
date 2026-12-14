@@ -1693,17 +1693,27 @@ log("winner", out.index);
   const settledRows = (rows: JournalEntry[]) => rows.filter((e) => e.state === "settled");
   const invokesStart = spawnInvokes.length;
   const allocStart = allocations.length;
+  const spawnCalls = { n: 0 };
+  const counted = (h: MeshHandler): MeshHandler => {
+    const real = h.spawn.bind(h);
+    h.spawn = (req, ctx) => { spawnCalls.n += 1; return real(req, ctx); };
+    return h;
+  };
   const first = await withDeadline(driven({
-    space: SPACE, endpoint: EP, kv, runId: "sp-11l", lease: lease(), source: REFUSED, handler: mk("sp-11l"),
+    space: SPACE, endpoint: EP, kv, runId: "sp-11l", lease: lease(), source: REFUSED, handler: counted(mk("sp-11l")),
   }), 30_000, "the run whose spawn is refused");
+  const callsFirst = spawnCalls.n;
+  c("the spawn effect is called once in the first drive", callsFirst === 1, { calls: callsFirst });
   const rowsBefore = settledRows(await journalEntries("sp-11l", "spawn"));
   c("a refused spawn completes the run, leaves one failed L4000 row in its journal, and sends the Manager nothing",
     first?.status === "completed" && rowsBefore.length === 1 && rowsBefore[0]?.status === "failed" && rowsBefore[0]?.error?.code === "L4000"
       && spawnInvokes.length === invokesStart && allocations.length === allocStart,
     { status: first?.status, rows: rowsBefore.map((e) => ({ status: e.status, error: e.error })), invokes: spawnInvokes.length - invokesStart });
   const resumed = await withDeadline(driveRun(js, jsm, {
-    space: SPACE, endpoint: EP, kv, runId: "sp-11l", source: REFUSED, lease: lease(), handler: mk("sp-11l"),
+    space: SPACE, endpoint: EP, kv, runId: "sp-11l", source: REFUSED, lease: lease(), handler: counted(mk("sp-11l")),
   }).catch((e: unknown) => ({ status: "threw" as const, error: String((e as Error)?.message).slice(0, 160) })), 30_000, "the resume of the refused run");
+  c("and zero times in the resume, so the refusal is read back from its row, not decided again",
+    spawnCalls.n === callsFirst, { first: callsFirst, afterResume: spawnCalls.n });
   const rowsAfter = settledRows(await journalEntries("sp-11l", "spawn"));
   c("a resume replays the refusal from its row: the run completes again and the Manager still sees no request",
     resumed?.status === "completed" && spawnInvokes.length === invokesStart && allocations.length === allocStart,
@@ -1735,7 +1745,7 @@ log("winner", out.index);
 await serve2.stop();
 await Promise.allSettled(terminals);
 await nc.drain().catch(() => undefined);
-const EXPECTED_CELLS = 132;
+const EXPECTED_CELLS = 134;
 const ran = ok + fail;
 console.log(`mesh-spawn.smoke: ${ok} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {
