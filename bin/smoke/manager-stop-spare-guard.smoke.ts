@@ -51,6 +51,9 @@ const SPARE_COVERAGE = new Set([
   // Cells 2 and 3 call `first.stop()` so the sleeping Codex seat survives for the second Manager to wake;
   // teardown in `finally` stops both Managers with `{ withAgents: true }`.
   "implementations/manager/smoke/codex-wake-after-restart.smoke.ts",
+  // Its control calls `first.stop()` so the custodied Codex seat is released for the second Manager to adopt;
+  // teardown in `finally` stops with `{ withAgents: true }`.
+  "implementations/manager/smoke/codex-live-move.smoke.ts",
 ]);
 
 /**
