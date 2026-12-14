@@ -18,8 +18,8 @@ const pause = (): Promise<void> => new Promise((r) => setTimeout(r, POLL_MS));
  * waited for.
  *
  * Only a seat that is in the roster and not asleep can still be starting. One that is offline, asleep or
- * stopped has no card to wait for, so the wait ends at once when the roster no longer shows the seat or
- * shows it asleep. A seat that is live and never shows a card waits the whole bound at each read.
+ * stopped has no card to wait for, so the wait ends at once when the seat is absent from the roster or
+ * shown asleep. A seat that is live and never shows a card waits the whole bound at each read.
  */
 export async function awaitServed(
   m: Seen,
@@ -48,7 +48,7 @@ function recentStart(m: Seen, seat: SeatRef): number | undefined {
 /**
  * The seat's card for a read that must not make a command wait where it completed at once before: it waits
  * only on evidence that a card is coming, that is a seat whose process {@link recentStart} dates. The wait
- * ends when the card shows, the seat leaves the roster or sleeps, or the seat is no longer young.
+ * ends when the card shows, the seat leaves the roster or sleeps, or the seat's age reaches {@link SERVE_MS}.
  */
 export async function awaitYoungServed(m: Seen, seat: SeatRef): Promise<PresenceAgentEndpoint | undefined> {
   while (m.served(seat) === undefined && recentStart(m, seat) !== undefined) await pause();
