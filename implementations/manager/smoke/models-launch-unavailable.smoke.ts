@@ -39,11 +39,11 @@ const asked: (Pick<LaunchOpts, "cwd" | "resume"> | undefined)[] = [];
 let launched = 0;
 /** A connector whose launch preflight answers `refusal` (or throws it, given an Error), with a one-model
  *  catalog, none, or one whose read fails, needing the programs in `requires`. */
-function fixture(name: string, refusal: string | Error | undefined, catalog: "listed" | "none" | "unreadable", requires?: string[]): void {
+function fixture(name: string, refusal: string | Error | undefined, catalog: "listed" | "none" | "unreadable" | "unreadable.", requires?: string[]): void {
   const connector: Connector = {
     kind: "connector", name, ...(requires ? { requires } : {}),
     ...(catalog === "listed" ? { listModels: async () => ({ models: [{ id: "fixture-model" }] }) } : {}),
-    ...(catalog === "unreadable" ? { listModels: async () => { throw new Error("fixture catalog is unreadable"); } } : {}),
+    ...(catalog === "unreadable" || catalog === "unreadable." ? { listModels: async () => { throw new Error(`fixture catalog is ${catalog}`); } } : {}),
     launchUnavailable: (opts) => {
       asked.push(opts);
       if (refusal instanceof Error) throw refusal;
@@ -56,6 +56,7 @@ function fixture(name: string, refusal: string | Error | undefined, catalog: "li
 fixture("signed-out", REASON, "listed");
 fixture("signed-out-blind", REASON, "none");
 fixture("signed-out-unreadable", REASON, "unreadable");
+fixture("signed-out-unreadable-sentence", REASON, "unreadable.");
 fixture("signed-in", undefined, "listed");
 fixture("preflight-throws", new Error(THROWN), "listed");
 fixture("signed-out-absent", REASON, "listed", [ABSENT]);
@@ -100,7 +101,7 @@ try {
     absent?.supported === false && absent.models.length === 0 && absent.unavailable?.includes(ABSENT) === true &&
     absent.launchUnavailable === REASON && absent.error === undefined, absent);
   check("the read asks each connector as a supervised launch in this workspace, as a spawn does",
-    asked.length === 6 && asked.every((opts) => opts?.cwd === root && opts.resume === undefined), asked);
+    asked.length === 7 && asked.every((opts) => opts?.cwd === root && opts.resume === undefined), asked);
 
   const one = await readModels({ agent: "signed-out" });
   check("a one-application read carries the reason with the models", one.ok && (one.data as ConnectorModelCatalog).launchUnavailable === REASON && (one.data as ConnectorModelCatalog).models.length === 1, one);
@@ -115,6 +116,9 @@ try {
   const oneUnreadable = await readModels({ agent: "signed-out-unreadable" });
   check("a one-application read whose catalog read fails names the read's error and the refusal",
     !oneUnreadable.ok && oneUnreadable.error?.includes("fixture catalog is unreadable") === true && oneUnreadable.error.includes(REASON), oneUnreadable);
+  const oneSentence = await readModels({ agent: "signed-out-unreadable-sentence" });
+  check("a read error that ends its sentence is joined to the refusal with one period",
+    oneSentence.error === `fixture catalog is unreadable. A spawn there is also refused: ${REASON}`, oneSentence);
 
   const exhausted = await readModels({}, 1_000, performance.now());
   check("with no time left to read catalogs, the rows still name the reason a spawn is refused with",

@@ -218,7 +218,7 @@ export class StatusAndModels {
       // A failed read has no row to carry the launch refusal, so its error names it: fixing the read
       // alone would not let a spawn start.
       const withRefusal = (error: string) =>
-        refusal.launchUnavailable ? `${error}. A spawn there is also refused: ${refusal.launchUnavailable}` : error;
+        refusal.launchUnavailable ? `${error.replace(/\.$/, "")}. A spawn there is also refused: ${refusal.launchUnavailable}` : error;
       try {
         const result = await readWithinBudget(requested, () => one(connector));
         if ("readError" in result) return { ok: false, code: "internal", error: withRefusal(result.readError) };
