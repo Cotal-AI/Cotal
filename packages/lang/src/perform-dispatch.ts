@@ -335,6 +335,17 @@ async function observeUntil(
 }
 
 /**
+ * The launch half of a spawn's hashed identity. Each key is hashed WHEN PRESENT and contributes no
+ * key at all when omitted, as `cwd` does: a spawn naming neither keeps the hash it was recorded under.
+ */
+function spawnLaunchIdentity(req: { readonly agent?: string; readonly launchOptions?: Record<string, unknown> }): Record<string, unknown> {
+  return {
+    ...(req.agent !== undefined ? { agent: req.agent } : {}),
+    ...(req.launchOptions !== undefined ? { launchOptions: req.launchOptions } : {}),
+  };
+}
+
+/**
  * Dispatch one non-scope primitive from evaluated argument VALUES: the crossability refusals, the
  * freeze on share, and the per-primitive hashed projection, ending in {@link performEffect}. The
  * scope-openers never come here: their branches must stay unevaluated.
@@ -515,10 +526,7 @@ export async function dispatchPrimitive(host: EffectHost, name: string, args: un
             : {}),
           worktree: req.worktree ?? null,
           role: req.role ?? null,
-          // Hashed WHEN PRESENT and no key at all when omitted, as `cwd` is: a spawn naming neither
-          // keeps the hash it was recorded under.
-          ...(req.agent !== undefined ? { agent: req.agent } : {}),
-          ...(req.launchOptions !== undefined ? { launchOptions: req.launchOptions } : {}),
+          ...spawnLaunchIdentity(req),
           join: (req.join ?? []).map((c) => c.channel),
           // An inline persona IS the identity, so the whole definition is hashed. A catalog spawn
           // adds no key, so its recorded hash is unchanged.
