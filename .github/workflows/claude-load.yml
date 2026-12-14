@@ -107,8 +107,9 @@ jobs:
         timeout-minutes: 3
         with:
           node-version: 24
-      # The suite imports only Node's own modules and runs under the root's tsx.
-      - run: pnpm --filter cotal-monorepo install --frozen-lockfile --ignore-scripts
+      # Both suites run under the root's tsx. The turn suite also imports @cotal-ai/smoke-kit, which
+      # only the cotal-ai package links, so that package's own dependencies are installed too.
+      - run: pnpm --filter cotal-monorepo --filter cotal-ai install --frozen-lockfile --ignore-scripts
         if: steps.bind.outputs.applicable == 'true'
         timeout-minutes: 3
       - name: Require the pack's publish plan
