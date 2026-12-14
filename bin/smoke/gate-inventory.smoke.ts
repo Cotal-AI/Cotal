@@ -199,6 +199,14 @@ type UngatedExemption = { reason: string; recheckBy: string };
 // 36 → 39 on 2026-12-14: the hosted custody scope suite starts real systemd user scopes and runs only on a
 // disposable hosted runner, which no CI job provides. The seat record overwrite and seats-outside-custody
 // suites are held out until a measured pass at this branch's head moves them to fragments.
+// 39 → 40 on 2026-12-14: the retained-manager refusal suite is a red reproduction, held out of the gate until
+// retained-agent validation answers closed typed refusals instead of collapsing every denial into one sentence.
+// 40 → 41 on 2026-12-14: the revoke tombstone suite is a red reproduction, held out of the gate until
+// managed-agent revoke writes a create-only tombstone in the ledger transaction and validation reads it.
+// 41 → 40 on 2026-12-14: the retained-manager refusal suite passes its three typed-refusal cells (retired,
+// superseded, unknown-lifecycle) and untyped invariants, and is gated through a fragment.
+// 40 → 39 on 2026-12-14: the revoke tombstone suite passes all six cells once managed-agent revoke writes a
+// create-only tombstone and retained validation reads it, and is gated through a fragment.
 const EXPECTED_EXEMPTIONS = 39;
 // Reviewed 2026-12-01, when every date below fell due and reddened this gate. The entries written with
 // `standing` each name a tool, a login or an argument that no CI job supplies: the workflows install

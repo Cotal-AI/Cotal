@@ -62,6 +62,7 @@ import { grantCommandLine } from "./grant-command.js";
 import { captureGrantOccurrence, clearGrantOccurrence, recordGrantOccurrence } from "./managed-parent-admission.js";
 import { assertManagedParentEdge, type ManagedParentEdge } from "./managed-parent-edge.js";
 import { chatSessionAliasPresent } from "./chat-session-row.js";
+import { writeRevocationTombstone } from "./managed-revocations.js";
 import type { ActorGrant } from "./idp.js";
 import type { ValidatedUserToken } from "./token.js";
 import type { AclResolver } from "./permissions.js";
@@ -597,7 +598,7 @@ function rawGrantManaged(dir: string, row: ManagedGrantInput, pluginChannelsEnab
   writeRow(dir, "managed-agent", full);
   // Symmetric post-write compensation (see grantActor) — at most one surviving row per principal.
   if (findIn(dir, "interactive", row.owner, row.actor)) {
-    revokeIn(dir, "managed-agent", row.owner, row.actor);
+    revokeIn(dir, "managed-agent", row.owner, row.actor, false);
     throw shadowRefusal();
   }
   return full;
@@ -624,23 +625,39 @@ export function revokeManagedActorIf(dir: string, owner: string, actor: string, 
   return withManagedGrantTransaction(dir, (tx) => tx.revokeManagedIf(owner, actor, expected));
 }
 
+/** Undo a managed row written by an uncompleted enrollment without writing a revoke tombstone.
+ *  Pinned to the exact lifecycle UID and custody the failed attempt wrote. */
+export function rollbackManagedActorIf(dir: string, owner: string, actor: string, expected: { lifecycleUid: string; custody: ManagedGrantCustody }): ManagedRevokeIfResult {
+  return withManagedGrantTransaction(dir, (tx) => tx.rollbackManagedIf(owner, actor, expected));
+}
+
 function rawRevokeManagedAt(dir: string, owner: string, actor: string, lifecycleUid: string): boolean {
   if (findIn(dir, "managed-agent", owner, actor)?.lifecycleUid !== lifecycleUid) return false;
   return revokeIn(dir, "managed-agent", owner, actor);
 }
 
-function rawRevokeManagedIf(dir: string, owner: string, actor: string, expected: { lifecycleUid: string; custody: ManagedGrantCustody }): ManagedRevokeIfResult {
+function rawRevokeManagedIf(
+  dir: string,
+  owner: string,
+  actor: string,
+  expected: { lifecycleUid: string; custody: ManagedGrantCustody },
+  writeTombstone = true,
+): ManagedRevokeIfResult {
   assertManagedGrantCustody(expected.custody);
   const row = findIn(dir, "managed-agent", owner, actor);
   if (row === undefined) return "absent";
   if (row.lifecycleUid !== expected.lifecycleUid) return "superseded";
   if (row.custody === undefined || !sameManagedGrantCustody(row.custody, expected.custody)) return "custody-mismatch";
-  return revokeIn(dir, "managed-agent", owner, actor) ? "revoked" : "absent";
+  return revokeIn(dir, "managed-agent", owner, actor, writeTombstone) ? "revoked" : "absent";
 }
 
-function revokeIn(dir: string, kind: ActorKind, owner: string, actor: string): boolean {
+function revokeIn(dir: string, kind: ActorKind, owner: string, actor: string, writeTombstone = kind === "managed-agent"): boolean {
   const p = rowPath(dir, kind, owner, actor);
   if (!existsSync(p)) return false;
+  if (kind === "managed-agent" && writeTombstone) {
+    const row = findIn(dir, "managed-agent", owner, actor);
+    if (row?.lifecycleUid) writeRevocationTombstone(dir, { owner, actor, lifecycleUid: row.lifecycleUid });
+  }
   clearGrantOccurrence(dir, owner, actor);
   rmSync(p);
   return true;
@@ -669,6 +686,7 @@ export interface ManagedGrantTransaction {
   revokeManaged(owner: string, actor: string): boolean;
   revokeManagedAt(owner: string, actor: string, lifecycleUid: string): boolean;
   revokeManagedIf(owner: string, actor: string, expected: { lifecycleUid: string; custody: ManagedGrantCustody }): ManagedRevokeIfResult;
+  rollbackManagedIf(owner: string, actor: string, expected: { lifecycleUid: string; custody: ManagedGrantCustody }): ManagedRevokeIfResult;
 }
 
 /** The ledger directories this process currently holds the lock for. It only REFUSES a second
@@ -717,6 +735,7 @@ export function withManagedGrantTransaction<T>(dir: string, body: (tx: ManagedGr
     revokeManaged: live((owner: string, actor: string) => revokeIn(dir, "managed-agent", owner, actor)),
     revokeManagedAt: live((owner: string, actor: string, lifecycleUid: string) => rawRevokeManagedAt(dir, owner, actor, lifecycleUid)),
     revokeManagedIf: live((owner: string, actor: string, expected: { lifecycleUid: string; custody: ManagedGrantCustody }) => rawRevokeManagedIf(dir, owner, actor, expected)),
+    rollbackManagedIf: live((owner: string, actor: string, expected: { lifecycleUid: string; custody: ManagedGrantCustody }) => rawRevokeManagedIf(dir, owner, actor, expected, false)),
   });
   try {
     const result = body(tx);

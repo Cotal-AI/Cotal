@@ -20,7 +20,7 @@ import { serveCallout } from "./callout-authority.js";
 import { ConnectLimiter, type ConnectLimits } from "./connect-limit.js";
 import { createIdpBridge } from "./idp.js";
 import { pinnedJwksResolver } from "./issuer.js";
-import { completeRemoteRetainedAgentValidation } from "./retained-manager-validation.js";
+import { classifyRemoteRetainedAgentRefusal, completeRemoteRetainedAgentRefusal, completeRemoteRetainedAgentValidation, retainedAgentRefusalAuditLine } from "./retained-manager-validation.js";
 import { type ObserveManagerGate } from "./managed-agent-enrollment.js";
 import { validateRetainedManagedAgent } from "./continuity.js";
 import { openAuthorityClient, platformReadinessGrants, type AuthorityClient } from "./authority-client.js";
@@ -686,6 +686,7 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
       maintainRemoteManager: plane.maintainRemoteManager,
       validateRetainedAgent: plane.validateRetainedAgent,
       readRetainedRootExpiresAt: plane.readRetainedRootExpiresAt,
+      readRetainedLifecycleHead: plane.readRetainedLifecycleHead,
       verifyManagedAgentEnrollment: plane.verifyManagedAgentEnrollment,
       verifyManagedAgentPrepareRetirement: plane.verifyManagedAgentPrepareRetirement,
       verifyManagedAgentRuntime: plane.verifyManagedAgentRuntime,
@@ -823,6 +824,12 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
     // The human route's retained-validation composition, for the platform holder.
     const validateRetainedForHolder = async (holder: Extract<ManagerAuthorityHolder, { holder: "platform" }>, request: RemoteRetainedAgentValidationRequest) => {
       const retained = await plane.validateRetainedAgent({ ...holder, request });
+      const refusalReason = await classifyRemoteRetainedAgentRefusal(dir, retained.target, plane.readRetainedLifecycleHead);
+      if (refusalReason !== undefined) {
+        const refusal = completeRemoteRetainedAgentRefusal(retained, holder.owner, refusalReason);
+        log(retainedAgentRefusalAuditLine(refusal));
+        return refusal;
+      }
       const authority = await validateRetainedManagedAgent({
         store: secrets,
         dir,
