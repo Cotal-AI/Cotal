@@ -377,9 +377,14 @@ for (const refuseFirst of [false, true]) {
         assert.ok(accepted !== undefined, "the window's first setup went and was accepted");
       }
       const before = a.count("setup");
-      for (const offset of [61_000, 300_000, COOLDOWN - 1_000]) {
+      // Each sample is a settled status read strictly inside the interval. The clock never runs backwards, so the first offset
+      // must lie past where the setup left it (the no-refusal path is already 130000 ms on), and the last leaves room for the
+      // read that follows it to land before the boundary, where the next attempt is due.
+      for (const offset of [140_000, 300_000, COOLDOWN - 5_000]) {
+        assert.ok(accepted + offset > a.now(), `the sample at ${offset} ms is still ahead of the clock (${a.now() - accepted} ms)`);
         await a.runTo(accepted + offset);
         const read = (await a.readAfter(a.now())) - accepted;
+        assert.ok(read >= offset && read < COOLDOWN, `the read at ${read} ms lies inside the interval, from ${offset} ms and before ${COOLDOWN} ms`);
         assert.equal(shown(`setups at ${read} ms after the accepted setup`, a.count("setup")), before, "no further attempt within the interval");
         const panes = shown(`panes at ${read} ms after the accepted setup`, a.panes());
         assert.equal(panes.home, CHECKING, "Home");
