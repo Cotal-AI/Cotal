@@ -2849,6 +2849,7 @@ export const scenarios = [
         const row = page.locator(`#connected-spaces [data-space="${space}"]`);
         const remove = row.getByRole("button", { name: `Remove ${space}`, exact: true });
         await row.scrollIntoViewIfNeeded();
+        const idleWidth = await remove.evaluate(button => button.getBoundingClientRect().width);
         await remove.click();
         const question = row.locator(".remove-confirmation");
         await question.getByRole("button", { name: "Cancel" }).waitFor();
@@ -2870,8 +2871,12 @@ export const scenarios = [
             busy: button?.getAttribute("aria-busy") === "true" && button.hasAttribute("data-progress-control") && button.disabled,
             spinner: !!spinner && spinner.content !== "none" && parseFloat(spinner.width) > 0 && spinner.animationName !== "none",
             requests: window.__renderState.accountRequests.filter(request => request.op === "service-disconnect").map(request => request.space),
+            width: box?.width,
           };
         }, space);
+        // A busy row button keeps its idle box, so the column every row shares does not change and the list does not reflow.
+        assert.equal(seen.width, idleWidth, `${viewport.width}x${viewport.height}: the busy Remove keeps its idle width`);
+        delete seen.width;
         assert.deepEqual(seen, { row: true, button: true, busy: true, spinner: true, requests: [space] },
           `${viewport.width}x${viewport.height}: the confirmed row stays in view and its Remove shows the progress, with one request for that space`);
         await page.evaluate(() => window.__releaseDisconnect());
