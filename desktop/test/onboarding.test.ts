@@ -336,6 +336,8 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
         }
         return ok({ launchReady: true, manager: added });
       }
+      // The setup cells' window may read its agent apps once the bridge answers; none are installed here.
+      if (options.setup && r.op === "agent-apps") return ok({ management: "local", apps: [] });
       throw new Error(`Unexpected ${r.op}`);
     },
   };
@@ -1260,7 +1262,9 @@ for (const end of Object.keys(setupEnds) as SetupEnd[]) {
       assert.deepEqual({ deferred: a.receiptReads.deferred, taken: a.receiptReads.taken }, { deferred: 0, taken: 1 });
       if (end === "success") assert.match(seen(a).applied ?? "", /0\.199\.0/);
       if (end === "code 23") assert.equal(seen(a).recover, "Repair");
-      if (end.startsWith("code 25")) assert.equal(seen(a).recover, "Install again");
+      if (end === "code 25, finish used") assert.equal(seen(a).recover, "Install again");
+      // Unused, the window finishes the update once by itself, and the card shows that update installing.
+      if (end === "code 25, finish unused") assert.equal(a.node("connection-title").textContent, "Cotal is updating");
       startedNothing(a, end);
       await noSecondTake(a);
     } finally { a.dom.window.close(); }
@@ -1500,8 +1504,9 @@ test("code 25 taken after setup ends is finished once, and a reload of the windo
   } finally { newer.dom.window.close(); }
 });
 
-// The once-only finish after code 25 is refused (the updater answers without installing): the window makes no
-// further apply of its own over the next ticks, automatic or not, until a person chooses Install again.
+// The once-only finish after code 25 is refused (the updater answers without installing): the window that took the
+// result after setup ended makes that one finish, as a window opened after setup does, and no further apply of its
+// own over the next ticks, automatic or not, until a person chooses Install again.
 test("a refused once-only finish after code 25 is not followed by another apply of the window's own", async () => {
   const a = await endedEarly("code 25, finish unused", { applyRefusedReason: "An app operation is still running." });
   try {
