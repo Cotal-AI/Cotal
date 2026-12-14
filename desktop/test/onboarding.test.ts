@@ -1223,9 +1223,12 @@ const shownAndFocused = async (a: SetupApp) => {
   await a.emit("desktop-shown"); await a.emit("desktop-tray-open");
   a.advance(60_000); await a.tick();
 };
-const startedNothing = (a: SetupApp, end?: SetupEnd) => {
-  const automatic = end === "code 25, finish unused" ? [{ explicit: true }] : [];
-  assert.deepEqual(a.applyArgs, automatic, "no apply beyond the once-only automatic finish a window opened after setup makes");
+// Only a window that opens after setup ended keeps the existing start-up finish for code 25 (main.ts:2710-2712). A
+// window that was already open and learns the result late makes no apply by itself: it offers Install again.
+// [Owner expectation, held apart for Core and Access: no unsolicited dispatch from a surviving window.]
+const startedNothing = (a: SetupApp, end?: SetupEnd, openedAfterSetup = false) => {
+  const automatic = openedAfterSetup && end === "code 25, finish unused" ? [{ explicit: true }] : [];
+  assert.deepEqual(a.applyArgs, automatic, "no apply of the window's own, beyond the start-up finish of a window opened after setup");
   assert.equal(a.calls.some(call => call.op === "setup" || call.op === "install"), false, "no setup or install request");
   assert.deepEqual(a.urls, [], "no installer opened");
 };
@@ -1265,7 +1268,7 @@ for (const end of Object.keys(setupEnds) as SetupEnd[]) {
       if (end === "code 25, finish used") assert.equal(seen(a).recover, "Install again");
       // Unused, the window finishes the update once by itself, and the card shows that update installing.
       if (end === "code 25, finish unused") assert.equal(a.node("connection-title").textContent, "Cotal is updating");
-      startedNothing(a, end);
+      startedNothing(a, end, true);
       await noSecondTake(a);
     } finally { a.dom.window.close(); }
   });
@@ -1274,7 +1277,11 @@ for (const end of Object.keys(setupEnds) as SetupEnd[]) {
 // Opened while setup runs (every request refused as setup running, the result deferred), then setup ends.
 for (const end of Object.keys(setupEnds) as SetupEnd[]) {
   test(`a window opened while setup runs ends where one opened after it is (${end})`, async () => {
-    const expected = await expectedAfter(end);
+    // A late code 25 is shown as a window opened after setup shows it before any finish: Install again, the once
+    // key untouched, nothing applied by itself.
+    const expected = end === "code 25, finish unused"
+      ? await expectedAfter("code 25, finish used").then(({ view }) => ({ view: { ...view, storedFinish: null }, applies: [] as { explicit?: boolean }[] }))
+      : await expectedAfter(end);
     const a = await early({ phase: "running", mutex: "held" }, end);
     try {
       assert.equal(a.node("connection-title").textContent, "Cotal is updating", "opened while setup runs");
@@ -1476,14 +1483,16 @@ test("a delivery that keeps failing is not setup running: the window leaves Inst
   } finally { a.dom.window.close(); }
 });
 
-// Code 25 is acted on once: the window that took it finishes it once by itself, a reload of that window neither
-// shows the result again nor acts on it again, and a newer install's window does not act on the old result.
-test("code 25 taken after setup ends is finished once, and a reload of the window neither re-presents nor reapplies it", async () => {
+// A late code 25: the surviving window gets the recoverable result and offers Install again, dispatching nothing by
+// itself; a reload of that window neither shows the result again nor acts on it, and a newer install's window does
+// not act on the old result.
+test("late code 25 offers Install again with no dispatch of its own, and a reload of the window neither re-presents nor applies it", async () => {
   const a = await endedEarly("code 25, finish unused");
   let kept: ReturnType<SetupApp["storage"]>;
   try {
     await ownTicks(a); await shownAndFocused(a);
-    assert.deepEqual(a.applyArgs, [{ explicit: true }], "the once-only finish, and nothing after it");
+    assert.equal(seen(a).recover, "Install again");
+    assert.deepEqual(a.applyArgs, [], "no unsolicited dispatch");
     kept = a.storage();
   } finally { a.dom.window.close(); }
   // The same app process: the native side still holds the outcome it took.
@@ -1504,15 +1513,19 @@ test("code 25 taken after setup ends is finished once, and a reload of the windo
   } finally { newer.dom.window.close(); }
 });
 
-// The once-only finish after code 25 is refused (the updater answers without installing): the window that took the
-// result after setup ended makes that one finish, as a window opened after setup does, and no further apply of its
-// own over the next ticks, automatic or not, until a person chooses Install again.
-test("a refused once-only finish after code 25 is not followed by another apply of the window's own", async () => {
+// A late code 25 over many ticks: no apply of the window's own; one press of Install again sends one apply, and when
+// the updater refuses it, nothing follows it by itself.
+test("late code 25: no apply over many ticks, one press sends one, and a refused press is not followed by another", async () => {
   const a = await endedEarly("code 25, finish unused", { applyRefusedReason: "An app operation is still running." });
   try {
     for (let i = 0; i < 5; i++) { a.advance(60_000); await a.quietTick(); }
     await shownAndFocused(a);
-    assert.deepEqual(a.applyArgs, [{ explicit: true }], "one finish, and no automatic apply after it");
+    assert.deepEqual(a.applyArgs, [], "no unsolicited dispatch");
+    assert.equal(seen(a).recover, "Install again");
+    await a.click("recover");
+    for (let i = 0; i < 5; i++) { a.advance(60_000); await a.quietTick(); }
+    await shownAndFocused(a);
+    assert.deepEqual(a.applyArgs, [{ explicit: true }], "one press, one apply, and nothing after a refusal");
   } finally { a.dom.window.close(); }
 });
 
