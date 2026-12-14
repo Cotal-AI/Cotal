@@ -1637,6 +1637,7 @@
     "smoke:claude-command-mod": "tsx extensions/connector-claude-code/smoke/command-mod.smoke.ts",
     "smoke:claude-live-fork": "tsx extensions/connector-claude-code/smoke/live-fork.smoke.ts",
     "smoke:claude-live-fork-host": "tsx extensions/connector-claude-code/smoke/live-fork-host.smoke.ts",
+    "smoke:error-turn-publishes": "pnpm --filter cotal-ai... build && tsx packages/workspace/smoke/error-turn-publishes.smoke.ts",
     "smoke:connector-activity": "tsx bin/smoke/connector-activity.smoke.ts",
     "smoke:presence-runtime": "tsx packages/core/smoke/presence-runtime.smoke.ts",
     "smoke:auto-update-cache": "tsx bin/smoke/auto-update-cache.smoke.ts",
