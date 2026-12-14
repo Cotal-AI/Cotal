@@ -211,6 +211,16 @@ const portrait = async (): Promise<{ availability: string; agents: number | null
   const value = (await bridge({ op: "service" }))?.result;
   return { availability: typeof value?.availability === "string" ? value.availability : "unread", agents: Array.isArray(value?.agents) ? value.agents.length : null, raw: value };
 };
+/** The seat's own label in a portrait, or undefined unless exactly one line of kind `agent` carries it (the managed name, or `<name> in <space title>`) and the same label
+ *  appears exactly once in `agents`. A host line (`<title>'s agent host`) is never the seat, even when its title makes the label start the same way, and a duplicate is not one. */
+const seatLabelOf = (raw: unknown): string | undefined => {
+  const value = raw as { agents?: unknown; lines?: unknown } | undefined;
+  const lines = Array.isArray(value?.lines) ? value.lines as Array<{ label?: unknown; kind?: unknown }> : [];
+  const own = lines.filter((line) => line?.kind === "agent" && typeof line.label === "string" && (line.label === seatName || line.label.startsWith(`${seatName} in `)));
+  const label = own.length === 1 ? own[0]!.label as string : undefined;
+  const agents = Array.isArray(value?.agents) ? value.agents : [];
+  return label !== undefined && agents.filter((entry) => entry === label).length === 1 ? label : undefined;
+};
 
 try {
   // The daemon started with a daemon home reads its sign-in sessions from that home, so the fixture saves its session there.
@@ -312,6 +322,11 @@ try {
   need(LINES[1]);
   printListing("after install", listUnitFiles(), seatUnits());
 
+  // The seat's label is read from a portrait that says running, before the stop, and S2 and S3 compare against it. Without it they have nothing to match and read NOT REACHED.
+  const runningBefore = await portrait();
+  const knownLabel = runningBefore.availability === "running" ? seatLabelOf(runningBefore.raw) : undefined;
+  console.log(`INFO R0 label ${JSON.stringify({ availability: closedWord(runningBefore.availability, AVAILABILITY), oneAgentLineForSeat: knownLabel !== undefined })}`);
+
   const first = await bridge({ op: "stop" });
   const confirmed = first?.ok === true && first.result?.state === "needs-confirm"
     ? await bridge({ op: "stop", confirm: true, agents: (first.result.lines ?? []).map((line: { id: string }) => line.id) }) : first;
@@ -329,25 +344,24 @@ try {
   const stoppedView = await portrait();
   const again = await censusNow();
   const sameHeldChild = again.read === "ok" && again.held.length === 1 && firstHeldId !== undefined && again.held[0]!.id === firstHeldId && seatStart !== undefined && processStartToken(seatPid!) === seatStart;
-  const observed = sameHeldChild && stoppedView.availability === "stopped" && stoppedView.agents !== null;
-  console.log(`INFO S2 observation ${JSON.stringify({ censusRead: again.read, heldRows: again.held.length, sameHeldChild, availability: closedWord(stoppedView.availability, AVAILABILITY), agentsRead: stoppedView.agents !== null })}`);
-  // The portrait's own entry for the seat: an agent line names the agent, optionally followed by " in <space>". A host line has another shape, so a host is not counted as the seat.
-  const ownEntriesOf = (raw: unknown): number => {
-    const labels = Array.isArray((raw as { agents?: unknown } | undefined)?.agents) ? (raw as { agents: unknown[] }).agents.filter((label): label is string => typeof label === "string") : [];
-    return labels.filter((label) => label === seatName || label.startsWith(`${seatName} in `)).length;
-  };
+  const observed = sameHeldChild && stoppedView.availability === "stopped" && stoppedView.agents !== null && knownLabel !== undefined;
+  console.log(`INFO S2 observation ${JSON.stringify({ censusRead: again.read, heldRows: again.held.length, sameHeldChild, availability: closedWord(stoppedView.availability, AVAILABILITY), agentsRead: stoppedView.agents !== null, labelKnown: knownLabel !== undefined })}`);
   if (observed) {
-    const ownEntries = ownEntriesOf(stoppedView.raw);
-    grade(LINES[3], ownEntries === 1, { availability: "stopped", portraitAgents: stoppedView.agents, ownEntries, heldRows: again.held.length });
+    const sameLabel = seatLabelOf(stoppedView.raw) === knownLabel;
+    grade(LINES[3], sameLabel, { availability: "stopped", portraitAgents: stoppedView.agents, oneAgentLineForSeat: sameLabel, heldRows: again.held.length });
     const shown = await settingsAgentsLine(stoppedView.raw);
     grade(LINES[4], shown !== "none-running" && shown !== "other", { settingsAgentsLine: shown, heldRows: again.held.length });
   }
 
-  const started = await bridge({ op: "start" });
-  const back = await until(async () => (await portrait()).availability === "running", 60_000);
-  const sameProcess = seatStart !== undefined && processStartToken(seatPid!) === seatStart;
-  const after = await portrait();
-  grade(LINES[5], started?.ok === true && back && sameProcess && (after.agents ?? 0) >= 1, { startReply: started?.ok === true ? "accepted" : "refused", serviceBack: back, sameProcess, portraitAgents: after.agents });
+  // S3 needs the label read before the stop. Without it there is nothing to match, so the cell reads NOT REACHED and the service is not started again.
+  if (knownLabel !== undefined) {
+    const started = await bridge({ op: "start" });
+    const back = await until(async () => (await portrait()).availability === "running", 60_000);
+    const sameProcess = seatStart !== undefined && processStartToken(seatPid!) === seatStart;
+    const after = await portrait();
+    const finalRunning = after.availability === "running", listsSeat = seatLabelOf(after.raw) === knownLabel;
+    grade(LINES[5], started?.ok === true && back && finalRunning && sameProcess && listsSeat, { startReply: started?.ok === true ? "accepted" : "refused", serviceBack: back, finalPortraitRunning: finalRunning, sameProcess, oneAgentLineForSeat: listsSeat, portraitAgents: after.agents });
+  }
 } catch (error) {
   if (!(error instanceof NotReached)) { fatal = true; console.log(`FATAL ${error instanceof Error ? error.name : "error"}`); }
 } finally {
