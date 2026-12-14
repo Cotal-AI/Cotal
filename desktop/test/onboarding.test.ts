@@ -3432,7 +3432,9 @@ test("Settings keeps the service state, version and agent list visible after Res
 // of those is read as unknown, never as empty and never as absent. It is shown beside the running agents and never in an approval: a held label must not
 // reach a review's list or a request's agent ids, and the unreadable rule (Check again, then Repair) stays as it is. The assertions read visible text only.
 const stoppedPortraitReply = { availability: "stopped", version: "0.192.0", kind: "app", own: true, identityKnown: true, agents: [], lines: [] };
-const heldRows = (...labels: string[]) => ({ state: "read", agents: labels.map((label, index) => ({ id: `held:team:uid${index}`, label })) });
+// A held id is `held:<space token>:<lifecycle uid>`, and a lifecycle uid is 26 to 32 lowercase letters and digits.
+const heldId = (index: number): string => `held:team:${String(index).padStart(26, "x")}`;
+const heldRows = (...labels: string[]) => ({ state: "read", agents: labels.map((label, index) => ({ id: heldId(index), label })) });
 const heldLabel = "builder in My team";
 const otherHeldLabel = "tester in My team";
 const STOPPED_SENTENCE = "The background service is stopped.";
@@ -3573,9 +3575,18 @@ for (const [name, held] of [["a known held seat", heldRows(heldLabel)], ["an unc
 
 const malformedHeld: [string, unknown][] = [
   ["null", null], ["a text", "builder"], ["a list", []], ["a state it does not know", { state: "maybe" }], ["a read with no list", { state: "read" }],
+  ["a read whose list is not a list", { state: "read", agents: "builder" }],
   ["a read with a row that has no id", { state: "read", agents: [{ label: heldLabel }] }],
-  ["a read with a row that has no label", { state: "read", agents: [{ id: "held:team:uid0" }] }],
-  ["a read that lists one id twice", { state: "read", agents: [{ id: "held:team:uid0", label: heldLabel }, { id: "held:team:uid0", label: otherHeldLabel }] }],
+  ["a read with a row that has no label", { state: "read", agents: [{ id: heldId(0) }] }],
+  ["a read with a row whose id is not a text", { state: "read", agents: [{ id: 7, label: heldLabel }] }],
+  ["a read with a row whose label is not a text", { state: "read", agents: [{ id: heldId(0), label: 7 }] }],
+  ["a read with a row whose id has the wrong shape", { state: "read", agents: [{ id: "uid0", label: heldLabel }] }],
+  ["a read with a row that carries a key it should not", { state: "read", agents: [{ id: heldId(0), label: heldLabel, token: "x" }] }],
+  ["a read with a member key it should not carry", { state: "read", agents: [{ id: heldId(0), label: heldLabel }], count: 1 }],
+  ["a read that lists one id twice", { state: "read", agents: [{ id: heldId(0), label: heldLabel }, { id: heldId(0), label: otherHeldLabel }] }],
+  ["a read with one good row and one bad row", { state: "read", agents: [{ id: heldId(0), label: heldLabel }, { id: "uid1", label: otherHeldLabel }] }],
+  ["a read with more rows than the daemon's bound of 64", { state: "read", agents: Array.from({ length: 65 }, (_, index) => ({ id: heldId(index), label: `${heldLabel} ${index}` })) }],
+  ["an unchecked state that carries a name", { state: "unknown", agents: [{ id: heldId(0), label: heldLabel }] }],
 ];
 for (const [shape, member] of malformedHeld) {
   test(`a held member that is ${shape} is read as unchecked: no label, never none, and a review approves nothing`, async () => {
@@ -3583,7 +3594,7 @@ for (const [shape, member] of malformedHeld) {
     try {
       const row = visibleText(a.node("service-manage-row"));
       assert.equal(occurrences(row, UNCHECKED), 1);
-      assert.ok(!row.includes(heldLabel) && !row.includes(otherHeldLabel) && !row.includes(NONE));
+      assert.ok(!row.includes(heldLabel) && !row.includes(otherHeldLabel) && !row.includes(NONE), "all or nothing: no label of a bad read is shown, not even a good row's");
       await a.click("restart-service");
       assert.equal(occurrences(visibleText(a.node("service-manage-confirmation")), UNCHECKED), 1);
       assert.equal(a.node("service-manage-agents").textContent, "");
