@@ -577,6 +577,7 @@ const openApps = async page => { await page.click("#view-apps"); await page.loca
 const installClaude = async page => { await openApps(page); await appButton(page, "Install: Claude Code").click(); };
 const appButton = (page, label) => page.getByRole("button", { name: label, exact: true });
 const noApps = ["claude", "codex", "opencode", "pi", "jcode", "hermes"].map(name => appState(name, "missing"));
+const navigationApps = [appState("claude", "signed-in"), appState("codex", "signed-out"), appState("opencode", "missing"), appState("pi", "installed"), appState("jcode", "installed"), appState("hermes", "installed")];
 const viewTab = (page, name) => page.getByRole("tab", { name, exact: true });
 async function openAppsDuringSetup(page) {
   const tab = viewTab(page, "Agent apps");
@@ -597,6 +598,13 @@ async function expectAppRecovery(page, sentence, label) {
   assert.deepEqual(enabled, [label], "one enabled recovery button");
   assert.equal(await page.evaluate(() => window.__renderState.ownerTimers ?? 0), 0, "no 5s owner retry scheduled");
   return controls.and(panel.locator(":enabled"));
+}
+const unknownAppChangeText = "Cotal couldn’t confirm whether the app changed. Choose Check again to see its current status.";
+/** The one visible, enabled Check again the open detail offers, whether the panel's or the app's own. */
+async function detailCheckAgain(page) {
+  const checks = page.locator("#apps-panel").getByRole("button", { name: /^Check again(: .+)?$/ }).filter({ visible: true }).and(page.locator(":enabled"));
+  assert.equal(await checks.count(), 1, "one visible, enabled Check again on the detail");
+  return checks;
 }
 const settleFrames = page => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
 const holdFocusRead = async page => {
@@ -625,7 +633,7 @@ const appsScenarios = [
       await row.getByRole("button", { name: "Install: Codex", exact: true }).click();
       const update = row.getByRole("button", { name: "Update Codex", exact: true });
       await update.waitFor();
-      assert.deepEqual(await row.getByRole("button").allTextContents(), ["Update Codex"]);
+      assert.deepEqual(await row.locator(".app-action").getByRole("button").allTextContents(), ["Update Codex"]);
       assert.match(await row.locator(".app-status").textContent(), /replace your older standalone Codex installation/);
       assert.deepEqual(await page.evaluate(() => window.__renderState.codexRequests), [{ op: "agent-app-install", name: "codex" }]);
       if (outcome === "stale") {
@@ -636,7 +644,7 @@ const appsScenarios = [
           const before = window.__renderState.appsRequests.length;
           button.click();
           button.click();
-          return { before, disabled: button.disabled, text: button.textContent, update: document.querySelector('[data-app="codex"] button')?.textContent };
+          return { before, disabled: button.disabled, text: button.textContent, update: document.querySelector('[data-app="codex"] .app-action button')?.textContent };
         });
         assert.deepEqual(check, { before: check.before, disabled: true, text: "Check again", update: "Install" });
         await page.evaluate(() => window.__finishApps());
@@ -651,7 +659,7 @@ const appsScenarios = [
       await row.getByText("Checking Codex…", { exact: true }).waitFor();
       await page.waitForFunction(() => document.querySelector("#announcer")?.textContent === "Checking Codex.");
       assert.equal(await row.locator(".app-bar").count(), 1);
-      assert.equal(await row.getByRole("button").count(), 0);
+      assert.equal(await row.locator(".app-action").getByRole("button").count(), 0);
       await page.evaluate(() => window.__codexProgress());
       await row.getByText("Replacing the older Codex installation…", { exact: true }).waitFor();
       await page.waitForFunction(() => document.querySelector("#announcer")?.textContent === "Updating Codex.");
@@ -659,12 +667,12 @@ const appsScenarios = [
       await row.getByText({ done: "Codex is installed", refused: "Move any unrelated files out of the older Codex folder before updating it." }[outcome], { exact: true }).waitFor();
       if (outcome === "done") await row.getByText("Cotal uses the standalone copy in the location chosen by Update Codex.").waitFor();
       assert.deepEqual(await page.evaluate(() => window.__renderState.codexRequests), [{ op: "agent-app-install", name: "codex" }, { op: "agent-app-install", name: "codex", replace: true }]);
-      assert.deepEqual(await row.getByRole("button").allTextContents(), [{ done: "Sign in", refused: "Open folder" }[outcome]]);
+      assert.deepEqual(await row.locator(".app-action").getByRole("button").allTextContents(), [{ done: "Sign in", refused: "Open folder" }[outcome]]);
       assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), ["agent-app-install:codex", "agent-app-install:codex"]);
       if (outcome !== "done") {
         assert.equal(await row.locator("details pre").textContent(), "Refusing to replace non-empty directory");
         assert.match(await row.locator(".app-line").textContent(), /OpenAI\\Codex\\bin$/);
-        await row.getByRole("button").evaluate(button => { button.click(); button.click(); });
+        await row.locator(".app-action").getByRole("button").evaluate(button => { button.click(); button.click(); });
         await row.getByText("Opening Windows…", { exact: true }).waitFor();
         await page.waitForFunction(() => document.querySelector("#announcer")?.textContent === "Opening Windows…");
         assert.equal(await page.evaluate(() => window.__renderState.codexRecovery), 1);
@@ -698,7 +706,7 @@ const appsScenarios = [
     await appButton(page, "Update Codex").click();
     const row = page.locator('[data-app="codex"]');
     await row.getByText("Cotal couldn’t start a Windows process group for the Codex installer. Choose Check again.", { exact: true }).waitFor();
-    assert.equal(await row.getByRole("button").count(), 0);
+    assert.equal(await row.locator(".app-action").getByRole("button").count(), 0);
     assert.equal(await page.locator("#apps-refresh").isEnabled(), true);
   } },
   { name: "agent-apps-codex-update-folder-missing", state: { ...connectedApps, platform: "win32", agentApps: noApps, codexReplace: "folder-missing" }, act: async page => {
@@ -707,7 +715,7 @@ const appsScenarios = [
     await appButton(page, "Install: Codex").click();
     await appButton(page, "Update Codex").click();
     await row.getByText("The older Codex installation is no longer at the expected location. Choose Check again.", { exact: true }).waitFor();
-    assert.equal(await row.getByRole("button").count(), 0, "Check again is the only recovery action");
+    assert.equal(await row.locator(".app-action").getByRole("button").count(), 0, "Check again is the only recovery action");
     const reads = await page.evaluate(() => window.__renderState.appsRequests.length);
     await page.locator("#apps-refresh").click();
     await appButton(page, "Install: Codex").waitFor();
@@ -727,7 +735,7 @@ const appsScenarios = [
         await appButton(page, "Try again: Codex").waitFor();
       } else {
         await row.getByText("OpenAI’s installer found older Codex in a different folder. Choose Check again.", { exact: true }).waitFor();
-        assert.equal(await row.getByRole("button").count(), 0);
+        assert.equal(await row.locator(".app-action").getByRole("button").count(), 0);
         assert.equal(await page.locator("#apps-refresh").isEnabled(), true);
       }
     },
@@ -762,7 +770,7 @@ const appsScenarios = [
     await row.getByText("Opening Windows…", { exact: true }).waitFor();
     await page.evaluate(() => window.__finishCodexRecovery());
     await row.getByText("The Codex folder could not be found.", { exact: true }).waitFor();
-    assert.equal(await row.getByRole("button").count(), 0);
+    assert.equal(await row.locator(".app-action").getByRole("button").count(), 0);
     assert.equal(await page.locator("#apps-refresh").isEnabled(), true);
   } },
   { name: "agent-apps-before-setup", state: { trackAppNavigation: true, agentApps: noApps, appManagement: "local" }, act: async page => {
@@ -808,7 +816,7 @@ const appsScenarios = [
   } },
   { name: "agent-apps-other-copy", state: { appManagement: "other-copy", agentApps: noApps }, act: openAppsDuringSetup, expect: async page => {
     assert.match(await page.locator("#apps-owner").textContent(), /^Another copy of Cotal runs the background service/);
-    assert.equal(await page.locator("#app-list button").count(), 0);
+    assert.equal(await page.locator("#app-list .app-action button").count(), 0);
     await page.getByRole("button", { name: "Fix in Connection" }).click();
     assert.equal(await viewTab(page, "Home").getAttribute("aria-selected"), "true");
   } },
@@ -818,7 +826,7 @@ const appsScenarios = [
     act: openAppsDuringSetup,
     expect: async page => {
       const recovery = await expectAppRecovery(page, sentence, label);
-      assert.equal(await page.locator("#app-list button:enabled").count(), 0, "ownership refusal blocks app changes");
+      assert.equal(await page.locator("#app-list .app-action button:enabled").count(), 0, "ownership refusal blocks app changes");
       if (label === "Fix in Connection") {
         await recovery.click();
         assert.equal(await viewTab(page, "Home").getAttribute("aria-selected"), "true");
@@ -832,7 +840,7 @@ const appsScenarios = [
     await page.locator("#apps-message").filter({ hasText: /\S/ }).waitFor();
   }, expect: async page => {
     const recovery = await expectAppRecovery(page, "Cotal couldn’t confirm whether the app changed. Choose Check again to see its current status.", "Check again");
-    assert.equal(await page.locator("#app-list button:enabled").count(), 0, "unknown outcome blocks app changes");
+    assert.equal(await page.locator("#app-list .app-action button:enabled").count(), 0, "unknown outcome blocks app changes");
     assert.deepEqual(await page.evaluate(() => window.__renderState.appsRequests), [], "inventory waits for Check again");
     await page.evaluate(() => {
       const state = window.__renderState;
@@ -845,7 +853,7 @@ const appsScenarios = [
   } },
   { name: "agent-apps-checking-owner", state: { appManagement: "checking", agentApps: noApps, trackOwnerTimer: true }, act: openAppsDuringSetup, expect: async page => {
     assert.match(await page.locator("#apps-owner").textContent(), /checking the background service/i);
-    assert.equal(await page.locator("#app-list button").count(), 0);
+    assert.equal(await page.locator("#app-list .app-action button").count(), 0);
     assert.equal(await page.locator("#apps-fix-connection").isVisible(), false);
     assert.equal(await page.evaluate(() => window.__renderState.ownerTimers), 1, "checking schedules one 5s owner retry");
     await page.evaluate(() => { window.__renderState.appManagement = "local"; });
@@ -987,10 +995,12 @@ const appsScenarios = [
       } else if (kind === "owner") {
         const warning = "Jcode is installed. Another copy of Cotal runs the background service (the Cotal app), so Jcode can't be used yet.";
         await expectAppRecovery(page, warning, "Fix in Connection");
-        assert.equal(await page.locator("#app-list button:enabled").count(), 0, "the owner still blocks app changes");
+        assert.equal(await page.locator("#app-list .app-action button:enabled").count(), 0, "the owner still blocks app changes");
+        assert.equal(await page.locator("#app-list .app-open:enabled").count(), 6, "every row can still be opened");
       } else {
         await expectAppRecovery(page, "Cotal couldn’t confirm whether the app changed. Choose Check again to see its current status.", "Check again");
-        assert.equal(await page.locator("#app-list button:enabled").count(), 0, "an unknown outcome blocks app changes");
+        assert.equal(await page.locator("#app-list .app-action button:enabled").count(), 0, "an unknown outcome blocks app changes");
+        assert.equal(await page.locator("#app-list .app-open:enabled").count(), 6, "every row can still be opened");
       }
     },
   }))),
@@ -1000,7 +1010,7 @@ const appsScenarios = [
   ].map(([name, kind, owner]) => ({ name, state: { ...connectedApps, agentApps: noApps, appManagement: "other-copy", serviceOwner: { kind }, trackOwnerTimer: true }, act: openApps, expect: async page => {
     const action = await expectAppRecovery(page, `Another copy of Cotal runs the background service (${owner}). This copy can show your agent apps but can't change them.`, "Fix in Connection");
     assert.equal(await page.locator("#apps-owner.warning").count(), 1);
-    assert.equal(await page.locator("#app-list button:enabled").count(), 0);
+    assert.equal(await page.locator("#app-list .app-action button:enabled").count(), 0);
     assert.deepEqual(await page.evaluate(() => window.__renderState.appActions ?? []), []);
     // One next step in both places: Fix in Connection lands on the card whose one button is Repair.
     await action.click();
@@ -1046,7 +1056,7 @@ const appsScenarios = [
     await page.locator("#apps-refresh").click();
     await appButton(page, "Install: Jcode").waitFor();
   } },
-  { name: "agent-apps-installed-path", state: { ...connectedApps, pathAdded: "~/.zshrc" }, act: async page => { await openApps(page); await appButton(page, "Install: OpenCode").click(); await page.locator('[data-app="opencode"][data-state="ready"]').waitFor(); }, expect: async page => {
+  { name: "agent-apps-installed-path", state: { ...connectedApps, pathAdded: "~/.zshrc" }, act: async page => { await openApps(page); await appButton(page, "Install: OpenCode").click(); await page.locator('[data-app="opencode"][data-state="installed"]').waitFor(); }, expect: async page => {
     assert.match(await page.locator("#apps-message").textContent(), /OpenCode is installed\. Cotal added its folder to PATH in ~\/\.zshrc\./);
   } },
   { name: "agent-apps-installed-waiting", state: { ...connectedApps, appService: { state: "pending", reason: "agents-running" }, agents: [{ ...auditAgents[0], agents: auditAgents[0].agents.slice(0, 1) }] }, act: async page => {
@@ -1055,7 +1065,7 @@ const appsScenarios = [
     await openApps(page);
     await page.evaluate(() => { window.__renderState.appsRequests = []; });
     await appButton(page, "Install: pi").click();
-    await page.locator('[data-app="pi"][data-state="ready"]').waitFor();
+    await page.locator('[data-app="pi"][data-state="installed"]').waitFor();
   }, expect: async page => {
     assert.equal(await page.locator("#apps-message").textContent(), "pi is installed. Your spaces can use it once the running agents finish.");
     assert.deepEqual(await page.evaluate(() => window.__renderState.appsRequests), [], "no pickup while the seat is running");
@@ -1069,6 +1079,331 @@ const appsScenarios = [
     assert.deepEqual(await page.evaluate(() => window.__renderState.appsRequests), [true], "status push triggers one inventory refresh");
     assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), ["agent-app-install:pi"], "pickup does not replay install");
   } },
+  // Each app row is one navigation button that opens the app's detail in the window; an action the row already offers
+  // stays beside it as its own button, so one click still installs or signs in. Navigation sends nothing.
+  { name: "agent-apps-navigation-rows", state: { ...connectedApps, agentApps: navigationApps }, act: openApps, expect: async page => {
+    assert.equal(await page.locator("#apps-panel .pane-description").textContent(), "Choose an app to see its status and available actions.");
+    for (const title of ["Claude Code", "Codex", "OpenCode", "pi", "Jcode", "Hermes"]) assert.equal(await appButton(page, `Open ${title} setup`).count(), 1, `one navigation button for ${title}`);
+    assert.equal(await page.locator("#app-list button button").count(), 0, "no button inside another");
+    assert.equal(await page.locator('[data-app="claude"] button').count(), 1, "a Ready row has only its navigation button");
+    assert.equal(await appButton(page, "Sign in: Codex").isVisible(), true, "Sign in stays on the list");
+    assert.equal(await appButton(page, "Install: OpenCode").isVisible(), true, "Install stays on the list");
+    assert.equal(await page.locator('[data-app="pi"] button').count(), 1, "a row with no action has only its navigation button");
+    assert.doesNotMatch(await page.locator('[data-app="pi"] .app-status').textContent(), /Ready/, "installed alone is not Ready");
+  } },
+  { name: "agent-apps-navigation-detail", state: { ...connectedApps, agentApps: navigationApps }, act: openApps, expect: async page => {
+    const sent = () => page.evaluate(() => [...(window.__renderState.daemonOps ?? [])]);
+    const before = await sent();
+    await appButton(page, "Open Claude Code setup").focus();
+    await page.keyboard.press("Enter");
+    const heading = page.locator("#apps-panel").getByRole("heading", { name: "Claude Code", exact: true });
+    await heading.waitFor({ timeout: 5000 });
+    assert.equal(await heading.evaluate(el => el === document.activeElement), true, "the detail heading takes focus");
+    assert.equal(await page.locator("#apps-panel").getByText("Signed in", { exact: true }).isVisible(), true);
+    const back = appButton(page, "Back to Agent apps");
+    assert.equal(await back.isVisible(), true);
+    assert.equal(await back.locator('[aria-hidden="true"]').count() >= 1, true, "the chevron is hidden from assistive technology");
+    await page.keyboard.press("Escape");
+    assert.equal(await appButton(page, "Open Claude Code setup").evaluate(el => el === document.activeElement), true, "Escape returns to the row");
+    await appButton(page, "Open pi setup").click();
+    await page.locator("#apps-panel").getByRole("heading", { name: "pi", exact: true }).waitFor({ timeout: 5000 });
+    assert.equal(await page.locator("#apps-panel").getByText("Account", { exact: true }).count(), 0, "no Account section without a sign-in check");
+    await appButton(page, "Back to Agent apps").click();
+    assert.equal(await appButton(page, "Open pi setup").evaluate(el => el === document.activeElement), true, "Back returns to the row");
+    assert.deepEqual(await sent(), before, "opening and leaving a detail sends nothing");
+  } },
+  { name: "agent-apps-navigation-progress", state: { ...connectedApps, agentApps: noApps, appInstallHold: true }, act: openApps, expect: async page => {
+    await appButton(page, "Install: Jcode").click();
+    const status = page.locator('[data-app="jcode"] .app-status');
+    await status.filter({ hasText: "Installing from jcode.sh…" }).waitFor();
+    const before = await page.evaluate(() => [...window.__renderState.daemonOps]);
+    await appButton(page, "Open Jcode setup").click();
+    // The hidden list holds the same words, so only visible text outside the list counts as the detail's.
+    const shown = page.locator("#apps-panel").getByText("Installing from jcode.sh…").filter({ visible: true });
+    await shown.first().waitFor({ timeout: 5000 });
+    assert.deepEqual(await shown.evaluateAll(nodes => nodes.map(node => node.closest("#app-list") === null)), [true], "the detail shows the progress once");
+    await appButton(page, "Back to Agent apps").click();
+    assert.equal(await status.textContent(), "Installing from jcode.sh…", "the install keeps its progress");
+    assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), ["agent-app-install:jcode"], "one install");
+    assert.deepEqual(await page.evaluate(() => [...window.__renderState.daemonOps]), before, "navigation sends nothing");
+  } },
+  { name: "agent-apps-navigation-read-only", state: { ...connectedApps, agentApps: navigationApps, appManagement: "other-copy", serviceOwner: { kind: "app" } }, act: openApps, expect: async page => {
+    // Another copy runs the service: navigation stays, and nothing that changes an app is offered, in the list or the detail.
+    assert.equal(await page.locator("#app-list button:enabled").count(), 6, "only the six navigation buttons are enabled");
+    assert.equal(await page.locator("#app-list .app-action button:enabled").count(), 0, "no action button is enabled");
+    const sent = () => page.evaluate(() => [...(window.__renderState.daemonOps ?? [])]);
+    const before = await sent();
+    await appButton(page, "Open Codex setup").click();
+    await page.locator("#apps-panel").getByRole("heading", { name: "Codex", exact: true }).waitFor({ timeout: 5000 });
+    for (const label of ["Sign in: Codex", "Install: Codex", "Check again"]) assert.equal(await appButton(page, label).filter({ visible: true }).and(page.locator(":enabled")).count(), 0, `no ${label} in the detail`);
+    assert.match(await page.locator("#apps-owner").textContent(), /^Another copy of Cotal runs the background service/, "the owner warning stays");
+    assert.equal(await page.locator("#apps-owner").isVisible(), true, "the owner warning is visible");
+    const offered = await page.locator("#apps-panel button:enabled").filter({ visible: true }).evaluateAll(nodes => nodes.map(node => node.getAttribute("aria-label") ?? node.textContent.trim()));
+    assert.deepEqual(offered.filter(name => name !== "Back to Agent apps" && name !== "Fix in Connection"), [], "the detail offers no other button");
+    assert.equal(await page.getByRole("button", { name: "Fix in Connection", exact: true }).isVisible(), true, "the recovery stays");
+    await appButton(page, "Back to Agent apps").click();
+    assert.equal(await appButton(page, "Open Codex setup").evaluate(el => el === document.activeElement), true, "Back returns to the row");
+    assert.deepEqual(await sent(), before, "no request added");
+  } },
+  { name: "agent-apps-navigation-descriptions", state: { ...connectedApps, agentApps: navigationApps }, act: openApps, expect: async page => {
+    // Each navigation button's accessible description is the status its row shows.
+    const pairs = await page.locator("#app-list .app-row").evaluateAll(rows => rows.map(row => {
+      const button = [...row.querySelectorAll("button")].find(node => /^Open .+ setup$/.test(node.getAttribute("aria-label") ?? ""));
+      const described = (button?.getAttribute("aria-describedby") ?? "").split(/\s+/).filter(Boolean)
+        .map(id => document.getElementById(id)?.textContent.trim() ?? "").join(" ") || (button?.getAttribute("aria-description") ?? "");
+      return [row.dataset.app, described, row.querySelector(".app-status")?.textContent.trim() ?? ""];
+    }));
+    assert.equal(pairs.length, 6);
+    // The description also names the maker, so it holds the visible status rather than equalling it.
+    for (const [app, described, shown] of pairs) assert.ok(shown && described.includes(shown), `${app}: the description holds the visible status`);
+  } },
+  { name: "agent-apps-navigation-hermes-space", state: { ...connectedApps, agentApps: navigationApps }, act: openApps, expect: async page => {
+    await appButton(page, "Open Hermes setup").focus();
+    await page.keyboard.press("Space");
+    await page.locator("#apps-panel").getByRole("heading", { name: "Hermes", exact: true }).waitFor({ timeout: 5000 });
+    const visible = text => page.locator("#apps-panel").getByText(text).filter({ visible: true });
+    assert.ok(await visible(/uv installed/).count() >= 1, "the detail says uv is installed");
+    assert.ok(await visible(/1\.4\.2/).count() >= 1, "with uv's version");
+    assert.equal(await visible("Cotal uses uv to set up Hermes when you start an agent.").count(), 1);
+    assert.equal(await page.locator("#apps-panel").getByText("Account", { exact: true }).filter({ visible: true }).count(), 0, "no Account section");
+  } },
+  { name: "agent-apps-navigation-refresh", state: { ...connectedApps, agentApps: navigationApps }, act: openApps, expect: async page => {
+    const heading = name => page.locator("#apps-panel").getByRole("heading", { name, exact: true }).filter({ visible: true });
+    // A read is done when the list shows the rows it returned; the request count alone only says the read started.
+    const refresh = async (change, rows) => {
+      await page.evaluate(change);
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      await page.waitForFunction(n => document.querySelectorAll("#app-list .app-row").length === n, rows, { timeout: 5000 });
+    };
+    await appButton(page, "Open Codex setup").click();
+    await heading("Codex").waitFor({ timeout: 5000 });
+    // The window sorts every list it reads, so a reordered response alone moves nothing. Dropping Claude Code moves Codex from
+    // the second row to the first: the selection must follow the name, not the position.
+    const codexRow = () => page.locator("#app-list .app-row").evaluateAll(rows => rows.findIndex(row => row.dataset.app === "codex"));
+    assert.equal(await codexRow(), 1, "Codex is the second row before the refresh");
+    await refresh(() => { window.__renderState.agentApps = window.__renderState.agentApps.filter(app => app.name !== "claude"); }, 5);
+    assert.equal(await codexRow(), 0, "Codex is the first row after Claude Code left");
+    assert.equal(await page.locator("#app-list .app-row").nth(1).getAttribute("data-app"), "opencode", "OpenCode now holds Codex's old row");
+    assert.equal(await heading("Codex").count(), 1, "a refresh that moves Codex keeps its detail open");
+    assert.equal(await heading("OpenCode").count(), 0, "and does not open the app now at Codex's old row");
+    await refresh(() => { window.__renderState.agentApps = window.__renderState.agentApps.filter(app => app.name !== "codex"); }, 4);
+    assert.equal(await heading("Codex").count(), 0, "Codex's detail closes when it leaves the list");
+    assert.equal(await appButton(page, "Back to Agent apps").filter({ visible: true }).count(), 0, "no other detail opens");
+    assert.equal(await page.locator("#app-list").isVisible(), true, "the list is shown");
+  } },
+  // A detail that says "Choose Check again" offers one visible, enabled Check again on the detail itself.
+  ...[
+    ["jcode-install-unknown", { appManagement: "local", agentApps: noApps, appInstallUnknown: true }, "Jcode", false, ["agent-app-install:jcode"], async page => {
+      await openAppsDuringSetup(page);
+      await appButton(page, "Install: Jcode").click();
+      await page.locator("#apps-message").filter({ hasText: unknownAppChangeText }).waitFor();
+    }],
+    ["pi-pickup-unconfirmed", { ...connectedApps, agentApps: noApps, appService: { state: "pending", reason: "unconfirmed" } }, "pi", true, ["agent-app-install:pi"], async page => {
+      await openApps(page);
+      await appButton(page, "Install: pi").click();
+      await page.locator("#apps-message").filter({ hasText: "pi is installed. Cotal couldn't confirm that the background service can use it. Choose Check again." }).waitFor();
+    }],
+    ["no-user-services", { appManagement: "no-user-services", agentApps: noApps, platform: "linux" }, "Jcode", true, [], openAppsDuringSetup],
+    ["codex-folder-missing", { ...connectedApps, platform: "win32", agentApps: noApps, codexReplace: "folder-missing" }, "Codex", true, ["agent-app-install:codex", "agent-app-install:codex"], async page => {
+      await openApps(page);
+      await appButton(page, "Install: Codex").click();
+      await appButton(page, "Update Codex").click();
+      await page.locator('[data-app="codex"]').getByText("The older Codex installation is no longer at the expected location. Choose Check again.", { exact: true }).waitFor();
+    }],
+  ].map(([id, state, title, refresh, actions, act]) => ({ name: `agent-apps-detail-check-again-${id}`, state, act, expect: async page => {
+    await appButton(page, `Open ${title} setup`).click();
+    await page.locator("#apps-panel").getByRole("heading", { name: title, exact: true }).waitFor({ timeout: 5000 });
+    assert.ok(await page.locator("#apps-panel").getByText(/choose Check again/i).filter({ visible: true }).count() >= 1, "the detail says to choose Check again");
+    const check = await detailCheckAgain(page);
+    const reads = await page.evaluate(() => window.__renderState.appsRequests?.length ?? 0);
+    await check.click();
+    await page.waitForFunction(n => (window.__renderState.appsRequests?.length ?? 0) > n, reads, { timeout: 5000 });
+    assert.deepEqual(await page.evaluate(n => window.__renderState.appsRequests.slice(n), reads), [refresh], refresh ? "Check again asks for a refresh" : "after an unknown install, Check again only reads");
+    assert.deepEqual(await page.evaluate(() => window.__renderState.appActions ?? []), actions, "Check again replays no action");
+  } })),
+  // A read-only panel drops the app's own Check again, so the detail of an app whose sign-in check is unknown still
+  // offers the list's one, and it only reads.
+  ...[
+    ["no-user-services", { appManagement: "no-user-services", platform: "linux", agentApps: [appState("claude", "auth-unknown"), appState("codex", "auth-unknown"), ...noApps.slice(2)] }, openAppsDuringSetup, true],
+    ["install-unknown", { appManagement: "local", appInstallUnknown: true, agentApps: [appState("claude", "auth-unknown"), appState("codex", "auth-unknown"), ...noApps.slice(2)] }, async page => {
+      await openAppsDuringSetup(page);
+      await appButton(page, "Install: Jcode").click();
+      await page.locator("#apps-message").filter({ hasText: unknownAppChangeText }).waitFor();
+    }, false],
+  ].flatMap(([id, state, act, refresh]) => ["Claude Code", "Codex"].map(title => ({ name: `agent-apps-detail-check-again-read-only-${id}-${title === "Codex" ? "codex" : "claude"}`, state, act, expect: async page => {
+    await appButton(page, `Open ${title} setup`).click();
+    await page.locator("#apps-panel").getByRole("heading", { name: title, exact: true }).waitFor({ timeout: 5000 });
+    const check = await detailCheckAgain(page);
+    const before = await page.evaluate(() => ({ reads: window.__renderState.appsRequests?.length ?? 0, actions: [...(window.__renderState.appActions ?? [])] }));
+    await check.click();
+    await page.waitForFunction(n => (window.__renderState.appsRequests?.length ?? 0) > n, before.reads, { timeout: 5000 });
+    assert.deepEqual(await page.evaluate(n => window.__renderState.appsRequests.slice(n), before.reads), [refresh], refresh ? "Check again asks for a refresh" : "after an unknown install, Check again only reads");
+    assert.deepEqual(await page.evaluate(() => window.__renderState.appActions ?? []), before.actions, "Check again changes no app");
+  } }))),
+  { name: "agent-apps-detail-check-again-auth-unknown", state: { ...connectedApps, agentApps: [appState("claude", "auth-unknown"), ...noApps.slice(1)] }, act: openApps, expect: async page => {
+    // Guard, green before the change: the sign-in check's own Check again stays the only one on its detail.
+    await appButton(page, "Open Claude Code setup").click();
+    await page.locator("#apps-panel").getByRole("heading", { name: "Claude Code", exact: true }).waitFor({ timeout: 5000 });
+    await detailCheckAgain(page);
+  } },
+  // An action taken on a detail keeps focus in the Agent apps panel when its button changes or goes, and Escape still
+  // returns to the row.
+  ...[
+    ["install", { ...connectedApps, agentApps: noApps }, "Jcode", async page => {
+      await appButton(page, "Install: Jcode").click();
+      await page.locator("#apps-message").filter({ hasText: "Jcode is installed." }).waitFor();
+    }],
+    ["install-failed", { ...connectedApps, agentApps: noApps, appInstallFails: true }, "Jcode", async page => {
+      await appButton(page, "Install: Jcode").click();
+      await appButton(page, "Try again: Jcode").waitFor();
+    }],
+    ["install-unknown", { appManagement: "local", agentApps: noApps, appInstallUnknown: true }, "Jcode", async page => {
+      await appButton(page, "Install: Jcode").click();
+      await page.locator("#apps-message").filter({ hasText: unknownAppChangeText }).waitFor();
+    }],
+    ["sign-in", { ...connectedApps, agentApps: [appState("codex", "signed-out")] }, "Codex", async page => {
+      await appButton(page, "Sign in: Codex").click();
+      await page.locator("#apps-panel").getByText("Signed in", { exact: true }).filter({ visible: true }).waitFor();
+    }],
+    ["sign-in-failed", { ...connectedApps, agentApps: [appState("codex", "signed-out")], signInFails: true }, "Codex", async page => {
+      await appButton(page, "Sign in: Codex").click();
+      await appButton(page, "Try again: Codex").waitFor();
+    }],
+    ["codex-update", { ...connectedApps, platform: "win32", agentApps: noApps, codexReplace: "folder-missing" }, "Codex", async page => {
+      await appButton(page, "Install: Codex").click();
+      await appButton(page, "Update Codex").click();
+      await page.locator("#apps-panel").getByText("The older Codex installation is no longer at the expected location. Choose Check again.", { exact: true }).filter({ visible: true }).first().waitFor();
+    }],
+  ].map(([id, state, title, run]) => ({ name: `agent-apps-detail-action-focus-${id}`, state, act: id === "install-unknown" ? openAppsDuringSetup : openApps, expect: async page => {
+    await appButton(page, `Open ${title} setup`).click();
+    await page.locator("#apps-panel").getByRole("heading", { name: title, exact: true }).waitFor({ timeout: 5000 });
+    await run(page);
+    assert.equal(await page.evaluate(() => document.getElementById("apps-panel").contains(document.activeElement)), true, "focus stays in the Agent apps panel");
+    await page.keyboard.press("Escape");
+    assert.equal(await page.locator("#app-detail").isHidden(), true, "Escape closes the detail");
+    assert.equal(await appButton(page, `Open ${title} setup`).evaluate(el => el === document.activeElement), true, "Escape returns to the row");
+  } })),
+  ...[
+    ["local", { ...connectedApps, agentApps: navigationApps }],
+    ["other-copy", { ...connectedApps, agentApps: navigationApps, appManagement: "other-copy", serviceOwner: { kind: "app" } }],
+    ["all-missing", { ...connectedApps, agentApps: noApps }],
+  ].map(([id, state]) => ({ name: `agent-apps-navigation-hover-contrast-${id}`, state, act: openApps, expect: async page => {
+    // The pointer rests on each row in turn, on purpose, so the hover background is measured rather than met by chance.
+    await page.addScriptTag({ url: new URL("/axe.js", page.url()).href });
+    for (const app of ["claude", "codex", "opencode", "pi", "jcode", "hermes"]) {
+      const row = page.locator(`[data-app="${app}"] .app-main`);
+      assert.equal(await row.count(), 1, `${app}: its row is listed`);
+      await row.hover();
+      assert.equal(await row.locator(".app-open").evaluate(button => button.matches(":hover")), true, `${app}: the row's button is hovered before contrast is measured`);
+      const failures = await page.evaluate(async selector => (await axe.run(selector, { runOnly: ["color-contrast"] })).violations.flatMap(v => v.nodes.map(n => n.target.join(" "))), `[data-app="${app}"] .app-main`);
+      assert.deepEqual(failures, [], `${app}: maker and status keep their contrast on the row's hover`);
+    }
+    await page.mouse.move(0, 0);
+  } })),
+  ...[
+    ["local", { ...connectedApps, agentApps: navigationApps }],
+    ["other-copy", { ...connectedApps, agentApps: navigationApps, appManagement: "other-copy", serviceOwner: { kind: "app" } }],
+    ["all-missing", { ...connectedApps, agentApps: noApps }],
+  ].map(([id, state]) => ({ name: `agent-apps-navigation-label-in-name-${id}`, state, act: openApps, expect: async page => {
+    // The visible words of each navigation button are inside its accessible name; maker and status stay its description.
+    const buttons = await page.locator("#app-list .app-open").evaluateAll(nodes => nodes.map(node => {
+      const words = text => text.replace(/\s+/g, " ").trim().toLowerCase();
+      const described = (node.getAttribute("aria-describedby") ?? "").split(/\s+/).filter(Boolean).map(id => document.getElementById(id)?.textContent ?? "").join(" ");
+      return { label: node.getAttribute("aria-label") ?? "", visible: words(node.innerText), name: words(node.getAttribute("aria-label") ?? ""), described: words(described), row: words(node.closest(".app-row")?.querySelector(".app-maker")?.textContent ?? "") };
+    }));
+    assert.equal(buttons.length, 6);
+    for (const button of buttons) {
+      assert.ok(button.name.includes(button.visible), `${button.label}: visible text "${button.visible}" is inside the name`);
+      assert.match(button.label, /^Open .+ setup$/);
+      assert.ok(button.described.includes(button.row), `${button.label}: the maker is described`);
+    }
+  } })),
+  { name: "agent-apps-list-install-unknown-focus", state: { appManagement: "local", agentApps: noApps, appInstallUnknown: true }, act: openAppsDuringSetup, expect: async page => {
+    await appButton(page, "Install: Jcode").focus();
+    await page.keyboard.press("Enter");
+    await page.locator("#apps-message").filter({ hasText: unknownAppChangeText }).waitFor();
+    assert.equal(await page.evaluate(() => document.getElementById("apps-panel").contains(document.activeElement)), true, "focus stays in the Agent apps panel when Install goes");
+  } },
+  ...[
+    ["local", { ...connectedApps, agentApps: navigationApps }],
+    ["other-copy", { ...connectedApps, agentApps: navigationApps, appManagement: "other-copy", serviceOwner: { kind: "app" } }],
+  ].map(([id, state]) => ({ name: `agent-apps-detail-return-visible-${id}`, state, act: openApps, expect: async page => {
+    // The row a detail returns to is in view, not only focused, in a short window.
+    const size = page.viewportSize();
+    await page.setViewportSize({ width: size.width, height: 540 });
+    try {
+      for (const leave of ["Escape", "Back"]) {
+        await appButton(page, "Open Hermes setup").click();
+        await page.locator("#apps-panel").getByRole("heading", { name: "Hermes", exact: true }).waitFor({ timeout: 5000 });
+        if (leave === "Escape") await page.keyboard.press("Escape");
+        else await appButton(page, "Back to Agent apps").click();
+        const row = appButton(page, "Open Hermes setup");
+        assert.equal(await row.evaluate(el => el === document.activeElement), true, `${leave} focuses the row`);
+        // The focus ring belongs to the row's whole part, so all of it must be in view.
+        const box = await row.evaluate(button => {
+          const el = button.closest(".app-main") ?? button;
+          const r = el.getBoundingClientRect();
+          let top = 0, bottom = innerHeight;
+          for (let node = el.parentElement; node; node = node.parentElement) {
+            if (!/(auto|scroll|hidden)/.test(getComputedStyle(node).overflowY)) continue;
+            const clip = node.getBoundingClientRect(); top = Math.max(top, clip.top); bottom = Math.min(bottom, clip.bottom);
+          }
+          return { top: r.top, bottom: r.bottom, clipTop: top, clipBottom: bottom };
+        });
+        assert.ok(box.top >= box.clipTop - 0.5 && box.bottom <= box.clipBottom + 0.5, `${leave}: the row is fully in view (${JSON.stringify(box)})`);
+      }
+    } finally { await page.setViewportSize(size); }
+  } })),
+  { name: "agent-apps-detail-action-focus-moved", state: { ...connectedApps, platform: "win32", agentApps: noApps, codexReplace: "done" }, act: openApps, expect: async page => {
+    // Guard, green before the change: focus the person moved while an action ran is not taken back when it finishes.
+    await appButton(page, "Open Codex setup").click();
+    await page.locator("#apps-panel").getByRole("heading", { name: "Codex", exact: true }).waitFor({ timeout: 5000 });
+    await appButton(page, "Install: Codex").click();
+    await appButton(page, "Update Codex").click();
+    await page.waitForFunction(() => typeof window.__codexProgress === "function");
+    await appButton(page, "Back to Agent apps").focus();
+    await page.evaluate(() => window.__codexProgress());
+    await page.waitForFunction(() => typeof window.__codexFinish === "function");
+    await page.evaluate(() => window.__codexFinish());
+    await page.locator("#apps-panel").getByText("Codex is installed", { exact: true }).filter({ visible: true }).first().waitFor();
+    assert.equal(await appButton(page, "Back to Agent apps").evaluate(el => el === document.activeElement), true, "focus stays where the person put it");
+  } },
+  // Official Hermes installs only uv, so what the window shows and says after Install names uv. The owner, service and PATH
+  // facts keep their order. A connector that only carries the Hermes name, and every other app, keeps its own title.
+  ...[
+    ["plain", {}, "#apps-message", "uv is installed."],
+    ["unconfirmed", { appService: { state: "pending", reason: "unconfirmed" } }, "#apps-message", "uv is installed. Cotal couldn't confirm that the background service can use it. Choose Check again."],
+    ["agents-running", { appService: { state: "pending", reason: "agents-running" }, agents: [{ ...auditAgents[0], agents: auditAgents[0].agents.slice(0, 1) }] }, "#apps-message", "uv is installed. The background service can’t pick it up while agents are running."],
+    ["path", { pathAdded: "~/.zshrc" }, "#apps-message", "uv is installed. Cotal added its folder to PATH in ~/.zshrc."],
+    ["owner-changed", { ownerChangesOnInstall: true }, "#apps-owner", "uv is installed. Another copy of Cotal runs the background service (the Cotal app), so this copy can't finish setting up Hermes."],
+  ].map(([id, extra, where, sentence]) => ({ name: `agent-apps-hermes-uv-installed-${id}`, state: { ...connectedApps, agentApps: noApps, ...extra }, act: async page => {
+    await openApps(page);
+    await appButton(page, "Install: Hermes").click();
+    await page.locator('[data-app="hermes"][data-state="installed"]').waitFor();
+  }, expect: async page => {
+    await page.waitForFunction(([selector, text]) => document.querySelector(selector)?.textContent === text, [where, sentence], { timeout: 5000 });
+    assert.equal(await page.locator(where).isVisible(), true, "the sentence is visible");
+    assert.equal(await page.locator("#announcer").textContent(), sentence, "the sentence is spoken");
+    assert.doesNotMatch(await page.locator("#apps-panel").innerText(), /Hermes is installed/, "nothing says Hermes is installed");
+    assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), ["agent-app-install:hermes"], "the connector's own name is installed");
+    if (id === "owner-changed") assert.equal(await page.getByRole("button", { name: "Fix in Connection", exact: true }).isVisible(), true, "the owner's recovery stays");
+  } })),
+  { name: "agent-apps-hermes-uv-installing", state: { ...connectedApps, agentApps: noApps, appInstallHold: true }, act: openApps, expect: async page => {
+    await appButton(page, "Install: Hermes").click();
+    await page.waitForFunction(() => document.querySelector("#announcer")?.textContent === "Installing uv for Hermes.", null, { timeout: 5000 });
+  } },
+  ...[
+    ["third-party-hermes", noApps.map(app => app.name === "hermes" ? { ...app, package: "cotal-connector-hermes-fork" } : app), "Hermes"],
+    ["pi", noApps, "pi"],
+  ].map(([id, agentApps, title]) => ({ name: `agent-apps-installed-title-${id}`, state: { ...connectedApps, agentApps }, act: async page => {
+    // Guard, green before the change.
+    await openApps(page);
+    await appButton(page, `Install: ${title}`).click();
+    await page.locator(`[data-app="${agentApps.find(app => app.title === title).name}"][data-state="installed"]`).waitFor();
+  }, expect: async page => {
+    await page.waitForFunction(text => document.querySelector("#apps-message")?.textContent === text, `${title} is installed.`, { timeout: 5000 });
+    assert.equal(await page.locator("#announcer").textContent(), `${title} is installed.`);
+  } })),
   { name: "agent-apps-signed-out-needs", state: { ...connectedApps, platform: "win32", agentApps: [appState("claude", "signed-in"), appState("codex", "signed-out"), { ...appState("opencode", "missing"), install: undefined }, appState("pi", "missing", { install: { source: "pi.dev", needs: ["node", "npm"] } }), appState("jcode", "installed"), appState("hermes", "missing")] }, act: openApps, expect: async page => {
     assert.equal(await appButton(page, "Sign in: Codex").isVisible(), true);
     assert.match(await page.locator('[data-app="opencode"] .app-status').textContent(), /No installer for Windows/);

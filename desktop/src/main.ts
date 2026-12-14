@@ -2330,7 +2330,9 @@ el("connection-status").addEventListener("click", () => {
   }
 });
 function renderApps(): void {
-  agentApps.renderPanel(el("app-list"), el("apps-message"), el<HTMLButtonElement>("apps-refresh"));
+  agentApps.renderPanel(el("app-list"), el("apps-message"), el<HTMLButtonElement>("apps-refresh"),
+    { root: el("app-detail"), logo: el("app-detail-logo"), title: el("app-detail-title"), body: el("app-detail-body") },
+    ["apps-title", "apps-description", "apps-actions", "apps-group-heading", "app-list", "apps-footer"].map(id => el(id)));
   const management = agentApps.management;
   el("apps-local").hidden = management !== "local" || stage === "finished";
   const ownerMessage = agentApps.ownerMessage;
@@ -2384,6 +2386,7 @@ function syncViewTabs(): void {
 }
 function selectView(id: typeof viewTabs[number], showAppsProgress = false): void {
   const changed = appsOpen !== (id === "view-apps") || settingsOpen !== (id === "view-settings");
+  if (id !== "view-apps") agentApps.leave();
   if (settingsOpen && id !== "view-settings") { stopReviewGeneration++; clearStopReview(); clearServiceReview(); }
   appsOpen = id === "view-apps";
   settingsOpen = id === "view-settings";
@@ -2566,6 +2569,9 @@ el("setup-installer").addEventListener("click", event => { event.preventDefault(
 el("settings-download").addEventListener("click", () => void openInstaller());
 el("apps-fix-connection").addEventListener("click", () => { selectView("view-connection"); el("connection-title").focus(); });
 el("apps-refresh").addEventListener("click", () => void showActionProgress(progressCopy.readApps, () => agentApps.load(true)));
+el("app-detail-back").addEventListener("click", () => agentApps.close());
+// Focus can rest on the page itself after an action replaces its button, so Escape is caught for the whole Agent apps view.
+document.addEventListener("keydown", event => { if (event.key === "Escape" && appsOpen && agentApps.detailOpen && !event.defaultPrevented) { event.preventDefault(); event.stopPropagation(); agentApps.close(); } });
 window.addEventListener("focus", () => { if (isTauri() && !agentApps.busy && (appsOpen || agentApps.apps && Date.now() - appsLoadedAt > 30_000)) void agentApps.load(); });
 el("account-outcome-back").addEventListener("click", () => { clearAccountOutcomeState(); renderSettings(); el("settings-title").focus(); });
 el("account-outcome-retry").addEventListener("click", () => {
