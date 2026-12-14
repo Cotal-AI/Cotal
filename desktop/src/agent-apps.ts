@@ -181,6 +181,8 @@ export class AgentApps {
         const result = await appRequest(this.host.request, { op: "agent-apps", ...(!observeOnly && (refresh || this.waitingForAgents) ? { refresh: true } : {}) }, undefined, backgroundRead ?? false);
         if (!refresh && (this.checkingAgain || this.actionsStarted !== sentAfter)) return;
         this.apps = orderedApps(result.apps ?? []); this.error = undefined;
+        // A finished update's result stands until a list is accepted; from then on the row reads what the list says.
+        for (const [name, activity] of this.activity) if (activity.kind === "updated") this.activity.delete(name);
         this.retireClaim();
         this.management = result.management;
         this.serviceOwner = result.serviceOwner;
