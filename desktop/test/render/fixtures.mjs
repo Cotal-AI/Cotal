@@ -4312,7 +4312,7 @@ export const scenarios = [
     assert.equal(await ask.locator("li").count(), 0);
     assert.deepEqual(await ask.getByRole("button").allTextContents(), ["Remove", "Cancel"]);
     await page.click("#service-manage-confirm");
-    await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "The background service is removed. Agents won't run on this computer until you set it up again.");
+    await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "The background service is removed.");
   }, expect: async page => {
     assert.deepEqual(await page.evaluate(() => window.__renderState.serviceRequests.filter(request => request.op === "remove-service")), [{ op: "remove-service", confirm: true, agents: [] }]);
     await page.getByRole("button", { name: "Set up again", exact: true }).waitFor();
@@ -4329,7 +4329,7 @@ export const scenarios = [
     await page.waitForFunction(() => document.querySelector("#sidebar-status-word")?.textContent === "Working");
     await page.click("#remove-service");
     await page.click("#service-manage-confirm");
-    await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "The background service is removed. Agents won't run on this computer until you set it up again." && document.querySelector("#service-manage-action")?.disabled === false);
+    await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "The background service is removed." && document.querySelector("#service-manage-action")?.disabled === false);
   }, expect: async page => {
     assert.equal(await page.locator("#sidebar-status-word").textContent(), "Needs you", "right after Remove the pill needs the person");
     assert.notEqual(await page.locator("#sidebar-status-word").textContent(), "Reconnecting");
