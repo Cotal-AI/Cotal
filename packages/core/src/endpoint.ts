@@ -399,8 +399,8 @@ export class CotalEndpoint extends EventEmitter {
    *  The presence epoch moves first: a bind still awaiting the broker must find it moved
    *  before any await below gives it a window to install a watch on a stopped endpoint
    *  (see {@link EndpointPresence.startPresenceWatch}). */
-  stop(): Promise<void> {
-    return this.stopPromise ??= this.connection.stopOnce();
+  stop(opts?: { publishOffline?: boolean }): Promise<void> {
+    return this.stopPromise ??= this.connection.stopOnce(opts?.publishOffline ?? true);
   }
 
   /** The native binding of every connection this endpoint holds. A host compares the list with a

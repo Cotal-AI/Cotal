@@ -81,7 +81,7 @@ export interface UserProvisionDeps {
   runHosting(): Pick<RunHosting, "runAdmission"> | undefined;
   deprovision(target: TeardownTarget): Promise<void>;
   withProvisioner<T>(fn: (prov: CotalEndpoint) => Promise<T>): Promise<T>;
-  shredUserSecrets(failures: CleanupFailure[], family: { actorToken?: string; sentinelCreds?: string; health?: string }): Promise<void>;
+  shredUserSecrets(failures: CleanupFailure[], family: { actorToken?: string; sentinelCreds?: string; control?: string; health?: string }): Promise<void>;
   bearerEntryArgv(): string[];
 }
 

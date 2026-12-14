@@ -319,6 +319,7 @@ export function createCodexPrompts(opts: {
   desk(): PromptDesk | undefined;
   respond(request: ServerRequest, result: unknown): boolean;
   warn(msg: string): void;
+  onSettled?(): void;
 }): CodexPrompts {
   const held = new Map<number | string, Held>();
   const changes = new Map<string, unknown[]>();
@@ -343,6 +344,7 @@ export function createCodexPrompts(opts: {
           end: ({ attempted }) => {
             held.delete(request.id);
             if (!attempted && h.pending) opts.respond(request, declined(request.method));
+            if (held.size === 0) opts.onSettled?.();
           },
         });
       } catch (e) {
@@ -377,12 +379,22 @@ export function createCodexPrompts(opts: {
 }
 
 /** Feeds `prompts` the driver's events. `resumed` runs when the app-server stopped waiting on a
- *  request the module held. */
-export function followDriver(driver: AppServerDriver, prompts: CodexPrompts, resumed: () => void): void {
-  driver.on("resolved", (id: number | string) => {
+ *  request the module held. Returns a disposer that removes these listeners from `driver`. */
+export function followDriver(driver: AppServerDriver, prompts: CodexPrompts, resumed: () => void): () => void {
+  const onResolved = (id: number | string) => {
     if (prompts.resolved(id)) resumed();
-  });
-  driver.on("itemStarted", (item: ThreadItem) => prompts.itemStarted(item));
-  driver.on("itemCompleted", (item: ThreadItem) => prompts.itemCompleted(item));
-  driver.on("closed", () => prompts.closed());
+  };
+  const onItemStarted = (item: ThreadItem) => prompts.itemStarted(item);
+  const onItemCompleted = (item: ThreadItem) => prompts.itemCompleted(item);
+  const onClosed = () => prompts.closed();
+  driver.on("resolved", onResolved);
+  driver.on("itemStarted", onItemStarted);
+  driver.on("itemCompleted", onItemCompleted);
+  driver.on("closed", onClosed);
+  return () => {
+    driver.off("resolved", onResolved);
+    driver.off("itemStarted", onItemStarted);
+    driver.off("itemCompleted", onItemCompleted);
+    driver.off("closed", onClosed);
+  };
 }

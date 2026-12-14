@@ -80,6 +80,8 @@ export interface MeshAgentOptions {
   naming?: AgentNaming;
   /** Write a formatted connector diagnostic, including its newline. Defaults to stderr. */
   writeDiagnostic?: (line: string) => void;
+  /** Opaque handoff state returned by {@link MeshAgent.suspendForHandoff} for an in-process worker swap. */
+  handoff?: unknown;
 }
 
 /** Host-authorized participation for one native personal connection. The connector validates the

@@ -184,6 +184,23 @@ export class CodexEventBinding {
     this.journal = undefined;
   }
 
+  /** Flush and close handles for an in-process worker swap without abandoning or closing the open run. */
+  async suspendForSwap(rolloutPath: string): Promise<{ streaming: string[]; unjournaled: string[] }> {
+    this.holder.flush(rolloutPath);
+    await this.holder.settled();
+    const state = { streaming: [...this.streaming], unjournaled: [...this.unjournaled] };
+    this.close();
+    return state;
+  }
+
+  /** Restore active streaming/unjournaled item sets after reopening the same rollout WAL/journal. */
+  restoreStreamingState(streaming: readonly string[], unjournaled: readonly string[]): void {
+    this.streaming.clear();
+    this.unjournaled.clear();
+    for (const id of streaming) this.streaming.add(id);
+    for (const id of unjournaled) this.unjournaled.add(id);
+  }
+
   /** The thread's journal, opened once per binding. A written line wakes the emitter. */
   private openJournal(path: string, rolloutPath: string): DeltaMergedSource<CodexRecord> {
     this.journal ??= DeltaJournal.open({

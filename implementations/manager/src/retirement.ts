@@ -26,7 +26,7 @@ export interface TeardownTarget {
   lifecycleUid: string;
   userOwner?: string;
   delegated?: true;
-  secretPaths?: { creds?: string; actorToken?: string; sentinelCreds?: string; health?: string };
+  secretPaths?: { creds?: string; actorToken?: string; sentinelCreds?: string; control?: string; health?: string };
   runtime?: RuntimeReference;
   delegatedHandle?: AgentHandle;
   launch?: { allowSubscribe: readonly string[] };
@@ -62,7 +62,7 @@ export interface RetirementDeps {
   withRetirementSlot<T>(run: () => Promise<T>): Promise<T>;
   driveStaticRetirement(a: TeardownTarget): Promise<void>;
   awaitHandleExit(handle: AgentHandle): Promise<void>;
-  shredUserSecrets(failures: CleanupFailure[], family: { actorToken?: string; sentinelCreds?: string; health?: string }): Promise<void>;
+  shredUserSecrets(failures: CleanupFailure[], family: { actorToken?: string; sentinelCreds?: string; control?: string; health?: string }): Promise<void>;
   dropSeatRecord(a: { name: string; lifecycleUid: string }): void;
   fenceRetiringAcl(a: { id: string; lifecycleUid: string }): Promise<string | undefined>;
   lifecycleMembershipInventory(a: { id: string; lifecycleUid: string }): Promise<{ complete: boolean; channels: string[]; reason?: string }>;
@@ -138,7 +138,7 @@ export class Retirement {
   private withRetirementSlot<T>(run: () => Promise<T>) { return this.deps.withRetirementSlot(run); }
   private driveStaticRetirement(a: TeardownTarget) { return this.deps.driveStaticRetirement(a); }
   private awaitHandleExit(handle: AgentHandle) { return this.deps.awaitHandleExit(handle); }
-  private shredUserSecrets(failures: CleanupFailure[], family: { actorToken?: string; sentinelCreds?: string; health?: string }) { return this.deps.shredUserSecrets(failures, family); }
+  private shredUserSecrets(failures: CleanupFailure[], family: { actorToken?: string; sentinelCreds?: string; control?: string; health?: string }) { return this.deps.shredUserSecrets(failures, family); }
   private dropSeatRecord(a: { name: string; lifecycleUid: string }) { return this.deps.dropSeatRecord(a); }
   private fenceRetiringAcl(a: { id: string; lifecycleUid: string }) { return this.deps.fenceRetiringAcl(a); }
   private lifecycleMembershipInventory(a: { id: string; lifecycleUid: string }) { return this.deps.lifecycleMembershipInventory(a); }

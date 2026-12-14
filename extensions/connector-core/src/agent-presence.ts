@@ -259,6 +259,9 @@ export class AgentPresence {
     });
   }
 
+  exportSwitchedModel(): { model: string; variant?: string } | undefined { return this.switched ? { ...this.switched } : undefined; }
+  restoreSwitchedModel(switched: { model: string; variant?: string } | undefined): void { this.switched = switched ? { ...switched } : undefined; }
+
   /** Report the session's working directory as its harness supplied it. Advisory display data. */
   async setCwd(cwd: string): Promise<void> {
     if (this.quiesced) return;
