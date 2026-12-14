@@ -140,6 +140,7 @@
   "implementations/manager/smoke/hosted-custody-long-home.smoke.ts": 1,
   "implementations/manager/smoke/hosted-custody-scope.smoke.ts": 1,
   "implementations/manager/smoke/hosted-retirement-native.acceptance.ts": 2,
+  "implementations/manager/smoke/hosted-custody-stop-held-retire.smoke.ts": 2,
   "implementations/manager/smoke/hosted-retirement-stock-supervise.acceptance.ts": 4,
   "implementations/manager/smoke/harness-sessions.smoke.ts": 1,
   "implementations/manager/smoke/instrument-instance-pin.smoke.ts": 2,

@@ -36,8 +36,12 @@ import { MAX_RESUME_CONTROL_BYTES, parseResumeControlArgs, readReleasedSeatRefer
 
 let failures = 0;
 function check(label: string, condition: boolean, extra?: unknown): void {
-  console.log(`${condition ? "ok" : "not ok"} - ${label}${condition ? "" : `: ${String(extra ?? "")}`}`);
   if (!condition) failures++;
+  if (condition) { console.log(`ok - ${label}`); return; }
+  let detail: string;
+  try { detail = typeof extra === "string" ? extra : extra instanceof Error ? `${extra.name}: ${extra.message}` : JSON.stringify(extra ?? ""); }
+  catch { detail = String(extra); }
+  console.log(`not ok - ${label}: ${detail}`);
 }
 
 interface FakeHandle extends AgentHandle {
@@ -625,7 +629,7 @@ let openInventory: ManagerResumeAgent;
   const m = manager as unknown as {
     userMode: boolean;
     agents: Map<string, unknown>;
-    preservationComponent: { releaseManagedAgents(): { stop: unknown[]; failures: string[] } };
+    preservationComponent: { releaseManagedAgents(): Promise<{ stop: unknown[]; failures: string[] }> };
   };
   m.userMode = true;
   const handle = Object.assign(fakeHandle(alias), { reference: { kind: "fake", id: "hold-me" } });
@@ -641,8 +645,8 @@ let openInventory: ManagerResumeAgent;
   const originalError = console.error;
   console.error = (...args: unknown[]) => { errors.push(args.join(" ")); };
   try {
-    const release = m.preservationComponent.releaseManagedAgents();
-    m.preservationComponent.releaseManagedAgents();
+    const release = await m.preservationComponent.releaseManagedAgents();
+    await m.preservationComponent.releaseManagedAgents();
     check("user-mode release keeps the running held seat and its record untouched and reports the file once",
       release.stop.length === 0 && release.failures.length === 0 && handle.stops === 0 && handle.releases === 0 &&
       m.agents.has(alias) && readReleasedSeatReference(root, space, alias) === undefined && readFileSync(path, "utf8") === heldBytes &&
@@ -1870,6 +1874,82 @@ let openInventory: ManagerResumeAgent;
   check("normal stop releases detachable local custody", handle.releases === 1, handle.releases);
   check("normal stop preserves managed-agent footprint", deprovisions === 0, deprovisions);
   check("normal stop drops the old manager's table", map.size === 0, map.size);
+}
+
+/** Wrap the Manager's releaseManagedAgents so a cell can read how long the release itself took, apart from
+ *  the rest of the stop. */
+function timeRelease(manager: Manager): { ms: number | undefined } {
+  const timed: { ms: number | undefined } = { ms: undefined };
+  const component = (manager as unknown as { preservationComponent: { releaseManagedAgents: () => Promise<unknown> } }).preservationComponent;
+  const release = component.releaseManagedAgents.bind(component);
+  component.releaseManagedAgents = async () => {
+    const started = Date.now();
+    try { return await release(); } finally { timed.ms = Date.now() - started; }
+  };
+  return timed;
+}
+
+// A normal stop asks each released seat whether its custodian holds it, and says so per seat on the
+// stop's result; stderr gets one line of counts with no seat names. The waits run together, so a
+// custodian that never answers costs the bound once, and every seat is still released.
+{
+  const manager = managerWith((name) => fakeHandle(name));
+  const map = (manager as unknown as { agents: Map<string, unknown> }).agents;
+  type Outcome = { state: "held"; gen: number } | { state: "not-held"; reason: string } | { state: "no-reply"; reason: string };
+  const confirming = (name: string, answer: () => Promise<Outcome>) => {
+    const handle = Object.assign(fakeHandle(name), { reference: { kind: "fake", id: `${name}-ref` }, confirmed: 0 });
+    return Object.assign(handle, {
+      releaseConfirmed: () => { handle.confirmed++; handle.releases++; return answer(); },
+    });
+  };
+  const held = confirming("seat_held", async () => ({ state: "held", gen: 1 }));
+  const refused = confirming("seat_refused", async () => ({ state: "not-held", reason: "superseded" }));
+  const silent = confirming("seat_silent", () => new Promise<Outcome>((resolve) => setTimeout(() => resolve({ state: "no-reply", reason: "bound" }), 400)));
+  const silent2 = confirming("seat_silent_two", () => new Promise<Outcome>((resolve) => setTimeout(() => resolve({ state: "no-reply", reason: "bound" }), 400)));
+  for (const h of [held, refused, silent, silent2]) map.set(h.name, managed(h.name, `${h.name}_id`, h, "persona"));
+  const releaseTime = timeRelease(manager);
+  (manager as unknown as { retirement: { deprovision: () => Promise<void> } }).retirement.deprovision = async () => {};
+  const errors: string[] = [];
+  const originalError = console.error;
+  console.error = (...args: unknown[]) => { errors.push(args.join(" ")); };
+  const started = Date.now();
+  let report: unknown;
+  try {
+    await manager.stop();
+    report = (manager as unknown as { preservationComponent: { lastRelease?: unknown } }).preservationComponent.lastRelease;
+  } finally {
+    console.error = originalError;
+  }
+  const tookMs = Date.now() - started;
+  const seats = (report as { seats?: Record<string, unknown> } | undefined)?.seats ?? {};
+  console.log(`measured ${JSON.stringify({ cell: "two silent custodians", stopMs: tookMs, releaseMs: releaseTime.ms })}`);
+  check("normal stop asks every released seat for a confirmed release",
+    [held, refused, silent, silent2].every((h) => h.confirmed === 1 && h.stops === 0), [held, refused, silent, silent2].map((h) => ({ c: h.confirmed, s: h.stops })));
+  check("the stop result says held, not held and no reply per seat",
+    seats.seat_held === "held" && seats.seat_refused === "not held" && seats.seat_silent === "no reply" && seats.seat_silent_two === "no reply", report);
+  const counted = errors.filter((line) => /released 4 seats: 1 held, 1 not held, 2 no reply/.test(line));
+  check("stderr has one count line and names no seat",
+    counted.length === 1 && !errors.some((line) => /seat_(held|refused|silent)/.test(line)), errors);
+  check("two silent custodians cost the bound once, not twice: the release takes under 600 ms", releaseTime.ms !== undefined && releaseTime.ms < 600, { releaseMs: releaseTime.ms, stopMs: tookMs });
+  check("every confirming seat is still released and dropped from the table", map.size === 0, map.size);
+}
+
+// The timing control: a stop over seats whose release is not confirmed (no releaseConfirmed) stays as
+// quick as before and reports nothing.
+{
+  const manager = managerWith((name) => fakeHandle(name));
+  const map = (manager as unknown as { agents: Map<string, unknown> }).agents;
+  const plain = Object.assign(fakeHandle("plain_seat"), { reference: { kind: "fake", id: "plain-ref" } });
+  map.set("plain_seat", managed("plain_seat", "plain_id", plain, "persona"));
+  const releaseTime = timeRelease(manager);
+  (manager as unknown as { retirement: { deprovision: () => Promise<void> } }).retirement.deprovision = async () => {};
+  const started = Date.now();
+  await manager.stop();
+  const tookMs = Date.now() - started;
+  const report = (manager as unknown as { preservationComponent: { lastRelease?: { seats?: Record<string, unknown> } } }).preservationComponent.lastRelease;
+  console.log(`measured ${JSON.stringify({ cell: "control", stopMs: tookMs, releaseMs: releaseTime.ms })}`);
+  check("control: a stop with no confirming seat releases as before, its release in under 50 ms", plain.releases === 1 && releaseTime.ms !== undefined && releaseTime.ms < 50, { releases: plain.releases, releaseMs: releaseTime.ms, stopMs: tookMs });
+  check("control: that stop's result names the seat as not confirmed", report?.seats?.plain_seat === "not held", report);
 }
 
 {

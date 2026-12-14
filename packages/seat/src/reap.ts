@@ -2,6 +2,7 @@ import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { dirname } from "node:path";
 import { discardSeatArtifacts } from "./artifacts.js";
 import { bootToken, exitPath, isSeatId, processStartToken, processStatFields, readRecord, recordPath, type SeatRecord } from "./record.js";
+import { readHoldDisplay } from "./hold.js";
 import { RUN_MARKER_FLAG } from "./launcher.js";
 import { unsupportedTransport, type SeatExit } from "./protocol.js";
 
@@ -270,7 +271,13 @@ export async function reapSeat(root: string, id: string, opts: { graceMs?: numbe
  *  this host publishes no boot identity, or the reap did not prove exit; the record stays on disk. */
 export interface SeatInventoryEntry {
   id: string;
-  state: "live-child" | "childless" | "drained" | "refused";
+  /** `held`: a live child its custodian keeps for the next claim, shown from hold.json; never drained.
+   *  `ended`: a held seat a person ended, whose authority awaits retirement by its Manager's next start. */
+  state: "live-child" | "held" | "ended" | "childless" | "drained" | "refused";
+  /** On a held or ended row only: the Manager instance, lifecycle and release time the hold names. */
+  instanceId?: string;
+  lifecycleUid?: string;
+  releasedAt?: string;
   name?: string;
   custodianPid?: number;
   childPid?: number;
@@ -316,7 +323,18 @@ export async function drainSeats(root: string, opts: { drain?: boolean; graceMs?
     }
     const earlierBoot = fromEarlierBoot(rec, boot!);
     if (!earlierBoot && rec.childStart !== undefined && identityVerdict(rec.childPid, rec.childStart) === "live") {
-      out.push({ ...seen, state: "live-child", detail: `child ${rec.childPid} is running; kept` });
+      const hold = readHoldDisplay(recordPath(root, id));
+      out.push(hold && !hold.ended
+        ? { ...seen, state: "held", instanceId: hold.instanceId, lifecycleUid: hold.lifecycleUid, releasedAt: hold.releasedAt, detail: `held for the next start of Manager ${hold.instanceId} since ${hold.releasedAt}; lifecycle ${hold.lifecycleUid}` }
+        : { ...seen, state: "live-child", detail: `child ${rec.childPid} is running; kept` });
+      continue;
+    }
+    // A held seat a person ended keeps its record for its Manager's next start, which retires its
+    // authority and reaps it. A drain leaves it to that start.
+    const ended = earlierBoot ? undefined : readHoldDisplay(recordPath(root, id));
+    if (ended?.ended) {
+      out.push({ ...seen, state: "ended", instanceId: ended.instanceId, lifecycleUid: ended.lifecycleUid, releasedAt: ended.releasedAt,
+        detail: `ended; its authority awaits retirement by the next start of Manager ${ended.instanceId}` });
       continue;
     }
     if (!opts.drain) {

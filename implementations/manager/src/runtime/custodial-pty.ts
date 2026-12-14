@@ -52,8 +52,9 @@ export class CustodialPtyRuntime implements CustodialRuntime {
     return this.spawnWrapped(name, spec, cwd, reference, undefined);
   }
 
-  /** {@link spawn}, with the custodian started through `wrapper` (see `LaunchSeatOpts.wrapper`). */
-  spawnWrapped(name: string, spec: LaunchSpec, cwd: string, reference: RuntimeReference | undefined, wrapper: LaunchSeatOpts["wrapper"]): AgentHandle {
+  /** {@link spawn}, with the custodian started through `wrapper` (see `LaunchSeatOpts.wrapper`), and held
+   *  for the next claim after its holder releases it when `holdLifecycleUid` is given. */
+  spawnWrapped(name: string, spec: LaunchSpec, cwd: string, reference: RuntimeReference | undefined, wrapper: LaunchSeatOpts["wrapper"], holdLifecycleUid?: string): AgentHandle {
     try {
       if (spec.headless) throw new Error("The custodial terminal runtime cannot supervise a headless connector.");
       if (process.platform !== "linux") throw unsupportedTransport();
@@ -73,6 +74,7 @@ export class CustodialPtyRuntime implements CustodialRuntime {
       ...(reference ? { id: reference.id } : {}),
       ...this.assignment,
       ...(wrapper ? { wrapper } : {}),
+      ...(holdLifecycleUid === undefined ? {} : { holdLifecycleUid }),
     });
     this.records.set(rec.id, rec);
     const seat = adoptSeatSync(rec);
@@ -81,6 +83,10 @@ export class CustodialPtyRuntime implements CustodialRuntime {
       release: () => {
         this.records.delete(rec.id);
         seat.release();
+      },
+      releaseConfirmed: (timeoutMs?: number) => {
+        this.records.delete(rec.id);
+        return seat.releaseConfirmed(timeoutMs);
       },
     } as AgentHandle;
   }
@@ -96,6 +102,10 @@ export class CustodialPtyRuntime implements CustodialRuntime {
       release: () => {
         this.records.delete(rec.id);
         seat.release();
+      },
+      releaseConfirmed: (timeoutMs?: number) => {
+        this.records.delete(rec.id);
+        return seat.releaseConfirmed(timeoutMs);
       },
     } as AgentHandle;
   }
