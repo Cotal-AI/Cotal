@@ -90,7 +90,16 @@ const agentApps = new AgentApps({
   request: daemon.send,
   announce: message => announce(message),
   openUrl: url => void openBrowser(url).catch(refusal),
-  changed: () => { appsLoadedAt = Date.now(); renderSettings(); },
+  changed: () => {
+    appsLoadedAt = Date.now();
+    // A list accepted after the press that no longer gives the card's reason retires it; a failed read, an action's refusal or an
+    // owner change does not.
+    const retired = appsServiceCard !== undefined && agentApps.listsAccepted !== appsServiceCardList
+      && agentApps.management !== (appsServiceCard === "AGENT_APPS_OLDER_SERVICE" ? "older-service" : "version-conflict");
+    if (retired) appsServiceCard = undefined;
+    // Retired while Connection shows it: repaint Connection, which renders Settings too.
+    if (retired && !appsOpen && !settingsOpen) showStage(stage); else renderSettings();
+  },
 });
 let updateStatus: UpdateStatus | undefined;
 let appUpdate: AppUpdate | undefined;
@@ -935,6 +944,11 @@ const welcome = "Connect this computer to your Cotal account. People authorized 
 const progressNames = ["Background service", "Sign-in", "Space", "Agent apps", "Connect to the space"];
 type ProgressState = "waiting" | "running" | "done" | "failed";
 let problem: string | undefined;
+/** Shown on Connection after Fix in Connection from an Agent apps panel that can't manage apps with this background service. Only that
+ *  press sets it; leaving Connection, Repair, or a newer list that no longer gives this reason clears it. It never replaces `problem`. */
+let appsServiceCard: "AGENT_APPS_OLDER_SERVICE" | "AGENT_APPS_VERSION_CONFLICT" | undefined;
+/** The Agent apps list count when the card was set, so only a list accepted after the press can retire it. */
+let appsServiceCardList = 0;
 let statusProblem = false;
 let progress: ProgressState[] = progressNames.map(() => "waiting");
 const progressDetails = ["Starting your background service.", "Checking your sign-in.", "Finding your account’s spaces.", "Checking installed agent applications.", "Verifying your connection."];
@@ -1065,7 +1079,9 @@ function showStage(next: Stage, focus = false): void {
   const updating = updateProgress();
   if (updating && !updating.failed) updateWaitStarted = updating.startedAt ?? updateWaitStarted ?? Date.now();
   else updateWaitStarted = undefined;
-  const issue = cardIssue(surface.cause, finished);
+  // The Agent apps card only fills an empty card on a settled, ready Home; it never feeds the surface word (cardNeedsYou).
+  const issue = cardIssue(surface.cause, finished)
+    ?? (surface.word !== "Reconnecting" && !setupActive && !loginActive && finished && ready && !problem ? appsServiceCard : undefined);
   const networkLoss = surface.cause === "offline" || surface.cause === "unreachable";
   const silenceCard = silenceMemory !== undefined && (surface.cause === "service-silent" || surface.cause === "service-unreachable");
   // An update's own verdict is the answer for its state, so "That didn't finish" never replaces it.
@@ -1446,6 +1462,9 @@ function showOwnership(): void {
 let repairPlan: RepairPlanView | undefined;
 let repairSpace: string | undefined;
 let repairDone = false;
+/** Where the review on screen came from. Only an initial review, read but not applied, is the person's to leave by Fix in Connection;
+ *  a follow-up (Repair again, a removal's Repair, a plan that changed), an apply in flight and an outcome stay. */
+let repairOrigin: "initial" | "follow-up" | "apply" = "initial";
 /** The plan the person last approved, so Repair again runs at once only on exactly that approval. */
 let repairApproved: RepairPlanView | undefined;
 /** The plan whose apply stopped at a failed step, so opening the same plan again says so. */
@@ -1457,8 +1476,9 @@ let homeVisit = 0;
 let deferredStatus: Record<string, unknown> | undefined;
 let refreshAfterAction = false;
 /** Open the Repair panel with a fresh plan. Nothing changes until the person chooses its button. */
-async function openRepair(space?: string, retryRegistration = false): Promise<void> {
+async function openRepair(space?: string, retryRegistration = false, origin: "initial" | "follow-up" = "initial"): Promise<void> {
   const visit = homeVisit;
+  repairOrigin = origin;
   repairSpace = space;
   repairDone = false;
   repairFailureDetail = undefined;
@@ -1522,7 +1542,7 @@ function repairFollowUp(next: RepairRowAction | "refresh", provider?: string): v
 /** Repair again: a fresh plan runs at once only when every change in it was approved exactly as it
  *  stands (the same steps, spaces and agents). Anything new or different is shown with its approval. */
 async function repairAgain(): Promise<void> {
-  await openRepair(repairSpace);
+  await openRepair(repairSpace, false, "follow-up");
   const plan = repairPlan;
   if (plan && repairFailedDigest !== plan.digest && repairApproved && approvedAlready(plan, repairApproved)) await applyRepair(plan);
 }
@@ -1530,6 +1550,7 @@ async function applyRepair(plan: RepairPlanView): Promise<void> {
   const visit = homeVisit;
   const space = repairSpace;
   try {
+    repairOrigin = "apply";
     repairPending(progressCopy.applyRepair);
     const consent = consents(plan);
     const raw = await request(repairApplyRequest(plan.digest, consent, space, handoverFact(appliedUpdate, appVersion, Date.now())));
@@ -1546,7 +1567,7 @@ async function applyRepair(plan: RepairPlanView): Promise<void> {
     if (repairFailureDetail) showRefusalDetail(repairFailureDetail);
     // One line in the heading's place says what was fixed; no subtitle or boxed sentence repeats it.
     notice("");
-    renderRepairResult(el("repair-panel"), resultScreen(result), (next, provider) => { if (busy) return; if (next === "finish-removal") void action(progressCopy.planRepair, () => openRepair(failed?.space)); else if (next === "repair") void action(progressCopy.planRepair, repairAgain); else repairFollowUp(next, provider); });
+    renderRepairResult(el("repair-panel"), resultScreen(result), (next, provider) => { if (busy) return; if (next === "finish-removal") void action(progressCopy.planRepair, () => openRepair(failed?.space, false, "follow-up")); else if (next === "repair") void action(progressCopy.planRepair, repairAgain); else repairFollowUp(next, provider); });
     repairWaitStarted = undefined;
     renderWaitTime();
     el("repair-progress").hidden = true; el("repair-steps").hidden = false; el("repair-apply").hidden = false;
@@ -1556,7 +1577,7 @@ async function applyRepair(plan: RepairPlanView): Promise<void> {
   } catch (error) {
     // A plan that went stale is read again, so the person approves what is true now.
     if (visit !== homeVisit) return;
-    if (error instanceof DaemonRefusal && error.native === "PLAN_CHANGED") { await openRepair(space); notice("This computer changed since Repair checked it. Check the list again."); return; }
+    if (error instanceof DaemonRefusal && error.native === "PLAN_CHANGED") { await openRepair(space, false, "follow-up"); notice("This computer changed since Repair checked it. Check the list again."); return; }
     closeRepair(); throw error;
   }
 }
@@ -2079,6 +2100,7 @@ el("recover").addEventListener("click", () => {
   if (busy) { if (problem === "EXPIRED" && !retrySignIn) { retrySignIn = true; showStage(stage); } return; }
   const recovery = el("recover").dataset.action;
   if (recovery === "apps") { openApps(); return; }
+  appsServiceCard = undefined;
   const keepNotAnswering = problem === "NOT_ANSWERING" && recovery === "refresh";
   // Setup stays interrupted until the reinstall replaces this app, so its card stays and shows the progress.
   const keepInterrupted = problem === "SETUP_INTERRUPTED" && recovery === "reinstall";
@@ -2399,6 +2421,7 @@ function syncViewTabs(): void {
 }
 function selectView(id: typeof viewTabs[number], showAppsProgress = false): void {
   const changed = appsOpen !== (id === "view-apps") || settingsOpen !== (id === "view-settings");
+  if (id !== "view-connection") appsServiceCard = undefined;
   if (id !== "view-apps") agentApps.leave();
   if (settingsOpen && id !== "view-settings") { stopReviewGeneration++; clearStopReview(); clearServiceReview(); }
   appsOpen = id === "view-apps";
@@ -2581,7 +2604,16 @@ el("update-preference").addEventListener("change", () => {
 el("update-download").addEventListener("click", () => void openInstaller());
 el("setup-installer").addEventListener("click", event => { event.preventDefault(); void openBrowser(el<HTMLAnchorElement>("setup-installer").href).catch(refusal); });
 el("settings-download").addEventListener("click", () => void openInstaller());
-el("apps-fix-connection").addEventListener("click", () => { selectView("view-connection"); el("connection-title").focus(); });
+el("apps-fix-connection").addEventListener("click", () => {
+  const management = agentApps.management;
+  // Only on a settled, ready Home, so a press before sign-in or setup finishes doesn't come back afterwards.
+  appsServiceCard = !ready || stage !== "finished" ? undefined
+    : management === "older-service" ? "AGENT_APPS_OLDER_SERVICE" : management === "version-conflict" ? "AGENT_APPS_VERSION_CONFLICT" : undefined;
+  appsServiceCardList = agentApps.listsAccepted;
+  // An initial review the person only read, or is still reading, is left by this press as by Home: its late reply is ignored.
+  if (!el("repair-panel").hidden && repairOrigin === "initial" && !repairDone) { homeVisit++; repairWaitStarted = undefined; repairPlan = undefined; el("repair-panel").hidden = true; el("connection-description").hidden = false; }
+  selectView("view-connection"); showStage(stage); el("connection-title").focus();
+});
 el("apps-refresh").addEventListener("click", () => void showActionProgress(progressCopy.readApps, () => agentApps.load(true)));
 el("app-detail-back").addEventListener("click", () => agentApps.close());
 // Focus can rest on the page itself after an action replaces its button, so Escape is caught for the whole Agent apps view.

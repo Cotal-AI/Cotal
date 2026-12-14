@@ -177,6 +177,9 @@ export interface AgentAppsHost {
 /** State and actions for the Agent apps pane. */
 export class AgentApps {
   apps: AgentApp[] | undefined;
+  /** Counts the lists the service answered and this panel accepted. An action's refusal or result can change `management` too; only
+   *  this counts an accepted list. */
+  listsAccepted = 0;
   management: AppResult["management"];
   private serviceOwner: ServiceOwner | undefined;
   private installedBeforeOwnerChanged: { name: string; package?: string; title: string; uv: boolean } | undefined;
@@ -265,7 +268,7 @@ export class AgentApps {
         const result = await appRequest(this.host.request, { op: "agent-apps", ...(!observeOnly && (refresh || this.waitingForAgents) ? { refresh: true } : {}) }, undefined, backgroundRead ?? false);
         if (!refresh && (this.checkingAgain || this.actionsStarted !== sentAfter)) return;
         const listedBefore = this.apps?.find(item => item.name === "codex");
-        this.apps = orderedApps(result.apps ?? []); this.error = undefined;
+        this.apps = orderedApps(result.apps ?? []); this.error = undefined; this.listsAccepted++;
         // A finished update's result stands until a list is accepted; from then on the row reads what the list says.
         for (const [name, activity] of this.activity) if (activity.kind === "updated") this.activity.delete(name);
         // A failure stands while the list would still offer the same action; an unknown sign-in keeps a failed sign-in.
