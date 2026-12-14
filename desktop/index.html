@@ -80,7 +80,12 @@
       </section>
       <section id="apps-panel" class="settings-card apps-card" role="tabpanel" aria-labelledby="view-apps" hidden>
         <h1 id="apps-title" class="pane-title" tabindex="-1">Agent apps</h1>
-        <p class="pane-description">Manage the apps you use to run agents.</p>
+        <p id="apps-description" class="pane-description">Choose an app to see its status and available actions.</p>
+        <div id="app-detail" class="app-detail" hidden>
+          <button id="app-detail-back" class="text-button" type="button" aria-label="Back to Agent apps"><span aria-hidden="true">‹</span> Agent apps</button>
+          <div class="app-detail-head"><span id="app-detail-logo"></span><h1 id="app-detail-title" class="pane-title" tabindex="-1"></h1></div>
+          <div id="app-detail-body" class="app-detail-body"></div>
+        </div>
         <div id="apps-actions" class="actions"><button id="apps-refresh" class="button secondary" type="button">Check again</button></div>
         <h2 id="apps-group-heading" class="group-heading">Apps on this computer</h2>
         <p id="apps-local" class="muted" hidden>You can manage apps on this computer now. Connect it when you’re ready to use them from your spaces.</p>
@@ -88,7 +93,7 @@
         <button id="apps-fix-connection" class="text-button" type="button" hidden>Fix in Connection</button>
         <p id="apps-message" class="apps-message" role="status"></p>
         <ul id="app-list" class="app-list row-group" data-testid="app-list" aria-labelledby="apps-group-heading"></ul>
-        <p class="apps-footer footnote">Each app installs for your user only, from its maker’s own installer.</p>
+        <p id="apps-footer" class="apps-footer footnote">Each app installs for your user only, from its maker’s own installer.</p>
       </section>
       <section id="connection-view" class="connection-card" role="tabpanel" aria-labelledby="view-connection">
         <h1 id="loading-title" class="pane-title" data-testid="loading-title"><span id="loading-icon" aria-hidden="true"></span>Checking this computer…</h1>
