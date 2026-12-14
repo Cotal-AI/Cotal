@@ -15,7 +15,8 @@
  *  - R0b control: the daemon unit this suite installed is the one named from its daemon home;
  *  - S1  after the bridge stop the reply says stopped, the seat's process is alive by its recorded pid and start
  *        token, and the held census lists exactly one held seat;
- *  - S2  the service portrait at that moment lists at least as many agents as the held census does;
+ *  - S2  the service portrait at that moment says stopped and has its own entry for the one held seat, read again beside the same held child
+ *        (a census that cannot be read, or no longer shows that child, leaves S2 and S2b NOT REACHED);
  *  - S2b the words Settings shows for that portrait do not say that no agents are running while a seat is held;
  *  - S3  the next start adopts the seat: the same process, and the portrait lists it;
  *  - G   guard: the login has as many `cotal-seat-*` units after the run as before it.
@@ -59,7 +60,7 @@ const LINES = [
   "R0 control: a user service manager answers, and the stand-in seat runs under a custodian with one census entry",
   "R0b control: the daemon unit this suite installed is the one named from its daemon home",
   "S1 after the bridge stop the reply says stopped, the seat's process is alive by its recorded pid and start token, and the held census lists one held seat",
-  "S2 the service portrait at that moment lists at least as many agents as the held census does",
+  "S2 the service portrait at that moment says stopped and has its own entry for the one held seat, read again beside the same held child",
   "S2b the words Settings shows for that portrait do not say that no agents are running while a seat is held",
   "S3 the next start adopts the seat: the same process, and the portrait lists it",
   "G guard: the login has as many cotal-seat units after the run as before it",
@@ -201,7 +202,11 @@ let seatPid: number | undefined;
 let seatStart: string | undefined;
 const report: Record<string, unknown> = {};
 
-const heldNow = async (): Promise<number> => (await drainSeats(seatRoot).catch(() => [])).filter((entry) => entry.state === "held").length;
+/** One read of the seat census: whether it could be read, and its held rows. An unreadable census is `failed` and never an empty one. */
+const censusNow = async (): Promise<{ read: "ok" | "failed"; held: Array<{ id: string; name?: string; childPid?: number }> }> => {
+  try { return { read: "ok", held: (await drainSeats(seatRoot)).filter((entry) => entry.state === "held").map(({ id, name, childPid }) => ({ id, name, childPid })) }; }
+  catch { return { read: "failed", held: [] }; }
+};
 const portrait = async (): Promise<{ availability: string; agents: number | null; raw: unknown }> => {
   const value = (await bridge({ op: "service" }))?.result;
   return { availability: typeof value?.availability === "string" ? value.availability : "unread", agents: Array.isArray(value?.agents) ? value.agents.length : null, raw: value };
@@ -312,16 +317,31 @@ try {
     ? await bridge({ op: "stop", confirm: true, agents: (first.result.lines ?? []).map((line: { id: string }) => line.id) }) : first;
   const stopped = confirmed?.ok === true && confirmed.result?.state === "stopped";
   const alive = seatStart !== undefined && processStartToken(seatPid!) === seatStart;
-  const held = await until(async () => (await heldNow()) === 1, 15_000);
-  grade(LINES[2], stopped && alive && held, { stopReply: confirmed?.ok === true ? closedWord(confirmed.result?.state, POWER_STATES) : "refused", seatAlive: alive, heldCount: await heldNow() });
+  let census = await censusNow();
+  const held = await until(async () => { census = await censusNow(); return census.read === "ok" && census.held.length === 1; }, 15_000);
+  const firstHeldId = held ? census.held[0]!.id : undefined;
+  grade(LINES[2], stopped && alive && held, { stopReply: confirmed?.ok === true ? closedWord(confirmed.result?.state, POWER_STATES) : "refused", seatAlive: alive, censusRead: census.read, heldCount: census.held.length,
+    heldChildIsSeatPid: census.held[0]?.childPid === seatPid, heldNameIsSeatName: census.held[0]?.name === seatName });
   need(LINES[2]);
 
+  // S2 and S2b need a fresh, readable observation of the same single held fixture child, and a portrait that says stopped and could be read. Without that the cells
+  // have nothing to grade and read NOT REACHED: an empty portrait beside a census that could not be read is no result.
   const stoppedView = await portrait();
-  const heldCount = await heldNow();
-  grade(LINES[3], stoppedView.agents !== null && stoppedView.agents >= heldCount, { availability: closedWord(stoppedView.availability, AVAILABILITY), portraitAgents: stoppedView.agents, heldCount });
-
-  const shown = stoppedView.raw === undefined ? "other" : await settingsAgentsLine(stoppedView.raw);
-  grade(LINES[4], shown !== "none-running" && shown !== "other", { settingsAgentsLine: shown, heldCount });
+  const again = await censusNow();
+  const sameHeldChild = again.read === "ok" && again.held.length === 1 && firstHeldId !== undefined && again.held[0]!.id === firstHeldId && seatStart !== undefined && processStartToken(seatPid!) === seatStart;
+  const observed = sameHeldChild && stoppedView.availability === "stopped" && stoppedView.agents !== null;
+  console.log(`INFO S2 observation ${JSON.stringify({ censusRead: again.read, heldRows: again.held.length, sameHeldChild, availability: closedWord(stoppedView.availability, AVAILABILITY), agentsRead: stoppedView.agents !== null })}`);
+  // The portrait's own entry for the seat: an agent line names the agent, optionally followed by " in <space>". A host line has another shape, so a host is not counted as the seat.
+  const ownEntriesOf = (raw: unknown): number => {
+    const labels = Array.isArray((raw as { agents?: unknown } | undefined)?.agents) ? (raw as { agents: unknown[] }).agents.filter((label): label is string => typeof label === "string") : [];
+    return labels.filter((label) => label === seatName || label.startsWith(`${seatName} in `)).length;
+  };
+  if (observed) {
+    const ownEntries = ownEntriesOf(stoppedView.raw);
+    grade(LINES[3], ownEntries === 1, { availability: "stopped", portraitAgents: stoppedView.agents, ownEntries, heldRows: again.held.length });
+    const shown = await settingsAgentsLine(stoppedView.raw);
+    grade(LINES[4], shown !== "none-running" && shown !== "other", { settingsAgentsLine: shown, heldRows: again.held.length });
+  }
 
   const started = await bridge({ op: "start" });
   const back = await until(async () => (await portrait()).availability === "running", 60_000);
