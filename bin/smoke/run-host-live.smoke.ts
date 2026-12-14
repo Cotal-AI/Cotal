@@ -37,7 +37,7 @@ const {
   mintGeneration, mintAcceptedToken, withIssuerSession, readRunAdmission, EP_UNBOUND_CALLER_AUTHORITY,
   issuedPermitsSubject, issuedPermitsPattern, chatSubject, registry, eventChannel, LEASE_TTL_MS,
   instanceOnlyManagerCapabilities, runCallerCapabilities, createRunAdmission, admissionBucket,
-  activateRun, createRunSpec, recordRunProgram, readRunRecord, startTimerWriter, writeRunStatus,
+  activateRun, createRunSpec, recordRunProgram, readRunRecord, startTimerWriter, writeRunStatus, replayRunJournal,
 } = await import("../../packages/core/dist/index.js");
 const { jetstream, jetstreamManager } = await import("@nats-io/jetstream");
 type EpCallerT = import("@cotal-ai/core").EpCaller;
@@ -1208,6 +1208,17 @@ try {
       hostedReply?.ok === true && hostedRow?.status === "failed" && hostedRow?.errorCode === "L4000" && /launchOptions/.test(hostedRow?.errorMessage ?? ""),
       { hostedId, resume: hostedReply?.ok, state: hostedView?.status?.state, rows: hostedRows });
     c("and the connector never received the options from that drive", seen("opt-hosted").length === 0, seen("opt-hosted"));
+    const journalNc = await connect({ servers: brokerA.servers, ...standaloneConnectOpts({ creds: await mintCreds(auth, newIdentity(), "run-operator", { runOperator: { endpoint: "manager", runId: hostedId, takeoverId: newTakeoverId() } }), tls: false }), maxReconnectAttempts: 0 });
+    let recorded: { code?: string; detail?: { reason?: string } } | undefined;
+    try {
+      const back = await replayRunJournal(jetstream(journalNc), await jetstreamManager(journalNc), spaceA, hostedId, newTakeoverId());
+      const rows = back.records.map((r) => r.record).filter((r) => r.kind === "step")
+        .map((r) => (r as { entry: { kind?: string; state?: string; error?: { code?: string; detail?: { reason?: string } } } }).entry)
+        .filter((e) => e.kind === "spawn" && e.state === "settled");
+      recorded = rows.at(-1)?.error;
+    } finally { await journalNc.drain().catch(() => journalNc.close()); }
+    c("the refusal the Manager's drive recorded carries the typed reason in the run's own journal",
+      recorded?.code === "L4000" && recorded.detail?.reason === "launch-options-not-by-admitted-caller", recorded);
   }
 
   console.log("A8. the launch deadline a client uses outlives the manager's activation wait");
@@ -1428,6 +1439,22 @@ try {
     recorded.stderr === "" && recordedResult.outcome === "ok" && recordedResult.target?.space === spaceB
       && recordedResult.result?.view?.runId === recordedId && recordedResult.result.view.endpoint === "custom"
       && recordedResult.result.view.journal.some((row: RunJournalRowT) => row.kind === "activation" && row.epoch === 1), recorded);
+  const optionsFile = join(wsB, "opts-open.cotal.js");
+  writeFileSync(optionsFile, 'const h = await spawn({ name: "opt-open", prompt: "You answer." }, { events: false, launchOptions: { probe: "probe-value" } });\nlog("seat", h.agent);\n');
+  console.log = (...a: unknown[]) => { LOGS.push(a.map(String).join(" ")); };
+  console.error = (...a: unknown[]) => { LOGS.push(a.map(String).join(" ")); };
+  process.exit = ((code?: number) => { throw new Error(`exit ${code}: ${LOGS.join("\n")}`); }) as never;
+  let openResume = "";
+  try {
+    openResume = await cli(["resume", recordedId], { local: true, endpoint: "custom", file: optionsFile }).then((out) => out, (e: Error) => `threw: ${e.message}`);
+  } finally {
+    console.log = realLog;
+    console.error = realError;
+    process.exit = realExit;
+    process.exitCode = undefined;
+  }
+  c("B8. `cotal run resume --local` of a recorded run on an open mesh is refused before any drive, and no seat is started for a spawn that names launchOptions",
+    openResume.startsWith("threw:") && launchSeen.filter((s) => s.name.includes("opt-open")).length === 0, openResume);
 } catch (e) {
   fail++;
   console.log("  ✗ FAIL: phase B threw", (e as Error).stack ?? String(e));
@@ -1454,7 +1481,7 @@ await successorRelay?.close();
   if (stillUp.running.length) console.log(`  ! seat processes still running after SIGKILL: ${stillUp.running.join(", ")}`);
 }
 
-const EXPECTED_CELLS = 126;
+const EXPECTED_CELLS = 128;
 if (pass + fail !== EXPECTED_CELLS) {
   console.log(`SUITE INCOMPLETE — ran ${pass + fail} of ${EXPECTED_CELLS} cells; a partial run is not a pass`);
   fail += 1;
