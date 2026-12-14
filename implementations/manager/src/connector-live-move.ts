@@ -13,7 +13,10 @@ import {
 import { watchProvedExit } from "./runtime/index.js";
 import type { ManagedAgent } from "./seat-types.js";
 
-const CODEX_PKG = "@cotal-ai/connector-codex";
+const LIVE_MOVE_TARGETS: Readonly<Record<string, { readonly pkg: string; readonly pkgDir: string; readonly workerFile: string }>> = {
+  codex: { pkg: "@cotal-ai/connector-codex", pkgDir: "connector-codex", workerFile: "host-worker.js" },
+  claude: { pkg: "@cotal-ai/connector-claude-code", pkgDir: "connector-claude-code", workerFile: "mcp-worker.cjs" },
+};
 const CONTROL_TIMEOUT_MS = 10_000;
 const SWAP_TIMEOUT_MS = 25_000;
 
@@ -38,22 +41,29 @@ function hashRegularFileNoFollow(filePath: string): string | undefined {
   }
 }
 
-/** Resolve and hash the installed seeded Codex worker matching `expectedGeneration`. */
-export function resolveInstalledCodexWorker(expectedGeneration: string): LiveMoveCandidate | undefined {
+/** Resolve and hash the installed seeded worker for `connector` matching `expectedGeneration`. */
+export function resolveInstalledConnectorWorker(connector: string, expectedGeneration: string): LiveMoveCandidate | undefined {
+  const target = LIVE_MOVE_TARGETS[connector];
+  if (!target) return undefined;
   try {
     pinConnectorConfig();
     const manifest = loadExtensionsManifest();
-    const entry = manifest.extensions.find((ext) => ext.pkg === CODEX_PKG);
+    const entry = manifest.extensions.find((ext) => ext.pkg === target.pkg);
     if (!entry || !isReleaseExtension(entry) || entry.source !== "seeded" || entry.version !== expectedGeneration) return undefined;
-    const onDisk = installedExtensionPackage(CODEX_PKG);
+    const onDisk = installedExtensionPackage(target.pkg);
     if (!onDisk || onDisk.version !== expectedGeneration) return undefined;
-    const workerPath = join(extensionsDir(), "node_modules", "@cotal-ai", "connector-codex", "dist", "host-worker.js");
+    const workerPath = join(extensionsDir(), "node_modules", "@cotal-ai", target.pkgDir, "dist", target.workerFile);
     const workerSha256 = hashRegularFileNoFollow(workerPath);
     if (!workerSha256) return undefined;
     return { targetVersion: expectedGeneration, workerSha256 };
   } catch {
     return undefined;
   }
+}
+
+/** Resolve and hash the installed seeded Codex worker matching `expectedGeneration`. */
+export function resolveInstalledCodexWorker(expectedGeneration: string): LiveMoveCandidate | undefined {
+  return resolveInstalledConnectorWorker("codex", expectedGeneration);
 }
 
 async function callControl(control: ControlEndpoint, frame: Record<string, unknown>, timeoutMs: number): Promise<Record<string, unknown> | undefined> {
@@ -105,7 +115,7 @@ class ConnectorLiveMover {
   }
 
   async maybeUpgradeSeat(agent: ManagedAgent): Promise<void> {
-    if (agent.agent !== "codex" || !agent.control) return;
+    if (!(agent.agent in LIVE_MOVE_TARGETS) || !agent.control) return;
     if (this.inFlight.has(agent.name)) return;
     this.inFlight.add(agent.name);
     try {
@@ -119,7 +129,7 @@ class ConnectorLiveMover {
       this.pendingSeats.add(agent.name);
       this.ensureWatching();
 
-      const candidate = resolveInstalledCodexWorker(this.ctx.expectedGeneration);
+      const candidate = resolveInstalledConnectorWorker(agent.agent, this.ctx.expectedGeneration);
       if (!candidate) return;
 
       await callControl(

@@ -1,0 +1,49 @@
+import type { AgentConfig, HookEvent, MeshAgent, QuiesceReply, ToolResult } from "@cotal-ai/connector-core";
+import type { ClaudeNegotiatedCapabilities } from "./seat-guards.js";
+
+export interface ClaudeHandoffState {
+  readonly agent: unknown;
+  readonly session: { id: string; transcript: string } | undefined;
+  readonly turnOpen: boolean;
+  readonly lastDelivery: { count: number; event: string } | undefined;
+  readonly negotiated: ClaudeNegotiatedCapabilities;
+}
+
+export interface ClaudeSupervisorSurface {
+  readonly workerId: number;
+  readonly env: NodeJS.ProcessEnv;
+  readonly config: AgentConfig;
+  readonly negotiated: ClaudeNegotiatedCapabilities;
+  readonly claudePid: number | undefined;
+  bindPermission(onResolve: (output: Record<string, unknown>) => void): { write(output: Record<string, unknown>): boolean; release(): void };
+  notifyChannel(params: { content: string; meta: Record<string, string> | { kind: string } }): Promise<void>;
+  warn(msg: string): void;
+  onLatchCleared(): void;
+}
+
+export interface ClaudeWorkerHandle {
+  readonly version: string;
+  readonly capabilities: ClaudeNegotiatedCapabilities;
+  readonly agent: MeshAgent;
+  start(): Promise<void>;
+  startFromHandoff(): Promise<void>;
+  callTool(name: string, args: Record<string, unknown>): Promise<ToolResult>;
+  handleHook(ev: HookEvent, ctx: { signal: AbortSignal }): Promise<Record<string, unknown>>;
+  onHookReply(ev: HookEvent, delivered: boolean, handoff: boolean): void;
+  session(): string | undefined;
+  quiesce(): QuiesceReply;
+  onForkSource?(frame: Record<string, unknown>, signal: AbortSignal): Promise<Record<string, unknown>>;
+  setChannelActive(active: boolean): void;
+  hasActiveLatch(): boolean;
+  beginSwapDrain(): Promise<void>;
+  cancelSwapDrain(): void;
+  suspendForHandoff(): Promise<ClaudeHandoffState>;
+  abortSwap(): Promise<void>;
+  close(): Promise<void>;
+}
+
+export interface ClaudeWorkerModule {
+  readonly WORKER_API_VERSION: number;
+  connectorVersion(): string;
+  createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: ClaudeHandoffState): ClaudeWorkerHandle;
+}

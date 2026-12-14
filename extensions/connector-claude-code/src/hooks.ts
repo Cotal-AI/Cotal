@@ -218,6 +218,8 @@ interface ClaudeHandleDeps {
   orientation?: () => Promise<string | undefined>;
   /** Told each time the main turn ended and the seat reads idle. */
   idle?: () => void;
+  /** Optional handoff state restored during an in-process worker swap. */
+  initial?: { turnOpen?: boolean; lastDelivery?: { count: number; event: string } };
 }
 
 /** Prefixed to a batch containing anything whose previous delivery went unconfirmed. */
@@ -256,6 +258,8 @@ export interface ClaudeHooks {
    *  transcript record when a mod stops a turn, so the call returned ends that turn as `Stop` ends
    *  one. A turn that ended, or opened, since the mark is left as it is. */
   interrupting(agent: MeshAgent): () => Promise<void>;
+  /** Export minimal hook-side handoff state for an in-process worker swap. */
+  exportState(): { turnOpen: boolean; lastDelivery: { count: number; event: string } | undefined };
 }
 
 /**
@@ -356,7 +360,7 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
    */
   let pendingTool: string | undefined;
   /** SessionStart can arrive during an open turn, including after compaction. */
-  let turnOpen = false;
+  let turnOpen = deps.initial?.turnOpen ?? false;
   /** A session start found the seat unbound, so its card goes with the next prompt instead. */
   let cardOwed = false;
   const orientation = async (): Promise<string | undefined> => {
@@ -395,7 +399,7 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
    *  it labels a possible repeat for the model. Bounded; on overflow the label is dropped (never
    *  the message), because the label is a courtesy and the message is the product. */
   const unconfirmed = new Set<string>();
-  let lastDelivery: { count: number; event: string } | undefined;
+  let lastDelivery: { count: number; event: string } | undefined = deps.initial?.lastDelivery ? { ...deps.initial.lastDelivery } : undefined;
 
   /** Flag deliveries whose confirmation this process could not obtain (keyed by receive key, #624:
    *  an id-less item's wire id is "", so raw-id keying would label EVERY later id-less message a
@@ -792,6 +796,7 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
 
   return {
     handle, onReply, adoptTranscript: adoptEvents, interrupting,
+    exportState: () => ({ turnOpen, lastDelivery: lastDelivery ? { ...lastDelivery } : undefined }),
     inboxDeliveryNote: () => lastDelivery
       ? `No unread messages remain. The most recent confirmed Claude Code hook handoff carried ${lastDelivery.count} message${lastDelivery.count === 1 ? "" : "s"} as additionalContext (${lastDelivery.event}). This is a delivery receipt, not a new message.`
       : undefined,

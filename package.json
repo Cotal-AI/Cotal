@@ -482,6 +482,7 @@
     "smoke:feedback": "tsx extensions/connector-core/smoke/feedback.smoke.ts",
     "smoke:feedback-command": "tsx implementations/cli/smoke/feedback-command.smoke.ts",
     "smoke:claude-wake": "tsx extensions/connector-claude-code/smoke/wake-path.smoke.ts",
+    "smoke:claude-live-move": "pnpm --filter @cotal-ai/connector-claude-code... build && tsx extensions/connector-claude-code/smoke/claude-live-move.smoke.ts",
     "smoke:claude-boot-wake": "tsx extensions/connector-claude-code/smoke/boot-wake-race.smoke.ts",
     "smoke:claude-activation-wake": "tsx extensions/connector-claude-code/smoke/activation-wake.smoke.ts",
     "smoke:claude-anycast-take-wake:auth": "tsx extensions/connector-claude-code/smoke/anycast-take-wake-auth.smoke.ts",

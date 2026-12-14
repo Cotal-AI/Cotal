@@ -268,7 +268,15 @@ export interface HookConsumer {
  * closes, and the relay's receipt for that output is the exchange's receipt. Every other event goes to
  * the module's inputs first and then to `next`, whole and once, which replies to it.
  */
-export function launchedSessionHooks(prompts: ClaudePrompts, next: HookConsumer, warn: (msg: string) => void): {
+export function launchedSessionHooks(
+  prompts: ClaudePrompts,
+  next: HookConsumer,
+  warn: (msg: string) => void,
+  opts: {
+    bindPermission?: (onResolve: (output: Record<string, unknown>) => void) => { write(output: Record<string, unknown>): boolean; release(): void };
+    onPermissionSettled?: () => void;
+  } = {},
+): {
   handle: HookHandle;
   onReply(ev: HookEvent, delivered: boolean, handoff: boolean): void;
 } {
@@ -276,8 +284,17 @@ export function launchedSessionHooks(prompts: ClaudePrompts, next: HookConsumer,
   const held = (ev: HookEvent, closed: AbortSignal): Promise<Record<string, unknown>> => new Promise((resolve) => {
     const tool = ev.tool_name;
     if (typeof tool !== "string" || !tool || closed.aborted) return resolve({});
+    let settled = false;
+    const finish = (output: Record<string, unknown>): void => {
+      if (settled) return;
+      settled = true;
+      bound?.release();
+      resolve(output);
+      opts.onPermissionSettled?.();
+    };
+    const bound = opts.bindPermission?.(finish);
     // Nothing written can reach a closed hook, and the server waits on this handler until it returns.
-    closed.addEventListener("abort", () => resolve({}), { once: true });
+    closed.addEventListener("abort", () => finish({}), { once: true });
     const server = (ev.mcp_server as { name?: unknown } | null | undefined)?.name;
     try {
       prompts.hold({
@@ -287,13 +304,14 @@ export function launchedSessionHooks(prompts: ClaudePrompts, next: HookConsumer,
       }, {
         closed,
         write: (output) => {
-          resolve(output);
+          if (bound && !bound.write(output)) return Promise.resolve();
+          if (!bound) finish(output);
           return new Promise<void>((confirmed) => receipts.set(ev, confirmed));
         },
       });
     } catch (e) {
       warn(`a tool permission was left to Claude's dialog: ${(e as Error).message}`);
-      resolve({});
+      finish({});
     }
   });
   const observe = (ev: HookEvent): void => {
