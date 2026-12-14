@@ -3427,16 +3427,15 @@ test("Settings keeps the service state, version and agent list visible after Res
   } finally { a.dom.window.close(); }
 });
 
-// What the stopped service says about a seat a custodian holds. The service reply carries it as the display-only member `heldAgents`: absent (an older
-// daemon), { state: "read", agents: [{ id, label }] } (an empty list is a known-empty read) or { state: "unknown" }. A member that is present and is none
-// of those is read as unknown, never as empty and never as absent. It is shown beside the running agents and never in an approval: a held label must not
-// reach a review's list or a request's agent ids, and the unreadable rule (Check again, then Repair) stays as it is. The assertions read visible text only.
+// What the stopped service says about a seat a custodian holds. The service reply carries it as the display-only member `heldAgents`, a closed union that holds
+// a count and nothing else: absent (an older daemon), { state: "known", count } with a whole count from 0 to the bound, or { state: "unknown" } with no other key.
+// Anything else that is present reads as unknown, never as absent and never as zero, and shows no value. Unknown is possibly held: a review asks before it confirms.
+// The bound is the daemon's MAX_HELD_AGENTS, which is MAX_MANAGER_MAX_AGENTS (packages/workspace/src/manager-seat-limit.ts, 120). The desktop does not import that
+// package, so the number is written once here as a literal that nothing checks against the import: if the daemon's bound moves, this one moves with it by hand.
+// The assertions read visible text only.
+const MAX_HELD_AGENTS = 120;
 const stoppedPortraitReply = { availability: "stopped", version: "0.192.0", kind: "app", own: true, identityKnown: true, agents: [], lines: [] };
-// A held id is `held:<space token>:<lifecycle uid>`, and a lifecycle uid is 26 to 32 lowercase letters and digits.
-const heldId = (index: number): string => `held:team:${String(index).padStart(26, "x")}`;
-const heldRows = (...labels: string[]) => ({ state: "read", agents: labels.map((label, index) => ({ id: heldId(index), label })) });
-const heldLabel = "builder in My team";
-const otherHeldLabel = "tester in My team";
+const known = (count: number) => ({ state: "known", count });
 const STOPPED_SENTENCE = "The background service is stopped.";
 const heldSentence = (count: number) => `${count} agent${count === 1 ? " is" : "s are"} still running while the service is stopped.`;
 const UNCHECKED = "Cotal couldn't check whether any agents are running.";
@@ -3477,56 +3476,53 @@ test("Settings says the service is stopped in one sentence for a stop the person
   } finally { a.dom.window.close(); }
 });
 
-test("Settings with a stop the person made and a held seat says it once, and says nothing that contradicts it", async () => {
-  const a = await app({ installed: true, connected: true, account: connectedAccount, serviceControl: withOps({ ...stoppedPortraitReply, heldAgents: heldRows(heldLabel) }) });
+test("Settings with a stop the person made and held agents says each sentence once, and says nothing that contradicts it", async () => {
+  const a = await app({ installed: true, connected: true, account: connectedAccount, serviceControl: withOps({ ...stoppedPortraitReply, heldAgents: known(2) }) });
   try {
     await a.click("login"); await a.login();
     await a.stopByYou(); await a.tick();
     await a.click("view-settings");
     const shown = visibleText(a.node("settings-panel"));
     assert.equal(occurrences(shown, STOPPED_SENTENCE), 1, "the stopped sentence is said once");
-    assert.equal(occurrences(shown, heldSentence(1)), 1, "the count sentence is said once");
-    assert.equal(occurrences(shown, heldLabel), 1);
-    assert.ok(!shown.includes("can't run"), "a stopped service with a held seat does not say agents can't run");
+    assert.equal(occurrences(shown, heldSentence(2)), 1, "the count sentence is said once");
+    assert.ok(!shown.includes("can't run"), "a stopped service with held agents does not say agents can't run");
     assert.ok(!shown.includes(NONE), "and does not say none are running");
   } finally { a.dom.window.close(); }
 });
 
-for (const labels of [[heldLabel], [heldLabel, otherHeldLabel]]) {
-  test(`Settings shows ${labels.length} known held seat${labels.length === 1 ? "" : "s"} once, apart from the managed list, and never says none`, async () => {
-    const a = await stoppedSettings({ heldAgents: heldRows(...labels) });
+for (const count of [1, 2, MAX_HELD_AGENTS]) {
+  test(`Settings shows ${count} known held agent${count === 1 ? "" : "s"} as a count once, apart from the managed list, and never says none`, async () => {
+    const a = await stoppedSettings({ heldAgents: known(count) });
     try {
       const row = visibleText(a.node("service-manage-row"));
-      assert.equal(occurrences(row, heldSentence(labels.length)), 1);
-      for (const label of labels) assert.equal(occurrences(row, label), 1, "each seat's label shows once");
+      assert.equal(occurrences(row, heldSentence(count)), 1);
       assert.ok(!row.includes(NONE) && !row.includes("can't run") && !row.includes(STOPPED_SENTENCE), "no none, no can't run and no second stopped prefix on the held note");
-      assert.equal(a.node("service-agent-names").textContent, "", "the managed list holds no held label");
+      assert.equal(a.node("service-agent-names").textContent, "", "the managed list holds nothing of the held count");
     } finally { a.dom.window.close(); }
   });
 }
 
-test("Settings with a managed agent and a held seat lists the managed agent alone in the managed list", async () => {
-  const a = await stoppedSettings({ agents: [reviewer.label], lines: [reviewer], heldAgents: heldRows(heldLabel) });
+test("Settings with a managed agent and known held agents lists the managed agent alone in the managed list", async () => {
+  const a = await stoppedSettings({ agents: [reviewer.label], lines: [reviewer], heldAgents: known(1) });
   try {
     const row = visibleText(a.node("service-manage-row"));
     assert.equal(a.node("service-agent-names").textContent, reviewer.label);
     assert.equal(occurrences(row, heldSentence(1)), 1);
-    assert.equal(occurrences(row, heldLabel), 1);
     assert.ok(!row.includes(NONE));
   } finally { a.dom.window.close(); }
 });
 
-test("a held seat beside an agent host is counted as one agent, never two", async () => {
-  const a = await stoppedSettings({ agents: [host.label], lines: [host], heldAgents: heldRows(heldLabel) });
+test("an agent host is not counted among the held agents", async () => {
+  const a = await stoppedSettings({ agents: [host.label], lines: [host], heldAgents: known(1) });
   try {
     const row = visibleText(a.node("service-manage-row"));
-    assert.equal(occurrences(row, heldSentence(1)), 1, "hosts are not counted among the held agents");
+    assert.equal(occurrences(row, heldSentence(1)), 1, "the count is the daemon's, and a host adds nothing to it");
     assert.ok(!row.includes(heldSentence(2)));
   } finally { a.dom.window.close(); }
 });
 
-test("an explicit empty held read is a known empty: Settings says none are running and nothing about a check", async () => {
-  const a = await stoppedSettings({ heldAgents: { state: "read", agents: [] } });
+test("a known count of zero is a known empty: Settings says none are running and nothing about a check", async () => {
+  const a = await stoppedSettings({ heldAgents: known(0) });
   try {
     const row = visibleText(a.node("service-manage-row"));
     assert.equal(occurrences(row, NONE), 1);
@@ -3551,17 +3547,16 @@ for (const [name, reply, sentence] of [
   });
 }
 
-for (const [name, held] of [["a known held seat", heldRows(heldLabel)], ["an unchecked held state", { state: "unknown" }], ["no held member", undefined]] as [string, unknown][]) {
+for (const [name, held] of [["known held agents", known(1)], ["an unchecked held state", { state: "unknown" }], ["no held member", undefined]] as [string, unknown][]) {
   test(`unreadable agents with ${name} say so once and offer Check again, then Repair`, async () => {
     const a = await stoppedSettings({ agents: null, lines: null, ...(held === undefined ? {} : { heldAgents: held }) });
     try {
-      const known = name === "a known held seat";
+      const counted = name === "known held agents";
       const check = (): void => {
         const row = visibleText(a.node("service-manage-row"));
         assert.equal(occurrences(row, UNREADABLE), 1, "the unreadable sentence is said once");
         assert.ok(!row.includes(NONE));
-        assert.equal(occurrences(row, heldSentence(1)), known ? 1 : 0, "a known held seat is shown apart; no other case adds a held sentence");
-        assert.equal(occurrences(row, heldLabel), known ? 1 : 0);
+        assert.equal(occurrences(row, heldSentence(1)), counted ? 1 : 0, "a known count is shown apart; no other case adds a held sentence");
         assert.ok(!row.includes("couldn't check"), "an unchecked held state adds nothing beside the unreadable sentence");
       };
       check();
@@ -3573,30 +3568,25 @@ for (const [name, held] of [["a known held seat", heldRows(heldLabel)], ["an unc
   });
 }
 
+/** Every present value the closed union does not allow. Each reads as unknown as a whole, shows no value, and is asked about before anything is confirmed. */
 const malformedHeld: [string, unknown][] = [
-  ["null", null], ["a text", "builder"], ["a list", []], ["a state it does not know", { state: "maybe" }], ["a read with no list", { state: "read" }],
-  ["a read whose list is not a list", { state: "read", agents: "builder" }],
-  ["a read with a row that has no id", { state: "read", agents: [{ label: heldLabel }] }],
-  ["a read with a row that has no label", { state: "read", agents: [{ id: heldId(0) }] }],
-  ["a read with a row whose id is not a text", { state: "read", agents: [{ id: 7, label: heldLabel }] }],
-  ["a read with a row whose label is not a text", { state: "read", agents: [{ id: heldId(0), label: 7 }] }],
-  ["a read with a row whose id has the wrong shape", { state: "read", agents: [{ id: "uid0", label: heldLabel }] }],
-  ["a read with a row that carries a key it should not", { state: "read", agents: [{ id: heldId(0), label: heldLabel, token: "x" }] }],
-  ["a read with a member key it should not carry", { state: "read", agents: [{ id: heldId(0), label: heldLabel }], count: 1 }],
-  ["a read that lists one id twice", { state: "read", agents: [{ id: heldId(0), label: heldLabel }, { id: heldId(0), label: otherHeldLabel }] }],
-  ["a read with one good row and one bad row", { state: "read", agents: [{ id: heldId(0), label: heldLabel }, { id: "uid1", label: otherHeldLabel }] }],
-  ["a read with more rows than the daemon's bound of 64", { state: "read", agents: Array.from({ length: 65 }, (_, index) => ({ id: heldId(index), label: `${heldLabel} ${index}` })) }],
-  ["an unchecked state that carries a name", { state: "unknown", agents: [{ id: heldId(0), label: heldLabel }] }],
+  ["null", null], ["a bare number", 3], ["a text", "known"], ["a list", []], ["an old list shape", { state: "read", agents: [{ id: "held:team:x", label: "builder in My team" }] }],
+  ["an object with no state", { count: 1 }], ["an object with a state word it does not know", { state: "maybe" }], ["an empty object", {}],
+  ["known with no count", { state: "known" }], ["known with a count that is not a number", { state: "known", count: "1" }], ["known with a fractional count", { state: "known", count: 1.5 }],
+  ["known with a negative count", { state: "known", count: -1 }], ["known with an infinite count", { state: "known", count: Infinity }],
+  [`known with a count over the bound`, { state: "known", count: MAX_HELD_AGENTS + 1 }],
+  ["known with a key it should not carry", { state: "known", count: 1, agents: [] }], ["unknown with a count", { state: "unknown", count: 1 }],
+  ["unknown with a key it should not carry", { state: "unknown", note: "x" }],
 ];
 for (const [shape, member] of malformedHeld) {
-  test(`a held member that is ${shape} is read as unchecked: no label, never none, and a review approves nothing`, async () => {
+  test(`a held member that is ${shape} is read as unchecked as a whole: no value, never none, and a review asks first and approves nothing`, async () => {
     const a = await stoppedSettings({ heldAgents: member });
     try {
       const row = visibleText(a.node("service-manage-row"));
       assert.equal(occurrences(row, UNCHECKED), 1);
-      assert.ok(!row.includes(heldLabel) && !row.includes(otherHeldLabel) && !row.includes(NONE), "all or nothing: no label of a bad read is shown, not even a good row's");
+      assert.ok(!row.includes(NONE) && !/\d+ agents? (is|are) still running/.test(row), "no count of a bad member is shown");
       await a.click("restart-service");
-      assert.equal(a.node("service-manage-confirmation").hidden, false, "a malformed member is asked about, never taken as no held seat");
+      assert.equal(a.node("service-manage-confirmation").hidden, false, "a malformed member is asked about, never taken as no held agents");
       assert.equal(a.calls.some(r => r.op === "restart" && r.confirm === true), false, "nothing is confirmed before the person confirms");
       assert.equal(occurrences(visibleText(a.node("service-manage-confirmation")), UNCHECKED), 1);
       assert.equal(a.node("service-manage-agents").textContent, "");
@@ -3623,21 +3613,20 @@ test("a reply with no held member is an older daemon: Settings and Restart read 
 
 for (const [op, open] of [["restart", "restart-service"], ["remove-service", "remove-service"]] as const) {
   const panelOf = (a: { node: (id: string) => HTMLElement }): string => visibleText(a.node("service-manage-confirmation"));
-  test(`${op} with a known held seat and no managed agent asks with an empty list, notes the held seat once, and sends no held id`, async () => {
-    const a = await stoppedSettings({ heldAgents: heldRows(heldLabel) });
+  test(`${op} with known held agents and no managed agent asks with an empty list, says the count once, and sends no held id`, async () => {
+    const a = await stoppedSettings({ heldAgents: known(2) });
     try {
       await a.click(open);
-      assert.equal(a.node("service-manage-agents").textContent, "", "the held label is not in the list a person approves");
-      assert.equal(occurrences(panelOf(a), heldSentence(1)), 1);
-      assert.ok(!panelOf(a).includes(heldLabel), "the review names no held seat: the names are in Settings, never beside what a person approves");
+      assert.equal(a.node("service-manage-agents").textContent, "", "no held agent is in the list a person approves");
+      assert.equal(occurrences(panelOf(a), heldSentence(2)), 1);
       assert.ok(!panelOf(a).includes(NONE) && !panelOf(a).includes(STOPPED_SENTENCE));
       await a.click("service-manage-confirm");
       assert.deepEqual(sent(a, op), [[]]);
     } finally { a.dom.window.close(); }
   });
 
-  test(`${op} with one managed agent and a known held seat lists and confirms the managed id only`, async () => {
-    const a = await stoppedSettings({ agents: [reviewer.label], lines: [reviewer], heldAgents: heldRows(heldLabel) });
+  test(`${op} with one managed agent and known held agents lists and confirms the managed id only`, async () => {
+    const a = await stoppedSettings({ agents: [reviewer.label], lines: [reviewer], heldAgents: known(1) });
     try {
       await a.click(open);
       assert.equal(a.node("service-manage-agents").textContent, reviewer.label);
@@ -3652,11 +3641,11 @@ for (const [op, open] of [["restart", "restart-service"], ["remove-service", "re
     ["beside a proven managed agent", { agents: [reviewer.label], lines: [reviewer] }, UNCHECKED_OTHER, [reviewer.id]],
     ["beside an agent host only", { agents: [host.label], lines: [host] }, UNCHECKED, [host.id]],
   ] as [string, Record<string, unknown>, string, string[]][]) {
-    test(`${op} with an unchecked held state ${name} notes that it could not check, never says none, and approves only the managed ids`, async () => {
+    test(`${op} with an unchecked held state ${name} asks first, says it could not check, never says none, and approves only the managed ids`, async () => {
       const a = await stoppedSettings({ ...reply, heldAgents: { state: "unknown" } });
       try {
         await a.click(open);
-        assert.equal(a.node("service-manage-confirmation").hidden, false, "an unchecked held state is asked about, never taken as no held seat");
+        assert.equal(a.node("service-manage-confirmation").hidden, false, "an unchecked held state is asked about, never taken as no held agents");
         assert.equal(a.calls.some(r => r.op === op && r.confirm === true), false, "nothing is confirmed before the person confirms");
         assert.equal(occurrences(panelOf(a), sentence), 1);
         if (sentence === UNCHECKED) assert.ok(!panelOf(a).includes("any other agents"));
@@ -3668,8 +3657,8 @@ for (const [op, open] of [["restart", "restart-service"], ["remove-service", "re
   }
 }
 
-test("Restart with an explicit empty held read keeps its none-are-running sentence", async () => {
-  const a = await stoppedSettings({ heldAgents: { state: "read", agents: [] } });
+test("Restart with a known count of zero keeps its none-are-running sentence", async () => {
+  const a = await stoppedSettings({ heldAgents: known(0) });
   try {
     await a.click("restart-service");
     assert.equal(occurrences(visibleText(a.node("service-manage-confirmation")), NONE), 1);
@@ -3678,9 +3667,9 @@ test("Restart with an explicit empty held read keeps its none-are-running senten
   } finally { a.dom.window.close(); }
 });
 
-test("Restart asked again after a changed list keeps the held note once and still lists managed agents only", async () => {
+test("Restart asked again after a changed list keeps the held count once and still lists managed agents only", async () => {
   let listed: readonly typeof reviewer[] = [];
-  const control = (r: Request): Record<string, unknown> | undefined => r.op === "service" ? { ...stoppedPortraitReply, heldAgents: heldRows(heldLabel) }
+  const control = (r: Request): Record<string, unknown> | undefined => r.op === "service" ? { ...stoppedPortraitReply, heldAgents: known(1) }
     : r.op === "restart" ? (r.confirm === true ? { state: "needs-confirm", agents: listed.map(line => line.label), lines: listed } : undefined) : undefined;
   const a = await app({ installed: true, connected: true, serviceControl: control });
   try {
@@ -3690,10 +3679,20 @@ test("Restart asked again after a changed list keeps the held note once and stil
     await a.click("service-manage-confirm");
     assert.equal(a.node("service-manage-confirmation").hidden, false, "a changed list asks again");
     assert.equal(a.node("service-manage-agents").textContent, reviewer.label, "the fresh list is the managed agent");
-    const panel = visibleText(a.node("service-manage-confirmation"));
-    assert.equal(occurrences(panel, heldSentence(1)), 1);
-    assert.ok(!panel.includes(heldLabel), "the held label is never in the confirmation");
+    assert.equal(occurrences(visibleText(a.node("service-manage-confirmation")), heldSentence(1)), 1);
   } finally { a.dom.window.close(); }
+});
+
+// A malformed or unchecked member leaves the approval set where it was: the confirmation names the managed ids the service listed, and nothing else.
+test("the approval set is the managed ids whatever the held member says", async () => {
+  for (const member of [known(3), { state: "unknown" }, { state: "read", agents: [{ id: "held:team:x", label: "builder in My team" }] }, undefined]) {
+    const a = await stoppedSettings({ agents: [reviewer.label], lines: [reviewer], ...(member === undefined ? {} : { heldAgents: member }) });
+    try {
+      await a.click("restart-service");
+      await a.click("service-manage-confirm");
+      assert.deepEqual(sent(a, "restart"), [[reviewer.id]]);
+    } finally { a.dom.window.close(); }
+  }
 });
 
 test("connected and pending spaces retain the connected view and waiting row", async () => {
