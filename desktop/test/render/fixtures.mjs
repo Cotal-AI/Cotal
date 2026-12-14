@@ -3967,7 +3967,8 @@ export const scenarios = [
     const names = page.locator("#service-confirm-agents li");
     const requests = () => page.evaluate(() => window.__renderState.powerRequests);
     assert.equal(await confirmation.getByRole("heading", { name: "Stop the background service?", exact: true }).count(), 1);
-    assert.equal(await confirmation.locator("p").textContent(), "Stopping the background service stops these agents:");
+    assert.equal(await confirmation.locator("p").textContent(), "Stopping the background service can interrupt work in progress. Some agents may lose their conversation history. Affected agents:");
+    assert.match(await page.locator("#service-confirm-title").getAttribute("aria-describedby") ?? "", /\bservice-confirm-copy\b/, "the focused heading points at its warning");
     assert.deepEqual(await confirmation.getByRole("button").allTextContents(), ["Stop", "Cancel"]);
     assert.deepEqual(await names.allTextContents(), ["alpha", "beta"]);
     const initial = { op: "stop" };
@@ -4161,7 +4162,8 @@ export const scenarios = [
     await page.click("#restart-service");
     const ask = page.locator("#service-manage-confirmation");
     assert.equal(await ask.getByRole("heading", { name: "Restart the background service?", exact: true }).count(), 1);
-    assert.equal(await ask.locator("#service-manage-copy").textContent(), "These agents stop, and you'll need to start them again. These agent hosts stop, and they start again with the background service:");
+    assert.equal(await ask.locator("#service-manage-copy").textContent(), "Restarting can interrupt work in progress. Some agents may lose their conversation history. Agent hosts restart with the service. Affected agents and hosts:");
+    assert.match(await page.locator("#service-manage-title").getAttribute("aria-describedby") ?? "", /\bservice-manage-copy\b/, "the focused heading points at its warning");
     assert.deepEqual(await ask.locator("li").allTextContents(), ["alpha in Acme", "Acme's agent host"]);
     assert.deepEqual(await ask.getByRole("button").allTextContents(), ["Restart", "Cancel"]);
     await page.click("#service-manage-cancel");
@@ -5145,6 +5147,76 @@ export const scenarios = [
     assert.equal(await page.locator("#details").isHidden(), true, "no Details");
     assert.doesNotMatch((await page.locator("#refusal-detail").textContent()) ?? "", /Too many app requests/);
   } },
+  // A Stop or Restart confirmation opens where it can be read and answered. A list that fits the window opens with its
+  // heading, sentence, first and last names and both buttons in view, before any key is pressed. A list taller than the
+  // window opens with its heading, sentence and first name in view, and Tab then shows each button in turn. Every check
+  // measures against the window and each clipping ancestor, before anything a click would scroll.
+  ...["stop", "restart"].flatMap(op => [["one-agent", 1], ["mixed", 2], ["24", 24], ["50", 50]].map(([shape, count]) => {
+    const lines = Array.from({ length: count }, (_, index) => shape === "mixed" && index === 1
+      ? { id: "host:acme", label: "Acme's agent host", kind: "host" }
+      : { id: `agent:acme:a${index + 1}`, label: `agent ${index + 1} in Acme`, kind: "agent" });
+    const parts = op === "stop"
+      ? { open: "#stop-service", panel: "#service-confirmation", title: "#service-confirm-title", copy: "#service-confirm-copy", names: "#service-confirm-agents li", confirm: "#service-confirm", cancel: "#service-cancel" }
+      : { open: "#restart-service", panel: "#service-manage-confirmation", title: "#service-manage-title", copy: "#service-manage-copy", names: "#service-manage-agents li", confirm: "#service-manage-confirm", cancel: "#service-manage-cancel" };
+    const tall = count === 50;
+    return { name: `service-${op}-confirmation-in-view-${shape}`, state: { installed: true, connected: true, signedIn: true,
+      ...(op === "stop" ? { confirmLines: lines } : { servicePortrait: { availability: "running", version: "0.185.3", kind: "app", own: true, agents: lines.map(line => line.label), lines } }) }, act: async page => {
+      await page.click("#view-settings");
+      await page.click(parts.open);
+      await page.locator(parts.panel).waitFor();
+      await page.waitForTimeout(120);
+    }, expect: async page => {
+      /** Whether an element shows in full: its box cut by the window and by every ancestor that clips. */
+      const shown = (selector, nth = 0) => page.evaluate(([selector, nth]) => {
+        const element = document.querySelectorAll(selector)[nth < 0 ? document.querySelectorAll(selector).length + nth : nth];
+        const box = element.getBoundingClientRect();
+        let top = Math.max(box.top, 0), bottom = Math.min(box.bottom, window.innerHeight), left = Math.max(box.left, 0), right = Math.min(box.right, window.innerWidth);
+        for (let node = element.parentElement; node; node = node.parentElement) {
+          const style = getComputedStyle(node);
+          if (!/(auto|scroll|hidden|clip)/.test(style.overflowY + style.overflowX)) continue;
+          const clip = node.getBoundingClientRect();
+          top = Math.max(top, clip.top); bottom = Math.min(bottom, clip.bottom); left = Math.max(left, clip.left); right = Math.min(right, clip.right);
+        }
+        return box.height > 0 && bottom - top >= box.height - 0.5 && right - left >= box.width - 0.5;
+      }, [selector, nth]);
+      /** The confirmation's own height against the height its scrolling ancestor, or the window, can show. */
+      const room = await page.evaluate(selector => {
+        const panel = document.querySelector(selector);
+        let scroller = panel.parentElement;
+        while (scroller && !/(auto|scroll)/.test(getComputedStyle(scroller).overflowY)) scroller = scroller.parentElement;
+        const view = scroller ? Math.min(scroller.getBoundingClientRect().bottom, window.innerHeight) - Math.max(scroller.getBoundingClientRect().top, 0) : window.innerHeight;
+        return { panel: panel.getBoundingClientRect().height, view };
+      }, parts.panel);
+      const focused = selector => page.evaluate(selector => document.activeElement === document.querySelector(selector), selector);
+      const mutations = () => page.evaluate(() => [...(window.__renderState.powerRequests ?? []), ...(window.__renderState.serviceRequests ?? [])]
+        .filter(request => request.confirm === true || (request.op !== "service" && request.op !== "stop" && request.op !== "restart")));
+      if (tall) assert.ok(room.panel > room.view, `the 50-entry question is taller than the room it has (${room.panel} > ${room.view})`);
+      else assert.ok(room.panel <= room.view, `the question fits the room it has (${room.panel} <= ${room.view})`);
+      assert.equal(await focused(parts.title), true, "the heading has focus");
+      assert.equal(await shown(parts.title), true, "the heading is in view on opening");
+      assert.equal(await shown(parts.copy), true, "its sentence is in view on opening");
+      assert.equal(await shown(parts.names, 0), true, "the first name is in view on opening");
+      if (!tall) {
+        assert.equal(await shown(parts.names, -1), true, "the last name is in view on opening");
+        assert.equal(await shown(parts.confirm), true, `${op === "stop" ? "Stop" : "Restart"} is in view on opening`);
+        assert.equal(await shown(parts.cancel), true, "Cancel is in view on opening");
+      } else {
+        await page.keyboard.press("Tab");
+        assert.equal(await focused(parts.confirm), true, `the first Tab reaches ${op === "stop" ? "Stop" : "Restart"}`);
+        await page.waitForTimeout(120);
+        assert.equal(await shown(parts.confirm), true, `${op === "stop" ? "Stop" : "Restart"} is in view once it has focus`);
+        await page.keyboard.press("Tab");
+        assert.equal(await focused(parts.cancel), true, "the second Tab reaches Cancel");
+        await page.waitForTimeout(120);
+        assert.equal(await shown(parts.cancel), true, "Cancel is in view once it has focus");
+      }
+      assert.deepEqual(await mutations(), [], "nothing is confirmed or changed while the question is read");
+      await page.locator(parts.cancel).press("Enter");
+      await page.locator(parts.panel).waitFor({ state: "hidden" });
+      assert.deepEqual(await mutations(), [], "Cancel confirms nothing");
+    } };
+  })),
+
 ];
 
 // Audit regressions use the same real UI entry points as the original fixtures.

@@ -2501,6 +2501,104 @@ for (const [op, panel] of [["stop", "service-confirmation"], ["restart", "servic
   });
 }
 
+// Restart and Stop name what can be lost while nothing yet reports that an agent's recovery is verified: any list with an
+// agent warns that conversation history can be lost. The focused heading points at that warning.
+const host = { id: "host:team", label: "My team's agent host", kind: "host" };
+const HISTORY = {
+  restart: {
+    agent: "Restarting can interrupt work in progress. Some agents may lose their conversation history. Affected agents:",
+    mixed: "Restarting can interrupt work in progress. Some agents may lose their conversation history. Agent hosts restart with the service. Affected agents and hosts:",
+    host: "These agent hosts stop, and they start again with the background service:",
+  },
+  stop: {
+    agent: "Stopping the background service can interrupt work in progress. Some agents may lose their conversation history. Affected agents:",
+    mixed: "Stopping the background service can interrupt work in progress. Some agents may lose their conversation history. Affected agents and hosts:",
+    host: "These agent hosts will stop:",
+  },
+} as const;
+const PARTS = {
+  restart: { open: "restart-service", panel: "service-manage-confirmation", title: "service-manage-title", copy: "service-manage-copy", list: "service-manage-agents", confirm: "service-manage-confirm", cancel: "service-manage-cancel" },
+  stop: { open: "stop-service", panel: "service-confirmation", title: "service-confirm-title", copy: "service-confirm-copy", list: "service-confirm-agents", confirm: "service-confirm", cancel: "service-cancel" },
+} as const;
+for (const op of ["restart", "stop"] as const) {
+  for (const [shape, lines] of [["agent", [reviewer]], ["mixed", [reviewer, host]], ["host", [host]]] as const) {
+    const warns = shape !== "host";
+    test(`${op} with ${shape === "agent" ? "an agent" : shape === "mixed" ? "an agent and an agent host" : "only an agent host"} ${warns ? "warns that conversation history can be lost" : "keeps the host wording, with no history warning"}`, async () => {
+      const parts = PARTS[op];
+      const a = await app({ installed: true, connected: true, serviceControl: r => r.op === "service" ? { ...runningService, agents: lines.map(line => line.label), lines } : r.op === op ? r.confirm === true ? { state: op === "stop" ? "stopped" : "restarted" } : { state: "needs-confirm", agents: lines.map(line => line.label), lines } : undefined });
+      try {
+        await a.click("view-settings");
+        await a.click(parts.open);
+        assert.equal(a.node(parts.panel).hidden, false);
+        assert.equal(a.node(parts.copy).textContent, HISTORY[op][shape]);
+        assert.equal(a.node(parts.list).textContent, lines.map(line => line.label).join(""));
+        assert.equal(a.doc.activeElement, a.node(parts.title), "the heading has focus");
+        const described = (a.node(parts.title).getAttribute("aria-describedby") ?? "").split(/\s+/).filter(Boolean);
+        assert.equal(described.includes(parts.copy), warns, `the heading ${warns ? "points at" : "does not need"} its warning`);
+        assert.equal(a.calls.some(r => r.op === op && r.confirm === true), false, "nothing runs before the confirmation");
+        await a.click(parts.cancel);
+        assert.equal(a.calls.some(r => r.op === op && r.confirm === true), false, "Cancel sends nothing");
+      } finally { a.dom.window.close(); }
+    });
+  }
+}
+
+for (const op of ["restart", "stop"] as const) {
+  test(`${op} asks again with the warning when the list changes between the question and the answer`, async () => {
+    const parts = PARTS[op];
+    let listed: readonly typeof host[] | readonly typeof reviewer[] = [host];
+    const a = await app({ installed: true, connected: true, serviceControl: r => r.op === "service" ? { ...runningService, agents: listed.map(line => line.label), lines: listed } : r.op === op ? r.confirm === true && JSON.stringify(r.agents) === JSON.stringify(listed.map(line => line.id)) ? { state: op === "stop" ? "stopped" : "restarted" } : { state: "needs-confirm", agents: listed.map(line => line.label), lines: listed } : undefined });
+    try {
+      await a.click("view-settings");
+      await a.click(parts.open);
+      assert.equal(a.node(parts.copy).textContent, HISTORY[op].host);
+      listed = [reviewer];
+      await a.click(parts.confirm);
+      assert.equal(a.node(parts.panel).hidden, false, "a changed list asks again");
+      assert.equal(a.node(parts.copy).textContent, HISTORY[op].agent, "the fresh question carries the warning for the agent now listed");
+      assert.equal(a.node(parts.list).textContent, reviewer.label);
+      assert.equal(a.doc.activeElement, a.node(parts.title));
+      assert.ok((a.node(parts.title).getAttribute("aria-describedby") ?? "").split(/\s+/).includes(parts.copy));
+      assert.equal(a.calls.filter(r => r.op === op && r.confirm === true).length, 1, "only the first confirmation was sent");
+    } finally { a.dom.window.close(); }
+  });
+}
+
+for (const op of ["restart", "stop"] as const) {
+  test(`${op} asks again with the warning when the same name now belongs to a different agent`, async () => {
+    const parts = PARTS[op];
+    const again = { ...reviewer, id: "agent:team:reviewer-2" };
+    let listed: readonly typeof reviewer[] = [reviewer];
+    const a = await app({ installed: true, connected: true, serviceControl: r => r.op === "service" ? { ...runningService, agents: listed.map(line => line.label), lines: listed } : r.op === op ? r.confirm === true && JSON.stringify(r.agents) === JSON.stringify(listed.map(line => line.id)) ? { state: op === "stop" ? "stopped" : "restarted" } : { state: "needs-confirm", agents: listed.map(line => line.label), lines: listed } : undefined });
+    try {
+      await a.click("view-settings");
+      await a.click(parts.open);
+      listed = [again];
+      await a.click(parts.confirm);
+      assert.equal(a.node(parts.panel).hidden, false, "a different agent under the same name is asked about again");
+      assert.equal(a.node(parts.list).textContent, reviewer.label);
+      // The requests come from the window's realm; read them as plain values, as this file does elsewhere.
+      assert.deepEqual(JSON.parse(JSON.stringify(a.calls.filter(r => r.op === op && r.confirm === true).map(r => r.agents))), [[reviewer.id]], "only the first agent was confirmed");
+      assert.equal(a.node(parts.copy).textContent, HISTORY[op].agent);
+      assert.equal(a.doc.activeElement, a.node(parts.title));
+    } finally { a.dom.window.close(); }
+  });
+}
+
+test("Remove after a Restart warning keeps its own words and no history warning", async () => {
+  const a = await app({ installed: true, connected: true, serviceControl: r => r.op === "service" ? { ...runningService, agents: [reviewer.label], lines: [reviewer] } : undefined });
+  try {
+    await a.click("view-settings");
+    await a.click("restart-service");
+    assert.equal(a.node("service-manage-copy").textContent, HISTORY.restart.agent);
+    await a.click("service-manage-cancel");
+    await a.click("remove-service");
+    assert.match(a.node("service-manage-copy").textContent!, /agents on other computers.*keep running/i);
+    assert.doesNotMatch(a.node("service-manage-copy").textContent!, /conversation history/);
+    assert.equal((a.node("service-manage-title").getAttribute("aria-describedby") ?? "").split(/\s+/).includes("service-manage-copy"), false, "Remove's heading carries no history warning");
+  } finally { a.dom.window.close(); }
+});
+
 test("Settings re-prompts when the Remove agent list becomes empty", async () => {
   const a = await app({ installed: true, connected: true, serviceControl: r => r.op === "service" ? { ...runningService, agents: [reviewer.label], lines: [reviewer] } : r.op === "remove-service" ? { state: "needs-confirm", agents: [], lines: [] } : undefined });
   try {
