@@ -324,6 +324,18 @@ test("a stale read that fails leaves the other copy warning in place after an in
   } finally { dom.window.close(); }
 });
 
+test("a read that starts after an install and says Jcode is missing changes Jcode back to missing", async () => {
+  const { dom, panel, view, count, setListed } = await openPanel(profiles[0]!, missing());
+  try {
+    await panel.install("jcode");
+    assert.equal(view("jcode").tone, "installed", "the install's result first");
+    setListed(missing());
+    await panel.load();
+    assert.equal(count("agent-app-install:jcode"), 1);
+    assert.deepEqual(view("jcode"), { tone: "missing", enabled: ["Install: Jcode"], readOnly: false }, "the newer list wins over the install's result");
+  } finally { dom.window.close(); }
+});
+
 // Guard, never red on the fix: no bookkeeping is left behind by an action that had no read in flight.
 test("a read after an install, with no stale read before it, shows what the service now says", async () => {
   const { dom, panel, view, count, setListed } = await openPanel(profiles[0]!, missing());
