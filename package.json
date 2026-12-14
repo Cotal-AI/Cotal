@@ -1348,6 +1348,8 @@
     "smoke:service-commands": "tsx bin/smoke/service-commands.smoke.ts",
     "smoke:service-commands:live": "tsx bin/smoke/service-commands-live.smoke.ts",
     "smoke:service-install-refusal": "tsx bin/smoke/service-install-refusal.smoke.ts",
+    "smoke:service-private-store": "tsx bin/smoke/service-private-store.smoke.ts",
+    "smoke:service-legacy-unit-start": "tsx bin/smoke/service-legacy-unit-start.smoke.ts",
     "smoke:workflow-stop:live": "tsx bin/smoke/workflow-stop-live.smoke.ts",
     "smoke:persona-agent": "tsx bin/smoke/persona-agent.smoke.ts",
     "smoke:start-overrides": "tsx implementations/manager/smoke/start-overrides.smoke.ts",

@@ -20,6 +20,7 @@ export * from "./extensions.js";
 export * from "./extension-core-peer.js";
 export * from "./harness-install.js";
 export * from "./connector-retention.js";
+export { connectorSetKey } from "./connector-set-key.js";
 export * from "./materialize.js";
 export * from "./local-process.js";
 export * from "./seat-record-path.js";
