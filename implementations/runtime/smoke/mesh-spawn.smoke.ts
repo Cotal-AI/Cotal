@@ -147,6 +147,7 @@ const SPAWN_INPUT = {
   type: "object", additionalProperties: false, required: ["name"],
   properties: {
     name: { type: "string", minLength: 1 }, agent: { type: "string" }, role: { type: "string" },
+    launchOptions: { type: "object" },
     model: { type: "string" }, variant: { type: "string" },
     cwd: { type: "string" },
     subscribe: { type: "array", items: { type: "string" } },
@@ -262,6 +263,7 @@ const goalCtx = await actionContext(nc, SPACE);
 const acceptances = new Map<string, Record<string, unknown>>();
 const spawnInvokes: string[] = [];                       // every spawn submission's goalId, in order
 const spawnPersonas = new Map<string, unknown>();         // goalId -> the `persona` record the submission carried
+const spawnArgsSeen = new Map<string, Record<string, unknown>>(); // goalId -> every arg the submission carried
 /** The run whose spawn journal is read as each inline submission arrives, and what that read saw. */
 let receiptRun: string | undefined;
 const journalAtReceipt = new Map<string, JournalEntry[]>(); // goalId -> the step's journal when the manager got the request
@@ -287,6 +289,7 @@ const spawnHandler = async (ctx: EpServeContext): Promise<unknown> => {
   const goalId = ctx.request.id;
   spawnInvokes.push(goalId);
   if (args.persona !== undefined) spawnPersonas.set(goalId, args.persona);
+  spawnArgsSeen.set(goalId, args);
   if (args.persona !== undefined && receiptRun !== undefined) journalAtReceipt.set(goalId, await journalEntries(receiptRun, "spawn"));
   const { fingerprint } = submissionFingerprint(ctx.request as unknown, ctx.subject);
   // Idempotent same-goalId retry: the recorded acceptance, never a second allocation.
@@ -301,6 +304,10 @@ const spawnHandler = async (ctx: EpServeContext): Promise<unknown> => {
     throw new EpEnvelopeError("failed-precondition", `no persona "${persona}" in the catalog`);
   if (OUTCOME[persona] === undefined && persona.startsWith("crowded"))
     throw new EpEnvelopeError("resource-exhausted", `the endpoint's seat capacity is full`);
+  // The real refusal of an unknown agent type is the manager's own (`resolveConnector` in seat-start.ts);
+  // this endpoint only mirrors that it is raised at accept, before a seat exists.
+  if (typeof args.agent === "string" && args.agent.startsWith("unknown"))
+    throw new EpEnvelopeError("failed-precondition", `unknown agent type "${args.agent}"`);
   if (args.cwd !== undefined &&
       (typeof args.cwd !== "string" || !existsSync(args.cwd) || !statSync(args.cwd).isDirectory()))
     throw new EpEnvelopeError("failed-precondition", `cwd is not an existing directory: ${JSON.stringify(args.cwd)}`);
@@ -1602,10 +1609,76 @@ log("winner", out.index);
   rmSync(aliasLink, { force: true });
 }
 
+// ── 11) `agent` and `launchOptions` on a spawn: the same accept path as `cotal_spawn`, no new authority ──
+{
+  console.log("• 11 — agent and launchOptions travel to the manager; a hosted or user-auth run refuses launchOptions");
+  type Refusal = { code?: string; kind?: string; message?: string; detail?: { code?: string } } | undefined;
+  const refusal = (p: Promise<unknown>): Promise<Refusal> =>
+    withDeadline(p.then(() => undefined, (x: unknown) => x as Refusal), 20_000, "the spawn");
+  const OPTIONS = { model_reasoning_effort: "high" };
+  const hostedAs = (runId: string, delegation: boolean): MeshHandler => new MeshHandler(
+    nc, kv, js, jsm,
+    { space: SPACE, endpoint: EP, runId, caller: CALLER, instanceId: DRIVER_IID, epoch: 1, holder: HOLDER, defaultCheckpointTimeout: "1h" },
+    new EpfSettleWatcher(jsm, SPACE, 3_000),
+    () => Date.now(),
+    {
+      pauses: {}, waits: {}, authority: {},
+      admission: async () => ({ revoked: undefined, admission: delegation ? { delegation: { scope: [], allowSubscribe: [], allowPublish: [] } } : {} }),
+    } as never,
+  );
+
+  const open = token("ag1");
+  await withDeadline(mk("sp-11a").spawn({ persona: "builder", agent: "codex", launchOptions: OPTIONS } as never, stepCtx(open).ctx), 20_000, "the open local spawn");
+  const sent = spawnArgsSeen.get(open);
+  c("an open local run's spawn hands the manager its agent type", sent?.agent === "codex", sent);
+  c("and its launchOptions", JSON.stringify(sent?.launchOptions) === JSON.stringify(OPTIONS), sent);
+
+  const plain = token("ag2");
+  await withDeadline(mk("sp-11b").spawn({ persona: "builder" }, stepCtx(plain).ctx), 20_000, "the plain spawn");
+  const plainSent = spawnArgsSeen.get(plain);
+  c("a spawn naming neither sends neither key", plainSent !== undefined && !("agent" in plainSent) && !("launchOptions" in plainSent), plainSent);
+
+  const allocBefore = allocations.length;
+  const unknown = await refusal(mk("sp-11c").spawn({ persona: "builder", agent: "unknownzzz" } as never, stepCtx(token("ag3")).ctx));
+  c("an unknown agent type is refused at accept as the host declining the request: L4000, kind spawn, naming the type",
+    unknown?.code === "L4000" && unknown?.kind === "spawn" && String(unknown?.message).includes("unknownzzz"), unknown);
+  c("and no seat was allocated for it", allocations.length === allocBefore, allocations.length - allocBefore);
+
+  const invokesBefore = spawnInvokes.length;
+  const allocBeforeHosted = allocations.length;
+  const hosted = await refusal(hostedAs("sp-11d", false).spawn({ persona: "builder", launchOptions: OPTIONS } as never, stepCtx(token("ag4")).ctx));
+  c("a hosted run refuses launchOptions as L4000 and says why: no connector has a key allowlist yet",
+    hosted?.code === "L4000" && hosted?.kind === "spawn" && /launchOptions/.test(String(hosted?.message)) && /allowlist/.test(String(hosted?.message)), hosted);
+  c("and the refusal comes before anything is submitted or allocated",
+    spawnInvokes.length === invokesBefore && allocations.length === allocBeforeHosted,
+    { invokes: spawnInvokes.length - invokesBefore, allocations: allocations.length - allocBeforeHosted });
+  const userAuth = await refusal(hostedAs("sp-11e", true).spawn({ persona: "builder", launchOptions: OPTIONS } as never, stepCtx(token("ag5")).ctx));
+  c("a user-auth run, whose admission carries a delegation, refuses it the same way",
+    userAuth?.code === "L4000" && userAuth?.kind === "spawn" && /launchOptions/.test(String(userAuth?.message)) && /allowlist/.test(String(userAuth?.message)), userAuth);
+  const hostedAgent = token("ag6");
+  await withDeadline(hostedAs("sp-11f", false).spawn({ persona: "builder", agent: "codex" } as never, stepCtx(hostedAgent).ctx), 20_000, "the hosted agent spawn");
+  c("a hosted run may still name an agent type, which grants nothing a cotal_spawn does not", spawnArgsSeen.get(hostedAgent)?.agent === "codex", spawnArgsSeen.get(hostedAgent));
+
+  const before = allocations.length;
+  const out = await withDeadline(driven({
+    space: SPACE, endpoint: EP, kv, runId: "sp-11g", lease: lease(),
+    source: `const d = await spawn("builder", { agent: "codex", launchOptions: { model_reasoning_effort: "high" } });\nlog("spawned", d.agent);`,
+    handler: mk("sp-11g"),
+  }), 30_000, "the run that names an agent and launchOptions");
+  c("a program that names both completes", out?.status === "completed", JSON.stringify(out));
+  const driven11 = allocations.slice(before).find((a) => a.persona === "builder");
+  const seen11 = driven11 === undefined ? undefined : spawnArgsSeen.get(driven11.goalId);
+  c("and its manager submission carries both", seen11?.agent === "codex" && JSON.stringify(seen11?.launchOptions) === JSON.stringify(OPTIONS), seen11);
+  const rows = await journalEntries("sp-11g", "spawn");
+  c("the journal holds both in clear, so no secret belongs in either",
+    rows.some((e) => JSON.stringify(e).includes('"agent":"codex"') && JSON.stringify(e).includes('"model_reasoning_effort":"high"')),
+    rows.map((e) => JSON.stringify(e.external)));
+}
+
 await serve2.stop();
 await Promise.allSettled(terminals);
 await nc.drain().catch(() => undefined);
-const EXPECTED_CELLS = 112;
+const EXPECTED_CELLS = 124;
 const ran = ok + fail;
 console.log(`mesh-spawn.smoke: ${ok} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {
