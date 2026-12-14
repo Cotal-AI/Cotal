@@ -114,7 +114,7 @@ const NOT_A_HANDLER_FIELD: Readonly<Record<string, string>> = {
       // `PRIMITIVES.spawn.options` and this program was not updated beside it, so the audit reported
       // `spawn.placement` dropped and THIS SUITE WAS RED at a108a8ad8 — the option list and the
       // fixture are the two correct-looking lists the header warns about, one gap further along.
-      src: 'const t = channel("c");\nconst a = await spawn("p", { name: "a", cwd: "/prepared/writer", placement: { endpoint: "manager", instanceId: "i1" }, worktree: "wt-1", runtime: "tmux", join: [t], role: "r", permits: { turns: 3 }, supervise: { restart: "on-fail" }, onFork: "adopt", events: false });\n',
+      src: 'const t = channel("c");\nconst a = await spawn("p", { name: "a", cwd: "/prepared/writer", placement: { endpoint: "manager", instanceId: "i1" }, worktree: "wt-1", runtime: "tmux", join: [t], role: "r", agent: "codex", launchOptions: { model_reasoning_effort: "high" }, permits: { turns: 3 }, supervise: { restart: "on-fail" }, onFork: "adopt", events: false });\n',
       method: "spawn",
     },
     turn: {
@@ -323,6 +323,9 @@ const NOT_A_HANDLER_FIELD: Readonly<Record<string, string>> = {
     { prim: "spawn", opt: "worktree", a: "wt-1", b: "wt-2", bagA: 'name: "a", worktree: "wt-1"', bagB: 'name: "a", worktree: "wt-2"' },
     { prim: "spawn", opt: "join", a: "t", b: "u", bagA: 'name: "a", join: [t]', bagB: 'name: "a", join: [u]' },
     { prim: "spawn", opt: "role", a: "r1", b: "r2", bagA: 'name: "a", role: "r1"', bagB: 'name: "a", role: "r2"' },
+    { prim: "spawn", opt: "agent", a: "codex", b: "opencode", bagA: 'name: "a", agent: "codex"', bagB: 'name: "a", agent: "opencode"' },
+    { prim: "spawn", opt: "launchOptions", a: "high", b: "low",
+      bagA: 'name: "a", launchOptions: { model_reasoning_effort: "high" }', bagB: 'name: "a", launchOptions: { model_reasoning_effort: "low" }' },
     { prim: "spawn", opt: "permits", a: 3, b: 9, bagA: 'name: "a", permits: { turns: 3 }', bagB: 'name: "a", permits: { turns: 9 }' },
     { prim: "spawn", opt: "supervise", a: "never", b: "on-fail", bagA: 'name: "a", supervise: { restart: "never" }', bagB: 'name: "a", supervise: { restart: "on-fail" }' },
     { prim: "spawn", opt: "onFork", a: "respawn", b: "adopt", bagA: 'name: "a", onFork: "respawn"', bagB: 'name: "a", onFork: "adopt"' },
