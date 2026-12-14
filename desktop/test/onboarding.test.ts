@@ -1730,6 +1730,13 @@ test("a status push while a later setup holds the mutex keeps the window saying 
     await a.push();
     assert.equal(a.node("connection-title").textContent, "Cotal is updating", "a push while held does not clear it");
     startedNothing(a);
+    // After the setup ends, its result is learned on a tick, and a matching ready push then shows the window connected.
+    a.moveSetup(ended, setupEnds.success);
+    for (let i = 0; i < 2; i++) { a.advance(60_000); await a.quietTick(); }
+    assert.equal(a.receiptReads.taken, 2, "the later setup's end is a new take");
+    await a.push();
+    assert.equal(a.node("connection-title").textContent, "This computer is connected", "a matching ready answer after the release is not held back");
+    startedNothing(a);
   } finally { a.dom.window.close(); }
 });
 
