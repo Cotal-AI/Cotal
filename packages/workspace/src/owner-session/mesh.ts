@@ -312,8 +312,8 @@ export interface Mesh {
    *  event history cannot be read. */
   frameHistory(seat: SeatRef): Promise<FrameHistory>;
   /** The matched lifecycle's live presence (`idle`, `working`, `waiting`, or `asleep`), or
-   *  undefined when it is offline or absent. */
-  presence(seat: SeatRef): Pick<Presence, "status" | "sleep"> | undefined;
+   *  undefined when it is offline or absent. `runtime` dates the process that publishes it. */
+  presence(seat: SeatRef): Pick<Presence, "status" | "sleep" | "runtime"> | undefined;
   /** The name this run of the seat shows in its presence: the label it took from its first message,
    *  else its card name (SPEC 13.22). Undefined when the roster does not show the run. */
   shownName(seat: SeatRef): string | undefined;

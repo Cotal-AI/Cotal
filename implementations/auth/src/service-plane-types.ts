@@ -1,7 +1,7 @@
 /** The auth service's authority-plane surface, the operations the callout authority and the
  *  HTTP routes call. service.ts builds it and re-exports the type. */
 import type { ToolResultConsentRecorder } from "./tool-result-consent.js";
-import type { EpGateState, RemoteManagedAgentEnrollmentRequest, RemoteManagedAgentEnrollmentResult, RemoteManagedAgentPrepareRetirementRequest, RemoteManagedAgentPrepareRetirementResult, RemoteManagerAdminAuthorizationRequest, RemoteManagerAuthorityRequest, RemoteManagerMaintenanceRequest, RemoteRetainedAgentValidationRequest } from "@cotal-ai/core";
+import type { EpGateState, LifecycleMapping, RemoteManagedAgentEnrollmentRequest, RemoteManagedAgentEnrollmentResult, RemoteManagedAgentPrepareRetirementRequest, RemoteManagedAgentPrepareRetirementResult, RemoteManagerAdminAuthorizationRequest, RemoteManagerAuthorityRequest, RemoteManagerMaintenanceRequest, RemoteRetainedAgentValidationRequest } from "@cotal-ai/core";
 import type { ManagerAuthorityHolder } from "./platform-control.js";
 import type { CalloutAuthority } from "./callout-authority.js";
 import type { UserTokenIssuer } from "./issuer.js";
@@ -22,6 +22,8 @@ export interface AuthAuthorityPlane extends CalloutAuthority {
   mintConnectCredential: (args: { owner: string; actor: string; lifecycleUid: string }) => Promise<string>;
   /** The current root credential expiry for one incarnation, or absent when no root row exists. Reads only. */
   readRetainedRootExpiresAt: (args: { owner: string; actor: string; lifecycleUid: string }) => Promise<number | undefined>;
+  /** Leader-served lifecycle head read for retained-agent refusal classification. */
+  readRetainedLifecycleHead: (owner: string, actor: string) => Promise<LifecycleMapping | undefined>;
   /** Admit one user-mode chat session for an owner the route derived from a verified IdP proof
    *  (the chat-only minting authority, SPEC 13.1). Same-holder retries converge on one session. */
   openChatSession: (args: ChatAdmissionRequest) => Promise<ChatSessionAdmitted>;

@@ -16,6 +16,8 @@
  *  - `TOOL:<name>:<json>` asks once for that tool call; the follow-up request (which carries the tool
  *    result) is answered with `TOOL-DONE` and the echo token, if any (cells 10, 12, 15).
  *  - `THINK` adds a reasoning part before the text (cell 11).
+ *  - `FAIL:<status>` answers the request with that HTTP status and an error body, so a harness's turn
+ *    ends on a provider error. No cell of the live conformance checklist uses it.
  *  - An image in the request is answered with `IMAGE-SEEN red` when its first pixel is red, which
  *    the suite's red PNG is (cell 3).
  *
@@ -43,10 +45,26 @@ export interface SeenRequest {
   asked?: string;
 }
 
+/** A failure answer the provider is holding: `arrived` once the request that earns it is in, and sent when `release` is called. */
+export interface ErrorHold {
+  arrived(): boolean;
+  release(): void;
+  /** What the sample the hold was given answered at the moment the request arrived, before any answer was sent. Undefined before the request, or with no sample. */
+  sampled(): boolean | undefined;
+}
+
+/** `immediate` sends the failure the moment it arrives, with no wait for a release. `sample` runs once at that moment. */
+export interface ErrorHoldOptions {
+  readonly immediate?: true;
+  readonly sample?: () => boolean;
+}
+
 export interface MockProvider {
   readonly url: string;
   requests(): SeenRequest[];
   delayNextReply(ms: number): void;
+  /** Hold the answer to the next `FAIL:<status>` request until the returned handle releases it, or at most {@link MAX_HOLD_MS}. */
+  holdNextFailure(options?: ErrorHoldOptions): ErrorHold;
   close(): Promise<void>;
 }
 
@@ -148,6 +166,8 @@ interface Plan {
   chunks: string[];
   delayMs: number;
   hold: boolean;
+  /** Answer with this HTTP status and an error body instead of a reply. */
+  fail?: number;
   tool?: { name: string; args: string };
   think?: string;
 }
@@ -197,6 +217,8 @@ function plan(seen: SeenRequest, imageUrls: string[]): Plan {
   // A harness's side call (a title or a summary) quotes the transcript as "User: ... Assistant: ...".
   // The directives it quotes were for the turn that already ran, so it gets a plain answer.
   if (/^User: /.test(seen.last) && /\nAssistant: /.test(seen.last)) return { chunks: ["OK"], delayMs: 0, hold: false };
+  const failure = /FAIL:(\d{3})/.exec(seen.last)?.[1];
+  if (failure) return { chunks: [], delayMs: 0, hold: false, fail: Number(failure) };
   const last = seen.last;
   // The worker's payload can be wrapped separately from its visible task envelope.
   if (last.startsWith(`Message Type: NEW_TASK\nTask name: /root/${CODEX_HELD_TEST_WORKER}\n`))
@@ -330,6 +352,7 @@ async function messages(res: ServerResponse, body: Json, p: Plan): Promise<void>
 export async function startMockProvider(models: readonly string[]): Promise<MockProvider> {
   const seen: SeenRequest[] = [];
   let nextReplyDelay = 0;
+  let armed: { arrived: boolean; sampled?: boolean; gate: Promise<void>; open: () => void; options: ErrorHoldOptions } | undefined;
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     let raw = "";
     req.setEncoding("utf8");
@@ -360,6 +383,22 @@ export async function startMockProvider(models: readonly string[]): Promise<Mock
         }
         const imageUrls = (api === "responses" ? asArray(body.input) : asArray(body.messages)).flatMap((m) => contentParts((m as Json).content).images);
         const p = plan(r, imageUrls);
+        if (p.fail !== undefined) {
+          const held = armed;
+          armed = undefined;
+          if (held) {
+            if (held.options.sample) held.sampled = held.options.sample();
+            held.arrived = true;
+            if (!held.options.immediate) {
+              let timer: ReturnType<typeof setTimeout> | undefined;
+              await Promise.race([held.gate, new Promise<void>((done) => { timer = setTimeout(done, MAX_HOLD_MS); })]);
+              clearTimeout(timer);
+              if (res.destroyed) return;
+            }
+          }
+          res.writeHead(p.fail, { "content-type": "application/json" });
+          return void res.end(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "scripted provider error" } }));
+        }
         if (api === "responses") await responses(res, body, p);
         else if (api === "chat") await chat(res, body, p);
         else await messages(res, body, p);
@@ -375,6 +414,12 @@ export async function startMockProvider(models: readonly string[]): Promise<Mock
     url: `http://127.0.0.1:${port}/v1`,
     requests: () => [...seen],
     delayNextReply(ms) { nextReplyDelay = ms; },
+    holdNextFailure(options = {}) {
+      let open!: () => void;
+      const hold: NonNullable<typeof armed> = { arrived: false, gate: new Promise<void>((done) => { open = done; }), open, options };
+      armed = hold;
+      return { arrived: () => hold.arrived, release: () => hold.open(), sampled: () => hold.sampled };
+    },
     close: () => new Promise<void>((r) => { server.closeAllConnections(); server.close(() => r()); }),
   };
 }

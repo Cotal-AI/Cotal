@@ -349,6 +349,10 @@ export function writeSeatRecord(root: string, record: SeatRecordV1): void {
         (current.instanceId !== record.instanceId || !sameSeatIdentity(current.agent.identity, record.agent.identity)))
       throw new HeldSeatRecordError(path, "it describes a different live lifecycle");
   }
+  // A version 1 record is always live. A released seat's record is the next Manager's only way back
+  // to it, and a spawn may take the name while that seat is still held, so its record is not replaced.
+  if (current?.version === "cotal-seat-record/v1" && !sameSeatIdentity(current.agent.identity, record.agent.identity))
+    throw new HeldSeatRecordError(path, "it describes a different live lifecycle");
   const next = seatRecordV1.safeParse(record);
   if (!next.success) {
     if (current?.version === "cotal-seat-record/v2" && current.state === "live")

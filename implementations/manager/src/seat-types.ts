@@ -212,7 +212,7 @@ export interface ManagedAgent {
    *  discipline (the broker half is the uid-pinned deprovisioner). Present per mode: static =
    *  `creds`; user = `actorToken`/`sentinelCreds`/`health`; open = absent. Absent (never `{}`)
    *  when nothing was recorded, so teardown's uid-keyed derivation fallback stays reachable. */
-  secretPaths?: { creds?: string; actorToken?: string; sentinelCreds?: string; health?: string };
+  secretPaths?: { creds?: string; actorToken?: string; sentinelCreds?: string; control?: string; health?: string };
   /** Authenticated id of the peer that requested this spawn (the control-plane `req.from.id`),
    *  or the manager's own id for roster/pre-spawn. Non-forgeable — set by `handle()`. The spawner
    *  ledger (P4b) keys own-children despawn + reap-on-parent-exit off this. */

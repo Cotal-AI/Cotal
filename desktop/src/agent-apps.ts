@@ -4,7 +4,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import type { daemonRequests, DeferredRead, RequestOrigin } from "./daemon-requests";
 import { DaemonRefusal, reportReadFailure, requireResult, type Frame } from "./model";
 import { icon } from "./icons";
-import { progressCopy, showActionProgress } from "./action-progress";
+import { beginActionProgress, progressCopy, showActionProgress } from "./action-progress";
 import { appManagementMessages, appManagementRefusals, codexUpdateStatus, installedMessage, orderedApps, otherCopyMessage, parseApps, refusalDetail, refusalMessage, rowView, serviceOwnerOf, signInUrl, unknownAppChange, type Activity, type AgentApp, type AppManagement, type RowView, type ServiceOwner, type ServiceRefresh } from "./agent-apps-model";
 import claudeLogo from "../../assets/agents/claude-code.svg";
 import codexLogo from "../../assets/agents/codex.svg";
@@ -134,10 +134,16 @@ export class AgentApps {
   private backgroundRead: DeferredRead | undefined;
   private checkingAgain = false;
   private readonly activity = new Map<string, Activity>();
-  private message = "";
+  private text = "";
+  /** What the notice says about one app, so a later list can retire it. Any other write to the notice drops it. */
+  private claim: { name: string; kind: "sign-in" | "install" } | undefined;
+  private get message(): string { return this.text; }
+  private set message(value: string) { this.text = value; this.claim = undefined; }
   /** An install the service could not pick up while agents ran. Checked again once they stop. */
   private waitingForAgents = false;
   private lastIdlePickup = -Infinity;
+  /** Counts the actions that have started. A plain read sent before one started says nothing about what the action then did, so it is dropped when it arrives. */
+  private actionsStarted = 0;
   /** The message says the service has not picked an install up; a refresh that succeeds clears it. */
   private servicePending = false;
   constructor(private readonly host: AgentAppsHost) {}
@@ -170,10 +176,14 @@ export class AgentApps {
     const check = (async () => {
       if (previous) await previous;
       const observeOnly = this.unknownChange;
+      const sentAfter = this.actionsStarted;
       try {
         const result = await appRequest(this.host.request, { op: "agent-apps", ...(!observeOnly && (refresh || this.waitingForAgents) ? { refresh: true } : {}) }, undefined, backgroundRead ?? false);
-        if (!refresh && this.checkingAgain) return;
+        if (!refresh && (this.checkingAgain || this.actionsStarted !== sentAfter)) return;
         this.apps = orderedApps(result.apps ?? []); this.error = undefined;
+        // A finished update's result stands until a list is accepted; from then on the row reads what the list says.
+        for (const [name, activity] of this.activity) if (activity.kind === "updated") this.activity.delete(name);
+        this.retireClaim();
         this.management = result.management;
         this.serviceOwner = result.serviceOwner;
         if (this.management !== "other-copy") this.installedBeforeOwnerChanged = undefined;
@@ -191,7 +201,7 @@ export class AgentApps {
           else if (!this.message) this.message = "Your spaces can use the new apps once the running agents finish.";
         }
       } catch (error) {
-        if (!backgroundRead?.superseded) reportReadFailure(error, reason => { if (refresh || !this.checkingAgain) this.error = refusalMessage(reason); });
+        if (!backgroundRead?.superseded && (refresh || this.actionsStarted === sentAfter)) reportReadFailure(error, reason => { if (refresh || !this.checkingAgain) this.error = refusalMessage(reason); });
       }
     })();
     this.loading = check.finally(() => {
@@ -201,6 +211,14 @@ export class AgentApps {
     });
     if (refresh) this.host.changed();
     return this.loading;
+  }
+
+  /** A sign-in notice needs the app still signed in; an install notice needs it still installed. */
+  private retireClaim(): void {
+    const claim = this.claim;
+    if (!claim) return;
+    const app = this.apps?.find(item => item.name === claim.name);
+    if (claim.kind === "sign-in" ? app?.state !== "signed-in" : !app || app.state === "missing") this.message = "";
   }
 
   private replace(app: AgentApp): void {
@@ -235,7 +253,8 @@ export class AgentApps {
     return true;
   }
 
-  async install(name: string, replace?: true): Promise<void> {
+  /** `signingIn` runs when the install hands over to the sign-in it goes on to, before that sign-in starts. */
+  async install(name: string, replace?: true, signingIn?: () => void): Promise<void> {
     if (this.busy || this.checkingAgain || this.readOnly) return;
     const active = this.activity.get(name);
     const app = this.apps?.find(app => app.name === name);
@@ -244,7 +263,7 @@ export class AgentApps {
     const folder = active?.kind === "replace-required" || active?.kind === "update-failed" ? active.folder : pending || undefined;
     const title = app?.title ?? name;
     const kind = replace ? "updating" : "installing";
-    this.activity.set(name, { kind }); this.message = ""; this.host.changed();
+    this.activity.set(name, { kind }); this.message = ""; this.actionsStarted++; this.host.changed();
     this.lastIdlePickup = -Infinity;
     this.host.announce(replace ? "Checking Codex." : `Installing ${title}.`);
     try {
@@ -264,8 +283,9 @@ export class AgentApps {
       this.servicePending = result.serviceRefresh?.state === "pending";
       this.waitingForAgents = result.serviceRefresh?.state === "pending" && result.serviceRefresh.reason === "agents-running";
       this.message = installedMessage(title, result);
+      if (result.serviceRefresh?.state !== "pending") this.claim = { name, kind: "install" };
       this.host.announce(this.message);
-      if (!replace && result.app?.state === "signed-out") await this.signIn(name, result);
+      if (!replace && result.app?.state === "signed-out") { signingIn?.(); await this.signIn(name, result); }
     } catch (error) {
       if (this.recheckAfterRefusal(name, error)) return;
       const detail = refusalDetail(error);
@@ -296,14 +316,18 @@ export class AgentApps {
   async signIn(name: string, installed: AppResult = {}): Promise<void> {
     if (this.busy || this.checkingAgain || this.readOnly) return;
     const title = this.apps?.find(app => app.name === name)?.title ?? name;
-    this.activity.set(name, { kind: "signing-in" }); this.host.changed();
+    this.activity.set(name, { kind: "signing-in" }); this.actionsStarted++; this.host.changed();
     this.host.announce(`Sign in to ${title} in your browser.`);
     try {
       const result = await appRequest(this.host.request, { op: "agent-app-sign-in", name }, this.progress(name, "signing-in"));
       this.activity.delete(name);
       if (result.app) this.replace(result.app);
       if (result.app?.state === "signed-out") this.activity.set(name, { kind: "failed", action: "sign-in", message: "the sign-in finished, but the app still reports it is signed out" });
-      else if (result.app?.state === "signed-in") { this.message = installedMessage(title, installed, true); this.host.announce(this.message); }
+      else if (result.app?.state === "signed-in") {
+        this.message = installedMessage(title, installed, true);
+        if (installed.serviceRefresh?.state !== "pending") this.claim = { name, kind: "sign-in" };
+        this.host.announce(this.message);
+      }
     } catch (error) {
       if (this.recheckAfterRefusal(name, error)) return;
       this.activity.set(name, { kind: "failed", action: "sign-in", message: refusalMessage(error), ...(refusalDetail(error) ? { detail: refusalDetail(error)! } : {}) });
@@ -334,7 +358,11 @@ export class AgentApps {
     if (kind === "open-codex-folder") {
       void showActionProgress(progressCopy.openCodexFolder, () => this.openRecovery(app.name));
     } else if (kind === "retry-update" || kind === "update") void showActionProgress(progressCopy.replaceCodex, () => this.install(app.name, true));
-    else if (kind === "install") void showActionProgress(progressCopy.installAgentApp(app.install?.source ?? "its maker"), () => this.install(app.name));
+    else if (kind === "install") {
+      // One line for the whole action: an install that goes on to sign in changes it to the sign-in's own.
+      const progress = beginActionProgress(progressCopy.installAgentApp(app.install?.source ?? "its maker"));
+      void this.install(app.name, undefined, () => progress.update(progressCopy.signInAgentApp(app.title))).finally(progress);
+    }
     else void showActionProgress(progressCopy.signInAgentApp(app.title), () => this.signIn(app.name));
   }
 

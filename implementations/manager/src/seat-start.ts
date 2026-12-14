@@ -6,6 +6,7 @@ import { agentFilePath, chatStream, checkEventStartup, controlReplyFromThrown, c
 import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, isTrustedProject, materializeSecretToFile, mergeLaunchOptions, retainConnectorSeat } from "@cotal-ai/workspace";
 import type { KV } from "@nats-io/kv";
 import { CHAT_ALIAS_PREFIX } from "./chat-session.js";
+import { writeRetainedControlRecord } from "./control-custody.js";
 import { isSessionHandle } from "./harness-sessions.js";
 import { readContinuityAssignment, writeInlineSnapshot } from "./launch.js";
 import type { Manager } from "./manager.js";
@@ -1037,12 +1038,13 @@ export class SeatStart {
         clearStagedForkSource(launchOpts, hostFields, opts);
         if (carried) this.transcripts!.consume(opts.resumeClaim!, opts.resume!);
         spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: this.managerInstanceId, ...modelPolicyEnv(cotalConfig, role) };
-        handle = await this.seatCustody.spawnCustodied(runtime, name, spec, cwd, custody, localLaunch, agent);
+        handle = await this.seatCustody.spawnCustodied(runtime, name, spec, cwd, custody, localLaunch, agent, opts.once !== undefined);
       }
       if (onceTask && !handle.waitForExit)
         throw new Error(`once: runtime "${handle.kind}" cannot prove the seat's exit, which is what ends its task when the seat goes first`);
       const launchedAt = Date.now();
       hooks?.onLaunched?.(); // The "launched" progress edge (process spawned, pre-presence)
+      const controlPath = this.retainControlRecord(name, lifecycleUid, spec?.control, provisioned);
       const managed: ManagedAgent = {
         name,
         role,
@@ -1052,7 +1054,7 @@ export class SeatStart {
         lifecycleUid,
         // The lifecycle-keyed family this spawn just materialized (absent on an open mesh) — the
         // recorded truth teardown/preservation/health consume, never re-derived by name.
-        secretPaths: provisioned?.secretPaths,
+        secretPaths: provisioned?.secretPaths ?? (controlPath ? { control: controlPath } : undefined),
         ...(userLaunch ? { userOwner } : { seed: identity.seed }),
         ...(opts.delegatedIntent ? { delegated: true as const } : {}),
         ...(issued ? { issued } : {}),
@@ -1291,6 +1293,15 @@ export class SeatStart {
         this.trackDeprovision(orphan, "(orphaned spawn)");
       }
     }
+  }
+
+  private retainControlRecord(name: string, lifecycleUid: string, control: LaunchSpec["control"], provisioned?: TeardownTarget): string | undefined {
+    if (!control) return undefined;
+    const controlPath = writeRetainedControlRecord(this.config.workspaceRoot, {
+      version: 1, space: this.config.space, name, lifecycleUid, instanceId: this.managerInstanceId, control,
+    });
+    if (provisioned) provisioned.secretPaths = { ...provisioned.secretPaths, control: controlPath };
+    return controlPath;
   }
 
   private async failSuperviseRecord(managed: ManagedAgent, error: unknown, hooks?: SpawnHooks): Promise<ControlReply> {

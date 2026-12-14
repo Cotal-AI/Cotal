@@ -15,7 +15,8 @@ import { approvedAlready, consents, failedDetail, moveNeeded, readPlan, readResu
 import { reportFirstPaint } from "./first-paint";
 import { cancelledWatchRecovery, reportReadFailure, servicePowerUnconfirmed, silentManagerRefusal, stopOutcomeView } from "./model";
 import { holdSurface, holdDueAt, observeSilence, silenceDueAt, type Held, type Silence } from "./surface-hold";
-import { OPEN_ROW_LABEL, ROW_COPY, SURFACE_COPY, removeQuestion, SURFACE_DOT, surfaceOf, type SurfaceCause } from "./surface-copy";
+import { OPEN_ROW_LABEL, ROW_COPY, SURFACE_COPY, SURFACE_DOT, surfaceOf, type SurfaceCause } from "./surface-copy";
+import { confirmRemoval, keepRemovalConfirmation, removalHasFocus } from "./remove-confirmation";
 import { bindServiceManagement, clearServiceReview, readServiceLines, renderServiceManagement, servicePowerShown, type ServiceLine } from "./service-manage";
 import "./style.css";
 import "./components.css";
@@ -597,7 +598,7 @@ function renderSettings(skipPortraitLoad = false): void {
     el("settings-update-summary").dataset.updateState = "installing";
   } else if (appRetryRunning) renderAppUpdate(el("settings-update-summary"), appUpdate!, autoUpdates, true);
   else if (restarting && !unconfirmedService && !receiptInRow) {
-    text("settings-update-summary", restarting.text);
+    text("settings-update-summary", restarting.agentsKeepRunning ? surfaceOf("updating").description : restarting.text);
     delete el("settings-update-summary").dataset.updateState;
   } else if (appUpdaterConfigured()) {
     // The updater started the new service and it never answered: Settings says what Home says, and the update view's own
@@ -1162,7 +1163,9 @@ function showStage(next: Stage, focus = false): void {
   if (view !== lastView) {
     const changed = lastView !== "";
     lastView = view;
-    if (!appsOpen && !settingsOpen && (focus || changed && initialized)) el("connection-title").focus({ preventScroll: true });
+    // A status push does not take focus from an open Remove question, whose Escape works only while it has focus,
+    // nor from an open Repair plan that holds it.
+    if (!appsOpen && !settingsOpen && (focus || changed && initialized && !removalHasFocus() && !repairHasFocus())) el("connection-title").focus({ preventScroll: true });
     announce(title);
   }
   buttons();
@@ -1174,9 +1177,7 @@ function placeRefreshAction(): void {
   } else if (refresh.previousElementSibling !== details) details.after(refresh);
 }
 const REMOVE_SPACE_LABEL = "Remove";
-function askToRemove(space: string, shown: string): void {
-  if (window.confirm(removeQuestion(shown))) void rowAction(space, false);
-}
+const askToRemove = (space: string, shown: string) => confirmRemoval(space, shown, target => void rowAction(target, false));
 const approvalFailures = new Map<string, string>();
 const REQUESTING_APPROVAL = "Requesting approval for";
 function spaceRow(space: string, state: string, using: boolean, shown: { word?: SurfaceState["word"]; text: string }): HTMLLIElement {
@@ -1271,8 +1272,8 @@ function renderConnections(): void {
   scheduleHold();
   if (list.dataset.rows === signature) return;
   list.dataset.rows = signature;
-  list.replaceChildren(...using.map(([space, state]) => spaceRow(space, state, true, views.get(space)!)));
-  el("other-spaces-list").replaceChildren(...removed.map(([space, state]) => spaceRow(space, state, false, views.get(space)!)));
+  keepRemovalConfirmation(() => { list.replaceChildren(...using.map(([space, state]) => spaceRow(space, state, true, views.get(space)!)));
+    el("other-spaces-list").replaceChildren(...removed.map(([space, state]) => spaceRow(space, state, false, views.get(space)!))); });
 }
 async function rowAction(space: string, restore: boolean, recovery?: { candidate: string; holder: string }, askAgain = false): Promise<void> {
   if (busy || rowOperation) return;
@@ -1431,7 +1432,7 @@ async function request(body: Request | { op: "about"; ownership: true }, origin:
   if (body.op === "status" || body.op === "setup" || body.op === "repair-apply") void refreshPresence(connected()).catch(error => notice(String(error), true));
   return result;
 }
-const refreshOwnership = desktopOwnershipReader(() => request({ op: "about", ownership: true }), () => { showOwnership(); showStage(stage); });
+const refreshOwnership = desktopOwnershipReader(() => request({ op: "about", ownership: true }), () => { showOwnership(); showStage(stage); }, ownershipSettled);
 function showOwnership(): void {
   const anotherInstallation = refreshOwnership.anotherInstallation();
   if (ready && anotherInstallation === true && (!problem || statusProblem)) { problem = "ANOTHER_INSTALLATION"; statusProblem = true; }
@@ -1488,6 +1489,11 @@ function repairPending(message: string): void {
   for (const id of ["sign-in-panel", "space-panel", "connect-panel", "setup-progress", "connected-panel", "refresh", "update-banner", "applied-update-retry"]) el(id).hidden = true;
   el("repair-title").focus();
   renderWaitTime();
+}
+/** Whether focus is inside the open Repair panel, where the person is reading or answering its plan. */
+function repairHasFocus(): boolean {
+  const panel = el("repair-panel");
+  return !panel.hidden && panel.contains(document.activeElement);
 }
 function closeRepair(): void {
   repairWaitStarted = undefined;
@@ -1623,13 +1629,23 @@ async function applyStatus(status: Record<string, unknown>, current: () => boole
 function runningAgentNames(): string[] | undefined { return runningAgentNamesInSpaces(serviceStatus ?? {}); }
 function runningAgents(): number | undefined { return runningAgentNames()?.length; }
 /** An updated app restarts the older background service into its own version, the daemon's idle
- *  restart, only while no agent runs on this computer. */
-function updateService(): void {
+ *  restart, only while no agent runs on this computer and a settled ownership read says this copy runs
+ *  the service. With `retry`, a status read may ask once more after an ownership read that failed. */
+function updateService(retry = true): void {
   const running = runningAgents();
   if (stage === "finished" && serviceStatus?.serviceActivationPending === true && running !== undefined && running > 0) return;
   if (!upgradeNeeded || stage !== "finished" || running === undefined || running > 0) return;
   if (busy || setupActive || loginActive || Date.now() < nextServiceUpdate) return;
+  if (!initialized || !el("repair-panel").hidden || !refreshOwnership.confirmed(retry)) return;
   el<HTMLButtonElement>("connect").click();
+  // One automatic setup per interval while the service stays older, counted from the attempt that went.
+  if (setupActive) nextServiceUpdate = Date.now() + 600_000;
+}
+/** A settled ownership answer can be the last thing the automatic setup waits for. It never reads ownership again. */
+function ownershipSettled(): void {
+  if (!upgradeNeeded || !refreshOwnership.confirmed(false)) return;
+  if (busy) refreshAfterAction = true;
+  else updateService(false);
 }
 async function showStatus(status: Record<string, unknown>, current: () => boolean, background: boolean): Promise<void> {
   if (!current()) return;

@@ -644,7 +644,11 @@ command says that this is not a hot update and prints `exact`, `fork`, `fresh`, 
 for every seat. A seat whose name is missing or only whitespace is listed by its id, or as `(unnamed)` when the inventory has no id. This report sends no stop, preservation-commit, or replacement command.
 It does not preserve a running PTY on a legacy manager. The built-in pty runtime spawns
 in-process on every platform and reports `legacy`. On Linux it still adopts seats that an earlier
-manager left under a detached custodian, but it starts no new custodian. An incompatible native
+manager left under a detached custodian, but it starts no new custodian. A Manager the machine
+daemon runs as a service unit of its own on Linux starts its terminal seats under custodians, and
+reports `custodied` only while every live seat has one. While any seat runs in its process, it
+reports `legacy`. A seat whose custodian socket path would be longer than a Unix socket allows
+starts in the Manager's process and is listed as not held. An incompatible native
 `@lydell/node-pty` or ConPTY ABI break remains an explicit per-seat maintenance cut.
 
 

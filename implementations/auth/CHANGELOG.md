@@ -1,5 +1,22 @@
 # @cotal-ai/auth
 
+## 0.206.0
+
+### Minor Changes
+
+- 29b892a: Hosted retained-agent validation now returns typed refusals for revoked, retired, superseded and unknown lifecycles so a Manager can tell a permanently invalid seat apart from a damaged local token or a transient registry fault.
+
+### Patch Changes
+
+- Updated dependencies [d440d6a]
+- Updated dependencies [7c4515f]
+- Updated dependencies [f17d698]
+- Updated dependencies [29b892a]
+- Updated dependencies [719af3c]
+  - @cotal-ai/workspace@0.206.0
+  - @cotal-ai/core@0.206.0
+  - @cotal-ai/lang@0.206.0
+
 ## 0.205.2
 
 ### Patch Changes

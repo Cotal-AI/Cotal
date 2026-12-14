@@ -7,6 +7,7 @@ import { hostname } from "node:os";
 import { servedConnectorStatuses } from "./connector-inventory.js";
 import { ConnectorNotInstalled, type ExecutionConnector } from "./execution-connector.js";
 import { observeSeat } from "./runtime/seat-observation.js";
+import { HostedPtyRuntime } from "./runtime/hosted-pty.js";
 import type { ManagerStatus, ManagerStopImpact } from "./manager-service-contract.js";
 import type { Manager } from "./manager.js";
 import type { ManagerParts } from "./manager-parts.js";
@@ -278,6 +279,17 @@ export class StatusAndModels {
   /** The served manager-level health summary. Given an owner, `agentCount` counts only that owner's
    *  seats, as `ps` lists them ({@link psOwnerFilter}), so a person reading a shared Manager does not
    *  learn how many seats other owners hold on it. */
+  /** `custodied` says every seat a stop would leave running is held outside this process. A hosted
+   *  Manager holds only some of its seats, so it says so only while every live seat has a custody
+   *  reference; with any seat in its process it reads `legacy`, which understates and never overstates. */
+  private custodyReport(): ManagerStatus["custody"] {
+    if (this.config.execution === "none") return "none";
+    const runtime = this.requiredRuntime;
+    if (runtime instanceof HostedPtyRuntime)
+      return [...this.agents.values()].every((a) => a.handle.reference !== undefined) ? "custodied" : "legacy";
+    return runtime.kind === "pty" && runtime.supportsRelease === true ? "custodied" : "legacy";
+  }
+
   managerStatusData(ownerFilter: string | undefined, setupClaude = false): ManagerStatus {
     this.parts.connectorInventory.refreshConnectors(undefined, setupClaude, false);
     const machine = hostMachine();
@@ -289,7 +301,7 @@ export class StatusAndModels {
       version: MANAGER_VERSION,
       execution: this.config.execution,
       runtime: this.runtimeKind,
-      custody: this.config.execution === "none" ? "none" : this.requiredRuntime.kind === "pty" && this.requiredRuntime.supportsRelease === true ? "custodied" : "legacy",
+      custody: this.custodyReport(),
       runHosting: this.config.execution !== "none" && (this.remoteAuthority ? this.remoteAuthority.runHosting !== undefined : !this.userMode && this.auth !== undefined),
       terminalSessions: this.config.execution !== "none",
       agentCount: ownerFilter === undefined ? this.agents.size : [...this.agents.values()].filter((a) => a.userOwner === ownerFilter).length,

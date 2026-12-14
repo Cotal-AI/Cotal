@@ -147,6 +147,11 @@ details pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
 .account-actions { display: flex; flex-wrap: wrap; gap: 4px; }
 .account-confirmation, #account-outcome-retry, #account-outcome-back { margin-top: 8px; }
 .account-confirmation ul { margin: 6px 0; padding-left: 20px; overflow-wrap: anywhere; }
+/* A row's Remove question takes the row's full width under its name, state and buttons. */
+#connected-spaces li > .remove-confirmation { grid-column: 1 / -1; }
+#other-spaces-list li:has(> .remove-confirmation) { flex-wrap: wrap; }
+#other-spaces-list li > .remove-confirmation { flex-basis: 100%; }
+.remove-confirmation h3, .remove-confirmation p { margin: 0 0 4px; overflow-wrap: anywhere; }
 #account-outcome { white-space: pre-line; }
 .account-outcome-view #account-outcome { color: var(--ink); }
 #account-outcome-detail { margin: 4px 0 0; color: var(--dim); font-size: 11px; }
@@ -237,6 +242,9 @@ details pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
   border-radius: 50%;
   animation: spin 1s linear infinite;
 }
+/* A row's last action keeps its idle box while busy: every row shares its column, so a wider button reflows them all. */
+.space-actions > button:last-child[data-progress-control] { position: relative; }
+.space-actions > button:last-child[data-progress-control]::after { position: absolute; margin: 0; inset-inline-end: -7px; box-sizing: border-box; }
 .switch:has(input[data-progress-control]) > span::before {
   border: 2px solid currentColor;
   border-inline-end-color: transparent;

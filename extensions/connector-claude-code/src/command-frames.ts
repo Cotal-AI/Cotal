@@ -56,9 +56,11 @@ export type ModAnswer =
   | { id: RequestId; op: "steer"; outcome: "queued" }
   | { id: RequestId; op: "steer"; outcome: "refused"; reason: string }
   /** `appended`: Claude Code accepted the words as a row for the turn's next request; it does not say a
-   *  request carried it. `dropped`: the turn ended, or Claude Code refused the row, before it accepted
+   *  request carried it. `row` is the id Claude Code stored that row under, the id its transcript
+   *  record carries. `dropped`: the turn ended, or Claude Code refused the row, before it accepted
    *  them. `unknown`: the mod holds no such steer. */
-  | { id: RequestId; op: "settle"; outcome: "appended" | "dropped" | "unknown" }
+  | { id: RequestId; op: "settle"; outcome: "appended"; row: string }
+  | { id: RequestId; op: "settle"; outcome: "dropped" | "unknown" }
   /** Claude Code's own figures: the context window, the input tokens of the last response over it,
    *  and the session's cost in US dollars. */
   | { id: RequestId; op: "usage"; window: number; tokens?: number; usd?: number }
@@ -85,6 +87,9 @@ const NAME = /^\S{1,128}$/u;
 const MODEL = /^[^\s\p{C}]{1,256}$/u;
 /** A Claude Code session id. */
 const SESSION = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+/** A transcript row id, short enough that `<row>#0`, the id the event mapper gives its words, fits a
+ *  sent row's `run.messageId` (128 code points). */
+const ROW = /^[^\s\p{C}#]{1,126}$/u;
 const EFFORT = /^[a-z]{1,16}$/;
 const MAX_COMMANDS = 2048;
 const MAX_TEXT = 4096;
@@ -183,9 +188,14 @@ const FRAMES: Record<ModFrame["op"], (f: Fields) => void> = {
     matches(f.id, ID, "id");
   },
   settle(f) {
-    only(f, ["id", "op", "outcome"]);
+    if (f.outcome === "appended") {
+      only(f, ["id", "op", "outcome", "row"]);
+      matches(f.row, ROW, "row");
+    } else {
+      only(f, ["id", "op", "outcome"]);
+      oneOf(f.outcome, ["dropped", "unknown"], "outcome");
+    }
     matches(f.id, ID, "id");
-    oneOf(f.outcome, ["appended", "dropped", "unknown"], "outcome");
   },
   usage(f) {
     only(f, ["id", "op", "window", "tokens", "usd"]);

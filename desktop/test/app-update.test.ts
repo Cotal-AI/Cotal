@@ -3,6 +3,7 @@ import test from "node:test";
 import { createRequire } from "node:module";
 import { forTerminal } from "../src/model";
 import { appUpdateNotice, renderAppUpdate, appliedUpdateProgress, appliedUpdateSummary, connectorRepairProgress, updateStillClosing, stoppedPartwayRecovery, type AppUpdate, type AppUpdateReceipt } from "../src/app-update";
+import { STUCK_SERVICE_REASON } from "./render/stuck-service-reason.mjs";
 const { JSDOM } = createRequire(import.meta.url)("jsdom");
 
 for (const [state, automatic, expected] of [
@@ -218,4 +219,43 @@ test("connector repair progress ignores a phase without a readable start", () =>
   const phase = (startedAt: unknown) => ({ managers: [{ space: "acme-team", state: "starting", hostingIntent: true, startupPhase: { kind: "connector-repair", startedAt } }] });
   for (const startedAt of [undefined, "", "yesterday", 1733382000000, null]) assert.equal(connectorRepairProgress(phase(startedAt)), undefined, String(startedAt));
   assert.equal(connectorRepairProgress({ managers: [{ space: "acme-team", state: "starting", hostingIntent: true, startupPhase: { kind: "other", startedAt: "2026-12-05T07:00:00.000Z" } }] }), undefined);
+});
+
+// A released background service that never activates the installed version, after the app updated: its status names the
+// version it runs and its marker sentence, as a 0.203.1 service sends them to a 0.205.1 app.
+const stuckAfterUpdate = (agents: unknown) => ({ state: "ready", version: "0.203.1", ...(agents === undefined ? {} : { agents }),
+  generation: { installed: "0.205.1", running: "0.203.1", waiting: STUCK_SERVICE_REASON } });
+const updatedTo205: AppUpdateReceipt = { schema: 1, from: "0.205.0", target: "0.205.1", phase: "installed", reopen: true };
+const runningAgent = (name: string) => ({ name, application: "codex", cwd: "/Users/test/work", startedAt: "2026-12-12T10:00:00.000Z", state: "running" });
+
+test("after an update, a service on another version with running agents shows that the agents keep running", () => {
+  const progress = appliedUpdateProgress(updatedTo205, stuckAfterUpdate([{ space: "acme-team", state: "read", agents: [runningAgent("writer"), runningAgent("reviewer")] }]));
+  assert.deepEqual(progress, { text: "Restarting the background service…", agentsKeepRunning: true });
+});
+
+test("after an update, a service on another version with no running agent shows the restart line", () => {
+  const progress = appliedUpdateProgress(updatedTo205, stuckAfterUpdate([{ space: "acme-team", state: "read", agents: [] }]));
+  assert.deepEqual(progress, { text: "Restarting the background service…" });
+});
+
+test("guard, green before the change: after an update, an unknown agent count shows the restart line", () => {
+  for (const [label, agents] of [["agents missing", undefined], ["one space unreadable", [{ space: "acme-team", state: "unreadable" }]]] as const) {
+    assert.deepEqual(appliedUpdateProgress(updatedTo205, stuckAfterUpdate(agents)), { text: "Restarting the background service…" }, label);
+  }
+});
+
+test("after an update, running agents the window can read count even when another space's agents cannot be read", () => {
+  const progress = appliedUpdateProgress(updatedTo205, stuckAfterUpdate([
+    { space: "acme-team", state: "read", agents: [runningAgent("writer"), runningAgent("reviewer")] },
+    { space: "other-team", state: "unreadable" },
+  ]));
+  assert.deepEqual(progress, { text: "Restarting the background service…", agentsKeepRunning: true });
+});
+
+test("guard, green before the change: no running agent read and another space unreadable keeps the restart line", () => {
+  const progress = appliedUpdateProgress(updatedTo205, stuckAfterUpdate([
+    { space: "acme-team", state: "read", agents: [] },
+    { space: "other-team", state: "unreadable" },
+  ]));
+  assert.deepEqual(progress, { text: "Restarting the background service…" });
 });

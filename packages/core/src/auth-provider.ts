@@ -19,8 +19,8 @@ import type {
   RemoteManagedAgentPrepareRetirementResult,
   RemoteManagedAgentRuntimeRequest,
   RemoteManagedAgentRuntimeResult,
+  RemoteRetainedAgentValidationAnswer,
   RemoteRetainedAgentValidationRequest,
-  RemoteRetainedAgentValidationResult,
   RemoteRunAdmissionRequest,
   RemoteRunAdmissionResult,
   RemoteRunAttemptRequest,
@@ -352,7 +352,7 @@ export interface AuthProvider extends Extension {
     store: SecretStore;
     dir: string;
     request: RemoteRetainedAgentValidationRequest;
-  }): Promise<RemoteRetainedAgentValidationResult>;
+  }): Promise<RemoteRetainedAgentValidationAnswer>;
   /**
    * Ask the host to enroll one FRESH managed agent under the authenticated owner (#1972). The
    * participant has already generated the standing `actorToken` and written it at 0600, so the

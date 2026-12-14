@@ -30,8 +30,10 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
-import { cotalToolSpecs, DOCS_VERSION, type MeshAgent, type AgentConfig, type ToolResult } from "@cotal-ai/connector-core";
+import { isInitializeRequest, type ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
+import { cotalToolSpecs, DOCS_VERSION, type CotalToolInput, type MeshAgent, type AgentConfig, type ToolResult } from "@cotal-ai/connector-core";
+
+type RegisteredToolHandle = ReturnType<McpServer["registerTool"]>;
 
 /** The env var the codex child reads the bearer token from (`mcp_servers.cotal.bearer_token_env_var`). */
 export const MCP_TOKEN_ENV = "COTAL_MCP_TOKEN";
@@ -54,6 +56,72 @@ export interface CotalMcpEndpoint {
   close(): Promise<void>;
 }
 
+export interface DelegatedToolSpec {
+  name: string;
+  title: string;
+  description: string;
+  schema: CotalToolInput;
+  annotations?: ToolAnnotations;
+}
+
+export interface McpToolDelegate {
+  version: string;
+  tools: readonly DelegatedToolSpec[];
+  run(name: string, args: Record<string, unknown>): Promise<ToolResult>;
+}
+
+export interface DelegatedCotalMcpEndpoint extends CotalMcpEndpoint {
+  setDelegate(next: McpToolDelegate): void;
+  /** Number of tool calls currently executing through this endpoint. */
+  inFlightCount(): number;
+  /** Pause new tool calls until `release()` is invoked, waiting for in-flight calls to settle. */
+  enterCutoverGate(): Promise<() => void>;
+}
+
+const CODEX_INBOX_DESCRIPTION =
+  "Pull and clear quiet-channel ambient waiting for you. Connector-managed automatic traffic " +
+  "stays queued; in focus mode, normal channel recall is also shown read-only. With peek, " +
+  "also shows the queued automatic messages without clearing anything; they still arrive " +
+  "at the end of your turn.";
+
+function toMcpContent(r: ToolResult) {
+  const content: ({ type: "text"; text: string } | { type: "image"; data: string; mimeType: string })[] = [{ type: "text" as const, text: r.text }];
+  for (const image of r.images ?? []) content.push({ type: "image" as const, data: image.data, mimeType: image.mimeType });
+  return r.isError ? { content, isError: true as const } : { content };
+}
+
+function unboundThreadResult(thread: string | undefined): ToolResult {
+  return {
+    isError: true,
+    text: thread
+      ? `/new does not replace the managed conversation. Cotal tools belong to managed thread ${thread}. ` +
+        `Return to that thread in Codex to use this mesh identity, ` +
+        `or spawn a separate Cotal seat for a different conversation.`
+      : "Cotal's managed thread is not ready. Retry after the seat finishes starting.",
+  };
+}
+
+/** Build a delegating tool surface backed by a single {@link MeshAgent}. */
+export function buildCodexMcpDelegate(agent: MeshAgent, config: AgentConfig): McpToolDelegate {
+  const specs = cotalToolSpecs(config, "codex");
+  const byName = new Map(specs.map((spec) => [spec.name, spec]));
+  const tools: DelegatedToolSpec[] = specs.map((spec) =>
+    spec.name === "cotal_inbox"
+      ? { name: spec.name, title: spec.title, description: CODEX_INBOX_DESCRIPTION, schema: spec.schema }
+      : { name: spec.name, title: spec.title, description: spec.description, schema: spec.schema, annotations: spec.annotations },
+  );
+  return {
+    version: DOCS_VERSION,
+    tools,
+    async run(name: string, args: Record<string, unknown>): Promise<ToolResult> {
+      const spec = byName.get(name);
+      if (!spec) return { isError: true, text: `unknown Cotal tool: ${name}` };
+      const input = name === "cotal_inbox" ? { peek: (args as { peek?: boolean }).peek, scope: "pull-only" } : args;
+      return await spec.run(agent, config, input);
+    },
+  };
+}
+
 /** Constant-time bearer comparison — a length-independent equality check on a secret invites
  *  timing recovery, and this one guards the agent's whole mesh identity. */
 function tokenMatches(header: string | undefined, token: string): boolean {
@@ -74,6 +142,187 @@ function fromLoopback(req: IncomingMessage, port: number): boolean {
   return local && expected.includes(host);
 }
 
+type LiveMcpSession = {
+  transport: StreamableHTTPServerTransport;
+  server: McpServer;
+  tools: Map<string, RegisteredToolHandle>;
+};
+
+async function readJsonBody(req: IncomingMessage, res: ServerResponse): Promise<{ ok: true; body: unknown } | { ok: false }> {
+  if (req.method !== "POST") return { ok: true, body: undefined };
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const c of req) {
+    const chunk = c as Buffer;
+    size += chunk.length;
+    if (size > MAX_BODY_BYTES) {
+      res.writeHead(413, { "content-type": "application/json" }).end(JSON.stringify({ error: "payload too large" }));
+      req.destroy();
+      return { ok: false };
+    }
+    chunks.push(chunk);
+  }
+  const raw = Buffer.concat(chunks).toString("utf8");
+  try {
+    return { ok: true, body: raw ? JSON.parse(raw) : undefined };
+  } catch {
+    res.writeHead(400, { "content-type": "application/json" }).end(
+      JSON.stringify({ jsonrpc: "2.0", error: { code: -32700, message: "parse error" }, id: null }),
+    );
+    return { ok: false };
+  }
+}
+
+/**
+ * Build and serve the cotal_* tools through a swappable delegate so a resident supervisor keeps
+ * the loopback listener, bearer token, and active MCP sessions open across worker swaps.
+ */
+export async function startDelegatedCotalMcp(
+  initialDelegate: McpToolDelegate,
+  log: (m: string) => void,
+  boundThread: () => string | undefined,
+): Promise<DelegatedCotalMcpEndpoint> {
+  const token = randomBytes(32).toString("hex");
+  let delegate = initialDelegate;
+  let inFlight = 0;
+  let gate: Promise<void> | undefined;
+  let drainWaiters: Array<() => void> = [];
+
+  const notifyDrain = (): void => {
+    if (inFlight !== 0 || drainWaiters.length === 0) return;
+    const waiters = drainWaiters;
+    drainWaiters = [];
+    for (const wake of waiters) wake();
+  };
+
+  const invoke = async (name: string, args: Record<string, unknown>, meta: Record<string, unknown> | undefined) => {
+    while (gate) await gate;
+    const thread = boundThread();
+    if (!thread || meta?.threadId !== thread) return toMcpContent(unboundThreadResult(thread));
+    inFlight++;
+    try {
+      return toMcpContent(await delegate.run(name, args));
+    } finally {
+      inFlight--;
+      notifyDrain();
+    }
+  };
+
+  const registerSpec = (server: McpServer, spec: DelegatedToolSpec): RegisteredToolHandle =>
+    server.registerTool(
+      spec.name,
+      { title: spec.title, description: spec.description, inputSchema: spec.schema, annotations: spec.annotations },
+      async (args: Record<string, unknown>, extra) => invoke(spec.name, args, extra._meta),
+    );
+
+  const buildSession = (): { server: McpServer; tools: Map<string, RegisteredToolHandle> } => {
+    const server = new McpServer({ name: MCP_SERVER_NAME, version: delegate.version });
+    const tools = new Map<string, RegisteredToolHandle>();
+    for (const spec of delegate.tools) tools.set(spec.name, registerSpec(server, spec));
+    return { server, tools };
+  };
+
+  const sessions = new Map<string, LiveMcpSession>();
+  const drop = (id: string): void => {
+    const s = sessions.get(id);
+    if (!s) return;
+    sessions.delete(id);
+    void s.server.close().catch(() => {});
+  };
+
+  let port = 0;
+  const http: Server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    void (async () => {
+      if (!fromLoopback(req, port)) { res.writeHead(403).end(); return; }
+      if (!tokenMatches(req.headers.authorization, token)) {
+        log(`mcp: rejected an unauthenticated ${req.method} — something local is probing the endpoint`);
+        res.writeHead(401, { "content-type": "application/json" }).end(JSON.stringify({ error: "unauthorized" }));
+        return;
+      }
+      if ((req.url ?? "").split("?")[0] !== MCP_PATH) { res.writeHead(404).end(); return; }
+      const parsed = await readJsonBody(req, res);
+      if (!parsed.ok) return;
+
+      const sid = req.headers["mcp-session-id"];
+      const sessionId = Array.isArray(sid) ? sid[0] : sid;
+      const existing = sessionId ? sessions.get(sessionId) : undefined;
+      if (existing) return existing.transport.handleRequest(req, res, parsed.body);
+
+      if (req.method !== "POST" || !isInitializeRequest(parsed.body)) {
+        res.writeHead(400, { "content-type": "application/json" }).end(
+          JSON.stringify({ jsonrpc: "2.0", error: { code: -32000, message: "no such MCP session" }, id: null }),
+        );
+        return;
+      }
+      const { server, tools } = buildSession();
+      const transport = new StreamableHTTPServerTransport({
+        sessionIdGenerator: () => randomUUID(),
+        onsessioninitialized: (id: string) => {
+          sessions.set(id, { transport, server, tools });
+          while (sessions.size > MAX_SESSIONS) {
+            const oldest = sessions.keys().next().value;
+            if (oldest === undefined) break;
+            log(`mcp: evicting stale session ${oldest}`);
+            drop(oldest);
+          }
+        },
+      });
+      transport.onclose = () => { if (transport.sessionId) drop(transport.sessionId); };
+      await server.connect(transport);
+      await transport.handleRequest(req, res, parsed.body);
+    })().catch((e) => {
+      log(`mcp: request failed: ${(e as Error).message}`);
+      if (!res.headersSent) res.writeHead(500).end();
+    });
+  });
+
+  await new Promise<void>((res, rej) => { http.once("error", rej); http.listen(0, "127.0.0.1", res); });
+  const addr = http.address();
+  if (!addr || typeof addr === "string") throw new Error("cotal MCP endpoint did not bind a TCP port");
+  port = addr.port;
+  const url = `http://127.0.0.1:${port}${MCP_PATH}`;
+  log(`mcp: serving ${delegate.tools.length} cotal tools on ${url}`);
+
+  return {
+    url,
+    token,
+    inFlightCount: () => inFlight,
+    async enterCutoverGate(): Promise<() => void> {
+      let release!: () => void;
+      gate = new Promise<void>((done) => { release = done; });
+      if (inFlight > 0) await new Promise<void>((done) => drainWaiters.push(done));
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        gate = undefined;
+        release();
+      };
+    },
+    setDelegate(next: McpToolDelegate): void {
+      delegate = next;
+      const nextNames = new Set(next.tools.map((spec) => spec.name));
+      for (const session of sessions.values()) {
+        for (const [name, handle] of [...session.tools.entries()]) {
+          if (!nextNames.has(name)) {
+            handle.remove();
+            session.tools.delete(name);
+          }
+        }
+        for (const spec of next.tools) {
+          if (!session.tools.has(spec.name)) {
+            session.tools.set(spec.name, registerSpec(session.server, spec));
+          }
+        }
+      }
+    },
+    async close(): Promise<void> {
+      for (const id of [...sessions.keys()]) drop(id);
+      await new Promise<void>((res) => http.close(() => res()));
+    },
+  };
+}
+
 /**
  * Build and serve the cotal_* tools. The returned URL/token go into the codex child's config
  * and env. That token is what keeps other OS users and off-box callers out; it is not a barrier
@@ -85,174 +334,5 @@ export async function startCotalMcp(
   log: (m: string) => void,
   boundThread: () => string | undefined,
 ): Promise<CotalMcpEndpoint> {
-  const token = randomBytes(32).toString("hex");
-  const specs = cotalToolSpecs(config, "codex");
-
-  /** One MCP server per session. Cheap: every one closes over the SAME MeshAgent, so this is
-   *  tool wiring, not a second mesh identity. */
-  const build = (): McpServer => {
-    const server = new McpServer({ name: MCP_SERVER_NAME, version: DOCS_VERSION });
-    for (const spec of specs) {
-      const toContent = (r: ToolResult) => {
-        const content: ({ type: "text"; text: string } | { type: "image"; data: string; mimeType: string })[] = [{ type: "text" as const, text: r.text }];
-        for (const image of r.images ?? []) content.push({ type: "image" as const, data: image.data, mimeType: image.mimeType });
-        return r.isError ? { content, isError: true as const } : { content };
-      };
-      // Codex supplies this metadata itself, including on TUI turns (0.145.0+).
-      // A second root inherits the app-server's MCP configuration, not this seat's identity.
-      const run = async (args: Record<string, unknown>, meta: Record<string, unknown> | undefined) => {
-        const thread = boundThread();
-        if (!thread || meta?.threadId !== thread) return toContent({
-          isError: true,
-          text: thread
-            ? `/new does not replace the managed conversation. Cotal tools belong to managed thread ${thread}. ` +
-              `Return to that thread in Codex to use this mesh identity, ` +
-              `or spawn a separate Cotal seat for a different conversation.`
-            : "Cotal's managed thread is not ready. Retry after the seat finishes starting.",
-        });
-        return toContent(await spec.run(agent, config, args));
-      };
-      // The one Codex-specific override (shared with the OpenCode connector): automatic traffic
-      // is OWNED by the host's turn loop — surfaced into turns and acked at the turn boundary —
-      // so a clearing cotal_inbox must pull only quiet ambient here. A destructive drain of
-      // automatic items would ack messages the loop is still accountable for delivering. A peek
-      // clears nothing, so it may show that queue too (#5688): a turn the operator started, or a
-      // plain channel post, is never steered in, and would otherwise be unreadable until it ends.
-      if (spec.name === "cotal_inbox") {
-        server.registerTool(
-          spec.name,
-          {
-            title: spec.title,
-            description:
-              "Pull and clear quiet-channel ambient waiting for you. Connector-managed automatic traffic " +
-              "stays queued; in focus mode, normal channel recall is also shown read-only. With peek, " +
-              "also shows the queued automatic messages without clearing anything; they still arrive " +
-              "at the end of your turn.",
-            inputSchema: spec.schema,
-          },
-          async (args: { peek?: boolean }, extra) => run({ peek: args.peek, scope: "pull-only" }, extra._meta),
-        );
-        continue;
-      }
-      // Always with the closed `inputSchema`, empty ones included — a tool registered without one
-      // has nothing for the host to check against and forwards whatever the model sent.
-      server.registerTool(
-        spec.name,
-        { title: spec.title, description: spec.description, inputSchema: spec.schema, annotations: spec.annotations },
-        async (args: Record<string, unknown>, extra) => run(args, extra._meta),
-      );
-    }
-    return server;
-  };
-
-  const sessions = new Map<string, { transport: StreamableHTTPServerTransport; server: McpServer }>();
-  const drop = (id: string): void => {
-    const s = sessions.get(id);
-    if (!s) return;
-    sessions.delete(id);
-    void s.server.close().catch(() => {});
-  };
-
-  let port = 0;
-  const http: Server = createServer((req: IncomingMessage, res: ServerResponse) => {
-    void (async () => {
-      if (!fromLoopback(req, port)) {
-        res.writeHead(403).end();
-        return;
-      }
-      if (!tokenMatches(req.headers.authorization, token)) {
-        log(`mcp: rejected an unauthenticated ${req.method} — something local is probing the endpoint`);
-        res.writeHead(401, { "content-type": "application/json" }).end(JSON.stringify({ error: "unauthorized" }));
-        return;
-      }
-      const path = (req.url ?? "").split("?")[0];
-      if (path !== MCP_PATH) {
-        res.writeHead(404).end();
-        return;
-      }
-
-      let body: unknown;
-      if (req.method === "POST") {
-        const chunks: Buffer[] = [];
-        let size = 0;
-        for await (const c of req) {
-          const chunk = c as Buffer;
-          // Bounded even though the caller is already authenticated: a wedged or hostile client
-          // holding the bearer should not be able to grow this process without limit.
-          size += chunk.length;
-          if (size > MAX_BODY_BYTES) {
-            res.writeHead(413, { "content-type": "application/json" }).end(JSON.stringify({ error: "payload too large" }));
-            req.destroy();
-            return;
-          }
-          chunks.push(chunk);
-        }
-        const raw = Buffer.concat(chunks).toString("utf8");
-        try {
-          body = raw ? JSON.parse(raw) : undefined;
-        } catch {
-          res.writeHead(400, { "content-type": "application/json" }).end(
-            JSON.stringify({ jsonrpc: "2.0", error: { code: -32700, message: "parse error" }, id: null }),
-          );
-          return;
-        }
-      }
-
-      const sid = req.headers["mcp-session-id"];
-      const sessionId = Array.isArray(sid) ? sid[0] : sid;
-      const existing = sessionId ? sessions.get(sessionId) : undefined;
-      if (existing) return existing.transport.handleRequest(req, res, body);
-
-      // No session yet: only an `initialize` may open one. Anything else is a stale client
-      // pointing at a session this process no longer has.
-      if (req.method !== "POST" || !isInitializeRequest(body)) {
-        res.writeHead(400, { "content-type": "application/json" }).end(
-          JSON.stringify({ jsonrpc: "2.0", error: { code: -32000, message: "no such MCP session" }, id: null }),
-        );
-        return;
-      }
-      const server = build();
-      const transport = new StreamableHTTPServerTransport({
-        sessionIdGenerator: () => randomUUID(),
-        onsessioninitialized: (id: string) => {
-          sessions.set(id, { transport, server });
-          // An app-server that crashed never sends DELETE, so its session would linger. Evict
-          // oldest-first rather than grow without bound across restarts.
-          while (sessions.size > MAX_SESSIONS) {
-            const oldest = sessions.keys().next().value;
-            if (oldest === undefined) break;
-            log(`mcp: evicting stale session ${oldest}`);
-            drop(oldest);
-          }
-        },
-      });
-      transport.onclose = () => {
-        if (transport.sessionId) drop(transport.sessionId);
-      };
-      await server.connect(transport);
-      await transport.handleRequest(req, res, body);
-    })().catch((e) => {
-      log(`mcp: request failed: ${(e as Error).message}`);
-      if (!res.headersSent) res.writeHead(500).end();
-    });
-  });
-
-  await new Promise<void>((res, rej) => {
-    http.once("error", rej);
-    http.listen(0, "127.0.0.1", res);
-  });
-  const addr = http.address();
-  if (!addr || typeof addr === "string") throw new Error("cotal MCP endpoint did not bind a TCP port");
-  port = addr.port;
-  const url = `http://127.0.0.1:${port}${MCP_PATH}`;
-  log(`mcp: serving ${specs.length} cotal tools on ${url}`);
-
-  return {
-    url,
-    token,
-    async close(): Promise<void> {
-      for (const id of [...sessions.keys()]) drop(id);
-      await new Promise<void>((res) => http.close(() => res()));
-    },
-  };
+  return startDelegatedCotalMcp(buildCodexMcpDelegate(agent, config), log, boundThread);
 }

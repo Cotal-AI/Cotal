@@ -49,7 +49,7 @@ const failureLimit = (version: string) => `version ${version} failed twice; wait
 const keptWhenCapped = (result: string) => result.startsWith(linuxUpdateTimeout) && !result.endsWith(UPDATE_RETRY_SUFFIX);
 
 function settledAttempt(before: Attempt, recorded: Attempt, ended: { code: number | null; output: string }, target: string): Attempt {
-  if (ended.code === 0 || recorded.deferred || recorded.next === Number.MAX_SAFE_INTEGER || recorded.result === waitingRestore) return recorded;
+  if (ended.code === 0 || recorded.deferred || recorded.result === waitingRestore) return recorded;
   const failures = Math.max(recorded.failures, (before.version === recorded.version ? before.failures : 0) + 1);
   const result = failures >= 2 ? failureLimit(recorded.version ?? target) : recorded.result === before.result
     ? `updater ended with ${ended.code ?? "a signal"}: ${ended.output.trim().split("\n").filter(Boolean).slice(-3).join(" ").slice(0, 400)}`
@@ -158,11 +158,17 @@ function readAttempt(file: string): Attempt {
 }
 
 function recoverAttempt(file: string, state: Attempt, report: (line: string) => void): Attempt {
-  try {
-    const recorded = readAttempt(file);
-    if (recorded.result !== "automatic updates paused: unreadable attempt record" || recorded.next !== Number.MAX_SAFE_INTEGER) return recorded;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return state;
+  let recorded: Attempt | undefined;
+  try { recorded = readAttempt(file); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return state; }
+  if (recorded) {
+    if (recorded.next !== Number.MAX_SAFE_INTEGER) return recorded;
+    if (recorded.result !== "automatic updates paused: unreadable attempt record") {
+      // An earlier release recorded this refusal as never to be tried again. It is due now, once, in the shape a refusal is recorded in today.
+      const due = { ...recorded, deferred: recorded.deferred ?? recorded.result, next: Date.now() };
+      writeSecretFileAtomic(file, `${JSON.stringify(due)}\n`);
+      return due;
+    }
   }
   const backup = `${file}.corrupt.${randomBytes(8).toString("hex")}`;
   writeSecretFileCreateOnly(backup, readFileSync(file));
@@ -279,7 +285,7 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
     const cached = !restoring && process.env.COTAL_NO_UPDATE_CHECK !== "1" && (settings.auto || settings.notify) ? await check() : readUpdateCheck();
     const retiring = decision?.action === "retire";
     const newTarget = state.failures >= 2 && cached?.latest && state.version !== cached.latest && !cached.error;
-    if (closed || state.next === Number.MAX_SAFE_INTEGER || (!newTarget && Date.now() < state.next && !(retiring && state.failures === 0 && !state.deferred))) return;
+    if (closed || (!newTarget && Date.now() < state.next && !(retiring && state.failures === 0 && !state.deferred))) return;
     if (desktop) {
       state = { ...state, next: Date.now() + UPDATE_DAY_MS + Math.random() * UPDATE_HOUR_MS };
       persist();

@@ -53,17 +53,24 @@ export const STEER_PENDING_MAX = 5;
  *  list for that turn, and the harness has not taken them yet. */
 export type SteerState = "handed-over" | "pending" | "delivered" | "refused" | "unknown";
 
+/** What became of words a connector held: `appended` once the harness accepted them for that turn,
+ *  with `messageId` when the connector knows the id its event mapper gives those words in the run;
+ *  `dropped` when the turn ended without them. */
+export type SteerSettled = { readonly outcome: "appended"; readonly messageId?: string } | { readonly outcome: "dropped" };
+
 /** What a connector resolves `steer` with when it holds the words in its own list: `pending` settles
- *  `appended` once the harness accepted them for that turn, `dropped` when the turn ended without them, and
- *  rejects when the connector cannot tell. */
+ *  once the harness accepted them for that turn or the turn ended without them, and rejects when the
+ *  connector cannot tell. */
 export interface SteerPending {
-  readonly pending: Promise<"appended" | "dropped">;
+  readonly pending: Promise<SteerSettled>;
 }
 
-/** What the lane tells the read-back store about a steer: the item at its hand-over, and the state it
- *  settles into. `admit` answers false when the store can take no more. */
+/** What the lane tells the read-back store about a steer: the item at its hand-over, the message its
+ *  words show as once a connector names it, and the state it settles into. `admit` answers false
+ *  when the store can take no more. */
 export interface SteerObserver {
   admit(item: { readonly kind: "steer"; readonly id: string; readonly text: string; readonly key: string; readonly run: DisplayedRun }): boolean;
+  run?(id: string, run: { readonly threadId: string; readonly runId: string; readonly messageId: string }): void;
   state(id: string, state: CommandState): void;
 }
 
@@ -403,7 +410,13 @@ export class SteerLane<H = unknown> {
     timer.unref?.();
     // The connector holds the words in its own list. The hand-over slot is free again, the key stays
     // held until the words settle, and each settle moves the store's row, which is what a page watches.
-    const held = (settling: Promise<"appended" | "dropped">): void => {
+    // Appended words the connector can name are placed in the store's row before it says delivered.
+    const outcomeOf = (s: SteerSettled): "delivered" | "refused" => {
+      if (s.outcome === "dropped") return "refused";
+      if (s.messageId !== undefined) a.observer?.run?.(id, { threadId: req.run.threadId, runId: req.run.runId, messageId: s.messageId });
+      return "delivered";
+    };
+    const held = (settling: Promise<SteerSettled>): void => {
       if (this.withHarness === bound) this.withHarness = undefined;
       if (replied) {
         // The 10 s bound answered `unknown` before the connector said it held the words. The key keeps
@@ -411,7 +424,7 @@ export class SteerLane<H = unknown> {
         // it follows what the connector learns next. A connector that cannot tell leaves it `unknown`.
         bound.nativeAt = this.now();
         this.opts.warn?.(`steer ${id}: the connector held the words after the lane replied ${bound.state}; the key keeps ${bound.state}`);
-        settling.then((outcome) => tell(outcome === "appended" ? "delivered" : "refused"), () => {});
+        settling.then((s) => tell(outcomeOf(s)), () => {});
         return;
       }
       this.waiting++;
@@ -423,7 +436,7 @@ export class SteerLane<H = unknown> {
         tell(state);
       };
       settling.then(
-        (outcome) => settled(outcome === "appended" ? "delivered" : "refused"),
+        (s) => settled(outcomeOf(s)),
         (e: unknown) => {
           this.opts.warn?.(`steer ${id}: the connector could not say whether the harness took the words: ${String((e as Error)?.message ?? e)}`);
           settled("unknown");

@@ -1,5 +1,15 @@
 # @cotal-ai/registry
 
+## 0.206.0
+
+### Patch Changes
+
+- 9d94c99: Registry endpoint listings show only the endpoint instances and parameter literals covered by the caller's grants.
+- Updated dependencies [7c4515f]
+- Updated dependencies [29b892a]
+- Updated dependencies [719af3c]
+  - @cotal-ai/core@0.206.0
+
 ## 0.205.2
 
 ### Patch Changes

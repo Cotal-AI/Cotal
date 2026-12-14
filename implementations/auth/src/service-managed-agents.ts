@@ -4,7 +4,7 @@ import { CotalEndpoint, provisionAgentDurables, EpEnvelopeError, mintCreds, newI
 import { authorizeRemoteRetainedAgentValidation } from "./retained-manager-validation.js";
 import { authorizeRemoteManagedAgentEnrollment, resolveRemoteSpawner, authorizeRemoteManagedAgentPrepareRetirement, authorizeRemoteManagedAgentRuntimeCreate, authorizeRemoteManagedAgentRuntimeStatus } from "./managed-agent-enrollment.js";
 import { resolveReadAcl } from "@cotal-ai/core";
-import { assertWithinRunDelegation, assertWithinSpawnerGrant, findManagedActor, revokeManagedActorIf, withManagedGrantTransaction } from "./ledger.js";
+import { assertWithinRunDelegation, assertWithinSpawnerGrant, findManagedActor, rollbackManagedActorIf, withManagedGrantTransaction } from "./ledger.js";
 import type { managerGateReads } from "./callout-authority.js";
 import type { AuthorityClientOpts } from "./authority-client.js";
 import type { managedRetirementAuthority } from "./service-managed-retirement.js";
@@ -207,7 +207,7 @@ async function enrollManagedAgent(deps: ManagedAgentDeps,
           // retired: it and any durable it got must go now. The revoke removes only the row this
           // call wrote: same uid AND same custody, read under the grant lock.
           if (decided.wrote) {
-            revokeManagedActorIf(opts.dir, owner, t.actor, { lifecycleUid, custody });
+            rollbackManagedActorIf(opts.dir, owner, t.actor, { lifecycleUid, custody });
             await deprovisionManagedFootprint(owner, t.actor, lifecycleUid, []).catch((err) =>
               opts.log(`auth-service: refused enrollment of ${owner}/${t.actor} left durables at ${lifecycleUid}: ${err instanceof Error ? err.message : String(err)}`));
           }

@@ -64,6 +64,12 @@ export interface CommandDispatcher {
    *  {@link unsupported} answers may have changed, and the agent then republishes the commands its
    *  presence says it serves. */
   watch?(changed: () => void): void;
+  /** True while {@link unsupported} names a cause the harness is expected to clear on its own, such as
+   *  an extension that has not connected yet. The agent shows no `agentEndpoint` presence for it, up
+   *  to {@link FIRST_COMMAND_READY_MS}, so a caller that reads the first card does not take a false that
+   *  is about to change for a final one. Call `changed` when it turns false. Without it, never.
+   *  Not part of the connector authoring contract; a connector outside this repository must not rely on it yet. */
+  awaiting?(): boolean;
   /** Every command and skill the harness runs now, each named as {@link dispatch} names it. A
    *  rejection is the caller's error reply. */
   list(): Promise<CommandEntry[]>;
@@ -105,6 +111,8 @@ export interface CommandDispatcher {
   setModel?(model: string | undefined, variant: string | undefined): Promise<SetModelOutput>;
   /** Selectable model and variant IDs from this live harness, without provider configuration. */
   listModelChoices?(signal: AbortSignal): Promise<ModelChoice[]>;
+  /** Caller-safe reason the live catalog is unsupported, independent of model switching. */
+  modelChoicesUnsupported?(): string | undefined;
   /** What the connector provides to serve `steer` (SPEC 13.22): its map from a displayed run to the
    *  native turn and the harness's own guarded hand-over. A connector serves it only with a native
    *  expected-turn guard and native evidence that a success means the words were enqueued and that a

@@ -1,5 +1,52 @@
 # cotal-ai
 
+## 0.206.0
+
+### Minor Changes
+
+- 719af3c: A steer on a Claude Code seat no longer says its words were delivered while they sit in the plugin's own list, and a steer whose turn is stopped before the next tool call now reads refused, with its words still readable. The agent answers `unavailable` with outcome `unknown` and a `steer-state` detail whose state is `pending`, frees the hand-over slot, and keeps the key. A repeat under the key then reads `delivered` once Claude Code accepted the words as a row for the turn's next request, which is all Claude Code reports, `refused` with `failed-precondition` when the turn ended first, and `unknown` when the seat cannot tell, never `delivered`. At most 5 steers wait this way at once.
+  
+  Each steer is now an item of the read-back store from its hand-over, `taken` until it settles, with its words as the preview, so a page that follows `sent` sees the change when the store's `seq` moves and needs no second request. The command mod parks a `settle` request for each queued steer and answers it when Claude Code accepted the words or the turn ended without them. The owner session reads `pending` as `taken`; a reader built before this change reads that state as no state and shows the steer as lost.
+  
+  An agent's `agentEndpoint` presence gains the optional words `steerReach` (`next-request` or `tool-boundary`) and `steerAs` (`user` or `note`), shown only while it serves `steer` and its connector can say. The Claude Code seat shows `tool-boundary` and `note`; Codex shows neither. No command, schema or digest of the `agent` cluster changes.
+
+### Patch Changes
+
+- e9283da: After you install an app or sign in, Agent apps keeps the new status even if an earlier check finishes late.
+- 938f1c3: Agent apps now clears outdated Ready and Installed notices after a new check.
+- b3e9869: After an update, Cotal says it’s checking the background service instead of announcing a restart before the first check finishes.
+- 5a4ce7b: On macOS, clicking Remove next to a space did nothing. Cotal now asks for confirmation in the app before removing a space from this computer.
+- be616c7: After an update, Cotal no longer repeats setup when another copy of Cotal runs the background service.
+- c992538: After an update, Home and Settings now say ‘Your agents keep running’ instead of showing a restart that hasn’t started.
+- 9c3c7fa: After a new version fails to start and Cotal goes back to the previous one, the note it records says Cotal will try again by itself only when the saved settings show automatic updates on. With a damaged or unreadable settings file, the note asks you to run the update yourself.
+- f17d698: A Manager the machine daemon runs as its own service unit on Linux starts its terminal agents under custodians outside its own process. Each agent runs under a custodian in a systemd user scope of its own. An agent that cannot be held that way runs in the Manager's process as before, and `cotal manager seats` and `cotal doctor auth` now list every agent a Manager's next stop ends. `@cotal-ai/workspace/control` exports `seatsOutsideCustodyLines` and `readLocalManagerStatuses`, and `launchSeat` in `@cotal-ai/seat` takes a `wrapper` for the program that starts the custodian.
+- bcbc1b0: When an update gives up because a hosted Manager keeps failing to start, its message now names that failure even when the Manager was starting again at that moment.
+- 5e6a87b: When an update cannot replace the background service's worker, the old worker stays fenced until it has answered and is then resumed once, and the update no longer reports it as serving before that.
+- Updated dependencies [d440d6a]
+- Updated dependencies [7c4515f]
+- Updated dependencies [d68a5f6]
+- Updated dependencies [0fd1a72]
+- Updated dependencies [f17d698]
+- Updated dependencies [c5b0e61]
+- Updated dependencies [9d94c99]
+- Updated dependencies [29b892a]
+- Updated dependencies [295f0f3]
+- Updated dependencies [3b57a81]
+- Updated dependencies [89ffa60]
+- Updated dependencies [719af3c]
+- Updated dependencies [c423b2c]
+  - @cotal-ai/workspace@0.206.0
+  - @cotal-ai/core@0.206.0
+  - @cotal-ai/connector-core@0.206.0
+  - @cotal-ai/manager@0.206.0
+  - @cotal-ai/seat@0.206.0
+  - @cotal-ai/cli@0.206.0
+  - @cotal-ai/registry@0.206.0
+  - @cotal-ai/auth@0.206.0
+  - @cotal-ai/owner-session@0.206.0
+  - @cotal-ai/delivery@0.206.0
+  - @cotal-ai/runtime@0.206.0
+
 ## 0.205.2
 
 ### Patch Changes

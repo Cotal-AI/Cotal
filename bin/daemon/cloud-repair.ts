@@ -252,6 +252,7 @@ function repairRecords(log: ((line: string) => void) | undefined, interrupted: (
     save(key: string, next: Omit<StoredRecord, "v">): boolean {
       const { file } = records.get(key)!;
       const stored: StoredRecord = { v: 1, handled: next.handled, ...(next.inProgress !== undefined ? { inProgress: next.inProgress } : {}), ...(next.ack ? { ack: next.ack } : {}) };
+      // The helper flushes too, but ignores a failed folder flush; flushRecord here makes that one fail the save.
       try { mkSecretDir(dirname(file)); writeSecretFileAtomic(file, JSON.stringify(stored)); flushRecord(file); }
       catch { log?.("cloud repair: could not save the handled revision"); records.set(key, { ...records.get(key)!, ...stored }); return false; }
       records.set(key, { ...stored, file, known: true });

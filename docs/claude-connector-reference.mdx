@@ -315,8 +315,9 @@ Call it before starting a program that uses `participant()`, and renew it before
 reconnect. The manager verifies the current foreground grant still has `run`, the exact lifecycle is
 current and live, and the request came from that lifecycle. A hosted program can then bind only the
 conversation that admitted the run. Pending turns arrive through the native session reader. An
-explicit `cotal_yield` reports `done`, `blocked` or `handoff`; ending the native host turn reports
-`done` automatically, or `blocked` with Claude Code's error when the turn ends on `StopFailure`. Participation never adds stop, attach, input or terminal custody. Persona text
+explicit `cotal_yield` reports `done`, `blocked` or `handoff`. Ending the native host turn reports
+`done` automatically for ordinary turns, skips turns that carry an open `ask` or `checkpoint`
+token, and reports `blocked` with Claude Code's error when the turn ends on `StopFailure`. Participation never adds stop, attach, input or terminal custody. Persona text
 and model pins do not change the conversation's own instructions or model.
 
 The plugin's ordinary command hooks supply the session and transcript binding. Its native module

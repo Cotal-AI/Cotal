@@ -28,7 +28,7 @@ import {
 } from "@cotal-ai/core";
 import { activeSessionsOf, sessionRecordIdle } from "./native-idle.js";
 import { array, object, time } from "./native-rows2.js";
-import { qualifiedOpenCode2Version } from "./opencode-line.js";
+import { qualifiedOpenCode2Version, unqualifiedOpenCode2 } from "./opencode-line.js";
 import { privateOpenCodeApi, readOpenCodeExport } from "./opencode2-http.js";
 
 /** How many rows one listing offers, newest first. */
@@ -77,8 +77,9 @@ function service(): Service {
   const state = object(JSON.parse(text));
   const { id, url, password, version } = state;
   if (typeof id !== "string" || !id || id.length > 512 || typeof url !== "string" || !LOOPBACK.test(url) ||
-    typeof password !== "string" || !password || !qualifiedOpenCode2Version(typeof version === "string" ? version : undefined))
-    throw new Error("the service state file does not name a qualified OpenCode 2.4.3 service");
+    typeof password !== "string" || !password) throw new Error("the service state file does not name a private OpenCode service");
+  const reportedVersion = typeof version === "string" ? version : undefined;
+  if (!qualifiedOpenCode2Version(reportedVersion)) throw new Error(unqualifiedOpenCode2(reportedVersion));
   const username = process.env.OPENCODE_SERVER_USERNAME?.trim() || "opencode";
   return {
     url,
@@ -127,7 +128,7 @@ export async function listOpenCodeSavedSessions(opts: SavedSessionListOpts): Pro
   try {
     svc = service();
   } catch (e) {
-    return { supported: false, reason: `no running OpenCode 2.4.3 background service to read saved sessions through (${(e as Error).message})` };
+    return { supported: false, reason: `OpenCode saved sessions are unavailable: ${(e as Error).message}` };
   }
   const signal = AbortSignal.timeout(4 * TIMEOUT_MS);
   const api = privateOpenCodeApi(svc.url, svc.auth);
