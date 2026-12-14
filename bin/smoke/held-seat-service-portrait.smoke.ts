@@ -109,6 +109,10 @@ for (const dir of [daemonHome, join(project, ".cotal")]) mkdirSync(dir, { recurs
 
 const run = (argv: string[], timeoutMs = 120_000): Promise<BoundedCommandResult> => runBounded(process.execPath, [cli, ...argv], { cwd: project, env: fixtureEnv, timeoutMs });
 const json = (text: string): any => { try { return JSON.parse(text); } catch { return undefined; } };
+/** A value printed only if it is one of a closed list: `absent` for no value and `other` for any value outside the list. */
+const closedWord = (value: unknown, words: readonly string[]): string => value === undefined || value === null ? "absent" : typeof value === "string" && words.includes(value) ? value : "other";
+/** How long the Manager gets to answer, read by status, after a setup that did not return it answering. */
+const SETUP_BUDGET_MS = 90_000;
 const bridge = async (body: Record<string, unknown>): Promise<any> => {
   const out = await runBounded("/bin/sh", ["-c", 'printf \'%s\\n\' "$2" | "$0" "$1" daemon desktop --daemon-home "$3"', process.execPath, cli, JSON.stringify(body), daemonHome],
     { cwd: project, env: fixtureEnv, timeoutMs: 175_000 });
@@ -152,9 +156,25 @@ try {
   const receipt = json(existsSync(join(daemonHome, "service-unit.json")) ? readFileSync(join(daemonHome, "service-unit.json"), "utf8") : "{}");
   const unitState = userctl(["show", unitName, "--property=LoadState", "--value"])?.stdout.trim();
   const named = installed && receipt?.unit === unitName && unitState === "loaded" && listUnitFiles().includes(unitName);
-  const setup = json((await run(["daemon", "setup", "--space", space, "--json", "--daemon-home", daemonHome])).stdout)?.result;
-  const instanceId = typeof setup?.manager?.instanceId === "string" ? setup.manager.instanceId : undefined;
-  const answering = setup?.manager?.state === "answering" && instanceId !== undefined;
+  const setupRun = await run(["daemon", "setup", "--space", space, "--json", "--daemon-home", daemonHome]);
+  const setupEnvelope = json(setupRun.stdout);
+  let managerRow = setupEnvelope?.result?.manager as { state?: string; instanceId?: string } | undefined;
+  // Setup refuses a Manager that is not answering yet and names its state in the error's cause code, so the Manager is read again by status within a budget.
+  const settled = (row: { state?: string; instanceId?: string } | undefined): boolean => row?.state === "answering" && typeof row.instanceId === "string";
+  let polls = 0;
+  if (!settled(managerRow)) {
+    await until(async () => {
+      polls++;
+      const status = json((await run(["daemon", "status", "--space", space, "--json", "--daemon-home", daemonHome], 30_000)).stdout)?.result;
+      managerRow = (status?.managers as Array<{ space?: string; state?: string; instanceId?: string }> | undefined)?.find((row) => row.space === space);
+      return settled(managerRow);
+    }, SETUP_BUDGET_MS);
+  }
+  const instanceId = settled(managerRow) ? managerRow!.instanceId : undefined;
+  const answering = instanceId !== undefined;
+  const managerWord = closedWord(managerRow?.state, ["answering", "starting", "restarting", "refused", "stopping", "stopped"]);
+  const setupCode = closedWord(setupEnvelope?.error?.cause?.code ?? setupEnvelope?.error?.code, ["STARTING", "RESTARTING", "REFUSED", "STOPPING", "STOPPED", "LIFECYCLE_BLOCKED",
+    "DEPENDENCY_UNAVAILABLE", "AUTH_REQUIRED", "TARGET_NOT_FOUND", "UNSUPPORTED", "CONFLICT", "USAGE_INVALID", "PERMISSION_DENIED", "NOT_USER_AUTH", "NO_AVAILABLE_CONNECTOR"]);
   const spawned = answering ? await run(["spawn", "--harness", "held-portrait-stand-in", "--on", instanceId!, "--name", seatName, "--detach", "--no-events", "--space", space, "--json"]) : undefined;
   const appeared = spawned?.exit === 0 && await until(() => existsSync(join(root, "seat.pid")), 30_000);
   seatPid = appeared ? Number(readFileSync(join(root, "seat.pid"), "utf8")) : undefined;
@@ -162,7 +182,8 @@ try {
   const entries = await drainSeats(seatRoot).catch(() => []);
   const custodied = entries.filter((entry) => entry.state === "live-child").length;
   grade(LINES[0], userctl(["show-environment"])?.status === 0 && answering && appeared === true && seatStart !== undefined && custodied === 1,
-    { userManager: true, hostedManager: answering, seatStarted: appeared === true, censusEntries: entries.length, custodied });
+    { userManager: true, installed, setupExit: setupRun.timeout ? "timeout" : setupRun.exit, setupCode, managerState: managerWord, statusPolls: polls, hostedManager: answering,
+      seatStarted: appeared === true, censusEntries: entries.length, custodied });
   need(LINES[0]);
   grade(LINES[1], named, { installed, receiptNamesUnit: receipt?.unit === unitName, loaded: unitState === "loaded", fileListed: listUnitFiles().includes(unitName) });
   need(LINES[1]);
