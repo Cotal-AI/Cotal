@@ -1,7 +1,8 @@
 name: Linux cell
 
 # Dispatch-only Linux job that runs optional package typechecks and a space-separated list of
-# root package scripts at the chosen ref. Never runs on push or pull_request.
+# root package scripts at the chosen ref. Never runs on push or pull_request. With user_scope it
+# starts the runner account's user service manager and runs each script in a scope of it.
 on:
   workflow_dispatch:
     inputs:
@@ -24,12 +25,17 @@ on:
         type: string
         required: false
         default: ""
+      user_scope:
+        description: "Run each script in a scope of the runner account's user service manager"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ inputs.head || github.ref }}-${{ inputs.scripts }}-${{ inputs.typecheck }}-${{ inputs.timeout_minutes }}
+  group: ${{ github.workflow }}-${{ inputs.head || github.ref }}-${{ inputs.scripts }}-${{ inputs.typecheck }}-${{ inputs.timeout_minutes }}-${{ inputs.user_scope }}
   cancel-in-progress: false
 
 jobs:
@@ -44,6 +50,7 @@ jobs:
       SCRIPTS: ${{ inputs.scripts }}
       TYPECHECK: ${{ inputs.typecheck }}
       HEAD_SHA: ${{ inputs.head }}
+      USER_SCOPE: ${{ inputs.user_scope }}
     steps:
       - name: Validate dispatch inputs
         shell: bash
@@ -106,6 +113,17 @@ jobs:
         run: pnpm build
       - name: Stage the seeded connectors
         run: pnpm --dir bin seeded-connectors
+      # A suite that grades a unit of the user service manager has to run inside one itself.
+      - name: Start the runner account's user service manager
+        if: inputs.user_scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(id -u)" -ne 0
+          sudo loginctl enable-linger "$USER"
+          sudo systemctl start "user@$(id -u).service"
+          printf 'XDG_RUNTIME_DIR=/run/user/%s\nDBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%s/bus\n' "$(id -u)" "$(id -u)" >> "$GITHUB_ENV"
       - name: Run typechecks and package scripts
         shell: bash
         run: |
@@ -130,7 +148,11 @@ jobs:
           for name in "${script_list[@]}"; do
             echo "::group::script $name"
             rc=0
-            pnpm run "$name" || rc=$?
+            if [[ "$USER_SCOPE" == "true" ]]; then
+              systemd-run --user --scope --quiet --collect -- pnpm run "$name" || rc=$?
+            else
+              pnpm run "$name" || rc=$?
+            fi
             echo "::endgroup::"
             summary+=("$name rc=$rc")
             if (( rc != 0 )); then
