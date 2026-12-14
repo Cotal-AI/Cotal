@@ -1638,6 +1638,8 @@ function updateService(retry = true): void {
   if (busy || setupActive || loginActive || Date.now() < nextServiceUpdate) return;
   if (!initialized || !el("repair-panel").hidden || !refreshOwnership.confirmed(retry)) return;
   el<HTMLButtonElement>("connect").click();
+  // One automatic setup per interval while the service stays older, counted from the attempt that went.
+  if (setupActive) nextServiceUpdate = Date.now() + 600_000;
 }
 /** A settled ownership answer can be the last thing the automatic setup waits for. It never reads ownership again. */
 function ownershipSettled(): void {
