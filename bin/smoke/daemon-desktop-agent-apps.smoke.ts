@@ -564,6 +564,8 @@ async function attemptBeforeVendorOutput(target: Isolated, stand: StandIn, route
   try {
     const progress = await waitFor(() => run.frames.find(frame => frame.event === "agent-app-progress"), `${route}: a progress frame while the login prints nothing`);
     check(typeof progress.attempt === "string" && ATTEMPT.test(progress.attempt), `${route}: the first progress frame carries the attempt id: ${JSON.stringify(progress)}`);
+    check(progress.name === "codex", `${route}: the first progress frame names the requested app: ${JSON.stringify(progress)}`);
+    check(progress.line === undefined, `${route}: the first progress frame carries no line while the login prints nothing: ${JSON.stringify(progress)}`);
     check(stand.read(".login-release") === "", `${route}: the login was still mute`);
   } finally { await end(stand, run); }
 }
