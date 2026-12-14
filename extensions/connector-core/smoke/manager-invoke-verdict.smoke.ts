@@ -419,31 +419,59 @@ for (const [label, config, expected] of [
     { n: 1, kind: "step", step: "/spawn:reviewer#0", outcome: "failed (L4000)", errorCode: "L4000", errorMessage: reason },
   ]);
   check(
-    "cotal_run status renders a failed step's errorMessage under the step line",
+    "cotal_run status renders a failed step's errorCode and errorMessage under the step line",
     !withError.isError && withError.text === [
       `run ${runId} on manager: failed, holder m1, epoch 1`,
       "#0  activation  holder=m1 epoch=1 replayedTo=0",
       "#1  step  /spawn:reviewer#0  failed (L4000)",
-      `      error: ${reason}`,
+      `      error: L4000: ${reason}`,
     ].join("\n"),
     withError,
   );
-  const withoutError = await renderRunStatus([
+  const withCodeOnly = await renderRunStatus([
     { n: 0, kind: "activation", holder: "m1", epoch: 1, replayedTo: 0 },
-    { n: 1, kind: "step", step: "/spawn:reviewer#0", outcome: "failed (L4000)", errorCode: "L4000" },
+    { n: 1, kind: "step", step: "/spawn:reviewer#0", outcome: "failed", errorCode: "L4001" },
   ]);
   check(
-    "cotal_run status renders a step without errorMessage unchanged",
+    "cotal_run status renders a failed step's errorCode without errorMessage",
+    !withCodeOnly.isError && withCodeOnly.text === [
+      `run ${runId} on manager: failed, holder m1, epoch 1`,
+      "#0  activation  holder=m1 epoch=1 replayedTo=0",
+      "#1  step  /spawn:reviewer#0  failed",
+      "      error: L4001",
+    ].join("\n"),
+    withCodeOnly,
+  );
+  const withMessageOnly = await renderRunStatus([
+    { n: 0, kind: "activation", holder: "m1", epoch: 1, replayedTo: 0 },
+    { n: 1, kind: "step", step: "/spawn:reviewer#0", outcome: "failed", errorMessage: reason },
+  ]);
+  check(
+    "cotal_run status renders a failed step's errorMessage without errorCode",
+    !withMessageOnly.isError && withMessageOnly.text === [
+      `run ${runId} on manager: failed, holder m1, epoch 1`,
+      "#0  activation  holder=m1 epoch=1 replayedTo=0",
+      "#1  step  /spawn:reviewer#0  failed",
+      `      error: ${reason}`,
+    ].join("\n"),
+    withMessageOnly,
+  );
+  const withoutError = await renderRunStatus([
+    { n: 0, kind: "activation", holder: "m1", epoch: 1, replayedTo: 0 },
+    { n: 1, kind: "step", step: "/spawn:reviewer#0", outcome: "ok" },
+  ]);
+  check(
+    "cotal_run status renders a step without errorCode or errorMessage unchanged",
     !withoutError.isError && withoutError.text === [
       `run ${runId} on manager: failed, holder m1, epoch 1`,
       "#0  activation  holder=m1 epoch=1 replayedTo=0",
-      "#1  step  /spawn:reviewer#0  failed (L4000)",
+      "#1  step  /spawn:reviewer#0  ok",
     ].join("\n"),
     withoutError,
   );
 }
 
-const EXPECTED_CELLS = 97;
+const EXPECTED_CELLS = 99;
 const ran = pass + fail;
 console.log(`\n${fail === 0 ? "PASS" : "FAIL"} — ${pass} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {
