@@ -84,6 +84,39 @@ test("an inspection and a plain read share one generation, so only the latest on
   assert.deepEqual([changes, settles], [1, 1]);
 });
 
+test("a plain read started before an inspection neither publishes nor settles when it completes after it", async () => {
+  let resolvePlain!: (answer: Record<string, unknown>) => void;
+  const answers: Promise<Record<string, unknown>>[] = [Promise.resolve(another), new Promise(resolve => { resolvePlain = resolve; }), Promise.resolve(same)];
+  let changes = 0, settles = 0;
+  const refresh = desktopOwnershipReader(() => answers.shift()!, () => { changes++; }, () => { settles++; });
+  const reader = refresh as typeof refresh & Inspecting;
+  await refresh();
+  assert.deepEqual([changes, settles], [1, 1]);
+  assert.equal(typeof reader.inspect, "function", "the reader offers an inspection");
+  const plain = refresh();
+  const inspection = reader.inspect!();
+  assert.equal(refresh.confirmed(false), false, "nothing is confirmed while a read is pending");
+  await inspection;
+  assert.equal(refresh.anotherInstallation(), false, "the inspection's answer is shown");
+  resolvePlain(another);
+  await plain;
+  assert.equal(refresh.anotherInstallation(), false, "the stale plain answer does not publish");
+  assert.deepEqual([changes, settles], [2, 1], "the stale plain read neither changed the warning nor settled");
+});
+
+test("an unreadable inspection keeps the shown answer but does not confirm this copy runs the service", async () => {
+  let answer: Record<string, unknown> = same;
+  const refresh = desktopOwnershipReader(async () => answer, () => {});
+  const reader = refresh as typeof refresh & Inspecting;
+  await refresh();
+  assert.equal(refresh.confirmed(false), true, "a readable same-installation answer confirms");
+  assert.equal(typeof reader.inspect, "function", "the reader offers an inspection");
+  answer = malformed;
+  await reader.inspect!();
+  assert.equal(refresh.anotherInstallation(), false, "the shown answer stands");
+  assert.equal(refresh.confirmed(false), false, "an unreadable answer authorizes nothing");
+});
+
 test("an unreadable or rejected inspection leaves the last answer and reports unknown until a read answers", async () => {
   let answer: Record<string, unknown> | Error = another;
   const refresh = desktopOwnershipReader(async () => { if (answer instanceof Error) throw answer; return answer; }, () => {});
