@@ -2,6 +2,7 @@
  *  A failure has one sentence and a button when there is a step to take. */
 import { DaemonRefusal, forTerminal, type Request } from "./model";
 import { progressCopy } from "./action-progress";
+import { revealInScroller } from "./reveal";
 
 export interface ServiceLine {
   readonly id: string;
@@ -47,14 +48,36 @@ function shownLabel(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= 256 && !value.includes("\n");
 }
 
-/** What Restart says. An agent host starts again with the service. An agent does not. */
+/** Whether a Restart or Stop list warns that conversation history can be lost: any list with an agent, since nothing yet
+ *  reports that an agent's recovery is verified. */
+export function warnsOfHistory(lines: readonly Pick<ServiceLine, "kind">[]): boolean {
+  return lines.some(line => line.kind !== "host");
+}
+
+/** What Restart says. An agent host starts again with the service; an agent may lose its conversation history. */
 export function restartAsk(lines: readonly Pick<ServiceLine, "kind">[]): string {
   if (!lines.length) return "No agents are running.";
   const hosts = lines.some(line => line.kind === "host");
-  const agents = lines.some(line => line.kind !== "host");
-  if (hosts && agents) return "These agents stop, and you'll need to start them again. These agent hosts stop, and they start again with the background service:";
-  if (hosts) return "These agent hosts stop, and they start again with the background service:";
-  return "These agents stop, and you'll need to start them again:";
+  if (!warnsOfHistory(lines)) return "These agent hosts stop, and they start again with the background service:";
+  if (hosts) return "Restarting can interrupt work in progress. Some agents may lose their conversation history. Agent hosts restart with the service. Affected agents and hosts:";
+  return "Restarting can interrupt work in progress. Some agents may lose their conversation history. Affected agents:";
+}
+
+/** What Stop says, for the same lists. */
+export function stopAsk(lines: readonly Pick<ServiceLine, "kind">[]): string {
+  if (!lines.length) return "No agents are running.";
+  const hosts = lines.some(line => line.kind === "host");
+  if (!warnsOfHistory(lines)) return "These agent hosts will stop:";
+  if (hosts) return "Stopping the background service can interrupt work in progress. Some agents may lose their conversation history. Affected agents and hosts:";
+  return "Stopping the background service can interrupt work in progress. Some agents may lose their conversation history. Affected agents:";
+}
+
+/** A heading points at its confirmation's sentence while that sentence warns, so the warning is read with the heading. */
+export function describeWarning(title: HTMLElement, copy: string, warns: boolean): void {
+  const ids = (title.getAttribute("aria-describedby") ?? "").split(/\s+/).filter(id => id && id !== copy);
+  if (warns) ids.push(copy);
+  if (ids.length) title.setAttribute("aria-describedby", ids.join(" "));
+  else title.removeAttribute("aria-describedby");
 }
 
 /** The first unreadable-agent press checks again. The same result then offers Repair. */
@@ -95,7 +118,7 @@ export function serviceSentence(error: unknown, fallback: string): string {
 }
 
 const ASK = {
-  restart: { title: "Restart the background service?", copy: "These agents stop, and you'll need to start them again:", confirm: "Restart" },
+  restart: { title: "Restart the background service?", copy: "Restarting can interrupt work in progress. Some agents may lose their conversation history. Affected agents:", confirm: "Restart" },
   "remove-service": { title: "Remove the background service?", copy: "The background service and the agents it runs on this computer stop. The app and Cotal in the terminal stay available. Agents on other computers keep running. Your sign-in and spaces stay in Cotal. After Set up again, you can reconnect this computer to your spaces.", confirm: "Remove" },
 } as const;
 
@@ -175,6 +198,7 @@ function paint(): void {
     const ask = ASK[review.op];
     node("service-manage-title").textContent = ask.title;
     node("service-manage-copy").textContent = review.op === "restart" ? restartAsk(review.lines) : ask.copy;
+    describeWarning(node("service-manage-title"), "service-manage-copy", review.op === "restart" && warnsOfHistory(review.lines));
     node("service-manage-confirm").textContent = ask.confirm;
     const listed = node("service-manage-agents");
     listed.replaceChildren(...review.lines.map((line) => Object.assign(document.createElement("li"), { textContent: line.label })));
@@ -270,6 +294,8 @@ async function submit(op: "restart" | "remove-service", lines?: readonly Service
       outcome = undefined;
       paint();
       node("service-manage-title").focus();
+      // Remove keeps its own scrolling; a Restart asked again comes fully into view.
+      if (op === "restart") revealInScroller(node("service-manage-confirmation"));
       return;
     }
     review = undefined;
@@ -322,7 +348,7 @@ export function bindServiceManagement(next: Deps): void {
   deps = next;
   node("restart-service").addEventListener("click", () => {
     const lines = portrait ? shownLines(portrait) : [];
-    if (portrait?.lines) { next.clearStop(); review = { op: "restart", lines }; outcome = undefined; paint(); node("service-manage-title").focus(); return; }
+    if (portrait?.lines) { next.clearStop(); review = { op: "restart", lines }; outcome = undefined; paint(); node("service-manage-title").focus(); revealInScroller(node("service-manage-confirmation")); return; }
     void submit("restart");
   });
   node("remove-service").addEventListener("click", () => {

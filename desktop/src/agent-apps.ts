@@ -4,6 +4,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import type { daemonRequests, DeferredRead, RequestOrigin } from "./daemon-requests";
 import { DaemonRefusal, reportReadFailure, requireResult, type Frame } from "./model";
 import { icon } from "./icons";
+import { revealInScroller } from "./reveal";
 import { beginActionProgress, progressCopy, showActionProgress } from "./action-progress";
 import { appManagementMessages, appManagementRefusals, codexUpdateStatus, installedMessage, orderedApps, otherCopyMessage, parseApps, refusalDetail, refusalMessage, rowView, serviceOwnerOf, signInUrl, unknownAppChange, usesUv, type Activity, type AgentApp, type AppManagement, type RowView, type ServiceOwner, type ServiceRefresh } from "./agent-apps-model";
 import claudeLogo from "../../assets/agents/claude-code.svg";
@@ -121,18 +122,6 @@ export function renderRow(row: HTMLElement, app: AgentApp, view: RowView, act: (
   holder.replaceChildren(...(view.action ? [actionButton(app, view.action, act)] : []));
   // A replaced action keeps the keyboard on its row: the new action, or the row's own button.
   if (focused) (holder.querySelector<HTMLElement>("button") ?? nav).focus();
-}
-
-/** The focus ring is drawn on the row's whole part, outset by 2px, so that whole box, not only its button, is brought
- *  inside the nearest scrolling ancestor, moving it as little as possible. */
-function revealInScroller(element: HTMLElement): void {
-  let scroller = element.parentElement;
-  while (scroller && !/(auto|scroll)/.test(getComputedStyle(scroller).overflowY)) scroller = scroller.parentElement;
-  if (!scroller) return;
-  const ring = 4;
-  const box = element.getBoundingClientRect(), view = scroller.getBoundingClientRect();
-  if (box.top - ring < view.top) scroller.scrollTop -= view.top - (box.top - ring);
-  else if (box.bottom + ring > view.bottom) scroller.scrollTop += Math.min(box.bottom + ring - view.bottom, box.top - ring - view.top);
 }
 
 /** One app's detail: what is known about its installation and account, and the action its row offers. */

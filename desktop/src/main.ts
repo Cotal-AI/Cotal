@@ -2,6 +2,7 @@ import { renderAppUpdate, appUpdateFailure, appUpdateNotice, appUpdateSummary, h
 import { listen } from "@tauri-apps/api/event";
 import { renderAgents, runningAgentNamesInSpaces, shownAgentName, applicationName, type AgentAction, type LocalAgent } from "./agents";
 import { AgentApps } from "./agent-apps";
+import { revealInScroller } from "./reveal";
 import { computerName } from "./computer-name";
 import { prepareCommandLine, renderCommandLineNote } from "./command-line";
 import { updateNotice, updatePolicy, updateSummary, releaseUpdateRow, newerVersion, releaseUrl, installerLink, lastChecked, accountHost, type ReleaseCheck, type UpdateStatus } from "./updates";
@@ -17,7 +18,7 @@ import { cancelledWatchRecovery, reportReadFailure, servicePowerUnconfirmed, sil
 import { holdSurface, holdDueAt, observeSilence, silenceDueAt, type Held, type Silence } from "./surface-hold";
 import { OPEN_ROW_LABEL, ROW_COPY, SURFACE_COPY, SURFACE_DOT, surfaceOf, type SurfaceCause } from "./surface-copy";
 import { confirmRemoval, keepRemovalConfirmation, removalHasFocus } from "./remove-confirmation";
-import { bindServiceManagement, clearServiceReview, readServiceLines, renderServiceManagement, servicePowerShown, type ServiceLine } from "./service-manage";
+import { bindServiceManagement, clearServiceReview, describeWarning, readServiceLines, renderServiceManagement, servicePowerShown, stopAsk, warnsOfHistory, type ServiceLine } from "./service-manage";
 import "./style.css";
 import "./components.css";
 import { beginActionProgress, hasPressedControl, progressCopy, showActionProgress, trackActionControls } from "./action-progress";
@@ -2440,10 +2441,11 @@ async function stopBackgroundService(lines?: readonly ServiceLine[]): Promise<vo
     if (next) {
       if (review !== stopReviewGeneration) return;
       stopNames = next;
-      text("service-confirm-copy", next.length ? "Stopping the background service stops these agents:" : "No agents are running.");
+      text("service-confirm-copy", stopAsk(next));
+      describeWarning(el("service-confirm-title"), "service-confirm-copy", warnsOfHistory(next));
       el("service-confirm-agents").replaceChildren(...stopNames.map(line => Object.assign(document.createElement("li"), { textContent: line.label })));
       el<HTMLDetailsElement>("service-log").open = false;
-      renderSettings(); el("service-confirm-title").focus();
+      renderSettings(); el("service-confirm-title").focus(); revealInScroller(el("service-confirmation"));
       return;
     }
     clearStopReview();
