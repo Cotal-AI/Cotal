@@ -20,10 +20,14 @@ const attemptPath = join(homeCotalDir(), "update-attempt.json");
 class HandoffTimeout extends Error {}
 // An updater whose termination could not be confirmed may still run in this job; that is never completion.
 let uncertain = false;
+// Complete only on a clean exit, an updater that counted its own failed attempt or recorded a hold, a finished refusal or timeout write, or the
+// disabled-setting write. Every other end, an exception that leaves a block included, stays false, and cleanLaunchUpdate counts it.
+let done = false;
 try {
   if (!readUpdateSettings().auto || process.env.COTAL_NO_UPDATE_CHECK === "1") {
     const attempt = JSON.parse(readFileSync(attemptPath, "utf8"));
     writeSecretFileAtomic(attemptPath, `${JSON.stringify({ ...attempt, result: "automatic updates disabled before launchd handoff", next: Date.now() + UPDATE_HOUR_MS })}\n`);
+    done = true;
   } else {
     const log = openPrivateAppend(join(homeCotalDir(), "update-attempt.log"));
     let exit: Awaited<ReturnType<typeof runUpdaterWithLimit>>;
@@ -37,20 +41,33 @@ try {
       }, limitMs).catch((error: unknown) => { uncertain = true; throw error; });
     } finally { closeSync(log); }
     if (exit.timedOut) throw new HandoffTimeout();
-    if (exit.code !== 0) throw new Error(`updater exited with ${exit.code ?? "a signal"}; inspect update-attempt.log`);
+    if (exit.code === 0) done = true;
+    else {
+      process.exitCode = 1;
+      const attempt = JSON.parse(readFileSync(attemptPath, "utf8"));
+      const wellFormed = Number.isSafeInteger(attempt.failures) && attempt.failures >= 0 && typeof attempt.result === "string" && Number.isFinite(attempt.next);
+      if (wellFormed && (attempt.failures > admitted.failures || attempt.next === Number.MAX_SAFE_INTEGER)) done = true;
+      else if (wellFormed) {
+        const result = `launchd automatic update refused: updater exited with ${exit.code ?? "a signal"}; inspect update-attempt.log. Run \`cotal update --self\``;
+        // A stop that did not count itself is not counted here either: it waits an hour.
+        writeSecretFileAtomic(attemptPath, `${JSON.stringify({ ...attempt, result, next: Date.now() + UPDATE_HOUR_MS })}\n`);
+        done = true;
+      }
+    }
   }
 } catch (error) {
-  const attempt = JSON.parse(readFileSync(attemptPath, "utf8"));
-  const timedOut = error instanceof HandoffTimeout;
-  const result = timedOut ? UPDATE_HANDOFF_TIMEOUT
-    : `launchd automatic update refused: ${error instanceof Error ? error.message : String(error)}. Run \`cotal update --self\``;
   // A timeout is a counted failure; the receipt's prior count keeps a repeated cleanup from counting it twice.
-  const failures = timedOut ? { failures: launchUpdateFailureCount(attempt.failures, admitted.failures) } : {};
-  writeSecretFileAtomic(attemptPath, `${JSON.stringify({ ...attempt, ...failures, result, next: Date.now() + UPDATE_HOUR_MS })}\n`);
+  // Any other failure leaves the record as the updater wrote it, and cleanup counts it.
   process.exitCode = 1;
+  if (error instanceof HandoffTimeout) {
+    const attempt = JSON.parse(readFileSync(attemptPath, "utf8"));
+    writeSecretFileAtomic(attemptPath, `${JSON.stringify({ ...attempt, failures: launchUpdateFailureCount(attempt.failures, admitted.failures), result: UPDATE_HANDOFF_TIMEOUT, next: Date.now() + UPDATE_HOUR_MS })}\n`);
+    // Only a finished write makes the timeout complete. If the read, the count or the write throws, done stays false and cleanup counts it.
+    done = true;
+  }
 } finally {
   const result = readLaunchUpdateResult();
   if (!result || result.pid !== process.pid) throw new Error("automatic update runner lost its result receipt");
   // With termination uncertain the result stays done:false, so cleanup counts a failure, never a completion.
-  if (!uncertain) writeSecretFileAtomic(launchUpdateResultPath(), `${JSON.stringify({ ...result, done: true })}\n`);
+  if (!uncertain) writeSecretFileAtomic(launchUpdateResultPath(), `${JSON.stringify({ ...result, done })}\n`);
 }

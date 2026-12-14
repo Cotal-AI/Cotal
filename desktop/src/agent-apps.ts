@@ -5,7 +5,7 @@ import type { daemonRequests, DeferredRead, RequestOrigin } from "./daemon-reque
 import { DaemonRefusal, reportReadFailure, requireResult, type Frame } from "./model";
 import { icon } from "./icons";
 import { beginActionProgress, progressCopy, showActionProgress } from "./action-progress";
-import { appManagementMessages, appManagementRefusals, codexUpdateStatus, installedMessage, orderedApps, otherCopyMessage, parseApps, refusalDetail, refusalMessage, rowView, serviceOwnerOf, signInUrl, unknownAppChange, type Activity, type AgentApp, type AppManagement, type RowView, type ServiceOwner, type ServiceRefresh } from "./agent-apps-model";
+import { appManagementMessages, appManagementRefusals, codexUpdateStatus, installedMessage, orderedApps, otherCopyMessage, parseApps, refusalDetail, refusalMessage, rowView, serviceOwnerOf, signInUrl, unknownAppChange, usesUv, type Activity, type AgentApp, type AppManagement, type RowView, type ServiceOwner, type ServiceRefresh } from "./agent-apps-model";
 import claudeLogo from "../../assets/agents/claude-code.svg";
 import codexLogo from "../../assets/agents/codex.svg";
 import opencodeLogo from "../../assets/agents/opencode.svg";
@@ -43,65 +43,137 @@ async function appRequest(send: AgentAppsHost["request"], request: { op: "agent-
   return { ...result, serviceOwner: serviceOwnerOf(result.serviceOwner), ...(Array.isArray(result.apps) ? { apps: parseApps(result) } : {}), ...(result.app ? { app: parseApps({ apps: [result.app] })[0] } : {}) } as AppResult;
 }
 
-/** Render one row into `row`, reusing its nodes so a progress line does not rebuild it. */
-export function renderRow(row: HTMLElement, app: AgentApp, view: RowView, act: (kind: NonNullable<RowView["action"]>["kind"]) => void): void {
-  row.className = "app-row"; row.dataset.state = view.tone; row.dataset.app = app.name;
-  if (!row.firstChild) {
-    const copy = document.createElement("div"); copy.className = "app-copy";
-    const name = document.createElement("div"); name.className = "app-name";
-    const status = document.createElement("p"); status.className = "app-status";
-    copy.append(name, status);
-    const action = document.createElement("div"); action.className = "app-action";
-    row.append(logo(app.name), copy, action);
-  }
-  const copy = row.children[1] as HTMLElement;
-  const name = copy.querySelector<HTMLElement>(".app-name")!;
-  const nameText = `${app.title}${app.maker ? ` ${app.maker}` : ""}`;
-  if (name.dataset.text !== nameText) {
-    name.dataset.text = nameText;
-    const maker = document.createElement("span"); maker.className = "app-maker"; maker.textContent = app.maker ?? "";
-    name.replaceChildren(document.createTextNode(app.title), ...(app.maker ? [document.createTextNode(" "), maker] : []));
-  }
-  const status = copy.querySelector<HTMLElement>(".app-status")!;
+type ActionKind = NonNullable<RowView["action"]>["kind"];
+
+function statusNodes(view: RowView): Node[] {
   const mark = view.tone === "warn" || view.tone === "failed" ? "warning" : view.tone === "busy" ? "spinner" : undefined;
-  if (status.dataset.text !== `${mark}:${view.status}`) {
-    status.dataset.text = `${mark}:${view.status}`;
-    status.replaceChildren(...(mark ? [icon(mark)] : []), document.createTextNode(view.status));
-  }
-  let line = copy.querySelector<HTMLElement>(".app-line");
+  return [...(mark ? [icon(mark)] : []), document.createTextNode(view.status)];
+}
+
+function actionButton(app: AgentApp, action: NonNullable<RowView["action"]>, act: (kind: ActionKind) => void): HTMLButtonElement {
+  const button = document.createElement("button");
+  button.type = "button"; button.className = action.kind === "open-page" ? "text-button" : "button secondary";
+  button.textContent = action.label;
+  if (action.kind !== "update") button.setAttribute("aria-label", `${action.label}: ${app.title}`);
+  button.addEventListener("click", () => act(action.kind));
+  return button;
+}
+
+/** The progress line, its bar and the installer's Details, kept outside any navigation button. */
+function renderExtra(holder: HTMLElement, view: RowView): void {
+  let line = holder.querySelector<HTMLElement>(".app-line");
   if (view.line || view.tone === "busy") {
-    if (!line) { line = document.createElement("p"); line.className = "app-line"; copy.append(line); }
+    if (!line) { line = document.createElement("p"); line.className = "app-line"; holder.prepend(line); }
     line.textContent = view.line ?? ""; line.title = view.line ?? "";
   } else line?.remove();
-  const bar = copy.querySelector(".app-bar");
+  const bar = holder.querySelector(".app-bar");
   if (view.tone === "busy" && !bar) {
-    const progress = document.createElement("div"); progress.className = "app-bar"; progress.setAttribute("aria-hidden", "true"); copy.append(progress);
+    const progress = document.createElement("div"); progress.className = "app-bar"; progress.setAttribute("aria-hidden", "true");
+    holder.querySelector(".app-line")!.after(progress);
   } else if (view.tone !== "busy") bar?.remove();
-  let details = copy.querySelector<HTMLDetailsElement>("details");
+  let details = holder.querySelector<HTMLDetailsElement>("details");
   if (view.detail) {
-    if (!details) { details = document.createElement("details"); const summary = document.createElement("summary"); summary.textContent = "Details"; details.append(summary, document.createElement("pre")); copy.append(details); }
+    if (!details) { details = document.createElement("details"); const summary = document.createElement("summary"); summary.textContent = "Details"; details.append(summary, document.createElement("pre")); holder.append(details); }
     details.querySelector("pre")!.textContent = view.detail;
   } else details?.remove();
-  const holder = row.children[2] as HTMLElement;
-  const key = view.action ? `${view.action.kind}:${view.action.label}` : view.tone === "ready" ? "ready" : "";
+}
+
+/** Render one row into `row`, reusing its nodes so a progress line does not rebuild it. The navigation button holds
+ *  the app's visible title, so its name "Open {title} setup" contains what it shows; the maker and status beside it
+ *  describe it, and its click area covers them. An action the row offers stays beside it, so one click still installs or signs in. */
+export function renderRow(row: HTMLElement, app: AgentApp, view: RowView, act: (kind: ActionKind) => void, open: () => void): void {
+  row.className = "app-row"; row.dataset.state = view.tone; row.dataset.app = app.name;
+  if (!row.firstChild) {
+    const main = document.createElement("div"); main.className = "app-main";
+    const head = document.createElement("span"); head.className = "app-head";
+    const nav = document.createElement("button"); nav.type = "button"; nav.className = "app-open";
+    const name = document.createElement("span"); name.className = "app-name";
+    const maker = document.createElement("span"); maker.className = "app-maker";
+    const status = document.createElement("span"); status.className = "app-status";
+    nav.append(name);
+    nav.addEventListener("click", open);
+    head.append(nav, maker);
+    main.append(logo(app.name), head, status, icon("chevron"));
+    const action = document.createElement("div"); action.className = "app-action";
+    const extra = document.createElement("div"); extra.className = "app-extra";
+    row.append(main, action, extra);
+  }
+  const main = row.children[0] as HTMLElement;
+  const nav = main.querySelector<HTMLButtonElement>(".app-open")!;
+  const name = nav.querySelector<HTMLElement>(".app-name")!;
+  const maker = main.querySelector<HTMLElement>(".app-maker")!;
+  if (name.textContent !== app.title) { name.textContent = app.title; nav.setAttribute("aria-label", `Open ${app.title} setup`); }
+  if (maker.textContent !== (app.maker ?? "")) maker.textContent = app.maker ?? "";
+  maker.id = `app-maker-${app.name}`;
+  const status = main.querySelector<HTMLElement>(".app-status")!;
+  status.id = `app-status-${app.name}`;
+  nav.setAttribute("aria-describedby", app.maker ? `${maker.id} ${status.id}` : status.id);
+  if (status.dataset.text !== `${view.tone}:${view.status}`) {
+    status.dataset.text = `${view.tone}:${view.status}`;
+    status.replaceChildren(...statusNodes(view));
+  }
+  renderExtra(row.children[2] as HTMLElement, view);
+  const holder = row.children[1] as HTMLElement;
+  const key = view.action ? `${view.action.kind}:${view.action.label}` : "";
   if (holder.dataset.key === key) return;
   holder.dataset.key = key;
-  if (view.action) {
-    const button = document.createElement("button");
-    button.type = "button"; button.className = "button secondary";
-    if (view.action.kind === "open-page") button.className = "text-button";
-    button.textContent = view.action.label;
-    if (view.action.kind !== "update") button.setAttribute("aria-label", `${view.action.label}: ${app.title}`);
-    const kind = view.action.kind;
-    button.addEventListener("click", () => act(kind));
-    holder.replaceChildren(button);
-  } else if (view.tone === "ready") {
-    const ready = document.createElement("span"); ready.className = "app-pill";
-    const dot = document.createElement("span"); dot.className = "dot connected"; dot.setAttribute("aria-hidden", "true");
-    ready.append(dot, "Ready", icon("chevron"));
-    holder.replaceChildren(ready);
-  } else holder.replaceChildren();
+  const focused = holder.contains(document.activeElement);
+  holder.replaceChildren(...(view.action ? [actionButton(app, view.action, act)] : []));
+  // A replaced action keeps the keyboard on its row: the new action, or the row's own button.
+  if (focused) (holder.querySelector<HTMLElement>("button") ?? nav).focus();
 }
+
+/** The focus ring is drawn on the row's whole part, outset by 2px, so that whole box, not only its button, is brought
+ *  inside the nearest scrolling ancestor, moving it as little as possible. */
+function revealInScroller(element: HTMLElement): void {
+  let scroller = element.parentElement;
+  while (scroller && !/(auto|scroll)/.test(getComputedStyle(scroller).overflowY)) scroller = scroller.parentElement;
+  if (!scroller) return;
+  const ring = 4;
+  const box = element.getBoundingClientRect(), view = scroller.getBoundingClientRect();
+  if (box.top - ring < view.top) scroller.scrollTop -= view.top - (box.top - ring);
+  else if (box.bottom + ring > view.bottom) scroller.scrollTop += Math.min(box.bottom + ring - view.bottom, box.top - ring - view.top);
+}
+
+/** One app's detail: what is known about its installation and account, and the action its row offers. */
+function renderDetail(body: HTMLElement, heading: HTMLElement, app: AgentApp, view: RowView, active: boolean, act: (kind: ActionKind) => void, disabled: boolean): void {
+  const installed = app.state !== "missing";
+  const version = installed && app.version ? ` · version ${app.version}` : "";
+  const installation = `${usesUv(app) ? installed ? "uv installed" : "uv not installed" : installed ? "Installed" : "Not installed"}${version}`;
+  const account = app.state === "signed-in" ? "Signed in" : app.state === "signed-out" ? "Not signed in"
+    : app.state === "auth-unknown" ? "Cotal couldn't check whether you're signed in." : undefined;
+  // The state's own words are the facts below; the row's sentence shows only for an action, a source or a blocker. A running
+  // action's sentence is the panel's progress line, so the detail does not repeat it.
+  const status = view.tone !== "busy" && (active || view.tone === "missing" || view.tone === "off" || app.pendingCodexUpdate) ? view.status : undefined;
+  const key = JSON.stringify([app.name, app.maker, installation, account, status, view.tone, view.line, view.detail, view.action, disabled]);
+  if (body.dataset.key === key) return;
+  body.dataset.key = key; body.dataset.state = view.tone;
+  const text = (className: string, value: string) => { const node = document.createElement("p"); node.className = className; node.textContent = value; return node; };
+  const fact = (label: string, value: string) => {
+    const row = document.createElement("div"), term = document.createElement("dt"), detail = document.createElement("dd");
+    term.textContent = label; detail.textContent = value; row.append(term, detail); return row;
+  };
+  const parts: Node[] = app.maker ? [text("app-detail-maker", app.maker)] : [];
+  if (status) { const line = document.createElement("p"); line.className = "app-status"; line.append(...statusNodes(view)); parts.push(line); }
+  const extra = document.createElement("div"); extra.className = "app-extra"; renderExtra(extra, view); parts.push(extra);
+  const facts = document.createElement("dl"); facts.className = "row-group app-facts";
+  facts.append(fact("Installation", installation), ...(account ? [fact("Account", account)] : []));
+  parts.push(facts);
+  if (usesUv(app)) parts.push(text("app-detail-note", "Cotal uses uv to set up Hermes when you start an agent."));
+  if (view.action) {
+    const holder = document.createElement("div"); holder.className = "app-action";
+    const button = actionButton(app, view.action, act);
+    if (view.action.kind !== "open-page") button.disabled = disabled;
+    holder.append(button); parts.push(holder);
+  }
+  const focused = body.contains(document.activeElement);
+  body.replaceChildren(...parts);
+  // Focus the person left in the body stays in the detail: on its new action, or on the heading.
+  if (focused) (body.querySelector<HTMLElement>(".app-action button:not(:disabled)") ?? heading).focus();
+}
+
+/** The window's parts for one app's detail, inside the Agent apps panel. */
+export interface AppDetailView { root: HTMLElement; logo: HTMLElement; title: HTMLElement; body: HTMLElement }
 
 export interface AgentAppsHost {
   platform(): string;
@@ -117,7 +189,7 @@ export class AgentApps {
   apps: AgentApp[] | undefined;
   management: AppResult["management"];
   private serviceOwner: ServiceOwner | undefined;
-  private installedBeforeOwnerChanged: string | undefined;
+  private installedBeforeOwnerChanged: { title: string; uv: boolean } | undefined;
   get readOnly(): boolean { return this.unknownChange || !!this.error || this.management !== undefined && this.management !== "local" && this.management !== "service"; }
   get showCheckAgain(): boolean { return this.unknownChange || !!this.error || !this.readOnly || this.management === "no-user-services"; }
   get showFixConnection(): boolean { return this.readOnly && !this.showCheckAgain && this.management !== "checking"; }
@@ -146,7 +218,29 @@ export class AgentApps {
   private actionsStarted = 0;
   /** The message says the service has not picked an install up; a refresh that succeeds clears it. */
   private servicePending = false;
+  /** The app whose detail is shown, by name, so a refresh that reorders the list keeps it. */
+  private selected: string | undefined;
+  /** Where focus goes on the next render: the shown detail's heading, or the row it was opened from. */
+  private focusNext: "detail" | string | undefined;
   constructor(private readonly host: AgentAppsHost) {}
+
+  /** Whether an app's detail is shown in place of the list. */
+  get detailOpen(): boolean { return this.selected !== undefined; }
+
+  /** Show one app's detail. Nothing is requested: it reads the list and the activity this window already has. */
+  open(name: string): void {
+    if (!this.apps?.some(app => app.name === name)) return;
+    this.selected = name; this.focusNext = "detail"; this.host.changed();
+  }
+
+  /** Leaving the Agent apps view returns it to its list, with nothing to focus. */
+  leave(): void { this.selected = undefined; this.focusNext = undefined; }
+
+  /** Back to the list, with focus on the row the detail was opened from. */
+  close(): void {
+    if (this.selected === undefined) return;
+    this.focusNext = this.selected; this.selected = undefined; this.host.changed();
+  }
 
   get busy(): boolean { return [...this.activity.values()].some(item => item.kind === "installing" || item.kind === "updating" || item.kind === "signing-in" || item.kind === "opening-recovery"); }
 
@@ -180,9 +274,28 @@ export class AgentApps {
       try {
         const result = await appRequest(this.host.request, { op: "agent-apps", ...(!observeOnly && (refresh || this.waitingForAgents) ? { refresh: true } : {}) }, undefined, backgroundRead ?? false);
         if (!refresh && (this.checkingAgain || this.actionsStarted !== sentAfter)) return;
+        const listedBefore = this.apps?.find(item => item.name === "codex");
         this.apps = orderedApps(result.apps ?? []); this.error = undefined;
         // A finished update's result stands until a list is accepted; from then on the row reads what the list says.
         for (const [name, activity] of this.activity) if (activity.kind === "updated") this.activity.delete(name);
+        // A failure stands while the list would still offer the same action; an unknown sign-in keeps a failed sign-in.
+        for (const app of this.apps) {
+          const activity = this.activity.get(app.name);
+          if (activity?.kind !== "failed") continue;
+          const next = rowView(app, undefined, this.host.platform()).action?.kind;
+          if (activity.action === "sign-in" && next === "check-again" && app.state === "auth-unknown") continue;
+          if (next !== activity.action) this.activity.delete(app.name);
+        }
+        // A replace prompt or a failed update gives way to the update's verified copy, or to a verification pending in a folder
+        // the previous list did not have pending; Windows folders compare without regard to letter case.
+        const codex = this.apps.find(item => item.name === "codex");
+        const recovery = this.activity.get("codex")?.kind;
+        if (codex && (recovery === "replace-required" || recovery === "update-failed")) {
+          const previousPending = listedBefore?.pendingCodexUpdate;
+          const pending = codex.pendingCodexUpdate;
+          const newlyPending = typeof pending === "string" && pending.length > 0 && (typeof previousPending !== "string" || pending.toLowerCase() !== previousPending.toLowerCase());
+          if (codex.selectedByUpdate === true && codex.state !== "missing" || newlyPending) this.activity.delete("codex");
+        }
         this.retireClaim();
         this.management = result.management;
         this.serviceOwner = result.serviceOwner;
@@ -265,7 +378,7 @@ export class AgentApps {
     const kind = replace ? "updating" : "installing";
     this.activity.set(name, { kind }); this.message = ""; this.actionsStarted++; this.host.changed();
     this.lastIdlePickup = -Infinity;
-    this.host.announce(replace ? "Checking Codex." : `Installing ${title}.`);
+    this.host.announce(replace ? "Checking Codex." : app && usesUv(app) ? "Installing uv for Hermes." : `Installing ${title}.`);
     try {
       const result = await appRequest(this.host.request, { op: "agent-app-install", name, ...(replace ? { replace } : {}) }, this.progress(name, kind));
       if (replace && (!result.app || result.app.state === "missing")) throw new Error("Cotal could not verify the installed Codex.");
@@ -275,14 +388,14 @@ export class AgentApps {
       if (result.serviceOwner) {
         this.management = "other-copy";
         this.serviceOwner = result.serviceOwner;
-        this.installedBeforeOwnerChanged = title;
+        this.installedBeforeOwnerChanged = { title, uv: !!app && usesUv(app) };
         this.servicePending = this.waitingForAgents = false;
         this.host.announce(this.ownerMessage);
         return;
       }
       this.servicePending = result.serviceRefresh?.state === "pending";
       this.waitingForAgents = result.serviceRefresh?.state === "pending" && result.serviceRefresh.reason === "agents-running";
-      this.message = installedMessage(title, result);
+      this.message = installedMessage(title, result, false, !!app && usesUv(app));
       if (result.serviceRefresh?.state !== "pending") this.claim = { name, kind: "install" };
       this.host.announce(this.message);
       if (!replace && result.app?.state === "signed-out") { signingIn?.(); await this.signIn(name, result); }
@@ -366,7 +479,7 @@ export class AgentApps {
     else void showActionProgress(progressCopy.signInAgentApp(app.title), () => this.signIn(app.name));
   }
 
-  renderPanel(list: HTMLElement, message: HTMLElement, refresh: HTMLButtonElement): void {
+  renderPanel(list: HTMLElement, message: HTMLElement, refresh: HTMLButtonElement, detail: AppDetailView, listParts: readonly HTMLElement[]): void {
     const text = this.error ?? this.message;
     if (message.textContent !== text) message.textContent = text;
     message.classList.toggle("error", !!this.error);
@@ -375,6 +488,10 @@ export class AgentApps {
     refresh.textContent = "Check again";
     list.setAttribute("aria-busy", String(this.checkingAgain));
     refresh.hidden = !this.showCheckAgain;
+    if (this.selected !== undefined && !this.apps?.some(app => app.name === this.selected)) { this.selected = undefined; this.focusNext = undefined; }
+    // The list stays in place while a detail shows, so rows keep their nodes, progress and positions.
+    for (const part of listParts) part.hidden = this.selected !== undefined && (part !== refresh.parentElement || !this.detailNeedsCheckAgain());
+    detail.root.hidden = this.selected === undefined;
     if (!this.apps) { if (!list.children.length) list.replaceChildren(); return; }
     const keys = new Set(this.apps.map(app => app.name));
     for (const node of Array.from(list.children)) if (!keys.has((node as HTMLElement).dataset.app ?? "")) node.remove();
@@ -382,11 +499,50 @@ export class AgentApps {
       let row = Array.from(list.children).find(node => (node as HTMLElement).dataset.app === app.name) as HTMLElement | undefined;
       if (!row) { row = document.createElement("li"); row.dataset.app = app.name; }
       if (list.children[index] !== row) list.insertBefore(row, list.children[index] ?? null);
-      const view = rowView(app, this.activity.get(app.name), this.host.platform());
-      if (this.readOnly && view.action?.kind !== "open-page" && view.action?.kind !== "check-again") delete view.action;
-      renderRow(row, app, view, kind => this.act(app, kind));
+      const view = this.view(app);
+      renderRow(row, app, view, kind => this.act(app, kind), () => this.open(app.name));
       row.querySelectorAll<HTMLButtonElement>(".app-action button:not(.text-button)").forEach(button => { button.disabled = this.busy || this.checkingAgain; });
     });
+    const shown = this.apps.find(app => app.name === this.selected);
+    if (shown) {
+      if (detail.root.dataset.app !== shown.name) {
+        detail.root.dataset.app = shown.name;
+        detail.logo.replaceChildren(logo(shown.name));
+      }
+      detail.title.textContent = shown.title;
+      const view = this.detailView(shown);
+      renderDetail(detail.body, detail.title, shown, view, this.activity.has(shown.name), kind => this.act(shown, kind), this.busy || this.checkingAgain);
+    }
+    const target = this.focusNext;
+    this.focusNext = undefined;
+    if (target === "detail" && shown) detail.title.focus({ preventScroll: true });
+    else if (target !== undefined && target !== "detail") {
+      const main = (Array.from(list.children) as HTMLElement[]).find(row => row.dataset.app === target)?.querySelector<HTMLElement>(".app-main");
+      main?.querySelector<HTMLElement>(".app-open")?.focus({ preventScroll: true });
+      if (main) revealInScroller(main);
+    }
+  }
+
+  /** A detail keeps the list's Check again only while what it shows says to choose it and the action it renders is not one. */
+  private detailNeedsCheckAgain(): boolean {
+    const shown = this.apps?.find(app => app.name === this.selected);
+    if (!shown || !this.showCheckAgain || this.detailView(shown).action?.kind === "check-again") return false;
+    const activity = this.activity.get(shown.name);
+    return this.unknownChange || !!this.error || this.management === "no-user-services" || this.servicePending && !this.waitingForAgents
+      || shown.state === "auth-unknown" || activity?.kind === "update-failed" && activity.recovery === "check-again";
+  }
+
+  /** What a detail renders: a read-only copy shows the facts and no action, as its list does; only an open sign-in page stays. */
+  private detailView(app: AgentApp): RowView {
+    const view = this.view(app);
+    if (this.readOnly && view.action?.kind !== "open-page") delete view.action;
+    return view;
+  }
+
+  private view(app: AgentApp): RowView {
+    const view = rowView(app, this.activity.get(app.name), this.host.platform());
+    if (this.readOnly && view.action?.kind !== "open-page" && view.action?.kind !== "check-again") delete view.action;
+    return view;
   }
 
 }

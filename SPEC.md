@@ -8532,15 +8532,19 @@ It grants the sixth, `label-purge`,
 when the credential belongs to an interactive grant whose signed scope includes `admin`; the
 `channel-purger` view holds only that one. The handler checks that the
 broker-authenticated caller is a proved interactive delegation root with a live user-auth grant and `tags`.
-A person may use these commands from their own signed-in web or terminal session. Started agents
-and connected chats cannot use these commands in this release, even if granted `tags`.
+A person may use these commands from their own signed-in web or terminal session. A Manager-started
+agent may also use `label-add`, `label-remove` and `label-set`, when every start in its chain is an issued
+spawn, the chain reaches a live interactive root of the same owner, and the agent and each link above
+it hold `tags` and channel read on that channel in their current grant. A started agent cannot call
+`label-list`, `label-list-many` or `label-purge`, and `label-purge` still needs `admin`. An agent started
+by a workflow run and a connected chat cannot call any label command, even if granted `tags`.
 It checks channel read against
 both the current grant and issued subscribe permissions. It checks all three before an admission
 and again before the reply. Revocation blocks new admissions; an edit already admitted may still commit afterward.
 If the final check refuses, a committed label and its audit entry remain.
 
-Each edit and its audit entry commit together. The audit identifies the credential's verified
-person and issued generation; callers cannot supply attribution. These commands have no
+Each edit and its audit entry commit together. The audit identifies the acting person or started
+agent and its owner, with the issued generation; callers cannot supply attribution. These commands have no
 operation ID and no replay. Clients MUST NOT rerun a mutation whose outcome is unknown. They can
 request a fresh list under current authority.
 

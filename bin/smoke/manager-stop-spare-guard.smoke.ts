@@ -51,6 +51,9 @@ const SPARE_COVERAGE = new Set([
   // Cells 2 and 3 call `first.stop()` so the sleeping Codex seat survives for the second Manager to wake;
   // teardown in `finally` stops both Managers with `{ withAgents: true }`.
   "implementations/manager/smoke/codex-wake-after-restart.smoke.ts",
+  // Its control calls `first.stop()` so the custodied Codex seat is released for the second Manager to adopt;
+  // teardown in `finally` stops with `{ withAgents: true }`.
+  "implementations/manager/smoke/codex-live-move.smoke.ts",
 ]);
 
 /**
@@ -237,7 +240,7 @@ for (const named of SPARE_COVERAGE) {
 }
 
 const managerSrc = readFileSync(join(ROOT, "implementations/manager/src/preservation.ts"), "utf8");
-const detach = managerSrc.match(/\n  releaseManagedAgents\(\): \{ failures: string\[\]; stop: ManagedAgent\[\] \} \{([\s\S]*?)\n  \}/)?.[1] ?? "";
+const detach = managerSrc.match(/\n  async releaseManagedAgents\(\): Promise<ReleaseReport> \{([\s\S]*?)\n  \}/)?.[1] ?? "";
 check("releaseManagedAgents is present in manager.ts", detach.includes("for (const a of [...this.agents.values()])"));
 check("releaseManagedAgents does not optional-chain close", !/close\?\./.test(detach), detach);
 // The PTY-release predicate lives in isProcessBoundSeat; releaseManagedAgents leaves such a seat for
@@ -247,7 +250,7 @@ check(
   "releaseManagedAgents validates PTY release before invoking handles",
   /if \(this\.isProcessBoundSeat\(a\)\) \{\s*stop\.push\(a\);\s*continue;/.test(detach)
     && /agent\.handle\.kind === "pty"/.test(processBound) && /typeof agent\.handle\.release !== "function"/.test(processBound)
-    && /a\.handle\.release\?\.\(\)/.test(detach),
+    && /a\.handle\.release\?\.\(\)/.test(detach) && /releaseConfirmed/.test(detach),
   { detach, processBound },
 );
 const custodialSrc = readFileSync(join(ROOT, "implementations/manager/src/runtime/custodial-pty.ts"), "utf8");

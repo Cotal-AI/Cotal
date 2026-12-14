@@ -837,12 +837,13 @@ read over `--on` what it defines.
 ## seats [#seats]
 
 ```bash
-cotal manager seats [--drain [--yes|--dry-run]] [--json|--plain]
+cotal manager seats [--drain [--yes|--dry-run] | --stop-held <seat-id> [--yes]] [--json|--plain]
 ```
 
 | Flag | Default | Meaning |
 |---|---|---|
 | `--drain` | off | Retire every seat whose agent has exited. A seat whose agent still runs is kept |
+| `--stop-held <seat-id>` | none | End one held seat. Anything that is not a held seat in this store is refused, and nothing is stopped |
 
 `cotal seats` is the older spelling, hidden from `cotal help`, and runs the same command. A drain
 asks first on a terminal and needs `--yes` in a script, as [Manager maintenance](cli-maintenance.mdx#manager-maintenance)
@@ -856,6 +857,8 @@ records under `COTAL_SEAT_ROOT` (default `~/.cotal/seats`), one line per seat:
 | State | Meaning |
 |---|---|
 | `live-child` | The agent process still runs. The seat is never signalled, and a manager can still adopt it |
+| `held` | A Manager released the agent and its custodian keeps it running for the next start of that Manager. `--drain` skips it |
+| `ended` | `--stop-held` ended a held agent. Its record stays, shown as `ended; its authority awaits retirement by the next start of Manager <instance-id>`, until that Manager's next start retires its authority and removes it. `--drain` leaves it to that start |
 | `childless` | The agent has exited, or the record comes from an earlier boot. `--drain` retires the seat |
 | `drained` | `--drain` proved the custodian and the agent gone and removed the record |
 | `refused` | The record cannot be read, carries no start or boot identity, this host publishes no boot identity, or the reap could not prove the processes gone. The record stays on disk |
@@ -881,7 +884,7 @@ its status, and lists each seat that Manager's next stop ends, under "Seats outs
 
 A Manager that does not answer within 3 seconds is listed as
 `<space>: Seats outside custody: unknown. The Manager did not answer.`
-`cotal doctor auth` prints the same lines under "Seats".
+`cotal doctor auth` prints the same lines under "Seats", a line for each held seat, `<seat-id>: held for the next start of Manager <instance-id> since <released-at>`, and one for each ended seat, `<seat-id>: ended; its authority awaits retirement by the next start of Manager <instance-id>`. When it cannot read the custody store it prints `Held seats: unknown. The local custody store at <path> could not be read.`
 That refusal and an unreadable record signal nothing. A refusal from the reap itself can come after the drain already
 sent `SIGKILL` to the custodian. Its detail names the pid or process group the reap could not prove
 gone, so check those processes before you retry. The command exits non-zero when any record is

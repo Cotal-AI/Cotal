@@ -14,6 +14,8 @@ import { withTimeout } from "./manager-timeout.js";
 import type { Manager, ManagerPreservationPlan, ManagerPreserveFailure, ManagerPreserveOptions, ManagerPreserveResult, ManagerResumeAgent, ManagerResumeInventory } from "./manager.js";
 import { checkSeatRecordLaunch, checkV2SeatRecordLaunch, HeldSeatRecordError, parseResumeControlArgs, readReleasedSeatReference, readSeatRecord, reportHeldSeatRecord, seatRecordPath, writeReleasedSeatReference, writeSeatRecord } from "./resume.js";
 import { custodyRoot } from "./runtime/custodial-pty.js";
+import { RetainedAgentRefusalError } from "./remote-authority.js";
+import type { ReleaseOutcome } from "@cotal-ai/seat";
 import { requireRuntimeReap } from "./runtime/index.js";
 import type { AgentHandle } from "./runtime/index.js";
 import type { ManagedAgent } from "./seat-types.js";
@@ -128,8 +130,23 @@ export function preservationDeps(m: Manager): PreservationDeps {
   };
 }
 
+/** What a stop's release did: the seats left for the caller to stop, the handles that threw, and per
+ *  released seat whether its custodian confirmed it holds the seat for the next claim. */
+export interface ReleaseReport {
+  failures: string[];
+  stop: ManagedAgent[];
+  seats: Record<string, "held" | "not held" | "no reply">;
+}
+
+/** A handle that can confirm its release (a custodial seat's, see `@cotal-ai/seat` releaseConfirmed). */
+type ConfirmingHandle = AgentHandle & { releaseConfirmed?: () => Promise<ReleaseOutcome> };
+
 /** Preserving the manager for a restart: prepare, commit and abort, the cut that releases or tears down each seat, and adoption of released seats at the next start. */
 export class Preservation {
+  /** The last normal stop's release report. Read it in the same tick as the awaited releaseManagedAgents
+   *  call, since the next release replaces it. */
+  lastRelease: ReleaseReport | undefined;
+
   constructor(private readonly config: Readonly<ManagerConfig>, private readonly deps: PreservationDeps, private readonly state: ManagerStartState, private readonly parts: Pick<ManagerParts, "seatStop">) {}
 
   // The Manager members these bodies read, under their Manager names. Each reads through its dep at
@@ -556,10 +573,14 @@ export class Preservation {
    *  connection and race the next manager's. `stop` is every seat left for the caller to stop and
    *  retire now: an in-process seat, a seat the runtime already reports gone, and a seat whose record
    *  could not be written, because a released seat nobody can find again is the leak this stop must
-   *  not create. */
-  releaseManagedAgents(): { failures: string[]; stop: ManagedAgent[] } {
+   *  not create. `seats` says, per released seat, whether its custodian confirmed it holds the seat for
+   *  the next claim. The confirmations are awaited together, so one that never answers costs its
+   *  bound once per stop, and a seat that is not held is still released. */
+  async releaseManagedAgents(): Promise<ReleaseReport> {
     const failures: string[] = [];
     const stop: ManagedAgent[] = [];
+    const seats: ReleaseReport["seats"] = {};
+    const confirmations: Promise<void>[] = [];
     for (const a of [...this.agents.values()]) {
       if (this.hasHeldSeatRecord(a)) continue;
       if (this.isProcessBoundSeat(a)) {
@@ -595,14 +616,31 @@ export class Preservation {
         }
       }
       try {
-        a.handle.release?.();
+        const confirm = (a.handle as ConfirmingHandle).releaseConfirmed;
+        if (typeof confirm === "function") {
+          const name = a.name;
+          confirmations.push(confirm.call(a.handle).then(
+            (outcome) => { seats[name] = outcome.state === "held" ? "held" : outcome.state === "no-reply" ? "no reply" : "not held"; },
+            () => { seats[name] = "no reply"; },
+          ));
+        } else {
+          a.handle.release?.();
+          seats[a.name] = "not held";
+        }
         a.suppressCleanup = true;
         this.agents.delete(a.name);
       } catch (e) {
         failures.push(`${a.name}: ${rejectionText(e)}`);
       }
     }
-    return { failures, stop };
+    await Promise.all(confirmations);
+    const words = Object.values(seats);
+    if (words.length) {
+      const count = (word: string) => words.filter((w) => w === word).length;
+      console.error(`• manager: released ${words.length} seats: ${count("held")} held, ${count("not held")} not held, ${count("no reply")} no reply`);
+    }
+    this.lastRelease = { failures, stop, seats };
+    return this.lastRelease;
   }
 
   /** Take back user-mode seats a previous manager released while they were still running. A seat
@@ -631,11 +669,18 @@ export class Preservation {
     if (record.version === "cotal-seat-record/v2" && record.instanceId !== this.managerInstanceId) return;
     if (record.version === "cotal-seat-record/v2")
       checkV2SeatRecordLaunch(seatRecordPath(this.config.workspaceRoot, this.config.space, name), record, reference.lifecycleUid);
+    // Only a closed typed refusal says the lifecycle can never come back; then the seat is claimed and
+    // retired as a despawn retires it. Any other failure, a read error or timeout included, leaves it held.
+    let refused: RetainedAgentRefusalError | undefined;
     try {
       await this.validateRetainedAuthority(record.agent);
     } catch (e) {
-      console.error(`! ${name}: the released seat's record was not adopted: ${rejectionText(e)}`);
-      return;
+      if (!(e instanceof RetainedAgentRefusalError)) {
+        console.error(`! ${name}: the released seat's record was not adopted: ${rejectionText(e)}`);
+        return;
+      }
+      refused = e;
+      console.error(`! ${name}: the released seat's lifecycle was refused (${e.reason}); stopping and retiring it`);
     }
     const held = this.agents.get(name);
     if (held?.lifecycleUid === reference.lifecycleUid) return;
@@ -718,15 +763,18 @@ export class Preservation {
       },
     };
     this.agents.set(name, agent);
-    this.watchExit(agent);
-    if (agent.control) {
-      void triggerLiveConnectorMove({
-        ep: this.ep,
-        agents: this.agents,
-        managerInstanceId: this.managerInstanceId,
-        expectedGeneration: this.config.expectedConnectorGeneration,
-        agent,
-      });
+    if (refused) await this.teardownManagedAgents([agent]);
+    else {
+      this.watchExit(agent);
+      if (agent.control) {
+        void triggerLiveConnectorMove({
+          ep: this.ep,
+          agents: this.agents,
+          managerInstanceId: this.managerInstanceId,
+          expectedGeneration: this.config.expectedConnectorGeneration,
+          agent,
+        });
+      }
     }
   }
 }

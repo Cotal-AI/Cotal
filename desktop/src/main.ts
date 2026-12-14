@@ -1637,7 +1637,9 @@ function updateService(retry = true): void {
   if (!upgradeNeeded || stage !== "finished" || running === undefined || running > 0) return;
   if (busy || setupActive || loginActive || Date.now() < nextServiceUpdate) return;
   if (!initialized || !el("repair-panel").hidden || !refreshOwnership.confirmed(retry)) return;
-  el<HTMLButtonElement>("connect").click();
+  // A click on a disabled Connect did nothing, before action() marks the window busy; the window's own setup keeps that.
+  if (el<HTMLButtonElement>("connect").disabled) return;
+  void connect("service");
   // One automatic setup per interval while the service stays older, counted from the attempt that went.
   if (setupActive) nextServiceUpdate = Date.now() + 600_000;
 }
@@ -1999,9 +2001,9 @@ function applyPendingStatus(read: boolean, after?: () => void): void {
   const pending = read ? refresh() : applyStatus(status!, current, true);
   void pending.then(after).catch(error => { if (current()) refusal(error, true); });
 }
-async function action(message: string, fn: () => Promise<unknown>, anchor?: string, onProgress?: (end: () => void) => void): Promise<void> {
+async function action(message: string | undefined, fn: () => Promise<unknown>, anchor?: string, onProgress?: (end: () => void) => void): Promise<void> {
   if (busy) return; busy = true; refreshGeneration++; buttons();
-  const endProgress = beginActionProgress(message, anchor);
+  const endProgress = message === undefined ? () => {} : beginActionProgress(message, anchor);
   onProgress?.(endProgress);
   const visit = homeVisit;
   try { await fn(); } catch (error) { if (visit === homeVisit) refusal(error); }
@@ -2195,7 +2197,13 @@ el("sign-in-again").addEventListener("click", () => {
   beginSignIn();
   if (recoverSignIn) el<HTMLFormElement>("login-form").requestSubmit();
 });
-el("connect").addEventListener("click", () => void action(progressCopy.connect, async () => {
+/** Set up the selected space. The person's Connect shows its progress; the window bringing an older service onto its
+ *  version shows none, because Home's card already says what the service is doing. */
+function connect(origin: "person" | "service"): Promise<void> {
+  return action(origin === "person" ? progressCopy.connect : undefined, connectSelectedSpace);
+}
+el("connect").addEventListener("click", () => void connect("person"));
+async function connectSelectedSpace(): Promise<void> {
   if (connected() || selectionPending || applicationRefusals.get(selectedSpace()) === "missing" || addingSpace && connections.has(selectedSpace()) || !ready || !selectedSpace()) return;
   if (networkState(computerSummary(computerAccount ? computerSpaces(computerAccount) : [], false)) === "offline") return;
   const space = selectedSpace(); const idp = providers.get(space) ?? el<HTMLInputElement>("provider").value.trim();
@@ -2234,7 +2242,7 @@ el("connect").addEventListener("click", () => void action(progressCopy.connect, 
     } else state("unavailable", space);
     throw error;
   } finally { setupActive = false; setupWaitStarted = undefined; }
-}));
+}
 el("disconnect").addEventListener("click", () => void action(progressCopy.disconnectSpace(shownSpaceLabel(accountSpaces.get(selectedSpace())?.label, selectedSpace())), async () => {
   const space = selectedSpace(); instances.delete(space);
   const result = await request({ op: "service-disconnect", space });
@@ -2330,7 +2338,9 @@ el("connection-status").addEventListener("click", () => {
   }
 });
 function renderApps(): void {
-  agentApps.renderPanel(el("app-list"), el("apps-message"), el<HTMLButtonElement>("apps-refresh"));
+  agentApps.renderPanel(el("app-list"), el("apps-message"), el<HTMLButtonElement>("apps-refresh"),
+    { root: el("app-detail"), logo: el("app-detail-logo"), title: el("app-detail-title"), body: el("app-detail-body") },
+    ["apps-title", "apps-description", "apps-actions", "apps-group-heading", "app-list", "apps-footer"].map(id => el(id)));
   const management = agentApps.management;
   el("apps-local").hidden = management !== "local" || stage === "finished";
   const ownerMessage = agentApps.ownerMessage;
@@ -2384,6 +2394,7 @@ function syncViewTabs(): void {
 }
 function selectView(id: typeof viewTabs[number], showAppsProgress = false): void {
   const changed = appsOpen !== (id === "view-apps") || settingsOpen !== (id === "view-settings");
+  if (id !== "view-apps") agentApps.leave();
   if (settingsOpen && id !== "view-settings") { stopReviewGeneration++; clearStopReview(); clearServiceReview(); }
   appsOpen = id === "view-apps";
   settingsOpen = id === "view-settings";
@@ -2566,6 +2577,9 @@ el("setup-installer").addEventListener("click", event => { event.preventDefault(
 el("settings-download").addEventListener("click", () => void openInstaller());
 el("apps-fix-connection").addEventListener("click", () => { selectView("view-connection"); el("connection-title").focus(); });
 el("apps-refresh").addEventListener("click", () => void showActionProgress(progressCopy.readApps, () => agentApps.load(true)));
+el("app-detail-back").addEventListener("click", () => agentApps.close());
+// Focus can rest on the page itself after an action replaces its button, so Escape is caught for the whole Agent apps view.
+document.addEventListener("keydown", event => { if (event.key === "Escape" && appsOpen && agentApps.detailOpen && !event.defaultPrevented) { event.preventDefault(); event.stopPropagation(); agentApps.close(); } });
 window.addEventListener("focus", () => { if (isTauri() && !agentApps.busy && (appsOpen || agentApps.apps && Date.now() - appsLoadedAt > 30_000)) void agentApps.load(); });
 el("account-outcome-back").addEventListener("click", () => { clearAccountOutcomeState(); renderSettings(); el("settings-title").focus(); });
 el("account-outcome-retry").addEventListener("click", () => {

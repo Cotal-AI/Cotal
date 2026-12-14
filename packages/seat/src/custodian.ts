@@ -6,6 +6,7 @@ import Headless from "@xterm/headless";
 import { SerializeAddon } from "@xterm/addon-serialize";
 import { discardSeatArtifacts } from "./artifacts.js";
 import { ControllerFence, assignmentOf } from "./controller-fence.js";
+import { SeatHold, holdLifecycleOf, holdPath } from "./hold.js";
 import { peerCredentials } from "./peercred.js";
 import { preferSeatForOomKill } from "./oom.js";
 import {
@@ -56,6 +57,18 @@ export interface CustodianLaunch {
   /** The space and Manager instance this seat serves, both or neither (see `SeatAssignment`). */
   space?: string;
   managerInstanceId?: string;
+  /** The seat's lifecycle, given only to a seat its holder's release holds for the next claim with
+   *  no time bound (see `SeatHold`). Needs the assignment. */
+  holdLifecycleUid?: string;
+}
+
+/** Remove `path`, which may already be gone. */
+function removeIfPresent(path: string): void {
+  try {
+    unlinkSync(path);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+  }
 }
 
 function send(sock: Socket, msg: ServerMessage): void {
@@ -68,13 +81,10 @@ export async function runCustodian(launch: CustodianLaunch): Promise<void> {
     throw new Error(`custody transport unsupported on ${process.platform}`);
   }
   const assignment = assignmentOf(launch);
+  const holdLifecycle = holdLifecycleOf(launch.holdLifecycleUid, assignment !== undefined);
 
   mkdirSync(dirname(launch.socket), { recursive: true, mode: 0o700 });
-  try {
-    unlinkSync(launch.socket);
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
-  }
+  removeIfPresent(launch.socket);
 
   // Removes the launch's files, logging rather than throwing: a refused path must not take down the
   // custodian of a live seat.
@@ -236,11 +246,8 @@ export async function runCustodian(launch: CustodianLaunch): Promise<void> {
     controllers.clear();
     waiters.clear();
     dataSubs.clear();
-    try {
-      unlinkSync(launch.socket);
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
-    }
+    removeIfPresent(launch.socket);
+    hold?.settle();
     // The custody record is retained on disk until verified reaping can consume it;
     // reapSeat proves kernel process identities and removes the record directory.
     process.exit(0);
@@ -257,7 +264,7 @@ export async function runCustodian(launch: CustodianLaunch): Promise<void> {
    * reader of its PTY; the settle that follows its exit is the ordinary one.
    */
   const armUnattended = (): void => {
-    if (settling || !ready || unattendedTimer || controllers.size > 0) return;
+    if (settling || !ready || unattendedTimer || controllers.size > 0 || fence.held) return;
     unattendedTimer = setTimeout(() => {
       unattendedTimer = undefined;
       if (settling || controllers.size > 0) return;
@@ -423,9 +430,10 @@ export async function runCustodian(launch: CustodianLaunch): Promise<void> {
     ...(launch.artifacts?.length ? { artifacts: launch.artifacts, artifactRoot: launch.artifactRoot } : {}),
     ...assignment,
   };
+  const hold = holdLifecycle && assignment ? new SeatHold(holdPath(launch.recordPath), holdLifecycle, assignment.managerInstanceId, note) : undefined;
   const fence = new ControllerFence(launch.id, launch.token, assignment, {
     clients, controllers, dataSubs, waiters, attended: disarmUnattended, unattended: armUnattended,
-  });
+  }, hold);
 
   server = createServer((sock) => {
     const reader = new FrameReader();
@@ -534,7 +542,7 @@ export async function runCustodian(launch: CustodianLaunch): Promise<void> {
       case "release": {
         if (req.op === "claim") fence.claim(sock, req.gen);
         else fence.release(sock);
-        send(sock, req.op === "claim" ? { id: req.id, ok: true, op: "claim", gen: req.gen } : { id: req.id, ok: true, op: "release", gen: req.gen });
+        send(sock, req.op === "claim" ? { id: req.id, ok: true, op: "claim", gen: req.gen } : { id: req.id, ok: true, op: "release", gen: req.gen, held: fence.held });
         return;
       }
       case "snapshot": {
@@ -589,6 +597,8 @@ export async function runCustodian(launch: CustodianLaunch): Promise<void> {
         send(sock, { id: req.id, ok: true, op: "stop" });
         return;
       }
+      // The person's socket is ended with the answer, so the settle that follows the child's exit is not held open by it.
+      case "stop-held": hold?.markStopped(); stopChild("graceful"); send(sock, { id: req.id, ok: true, op: "stop-held" }); sock.end(); return;
       case "wait-exit": {
         markGone();
         if (!alive) {

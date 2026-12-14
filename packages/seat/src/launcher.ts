@@ -7,6 +7,7 @@ import { discardSeatArtifacts } from "./artifacts.js";
 import { assertSeatId, capabilityToken, exitPath, processStartToken, processStatFields, recordPath, seatId, socketPath, writePrivate, type SeatRecord, readRecord } from "./record.js";
 import { unattendedMs, assertSocketPathFits, unsupportedTransport } from "./protocol.js";
 import { assignmentOf } from "./controller-fence.js";
+import { holdLifecycleOf } from "./hold.js";
 
 export interface SeatLaunchSpec {
   command: string;
@@ -33,6 +34,9 @@ export interface LaunchSeatOpts {
    *  launched without them serves only a protocol v1 controller. */
   space?: string;
   managerInstanceId?: string;
+  /** The seat's lifecycle uid, for a seat its holder's release holds for the next claim with no time
+   *  bound. Needs the assignment. Omitted, a release arms the unattended clock, as before. */
+  holdLifecycleUid?: string;
   /** A program that starts the custodian for this launch, run as `program ...args node custodian ...`:
    *  a caller that must place the custodian outside its own process tree (a service manager's scope)
    *  passes it. `program` must be an absolute path and nothing resolves it on PATH; `args` are passed
@@ -198,6 +202,7 @@ export function launchSeat(opts: LaunchSeatOpts): SeatRecord {
 function startCustodian(opts: LaunchSeatOpts, artifactRoot: string) {
   if (process.platform !== "linux") throw unsupportedTransport();
   const assignment = assignmentOf(opts);
+  const holdLifecycleUid = holdLifecycleOf(opts.holdLifecycleUid, assignment !== undefined);
   const wrapper = checkedWrapper(opts.wrapper);
   mkdirSync(opts.root, { recursive: true, mode: 0o700 });
   const id = assertSeatId(opts.id ?? seatId());
@@ -228,6 +233,7 @@ function startCustodian(opts: LaunchSeatOpts, artifactRoot: string) {
     ...(opts.spec.artifacts?.length ? { artifacts: opts.spec.artifacts, artifactRoot } : {}),
     run,
     ...assignment,
+    ...(holdLifecycleUid === undefined ? {} : { holdLifecycleUid }),
     // Resolved HERE, not in the custodian: the custodian's environment is scrubbed to `PATH` plus the
     // run marker, so it cannot read an override the caller set.
     unattendedMs: unattendedMs(),
