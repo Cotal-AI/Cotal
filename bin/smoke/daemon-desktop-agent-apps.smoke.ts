@@ -92,7 +92,7 @@ function request(target: Isolated, body: Record<string, unknown>, timeoutMs = 12
 }
 const resultOf = (frames: Frame[]) => frames.at(-1)!;
 const appsOf = (frames: Frame[]) => (resultOf(frames).result!.apps as App[]);
-const progressOf = (frames: Frame[], name: string) => frames.filter(frame => frame.event === "agent-app-progress" && frame.name === name).map(frame => frame.line!);
+const progressOf = (frames: Frame[], name: string) => frames.filter(frame => frame.event === "agent-app-progress" && frame.name === name && typeof frame.line === "string").map(frame => frame.line!);
 
 async function waitFor<T>(read: () => T | Promise<T>, what: string, signal?: AbortSignal): Promise<NonNullable<T>> {
   const deadline = Date.now() + 15_000;
