@@ -4645,7 +4645,7 @@ export const scenarios = [
   } })),
   { name: "surface-service-stopped", state: { installed: true, signedIn: true, serviceStopped: true, stoppedByYou: true, account: { mode: "account", hostSupport: "supported", spaces: [] } }, expect: async page => {
     assert.equal(await page.locator("#sidebar-status-word").textContent(), "Needs you");
-    assert.equal(await page.locator("#connection-description").textContent(), "You stopped the background service. Start it to run agents on this computer again.");
+    assert.equal(await page.locator("#connection-description").textContent(), "Start it to manage agents on this computer.");
     assert.equal(await page.locator("#footer-note").isHidden(), true);
   } },
   // A daemon that answers is not an account. A Manager that is still starting stays Starting.
