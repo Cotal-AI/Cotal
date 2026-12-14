@@ -39,6 +39,7 @@ import {
   type AgentHandle, type Presence,
 } from "@cotal-ai/core";
 import { drainSeats, processStartToken } from "@cotal-ai/seat";
+import { smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
 import "../../../extensions/pi/dist/index.js";
 import * as authPkg from "../../auth/dist/index.js";
 import { openLifecycleRegistry, readLifecycleHeadForOperation } from "../../auth/src/lifecycle-registry.js";
@@ -50,7 +51,6 @@ import { readReleasedSeatReference, seatRecordPath } from "../src/resume.js";
 const repoRoot = resolve(import.meta.dirname, "../../..");
 const bin = join(repoRoot, "bin", "dist", "cotal.js");
 const piBinDir = process.env.COTAL_SMOKE_PI_BIN_DIR ?? join(repoRoot, "extensions", "pi", "node_modules", ".bin");
-process.env.DO_NOT_TRACK = "1";
 process.env.COTAL_SKIP_ASSIST = "1";
 process.env.COTAL_NO_UPDATE_CHECK = "1";
 process.argv[1] = bin;
@@ -226,7 +226,7 @@ try {
 
   await m1.manager.stop();
   firstStopped = true;
-  const ended = spawnSync(process.execPath, [bin, "manager", "seats", "--stop-held", reference!.id, "--yes", "--json"], { env: process.env, encoding: "utf8", timeout: 30_000 });
+  const ended = spawnSync(process.execPath, [bin, "manager", "seats", "--stop-held", reference!.id, "--yes", "--json"], { env: smokeTelemetryEnv(process.env), encoding: "utf8", timeout: 30_000 });
   const gone = start !== undefined && await until(() => processStartToken(pid) !== start, 15_000);
   // The census keeps the ended seat until its Manager's next start retires it.
   const listedEnded = await until(async () => (await drainSeats(seatRoot)).some((e) => e.id === reference!.id && (e.state as string) === "ended"), 10_000);
