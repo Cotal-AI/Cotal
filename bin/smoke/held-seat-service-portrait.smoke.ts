@@ -180,6 +180,8 @@ const lastSetupStep = (stderr: string): string => {
 };
 /** How long the Manager gets to answer, read by status, after a setup that did not return it answering. */
 const SETUP_BUDGET_MS = 90_000;
+/** The states of a seat inventory entry (packages/seat/src/reap.ts, `SeatInventoryEntry.state`). Only the count of each is printed. */
+const SEAT_STATES = ["live-child", "held", "ended", "childless", "drained", "refused"] as const;
 const bridge = async (body: Record<string, unknown>): Promise<any> => {
   const out = await runBounded("/bin/sh", ["-c", 'printf \'%s\\n\' "$2" | "$0" "$1" daemon desktop --daemon-home "$3"', process.execPath, cli, JSON.stringify(body), daemonHome],
     { cwd: project, env: fixtureEnv, timeoutMs: 175_000 });
@@ -276,11 +278,16 @@ try {
   const setupOutcome = closedWord(setupEnvelope?.outcome, OUTCOMES);
   const setupStep = lastSetupStep(setupRun.stderr);
   const spawned = answering ? await run(["spawn", "--harness", "held-portrait-stand-in", "--on", instanceId!, "--name", seatName, "--detach", "--no-events", "--space", space, "--json"]) : undefined;
-  const appeared = spawned?.exit === 0 && await until(() => existsSync(join(root, "seat.pid")), 30_000);
+  // The marker is waited for only after a spawn that exited 0, and the wait is recorded apart from whether the marker was there.
+  const markerWaitRan = spawned?.exit === 0;
+  const appeared = markerWaitRan && await until(() => existsSync(join(root, "seat.pid")), 30_000);
   seatPid = appeared ? Number(readFileSync(join(root, "seat.pid"), "utf8")) : undefined;
   seatStart = seatPid ? processStartToken(seatPid) : undefined;
-  const entries = await drainSeats(seatRoot).catch(() => []);
+  // An unreadable census is told apart from an empty one: the read failing is its own word, and no entry is invented.
+  let censusRead: "ok" | "failed" = "ok";
+  const entries = await drainSeats(seatRoot).catch(() => { censusRead = "failed"; return []; });
   const custodied = entries.filter((entry) => entry.state === "live-child").length;
+  const spawnEnvelope = json(spawned?.stdout ?? "");
   // The facts behind R0 print as short lines of their own, each under the 330 characters a receipt filter keeps, before the cell's own line.
   console.log(`INFO R0 setup ${JSON.stringify({ installed, setupExit: setupRun.timeout ? "timeout" : setupRun.exit, setupOutcome, setupCode, setupCauseCode, setupStep })}`);
   console.log(`INFO R0 manager ${JSON.stringify({ managerState: managerWord, managerStartupFailure: lastStatus.startupFailure, managerRestarts: lastStatus.restarts, managerHasReason: lastStatus.hasReason,
@@ -288,6 +295,11 @@ try {
   console.log(`INFO R0 status ${JSON.stringify({ statusPolls: polls, statusExit: lastStatus.exit, statusOutcome: lastStatus.outcome, statusCode: lastStatus.code, statusCauseCode: lastStatus.causeCode,
     statusResultObject: lastStatus.resultObject, statusManagerRows: lastStatus.managerRows })}`);
   console.log(`INFO R0 status-keys ${lastStatus.keys}`);
+  // The seat's own steps, as closed words and counts: the one spawn the suite makes (never repeated), the marker wait, and the census read. No child text and no id.
+  console.log(`INFO R0 spawn ${JSON.stringify({ spawnRan: spawned !== undefined, spawnExit: spawned === undefined ? "none" : spawned.timeout ? "timeout" : spawned.exit ?? "none", spawnStartError: spawned?.error !== undefined,
+    spawnOutputCut: spawned?.truncated === true, spawnOutcome: closedWord(spawnEnvelope?.outcome, OUTCOMES), spawnCode: errorCode(spawnEnvelope?.error?.code), spawnCauseCode: causeCode(spawnEnvelope?.error?.cause?.code) })}`);
+  console.log(`INFO R0 marker ${JSON.stringify({ markerWaitRan, markerObserved: appeared === true, censusRead, censusEntries: entries.length,
+    censusStates: Object.fromEntries(SEAT_STATES.map((state) => [state, entries.filter((entry) => entry.state === state).length])) })}`);
   grade(LINES[0], userctl(["show-environment"])?.status === 0 && answering && appeared === true && seatStart !== undefined && custodied === 1,
     { userManager: true, hostedManager: answering, seatStarted: appeared === true, censusEntries: entries.length, custodied });
   need(LINES[0]);
