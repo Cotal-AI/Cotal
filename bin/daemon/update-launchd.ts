@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { writeSecretFileAtomic } from "@cotal-ai/core";
 import { assertSystemdSource, createSystemdSource } from "@cotal-ai/cli/service-systemd-files";
 import { darwinLaunchdJob } from "@cotal-ai/seat";
-import { homeCotalDir, logicalExecutionEntry, readLocalRecordSource, UPDATE_HOUR_MS } from "@cotal-ai/workspace";
+import { homeCotalDir, logicalExecutionEntry, readLocalRecordSource, UPDATE_DAY_MS, UPDATE_HOUR_MS } from "@cotal-ai/workspace";
 import { daemonStartedByOwnedService } from "./install.js";
 import { daemonPaths } from "./endpoint.js";
 import { processBirth } from "./lifetime.js";
@@ -84,9 +84,13 @@ export function launchUpdateDisposition(jobPid: number | undefined, runnerAlive:
   return done ? "completed" : "failed";
 }
 
+/** The settlement's refusal of a failure count it cannot add to exactly. Callers tell it from any other throw by this class. */
+export class LaunchUpdateBudgetRefusal extends Error {}
+
 export function launchUpdateFailureCount(current: number, beforeHandoff: number): number {
-  if (![current, beforeHandoff].every(value => Number.isSafeInteger(value) && value >= 0)) throw new Error("automatic update failure budget is invalid");
-  return Math.max(current, beforeHandoff + 1);
+  const counted = Number.isSafeInteger(current) && current >= 0 && Number.isSafeInteger(beforeHandoff) && beforeHandoff >= 0 ? Math.max(current, beforeHandoff + 1) : -1;
+  if (!Number.isSafeInteger(counted) || counted < 0) throw new LaunchUpdateBudgetRefusal("automatic update failure budget is invalid");
+  return counted;
 }
 
 function groupHasMembers(pgid: number): boolean {
@@ -152,9 +156,15 @@ export function cleanLaunchUpdate(): "pending" | "failed" | "completed" | "absen
     const source = readLocalRecordSource(attemptPath, 64 * 1024, true);
     if (!source) throw new Error("automatic update attempt record is missing");
     const attempt = JSON.parse(source.toString("utf8"));
-    if (!Number.isInteger(attempt.failures) || attempt.failures < 0) throw new Error("automatic update failure budget is invalid");
-    // The receipt captures the prior count. Repeating after a partial cleanup cannot count twice.
-    writeSecretFileAtomic(attemptPath, `${JSON.stringify({ ...attempt, failures: launchUpdateFailureCount(attempt.failures, recorded.failures), result: expired ? UPDATE_HANDOFF_TIMEOUT : `launchd updater exited without confirming completion${UPDATE_RETRY_SUFFIX}`, next: Date.now() + UPDATE_HOUR_MS })}\n`);
+    // Both counts are checked before anything branches on them: an unsafe one is refused, and the receipt and the record stay.
+    if (![attempt.failures, recorded.failures].every(value => Number.isSafeInteger(value) && value >= 0)) throw new LaunchUpdateBudgetRefusal("automatic update failure budget is invalid");
+    // An updater that counted itself has recorded its own wait and result, and a repeated cleanup finds that count too: neither is rewritten.
+    // Only a record that still reads as one is kept. Otherwise the stop is counted here from the receipt's prior count, with the wait the count earns.
+    const counted = attempt.failures > recorded.failures && typeof attempt.result === "string" && Number.isFinite(attempt.next);
+    if (!counted) {
+      const failures = launchUpdateFailureCount(attempt.failures, recorded.failures);
+      writeSecretFileAtomic(attemptPath, `${JSON.stringify({ ...attempt, failures, result: expired ? UPDATE_HANDOFF_TIMEOUT : `launchd updater exited without confirming completion${UPDATE_RETRY_SUFFIX}`, next: Date.now() + (failures >= 2 ? UPDATE_DAY_MS : UPDATE_HOUR_MS) })}\n`);
+    }
   }
   assertSystemdSource(recorded.source, recorded.sha256, true);
   rmSync(launchUpdateResultPath(), { force: true });
