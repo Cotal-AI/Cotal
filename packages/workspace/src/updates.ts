@@ -295,11 +295,11 @@ export function recordUpdateReleaseHold(version: string, next: number): void {
   saveAttempt({ version, failures: previous?.version === version ? previous.failures ?? 0 : 0, result: "waiting for release hold", next });
 }
 
-/** Record an automatic attempt this account cannot make. No retry is scheduled until a successful manual update records a new result. */
+/** Record an automatic attempt this account cannot make. It counts no failure and is tried again in an hour, so a refusal the person has since cleared does not stay. */
 export function recordUpdateRefusal(version: string, reason: string): void {
   if (process.env.COTAL_AUTO_UPDATE !== "1") return;
   const previous = readRecord("update-attempt.json") as { failures?: number } | undefined;
-  saveAttempt({ version, failures: previous?.failures ?? 0, result: reason, next: Number.MAX_SAFE_INTEGER });
+  saveAttempt({ version, failures: previous?.failures ?? 0, deferred: reason, result: reason, next: Date.now() + 3600_000 });
 }
 
 /** Keep a tombstone so completion is an atomic write, rather than an unlink race. */
