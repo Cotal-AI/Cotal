@@ -1,3 +1,4 @@
+import { progressCopy } from "./action-progress";
 import { agentInventory } from "./agents";
 import { launchReady, networkState, TEMPORARY_COPY, type ComputerAccount } from "./model";
 
@@ -198,13 +199,15 @@ export function appliedUpdateProgress(receipt: AppUpdateReceipt | undefined, sta
  *  only a fact from the updater does (a recorded activation failure, a generation reason). After 30 s the ordinary
  *  restarting line says it is taking longer; a more specific line from the daemon is kept as it is. */
 export function restartWaitProgress(receipt: AppUpdateReceipt | undefined, status: Record<string, unknown> | undefined, waitedMs: number | undefined, statusRead = true): { text: string; failed?: true; agentsKeepRunning?: true } | undefined {
-  const progress = appliedUpdateProgress(receipt, status);
   if (receipt && serviceNotConfirmed(receipt) && status?.version !== receipt.target) {
     // No verdict from the record until one status read has completed, answered or ended by its own limit: the service may already be
     // answering on the target, and Repair needed must not be painted for a moment first.
     if (!statusRead) return { text: RESTARTING };
     return { text: `Cotal ${receipt.target} is installed, but its background service has not answered. Repair starts it.`, failed: true };
   }
+  // Before the service has answered once there is nothing to say it is restarting: it is being checked.
+  if (receipt?.phase === "installed" && !statusRead && status === undefined && !continuityLoss(receipt)) return { text: progressCopy.readService };
+  const progress = appliedUpdateProgress(receipt, status);
   if (progress && !progress.failed && waitedMs !== undefined && waitedMs >= 30_000) {
     if (progress.text === RESTARTING) return { ...progress, text: RESTARTING_SLOWLY };
     // The agents sentence stays only where the ordinary line already says it, from the same fact.
