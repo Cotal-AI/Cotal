@@ -1168,6 +1168,7 @@ try {
     process.env.COTAL_DEFAULT_AGENT = "run-answer-stub";
     console.log = (...a: unknown[]) => { LOGS.push(a.map(String).join(" ")); };
     let startOut = "", resumeOut = "", hostedId = "";
+    let starterNc: Awaited<ReturnType<typeof connect>> | undefined;
     let hostedReply: ReplyT | undefined;
     let hostedView: RunStatusViewT | undefined;
     try {
@@ -1180,9 +1181,20 @@ try {
       await Promise.race([own.orphan, deadline(15_000, undefined, { ref: false })]);
       const hosted = await parkedRun(files.hosted);
       hostedId = hosted.id;
-      const serviceC = await resolveService(nc!, spaceA, "manager", caller, { deadlineMs: 10_000 });
+      // The resuming caller is the run's own: the operator's admission names the process that started the run, and the cell reads it
+      // and resumes as that caller (same owner, actor and lifecycle uid) with an issued credential, so the manager accepts the resume.
+      // Who may resume a run is graded by run-resume-modes, not here.
+      const readerNc = await connect({ servers: brokerA.servers, ...standaloneConnectOpts({ creds: await mintCreds(auth, newIdentity(), "run-mediator", { runMediator: { endpoint: "manager", runId: hostedId, takeoverId: newTakeoverId(), instanceId: mintLifecycleUid(), epoch: 1 } }), tls: false }), maxReconnectAttempts: 0 });
+      let starter: EpCallerT;
+      try { starter = (await readRunAdmission(await jetstreamManager(readerNc), spaceA, "manager", hostedId)).admission.caller; } finally { await readerNc.close(); }
+      const starterIssued = { generation: mintGeneration(Math.floor(Date.now() / 1000) + 172_800), acceptedToken: mintAcceptedToken() };
+      const starterCaller = { owner: starter.owner, actor: starter.actor, uid: starter.uid, generation: starterIssued.generation } as EpCallerT;
+      const starterCreds = await withIssuerSession({ servers: brokerA.servers, space: spaceA, auth, tls: false }, (s) =>
+        mintCreds(auth, newIdentity(), "agent", { principal: { owner: starter.owner, actor: starter.actor }, lifecycleUid: starter.uid, capabilities: ["run", "role:worker"], allowPublish: [eventChannel({ owner: starter.owner, actor: starter.actor })], expiresInSeconds: 3600, issued: starterIssued, issuance: { mode: "issue", store: s.store, accepted: s.accepted, sources: [] } }));
+      starterNc = await connect({ servers: brokerA.servers, ...standaloneConnectOpts({ creds: starterCreds, tls: false }), maxReconnectAttempts: 0 });
+      const serviceC = await resolveService(starterNc, spaceA, "manager", starterCaller, { deadlineMs: 10_000 });
       const callC = async (command: string, args?: Record<string, unknown>): Promise<ReplyT> =>
-        (await invokeCommand(nc!, spaceA, serviceC, command, args, { deadlineMs: 30_000, currentEpoch: async () => serviceC.responder.epoch })).reply;
+        (await invokeCommand(starterNc!, spaceA, serviceC, command, args, { deadlineMs: 30_000, currentEpoch: async () => serviceC.responder.epoch })).reply;
       await waitForRunGate(callC);
       hostedReply = await callC("run-resume", { runId: hostedId });
       await cliB(["answer", hostedId, "/checkpoint:approve#0"], { by: "dana", value: '"yes"' });
@@ -1196,6 +1208,7 @@ try {
       console.log = realLog;
       delete process.env.COTAL_DEFAULT_AGENT;
       process.exitCode = undefined;
+      await starterNc?.drain().catch(() => starterNc?.close());
     }
     const seen = (name: string) => launchSeen.filter((s) => s.name.includes(name));
     c("the operator's own --local start passes a spawn's launchOptions to the connector",
