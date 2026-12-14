@@ -1,0 +1,315 @@
+/**
+ * What the stopped background service says about a seat a custodian still holds (`bin/smoke/stopped-portrait-held-seat.smoke.ts`).
+ *
+ * Each cell drives the built `cotal daemon desktop` bridge, the entry Settings uses, against a daemon home and a custody store
+ * written by hand, with no daemon running, no hosted Manager, no service manager and no signal. The systemd tools are the recording
+ * stand-ins `daemon-service-manage.smoke.ts` uses. A held seat names this process as its running child, so its start identity is read
+ * from this process's own `/proc/<pid>/stat` and no other process is read. Nothing printed names a seat, a space or an identity:
+ * states, counts and closed words only.
+ *
+ * The held evidence is a display-only member `heldAgents` on the `service` reply, never part of `agents` or `lines`:
+ *   absent | { state: "read", agents: [{ id, label }] } | { state: "unknown" }.
+ * The seat root is `<HOME>/.cotal/seats` of the bridge's own environment, the root a hosted Manager always uses, since the daemon's
+ * `COTAL_SEAT_ROOT` never reaches it.
+ *
+ * Predicted at main 13b2d8fbed, per cell (no `heldAgents` member exists there, so every cell that asserts one reads FAIL):
+ *  - M1 to M9 and M11 to M13 assert the member: FAIL. M10 reads M6's reply, which carries no member at main, so it FAILs on the member
+ *    check; it reads NOT REACHED only when M6's setup did not hold.
+ *  - M14 (a blocked hold file makes the member unknown within the bound): FAIL on the member. M15 (a Stop preview answered while
+ *    that read runs): PASS, since no portrait read touches custody at main.
+ *  - M16 agents and lines are what a home without the seat reads: PASS (control). M17 the seat root is unchanged by the read: PASS (control).
+ *  - T4a a bare restart with a held seat asks and restarts nothing: PASS (control, pinned).
+ *  - T4b, T4c, T4d one confirmation reaches the action once, with a held seat: each graded only when its no-seat control reached the
+ *    action once, otherwise NOT REACHED; where reached, PASS (control: at main a held seat is not read at all).
+ *  - T4e each reply equals the no-seat control's reply: PASS where its action was reached.
+ *  - M18 a cleanup record and a remote Manager identity that disagree: NOT REACHED (the fixture needs the identity's keys).
+ *  Expected at main: 8 passed (M15 to M17 and T4a to T4e), 14 failed (M1 to M14), 1 not reached (M18).
+ * A cell whose setup did not produce what it says reads NOT REACHED, which is neither passed nor failed.
+ */
+import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { bootToken, processStartToken, seatId } from "@cotal-ai/seat";
+import { smokeTelemetryOff } from "@cotal-ai/smoke-kit";
+import { spaceSegment } from "@cotal-ai/workspace";
+
+if (process.platform !== "linux") {
+  console.log("GATED the suite drives the Linux recording systemd stand-in; nothing was started");
+  process.exit(0);
+}
+
+const LINES = [
+  "M1 a held seat of the home's registered Manager is listed once in heldAgents, with its typed label and a held: id",
+  "M2 the same lifecycle recorded twice is listed once",
+  "M3 a held seat no registration carries, after a complete read of the home, is left out: read, with no agent",
+  "M4 a held seat that matches none, beside a registration with no instance id, is unknown",
+  "M5 a held seat beside a refused custody record is unknown",
+  "M6 a refused custody record alone is unknown",
+  "M7 a held seat whose instance two registrations carry is unknown",
+  "M8 an ended seat is left out: read, with no agent",
+  "M9 a record whose child is gone is left out: read, with no agent",
+  "M10 an unknown member carries only its state: no name, no count and no id anywhere in the reply",
+  "M11 a COTAL_SEAT_ROOT in the daemon's environment makes the member unknown",
+  "M12 more custody records than the cap makes the member unknown",
+  "M13 a hold file over the size cap makes the member unknown",
+  "M14 a hold file that blocks a read makes the member unknown within the bound",
+  "M15 a Stop preview is answered while a portrait read is blocked",
+  "M16 agents and lines read as they do with no held seat",
+  "M17 the seat root is the same before and after the portrait read",
+  "M18 a cleanup record and a remote Manager identity that disagree make the member unknown",
+  "T4a a bare restart with a held seat and no managed agent asks, and restarts nothing",
+  "T4b one confirmation of Restart with a held seat reaches the restart once",
+  "T4c one confirmation of Remove with a held seat reaches the removal once",
+  "T4d one confirmation of Stop with a held seat reaches the stop once",
+  "T4e the reply of Restart, Remove and Stop is the one a home with no held seat gives",
+] as const;
+type Line = typeof LINES[number];
+const graded = new Map<Line, boolean>();
+const reasons = new Map<Line, string>();
+const grade = (line: Line, ok: boolean, facts: Record<string, boolean | number | string | null>): void => {
+  graded.set(line, ok);
+  console.log(`${ok ? "PASS" : "FAIL"} ${line} ${JSON.stringify(facts)}`);
+};
+const notReached = (line: Line, why: string): void => { reasons.set(line, why); };
+
+const LIFECYCLE = "stoppedportraitlifecycleuid1";
+const INSTANCE = "stopped-portrait-instance-a";
+const OTHER_INSTANCE = "stopped-portrait-instance-b";
+const SEAT = "synthetic-seat";
+const TITLE = "Acme";
+const LABEL = `${SEAT} in ${TITLE}`;
+const boot = bootToken();
+const own = processStartToken(process.pid);
+const bridge = fileURLToPath(new URL("../dist/cotal.js", import.meta.url));
+const fixture = readFileSync(new URL("fixtures/daemon-systemd-tool.mjs", import.meta.url), "utf8");
+const scratch = realpathSync(mkdtempSync(join(tmpdir(), "stopped-portrait-")));
+const runtime = mkdtempSync(join("/tmp", "cotal-sp-"));
+chmodSync(runtime, 0o700);
+const ready = (path: string): void => { mkdirSync(path, { recursive: true, mode: 0o700 }); chmodSync(path, 0o700); };
+
+type Registration = { space: string; instanceId?: string; unreadable?: true; title?: string };
+type Held = { child: "live" | "gone"; hold?: { state: "held" | "ended"; instanceId?: string; lifecycleUid?: string }; unreadable?: true; padHold?: number; fifoHold?: true };
+type Case = { registrations: Registration[]; seats: Held[]; extraEnv?: NodeJS.ProcessEnv; filler?: number };
+type Frame = { event?: string; ok?: boolean; result?: Record<string, unknown>; error?: { code?: string } };
+type Setup = { env: NodeJS.ProcessEnv; home: string; cotalHome: string; calls: string; seatRoot: string; installed: boolean };
+
+function writeSeat(root: string, seat: Held): void {
+  const id = seatId();
+  const dir = join(root, id);
+  ready(dir);
+  if (seat.unreadable) { writeFileSync(join(dir, "record.json"), "{not json", { mode: 0o600 }); return; }
+  const record = { version: 1, id, name: SEAT, socket: join(dir, "seat.sock"), token: "synthetic-token", custodianPid: process.pid, childPid: process.pid,
+    custodianStart: own, childStart: seat.child === "live" ? own : "1", bootId: boot, space: "synthetic-space", managerInstanceId: seat.hold?.instanceId ?? INSTANCE };
+  writeFileSync(join(dir, "record.json"), `${JSON.stringify(record)}\n`, { mode: 0o600 });
+  if (seat.fifoHold) { spawnSync("mkfifo", [join(dir, "hold.json")]); return; }
+  if (seat.hold) {
+    const body = JSON.stringify({ v: 1, [seat.hold.state === "ended" ? "ended" : "held"]: true, instanceId: seat.hold.instanceId ?? INSTANCE,
+      lifecycleUid: seat.hold.lifecycleUid ?? LIFECYCLE, releasedAt: "2026-12-14T00:00:00.000Z", gen: 1 });
+    writeFileSync(join(dir, "hold.json"), seat.padHold ? `${body}${" ".repeat(seat.padHold)}` : body, { mode: 0o600 });
+  }
+}
+
+/** One daemon home, one custody store and one mesh registry, all written by hand. The home is installed first with the recording stand-in, as
+ *  daemon-service-manage.smoke.ts does, since the portrait reads a stopped service only for a home with an installed unit receipt. */
+function place(name: string, testCase: Case): Setup {
+  const root = join(scratch, name);
+  const homeDir = join(root, "home"), cotal = join(root, "cotal"), config = join(root, "config"), native = join(root, "native"), state = join(root, "state");
+  for (const dir of [root, homeDir, cotal, config, native, state, join(cotal, "daemon"), join(cotal, "meshes"), join(config, "systemd", "user")]) ready(dir);
+  const seatRoot = join(homeDir, ".cotal", "seats");
+  ready(join(homeDir, ".cotal")); ready(seatRoot);
+  const daemonHome = join(cotal, "daemon");
+  const unitName = `cotal-daemon-${createHash("sha256").update(realpathSync(daemonHome)).digest("hex").slice(0, 16)}.service`;
+  const contextFile = join(root, "context.json"), calls = join(root, "calls.jsonl");
+  writeFileSync(contextFile, `${JSON.stringify({ home: realpathSync(homeDir), config: realpathSync(config), calls, units: [unitName], unitFileState: "enabled",
+    environmentOutput: `HOME=${realpathSync(homeDir)}\nXDG_CONFIG_HOME=${realpathSync(config)}` })}\n`, { mode: 0o600 });
+  for (const tool of ["systemctl", "loginctl"]) writeFileSync(join(native, tool), `#!${process.execPath}\n${fixture}`, { mode: 0o700 });
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_") && !["NODE_OPTIONS", "NODE_PATH"].includes(key)));
+  Object.assign(env, { HOME: realpathSync(homeDir), USER: "smoke", LOGNAME: "smoke", COTAL_HOME: cotal, XDG_CONFIG_HOME: config, XDG_RUNTIME_DIR: runtime, XDG_STATE_HOME: state,
+    PATH: `${native}:/usr/bin:/bin`, DAEMON_UNIT_FIXTURE: contextFile, NO_COLOR: "1", ...smokeTelemetryOff });
+  const installed = spawnSync(process.execPath, [bridge, "daemon", "install", "--daemon-home", daemonHome, "--json"], { cwd: root, env, encoding: "utf8", timeout: 60_000 }).status === 0;
+  // A registered space is a directory under <daemon home>/daemon, the folder the product reads, beside a mesh record that carries its title.
+  for (const registration of testCase.registrations) {
+    const dir = join(daemonHome, "daemon", spaceSegment(registration.space));
+    ready(dir);
+    const rootOfSpace = join(root, "space-root"); ready(rootOfSpace);
+    if (registration.unreadable) writeFileSync(join(dir, "manager-cleanup.json"), "{not json", { mode: 0o600 });
+    else writeFileSync(join(dir, "manager-cleanup.json"), `${JSON.stringify({ version: 1, space: registration.space, provider: "cotal-auth", root: rootOfSpace,
+      storeIdentity: { kind: "fs", root: rootOfSpace, id: "00000000-0000-4000-8000-000000000000" }, ...(registration.instanceId !== undefined ? { instanceId: registration.instanceId } : {}), phase: "hosted" })}\n`, { mode: 0o600 });
+    writeFileSync(join(cotal, "meshes", `${spaceSegment(registration.space)}.json`), `${JSON.stringify({ space: registration.space, server: "nats://127.0.0.1:4222",
+      root: rootOfSpace, mode: "open", ts: "2020-01-01T00:00:00.000Z", ...(registration.title ? { catalogName: registration.title } : {}) })}\n`, { mode: 0o600 });
+  }
+  for (const seat of testCase.seats) writeSeat(seatRoot, seat);
+  for (let n = 0; n < (testCase.filler ?? 0); n++) writeSeat(seatRoot, { child: "gone" });
+  Object.assign(env, testCase.extraEnv ?? {});
+  return { env, home: daemonHome, cotalHome: cotal, calls, seatRoot, installed };
+}
+
+const frameOf = (stdout: string): Frame | undefined => {
+  try { return stdout.trim().split("\n").filter(Boolean).map((row) => JSON.parse(row) as Frame).filter((row) => row.event === "result").at(-1); } catch { return undefined; }
+};
+function ask(setup: Setup, body: Record<string, unknown>): Frame | undefined {
+  const run = spawnSync(process.execPath, [bridge, "daemon", "desktop", "--daemon-home", setup.home], { cwd: setup.cotalHome, env: setup.env, encoding: "utf8", timeout: 60_000, input: `${JSON.stringify(body)}\n` });
+  return frameOf(run.stdout);
+}
+/** The same request without blocking this process, answered as soon as its result frame is printed: the frame and the milliseconds it took. The child is ended by its own handle. */
+function askAsync(setup: Setup, body: Record<string, unknown>, limitMs: number): Promise<{ frame: Frame | undefined; ms: number | undefined }> {
+  return new Promise((done) => {
+    const started = Date.now();
+    const child = spawn(process.execPath, [bridge, "daemon", "desktop", "--daemon-home", setup.home], { cwd: setup.cotalHome, env: setup.env, stdio: ["pipe", "pipe", "ignore"] });
+    let out = "", settled = false;
+    const finish = (): void => {
+      if (settled) return;
+      settled = true; clearTimeout(timer);
+      const frame = frameOf(out);
+      child.kill("SIGKILL");
+      done({ frame, ms: frame ? Date.now() - started : undefined });
+    };
+    const timer = setTimeout(finish, limitMs);
+    child.stdout!.on("data", (chunk: Buffer) => { out += chunk.toString(); if (frameOf(out)) finish(); });
+    child.once("close", finish);
+    child.stdin!.end(`${JSON.stringify(body)}\n`);
+  });
+}
+
+const operations = (setup: Setup): string[] => {
+  try { return readFileSync(setup.calls, "utf8").trim().split("\n").filter(Boolean).map((row) => (JSON.parse(row) as { operation: string }).operation); } catch { return []; }
+};
+const held = (instanceId = INSTANCE, lifecycleUid = LIFECYCLE): Held => ({ child: "live", hold: { state: "held", instanceId, lifecycleUid } });
+const A: Registration = { space: "space-a", instanceId: INSTANCE, title: TITLE };
+
+type Member = { state?: unknown; agents?: Array<{ id?: unknown; label?: unknown }> } | undefined;
+const memberOf = (frame: Frame | undefined): Member => (frame?.result?.heldAgents ?? undefined) as Member;
+const kind = (member: Member): string => member === undefined ? "absent" : member.state === "read" ? `read-${member.agents?.length ?? "x"}` : member.state === "unknown" ? "unknown" : "other";
+
+const countOf = (value: unknown): number => (Array.isArray(value) ? value.length : -1);
+const facts = (frame: Frame | undefined): Record<string, string | number> => ({ availability: String(frame?.result?.availability ?? "absent"), member: kind(memberOf(frame)),
+  agents: countOf(frame?.result?.agents), lines: countOf(frame?.result?.lines) });
+
+/** The portrait of a case, or undefined when the setup did not hold (stand-in not installed, or the portrait is not a stopped one). */
+function portrait(name: string, testCase: Case): { setup: Setup; frame: Frame } | undefined {
+  const setup = place(name, testCase);
+  if (!setup.installed) return undefined;
+  const frame = ask(setup, { op: "service" });
+  return frame?.ok === true && frame.result?.availability === "stopped" ? { setup, frame } : undefined;
+}
+
+function snapshot(root: string): string {
+  const rows: string[] = [];
+  const walk = (dir: string, prefix: string): void => {
+    for (const entry of readdirSync(dir).sort()) {
+      const info = lstatSync(join(dir, entry));
+      rows.push(`${prefix}${entry}|${info.isDirectory() ? "d" : info.isFIFO() ? "p" : "f"}|${info.size}|${(info.mode & 0o7777).toString(8)}|${Math.floor(info.mtimeMs)}`);
+      if (info.isDirectory()) walk(join(dir, entry), `${prefix}${entry}/`);
+    }
+  };
+  walk(root, "");
+  return createHash("sha256").update(rows.join("\n")).digest("hex");
+}
+
+async function cases(): Promise<void> {
+  const control = portrait("control", { registrations: [A], seats: [] });
+  const controlFacts = control ? { agents: JSON.stringify(control.frame.result?.agents), lines: JSON.stringify(control.frame.result?.lines) } : undefined;
+
+  const m1 = portrait("m1", { registrations: [A], seats: [held()] });
+  if (!m1) for (const line of [LINES[0], LINES[15], LINES[16]]) notReached(line, "setup-did-not-hold");
+  else {
+    const member = memberOf(m1.frame);
+    const one = member?.state === "read" && member.agents?.length === 1;
+    grade(LINES[0], one && member!.agents![0]!.label === LABEL && String(member!.agents![0]!.id).startsWith("held:"), facts(m1.frame));
+    const before = snapshot(m1.setup.seatRoot);
+    const again = ask(m1.setup, { op: "service" });
+    const afterRead = snapshot(m1.setup.seatRoot);
+    grade(LINES[16], again?.ok === true && before === afterRead, { sameTree: before === afterRead, availability: String(again?.result?.availability ?? "absent") });
+    if (controlFacts === undefined) notReached(LINES[15], "control-did-not-hold");
+    else grade(LINES[15], JSON.stringify(m1.frame.result?.agents) === controlFacts.agents && JSON.stringify(m1.frame.result?.lines) === controlFacts.lines, facts(m1.frame));
+  }
+
+  const grid: Array<[Line, Case, (member: Member) => boolean]> = [
+    [LINES[1], { registrations: [A], seats: [held(), held()] }, (m) => m?.state === "read" && m.agents?.length === 1],
+    [LINES[2], { registrations: [A], seats: [held(OTHER_INSTANCE, "stoppedportraitlifecycleuid2")] }, (m) => m?.state === "read" && m.agents?.length === 0],
+    [LINES[3], { registrations: [A, { space: "space-b" }], seats: [held(OTHER_INSTANCE, "stoppedportraitlifecycleuid2")] }, (m) => m?.state === "unknown"],
+    [LINES[4], { registrations: [A], seats: [held(), { child: "gone", unreadable: true }] }, (m) => m?.state === "unknown"],
+    [LINES[5], { registrations: [A], seats: [{ child: "gone", unreadable: true }] }, (m) => m?.state === "unknown"],
+    [LINES[6], { registrations: [A, { space: "space-b", instanceId: INSTANCE, title: "Beta" }], seats: [held()] }, (m) => m?.state === "unknown"],
+    [LINES[7], { registrations: [A], seats: [{ child: "gone", hold: { state: "ended", instanceId: INSTANCE } }] }, (m) => m?.state === "read" && m.agents?.length === 0],
+    [LINES[8], { registrations: [A], seats: [{ child: "gone", hold: { state: "held", instanceId: INSTANCE } }] }, (m) => m?.state === "read" && m.agents?.length === 0],
+    [LINES[10], { registrations: [A], seats: [held()], extraEnv: { COTAL_SEAT_ROOT: "/var/empty/not-the-managers-root" } }, (m) => m?.state === "unknown"],
+    [LINES[11], { registrations: [A], seats: [held()], filler: 70 }, (m) => m?.state === "unknown"],
+    [LINES[12], { registrations: [A], seats: [{ child: "live", hold: { state: "held", instanceId: INSTANCE }, padHold: 70 * 1024 }] }, (m) => m?.state === "unknown"],
+  ];
+  const outcomes = new Map<Line, Frame>();
+  for (const [index, [line, testCase, check]] of grid.entries()) {
+    const got = portrait(`grid-${index}`, testCase);
+    if (!got) { notReached(line, "setup-did-not-hold"); continue; }
+    outcomes.set(line, got.frame);
+    grade(line, check(memberOf(got.frame)), facts(got.frame));
+  }
+
+  // M10: an unknown member is its state and nothing else, and nothing in the whole reply carries the seat's name or a held id.
+  const unreadReply = outcomes.get(LINES[5]);
+  if (!unreadReply) notReached(LINES[9], "no-unknown-reply-to-read");
+  else {
+    const member = memberOf(unreadReply);
+    const text = JSON.stringify(unreadReply);
+    grade(LINES[9], member?.state === "unknown" && Object.keys(member as object).length === 1 && !text.includes(SEAT) && !text.includes("held:"), { member: kind(member), keys: Object.keys(member ?? {}).length, named: text.includes(SEAT), heldId: text.includes("held:") });
+  }
+
+  // M14 and M15: a hold file that blocks a read (a FIFO with no writer). The member is unknown inside the bound, and a Stop preview on the same home is answered meanwhile.
+  const slow = place("slow", { registrations: [A], seats: [{ child: "live", fifoHold: true }] });
+  if (!slow.installed) { notReached(LINES[13], "setup-did-not-hold"); notReached(LINES[14], "setup-did-not-hold"); }
+  else {
+    const reading = askAsync(slow, { op: "service" }, 15_000);
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    const preview = await askAsync(slow, { op: "stop" }, 15_000);
+    const slowReply = await reading;
+    grade(LINES[13], memberOf(slowReply.frame)?.state === "unknown" && slowReply.ms !== undefined && slowReply.ms < 8_000, { member: kind(memberOf(slowReply.frame)), answeredWithinBound: slowReply.ms !== undefined && slowReply.ms < 8_000 });
+    // One request is one process here, so this shows the portrait read holds no lock a Stop needs; it does not show one event loop serving both.
+    grade(LINES[14], preview.frame?.ok === true && preview.frame.result?.state === "needs-confirm" && preview.ms !== undefined && preview.ms < 8_000, { state: String(preview.frame?.result?.state ?? "absent"), answeredWithinBound: preview.ms !== undefined && preview.ms < 8_000 });
+  }
+  notReached(LINES[17], "the-fixture-needs-the-remote-manager-identity-keys");
+
+  // T4: every cell is graded only where the same request on a home with no held seat reached its action exactly once.
+  const bare = place("bare", { registrations: [A], seats: [held()] });
+  if (!bare.installed) notReached(LINES[18], "setup-did-not-hold");
+  else {
+    const before = operations(bare).length;
+    const reply = ask(bare, { op: "restart" });
+    const steps = operations(bare).slice(before);
+    grade(LINES[18], reply?.ok === true && reply.result?.state === "needs-confirm" && !steps.includes("restart"), { state: String(reply?.result?.state ?? "absent"), restarted: steps.includes("restart") });
+  }
+  const replies = new Map<string, [Frame | undefined, Frame | undefined]>();
+  for (const [op, line, action, outcome] of [["restart", LINES[19], "restart", "restarted"], ["remove-service", LINES[20], "disable", "removed"], ["stop", LINES[21], "stop", "stopped"]] as const) {
+    const run = (withSeat: boolean): { frame: Frame | undefined; actions: number; installed: boolean } => {
+      const setup = place(`${op}-${withSeat ? "held" : "free"}`, { registrations: [A], seats: withSeat ? [held()] : [] });
+      if (!setup.installed) return { frame: undefined, actions: 0, installed: false };
+      const before = operations(setup).length;
+      const frame = ask(setup, { op, confirm: true, agents: [] });
+      return { frame, actions: operations(setup).slice(before).filter((step) => step === action).length, installed: true };
+    };
+    const free = run(false), withSeat = run(true);
+    const controlOnce = free.installed && free.frame?.ok === true && free.frame.result?.state === outcome && free.actions === 1;
+    if (!withSeat.installed || !controlOnce) { notReached(line, withSeat.installed ? "the-control-without-a-held-seat-did-not-reach-its-action-once" : "setup-did-not-hold"); continue; }
+    grade(line, withSeat.frame?.ok === true && withSeat.frame.result?.state === outcome && withSeat.actions === 1, { state: String(withSeat.frame?.result?.state ?? "absent"), actions: withSeat.actions });
+    replies.set(op, [free.frame, withSeat.frame]);
+  }
+  if (replies.size === 0) notReached(LINES[22], "no-control-reached-its-action");
+  else grade(LINES[22], [...replies.values()].every(([free, withSeat]) => JSON.stringify(free?.result) === JSON.stringify(withSeat?.result)), { compared: replies.size });
+}
+
+try { await cases(); }
+catch (error) { console.log(`FATAL ${error instanceof Error ? error.name : "error"}`); process.exitCode = 1; }
+finally {
+  rmSync(scratch, { recursive: true, force: true });
+  rmSync(runtime, { recursive: true, force: true });
+}
+
+let passed = 0, failed = 0, unreached = 0;
+for (const line of LINES) {
+  const value = graded.get(line);
+  if (value === undefined) { unreached++; console.log(`NOT REACHED ${line} (${reasons.get(line) ?? "no-grade"})`); } else if (value) passed++; else failed++;
+}
+console.log(`stopped-portrait-held-seat: ${passed} passed, ${failed} failed, ${unreached} not reached`);
+if (!process.exitCode) process.exitCode = failed === 0 && unreached === 0 ? 0 : 1;
