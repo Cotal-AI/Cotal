@@ -1301,10 +1301,14 @@ const noSecondTake = async (a: SetupApp) => {
   // A settled window keeps asking on its existing tick, so that it can see a later setup; asking again is not taking
   // again, and the same attempt is not acted on twice.
   const applied = seen(a).applied, applies = a.applyArgs.length;
+  const abouts = () => a.calls.filter(call => call.op === "about").length;
+  const aboutsBefore = abouts();
   await ownTicks(a);
   assert.equal(a.receiptReads.taken, 1, "the result is taken once");
   assert.equal(seen(a).applied, applied, "the same attempt is not presented again");
-  assert.equal(a.applyArgs.length, applies, "and not applied again");
+  assert.equal(a.applyArgs.length, applies, "and not applied again: no second automatic finish");
+  // The repeated ask is cheap: it reads the result answer only, and does not read about or ownership again each tick.
+  assert.equal(abouts(), aboutsBefore, "no about or ownership request per tick once settled");
 };
 
 // A window opened after setup ended, under today's bare start-up answer (legacy, labelled: these are the controls
