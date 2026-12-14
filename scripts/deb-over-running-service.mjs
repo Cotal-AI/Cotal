@@ -16,7 +16,18 @@ const harness = 'upgrade-standin';
 const firstSeat = 'deb_proof_worker';
 const secondSeat = 'deb_proof_second';
 const marker = 'deb-rehearsal-seat-ready';
-const versions = ['0.189.0', '0.199.7'];
+const storeMarkerName = 'rehearsal-store-marker';
+const storeMarkerBytes = 16;
+// Every package the rehearsal may install: its release version, the size and sha256 of the file, and how the installed service's
+// ExecStart names its Node. `packaged` is the old bundled runtime launcher; `retained` is the copy of the packaged Node that the
+// service keeps under its own state folder (0.199.7 and later).
+const packages = {
+  '0.189.0': { sha256: 'b9112d04b4353447f7f6f4701ab35d4313c4c6bf0992a53621b64f33878f3d5c', node: 'packaged' },
+  '0.199.7': { sha256: 'bef8de5b025851cd65c6e98d0ac1bf5166fcb05db97c47720985309d957b863e', node: 'retained' },
+  '0.205.1': { sha256: '8df70e939beebc753f588b5b2651eed1aa743339f5cdd7d7e8bb020dda6ee322', bytes: 73531044, node: 'retained' },
+  '0.206.0': { sha256: '362ab54013ed1f0a0ca408ea7064c04582dd4fe38cd3993d5703d1291c9489c6', bytes: 73622938, node: 'retained' },
+};
+const versions = Object.keys(packages);
 
 function parseJson(text) {
   try { return JSON.parse(text); } catch { return undefined; }
@@ -132,10 +143,12 @@ function installConnector(root, env, sourceVersion) {
   // under observation should be affected by dpkg. The fixture uses the same local bearer exchange
   // as the baseline's hosted seat without printing the exchange's output.
   const core = pathToFileURL(join(import.meta.dirname, '../packages/core/dist/index.js')).href;
+  const seatStore = pathToFileURL(join(import.meta.dirname, '../packages/core/dist/seat-store.js')).href;
   const seat = join(fixture, 'seat.mjs');
   writeFileSync(seat, `import { CotalEndpoint } from ${JSON.stringify(core)};
+import { seatStoreDir } from ${JSON.stringify(seatStore)};
 import { execFile } from 'node:child_process';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 const e = process.env;
 const command = JSON.parse(e.COTAL_BEARER_CMD);
@@ -148,6 +161,14 @@ endpoint.on('error', () => console.error('fixture endpoint error'));
 await endpoint.start();
 if ([${JSON.stringify(firstSeat)}, ${JSON.stringify(secondSeat)}].includes(e.COTAL_NAME)) {
   writeFileSync(join(${JSON.stringify(root)}, e.COTAL_NAME + '.pid'), String(process.pid), { mode: 0o600 });
+  // One synthetic file in the seat's own store folder, at the path the product computes for this workspace and lifecycle. The
+  // run reads it by presence and size only, and the folder is the one a Manager stop removes for a seat it does not release.
+  if (e.COTAL_WORKSPACE_ROOT) {
+    const store = seatStoreDir(e.COTAL_WORKSPACE_ROOT, e.COTAL_LIFECYCLE_UID);
+    mkdirSync(store, { recursive: true, mode: 0o700 });
+    writeFileSync(join(store, ${JSON.stringify(storeMarkerName)}), 'x'.repeat(${storeMarkerBytes}), { mode: 0o600 });
+    writeFileSync(join(${JSON.stringify(root)}, e.COTAL_NAME + '.store'), store, { mode: 0o600 });
+  }
 }
 const heartbeat = () => console.log(${JSON.stringify(marker)} + ':' + Date.now());
 heartbeat();
@@ -161,7 +182,7 @@ registry.register({ kind: 'connector', name: ${JSON.stringify(harness)}, require
     PATH: ${JSON.stringify(env.PATH)}, HOME: ${JSON.stringify(env.HOME)}, DO_NOT_TRACK: '1', COTAL_TELEMETRY: 'off',
     COTAL_SPACE: o.space, COTAL_SERVERS: String(o.servers), COTAL_OWNER: o.userAuth.owner, COTAL_ACTOR: o.userAuth.actor,
     COTAL_SENTINEL_CREDS: o.userAuth.sentinelCredsPath, COTAL_BEARER_CMD: JSON.stringify(o.userAuth.bearerCmd),
-    COTAL_NAME: o.name, COTAL_LIFECYCLE_UID: String(o.lifecycleUid),
+    COTAL_NAME: o.name, COTAL_LIFECYCLE_UID: String(o.lifecycleUid), COTAL_WORKSPACE_ROOT: String(o.workspaceRoot ?? ''),
   } }),
 });
 `);
@@ -240,9 +261,9 @@ function unitStartKind(source, daemonHome, sourceVersion) {
     .map(match => (match[1] ?? match[2]).replace(/\\([\\"])/g, '$1').replaceAll('%%', '%').replaceAll('$$', '$'));
   if (argv.length < 4 || argv.at(-3) !== `${desktop}/dist/cotal.js` || argv.at(-2) !== 'daemon' || argv.at(-1) !== 'serve'
     || !argv.slice(1, -3).every(arg => /^--[A-Za-z][A-Za-z0-9-]*(?:=[^\s"]*)?$/.test(arg))) return 'other';
-  if (sourceVersion === versions[0] && argv[0] === '/usr/bin/cotal-node') return 'packaged runtime';
-  if (sourceVersion !== versions[1]) return 'other';
-  // v0.199.7 retains the Node executable, but ExecStart still names the installed JS entry.
+  if (packages[sourceVersion]?.node === 'packaged' && argv[0] === '/usr/bin/cotal-node') return 'packaged runtime';
+  if (packages[sourceVersion]?.node !== 'retained') return 'other';
+  // From 0.199.7 on the service retains the Node executable, but ExecStart still names the installed JS entry.
   // Match the exact retained path, mode, owner and bytes to this package's bundled Node.
   const digest = file => createHash('sha256').update(readFileSync(file)).digest('hex');
   const packagedHash = digest('/usr/bin/cotal-node');
@@ -253,7 +274,7 @@ function unitStartKind(source, daemonHome, sourceVersion) {
     && realpathSync(retained) === retained && digest(retained) === packagedHash ? 'launcher' : 'other';
 }
 
-async function rehearse({ root, call, invoke, record, setStage, env, project, restart, sourceVersion }) {
+async function rehearse({ root, call, invoke, record, setStage, env, project, restart, sourceVersion, targetVersion }) {
   const cotalHome = env.COTAL_HOME;
   const fixtureReport = {};
   let closeParticipant, attachment;
@@ -303,7 +324,7 @@ async function rehearse({ root, call, invoke, record, setStage, env, project, re
     await waitFor(() => attachment.result, result => result.markerSeen || result.ended, 20_000);
     assertRehearsal(attachment.result.markerSeen && !attachment.result.ended, 'initial terminal attachment did not see the fake seat');
     const openAttachment = instance => attachFirstSeat(env, project, space, instance);
-    await observeReplacement({ root, call, invoke, record, setStage, socket, space, instanceId, originalSeat, attachment, openAttachment, spawnSeat, restart, sourceVersion });
+    await observeReplacement({ root, call, invoke, record, setStage, socket, space, instanceId, originalSeat, attachment, openAttachment, spawnSeat, restart, sourceVersion, targetVersion });
   } finally {
     try { attachment?.close(); }
     finally { await closeParticipant?.(); }
@@ -329,9 +350,20 @@ async function requireCall(label, pending) {
   return result;
 }
 
+// The package file's size and sha256 are read again from the file dpkg is about to install, not from the earlier download step, so
+// what is checked is what is installed. A mismatch stops the run before dpkg runs.
+function verifiedPackage(target) {
+  const expected = packages[target];
+  const file = join(process.env.DEB_REHEARSAL_DOWNLOADS, `Cotal_${target}_amd64.deb`);
+  const bytes = readFileSync(file);
+  assertRehearsal(expected && createHash('sha256').update(bytes).digest('hex') === expected.sha256, 'package digest differs from the pinned release');
+  assertRehearsal(expected.bytes === undefined || bytes.length === expected.bytes, 'package size differs from the pinned release');
+  return file;
+}
+
 async function installPackage(call, target) {
-  const result = await requireCall(`install desktop ${target}`, call('sudo', ['-n', 'env', 'DO_NOT_TRACK=1', 'COTAL_TELEMETRY=off', 'dpkg', '--install',
-    join(process.env.DEB_REHEARSAL_DOWNLOADS, `Cotal_${target}_amd64.deb`)], 120_000).then(row => ({ ...row, program: 'dpkg' })));
+  const file = verifiedPackage(target);
+  const result = await requireCall(`install desktop ${target}`, call('sudo', ['-n', 'env', 'DO_NOT_TRACK=1', 'COTAL_TELEMETRY=off', 'dpkg', '--install', file], 120_000).then(row => ({ ...row, program: 'dpkg' })));
   return { stage: `dpkg install ${target}`, startedAt: result.startedAt, finishedAt: result.finishedAt, ...outcome(result) };
 }
 
@@ -438,7 +470,7 @@ async function restartAction(call, record, restart, seatLifecycles) {
   return { command: confirmed.command, reviewed };
 }
 
-async function observeReplacement({ root, call, invoke, record, setStage, socket, space, instanceId, originalSeat, attachment, openAttachment, spawnSeat, restart, sourceVersion }) {
+async function observeReplacement({ root, call, invoke, record, setStage, socket, space, instanceId, originalSeat, attachment, openAttachment, spawnSeat, restart, sourceVersion, targetVersion }) {
   let cursor, original;
   async function snapshot(stage, live = false) {
     setStage(stage);
@@ -469,14 +501,26 @@ async function observeReplacement({ root, call, invoke, record, setStage, socket
   }
   const before = await snapshot('initial service and first seat');
   assertRehearsal(before.reportedVersion === sourceVersion && before.unit.pid && before.managerInstanceId === instanceId, 'initial service or Manager baseline unavailable');
-  if (sourceVersion !== versions[1]) {
-    setStage('install replacement package');
-    const installed = await installPackage(call, versions[1]);
-    record(installed);
-    const replacedAt = Date.parse(installed.finishedAt);
-    await snapshot('immediately after dpkg');
-    await delay(Math.max(0, 120_000 - (Date.now() - replacedAt)));
-    await snapshot('two minutes after dpkg');
+  // The three facts about the seat that are never inferred from one another: its process, the one synthetic file in its own store
+  // folder, and whether the Manager's local custody census lists a custodian for it. Each is read at every step below.
+  const seatProcess = processIdentity(readPid(join(root, `${firstSeat}.pid`)));
+  const observeSeat = async stage => {
+    setStage(`read the seat's process, store marker and custody at: ${stage}`);
+    const row = { stage: `seat facts: ${stage}`, ...await seatFacts({ root, invoke, seatProcess }) };
+    record(row);
+    return row;
+  };
+  await observeSeat('before the package');
+  setStage('install replacement package');
+  const installed = await installPackage(call, targetVersion);
+  record(installed);
+  const replacedAt = Date.parse(installed.finishedAt);
+  await snapshot('immediately after dpkg');
+  await observeSeat('immediately after dpkg');
+  for (const seconds of [60, 120]) {
+    await delay(Math.max(0, replacedAt + seconds * 1000 - Date.now()));
+    await snapshot(`${seconds} seconds after dpkg`);
+    await observeSeat(`${seconds} seconds after dpkg`);
   }
   // Use the ordinary live status operation directly. The CLI status wrapper can repair a unit
   // whose executable is missing, which would add a service change to this observation.
@@ -490,7 +534,6 @@ async function observeReplacement({ root, call, invoke, record, setStage, socket
   setStage('probe live Manager second spawn');
   const launched = await spawnSeat(secondSeat);
   record({ stage: 'live Manager second spawn', ...outcome(launched) });
-  if (sourceVersion === versions[1]) await requireCall('start second fake seat for same-version fixture', Promise.resolve(launched));
   const seatInventory = await snapshot('seat inventory before restart', true);
   const seatLifecycles = { firstSeat: seatInventory.firstSeat.lifecycle ?? originalSeat, secondSeat: seatInventory.secondSeat.lifecycle ?? uid(parseJson(launched.stdout)?.result?.lifecycleUid) };
   setStage('observe process identities before restart');
@@ -499,18 +542,46 @@ async function observeReplacement({ root, call, invoke, record, setStage, socket
   setStage('restart desktop native unit');
   const restarted = await restartAction(call, record, restart, seatLifecycles);
   const restartedAt = Date.parse(restarted.command.finishedAt);
-  await sampleRestart({ snapshot, record, beforeRestart, restartedAt, openAttachment, instanceId, reviewed: restarted.reviewed, seatLifecycles });
+  await sampleRestart({ snapshot, observeSeat, record, beforeRestart, restartedAt, openAttachment, instanceId, reviewed: restarted.reviewed, seatLifecycles });
   setStage('restart desktop native unit');
   if (restart === 'systemctl') await requireCall('restart desktop native unit', Promise.resolve(restarted.command));
 }
 
-async function sampleRestart({ snapshot, record, beforeRestart, restartedAt, openAttachment, instanceId, reviewed, seatLifecycles }) {
+/** The seat's process, the synthetic file in its own store folder and the local custody census, as three separate reads that are never
+ *  inferred from one another. Presence and size only: no path, no file content, no record content and no identity reaches the evidence. */
+async function seatFacts({ root, invoke, seatProcess }) {
+  const storeFile = (() => { try { return join(readFileSync(join(root, `${firstSeat}.store`), 'utf8').trim(), storeMarkerName); } catch { return null; } })();
+  const marker = (() => {
+    if (!storeFile) return 'unread';
+    try { const stat = lstatSync(storeFile); return stat.isFile() && stat.size === storeMarkerBytes ? 'kept' : 'changed'; }
+    catch (error) { return error.code === 'ENOENT' ? 'gone' : 'unread'; }
+  })();
+  const storeFolder = (() => {
+    if (!storeFile) return 'unread';
+    try { lstatSync(dirnameOf(storeFile)); return 'kept'; } catch (error) { return error.code === 'ENOENT' ? 'gone' : 'unread'; }
+  })();
+  const present = processStillPresent(seatProcess);
+  const census = await invoke(['manager', 'seats', '--json']);
+  const entries = census.exit === 0 && !census.timeout && !census.truncated ? parseJson(census.stdout)?.result?.entries : undefined;
+  const listed = Array.isArray(entries) ? entries : undefined;
+  return {
+    seatProcess: present === null ? 'unread' : present ? 'kept' : 'gone',
+    storeMarker: marker, storeFolder,
+    custody: { read: listed !== undefined, exit: census.exit, entries: listed?.length ?? null,
+      withCustodian: listed?.filter(entry => pid(entry?.custodianPid)).length ?? null,
+      seatListedByChildPid: listed && seatProcess ? listed.some(entry => pid(entry?.childPid) === seatProcess.pid) : null },
+  };
+}
+const dirnameOf = path => path.slice(0, path.lastIndexOf('/'));
+
+async function sampleRestart({ snapshot, observeSeat, record, beforeRestart, restartedAt, openAttachment, instanceId, reviewed, seatLifecycles }) {
   for (const seconds of [10, 60, 120]) {
     await delay(Math.max(0, restartedAt + seconds * 1000 - Date.now()));
     const present = Object.fromEntries(Object.entries(beforeRestart.processes).map(([name, process]) => [name, processStillPresent(process)]));
     const observed = await snapshot(`${seconds}s after restart attempt`, true);
     observed.observedAfterMs = Date.parse(observed.at) - restartedAt;
     observed.sameProcessesAlive = present;
+    await observeSeat(`${seconds}s after restart attempt`);
     observed.reviewedAfter = reviewed.map(({ index, kind, seat }) => {
       const current = seat ? observed[seat] : null;
       const same = current?.lifecycle && current.lifecycle === seatLifecycles[seat];
@@ -533,8 +604,10 @@ async function main() {
   assert(process.env.DO_NOT_TRACK === '1' && process.env.COTAL_TELEMETRY === 'off');
   const restart = enumValue(process.env.DEB_REHEARSAL_RESTART, ['systemctl', 'desktop']);
   const sourceVersion = enumValue(process.env.DEB_REHEARSAL_SOURCE, versions);
+  const targetVersion = enumValue(process.env.DEB_REHEARSAL_TARGET, versions);
   assert(restart, 'select a rehearsal restart variant');
   assert(sourceVersion, 'select a rehearsal source version');
+  assert(targetVersion, 'select a rehearsal target version');
   const root = mkdtempSync('/tmp/cotal-deb-');
   const project = join(root, 'project');
   const output = join(process.env.RUNNER_TEMP, 'deb-rehearsal-evidence');
@@ -551,19 +624,20 @@ async function main() {
   let stage = 'initialize rehearsal';
   const setStage = name => { stage = name; };
   try {
-    await rehearse({ root, call, invoke: argv => call(cli, argv, 175_000), record, setStage, env, project, restart, sourceVersion });
+    await rehearse({ root, call, invoke: argv => call(cli, argv, 175_000), record, setStage, env, project, restart, sourceVersion, targetVersion });
   } catch (error) {
     // Write only our fixed labels and numeric/enum command evidence. Fixture exception text and
     // process output stay out of the evidence even when the runner fails before observations.
     writeFileSync(join(output, 'failure.txt'), `${JSON.stringify(safeFailure(stage, error), null, 2)}\n`, { mode: 0o600 });
     process.exitCode = 1;
   } finally {
-    writeFileSync(join(output, 'observations.json'), `${JSON.stringify({ sourceVersion, targetVersion: versions[1], restart, notes: restartNotes, rows }, null, 2)}\n`, { mode: 0o600 });
+    writeFileSync(join(output, 'observations.json'), `${JSON.stringify({ sourceVersion, targetVersion, restart, notes: restartNotes, rows }, null, 2)}\n`, { mode: 0o600 });
     const columns = ['stage', 'startCommandKind', 'unit', 'sameProcess', 'serviceAnswers', 'serviceError', 'reportedVersion', 'serviceStartedAt', 'managerState', 'managerInstanceId',
       'firstSeat', 'secondSeat', 'sameSeat', 'attachment', 'journal', 'killMode', 'cgroupMembers', 'processes', 'cgroups', 'sameProcessesAlive', 'observedAfterMs',
-      'exit', 'outcome', 'code', 'nativeCode', 'replySentence', 'button', 'fixtureModel', 'review', 'listedCount', 'request', 'reviewedAfter'];
+      'exit', 'outcome', 'code', 'nativeCode', 'replySentence', 'button', 'fixtureModel', 'review', 'listedCount', 'request', 'reviewedAfter',
+      'seatProcess', 'storeMarker', 'storeFolder', 'custody'];
     const table = [columns, columns.map(() => '---'), ...rows.map(row => columns.map(key => row[key] == null ? '—' : JSON.stringify(row[key])))].map(cells => `| ${cells.join(' | ')} |`).join('\n');
-    const markdown = `## Restart variant: ${sourceVersion} → ${versions[1]}, ${restart}\n\n${table}\n\n${restartNotes.map(note => `- ${note}`).join('\n')}\n`;
+    const markdown = `## Restart variant: ${sourceVersion} → ${targetVersion}, ${restart}\n\n${table}\n\n${restartNotes.map(note => `- ${note}`).join('\n')}\n`;
     writeFileSync(join(output, 'observations.md'), markdown, { mode: 0o600 });
     console.log(markdown);
   }

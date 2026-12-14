@@ -24,10 +24,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        source: ['0.189.0', '0.199.7']
-        restart: [systemctl, desktop]
+        include:
+          - { source: '0.205.1', target: '0.206.0', restart: desktop }
+          - { source: '0.206.0', target: '0.206.0', restart: desktop }
     env:
       DEB_REHEARSAL_SOURCE: ${{ matrix.source }}
+      DEB_REHEARSAL_TARGET: ${{ matrix.target }}
       DEB_REHEARSAL_RESTART: ${{ matrix.restart }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -46,16 +48,22 @@ jobs:
           work=$(mktemp -d "$RUNNER_TEMP/deb-rehearsal.XXXXXX")
           echo "DEB_REHEARSAL_DOWNLOADS=$work" >> "$GITHUB_ENV"
           cd "$work"
+          fetched=0
           while read -r version checksum; do
-            if [[ "$DEB_REHEARSAL_SOURCE" == 0.199.7 && "$version" != 0.199.7 ]]; then continue; fi
+            if [[ "$version" != "$DEB_REHEARSAL_SOURCE" && "$version" != "$DEB_REHEARSAL_TARGET" ]]; then continue; fi
             name="Cotal_${version}_amd64.deb"
             curl --fail --silent --show-error --location --retry 3 --max-time 180 \
               "https://github.com/$GITHUB_REPOSITORY/releases/download/v$version/$name" -o "$name"
             printf '%s  %s\n' "$checksum" "$name" | sha256sum --check -
+            fetched=$((fetched + 1))
           done <<'RELEASES'
           0.189.0 b9112d04b4353447f7f6f4701ab35d4313c4c6bf0992a53621b64f33878f3d5c
           0.199.7 bef8de5b025851cd65c6e98d0ac1bf5166fcb05db97c47720985309d957b863e
+          0.205.1 8df70e939beebc753f588b5b2651eed1aa743339f5cdd7d7e8bb020dda6ee322
+          0.206.0 362ab54013ed1f0a0ca408ea7064c04582dd4fe38cd3993d5703d1291c9489c6
           RELEASES
+          # A source and target that are the same release is one file; a different pair is two. Anything else means a version was not found.
+          if [[ "$DEB_REHEARSAL_SOURCE" == "$DEB_REHEARSAL_TARGET" ]]; then test "$fetched" -eq 1; else test "$fetched" -eq 2; fi
       - name: Prepare the disposable user manager and package dependencies
         shell: bash
         run: |
@@ -112,6 +120,6 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
-          name: deb-over-running-service-${{ matrix.source }}-${{ matrix.restart }}
+          name: deb-over-running-service-${{ matrix.source }}-to-${{ matrix.target }}-${{ matrix.restart }}
           path: ${{ runner.temp }}/deb-rehearsal-results.tar.gz
           if-no-files-found: warn
