@@ -445,7 +445,7 @@ async function restartAction(call, record, restart, seatLifecycles) {
   if (restart === 'systemctl') {
     const command = await call('systemctl', ['--user', 'restart', unit], 180_000);
     record({ stage: 'explicit unit restart', ...outcome(command) });
-    return { command, reviewed: [] };
+    return { command, reviewed: [], reached: command.exit === 0 ? 'stop-confirmed' : 'confirm-not-restarted' };
   }
   const requested = await desktopRequest(call, { op: 'restart' });
   const result = requested.reply?.result;
@@ -463,15 +463,19 @@ async function restartAction(call, record, restart, seatLifecycles) {
   });
   record({ stage: 'desktop restart review', ...restartReply(requested),
     request: { op: 'restart' }, review: enumValue(result?.state, ['needs-confirm', 'restarted']), listedCount: validIds ? ids.length : null, reviewed });
-  if (requested.reply?.ok !== true || !validIds) return { command: requested.command, reviewed };
+  if (requested.reply?.ok === true && result?.state === 'restarted') return { command: requested.command, reviewed, reached: 'stop-confirmed' };
+  if (requested.reply?.ok !== true || !validIds) return { command: requested.command, reviewed, reached: 'refused-before-confirm' };
   const confirmed = await desktopRequest(call, { op: 'restart', confirm: true, agents: ids });
   record({ stage: 'desktop restart confirmation', ...restartReply(confirmed),
     request: { op: 'restart', confirm: true, agents: reviewed }, review: enumValue(confirmed.reply?.result?.state, ['needs-confirm', 'restarted']) });
-  return { command: confirmed.command, reviewed };
+  const reached = confirmed.reply?.ok === true && confirmed.reply?.result?.state === 'restarted' ? 'stop-confirmed' : 'confirm-not-restarted';
+  return { command: confirmed.command, reviewed, reached };
 }
 
 async function observeReplacement({ root, call, invoke, record, setStage, socket, space, instanceId, originalSeat, attachment, openAttachment, spawnSeat, restart, sourceVersion, targetVersion }) {
   let cursor, original;
+  // `before-restart` until the restart returns; then the closed word for whether it reached the Manager's stop. Every row copies it.
+  let restartReached = 'before-restart';
   async function snapshot(stage, live = false) {
     setStage(stage);
     const [native, cached, journal] = await Promise.all([
@@ -487,7 +491,7 @@ async function observeReplacement({ root, call, invoke, record, setStage, socket
     const listed = value => inventory?.state === 'read' ? value !== undefined : null;
     const identity = { pid: pid(properties.MainPID), startMicros: /^\d+$/.test(properties.ExecMainStartTimestampMonotonic) ? properties.ExecMainStartTimestampMonotonic : null };
     if (original === undefined) { original = identity; originalSeat ??= uid(seat?.lifecycleUid); }
-    const row = { stage, at: new Date().toISOString(), unit: { state: state(properties.ActiveState), ...identity },
+    const row = { stage, restartReached, at: new Date().toISOString(), unit: { state: state(properties.ActiveState), ...identity },
       sameProcess: identity.pid !== null && identity.pid === original?.pid && identity.startMicros !== null && identity.startMicros === original?.startMicros,
       serviceAnswers: cached.serviceAnswers, serviceError: cached.error ?? null, reportedVersion: version(cached.status?.version),
       serviceStartedAt: timestamp(cached.status?.startedAt), managerState: state(manager?.state), managerInstanceId: uid(manager?.instanceId),
@@ -506,7 +510,10 @@ async function observeReplacement({ root, call, invoke, record, setStage, socket
   const seatProcess = processIdentity(readPid(join(root, `${firstSeat}.pid`)));
   const observeSeat = async stage => {
     setStage(`read the seat's process, store marker and custody at: ${stage}`);
-    const row = { stage: `seat facts: ${stage}`, ...await seatFacts({ root, invoke, seatProcess }) };
+    const reached = restartReached === 'before-restart' || restartReached === 'stop-confirmed';
+    const facts = reached ? await seatFacts({ root, invoke, seatProcess })
+      : { seatProcess: 'not-reached', storeMarker: 'not-reached', storeFolder: 'not-reached', custody: 'not-reached' };
+    const row = { stage: `seat facts: ${stage}`, restartReached, ...facts };
     record(row);
     return row;
   };
@@ -542,6 +549,8 @@ async function observeReplacement({ root, call, invoke, record, setStage, socket
   setStage('restart desktop native unit');
   const restarted = await restartAction(call, record, restart, seatLifecycles);
   const restartedAt = Date.parse(restarted.command.finishedAt);
+  restartReached = restarted.reached;
+  record({ stage: 'restart reached the stop', restartReached });
   await sampleRestart({ snapshot, observeSeat, record, beforeRestart, restartedAt, openAttachment, instanceId, reviewed: restarted.reviewed, seatLifecycles });
   setStage('restart desktop native unit');
   if (restart === 'systemctl') await requireCall('restart desktop native unit', Promise.resolve(restarted.command));
@@ -592,7 +601,7 @@ async function sampleRestart({ snapshot, observeSeat, record, beforeRestart, res
       const attachment = openAttachment(observed.managerInstanceId ?? instanceId);
       try {
         await waitFor(() => attachment.result, result => result.newOutput || result.ended, 10_000);
-        record({ stage: 'post-restart attachment attempt', attachment: { ...attachment.result, opened: attachment.result.markerSeen } });
+        record({ stage: 'post-restart attachment attempt', restartReached: observed.restartReached, attachment: { ...attachment.result, opened: attachment.result.markerSeen } });
       } finally { attachment.close(); }
     }
   }
@@ -632,7 +641,7 @@ async function main() {
     process.exitCode = 1;
   } finally {
     writeFileSync(join(output, 'observations.json'), `${JSON.stringify({ sourceVersion, targetVersion, restart, notes: restartNotes, rows }, null, 2)}\n`, { mode: 0o600 });
-    const columns = ['stage', 'startCommandKind', 'unit', 'sameProcess', 'serviceAnswers', 'serviceError', 'reportedVersion', 'serviceStartedAt', 'managerState', 'managerInstanceId',
+    const columns = ['stage', 'restartReached', 'startCommandKind', 'unit', 'sameProcess', 'serviceAnswers', 'serviceError', 'reportedVersion', 'serviceStartedAt', 'managerState', 'managerInstanceId',
       'firstSeat', 'secondSeat', 'sameSeat', 'attachment', 'journal', 'killMode', 'cgroupMembers', 'processes', 'cgroups', 'sameProcessesAlive', 'observedAfterMs',
       'exit', 'outcome', 'code', 'nativeCode', 'replySentence', 'button', 'fixtureModel', 'review', 'listedCount', 'request', 'reviewedAfter',
       'seatProcess', 'storeMarker', 'storeFolder', 'custody'];
