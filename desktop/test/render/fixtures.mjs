@@ -2214,7 +2214,7 @@ export const scenarios = [
       assert.equal(state.releaseChecks, 1);
       assert.equal((state.appChecks ?? []).some(check => check.manual), false, "Linux has no built-in updater to ask");
       // The stopped service is said in plain words in Settings, with the one button that starts it.
-      assert.equal(await read("#settings-service-copy"), "The background service is stopped, so agents can't run on this computer.");
+      assert.equal(await read("#settings-service-copy"), "The background service is stopped.");
       assert.equal(await read("#settings-service-fix"), "Start service");
       assert.doesNotMatch(await page.locator("#settings-panel").innerText(), /daemon/i);
       await page.click("#settings-download");
