@@ -209,7 +209,7 @@ async function observeConvergence(paths: DaemonPaths, version: string, probe: Ge
       } else if (reply.result.version !== version) {
         const generation = reply.result.generation;
         if (generation?.installed === version && generation.waiting.startsWith("activation failed: ")) {
-          throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `daemon worker ${version} ${generation.waiting}; Cotal ${reply.result.version} is still serving`);
+          throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `daemon worker ${version} ${generation.waiting}; last reported Cotal version ${reply.result.version}; recovery is unconfirmed`);
         }
         waiting = `daemon PID ${reply.result.pid} still runs Cotal ${reply.result.version}${reply.result.generation ? ` (${reply.result.generation.waiting})` : ""}`;
         const evidence = reply.result.update?.restartEvidence;

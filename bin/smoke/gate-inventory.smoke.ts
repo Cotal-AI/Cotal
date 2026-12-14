@@ -184,6 +184,9 @@ type UngatedExemption = { reason: string; recheckBy: string };
 // record is read by one bounded classification and every discretionary write waits for it.
 // 37 → 36 on 2026-12-13: the damaged update record suite has no failing cell and no cell that is not reached once the admission cell grades the
 // largest admission the pre-install receipt can carry, and is gated through a fragment.
+// 36 → 37 on 2026-12-13: the failed worker swap suite is a red reproduction, held out of the gate until a
+// swap that fails leaves the old worker fenced until it has answered, and reports the failure that began it.
+// 37 → 36 on 2026-12-14: the failed worker swap suite read 41 of 41 at the head that carries its fix, and is gated through a fragment.
 const EXPECTED_EXEMPTIONS = 36;
 // Reviewed 2026-12-01, when every date below fell due and reddened this gate. The entries written with
 // `standing` each name a tool, a login or an argument that no CI job supplies: the workflows install

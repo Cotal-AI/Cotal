@@ -54,11 +54,13 @@ export function workerCalls(send: (message: object) => boolean, version: number)
   let closed = false;
   const pending = new Map<number, (error?: Error, value?: unknown) => void>();
   return {
-    call(method: string, args: readonly unknown[]): Promise<unknown> {
+    /** `untimed` keeps the entry until the worker answers or the channel closes, so a late answer is not dropped.
+     *  `onSent` runs once, after the frame was written and before any answer can arrive. */
+    call(method: string, args: readonly unknown[], options?: { untimed?: true; onSent?: () => void }): Promise<unknown> {
       if (closed || pending.size >= 256) return Promise.reject(new Error("Daemon worker control is unavailable"));
       const id = ++next;
       return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => finish(new Error(`Daemon worker ${method} timed out`)), DAEMON_WORKER_CALL_TIMEOUT_MS);
+        const timer = options?.untimed ? undefined : setTimeout(() => finish(new Error(`Daemon worker ${method} timed out`)), DAEMON_WORKER_CALL_TIMEOUT_MS);
         const finish = (error?: Error, value?: unknown) => {
           clearTimeout(timer);
           pending.delete(id);
@@ -67,6 +69,7 @@ export function workerCalls(send: (message: object) => boolean, version: number)
         };
         pending.set(id, finish);
         if (!send({ kind: "call", version, id, method, args })) finish(new Error("Daemon worker control closed"));
+        else options?.onSent?.();
       });
     },
     receive(message: Record<string, unknown>, invoke: (method: string, args: unknown[]) => unknown) {
