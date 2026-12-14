@@ -37,6 +37,7 @@ import { pathToFileURL } from "node:url";
 import { drainSeats, processStartToken } from "@cotal-ai/seat";
 import { runBounded, writeStandInConnector, type BoundedCommandResult } from "@cotal-ai/smoke-kit";
 import { prepareUpdateParticipant } from "../../implementations/auth/smoke/update-participant.fixture.js";
+import { CONNECTOR_SETUP_REFUSAL } from "../daemon/protocol.js";
 
 const repo = resolve(import.meta.dirname, "../..");
 const cli = join(repo, "bin", "dist", "cotal.js");
@@ -140,6 +141,21 @@ const AVAILABILITY = ["running", "stopped", "absent", "unknown"] as const;
 const POWER_STATES = ["needs-confirm", "stopped", "start-requested"] as const;
 const errorCode = (value: unknown): string => closedWord(value, ERROR_CODES);
 const causeCode = (value: unknown): string => closedWord(value, CAUSE_CODES);
+/** What a connector-setup refusal says about the seed child the daemon ran for the Manager (bin/daemon/generation.ts, runInstalledSeed, and manager.ts:901).
+ *  The reason is `<CONNECTOR_SETUP_REFUSAL>: replacement connector reconciliation failed (<cause>)[: <last stderr line>]`, where the cause is `exit <n>`,
+ *  `signal <name>` or `timed out after <ms>ms, signal <name>`. Only that exact prefix is matched, and only a fixed word and a bounded exit number leave this function:
+ *  the reason, the stderr line and any other matched text are read in memory and never kept or printed. A reason that does not match is `unclassified`, which is
+ *  not a statement that the child never ran. */
+function classifySeedFailure(reason: unknown): { cause: "child-exited" | "child-killed-by-signal" | "child-timed-out" | "unclassified"; exit: number | null } {
+  const prefix = `${CONNECTOR_SETUP_REFUSAL}: replacement connector reconciliation failed (`;
+  if (typeof reason !== "string" || !reason.startsWith(prefix)) return { cause: "unclassified", exit: null };
+  const cause = reason.slice(prefix.length).split(")")[0] ?? "";
+  const exited = /^exit (\d{1,3})$/.exec(cause);
+  if (exited) return { cause: "child-exited", exit: Number(exited[1]) };
+  if (/^timed out after \d+ms, signal [A-Za-z]+$/.test(cause)) return { cause: "child-timed-out", exit: null };
+  if (/^signal [A-Za-z]+$/.test(cause)) return { cause: "child-killed-by-signal", exit: null };
+  return { cause: "unclassified", exit: null };
+}
 /** The step words setup puts first on each progress line it writes to stderr. */
 const SETUP_STEPS = ["service", "account", "discover", "sign-in", "connect", "manager", "register", "connectors"] as const;
 /** The last setup step that wrote a progress line, as one of those words: where setup had got to, with no other text read or printed. */
@@ -201,8 +217,8 @@ try {
   let polls = 0;
   // What the last status read looked like, as numbers and words. Status is read without --space: with it, a space that has no Manager row is a refusal and not a row.
   const lastStatus: { exit: number | "timeout" | "none"; outcome: string; code: string; causeCode: string; resultObject: boolean; managerRows: number | null; keys: string;
-    startupFailure: string; restarts: number | null; hasReason: boolean } =
-    { exit: "none", outcome: "absent", code: "absent", causeCode: "absent", resultObject: false, managerRows: null, keys: "", startupFailure: "absent", restarts: null, hasReason: false };
+    startupFailure: string; restarts: number | null; hasReason: boolean; seedCause: string; seedExit: number | null } =
+    { exit: "none", outcome: "absent", code: "absent", causeCode: "absent", resultObject: false, managerRows: null, keys: "", startupFailure: "absent", restarts: null, hasReason: false, seedCause: "unclassified", seedExit: null };
   // Only a Manager that has not answered yet is worth waiting for. Setup names that as LIFECYCLE_BLOCKED with the Manager's state as its cause (setup.ts, managerNotAnswering);
   // any other refusal is a prerequisite that waiting does not change, so status is read once and the run says so.
   const waitsForManager = !settled(managerRow) && setupEnvelope?.error?.code === "LIFECYCLE_BLOCKED" && ["STARTING", "RESTARTING", "STOPPING"].includes(setupEnvelope?.error?.cause?.code);
@@ -227,6 +243,9 @@ try {
       lastStatus.startupFailure = closedWord(failure?.startupFailure, STARTUP_FAILURES);
       lastStatus.restarts = typeof failure?.restarts === "number" && Number.isSafeInteger(failure.restarts) ? failure.restarts : null;
       lastStatus.hasReason = typeof failure?.reason === "string" && failure.reason.length > 0;
+      const seed = classifySeedFailure(failure?.reason);
+      lastStatus.seedCause = seed.cause;
+      lastStatus.seedExit = seed.exit;
       return settled(managerRow) || !waitsForManager;
     }, SETUP_BUDGET_MS);
   }
@@ -246,7 +265,8 @@ try {
   const custodied = entries.filter((entry) => entry.state === "live-child").length;
   // The facts behind R0 print as short lines of their own, each under the 330 characters a receipt filter keeps, before the cell's own line.
   console.log(`INFO R0 setup ${JSON.stringify({ installed, setupExit: setupRun.timeout ? "timeout" : setupRun.exit, setupOutcome, setupCode, setupCauseCode, setupStep })}`);
-  console.log(`INFO R0 manager ${JSON.stringify({ managerState: managerWord, managerStartupFailure: lastStatus.startupFailure, managerRestarts: lastStatus.restarts, managerHasReason: lastStatus.hasReason })}`);
+  console.log(`INFO R0 manager ${JSON.stringify({ managerState: managerWord, managerStartupFailure: lastStatus.startupFailure, managerRestarts: lastStatus.restarts, managerHasReason: lastStatus.hasReason,
+    seedCause: lastStatus.seedCause, seedExit: lastStatus.seedExit })}`);
   console.log(`INFO R0 status ${JSON.stringify({ statusPolls: polls, statusExit: lastStatus.exit, statusOutcome: lastStatus.outcome, statusCode: lastStatus.code, statusCauseCode: lastStatus.causeCode,
     statusResultObject: lastStatus.resultObject, statusManagerRows: lastStatus.managerRows })}`);
   console.log(`INFO R0 status-keys ${lastStatus.keys}`);
