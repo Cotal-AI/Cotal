@@ -1208,10 +1208,11 @@ try {
       hostedReply?.ok === true && hostedRow?.status === "failed" && hostedRow?.errorCode === "L4000" && /launchOptions/.test(hostedRow?.errorMessage ?? ""),
       { hostedId, resume: hostedReply?.ok, state: hostedView?.status?.state, rows: hostedRows });
     c("and the connector never received the options from that drive", seen("opt-hosted").length === 0, seen("opt-hosted"));
-    const journalNc = await connect({ servers: brokerA.servers, ...standaloneConnectOpts({ creds: await mintCreds(auth, newIdentity(), "run-operator", { runOperator: { endpoint: "manager", runId: hostedId, takeoverId: newTakeoverId() } }), tls: false }), maxReconnectAttempts: 0 });
+    const journalTakeover = newTakeoverId();
+    const journalNc = await connect({ servers: brokerA.servers, ...standaloneConnectOpts({ creds: await mintCreds(auth, newIdentity(), "run-operator", { runOperator: { endpoint: "manager", runId: hostedId, takeoverId: journalTakeover } }), tls: false }), maxReconnectAttempts: 0 });
     let recorded: { code?: string; detail?: { reason?: string } } | undefined;
     try {
-      const back = await replayRunJournal(jetstream(journalNc), await jetstreamManager(journalNc), spaceA, hostedId, newTakeoverId());
+      const back = await replayRunJournal(jetstream(journalNc), await jetstreamManager(journalNc), spaceA, hostedId, journalTakeover);
       const rows = back.records.map((r) => r.record).filter((r) => r.kind === "step")
         .map((r) => (r as { entry: { kind?: string; state?: string; error?: { code?: string; detail?: { reason?: string } } } }).entry)
         .filter((e) => e.kind === "spawn" && e.state === "settled");
