@@ -712,7 +712,8 @@ export class Preservation {
       };
     }
     const launch = record.agent.launch;
-    const adoptedControl = await adoptRetainedControlEndpoint({
+    // The proof only serves the live connector move, which a refused seat never gets.
+    const adoptedControl = refused ? undefined : await adoptRetainedControlEndpoint({
       root: this.config.workspaceRoot,
       space: this.config.space,
       name,
