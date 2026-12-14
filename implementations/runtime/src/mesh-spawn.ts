@@ -297,8 +297,10 @@ export class MeshSpawn {
    * request and are enforced where they bind (`permits` at `turn`, `supervise` as the manager's
    * restart budget on the spawn submission, an `onFork` at fork adoption).
    */
-  /** True only for an admission whose provenance is the operator's. Every other answer is false. */
-  private async operatorAdmitted(): Promise<boolean> {
+  /** True only for an operator's admission driven by a local `cotal run`, which holds the space signer.
+   *  Every other answer is false: another provenance, a Manager's drive, an unreadable admission, no reader. */
+  private async operatorDrive(): Promise<boolean> {
+    if (this.binding.drive !== "local") return false;
     try {
       return (await this.deps.services()?.admission())?.admission.provenance.kind === "operator";
     } catch {
@@ -345,11 +347,12 @@ export class MeshSpawn {
     if (req.runtime !== undefined && (typeof req.runtime !== "string" || req.runtime.trim() === ""))
       throw new EffectError("L4000", "spawn",
         `spawn(${req.persona}) runtime must be a non-empty runtime name; refusing ${JSON.stringify(req.runtime)} rather than launching on the manager's own runtime`);
-    // No connector has an allowlist of option keys, so launchOptions pass only on a run an operator admitted.
-    // Anything else is refused: another provenance, an admission that cannot be read, no admission reader.
-    if (req.launchOptions !== undefined && !(await this.operatorAdmitted()))
+    // No connector has an allowlist of option keys, so launchOptions pass only on an operator's run that a
+    // local `cotal run` drives. Anything else is refused, never passed on and never dropped.
+    if (req.launchOptions !== undefined && !(await this.operatorDrive()))
       throw new EffectError("L4000", "spawn",
-        `spawn(${req.persona}) names launchOptions, and this run was not admitted by an operator: no connector has an allowlist of option keys yet, so launchOptions are refused rather than passed to the connector`);
+        `spawn(${req.persona}) names launchOptions, and this step is not driven by the operator's own \`cotal run\`: no connector has an allowlist of option keys yet, so launchOptions are refused rather than passed to the connector`,
+        { reason: "launch-options-not-by-admitted-caller" });
 
     // A recorded goalId is a previous attempt's ACCEPTANCE: the submission landed and its
     // identity was bound before the crash. Go straight back to the terminal. An entry that says
