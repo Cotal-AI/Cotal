@@ -1163,8 +1163,9 @@ function showStage(next: Stage, focus = false): void {
   if (view !== lastView) {
     const changed = lastView !== "";
     lastView = view;
-    // A status push does not take focus from an open Remove question: its Escape works only while it has focus.
-    if (!appsOpen && !settingsOpen && (focus || changed && initialized && !removalHasFocus())) el("connection-title").focus({ preventScroll: true });
+    // A status push does not take focus from an open Remove question, whose Escape works only while it has focus,
+    // nor from an open Repair plan that holds it.
+    if (!appsOpen && !settingsOpen && (focus || changed && initialized && !removalHasFocus() && !repairHasFocus())) el("connection-title").focus({ preventScroll: true });
     announce(title);
   }
   buttons();
@@ -1431,7 +1432,7 @@ async function request(body: Request | { op: "about"; ownership: true }, origin:
   if (body.op === "status" || body.op === "setup" || body.op === "repair-apply") void refreshPresence(connected()).catch(error => notice(String(error), true));
   return result;
 }
-const refreshOwnership = desktopOwnershipReader(() => request({ op: "about", ownership: true }), () => { showOwnership(); showStage(stage); });
+const refreshOwnership = desktopOwnershipReader(() => request({ op: "about", ownership: true }), () => { showOwnership(); showStage(stage); }, ownershipSettled);
 function showOwnership(): void {
   const anotherInstallation = refreshOwnership.anotherInstallation();
   if (ready && anotherInstallation === true && (!problem || statusProblem)) { problem = "ANOTHER_INSTALLATION"; statusProblem = true; }
@@ -1488,6 +1489,11 @@ function repairPending(message: string): void {
   for (const id of ["sign-in-panel", "space-panel", "connect-panel", "setup-progress", "connected-panel", "refresh", "update-banner", "applied-update-retry"]) el(id).hidden = true;
   el("repair-title").focus();
   renderWaitTime();
+}
+/** Whether focus is inside the open Repair panel, where the person is reading or answering its plan. */
+function repairHasFocus(): boolean {
+  const panel = el("repair-panel");
+  return !panel.hidden && panel.contains(document.activeElement);
 }
 function closeRepair(): void {
   repairWaitStarted = undefined;
@@ -1623,13 +1629,21 @@ async function applyStatus(status: Record<string, unknown>, current: () => boole
 function runningAgentNames(): string[] | undefined { return runningAgentNamesInSpaces(serviceStatus ?? {}); }
 function runningAgents(): number | undefined { return runningAgentNames()?.length; }
 /** An updated app restarts the older background service into its own version, the daemon's idle
- *  restart, only while no agent runs on this computer. */
-function updateService(): void {
+ *  restart, only while no agent runs on this computer and a settled ownership read says this copy runs
+ *  the service. With `retry`, a status read may ask once more after an ownership read that failed. */
+function updateService(retry = true): void {
   const running = runningAgents();
   if (stage === "finished" && serviceStatus?.serviceActivationPending === true && running !== undefined && running > 0) return;
   if (!upgradeNeeded || stage !== "finished" || running === undefined || running > 0) return;
   if (busy || setupActive || loginActive || Date.now() < nextServiceUpdate) return;
+  if (!initialized || !el("repair-panel").hidden || !refreshOwnership.confirmed(retry)) return;
   el<HTMLButtonElement>("connect").click();
+}
+/** A settled ownership answer can be the last thing the automatic setup waits for. It never reads ownership again. */
+function ownershipSettled(): void {
+  if (!upgradeNeeded || !refreshOwnership.confirmed(false)) return;
+  if (busy) refreshAfterAction = true;
+  else updateService(false);
 }
 async function showStatus(status: Record<string, unknown>, current: () => boolean, background: boolean): Promise<void> {
   if (!current()) return;
