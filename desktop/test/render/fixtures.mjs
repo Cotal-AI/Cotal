@@ -4899,18 +4899,24 @@ export const scenarios = [
       else assert.equal(sent.setups, 0, `${name}: nothing is sent by itself`);
     } })),
   // After the app updated, the older service that never activates the installed version keeps running. With running agents the window
-  // shows the update's agents line, on Home and in Settings alike; with none, the restart line stays, since the window's own restart then
-  // runs. A running agent that the window can read counts even when another space's agents cannot be read; the window's own restart still
+  // shows the update's agents line, on Home and in Settings alike; with none, the window's own setup runs once, the service is still older
+  // after it, and Cotal checks it between attempts. A running agent that the window can read counts even when another space's agents cannot be read; the window's own restart still
   // needs a known count of 0, so it sends nothing there. The app's version is the stub's, so the versions are the stub's pair; the unit
   // cases in app-update.test.ts carry the reported 0.203.1 and 0.205.1.
   ...[
     ["agents-running", { agents: [{ space: "acme-team", state: "read", agents: [runningWriter.agents[0], { ...runningWriter.agents[0], name: "reviewer", lifecycleUid: "lc-reviewer" }] }] }, "Your agents keep running."],
-    ["no-agents", { agents: [] }, "Restarting the background service…"],
+    // With none, the window's own setup goes; the stub accepts it and the service stays older, so through the interval the line
+    // says the service is being checked.
+    ["no-agents", { agents: [] }, "Checking the background service…", false, true],
     ["agents-running-other-space-unreadable", { agents: [{ space: "acme-team", state: "read", agents: [runningWriter.agents[0], { ...runningWriter.agents[0], name: "reviewer", lifecycleUid: "lc-reviewer" }] },
       { space: "other-team", state: "unreadable" }] }, "Your agents keep running.", true],
-  ].map(([name, extra, description, noSetup]) => ({ name: `older-service-after-update-${name}`, state: { ...stuckOlderService, ...extra,
+  ].map(([name, extra, description, noSetup, ownSetup]) => ({ name: `older-service-after-update-${name}`, state: { ...stuckOlderService, ...extra,
     appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true } }, expect: async page => {
     await page.waitForFunction(() => document.querySelector("#sidebar-status-word")?.textContent === "Working", null, { timeout: 10_000 });
+    if (ownSetup) {
+      await page.waitForFunction(() => (window.__renderState.setupRequests ?? []).length >= 1, null, { timeout: 10_000 });
+      await page.waitForFunction(text => document.querySelector("#connection-description")?.textContent === text, description, { timeout: 10_000 });
+    }
     assert.equal(await page.locator("#connection-title").textContent(), "Cotal is updating");
     assert.equal(await page.locator("#connection-description").textContent(), description);
     if (noSetup) {

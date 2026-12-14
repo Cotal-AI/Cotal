@@ -171,7 +171,11 @@ function updateProgress(): { text: string; failed?: true; startedAt?: number; ag
   if (appApplyRunning && autoUpdates === true && appUpdate?.phase === "downloading") return { text: appUpdateSummary(appUpdate, autoUpdates) };
   if (serviceAvailability === "stopped" || appVersion !== appliedUpdate?.target || appliedUpdate === verifiedUpdate) return;
   if (problem && ["DISK_FULL", "ANOTHER_INSTALLATION", "SETUP_INTERRUPTED"].includes(problem)) return;
-  return restartWaitProgress(appliedUpdate, serviceStatus, updateServiceWaitSince === undefined ? undefined : Date.now() - updateServiceWaitSince, statusReadDone);
+  const progress = restartWaitProgress(appliedUpdate, serviceStatus, updateServiceWaitSince === undefined ? undefined : Date.now() - updateServiceWaitSince, statusReadDone);
+  // While the automatic setup waits out its interval for an idle service that is still older, nothing is restarting: say so.
+  if (progress && !progress.failed && !progress.agentsKeepRunning && upgradeNeeded && !setupActive && Date.now() < nextServiceUpdate
+    && serviceStatus?.state === "ready" && runningAgents() === 0) return { text: progressCopy.readService };
+  return progress;
 }
 /** The refusal the computer card shows, if any. The card and the word both read it, so they cannot disagree. A service older than the app
  *  is not one: the main screen never asks a person to act for an update, and the card is in Settings. */
