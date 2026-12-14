@@ -1686,12 +1686,56 @@ log("winner", out.index);
   const hostedAgent = token("ag10");
   await withDeadline(spawnWith(issued("sp-11j", false), "ag10", { agent: "codex" }), 20_000, "the issued agent spawn");
   c("an issued run may still name an agent type, which grants what cotal_spawn grants", spawnArgsSeen.get(hostedAgent)?.agent === "codex", spawnArgsSeen.get(hostedAgent));
+
+  // A refused spawn leaves a failed L4000 row in the run's own journal and nothing at the Manager, so a resume
+  // reads the row back, and a later spawn without the option is a different step.
+  const REFUSED = `try {\n  await spawn("builder", { name: "a", launchOptions: { model_reasoning_effort: "high" } });\n  log("reached", true);\n} catch (e) {\n  log("caught", e.code + ":" + e.kind);\n}`;
+  const settledRows = (rows: JournalEntry[]) => rows.filter((e) => e.state === "settled");
+  const invokesStart = spawnInvokes.length;
+  const allocStart = allocations.length;
+  const first = await withDeadline(driven({
+    space: SPACE, endpoint: EP, kv, runId: "sp-11l", lease: lease(), source: REFUSED, handler: mk("sp-11l"),
+  }), 30_000, "the run whose spawn is refused");
+  const rowsBefore = settledRows(await journalEntries("sp-11l", "spawn"));
+  c("a refused spawn completes the run, leaves one failed L4000 row in its journal, and sends the Manager nothing",
+    first?.status === "completed" && rowsBefore.length === 1 && rowsBefore[0]?.status === "failed" && rowsBefore[0]?.error?.code === "L4000"
+      && spawnInvokes.length === invokesStart && allocations.length === allocStart,
+    { status: first?.status, rows: rowsBefore.map((e) => ({ status: e.status, error: e.error })), invokes: spawnInvokes.length - invokesStart });
+  const resumed = await withDeadline(driveRun(js, jsm, {
+    space: SPACE, endpoint: EP, kv, runId: "sp-11l", source: REFUSED, lease: lease(), handler: mk("sp-11l"),
+  }).catch((e: unknown) => ({ status: "threw" as const, error: String((e as Error)?.message).slice(0, 160) })), 30_000, "the resume of the refused run");
+  const rowsAfter = settledRows(await journalEntries("sp-11l", "spawn"));
+  c("a resume replays the refusal from its row: the run completes again and the Manager still sees no request",
+    resumed?.status === "completed" && spawnInvokes.length === invokesStart && allocations.length === allocStart,
+    { status: resumed?.status, error: (resumed as { error?: string } | undefined)?.error, invokes: spawnInvokes.length - invokesStart });
+  c("and the replay wrote no second spawn row, so the row is the one the first drive recorded",
+    rowsAfter.length === 1 && rowsAfter[0]?.requestId === rowsBefore[0]?.requestId && rowsAfter[0]?.inputHash === rowsBefore[0]?.inputHash,
+    { before: rowsBefore.map((e) => e.requestId), after: rowsAfter.map((e) => e.requestId) });
+
+  const RETRIED = `try {\n  await spawn("builder", { name: "a", launchOptions: { model_reasoning_effort: "high" } });\n} catch (e) {\n  log("caught", e.code);\n}\nconst d = await spawn("builder", { name: "a" });\nlog("spawned", d.agent);`;
+  const invokes2 = spawnInvokes.length;
+  const alloc2 = allocations.length;
+  const retried = await withDeadline(driven({
+    space: SPACE, endpoint: EP, kv, runId: "sp-11m", lease: lease(), source: RETRIED, handler: mk("sp-11m"),
+  }), 30_000, "the run that catches the refusal and spawns again");
+  const rows2 = settledRows(await journalEntries("sp-11m", "spawn"));
+  c("a catch then a spawn without launchOptions completes with two spawn rows, the first failed and the second ok",
+    retried?.status === "completed" && rows2.length === 2 && rows2[0]?.status === "failed" && rows2[1]?.status === "ok",
+    { status: retried?.status, rows: rows2.map((e) => e.status) });
+  c("the second row is a new step with a different input hash and its own request id",
+    rows2.length === 2 && rows2[0]!.inputHash !== rows2[1]!.inputHash && rows2[0]!.requestId !== rows2[1]!.requestId,
+    rows2.map((e) => ({ hash: e.inputHash, id: e.requestId })));
+  const seen2 = allocations.slice(alloc2);
+  const sent2 = seen2.length === 1 ? spawnArgsSeen.get(seen2[0]!.goalId) : undefined;
+  c("it is the only request the Manager sees, and it carries no launchOptions",
+    spawnInvokes.length === invokes2 + 1 && seen2.length === 1 && sent2 !== undefined && !("launchOptions" in sent2),
+    { invokes: spawnInvokes.length - invokes2, allocations: seen2.length, sent: sent2 });
 }
 
 await serve2.stop();
 await Promise.allSettled(terminals);
 await nc.drain().catch(() => undefined);
-const EXPECTED_CELLS = 126;
+const EXPECTED_CELLS = 132;
 const ran = ok + fail;
 console.log(`mesh-spawn.smoke: ${ok} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {
