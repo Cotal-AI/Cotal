@@ -134,7 +134,11 @@ export class AgentApps {
   private backgroundRead: DeferredRead | undefined;
   private checkingAgain = false;
   private readonly activity = new Map<string, Activity>();
-  private message = "";
+  private text = "";
+  /** What the notice says about one app, so a later list can retire it. Any other write to the notice drops it. */
+  private claim: { name: string; kind: "sign-in" | "install" } | undefined;
+  private get message(): string { return this.text; }
+  private set message(value: string) { this.text = value; this.claim = undefined; }
   /** An install the service could not pick up while agents ran. Checked again once they stop. */
   private waitingForAgents = false;
   private lastIdlePickup = -Infinity;
@@ -174,6 +178,7 @@ export class AgentApps {
         const result = await appRequest(this.host.request, { op: "agent-apps", ...(!observeOnly && (refresh || this.waitingForAgents) ? { refresh: true } : {}) }, undefined, backgroundRead ?? false);
         if (!refresh && this.checkingAgain) return;
         this.apps = orderedApps(result.apps ?? []); this.error = undefined;
+        this.retireClaim();
         this.management = result.management;
         this.serviceOwner = result.serviceOwner;
         if (this.management !== "other-copy") this.installedBeforeOwnerChanged = undefined;
@@ -201,6 +206,14 @@ export class AgentApps {
     });
     if (refresh) this.host.changed();
     return this.loading;
+  }
+
+  /** A sign-in notice needs the app still signed in; an install notice needs it still installed. */
+  private retireClaim(): void {
+    const claim = this.claim;
+    if (!claim) return;
+    const app = this.apps?.find(item => item.name === claim.name);
+    if (claim.kind === "sign-in" ? app?.state !== "signed-in" : !app || app.state === "missing") this.message = "";
   }
 
   private replace(app: AgentApp): void {
@@ -264,6 +277,7 @@ export class AgentApps {
       this.servicePending = result.serviceRefresh?.state === "pending";
       this.waitingForAgents = result.serviceRefresh?.state === "pending" && result.serviceRefresh.reason === "agents-running";
       this.message = installedMessage(title, result);
+      if (result.serviceRefresh?.state !== "pending") this.claim = { name, kind: "install" };
       this.host.announce(this.message);
       if (!replace && result.app?.state === "signed-out") await this.signIn(name, result);
     } catch (error) {
@@ -303,7 +317,11 @@ export class AgentApps {
       this.activity.delete(name);
       if (result.app) this.replace(result.app);
       if (result.app?.state === "signed-out") this.activity.set(name, { kind: "failed", action: "sign-in", message: "the sign-in finished, but the app still reports it is signed out" });
-      else if (result.app?.state === "signed-in") { this.message = installedMessage(title, installed, true); this.host.announce(this.message); }
+      else if (result.app?.state === "signed-in") {
+        this.message = installedMessage(title, installed, true);
+        if (installed.serviceRefresh?.state !== "pending") this.claim = { name, kind: "sign-in" };
+        this.host.announce(this.message);
+      }
     } catch (error) {
       if (this.recheckAfterRefusal(name, error)) return;
       this.activity.set(name, { kind: "failed", action: "sign-in", message: refusalMessage(error), ...(refusalDetail(error) ? { detail: refusalDetail(error)! } : {}) });
