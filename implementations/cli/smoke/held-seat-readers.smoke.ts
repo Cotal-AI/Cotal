@@ -16,6 +16,8 @@
  *  - C1 no records: both report none. PASS.
  *  - C2 one refused record (unreadable): the census lists it as refused, `readHeldSeats` drops it and sets no
  *    unreadable mark, because it marks only a store that cannot be listed. FAIL.
+ *  - C3 one held seat and one refused record: both report the held seat, only the census reports the refused one,
+ *    and `readHeldSeats` sets no unreadable mark. FAIL.
  *  - C4 one ended seat: both report it. PASS.
  *  - C5 one held seat: both report it. PASS.
  *  - C6 one seat held for another Manager: both report it, `readHeldSeats` applies no Manager filter. PASS.
@@ -41,6 +43,8 @@ type Case = { title: string; seats: Seat[]; storeIsAFile?: true };
 const CASES: Case[] = [
   { title: "C1 synthetic records: no records, both readers report none", seats: [] },
   { title: "C2 synthetic records: one refused record, both readers account for it", seats: [{ child: "gone", unreadable: true }] },
+  { title: "C3 synthetic records: one held seat and one refused record, both readers account for both",
+    seats: [{ child: "live", hold: { held: true, instanceId: OWN_MANAGER } }, { child: "gone", unreadable: true }] },
   { title: "C4 synthetic records: one ended seat, both readers report it", seats: [{ child: "gone", hold: { ended: true, instanceId: OWN_MANAGER } }] },
   { title: "C5 synthetic records: one held seat, both readers report it", seats: [{ child: "live", hold: { held: true, instanceId: OWN_MANAGER } }] },
   { title: "C6 synthetic records: one seat held for another Manager, both readers report it", seats: [{ child: "live", hold: { held: true, instanceId: OTHER_MANAGER } }] },
