@@ -684,6 +684,180 @@ async function inputEndIsNotCancel(target: Isolated, stand: StandIn, route: stri
   } finally { await end(stand, run); }
 }
 
+/** Normal completion with no Cancel while the app still holds the sidecar's input open (Rust holds it until the request returns):
+ *  the sign-in completes, the one result arrives, and the sidecar exits by itself. Guard, green today. */
+async function completionWithInputHeldOpen(target: Isolated, stand: StandIn, route: string) {
+  const run = await begin(target, stand, "silent");
+  try {
+    stand.release();
+    await settled(run, route);
+    check(run.frames.filter(frame => frame.event === "result").length === 1, `${route}: exactly one result frame: ${JSON.stringify(run.frames.map(frame => frame.event))}`);
+    check((finalOf(run)?.result?.app as App | undefined)?.state === "signed-in", `${route}: signed in with the input held open: ${JSON.stringify(finalOf(run))}`);
+    check(!run.frames.some(frame => frame.event === "agent-app-cancel"), `${route}: no cancel frame without a Cancel`);
+  } finally { await end(stand, run); }
+}
+
+/** The cancel reaches the owner before the login is spawned: nothing is started, and no login process ever exists. */
+async function cancelBeforeSpawn(target: Isolated, stand: StandIn, route: string) {
+  const before = stand.starts();
+  stand.mode("mute"); stand.status(1); stand.reset();
+  const run = startRequest(target, { op: "agent-app-sign-in", name: "codex" });
+  try {
+    const attempt = await waitFor(() => attemptOf(run.frames), `${route}: the attempt id before the login is spawned`);
+    const answer = await cancelAttempt(run, attempt);
+    check(answer.outcome === "cancelled", `${route}: a cancel before the spawn answers cancelled: ${JSON.stringify(answer)}`);
+    await settled(run, route);
+    check(stand.starts() === before, `${route}: no login process was started`);
+    check(run.frames.filter(frame => frame.event === "result").length === 1, `${route}: one result frame`);
+  } finally { await end(stand, run); }
+}
+
+/** Not-found, a lost delivery and a failed stop each leave the attempt running, and a later confirmed sign-in is what shows. */
+async function laterConfirmedSignInWins(target: Isolated, stand: StandIn, route: string) {
+  const run = await begin(target, stand, "linger");
+  try {
+    const attempt = attemptOf(run.frames) ?? "A".repeat(22);
+    const wrong = await cancelAttempt(run, "Z".repeat(22));
+    check(wrong.outcome === "not-found", `${route}: a wrong id is not-found: ${JSON.stringify(wrong)}`);
+    run.child.stdin.write("not json\n");
+    run.child.stdin.write(`${JSON.stringify({ op: "agent-apps" })}\n`);
+    check(alive(stand.pid()), `${route}: a malformed or foreign control line ends nothing`);
+    stand.release();
+    await waitFor(() => stand.read(".status-code") === "0" || undefined, `${route}: the account became signed in`);
+    stand.exit();
+    await settled(run, route);
+    const original = finalOf(run);
+    check((original?.result?.app as App | undefined)?.state === "signed-in", `${route}: the confirmed sign-in is what the one result shows: ${JSON.stringify(original)}`);
+    check(run.frames.filter(frame => frame.event === "result").length === 1, `${route}: exactly one result frame`);
+    check(!run.frames.some(frame => frame.event === "agent-app-cancel" && frame.attempt === attempt && frame.outcome === "cancelled"), `${route}: nothing said cancelled`);
+  } finally { await end(stand, run); }
+}
+
+/** A verified, stopped native service record plus a lifetime and a socket the cell's fake service listens on, as routingCells does:
+ *  the bridge then selects the service route and talks to the fake over one connection. */
+function verifiedServiceSlot(target: Isolated) {
+  const { paths } = recordService(target);
+  const nativeState = join(target.dir, "native-state");
+  writeFileSync(nativeState, "inactive\n");
+  writeFileSync(join(target.dir, "native", "systemctl"), `#!/bin/sh\nif [ "$*" = "--user show-environment" ]; then printf 'HOME=%s\\nXDG_CONFIG_HOME=%s\\n' "$HOME" "$XDG_CONFIG_HOME"; exit 0; fi\nif [ "$*" = "--user show --no-pager --property=ActiveState --value cotal-daemon.service" ]; then cat "${nativeState}"; exit $?; fi\nexit 99\n`, { mode: 0o700 });
+  mkdirSync(paths.dir!, { recursive: true, mode: 0o700 });
+  return { paths, lifetime: holdLifetime(paths.lock) };
+}
+
+/** The service on one connection, both reply orders, both request ids matched. A fake service stands in for the worker; it answers
+ *  the sign-in's id and the cancel's id as two requests on the one socket, and the bridge must settle once whichever comes first. */
+async function serviceBothReplyOrders() {
+  const target = isolated("cancel-replies");
+  const stand = codexStandIn(target);
+  const { paths, lifetime } = verifiedServiceSlot(target);
+  const row = (state: string) => ({ name: "codex", title: "Codex", state, version: "0.1.0" });
+  const seen: { id: string; op: string }[] = [];
+  let order: "cancel-first" | "result-first" = "cancel-first";
+  const attempt = "S".repeat(22);
+  const daemon = createServer(peer => {
+    peer.setEncoding("utf8");
+    let buffer = "";
+    let signId = "";
+    peer.on("data", (chunk: string) => {
+      buffer += chunk;
+      for (let newline; (newline = buffer.indexOf("\n")) !== -1; buffer = buffer.slice(newline + 1)) {
+        const wire = JSON.parse(buffer.slice(0, newline)) as { id: string; v: number; op: string };
+        const { id, v, op } = wire;
+        if (op === "status") { peer.write(`${JSON.stringify({ id, v, ok: true, result: { state: "ready", protocol: v, version: "0.183.1", pid: process.pid, managers: [] } })}\n`); continue; }
+        seen.push({ id, op });
+        if (op === "agent-apps") { peer.write(`${JSON.stringify({ id, v, ok: true, result: { apps: [row("signed-out")], management: "service", serviceAppPickup: true } })}\n`); continue; }
+        if (op === "agent-app-sign-in") {
+          signId = id;
+          peer.write(`${JSON.stringify({ id, v, ok: true, event: "agent-app-progress", name: "codex", attempt, line: "Starting local login server" })}\n`);
+          continue;
+        }
+        if (op === "agent-app-sign-in-cancel") {
+          const answer = { id, v, ok: true, result: { outcome: "cancelled", attempt, app: row("signed-out") } };
+          const final = { id: signId, v, ok: true, result: { app: row("signed-out") } };
+          const frames = order === "cancel-first" ? [answer, final] : [final, answer];
+          for (const frame of frames) peer.write(`${JSON.stringify(frame)}\n`);
+        }
+      }
+    });
+  });
+  await new Promise<void>(resolve => daemon.listen(paths.socket, resolve));
+  chmodSync(paths.socket, 0o600);
+  lifetime.publishing(generationOf(paths.socket));
+  try {
+    for (const next of ["cancel-first", "result-first"] as const) {
+      order = next; seen.length = 0; stand.mode("silent"); stand.status(1); stand.reset();
+      const run = startRequest(target, { op: "agent-app-sign-in", name: "codex" });
+      try {
+        await waitFor(() => attemptOf(run.frames), `${next}: the attempt id from the service's progress`);
+        const answered = await cancelAttempt(run, attempt);
+        check(answered.outcome === "cancelled", `${next}: one cancel answer whichever frame came first: ${JSON.stringify(answered)}`);
+        await settled(run, next);
+        check(run.frames.filter(frame => frame.event === "result").length === 1, `${next}: exactly one result frame: ${JSON.stringify(run.frames.map(frame => frame.event))}`);
+        check((finalOf(run)?.result?.app as App | undefined)?.state === "signed-out", `${next}: the one result is the settled row: ${JSON.stringify(finalOf(run))}`);
+        const ids = seen.filter(entry => entry.op === "agent-app-sign-in" || entry.op === "agent-app-sign-in-cancel");
+        check(ids.length === 2 && ids[0]!.id !== ids[1]!.id, `${next}: two distinct request ids on the one connection: ${JSON.stringify(ids)}`);
+        check(seen.filter(entry => entry.op === "agent-app-sign-in").length === 1, `${next}: the sign-in was not replayed`);
+      } finally { await end(stand, run); }
+    }
+  } finally {
+    await new Promise<void>(resolve => daemon.close(() => resolve()));
+    lifetime.release();
+  }
+}
+
+/** A not-found or a missing reply from the service must not suppress a sign-in the service later confirms. */
+async function serviceNotFoundThenConfirmed() {
+  const target = isolated("cancel-notfound");
+  const stand = codexStandIn(target);
+  const { paths, lifetime } = verifiedServiceSlot(target);
+  const row = (state: string) => ({ name: "codex", title: "Codex", state, version: "0.1.0" });
+  let mode: "not-found" | "missing" | "failed-stop" = "not-found";
+  const attempt = "N".repeat(22);
+  const daemon = createServer(peer => {
+    peer.setEncoding("utf8");
+    let buffer = "";
+    let signId = "";
+    peer.on("data", (chunk: string) => {
+      buffer += chunk;
+      for (let newline; (newline = buffer.indexOf("\n")) !== -1; buffer = buffer.slice(newline + 1)) {
+        const { id, v, op } = JSON.parse(buffer.slice(0, newline)) as { id: string; v: number; op: string };
+        if (op === "status") { peer.write(`${JSON.stringify({ id, v, ok: true, result: { state: "ready", protocol: v, version: "0.183.1", pid: process.pid, managers: [] } })}\n`); continue; }
+        if (op === "agent-apps") { peer.write(`${JSON.stringify({ id, v, ok: true, result: { apps: [row("signed-out")], management: "service", serviceAppPickup: true } })}\n`); continue; }
+        if (op === "agent-app-sign-in") {
+          signId = id;
+          peer.write(`${JSON.stringify({ id, v, ok: true, event: "agent-app-progress", name: "codex", attempt, line: "Starting local login server" })}\n`);
+          continue;
+        }
+        if (op === "agent-app-sign-in-cancel") {
+          if (mode === "not-found") peer.write(`${JSON.stringify({ id, v, ok: true, result: { outcome: "not-found", attempt } })}\n`);
+          if (mode === "failed-stop") peer.write(`${JSON.stringify({ id, v, ok: true, result: { outcome: "failed-to-stop", attempt, app: row("auth-unknown") } })}\n`);
+          setTimeout(() => peer.write(`${JSON.stringify({ id: signId, v, ok: true, result: { app: row("signed-in") } })}\n`), 400);
+        }
+      }
+    });
+  });
+  await new Promise<void>(resolve => daemon.listen(paths.socket, resolve));
+  chmodSync(paths.socket, 0o600);
+  lifetime.publishing(generationOf(paths.socket));
+  try {
+    for (const next of ["not-found", "missing", "failed-stop"] as const) {
+      mode = next; stand.mode("silent"); stand.status(1); stand.reset();
+      const run = startRequest(target, { op: "agent-app-sign-in", name: "codex" });
+      try {
+        await waitFor(() => attemptOf(run.frames), `${next}: the attempt id from the service's progress`);
+        run.child.stdin.write(`${JSON.stringify({ op: "agent-app-sign-in-cancel", name: "codex", attempt })}\n`);
+        await settled(run, next);
+        check((finalOf(run)?.result?.app as App | undefined)?.state === "signed-in", `${next}: the later confirmed sign-in is the one result: ${JSON.stringify(finalOf(run))}`);
+        check(run.frames.filter(frame => frame.event === "result").length === 1, `${next}: exactly one result frame`);
+        check(!run.frames.some(frame => frame.outcome === "cancelled"), `${next}: nothing was called cancelled`);
+      } finally { await end(stand, run); }
+    }
+  } finally {
+    await new Promise<void>(resolve => daemon.close(() => resolve()));
+    lifetime.release();
+  }
+}
+
 /** Guard, green today: the bridge still refuses a second request line sent with the first, so a cancel is never a second request. */
 async function secondRequestLineStaysRefused(target: Isolated) {
   const both = spawn(node, [cli, "daemon", "desktop"], { env: smokeTelemetryEnv(target.env), cwd: target.dir, stdio: ["pipe", "pipe", "pipe"] });
@@ -713,6 +887,11 @@ async function codexCancelCells() {
   await cell("local: a refused login is not cancelled", () => refusalIsNotCancelled(local, localStand, "local"));
   await cell("local: an unreadable status after the stop is unknown", () => unreadableAfterStop(local, localStand, "local"));
   await cell("local: the end of the input is not a cancel", () => inputEndIsNotCancel(local, localStand, "local"));
+  await cell("local: completion with the input held open and no Cancel", () => completionWithInputHeldOpen(local, localStand, "local"));
+  await cell("local: a cancel before the login is spawned", () => cancelBeforeSpawn(local, localStand, "local"));
+  await cell("local: not-found and a malformed line leave a later confirmed sign-in", () => laterConfirmedSignInWins(local, localStand, "local"));
+  await cell("service route: both reply orders on one connection, both ids matched", serviceBothReplyOrders);
+  await cell("service route: not-found, a missing reply and a failed stop leave a later confirmed sign-in", serviceNotFoundThenConfirmed);
   const service = isolated("cancel-service");
   const serviceStand = codexStandIn(service);
   recordService(service);
@@ -728,6 +907,9 @@ async function codexCancelCells() {
     await cell("service: a refused login is not cancelled", () => refusalIsNotCancelled(service, serviceStand, "service"));
     await cell("service: an unreadable status after the stop is unknown", () => unreadableAfterStop(service, serviceStand, "service"));
     await cell("service: the end of the input is not a cancel", () => inputEndIsNotCancel(service, serviceStand, "service"));
+    await cell("service: completion with the input held open and no Cancel", () => completionWithInputHeldOpen(service, serviceStand, "service"));
+    await cell("service: a cancel before the login is spawned", () => cancelBeforeSpawn(service, serviceStand, "service"));
+    await cell("service: not-found and a malformed line leave a later confirmed sign-in", () => laterConfirmedSignInWins(service, serviceStand, "service"));
   } catch (error) {
     failed.push(`service: ${(error instanceof Error ? error.message : String(error)).split("\n")[0]}`);
   } finally { await running.stop(); }
