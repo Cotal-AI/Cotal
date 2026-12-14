@@ -1314,6 +1314,10 @@ const noSecondTake = async (a: SetupApp) => {
 // A window opened after setup ended, under today's bare start-up answer (legacy, labelled: these are the controls
 // of today's reader) and under the agreed start-up envelope { attempt, taken: "startup", result } (the contract the
 // product must meet). Only a start-up result keeps the start-up finish for code 25.
+// GREEN ON TODAY'S READER FOR THE WRONG REASON, measured (ogw30): the start-up envelope with no result. Today's reader
+// stores the envelope object as a receipt, and the first update check reading "current" drops it because its target is
+// not the app's version (main.ts:418), so the window shows no result row, which is also what the contract asks. It turns
+// red if a reader renders the envelope as a receipt before a check answers, or keeps a result row for a null result.
 for (const legacy of [true, false]) for (const end of Object.keys(setupEnds) as SetupEnd[]) {
   test(`${legacy ? "control (today's bare start-up answer)" : "start-up envelope"}: a window opened after setup ended (${end}) takes the result once and shows it`, async () => {
     const a = await fresh(end, legacy);
@@ -1447,6 +1451,10 @@ for (const end of ["success", "code 23"] as const) {
 // An older success the app took at start-up, before this setup's mutex existed, then about refused as setup running.
 // Kept twice: under today's bare reply (the regression the desktop review measured: Download installer beside
 // Installing Cotal, a red of today's reader) and under the start-up envelope of the agreed contract.
+// GREEN ON TODAY'S READER FOR THE WRONG REASON, measured (ogw30) and by the desktop review: under the envelope, today's
+// reader stores an object with no phase, so main.ts:552 never reads it as an installed result on another version and
+// offers no Download installer. It turns red if a reader unwraps the envelope's result while setup runs and treats a
+// missing version as a mismatch; the bare-reply arm above is the one that is red on today's reader.
 for (const legacyStartup of [true, false]) test(`an older success taken at start-up shows no Download installer beside Installing Cotal while setup runs (${legacyStartup ? "today's bare reply" : "start-up envelope"})`, async () => {
   const a = await early({ phase: "running", mutex: "held" }, "success",
     // The updater has not answered a check yet (the shipped setup-running fixture's "idle"); a check that reads current
