@@ -183,6 +183,8 @@ const lastSetupStep = (stderr: string): string => {
 };
 /** How long the Manager gets to answer, read by status, after a setup that did not return it answering. */
 const SETUP_BUDGET_MS = 90_000;
+/** How long the portrait's agents get to become readable after the one start, once the service answers. */
+const INVENTORY_BUDGET_MS = 60_000;
 /** The states of a seat inventory entry (packages/seat/src/reap.ts, `SeatInventoryEntry.state`). Only the count of each is printed. */
 const SEAT_STATES = ["live-child", "held", "ended", "childless", "drained", "refused"] as const;
 const bridge = async (body: Record<string, unknown>): Promise<any> => {
@@ -379,7 +381,15 @@ try {
     const started = await bridge({ op: "start" });
     const back = await until(async () => (await portrait()).availability === "running", 60_000);
     const sameProcess = seatStart !== undefined && processStartToken(seatPid!) === seatStart;
-    const after = await portrait();
+    // The service answers before its hosted Manager does, and until the Manager answers the portrait's agents are unread (null), not empty. The first read after the service is back
+    // is kept as the initial sample. Reads then repeat, only reads and never the start, until the agents are readable or the budget ends; the last portrait is the one graded.
+    const initial = await portrait();
+    let after = initial, reads = 1;
+    const readable = await until(async () => { after = await portrait(); reads++; return after.availability === "running" && after.agents !== null; }, INVENTORY_BUDGET_MS);
+    const statusRow = (json((await run(["daemon", "status", "--json", "--daemon-home", daemonHome], 30_000)).stdout)?.result?.managers as Array<{ space?: string; state?: string }> | undefined)?.find((row) => row.space === space);
+    console.log(`INFO S3 inventory ${JSON.stringify({ initialAgentsRead: initial.agents !== null, readable, reads, managerState: closedWord(statusRow?.state, ["answering", "starting", "restarting", "refused", "stopping", "stopped"]) })}`);
+    // A start that is accepted, with the service back, the seat the same process, and agents that never became readable says nothing about whether the seat is listed: not reached.
+    if (!readable && started?.ok === true && back && sameProcess) throw new NotReached(LINES[5]);
     const finalRunning = after.availability === "running", listsSeat = seatLabelOf(after.raw) === knownLabel;
     grade(LINES[5], started?.ok === true && back && finalRunning && sameProcess && listsSeat, { startReply: started?.ok === true ? "accepted" : "refused", serviceBack: back, finalPortraitRunning: finalRunning, sameProcess, oneAgentLineForSeat: listsSeat, portraitAgents: after.agents });
   }
