@@ -3,7 +3,7 @@ import test from 'node:test';
 import { assertPublishedLinks } from './check-links.mjs';
 
 for (const [name, file, source] of [
-  ['rooted HTML links', 'page.html', '<a href="/docs/glossary/">Glossary</a><img src="/assets/a.png">'],
+  ['rooted HTML links', 'page.html', '<a href="/docs/glossary/">Glossary</a><img src="/assets/a.png"><video src="/assets/a.mp4" poster="/assets/a.webp"></video>'],
   ['absolute and protocol-relative URLs', 'page.html', '<a href="https://example.test/a">A</a><img src="//example.test/a.png">'],
   ['anchors and schemes', 'page.html', '<a href="#here">Here</a><a href="mailto:a@example.test">Mail</a><img src="data:image/png;base64,AAAA">'],
   ['encoded root', 'page.html', '<a href="&#47;docs/glossary/">Glossary</a>'],
@@ -29,6 +29,7 @@ for (const [name, file, source] of [
   ['sibling page', 'page.html', '<a href="glossary.md">A</a>'],
   ['unlisted source directory', 'page.html', '<a href="scripts/x.mjs">A</a>'],
   ['relative image', 'page.html', '<img src="assets/x.png">'],
+  ['relative video poster', 'page.html', '<video src="/assets/x.mp4" poster="../assets/x.webp"></video>'],
   ['single-quoted attribute', 'page.html', "<a href='../docs/x.md'>A</a>"],
   ['unquoted attribute', 'page.html', '<a href=deploy/x>A</a>'],
   ['entity-encoded relative link', 'page.html', '<a href="&#46;&#46;/docs/x.md">A</a>'],

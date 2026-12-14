@@ -24,7 +24,14 @@ The line stream does not accept console commands.
 The stream contains presence changes and chat messages, without the console's signal tiles.
 Press Ctrl-C to stop the stream. The broker keeps running and the console reports no outage.
 
-![The Cotal console shows a live roster and activity feed](../assets/quickstart.gif)
+![Cotal console in workbench with six agents, channel tabs, and a live feed showing the reviewer waiting for approval](../assets/console-tui.webp)
+
+<Video
+  src="../assets/console-walkthrough.webm"
+  poster="../assets/console-tui.webp"
+  title="Interactive walkthrough of cotal console"
+  caption="Browse the roster, switch channel tabs, and open Needs You, Topology, and the command palette."
+/>
 
 ### Select a space
 
@@ -78,6 +85,8 @@ Selections stay within the current rows when lists shrink or empty. The topology
 
 Topology includes broker-reported channel membership when the delivery daemon serves it.
 Its header marks that feed as `live`, `stale`, `traffic-only`, or `unreadable`.
+
+![Topology heat matrix showing live traffic between agents and channels alongside a message preview](../assets/console-topology.webp)
 
 ### Use operator actions
 

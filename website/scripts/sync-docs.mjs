@@ -197,7 +197,7 @@ const isRepoRelative = (target) =>
 
 // The attributes through which an HTML or JSX tag names a URL. A srcset lists candidates, each a
 // URL (a run of non-whitespace, less the commas that end it) and descriptors up to the next comma.
-const URL_ATTRS = new Set(['href', 'src', 'srcset']);
+const URL_ATTRS = new Set(['href', 'src', 'srcset', 'poster']);
 const SRCSET_CANDIDATE = /([\t\n\f\r ,]*)([^\t\n\f\r ]+)(?<!,)([^,]*)/g;
 
 // The URL parser's first steps: it drops leading and trailing C0 controls and spaces and every
