@@ -154,7 +154,7 @@ const TOKEN = "cnRlc3Rfc2xlZXBfdG9rZW5fMDAwMQ";
 // A 1ms relative sleep has elapsed before the first mint can be considered.
 {
   const binding = { space: SPACE, endpoint: EP, runId: "r-sleep", caller: CALLER,
-    instanceId: IID, epoch: EPOCH, holder: HOLDER, defaultCheckpointTimeout: "1h", drive: "local" };
+    instanceId: IID, epoch: EPOCH, holder: HOLDER, defaultCheckpointTimeout: "1h", drive: "local" as const };
   let reads = 0;
   let afterRead: (() => void) | undefined;
   const slowKv = new Proxy(kv, {

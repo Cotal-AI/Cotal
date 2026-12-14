@@ -964,7 +964,7 @@ const A = await driver(RUN_A, TK_A);
   const planes = { ...H.hostPlanes, kv: slowKv };
   const authority = createRunScopeAuthority(planes, runId, lease(takeover, 1));
   const binding = { space: S, endpoint: EP, runId, caller: runDriverCaller(runId), instanceId: IID,
-    epoch: EPOCH, holder: { id: "manager", lifecycleUid: "u_rdauth" }, defaultCheckpointTimeout: "1h", drive: "local" };
+    epoch: EPOCH, holder: { id: "manager", lifecycleUid: "u_rdauth" }, defaultCheckpointTimeout: "1h", drive: "local" as const };
   const effectHost = createRunEffectHost(planes, binding, authority, admissionOf(planes, runId));
   let token: string | undefined;
   const handler = { ...effectHost, sleep(req: Parameters<typeof effectHost.sleep>[0], ctx: Parameters<typeof effectHost.sleep>[1]) {
@@ -1007,7 +1007,7 @@ const A = await driver(RUN_A, TK_A);
     const planes = { ...H.hostPlanes, kv: slowKv };
     const authority = createRunScopeAuthority(planes, runId, lease(takeover, 1));
     const binding = { space: S, endpoint: EP, runId, caller: runDriverCaller(runId), instanceId: IID,
-      epoch: EPOCH, holder: { id: "manager", lifecycleUid: "u_rdauth" }, defaultCheckpointTimeout: "1h", drive: "local" };
+      epoch: EPOCH, holder: { id: "manager", lifecycleUid: "u_rdauth" }, defaultCheckpointTimeout: "1h", drive: "local" as const };
     const effectHost = createRunEffectHost(planes, binding, authority, admissionOf(planes, runId));
     let why = "";
     const handler = { ...effectHost, async wait(req: Parameters<typeof effectHost.wait>[0], ctx: Parameters<typeof effectHost.wait>[1]) {
