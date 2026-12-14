@@ -40,6 +40,7 @@ import {
   provenance,
   SEEDED_EXTENSIONS,
   type InstalledExtension,
+  type UpdateRecovery,
   targetFlags,
   recoveryDisposition,
   liveUpdateClosureOwner,
@@ -449,7 +450,31 @@ async function updateInstallation(args: ParsedArgs, rt: UpdateRuntime): Promise<
     recordUpdateCompletion(rt.version(), "manual update reconciled", true);
   }
 }
-/** Resume an abandoned replacement before a command or daemon can activate its closure. */
+/** Whether recovery of `record` resumes a published update, which the update's own installation reservation guards. */
+function resumesPublishedUpdate(rt: UpdateRuntime, record: UpdateRecovery, action: string, startup: boolean): boolean {
+  return !startup && rt.env.COTAL_UPDATE_LINUX_UNIT === undefined && (action === "restore" || action === "retire") && !!record.execution && record.target === rt.version() && (record.phase === "replacing" || record.phase === "verified-ready");
+}
+
+/** Whether recovery of `record` takes npm's global update lock, as the checks under the closure lock decide it. */
+function recoveryClaimsGlobal(rt: UpdateRuntime, record: UpdateRecovery, action: string, startup: boolean): boolean {
+  if (resumesPublishedUpdate(rt, record, action, startup)) return true;
+  return action === "restore" && record.owner !== undefined && !(startup && record.phase === "paused");
+}
+
+/** The npm global root a recovery of `record` reserves, or undefined when it cannot be identified. */
+function recoveryGlobalRoot(rt: UpdateRuntime, record: UpdateRecovery): string | undefined {
+  const prefix = rt.installPrefix();
+  const selected = record.execution && rt.executionGlobalRoot ? { status: 0, stdout: rt.executionGlobalRoot(), stderr: "" } : rt.npm(["root", "-g", ...(prefix ? ["--prefix", prefix] : [])]);
+  const root = selected.stdout.trim();
+  return selected.status !== 0 || !isAbsolute(root) || /[\r\n]/.test(root) ? undefined : root;
+}
+
+const NEEDS_GLOBAL = Symbol("recovery needs npm's global update lock first");
+
+/** Resume an abandoned replacement before a command or daemon can activate its closure. npm's global update lock is taken before the
+ *  closure lock, as every other updater takes them. The lock is claimed here only for a recovery that will use it, judged from the
+ *  record as read now; if the record read under the closure lock needs the lock and it is not held for that record's root, the closure
+ *  lock is released and the recovery starts over with the global lock first. */
 export async function recoverInterruptedUpdate(rt: UpdateRuntime = updateRuntime, startup = false, flags: string[] = [], onRecovery?: () => void): Promise<{ entry: string; version: string; resumed?: true } | undefined> {
   if (childBinding(rt).kind === "bound") return;
   const observed = readUpdateRecovery();
@@ -460,6 +485,24 @@ export async function recoverInterruptedUpdate(rt: UpdateRuntime = updateRuntime
     // observe that live transaction here, never compete with it for restoration authority.
     if (liveUpdateClosureOwner(observed, rt.recoveryOwnerStart ?? recoveryProcessStartToken)) return;
   }
+  const first = recoveryDisposition(observed, rt.now?.() ?? Date.now(), rt.recoveryOwnerStart ?? recoveryProcessStartToken).action;
+  let claim = recoveryClaimsGlobal(rt, observed, first, startup);
+  for (let attempt = 0; ; attempt++) {
+    const current = readUpdateRecovery();
+    if (!current) return;
+    const root = claim ? recoveryGlobalRoot(rt, current) : undefined;
+    if (claim && !root) throw new Error("cannot identify interrupted update installation");
+    if (attempt === 3) throw new Error("the interrupted update record changed while its installation was being reserved; run `cotal update --self` again");
+    const releaseGlobal = root ? rt.claimGlobalUpdate(root) : undefined;
+    try {
+      const done = await recoverUnderClosure(rt, startup, flags, root);
+      if (done !== NEEDS_GLOBAL) return done;
+    } finally { releaseGlobal?.(); }
+    claim = true;
+  }
+}
+
+async function recoverUnderClosure(rt: UpdateRuntime, startup: boolean, flags: string[], heldRoot: string | undefined): Promise<{ entry: string; version: string; resumed?: true } | undefined | typeof NEEDS_GLOBAL> {
   const release = claimUpdateClosureAccess(true);
   try {
     const record = readUpdateRecovery();
@@ -471,7 +514,11 @@ export async function recoverInterruptedUpdate(rt: UpdateRuntime = updateRuntime
       catch (error) { throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `${decision.instruction} Cannot save the first observation: ${message(error)}`, { remedy: "correct access to the Cotal home, then run `cotal update --self`" }); }
       decision = recoveryDisposition(record, now, rt.recoveryOwnerStart ?? recoveryProcessStartToken);
     }
-    if (!startup && rt.env.COTAL_UPDATE_LINUX_UNIT === undefined && (decision.action === "restore" || decision.action === "retire") && record.execution && record.target === rt.version() && (record.phase === "replacing" || record.phase === "verified-ready")) return await resumePublishedUpdate(rt, record, flags, decision.action === "retire" ? now : undefined);
+    // The record read under the closure lock decides what is needed. If it needs the global lock and this attempt did not take it,
+    // leave before the record is changed, and the caller takes the global lock first. The only write before this point is the
+    // recovery observation, which is the same write when the recovery starts over.
+    if (recoveryClaimsGlobal(rt, record, decision.action, startup) && heldRoot === undefined) return NEEDS_GLOBAL;
+    if (resumesPublishedUpdate(rt, record, decision.action, startup)) return await resumePublishedUpdate(rt, record, flags, heldRoot, decision.action === "retire" ? now : undefined);
     if (decision.action === "retire") {
       let retained;
       try { retained = retainUnusableRecovery(record, now, startup); }
@@ -491,10 +538,10 @@ export async function recoverInterruptedUpdate(rt: UpdateRuntime = updateRuntime
       const completedRollback = !record.execution && !startup && record.phase === "paused" && record.installed === record.previous
         && record.renames !== undefined && record.renames.length > 0 && record.renames.every(entry => entry.done);
       const prefix = rt.installPrefix();
-      const selected = record.execution && rt.executionGlobalRoot ? { status: 0, stdout: rt.executionGlobalRoot(), stderr: "" } : rt.npm(["root", "-g", ...(prefix ? ["--prefix", prefix] : [])]);
-      const root = selected.stdout.trim();
-      if (selected.status !== 0 || !isAbsolute(root) || /[\r\n]/.test(root)) throw new Error("cannot identify interrupted update installation");
-      const releaseGlobal = rt.claimGlobalUpdate(root);
+      // The root was identified, and its global lock taken, before the closure lock, from the record as it was then. A record that now
+      // names another root is not recovered under this lock.
+      const root = heldRoot ?? "";
+      if (recoveryGlobalRoot(rt, record) !== root) throw new Error("the interrupted update record changed while its installation was being reserved");
       let releaseAdmission: (() => Promise<void>) | undefined;
       try {
         if (completedRollback) {
@@ -553,7 +600,7 @@ export async function recoverInterruptedUpdate(rt: UpdateRuntime = updateRuntime
         if (isWaitingRestore(record)) recordUpdateCompletion(record.target, `update failed; restored and reconciled ${record.previous}`, false);
         rt.out(`Restored cotal-ai@${record.previous} after an interrupted update.`);
         return { entry, version: record.previous, ...(isWaitingRestore(record) ? { resumed: true } as const : {}) };
-      } finally { try { await releaseAdmission?.(); } finally { releaseGlobal(); } }
+      } finally { await releaseAdmission?.(); }
       } catch (error) {
         if (keepRestorePending(error, record.previous)) throw new CommandFailure("failed", "OPERATION_FAILED", waitingRestore);
         const recovery = readUpdateRecovery();
