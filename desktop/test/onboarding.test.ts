@@ -1433,11 +1433,14 @@ for (const end of ["success", "code 23"] as const) {
 // The app took an older success at start-up (updater.rs:142 ran before this setup's mutex existed), then about is
 // refused as setup running, so the version is missing. The window says the update is installing and offers no
 // installer beside it (main.ts:552 reads a missing version as a mismatch).
-test("an older success taken at start-up shows no Download installer beside Installing Cotal while setup runs", async () => {
+// An older success the app took at start-up, before this setup's mutex existed, then about refused as setup running.
+// Kept twice: under today's bare reply (the regression the desktop review measured: Download installer beside
+// Installing Cotal, a red of today's reader) and under the start-up envelope of the agreed contract.
+for (const legacyStartup of [true, false]) test(`an older success taken at start-up shows no Download installer beside Installing Cotal while setup runs (${legacyStartup ? "today's bare reply" : "start-up envelope"})`, async () => {
   const a = await early({ phase: "running", mutex: "held" }, "success",
     // The updater has not answered a check yet (the shipped setup-running fixture's "idle"); a check that reads current
     // would drop the older result by itself (main.ts:418) and hide what the window shows before it.
-    { loadedReceipt: { schema: 1, from: "0.197.0", target: "0.198.0", phase: "installed", reopen: true } as AppUpdateReceipt, appUpdate: { phase: "idle" } as AppUpdate });
+    { legacyStartup, loadedReceipt: { schema: 1, from: "0.197.0", target: "0.198.0", phase: "installed", reopen: true } as AppUpdateReceipt, appUpdate: { phase: "idle" } as AppUpdate });
   try {
     await ownTicks(a);
     assert.equal(a.receiptReads.loaded, 1);
