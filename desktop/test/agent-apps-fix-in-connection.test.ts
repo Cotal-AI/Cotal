@@ -127,7 +127,14 @@ async function app(list: List, learned: Learned = "initial", sameVersion = false
   const openApps = async (onDetail: boolean) => {
     await advance(1_000);
     node<HTMLButtonElement>("view-apps").click(); await advance(1_000);
-    if (learned === "focus") { blocked = true; win.dispatchEvent(new win.Event("focus")); await advance(1_000); }
+    if (learned === "focus") {
+      // The window re-reads the list on focus; wait until that read has answered before anything is asserted, so a cell neither
+      // looks too early nor leaves the read running after it ends.
+      const before = calls.filter(call => call.op === "agent-apps").length;
+      blocked = true; win.dispatchEvent(new win.Event("focus"));
+      for (let step = 0; step < 30 && calls.filter(call => call.op === "agent-apps").length === before; step++) await advance(1_000);
+      await advance(1_000);
+    }
     if (onDetail) { node("app-list").querySelector<HTMLButtonElement>('[data-app="jcode"] .app-open')?.click(); await settle(); }
   };
   return { dom, node, advance, card, ops, openApps, calls, unblock: () => { blocked = false; } };
@@ -137,7 +144,9 @@ async function app(list: List, learned: Learned = "initial", sameVersion = false
 function check(label: string, a: Awaited<ReturnType<typeof app>>, since: number, assertion: () => void): void {
   try { assertion(); }
   catch (error) {
-    console.log(`  FAILED: ${label}: ${error instanceof Error ? error.message.split("\n")[0] : String(error)} ${JSON.stringify({ card: a.card(), opsSincePress: a.ops(since) }).slice(0, 1200)}`);
+    // One short line per failing cell: the receipt keeps 60 lines per step, so all of them have to fit.
+    const c = a.card();
+    console.log(`  FAILED: ${label}: ${error instanceof Error ? error.message.split("\n")[0].slice(0, 80) : String(error)} ${JSON.stringify({ tab: c.tab, title: c.title, recover: c.recover?.action ?? null, ops: a.ops(since).slice(-6) })}`);
     throw error;
   }
 }
