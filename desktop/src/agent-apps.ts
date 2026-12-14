@@ -142,6 +142,8 @@ export class AgentApps {
   /** An install the service could not pick up while agents ran. Checked again once they stop. */
   private waitingForAgents = false;
   private lastIdlePickup = -Infinity;
+  /** Counts the actions that have started. A plain read sent before one started says nothing about what the action then did, so it is dropped when it arrives. */
+  private actionsStarted = 0;
   /** The message says the service has not picked an install up; a refresh that succeeds clears it. */
   private servicePending = false;
   constructor(private readonly host: AgentAppsHost) {}
@@ -174,9 +176,10 @@ export class AgentApps {
     const check = (async () => {
       if (previous) await previous;
       const observeOnly = this.unknownChange;
+      const sentAfter = this.actionsStarted;
       try {
         const result = await appRequest(this.host.request, { op: "agent-apps", ...(!observeOnly && (refresh || this.waitingForAgents) ? { refresh: true } : {}) }, undefined, backgroundRead ?? false);
-        if (!refresh && this.checkingAgain) return;
+        if (!refresh && (this.checkingAgain || this.actionsStarted !== sentAfter)) return;
         this.apps = orderedApps(result.apps ?? []); this.error = undefined;
         this.retireClaim();
         this.management = result.management;
@@ -196,7 +199,7 @@ export class AgentApps {
           else if (!this.message) this.message = "Your spaces can use the new apps once the running agents finish.";
         }
       } catch (error) {
-        if (!backgroundRead?.superseded) reportReadFailure(error, reason => { if (refresh || !this.checkingAgain) this.error = refusalMessage(reason); });
+        if (!backgroundRead?.superseded && (refresh || this.actionsStarted === sentAfter)) reportReadFailure(error, reason => { if (refresh || !this.checkingAgain) this.error = refusalMessage(reason); });
       }
     })();
     this.loading = check.finally(() => {
@@ -257,7 +260,7 @@ export class AgentApps {
     const folder = active?.kind === "replace-required" || active?.kind === "update-failed" ? active.folder : pending || undefined;
     const title = app?.title ?? name;
     const kind = replace ? "updating" : "installing";
-    this.activity.set(name, { kind }); this.message = ""; this.host.changed();
+    this.activity.set(name, { kind }); this.message = ""; this.actionsStarted++; this.host.changed();
     this.lastIdlePickup = -Infinity;
     this.host.announce(replace ? "Checking Codex." : `Installing ${title}.`);
     try {
@@ -310,7 +313,7 @@ export class AgentApps {
   async signIn(name: string, installed: AppResult = {}): Promise<void> {
     if (this.busy || this.checkingAgain || this.readOnly) return;
     const title = this.apps?.find(app => app.name === name)?.title ?? name;
-    this.activity.set(name, { kind: "signing-in" }); this.host.changed();
+    this.activity.set(name, { kind: "signing-in" }); this.actionsStarted++; this.host.changed();
     this.host.announce(`Sign in to ${title} in your browser.`);
     try {
       const result = await appRequest(this.host.request, { op: "agent-app-sign-in", name }, this.progress(name, "signing-in"));

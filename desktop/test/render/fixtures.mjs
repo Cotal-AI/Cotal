@@ -156,7 +156,14 @@ export function nativeStub(scenario) {
           state.cancelledListings = (state.cancelledListings ?? 0) + 1;
           return fail("APP_READ_CANCELLED");
         }
-        return ok({ apps: state.agentApps ?? defaultApps, management: state.appManagement ?? (state.installed ? "service" : "local"), ...(state.serviceOwner ? { serviceOwner: state.serviceOwner } : {}), ...(request.refresh && state.refreshService ? { serviceRefresh: state.refreshService } : {}) });
+        const listing = ok({ apps: state.agentApps ?? defaultApps, management: state.appManagement ?? (state.installed ? "service" : "local"), ...(state.serviceOwner ? { serviceOwner: state.serviceOwner } : {}), ...(request.refresh && state.refreshService ? { serviceRefresh: state.refreshService } : {}) });
+        // A completed plain read held at the service: the answer is built now and delivered when the case calls __finishSnapshot.
+        if (state.holdSnapshot && !request.refresh) {
+          state.holdSnapshot = false;
+          await new Promise(resolve => { window.__finishSnapshot = resolve; });
+          state.snapshotDelivered = true;
+        }
+        return listing;
       }
       if (request.op === "agent-app-install" || request.op === "agent-app-sign-in") {
         state.appActions = [...(state.appActions ?? []), `${request.op}:${request.name}`];
@@ -591,6 +598,16 @@ async function expectAppRecovery(page, sentence, label) {
   assert.equal(await page.evaluate(() => window.__renderState.ownerTimers ?? 0), 0, "no 5s owner retry scheduled");
   return controls.and(panel.locator(":enabled"));
 }
+const settleFrames = page => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+const holdFocusRead = async page => {
+  await page.evaluate(() => { window.__renderState.holdSnapshot = true; window.dispatchEvent(new Event("focus")); });
+  await page.waitForFunction(() => typeof window.__finishSnapshot === "function");
+};
+const deliverSnapshot = async page => {
+  await page.evaluate(() => window.__finishSnapshot());
+  await page.waitForFunction(() => window.__renderState.snapshotDelivered === true);
+  await settleFrames(page);
+};
 const appOwnerRefusals = [
   ["version-conflict", "The app and the background service are different versions."],
   ["older-service", "This background service is too old to manage agent apps here."],
@@ -909,6 +926,72 @@ const appsScenarios = [
       const kept = listed === "signed-in";
       assert.equal(await page.locator("#apps-message").textContent(), kept ? "Codex is ready." : "");
       assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), ["agent-app-sign-in:codex"]);
+    },
+  }))),
+  // A plain read held at the service while an action finishes, then delivered. "stale" delivers it after the action, "old-first" before.
+  ...[["darwin-local", "darwin", "local"], ["darwin-service", "darwin", "service"], ["win32-local", "win32", "local"]].map(([label, platform, management]) => ({
+    name: `agent-apps-late-read-sign-in-stale-${label}`,
+    state: { ...connectedApps, platform, appManagement: management, agentApps: [appState("claude", "signed-in"), appState("codex", "signed-out")] },
+    act: async page => {
+      await openApps(page);
+      await holdFocusRead(page);
+      await appButton(page, "Sign in: Codex").click();
+      await page.locator('[data-app="codex"] .app-status').getByText(/^Signed in/).waitFor();
+      await deliverSnapshot(page);
+    },
+    expect: async page => {
+      assert.equal(await appButton(page, "Sign in: Codex").count(), 0, "the old read does not offer Sign in again");
+      assert.match(await page.locator('[data-app="codex"] .app-status').textContent(), /^Signed in/);
+      assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), ["agent-app-sign-in:codex"]);
+    },
+  })),
+  { name: "agent-apps-late-read-sign-in-old-first-darwin-local", state: { ...connectedApps, platform: "darwin", appManagement: "local", agentApps: [appState("claude", "signed-in"), appState("codex", "signed-out")] }, act: async page => {
+    await openApps(page);
+    await holdFocusRead(page);
+    await deliverSnapshot(page);
+    await appButton(page, "Sign in: Codex").click();
+    await page.locator('[data-app="codex"] .app-status').getByText(/^Signed in/).waitFor();
+  }, expect: async page => {
+    assert.equal(await appButton(page, "Sign in: Codex").count(), 0);
+    assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), ["agent-app-sign-in:codex"]);
+  } },
+  { name: "agent-apps-late-read-sign-in-newer-signed-out-darwin-local", state: { ...connectedApps, platform: "darwin", appManagement: "local", agentApps: [appState("claude", "signed-in"), appState("codex", "signed-out")] }, act: async page => {
+    await openApps(page);
+    await appButton(page, "Sign in: Codex").click();
+    await page.locator('[data-app="codex"] .app-status').getByText(/^Signed in/).waitFor();
+    await page.evaluate(() => { const state = window.__renderState; state.agentApps = state.agentApps.map(app => app.name === "codex" ? { ...app, state: "signed-out" } : app); });
+    await page.click("#apps-refresh");
+    await appButton(page, "Sign in: Codex").waitFor();
+  }, expect: async page => {
+    assert.equal(await appButton(page, "Sign in: Codex").isEnabled(), true, "a newer signed out read changes the row");
+    assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), ["agent-app-sign-in:codex"]);
+  } },
+  // The same ordering for an install from Agent apps before setup; "owner" also changes who runs the service, "unknown" never confirms the install.
+  ...[["done", {}], ["owner", { ownerChangesOnInstall: true, trackOwnerTimer: true }], ["unknown", { appInstallUnknown: true, trackOwnerTimer: true }]].flatMap(([kind, flags]) => ["stale", "old-first"].map(order => ({
+    name: `agent-apps-late-read-install-${kind}-${order}`,
+    state: { trackAppNavigation: true, agentApps: noApps, appManagement: "local", ...flags },
+    act: async page => {
+      await openAppsDuringSetup(page);
+      await holdFocusRead(page);
+      if (order === "old-first") await deliverSnapshot(page);
+      await appButton(page, "Install: Jcode").click();
+      await page.waitForFunction(() => window.__renderState.appActions?.length === 1 && !document.querySelector("#apps-refresh").disabled);
+      if (kind === "owner") await page.locator("#apps-owner.warning").waitFor();
+      else await page.locator("#apps-message").filter({ hasText: /\S/ }).waitFor();
+      if (order === "stale") await deliverSnapshot(page);
+    },
+    expect: async page => {
+      assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), ["agent-app-install:jcode"]);
+      if (kind === "done") {
+        assert.equal(await appButton(page, "Install: Jcode").count(), 0, "the old read does not offer Install again");
+      } else if (kind === "owner") {
+        const warning = "Jcode is installed. Another copy of Cotal runs the background service (the Cotal app), so Jcode can't be used yet.";
+        await expectAppRecovery(page, warning, "Fix in Connection");
+        assert.equal(await page.locator("#app-list button:enabled").count(), 0, "the owner still blocks app changes");
+      } else {
+        await expectAppRecovery(page, "Cotal couldn’t confirm whether the app changed. Choose Check again to see its current status.", "Check again");
+        assert.equal(await page.locator("#app-list button:enabled").count(), 0, "an unknown outcome blocks app changes");
+      }
     },
   }))),
   ...[
