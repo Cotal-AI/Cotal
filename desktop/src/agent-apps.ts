@@ -277,6 +277,14 @@ export class AgentApps {
         this.apps = orderedApps(result.apps ?? []); this.error = undefined;
         // A finished update's result stands until a list is accepted; from then on the row reads what the list says.
         for (const [name, activity] of this.activity) if (activity.kind === "updated") this.activity.delete(name);
+        // A failure stands while the list would still offer the same action; an unknown sign-in keeps a failed sign-in.
+        for (const app of this.apps) {
+          const activity = this.activity.get(app.name);
+          if (activity?.kind !== "failed") continue;
+          const next = rowView(app, undefined, this.host.platform()).action?.kind;
+          if (activity.action === "sign-in" && next === "check-again" && app.state === "auth-unknown") continue;
+          if (next !== activity.action) this.activity.delete(app.name);
+        }
         this.retireClaim();
         this.management = result.management;
         this.serviceOwner = result.serviceOwner;
