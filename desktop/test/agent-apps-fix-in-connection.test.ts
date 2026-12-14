@@ -21,7 +21,7 @@ const bundle = build({ root: fileURLToPath(new URL("..", import.meta.url)), logL
 const APP = "0.207.0", OLDER = "0.206.0";
 /** The recovery card for each window input, in the app owner's words. */
 const RECOVERY = {
-  "older-service": { title: "The background service is too old to manage agent apps", description: "Repair checks the service and shows you what you can change.", label: "Repair", action: "repair" },
+  "older-service": { title: "Cotal can’t manage agent apps with this background service", description: "Repair checks the service and shows you what you can change.", label: "Repair", action: "repair" },
   "version-conflict": { title: "The app and background service are different versions", description: "Repair checks the service and shows you what you can change.", label: "Repair", action: "repair" },
 } as const;
 const OTHER_COPY_TITLE = "Another copy of Cotal runs the background service";
@@ -45,7 +45,8 @@ type Learned = "initial" | "focus";
 
 const MUTATIONS = ["setup", "install", "restart", "start", "stop", "repair-apply", "service-disconnect"];
 
-async function app(list: List, learned: Learned = "initial") {
+/** `sameVersion`: the service answers on the app's own version, yet the list still says older-service. */
+async function app(list: List, learned: Learned = "initial", sameVersion = false) {
   const html = readFileSync(new URL("../index.html", import.meta.url), "utf8").replace(/<script\b[^>]*><\/script>/g, "");
   const dom = new JSDOM(html, { url: "http://localhost/", pretendToBeVisual: true, runScripts: "outside-only" });
   const win = dom.window, doc = win.document as Document;
@@ -83,7 +84,7 @@ async function app(list: List, learned: Learned = "initial") {
   const callbacks = new Map<number, (frame: unknown) => void>(); let next = 0;
   const ok = (result: Record<string, unknown>): Frame => ({ v: 1, event: "result", ok: true, result });
   // A compatible older service on Linux: ready, the window does not ask for an update (desktop.ts:578, main.ts:1664).
-  const status = () => ({ state: "ready", version: OLDER, compatibleServiceVersion: true, pid: 4242, startedAt: "2026-12-14T08:00:00.000Z",
+  const status = () => ({ state: "ready", version: sameVersion ? APP : OLDER, ...(sameVersion ? {} : { compatibleServiceVersion: true }), pid: 4242, startedAt: "2026-12-14T08:00:00.000Z",
     managers: [manager], account, agents: [{ space: "team", state: "read", agents: [] }] });
   win.isTauri = true;
   win.__TAURI_INTERNALS__ = {
@@ -211,6 +212,24 @@ for (const [cause, input] of groups) {
     } finally { a.dom.window.close(); }
   });
 }
+
+// The card names the capability, not a version direction: with the service already on the app's version, an older-service list still
+// gets the same card, and nothing says the service is too old, sets it up or applies anything.
+test("an older-service list from a service on the app's own version: the same card, nothing too old, no setup or apply", async () => {
+  const a = await app("older-service", "initial", true);
+  try {
+    await a.openApps(false);
+    const since = a.calls.length;
+    a.node<HTMLButtonElement>("apps-fix-connection").click(); await a.advance(1_000);
+    check("same version, after the press", a, since, () => {
+      assert.equal(a.card().title, RECOVERY["older-service"].title);
+      assert.doesNotMatch(`${a.card().title} ${a.card().description}`, /too old/i);
+      assert.deepEqual(a.ops(since).filter(op => op === "repair-plan" || MUTATIONS.includes(op)), [], "no setup, no plan, no apply");
+    });
+    await a.advance(61_000);
+    check("same version, after an unchanged status", a, since, () => assert.deepEqual(a.ops(since).filter(op => MUTATIONS.includes(op)), []));
+  } finally { a.dom.window.close(); }
+});
 
 // Controls: another copy reaches Repair through the ownership read, as today. The press is not held to the no-read rule here.
 for (const list of ["other-copy-app", "other-copy-cli"] as const) {
