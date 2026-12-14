@@ -787,8 +787,28 @@ async function staleCancelChangesNothing(target: Isolated, stand: StandIn, route
   } finally { await end(stand, first); if (second) await end(stand, second); }
 }
 
-/** A cancel sent after the one result frame is already out, while the sidecar is closing: it may be answered or never read,
- *  but it cannot replace the result, call anything cancelled, start a second login or make the sidecar exit badly. */
+/** A cancel and the login's end at the same moment, with the sidecar still open: the cancel is read and answered on its own
+ *  frame, once, and whichever won, the one result agrees with that answer. A sidecar that ignores the cancel line fails it. */
+async function cancelRacesFinalResult(target: Isolated, stand: StandIn, route: string) {
+  const run = await begin(target, stand, "silent");
+  try {
+    const attempt = await waitFor(() => attemptOf(run.frames), `${route}: the attempt id`);
+    stand.release();
+    run.child.stdin.write(`${JSON.stringify({ op: "agent-app-sign-in-cancel", name: "codex", attempt })}\n`);
+    const answer = await waitFor(() => run.frames.find(frame => frame.event === "agent-app-cancel" && frame.attempt === attempt), `${route}: an answer on the cancel's own frame while the sidecar was open`);
+    check(answer.outcome === "completed" || answer.outcome === "cancelled", `${route}: the race is answered completed or cancelled: ${JSON.stringify(answer)}`);
+    await settled(run, route);
+    check(run.frames.filter(frame => frame.event === "agent-app-cancel" && frame.attempt === attempt).length === 1, `${route}: one answer for the one cancel`);
+    check(run.frames.filter(frame => frame.event === "result").length === 1, `${route}: exactly one result frame: ${JSON.stringify(run.frames.map(frame => frame.event))}`);
+    const state = (finalOf(run)?.result?.app as App | undefined)?.state;
+    check(answer.outcome === "completed" ? state === "signed-in" : state !== "signed-in", `${route}: the one result agrees with the answer ${String(answer.outcome)}: ${String(state)}`);
+    endedCleanly(run, route, "a cancel racing the final result");
+  } finally { await end(stand, run); }
+}
+
+/** GUARD, green with no cancel op and not evidence for one: a cancel sent after the one result frame is already out, while the
+ *  sidecar is closing, may be answered or never read, but it cannot replace the result, call anything cancelled, start a second
+ *  login or make the sidecar exit badly. A sidecar that ignores the cancel line passes it. */
 async function cancelAfterResultFrame(target: Isolated, stand: StandIn, route: string) {
   const run = await begin(target, stand, "silent");
   try {
@@ -1011,7 +1031,7 @@ async function secondRequestLineStaysRefused(target: Isolated) {
   check(out.includes("BAD_REQUEST"), `two request lines in the first write are still refused: ${out.slice(0, 160)}`);
 }
 
-const CODEX_CANCEL_CELLS = 35;
+const CODEX_CANCEL_CELLS = 37;
 
 /** Local management before any space: the first bridge owns the attempt; the service route: the service's worker does. */
 async function codexCancelCells() {
@@ -1036,6 +1056,7 @@ async function codexCancelCells() {
   await cell("local: wrong, stale and repeated ids", () => cancelWrongStaleRepeated(local, localStand, "local"));
   await cell("local: a stale cancel changes nothing", () => staleCancelChangesNothing(local, localStand, "local"));
   await cell("local: a cancel after the result frame changes nothing", () => cancelAfterResultFrame(local, localStand, "local"));
+  await cell("local: a cancel racing the final result is answered on its own frame", () => cancelRacesFinalResult(local, localStand, "local"));
   await cell("local: a refused login is not cancelled", () => refusalIsNotCancelled(local, localStand, "local"));
   await cell("local: an unreadable status after the stop is unknown", () => unreadableAfterStop(local, localStand, "local"));
   await cell("local: the end of the input is not a cancel", () => inputEndIsNotCancel(local, localStand, "local"));
@@ -1062,6 +1083,7 @@ async function codexCancelCells() {
     await cell("service: wrong, stale and repeated ids", () => cancelWrongStaleRepeated(service, serviceStand, "service"));
     await cell("service: a stale cancel changes nothing", () => staleCancelChangesNothing(service, serviceStand, "service"));
     await cell("service: a cancel after the result frame changes nothing", () => cancelAfterResultFrame(service, serviceStand, "service"));
+    await cell("service: a cancel racing the final result is answered on its own frame", () => cancelRacesFinalResult(service, serviceStand, "service"));
     await cell("service: a refused login is not cancelled", () => refusalIsNotCancelled(service, serviceStand, "service"));
     await cell("service: an unreadable status after the stop is unknown", () => unreadableAfterStop(service, serviceStand, "service"));
     await cell("service: the end of the input is not a cancel", () => inputEndIsNotCancel(service, serviceStand, "service"));
