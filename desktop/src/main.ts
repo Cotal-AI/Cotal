@@ -144,6 +144,8 @@ type ResultOutcome = { attempt?: string; taken: "startup" | "late"; result: AppU
 type ResultAnswer = { deferred: "held" | "unknown" } | ResultOutcome;
 /** Consecutive unknown answers or failed asks. Held answers are a setup that runs and never count. */
 let resultMisses = 0;
+/** The last answer said a setup holds its mutex: the update is in progress until an outcome or the bound says otherwise. */
+let resultHeld = false;
 /** The card for a result the window could not learn: after three misses ("bound", with Check again) or an unreadable
  *  record (a final answer). */
 let resultCard: "bound" | "unreadable" | undefined;
@@ -1605,7 +1607,7 @@ function state(value: string, space = selectedSpace()): void {
   const verified = !upgradeNeeded && [...connections.values()].includes("launch-ready");
   // A connected space clears earlier errors, but not the offer to move the service to this app,
   // which only a status read that no longer reports another installation clears.
-  if (connected() && problem !== "ANOTHER_INSTALLATION") problem = undefined;
+  if (connected() && problem !== "ANOTHER_INSTALLATION" && !(problem === "SETUP_RUNNING" && resultHeld)) problem = undefined;
   if (connected() && !editing) { listOpened = true; showStage("finished"); }
   else if ((value === "approval-pending" || listOpened) && !editing) { listOpened = true; showStage("finished"); }
   else if (stage === "finished" && !listOpened) showStage(selectedSpace() ? "connect" : "welcome");
@@ -1692,7 +1694,7 @@ async function showStatus(status: Record<string, unknown>, current: () => boolea
   ready = status.state === "ready";
   daemonVersion = String(status.version);
   upgradeNeeded = appVersion !== undefined && status.version !== appVersion && status.compatibleServiceVersion !== true;
-  if ((statusProblem && !upgradeNeeded) || problem === "SETUP_RUNNING" || (ready && (problem === "NOT_ANSWERING" || problem === "DAEMON_LOST" || (!upgradeNeeded && el("refusal-detail").textContent?.startsWith("App version "))))) clearDetails();
+  if ((statusProblem && !upgradeNeeded) || (problem === "SETUP_RUNNING" && !resultHeld) || (ready && (problem === "NOT_ANSWERING" || problem === "DAEMON_LOST" || (!upgradeNeeded && el("refusal-detail").textContent?.startsWith("App version "))))) clearDetails();
   // A start inside its bound records its reason without becoming a problem. Only that sentence is cleared here,
   // so the next status writes it again while the read still reports it and leaves every other detail alone.
   if (!problem && el("refusal-detail").textContent?.includes("The agent host for this space is starting.")) clearDetails();
@@ -2678,6 +2680,7 @@ function readShownResult(): string | undefined {
 /** Three consecutive answers that could not say end the wait: the window stops saying the update is installing. */
 function missUpdateResult(): void {
   resultMisses++;
+  resultHeld = false;
   if (resultMisses >= 3 && resultCard !== "unreadable") {
     resultCard = "bound";
     if (problem === "SETUP_RUNNING") problem = undefined;
@@ -2690,9 +2693,15 @@ async function askUpdateResult(): Promise<ResultOutcome | undefined> {
   catch { missUpdateResult(); return; }
   if (answer && "deferred" in answer) {
     if (answer.deferred === "unknown") missUpdateResult();
-    else { resultMisses = 0; if (resultCard === "bound") resultCard = undefined; }
+    else {
+      resultMisses = 0; if (resultCard === "bound") resultCard = undefined;
+      // A setup holds the mutex: the update is in progress, unless a problem of its own already stands on the card.
+      resultHeld = true;
+      if (!problem) problem = "SETUP_RUNNING";
+    }
     return;
   }
+  resultHeld = false;
   resultMisses = 0;
   if (resultCard === "bound") resultCard = undefined;
   // An app without the outcome envelope answers the bare record it took when it opened, once.
