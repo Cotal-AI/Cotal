@@ -149,7 +149,10 @@ const causeCode = (value: unknown): string => closedWord(value, CAUSE_CODES);
 function classifySeedFailure(reason: unknown): { cause: "child-exited" | "child-killed-by-signal" | "child-timed-out" | "unclassified"; exit: number | null } {
   const prefix = `${CONNECTOR_SETUP_REFUSAL}: replacement connector reconciliation failed (`;
   if (typeof reason !== "string" || !reason.startsWith(prefix)) return { cause: "unclassified", exit: null };
-  const cause = reason.slice(prefix.length).split(")")[0] ?? "";
+  // The parenthesis must close: a sentence cut short, or one with no cause, is malformed and stays unclassified.
+  const rest = reason.slice(prefix.length), close = rest.indexOf(")");
+  if (close < 0) return { cause: "unclassified", exit: null };
+  const cause = rest.slice(0, close);
   const exited = /^exit (\d{1,3})$/.exec(cause);
   if (exited) return { cause: "child-exited", exit: Number(exited[1]) };
   if (/^timed out after \d+ms, signal [A-Za-z]+$/.test(cause)) return { cause: "child-timed-out", exit: null };
