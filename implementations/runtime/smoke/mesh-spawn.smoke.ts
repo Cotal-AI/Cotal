@@ -1621,16 +1621,18 @@ log("winner", out.index);
     withDeadline(p.then(() => undefined, (x: unknown) => x as Refusal), 20_000, "the spawn");
   const OPTIONS = { model_reasoning_effort: "high" };
   const ISSUED_REF = { space: SPACE, owner: "local", actor: "starter", uid: "u".repeat(26), generation: "g1" };
-  const withAdmission = (runId: string, admission: () => Promise<unknown>): MeshHandler => new MeshHandler(
+  const withAdmission = (runId: string, admission: () => Promise<unknown>, drive: "local" | "hosted" = "local"): MeshHandler => new MeshHandler(
     nc, kv, js, jsm,
-    { space: SPACE, endpoint: EP, runId, caller: CALLER, instanceId: DRIVER_IID, epoch: 1, holder: HOLDER, defaultCheckpointTimeout: "1h" },
+    { space: SPACE, endpoint: EP, runId, caller: CALLER, instanceId: DRIVER_IID, epoch: 1, holder: HOLDER, defaultCheckpointTimeout: "1h", drive } as never,
     new EpfSettleWatcher(jsm, SPACE, 3_000),
     () => Date.now(),
     { pauses: {}, waits: {}, authority: {}, admission } as never,
   );
-  const operator = (runId: string) => withAdmission(runId, async () => ({
+  const operatorAdmission = async () => ({
     revoked: undefined, admission: { provenance: { kind: "operator", by: "operator", reason: "cotal run start --local" } },
-  }));
+  });
+  const operator = (runId: string) => withAdmission(runId, operatorAdmission);
+  const hostedOperator = (runId: string) => withAdmission(runId, operatorAdmission, "hosted");
   const issued = (runId: string, delegation: boolean) => withAdmission(runId, async () => ({
     revoked: undefined,
     admission: {
@@ -1682,6 +1684,17 @@ log("winner", out.index);
   c("a provenance kind this host does not know refuses them: only the operator kind is allowed", names(later, ...reason), later);
   c("and none of those five refusals submitted a request or allocated a seat",
     spawnInvokes.length === invokes1 && allocations.length === alloc1, { invokes: spawnInvokes.length - invokes1, allocations: allocations.length - alloc1 });
+
+  const invokesHosted = spawnInvokes.length;
+  const allocHosted = allocations.length;
+  const hostedDrive = await refusal(spawnWith(hostedOperator("sp-11n"), "ag12", { launchOptions: OPTIONS }));
+  const typed = (r: Refusal & { detail?: { reason?: string } }) => r?.detail?.reason === "launch-options-not-by-admitted-caller";
+  c("a drive hosted by a Manager refuses launchOptions on an operator run, with the typed reason, naming launchOptions and the allowlist",
+    names(hostedDrive, ...reason) && typed(hostedDrive as Refusal & { detail?: { reason?: string } }), hostedDrive);
+  c("and it sent the Manager no request and allocated no seat",
+    spawnInvokes.length === invokesHosted && allocations.length === allocHosted, { invokes: spawnInvokes.length - invokesHosted, allocations: allocations.length - allocHosted });
+  const issuedTyped = await refusal(spawnWith(issued("sp-11o", true), "ag13", { launchOptions: OPTIONS }));
+  c("an issued run refuses with the same typed reason", typed(issuedTyped as Refusal & { detail?: { reason?: string } }), issuedTyped);
 
   const hostedAgent = token("ag10");
   await withDeadline(spawnWith(issued("sp-11j", false), "ag10", { agent: "codex" }), 20_000, "the issued agent spawn");
@@ -1745,7 +1758,7 @@ log("winner", out.index);
 await serve2.stop();
 await Promise.allSettled(terminals);
 await nc.drain().catch(() => undefined);
-const EXPECTED_CELLS = 134;
+const EXPECTED_CELLS = 137;
 const ran = ok + fail;
 console.log(`mesh-spawn.smoke: ${ok} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {
