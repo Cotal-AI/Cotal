@@ -46,7 +46,10 @@ type Learned = "initial" | "focus";
 const MUTATIONS = ["setup", "install", "restart", "start", "stop", "repair-apply", "service-disconnect"];
 
 /** `sameVersion`: the service answers on the app's own version, yet the list still says older-service. */
-async function app(list: List, learned: Learned = "initial", sameVersion = false) {
+/** `home`: what Home is doing when the press comes. "ready" is a settled, ready Home; "starting" has its agent host starting (Home
+ *  says Reconnecting); "first-run" has no account on this computer yet, so Home asks the person to sign in. */
+type Home = "ready" | "starting" | "first-run";
+async function app(list: List, learned: Learned = "initial", sameVersion = false, home: Home = "ready") {
   const html = readFileSync(new URL("../index.html", import.meta.url), "utf8").replace(/<script\b[^>]*><\/script>/g, "");
   const dom = new JSDOM(html, { url: "http://localhost/", pretendToBeVisual: true, runScripts: "outside-only" });
   const win = dom.window, doc = win.document as Document;
@@ -85,7 +88,8 @@ async function app(list: List, learned: Learned = "initial", sameVersion = false
   const ok = (result: Record<string, unknown>): Frame => ({ v: 1, event: "result", ok: true, result });
   // A compatible older service on Linux: ready, the window does not ask for an update (desktop.ts:578, main.ts:1664).
   const status = () => ({ state: "ready", version: sameVersion ? APP : OLDER, ...(sameVersion ? {} : { compatibleServiceVersion: true }), pid: 4242, startedAt: "2026-12-14T08:00:00.000Z",
-    managers: [manager], account, agents: [{ space: "team", state: "read", agents: [] }] });
+    managers: home === "starting" ? [{ ...manager, state: "starting", observedAt: new win.Date(now).toISOString() }] : home === "first-run" ? [] : [manager],
+    ...(home === "first-run" ? {} : { account }), agents: [{ space: "team", state: "read", agents: [] }] });
   win.isTauri = true;
   win.__TAURI_INTERNALS__ = {
     transformCallback(fn: (frame: unknown) => void) { callbacks.set(++next, fn); return next; }, unregisterCallback() {},
@@ -239,6 +243,25 @@ test("an older-service list from a service on the app's own version: the same ca
     check("same version, after an unchanged status", a, since, () => assert.deepEqual(a.ops(since).filter(op => MUTATIONS.includes(op)), []));
   } finally { a.dom.window.close(); }
 });
+
+// Controls: the card only fills an empty card on a settled, ready Home. A Home already saying something else keeps saying it.
+for (const [input, home] of [["older-service", "starting"], ["version-conflict", "starting"], ["older-service", "first-run"], ["version-conflict", "first-run"]] as const) {
+  test(`control: ${input}, pressed while Home ${home === "starting" ? "has its agent host starting" : "has no account yet"}: Home keeps what it said`, async () => {
+    const expected = await (async () => { const b = await app(input, "initial", false, home); try { await b.advance(2_000); return { word: b.node("sidebar-status-word").textContent, title: b.card().title, recover: b.card().recover, signIn: !b.node("sign-in-panel").hidden }; } finally { b.dom.window.close(); } })();
+    const a = await app(input, "initial", false, home);
+    try {
+      await a.openApps(false);
+      const fix = a.node<HTMLButtonElement>("apps-fix-connection");
+      if (!fix.hidden) { fix.click(); await a.advance(1_000); }
+      const since = a.calls.length;
+      check(`${input}, ${home}`, a, since, () => {
+        assert.deepEqual({ word: a.node("sidebar-status-word").textContent, title: a.card().title, recover: a.card().recover, signIn: !a.node("sign-in-panel").hidden }, expected,
+          "the same word, card and sign-in as before the press");
+        assert.notEqual(a.card().title, RECOVERY[input].title);
+      });
+    } finally { a.dom.window.close(); }
+  });
+}
 
 // Controls: another copy reaches Repair through the ownership read, as today. The press is not held to the no-read rule here.
 for (const list of ["other-copy-app", "other-copy-cli"] as const) {
