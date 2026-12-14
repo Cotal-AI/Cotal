@@ -59,6 +59,7 @@ import {
   ENDPOINT_ERROR_LOG_WINDOW_MS,
   MAX_ENDPOINT_NOTICES,
   missingInboxIssue,
+  pauseAnswerCandidate,
   sleep,
   waitForStop,
   type ConnectionState,
@@ -1114,11 +1115,7 @@ export class MeshAgent extends EventEmitter {
     const seatRead = endpoint === BASELINE_LIFECYCLE_ENDPOINT &&
       command === "inspect" && typeof args?.name === "string";
     const user = this.config.userAuth;
-    const pauseCandidate = (user?.bearerCmd !== undefined || user?.managerBearer !== undefined) &&
-      this.config.managerInstanceId !== undefined && endpoint === BASELINE_LIFECYCLE_ENDPOINT && command === "run-answer" && opts.target?.mode === "self" &&
-      opts.instanceId === undefined && opts.classInstanceId === undefined && args?.amend !== true &&
-      (args?.endpoint === undefined || args.endpoint === endpoint) &&
-      typeof args?.runId === "string" && typeof args?.stepKey === "string";
+    const pauseCandidate = pauseAnswerCandidate(this.config, endpoint, command, args, opts);
     let pauseAnswer = pauseCandidate && this.turns.hasPendingPause(args?.runId, args?.stepKey);
     if (pauseCandidate && !pauseAnswer) {
       await this.turns.pollTurns().catch(() => {});
