@@ -397,10 +397,13 @@ for (const review of ["initial-pending", "initial-settled", "settings-initial", 
       if (review === "apply-held") {
         // The held apply's outcome still arrives, once, with its heading and rows.
         await a.repair.releaseApply();
+        // A full result has a heading and no rows (repair.ts resultScreen), and its button goes Home.
         check("apply-held, outcome delivered", a, since, () => {
-          assert.equal(a.card().repairOpen, true);
+          assert.equal(a.card().repairOpen, true, "the outcome is on screen");
+          assert.notEqual(a.node("repair-title").textContent, "Repair this computer", "the heading is the outcome's line");
+          assert.equal(a.node("repair-apply").textContent, "Home");
           assert.equal(a.ops(since).filter(op => op === "repair-apply").length, 0, "no second apply");
-          assert.equal(a.node("repair-steps").querySelectorAll("li").length, 1, "the outcome's one row");
+          assert.equal(a.ops().filter(op => op === "repair-apply").length, 1, "the held apply, once");
         });
       }
       check(`${review}, counts`, a, 0, () => assert.equal(a.ops().filter(op => op === "repair-apply").length, before.applies, "no apply beyond the review's own"));
