@@ -44,6 +44,8 @@ class FakeMesh implements Partial<Mesh> {
   readonly defaultAgent = "codex";
   calls: { command: string; args: Record<string, unknown> }[] = [];
   serving: PresenceAgentEndpoint | undefined = SHOWN;
+  /** The roster no longer shows the seat, as when it went offline. */
+  gone = false;
   private listeners: ((f: SeatFrame) => void)[] = [];
   async catalogs() { return CATALOGS; }
   async managers() { return [{ instanceId: "m1", host: "here", local: true, live: true }]; }
@@ -86,7 +88,7 @@ class FakeMesh implements Partial<Mesh> {
   async input() {}
   followFrames(on: (f: SeatFrame) => void) { this.listeners.push(on); return () => (this.listeners = this.listeners.filter((l) => l !== on)); }
   async frameHistory() { return { frames: [] }; }
-  presence() { return { status: "idle" as const }; }
+  presence() { return this.gone ? undefined : { status: "idle" as const }; }
   shownName() { return undefined; }
   followRoster() { return () => {}; }
   condition() { return undefined; }
@@ -165,6 +167,17 @@ try {
     check("a seat setting is refused, only after it waited, with the sentence for a seat that is still starting, and set-option is never called", !option.ok && option.ms >= WAITED_MS && option.code === -32602 && option.message.includes(STARTING_SETTING) && callsOf(optionSpace, "set-option").length === 0, { option, calls: callsOf(optionSpace, "set-option") });
     a.conn.close();
     b.conn.close();
+  }
+
+  console.log("\na seat the roster no longer shows");
+  {
+    const space = new FakeMesh();
+    const { conn, set } = await running(space);
+    space.serving = undefined;
+    space.gone = true;
+    const switched = await outcome(set("model", "codex/mini"));
+    check("a model switch on a seat that is offline is refused at once, with nothing called", !switched.ok && switched.code === -32602 && switched.ms < 5_000 && callsOf(space, "set-model").length === 0, { switched });
+    conn.close();
   }
 
   console.log("\nthe controls");
