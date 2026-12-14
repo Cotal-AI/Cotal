@@ -153,6 +153,15 @@ export async function serveDaemon(opts: ServeOptions): Promise<RunningDaemon> {
   }
 }
 
+/** The live hold: who placed it, on which connection, for what, and the token only that connection was given. */
+interface LiveHold {
+  readonly sock: Socket;
+  readonly owner: string;
+  readonly kind: "service" | "handoff";
+  readonly token: string;
+  readonly peer: string | number | undefined;
+}
+
 async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: HeldLifetime, dirOutcome: RunningDaemon["dirOutcome"], socketRecovered: number, releaseSocket?: () => void): Promise<RunningDaemon> {
   let resolveStopped!: () => void;
   const stopped = new Promise<void>(resolve => { resolveStopped = resolve; });
@@ -235,7 +244,9 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
   };
   // One connection whose peer the kernel already reported as this user: decode its requests.
   const daemonRestartOwner = `daemon:${process.pid}:${processBirth(process.pid)}`;
-  const serveConnection = (sock: Socket, restartOwner: (connection?: string) => string, peerLifetime?: DaemonPeerLifetime): void => {
+  // The one live hold. Its token reaches only the connection that placed it and ends with that connection.
+  let liveHold: LiveHold | undefined;
+  const serveConnection = (sock: Socket, restartOwner: (connection?: string) => string, peerLifetime?: DaemonPeerLifetime, peer?: string | number): void => {
     counters.accepted++;
     let buf = "";
     let bufBytes = 0;
@@ -292,6 +303,7 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
     let admissionOwner: string | undefined;
     sock.once("close", () => {
       const owner = admissionOwner;
+      if (liveHold?.sock === sock) liveHold = undefined;
       if (owner && serviceAdmission) void serviceAdmission.catch(() => {}).then(async () => {
         while (!closed) {
           const release = tryServiceAdmission(paths);
@@ -343,7 +355,10 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
           const owner = admissionOwner ??= restartOwner(randomUUID());
           serviceAdmission ??= worker.holdServiceAdmission(owner, () => sock.destroyed);
           await serviceAdmission;
-          return snapshotStatus(false);
+          if (sock.destroyed) throw new Error("the service request connection closed");
+          const hold: LiveHold = liveHold?.sock === sock ? liveHold : { sock, owner, kind: "service", token: randomBytes(16).toString("hex"), peer };
+          liveHold = hold;
+          return { ...(await snapshotStatus(false)), holdToken: hold.token };
         }).then(result => {
           notifyStatusWatchers();
           return write({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: true, result });
@@ -421,7 +436,7 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
       serveConnection(sock, (connection) => {
         if (!Number.isSafeInteger(peer.pid) || peer.pid <= 0 || !peer.birth) throw new Error("restart owner process identity is unavailable");
         return JSON.stringify(["peer", peer.user, peer.pid, peer.birth, ...(connection ? [connection] : [])]);
-      });
+      }, undefined, peer.user);
     });
   } else {
     const peerUid = opts.peerUid ?? defaultPeerUid;
@@ -453,7 +468,7 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
       serveConnection(sock, (connection) => {
         if (!lifetime) throw new Error("restart owner process identity is unavailable");
         return JSON.stringify(["peer", uid, lifetime.pid, lifetime.birth, ...(connection ? [connection] : [])]);
-      }, lifetime);
+      }, lifetime, peer);
     });
     if (process.platform === "linux") {
       const published = generationOf(paths.socket);
