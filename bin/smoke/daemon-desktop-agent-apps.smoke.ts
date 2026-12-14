@@ -909,12 +909,20 @@ async function secondRequestLineStaysRefused(target: Isolated) {
   check(out.includes("BAD_REQUEST"), `two request lines in the first write are still refused: ${out.slice(0, 160)}`);
 }
 
+const CODEX_CANCEL_CELLS = 30;
+
 /** Local management before any space: the first bridge owns the attempt; the service route: the service's worker does. */
 async function codexCancelCells() {
   const failed: string[] = [];
+  let ran = 0;
   const cell = async (name: string, run: () => Promise<void>) => {
+    ran++;
     try { await run(); console.log(`daemon-desktop-agent-apps: ${name} passed`); }
-    catch (error) { failed.push(`${name}: ${(error instanceof Error ? error.message : String(error)).split("\n")[0]}`); }
+    catch (error) {
+      const why = (error instanceof Error ? error.message : String(error)).split("\n")[0];
+      failed.push(`${name}: ${why}`);
+      console.log(`daemon-desktop-agent-apps: ${name} failed: ${why}`);
+    }
   };
   const local = isolated("cancel-local");
   const localStand = codexStandIn(local);
@@ -957,9 +965,13 @@ async function codexCancelCells() {
     await cell("service: a cancel before the login is spawned", () => cancelBeforeSpawn(service, serviceStand, "service"));
     await cell("service: not-found and a malformed line leave a later confirmed sign-in", () => laterConfirmedSignInWins(service, serviceStand, "service"));
   } catch (error) {
-    failed.push(`service: ${(error instanceof Error ? error.message : String(error)).split("\n")[0]}`);
+    const why = (error instanceof Error ? error.message : String(error)).split("\n")[0];
+    failed.push(`service: ${why}`);
+    console.log(`daemon-desktop-agent-apps: service setup failed: ${why}`);
   } finally { await running.stop(); }
-  if (failed.length) throw new Error(`${failed.length} Codex cancel cells failed:\n${failed.join("\n")}`);
+  console.log(`daemon-desktop-agent-apps: Codex cancel cells: ${ran} run, ${ran - failed.length} passed, ${failed.length} failed`);
+  if (ran !== CODEX_CANCEL_CELLS) throw new Error(`only ${ran} of ${CODEX_CANCEL_CELLS} Codex cancel cells ran; a partial run is not a pass`);
+  if (failed.length) throw new Error(`${failed.length} Codex cancel cells failed`);
 }
 
 async function standardCells() {
