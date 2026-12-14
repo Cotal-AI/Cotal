@@ -1,5 +1,11 @@
 /** The handoff request and the acknowledgement of a final result, as the daemon's parser reads them. */
-import { parseRequest } from "../daemon/protocol.js";
+import { mkdirSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { daemonPathsFor } from "../daemon/endpoint.js";
+import { openVerified, readLine } from "../daemon/client.js";
+import { parseRequest, type DaemonStatus } from "../daemon/protocol.js";
+import { serveDaemon, type DaemonRequestWorker } from "../daemon/server.js";
 import { createSuite } from "./sentinel.mjs";
 
 const { check, finish } = createSuite();
@@ -45,5 +51,50 @@ for (const [label, frame] of [
   ["ack", { id: "r4", op: "ack", of: "r1" }],
 ] as const)
   check(`${label} never carries an acknowledgement`, refusal({ ...frame, ack: true }) === "BAD_FIELD");
+
+// A live daemon whose worker records every request it is handed. The two new ops must be answered before
+// the worker and change nothing. Before the parser knows them, they are refused as UNKNOWN_OP before the
+// worker too, so these two cells pass then; they fail if either op is handed to the worker, or if its
+// answer is anything but a typed refusal, or if the status read after it differs from the one before.
+if (process.platform === "linux") {
+  const root = mkdtempSync(join(tmpdir(), "handoff-protocol-"));
+  for (const dir of ["home", "cotal"]) mkdirSync(join(root, dir), { mode: 0o700 });
+  const runtime = mkdtempSync("/tmp/handoff-rt-");
+  const paths = daemonPathsFor(join(root, "cotal"), { XDG_RUNTIME_DIR: runtime });
+  const handed: string[] = [];
+  const status = (): DaemonStatus => ({ state: "ready", protocol: 1, pid: process.pid, version: "0.0.0-handoff", startedAt: "2026-12-14T00:00:00.000Z", uptimeMs: 0 });
+  const unexpected = () => { throw new Error("unexpected call to the recording worker"); };
+  const worker: DaemonRequestWorker = { status, snapshotStatus: async () => status(), start() {}, close: async () => {}, settled: async () => {},
+    cancelLogin: unexpected, holdServiceAdmission: unexpected, generationSeats: unexpected, prepareHostedHandoff: unexpected,
+    abortHostedHandoff: unexpected, generationPending: unexpected, prepareGenerationRestart: unexpected, abortGenerationRestart: unexpected,
+    handle(request, connection) {
+      handed.push(request.op);
+      connection.replyTask(connection.write({ v: 1, id: request.id, ok: true, result: status() }));
+    },
+  };
+  const daemon = await serveDaemon({ paths, sessionDir: join(root, "cotal"), version: "0.0.0-handoff", worker: async () => worker });
+  const ask = async (frame: Record<string, unknown>) => {
+    const socket = await openVerified({ paths });
+    try {
+      socket.write(`${JSON.stringify({ v: 1, ...frame })}\n`);
+      return JSON.parse(await readLine(socket, 10_000)) as { ok: boolean; error?: { code: string }; result?: unknown };
+    } finally { socket.destroy(); }
+  };
+  try {
+    for (const frame of [{ id: "live-h", op: "daemon-handoff" }, { id: "live-a", op: "ack", of: "earlier" }]) {
+      const before = JSON.stringify((await ask({ id: "read-before", op: "status" })).result);
+      const answer = await ask(frame);
+      const after = JSON.stringify((await ask({ id: "read-after", op: "status" })).result);
+      check(`a ${frame.op} request reaches no worker call and changes nothing`,
+        answer.ok === false && typeof answer.error?.code === "string" && !handed.includes(frame.op) && before === after);
+    }
+    // Until the daemon serves acknowledgements, a request asking for one must not run unacknowledged.
+    const before = JSON.stringify((await ask({ id: "read-before", op: "status" })).result);
+    const stop = await ask({ id: "live-stop", op: "agent-stop", space: "work", lifecycleUid: "seat-1", ack: true });
+    const after = JSON.stringify((await ask({ id: "read-after", op: "status" })).result);
+    check("an agent-stop request with ack reaches no worker call, is refused as not served, and changes nothing",
+      stop.ok === false && stop.error?.code === "UNKNOWN_OP" && !handed.includes("agent-stop") && before === after);
+  } finally { await daemon.close(); }
+}
 
 finish();

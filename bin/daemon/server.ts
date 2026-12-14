@@ -381,6 +381,12 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
         }).catch(() => { watchers.delete(watcher); }));
         return;
       }
+      if (req.op === "daemon-handoff" || req.op === "ack" || req.ack) {
+        counters.requestsRefused++;
+        const what = req.ack ? `${req.op} with ack` : req.op;
+        replyTask(write({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: false, error: { code: "UNKNOWN_OP", message: `${what} is not served by this daemon` } }));
+        return;
+      }
       worker.handle(req, { write, replyTask, restartOwner, disconnect,
         loginStarted: attempt => {
           if (sock.destroyed) void worker.cancelLogin(attempt).catch(() => {});
