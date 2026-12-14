@@ -347,6 +347,11 @@ function assertRowInputs(row: ActorGrantInput): void {
   }
   if (!Array.isArray(row.scope) || !Array.isArray(row.allowSubscribe) || !Array.isArray(row.allowPublish))
     throw new Error("grantActor: explicit scope/allowSubscribe/allowPublish lists are required");
+  assertRowEntries(row);
+}
+
+/** The entry rules of a grant's lists and role, shared by the write boundary and the check of a row as read. */
+function assertRowEntries(row: Pick<ActorGrantInput, "scope" | "allowSubscribe" | "allowPublish" | "role">): void {
   // Policy-grammar validation at the WRITE boundary (mirroring the mint chokepoint's re-assert in
   // core `permissionsFor`): a row's ACL lists are the delegation envelope for everything under it,
   // so a malformed entry (`a.>.b`) must never be stored where containment would later read it.
@@ -361,6 +366,20 @@ function assertRowInputs(row: ActorGrantInput): void {
   // closed grammar, validated where it enters the ledger.
   if (row.role !== undefined && !/^[A-Za-z0-9_-]+$/.test(row.role))
     throw new Error(`grantActor: role "${row.role}" must be a plain token ([A-Za-z0-9_-])`);
+}
+
+/** Checks a grant row as read, at runtime: scope and both channel lists are arrays of strings and a role, when present, is a string; then the write
+ *  boundary's entry rules apply. A fault throws a plain Error naming the field. */
+export function assertGrantRowAsRead(row: Pick<ActorRow, "owner" | "actor" | "scope" | "allowSubscribe" | "allowPublish" | "role">): void {
+  const who = `${row.owner}.${row.actor}`;
+  for (const field of ["scope", "allowSubscribe", "allowPublish"] as const) {
+    const list: unknown = row[field];
+    if (!Array.isArray(list) || list.some(entry => typeof entry !== "string"))
+      throw new Error(`grant row of "${who}": ${field} must be a list of strings`);
+  }
+  if (row.role !== undefined && typeof row.role !== "string") throw new Error(`grant row of "${who}": role must be a string`);
+  try { assertRowEntries(row); }
+  catch (error) { throw new Error(`grant row of "${who}" is malformed: ${error instanceof Error ? error.message : String(error)}`); }
 }
 
 /** Grant (or update — an upsert, so re-granting narrows/widens in place) an INTERACTIVE (owner,
@@ -529,7 +548,7 @@ export function assertWithinRunDelegation(
   if (!pluginChannelsEnabled && delegation.scope.includes("admin")) return;
   const o = overreachOf({ ...starter, ...delegation }, child, pluginChannelsEnabled);
   if (!o.overScope.length && !o.overSub.length && !o.overPub.length && !o.needRole) return;
-  throw new Error(
+  throw new SpawnerGrantRefusal(
     `agent "${child.actor}" would exceed what run ${runId}'s starter "${starter.owner}.${starter.actor}" held when the run was admitted - a run hands on only that: ` +
       describeOverreach(o, delegation, child.role).join("; ") +
       " - start the run from a caller that holds these, or spawn the helper without them",

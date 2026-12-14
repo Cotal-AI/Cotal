@@ -34,7 +34,7 @@ function labelHandler(deps: DisplayLabelAuthorityDeps, labels: Awaited<ReturnTyp
     let disposition: "executed" | "not-executed" | "unknown" = "not-executed";
     const authority: DisplayLabelAuthority = async (request, use) => {
       disposition = request.outcome ?? "not-executed";
-      const access = await readDisplayLabelAuthority(deps, caller, { subject: ctx.requestSubject, channel: request.channel })
+      const access = await readDisplayLabelAuthority(deps, caller, { subject: ctx.requestSubject, channel: request.channel }, true)
         .catch(error => { throw namedAuthorityError(error, disposition); });
       if (request.phase !== "release" && access.tags && access.read !== null) assertLabelsOn(deps);
       return use(access);
@@ -45,7 +45,7 @@ function labelHandler(deps: DisplayLabelAuthorityDeps, labels: Awaited<ReturnTyp
       name => channelExists(deps.records, deps.space, name));
     if (result.kind === "refused") throw labelRefusal(result.reason, disposition, channel);
     if (result.kind === "unknown")
-      throw new EpEnvelopeError("unavailable", "The display label change could not be confirmed; list the channel's labels before trying again.", undefined, "unknown");
+      throw new EpEnvelopeError("unavailable", "The display label change could not be confirmed. Do not retry this edit automatically. A caller with list access can check the current labels.", undefined, "unknown");
     if (result.kind === "conflict")
       throw new EpEnvelopeError("conflict", "Concurrent display label edits prevented the change.", undefined, "not-executed");
     if (!("version" in result)) throw new Error("display labels: invalid edit result");
