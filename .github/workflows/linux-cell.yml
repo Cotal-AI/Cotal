@@ -19,30 +19,41 @@ on:
         type: number
         required: false
         default: 30
+      head:
+        description: "Optional 40-hex commit SHA in this repository to check out instead of the dispatch ref"
+        type: string
+        required: false
+        default: ""
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.scripts }}-${{ inputs.typecheck }}-${{ inputs.timeout_minutes }}
+  group: ${{ github.workflow }}-${{ inputs.head || github.ref }}-${{ inputs.scripts }}-${{ inputs.typecheck }}-${{ inputs.timeout_minutes }}
   cancel-in-progress: false
 
 jobs:
   cell:
     name: linux-cell
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ inputs.timeout_minutes > 60 && 60 || (inputs.timeout_minutes >= 1 && inputs.timeout_minutes || 30) }}
+    # A dispatch input reaches an expression as text, and timeout-minutes takes a number.
+    timeout-minutes: ${{ fromJSON(inputs.timeout_minutes) > 60 && 60 || (fromJSON(inputs.timeout_minutes) >= 1 && fromJSON(inputs.timeout_minutes) || 30) }}
     env:
       DO_NOT_TRACK: "1"
       COTAL_TELEMETRY: "off"
       SCRIPTS: ${{ inputs.scripts }}
       TYPECHECK: ${{ inputs.typecheck }}
+      HEAD_SHA: ${{ inputs.head }}
     steps:
       - name: Validate dispatch inputs
         shell: bash
         run: |
           set -euo pipefail
           set -f
+          if [[ -n "$HEAD_SHA" && ! "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::head must be a 40-character lowercase hex commit SHA"
+            exit 1
+          fi
           if [[ "$SCRIPTS" == *$'\n'* || "$SCRIPTS" == *$'\r'* || "$SCRIPTS" == *$'\t'* ]]; then
             echo "::error::scripts must be space-separated on one line"
             exit 1
@@ -67,6 +78,7 @@ jobs:
           fi
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          ref: ${{ inputs.head || github.ref }}
           persist-credentials: false
       - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
         with:
