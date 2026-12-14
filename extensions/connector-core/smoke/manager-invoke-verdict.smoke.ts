@@ -390,7 +390,60 @@ for (const [label, config, expected] of [
   check("verified exact-incarnation join releases the pending claim", launches === 3, launches);
 }
 
-const EXPECTED_CELLS = 95;
+// Constructed run-status replies grade cotal_run's step journal rendering.
+{
+  const runId = "run-0123456789abcdef0123456789abcdef";
+  const runTool = cotalToolSpecs(cfg).find((t) => t.name === "cotal_run")!;
+  const renderRunStatus = async (journal: Array<Record<string, unknown>>) => {
+    const agent = selfAgent(cfg);
+    (agent as unknown as { ep: unknown }).ep = {
+      principal: { owner: "local", actor: "caller" },
+      invokeService: async () => ({
+        responder: { instanceId: "a".repeat(26), epoch: 0 },
+        reply: {
+          ok: true,
+          data: {
+            runId,
+            endpoint: "manager",
+            status: { state: "failed", holder: "m1", epoch: 1 },
+            journal,
+          },
+        },
+      }),
+    };
+    return runTool.run(agent, cfg, { verb: "status", runId });
+  };
+  const reason = "role \"reviewer\" is outside the caller's grant";
+  const withError = await renderRunStatus([
+    { n: 0, kind: "activation", holder: "m1", epoch: 1, replayedTo: 0 },
+    { n: 1, kind: "step", step: "/spawn:reviewer#0", outcome: "failed (L4000)", errorCode: "L4000", errorMessage: reason },
+  ]);
+  check(
+    "cotal_run status renders a failed step's errorMessage under the step line",
+    !withError.isError && withError.text === [
+      `run ${runId} on manager: failed, holder m1, epoch 1`,
+      "#0  activation  holder=m1 epoch=1 replayedTo=0",
+      "#1  step  /spawn:reviewer#0  failed (L4000)",
+      `      error: ${reason}`,
+    ].join("\n"),
+    withError,
+  );
+  const withoutError = await renderRunStatus([
+    { n: 0, kind: "activation", holder: "m1", epoch: 1, replayedTo: 0 },
+    { n: 1, kind: "step", step: "/spawn:reviewer#0", outcome: "failed (L4000)", errorCode: "L4000" },
+  ]);
+  check(
+    "cotal_run status renders a step without errorMessage unchanged",
+    !withoutError.isError && withoutError.text === [
+      `run ${runId} on manager: failed, holder m1, epoch 1`,
+      "#0  activation  holder=m1 epoch=1 replayedTo=0",
+      "#1  step  /spawn:reviewer#0  failed (L4000)",
+    ].join("\n"),
+    withoutError,
+  );
+}
+
+const EXPECTED_CELLS = 97;
 const ran = pass + fail;
 console.log(`\n${fail === 0 ? "PASS" : "FAIL"} — ${pass} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {
