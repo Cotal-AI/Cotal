@@ -1,5 +1,20 @@
 # @cotal-ai/workspace
 
+## 0.206.0
+
+### Minor Changes
+
+- f17d698: A Manager the machine daemon runs as its own service unit on Linux starts its terminal agents under custodians outside its own process. Each agent runs under a custodian in a systemd user scope of its own. An agent that cannot be held that way runs in the Manager's process as before, and `cotal manager seats` and `cotal doctor auth` now list every agent a Manager's next stop ends. `@cotal-ai/workspace/control` exports `seatsOutsideCustodyLines` and `readLocalManagerStatuses`, and `launchSeat` in `@cotal-ai/seat` takes a `wrapper` for the program that starts the custodian.
+
+### Patch Changes
+
+- d440d6a: Opening a seat or loading its commands no longer waits for a seat's card unless the seat started within the last 20 seconds.
+- Updated dependencies [7c4515f]
+- Updated dependencies [29b892a]
+- Updated dependencies [719af3c]
+  - @cotal-ai/core@0.206.0
+  - @cotal-ai/owner-session@0.206.0
+
 ## 0.205.2
 
 ### Patch Changes

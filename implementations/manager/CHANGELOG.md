@@ -1,5 +1,24 @@
 # @cotal-ai/manager
 
+## 0.206.0
+
+### Minor Changes
+
+- 29b892a: Hosted retained-agent validation now returns typed refusals for revoked, retired, superseded and unknown lifecycles so a Manager can tell a permanently invalid seat apart from a damaged local token or a transient registry fault.
+
+### Patch Changes
+
+- 0fd1a72: On Linux, a background-service Manager whose home is deep enough to make a seat's socket path too long refused to start terminal seats. It starts them in its own process again, and lists them as not held.
+- f17d698: A Manager the machine daemon runs as its own service unit on Linux starts its terminal agents under custodians outside its own process. Each agent runs under a custodian in a systemd user scope of its own. An agent that cannot be held that way runs in the Manager's process as before, and `cotal manager seats` and `cotal doctor auth` now list every agent a Manager's next stop ends. `@cotal-ai/workspace/control` exports `seatsOutsideCustodyLines` and `readLocalManagerStatuses`, and `launchSeat` in `@cotal-ai/seat` takes a `wrapper` for the program that starts the custodian.
+- Updated dependencies [d440d6a]
+- Updated dependencies [7c4515f]
+- Updated dependencies [f17d698]
+- Updated dependencies [29b892a]
+- Updated dependencies [719af3c]
+  - @cotal-ai/workspace@0.206.0
+  - @cotal-ai/core@0.206.0
+  - @cotal-ai/seat@0.206.0
+
 ## 0.205.2
 
 ### Patch Changes
