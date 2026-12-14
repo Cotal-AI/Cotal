@@ -44,6 +44,12 @@ type List = "older-service" | "version-conflict" | "other-copy-app" | "other-cop
 type Learned = "initial" | "focus";
 
 const MUTATIONS = ["setup", "install", "restart", "start", "stop", "repair-apply", "service-disconnect"];
+/** Repair's answers after running a plan: everything fixed, or the version step left for a later run. */
+const fullResult = { repaired: true, steps: [{ step: "service-running", outcome: "fix", found: "The background service runs a different version than this app.", changed: "The background service was restarted on this version." }] };
+const partialResult = { repaired: false, steps: [{ step: "service-running", outcome: "fix", found: "The background service runs a different version than this app.", changed: "Nothing changed." }],
+  remaining: [{ step: "service-running", outcome: "fix", found: "The background service runs a different version than this app.", change: "Restart the background service when no agent is running." }] };
+/** A plan for a new scope, for Repair again: a different digest and an extra step. */
+const widerPlan = { digest: "e".repeat(64), steps: [...versionPlan.steps, { step: "connectors", outcome: "fix", found: "Cotal couldn't set up the agent app connectors on this computer.", change: "Set up the connectors again." }] };
 
 /** `sameVersion`: the service answers on the app's own version, yet the list still says older-service. */
 /** `home`: what Home is doing when the press comes. "ready" is a settled, ready Home; "starting" has its agent host starting (Home
@@ -78,6 +84,12 @@ async function app(list: List, learned: Learned = "initial", sameVersion = false
   win.HTMLImageElement.prototype.decode = async () => {};
   win.matchMedia = (query: string) => ({ matches: false, media: query, onchange: null, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {}, dispatchEvent: () => false });
   const other = list === "other-copy-app" || list === "other-copy-cli";
+  // Repair's replies, which a cell can hold, change or refuse.
+  let holdPlan = false, holdApply = false, planReplies = 0, applyRefusal: string | undefined;
+  let planQueue: Record<string, unknown>[] = [];
+  const nextPlan = () => planQueue.length > 1 ? planQueue.shift()! : planQueue[0] ?? versionPlan;
+  let applyResult: Record<string, unknown> = fullResult;
+  const planWaiters: (() => void)[] = [], applyWaiters: (() => void)[] = [];
   let blocked = learned === "initial";
   const listAnswer = () => {
     if (list === "service" || !blocked) return { apps, management: "service", serviceAppPickup: true };
@@ -113,7 +125,12 @@ async function app(list: List, learned: Learned = "initial", sameVersion = false
       if (r.op === "agent-apps") return ok(listAnswer());
       if (r.op === "status") return ok(status());
       if (r.op === "status-watch") { callbacks.get((args as { onEvent?: { id: number } }).onEvent?.id ?? -1)?.({ message: { v: 1, event: "status", ok: true, watchMode: "push", result: status() }, index: 0 }); return await new Promise<Frame>(() => {}); }
-      if (r.op === "repair-plan") return ok(versionPlan);
+      if (r.op === "repair-plan") { planReplies++; if (holdPlan) await new Promise<void>(resolve => planWaiters.push(resolve)); return ok(nextPlan()); }
+      if (r.op === "repair-apply") {
+        if (holdApply) await new Promise<void>(resolve => applyWaiters.push(resolve));
+        if (applyRefusal) { const native = applyRefusal; applyRefusal = undefined; return { v: 1, event: "result", ok: false, error: { code: "CONFLICT", message: "The plan changed.", native } } satisfies Frame; }
+        return ok(applyResult);
+      }
       return { v: 1, event: "result", ok: false, error: { code: "UNKNOWN_OP", message: "not simulated" } } satisfies Frame;
     },
   };
@@ -142,8 +159,22 @@ async function app(list: List, learned: Learned = "initial", sameVersion = false
   };
   /** End the window with nothing of its own still running: let pending replies and their renders finish, then close it. A read
    *  left running after the cell ends would act on a closed window and could fail the next cell for this one's reason. */
-  const end = async () => { await advance(2_000); await settle(); dom.window.close(); };
-  return { dom, node, advance, card, ops, openApps, calls, end, unblock: () => { blocked = false; } };
+  const end = async () => {
+    holdPlan = holdApply = false; for (const resolve of [...planWaiters.splice(0), ...applyWaiters.splice(0)]) resolve();
+    await advance(2_000); await settle(); dom.window.close();
+  };
+  const repair = {
+    holdPlan: () => { holdPlan = true; }, holdApply: () => { holdApply = true; },
+    releasePlan: async () => { holdPlan = false; for (const resolve of planWaiters.splice(0)) resolve(); await advance(1_000); },
+    releaseApply: async () => { holdApply = false; for (const resolve of applyWaiters.splice(0)) resolve(); await advance(1_000); },
+    plans: (...plans: Record<string, unknown>[]) => { planQueue = plans; },
+    result: (value: Record<string, unknown>) => { applyResult = value; },
+    refuseApplyOnce: (native: string) => { applyRefusal = native; },
+    planReplies: () => planReplies,
+  };
+  /** Make Agent apps blocked again on its next list read, as a newer refusal would. */
+  const block = () => { blocked = true; };
+  return { dom, node, advance, card, ops, openApps, calls, end, repair, block, unblock: () => { blocked = false; } };
 }
 
 /** Prints what a cell compares as one FAILED line the run's receipt keeps, then fails as before. */
@@ -297,6 +328,82 @@ for (const onDetail of [false, true]) for (const width of [560, 880]) {
         const install = [...root.querySelectorAll<HTMLButtonElement>(".app-action button")].find(button => button.textContent === "Install" || button.getAttribute("aria-label") === "Install: Jcode");
         assert.ok(install && !install.disabled, "Install is offered and enabled");
       });
+    } finally { await a.end(); }
+  });
+}
+
+// A Repair review left open on Connection, then Fix in Connection from a blocked Agent apps panel. An initial, read-only review is
+// dismissed, whether its plan is still being read or already shown, so the card can show; a follow-up review, an apply and its
+// outcome stay. Settings' Repair opens an initial review.
+type Review = "initial-pending" | "initial-settled" | "settings-initial" | "again-unchanged" | "again-new-scope" | "plan-changed"
+  | "finish-removal" | "apply-held" | "outcome-full" | "outcome-partial";
+const DISMISSED: readonly Review[] = ["initial-pending", "initial-settled", "settings-initial"];
+
+async function reviewOpen(a: Awaited<ReturnType<typeof app>>, review: Review): Promise<void> {
+  const click = async (id: string) => { a.node<HTMLButtonElement>(id).click(); await a.advance(1_000); };
+  // Start on Connection with a ready Home, a list that Agent apps can still manage, and no review.
+  await a.advance(1_000);
+  a.unblock();
+  if (review === "settings-initial") { await click("view-settings"); await click("settings-repair"); return; }
+  if (review === "initial-pending") { a.repair.holdPlan(); await click("settings-repair"); return; }
+  await click("settings-repair");
+  if (review === "initial-settled") return;
+  if (review === "plan-changed") { a.repair.refuseApplyOnce("PLAN_CHANGED"); a.repair.holdPlan(); await click("repair-apply"); return; }
+  if (review === "apply-held") { a.repair.holdApply(); await click("repair-apply"); return; }
+  if (review === "finish-removal") {
+    // A removal that stopped after disconnecting offers its own Repair (repair.ts:128), which opens a follow-up review.
+    a.repair.result({ repaired: false, steps: [{ step: "stale-registration", outcome: "fix", space: "team", found: "A registration is left over.", failed: "stopped",
+      failureReason: "unfinished", disconnected: true }] });
+    await click("repair-apply");
+    const finish = [...a.node("repair-steps").querySelectorAll<HTMLButtonElement>("button")][0];
+    a.repair.holdPlan(); finish?.click(); await a.advance(1_000); return;
+  }
+  a.repair.result(review === "outcome-partial" ? partialResult : fullResult);
+  await click("repair-apply");
+  if (review === "outcome-full" || review === "outcome-partial") return;
+  // Repair again from the outcome: the same plan applies once more by itself; a new scope is shown for approval.
+  a.repair.result(partialResult);
+  a.repair.plans(review === "again-new-scope" ? widerPlan : versionPlan);
+  const again = [...a.node("repair-steps").querySelectorAll<HTMLButtonElement>("button")].find(button => /Repair/i.test(button.textContent ?? ""));
+  if (review === "again-new-scope") a.repair.holdPlan();
+  again?.click(); await a.advance(1_000);
+}
+
+for (const review of ["initial-pending", "initial-settled", "settings-initial", "again-unchanged", "again-new-scope", "plan-changed", "finish-removal", "apply-held", "outcome-full", "outcome-partial"] as const) {
+  const dismissed = DISMISSED.includes(review);
+  test(`a Repair review left open (${review}), then Fix in Connection from a blocked panel: the review ${dismissed ? "is dismissed and the card shows" : "stays, with nothing sent again"}`, async () => {
+    const a = await app("older-service");
+    try {
+      await reviewOpen(a, review);
+      const before = { title: a.node("repair-title").textContent, rows: [...a.node("repair-steps").querySelectorAll("li")].map(li => li.textContent), plans: a.repair.planReplies(), applies: a.ops().filter(op => op === "repair-apply").length };
+      a.block();
+      a.node<HTMLButtonElement>("view-apps").click(); await a.advance(1_000);
+      a.node<HTMLButtonElement>("apps-refresh").click(); await a.advance(2_000);
+      check(`${review}, Fix offered`, a, 0, () => assert.equal(a.node<HTMLButtonElement>("apps-fix-connection").hidden, false));
+      const since = a.calls.length;
+      a.node<HTMLButtonElement>("apps-fix-connection").click(); await a.advance(1_000);
+      check(`${review} after the press`, a, since, () => {
+        assert.equal(a.card().tab, "view-connection");
+        assert.equal(a.card().repairOpen, !dismissed, dismissed ? "the initial review is dismissed" : "the review stays");
+        if (dismissed) assert.equal(a.card().title, RECOVERY["older-service"].title);
+        else assert.deepEqual({ title: a.node("repair-title").textContent, rows: [...a.node("repair-steps").querySelectorAll("li")].map(li => li.textContent) }, { title: before.title, rows: before.rows });
+        assert.deepEqual(a.ops(since).filter(op => op === "repair-plan" || op === "repair-apply"), [], "the press plans and applies nothing");
+      });
+      if (review === "initial-pending") {
+        // The superseded plan read answers late: it neither reopens the review nor takes focus.
+        await a.repair.releasePlan();
+        check("initial-pending, late plan reply", a, since, () => { assert.equal(a.card().repairOpen, false); assert.equal(a.card().focused, "connection-title"); });
+      }
+      if (review === "apply-held") {
+        // The held apply's outcome still arrives, once, with its heading and rows.
+        await a.repair.releaseApply();
+        check("apply-held, outcome delivered", a, since, () => {
+          assert.equal(a.card().repairOpen, true);
+          assert.equal(a.ops(since).filter(op => op === "repair-apply").length, 0, "no second apply");
+          assert.equal(a.node("repair-steps").querySelectorAll("li").length, 1, "the outcome's one row");
+        });
+      }
+      check(`${review}, counts`, a, 0, () => assert.equal(a.ops().filter(op => op === "repair-apply").length, before.applies, "no apply beyond the review's own"));
     } finally { await a.end(); }
   });
 }
