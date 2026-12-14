@@ -278,6 +278,17 @@ export class MeshSpawn {
     this.worktreeHolders.set(worktree, { pending: goalId });
   }
 
+  /** True only for an operator's admission driven by a local `cotal run`, which holds the space signer.
+   *  Every other answer is false: another provenance, a Manager's drive, an unreadable admission, no reader. */
+  private async operatorDrive(): Promise<boolean> {
+    if (this.binding.drive !== "local") return false;
+    try {
+      return (await this.deps.services()?.admission())?.admission.provenance.kind === "operator";
+    } catch {
+      return false;
+    }
+  }
+
   /**
    * `spawn` is the manager's spawn ACTION, submitted under the step's own identity.
    *
@@ -297,17 +308,6 @@ export class MeshSpawn {
    * request and are enforced where they bind (`permits` at `turn`, `supervise` as the manager's
    * restart budget on the spawn submission, an `onFork` at fork adoption).
    */
-  /** True only for an operator's admission driven by a local `cotal run`, which holds the space signer.
-   *  Every other answer is false: another provenance, a Manager's drive, an unreadable admission, no reader. */
-  private async operatorDrive(): Promise<boolean> {
-    if (this.binding.drive !== "local") return false;
-    try {
-      return (await this.deps.services()?.admission())?.admission.provenance.kind === "operator";
-    } catch {
-      return false;
-    }
-  }
-
   async spawn(req: SpawnRequest, ctx: EffectContext): Promise<AgentHandleValue> {
     if (ctx.signal.cancelled) throw new Cancelled(ctx.signal.reason ?? "cancelled");
     const goalId = ctx.requestId;
