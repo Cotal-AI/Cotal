@@ -24,6 +24,9 @@
  * only, so a held seat's Manager, which is stopped, adds no line, and Settings then says no agents are running.
  * S3 is not predicted, since what the next start does with the held seat is what it measures.
  *
+ * Before the daemon starts, the suite seeds the connector store and adds the stand-in with its own two commands, with the checkout-seed opt-in set in those two
+ * commands' environment only. That is preparation, not a diagnostic: the Manager then finds the store seeded and does not run a seed of its own.
+ *
  * A value import from `bin/daemon` beside the auth fixture loads the auth package twice, once built and once from source, and both copies register
  * the auth service, so the process ends at import before any cell prints a line. A typecheck cannot see it, since it loads neither copy.
  *
@@ -114,7 +117,11 @@ const fixtureEnv: NodeJS.ProcessEnv = { ...process.env, HOME: homedir(), COTAL_H
 delete fixtureEnv.COTAL_SEAT_ROOT; delete fixtureEnv.GH_TOKEN; delete fixtureEnv.GITHUB_TOKEN;
 for (const dir of [daemonHome, join(project, ".cotal")]) mkdirSync(dir, { recursive: true, mode: 0o700 });
 
-const run = (argv: string[], timeoutMs = 120_000): Promise<BoundedCommandResult> => runBounded(process.execPath, [cli, ...argv], { cwd: project, env: fixtureEnv, timeoutMs });
+// Preparation only: a checkout writes the seed store when told it is a sandbox. The variable is in the environment of the two preparation commands and never in the
+// daemon's, a unit file or a drop-in, so the Manager finds the store seeded and does not seed it itself.
+const preparationEnv: NodeJS.ProcessEnv = { ...fixtureEnv, COTAL_ALLOW_CHECKOUT_SEED: "1" };
+delete preparationEnv.COTAL_SKIP_CONNECTOR_SEED;
+const run = (argv: string[], timeoutMs = 120_000, env: NodeJS.ProcessEnv = fixtureEnv): Promise<BoundedCommandResult> => runBounded(process.execPath, [cli, ...argv], { cwd: project, env, timeoutMs });
 const json = (text: string): any => { try { return JSON.parse(text); } catch { return undefined; } };
 /** A value printed only if it is one of a closed list: `absent` for no value and `other` for any value outside the list. */
 const closedWord = (value: unknown, words: readonly string[]): string => value === undefined || value === null ? "absent" : typeof value === "string" && words.includes(value) ? value : "other";
@@ -208,7 +215,10 @@ try {
     env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: process.env.HOME! },
     afterStart: `import('node:fs').then(({ writeFileSync }) => writeFileSync(${JSON.stringify(join(root, "seat.pid"))}, String(process.pid), { mode: 0o600 }));`,
   });
-  const added = await run(["ext", "add", connector]);
+  const seeded = await run(["ext", "seed"], 900_000, preparationEnv);
+  const added = await run(["ext", "add", connector], 120_000, preparationEnv);
+  const exitWord = (result: BoundedCommandResult): number | string => result.timeout ? "timeout" : result.exit ?? "none";
+  console.log(`INFO R0 prepare ${JSON.stringify({ seedExit: exitWord(seeded), addExit: exitWord(added) })}`);
   const plan = json((await run(["daemon", "install", "--dry-run", "--json", "--daemon-home", daemonHome])).stdout)?.result;
   const planned = plan?.unit === unitName && plan?.state === "would-install";
   if (added.exit !== 0 || !planned) throw new NotReached(LINES[0]);
