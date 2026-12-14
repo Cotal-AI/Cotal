@@ -1,7 +1,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { discardSeatArtifacts } from "./artifacts.js";
 import { assertSeatId, capabilityToken, exitPath, processStartToken, processStatFields, recordPath, seatId, socketPath, writePrivate, type SeatRecord, readRecord } from "./record.js";
@@ -33,6 +33,28 @@ export interface LaunchSeatOpts {
    *  launched without them serves only a protocol v1 controller. */
   space?: string;
   managerInstanceId?: string;
+  /** A program that starts the custodian for this launch, run as `program ...args node custodian ...`:
+   *  a caller that must place the custodian outside its own process tree (a service manager's scope)
+   *  passes it. `program` must be an absolute path and nothing resolves it on PATH; `args` are passed
+   *  as they are, with no shell. `env` is added to the scrubbed environment the wrapper starts with
+   *  (`PATH` and the run marker), for what the wrapper itself needs, such as a user bus address; a
+   *  wrapper that execs the custodian hands it the same environment. Omitted, the custodian is
+   *  spawned directly, as before. */
+  wrapper?: { program: string; args: readonly string[]; env?: Readonly<Record<string, string>> };
+}
+
+/** The wrapper as given, or a refusal naming what is wrong with it. Nothing is resolved or rewritten. */
+function checkedWrapper(wrapper: LaunchSeatOpts["wrapper"]): LaunchSeatOpts["wrapper"] {
+  if (wrapper === undefined) return undefined;
+  if (typeof wrapper.program !== "string" || !isAbsolute(wrapper.program))
+    throw new Error("a custodian wrapper program must be an absolute path");
+  if (!Array.isArray(wrapper.args) || wrapper.args.some((arg) => typeof arg !== "string" || arg.includes("\0")))
+    throw new Error("a custodian wrapper's arguments must be strings with no NUL byte");
+  for (const [key, value] of Object.entries(wrapper.env ?? {})) {
+    if (!/^[A-Z_][A-Z0-9_]*$/.test(key) || key === "PATH" || key === "COTAL_RUN" || typeof value !== "string" || value.includes("\0"))
+      throw new Error("a custodian wrapper's environment must name plain upper-case variables other than PATH and COTAL_RUN, with string values");
+  }
+  return wrapper;
 }
 
 function packageRoot(): string {
@@ -176,6 +198,7 @@ export function launchSeat(opts: LaunchSeatOpts): SeatRecord {
 function startCustodian(opts: LaunchSeatOpts, artifactRoot: string) {
   if (process.platform !== "linux") throw unsupportedTransport();
   const assignment = assignmentOf(opts);
+  const wrapper = checkedWrapper(opts.wrapper);
   mkdirSync(opts.root, { recursive: true, mode: 0o700 });
   const id = assertSeatId(opts.id ?? seatId());
   const token = capabilityToken();
@@ -219,12 +242,14 @@ function startCustodian(opts: LaunchSeatOpts, artifactRoot: string) {
   const launchPath = join(dirname(recPath), "launch.json");
   writePrivate(launchPath, payload);
   const launchFd = openSync(launchPath, "r");
-  const child = spawn(process.execPath, [custodianEntry(), RUN_MARKER_FLAG, run], {
+  const custodian = [process.execPath, custodianEntry(), RUN_MARKER_FLAG, run];
+  const [program, ...args] = wrapper ? [wrapper.program, ...wrapper.args, ...custodian] : custodian;
+  const child = spawn(program!, args, {
     detached: true,
     stdio: [launchFd, "ignore", "ignore"],
     // COTAL_RUN is re-exported so a custodian's own descendants stay attributable to the same run,
     // and so `/proc/<pid>/environ` answers the same question argv does for a reader who can read it.
-    env: { PATH: process.env.PATH ?? "", COTAL_RUN: run },
+    env: { ...wrapper?.env, PATH: process.env.PATH ?? "", COTAL_RUN: run },
   });
   return { child, launchFd, launchPath, recPath, logPath };
 }

@@ -7,6 +7,8 @@ export async function nativeRemoteManager(args: {
   space: string; servers: string; root: string; exchangeUrl: string;
   execution: "runtime" | "none";
   runtime?: string;
+  /** Run as the daemon runs a Manager in a service unit of its own (`ManagerOptions.hostedCustody`). */
+  hostedCustody?: boolean;
   ManagerClass?: typeof Manager;
   call: (request: any) => Promise<any>;
 }) {
@@ -47,7 +49,7 @@ export async function nativeRemoteManager(args: {
   };
   const ManagerClass = args.ManagerClass ?? Manager;
   const manager = new ManagerClass({ space: args.space, servers: args.servers, workspaceRoot: args.root, execution: args.execution,
-    ...(args.execution === "none" ? { pooled: true } : { runtime: args.runtime ?? "pty" }), remoteAuthority: remote });
+    ...(args.execution === "none" ? { pooled: true } : { runtime: args.runtime ?? "pty" }), ...(args.hostedCustody ? { hostedCustody: true } : {}), remoteAuthority: remote });
   await manager.start();
   return { manager, state, owner, epoch, remote };
 }
