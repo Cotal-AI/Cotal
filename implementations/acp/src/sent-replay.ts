@@ -19,6 +19,7 @@
 import type { SessionUpdate } from "@agentclientprotocol/sdk";
 import { AGENT_CMD_SENT, AGENT_CMD_SENT_ITEM, sentItemDefect, sentListDefect, type SentItem, type SentItemOutput, type SentOutput } from "@cotal-ai/core";
 import type { Mesh, SeatFrame, SeatRef } from "@cotal-ai/workspace/owner-session";
+import { awaitYoungServed } from "./seat-card.js";
 
 /** One thing the owner said to the seat that the replay should show. */
 export interface OwnerWord {
@@ -44,7 +45,7 @@ const spoken = (it: SentItem): it is Spoken => (it.kind === "turn" && it.publish
 /** Read what the owner said to `seat` that its replay should show, or undefined when the seat keeps no
  *  read-back copy or the read failed (`log` hears why). */
 export async function readOwnerWords(m: Mesh, seat: SeatRef, log: (line: string) => void): Promise<OwnerWords | undefined> {
-  if (m.served(seat)?.sent !== true) return undefined;
+  if ((await awaitYoungServed(m, seat))?.sent !== true) return undefined;
   let out: SentOutput;
   try {
     out = (await m.agentCall(seat, AGENT_CMD_SENT, {})) as SentOutput;

@@ -109,7 +109,7 @@ export class HarnessResolution {
   /** Each connector's last catalog read, or the read in flight, with the harness files and spawn.env
    *  names it ran with. A spawn
    *  that chooses a variant or modes checks against it rather than running the harness again. */
-  private readonly catalogs = new Map<string, { harness: string; read: Promise<ModelCatalog> }>();
+  private readonly catalogs = new Map<string, { harness: string; read: Promise<ModelCatalog>; pending: boolean }>();
 
   constructor(private readonly config: Readonly<ManagerConfig>, private readonly deps: HarnessResolutionDeps, private readonly parts: Pick<ManagerParts, "connectorInventory">) {}
 
@@ -202,11 +202,20 @@ export class HarnessResolution {
   /** Read the connector's catalog from its harness now and keep it for spawn checks. A read that fails,
    *  is malformed or reports no catalog is not kept, so the next spawn reads again. `envAllow` is the
    *  spawn.env names a launch would receive, so the catalog lists the models a seat reaches. */
-  readCatalog(connector: ExecutionConnector, binaries: Readonly<Record<string, string>> | undefined, envAllow: readonly string[] | undefined, refresh = false): Promise<ModelCatalog> {
+  readCatalog(connector: ExecutionConnector, binaries: Readonly<Record<string, string>> | undefined, envAllow: readonly string[] | undefined, refresh = false, join = false): Promise<ModelCatalog> {
+    const harness = catalogKey(binaries, envAllow);
+    // With `join`, a read shares one in flight for the same files and names: models reads held for the
+    // Manager's start wake together and each is bounded by its own budget. A held read also shares a
+    // refresh in flight. Any other models read, and a refresh, runs its own. A probe that never settles
+    // stays the kept entry until another read for this connector replaces it: until then, joining reads
+    // share it and are refused when their budget is spent, and `catalogRefusal` waits on it too.
+    const kept = this.catalogs.get(connector.name);
+    if (join && !refresh && kept?.pending && kept.harness === harness) return kept.read;
     const read = readModelCatalog(connector, { refresh, resolvedBinaries: binaries, ...(envAllow ? { envAllow } : {}) });
-    this.catalogs.set(connector.name, { harness: catalogKey(binaries, envAllow), read });
+    const entry = { harness, read, pending: true };
+    this.catalogs.set(connector.name, entry);
     const forget = () => { if (this.catalogs.get(connector.name)?.read === read) this.catalogs.delete(connector.name); };
-    read.then((catalog) => { if (catalog.unavailable !== undefined) forget(); }, forget);
+    read.then((catalog) => { entry.pending = false; if (catalog.unavailable !== undefined) forget(); }, () => { entry.pending = false; forget(); });
     return read;
   }
 

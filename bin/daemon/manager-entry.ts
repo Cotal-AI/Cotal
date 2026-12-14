@@ -82,7 +82,7 @@ const command: Command = {
     const { "session-directory": _, ...values } = args.values;
     const machineSetup = typeof values.space === "string" ? daemonCommandCopy("setup", home, [["--space", values.space]]) : undefined;
     const agentFolders = typeof values.space === "string" ? daemonAgentFolders(values.space, home) : undefined;
-    try { await withIdpSessionDir(home, () => runMachineManager({ ...args, values: { ...values, "machine-parent": true, "machine-setup-command": machineSetup, "machine-agent-folders": agentFolders } }, readApplicationPath, control)); }
+    try { await withIdpSessionDir(home, () => runMachineManager({ ...args, values: { ...values, "machine-parent": true, "machine-setup-command": machineSetup, "machine-agent-folders": agentFolders, ...(process.platform === "linux" && unit ? { "hosted-custody": true } : {}) } }, readApplicationPath, control)); }
     finally { unit?.close(); }
   },
 };

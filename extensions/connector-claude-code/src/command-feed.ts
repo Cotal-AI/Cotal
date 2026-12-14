@@ -123,6 +123,9 @@ interface Pending { op: CommandAsk["op"]; resolve(answer: ModAnswer): void; reje
 export interface CommandFeed {
   /** Why no command mod serves this session now; undefined while one does. */
   unsupported(): string | undefined;
+  /** True from the feed's opening until a reader says hello, accepted or refused, or the feed closes. A
+   *  reader that leaves later does not make it true again. */
+  awaiting(): boolean;
   /** Send one request to the mod; resolves with its answer. Rejects at once when unsupported, and
    *  when the reader disconnects or the feed closes before the answer. No timeout of its own. */
   request(ask: CommandAsk): Promise<ModAnswer>;
@@ -141,6 +144,7 @@ export interface CommandFeed {
 class CommandSocket implements CommandFeed {
   readonly server = createServer((s) => this.accept(s));
   private reader: Reader = { state: "absent" };
+  private waiting = true;
   private readonly pending = new Map<string, Pending>();
   private readonly connections = new Set<Socket>();
   private readonly listeners = new Set<() => void>();
@@ -152,6 +156,8 @@ class CommandSocket implements CommandFeed {
 
   readonly unsupported = (): string | undefined =>
     this.reader.state === "ready" ? undefined : this.reader.state === "refused" ? this.reader.reason : NO_READER;
+
+  readonly awaiting = (): boolean => this.waiting;
 
   readonly request = (ask: CommandAsk): Promise<ModAnswer> => {
     const reader = this.reader;
@@ -177,6 +183,7 @@ class CommandSocket implements CommandFeed {
   };
 
   readonly close = (): void => {
+    this.waiting = false;
     this.setReader({ state: "absent" });
     this.rejectAll("the command feed closed");
     for (const s of this.connections) s.destroy();
@@ -207,6 +214,7 @@ class CommandSocket implements CommandFeed {
 
   /** The latest hello decides: it replaces the reader before it, accepted or not. */
   private hello(s: Socket, frame: ModHello): void {
+    this.waiting = false;
     if (this.reader.state === "ready") {
       this.reader.socket.destroy();
       this.rejectAll("a new command reader replaced the one this request was sent to");
@@ -274,7 +282,7 @@ class CommandSocket implements CommandFeed {
 /** Serve this process's command socket for the Claude Code process `claudePid`. */
 export async function openCommandFeed(claudePid: number, opts: { warn(msg: string): void }): Promise<CommandFeed> {
   if (process.platform === "win32") {
-    return { unsupported: () => WINDOWS_UNSUPPORTED, request: () => Promise.reject(new Error(WINDOWS_UNSUPPORTED)), watch: () => () => {}, stream: () => {}, close: () => {} };
+    return { unsupported: () => WINDOWS_UNSUPPORTED, awaiting: () => false, request: () => Promise.reject(new Error(WINDOWS_UNSUPPORTED)), watch: () => () => {}, stream: () => {}, close: () => {} };
   }
   removeDeadSockets();
   const feed = new CommandSocket(opts.warn);

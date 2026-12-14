@@ -1,7 +1,7 @@
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { ensureDirNoSymlink, globalConfigDir } from "@cotal-ai/core";
-import { claimExtensionMutationLock, connectorConfigDir, copyConnectorTree, protectedResolvedDirectory, readUpdateRecovery, updateSnapshotConfig, updateSnapshotEntries, writeUpdateRecovery } from "@cotal-ai/workspace";
+import { assertUpdateRecoveryFits, claimExtensionMutationLock, connectorConfigDir, copyConnectorTree, protectedResolvedDirectory, readUpdateRecovery, updateSnapshotConfig, updateSnapshotEntries, writeUpdateRecovery } from "@cotal-ai/workspace";
 import { claimExtensionMutation } from "./ext-mutation.js";
 import { acquireReconcileLock } from "../seed/lock.js";
 
@@ -90,7 +90,6 @@ export function snapshotUpdateClosure(existing?: string): UpdateSnapshot {
           const seed = join(config, "seed");
           const previousSeed = join(path, "seed");
           const failedSeed = join(path, "failed-seed");
-          mkdirSync(failedSeed, { mode: 0o700, recursive: true });
           for (const entry of readdirSync(seed)) {
             if (entry.startsWith("reconcile.lock")) continue;
             renames.push({ from: join(seed, entry), to: join(failedSeed, entry), done: false });
@@ -99,7 +98,13 @@ export function snapshotUpdateClosure(existing?: string): UpdateSnapshot {
             if (entry.startsWith("reconcile.lock")) continue;
             renames.push({ from: join(previousSeed, entry), to: join(seed, entry), done: false });
           }
-          writeUpdateRecovery({ ...recovery, phase: "restoring", renames });
+          // The journal as first written has every entry not done, and each later write turns one entry done, which is one byte shorter. So this is the
+          // largest the record gets: measure that object, before anything is created, and write the same one. A refusal leaves the record on disk and
+          // every entry in place.
+          const journal = { ...recovery, phase: "restoring" as const, renames };
+          assertUpdateRecoveryFits(journal);
+          mkdirSync(failedSeed, { mode: 0o700, recursive: true });
+          writeUpdateRecovery(journal);
         }
         for (let index = 0; index < renames.length; index++) {
           const entry = renames[index]!;

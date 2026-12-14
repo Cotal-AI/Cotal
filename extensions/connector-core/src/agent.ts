@@ -42,6 +42,7 @@ import { takeFirstCommand } from "./first-command.js";
 import type { CommandDispatch } from "./agent-commands.js";
 import type { PromptDesk } from "./prompt-desk.js";
 import { AgentInbox, deliveryNoticeOf, type InboxItem, type InboxSnapshot, type InboxScope, type ExactDrainResult, type RecallMark } from "./agent-inbox.js";
+import { parseAgentHandoff, restoreActiveTurns, restoreMap, type AgentHandoffState } from "./agent-handoff.js";
 import { AgentSupervision } from "./agent-supervision.js";
 import { AgentChannels, isLocalServer } from "./agent-channels.js";
 import { AgentMessaging } from "./agent-messaging.js";
@@ -59,6 +60,7 @@ import {
   ENDPOINT_ERROR_LOG_WINDOW_MS,
   MAX_ENDPOINT_NOTICES,
   missingInboxIssue,
+  pauseAnswerCandidate,
   sleep,
   waitForStop,
   type ConnectionState,
@@ -181,6 +183,8 @@ export class MeshAgent extends EventEmitter {
     // Seed per-channel attention from the operator's file default (one-way: the runtime never writes
     // back — the persona file is a shared template). muted/quiet are validated disjoint at file load.
     this.inboxState.seedChannelModes(config);
+    const restored = options.handoff !== undefined ? parseAgentHandoff(options.handoff) : undefined;
+    if (restored) { this.inboxState.importHandoffState(restored.inbox); restoreMap(this.unanswered, restored.unanswered); restoreActiveTurns(this.activeTurns, restored.activeTurns); restoreMap(this.settledTurns, restored.settledTurns); if (restored.contextId) this.messaging.setContextId(restored.contextId); this.presence.restoreSwitchedModel(restored.switchedModel); }
     const userAuth = config.userAuth;
     this.ep = new CotalEndpoint({
       space: config.space,
@@ -653,6 +657,11 @@ export class MeshAgent extends EventEmitter {
     return this.agentEndpoint?.commands.queued ?? 0;
   }
 
+  /** The next waiting command is the owner's `turn-now` words, which go before any waiting message. */
+  get ownerFirst(): boolean {
+    return this.agentEndpoint?.commands.ownerFirst ?? false;
+  }
+
   /** Hand the oldest waiting command to the connector's dispatcher. Call it only while no turn runs. */
   dispatchNextCommand(): Promise<CommandDispatch> {
     return this.agentEndpoint?.commands.dispatchNext() ?? Promise.resolve("empty");
@@ -672,11 +681,14 @@ export class MeshAgent extends EventEmitter {
 
   private stopFlight?: Promise<void>;
 
-  stop(): Promise<void> {
-    return this.stopFlight ??= this.stopOnce();
+  stop(): Promise<void> { return this.stopFlight ??= this.stopOnce(true); }
+  /** Suspend this MeshAgent for an in-process worker swap without publishing `offline`, returning opaque handoff state. */
+  async suspendForHandoff(surfacedIds: readonly string[] = []): Promise<unknown> {
+    const handoff: AgentHandoffState = { v: 1, inbox: this.inboxState.exportHandoffState(surfacedIds), unanswered: [...this.unanswered.entries()].map(([k, v]) => [k, { ...v }]), activeTurns: [...this.activeTurns.values()].map((t) => ({ ...t })), settledTurns: [...this.settledTurns.entries()].map(([k, v]) => [k, { ...v }]), contextId: this.messaging.contextId, switchedModel: this.presence.exportSwitchedModel() };
+    await (this.stopFlight ??= this.stopOnce(false)); return handoff;
   }
 
-  private async stopOnce(): Promise<void> {
+  private async stopOnce(publishOffline: boolean): Promise<void> {
     // Before stopping refuses presence writes, so the departure record carries no naming key.
     this.naming?.end();
     this._stopping = true;
@@ -715,9 +727,9 @@ export class MeshAgent extends EventEmitter {
     // endpoint must still stop, so ep.stop() runs directly once there. Every write admitted AFTER
     // this point is refused at once by inOrder() (see there) rather than queued behind departure,
     // so a straggler cannot land after offline and does not sit out setStatus's connect grace.
-    const departure = this.inOrder(() => this.ep.stop(), true);
+    const departure = this.inOrder(() => this.ep.stop({ publishOffline }), true);
     await waitForStop(departure);
-    await this.ep.stop();
+    await this.ep.stop({ publishOffline });
     await departure;
     // A late initial bind must finish its stopped teardown before custody is released.
     // A permanent startup refusal is reported by start(); stop must still release its custody.
@@ -1109,10 +1121,12 @@ export class MeshAgent extends EventEmitter {
     const seatRead = endpoint === BASELINE_LIFECYCLE_ENDPOINT &&
       command === "inspect" && typeof args?.name === "string";
     const user = this.config.userAuth;
-    const pauseAnswer = (user?.bearerCmd !== undefined || user?.managerBearer !== undefined) &&
-      this.config.managerInstanceId !== undefined && endpoint === BASELINE_LIFECYCLE_ENDPOINT && command === "run-answer" && opts.target?.mode === "self" &&
-      opts.instanceId === undefined && opts.classInstanceId === undefined && args?.amend !== true &&
-      (args?.endpoint === undefined || args.endpoint === endpoint) && this.turns.hasPendingPause(args?.runId, args?.stepKey);
+    const pauseCandidate = pauseAnswerCandidate(this.config, endpoint, command, args, opts);
+    let pauseAnswer = pauseCandidate && this.turns.hasPendingPause(args?.runId, args?.stepKey);
+    if (pauseCandidate && !pauseAnswer) {
+      await this.turns.pollTurns().catch(() => {});
+      pauseAnswer = this.turns.hasPendingPause(args?.runId, args?.stepKey);
+    }
     if (pauseAnswer) ownerInstance = this.config.managerInstanceId;
     let selected: Presence | undefined;
     let dropBearer: (() => void) | undefined;

@@ -230,7 +230,7 @@ try {
   const fixture = join(root, "standin");
   mkdirSync(fixture, { mode: 0o700 });
   writeFileSync(join(fixture, "package.json"), JSON.stringify({ name: "cotal-checkout-setup-standin", version: "0.0.0", type: "module", main: "index.js", peerDependencies: { "@cotal-ai/core": "*" } }));
-  writeFileSync(join(fixture, "index.js"), `import {registry} from '@cotal-ai/core';registry.register({kind:'connector',name:'checkout-standin',requires:['node'],buildLaunch:()=>({command:process.execPath,args:['-e','setInterval(()=>{},1000)'],env:{...process.env}})});`);
+  writeFileSync(join(fixture, "index.js"), `import {registry} from '@cotal-ai/core';registry.register({kind:'connector',name:'checkout-standin',requires:['node'],buildLaunch:()=>({command:process.execPath,args:['-e','setInterval(()=>{},1000)'],env:Object.fromEntries(Object.entries(process.env).filter(([key])=>!key.startsWith('COTAL_')))})});`);
   // Preparation only, as the update rigs do: a checkout writes the seed store when told it is a sandbox.
   env.COTAL_ALLOW_CHECKOUT_SEED = "1";
   for (const [label, argv] of [["seed published connectors", ["ext", "seed"]], ["register stand-in connector", ["ext", "add", fixture]]] as const) {

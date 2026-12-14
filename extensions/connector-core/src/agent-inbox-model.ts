@@ -92,6 +92,8 @@ export interface Pending {
   /** Ack the backing stream message — called only once the item is actually surfaced. A receipt
    *  that waits for a reconnect's bind answers `waiting`. */
   ack: () => ReceiptResult | void;
+  /** Nak the backing durable stream message so JetStream redelivers it immediately on live worker swap. */
+  nak?: () => void;
   /** The current copy's redelivery state, and the time until which this reader can vouch it still
    *  holds that copy. Both absent on a live copy. */
   redelivery?: Delivery["redelivery"];

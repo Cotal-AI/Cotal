@@ -1,5 +1,48 @@
 # @cotal-ai/connector-claude-code
 
+## 0.206.0
+
+### Minor Changes
+
+- 7c4515f: An agent's owner can now stop the running turn and send new words in its place in one call. The `agent` endpoint, revision 13, adds `turn-now`: the agent queues the words ahead of everything else, stops only the turn that was running, and starts nothing until that stop answers, so the stop never reaches the new words. A key makes a repeat answer the first answer. Presence shows `agentEndpoint.turnNow` where it is served: Claude Code structured seats, Claude Code plugin seats with an event plane, and Codex.
+- 719af3c: A steer on a Claude Code seat no longer says its words were delivered while they sit in the plugin's own list, and a steer whose turn is stopped before the next tool call now reads refused, with its words still readable. The agent answers `unavailable` with outcome `unknown` and a `steer-state` detail whose state is `pending`, frees the hand-over slot, and keeps the key. A repeat under the key then reads `delivered` once Claude Code accepted the words as a row for the turn's next request, which is all Claude Code reports, `refused` with `failed-precondition` when the turn ended first, and `unknown` when the seat cannot tell, never `delivered`. At most 5 steers wait this way at once.
+  
+  Each steer is now an item of the read-back store from its hand-over, `taken` until it settles, with its words as the preview, so a page that follows `sent` sees the change when the store's `seq` moves and needs no second request. The command mod parks a `settle` request for each queued steer and answers it when Claude Code accepted the words or the turn ended without them. The owner session reads `pending` as `taken`; a reader built before this change reads that state as no state and shows the steer as lost.
+  
+  An agent's `agentEndpoint` presence gains the optional words `steerReach` (`next-request` or `tool-boundary`) and `steerAs` (`user` or `note`), shown only while it serves `steer` and its connector can say. The Claude Code seat shows `tool-boundary` and `note`; Codex shows neither. No command, schema or digest of the `agent` cluster changes.
+- c423b2c: A steer's row in `sent` now names the message its words show as. On a Claude Code seat, once the words are appended to the running turn, the row's `run.messageId` is the id the event transcript gives them, so a page can tie the row to that message without matching text or time. The field stays absent when the connector cannot name the id.
+
+### Patch Changes
+
+- d68a5f6: A Claude Code agent no longer shows that it can take a turn before its command reader has connected, so a first prompt sent right after launch is not lost.
+
+## 0.205.2
+
+### Patch Changes
+
+- 76bea31: Fix the Claude Code hooks module so that Claude Code loads it. In 0.205.0 and 0.205.1 Claude Code refused the whole module at start, so none of its hooks ran: a connected conversation got no native turns, steering, interrupts or incoming-message delivery. The hold's state write is now a plain function, and the plugin declares its saved state in `types/index.d.ts`, which the installed plugin carries.
+
+## 0.205.1
+
+No changes in this release.
+
+## 0.205.0
+
+### Patch Changes
+
+- ff0264f: A Claude Code conversation in an app that stops idle sessions, such as Orca or T3 Code, now stays held while it has a Cotal connection or a request waiting for approval, with no turn spent on it. The plugin used to ask Claude to start a silent hold as a background command, ask it again every 110 minutes, and keep a turn from ending until it did; when Claude did not, the app stopped the session and the connection ended. The plugin's hooks module now starts the hold itself when the connection opens or the request is left pending, and before Claude Code's 2-hour limit for a background command it starts the next hold and stops the current one. It stops the hold with Claude Code's task stop, which shows Claude nothing, when the conversation disconnects, the session ends, or the request is decided; a background command that ended by itself would start a turn. Claude is told nothing about it, and the Stop hook no longer blocks a turn for it.
+
+## 0.204.0
+
+### Patch Changes
+
+- 98e6b79: An agent holding the `artifacts` capability can now fetch a file attached in a channel it reads with the new `cotal_artifact_fetch` tool, which saves it in the agent's workspace. The tool takes the artifact's digest and channel. It checks the bytes against the digest before writing anything, and saves the file privately at `.cotal/attachments/<digest>/<name>` under the session's workspace root. A symbolic link or another user's file on the way is refused, and the attachments folder holds an ignore file so fetched files stay out of the workspace's commits. A PNG, JPEG, GIF or WebP image of up to 2 MiB also comes back as an image in hosts that show tool images: Claude Code, Codex, Jcode and pi. OpenCode and Hermes give the path. A session started outside a manager has no workspace root, and the tool refuses there.
+  
+  Each connector now passes the workspace root to every managed session, including one with events off. Only `COTAL_EVENTS` turns on the event plane, as before.
+  
+  For integrators, `@cotal-ai/core` adds `beginPut` and `commitPut`, the two ends of an artifact put for a caller that hashes the bytes itself and sends them to the upload link, such as a browser. `putArtifact` is unchanged and now uses them. Tool results in `@cotal-ai/connector-core` can carry images.
+- 258e0f5: A Claude Code turn that ends on an error now ends its run turn as blocked with Claude's error, instead of done. Claude reports a failed turn with its `StopFailure` hook, and the connector used to treat it like any other idle, so a workflow task whose model did not exist read as succeeded. `AgentPresence.setStatus` now takes the failure text, and the turn boundary yields `blocked` with that text as its note. The error also comes from `last_assistant_message` when Claude sends no `error_details`, as Claude 2.1.340 does for an unknown model.
+
 ## 0.203.6
 
 No changes in this release.

@@ -37,7 +37,7 @@ const legal = [
 // [source, destination inside the plugin directory]
 const plugins = {
   cotal: [
-    ...[".claude-plugin/plugin.json", ".mcp.json", "hooks/hooks.json", "hooks/index.js", "hooks/native-wake.js", "hooks/commands.js", "hooks/stream.js", "monitors/monitors.json", "dist/seat.cjs", "dist/mcp.cjs", "dist/docs-bundle.bin", "dist/docs-index.bin", "dist/hook.cjs", "dist/monitor.cjs", "dist/command-reader.cjs"].map((asset) => [join(connector, asset), asset]),
+    ...[".claude-plugin/plugin.json", ".mcp.json", "hooks/hooks.json", "hooks/index.js", "hooks/native-wake.js", "hooks/commands.js", "hooks/stream.js", "hooks/hold.js", "types/index.d.ts", "monitors/monitors.json", "dist/seat.cjs", "dist/mcp.cjs", "dist/docs-bundle.bin", "dist/docs-index.bin", "dist/hook.cjs", "dist/monitor.cjs", "dist/command-reader.cjs"].map((asset) => [join(connector, asset), asset]),
     ...windowsAssets,
     [join(connector, "PLUGIN.md"), "README.md"],
     ...legal,
@@ -76,8 +76,16 @@ function hookModulePaths(dir) {
   return [...found];
 }
 
+/** The types contract the manifest names, which Claude Code reads before it loads the hooks module. */
+function manifestPaths(dir) {
+  const manifest = join(dir, ".claude-plugin", "plugin.json");
+  if (!existsSync(manifest)) return [];
+  const { types } = JSON.parse(readFileSync(manifest, "utf8"));
+  return typeof types === "string" ? [types.replace(/^\.\//, "")] : [];
+}
+
 function verify(name, dir) {
-  for (const ref of [...referencedPaths(dir), ...hookModulePaths(dir)])
+  for (const ref of [...referencedPaths(dir), ...hookModulePaths(dir), ...manifestPaths(dir)])
     if (!existsSync(join(dir, ref))) throw new Error(`materialize-claude-plugin: ${name} references ${ref}, which is not in the plugin directory`);
   if (name === "cotal") {
     // The standalone constant also stamps the MCP server. The payload itself may be compressed.

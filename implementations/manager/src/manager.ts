@@ -119,6 +119,9 @@ export interface ManagerOptions {
   name?: string;
   /** Spawn backend. `auto` (default) → pty; external runtimes are explicit-only. */
   runtime?: RuntimeMode;
+  /** On Linux with remote authority, start pty seats under custodians in systemd user scopes. An embedder
+   *  may set it; it needs a running user service manager, and without one seats run in this process. */
+  hostedCustody?: boolean;
   workspaceRoot?: string;
   /** Trusted embedding hook after native identity selection, before endpoint construction.
    *  It receives no key, credential or readiness claim. A rejection aborts this start. */
@@ -874,7 +877,7 @@ export class Manager {
         }
       }
     }
-    if (this.config.execution === "runtime") this.runtime = createRuntime(opts.runtime ?? "auto", `cotal-${this.config.space}`);
+    if (this.config.execution === "runtime") this.runtime = createRuntime(opts.runtime ?? "auto", `cotal-${this.config.space}`, opts.hostedCustody && opts.remoteAuthority && !opts.pooled ? { space: this.config.space, managerInstanceId: opts.remoteAuthority.instanceId } : undefined);
     if (opts.pooled && this.config.execution === "runtime" && isCustodialRuntime(this.requiredRuntime))
       throw new Error(`pooled control refuses custodial runtime "${this.requiredRuntime.kind}" before starting agents`);
     config.preserveStopTimeoutMs = opts.preserveStopTimeoutMs ?? PRESERVE_STOP_TIMEOUT_MS;
@@ -1664,15 +1667,15 @@ export class Manager {
   /** {@link SeatStop.stopWindowsSeat}. */
   protected stopWindowsSeat(...args: Parameters<SeatStop["stopWindowsSeat"]>): ReturnType<SeatStop["stopWindowsSeat"]> { return this.seatStopComponent.stopWindowsSeat(...args); }
 
-
   protected provisionUserAgent(name: string, opts: ProvisionUserAgentOpts): Promise<ProvisionedUserAgent | UserAgentRefusal> { return this.userProvision.provisionUserAgent(name, opts); }
 
   /** Shred a user agent's secret family from the store and from disk. Every removal is attempted,
    *  and each failure joins `unshredded`, so one fault cannot leave the rest of the family behind. */
-  protected async shredUserSecrets(unshredded: CleanupFailure[], family: { actorToken?: string; sentinelCreds?: string; health?: string }): Promise<void> {
-    for (const path of [family.actorToken, family.sentinelCreds])
+  protected async shredUserSecrets(unshredded: CleanupFailure[], family: { actorToken?: string; sentinelCreds?: string; control?: string; health?: string }): Promise<void> {
+    const control = family.control ?? (family.actorToken?.endsWith(".actor-token") ? family.actorToken.replace(/\.actor-token$/, ".control") : undefined);
+    for (const path of [family.actorToken, family.sentinelCreds, control])
       if (path) await attemptCleanup(unshredded, `secret ${path}`, () => this.config.secrets.delete(agentSecretKeyForFile(path, this.config.space)));
-    for (const path of [family.actorToken, family.sentinelCreds, family.health])
+    for (const path of [family.actorToken, family.sentinelCreds, control, family.health])
       if (path) await attemptCleanup(unshredded, `file ${path}`, () => rmSync(path, { force: true }));
   }
 
@@ -1741,8 +1744,8 @@ export class Manager {
     return this.sessionRecovery.recordContinuityAtStop(a, boundary);
   }
 
-  protected armSessionRecovery(a: ManagedAgent): Promise<void> {
-    return this.sessionRecovery.armSessionRecovery(a);
+  protected armSessionRecovery(a: ManagedAgent, deadline?: number): Promise<void> {
+    return this.sessionRecovery.armSessionRecovery(a, deadline);
   }
 
   /** Why an inline seat's snapshot no longer matches its launch, or `undefined` when it does or the

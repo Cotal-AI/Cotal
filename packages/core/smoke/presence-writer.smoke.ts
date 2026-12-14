@@ -99,6 +99,13 @@ try {
   check("a row whose agentEndpoint also carries a boolean setModel is a row, and one whose setModel is not a boolean is not",
     isPresenceRow({ ...row, agentEndpoint: { interrupt: false, turn: true, images: false, usage: true, setModel: true } }, key)
     && !isPresenceRow({ ...row, agentEndpoint: { interrupt: false, turn: true, images: false, usage: true, setModel: "yes" } }, key));
+  const endpoint = { interrupt: false, turn: true, images: false, usage: true, steer: true };
+  check("a row whose agentEndpoint names how a steer reaches the turn is a row, a word a newer process adds is kept, and a member that is not a word is not",
+    isPresenceRow({ ...row, agentEndpoint: { ...endpoint, steerReach: "tool-boundary", steerAs: "note" } }, key)
+    && isPresenceRow({ ...row, agentEndpoint: { ...endpoint, steerReach: "next-request", steerAs: "user" } }, key)
+    && isPresenceRow({ ...row, agentEndpoint: { ...endpoint, steerReach: "at-once", steerAs: "native" } }, key)
+    && !isPresenceRow({ ...row, agentEndpoint: { ...endpoint, steerReach: true } }, key)
+    && !isPresenceRow({ ...row, agentEndpoint: { ...endpoint, steerAs: 3 } }, key));
   const disconnected = new CotalEndpoint({ space, servers, channels: [], card: { id: "unstarted", name: "unstarted", kind: "agent" } });
   let preconnectError: unknown;
   try { await disconnected.setActivity({ invalid: true } as never); } catch (caught) { preconnectError = caught; }

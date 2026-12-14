@@ -40,13 +40,15 @@ import { OpenCode2SessionSource, stuckPositionLine, type OpenCode2MessagePage, t
 import { createOpenCode2Mapper, type OpenCode2Mapper } from "./agui-map2.js";
 import { OwnerMessages, withUserRunOpened } from "./sent-runs.js";
 import { OpenCode2DeltaStream } from "./stream2.js";
+import { ForkNoticeRepair, REPAIR_ATTEMPTS } from "./fork-stuck2.js";
 import { buildCotalTools2 } from "./tools.js";
 import { ReplyCheck } from "./reply-check.js";
 import { opencode2FailureCondition } from "./failure-condition.js";
 import { opencode2Asks, type Send } from "./prompt-asks.js";
 import { opencode2Commands } from "./commands2.js";
 import { opencodeOptions } from "./options2.js";
-import { opencodeNative2, qualifiedOpenCode2Version } from "./native2.js";
+import { opencodeNative2 } from "./native2.js";
+import { qualifiedOpenCode2Version, unqualifiedOpenCode2 } from "./opencode-line.js";
 import { listOpenCode2ModelChoices } from "./model-choices2.js";
 import { OpenCodeHttpError, privateOpenCodeApi, readOpenCodeExport, type OpenCodeApi } from "./opencode2-http.js";
 import { openCodeForkSource } from "./fork-source2.js";
@@ -245,10 +247,12 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
       ...commands.dispatcher,
       ...(modes && { options: modes.dispatcher }),
       native: native.dispatcher,
-      ...(qualifiedOpenCode2Version(process.env.COTAL_OPENCODE_VERSION) && {
+      ...(qualifiedOpenCode2Version(version) ? {
         listModelChoices: (signal: AbortSignal) => listOpenCode2ModelChoices(opencodeApi,
           () => createdSession && createdDirectory ? { id: createdSession, directory: createdDirectory } : undefined,
           AbortSignal.any([controller.signal, signal])),
+      } : {
+        modelChoicesUnsupported: () => unqualifiedOpenCode2(version),
       }),
     },
     naming: opencode2Naming({ api: opencodeApi, session: () => sessionReady, log, launchPrompt }),
@@ -256,16 +260,17 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
 
   const asks = opencode2Asks({ desk: () => agent.prompts, warn: log, send: askSender(opencodeApi), session: () => sessionID });
 
-  /** A session's message list, newest first, 200 messages a page (measured: the server refuses
-   *  more). A later page is named by its cursor alone, which carries the order. */
+  /** One page of a session's message list, newest first, 200 messages a page (measured: the server
+   *  refuses more). A later page is named by its cursor alone, which carries the order. */
+  const sessionPage = (id: string) => (next: string | undefined) =>
+    opencodeApi<OpenCode2MessagePage>(
+      `/api/session/${encodeURIComponent(id)}/message?limit=200&${next === undefined ? "order=desc" : `cursor=${encodeURIComponent(next)}`}`,
+      undefined,
+      30_000,
+    );
   const sessionSource = (id: string): OpenCode2SessionSource =>
     new OpenCode2SessionSource({
-      page: (next) =>
-        opencodeApi<OpenCode2MessagePage>(
-          `/api/session/${encodeURIComponent(id)}/message?limit=200&${next === undefined ? "order=desc" : `cursor=${encodeURIComponent(next)}`}`,
-          undefined,
-          30_000,
-        ),
+      page: sessionPage(id),
       onVanished: (cursor) => log(`AG-UI: the resume cursor was removed from the session (revert): ${cursor}`),
       onStuck: (cursor) => log(stuckPositionLine(cursor)),
     });
@@ -285,6 +290,7 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
     let merged: DeltaMergedSource<OpenCode2Record> | undefined;
     let bound: BoundStartSource<Merged<OpenCode2Record>> | undefined;
     let mapper: OpenCode2Mapper | undefined;
+    const repairs = { left: REPAIR_ATTEMPTS };
     const stream = new OpenCode2DeltaStream(config.reasoningEvents === true);
     const holder = new AguiEmitterHolder<Merged<OpenCode2Record>>(
       async (id: string) => {
@@ -319,7 +325,8 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
           withholdPayloads: config.eventPayloadsWithheld,
           wal,
           subjectFrontier,
-          source: bound,
+          // A position a seat saved on a fork's notice is repaired once, at this start's first read.
+          source: new ForkNoticeRepair(bound, merged!, sessionPage(id), { known: brackets !== null, run: brackets?.run !== undefined }, repairs, log),
           map: withUserRunOpened(mapper.mapMerged, (messageId, runId) => commands.owned?.opened(id, messageId, runId)),
           onUnreadable: (gap) =>
             log(`AG-UI source: skipped an unreadable ${gap.file ? "delta journal line" : "session record"} at offset ${gap.offset} (${gap.bytes} bytes): ${gap.reason}`),

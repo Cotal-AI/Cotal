@@ -22,6 +22,7 @@ const files = [
   "daemon-account-crash.smoke.ts",
   "daemon-cloud-repair-real.smoke.ts",
   "daemon-connect.smoke.ts",
+  "daemon-damaged-linux-update-record.smoke.ts",
   "daemon-desktop-agent-apps.smoke.ts",
   "daemon-desktop-install.smoke.ts",
   "daemon-desktop-lost.smoke.ts",

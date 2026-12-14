@@ -138,6 +138,8 @@ export interface RecordsScannerCandidate {
   tuple: PlaneConnTuple;
   /** Resolves when the non-reconnecting connection is permanently gone (the fencing signal). */
   gone: Promise<void>;
+  /** The fixed class of the error that closed the connection. */
+  closeClass: Promise<string>;
   /** WINNER-ONLY, once: build the branded sealed scanner, its scan wrapped in the plane guard. */
   activate(guard: ScanGuard): RecordsScanner;
   close(): Promise<void>;
@@ -164,6 +166,7 @@ export async function openRecordsScannerCandidate(opts: {
   return {
     tuple: client.tuple,
     gone: client.gone,
+    closeClass: client.closeClass,
     activate: (guard: ScanGuard): RecordsScanner => {
       if (closed) throw new EpEnvelopeError("failed-precondition", "this records scanner candidate is closed (a losing plane open never activates)");
       if (activated) throw new EpEnvelopeError("failed-precondition", "this records scanner candidate is already activated (one branded scanner per candidate)");

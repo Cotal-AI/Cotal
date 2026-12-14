@@ -203,10 +203,11 @@ export class ManagedStaticLifecycle {
       // The broker teardown mints its own credential, so a creds file that cannot be removed must not
       // skip it. The failures are thrown together, so the terminal still stops at an incomplete cleanup.
       const failed: CleanupFailure[] = [];
-      if (files.creds) {
-        const creds = files.creds;
-        await attemptCleanup(failed, `secret ${creds}`, () => secrets.delete(agentSecretKeyForFile(creds, this.config.space)));
-        await attemptCleanup(failed, `file ${creds}`, () => rmSync(creds, { force: true }));
+      const controlPath = files.control ?? agentLifecycleSecretFilePaths(this.config.workspaceRoot, this.config.space, a.name, a.lifecycleUid).control;
+      for (const secretPath of [files.creds, controlPath]) {
+        if (!secretPath) continue;
+        await attemptCleanup(failed, `secret ${secretPath}`, () => secrets.delete(agentSecretKeyForFile(secretPath, this.config.space)));
+        await attemptCleanup(failed, `file ${secretPath}`, () => rmSync(secretPath, { force: true }));
       }
       // The lifecycle's inline snapshot, when no earlier step settled it. Keyed by the uid, so a boot
       // sweep or a reconcile that knows only the slot row removes it too.

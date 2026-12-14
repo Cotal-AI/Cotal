@@ -5,6 +5,8 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { LAUNCH_MATERIAL_ENV, readLaunchMaterial, registry } from "@cotal-ai/core";
 import { configFromEnv, controlFromEnv, cotalToolSpecs, DeltaMergedSource, EventWal } from "@cotal-ai/connector-core";
+import { ARTIFACT_FETCH_IMAGE_MAX_BYTES } from "../../connector-core/src/tool-specs-artifacts.js";
+import { relayedResult } from "../src/host-support.js";
 import { z } from "zod";
 import { jcodeConnector, listJcodeModels, JCODE_READINESS_TIMEOUT_MS } from "../src/index.js";
 import { createJcodeMapper } from "../src/agui-map.js";
@@ -128,7 +130,16 @@ try {
   check("declares the shared AG-UI event channel", jcodeConnector.eventChannel?.({ owner: "owner", actor: "actor" }) === "events.owner.actor");
   check("ordinary launches arm the event plane", rooted.env?.COTAL_EVENTS === "1" && rooted.env?.COTAL_WORKSPACE_ROOT === dir);
   const optedOut = launch({ space: "space", name: "seat", workspaceRoot: dir, events: false });
-  check("--no-events leaves the event plane off", optedOut.env?.COTAL_EVENTS === undefined && optedOut.env?.COTAL_WORKSPACE_ROOT === undefined);
+  check("--no-events leaves the event plane off, and still carries the workspace root for saved attachments", optedOut.env?.COTAL_EVENTS === undefined && optedOut.env?.COTAL_WORKSPACE_ROOT === dir);
+  {
+    // An cotal_artifact_fetch image at its cap still fits the relay's 4 MiB reply, and keeps its image.
+    const atCap = { text: `Saved "a.png" (image/png, ${ARTIFACT_FETCH_IMAGE_MAX_BYTES} bytes) to /w/.cotal/attachments/${"0".repeat(64)}/a.png.`,
+      structured: { path: `/w/.cotal/attachments/${"0".repeat(64)}/a.png`, name: "a.png", mediaType: "image/png", size: ARTIFACT_FETCH_IMAGE_MAX_BYTES },
+      images: [{ data: Buffer.alloc(ARTIFACT_FETCH_IMAGE_MAX_BYTES).toString("base64"), mimeType: "image/png" }] };
+    check("an image at the cotal_artifact_fetch cap passes the relay's size check with its image", relayedResult(atCap).images?.length === 1);
+    const over = { ...atCap, images: [{ data: Buffer.alloc(3 * 1024 * 1024 + 1).toString("base64"), mimeType: "image/png" }] };
+    check("a reply past the relay's limit drops its images and keeps its text", relayedResult(over).images === undefined && relayedResult(over).text === atCap.text);
+  }
   const evented = launch({ space: "space", name: "seat", workspaceRoot: dir, events: true });
   check(
     "event launches arm the plane and pin its durable root",

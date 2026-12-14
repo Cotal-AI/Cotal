@@ -4,7 +4,7 @@
  * commands, so this module is the one owner of that serve.
  */
 import type { CotalEndpoint, FirstCommand, SetModelOutput } from "@cotal-ai/core";
-import { createCommandLane, servedCommands, type CommandDispatcher, type CommandQueue } from "./agent-commands.js";
+import { createCommandLane, FIRST_COMMAND_READY_MS, servedCommands, type CommandDispatcher, type CommandQueue } from "./agent-commands.js";
 import { createModelLane } from "./agent-model.js";
 import { createNameLane } from "./agent-name.js";
 import { PROMPT_DESK_MIN_MAX_PAYLOAD, createPromptDesk, type PromptDesk } from "./prompt-desk.js";
@@ -30,11 +30,46 @@ export interface AgentEndpoint {
 }
 
 /**
+ * Whether the `agentEndpoint` card is held back for a dispatcher that is still awaiting its harness. It
+ * is held until the dispatcher stops awaiting or {@link FIRST_COMMAND_READY_MS} passes from the first time it
+ * was asked, and then `show` runs once more with the flags as they are. One timer, cleared as soon as the
+ * hold ends and by `stop`.
+ */
+function cardHold(dispatcher: CommandDispatcher | undefined, show: () => void): { held(): boolean; stop(): void } {
+  let timer: NodeJS.Timeout | undefined;
+  let gaveUp = false;
+  const stop = (): void => {
+    clearTimeout(timer);
+    timer = undefined;
+  };
+  return {
+    held(): boolean {
+      if (gaveUp || dispatcher?.awaiting?.() !== true) {
+        stop();
+        return false;
+      }
+      if (!timer) {
+        timer = setTimeout(() => {
+          gaveUp = true;
+          timer = undefined;
+          show();
+        }, FIRST_COMMAND_READY_MS);
+        timer.unref?.();
+      }
+      return true;
+    },
+    stop,
+  };
+}
+
+/**
  * Serve this process's `agent` endpoint on `ep` and show the `prompts` and `agentEndpoint` presence
  * fields. Resolves once the broker accepted the subscription. `dispatcher` runs the agent's harness
  * commands, and `onQueued` is told each time a command waits for a turn. Without a dispatcher,
  * `commands` answers `supported: false`, `command` is refused, and `agentEndpoint` shows nothing
- * served. Each time the dispatcher's `watch` reports a change, `agentEndpoint` is derived again.
+ * served. Each time the dispatcher's `watch` reports a change, `agentEndpoint` is derived again. While the
+ * dispatcher is `awaiting` its harness, `agentEndpoint` is not shown at all, for at most
+ * FIRST_COMMAND_READY_MS.
  * `first` is the command its launch handed the agent, queued before any other. `onNamed` is told
  * when an owner's `set-name` or `set-label` is about to change the name or the label. `showModel`
  * puts the model and variant an owner's `set-model` switched the harness to on the agent's card;
@@ -93,6 +128,8 @@ export async function openAgentEndpoint(
   let steer: SteerAttachment | undefined;
   const steerFor: SteerAttachment = {
     served: () => steer?.served() ?? false,
+    reach: () => steer?.reach(),
+    as: () => steer?.as(),
     steer: (req, budget, signal) => steer!.steer(req, budget, signal),
     detach: () => steer?.detach(),
   };
@@ -100,19 +137,24 @@ export async function openAgentEndpoint(
     ...desk.handlers(), ...lane.handlers, ...naming.handlers, model.handler, model.choices,
     ...store.handlers, steerHandler(steerFor), ...optionHandlers(options), ...nativeHandlers(native),
   ] });
-  steer = steerLane.attach(opts.dispatcher?.steer);
+  steer = steerLane.attach(opts.dispatcher?.steer, store.serves ? store : undefined);
   const detachOptions = options.attach(opts.dispatcher?.options, () => showOptions());
   const detachNative = native.attach(opts.dispatcher?.native, authed, () => onNative());
   desk.served(serve.ready);
 
   let closing: Promise<void> | undefined;
+  const hold = cardHold(opts.dispatcher, () => showServed());
   const showServed = (): void => {
     if (closing) return;
-    // The native flags and the native counter go out in one presence record (SPEC §6), so no reader
-    // sees the flag without its counter or a counter beside a false flag.
-    const nativeFlagsNow = native.flags();
-    ep.setAgentEndpointPresence({ ...servedCommands(opts.dispatcher), sent: store.serves, steer: steerFor.served(), ...options.flags(), ...nativeFlagsNow },
-      nativeFlagsNow.nativeControls ? { seq: native.seq } : null).catch((e) => warn(`presence does not show what the agent endpoint serves: ${(e as Error).message}`));
+    if (!hold.held()) {
+      // The native flags and the native counter go out in one presence record (SPEC §6), so no reader
+      // sees the flag without its counter or a counter beside a false flag.
+      const nativeFlagsNow = native.flags();
+      const reach = steerFor.reach();
+      const steerAs = steerFor.as();
+      ep.setAgentEndpointPresence({ ...servedCommands(opts.dispatcher), sent: store.serves, steer: steerFor.served(), ...(reach ? { steerReach: reach } : {}), ...(steerAs ? { steerAs } : {}), ...options.flags(), ...nativeFlagsNow },
+        nativeFlagsNow.nativeControls ? { seq: native.seq } : null).catch((e) => warn(`presence does not show what the agent endpoint serves: ${(e as Error).message}`));
+    }
     // The settings counter is shown exactly while the flag says `options` is served (SPEC §6).
     showOptions();
   };
@@ -132,6 +174,7 @@ export async function openAgentEndpoint(
   showSent();
   opts.dispatcher?.watch?.(showServed);
   const close = (): Promise<void> => (closing ??= (() => {
+    hold.stop();
     ep.off("transport", onTransport);
     steerFor.detach();
     detachOptions();

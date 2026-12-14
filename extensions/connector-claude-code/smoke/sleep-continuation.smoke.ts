@@ -25,14 +25,14 @@
 import { strict as assert } from "node:assert";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { CONTROL_PROTOCOL_VERSION, CotalEndpoint, controlCall, discardLaunchArtifacts, discardLaunchMaterial, isReachable, setupSpaceStreams, type LaunchOpts, type LaunchSpec } from "@cotal-ai/core";
-import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, freePort, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, freePort, killAndAwaitExit, teardownOnSignal, teardownPathOnSignal } from "@cotal-ai/smoke-kit";
 import type { ClaudeSession, ClaudeSessionOptions } from "../src/mcp.js";
 
 const require = createRequire(import.meta.url);
@@ -49,8 +49,9 @@ async function child(): Promise<void> {
   // The project declares the cotal server, as `cotal setup` does, so a managed launch is not refused for
   // a wake channel that could not bind.
   writeFileSync(join(cwd, ".mcp.json"), JSON.stringify({ mcpServers: { cotal: { command: "node", args: ["seat.cjs"] } } }));
-  Object.assign(process.env, { HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: profile, COTAL_HOME: join(root, "cotal"), TMPDIR: join(root, "tmp") });
-  mkdirSync(join(root, "tmp"), { mode: 0o700 });
+  const shortTmp = process.env.TMPDIR || join(root, "tmp");
+  mkdirSync(shortTmp, { recursive: true, mode: 0o700 });
+  Object.assign(process.env, { HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: profile, COTAL_HOME: join(root, "cotal"), TMPDIR: shortTmp });
   // Where Claude keeps this session's transcript: `<config>/projects/<cwd with non-alphanumerics as ->/<id>.jsonl`.
   const transcript = join(profile, "projects", cwd.replace(/[^A-Za-z0-9]/g, "-"), `${SESSION}.jsonl`);
   const specs: LaunchSpec[] = [];
@@ -138,7 +139,7 @@ async function child(): Promise<void> {
     console.log("[3] quiesce answers the session and its transcript, and refuses during a turn");
     await setupSpaceStreams({ servers, space });
     await peer.start();
-    const control = join(root, "control.sock"), token = randomBytes(32).toString("hex");
+    const control = join(shortTmp, "control.sock"), token = randomBytes(32).toString("hex");
     const sessionState = join(root, "session-state.json");
     const input = new PassThrough(), output = new PassThrough();
     output.resume(); input.on("error", () => {}); output.on("error", () => {});
@@ -212,7 +213,22 @@ async function child(): Promise<void> {
 }
 
 async function main(): Promise<void> {
-  const root = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
+  const base = tmpdir();
+  if (process.platform !== "win32") {
+    // 10 bytes for `/cs-XXXXXX` plus 42 bytes for `/cotal-ctl-<22>/ctl.sock`.
+    const limit = (process.platform === "darwin" ? 104 : 108) - 52;
+    const baseBytes = Buffer.byteLength(base);
+    if (baseBytes > limit) {
+      const { check, finish } = createSuite();
+      check(`temp base fits control socket budget (limit ${limit} bytes, got ${baseBytes} bytes)`, false);
+      finish();
+      return;
+    }
+  }
+  const root = mkdtempSync(join(base, SMOKE_BROKER_TOKEN));
+  const shortTmp = mkdtempSync(join(base, "cs-"));
+  chmodSync(shortTmp, 0o700);
+  const releaseShortTmp = teardownPathOnSignal(shortTmp);
   const port = await freePort(), servers = `nats://127.0.0.1:${port}`;
   const brokerHome = join(root, "broker-home"); mkdirSync(brokerHome, { mode: 0o700 });
   const broker = spawn("nats-server", ["-js", "-a", "127.0.0.1", "-p", String(port), "-sd", join(root, "js")], {
@@ -228,7 +244,7 @@ async function main(): Promise<void> {
         cwd: work,
         env: {
           HOME: join(root, "home"), PATH: `${dirname(process.execPath)}:${process.env.PATH ?? "/usr/bin:/bin"}`, LANG: "C.UTF-8",
-          CLAUDE_SLEEP_CASE: "1", CLAUDE_SLEEP_SERVER: servers,
+          TMPDIR: shortTmp, CLAUDE_SLEEP_CASE: "1", CLAUDE_SLEEP_SERVER: servers,
           ...(process.env.SMOKE_BROKER_SCOPE ? { SMOKE_BROKER_SCOPE: process.env.SMOKE_BROKER_SCOPE } : {}),
         },
         stdio: ["ignore", "inherit", "inherit"], timeout: 120_000,
@@ -242,6 +258,8 @@ async function main(): Promise<void> {
     await killAndAwaitExit(broker);
     rmSync(root, { recursive: true, force: true });
     release();
+    rmSync(shortTmp, { recursive: true, force: true });
+    releaseShortTmp();
   }
 }
 

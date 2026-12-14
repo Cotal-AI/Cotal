@@ -1,8 +1,8 @@
-use crate::{app_activity::request_activity, browser_url, daemon_env_key, DesktopRequest, NODE_SIDECAR};
+use crate::{browser_url, daemon_env_key, request_slots::{admit, RequestSlots}, DesktopRequest, NODE_SIDECAR};
 use crate::native_presence;
 use crate::first_paint::{FirstPaint, ShowAction};
 use serde_json::Value;
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 use tauri::{
     ipc::Channel,
     menu::{Menu, MenuItem},
@@ -11,10 +11,8 @@ use tauri::{
 };
 use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_shell::{process::CommandEvent, ShellExt};
-use tokio::sync::Semaphore;
 
 const MAX_FRAME: usize = 64 * 1024;
-pub(crate) struct RequestSlots(Arc<Semaphore>);
 struct TrayStatus(MenuItem<tauri::Wry>);
 struct TrayStop(MenuItem<tauri::Wry>);
 struct SurfaceWord(std::sync::Mutex<String>);
@@ -129,38 +127,19 @@ async fn daemon_request(
     request: DesktopRequest,
     on_event: Channel<Value>,
 ) -> Result<Value, String> {
-    let activity = request_activity(&app.state::<crate::app_activity::Activity>(), &request);
+    let admitted = admit(&slots, &app.state::<crate::app_activity::Activity>(), &request).await.map_err(|error| error.to_string())?;
     #[cfg(windows)]
-    if crate::app_activity::cancellable_read(&request) && activity.as_ref().is_err_and(|error| error == crate::app_activity::REPLACING) {
+    if crate::app_activity::cancellable_read(&request) && admitted.activity.as_ref().is_err_and(|error| error == crate::app_activity::REPLACING) {
         return Ok(cancelled_read());
     }
-    let activity = activity?;
-    run_request_with(&app, &slots, request, Some(on_event), false, activity).await
+    let activity = admitted.activity?;
+    run_held(&app, request, Some(on_event), activity).await
 }
 
-/// What a request is refused with when every slot is taken. Nothing was sent to the service.
-pub(crate) const SLOTS_BUSY: &str = "Too many app requests are running. Wait for an operation to finish.";
-/// How long a request that waits for a slot waits before it gives up with `SLOTS_BUSY`.
-const SLOT_WAIT: Duration = Duration::from_secs(10);
-
-pub(crate) async fn run_request(app: &AppHandle, slots: &RequestSlots, request: DesktopRequest, on_event: Option<Channel<Value>>) -> Result<Value, String> {
-    run_request_with(app, slots, request, on_event, false, None).await
-}
-
-/// Like `run_request`, but waits for a slot instead of being refused for lack of one.
-pub(crate) async fn run_request_waiting(app: &AppHandle, slots: &RequestSlots, request: DesktopRequest) -> Result<Value, String> {
-    run_request_with(app, slots, request, None, true, None).await
-}
-
-async fn run_request_with(app: &AppHandle, slots: &RequestSlots, request: DesktopRequest, on_event: Option<Channel<Value>>, wait: bool, _activity: Option<crate::app_activity::Request>) -> Result<Value, String> {
+/// Runs a request whose slot the caller holds. The caller takes the slot first, so a request that waits for one is
+/// not yet counted as running and its own time limit starts only once it has one.
+pub(crate) async fn run_held(app: &AppHandle, request: DesktopRequest, on_event: Option<Channel<Value>>, _activity: Option<crate::app_activity::Request>) -> Result<Value, String> {
     let is_watch = request.is_watch();
-    let _permit = if is_watch || request.is_ownership_observation() {
-        None
-    } else if wait {
-        Some(tokio::time::timeout(SLOT_WAIT, slots.0.clone().acquire_owned()).await.map_err(|_| SLOTS_BUSY)?.map_err(|_| SLOTS_BUSY)?)
-    } else {
-        Some(slots.0.clone().try_acquire_owned().map_err(|_| SLOTS_BUSY)?)
-    };
     request.validate()?;
     let operation = match &request {
         DesktopRequest::Status {} | DesktopRequest::StatusWatch {} => "status",
@@ -597,7 +576,7 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, args, _| {
             if !args.iter().any(|arg| arg == "--background") { show(app); }
         }))
-        .manage(RequestSlots(Arc::new(Semaphore::new(4))))
+        .manage(RequestSlots::new(4))
         .manage(PaintState(std::sync::Mutex::new(FirstPaint::default())))
         .manage(ActiveWatch(std::sync::Mutex::new(None)))
         .manage(crate::app_activity::Activity::default())

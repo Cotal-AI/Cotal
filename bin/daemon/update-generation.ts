@@ -181,6 +181,9 @@ async function observeConvergence(paths: DaemonPaths, version: string, probe: Ge
   const progress = convergenceProgress(version, bound);
   const remaining = progress.remaining;
   let waiting = "the recorded daemon has not answered";
+  // The last failure this wait observed for each space. The daemon sets a retry's start to its placeholder reason,
+  // so a limit that lands in that start names this failure instead.
+  const observedFailure = new Map<string, string>();
   let nextBrokerProbe = 0;
   let restartRequested = false;
   const required = new Set(expectedSpaces);
@@ -206,7 +209,7 @@ async function observeConvergence(paths: DaemonPaths, version: string, probe: Ge
       } else if (reply.result.version !== version) {
         const generation = reply.result.generation;
         if (generation?.installed === version && generation.waiting.startsWith("activation failed: ")) {
-          throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `daemon worker ${version} ${generation.waiting}; Cotal ${reply.result.version} is still serving`);
+          throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `daemon worker ${version} ${generation.waiting}; last reported Cotal version ${reply.result.version}; recovery is unconfirmed`);
         }
         waiting = `daemon PID ${reply.result.pid} still runs Cotal ${reply.result.version}${reply.result.generation ? ` (${reply.result.generation.waiting})` : ""}`;
         const evidence = reply.result.update?.restartEvidence;
@@ -248,9 +251,12 @@ async function observeConvergence(paths: DaemonPaths, version: string, probe: Ge
           return reply.result;
         }
         if (canProbe && hosted.some((manager, index) => manager && !settled[index] && needsBrokerConfirmation(manager))) nextBrokerProbe = Date.now() + BROKER_PROBE_MS;
+        for (const manager of hosted) if (manager && manager.state !== "starting" && manager.reason) observedFailure.set(manager.space, manager.reason);
         waiting = spaces.flatMap((space, index) => {
           if (settled[index]) return [];
-          const manager = hosted[index], detail = manager?.startup?.lastLine ?? manager?.reason;
+          const manager = hosted[index];
+          const retryFailure = manager?.state === "starting" && manager.restarts > 0 ? observedFailure.get(space) : undefined;
+          const detail = manager?.startup?.lastLine ?? retryFailure ?? manager?.reason;
           return [`hosted Manager ${space}: ${manager?.state ?? "not observed"}${detail ? ` (${detail})` : ""}`];
         }).join("; ");
       }

@@ -203,6 +203,11 @@ export interface RemoteRetainedAgentValidationRequest {
   sentinelCreds: string;
 }
 
+/** Closed refusal reasons returned by retained-agent validation when the host confirms the target
+ *  lifecycle cannot be resumed. Absence or read faults never produce a typed refusal. */
+export const REMOTE_RETAINED_AGENT_REFUSAL_REASONS = Object.freeze(["revoked", "retired", "superseded", "unknown-lifecycle"] as const);
+export type RemoteRetainedAgentRefusalReason = (typeof REMOTE_RETAINED_AGENT_REFUSAL_REASONS)[number];
+
 /** Exact non-secret answer to one retained-agent validation request. */
 export interface RemoteRetainedAgentValidationResult {
   v: 1;
@@ -218,6 +223,28 @@ export interface RemoteRetainedAgentValidationResult {
   target: RemoteRetainedAgentValidationRequest["target"];
   authority: import("./auth-provider.js").RetainedAgentAuthority;
 }
+
+/** Closed non-secret refusal for one retained-agent validation request. Answered only after
+ *  owner-limited Manager authorization, carrying echoed coordinates and a confirmed reason. */
+export interface RemoteRetainedAgentRefusalResult {
+  v: 1;
+  kind: "manager-retained-agent-refusal";
+  space: string;
+  owner: string;
+  actor: string;
+  instanceId: string;
+  managerLifecycleUid: string;
+  requestId: string;
+  registrationProof: string;
+  serveEpoch: number;
+  target: RemoteRetainedAgentValidationRequest["target"];
+  reason: RemoteRetainedAgentRefusalReason;
+}
+
+/** Closed answer union for one retained-agent validation request. */
+export type RemoteRetainedAgentValidationAnswer =
+  | RemoteRetainedAgentValidationResult
+  | RemoteRetainedAgentRefusalResult;
 
 /** Closed host-owned boot scan. The participant supplies no filter and receives parsed manager
  * goal-index rows for its authenticated owner only, never a records credential or raw KV body. */
@@ -1134,7 +1161,7 @@ export interface PlatformControlAuthorityRequest<R extends PlatformControlInnerR
 export type PlatformControlAuthorityResult<R extends PlatformControlInnerRequest> =
   R extends RemoteManagerAuthorityRequest ? RemoteManagerAuthorityMaterial
   : R extends RemoteManagerMaintenanceRequest ? RemoteManagerMaintenanceResult
-  : R extends RemoteRetainedAgentValidationRequest ? RemoteRetainedAgentValidationResult
+  : R extends RemoteRetainedAgentValidationRequest ? RemoteRetainedAgentValidationAnswer
   : R extends RemoteManagerGoalIndexScanRequest ? RemoteManagerGoalIndexScanResult
   : R extends RemoteManagerAdminAuthorizationRequest ? RemoteManagerAdminAuthorizationResult
   : R extends RemoteRunAdmissionRequest ? RemoteRunAdmissionResult

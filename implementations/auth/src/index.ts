@@ -185,9 +185,13 @@ export { parseRemoteManagerMaintenanceRequest, authorizeRemoteManagerMaintenance
 export {
   parseRemoteRetainedAgentValidationRequest,
   authorizeRemoteRetainedAgentValidation,
+  classifyRemoteRetainedAgentRefusal,
+  completeRemoteRetainedAgentRefusal,
   completeRemoteRetainedAgentValidation,
+  retainedAgentRefusalAuditLine,
   remoteManagerCurrentRegistrationProof,
   type AuthorizeRemoteRetainedAgentValidationArgs,
+  type ReadRetainedLifecycleHead,
 } from "./retained-manager-validation.js";
 export { parseRemoteManagerAdminAuthorizationRequest, authorizeRemoteManagerAdmin } from "./manager-admin-authorization.js";
 export { parseRemoteManagerParticipationAuthorizationRequest, authorizeRemoteManagerParticipation } from "./manager-participation-authorization.js";

@@ -54,6 +54,7 @@ import { loadLaunchSpec, materializePersona, launchAgentToStartOpts } from "./la
 import { type RuntimeMode } from "./runtime/index.js";
 import { custodyRoot } from "./runtime/custodial-pty.js";
 import { drainSeats } from "@cotal-ai/seat";
+import { readLocalManagerStatuses, seatsOutsideCustodyLines } from "@cotal-ai/workspace/control";
 import { currentRegistrationProof, loadOrCreateRemoteManagerIdentity, materialCredential, remoteStandingBundleRenewal, remoteManagedAgentEnrollmentMaterial, remoteManagedAgentEnrollmentRequest, remoteManagedAgentPrepareRetirementRequest, remoteManagedAgentRetirementPrepared, remoteManagerAdminAuthorizationRequest, remoteManagerAdminAuthorized, remoteManagerParticipationAuthorizationRequest, remoteManagerParticipationAuthorized, remoteManagerAuthorityRequest, remoteManagerGoalIndexEntries, remoteManagerGoalIndexScanRequest, remoteManagerMaintenanceRequest, remoteManagerMaintenanceResult, remotePresenceKeeperAuthority, remoteRetainedAgentValidationRequest, retainedAgentAuthority, remoteRunHosting } from "./remote-authority.js";
 import { registerRemoteManagerAuthority } from "./remote-register.js";
 import { managerClusterArtifacts } from "./manager-service-contract.js";
@@ -817,6 +818,8 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
       resumeAttemptId: v["resume-attempt"],
       resumeDurableCommitToken,
       remoteAuthority,
+      // Only the daemon's own unit launch sets this: a Manager in a unit of its own, whose stop ends that unit.
+      ...(control && args.values["hosted-custody"] === true ? { hostedCustody: true } : {}),
       // The root resolved above holds the manager's identity, records and signer. For a registered
       // or selected space that is its registered root, whichever folder the run started from.
       workspaceRoot: managerRoot,
@@ -1098,8 +1101,9 @@ async function runSeats(args: ParsedArgs): Promise<void> {
   validateMaintenanceArguments(args, "seats");
   const root = custodyRoot(), presentation = presentationOf(args.values), drain = args.values.drain === true;
   const target = { scope: "local-custody-store", root };
-  const view = (result: { entries: Array<{ id: string; name: string | null; state: string; custodianPid: number | null; childPid: number | null }>; preview: boolean }): Report => ({ sections: [
+  const view = (result: { entries: Array<{ id: string; name: string | null; state: string; custodianPid: number | null; childPid: number | null }>; preview: boolean; outsideCustody?: readonly string[] }): Report => ({ sections: [
     { title: result.preview ? "Review local seat drain" : "Retained local seats", blocks: result.entries.length ? [{ kind: "table", columns: [{ key: "name", label: "Agent" }, { key: "state", label: "Observed state" }, { key: "id", label: "Full seat identity" }, { key: "custodian", label: "Custodian PID" }, { key: "child", label: "Child PID" }], rows: result.entries.map((entry) => ({ name: entry.name ?? "not reported", state: { text: entry.state, tone: entry.state === "refused" ? "failed" : entry.state === "childless" ? "waiting" : "label" }, id: entry.id, custodian: entry.custodianPid === null ? "not reported" : String(entry.custodianPid), child: entry.childPid === null ? "not reported" : String(entry.childPid) })) }] : [{ kind: "lines", lines: ["No retained seat records were found in this local store."] }] },
+    ...(result.outsideCustody?.length ? [{ title: "Seats outside custody", blocks: [{ kind: "lines" as const, lines: [...result.outsideCustody] }] }] : []),
     { blocks: [{ kind: "fields", rows: [["Store", root], ["Scope", "all safely childless records in this store when the native drain runs"], ["Live children", "kept"], ["Native diagnostic bodies", "omitted"]] }, { kind: "lines", lines: ["A custody record is not agent progress or mesh membership. The native drain re-reads creation identities; the review is not a reservation. A refused drain can include an unconfirmed custodian effect."] }] },
   ] });
   const project = (entries: Awaited<ReturnType<typeof drainSeats>>) => entries.map((entry) => ({ id: entry.id, name: entry.name ?? null, state: entry.state, custodianPid: entry.custodianPid ?? null, childPid: entry.childPid ?? null }));
@@ -1118,7 +1122,9 @@ async function runSeats(args: ParsedArgs): Promise<void> {
   }
   const refused = before.some((entry) => entry.state === "refused");
   if (!drain || args.values["dry-run"] || refused) {
-    writeResult(presentation, { command: "manager", target, result: { kind: drain ? "manager-seat-drain-preview" : "manager-seat-census", entries: before, preview: drain, drainSubmitted: false }, ...(refused ? { completeness: "partial" as const, ...(drain ? { failure: new CommandFailure("refused", "LIFECYCLE_BLOCKED", "some native custody records are unresolved; no drain was submitted", { target, remedy: "inspect those full seat IDs before requesting a drain" }) } : { partial: { message: "Some native custody records are unresolved; this is an incomplete local observation, not proof that those seats are gone." } }) } : {}) }, view);
+    // A census also names each seat a local Manager's next stop ends, which has no custody record here.
+    const outsideCustody = drain ? undefined : seatsOutsideCustodyLines(await readLocalManagerStatuses());
+    writeResult(presentation, { command: "manager", target, result: { kind: drain ? "manager-seat-drain-preview" : "manager-seat-census", entries: before, preview: drain, drainSubmitted: false, ...(outsideCustody ? { outsideCustody } : {}) }, ...(refused ? { completeness: "partial" as const, ...(drain ? { failure: new CommandFailure("refused", "LIFECYCLE_BLOCKED", "some native custody records are unresolved; no drain was submitted", { target, remedy: "inspect those full seat IDs before requesting a drain" }) } : { partial: { message: "Some native custody records are unresolved; this is an incomplete local observation, not proof that those seats are gone." } }) } : {}) }, view);
     return;
   }
   if (!before.some((entry) => entry.state === "childless")) {

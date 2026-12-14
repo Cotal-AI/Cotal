@@ -19,6 +19,7 @@ import {
   isWaitingRestore, waitingRestore,
   clearUpdateRecovery,
   writeUpdateRecovery,
+  readUpdateChoices,
   readUpdateSettings,
   observeUpdateVersion,
   UPDATE_HOUR_MS,
@@ -32,13 +33,14 @@ import {
   recordUpdateReleaseHold,
   recordUpdateRefusal,
   recordUpdateReplacement,
-  setUpdateSetting, bindExtensionPeers, claimGlobalNpmUpdateLock,
+  writeUpdateChoices, bindExtensionPeers, claimGlobalNpmUpdateLock,
   logicalExecutionEntry,
   loadExtensionsManifest,
   CorruptExtensionsManifestError,
   provenance,
   SEEDED_EXTENSIONS,
   type InstalledExtension,
+  type UpdateRecovery,
   targetFlags,
   recoveryDisposition,
   liveUpdateClosureOwner,
@@ -298,12 +300,12 @@ export async function update(args: ParsedArgs, rt: UpdateRuntime = updateRuntime
   if (args.values.auto || args.values.notify) {
     const key = args.values.auto ? "auto" : "notify";
     const value = args.positionals[0];
-    let recoveredBackup: string | undefined;
-    const current = readUpdateSettings(backup => {
-      recoveredBackup = backup;
-      if (!args.values.json) rt.err(`Damaged update settings saved to ${backup}; using defaults (automatic updates and notices on).`);
-    });
-    const settings = value === undefined ? current : setUpdateSetting(key, value === "on");
+    const before = readUpdateChoices();
+    const written = value === undefined ? undefined : writeUpdateChoices(key === "auto" ? { auto: value === "on" } : { notify: value === "on" });
+    const recoveredBackup = written?.backup;
+    const recoveredLine = recoveredBackup && `Damaged update settings were copied to ${recoveredBackup}. Each choice Cotal could not read stays off until you set it.`;
+    if (recoveredLine && !args.values.json) rt.err(recoveredLine);
+    const settings = written?.settings ?? readUpdateSettings();
     const disabledByEnv = rt.env.COTAL_NO_UPDATE_CHECK === "1";
     const desktop = key === "auto" && existsSync(join(cliPackageRoot(), "desktop-runtime.json"));
     const advice = desktop
@@ -318,10 +320,10 @@ export async function update(args: ParsedArgs, rt: UpdateRuntime = updateRuntime
       return;
     }
     const file = join(homeCotalDir(), "update-settings.json");
-    const warnings: OutputWarning[] = recoveredBackup
-      ? [{ code: "SETTINGS_RECOVERED", target: { file, backup: recoveredBackup }, message: `Damaged update settings saved to ${recoveredBackup}; using defaults (automatic updates and notices on).` }]
+    const warnings: OutputWarning[] = recoveredBackup && recoveredLine
+      ? [{ code: "SETTINGS_RECOVERED", target: { file, backup: recoveredBackup }, message: recoveredLine }]
       : [];
-    const noOp = value !== undefined && recoveredBackup === undefined && current[key] === settings[key];
+    const noOp = value !== undefined && recoveredBackup === undefined && before[key] === settings[key];
     writeResult(presentationOf(args.values), {
       command: "update",
       target: null,
@@ -448,7 +450,31 @@ async function updateInstallation(args: ParsedArgs, rt: UpdateRuntime): Promise<
     recordUpdateCompletion(rt.version(), "manual update reconciled", true);
   }
 }
-/** Resume an abandoned replacement before a command or daemon can activate its closure. */
+/** Whether recovery of `record` resumes a published update, which the update's own installation reservation guards. */
+function resumesPublishedUpdate(rt: UpdateRuntime, record: UpdateRecovery, action: string, startup: boolean): boolean {
+  return !startup && rt.env.COTAL_UPDATE_LINUX_UNIT === undefined && (action === "restore" || action === "retire") && !!record.execution && record.target === rt.version() && (record.phase === "replacing" || record.phase === "verified-ready");
+}
+
+/** Whether recovery of `record` takes npm's global update lock, as the checks under the closure lock decide it. */
+function recoveryClaimsGlobal(rt: UpdateRuntime, record: UpdateRecovery, action: string, startup: boolean): boolean {
+  if (resumesPublishedUpdate(rt, record, action, startup)) return true;
+  return action === "restore" && record.owner !== undefined && !(startup && record.phase === "paused");
+}
+
+/** The npm global root a recovery of `record` reserves, or undefined when it cannot be identified. */
+function recoveryGlobalRoot(rt: UpdateRuntime, record: UpdateRecovery): string | undefined {
+  const prefix = rt.installPrefix();
+  const selected = record.execution && rt.executionGlobalRoot ? { status: 0, stdout: rt.executionGlobalRoot(), stderr: "" } : rt.npm(["root", "-g", ...(prefix ? ["--prefix", prefix] : [])]);
+  const root = selected.stdout.trim();
+  return selected.status !== 0 || !isAbsolute(root) || /[\r\n]/.test(root) ? undefined : root;
+}
+
+const NEEDS_GLOBAL = Symbol("recovery needs npm's global update lock first");
+
+/** Resume an abandoned replacement before a command or daemon can activate its closure. npm's global update lock is taken before the
+ *  closure lock, as every other updater takes them. The lock is claimed here only for a recovery that will use it, judged from the
+ *  record as read now; if the record read under the closure lock needs the lock and it is not held for that record's root, the closure
+ *  lock is released and the recovery starts over with the global lock first. */
 export async function recoverInterruptedUpdate(rt: UpdateRuntime = updateRuntime, startup = false, flags: string[] = [], onRecovery?: () => void): Promise<{ entry: string; version: string; resumed?: true } | undefined> {
   if (childBinding(rt).kind === "bound") return;
   const observed = readUpdateRecovery();
@@ -459,6 +485,24 @@ export async function recoverInterruptedUpdate(rt: UpdateRuntime = updateRuntime
     // observe that live transaction here, never compete with it for restoration authority.
     if (liveUpdateClosureOwner(observed, rt.recoveryOwnerStart ?? recoveryProcessStartToken)) return;
   }
+  const first = recoveryDisposition(observed, rt.now?.() ?? Date.now(), rt.recoveryOwnerStart ?? recoveryProcessStartToken).action;
+  let claim = recoveryClaimsGlobal(rt, observed, first, startup);
+  for (let attempt = 0; ; attempt++) {
+    const current = readUpdateRecovery();
+    if (!current) return;
+    const root = claim ? recoveryGlobalRoot(rt, current) : undefined;
+    if (claim && !root) throw new Error("cannot identify interrupted update installation");
+    if (attempt === 3) throw new Error("the interrupted update record changed while its installation was being reserved; run `cotal update --self` again");
+    const releaseGlobal = root ? rt.claimGlobalUpdate(root) : undefined;
+    try {
+      const done = await recoverUnderClosure(rt, startup, flags, root);
+      if (done !== NEEDS_GLOBAL) return done;
+    } finally { releaseGlobal?.(); }
+    claim = true;
+  }
+}
+
+async function recoverUnderClosure(rt: UpdateRuntime, startup: boolean, flags: string[], heldRoot: string | undefined): Promise<{ entry: string; version: string; resumed?: true } | undefined | typeof NEEDS_GLOBAL> {
   const release = claimUpdateClosureAccess(true);
   try {
     const record = readUpdateRecovery();
@@ -470,7 +514,11 @@ export async function recoverInterruptedUpdate(rt: UpdateRuntime = updateRuntime
       catch (error) { throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `${decision.instruction} Cannot save the first observation: ${message(error)}`, { remedy: "correct access to the Cotal home, then run `cotal update --self`" }); }
       decision = recoveryDisposition(record, now, rt.recoveryOwnerStart ?? recoveryProcessStartToken);
     }
-    if (!startup && rt.env.COTAL_UPDATE_LINUX_UNIT === undefined && (decision.action === "restore" || decision.action === "retire") && record.execution && record.target === rt.version() && (record.phase === "replacing" || record.phase === "verified-ready")) return await resumePublishedUpdate(rt, record, flags, decision.action === "retire" ? now : undefined);
+    // The record read under the closure lock decides what is needed. If it needs the global lock and this attempt did not take it,
+    // leave before the record is changed, and the caller takes the global lock first. The only write before this point is the
+    // recovery observation, which is the same write when the recovery starts over.
+    if (recoveryClaimsGlobal(rt, record, decision.action, startup) && heldRoot === undefined) return NEEDS_GLOBAL;
+    if (resumesPublishedUpdate(rt, record, decision.action, startup)) return await resumePublishedUpdate(rt, record, flags, heldRoot, decision.action === "retire" ? now : undefined);
     if (decision.action === "retire") {
       let retained;
       try { retained = retainUnusableRecovery(record, now, startup); }
@@ -490,10 +538,10 @@ export async function recoverInterruptedUpdate(rt: UpdateRuntime = updateRuntime
       const completedRollback = !record.execution && !startup && record.phase === "paused" && record.installed === record.previous
         && record.renames !== undefined && record.renames.length > 0 && record.renames.every(entry => entry.done);
       const prefix = rt.installPrefix();
-      const selected = record.execution && rt.executionGlobalRoot ? { status: 0, stdout: rt.executionGlobalRoot(), stderr: "" } : rt.npm(["root", "-g", ...(prefix ? ["--prefix", prefix] : [])]);
-      const root = selected.stdout.trim();
-      if (selected.status !== 0 || !isAbsolute(root) || /[\r\n]/.test(root)) throw new Error("cannot identify interrupted update installation");
-      const releaseGlobal = rt.claimGlobalUpdate(root);
+      // The root was identified, and its global lock taken, before the closure lock, from the record as it was then. A record that now
+      // names another root is not recovered under this lock.
+      const root = heldRoot ?? "";
+      if (recoveryGlobalRoot(rt, record) !== root) throw new Error("the interrupted update record changed while its installation was being reserved");
       let releaseAdmission: (() => Promise<void>) | undefined;
       try {
         if (completedRollback) {
@@ -552,7 +600,7 @@ export async function recoverInterruptedUpdate(rt: UpdateRuntime = updateRuntime
         if (isWaitingRestore(record)) recordUpdateCompletion(record.target, `update failed; restored and reconciled ${record.previous}`, false);
         rt.out(`Restored cotal-ai@${record.previous} after an interrupted update.`);
         return { entry, version: record.previous, ...(isWaitingRestore(record) ? { resumed: true } as const : {}) };
-      } finally { try { await releaseAdmission?.(); } finally { releaseGlobal(); } }
+      } finally { await releaseAdmission?.(); }
       } catch (error) {
         if (keepRestorePending(error, record.previous)) throw new CommandFailure("failed", "OPERATION_FAILED", waitingRestore);
         const recovery = readUpdateRecovery();
@@ -610,10 +658,10 @@ function checkUpdate(args: ParsedArgs, rt: UpdateRuntime): void {
   if (reconciliation.kind === "unreadable") {
     const missing = reconciliation.source === "manifest" && reconciliation.error === "the extensions inventory is missing";
     if (missing) extensions = null;
-    warnings.push({ code: missing ? "EXTENSION_INVENTORY_UNREADABLE" : "RECONCILIATION_UNREADABLE", target: null, message: missing ? `The extension inventory could not be read: ${reconciliation.error}. It was not repaired or treated as empty.` : `Reconciliation state could not be read: ${reconciliation.error}` });
+    warnings.push({ code: missing ? "EXTENSION_INVENTORY_UNREADABLE" : "RECONCILIATION_UNREADABLE", target: null, message: missing ? `The extension inventory could not be read: ${reconciliation.error}. It was not repaired or treated as empty.` : reconciliation.source === "receipt" ? reconciliation.error : `Reconciliation state could not be read: ${reconciliation.error}` });
   }
   if (reconciliation.kind === "seed") warnings.push({ code: "OPERATION_PARTIAL", target: null, message: reconciliation.instruction });
-  const manifestUnreadable = reconciliation.kind === "unreadable" && reconciliation.source === "manifest";
+  const nextHidden = reconciliation.kind === "unreadable" && reconciliation.source !== "seed";
   const result = { kind: "update-check", reconciliation, current, latest: latest.ok ? latest.version : null, updateAvailable: comparison === null ? null : comparison > 0, extensions, scope: "registry version and recorded installation versions", installationChanged: false, processesRestarted: false };
   writeResult(presentationOf(args.values), {
     command: "update", target: null, result, warnings,
@@ -622,10 +670,11 @@ function checkUpdate(args: ParsedArgs, rt: UpdateRuntime): void {
       remedy: reconciliation.kind === "seed" || reconciliation.kind === "unreadable" && reconciliation.source !== "receipt" ? reconciliation.instruction : latestVersionCheckRemedy(latest, extensions !== null && reconciliation.kind !== "unreadable"),
     } } : {}),
   }, (r) => ({ sections: [
-    ...(r.reconciliation.kind === "none" ? [] : [{ title: "Reconciliation", blocks: [{ kind: "lines" as const, lines: [r.reconciliation.instruction] }] }]),
+    // The warning already says it for a record that cannot be verified, so its section would print the sentence a second time.
+    ...(r.reconciliation.kind === "none" || r.reconciliation.kind === "unreadable" && r.reconciliation.source === "receipt" ? [] : [{ title: "Reconciliation", blocks: [{ kind: "lines" as const, lines: [r.reconciliation.instruction] }] }]),
     { title: "Update availability", blocks: [{ kind: "fields", rows: [["Running CLI", r.current], ["Registry latest", r.latest ?? "not established"], ["CLI update", r.updateAvailable === null ? { text: "unknown", tone: "waiting" } : r.updateAvailable ? { text: "available", tone: "waiting" } : comparison === 0 ? "matches latest tag" : "running version is ahead of latest tag"]] }] },
     { title: "Recorded extensions", blocks: [r.extensions === null ? { kind: "lines", lines: [{ text: "Inventory unavailable. No repair was attempted.", tone: "waiting" }] } : r.extensions.length ? { kind: "table", columns: [{ key: "package", label: "Package" }, { key: "version", label: "Recorded version" }, { key: "state", label: "Generation" }], rows: r.extensions.map((entry) => ({ package: entry.package, version: entry.version, state: !entry.firstParty ? { text: "third party", tone: "hint" } : entry.matchesCli ? { text: "matches running CLI", tone: "ok" } : { text: "differs from running CLI", tone: "waiting" } })) } : { kind: "lines", lines: ["No extensions in the recorded inventory."] }, { kind: "lines", lines: [{ text: "Version records only. Package contents, signatures and running processes were not checked. No installation was reconciled or restarted.", tone: "hint" }] }] },
-    ...(manifestUnreadable ? [] : [{ title: "Next", blocks: [{ kind: "commands" as const, items: [{ command: "cotal update", description: "Reconcile the current generation through the existing guarded updater" }, ...(r.updateAvailable ? [{ command: "cotal update --self", description: rt.checkout() ? "Install the verified latest CLI as a separate global copy and reconcile through it; this checkout does not change" : "Install the verified latest CLI and reconcile its generation" }] : []), { command: "cotal status", description: "Inspect this machine and its selected space" }] }] }]),
+    ...(nextHidden ? [] : [{ title: "Next", blocks: [{ kind: "commands" as const, items: [{ command: "cotal update", description: "Reconcile the current generation through the existing guarded updater" }, ...(r.updateAvailable ? [{ command: "cotal update --self", description: rt.checkout() ? "Install the verified latest CLI as a separate global copy and reconcile through it; this checkout does not change" : "Install the verified latest CLI and reconcile its generation" }] : []), { command: "cotal status", description: "Inspect this machine and its selected space" }] }] }]),
   ] }));
 }
 /** Injectable command body: production keeps one process seam; the smoke covers every decision branch. */

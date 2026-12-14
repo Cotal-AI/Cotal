@@ -51,7 +51,7 @@ interface Options {
 // Stands in for Claude Code under the mod and for the seat server beyond its reader and helper.
 function seat(on: On, options: Options = {}) {
   const record = { reader: [] as string[][], helper: [] as string[][], runs: [] as string[][], aborts: [] as string[], stops: [] as string[], prompts: [] as unknown[], steps: [] as unknown[][],
-    rows: [] as unknown[], ends: 0, logs: [] as string[] }
+    rows: [] as unknown[], uuids: [] as unknown[], ends: 0, logs: [] as string[] }
   const lines: string[] = []
   const answers = new Map<string, (frame: Frame) => void>()
   let wake = () => {}
@@ -69,7 +69,11 @@ function seat(on: On, options: Options = {}) {
     if (options.appendDenied !== undefined) return { deny: options.appendDenied }
     const { name, data, content } = e.message as { name?: string; data?: unknown; content?: unknown }
     record.rows.push({ name, data, content })
-    return next(e)
+    // The id Claude Code stores the row under, which a settle names.
+    return next(e).then((stored) => {
+      record.uuids.push((stored as { uuid?: unknown } | undefined)?.uuid)
+      return stored
+    })
   })
   on('prompt.compose', () => ({ sections: [{ id: 'intro', text: 'You are Claude Code.', scope: 'shared' as const }] }))
   // The settings hooks beneath the mod: where a turn's end is reported.
@@ -398,6 +402,29 @@ describe('interrupt', () => {
     expect(await ask({ op: 'interrupt' })).toEqual({ id: 'r2', op: 'interrupt', outcome: 'interrupted' })
     expect(record.stops).toEqual(['b1', 'b2'])
   })
+  test('an interrupt naming the running turn\'s prompt aborts it', async ($, on) => {
+    mock.clock(on)
+    const { ask, record } = seat(on, { abort: completes($) })
+    await start($)
+    await $.turn.start({ text: 'hi', turnId: 't1' })
+    expect(await ask({ op: 'interrupt', prompt: 'p1' })).toEqual({ id: 'r1', op: 'interrupt', outcome: 'interrupted' })
+    expect(record.aborts).toEqual(['t1'])
+  })
+  test('an interrupt naming another prompt is idle and aborts nothing', async ($, on) => {
+    const { ask, record } = seat(on, { promptId: () => 'p2' })
+    await start($)
+    await $.turn.start({ text: 'the next turn', turnId: 't2' })
+    expect(await ask({ op: 'interrupt', prompt: 'p1' })).toEqual({ id: 'r1', op: 'interrupt', outcome: 'idle' })
+    expect(record.aborts).toHaveLength(0)
+  })
+  test('an interrupt naming a prompt once the turn ended is idle', async ($, on) => {
+    const { ask, record } = seat(on)
+    await start($)
+    await $.turn.start({ text: 'hi', turnId: 't1' })
+    await $.turn.complete({ turnId: 't1', answer: 'done', durationMs: 5, isAborted: false, reason: 'answer' })
+    expect(await ask({ op: 'interrupt', prompt: 'p1' })).toEqual({ id: 'r1', op: 'interrupt', outcome: 'idle' })
+    expect(record.aborts).toHaveLength(0)
+  })
   test('a turn that ends normally clears the mark before a later interrupt', async ($, on) => {
     mock.clock(on)
     const history: SessionMessage[] = []
@@ -610,6 +637,97 @@ describe('steer', () => {
     expect(record.ends).toBe(1)
     await $.turn.complete({ turnId: 't1', answer: 'done', durationMs: 5, isAborted: false, reason: 'answer' })
     expect(record.logs).toHaveLength(1)
+  })
+})
+
+// The settle request: the seat asks, after a steer answered `queued`, what became of its words. The mod
+// parks the request and answers once the row is stored or the turn ended without storing it.
+describe('steer settle', () => {
+  const STOP = { session_id: 'sdk-session', transcript_path: '/work/session.jsonl', cwd: '/work', hook_event_name: 'Stop' as const, stop_hook_active: false }
+  const pause = () => new Promise<void>((resolve) => setTimeout(resolve, 20))
+  const watch = (answer: Promise<Frame>) => {
+    const seen = { done: false }
+    void answer.then(() => { seen.done = true })
+    return seen
+  }
+  test('words not yet stored: the settle parks, and answers appended once the row is stored', async ($, on) => {
+    const { ask, record } = seat(on)
+    await start($)
+    await $.turn.start({ text: 'hi', turnId: 't1' })
+    expect(await ask({ op: 'steer', text: 'use tabs', prompt: 'p1' })).toEqual({ id: 'r1', op: 'steer', outcome: 'queued' })
+    const parked = ask({ op: 'settle', steer: 'r1' })
+    const seen = watch(parked)
+    await pause()
+    expect(seen.done).toBe(false)
+    await $.tool.call({ tool: 'Read', file_path: '/work/a' })
+    expect(record.uuids).toHaveLength(1)
+    expect(typeof record.uuids[0]).toBe('string')
+    expect(await parked).toEqual({ id: 'r2', op: 'settle', outcome: 'appended', row: record.uuids[0] })
+  })
+  test('words stored already: the settle answers appended at once, naming the stored row', async ($, on) => {
+    const { ask, record } = seat(on)
+    await start($)
+    await $.turn.start({ text: 'hi', turnId: 't1' })
+    await ask({ op: 'steer', text: 'use tabs', prompt: 'p1' })
+    await $.tool.call({ tool: 'Read', file_path: '/work/a' })
+    expect(await ask({ op: 'settle', steer: 'r1' })).toEqual({ id: 'r2', op: 'settle', outcome: 'appended', row: record.uuids[0] })
+  })
+  test('words held at the turn\'s end: the settle answers appended when the end stores them', async ($, on) => {
+    const { ask, record } = seat(on)
+    await start($)
+    await $.turn.start({ text: 'hi', turnId: 't1' })
+    await ask({ op: 'steer', text: 'use tabs', prompt: 'p1' })
+    const parked = ask({ op: 'settle', steer: 'r1' })
+    expect(await $.classic.Stop(STOP)).toEqual({ block: STEER_AT_END })
+    expect(await parked).toEqual({ id: 'r2', op: 'settle', outcome: 'appended', row: record.uuids[0] })
+  })
+  test('the turn is stopped before the words are stored: the parked settle answers dropped', async ($, on) => {
+    const { ask, record } = seat(on)
+    await start($)
+    await $.turn.start({ text: 'hi', turnId: 't1' })
+    await ask({ op: 'steer', text: 'use tabs', prompt: 'p1' })
+    const parked = ask({ op: 'settle', steer: 'r1' })
+    await $.turn.complete({ turnId: 't1', answer: '', durationMs: 5, isAborted: true, reason: 'aborted' })
+    expect(await parked).toEqual({ id: 'r2', op: 'settle', outcome: 'dropped' })
+    expect(record.rows).toHaveLength(0)
+  })
+  test('a settle asked after the turn was stopped answers dropped at once', async ($, on) => {
+    const { ask } = seat(on)
+    await start($)
+    await $.turn.start({ text: 'hi', turnId: 't1' })
+    await ask({ op: 'steer', text: 'use tabs', prompt: 'p1' })
+    await $.turn.complete({ turnId: 't1', answer: '', durationMs: 5, isAborted: true, reason: 'aborted' })
+    expect(await ask({ op: 'settle', steer: 'r1' })).toEqual({ id: 'r2', op: 'settle', outcome: 'dropped' })
+  })
+  test('a row Claude refuses: the words are dropped, not stored, and the settle says so', async ($, on) => {
+    const { ask } = seat(on, { appendDenied: 'a policy refuses plugin rows' })
+    await start($)
+    await $.turn.start({ text: 'hi', turnId: 't1' })
+    await ask({ op: 'steer', text: 'use tabs', prompt: 'p1' })
+    const parked = ask({ op: 'settle', steer: 'r1' })
+    await $.tool.call({ tool: 'Read', file_path: '/work/a' })
+    expect(await $.classic.Stop(STOP)).toEqual({})
+    await $.turn.complete({ turnId: 't1', answer: 'done', durationMs: 5, isAborted: false, reason: 'answer' })
+    expect(await parked).toEqual({ id: 'r2', op: 'settle', outcome: 'dropped' })
+  })
+  test('two steers parked at once settle each under its own id, in the order they came', async ($, on) => {
+    const { ask, record } = seat(on)
+    await start($)
+    await $.turn.start({ text: 'hi', turnId: 't1' })
+    await ask({ op: 'steer', text: 'use tabs', prompt: 'p1' })
+    await ask({ op: 'steer', text: 'no semicolons', prompt: 'p1' })
+    const second = ask({ op: 'settle', steer: 'r2' })
+    const first = ask({ op: 'settle', steer: 'r1' })
+    await $.tool.call({ tool: 'Read', file_path: '/work/a' })
+    expect(record.rows.map((r) => (r as { data: { text: string } }).data.text)).toEqual(['use tabs', 'no semicolons'])
+    expect(record.uuids[0]).not.toBe(record.uuids[1])
+    expect(await first).toMatchObject({ op: 'settle', outcome: 'appended', row: record.uuids[0] })
+    expect(await second).toMatchObject({ op: 'settle', outcome: 'appended', row: record.uuids[1] })
+  })
+  test('a steer the mod does not hold answers unknown, never appended', async ($, on) => {
+    const { ask } = seat(on)
+    await start($)
+    expect(await ask({ op: 'settle', steer: 'zzzzzzzzzzzzzzzzzzzzzzzzzz' })).toEqual({ id: 'r1', op: 'settle', outcome: 'unknown' })
   })
 })
 

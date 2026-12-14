@@ -120,7 +120,9 @@ pause expires and refuses a relay already past it. The seat calls `cotal_describ
 and `args` containing the relayed `runId`, `stepKey` and requested `value`. This uses the native
 connection's own identity even when the harness strips the shell's mesh environment. It needs no
 `run` grant or `run-status` read. On a user-auth mesh, a managed seat with its own bearer command
-sends a matching pending ask answer to the manager instance that delivered the relay. If that
+sends a matching pending ask answer to the manager instance that delivered the relay. When the
+seat's local turn list does not hold that pause, it refreshes its pending turns once from its
+launching manager before falling back to the unpinned route. If that
 instance cannot accept the answer, the seat's answer is refused and is not sent to another manager.
 While the manager still drives the run, an `ask` with no conforming answer by its deadline fails
 with `L4006`. If the manager stops, the drive is released if it reaches its next step during
@@ -208,7 +210,9 @@ still owes a pull. A seat with no turn or pending pull sends no requests after r
 ([SPEC §14.3](../SPEC.md#143-the-run-record)). The payload the seat reads names the run and the
 step and carries the rendered run context, plus any pending notices addressed to it, which the
 turn consumes. The seat yields through `cotal_yield` (`done`, `blocked`, or `handoff` with an
-addressee), and ending its host turn yields `done` for every turn it was shown. A host turn
+addressee), and ending its host turn yields `done` for every ordinary turn it was shown. Ending a
+host turn does not yield `done` on a turn that carries an open `ask` or `checkpoint` token, so the
+pending relay stays valid until answered or until its deadline expires. A host turn
 that its connector reports as failed, as Claude Code's does on `StopFailure`, yields `blocked`
 instead, with the harness's error as the note. A
 `cotal_status` call changes presence only, including when it sets `idle`. It does not yield a turn.

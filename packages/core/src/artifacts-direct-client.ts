@@ -31,13 +31,16 @@ export async function putToLink(link: ArtifactsLink, bytes: Uint8Array): Promise
 }
 
 /** GET `length` bytes from `offset` through `link`. Requires `206`, the asked `Content-Range`, the
- *  safe type and disposition, and exactly `length` bytes; reads no more than that. */
-export async function getFromLink(link: ArtifactsLink, offset: number, length: number, total: number): Promise<Uint8Array> {
+ *  safe type and disposition, and exactly `length` bytes; reads no more than that. When `signal`
+ *  aborts, the request and the body read stop and the signal's reason is thrown. */
+export async function getFromLink(link: ArtifactsLink, offset: number, length: number, total: number, signal?: AbortSignal): Promise<Uint8Array> {
   if (!Number.isSafeInteger(length) || length < 1 || length > ARTIFACT_RANGE_MAX) throw linkError("the range link asks for a length out of bounds");
+  const timeout = AbortSignal.timeout(LINK_TIMEOUT_MS);
   let r: Response;
   try {
-    r = await fetch(link.url, { headers: { ...link.headers }, redirect: "error", signal: AbortSignal.timeout(LINK_TIMEOUT_MS) });
+    r = await fetch(link.url, { headers: { ...link.headers }, redirect: "error", signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
   } catch {
+    if (signal?.aborted) throw signal.reason;
     throw linkError("the store did not answer a range request", "unavailable");
   }
   if (r.status === 404) { await r.body?.cancel(); throw linkError("the store no longer holds the bytes", "not-found"); }
@@ -62,6 +65,7 @@ export async function getFromLink(link: ArtifactsLink, offset: number, length: n
     }
   } catch (e) {
     if (e instanceof EpEnvelopeError) throw e;
+    if (signal?.aborted) { await reader.cancel().catch(() => undefined); throw signal.reason; }
     throw linkError("the range transfer broke off", "unavailable");
   }
   if (got !== length) throw linkError("the store sent less than the range", "unavailable");

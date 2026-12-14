@@ -417,14 +417,16 @@ Containment requires a sandbox or VM.
 
 </Callout>
 
-Model discovery uses a different environment. The `codex` and `opencode` catalog probes used by
-`cotal models` and the manager's selector receive the operator environment with `COTAL_*` removed.
-They do not read `spawn.env`. The binary resolves from the operator pin (`COTAL_CODEX_BIN` or `COTAL_OPENCODE_BIN`),
-then the absolute path recorded at manager boot, then the bare name. The seat allow-list does not apply to these short-lived reads.
-The `claude` and `pi` catalog reads receive a launch's environment: the seat allow-list and the
-connector's provider keys. The `pi` read also receives the `spawn.env` names, as a Pi launch does,
-so it reads the agent directory and keys a seat reads. The `claude` read does not. Their binary is
-the absolute path recorded at manager boot, then the bare name. The `hermes` catalog read receives
+Model discovery uses a different environment for `codex`. Its catalog probe, used by
+`cotal models` and the manager's selector, receives the operator environment with `COTAL_*` removed.
+It does not read `spawn.env`. The binary resolves from the operator pin (`COTAL_CODEX_BIN`),
+then the absolute path recorded at manager boot, then the bare name. The seat allow-list does not apply to this short-lived read.
+The `opencode`, `claude` and `pi` catalog reads receive a launch's environment: the seat allow-list and the
+connector's provider keys. The `opencode` read also receives the `spawn.env` names, as an OpenCode launch does,
+so it lists the models whose keys a seat holds. An OpenCode launch sets `OPENCODE_CONFIG_CONTENT`, `OPENCODE_SERVER_USERNAME` and `OPENCODE_DB` for each seat itself, so a `spawn.env` entry for one of them reaches neither the `opencode` catalog read nor the seat. Any other `OPENCODE_` name in `spawn.env` reaches both. The `pi` read also receives the `spawn.env` names, as a Pi launch does,
+so it reads the agent directory and keys a seat reads. The `claude` read does not. The `opencode` binary
+resolves from the operator pin (`COTAL_OPENCODE_BIN`), then the absolute path recorded at manager boot, then the bare name.
+The `claude` and `pi` binaries are the absolute path recorded at manager boot, then the bare name. The `hermes` catalog read receives
 the same environment with the `spawn.env` names, as a Hermes launch does, and runs `uv` from the
 same places. The manager hands every catalog read the `spawn.env` names from
 the config a spawn would read at that moment, and each connector decides whether its read uses them.

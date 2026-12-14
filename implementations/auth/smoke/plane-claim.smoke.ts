@@ -167,7 +167,7 @@ try {
   const refused = await rejects(() => guarded.scanStageFamily());
   check("a lost claim refuses BEFORE the next scan (pre-scan guard)", refused.includes("refusing to enumerate"));
   // A fenced guard refuses with the ux state-3 copy without any broker round.
-  hold2.fence(scannerDeathCopy(space, "records"));
+  hold2.fence(scannerDeathCopy(space, "records", "none"));
   const fenced = await rejects(() => guarded.scanStageFamily());
   check("a fenced guard refuses with the STATE 3 copy (deliberate stop, restart NEXT)", fenced.includes("STOPPED scanning") && fenced.includes("restart the auth service"));
   await c2.ledger.close();

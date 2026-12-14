@@ -100,7 +100,9 @@ export const partialVersionInventory = {
 export function printVersion(exts?: ExtensionVersion[]): void {
   const { current, versions, unreadable, unreadableSelection, followUp, reconciliation: pending } = readVersionState(exts);
   const update = cachedUpdateSummary(current);
-  const lines = [`cotal-ai ${current}`, ...(pending.kind === "none" ? [] : [`  ${pending.instruction}`]), ...(update === "update status unknown" || update === "up to date" || (pending.kind !== "none" && update === pending.instruction) ? [] : [`  ${update}`])];
+  // A record that cannot be verified is said once, by its sentence: the summary would say the same thing in other words.
+  const recordSaid = pending.kind === "unreadable" && pending.source === "receipt";
+  const lines = [`cotal-ai ${current}`, ...(pending.kind === "none" ? [] : [`  ${pending.instruction}`]), ...(recordSaid || update === "update status unknown" || update === "up to date" || (pending.kind !== "none" && update === pending.instruction) ? [] : [`  ${update}`])];
   if (versions.length) {
     const pad = Math.max(...versions.map((e) => e.label.length));
     for (const e of versions) lines.push(`  ${e.label.padEnd(pad)}  ${e.version}`);

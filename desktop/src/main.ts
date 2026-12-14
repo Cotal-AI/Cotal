@@ -15,7 +15,8 @@ import { approvedAlready, consents, failedDetail, moveNeeded, readPlan, readResu
 import { reportFirstPaint } from "./first-paint";
 import { cancelledWatchRecovery, reportReadFailure, servicePowerUnconfirmed, silentManagerRefusal, stopOutcomeView } from "./model";
 import { holdSurface, holdDueAt, observeSilence, silenceDueAt, type Held, type Silence } from "./surface-hold";
-import { OPEN_ROW_LABEL, ROW_COPY, SURFACE_COPY, removeQuestion, SURFACE_DOT, surfaceOf, type SurfaceCause } from "./surface-copy";
+import { OPEN_ROW_LABEL, ROW_COPY, SURFACE_COPY, SURFACE_DOT, surfaceOf, type SurfaceCause } from "./surface-copy";
+import { confirmRemoval, keepRemovalConfirmation, removalHasFocus } from "./remove-confirmation";
 import { bindServiceManagement, clearServiceReview, readServiceLines, renderServiceManagement, servicePowerShown, type ServiceLine } from "./service-manage";
 import "./style.css";
 import "./components.css";
@@ -324,9 +325,25 @@ async function applyAppUpdate(explicit = false, tick = false, pressed = false): 
     showStage(stage);
   }
 }
+/** Try again after a failure checks first, in the same press. The check's answer decides: a confirmed or newer candidate installs,
+ *  "current" installs nothing, and a check that fails again installs the verified candidate the updater still holds. */
+async function checkBeforeRetry(): Promise<boolean> {
+  if (appApplyRunning || appCheckRunning || manualCheckRunning || appMoveRunning || busy || loginActive || setupActive) return false;
+  const endProgress = beginActionProgress(progressCopy.checkUpdates, "settings-update-summary");
+  manualCheckRunning = true;
+  renderSettings();
+  try { await checkAppUpdates(true); }
+  catch { /* The held candidate is still verified, so a second failure does not trap the person. */ }
+  finally { endProgress(); manualCheckRunning = false; acknowledgedCheck = false; renderSettings(); }
+  return appUpdate?.phase !== "current";
+}
+async function retryAppUpdate(): Promise<void> {
+  if (appUpdate?.phase === "failed" && !await checkBeforeRetry()) return;
+  await applyAppUpdate(true, false, true);
+}
 async function chooseAppUpdate(): Promise<void> {
   if (appUpdate?.phase !== "download-failed" && (appUpdate?.phase !== "available" || updateStillClosing(appliedUpdate) || updateStoppedPartway(appliedUpdate))) {
-    await applyAppUpdate(true, false, true);
+    await retryAppUpdate();
     return;
   }
   if (appApplyRunning || appCheckRunning || manualCheckRunning || appMoveRunning || busy || loginActive || setupActive || !appUpdate.version || appUpdate.moveRequired) return;
@@ -352,11 +369,13 @@ async function reinstallAfterStop(pressed = false): Promise<void> {
   try {
     // A check or another app operation already running answers first; starting now would be refused.
     for (let waited = 0; (appCheckRunning || manualCheckRunning || appApplyRunning || busy || !appPlatform) && waited < 60_000; waited += 250) await new Promise(resolve => setTimeout(resolve, 250));
-    if (!appUpdate?.version || !["available", "ready", "failed"].includes(appUpdate.phase)) {
+    // After a failure the check runs first; if it fails again or the release is between publications, the held candidate is used.
+    const failed = appUpdate?.phase === "failed";
+    if (!appUpdate?.version || !["available", "ready"].includes(appUpdate.phase)) {
       appUpdate = await invoke<AppUpdate>("app_update_check", { manual: true });
       showStage(stage);
     }
-    if (appUpdate?.version && ["available", "ready", "failed"].includes(appUpdate.phase)) {
+    if (appUpdate?.version && ["available", "ready", "failed", ...(failed ? ["preparing"] : [])].includes(appUpdate.phase)) {
       // The check may have overlapped a status read that holds `busy`; wait it out again before applying.
       for (let waited = 0; (appCheckRunning || manualCheckRunning || appApplyRunning || busy || loginActive || setupActive) && waited < 60_000; waited += 250) await new Promise(resolve => setTimeout(resolve, 250));
       await applyAppUpdate(true, false, pressed);
@@ -392,13 +411,11 @@ async function checkAppUpdates(manual = false): Promise<void> {
     // A completed check starts the move over: whatever stopped the last one may be fixed now.
     moveNext = "move"; moveReason = "";
     if (installerOnly() && appVersion) {
-      await readUpdatePolicy();
       await checkRelease();
       if (!releaseCheck?.failure) interval = APP_CHECK_INTERVAL;
     } else if (appUpdate.phase === "unconfigured") interval = 86_400_000;
     else if (["current", "available", "ready"].includes(appUpdate.phase)) interval = APP_CHECK_INTERVAL;
     if (appUpdate.phase === "current" && (appliedUpdate?.phase === "failed" || appliedUpdate?.target !== appVersion)) appliedUpdate = undefined;
-    if (appUpdaterConfigured()) await readUpdatePolicy();
   } catch (error) {
     if (manual) throw error;
     text("settings-message", error instanceof Error ? error.message : String(error));
@@ -409,6 +426,9 @@ async function checkAppUpdates(manual = false): Promise<void> {
     if (!manual) acknowledgedCheck = false;
     renderSettings();
   }
+  // The preference read may wait for a request slot behind a long operation. It is not a check, so it must not make Check now
+  // answer that one is already running; the automatic apply below still waits for it.
+  if ((installerOnly() && appVersion) || appUpdaterConfigured()) { await readUpdatePolicy(); renderSettings(); }
   if (!manual && (appUpdate?.phase === "available" || occupiedUpdateReadyToRetry())) await applyAppUpdate(false, appliedUpdate?.phase === "failed");
 }
 let daemonVersion = "Unavailable";
@@ -578,7 +598,7 @@ function renderSettings(skipPortraitLoad = false): void {
     el("settings-update-summary").dataset.updateState = "installing";
   } else if (appRetryRunning) renderAppUpdate(el("settings-update-summary"), appUpdate!, autoUpdates, true);
   else if (restarting && !unconfirmedService && !receiptInRow) {
-    text("settings-update-summary", restarting.text);
+    text("settings-update-summary", restarting.agentsKeepRunning ? surfaceOf("updating").description : restarting.text);
     delete el("settings-update-summary").dataset.updateState;
   } else if (appUpdaterConfigured()) {
     // The updater started the new service and it never answered: Settings says what Home says, and the update view's own
@@ -1143,7 +1163,9 @@ function showStage(next: Stage, focus = false): void {
   if (view !== lastView) {
     const changed = lastView !== "";
     lastView = view;
-    if (!appsOpen && !settingsOpen && (focus || changed && initialized)) el("connection-title").focus({ preventScroll: true });
+    // A status push does not take focus from an open Remove question, whose Escape works only while it has focus,
+    // nor from an open Repair plan that holds it.
+    if (!appsOpen && !settingsOpen && (focus || changed && initialized && !removalHasFocus() && !repairHasFocus())) el("connection-title").focus({ preventScroll: true });
     announce(title);
   }
   buttons();
@@ -1155,9 +1177,7 @@ function placeRefreshAction(): void {
   } else if (refresh.previousElementSibling !== details) details.after(refresh);
 }
 const REMOVE_SPACE_LABEL = "Remove";
-function askToRemove(space: string, shown: string): void {
-  if (window.confirm(removeQuestion(shown))) void rowAction(space, false);
-}
+const askToRemove = (space: string, shown: string) => confirmRemoval(space, shown, target => void rowAction(target, false));
 const approvalFailures = new Map<string, string>();
 const REQUESTING_APPROVAL = "Requesting approval for";
 function spaceRow(space: string, state: string, using: boolean, shown: { word?: SurfaceState["word"]; text: string }): HTMLLIElement {
@@ -1252,8 +1272,8 @@ function renderConnections(): void {
   scheduleHold();
   if (list.dataset.rows === signature) return;
   list.dataset.rows = signature;
-  list.replaceChildren(...using.map(([space, state]) => spaceRow(space, state, true, views.get(space)!)));
-  el("other-spaces-list").replaceChildren(...removed.map(([space, state]) => spaceRow(space, state, false, views.get(space)!)));
+  keepRemovalConfirmation(() => { list.replaceChildren(...using.map(([space, state]) => spaceRow(space, state, true, views.get(space)!)));
+    el("other-spaces-list").replaceChildren(...removed.map(([space, state]) => spaceRow(space, state, false, views.get(space)!))); });
 }
 async function rowAction(space: string, restore: boolean, recovery?: { candidate: string; holder: string }, askAgain = false): Promise<void> {
   if (busy || rowOperation) return;
@@ -1412,7 +1432,7 @@ async function request(body: Request | { op: "about"; ownership: true }, origin:
   if (body.op === "status" || body.op === "setup" || body.op === "repair-apply") void refreshPresence(connected()).catch(error => notice(String(error), true));
   return result;
 }
-const refreshOwnership = desktopOwnershipReader(() => request({ op: "about", ownership: true }), () => { showOwnership(); showStage(stage); });
+const refreshOwnership = desktopOwnershipReader(() => request({ op: "about", ownership: true }), () => { showOwnership(); showStage(stage); }, ownershipSettled);
 function showOwnership(): void {
   const anotherInstallation = refreshOwnership.anotherInstallation();
   if (ready && anotherInstallation === true && (!problem || statusProblem)) { problem = "ANOTHER_INSTALLATION"; statusProblem = true; }
@@ -1469,6 +1489,11 @@ function repairPending(message: string): void {
   for (const id of ["sign-in-panel", "space-panel", "connect-panel", "setup-progress", "connected-panel", "refresh", "update-banner", "applied-update-retry"]) el(id).hidden = true;
   el("repair-title").focus();
   renderWaitTime();
+}
+/** Whether focus is inside the open Repair panel, where the person is reading or answering its plan. */
+function repairHasFocus(): boolean {
+  const panel = el("repair-panel");
+  return !panel.hidden && panel.contains(document.activeElement);
 }
 function closeRepair(): void {
   repairWaitStarted = undefined;
@@ -1604,13 +1629,23 @@ async function applyStatus(status: Record<string, unknown>, current: () => boole
 function runningAgentNames(): string[] | undefined { return runningAgentNamesInSpaces(serviceStatus ?? {}); }
 function runningAgents(): number | undefined { return runningAgentNames()?.length; }
 /** An updated app restarts the older background service into its own version, the daemon's idle
- *  restart, only while no agent runs on this computer. */
-function updateService(): void {
+ *  restart, only while no agent runs on this computer and a settled ownership read says this copy runs
+ *  the service. With `retry`, a status read may ask once more after an ownership read that failed. */
+function updateService(retry = true): void {
   const running = runningAgents();
   if (stage === "finished" && serviceStatus?.serviceActivationPending === true && running !== undefined && running > 0) return;
   if (!upgradeNeeded || stage !== "finished" || running === undefined || running > 0) return;
   if (busy || setupActive || loginActive || Date.now() < nextServiceUpdate) return;
+  if (!initialized || !el("repair-panel").hidden || !refreshOwnership.confirmed(retry)) return;
   el<HTMLButtonElement>("connect").click();
+  // One automatic setup per interval while the service stays older, counted from the attempt that went.
+  if (setupActive) nextServiceUpdate = Date.now() + 600_000;
+}
+/** A settled ownership answer can be the last thing the automatic setup waits for. It never reads ownership again. */
+function ownershipSettled(): void {
+  if (!upgradeNeeded || !refreshOwnership.confirmed(false)) return;
+  if (busy) refreshAfterAction = true;
+  else updateService(false);
 }
 async function showStatus(status: Record<string, unknown>, current: () => boolean, background: boolean): Promise<void> {
   if (!current()) return;
@@ -2512,7 +2547,7 @@ el("restart-update").addEventListener("click", () => void chooseAppUpdate());
 el("update-restart").addEventListener("click", () => void chooseAppUpdate());
 el("applied-update-retry").addEventListener("click", () => {
   if (el<HTMLButtonElement>("applied-update-retry").disabled) return;
-  if (el("applied-update-retry").dataset.action === "retry") void applyAppUpdate(true, false, true);
+  if (el("applied-update-retry").dataset.action === "retry") void retryAppUpdate();
   else void openBrowser(el<HTMLAnchorElement>("setup-installer").href).catch(refusal);
 });
 el("move-update").addEventListener("click", () => void moveForUpdate("move-update"));

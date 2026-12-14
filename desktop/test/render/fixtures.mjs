@@ -1,5 +1,6 @@
 // Only the native boundary is simulated. The built renderer and styles are unchanged.
 import assert from "node:assert/strict";
+import { STUCK_SERVICE_REASON } from "./stuck-service-reason.mjs";
 export function nativeStub(scenario) {
   const missing = (name, title, maker, source, extra = {}) => ({ name, title, maker, state: "missing", missing: [name === "hermes" ? "uv" : name], install: { source }, ...extra });
   const defaultApps = [
@@ -105,7 +106,13 @@ export function nativeStub(scenario) {
       if (command !== "daemon_request") throw new Error(`Unexpected native command: ${command}`);
       const request = args.request; let index = 0;
       (state.daemonOps ??= []).push(request.op);
-      // run_request refuses every request while setup is interrupted or running, before it starts a bridge (app.rs).
+      // A request that finds every slot taken waits in the app for one (request_slots.rs). The window sees a slow answer, never a refusal.
+      if (state.slotWait === request.op && !state.slotWaited) {
+        state.slotWaited = true; state.slotWaiting = true;
+        await new Promise(resolve => { window.__releaseSlot = resolve; });
+        state.slotWaiting = false; state.slotResolved = true;
+      }
+      // run_held refuses every request while setup is interrupted or running, before it starts a bridge (app.rs).
       if (state.holdInterruptedPortrait && request.op === "service") await new Promise(resolve => { window.__releaseInterruptedPortrait = resolve; });
       if (["SETUP_INTERRUPTED", "SETUP_RUNNING"].includes(state.statusRefusal?.code)) return fail(state.statusRefusal.code, state.statusRefusal.message);
       if (request.op === "status" && state.powerRequests?.length) state.powerStatusReads = (state.powerStatusReads ?? 0) + 1;
@@ -149,7 +156,14 @@ export function nativeStub(scenario) {
           state.cancelledListings = (state.cancelledListings ?? 0) + 1;
           return fail("APP_READ_CANCELLED");
         }
-        return ok({ apps: state.agentApps ?? defaultApps, management: state.appManagement ?? (state.installed ? "service" : "local"), ...(state.serviceOwner ? { serviceOwner: state.serviceOwner } : {}), ...(request.refresh && state.refreshService ? { serviceRefresh: state.refreshService } : {}) });
+        const listing = ok({ apps: state.agentApps ?? defaultApps, management: state.appManagement ?? (state.installed ? "service" : "local"), ...(state.serviceOwner ? { serviceOwner: state.serviceOwner } : {}), ...(request.refresh && state.refreshService ? { serviceRefresh: state.refreshService } : {}) });
+        // A completed plain read held at the service: the answer is built now and delivered when the case calls __finishSnapshot.
+        if (state.holdSnapshot && !request.refresh) {
+          state.holdSnapshot = false;
+          await new Promise(resolve => { window.__finishSnapshot = resolve; });
+          state.snapshotDelivered = true;
+        }
+        return listing;
       }
       if (request.op === "agent-app-install" || request.op === "agent-app-sign-in") {
         state.appActions = [...(state.appActions ?? []), `${request.op}:${request.name}`];
@@ -182,6 +196,8 @@ export function nativeStub(scenario) {
         const app = { ...apps.find(item => item.name === request.name), state: installing && request.name === "claude" ? "signed-out" : installing ? "installed" : "signed-in", version: "2.1.332" };
         delete app.missing;
         state.agentApps = apps.map(item => item.name === request.name ? app : item);
+        // The sign-in answer says signed in; the list read after it says this instead (a state, or "absent").
+        if (!installing && state.listedAfterSignIn) state.agentApps = state.listedAfterSignIn === "absent" ? apps.filter(item => item.name !== request.name) : apps.map(item => item.name === request.name ? { ...app, state: state.listedAfterSignIn } : item);
         if (installing && state.ownerChangesOnInstall) {
           state.appManagement = "other-copy";
           state.serviceOwner = { kind: "app" };
@@ -346,6 +362,10 @@ export function nativeStub(scenario) {
         return ok({ state: "ready" });
       }
       if (request.op === "service-disconnect") {
+        if (state.holdDisconnect) {
+          state.accountRequests.push({ ...request });
+          await new Promise(resolve => { window.__releaseDisconnect = resolve; });
+        }
         if (state.accountAction) {
           state.accountRequests.push({ ...request });
           if (state.accountAction === "disconnect-busy") await new Promise(() => {});
@@ -548,6 +568,10 @@ const auditAgents = [{ space: "acme-team", state: "read", agents: Array.from({ l
 const longAccountSpaces = Array.from({ length: 12 }, (_, index) => ({ space: `team-${index + 1}-${"nested-project-path-".repeat(5)}`, label: `Organization / engineering / projects / ${index + 1} / ${"long-unbroken-label".repeat(5)}`, idp: "https://cloud.cotal.ai/api/auth", mode: "user", kind: "team", role: "owner" }));
 const appState = (name, state, extra = {}) => ({ name, title: { claude: "Claude Code", codex: "Codex", opencode: "OpenCode", pi: "pi", jcode: "Jcode", hermes: "Hermes" }[name], maker: { claude: "Anthropic", codex: "OpenAI", opencode: "Anomaly", pi: "Earendil", jcode: "Jeremy Huang", hermes: "Nous Research" }[name], state, ...(state === "missing" ? { missing: [{ claude: "claude", codex: "codex", opencode: "opencode", pi: "pi", jcode: "jcode", hermes: "uv" }[name]] } : { version: "1.4.2" }), install: { source: { claude: "claude.ai", codex: "chatgpt.com", opencode: "opencode.ai", pi: "pi.dev", jcode: "jcode.sh", hermes: "astral.sh" }[name] }, ...(["claude", "codex"].includes(name) ? { signIn: true } : {}), ...extra });
 const connectedApps = { installed: true, signedIn: true, connected: true };
+const stuckOlderService = { ...connectedApps, platform: "darwin", version: "0.155.0",
+  account: { mode: "account", hostSupport: "supported", spaces: [{ space: "acme-team", desired: true, observed: "connected" }] },
+  generation: { installed: "0.156.0", running: "0.155.0", waiting: STUCK_SERVICE_REASON } };
+const runningWriter = { space: "acme-team", state: "read", agents: [{ name: "writer", lifecycleUid: "lc-writer", application: "codex", cwd: "/Users/test/work", startedAt: "2026-12-12T10:00:00.000Z", state: "running" }] };
 const accountOnly = { installed: true, signedIn: true, account: { mode: "account", hostSupport: "supported", spaces: [] } };
 const openApps = async page => { await page.click("#view-apps"); await page.locator("#apps-panel:not([hidden]) .app-row").first().waitFor(); };
 const installClaude = async page => { await openApps(page); await appButton(page, "Install: Claude Code").click(); };
@@ -574,6 +598,16 @@ async function expectAppRecovery(page, sentence, label) {
   assert.equal(await page.evaluate(() => window.__renderState.ownerTimers ?? 0), 0, "no 5s owner retry scheduled");
   return controls.and(panel.locator(":enabled"));
 }
+const settleFrames = page => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+const holdFocusRead = async page => {
+  await page.evaluate(() => { window.__renderState.holdSnapshot = true; window.dispatchEvent(new Event("focus")); });
+  await page.waitForFunction(() => typeof window.__finishSnapshot === "function");
+};
+const deliverSnapshot = async page => {
+  await page.evaluate(() => window.__finishSnapshot());
+  await page.waitForFunction(() => window.__renderState.snapshotDelivered === true);
+  await settleFrames(page);
+};
 const appOwnerRefusals = [
   ["version-conflict", "The app and the background service are different versions."],
   ["older-service", "This background service is too old to manage agent apps here."],
@@ -874,6 +908,92 @@ const appsScenarios = [
     await page.waitForFunction(() => document.querySelector("#apps-message")?.textContent === "");
     assert.deepEqual((await page.evaluate(() => window.__renderState.appsRequests)).at(-1), true);
   } },
+  // A sign-in notice is about one app. The stub answers the sign-in as signed in, then lists the app as `listed`.
+  ...["signed-out", "auth-unknown", "missing", "absent", "signed-in"].flatMap(listed => ["refresh", "reopen"].map(how => ({
+    name: `agent-apps-sign-in-notice-${listed}-on-${how}`,
+    state: { ...connectedApps, agentApps: [appState("claude", "signed-in"), appState("codex", "signed-out")], listedAfterSignIn: listed },
+    act: async page => {
+      await openApps(page);
+      await appButton(page, "Sign in: Codex").click();
+      await page.waitForFunction(() => document.querySelector("#apps-message")?.textContent === "Codex is ready.");
+      const asked = (await page.evaluate(() => window.__renderState.appsRequests)).length;
+      if (how === "refresh") await page.click("#apps-refresh");
+      else { await page.click("#view-connection"); await openApps(page); }
+      await page.waitForFunction(n => window.__renderState.appsRequests.length > n, asked);
+      await page.waitForFunction(() => !document.querySelector("#apps-refresh").disabled);
+    },
+    expect: async page => {
+      const kept = listed === "signed-in";
+      assert.equal(await page.locator("#apps-message").textContent(), kept ? "Codex is ready." : "");
+      assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), ["agent-app-sign-in:codex"]);
+    },
+  }))),
+  // A plain read held at the service while an action finishes, then delivered. "stale" delivers it after the action, "old-first" before.
+  ...[["darwin-local", "darwin", "local"], ["darwin-service", "darwin", "service"], ["win32-local", "win32", "local"]].map(([label, platform, management]) => ({
+    name: `agent-apps-late-read-sign-in-stale-${label}`,
+    state: { ...connectedApps, platform, appManagement: management, agentApps: [appState("claude", "signed-in"), appState("codex", "signed-out")] },
+    act: async page => {
+      await openApps(page);
+      await holdFocusRead(page);
+      await appButton(page, "Sign in: Codex").click();
+      await page.locator('[data-app="codex"] .app-status').getByText(/^Signed in/).waitFor();
+      await deliverSnapshot(page);
+    },
+    expect: async page => {
+      assert.equal(await appButton(page, "Sign in: Codex").count(), 0, "the old read does not offer Sign in again");
+      assert.match(await page.locator('[data-app="codex"] .app-status').textContent(), /^Signed in/);
+      assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), ["agent-app-sign-in:codex"]);
+    },
+  })),
+  { name: "agent-apps-late-read-sign-in-old-first-darwin-local", state: { ...connectedApps, platform: "darwin", appManagement: "local", agentApps: [appState("claude", "signed-in"), appState("codex", "signed-out")] }, act: async page => {
+    await openApps(page);
+    await holdFocusRead(page);
+    await deliverSnapshot(page);
+    await appButton(page, "Sign in: Codex").click();
+    await page.locator('[data-app="codex"] .app-status').getByText(/^Signed in/).waitFor();
+  }, expect: async page => {
+    assert.equal(await appButton(page, "Sign in: Codex").count(), 0);
+    assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), ["agent-app-sign-in:codex"]);
+  } },
+  { name: "agent-apps-late-read-sign-in-newer-signed-out-darwin-local", state: { ...connectedApps, platform: "darwin", appManagement: "local", agentApps: [appState("claude", "signed-in"), appState("codex", "signed-out")] }, act: async page => {
+    await openApps(page);
+    await appButton(page, "Sign in: Codex").click();
+    await page.locator('[data-app="codex"] .app-status').getByText(/^Signed in/).waitFor();
+    await page.evaluate(() => { const state = window.__renderState; state.agentApps = state.agentApps.map(app => app.name === "codex" ? { ...app, state: "signed-out" } : app); });
+    await page.click("#apps-refresh");
+    await appButton(page, "Sign in: Codex").waitFor();
+  }, expect: async page => {
+    assert.equal(await appButton(page, "Sign in: Codex").isEnabled(), true, "a newer signed out read changes the row");
+    assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), ["agent-app-sign-in:codex"]);
+  } },
+  // The same ordering for an install from Agent apps before setup; "owner" also changes who runs the service, "unknown" never confirms the install.
+  ...[["done", {}], ["owner", { ownerChangesOnInstall: true, trackOwnerTimer: true }], ["unknown", { appInstallUnknown: true, trackOwnerTimer: true }]].flatMap(([kind, flags]) => ["stale", "old-first"].map(order => ({
+    name: `agent-apps-late-read-install-${kind}-${order}`,
+    state: { trackAppNavigation: true, agentApps: noApps, appManagement: "local", ...flags },
+    act: async page => {
+      await openAppsDuringSetup(page);
+      await holdFocusRead(page);
+      if (order === "old-first") await deliverSnapshot(page);
+      await appButton(page, "Install: Jcode").click();
+      await page.waitForFunction(() => window.__renderState.appActions?.length === 1 && !document.querySelector("#apps-refresh").disabled);
+      if (kind === "owner") await page.locator("#apps-owner.warning").waitFor();
+      else await page.locator("#apps-message").filter({ hasText: /\S/ }).waitFor();
+      if (order === "stale") await deliverSnapshot(page);
+    },
+    expect: async page => {
+      assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), ["agent-app-install:jcode"]);
+      if (kind === "done") {
+        assert.equal(await appButton(page, "Install: Jcode").count(), 0, "the old read does not offer Install again");
+      } else if (kind === "owner") {
+        const warning = "Jcode is installed. Another copy of Cotal runs the background service (the Cotal app), so Jcode can't be used yet.";
+        await expectAppRecovery(page, warning, "Fix in Connection");
+        assert.equal(await page.locator("#app-list button:enabled").count(), 0, "the owner still blocks app changes");
+      } else {
+        await expectAppRecovery(page, "Cotal couldn’t confirm whether the app changed. Choose Check again to see its current status.", "Check again");
+        assert.equal(await page.locator("#app-list button:enabled").count(), 0, "an unknown outcome blocks app changes");
+      }
+    },
+  }))),
   ...[
     ["agent-apps-install-other-owner", "app", "the Cotal app"],
     ["agent-apps-install-command-line-owner", "cli", "a command-line install of Cotal"],
@@ -995,15 +1115,22 @@ export const scenarios = [
       assert.equal(await rows.count(), saved.length);
       for (let index = 0; index < saved.length; index++) {
         assert.equal(await rows.nth(index).locator("small").last().textContent(), text);
-        assert.deepEqual(await rows.nth(index).locator("button").allTextContents(), label === "Remove" ? [label] : [label, "Remove"]);
+        assert.deepEqual(await rows.nth(index).locator(".space-actions button").allTextContents(), label === "Remove" ? [label] : [label, "Remove"]);
       }
       assert.doesNotMatch(await page.locator("main").textContent(), /`|\bcotal [a-z]|https?:\/\/|held by|inspect |\bManager\b/);
       const statusReads = await page.evaluate(() => window.__renderState.statusRequests ?? 0);
       if (label === "Remove") {
-        let asked = "";
-        page.once("dialog", dialog => { asked = dialog.message(); return dialog.dismiss(); });
-        await rows.first().locator("button").click();
-        assert.equal(asked, "Remove Acme team from this computer? Its agents on this computer stop.");
+        const dialogs = [];
+        page.on("dialog", dialog => { dialogs.push(dialog.type()); return dialog.dismiss(); });
+        await rows.first().locator(".space-actions button").click();
+        const question = rows.first().locator(".remove-confirmation");
+        assert.equal(await question.locator("h3").textContent(), "Remove Acme team from this computer?");
+        assert.equal(await question.locator("p").textContent(), "Its agents on this computer will stop.");
+        assert.deepEqual(await question.locator("button").allTextContents(), ["Cancel", "Remove"]);
+        assert.equal(await question.getByRole("button", { name: "Cancel" }).evaluate(button => button === document.activeElement), true, "Cancel has focus");
+        await question.getByRole("button", { name: "Cancel" }).click();
+        assert.equal(await question.count(), 0, "Cancel closes the question");
+        assert.deepEqual(dialogs, [], "the question is in the window, never a script dialog");
         assert.equal(await page.evaluate(() => window.__renderState.accountRequests.filter(row => row.op === "service-disconnect").length), 0, "Cancel removes nothing");
         return;
       }
@@ -1285,10 +1412,78 @@ export const scenarios = [
         assert.deepEqual(state.appApplies ?? [], [], "Download update never hands off to the installer");
       }
       else assert.deepEqual(state.appApplies, [{ explicit: true }], "the same operation as the Settings button");
+      if (phase === "failed") assert.equal((state.appChecks ?? []).filter(check => check.manual).length, 1, "Try again after a failed check checks again before it installs");
       assert.equal(state.browserOpens ?? 0, 0, "nothing opens in the browser");
       assert.equal(state.releaseReads ?? 0, 0, "the installer list is not read for a button that is not shown");
     },
   })),
+  // Try again after a failed check checks again first, in the same press: a confirmed candidate installs, "current" installs nothing,
+  // and a second failed check installs the held verified candidate. The press shows the check line while it runs.
+  ...[
+    ["settings", { phase: "ready", version: "0.161.0" }, true],
+    ["banner", { phase: "ready", version: "0.161.0" }, true],
+    ["settings", { phase: "current" }, false],
+    ["settings", { phase: "failed", version: "0.161.0", reason: "error sending request for url (http://127.0.0.1/latest.json)" }, true],
+    // The release is between publications: the updater keeps the verified candidate, and the retry installs it.
+    ["settings", { phase: "preparing", version: "0.161.0" }, true],
+  ].map(([place, after, applies]) => ({
+    name: `failed-check-try-again-${place}-then-${after.phase}`,
+    state: { installed: true, signedIn: true, connected: true, platform: "darwin", arch: "arm64", autoUpdates: false, update, nativeManualCheckHold: true,
+      appUpdate: { phase: "failed", version: "0.161.0", reason: "error sending request for url (http://127.0.0.1/latest.json)" },
+      appUpdateAfterCheck: after },
+    act: async page => {
+      await page.evaluate(() => {
+        window.__updateCalls = [];
+        const invoke = window.__TAURI_INTERNALS__.invoke;
+        window.__TAURI_INTERNALS__.invoke = (command, args) => {
+          if (command === "app_update_check" || command === "app_update_apply") window.__updateCalls.push({ command, ...args });
+          return invoke(command, args);
+        };
+      });
+      if (place === "settings") await page.click("#view-settings");
+      else await page.locator("#update-banner:visible").waitFor();
+    },
+    expect: async page => {
+      const button = page.locator(place === "settings" ? "#restart-update" : "#update-restart");
+      assert.equal(await button.textContent(), "Try again");
+      await button.click();
+      await page.waitForFunction(() => window.__updateCalls.length > 0);
+      const first = await page.evaluate(() => window.__updateCalls[0]);
+      console.log(`REPRO failed-check Try again (${place}, then ${after.phase}) first call:`, JSON.stringify(first));
+      assert.deepEqual(first, { command: "app_update_check", manual: true }, "a failed check is checked again before any install");
+      if (place === "settings") assert.equal(await page.locator("#settings-update-summary").textContent(), "Checking for updates…");
+      await page.evaluate(() => window.__releaseCheck());
+      if (applies) await page.waitForFunction(() => window.__updateCalls.some(call => call.command === "app_update_apply"));
+      else {
+        await page.waitForFunction(() => document.querySelector("#settings-update-summary").textContent === "Automatic updates are off. You are up to date.");
+        await page.waitForTimeout(300);
+      }
+      const calls = await page.evaluate(() => window.__updateCalls);
+      assert.deepEqual(calls, [{ command: "app_update_check", manual: true }, ...(applies ? [{ command: "app_update_apply", explicit: true }] : [])]);
+    },
+  })),
+  // Check now pressed while Try again's check runs is acknowledged once; the next Check now is a new check, not "already checking".
+  { name: "failed-check-try-again-check-now-acknowledged-once",
+    state: { installed: true, signedIn: true, connected: true, platform: "darwin", arch: "arm64", autoUpdates: false, update, nativeManualCheckHold: true,
+      appUpdate: { phase: "failed", version: "0.161.0", reason: "error sending request for url (http://127.0.0.1/latest.json)" }, appUpdateAfterCheck: { phase: "current" } },
+    act: page => page.click("#view-settings"),
+    expect: async page => {
+      const summary = page.locator("#settings-update-summary");
+      // The window's own automatic check at start is in appChecks too, so only manual checks are counted.
+      const manualChecks = () => page.evaluate(() => (window.__renderState.appChecks ?? []).filter(check => check.manual).length);
+      await page.click("#restart-update");
+      await page.waitForFunction(() => (window.__renderState.appChecks ?? []).filter(check => check.manual).length === 1);
+      await page.click("#check-updates");
+      assert.equal(await summary.textContent(), "Already checking for updates…");
+      assert.equal(await manualChecks(), 1, "Check now during the retry's check starts no second check");
+      await page.evaluate(() => window.__releaseCheck());
+      await page.waitForFunction(() => document.querySelector("#settings-update-summary").textContent === "Automatic updates are off. You are up to date.");
+      await page.click("#check-updates");
+      await page.waitForFunction(() => (window.__renderState.appChecks ?? []).filter(check => check.manual).length === 2);
+      assert.equal(await summary.textContent(), "Checking for updates…", "a new check after the retry's check ended is not already running");
+      await page.evaluate(() => window.__releaseCheck());
+      assert.deepEqual(await page.evaluate(() => window.__renderState.appApplies ?? []), []);
+    } },
   ...[
     ["available", "on", "Version 0.161.0 is available. Download update, or close the window to update automatically."],
     ["available", "off", "Version 0.161.0 is available. Automatic updates are off. Choose Download update."],
@@ -2285,6 +2480,31 @@ export const scenarios = [
     const first = paints.findIndex(paint => paint.title === "Cotal couldn't finish updating");
     assert.ok(first > 0 && paints.slice(0, first).every(paint => paint.title !== "Cotal couldn't finish updating"), "the verdict follows an earlier state, it is not the first paint");
   } },
+  // macOS: the app stopped between writing "installing" and writing the result. At start-up the updater reads that record against the
+  // running version (update_receipt::finish_unrecorded), so the window gets the target installed, a failed install, or no record.
+  ...[["target", { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true, relaunchPending: true, reason: null }, /^(Restarting the background service…|Updated to Cotal 0\.156\.0\.)$/],
+    ["previous", { schema: 1, from: "0.156.0", target: "0.157.0", phase: "failed", reopen: true, relaunchPending: false, reason: null }, /^Cotal 0\.157\.0 couldn't finish installing\.$/],
+    ["newer", undefined, /^$/]].map(([running, receipt, applied]) => ({ name: `mac-unfinished-install-record-${running}`,
+    state: { installed: true, signedIn: true, connected: true, platform: "darwin", autoUpdates: false, appUpdate: running === "previous" ? { phase: "available", version: "0.157.0" } : { phase: "current" }, appReceipt: receipt },
+    expect: async page => {
+      await page.waitForTimeout(1500);
+      const seen = { word: await page.locator("#sidebar-status-word").textContent(), title: await page.locator("#connection-title").textContent(), description: await page.locator("#connection-description").textContent(), applied: await page.locator("#applied-update").textContent() };
+      console.log(`unfinished install record (${running} version running):`, JSON.stringify(seen));
+      assert.notEqual(seen.description, "Installing Cotal…", "an install the app did not finish is not shown as still running");
+      assert.match(seen.applied, applied);
+    } })),
+  // The record an unfinished install becomes when the app is still on the old version: failed, with no reason. Details stays closed and empty.
+  { name: "mac-unfinished-install-failed-no-reason", state: { installed: true, signedIn: true, connected: true, platform: "darwin", autoUpdates: false,
+      appUpdate: { phase: "available", version: "0.157.0" }, appReceipt: { schema: 1, from: "0.156.0", target: "0.157.0", phase: "failed", reopen: true, relaunchPending: false, reason: null } },
+    act: page => page.click("#view-settings"),
+    expect: async page => {
+      assert.equal(await page.locator("#applied-update").textContent(), "Cotal 0.157.0 couldn't finish installing.");
+      assert.equal(await page.locator("#applied-update-retry").textContent(), "Try again");
+      const details = { hidden: await page.locator("#details").isHidden(), text: await page.locator("#refusal-detail").textContent() };
+      assert.ok(details.hidden || details.text.trim() !== "", `no empty Details block: ${JSON.stringify(details)}`);
+      await page.click("#view-connection");
+      assert.ok(await page.locator("#details").isHidden() || (await page.locator("#refusal-detail").textContent()).trim() !== "", "no empty Details block on Home");
+    } },
   { name: "windows-update-ready-unconfirmed", state: { installed: true, signedIn: true, connected: true, platform: "win32",
     appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true, code: 23, outcome: "started-unconfirmed", continuity: { state: "unconfirmed" } } }, expect: async page => {
     assert.notEqual(await page.locator("#connection-title").textContent(), "Cotal is updating");
@@ -2458,6 +2678,66 @@ export const scenarios = [
       assert.deepEqual(await page.locator(".connection-card button:visible").allTextContents(), []);
     }
   } })),
+  ...[
+    ["offline", "No internet connection", "Cotal reconnects by itself when this computer is back online.", "this computer cannot look up cotal.cloud (ENOTFOUND)", "No internet connection", ["done", "research"]],
+    ["unreachable", "Can't reach your space", "Cotal reconnects by itself when the space answers again.", "cotal.cloud is not answering", "Can't reach this space", ["research"]],
+  ].map(([kind, title, description, reason, row, lost]) => {
+    const ready = space => ({ space, state: "answering", instanceId: `${space}-1`, hostingIntent: true, connectors: [{ agent: "claude", state: "available" }] });
+    const managers = lost.length === 1 ? [ready("done"), { ...ready("research"), connection: { state: kind, reason } }] : lost.map(space => ({ ...ready(space), connection: { state: kind, reason } }));
+    const spaces = lost.length === 1 ? [{ space: "done", desired: true, observed: "connected" }, { space: "research", desired: true, observed: kind }] : lost.map(space => ({ space, desired: true, observed: kind }));
+    return { name: `update-${kind}-space`, state: {
+      installed: true, signedIn: true, connected: true,
+      appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true },
+      account: { mode: "account", hostSupport: "supported", spaces },
+      managers,
+    }, expect: async page => {
+      for (const space of lost) assert.equal(await page.locator(`[data-space="${space}"] small`).last().textContent(), `${row}: ${reason}`, "a row shows the outage at once");
+      assert.equal(await page.locator("#connection-title").textContent(), "Cotal is updating", "before 60 s the held surface is on screen");
+      assert.equal(await page.locator("#connection-description").textContent(), "Checking the background service…", "the held surface is the one painted before the first status");
+      assert.equal(await page.locator("#sidebar-status-word").textContent(), "Working", "the word is held with it");
+      await page.evaluate(() => { const now = Date.now; Date.now = () => now() + 61_000; window.__pushStatus(); });
+      await page.waitForFunction(() => document.querySelector("#connection-title")?.textContent !== "Cotal is updating", null, { timeout: 5000 });
+      const main = await page.locator("main").innerText();
+      assert.doesNotMatch(main, /Starting (research|done)|Cotal is updating|Couldn't start|Checking agent apps/, "an unreachable space is not an update step");
+      assert.equal(await page.locator("#connection-title").textContent(), title);
+      assert.equal(await page.locator("#connection-description").textContent(), description);
+      assert.equal(await page.locator("#sidebar-status-word").textContent(), "Reconnecting");
+      for (const space of lost) assert.equal(await page.locator(`[data-space="${space}"] small`).last().textContent(), `${row}: ${reason}`);
+      assert.equal(await page.locator("#recovery-panel").isHidden(), true, "automatic reconnect must not show a Setup action");
+      await page.click("#view-settings");
+      assert.equal(await page.locator("#applied-update").textContent(), "Updated to Cotal 0.156.0.", "the update is installed and the space is offline");
+      await page.click("#view-connection");
+      await page.evaluate(() => {
+        const state = window.__renderState;
+        state.account.spaces.forEach(item => { item.observed = "starting"; });
+        state.managers.forEach(item => { item.state = "starting"; delete item.connection; });
+        window.__pushStatus();
+      });
+      await page.waitForFunction(() => document.querySelector("#connection-title")?.textContent === "This computer is starting", null, { timeout: 5000 });
+      assert.equal(await page.locator("#sidebar-status-word").textContent(), "Reconnecting");
+      assert.doesNotMatch(await page.locator("main").innerText(), /Starting (research|done)|Cotal is updating|Couldn't start|Checking agent apps/, "a space that starts again after the outage is not an update step");
+      await page.evaluate(() => {
+        const state = window.__renderState;
+        state.account.spaces.forEach(item => { item.observed = "connected"; });
+        state.managers.forEach(item => { item.state = "answering"; });
+        window.__pushStatus();
+      });
+      await page.waitForFunction(() => document.querySelector("#connection-title")?.textContent === "This computer is connected", null, { timeout: 5000 });
+      assert.equal(await page.locator("#sidebar-status-word").textContent(), "Working");
+      assert.doesNotMatch(await page.locator("main").innerText(), /Starting |Cotal is updating|Couldn't start|Checking agent apps/, "nothing about the update comes back when the space answers");
+    } };
+  }),
+  { name: "update-unreachable-space-unreadable-agents", state: {
+    installed: true, signedIn: true, connected: true,
+    appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true },
+    account: { mode: "account", hostSupport: "supported", spaces: [{ space: "research", desired: true, observed: "unreachable" }] },
+    managers: [{ space: "research", state: "answering", instanceId: "research-1", hostingIntent: true, connectors: [{ agent: "claude", state: "available" }], connection: { state: "unreachable", reason: "cotal.cloud is not answering" } }],
+    agents: [{ space: "research", state: "unreadable" }],
+  }, expect: async page => {
+    assert.equal(await page.locator("#connection-title").textContent(), "Cotal is updating", "a running Manager whose agents cannot be read is still an update step");
+    assert.equal(await page.locator("#connection-description").textContent(), "Checking agent apps…");
+    assert.doesNotMatch(await page.locator("main").innerText(), /Couldn't start|Starting research/);
+  } },
   ...["checking", "current", "downloading", "ready", "preparing", "unconfigured", "failed", "off"].map(phase => ({
     name: `app-updater-${phase}`,
     state: { installed: true, signedIn: true, connected: true, autoUpdates: phase !== "off", update,
@@ -2639,6 +2919,56 @@ export const scenarios = [
     state: { installed: true, signedIn: mode !== "signed-out", account: { mode: mode === "signed-out" ? "sign-in-required" : "account", hostSupport: "supported", spaces: mode === "unconnected" ? [] : [{ space: "acme-team", desired: true, observed: mode === "pending" ? "approval-pending" : "starting" }] } },
     expect: async page => { assert.equal(await page.locator("#running-agents").isVisible(), false); assert.equal(await page.locator("#view-apps").isVisible(), true); },
   })),
+  {
+    // A long list's last Remove: the removal's progress must show at the row the person confirmed it in, not at the top of
+    // the card, which is scrolled out of view. Run at 880 wide and again in a short window.
+    name: "remove-question-long-list-progress",
+    state: { installed: true, signedIn: true, connected: true, readyAccountSpaces: true, holdDisconnect: true, account: { mode: "account", hostSupport: "supported", spaces: Array.from({ length: 24 }, (_, index) => ({ space: `team-${index + 1}`, desired: true, observed: "connected" })) } },
+    expect: async page => {
+      const size = page.viewportSize();
+      for (const viewport of [{ width: 880, height: 660 }, { width: 560, height: 540 }]) {
+        await page.setViewportSize(viewport);
+        const space = "team-24";
+        const row = page.locator(`#connected-spaces [data-space="${space}"]`);
+        const remove = row.getByRole("button", { name: `Remove ${space}`, exact: true });
+        await row.scrollIntoViewIfNeeded();
+        const idleWidth = await remove.evaluate(button => button.getBoundingClientRect().width);
+        await remove.click();
+        const question = row.locator(".remove-confirmation");
+        await question.getByRole("button", { name: "Cancel" }).waitFor();
+        await page.keyboard.press("Escape");
+        assert.equal(await question.count(), 0, "Escape closes the question");
+        await remove.click();
+        await question.getByRole("button", { name: "Remove", exact: true }).click();
+        await page.waitForFunction(() => window.__renderState.accountRequests.some(request => request.op === "service-disconnect"));
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        const seen = await page.evaluate(name => {
+          const inView = box => box.width > 0 && box.height > 0 && box.top >= 0 && box.bottom <= innerHeight && box.left >= 0 && box.right <= innerWidth;
+          const rowNow = document.querySelector(`#connected-spaces [data-space="${name}"]`);
+          const button = [...(rowNow?.querySelectorAll("button") ?? [])].find(item => item.getAttribute("aria-label") === `Remove ${name}`);
+          const spinner = button && getComputedStyle(button, "::after");
+          const box = button?.getBoundingClientRect();
+          return {
+            row: !!rowNow && inView(rowNow.getBoundingClientRect()),
+            button: !!button && inView(box),
+            busy: button?.getAttribute("aria-busy") === "true" && button.hasAttribute("data-progress-control") && button.disabled,
+            spinner: !!spinner && spinner.content !== "none" && parseFloat(spinner.width) > 0 && spinner.animationName !== "none",
+            requests: window.__renderState.accountRequests.filter(request => request.op === "service-disconnect").map(request => request.space),
+            width: box?.width,
+          };
+        }, space);
+        // A busy row button keeps its idle box, so the column every row shares does not change and the list does not reflow.
+        assert.equal(seen.width, idleWidth, `${viewport.width}x${viewport.height}: the busy Remove keeps its idle width`);
+        delete seen.width;
+        assert.deepEqual(seen, { row: true, button: true, busy: true, spinner: true, requests: [space] },
+          `${viewport.width}x${viewport.height}: the confirmed row stays in view and its Remove shows the progress, with one request for that space`);
+        await page.evaluate(() => window.__releaseDisconnect());
+        await page.reload();
+        await page.locator(`#connected-spaces [data-space="team-1"]`).waitFor();
+      }
+      await page.setViewportSize(size);
+    },
+  },
   ...[12, 30].map(count => ({
     name: `connected-long-spaces-${count}`,
     state: { installed: true, signedIn: true, connected: true, readyAccountSpaces: true, account: { mode: "account", hostSupport: "supported", spaces: Array.from({ length: count }, (_, index) => ({ space: `team-${index + 1}-${"nested-project-path-".repeat(5)}`, desired: true, observed: "connected" })) } },
@@ -3075,9 +3405,12 @@ export const scenarios = [
       };
       state.holdSelectionStatus = true;
     });
-    page.once("dialog", dialog => dialog.accept());
+    const dialogs = [];
+    page.on("dialog", dialog => { dialogs.push(dialog.type()); return dialog.dismiss(); });
     await page.getByRole("button", { name: "Remove Acme team", exact: true }).click();
+    await page.locator(".remove-confirmation").getByRole("button", { name: "Remove", exact: true }).click();
     await page.waitForFunction(() => window.__renderState.removeReplySent);
+    assert.deepEqual(dialogs, [], "Remove asks in the window, never with a script dialog");
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   }, expect: async page => {
     const row = page.getByTestId("connected-space-row");
@@ -4215,6 +4548,61 @@ export const scenarios = [
     await page.click("#refresh");
     await page.waitForFunction(() => document.querySelector("#connection-title").textContent === "This computer is connected");
   }, expect: async page => { assert.equal(await page.locator("#refresh").isVisible(), false); assert.equal(await page.locator("#dashboard").isVisible(), true); } },
+  // The window's own attempt to bring an older service onto its version, as it is today: it sends setup by itself only when it knows
+  // that no agent runs. A running agent or an unreadable agent list sends nothing.
+  ...[
+    ["busy", { agents: [runningWriter] }, false],
+    ["inventory-unknown", { agents: [{ space: "acme-team", state: "unreadable" }] }, false],
+    ["idle", { agents: [], serviceBehind: true }, true],
+  ].map(([name, extra, sends]) => ({ name: `older-service-automatic-attempt-${name}`, state: { ...stuckOlderService, ...extra },
+    expect: async page => {
+      if (sends) await page.waitForFunction(() => (window.__renderState.setupRequests ?? []).length > 0, null, { timeout: 10_000 });
+      else await page.waitForTimeout(3000);
+      const sent = await page.evaluate(() => ({ setups: (window.__renderState.setupRequests ?? []).length, restarts: (window.__renderState.serviceRequests ?? []).filter(request => request.op === "restart").length }));
+      assert.equal(sent.restarts, 0, "the window never sends a restart by itself");
+      if (sends) assert.ok(sent.setups >= 1, "with no agent running, the window sends setup by itself, as it does today");
+      else assert.equal(sent.setups, 0, `${name}: nothing is sent by itself`);
+    } })),
+  // After the app updated, the older service that never activates the installed version keeps running. With running agents the window
+  // shows the update's agents line, on Home and in Settings alike; with none, the restart line stays, since the window's own restart then
+  // runs. A running agent that the window can read counts even when another space's agents cannot be read; the window's own restart still
+  // needs a known count of 0, so it sends nothing there. The app's version is the stub's, so the versions are the stub's pair; the unit
+  // cases in app-update.test.ts carry the reported 0.203.1 and 0.205.1.
+  ...[
+    ["agents-running", { agents: [{ space: "acme-team", state: "read", agents: [runningWriter.agents[0], { ...runningWriter.agents[0], name: "reviewer", lifecycleUid: "lc-reviewer" }] }] }, "Your agents keep running."],
+    ["no-agents", { agents: [] }, "Restarting the background service…"],
+    ["agents-running-other-space-unreadable", { agents: [{ space: "acme-team", state: "read", agents: [runningWriter.agents[0], { ...runningWriter.agents[0], name: "reviewer", lifecycleUid: "lc-reviewer" }] },
+      { space: "other-team", state: "unreadable" }] }, "Your agents keep running.", true],
+  ].map(([name, extra, description, noSetup]) => ({ name: `older-service-after-update-${name}`, state: { ...stuckOlderService, ...extra,
+    appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true } }, expect: async page => {
+    await page.waitForFunction(() => document.querySelector("#sidebar-status-word")?.textContent === "Working", null, { timeout: 10_000 });
+    assert.equal(await page.locator("#connection-title").textContent(), "Cotal is updating");
+    assert.equal(await page.locator("#connection-description").textContent(), description);
+    if (noSetup) {
+      await page.waitForTimeout(3000);
+      assert.equal(await page.evaluate(() => (window.__renderState.setupRequests ?? []).length), 0, "an unknown total sends no setup by itself");
+    }
+    await page.click("#view-settings");
+    assert.equal(await page.locator("#settings-update-summary").textContent(), description, "Settings says what Home says");
+  } })),
+  // With no running agent known, the card's button sends setup, as it does today; the review is only for running agents. The agent list
+  // is unreadable here, so the window's own attempt stays off (it needs a known count of 0) and the setup counted comes from the press.
+  // A known count of 0 takes the same branch of the button (stuckServiceWithAgents is false for 0 and for unknown), but there the
+  // window's own setup would race the press.
+  { name: "older-service-stuck-press-without-agents-sends-setup", state: { ...stuckOlderService, agents: [{ space: "acme-team", state: "unreadable" }],
+      servicePortrait: { availability: "running", version: "0.155.0", kind: "app", own: true, identityKnown: true, agents: [], lines: [] } },
+    act: async page => {
+      await page.waitForTimeout(3000);
+      assert.equal(await page.evaluate(() => (window.__renderState.setupRequests ?? []).length), 0, "nothing is sent before the press");
+      await page.click("#view-settings");
+      await page.waitForFunction(() => document.querySelector("#settings-service-fix")?.textContent === "Restart background service", null, { timeout: 10_000 });
+      await page.click("#settings-service-fix");
+    },
+    expect: async page => {
+      await page.waitForFunction(() => (window.__renderState.setupRequests ?? []).length > 0, null, { timeout: 10_000 });
+      assert.equal(await page.locator("#service-manage-confirmation").isVisible(), false, "no review without a running agent");
+      assert.equal(await page.evaluate(() => (window.__renderState.serviceRequests ?? []).filter(request => request.op === "restart").length), 0, "no restart request");
+    } },
   { name: "version-mismatch", state: { installed: true, signedIn: true, version: "old" }, expect: async page => {
     // The app is newer than the running service and no space is confirmed here. The word follows the spaces, so the main screen
     // does not say Cotal is updating or that agents keep running, and it offers no button; the card is in Settings.
@@ -4337,7 +4725,13 @@ export const scenarios = [
     assert.equal(await page.locator("#repair-progress").getAttribute("data-action-progress"), "", "the repair line carries the progress");
     await page.evaluate(() => window.__finishRepairPlan());
   } },
-  { name: "disconnected", state: { installed: true, signedIn: true, connected: true }, act: async page => { page.once("dialog", dialog => dialog.accept()); await page.click("#connected-spaces button"); }, expect: async page => { assert.equal(await page.locator("#notice").isVisible(), false); assert.equal(await page.locator("#spaces-heading").isVisible(), false); assert.equal(await page.locator(".connected-spaces-scroll").isVisible(), false); assert.equal(await page.locator("#another-space").textContent(), "Add a space"); } },
+  { name: "disconnected", state: { installed: true, signedIn: true, connected: true }, act: async page => {
+    const dialogs = [];
+    page.on("dialog", dialog => { dialogs.push(dialog.type()); return dialog.dismiss(); });
+    await page.click("#connected-spaces button");
+    await page.locator(".remove-confirmation").getByRole("button", { name: "Remove", exact: true }).click();
+    assert.deepEqual(dialogs, [], "Remove asks in the window, never with a script dialog");
+  }, expect: async page => { assert.equal(await page.locator("#notice").isVisible(), false); assert.equal(await page.locator("#spaces-heading").isVisible(), false); assert.equal(await page.locator(".connected-spaces-scroll").isVisible(), false); assert.equal(await page.locator("#another-space").textContent(), "Add a space"); } },
   { name: "notice", state: { waiting: true, copyFailure: true }, prepare: page => page.click("#login"), act: page => page.click("#copy-code") },
   { name: "details-open", state: { noApp: true }, prepare: connect, act: page => page.locator("#details summary").click() },
   { name: "audit-service-install", state: { installWait: true }, act: page => page.click("#login"), expect: async page => { assert.equal(await page.locator("#connection-title").textContent(), "Preparing your sign-in"); assert.equal(await page.getByRole("status").filter({ hasText: /^Preparing the background service…$/ }).count(), 1); } },
@@ -4390,6 +4784,25 @@ export const scenarios = [
     await page.evaluate(() => window.__emitTauri("desktop-tray-open", null));
     await page.evaluate(() => window.__emitTauri("desktop-shown", null));
     assert.equal(await page.evaluate(() => window.__renderState.statusRequests), afterStart, "status-watch stays open across hide, tray open, and show without polling status");
+  } },
+  // After an update the window starts five requests at once against four slots. The app holds the fifth until one finishes: no card, no word, and it resolves.
+  // This is a guard, not the proof of the fix: the stub only delays the answer in the page, so it passes without the Rust change.
+  // The proof is the request_slots tests in desktop/src-tauri/src/request_slots.rs, which were red before the fix.
+  { name: "start-up-request-waits-for-a-slot", state: { installed: true, signedIn: true, connected: true, slotWait: "spaces",
+    appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true } }, expect: async page => {
+    await page.waitForFunction(() => window.__renderState.slotWaiting === true);
+    assert.notEqual(await page.locator("#connection-title").textContent(), "That didn't finish", "no card while the request waits");
+    assert.equal(await page.locator("#recovery-panel").isHidden(), true, "no Try again card while it waits");
+    assert.equal(await page.locator("#details").isHidden(), true, "no Details while it waits");
+    await page.evaluate(() => window.__releaseSlot());
+    await page.waitForFunction(() => window.__renderState.slotResolved === true && typeof window.__pushStatus === "function" && !document.querySelector(".app").classList.contains("loading"));
+    await page.evaluate(() => window.__pushStatus());
+    await page.waitForTimeout(300);
+    assert.equal(await page.locator("#space option[value='acme-team']").count(), 1, "the held request resolved and filled the space list");
+    assert.notEqual(await page.locator("#connection-title").textContent(), "That didn't finish");
+    assert.equal(await page.locator("#recovery-panel").isHidden(), true, "no Try again card");
+    assert.equal(await page.locator("#details").isHidden(), true, "no Details");
+    assert.doesNotMatch((await page.locator("#refusal-detail").textContent()) ?? "", /Too many app requests/);
   } },
 ];
 

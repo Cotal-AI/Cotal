@@ -2937,7 +2937,7 @@ process.stdin.once('data', () => {
         npmRegistryUrl = `http://127.0.0.1:${(npmRegistry.address() as AddressInfo).port}`;
         if (fixtureUpdateRegistry) env.npm_config_registry = npmRegistryUrl;
          if (process.argv.includes("--auto-update-repro") || retainedAutoUpdate) {
-          writeFileSync(join(home, "update-settings.json"), JSON.stringify({ v: 1, auto: false, notify: true }));
+          writeFileSync(join(home, "update-settings.json"), JSON.stringify({ v: 1, auto: false, notify: true }), { mode: 0o600 });
           writeFileSync(join(home, "update-check.json"), JSON.stringify({ v: 1, latest: "0.151.3", checkedAt: Date.now(), attemptedAt: Date.now(), firstSeenAt: Date.now() - 3601_000 }));
           writeFileSync(join(home, "update-attempt.json"), JSON.stringify({ version: "0.151.3", failures: 0, result: "fixture due", next: 0 }));
         }
@@ -7349,7 +7349,7 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
                return;
              }
              if (retainedAutoUpdate) {
-              writeFileSync(join(home, "update-settings.json"), JSON.stringify({ v: 1, auto: true, notify: true }));
+              writeFileSync(join(home, "update-settings.json"), JSON.stringify({ v: 1, auto: true, notify: true }), { mode: 0o600 });
               const deadline = Date.now() + 40_000;
               for (;;) {
                 const attempt = JSON.parse(readFileSync(join(home, "update-attempt.json"), "utf8"));
@@ -7856,7 +7856,7 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
             if (watcherSeatRepro && launched.ok) custodyBefore = await readUpgradeCustody();
           }
           if (process.argv.includes("--notify-check-repro")) {
-            writeFileSync(join(home, "update-settings.json"), JSON.stringify({ v: 1, auto: false, notify: true }));
+            writeFileSync(join(home, "update-settings.json"), JSON.stringify({ v: 1, auto: false, notify: true }), { mode: 0o600 });
             writeFileSync(join(home, "update-check.json"), JSON.stringify({ v: 1, attemptedAt: 0 }));
             writeFileSync(join(home, "update-attempt.json"), JSON.stringify({ failures: 0, result: "notify-only due", next: 0 }));
             await sleep(35_000);
@@ -7865,7 +7865,7 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
             return;
           }
           if (process.argv.includes("--desktop-update-repro")) {
-            writeFileSync(join(home, "update-settings.json"), JSON.stringify({ v: 1, auto: true, notify: true }));
+            writeFileSync(join(home, "update-settings.json"), JSON.stringify({ v: 1, auto: true, notify: true }), { mode: 0o600 });
             writeFileSync(join(home, "update-attempt.json"), JSON.stringify({ version: "0.151.3", failures: 0, result: "fixture due", next: 0 }));
             await sleep(35_000);
             const status = await cli("status");
@@ -7888,7 +7888,7 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
           }
           if (process.argv.includes("--auto-update-repro")) {
             check("AU off preserves installed generation", JSON.parse(readFileSync(join(globalPrefix, "lib/node_modules/cotal-ai/package.json"), "utf8")).version === "0.151.2");
-            writeFileSync(join(home, "update-settings.json"), JSON.stringify({ v: 1, auto: true, notify: true }));
+            writeFileSync(join(home, "update-settings.json"), JSON.stringify({ v: 1, auto: true, notify: true }), { mode: 0o600 });
             await sleep(35_000);
             const waiting = await cli("status", "--space", ON);
             check("AU automatic update waits for a running seat", waiting.doc.result?.version === "0.151.2" && waiting.doc.result?.update?.lastResult?.includes("waiting for idle"), waiting);

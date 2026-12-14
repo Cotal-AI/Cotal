@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { fileURLToPath } from "node:url";
+import { acquireLock } from "@cotal-ai/core";
 import { killAndAwaitExit, skipSuite } from "@cotal-ai/smoke-kit";
 import { daemonPaths } from "../daemon/endpoint.js";
 import { renderDaemonUnit, unitReceiptFile } from "../daemon/install.js";
@@ -147,9 +148,13 @@ assert.doesNotMatch(help.text, /^  (?:pnpm )?cotal update \[off\|on\]/m);
 
 const settingsFile = join(home, "update-settings.json");
 const backups = () => readdirSync(home).filter(name => name.startsWith("update-settings.json.corrupt."));
-const damaged = ["{garbage", "", "[]", "null", '{"auto":"yes"}', '{"v":1,"auto":"off","notify":false}', '{"v":2,"auto":false,"notify":false}', Buffer.from([0xff, 0x7b])];
-for (const contents of damaged) {
-  for (const args of [["--notify", "on"], ["--notify", "off"], ["--notify"], ["--auto", "off"], ["--auto", "on"], ["--auto"]]) {
+// Each damaged file and what it still vouches for: a v1 record with one valid boolean keeps that value.
+const damaged: { contents: string | Buffer; known: { auto?: boolean; notify?: boolean } }[] = [
+  ...["{garbage", "", "[]", "null", '{"auto":"yes"}', Buffer.from([0xff, 0x7b])].map(contents => ({ contents, known: {} })),
+  { contents: '{"v":1,"auto":"off","notify":false}', known: { notify: false } },
+];
+for (const { contents, known } of damaged) {
+  for (const args of [["--notify", "on"], ["--notify", "off"], ["--auto", "off"], ["--auto", "on"]]) {
     const before = backups();
     writeFileSync(settingsFile, contents, { mode: 0o600 });
     const text = preference(args);
@@ -159,15 +164,51 @@ for (const contents of damaged) {
     assert.deepEqual(readFileSync(backup), Buffer.from(contents), "backup preserves original bytes");
     assert.equal(statSync(backup).mode & 0o777, 0o600);
     assert.equal(statSync(settingsFile).mode & 0o777, 0o600);
-    assert.equal(text.split("\n").filter(line => line.startsWith("Damaged update settings saved to ")).length, 1);
+    assert.equal(text.split("\n").filter(line => line.startsWith("Damaged update settings were copied to ")).length, 1);
     assert.ok(text.includes(backup), "recovery line names the full backup path");
-    const key = args[0] === "--auto" ? "auto" : "notify";
-    const expected = { v: 1, auto: true, notify: true, [key]: args[1] !== "off" };
-    assert.deepEqual(saved(), expected, "requested choice is applied over defaults");
+    const key = args[0] === "--auto" ? "auto" : "notify", other = key === "auto" ? "notify" : "auto";
+    const expected: Record<string, unknown> = { v: 1, [key]: args[1] === "on", [other]: known[other] ?? false };
+    if (known[other] === undefined) expected.unknown = [other];
+    assert.deepEqual(saved(), expected, "the chosen field is saved and an unknown sibling stays off and marked");
     assert.equal(preference([args[0]!]).includes("Damaged update settings"), false, "repaired reads do not recover again");
     assert.deepEqual(readFileSync(backup), Buffer.from(contents), "later reads leave backup intact");
     assert.equal(backups().length, before.length + 1);
   }
+  for (const flag of ["--notify", "--auto"]) {
+    const before = backups();
+    writeFileSync(settingsFile, contents, { mode: 0o600 });
+    const key = flag === "--auto" ? "auto" : "notify";
+    assert.equal(preference([flag]), `${key === "auto" ? "Automatic updates" : "Update notices"}: ${known[key] === true ? "on" : "off"}`, "an unknown choice reads as off");
+    assert.deepEqual(readFileSync(settingsFile), Buffer.from(contents), "a plain query does not rewrite damaged settings");
+    assert.equal(backups().length, before.length, "a plain query makes no copy");
+  }
+}
+{
+  // A live holder of the settings lock: this process, through the same core lock the writer takes.
+  const held = acquireLock(join(home, "update-settings.lock"), { label: "smoke holder", waitMs: 0 });
+  try {
+    writeFileSync(settingsFile, JSON.stringify({ v: 1, auto: false, notify: false }), { mode: 0o600 });
+    const before = readFileSync(settingsFile);
+    const result = run(["update", "--auto", "on", "--json"]);
+    assert.equal(result.code, 2, "a choice that meets a held settings lock is refused at the boundary");
+    const refusal = JSON.parse(result.text).error;
+    assert.equal(refusal?.code, "CONFLICT");
+    assert.equal(refusal?.cause, undefined, "the refusal carries no internal reason");
+    assert.deepEqual(readFileSync(settingsFile), before, "a refused choice leaves the settings unchanged");
+  } finally { held.release(); }
+}
+{
+  const future = '{"v":2,"auto":false,"notify":false}';
+  const before = backups();
+  writeFileSync(settingsFile, future, { mode: 0o600 });
+  for (const args of [["--auto", "on"], ["--notify", "off"]]) {
+    const result = run(["update", ...args]);
+    assert.notEqual(result.code, 0, "settings of an unsupported version are not written over");
+    assert.equal(readFileSync(settingsFile, "utf8"), future);
+    assert.equal(backups().length, before.length);
+  }
+  // The refused file stays as it was, so the cells after this block start from a readable record again.
+  writeFileSync(settingsFile, JSON.stringify({ v: 1, auto: true, notify: true }), { mode: 0o600 });
 }
 preference(["--notify", "off"]);
 preference(["--auto", "off"]);
@@ -193,7 +234,7 @@ try {
 assert.equal(readFileSync(settingsFile, "utf8"), "{garbage");
 writeFileSync(settingsFile, JSON.stringify({ v: 1, auto: true, notify: true }), { mode: 0o600 });
 assert.equal(existsSync(nativeLog), false, "recovery does not invoke native service tools");
-console.log("PASS damaged preference reads and writes preserve bytes, restore defaults and keep filesystem failures visible");
+console.log("PASS damaged preference writes keep the original bytes, never turn an unknown choice on, and keep filesystem failures visible");
 
 let child: ChildProcess | undefined;
 async function stop() {

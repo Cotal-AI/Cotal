@@ -130,6 +130,7 @@ export class AgentMessaging {
   }
 
   /** Correlates outgoing messages to the host agent's current context/window. */
+  get contextId(): string | undefined { return this._contextId; }
   setContextId(contextId: string | undefined): void {
     const clean = contextId?.trim();
     this._contextId = clean ? clean : undefined;
