@@ -1594,7 +1594,7 @@ test("three unknown answers in a row show the sentence and an action that asks f
     assert.equal(a.node("recovery-panel").hidden, false, "an action is offered");
     assert.equal(a.node("recover").textContent, "Check again");
     a.moveSetup(ended, setupEnds.success);
-    const checks = a.checkArgs.length, calls = a.calls.length;
+    const checks = a.checkArgs.length, calls = a.calls.length, applies = a.applyArgs.length;
     a.holdNextResultRead();
     a.node<HTMLButtonElement>("recover").click(); await settle();
     // One observation: it says so at once and cannot be pressed again while it runs.
@@ -1604,6 +1604,7 @@ test("three unknown answers in a row show the sentence and an action that asks f
     assert.equal(a.receiptReads.taken, 1, "the action read the result");
     assert.equal(a.checkArgs.length, checks, "it does not check for updates");
     assert.equal(a.calls.slice(calls).some(call => ["install", "setup", "start"].includes(call.op)), false, "it starts nothing");
+    assert.equal(a.applyArgs.length, applies, "it applies nothing and runs no finish");
     assert.match(seen(a).applied ?? "", /0\.199\.0/);
     startedNothing(a);
   } finally { a.dom.window.close(); }
