@@ -265,6 +265,7 @@ async function cases(): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, 600));
     const preview = await askAsync(slow, { op: "stop" }, 15_000);
     const slowReply = await reading;
+    // The 8 s here is a wall-clock cut with slack: it shows the member is unknown and the reply came back well inside it, and it does not measure the 2 s timer of the read.
     grade(LINES[13], memberOf(slowReply.frame)?.state === "unknown" && slowReply.ms !== undefined && slowReply.ms < 8_000, { member: kind(memberOf(slowReply.frame)), answeredWithinBound: slowReply.ms !== undefined && slowReply.ms < 8_000 });
     // One request is one process here, so this shows the portrait read holds no lock a Stop needs; it does not show one event loop serving both.
     grade(LINES[14], preview.frame?.ok === true && preview.frame.result?.state === "needs-confirm" && preview.ms !== undefined && preview.ms < 8_000, { state: String(preview.frame?.result?.state ?? "absent"), answeredWithinBound: preview.ms !== undefined && preview.ms < 8_000 });
