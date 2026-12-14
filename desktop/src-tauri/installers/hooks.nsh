@@ -16,6 +16,7 @@ Var CotalCopyAttempt
 Var CotalCopyRetry
 Var CotalSkipped
 Var CotalLastCheck
+Var CotalNotOwner
 
 Function CotalSetupMessage
   ClearErrors
@@ -64,7 +65,9 @@ FunctionEnd
 ; In update mode with /R, every refusal relaunches $INSTDIR\cotal-desktop.exe:
 ; the old app before the copy, or the new app after a finish refusal.
 Function CotalSetupRefused
-  Call CotalSetupMessage
+  ${If} $CotalNotOwner <> 1
+    Call CotalSetupMessage
+  ${EndIf}
   DetailPrint "$CotalMessage"
   SetErrorLevel $CotalCode
   ${If} $CotalUpdateMode = 1
@@ -218,16 +221,16 @@ FunctionEnd
   System::Call 'kernel32::CreateMutexW(p 0, i 0, w "Local\CotalDesktopSetup") p .r0 ?e'
   StrCpy $CotalSetupMutex $0
   Pop $1
+  ; A setup that does not own the mutex writes, reads and clears neither common file: they belong to the setup that does.
   ${If} $CotalSetupMutex = 0
-  ${OrIf} $1 = 183
-    CreateDirectory "$LOCALAPPDATA\CotalSetup"
-    FileOpen $0 "$LOCALAPPDATA\CotalSetup\result.json" w
-    FileWrite $0 '{$\"schema$\":1,$\"outcome$\":$\"refused$\",$\"code$\":21,$\"message$\":$\"Another Cotal setup is running. Wait for it to finish, then retry.$\",$\"activeAgents$\":0,$\"fromVersion$\":null,$\"toVersion$\":$\"$CotalVersion$\",$\"phase$\":$\"mutex$\"}'
-    FileClose $0
-    FileOpen $0 "$LOCALAPPDATA\CotalSetup\message.txt" w
-    FileWrite $0 "Another Cotal setup is running. Wait for it to finish, then retry.$\r$\n"
-    FileClose $0
+    StrCpy $CotalMessage "Cotal couldn't start setup. No files were replaced."
     StrCpy $CotalCode "21"
+    StrCpy $CotalNotOwner 1
+    Call CotalSetupRefused
+  ${ElseIf} $1 = 183
+    StrCpy $CotalMessage "Another Cotal setup is running. Wait for it to finish, then retry."
+    StrCpy $CotalCode "21"
+    StrCpy $CotalNotOwner 1
     Call CotalSetupRefused
   ${EndIf}
   ${IfNot} ${FileExists} "$INSTDIR\cotal-desktop.exe"

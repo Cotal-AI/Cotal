@@ -1117,6 +1117,17 @@ test("a window opened during a running setup says the update is in progress, not
   } finally { a.dom.window.close(); }
 });
 
+test("a window opened during a running setup offers no retry, download or second apply", async () => {
+  const a = await app({ runningAbout: true });
+  try {
+    assert.equal(a.node("applied-update-retry").hidden, true);
+    assert.equal(a.node("settings-download-row").hidden, true);
+    assert.equal(a.node("recovery-panel").hidden, true);
+    assert.equal(a.node("notice").textContent, "");
+    assert.equal(a.calls.some(call => call.op === "install" || call.op === "status"), false);
+  } finally { a.dom.window.close(); }
+});
+
 for (const statusError of ["NOT_RUNNING", "SERVICE_STOPPED", "DAEMON_LOST", "NOT_ANSWERING"]) {
   test(`an installed update keeps progress visible during ${statusError}`, async () => {
     const a = await app({ platform: "win32", appVersion: "0.197.1", installed: true, statusError,
