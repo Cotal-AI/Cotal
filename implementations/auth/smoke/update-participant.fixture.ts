@@ -20,7 +20,8 @@ export interface UpdateParticipantContext {
   cotalHome: string;
   report: Record<string, unknown>;
   label?: string;
-  sessionHome?: string;
+  /** The homes the fixture's one sign-in is saved to, each by the product's own save. Default: the Cotal home. */
+  sessionHome?: string | readonly string[];
   participantRoute?: (broker: string) => Promise<{ url: string; close: () => Promise<void> }>;
   prepareRecords?: (context: { server: string; space: string; auth: Parameters<typeof mintCreds>[0]; owner: string }) => Promise<void>;
   observeHostedManager?: (reader: CotalEndpoint, peer: CotalEndpoint, watchLease: WatchLease) => void;
@@ -149,7 +150,7 @@ export async function prepareUpdateParticipant(context: UpdateParticipantContext
     writeFileSync(sentinel, bundle.sentinelCreds, { mode: 0o600 });
     recordMesh({ space: bundle.space, server: bundle.server, tlsRequired: bundle.tlsRequired, root: project, mode: "user", origin: "manual", ts: new Date().toISOString(), userAuth: { ...bundle.userAuth, remote: true, sentinelCredsPath: sentinel } });
     await refreshRegistrationPolicy({ space: bundle.space });
-    saveIdpSession(context.sessionHome ?? cotalHome, `${origin}/api/auth`, { token: session, expiresAt: Math.floor(Date.now() / 1000) + 3600, sub: "human" });
+    for (const home of [context.sessionHome ?? cotalHome].flat()) saveIdpSession(home, `${origin}/api/auth`, { token: session, expiresAt: Math.floor(Date.now() / 1000) + 3600, sub: "human" });
     setCurrent(account.space);
     assert.equal((await service.readiness()).state, "ready", "real auth service is ready");
     const selected = findMesh(getCurrent()!);

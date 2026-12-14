@@ -223,10 +223,14 @@ const seatLabelOf = (raw: unknown): string | undefined => {
 };
 
 try {
-  // The daemon started with a daemon home reads its sign-in sessions from that home, so the fixture saves its session there.
-  closeParticipant = await prepareUpdateParticipant({ env: fixtureEnv as Record<string, string>, project, cotalHome, report, label: "held-portrait", sessionHome: daemonHome });
+  // Two readers need the one fixture sign-in: the daemon started with a daemon home reads its sessions from that home, and the CLI's spawn reads the Cotal home. The
+  // fixture saves it to both, each by the product's own save, so neither home holds a copied file.
+  closeParticipant = await prepareUpdateParticipant({ env: fixtureEnv as Record<string, string>, project, cotalHome, report, label: "held-portrait", sessionHome: [daemonHome, cotalHome] });
   const space = (report.participant as { space?: string } | undefined)?.space;
   if (!space || !/^[A-Za-z0-9_-]{1,64}$/.test(space)) throw new NotReached(LINES[0]);
+  // Presence only, never content: whether each home holds a session file, and whether this process carries any of the four names that make the CLI's spawn act as a seat.
+  console.log(`INFO R0 sign-in ${JSON.stringify({ sessionInCli: existsSync(join(cotalHome, "idp-sessions.json")), sessionInDaemonHome: existsSync(join(daemonHome, "idp-sessions.json")),
+    seatIdentityInEnv: ["COTAL_NAME", "COTAL_ID", "COTAL_LIFECYCLE_UID", "COTAL_ACCEPTED_TOKEN"].some((name) => Boolean(fixtureEnv[name])) })}`);
   const connector = writeStandInConnector(join(root, "connector"), {
     harness: "held-portrait-stand-in", packageName: "cotal-held-portrait-stand-in", version: "0.0.0", coreEntry: join(repo, "packages/core/dist/index.js"),
     env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: process.env.HOME! },
