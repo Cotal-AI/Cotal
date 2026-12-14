@@ -5434,6 +5434,64 @@ export const scenarios = [
     await page.locator("#service-manage-confirmation").waitFor({ state: "hidden" });
     assert.equal(await page.evaluate(() => document.activeElement?.id), "restart-service", "focus returns to Restart");
   } },
+  // The press's one ownership read is held: Home shows "Checking your connection…" once, with the heading focused and
+  // nothing else running; when the answer comes the line ends, and leaving for Settings meanwhile takes no focus back.
+  // Another copy, or this copy, lands as before; a rejected or unreadable answer on a Home that was healthy offers Repair,
+  // and only pressing Repair asks for one plan and one more ownership read, applying nothing.
+  // Each runs at both widths, so the app owner's darwin-at-560 and win32-at-880 pairs are both covered.
+  ...["darwin", "win32"].flatMap(platform => ["other", "same", "rejected", "malformed"].flatMap(answer =>
+    ["enter", "pointer", "pointer-leave"].map(press => ({ name: `agent-apps-fix-connection-held-${platform}-${answer}-${press}`,
+      state: { ...connectedApps, platform, agentApps: noApps, ownerChangesOnInstall: true }, act: async page => {
+        await openApps(page);
+        await appButton(page, "Install: Claude Code").click();
+        await page.locator("#apps-owner.warning").waitFor();
+        await page.locator('#app-list [data-app="claude"] .app-open').click();
+        await page.evaluate(answer => {
+          const state = window.__renderState;
+          state.holdOwnership = true;
+          if (answer === "same") { state.appManagement = "service"; delete state.serviceOwner; }
+          if (answer === "rejected" || answer === "malformed") state.ownershipAnswer = answer;
+        }, answer);
+      }, expect: async page => {
+        const before = await page.evaluate(() => ({ reads: window.__renderState.ownershipReads ?? 0, ops: (window.__renderState.daemonOps ?? []).length }));
+        if (press === "enter") { await page.locator("#apps-fix-connection").focus(); await page.keyboard.press("Enter"); }
+        else await page.locator("#apps-fix-connection").click();
+        await page.waitForFunction(reads => (window.__renderState.ownershipReads ?? 0) > reads, before.reads);
+        assert.deepEqual(await page.locator("[data-action-progress]:visible").allTextContents(), ["Checking your connection…"], "one visible line while the answer is held");
+        assert.equal(await page.evaluate(() => document.activeElement?.id), "connection-title", "the heading has focus while held");
+        if (press === "pointer-leave") await page.click("#view-settings");
+        await page.evaluate(() => window.__releaseOwnership());
+        await page.waitForFunction(() => !document.querySelector("[data-action-progress]"));
+        if (press === "pointer-leave") {
+          assert.equal(await page.getByRole("tab", { name: "Settings" }).getAttribute("aria-selected"), "true", "the person stays where they went");
+          assert.notEqual(await page.evaluate(() => document.activeElement?.id), "connection-title", "no focus is taken back");
+          await page.click("#view-connection");
+        }
+        const title = await page.locator("#connection-title").textContent();
+        if (answer === "other") {
+          assert.equal(title, "Another copy of Cotal runs the background service");
+          assert.equal(await page.locator("#recover").textContent(), "Repair");
+        } else if (answer === "same") {
+          assert.equal(title, "This computer is connected");
+          assert.equal(await page.locator("#recovery-panel #recover").isVisible(), false);
+        } else {
+          assert.equal(title, "Cotal couldn’t check which copy runs the background service");
+          assert.equal(await page.locator("#connection-description").textContent(), "Repair checks the service and shows you what you can change.");
+          assert.equal(await page.locator("#recover").textContent(), "Repair");
+        }
+        const forbidden = ["agent-apps", "agent-app-install", "agent-app-sign-in", "repair-plan", "repair-apply", "setup", "install", "login", "restart", "stop", "start", "service-disconnect"];
+        assert.deepEqual((await page.evaluate(n => (window.__renderState.daemonOps ?? []).slice(n), before.ops)).filter(op => forbidden.includes(op)), [], "the press starts nothing else");
+        assert.equal(await page.evaluate(() => window.__renderState.ownershipReads) - before.reads, 1, "one ownership read");
+        if (answer === "rejected" || answer === "malformed") {
+          const pressed = await page.evaluate(() => ({ reads: window.__renderState.ownershipReads, plans: window.__renderState.repairPlans ?? 0 }));
+          await page.evaluate(() => { delete window.__renderState.ownershipAnswer; });
+          await page.locator("#recover").click();
+          await page.waitForFunction(plans => (window.__renderState.repairPlans ?? 0) > plans, pressed.plans);
+          assert.equal(await page.evaluate(() => window.__renderState.repairPlans) - pressed.plans, 1, "Repair asks for one plan");
+          assert.equal(await page.evaluate(() => window.__renderState.ownershipReads) - pressed.reads, 1, "and one more ownership read");
+          assert.equal((await page.evaluate(() => window.__renderState.daemonOps ?? [])).filter(op => op === "repair-apply").length, 0, "nothing is applied");
+        }
+      } })))),
 
 ];
 
