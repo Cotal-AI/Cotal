@@ -2,13 +2,13 @@ import { accessSync, constants, statSync } from "node:fs";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { discardLaunchArtifacts, SpawnRefused, rejectionText, type AgentHandle, type LaunchSpec, type RuntimeReference } from "@cotal-ai/core";
-import { seatId } from "@cotal-ai/seat";
+import { MAX_SOCKET_PATH, seatId, socketPath } from "@cotal-ai/seat";
 import { CustodialPtyRuntime, custodyRoot } from "./custodial-pty.js";
 import type { CustodialRuntime, RuntimeReapEvidence } from "./index.js";
 
 /** Why a seat on the hosted runtime starts in the Manager's own process, which ends it when the
  *  Manager stops. A seat with no reason in its spawn is held by a custodian of its own. */
-export type NotCarried = "no-user-service-manager" | "headless" | "once";
+export type NotCarried = "no-user-service-manager" | "headless" | "once" | "socket-path-too-long";
 
 /** The `systemd-run` and environment that start a scope of this user's service manager, or why there
  *  is none. Read once per Manager: a user manager that appears later is used from the next start. */
@@ -68,6 +68,7 @@ function scopeUnitName(lifecycleUid: string, id: string): string {
  * runtime starts every seat, and its handle has no `release`, so a stop ends it as before:
  *  - no user service manager answers;
  *  - a headless launch, which has no terminal for a custodian to hold;
+ *  - a launch whose custodian socket path would be longer than a Unix socket path can be;
  *  - a once launch, whose startup outcome only the in-process runtime reports; the Manager starts it
  *    through {@link HostedPtyRuntime.spawnInProcess}, since a spec does not say it is one.
  * A user manager that answers and then fails to start the scope fails that spawn; the seat is not
@@ -79,6 +80,7 @@ export class HostedPtyRuntime implements CustodialRuntime {
   readonly supportsRelease = true;
   readonly sleepPolicy = "stop" as const;
   private readonly custodial: CustodialPtyRuntime;
+  private readonly root = custodyRoot();
   private readonly scope: ScopeRunner;
   private readonly counts = new Map<NotCarried, number>();
 
@@ -87,7 +89,7 @@ export class HostedPtyRuntime implements CustodialRuntime {
     assignment: { space: string; managerInstanceId: string },
     env: NodeJS.ProcessEnv = process.env,
   ) {
-    this.custodial = new CustodialPtyRuntime(custodyRoot(), assignment);
+    this.custodial = new CustodialPtyRuntime(this.root, assignment);
     this.scope = userScopeRunner(env);
   }
 
@@ -112,6 +114,10 @@ export class HostedPtyRuntime implements CustodialRuntime {
     const lifecycleUid = spec.env?.COTAL_LIFECYCLE_UID;
     if (this.scope === undefined || lifecycleUid === undefined || reference === undefined)
       return this.spawnInProcess(name, spec, cwd, "no-user-service-manager");
+    // A custodian's socket path the kernel cannot hold: decided before any launch, so systemd-run is
+    // never called for this seat, and it starts here as every pty seat did before custody.
+    if (Buffer.byteLength(socketPath(this.root, reference.id)) > MAX_SOCKET_PATH)
+      return this.spawnInProcess(name, spec, cwd, "socket-path-too-long");
     let unit: string;
     try {
       unit = scopeUnitName(lifecycleUid, reference.id);
