@@ -37,18 +37,22 @@ const LIFECYCLE = "heldseatreaderslifecycleuid0";
 
 type Hold = { held?: true; ended?: true; instanceId: string };
 type Seat = { child: "live" | "gone"; unreadable?: true; hold?: Hold };
-type Facts = { drained: Record<string, number>; census: Record<string, number> | "failed"; kept: number; unreadable: boolean };
-type Case = { title: string; seats: Seat[]; storeIsAFile?: true };
+type Facts = { drained: Record<string, number>; census: Record<string, number> | "failed"; censusOutcome: string; kept: number; unreadable: boolean };
+/** What the setup must produce for a cell to be graded at all (`census`, `outcome`), and what a reader that tells the truth does with it.
+ *  Every seat with a hold is a positive: its id must be among the rows `readHeldSeats` keeps. Every refused record must be kept or the
+ *  store marked unreadable. A healthy store (`healthy`) is never marked unreadable and keeps exactly its positives; `mayMark` allows a
+ *  store with a refused record to be marked unreadable, which one truthful way of saying so is. */
+type Case = { title: string; seats: Seat[]; storeIsAFile?: true; census: Record<string, number> | "fails"; outcome: "ok" | "partial" | "none"; healthy?: true; mayMark?: true };
 
 const CASES: Case[] = [
-  { title: "C1 synthetic records: no records, both readers report none", seats: [] },
-  { title: "C2 synthetic records: one refused record, both readers account for it", seats: [{ child: "gone", unreadable: true }] },
+  { title: "C1 synthetic records: no records, both readers report none", seats: [], census: {}, outcome: "ok", healthy: true },
+  { title: "C2 synthetic records: one refused record, both readers account for it", seats: [{ child: "gone", unreadable: true }], census: { refused: 1 }, outcome: "partial", mayMark: true },
   { title: "C3 synthetic records: one held seat and one refused record, both readers account for both",
-    seats: [{ child: "live", hold: { held: true, instanceId: OWN_MANAGER } }, { child: "gone", unreadable: true }] },
-  { title: "C4 synthetic records: one ended seat, both readers report it", seats: [{ child: "gone", hold: { ended: true, instanceId: OWN_MANAGER } }] },
-  { title: "C5 synthetic records: one held seat, both readers report it", seats: [{ child: "live", hold: { held: true, instanceId: OWN_MANAGER } }] },
-  { title: "C6 synthetic records: one seat held for another Manager, both readers report it", seats: [{ child: "live", hold: { held: true, instanceId: OTHER_MANAGER } }] },
-  { title: "C7 synthetic store: a store neither reader can list, the census fails and the other marks it unreadable", seats: [], storeIsAFile: true },
+    seats: [{ child: "live", hold: { held: true, instanceId: OWN_MANAGER } }, { child: "gone", unreadable: true }], census: { held: 1, refused: 1 }, outcome: "partial", mayMark: true },
+  { title: "C4 synthetic records: one ended seat, both readers report it", seats: [{ child: "gone", hold: { ended: true, instanceId: OWN_MANAGER } }], census: { ended: 1 }, outcome: "ok", healthy: true },
+  { title: "C5 synthetic records: one held seat, both readers report it", seats: [{ child: "live", hold: { held: true, instanceId: OWN_MANAGER } }], census: { held: 1 }, outcome: "ok", healthy: true },
+  { title: "C6 synthetic records: one seat held for another Manager, both readers report it", seats: [{ child: "live", hold: { held: true, instanceId: OTHER_MANAGER } }], census: { held: 1 }, outcome: "ok", healthy: true },
+  { title: "C7 synthetic store: a store neither reader can list, the census fails and the other marks it unreadable", seats: [], storeIsAFile: true, census: "fails", outcome: "none" },
 ];
 
 const boot = bootToken();
@@ -63,11 +67,11 @@ const counts = (states: string[]): Record<string, number> => {
   return out;
 };
 
-function writeSeat(root: string, seat: Seat): void {
+function writeSeat(root: string, seat: Seat): string {
   const id = seatId();
   const dir = join(root, id);
   mkdirSync(dir, { mode: 0o700 });
-  if (seat.unreadable) { writeFileSync(join(dir, "record.json"), "{not json", { mode: 0o600 }); return; }
+  if (seat.unreadable) { writeFileSync(join(dir, "record.json"), "{not json", { mode: 0o600 }); return id; }
   const record = {
     version: 1, id, name: "synthetic-seat", socket: join(dir, "seat.sock"), token: "synthetic-token",
     custodianPid: process.pid, childPid: process.pid,
@@ -76,12 +80,19 @@ function writeSeat(root: string, seat: Seat): void {
   };
   writeFileSync(join(dir, "record.json"), `${JSON.stringify(record)}\n`, { mode: 0o600 });
   if (seat.hold) writeFileSync(join(dir, "hold.json"), JSON.stringify({ ...seat.hold, lifecycleUid: LIFECYCLE, releasedAt: "2026-12-14T00:00:00.000Z" }), { mode: 0o600 });
+  return id;
 }
+
+const sameCounts = (a: Record<string, number>, b: Record<string, number>): boolean => {
+  const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
+  return [...keys].every((key) => (a[key] ?? 0) === (b[key] ?? 0));
+};
 
 async function ask(testCase: Case, index: number): Promise<{ facts: Facts; accounted: boolean | undefined }> {
   const root = join(scratch, `store-${index}`);
+  const written: Array<{ id: string; seat: Seat }> = [];
   if (testCase.storeIsAFile) writeFileSync(root, "not a directory", { mode: 0o600 });
-  else { mkdirSync(root, { mode: 0o700 }); for (const seat of testCase.seats) writeSeat(root, seat); }
+  else { mkdirSync(root, { mode: 0o700 }); for (const seat of testCase.seats) written.push({ id: writeSeat(root, seat), seat }); }
   process.env.COTAL_SEAT_ROOT = root;
   let drained: Record<string, number> = {};
   try { drained = counts((await drainSeats(root)).map((entry) => entry.state)); } catch { drained = { threw: 1 }; }
@@ -93,20 +104,33 @@ async function ask(testCase: Case, index: number): Promise<{ facts: Facts; accou
   // A census over a store with a refused record still prints its entries and ends as a partial outcome, so the entries are read whenever
   // they are printed, and only a run that printed none is a census that failed.
   let entries: Array<{ id: string; state: string }> | undefined;
+  let outcome = "none";
   try {
-    const listed = (JSON.parse(run.stdout) as { result: { entries?: Array<{ id: string; state: string }> } | null }).result?.entries;
+    const document = JSON.parse(run.stdout) as { outcome?: unknown; result: { entries?: Array<{ id: string; state: string }> } | null };
+    const listed = document.result?.entries;
     entries = Array.isArray(listed) ? listed : undefined;
+    outcome = typeof document.outcome === "string" && ["ok", "partial", "refused", "failed", "unknown", "no-op"].includes(document.outcome) ? document.outcome : "other";
   } catch { entries = undefined; }
   const read = await readHeldSeats();
-  const keptIds = new Set(read.seats.map((seat) => seat.id));
-  const facts: Facts = { drained, census: entries === undefined ? "failed" : counts(entries.map((entry) => entry.state)), kept: read.seats.length, unreadable: read.unreadable !== undefined };
-  const censusMustFail = testCase.storeIsAFile === true;
-  // A census that failed where it should answer, or answered where it should fail, means the cell's setup did not hold.
-  if (censusMustFail !== (entries === undefined)) return { facts, accounted: undefined };
-  const accounted = censusMustFail
-    ? read.unreadable !== undefined
-    : entries!.filter((entry) => ["held", "ended", "refused"].includes(entry.state)).every((entry) => keptIds.has(entry.id) || read.unreadable !== undefined);
-  return { facts, accounted };
+  const kept = new Set(read.seats.map((seat) => seat.id));
+  const marked = read.unreadable !== undefined;
+  const facts: Facts = { drained, census: entries === undefined ? "failed" : counts(entries.map((entry) => entry.state)), censusOutcome: outcome, kept: read.seats.length, unreadable: marked };
+
+  // The setup must have produced exactly what the case says, or the cell says nothing about the readers.
+  const wantCensus = testCase.census;
+  const setupHeld = wantCensus === "fails" ? entries === undefined : entries !== undefined && sameCounts(counts(entries.map((entry) => entry.state)), wantCensus) && outcome === testCase.outcome;
+  if (!setupHeld) return { facts, accounted: undefined };
+  if (wantCensus === "fails") return { facts, accounted: marked && read.seats.length === 0 };
+
+  // Each written seat the census lists as held or ended is a positive: the reader must keep exactly that id. A refused record is kept or
+  // the whole store is marked unreadable; a healthy store is never marked and keeps nothing it was not given.
+  const positives = written.filter(({ seat }) => seat.hold !== undefined).map(({ id }) => id);
+  const refused = written.filter(({ seat }) => seat.unreadable === true).map(({ id }) => id);
+  const keepsPositives = positives.every((id) => kept.has(id));
+  const accountsForRefused = refused.every((id) => kept.has(id)) || marked;
+  const healthyOk = testCase.healthy !== true || (!marked && kept.size === positives.length);
+  const markedOk = testCase.mayMark === true || !marked;
+  return { facts, accounted: keepsPositives && accountsForRefused && healthyOk && markedOk };
 }
 
 const graded = new Map<string, boolean>();
