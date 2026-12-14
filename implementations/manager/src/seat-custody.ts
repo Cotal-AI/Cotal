@@ -19,7 +19,6 @@ import type { Manager } from "./manager.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 
-/** Keep launch provenance independent of status and runtime wire contracts. */
 /** Why a hosted runtime starts this launch in the Manager's process: a once task, whose startup
  *  outcome only the in-process runtime reports. Undefined for every other runtime and launch. */
 function inProcessSeat(runtime: ExecutionRuntime, spec: LaunchSpec, once: boolean): NotCarried | undefined {
@@ -27,6 +26,7 @@ function inProcessSeat(runtime: ExecutionRuntime, spec: LaunchSpec, once: boolea
   return once && !spec.headless ? "once" : undefined;
 }
 
+/** Keep launch provenance independent of status and runtime wire contracts. */
 export function watchConnectorHolder(handle: AgentHandle, holder: Awaited<ReturnType<typeof retainConnectorSeat>>): void {
   if (!holder.active) return;
   holder.launched(handle.pid);
