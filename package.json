@@ -1541,6 +1541,7 @@
     "smoke:opencode-tool-closed": "tsx extensions/connector-opencode/smoke/tool-input-closed.smoke.ts",
     "smoke:pi-tool-closed": "tsx extensions/pi/smoke/tool-input-closed.smoke.ts",
     "smoke:pi-send-refusal": "tsx extensions/pi/smoke/send-refusal.smoke.ts",
+    "smoke:pi-model-read-no-write": "tsx extensions/pi/smoke/list-models-no-write.smoke.ts",
     "smoke:pi-commands": "tsx extensions/pi/smoke/commands.smoke.ts",
     "smoke:pi-list-models": "tsx extensions/pi/smoke/list-models.smoke.ts",
     "smoke:pi-role-hold": "tsx extensions/pi/smoke/role-hold.smoke.ts",
