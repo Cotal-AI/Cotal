@@ -261,12 +261,18 @@ async function steer($, { id, text, prompt }) {
   return { op: 'steer', outcome: 'queued' };
 }
 
-// Record what became of the words queued under `id`, and answer each settle parked on them.
-function settled(id, outcome) {
+// Record what became of the words queued under `id`, and answer each settle parked on them. Words
+// that were appended carry `row`, the id Claude Code stored their row under.
+function settled(id, outcome, row) {
   const record = settles.get(id);
   if (!record || record.outcome !== undefined) return;
   record.outcome = outcome;
-  for (const resolve of record.waiters.splice(0)) resolve({ op: 'settle', outcome });
+  if (row !== undefined) record.row = row;
+  for (const resolve of record.waiters.splice(0)) resolve(settleAnswer(record));
+}
+
+function settleAnswer({ outcome, row }) {
+  return { op: 'settle', outcome, ...(outcome === 'appended' ? { row } : {}) };
 }
 
 // What became of the words a `steer` request queued: at once when that is known, else when it is.
@@ -274,7 +280,7 @@ function settled(id, outcome) {
 function settle(_$, { steer: id }) {
   const record = settles.get(id);
   if (!record) return { op: 'settle', outcome: 'unknown' };
-  if (record.outcome !== undefined) return { op: 'settle', outcome: record.outcome };
+  if (record.outcome !== undefined) return settleAnswer(record);
   return new Promise((resolve) => record.waiters.push(resolve));
 }
 
@@ -292,7 +298,7 @@ async function handOver($) {
       }).catch(() => undefined);
       if (!row?.uuid) break;
       steers.shift();
-      settled(id, 'appended');
+      settled(id, 'appended', row.uuid);
       stored += 1;
     }
   } finally {

@@ -7761,7 +7761,10 @@ the launch's first command included, is one item under the `id` its reply carrie
   transcript, fixed at acceptance. A command carries `target` and `name`, `args: true` when its args
   were non-empty, and `output: { bytes }`, the UTF-8 size of the answer it took (0 for an empty
   answer), absent before any. `run` is `{ threadId, runId, messageId? }`, each `[^\s\p{C}]{1,128}`,
-  where the item's turn shows in the agent's event transcript, absent while unplaced.
+  where the item's turn shows in the agent's event transcript, absent while unplaced. A steer's
+  `run` gains `messageId` once its words were appended: the id of the message they show as in that
+  run. It stays absent when the connector cannot name that id, and a caller ties a steer to a
+  transcript message only by an equal `messageId`.
 - **What `sent-item` returns.** The item's `state` with its message, `text` (a turn's words or a
   command's args, when there are any), and `output` (a command's answer, when it reported one). A
   body is marked in `cut` as `{ of, kept }`, its UTF-8 bytes as accepted and as returned, exactly when
@@ -9681,6 +9684,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-12-13 | **A steer's read-back row names its words' message (§13.22), additive.** A steer item's `run` gains `messageId` once its words were appended, the id of the message they show as in that run, when the connector can name it. A caller ties a steer to a transcript message only by an equal `messageId`. No revision change. |
 | 2026-12-10 | **The agent's `turn-now` (§6, §13.22), additive.** The `agent` endpoint is revision 13. `turn-now` gives the agent a turn on its owner's words ahead of everything queued and stops the turn it runs, in one step; the agent starts nothing until the stop answers, so the stop never reaches the new words. It answers `{ id, stopped, where, ahead?, as }` within 10 s, so a caller sets a deadline of at least 11 s, and a key or a second delivery answers the first answer. Presence `agentEndpoint` gains an optional `turnNow`. Earlier commands and their digests are unchanged. |
 | 2026-12-10 | **A steer whose words wait in the connector's list is `pending`, and is an item of the read-back store (§6, §13.22), clarification and additive presence.** `steer` no longer answers `delivered` for words a connector holds in its own list and the harness has not taken. The `steer-state` detail gains the state `pending`, answered as `unavailable`, outcome `unknown`, so the first answer and a repeat read what the steer is in: `delivered` once the harness accepted the words for the turn, `refused` with `failed-precondition` when the turn ended first, `unknown` when the connector cannot tell. At most 5 steers wait at once. Each steer is a `sent` item from its hand-over, `taken` until it settles, so the store's `seq` moves when it does. Presence `agentEndpoint` gains the optional words `steerReach` (`next-request` or `tool-boundary`) and `steerAs` (`user` or `note`), shown only while `steer` is true and the connector can say. No command, schema or digest of the `agent` cluster changes. |
 | 2026-12-09 | **The plugin channel rail is written down (§7.1), additive.** In a space whose route is enabled, read ACL entries cover a channel only on their own rail and, for a plugin channel, only for the same literal plugin id. Plugin channel joins, mention notices and history reads need both the live and the issued read list. The section states live delivery, replay and deduplication on a plugin channel, the two new `readHistory` refusals, the withheld `durableJoin`, the drop of `ext` names on CHAT, and the refusals on a changed route. |

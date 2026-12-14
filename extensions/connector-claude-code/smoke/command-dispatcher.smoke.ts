@@ -39,6 +39,7 @@ import { createSentStore } from "../../connector-core/dist/sent-store.js";
 import { SteerLane } from "../../connector-core/dist/steer-lane.js";
 import { createModelLane } from "../../connector-core/dist/agent-model.js";
 import { commandSocketPath, openCommandFeed, type CommandFeed } from "../src/command-feed.js";
+import { steerMessageId } from "../src/agui-map.js";
 import { claudeCommands, commandTurns } from "../src/commands.js";
 import { createClaudeHandle } from "../src/hooks.js";
 
@@ -52,6 +53,8 @@ const children = new Set<ChildProcess>();
 const warnings: string[] = [];
 const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 const BOUNDS = { runMs: 400, interruptMs: 400 };
+/** The id the mod's suite stand-in says Claude Code stored a steer's row under. */
+const STORED = "0f9a3c2e-5b7d-4e1a-9c3b-2d4e6f8a1b3c";
 
 async function until(cond: () => boolean, ms = 5_000): Promise<boolean> {
   for (const end = Date.now() + ms; Date.now() < end; await wait(20)) if (cond()) return true;
@@ -295,7 +298,7 @@ async function steering(): Promise<void> {
     if (!held) return { seen, result };
     held.catch(() => {});
     const asked = await reader?.next();
-    if (asked) await answer(asked, { op: "settle", outcome: "appended" });
+    if (asked) await answer(asked, { op: "settle", outcome: "appended", row: STORED });
     await Promise.race([held, wait(3_000)]);
     return { seen, result: "queued" };
   };
@@ -322,7 +325,7 @@ async function settling(): Promise<void> {
   check("a steer on the plugin seat names how its words reach the turn: at the next tool boundary, as the owner's note",
     (dispatch as unknown as { reach?: string }).reach === "tool-boundary" && (dispatch as unknown as { as?: string }).as === "note", dispatch);
   let n = 0;
-  type Pending = { pending?: Promise<string> } | undefined;
+  type Pending = { pending?: Promise<unknown> } | undefined;
   const queue = async (text: string): Promise<{ req?: Request; handed: unknown }> => {
     const handing = dispatch.steer(dispatch.steerTarget(RUN), { id: `st${++n}`, text }).then((v) => v as unknown as Pending, (e: unknown) => e);
     const req = await reader?.next();
@@ -333,12 +336,15 @@ async function settling(): Promise<void> {
     (handed as Pending)?.pending?.catch(() => {});
     return { req, handed };
   };
-  const pendingOf = (handed: unknown): Promise<string> | undefined => (handed as Pending)?.pending;
-  const outcomeOf = (p: Promise<string> | undefined): Promise<unknown> => (p ? p.then((v) => v, (e: unknown) => e) : Promise.resolve("no pending"));
+  const pendingOf = (handed: unknown): Promise<unknown> | undefined => (handed as Pending)?.pending;
+  // A settled steer reads as JSON, so a cell compares the whole value.
+  const outcomeOf = (p: Promise<unknown> | undefined): Promise<unknown> => (p ? p.then((v) => JSON.stringify(v), (e: unknown) => e) : Promise.resolve("no pending"));
+  const APPENDED = JSON.stringify({ outcome: "appended", messageId: `${STORED}#0` });
+  const DROPPED = JSON.stringify({ outcome: "dropped" });
   const settle = async (outcome: string, text: string): Promise<{ asked?: Request; req?: Request; result: unknown }> => {
     const a = await queue(text);
     const asked = await reader?.next();
-    if (asked) await answer(asked, { op: "settle", outcome });
+    if (asked) await answer(asked, { op: "settle", outcome, ...(outcome === "appended" ? { row: STORED } : {}) });
     return { asked, req: a.req, result: await Promise.race([outcomeOf(pendingOf(a.handed)), wait(3_000).then(() => "still parked")]) };
   };
 
@@ -350,11 +356,12 @@ async function settling(): Promise<void> {
   void parked.then(() => { done = true; });
   await wait(100);
   check("steer resolves at once with its words pending, and nothing has settled", typeof pendingOf(a.handed)?.then === "function" && !done, a.handed);
-  if (asked) await answer(asked, { op: "settle", outcome: "appended" });
-  check("the mod's appended settles the words as appended", (await Promise.race([parked, wait(3_000).then(() => "still parked")])) === "appended");
+  if (asked) await answer(asked, { op: "settle", outcome: "appended", row: STORED });
+  const appended = await Promise.race([parked, wait(3_000).then(() => "still parked")]);
+  check("the mod's appended settles the words as appended, named by the message the event mapper gives the row it stored", appended === APPENDED && appended === JSON.stringify({ outcome: "appended", messageId: steerMessageId(STORED) }), appended);
 
   const dropped = await settle("dropped", "no semicolons");
-  check("the mod's dropped settles the words as dropped", dropped.result === "dropped", dropped.result);
+  check("the mod's dropped settles the words as dropped", dropped.result === DROPPED, dropped.result);
   const foreign = await settle("unknown", "tabs again");
   check("a mod that does not hold the steer leaves the words unknown, never appended and never a refusal",
     foreign.result instanceof Error && !(foreign.result instanceof SteerRefused), foreign.result);
@@ -363,11 +370,11 @@ async function settling(): Promise<void> {
   const askedFirst = await reader?.next();
   const second = await queue("second words");
   const askedSecond = await reader?.next();
-  if (askedSecond) await answer(askedSecond, { op: "settle", outcome: "appended" });
+  if (askedSecond) await answer(askedSecond, { op: "settle", outcome: "appended", row: STORED });
   if (askedFirst) await answer(askedFirst, { op: "settle", outcome: "dropped" });
   const both = await Promise.race([Promise.all([outcomeOf(pendingOf(first.handed)), outcomeOf(pendingOf(second.handed))]), wait(3_000).then(() => "still parked")]);
   check("two steers parked at once settle each under its own request, whichever the mod answers first",
-    askedFirst?.steer === first.req?.id && askedSecond?.steer === second.req?.id && JSON.stringify(both) === JSON.stringify(["dropped", "appended"]), { both, askedFirst, askedSecond });
+    askedFirst?.steer === first.req?.id && askedSecond?.steer === second.req?.id && JSON.stringify(both) === JSON.stringify([DROPPED, APPENDED]), { both, askedFirst, askedSecond });
 
   const left = await queue("lost with the reader");
   const askedLeft = await reader?.next();

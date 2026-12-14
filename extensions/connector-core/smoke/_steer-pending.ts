@@ -4,7 +4,7 @@
  * error `unavailable`, outcome `unknown`, with one `steer-state` detail whose state is `pending`, which
  * keeps the steer output schema and its digest. The other shape is `ok` with `delivered: "pending"`.
  */
-import { SteerRefused, type DisplayedRun, type SteerDispatcher } from "../src/steer-lane.js";
+import { SteerRefused, type DisplayedRun, type SteerDispatcher, type SteerSettled } from "../src/steer-lane.js";
 
 interface Probe {
   readonly ok?: boolean;
@@ -35,9 +35,10 @@ export function pendingId(answer: unknown): string | undefined {
 /** How the connector says its words reached the harness's turn or did not. */
 export type Settle = "appended" | "dropped";
 
-/** One steer's words held as pending, until the suite settles them. */
+/** One steer's words held as pending, until the suite settles them. `messageId`, with `appended`, is
+ *  the id the connector names the words' message by. */
 export interface PendingGate {
-  settle(outcome: Settle): void;
+  settle(outcome: Settle, messageId?: string): void;
   fail(error: unknown): void;
 }
 
@@ -56,7 +57,10 @@ export function pendingFake(open = "run-a", slow = false) {
     },
     steer: (_handle: string, words: { id: string; text: string }) => {
       calls.push(words.text);
-      const pending = new Promise<Settle>((resolve, reject) => gates.push({ settle: resolve, fail: reject }));
+      const pending = new Promise<SteerSettled>((resolve, reject) => gates.push({
+        settle: (outcome, messageId) => resolve(outcome === "appended" && messageId !== undefined ? { outcome, messageId } : { outcome }),
+        fail: reject,
+      }));
       // A lane that never reads `pending` must not turn a failed settle into an unhandled rejection.
       pending.catch(() => {});
       // With `slow`, the connector takes the words but resolves `steer` only when the suite releases it,

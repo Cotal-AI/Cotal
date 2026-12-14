@@ -28,8 +28,9 @@ export const SENT_ITEM_REPLY_CEILING = 524288;
  * step an admitted item can still need fits: a take and an end for each of 9 unfinished entries, two
  * late reports for each of the 128 kept items, and two steps for each of revision 9's 5 steers. The
  * steer lane holds at most that many steers waiting at once (`STEER_PENDING_MAX`), plus the one being
- * handed over. A steer's row takes no late `run` or `output` report, so the two steps the reserve
- * keeps for each kept row cover the one step that settles it.
+ * handed over. A steer's row takes no late `output` report and at most one late `run`, the message
+ * its words show as, so the two steps the reserve keeps for each kept row cover that and the step
+ * that settles it.
  */
 export const SENT_SEQ_RESERVE = 9 * 2 + AGENT_SENT_ITEMS_MAX * 2 + 5 * 2;
 
@@ -105,6 +106,13 @@ function previewOf(text: string): string | undefined {
 
 const isRunToken = (s: unknown): s is string =>
   typeof s === "string" && /^[^\s\p{C}]+$/u.test(s) && Array.from(s).length <= AGENT_SENT_RUN_ID_MAX;
+
+/** Whether a late `run` report may land on `kept`. A steer's run is the one it was for, fixed at
+ *  admission, so a report may only add the message its words show as, once. */
+function runLands(kept: Row | undefined, run: SentRun): boolean {
+  if (kept?.kind !== "steer") return true;
+  return run.messageId !== undefined && kept.run?.messageId === undefined && kept.run?.threadId === run.threadId && kept.run?.runId === run.runId;
+}
 
 export interface SentStoreOptions {
   /** Whether the seat's connection authenticates its owner. Otherwise the store keeps nothing. */
@@ -226,7 +234,7 @@ export function createSentStore(o: SentStoreOptions): SentStore {
 
   const reports: SentReports = {
     run(id, run) {
-      if (!isRunToken(run?.threadId) || !isRunToken(run?.runId) || (run.messageId !== undefined && !isRunToken(run.messageId))) return;
+      if (!isRunToken(run?.threadId) || !isRunToken(run?.runId) || (run.messageId !== undefined && !isRunToken(run.messageId)) || !runLands(rows.get(id), run)) return;
       late(id, (r) => { r.run = { threadId: run.threadId, runId: run.runId, ...(run.messageId !== undefined ? { messageId: run.messageId } : {}) }; });
     },
     output(id, output) {
