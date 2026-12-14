@@ -132,6 +132,9 @@ const statusKeyNames = (status: object): string => {
   const known = keys.filter((key) => (STATUS_KEYS as readonly string[]).includes(key)).sort();
   return `${known.join(",")}${keys.length > known.length ? `+${keys.length - known.length}-unlisted` : ""}`;
 };
+/** Why a hosted Manager has not started, as the stable code its status row carries (bin/daemon/manager-start-failure.ts, the keys of `failures`). The row's reason and next-step text are not printed. */
+const STARTUP_FAILURES = ["connector-setup-failed", "connector-generation-mismatch", "sign-in-required", "folder-protection", "update-pending", "space-unavailable", "permission-denied",
+  "local-state-error", "manager-cleanup-repair-required", "start-failed", "service-manager-silent"] as const;
 /** The availability words of a service portrait (desktop/src/service-manage.ts, `ServicePortrait`) and the states of the stop and start replies (bin/daemon/desktop.ts). */
 const AVAILABILITY = ["running", "stopped", "absent", "unknown"] as const;
 const POWER_STATES = ["needs-confirm", "stopped", "start-requested"] as const;
@@ -197,8 +200,9 @@ try {
   const settled = (row: { state?: string; instanceId?: string } | undefined): boolean => row?.state === "answering" && typeof row.instanceId === "string";
   let polls = 0;
   // What the last status read looked like, as numbers and words. Status is read without --space: with it, a space that has no Manager row is a refusal and not a row.
-  const lastStatus: { exit: number | "timeout" | "none"; outcome: string; code: string; causeCode: string; resultObject: boolean; managerRows: number | null; keys: string } =
-    { exit: "none", outcome: "absent", code: "absent", causeCode: "absent", resultObject: false, managerRows: null, keys: "" };
+  const lastStatus: { exit: number | "timeout" | "none"; outcome: string; code: string; causeCode: string; resultObject: boolean; managerRows: number | null; keys: string;
+    startupFailure: string; restarts: number | null; hasReason: boolean } =
+    { exit: "none", outcome: "absent", code: "absent", causeCode: "absent", resultObject: false, managerRows: null, keys: "", startupFailure: "absent", restarts: null, hasReason: false };
   // Only a Manager that has not answered yet is worth waiting for. Setup names that as LIFECYCLE_BLOCKED with the Manager's state as its cause (setup.ts, managerNotAnswering);
   // any other refusal is a prerequisite that waiting does not change, so status is read once and the run says so.
   const waitsForManager = !settled(managerRow) && setupEnvelope?.error?.code === "LIFECYCLE_BLOCKED" && ["STARTING", "RESTARTING", "STOPPING"].includes(setupEnvelope?.error?.cause?.code);
@@ -218,6 +222,11 @@ try {
       const rows = Array.isArray(status?.managers) ? status.managers as Array<{ space?: string; state?: string; instanceId?: string }> : undefined;
       lastStatus.managerRows = rows?.length ?? null;
       managerRow = rows?.find((row) => row.space === space);
+      // Why the Manager has not started, as the product's own stable code; the row's reason and next-step sentences are never printed, only whether a reason is present.
+      const failure = managerRow as { startupFailure?: unknown; restarts?: unknown; reason?: unknown } | undefined;
+      lastStatus.startupFailure = closedWord(failure?.startupFailure, STARTUP_FAILURES);
+      lastStatus.restarts = typeof failure?.restarts === "number" && Number.isSafeInteger(failure.restarts) ? failure.restarts : null;
+      lastStatus.hasReason = typeof failure?.reason === "string" && failure.reason.length > 0;
       return settled(managerRow) || !waitsForManager;
     }, SETUP_BUDGET_MS);
   }
@@ -235,10 +244,14 @@ try {
   seatStart = seatPid ? processStartToken(seatPid) : undefined;
   const entries = await drainSeats(seatRoot).catch(() => []);
   const custodied = entries.filter((entry) => entry.state === "live-child").length;
+  // The facts behind R0 print as short lines of their own, each under the 330 characters a receipt filter keeps, before the cell's own line.
+  console.log(`INFO R0 setup ${JSON.stringify({ installed, setupExit: setupRun.timeout ? "timeout" : setupRun.exit, setupOutcome, setupCode, setupCauseCode, setupStep })}`);
+  console.log(`INFO R0 manager ${JSON.stringify({ managerState: managerWord, managerStartupFailure: lastStatus.startupFailure, managerRestarts: lastStatus.restarts, managerHasReason: lastStatus.hasReason })}`);
+  console.log(`INFO R0 status ${JSON.stringify({ statusPolls: polls, statusExit: lastStatus.exit, statusOutcome: lastStatus.outcome, statusCode: lastStatus.code, statusCauseCode: lastStatus.causeCode,
+    statusResultObject: lastStatus.resultObject, statusManagerRows: lastStatus.managerRows })}`);
+  console.log(`INFO R0 status-keys ${lastStatus.keys}`);
   grade(LINES[0], userctl(["show-environment"])?.status === 0 && answering && appeared === true && seatStart !== undefined && custodied === 1,
-    { userManager: true, installed, setupExit: setupRun.timeout ? "timeout" : setupRun.exit, setupOutcome, setupCode, setupCauseCode, setupStep, managerState: managerWord, statusPolls: polls,
-      statusExit: lastStatus.exit, statusOutcome: lastStatus.outcome, statusCode: lastStatus.code, statusCauseCode: lastStatus.causeCode, statusResultObject: lastStatus.resultObject, statusManagerRows: lastStatus.managerRows, statusKeys: lastStatus.keys, hostedManager: answering,
-      seatStarted: appeared === true, censusEntries: entries.length, custodied });
+    { userManager: true, hostedManager: answering, seatStarted: appeared === true, censusEntries: entries.length, custodied });
   need(LINES[0]);
   grade(LINES[1], named, { installed, receiptNamesUnit: receipt?.unit === unitName, loaded: unitState === "loaded", fileListed: listUnitFiles().includes(unitName) });
   need(LINES[1]);
