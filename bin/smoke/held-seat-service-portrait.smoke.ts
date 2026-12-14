@@ -37,7 +37,6 @@ import { pathToFileURL } from "node:url";
 import { drainSeats, processStartToken } from "@cotal-ai/seat";
 import { runBounded, writeStandInConnector, type BoundedCommandResult } from "@cotal-ai/smoke-kit";
 import { prepareUpdateParticipant } from "../../implementations/auth/smoke/update-participant.fixture.js";
-import { CONNECTOR_SETUP_REFUSAL } from "../daemon/protocol.js";
 
 const repo = resolve(import.meta.dirname, "../..");
 const cli = join(repo, "bin", "dist", "cotal.js");
@@ -146,8 +145,11 @@ const causeCode = (value: unknown): string => closedWord(value, CAUSE_CODES);
  *  `signal <name>` or `timed out after <ms>ms, signal <name>`. Only that exact prefix is matched, and only a fixed word and a bounded exit number leave this function:
  *  the reason, the stderr line and any other matched text are read in memory and never kept or printed. A reason that does not match is `unclassified`, which is
  *  not a statement that the child never ran. */
+// Written out here, not imported: `CONNECTOR_SETUP_REFUSAL` lives in bin/daemon/protocol.ts, which value-imports `@cotal-ai/auth`, and the fixture above loads the same package
+// from its source. Two copies of it in one process register the auth service twice and the process ends at import. The sentence is the one at bin/daemon/protocol.ts:31.
+const CONNECTOR_SETUP_REFUSAL_SENTENCE = "hosted connector reconciliation failed";
 function classifySeedFailure(reason: unknown): { cause: "child-exited" | "child-killed-by-signal" | "child-timed-out" | "unclassified"; exit: number | null } {
-  const prefix = `${CONNECTOR_SETUP_REFUSAL}: replacement connector reconciliation failed (`;
+  const prefix = `${CONNECTOR_SETUP_REFUSAL_SENTENCE}: replacement connector reconciliation failed (`;
   if (typeof reason !== "string" || !reason.startsWith(prefix)) return { cause: "unclassified", exit: null };
   // The parenthesis must close: a sentence cut short, or one with no cause, is malformed and stays unclassified.
   const rest = reason.slice(prefix.length), close = rest.indexOf(")");
