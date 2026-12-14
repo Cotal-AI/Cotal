@@ -111,18 +111,19 @@ export const PRIMITIVES: Readonly<Record<string, PrimitiveSpec>> = deepFreeze({
   spawn: {
     kind: "spawn",
     nameRequired: false,
-    options: ["name", "cwd", "placement", "worktree", "join", "role", "permits", "supervise", "onFork", "events", "runtime"],
+    options: ["name", "cwd", "placement", "worktree", "join", "role", "agent", "launchOptions", "permits", "supervise", "onFork", "events", "runtime"],
     optionsAt: 1,
     // `placement` is HASHED, beside `cwd`: the target is half the answer to "where does this seat
     // live". A replay that edits the target must diverge as a migration, not silently reuse the
     // resolution taken against the old instance (#1616 item 3). `events` and `runtime` are launch
-    // policy, like `supervise`, so they are not hashed.
-    hashedOptions: ["cwd", "placement", "worktree", "join", "role"],
+    // policy, like `supervise`, so they are not hashed. `agent` and `launchOptions` choose what runs
+    // the seat, so they are hashed, and only when present.
+    hashedOptions: ["cwd", "placement", "worktree", "join", "role", "agent", "launchOptions"],
     hashesSubject: true,
     scope: null,
     signature:
-      "spawn(persona, { name?, cwd?, placement?, worktree?, join?, role?, permits?, supervise?, onFork?, events?, runtime? }) -> AgentHandle",
-    doc: "Bring an agent into the run. persona is a catalog name, { persona, model?, variant? }, or an inline persona { name, prompt, role?, model?, variant?, description?, subscribe?, allowSubscribe?, allowPublish?, capabilities?, endpoints?, save? } hashed and journalled whole. Permits are budgets whose violation is catchable; supervise is a declarative restart policy; events: false starts the agent without an event plane; runtime names the terminal runtime for this one seat.",
+      "spawn(persona, { name?, cwd?, placement?, worktree?, join?, role?, agent?, launchOptions?, permits?, supervise?, onFork?, events?, runtime? }) -> AgentHandle",
+    doc: "Bring an agent into the run. persona is a catalog name, { persona, model?, variant? }, or an inline persona { name, prompt, role?, model?, variant?, description?, subscribe?, allowSubscribe?, allowPublish?, capabilities?, endpoints?, save? } hashed and journalled whole. Permits are budgets whose violation is catchable; supervise is a declarative restart policy; events: false starts the agent without an event plane; runtime names the terminal runtime for this one seat; agent names the agent type and launchOptions its connector options, as cotal_spawn does, and a run an operator did not admit refuses launchOptions. Keep secrets out of both: the input hash covers them.",
     example: 'const builder = await spawn("builder", { worktree: "wt-1", join: [team] })',
   },
   turn: {

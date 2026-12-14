@@ -473,6 +473,8 @@ export async function dispatchPrimitive(host: EffectHost, name: string, args: un
         ...(placementValue !== undefined ? { placement: placementValue } : {}),
         ...(option(bag, "worktree") !== undefined ? { worktree: option(bag, "worktree") as string } : {}),
         ...(option(bag, "role") !== undefined ? { role: option(bag, "role") as string } : {}),
+        ...(option(bag, "agent") !== undefined ? { agent: option(bag, "agent") as string } : {}),
+        ...(option(bag, "launchOptions") !== undefined ? { launchOptions: option(bag, "launchOptions") as Record<string, unknown> } : {}),
         ...(option(bag, "join") !== undefined ? { join: option(bag, "join") as ChannelHandleValue[] } : {}),
         ...(option(bag, "permits") !== undefined
           ? { permits: option(bag, "permits") as Record<string, unknown> }
@@ -513,6 +515,10 @@ export async function dispatchPrimitive(host: EffectHost, name: string, args: un
             : {}),
           worktree: req.worktree ?? null,
           role: req.role ?? null,
+          // Hashed WHEN PRESENT and no key at all when omitted, as `cwd` is: a spawn naming neither
+          // keeps the hash it was recorded under.
+          ...(req.agent !== undefined ? { agent: req.agent } : {}),
+          ...(req.launchOptions !== undefined ? { launchOptions: req.launchOptions } : {}),
           join: (req.join ?? []).map((c) => c.channel),
           // An inline persona IS the identity, so the whole definition is hashed. A catalog spawn
           // adds no key, so its recorded hash is unchanged.
