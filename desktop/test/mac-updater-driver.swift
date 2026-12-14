@@ -22,13 +22,14 @@ func text(_ element: AXUIElement) -> String {
     }
     return children(element).map(text).filter { !$0.isEmpty }.joined(separator: " ")
 }
-/** A control's accessible name: the first non-empty of its description and title, else its children's text. An empty
- *  description must not hide a title, so presses and focus reads both use this one reader. */
+/** A control's accessible name: the first non-empty of its description and title, else the text the dump reads for it
+ *  (its own value, then its children). An empty description must not hide a title, so presses and focus reads both use
+ *  this one reader. */
 func accessibleName(_ element: AXUIElement) -> String {
     for name in ["AXDescription", "AXTitle"] {
         if let value = attribute(element, name) as? String, !value.isEmpty { return value }
     }
-    return children(element).map(text).filter { !$0.isEmpty }.joined(separator: " ")
+    return text(element)
 }
 func nodes(_ element: AXUIElement, _ depth: Int = 0) -> [AXUIElement] {
     guard depth < 40 else { fail("AX depth exceeded") }
