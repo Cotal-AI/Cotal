@@ -17,7 +17,8 @@
  *        token, and the held census lists exactly one held seat;
  *  - S2  the service portrait at that moment says stopped and has its own entry for the one held seat, read again beside the same held child
  *        (a census that cannot be read, or no longer shows that child, leaves S2 and S2b NOT REACHED);
- *  - S2b the words Settings shows for that portrait do not say that no agents are running while a seat is held;
+ *  - S2b the words Settings shows for that portrait say that agents are running and name the held seat, where S2 found the seat's own entry
+ *        (without S2's match it is NOT REACHED, since a generic heading over some other agent says nothing about this seat);
  *  - S3  the next start adopts the seat: the same process, and the portrait lists it;
  *  - G   guard: the login has as many `cotal-seat-*` units after the run as before it.
  *
@@ -49,19 +50,20 @@ const repo = resolve(import.meta.dirname, "../..");
 const cli = join(repo, "bin", "dist", "cotal.js");
 // The desktop file reads `document` only inside its functions, and this tree has no DOM library, so it is loaded by a
 // computed path the typecheck does not follow, and only by the cell that needs the words Settings shows.
-const settingsAgentsLine = async (portrait: unknown): Promise<"none-running" | "lists-agents" | "other"> => {
+const settingsAgentsLine = async (portrait: unknown): Promise<{ heading: "none-running" | "lists-agents" | "other"; names: readonly string[] }> => {
   const { servicePortraitCopy } = await import(pathToFileURL(join(repo, "desktop/src/service-manage.ts")).href) as {
-    servicePortraitCopy(value: unknown): { agents: string | null };
+    servicePortraitCopy(value: unknown): { agents: string | null; names: readonly string[] };
   };
-  const agents = servicePortraitCopy(portrait).agents;
-  return agents === "No agents are running." ? "none-running" : agents === "Agents running now:" ? "lists-agents" : "other";
+  const copy = servicePortraitCopy(portrait);
+  const heading = copy.agents === "No agents are running." ? "none-running" : copy.agents === "Agents running now:" ? "lists-agents" : "other";
+  return { heading, names: Array.isArray(copy.names) ? copy.names : [] };
 };
 const LINES = [
   "R0 control: a user service manager answers, and the stand-in seat runs under a custodian with one census entry",
   "R0b control: the daemon unit this suite installed is the one named from its daemon home",
   "S1 after the bridge stop the reply says stopped, the seat's process is alive by its recorded pid and start token, and the held census lists one held seat",
   "S2 the service portrait at that moment says stopped and has its own entry for the one held seat, read again beside the same held child",
-  "S2b the words Settings shows for that portrait do not say that no agents are running while a seat is held",
+  "S2b the words Settings shows for that portrait say that agents are running and name the held seat, where S2 found the seat's own entry",
   "S3 the next start adopts the seat: the same process, and the portrait lists it",
   "G guard: the login has as many cotal-seat units after the run as before it",
 ] as const;
@@ -306,6 +308,10 @@ try {
   let censusRead: "ok" | "failed" = "ok";
   const entries = await drainSeats(seatRoot).catch(() => { censusRead = "failed"; return []; });
   const custodied = entries.filter((entry) => entry.state === "live-child").length;
+  // The fixture child's identity in the census, established once here and required at every later read: the one live-child row must carry the seat's name, and its child pid
+  // must be the pid the stand-in wrote itself. Only then is a later row taken to be this child; without it S1 and S2 are NOT REACHED and the receipt says which part failed.
+  const liveRow = custodied === 1 ? entries.find((entry) => entry.state === "live-child") : undefined;
+  const fixtureRow = liveRow !== undefined && liveRow.name === seatName && liveRow.childPid !== undefined && liveRow.childPid === seatPid ? { name: liveRow.name, childPid: liveRow.childPid } : undefined;
   const spawnEnvelope = json(spawned?.stdout ?? "");
   // The facts behind R0 print as short lines of their own, each under the 330 characters a receipt filter keeps, before the cell's own line.
   console.log(`INFO R0 setup ${JSON.stringify({ installed, setupExit: setupRun.timeout ? "timeout" : setupRun.exit, setupOutcome, setupCode, setupCauseCode, setupStep })}`);
@@ -325,6 +331,9 @@ try {
   grade(LINES[1], named, { installed, receiptNamesUnit: receipt?.unit === unitName, loaded: unitState === "loaded", fileListed: listUnitFiles().includes(unitName) });
   need(LINES[1]);
   printListing("after install", listUnitFiles(), seatUnits());
+  console.log(`INFO R0 fixture-row ${JSON.stringify({ oneLiveRow: liveRow !== undefined, rowNameIsSeatName: liveRow?.name === seatName, rowChildIsSeatPid: liveRow?.childPid !== undefined && liveRow.childPid === seatPid, mapped: fixtureRow !== undefined })}`);
+  // Nothing is stopped unless the census row for this run's seat is known to be the process the stand-in wrote itself; otherwise S1 and what follows cannot say which seat they saw.
+  if (fixtureRow === undefined) throw new NotReached(LINES[2]);
 
   // The seat's label is read from a portrait that says running, before the stop, and S2 and S3 compare against it. Without it they have nothing to match and read NOT REACHED.
   const runningBefore = await portrait();
@@ -339,22 +348,30 @@ try {
   let census = await censusNow();
   const held = await until(async () => { census = await censusNow(); return census.read === "ok" && census.held.length === 1; }, 15_000);
   const firstHeldId = held ? census.held[0]!.id : undefined;
-  grade(LINES[2], stopped && alive && held, { stopReply: confirmed?.ok === true ? closedWord(confirmed.result?.state, POWER_STATES) : "refused", seatAlive: alive, censusRead: census.read, heldCount: census.held.length,
-    heldChildIsSeatPid: census.held[0]?.childPid === seatPid, heldNameIsSeatName: census.held[0]?.name === seatName });
+  // The held row must be the row established at R0: the same child pid and the same name, not merely one held row.
+  const isFixtureRow = (row: { name?: string; childPid?: number } | undefined): boolean => row !== undefined && row.childPid === fixtureRow.childPid && row.name === fixtureRow.name;
+  const heldIsFixture = held && isFixtureRow(census.held[0]);
+  grade(LINES[2], stopped && alive && heldIsFixture, { stopReply: confirmed?.ok === true ? closedWord(confirmed.result?.state, POWER_STATES) : "refused", seatAlive: alive, censusRead: census.read, heldCount: census.held.length,
+    heldChildIsFixtureChild: census.held[0]?.childPid === fixtureRow.childPid, heldNameIsFixtureName: census.held[0]?.name === fixtureRow.name });
   need(LINES[2]);
 
   // S2 and S2b need a fresh, readable observation of the same single held fixture child, and a portrait that says stopped and could be read. Without that the cells
   // have nothing to grade and read NOT REACHED: an empty portrait beside a census that could not be read is no result.
   const stoppedView = await portrait();
   const again = await censusNow();
-  const sameHeldChild = again.read === "ok" && again.held.length === 1 && firstHeldId !== undefined && again.held[0]!.id === firstHeldId && seatStart !== undefined && processStartToken(seatPid!) === seatStart;
+  const sameHeldChild = again.read === "ok" && again.held.length === 1 && firstHeldId !== undefined && again.held[0]!.id === firstHeldId && isFixtureRow(again.held[0]) && seatStart !== undefined && processStartToken(seatPid!) === seatStart;
   const observed = sameHeldChild && stoppedView.availability === "stopped" && stoppedView.agents !== null && knownLabel !== undefined;
   console.log(`INFO S2 observation ${JSON.stringify({ censusRead: again.read, heldRows: again.held.length, sameHeldChild, availability: closedWord(stoppedView.availability, AVAILABILITY), agentsRead: stoppedView.agents !== null, labelKnown: knownLabel !== undefined })}`);
   if (observed) {
     const sameLabel = seatLabelOf(stoppedView.raw) === knownLabel;
     grade(LINES[3], sameLabel, { availability: "stopped", portraitAgents: stoppedView.agents, oneAgentLineForSeat: sameLabel, heldRows: again.held.length });
-    const shown = await settingsAgentsLine(stoppedView.raw);
-    grade(LINES[4], shown !== "none-running" && shown !== "other", { settingsAgentsLine: shown, heldRows: again.held.length });
+    // S2b is graded only where S2 found the right agent, and then on the words Settings shows: a heading that lists agents, and the seat's own label among the names it lists.
+    // A generic heading over some other agent proves nothing about this seat.
+    if (sameLabel) {
+      const shown = await settingsAgentsLine(stoppedView.raw);
+      const namesSeat = shown.names.filter((name) => name === knownLabel).length === 1;
+      grade(LINES[4], shown.heading === "lists-agents" && namesSeat, { settingsAgentsLine: shown.heading, settingsNamesSeat: namesSeat, heldRows: again.held.length });
+    }
   }
 
   // S3 needs the label read before the stop. Without it there is nothing to match, so the cell reads NOT REACHED and the service is not started again.
