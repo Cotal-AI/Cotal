@@ -15,7 +15,8 @@ import { approvedAlready, consents, failedDetail, moveNeeded, readPlan, readResu
 import { reportFirstPaint } from "./first-paint";
 import { cancelledWatchRecovery, reportReadFailure, servicePowerUnconfirmed, silentManagerRefusal, stopOutcomeView } from "./model";
 import { holdSurface, holdDueAt, observeSilence, silenceDueAt, type Held, type Silence } from "./surface-hold";
-import { OPEN_ROW_LABEL, ROW_COPY, SURFACE_COPY, removeQuestion, SURFACE_DOT, surfaceOf, type SurfaceCause } from "./surface-copy";
+import { OPEN_ROW_LABEL, ROW_COPY, SURFACE_COPY, SURFACE_DOT, surfaceOf, type SurfaceCause } from "./surface-copy";
+import { confirmRemoval, keepRemovalConfirmation, removalHasFocus } from "./remove-confirmation";
 import { bindServiceManagement, clearServiceReview, readServiceLines, renderServiceManagement, servicePowerShown, type ServiceLine } from "./service-manage";
 import "./style.css";
 import "./components.css";
@@ -1162,7 +1163,8 @@ function showStage(next: Stage, focus = false): void {
   if (view !== lastView) {
     const changed = lastView !== "";
     lastView = view;
-    if (!appsOpen && !settingsOpen && (focus || changed && initialized)) el("connection-title").focus({ preventScroll: true });
+    // A status push does not take focus from an open Remove question: its Escape works only while it has focus.
+    if (!appsOpen && !settingsOpen && (focus || changed && initialized && !removalHasFocus())) el("connection-title").focus({ preventScroll: true });
     announce(title);
   }
   buttons();
@@ -1174,9 +1176,7 @@ function placeRefreshAction(): void {
   } else if (refresh.previousElementSibling !== details) details.after(refresh);
 }
 const REMOVE_SPACE_LABEL = "Remove";
-function askToRemove(space: string, shown: string): void {
-  if (window.confirm(removeQuestion(shown))) void rowAction(space, false);
-}
+const askToRemove = (space: string, shown: string) => confirmRemoval(space, shown, target => void rowAction(target, false));
 const approvalFailures = new Map<string, string>();
 const REQUESTING_APPROVAL = "Requesting approval for";
 function spaceRow(space: string, state: string, using: boolean, shown: { word?: SurfaceState["word"]; text: string }): HTMLLIElement {
@@ -1271,8 +1271,8 @@ function renderConnections(): void {
   scheduleHold();
   if (list.dataset.rows === signature) return;
   list.dataset.rows = signature;
-  list.replaceChildren(...using.map(([space, state]) => spaceRow(space, state, true, views.get(space)!)));
-  el("other-spaces-list").replaceChildren(...removed.map(([space, state]) => spaceRow(space, state, false, views.get(space)!)));
+  keepRemovalConfirmation(() => { list.replaceChildren(...using.map(([space, state]) => spaceRow(space, state, true, views.get(space)!)));
+    el("other-spaces-list").replaceChildren(...removed.map(([space, state]) => spaceRow(space, state, false, views.get(space)!))); });
 }
 async function rowAction(space: string, restore: boolean, recovery?: { candidate: string; holder: string }, askAgain = false): Promise<void> {
   if (busy || rowOperation) return;

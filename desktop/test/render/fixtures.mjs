@@ -355,6 +355,10 @@ export function nativeStub(scenario) {
         return ok({ state: "ready" });
       }
       if (request.op === "service-disconnect") {
+        if (state.holdDisconnect) {
+          state.accountRequests.push({ ...request });
+          await new Promise(resolve => { window.__releaseDisconnect = resolve; });
+        }
         if (state.accountAction) {
           state.accountRequests.push({ ...request });
           if (state.accountAction === "disconnect-busy") await new Promise(() => {});
@@ -1028,15 +1032,22 @@ export const scenarios = [
       assert.equal(await rows.count(), saved.length);
       for (let index = 0; index < saved.length; index++) {
         assert.equal(await rows.nth(index).locator("small").last().textContent(), text);
-        assert.deepEqual(await rows.nth(index).locator("button").allTextContents(), label === "Remove" ? [label] : [label, "Remove"]);
+        assert.deepEqual(await rows.nth(index).locator(".space-actions button").allTextContents(), label === "Remove" ? [label] : [label, "Remove"]);
       }
       assert.doesNotMatch(await page.locator("main").textContent(), /`|\bcotal [a-z]|https?:\/\/|held by|inspect |\bManager\b/);
       const statusReads = await page.evaluate(() => window.__renderState.statusRequests ?? 0);
       if (label === "Remove") {
-        let asked = "";
-        page.once("dialog", dialog => { asked = dialog.message(); return dialog.dismiss(); });
-        await rows.first().locator("button").click();
-        assert.equal(asked, "Remove Acme team from this computer? Its agents on this computer stop.");
+        const dialogs = [];
+        page.on("dialog", dialog => { dialogs.push(dialog.type()); return dialog.dismiss(); });
+        await rows.first().locator(".space-actions button").click();
+        const question = rows.first().locator(".remove-confirmation");
+        assert.equal(await question.locator("h3").textContent(), "Remove Acme team from this computer?");
+        assert.equal(await question.locator("p").textContent(), "Its agents on this computer will stop.");
+        assert.deepEqual(await question.locator("button").allTextContents(), ["Cancel", "Remove"]);
+        assert.equal(await question.getByRole("button", { name: "Cancel" }).evaluate(button => button === document.activeElement), true, "Cancel has focus");
+        await question.getByRole("button", { name: "Cancel" }).click();
+        assert.equal(await question.count(), 0, "Cancel closes the question");
+        assert.deepEqual(dialogs, [], "the question is in the window, never a script dialog");
         assert.equal(await page.evaluate(() => window.__renderState.accountRequests.filter(row => row.op === "service-disconnect").length), 0, "Cancel removes nothing");
         return;
       }
@@ -2825,6 +2836,56 @@ export const scenarios = [
     state: { installed: true, signedIn: mode !== "signed-out", account: { mode: mode === "signed-out" ? "sign-in-required" : "account", hostSupport: "supported", spaces: mode === "unconnected" ? [] : [{ space: "acme-team", desired: true, observed: mode === "pending" ? "approval-pending" : "starting" }] } },
     expect: async page => { assert.equal(await page.locator("#running-agents").isVisible(), false); assert.equal(await page.locator("#view-apps").isVisible(), true); },
   })),
+  {
+    // A long list's last Remove: the removal's progress must show at the row the person confirmed it in, not at the top of
+    // the card, which is scrolled out of view. Run at 880 wide and again in a short window.
+    name: "remove-question-long-list-progress",
+    state: { installed: true, signedIn: true, connected: true, readyAccountSpaces: true, holdDisconnect: true, account: { mode: "account", hostSupport: "supported", spaces: Array.from({ length: 24 }, (_, index) => ({ space: `team-${index + 1}`, desired: true, observed: "connected" })) } },
+    expect: async page => {
+      const size = page.viewportSize();
+      for (const viewport of [{ width: 880, height: 660 }, { width: 560, height: 540 }]) {
+        await page.setViewportSize(viewport);
+        const space = "team-24";
+        const row = page.locator(`#connected-spaces [data-space="${space}"]`);
+        const remove = row.getByRole("button", { name: `Remove ${space}`, exact: true });
+        await row.scrollIntoViewIfNeeded();
+        const idleWidth = await remove.evaluate(button => button.getBoundingClientRect().width);
+        await remove.click();
+        const question = row.locator(".remove-confirmation");
+        await question.getByRole("button", { name: "Cancel" }).waitFor();
+        await page.keyboard.press("Escape");
+        assert.equal(await question.count(), 0, "Escape closes the question");
+        await remove.click();
+        await question.getByRole("button", { name: "Remove", exact: true }).click();
+        await page.waitForFunction(() => window.__renderState.accountRequests.some(request => request.op === "service-disconnect"));
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        const seen = await page.evaluate(name => {
+          const inView = box => box.width > 0 && box.height > 0 && box.top >= 0 && box.bottom <= innerHeight && box.left >= 0 && box.right <= innerWidth;
+          const rowNow = document.querySelector(`#connected-spaces [data-space="${name}"]`);
+          const button = [...(rowNow?.querySelectorAll("button") ?? [])].find(item => item.getAttribute("aria-label") === `Remove ${name}`);
+          const spinner = button && getComputedStyle(button, "::after");
+          const box = button?.getBoundingClientRect();
+          return {
+            row: !!rowNow && inView(rowNow.getBoundingClientRect()),
+            button: !!button && inView(box),
+            busy: button?.getAttribute("aria-busy") === "true" && button.hasAttribute("data-progress-control") && button.disabled,
+            spinner: !!spinner && spinner.content !== "none" && parseFloat(spinner.width) > 0 && spinner.animationName !== "none",
+            requests: window.__renderState.accountRequests.filter(request => request.op === "service-disconnect").map(request => request.space),
+            width: box?.width,
+          };
+        }, space);
+        // A busy row button keeps its idle box, so the column every row shares does not change and the list does not reflow.
+        assert.equal(seen.width, idleWidth, `${viewport.width}x${viewport.height}: the busy Remove keeps its idle width`);
+        delete seen.width;
+        assert.deepEqual(seen, { row: true, button: true, busy: true, spinner: true, requests: [space] },
+          `${viewport.width}x${viewport.height}: the confirmed row stays in view and its Remove shows the progress, with one request for that space`);
+        await page.evaluate(() => window.__releaseDisconnect());
+        await page.reload();
+        await page.locator(`#connected-spaces [data-space="team-1"]`).waitFor();
+      }
+      await page.setViewportSize(size);
+    },
+  },
   ...[12, 30].map(count => ({
     name: `connected-long-spaces-${count}`,
     state: { installed: true, signedIn: true, connected: true, readyAccountSpaces: true, account: { mode: "account", hostSupport: "supported", spaces: Array.from({ length: count }, (_, index) => ({ space: `team-${index + 1}-${"nested-project-path-".repeat(5)}`, desired: true, observed: "connected" })) } },
@@ -3261,9 +3322,12 @@ export const scenarios = [
       };
       state.holdSelectionStatus = true;
     });
-    page.once("dialog", dialog => dialog.accept());
+    const dialogs = [];
+    page.on("dialog", dialog => { dialogs.push(dialog.type()); return dialog.dismiss(); });
     await page.getByRole("button", { name: "Remove Acme team", exact: true }).click();
+    await page.locator(".remove-confirmation").getByRole("button", { name: "Remove", exact: true }).click();
     await page.waitForFunction(() => window.__renderState.removeReplySent);
+    assert.deepEqual(dialogs, [], "Remove asks in the window, never with a script dialog");
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   }, expect: async page => {
     const row = page.getByTestId("connected-space-row");
@@ -4578,7 +4642,13 @@ export const scenarios = [
     assert.equal(await page.locator("#repair-progress").getAttribute("data-action-progress"), "", "the repair line carries the progress");
     await page.evaluate(() => window.__finishRepairPlan());
   } },
-  { name: "disconnected", state: { installed: true, signedIn: true, connected: true }, act: async page => { page.once("dialog", dialog => dialog.accept()); await page.click("#connected-spaces button"); }, expect: async page => { assert.equal(await page.locator("#notice").isVisible(), false); assert.equal(await page.locator("#spaces-heading").isVisible(), false); assert.equal(await page.locator(".connected-spaces-scroll").isVisible(), false); assert.equal(await page.locator("#another-space").textContent(), "Add a space"); } },
+  { name: "disconnected", state: { installed: true, signedIn: true, connected: true }, act: async page => {
+    const dialogs = [];
+    page.on("dialog", dialog => { dialogs.push(dialog.type()); return dialog.dismiss(); });
+    await page.click("#connected-spaces button");
+    await page.locator(".remove-confirmation").getByRole("button", { name: "Remove", exact: true }).click();
+    assert.deepEqual(dialogs, [], "Remove asks in the window, never with a script dialog");
+  }, expect: async page => { assert.equal(await page.locator("#notice").isVisible(), false); assert.equal(await page.locator("#spaces-heading").isVisible(), false); assert.equal(await page.locator(".connected-spaces-scroll").isVisible(), false); assert.equal(await page.locator("#another-space").textContent(), "Add a space"); } },
   { name: "notice", state: { waiting: true, copyFailure: true }, prepare: page => page.click("#login"), act: page => page.click("#copy-code") },
   { name: "details-open", state: { noApp: true }, prepare: connect, act: page => page.locator("#details summary").click() },
   { name: "audit-service-install", state: { installWait: true }, act: page => page.click("#login"), expect: async page => { assert.equal(await page.locator("#connection-title").textContent(), "Preparing your sign-in"); assert.equal(await page.getByRole("status").filter({ hasText: /^Preparing the background service…$/ }).count(), 1); } },
