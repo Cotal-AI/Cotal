@@ -7,7 +7,7 @@ import { RequestError } from "@agentclientprotocol/sdk";
 import { AGENT_CMD_SET_MODEL, type SetModelInput, type SetModelOutput } from "@cotal-ai/core";
 import { AgentCallFailed, type Mesh, type SeatRef } from "@cotal-ai/workspace/owner-session";
 import { applyOption, DEFAULT_VARIANT, parseModel, REASONING, type Offer, type Selection } from "./options.js";
-import { awaitServed } from "./seat-card.js";
+import { awaitServedOrWhy, unservedRefusal } from "./seat-card.js";
 
 /** Why the seat cannot switch: its connector cannot now, for `cause` when the seat gave one, or it
  *  predates `set-model`. Names the harness and the way to another model. */
@@ -48,8 +48,8 @@ export async function switchSeat(m: Mesh, seat: SeatRef, offer: Offer, selection
   if (next.model === selection.model && next.variant === selection.variant) return selection;
   // A seat that shows `setModel` false still serves the command, and its refusal says why it cannot
   // switch, such as a Claude Code session with mods off. One that shows no flag predates it.
-  const card = await awaitServed(m, seat);
-  if (card === undefined) throw RequestError.invalidParams(undefined, `${seat.name} is still starting, so its model cannot be switched yet. Try again in a moment.`);
+  const card = await awaitServedOrWhy(m, seat);
+  if (typeof card === "string") throw RequestError.invalidParams(undefined, unservedRefusal(seat, card, "model"));
   if (card.setModel === undefined) throw RequestError.invalidParams(undefined, cannotSwitch(seat, agent));
   let ran: SetModelOutput;
   try {

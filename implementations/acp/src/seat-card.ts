@@ -34,20 +34,51 @@ export async function awaitServed(
   return m.served(seat);
 }
 
+/** The start time of the seat's process when the seat is in the roster, awake, and its presence dates that
+ *  start less than {@link SERVE_MS} ago. A start time in the future, missing or not a number gives none, so a
+ *  wrong clock proves nothing. */
+function recentStart(m: Seen, seat: SeatRef): number | undefined {
+  const row = m.presence(seat);
+  if (row === undefined || row.status === "asleep") return undefined;
+  const start = row.runtime?.startedAt;
+  const age = Date.now() - (start ?? Number.NaN);
+  return age >= 0 && age < SERVE_MS ? start : undefined;
+}
+
 /**
  * The seat's card for a read that must not make a command wait where it completed at once before: it waits
- * only on evidence that a card is coming, that is a seat in the roster and not asleep whose process started
- * less than {@link SERVE_MS} ago by the start time its presence carries. A start time in the future, missing
- * or not a number is no evidence, so a wrong clock cannot make a seat that never shows a card wait at every
- * read. The wait ends when the card shows, the seat leaves the roster or sleeps, or the seat is no longer young.
+ * only on evidence that a card is coming, that is a seat whose process {@link recentStart} dates. The wait
+ * ends when the card shows, the seat leaves the roster or sleeps, or the seat is no longer young.
  */
 export async function awaitYoungServed(m: Seen, seat: SeatRef): Promise<PresenceAgentEndpoint | undefined> {
-  const young = (): boolean => {
-    const row = m.presence(seat);
-    if (row === undefined || row.status === "asleep") return false;
-    const age = Date.now() - (row.runtime?.startedAt ?? Number.NaN);
-    return age >= 0 && age < SERVE_MS;
-  };
-  while (m.served(seat) === undefined && young()) await pause();
+  while (m.served(seat) === undefined && recentStart(m, seat) !== undefined) await pause();
   return m.served(seat);
+}
+
+/** What is known of a seat that shows no card: it is asleep, Cotal cannot see it in the roster, or it is live
+ *  and its process started recently. */
+export type Unserved = "asleep" | "unreachable" | "recent";
+
+/**
+ * The seat's card as {@link awaitServed} waits for it, or why there is none, read from the seat's presence
+ * when the wait ends. Asleep comes first, then a seat the roster does not show. A seat is recent only when
+ * its start was recent at the call's entry and its presence still dates the same process, so a different
+ * process never inherits the old start. Anything else is unreachable.
+ */
+export async function awaitServedOrWhy(m: Seen, seat: SeatRef): Promise<PresenceAgentEndpoint | Unserved> {
+  const entry = recentStart(m, seat);
+  const card = await awaitServed(m, seat);
+  if (card !== undefined) return card;
+  const row = m.presence(seat);
+  if (row?.status === "asleep") return "asleep";
+  if (row === undefined) return "unreachable";
+  return entry !== undefined && row.runtime?.startedAt === entry ? "recent" : "unreachable";
+}
+
+/** The refusal a person reads for a model switch or a setting change on a seat that shows no card. */
+export function unservedRefusal(seat: SeatRef, why: Unserved, what: "model" | "setting"): string {
+  const model = what === "model";
+  if (why === "asleep") return `${seat.name} is asleep. You can change ${model ? "the model" : "this setting"} when it is awake.`;
+  if (why === "recent") return `${seat.name} started recently. Try changing ${model ? "the model" : "this setting"} again in a moment.`;
+  return `Cotal couldn't reach ${seat.name} to change ${model ? "the model" : "this setting"}. Try again in a moment.`;
 }
