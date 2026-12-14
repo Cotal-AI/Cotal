@@ -3,7 +3,7 @@
  * (smoke:auto-update-refusal-retry) uses the detached fixture, which neither settleLinuxUpdate nor the launchd
  * runner and cleanLaunchUpdate ever see.
  *
- * Linux: starts one transient systemd user unit through startLinuxUpdate, records it by its exact name and
+ * Linux: starts transient systemd user units through startLinuxUpdate, records each by its exact name and
  * touches it with `systemctl --user` only. macOS: bootstraps one launchd job of its own label into the user's
  * gui domain. An arm for the other platform prints SKIP and counts as nothing. An arm that should run here and
  * cannot (no user manager, no gui domain, no build) prints NOT REACHED, which counts as neither a pass nor a
@@ -55,6 +55,7 @@ const facts = (record: AttemptRecord, before: number): string =>
 
 const LABELS = {
   linuxSettle: "linux: the supervisor counts a refusal once, leaves it undeferred and does not mark it interrupted",
+  linuxKilledTwice: "linux: an updater that ends itself by a signal before it writes anything, twice for one release, is not counted and the next attempt is an hour out",
   launchdCount: "launchd: an updater that stopped on a refusal is counted as a failed attempt",
   launchdText: "launchd: the recorded result does not tell a person to run the update again",
   launchdSignal: "launchd: an updater ended by a signal is not counted and waits an hour",
@@ -136,6 +137,46 @@ async function linuxCell(): Promise<void> {
   } finally {
     if (unit) { ctl("stop", unit); ctl("reset-failed", unit); }
   }
+}
+
+/** One transient unit whose entry ends itself by SIGKILL at its start, settled as the daemon settles it. Returns the record after the settlement, or why the arm was not reached. */
+async function killedUnit(cotal: string, entry: string, failures: number): Promise<{ record: AttemptRecord; before: number } | string> {
+  const before = scheduled(cotal, failures);
+  let unit: string | undefined;
+  const ctl = (...args: string[]) => run("systemctl", ["--user", ...args]);
+  try {
+    startLinuxUpdate(process.execPath, entry, "99.0.0", failures, false, 120_000);
+    unit = `cotal-update-${(JSON.parse(readFileSync(linuxUpdateReceipt(), "utf8")) as { id: string }).id}.service`;
+    if (!await until(() => ["failed", "exited"].includes(ctl("show", "-p", "SubState", "--value", unit!).stdout.trim()), 60_000)) return "the unit did not end";
+    if (ctl("show", "-p", "Result", "--value", unit).stdout.trim() !== "signal") return "the unit did not end by a signal";
+    const own = readAttempt(cotal);
+    if (own.failures !== failures || own.result !== "updating to 99.0.0" || own.deferred !== undefined) return "the record was not the scheduler's at the end";
+    if (cleanLinuxUpdate() !== "settled") return "the supervisor did not settle the unit";
+    return { record: readAttempt(cotal), before };
+  } catch (error) {
+    return `the unit could not be started or settled (${(error as { code?: string }).code ?? "no code"})`;
+  } finally {
+    if (unit) { ctl("stop", unit); ctl("reset-failed", unit); }
+  }
+}
+
+/** An updater ended by its own signal before it writes anything, twice for one release: the second end must not close automatic installation.
+ *  The second start follows the first settlement directly, as the scheduler's next attempt would, so no stored time is moved. */
+async function linuxKilledCell(): Promise<void> {
+  if (process.platform !== "linux") return;
+  if (run("systemctl", ["--user", "show-environment"]).status !== 0) return notReached(LABELS.linuxKilledTwice, "no systemd user manager answers systemctl --user");
+  const cotal = fixture("linux-killed");
+  const entry = join(scratch, "linux-killed-updater.js");
+  writeFileSync(entry, 'process.kill(process.pid, "SIGKILL");\n', { mode: 0o600 });
+  const first = await killedUnit(cotal, entry, 0);
+  if (typeof first === "string") return notReached(LABELS.linuxKilledTwice, `first start: ${first}`);
+  const second = await killedUnit(cotal, entry, first.record.failures);
+  if (typeof second === "string") return notReached(LABELS.linuxKilledTwice, `second start: ${second}`);
+  const { record, before } = second;
+  check(LABELS.linuxKilledTwice,
+    record.failures === 0 && record.deferred === undefined && record.linuxInterrupted !== true
+      && record.next >= before + UPDATE_HOUR_MS - 5_000 && record.next < before + 24 * UPDATE_HOUR_MS - 60_000,
+    facts(record, before));
 }
 
 /** One launchd job of this suite's own label: the real runner starts `entry update --self`, and the real cleanLaunchUpdate settles it. */
@@ -281,6 +322,7 @@ try {
   process.env.PATH = `${stubBin}${delimiter}${savedEnv.PATH ?? ""}`;
   step = "linux arm";
   await linuxCell();
+  await linuxKilledCell();
   step = "launchd arm";
   await launchdCells();
 } catch {
