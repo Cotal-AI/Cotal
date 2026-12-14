@@ -905,6 +905,50 @@ async function serviceNotFoundThenConfirmed() {
   }
 }
 
+/** Guard, green today and after the attempt lands: a service that sends progress lines and no attempt (an older one) still works
+ *  through the bridge as before. Lines are relayed, no frame invents an attempt, and the one result is the settled row. */
+async function serviceWithoutAttemptStillWorks() {
+  const target = isolated("cancel-older");
+  const stand = codexStandIn(target);
+  const { paths, lifetime } = verifiedServiceSlot(target);
+  const row = (state: string) => ({ name: "codex", title: "Codex", state, version: "0.1.0" });
+  const daemon = createServer(peer => {
+    peer.setEncoding("utf8");
+    let buffer = "";
+    peer.on("data", (chunk: string) => {
+      buffer += chunk;
+      for (let newline; (newline = buffer.indexOf("\n")) !== -1; buffer = buffer.slice(newline + 1)) {
+        const { id, v, op } = JSON.parse(buffer.slice(0, newline)) as { id: string; v: number; op: string };
+        if (op === "status") { peer.write(`${JSON.stringify({ id, v, ok: true, result: { state: "ready", protocol: v, version: "0.183.1", pid: process.pid, managers: [] } })}\n`); continue; }
+        if (op === "agent-apps") { peer.write(`${JSON.stringify({ id, v, ok: true, result: { apps: [row("signed-out")], management: "service", serviceAppPickup: true } })}\n`); continue; }
+        if (op === "agent-app-sign-in") {
+          for (const line of ["Starting local login server", "Waiting for the browser"]) peer.write(`${JSON.stringify({ id, v, ok: true, event: "agent-app-progress", name: "codex", line })}\n`);
+          peer.write(`${JSON.stringify({ id, v, ok: true, result: { app: row("signed-in") } })}\n`);
+        }
+      }
+    });
+  });
+  await new Promise<void>(resolve => daemon.listen(paths.socket, resolve));
+  chmodSync(paths.socket, 0o600);
+  lifetime.publishing(generationOf(paths.socket));
+  try {
+    stand.mode("silent"); stand.status(1); stand.reset();
+    const run = startRequest(target, { op: "agent-app-sign-in", name: "codex" });
+    try {
+      await settled(run, "older service");
+      const lines = run.frames.filter(frame => frame.event === "agent-app-progress").map(frame => frame.line);
+      check(lines.length === 2 && lines[0] === "Starting local login server" && lines[1] === "Waiting for the browser", `the older service's lines are relayed as they are: ${JSON.stringify(lines)}`);
+      check(!run.frames.some(frame => frame.attempt !== undefined), `no frame invents an attempt: ${JSON.stringify(run.frames)}`);
+      check(run.frames.filter(frame => frame.event === "result").length === 1, "exactly one result frame");
+      check((finalOf(run)?.result?.app as App | undefined)?.state === "signed-in", `the one result is the service's row: ${JSON.stringify(finalOf(run))}`);
+      check(!run.frames.some(frame => frame.event === "agent-app-cancel"), "no cancel frame without a Cancel");
+    } finally { await end(stand, run); }
+  } finally {
+    await new Promise<void>(resolve => daemon.close(() => resolve()));
+    lifetime.release();
+  }
+}
+
 /** Guard, green today: the bridge still refuses a second request line sent with the first, so a cancel is never a second request. */
 async function secondRequestLineStaysRefused(target: Isolated) {
   const both = spawn(node, [cli, "daemon", "desktop"], { env: smokeTelemetryEnv(target.env), cwd: target.dir, stdio: ["pipe", "pipe", "pipe"] });
@@ -916,7 +960,7 @@ async function secondRequestLineStaysRefused(target: Isolated) {
   check(out.includes("BAD_REQUEST"), `two request lines in the first write are still refused: ${out.slice(0, 160)}`);
 }
 
-const CODEX_CANCEL_CELLS = 30;
+const CODEX_CANCEL_CELLS = 31;
 
 /** Local management before any space: the first bridge owns the attempt; the service route: the service's worker does. */
 async function codexCancelCells() {
@@ -950,6 +994,7 @@ async function codexCancelCells() {
   await cell("local: not-found and a malformed line leave a later confirmed sign-in", () => laterConfirmedSignInWins(local, localStand, "local"));
   await cell("service route: both reply orders on one connection, both ids matched", serviceBothReplyOrders);
   await cell("service route: not-found, a missing reply and a failed stop leave a later confirmed sign-in", serviceNotFoundThenConfirmed);
+  await cell("service route: a service that sends no attempt still works as before", serviceWithoutAttemptStillWorks);
   const service = isolated("cancel-service");
   const serviceStand = codexStandIn(service);
   recordService(service);
