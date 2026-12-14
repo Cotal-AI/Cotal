@@ -196,7 +196,10 @@ type UngatedExemption = { reason: string; recheckBy: string };
 // 36 → 37 on 2026-12-13: the ACP await-served suite is a red reproduction, held out of the gate until a model switch and a seat
 // setting wait a bounded time for a seat's card before they read it.
 // 37 → 36 on 2026-12-14: the ACP await-served suite read 8 of 8 at the head that carries its fix, and is gated through a fragment.
-const EXPECTED_EXEMPTIONS = 36;
+// 36 → 39 on 2026-12-14: the hosted custody scope suite starts real systemd user scopes and runs only on a
+// disposable hosted runner, which no CI job provides. The seat record overwrite and seats-outside-custody
+// suites are held out until a measured pass at this branch's head moves them to fragments.
+const EXPECTED_EXEMPTIONS = 39;
 // Reviewed 2026-12-01, when every date below fell due and reddened this gate. The entries written with
 // `standing` each name a tool, a login or an argument that no CI job supplies: the workflows install
 // no codex, pi, orca, jcode, opencode or hermes CLI and hold no model login, and none passes an
@@ -229,6 +232,9 @@ const UNGATED: Record<string, UngatedExemption> = {
   "smoke:down-manifest-usermode:live": { reason: BROKEN + " run on 2026-12-08 with Claude Code 2.1.332 on PATH, not signed in: `spawn --detach` is refused because the fixture declares no cotal server in Claude's configuration, and the steps after it fail with it (#12657); it boots a real claude connector child, so a claude CLI must be on PATH, which the CI live job supplies for its smoke:claude-presence:live step only", recheckBy: "2026-12-22" },
   "smoke:claude-plugin-refresh:live": standing("drives the real claude CLI on PATH against a scratch Claude config"),
   "smoke:claude-registration-home:live": standing("drives the real claude CLI against isolated profiles and Cotal homes"),
+  "smoke:manager-hosted-custody-scope:live": standing("starts real systemd user scopes, so it runs only under a real user service manager on a disposable hosted runner, which no CI job provides"),
+  "smoke:manager-seat-record-overwrite": rerunOwed("has no measured pass at this branch's head; gated through a ci-suites.d fragment once it has one"),
+  "smoke:seats-outside-custody": rerunOwed("has no measured pass at this branch's head; gated through a ci-suites.d fragment once it has one"),
   "smoke:claude-command-mod": { reason: BROKEN + " run on 2026-12-08 with Claude Code 2.1.330 and with 2.1.332 on PATH: 80 of 83 cells pass and three steer cells fail (#12656); it needs a Claude Code CLI on PATH for `claude plugin test`, which no CI job installs for it", recheckBy: "2026-12-22" },
   "smoke:first-command:live": standing("drives the real claude, opencode, pi and codex CLIs on PATH with the operator's own logins; the broker-free arms are gated as smoke:first-command and smoke:command-catalogs"),
   "smoke:live-conformance:live": standing("drives every installed harness CLI (codex, opencode, pi, hermes, claude, jcode) through real seats; run by packages/workspace/smoke/live-conformance/run.sh on a machine that has them"),

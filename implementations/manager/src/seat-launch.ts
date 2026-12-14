@@ -13,6 +13,7 @@ import type { Manager } from "./manager.js";
 import type { ManagerParts } from "./manager-parts.js";
 import type { RunHosting } from "./run-hosting.js";
 import type { ExecutionRuntime } from "./runtime/index.js";
+import { HostedPtyRuntime } from "./runtime/hosted-pty.js";
 import { SeatStart } from "./seat-start.js";
 import type { ManagedAgent, SpawnHooks, StartAgentOpts } from "./seat-types.js";
 import { onceTurnNote, turnHoldToken } from "./turn-relay.js";
@@ -403,7 +404,8 @@ export class SeatLaunch {
     if (launch.autoName) return "once: a once seat cannot label itself from its first message (autoName)";
     if (!connector.supportsTurnRelay)
       return `once: the ${connector.name} connector cannot take a once task${connector.turnRelayRefusal ? `: ${connector.turnRelayRefusal}` : ""}`;
-    if (connector.onceNeedsConfirmed !== undefined && !runtime.reportsStartupOutcome)
+    // A hosted runtime starts a once seat in this process, where its startup outcome is reported.
+    if (connector.onceNeedsConfirmed !== undefined && !runtime.reportsStartupOutcome && !(runtime instanceof HostedPtyRuntime))
       return `once: runtime "${runtime.kind}" does not report how a seat's startup ended, which a once seat on the ${connector.name} connector needs`;
     if (runtime.spawnDelegated) return `once: runtime "${runtime.kind}" starts seats outside this host, where this manager cannot prove the seat's exit`;
     const operator = await connector.waitsForOperator?.(launch.launchOptions);

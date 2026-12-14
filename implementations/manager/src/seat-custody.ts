@@ -12,11 +12,19 @@ import { optInLaunchFields } from "./harness-resolution.js";
 import { casStaticSlot, readStaticSlot } from "./static-lifecycle.js";
 import { RESTART_WORK_EXIT_MS, withTimeout } from "./manager-timeout.js";
 import { pinsSession, recordLaunchPin } from "./launch-pin.js";
+import { HostedPtyRuntime, type NotCarried } from "./runtime/hosted-pty.js";
 import type { Manager } from "./manager.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 
 /** Keep launch provenance independent of status and runtime wire contracts. */
+/** Why a hosted runtime starts this launch in the Manager's process: a once task, whose startup
+ *  outcome only the in-process runtime reports. Undefined for every other runtime and launch. */
+function inProcessSeat(runtime: ExecutionRuntime, spec: LaunchSpec, once: boolean): NotCarried | undefined {
+  if (!(runtime instanceof HostedPtyRuntime)) return undefined;
+  return once && !spec.headless ? "once" : undefined;
+}
+
 export function watchConnectorHolder(handle: AgentHandle, holder: Awaited<ReturnType<typeof retainConnectorSeat>>): void {
   if (!holder.active) return;
   holder.launched(handle.pid);
@@ -127,7 +135,7 @@ export class SeatCustody {
   /** Spawn under a reserved reference and prove the runtime honoured it. A runtime that minted its
    *  own id instead would leave every durable record addressing a seat that does not exist, so the
    *  mismatch tears the new seat down and throws rather than returning an unaddressable handle. */
-  async spawnCustodied(runtime: ExecutionRuntime, name: string, spec: LaunchSpec, cwd: string, reserved: RuntimeReference | undefined, localLaunch = false, connector?: string): Promise<AgentHandle> {
+  async spawnCustodied(runtime: ExecutionRuntime, name: string, spec: LaunchSpec, cwd: string, reserved: RuntimeReference | undefined, localLaunch = false, connector?: string, once = false): Promise<AgentHandle> {
     let holder: Awaited<ReturnType<typeof retainConnectorSeat>>;
     try {
       holder = await retainConnectorSeat(this.managerInstanceId, name, localLaunch);
@@ -137,8 +145,11 @@ export class SeatCustody {
     }
     if (connector !== undefined && pinsSession(connector)) recordLaunchPin(spec);
     let handle: AgentHandle;
+    // A hosted runtime starts a seat it cannot hold in this process, as the built-in pty runtime does;
+    // that handle has no reference, and the reservation names nothing.
+    const inProcess = inProcessSeat(runtime, spec, once);
     try {
-      handle = await runtime.spawn(name, spec, cwd, reserved);
+      handle = inProcess && runtime instanceof HostedPtyRuntime ? runtime.spawnInProcess(name, spec, cwd, inProcess) : await runtime.spawn(name, spec, cwd, reserved);
     } catch (error) {
       if (error instanceof SpawnRefused) holder.ended();
       throw error;
@@ -146,7 +157,7 @@ export class SeatCustody {
     let got: RuntimeReference | undefined;
     try {
       this.deps.watchConnectorHolder(handle, holder);
-      if (reserved === undefined) return handle;
+      if (reserved === undefined || (runtime instanceof HostedPtyRuntime && handle.reference === undefined)) return handle;
       const reference = handle.reference;
       got = reference === undefined ? undefined : { kind: reference.kind, id: reference.id };
       if (got?.kind === reserved.kind && got.id === reserved.id) return handle;
@@ -188,14 +199,17 @@ export class SeatCustody {
 
   /** Persist what a successor needs to take this seat back if this process ends without stopping
    *  it: a supervised seat, which a successor restarts (#4094), and a seat on a runtime that can adopt
-   *  it by reference, which a successor adopts while it still runs (#4095). Static meshes only: a
-   *  successor finds the seat through its active slot row, and only a static mesh keeps one. Throws
+   *  it by reference, which a successor adopts while it still runs (#4095). Static meshes, where a
+   *  successor finds the seat through its active slot row, and a hosted Manager's custodied seats. Throws
    *  when a supervised seat's entry could not be resumed, because a policy this host cannot keep
    *  across a manager restart is one it cannot enforce. */
   recordSeat(a: ManagedAgent): void {
-    if (!this.deps.staticAuth()) return;
-    const policy = a.restart?.policy;
     const runtime = this.deps.runtimeFor(a.handle.kind);
+    // A hosted Manager keeps no slot row, so a seat held by a custodian outside it is recorded here
+    // at launch: a successor of the same instance finds it only through this record.
+    const hostedCustody = runtime instanceof HostedPtyRuntime && a.handle.reference !== undefined;
+    if (!this.deps.staticAuth() && !hostedCustody) return;
+    const policy = a.restart?.policy;
     const adoptable = a.handle.reference !== undefined && typeof runtime.adopt === "function";
     if (!policy && !adoptable) return;
     const agent = this.deps.resumeEntryOf(a);

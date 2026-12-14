@@ -15,6 +15,7 @@ import {
 } from "@cotal-ai/core";
 import { CustodialPtyRuntime } from "./custodial-pty.js";
 import { LegacyPtyRuntime } from "./pty.js";
+import { HostedPtyRuntime } from "./hosted-pty.js";
 import { unsupportedTransport } from "@cotal-ai/seat";
 import { manifestExtensionNames, materializeFromManifest, runtimeInstallHint } from "@cotal-ai/workspace";
 
@@ -155,8 +156,11 @@ export type RuntimeMode = RuntimeKind | "auto";
 /** Build the runtime a manager will spawn through. `pty` ships with the manager and is what `auto`
  *  resolves to. Every other name resolves a self-registered {@link RuntimeProvider}; an explicit
  *  provider that is absent or unreachable throws, never a silent fallback to pty. */
-export function createRuntime(mode: RuntimeMode, session: string): Runtime {
-  return ownLaunchArtifacts(createBackend(mode, session));
+export function createRuntime(mode: RuntimeMode, session: string, hosted?: { space: string; managerInstanceId: string }): Runtime {
+  const backend = ownLaunchArtifacts(createBackend(mode, session));
+  // A Manager in a service unit of its own keeps its terminal seats under custodians outside it.
+  if (hosted && process.platform === "linux" && (mode === "auto" || mode === "pty")) return new HostedPtyRuntime(backend, hosted);
+  return backend;
 }
 
 /** The bundled Linux node-pty can import on musl but crash the manager on its first spawn. */
