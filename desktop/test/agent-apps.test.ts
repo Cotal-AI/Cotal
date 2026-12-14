@@ -94,11 +94,13 @@ function panelBundle(): Promise<string> {
   })();
 }
 
-interface World { listed: AgentApp[]; requests: string[]; service?: { state: "pending"; reason: "unconfirmed" } }
+interface World { listed: AgentApp[]; requests: string[]; service?: { state: "pending"; reason: "unconfirmed" }; release: (() => void)[] }
+/** Requests a case holds until it calls `world.release`, and requests the service refuses. */
+interface Control { hold?: string[]; fail?: string[] }
 
 /** The panel over a service that lists `initial` until a case changes `world.listed`. An install of Claude Code ends signed out, as the service reports it. */
-async function openPanel(initial: AgentApp[], service?: World["service"]) {
-  const world: World = { listed: initial, requests: [], ...(service ? { service } : {}) };
+async function openPanel(initial: AgentApp[], service?: World["service"], control: Control = {}) {
+  const world: World = { listed: initial, requests: [], release: [], ...(service ? { service } : {}) };
   const reply = (result: Record<string, unknown>) => ({ v: 1, event: "result", ok: true, result });
   const host = {
     platform: () => "linux",
@@ -108,21 +110,27 @@ async function openPanel(initial: AgentApp[], service?: World["service"]) {
     async request(request: { op: string; name?: string }) {
       world.requests.push(request.op === "agent-apps" ? request.op : `${request.op}:${request.name}`);
       if (request.op === "agent-apps") return reply({ apps: world.listed, management: "local" });
+      if (control.hold?.includes(request.op)) await new Promise<void>(resolve => { world.release.push(resolve); });
+      if (control.fail?.includes(request.op)) return { v: 1, event: "result", ok: false, error: { code: "OPERATION_FAILED", message: "it stopped" } };
       const found = world.listed.find(item => item.name === request.name)!;
       const installing = request.op === "agent-app-install";
       const state = installing ? (request.name === "claude" ? "signed-out" : "installed") : "signed-in";
       return reply({ app: { ...found, state }, ...(installing && world.service ? { serviceRefresh: world.service } : {}) });
     },
   };
-  const dom = new JSDOM("<main></main>", { runScripts: "outside-only", url: "http://localhost" });
+  const dom = new JSDOM('<main><section id="apps-panel" role="tabpanel"><p id="apps-message"></p><ul id="app-list"></ul></section></main>', { runScripts: "outside-only", url: "http://localhost" });
   dom.window.__TAURI_INTERNALS__ = { transformCallback: () => 1, unregisterCallback() {}, async invoke() { throw new Error("no native call is expected"); } };
   dom.window.eval(`${await panelBundle()};globalThis.agentApps = agentApps;`);
   const panel = new dom.window.agentApps.AgentApps(host);
   const doc = dom.window.document as Document;
-  const list = doc.createElement("ul"), message = doc.createElement("p"), refresh = doc.createElement("button");
+  const list = doc.getElementById("app-list")!, message = doc.getElementById("apps-message")!, refresh = doc.createElement("button");
   const shown = (): string => { panel.renderPanel(list, message, refresh); return message.textContent ?? ""; };
   await panel.load();
-  return { dom, panel, world, shown };
+  /** Every progress line the pane shows, in order. */
+  const progress = () => [...doc.querySelectorAll("[data-action-progress]")].map(line => line.textContent);
+  /** Press a row's button by its accessible name, as a person does. */
+  const press = (label: string) => { shown(); doc.querySelector<HTMLButtonElement>(`#app-list button[aria-label="${label}"]`)!.click(); };
+  return { dom, panel, world, shown, progress, press };
 }
 
 const apps = (...rows: [string, AgentApp["state"], string][]): AgentApp[] => rows.map(([name, state, title]) => app(name, state, { title }));
@@ -215,3 +223,47 @@ test("a service-pending notice is kept when the next list says the app is signed
     assert.deepEqual(world.requests, ["agent-apps", "agent-app-install:claude", "agent-app-sign-in:claude", "agent-apps"]);
   } finally { dom.window.close(); }
 });
+
+const settle = async () => { for (let i = 0; i < 25; i++) await new Promise<void>(resolve => setImmediate(resolve)); };
+
+/** Let every held request finish before the window closes, so the progress line's own observer has stopped by then. A
+ *  case that fails while a request is held would otherwise leave that observer to fire on a closed window. */
+async function closeAfterRelease(dom: { window: { close(): void } }, world: World) {
+  world.release.forEach(release => release()); await settle();
+  dom.window.close();
+}
+
+// One action shows one progress line. An install that goes on to sign in changes that line to the sign-in's own, so the install's
+// line is never shown beside the notice that the app is installed, and the line goes when the sign-in ends, either way.
+for (const outcome of ["signed-in", "failed"] as const) {
+  test(`Install that goes on to sign in shows the sign-in's line, once, while the sign-in waits, and no line after it has ${outcome}`, async () => {
+    const { dom, world, shown, progress, press } = await openPanel(apps(["claude", "missing", "Claude Code"]), undefined, { hold: ["agent-app-sign-in"], ...(outcome === "failed" ? { fail: ["agent-app-sign-in"] } : {}) });
+    try {
+      press("Install: Claude Code"); await settle();
+      assert.deepEqual(world.requests, ["agent-apps", "agent-app-install:claude", "agent-app-sign-in:claude"]);
+      assert.equal(shown(), "Claude Code is installed.");
+      assert.deepEqual(progress(), ["Sign in to Claude Code in your browser."], "the install's line became the sign-in's line");
+      world.release.forEach(release => release()); await settle();
+      assert.deepEqual(progress(), [], `the line goes when the sign-in has ${outcome}`);
+      if (outcome === "signed-in") assert.equal(shown(), "Claude Code is ready.");
+    } finally { await closeAfterRelease(dom, world); }
+  });
+}
+
+for (const [action, label, op, line] of [
+  ["install", "Install: pi", "agent-app-install", "Installing from pi.example…"],
+  ["sign-in", "Sign in: Codex", "agent-app-sign-in", "Sign in to Codex in your browser."],
+] as const) {
+  for (const outcome of ["finished", "failed"] as const) {
+    test(`${action} on its own shows its own line while it runs, and no line once it has ${outcome}`, async () => {
+      const { dom, world, progress, press } = await openPanel(apps(["claude", "signed-in", "Claude Code"], ["codex", "signed-out", "Codex"], ["pi", "missing", "pi"]), undefined, { hold: [op], ...(outcome === "failed" ? { fail: [op] } : {}) });
+      try {
+        press(label); await settle();
+        assert.deepEqual(progress(), [line]);
+        world.release.forEach(release => release()); await settle();
+        assert.deepEqual(progress(), []);
+        assert.equal(world.requests.filter(request => request.startsWith(op)).length, 1);
+      } finally { await closeAfterRelease(dom, world); }
+    });
+  }
+}

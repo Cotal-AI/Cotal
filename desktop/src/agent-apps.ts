@@ -4,7 +4,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import type { daemonRequests, DeferredRead, RequestOrigin } from "./daemon-requests";
 import { DaemonRefusal, reportReadFailure, requireResult, type Frame } from "./model";
 import { icon } from "./icons";
-import { progressCopy, showActionProgress } from "./action-progress";
+import { beginActionProgress, progressCopy, showActionProgress } from "./action-progress";
 import { appManagementMessages, appManagementRefusals, codexUpdateStatus, installedMessage, orderedApps, otherCopyMessage, parseApps, refusalDetail, refusalMessage, rowView, serviceOwnerOf, signInUrl, unknownAppChange, type Activity, type AgentApp, type AppManagement, type RowView, type ServiceOwner, type ServiceRefresh } from "./agent-apps-model";
 import claudeLogo from "../../assets/agents/claude-code.svg";
 import codexLogo from "../../assets/agents/codex.svg";
@@ -251,7 +251,8 @@ export class AgentApps {
     return true;
   }
 
-  async install(name: string, replace?: true): Promise<void> {
+  /** `signingIn` runs when the install hands over to the sign-in it goes on to, before that sign-in starts. */
+  async install(name: string, replace?: true, signingIn?: () => void): Promise<void> {
     if (this.busy || this.checkingAgain || this.readOnly) return;
     const active = this.activity.get(name);
     const app = this.apps?.find(app => app.name === name);
@@ -282,7 +283,7 @@ export class AgentApps {
       this.message = installedMessage(title, result);
       if (result.serviceRefresh?.state !== "pending") this.claim = { name, kind: "install" };
       this.host.announce(this.message);
-      if (!replace && result.app?.state === "signed-out") await this.signIn(name, result);
+      if (!replace && result.app?.state === "signed-out") { signingIn?.(); await this.signIn(name, result); }
     } catch (error) {
       if (this.recheckAfterRefusal(name, error)) return;
       const detail = refusalDetail(error);
@@ -355,7 +356,11 @@ export class AgentApps {
     if (kind === "open-codex-folder") {
       void showActionProgress(progressCopy.openCodexFolder, () => this.openRecovery(app.name));
     } else if (kind === "retry-update" || kind === "update") void showActionProgress(progressCopy.replaceCodex, () => this.install(app.name, true));
-    else if (kind === "install") void showActionProgress(progressCopy.installAgentApp(app.install?.source ?? "its maker"), () => this.install(app.name));
+    else if (kind === "install") {
+      // One line for the whole action: an install that goes on to sign in changes it to the sign-in's own.
+      const progress = beginActionProgress(progressCopy.installAgentApp(app.install?.source ?? "its maker"));
+      void this.install(app.name, undefined, () => progress.update(progressCopy.signInAgentApp(app.title))).finally(progress);
+    }
     else void showActionProgress(progressCopy.signInAgentApp(app.title), () => this.signIn(app.name));
   }
 
