@@ -55,7 +55,7 @@ cannot show it, with the reason).
 11. With `reasoningEvents`, reasoning is published.
 12. Tool arguments and results arrive on the payload rail.
 13. `sent` reads back the turn and the command from a second connection (revision 8).
-14. `steer` joins the running turn, and stale and idle steers are refused (revision 9).
+14. `steer` joins the running turn, and stale and idle steers are refused (revision 9). When a seat answers `unavailable` with a pending `steer-state` detail, the cell watches `sent` and `sent-item` without sending a second steer and reports `no-evidence` with `NOT REACHED` if it does not settle in time.
 15. `options` lists the settings, and `set-option` changes one with an observed effect (revision 10).
 16. pi's native catalog matches on two owner connections. Structured Claude Code lists MCP status, applied settings, selected effective preferences, configured and launch permission effects, and hook events. The owner sees no raw configuration, matchers or handlers. A second owner connection confirms the MCP server; stale runtimes, native rate limits, and MCP writes are refused. Context stays on `usage`. After two turns, the owner reads two private conversation points and the matching session history. The reads start no model turn. Interactive Claude Code does not serve native controls (revision 11).
 17. A restricted static observer cannot read pi's native controls. The catalog contains no private rows.
@@ -67,6 +67,7 @@ cannot show it, with the reason).
 23. Stock pi refuses native task reads. A structured Claude Code owner sees two numbered background commands with opaque IDs and Stop offers. The selected run stops and its same-key read-back confirms it. The sibling remains live, and a stale stop is refused. No command text appears in the view.
 24. pi refuses a native read pinned to another runtime. A fresh saved session offers no write, a rename request does not bind an action key, and the journals stay unchanged.
 25. Structured Claude Code receives a native image and uses its Cotal tools. Owner text stays private, and terminal and steer requests are refused.
+29. Replaying a `steer` with the same key returns the same id and current state with no second delivery.
 
 OpenCode uses the same native cell numbers:
 
