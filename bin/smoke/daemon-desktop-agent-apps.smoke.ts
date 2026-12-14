@@ -364,21 +364,6 @@ async function foreignOwnerCells() {
   check(readFileSync(service.unitPath, "utf8") === service.unit && readFileSync(service.receiptFile, "utf8") === service.receipt, "foreign unit and receipt remain unchanged");
 }
 
-const focused = new Map([
-  ["--owned-install", ownedInstall], ["--deferred-pickup", checkAgainAfterSeat],
-  ["--startup-during-install", startupDuringInstall], ["--bridge-crash", bridgeDeathDuringInstall],
-  ["--codex-cancel", codexCancelCells],
-]).get(process.argv[2] ?? "");
-
-try {
-  if (focused) await focused();
-  else await standardCells();
-  console.log(`daemon-desktop-agent-apps: ${checks} checks passed (${process.platform}, login shell ${shell})`);
-} finally {
-  rmSync(root, { recursive: true, force: true });
-  for (const runtime of runtimes) rmSync(runtime, { recursive: true, force: true });
-}
-
 async function codexConsoleCells() {
   const replies: string[] = [], stages: string[] = [];
   const dir = "C:\\Users\\Test User\\AppData\\Local\\Programs\\OpenAI\\Codex\\bin";
@@ -1200,4 +1185,20 @@ async function routingCells(target: Isolated) {
     writeFileSync(join(unavailable.dir, "native", "systemctl"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
     await refusedApps(unavailable, "no-user-services", "APP_NO_USER_SERVICES");
   }
+}
+
+// Last in the file: the run starts only once every module-level binding above is initialized.
+const focused = new Map([
+  ["--owned-install", ownedInstall], ["--deferred-pickup", checkAgainAfterSeat],
+  ["--startup-during-install", startupDuringInstall], ["--bridge-crash", bridgeDeathDuringInstall],
+  ["--codex-cancel", codexCancelCells],
+]).get(process.argv[2] ?? "");
+
+try {
+  if (focused) await focused();
+  else await standardCells();
+  console.log(`daemon-desktop-agent-apps: ${checks} checks passed (${process.platform}, login shell ${shell})`);
+} finally {
+  rmSync(root, { recursive: true, force: true });
+  for (const runtime of runtimes) rmSync(runtime, { recursive: true, force: true });
 }
