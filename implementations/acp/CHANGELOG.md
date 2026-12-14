@@ -1,5 +1,12 @@
 # @cotal-ai/acp
 
+## 0.206.0
+
+### Patch Changes
+
+- d440d6a: Opening a seat or loading its commands no longer waits for a seat's card unless the seat started within the last 20 seconds.
+- 081c026: A model switch or a setting change made on an agent that is still starting now waits for the agent to show what it can do, up to 20 seconds, and then says the agent is still starting, instead of telling the person to despawn it.
+
 ## 0.205.2
 
 No changes in this release.

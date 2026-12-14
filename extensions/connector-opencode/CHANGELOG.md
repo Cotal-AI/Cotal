@@ -1,5 +1,11 @@
 # @cotal-ai/connector-opencode
 
+## 0.206.0
+
+### Patch Changes
+
+- c5b0e61: OpenCode 2.5.1 supports native reads, live model choices, Compact, and saved-session forks. When a build does not support a version-gated control, Cotal names the detected version and the qualified versions.
+
 ## 0.205.2
 
 ### Patch Changes
