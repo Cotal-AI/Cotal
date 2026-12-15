@@ -53,7 +53,7 @@
   "unsupported": "The update didn’t start.",
   "locked": null,
   "interrupted": null,
-  "unreadable-result": null
+  "unreadable-result": "Cotal couldn’t check the updater."
  },
  "cases": [
   {
