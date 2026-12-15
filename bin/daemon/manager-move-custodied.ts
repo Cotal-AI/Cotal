@@ -23,10 +23,14 @@ const WORKFLOW_DEFER_CAP_MS = 600_000;
 const TRANSITION_CUSTODY_VERSION = "0.206.0";
 const PENDING_WORK = ["reservedLaunches", "retirementsPending", "deprovisioningInFlight", "staticReconciliationInFlight"] as const;
 
+const isTransitionCustodyChild = (child: ManagerChild): boolean =>
+  child instanceof ManagerUnit && child.version === TRANSITION_CUSTODY_VERSION;
+
 type BlockingSleepers = "none" | "waking" | "unreadable";
 type Eligibility =
   | { kind: "ready"; uids: string[]; workflowsActive: boolean }
   | { kind: "workflow-effect-in-flight" }
+  | { kind: "transition-workflow-active" }
   | { kind: "outside-custody" }
   | { kind: "defer" };
 
@@ -108,6 +112,7 @@ async function readCustodiedEligibility(
       }
       const work = await d.generationCall(child, randomUUID(), "inspect");
       if (!work || work.seats !== 0) return { kind: "defer" };
+      if (work.workflowsActive && isTransitionCustodyChild(child)) return { kind: "transition-workflow-active" };
       if (work.workflowsActive && work.workflowEffectInFlight) return { kind: "workflow-effect-in-flight" };
       return { kind: "ready", uids: [], workflowsActive: work.workflowsActive };
     }
@@ -120,6 +125,7 @@ async function readCustodiedEligibility(
     }
     const work = await d.generationCall(child, randomUUID(), "inspect");
     if (!work || work.seats !== agents.length) return { kind: "defer" };
+    if (work.workflowsActive && isTransitionCustodyChild(child)) return { kind: "transition-workflow-active" };
     if (work.workflowsActive && work.workflowEffectInFlight) return { kind: "workflow-effect-in-flight" };
     return { kind: "ready", uids: agents.map(a => a.lifecycleUid), workflowsActive: work.workflowsActive };
   } catch { return { kind: "defer" }; }
@@ -240,6 +246,7 @@ export function createCustodiedMover(
   makeQuiet: () => QuietPeriod,
 ) {
   const reportedOutside = new WeakSet<ManagerChild>();
+  const reportedTransitionWorkflow = new WeakSet<ManagerChild>();
   const reportedWorkflowStuck = new WeakSet<ManagerChild>();
   const workflowArms = new WeakMap<ManagerChild, { attempt: string; armedAt: number }>();
   const disarmWorkflow = async (child: ManagerChild) => {
@@ -260,6 +267,14 @@ export function createCustodiedMover(
       if (!reportedOutside.has(child)) {
         reportedOutside.add(child);
         console.log(`machine daemon: hosted Manager for ${space} holds seats outside custody; leaving it running`);
+      }
+      return;
+    }
+    if (state.kind === "transition-workflow-active") {
+      l.quiet = undefined;
+      if (!reportedTransitionWorkflow.has(child)) {
+        reportedTransitionWorkflow.add(child);
+        console.log(`machine daemon: hosted Manager for ${space} runs 0.206.0 with an active workflow; no move was started`);
       }
       return;
     }
@@ -323,8 +338,7 @@ async function stopForCustodiedMove(d: MoverDeps, l: Live, child: ManagerChild, 
     await d.stop(l);
     return "stopped";
   }
-  const transitionSource = child instanceof ManagerUnit && child.version === TRANSITION_CUSTODY_VERSION;
-  if (transitionSource) {
+  if (isTransitionCustodyChild(child)) {
     const exited = d.stopCooperative ? (await d.stopCooperative(l)) !== false : (await d.stop(l), true);
     if (exited) return "stopped";
     try {
@@ -376,7 +390,7 @@ async function executeCustodiedMove(
     try {
       await d.generationCall(child, attempt, "hold-service");
     } catch (error) {
-      if (!didArm && error instanceof GenerationRefusalError && error.op === "hold-service" && error.reason === "effect-in-flight") {
+      if (!didArm && !isTransitionCustodyChild(child) && error instanceof GenerationRefusalError && error.op === "hold-service" && error.reason === "effect-in-flight") {
         await armBeforeHold(d, child, attempt);
         await d.generationCall(child, attempt, "hold-service");
       } else {

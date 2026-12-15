@@ -45,6 +45,8 @@
  *  - C7c duplicate-custody-dirs-adopt-pointer-and-hold-stale: pointer's dir is adopted, stale same-name custody dir is reported in the held census and untouched with zero signals, and an unreadable seat record with a valid pointer is visibly held and retried.
  *  - C8 post-boot-retry-and-permanent-refusal: transient adopt failure retries on bounded backoff until adopted; typed permanent refusal stops immediately without retrying.
  *  - C9 transition-load-and-auth-non-rotating-idp: transition source (0.206.0, no release-custody) runs load-and-auth preflight (claims nothing), keeps idp-sessions.json byte-identical, stops cooperatively with zero SIGKILL, and adopts from custodyRoot().
+ *  - T1 transition-0206-active-workflow-no-gate-no-stopping-then-moves-when-idle: transition source (0.206.0) with held seat and active workflow sends zero arm-workflow-gate/hold-service/release-custody/stop, never sets stopping or moving, logs at most one factual line per Manager, and moves via cooperative stop once inspect reports no workflow.
+ *  - T2 transition-0206-effect-in-flight-no-arm-gate-no-stopping: transition source (0.206.0) with held seat and workflow effect in flight sends zero arm-workflow-gate, never sets stopping, logs at most one factual line, and keeps old Manager running.
  *  - C10 transition-old-runtime-recovery: replacement failure after transition-source old Manager exits with a retained old runtime logs recovery, starts old version well inside 600 s, and reclaims all seats.
  *  - C10b replacement-launch-failure-schedules-retry: replacement failure after confirmed release-custody stop schedules a backoff restart on the daemon with stopping=false and moving cleared.
  *  - C10c replacement-fails-twice-recovers-without-refusal: replacement launch fails twice after confirmed release-custody stop without ever entering refused; retry succeeds and leaves 0 unclaimed seats (path=backoff-retry).
@@ -116,6 +118,8 @@ const LINES = [
   "C7c duplicate-custody-dirs-adopt-pointer-and-hold-stale",
   "C8 post-boot-retry-and-permanent-refusal",
   "C9 transition-load-and-auth-non-rotating-idp",
+  "T1 transition-0206-active-workflow-no-gate-no-stopping-then-moves-when-idle",
+  "T2 transition-0206-effect-in-flight-no-arm-gate-no-stopping",
   "C10 transition-old-runtime-recovery",
   "C10b replacement-launch-failure-schedules-retry",
   "C10c replacement-fails-twice-recovers-without-refusal",
@@ -299,7 +303,7 @@ function createMoverFixture(opts: {
   let launchAttempts = 0;
   let sawRefused = false;
   const custody = opts.custody ?? "custodied";
-  const workflowsActive = opts.workflowsActive ?? false;
+  let workflowsActive = opts.workflowsActive ?? false;
   let workflowEffectInFlight = opts.workflowEffectInFlight ?? false;
   let lifecycleInFlight = opts.lifecycleInFlight ?? 1;
   let reservedLaunches = opts.reservedLaunches ?? 0;
@@ -507,6 +511,9 @@ function createMoverFixture(opts: {
     setWorkInFlight: (inFlight: number, reserved: number) => {
       lifecycleInFlight = inFlight;
       reservedLaunches = reserved;
+    },
+    setWorkflowsActive: (active: boolean) => {
+      workflowsActive = active;
     },
     setWorkflowEffectInFlight: (inFlight: boolean) => {
       workflowEffectInFlight = inFlight;
@@ -2927,6 +2934,123 @@ try {
         launches: f.count("launch"),
         sigkill: f.sigkillEscalated(),
       });
+    } finally {
+      f.done();
+    }
+  }
+
+  // T1: transition source (0.206.0) with held seat and active workflow never sends arm-workflow-gate, never sets stopping/moving, logs at most one factual line per Manager, and moves via cooperative stop once inspect reports no workflow.
+  {
+    const t1Line: Line = "T1 transition-0206-active-workflow-no-gate-no-stopping-then-moves-when-idle";
+    let everSetStopping = false;
+    let everSetMoving = false;
+    let fRef!: ReturnType<typeof createMoverFixture>;
+    const f = createMoverFixture({
+      oldVersion: "0.206.0",
+      seats: [{ name: "seatA", lifecycleUid: UID_A, defaultAction: "release-custody", releaseWord: "held" }],
+      workflowsActive: true,
+      transitionSourceNoReleaseOp: true,
+      onArmWorkflowGate: async () => {
+        if (fRef.live.stopping) everSetStopping = true;
+        if (fRef.live.moving !== undefined) everSetMoving = true;
+        throw new GenerationRefusalError("arm-workflow-gate", "channel-unavailable");
+      },
+    });
+    fRef = f;
+    try {
+      await f.tick(0);
+      await f.ticks(65);
+      await f.ticks(370);
+      const armCalls = f.count("arm-workflow-gate");
+      const holdCalls = f.count("hold-service");
+      const releaseCalls = f.count("release-custody");
+      const stopCalls = f.count("stop") + f.count("stop-cooperative");
+      const keptOldDuringWorkflow = f.live.child === f.oldChild && !f.live.stopping && f.live.moving === undefined;
+      const loggedDuringWorkflow = f.logged.length;
+      const badWording = f.logged.filter((line) => /wait|stop your agents|re-?run/i.test(line)).length;
+
+      // Once inspect reports no active workflow, 0.206.0 moves via the cooperative path after one quiet minute (no 5-minute retry backoff).
+      f.setWorkflowsActive(false);
+      await f.ticks(65);
+      const movedWhenIdle =
+        f.count("arm-workflow-gate") === 0 &&
+        f.count("hold-service") === 1 &&
+        f.count("stop-cooperative") === 1 &&
+        f.count("release-custody") === 0 &&
+        f.count("launch") === 1 &&
+        f.live.child instanceof ManagerUnit &&
+        f.live.child.version === "0.207.0";
+      const ok =
+        armCalls === 0 &&
+        holdCalls === 0 &&
+        releaseCalls === 0 &&
+        stopCalls === 0 &&
+        !everSetStopping &&
+        !everSetMoving &&
+        keptOldDuringWorkflow &&
+        loggedDuringWorkflow <= 1 &&
+        badWording === 0 &&
+        movedWhenIdle;
+      grade(t1Line, ok, {
+        armCalls,
+        holdCalls,
+        releaseCalls,
+        stopCalls,
+        everSetStopping,
+        everSetMoving,
+        loggedDuringWorkflow,
+        badWording,
+        movedWhenIdle,
+      });
+    } catch (err) {
+      grade(t1Line, false, { threw: err instanceof Error ? err.name : "unknown" });
+    } finally {
+      f.done();
+    }
+  }
+
+  // T2: transition source (0.206.0) with held seat and workflow effect in flight never sends arm-workflow-gate, never sets stopping, logs at most one factual line, and keeps old Manager running.
+  {
+    const t2Line: Line = "T2 transition-0206-effect-in-flight-no-arm-gate-no-stopping";
+    let everSetStopping = false;
+    let fRef!: ReturnType<typeof createMoverFixture>;
+    const f = createMoverFixture({
+      oldVersion: "0.206.0",
+      seats: [{ name: "seatA", lifecycleUid: UID_A, defaultAction: "release-custody", releaseWord: "held" }],
+      workflowsActive: true,
+      workflowEffectInFlight: true,
+      transitionSourceNoReleaseOp: true,
+      onArmWorkflowGate: async () => {
+        if (fRef.live.stopping) everSetStopping = true;
+        throw new GenerationRefusalError("arm-workflow-gate", "channel-unavailable");
+      },
+    });
+    fRef = f;
+    try {
+      await f.tick(0);
+      await f.ticks(65);
+      const armCalls = f.count("arm-workflow-gate");
+      const stops = f.count("stop") + f.count("stop-cooperative");
+      const keptOld = f.live.child === f.oldChild && !f.live.stopping && f.live.moving === undefined;
+      const loggedCount = f.logged.length;
+      const badWording = f.logged.filter((line) => /wait|stop your agents|re-?run/i.test(line)).length;
+      const ok =
+        armCalls === 0 &&
+        !everSetStopping &&
+        stops === 0 &&
+        keptOld &&
+        loggedCount <= 1 &&
+        badWording === 0;
+      grade(t2Line, ok, {
+        armCalls,
+        everSetStopping,
+        stops,
+        keptOld,
+        loggedCount,
+        badWording,
+      });
+    } catch (err) {
+      grade(t2Line, false, { threw: err instanceof Error ? err.name : "unknown" });
     } finally {
       f.done();
     }
