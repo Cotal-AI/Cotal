@@ -2,14 +2,15 @@ import type { RunHostPlanes, RunAdmissionView } from "@cotal-ai/core";
 import { digest, type EffectContext, type EffectHandler, type JournalEntry } from "@cotal-ai/lang";
 import { loopLag, servedDespiteStarvation } from "./host-starvation.js";
 import { EpfSettleWatcher, MeshHandler, type MeshHandlerBinding } from "./mesh-handler.js";
+import type { SeatEnd } from "./mesh-handler-support.js";
 import { createRunPauseHost } from "./run-pause-host.js";
 import { createRunWaitHost } from "./run-wait-host.js";
 import { RunScopeAuthority, isHold } from "./run-scope-authority.js";
 
 export interface RunEffectHost extends EffectHandler {
   adopted(entries: readonly JournalEntry[]): Promise<string[]>;
-  discharge(entries: readonly JournalEntry[]): Promise<void>;
-  release(entries: readonly JournalEntry[]): Promise<void>;
+  discharge(entries: readonly JournalEntry[], by: SeatEnd): Promise<void>;
+  release(entries: readonly JournalEntry[], after?: "completed" | "failed"): Promise<string[]>;
   restoreMigratedSeats(entries: readonly JournalEntry[]): Promise<void>;
 }
 
@@ -77,8 +78,8 @@ export function createRunEffectHost(
     openConclave: (req, ctx) => dispatch("conclave", req, ctx, (request, current) => handler.openConclave(request, current)),
     closeConclave: (req, ctx) => dispatch("conclave", req, ctx, (request, current) => handler.closeConclave(request, current)),
     adopted: (entries) => handler.adopted(entries),
-    discharge: (entries) => handler.discharge(entries),
-    release: (entries) => handler.release(entries),
+    discharge: (entries, by) => handler.discharge(entries, by),
+    release: (entries, after) => handler.release(entries, after),
     restoreMigratedSeats: (entries) => handler.restoreMigratedSeats(entries),
   } satisfies RunEffectHost);
 }

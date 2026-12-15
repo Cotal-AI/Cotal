@@ -654,7 +654,7 @@ const journalEntries = async (runId: string, kind: string): Promise<JournalEntry
         const entry = (await journalEntries(runId, "spawn")).find((e) => e.state === "settled");
         if (entry === undefined) throw new Error("the run recorded no spawn to discharge");
         const start = calls.length;
-        const error = await mk(runId).discharge([entry]).then(() => undefined, (err: unknown) => err);
+        const error = await mk(runId).discharge([entry], "discharge").then(() => undefined, (err: unknown) => err);
         c("cancellation still throws after bounded unanswered despawns", error instanceof EpEnvelopeError
           && error.code === "deadline-exceeded" && calls.length - start === 3, error);
       }
@@ -1342,7 +1342,7 @@ const serve2 = serveEndpoint(nc, SPACE, grant, defs, { public: true }, {
     external: { goalId: T, name: alloc?.name, owner: alloc?.owner, actor: alloc?.actor, uid: alloc?.uid, readinessDeadlineMs: 30_000 },
   } as unknown as JournalEntry;
   c("the discharge ended within its deadline",
-    await withDeadline(handler.discharge([entry]).then(() => true), 20_000, "the discharge") === true);
+    await withDeadline(handler.discharge([entry], "discharge").then(() => true), 20_000, "the discharge") === true);
   const hit = despawns.find((d) => d.lifecycleUid === alloc?.uid);
   c("the discharge despawned exactly the allocated incarnation",
     hit !== undefined && hit.owner === alloc?.owner && hit.actor === alloc?.actor, JSON.stringify(hit));
@@ -1350,7 +1350,7 @@ const serve2 = serveEndpoint(nc, SPACE, grant, defs, { public: true }, {
 
   // Idempotent: the durable backstop re-runs after a crash mid-sweep, and the seat is already gone.
   const count = despawns.length;
-  const again = await withDeadline(handler.discharge([entry]).then(() => null, (x: unknown) => x as Error), 20_000, "the re-discharge");
+  const again = await withDeadline(handler.discharge([entry], "discharge").then(() => null, (x: unknown) => x as Error), 20_000, "the re-discharge");
   c("a second discharge tolerates the already-released seat", again === null, again?.message?.slice(0, 90));
   c("and releases nothing twice", despawns.length === count, despawns.length - count);
 }
@@ -1366,14 +1366,14 @@ const serve2 = serveEndpoint(nc, SPACE, grant, defs, { public: true }, {
   const alloc = allocations.find((a) => a.goalId === T);
   const bare = { kind: "spawn", requestId: T, state: "pending" } as unknown as JournalEntry;
   c("the floor-less discharge ended within its deadline",
-    await withDeadline(handler.discharge([bare]).then(() => true), 20_000, "the floor-less discharge") === true);
+    await withDeadline(handler.discharge([bare], "discharge").then(() => true), 20_000, "the floor-less discharge") === true);
   c("the despawn target was derived from the succeeded terminal's own identity",
     despawns.some((d) => d.lifecycleUid === alloc?.uid && d.actor === alloc?.actor), JSON.stringify(despawns.at(-1)));
 
   // A loser whose submission never landed: no goal, nothing to release, nothing invented.
   const count = despawns.length;
   const ghost = { kind: "spawn", requestId: token("i"), state: "pending" } as unknown as JournalEntry;
-  const e = await withDeadline(handler.discharge([ghost]).then(() => null, (x: unknown) => x as Error), 20_000, "the no-goal discharge");
+  const e = await withDeadline(handler.discharge([ghost], "discharge").then(() => null, (x: unknown) => x as Error), 20_000, "the no-goal discharge");
   c("a never-accepted spawn discharges as a no-op", e === null && despawns.length === count,
     e === null ? despawns.length - count : e?.message?.slice(0, 90));
 }
@@ -1400,7 +1400,7 @@ const serve2 = serveEndpoint(nc, SPACE, grant, defs, { public: true }, {
     external: { goalId: T, name: alloc?.name, owner: alloc?.owner, actor: alloc?.actor, uid: alloc?.uid, readinessDeadlineMs: 30_000 },
   } as unknown as JournalEntry;
   c("the uncertain discharge ended within its deadline",
-    await withDeadline(handler.discharge([entry]).then(() => true), 20_000, "the uncertain discharge") === true);
+    await withDeadline(handler.discharge([entry], "discharge").then(() => true), 20_000, "the uncertain discharge") === true);
   c("the discharge despawns the possibly-live seat by its bound floor",
     alloc !== undefined && despawns.some((d) => d.lifecycleUid === alloc.uid), JSON.stringify(despawns.at(-1)));
 }
@@ -1517,7 +1517,7 @@ log("winner", out.index);
   // AND THE SEAT IS RELEASED BY THE BOUND GOAL. An adopted spawn holds a seat whose goal was never
   // minted under this step's request id. The completed run already released it by the goal the
   // entry bound, so a later discharge of the same entry finds it gone and tolerates that.
-  const discharged = await withDeadline(mk("sp-10d").discharge([bound!]).then(() => "ok", (e: unknown) => `threw: ${String((e as Error)?.message).slice(0, 120)}`), 30_000, "the adopted spawn's discharge");
+  const discharged = await withDeadline(mk("sp-10d").discharge([bound!], "discharge").then(() => "ok", (e: unknown) => `threw: ${String((e as Error)?.message).slice(0, 120)}`), 30_000, "the adopted spawn's discharge");
   c("an adopted spawn's seat is despawned by the bound goal, and a second discharge tolerates it gone",
     discharged === "ok" && despawns.filter((d) => d.lifecycleUid === alloc?.uid).length === 1, { discharged, despawned: despawns.filter((d) => d.lifecycleUid === alloc?.uid), want: alloc?.uid });
 
@@ -1545,6 +1545,34 @@ log("winner", out.index);
     { released: done2.released, despawned: despawns.slice(before2) });
   c("the released run's parked driver ended within its deadline",
     await withDeadline(parked2.then(() => true), 60_000, "the released run's parked driver") === true);
+
+  // --release of a seat the program spawned with onFork adopt: a person's act, not a sweep of a run,
+  // so the migration despawns it and only then commits as applied. A release that despawns nothing
+  // and still commits is the fake success the row exists to refuse.
+  OUTCOME.sharer = { state: "succeeded" };
+  const LIVE3 = `const d = await spawn("sharer", { name: "old", onFork: "adopt" });\nawait sleep("12s", { name: "park" });`;
+  const parked3 = driven({ space: SPACE, endpoint: EP, kv, runId: "sp-10c", lease: lease(), source: LIVE3, handler: mk("sp-10c") });
+  parked3.catch(() => undefined);
+  let alloc3: typeof allocations[number] | undefined;
+  for (let i = 0; i < 150 && alloc3 === undefined; i += 1) { await wait(100); alloc3 = allocations.find((a) => a.persona === "sharer"); }
+  let entries3: JournalEntry[] = [];
+  for (let i = 0; i < 100 && !entries3.some((e) => e.kind === "sleep"); i += 1) {
+    await wait(100);
+    const back = await replayRunJournal(js, jsm, SPACE, "sp-10c", newTakeoverId());
+    entries3 = back.records.filter((r) => r.record.kind === "step").map((r) => (r as { record: { entry: unknown } }).record.entry as JournalEntry);
+  }
+  const handle3 = `${alloc3?.name}#${alloc3?.uid}`;
+  const pins3 = (await readRunRecord(kv, EP, "sp-10c"))!.spec.value.pins as unknown as Parameters<typeof migrateRun>[0]["pins"];
+  const rel3 = await migrateRun({ endpoint: EP, runId: "sp-10c", source: EDITED2, entries: entries3, pins: pins3, kv, actor: "david", now: () => Date.now(), overrides: { release: [handle3] } });
+  const before3 = despawns.length;
+  const done3 = await commitMigration(kv, EP, rel3, "driver-10c", { entries: entries3, handler: mk("sp-10c-commit") });
+  const sent3 = despawns.slice(before3).filter((d) => d.lifecycleUid === alloc3?.uid);
+  console.log(`  migrate --release of an adopt seat: released=${done3.released.includes(handle3) ? "yes" : "no"} despawn calls=${sent3.length}`);
+  c("committing a --release migration of a seat marked onFork adopt despawns it, as a person's own release",
+    done3.released.includes(handle3) && sent3.length === 1 && sent3[0]?.graceful === true,
+    { released: done3.released, despawned: sent3 });
+  c("the parked driver of that run ended within its deadline",
+    await withDeadline(parked3.then(() => true), 60_000, "the adopt run's parked driver") === true);
   pumpState.over = true;
   await pump;
 }
@@ -1605,7 +1633,7 @@ log("winner", out.index);
 await serve2.stop();
 await Promise.allSettled(terminals);
 await nc.drain().catch(() => undefined);
-const EXPECTED_CELLS = 112;
+const EXPECTED_CELLS = 114;
 const ran = ok + fail;
 console.log(`mesh-spawn.smoke: ${ok} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {

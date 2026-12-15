@@ -1363,6 +1363,7 @@
     "smoke:spawn-detach:live": "tsx bin/smoke/spawn-detach-live.smoke.ts",
     "smoke:goal-follow": "tsx bin/smoke/goal-follow.smoke.ts",
     "smoke:lang-spawn-live": "pnpm --filter cotal-ai... build && tsx bin/smoke/lang-spawn-live.smoke.ts",
+    "smoke:lang-spawn-fanout-live": "pnpm --filter cotal-ai... build && tsx bin/smoke/lang-spawn-fanout-live.smoke.ts",
     "smoke:lang-supervise-live": "pnpm --filter cotal-ai... build && tsx bin/smoke/lang-supervise-live.smoke.ts",
     "smoke:owned-seats": "tsx bin/smoke/owned-seats.smoke.ts",
     "smoke:run-host-live": "pnpm --filter cotal-ai... build && tsx bin/smoke/run-host-live.smoke.ts",
