@@ -36,7 +36,7 @@ function registrations(home: string): { instances: Map<string, string[]>; comple
   return { instances, complete };
 }
 
-/** A cleanup record that names an instance the space's own Manager identity no longer carries is stale; a Manager identity that cannot be read cannot rule it out. */
+/** A cleanup record whose instance differs from the one the space's own Manager identity carries is stale; a Manager identity that cannot be read cannot rule it out. */
 function everyRegistrationCurrent(home: string, instances: Map<string, string[]>): boolean {
   for (const [instanceId, spaces] of instances) {
     for (const space of spaces) {
