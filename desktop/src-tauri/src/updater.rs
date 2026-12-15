@@ -54,7 +54,6 @@ pub async fn app_update_apply(app: tauri::AppHandle, explicit: bool) -> Result<U
     if !explicit { return Ok(before); }
     match apply_action(before.phase) {
         ApplyAction::Nothing => return Ok(before),
-        ApplyAction::Restart => { app.restart(); }
         ApplyAction::Install => {}
     }
     let result = request("install").await;

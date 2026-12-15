@@ -7,7 +7,7 @@ pub(crate) const UNSUPPORTED: &str = "Automatic updates aren't available on this
 
 pub(crate) fn setup_reason(format: Option<&str>, exists: impl Fn(&str) -> bool, state_dir: bool) -> Option<&'static str> {
     support_reason(format, exists).or_else(|| {
-        (!state_dir).then_some("Automatic updates aren't available because Cotal's updater setup is incomplete. Use the installer to set it up again.")
+        (!state_dir).then_some("Automatic updates aren't available because Cotal's updater setup is incomplete.")
     })
 }
 
@@ -31,11 +31,6 @@ pub(crate) fn decide(current: &str, receipt: Receipt, job_running: impl FnOnce()
     view.reason = None;
     view.phase = "idle";
     let reason = receipt.reason.as_deref().unwrap_or("");
-    if available_on_disk(current, &receipt.from) {
-        view.phase = "ready";
-        view.version = Some(receipt.from);
-        return view;
-    }
     match (receipt.phase.as_str(), reason) {
         ("installed", _) if available_on_disk(current, &receipt.target) => {
             view.phase = "ready";
@@ -67,14 +62,14 @@ pub(crate) fn decide(current: &str, receipt: Receipt, job_running: impl FnOnce()
 }
 
 /// Whether a check the person asked for is skipped, by the phase before it.
-pub fn check_skips(phase: &str) -> bool { matches!(phase, "unconfigured" | "unsupported" | "ready") }
+pub fn check_skips(phase: &str) -> bool { matches!(phase, "unconfigured" | "unsupported") }
 
-pub enum ApplyAction { Nothing, Restart, Install }
+pub enum ApplyAction { Nothing, Install }
 
-/// What an explicit apply does, by the phase before it.
+/// What an explicit apply does, by the phase before it. A version already installed is reported as it is: an update never
+/// relaunches the app.
 pub fn apply_action(phase: &str) -> ApplyAction {
     match phase {
-        "ready" => ApplyAction::Restart,
         "available" => ApplyAction::Install,
         _ => ApplyAction::Nothing,
     }
