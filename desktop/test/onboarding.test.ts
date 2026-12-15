@@ -3438,8 +3438,8 @@ const stoppedPortraitReply = { availability: "stopped", version: "0.192.0", kind
 const known = (count: number) => ({ state: "known", count });
 const STOPPED_SENTENCE = "The background service is stopped.";
 const heldSentence = (count: number) => `${count} agent${count === 1 ? " is" : "s are"} still running while the service is stopped.`;
-const UNCHECKED = "Cotal couldn't check whether any agents are running.";
-const UNCHECKED_OTHER = "Cotal couldn't check whether any other agents are running.";
+const UNCHECKED = "Cotal couldn’t check whether any agents are running.";
+const UNCHECKED_OTHER = "Cotal couldn’t check whether any other agents are running.";
 const NONE = "No agents are running.";
 const UNREADABLE = "The agents could not be read.";
 const withOps = (service: Record<string, unknown>) => (r: Request): Record<string, unknown> | undefined => r.op === "service" ? service
@@ -3526,7 +3526,7 @@ test("a known count of zero is a known empty: Settings says none are running and
   try {
     const row = visibleText(a.node("service-manage-row"));
     assert.equal(occurrences(row, NONE), 1);
-    assert.ok(!row.includes("still running while the service is stopped") && !row.includes("couldn't check"));
+    assert.ok(!row.includes("still running while the service is stopped") && !row.includes("couldn’t check"));
   } finally { a.dom.window.close(); }
 });
 
@@ -3557,7 +3557,7 @@ for (const [name, held] of [["known held agents", known(1)], ["an unchecked held
         assert.equal(occurrences(row, UNREADABLE), 1, "the unreadable sentence is said once");
         assert.ok(!row.includes(NONE));
         assert.equal(occurrences(row, heldSentence(1)), counted ? 1 : 0, "a known count is shown apart; no other case adds a held sentence");
-        assert.ok(!row.includes("couldn't check"), "an unchecked held state adds nothing beside the unreadable sentence");
+        assert.ok(!row.includes("couldn’t check"), "an unchecked held state adds nothing beside the unreadable sentence");
       };
       check();
       assert.equal(a.node("service-manage-action").textContent, "Check again");
@@ -3601,11 +3601,11 @@ test("a reply with no held member is an older daemon: Settings and Restart read 
   try {
     const row = visibleText(a.node("service-manage-row"));
     assert.equal(occurrences(row, NONE), 1);
-    assert.ok(!row.includes("couldn't check") && !row.includes("still running while the service is stopped"));
+    assert.ok(!row.includes("couldn’t check") && !row.includes("still running while the service is stopped"));
     await a.click("restart-service");
     const panel = visibleText(a.node("service-manage-confirmation"));
     assert.equal(occurrences(panel, NONE), 1);
-    assert.ok(!panel.includes("couldn't check"));
+    assert.ok(!panel.includes("couldn’t check"));
     await a.click("service-manage-confirm");
     assert.deepEqual(sent(a, "restart"), [[]]);
   } finally { a.dom.window.close(); }
