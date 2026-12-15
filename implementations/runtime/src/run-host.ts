@@ -360,7 +360,7 @@ export const cotalLangRunHost: RunHost = {
       space: planes.space, endpoint: req.endpoint, runId: req.runId,
       caller: runDriverCaller(req.runId, admitted.caller.owner), instanceId: req.instanceId, epoch: req.epoch,
       holder: req.holder, defaultCheckpointTimeout: req.defaultCheckpointTimeout,
-    }, authority, admission, cancellationObserved);
+    }, authority, admission, cancellationObserved, pause);
     const records = createRunRecordHost(mediator, req.endpoint, req.runId);
     const driveReq = {
       space: planes.space,
@@ -384,8 +384,23 @@ export const cotalLangRunHost: RunHost = {
       .then(outcomeOf, failureOf);
     return {
       done,
-      release: (reason: string) => pause.pause(reason),
-      cancel: (reason: string) => cancellation.cancel(reason),
+      release: (reason: string) => {
+        pause.pause(reason);
+        handler.gateEffects(false);
+      },
+      releaseForHandover: (reason: string, attemptId: string) => {
+        if (!handler.releaseForHandover(reason, attemptId)) return false;
+        pause.pause(reason);
+        return true;
+      },
+      handoverArmedAttempt: () => handler.handoverArmedAttempt(),
+      cancel: (reason: string) => {
+        cancellation.cancel(reason);
+        handler.gateEffects(false);
+      },
+      effectInFlight: () => handler.effectInFlight(),
+      gateEffects: (gated: boolean, attemptId?: string) => handler.gateEffects(gated, attemptId),
+      onEffectsIdle: (fn: () => void) => handler.onEffectsIdle(fn),
     };
   },
 

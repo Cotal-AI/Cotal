@@ -339,7 +339,7 @@ export class Cancelled extends Error {
 export class RunReleased extends Error {
   readonly code = "L5012";
 
-  constructor(readonly reason: string) {
+  constructor(readonly reason: string, readonly pending = false, readonly handover = false) {
     super(`this run was released before its next effect: ${reason}`);
     this.name = "RunReleased";
   }

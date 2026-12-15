@@ -42,6 +42,7 @@ import {
 } from "@cotal-ai/workspace";
 import { Manager } from "./manager.js";
 import { parentGenerationHandler } from "./parent-generation.js";
+import { preservationOf } from "./preservation.js";
 import { managerSetCommand } from "./manager-set-command.js";
 import { answerConnectorQuestion } from "./hosted-connector-observation.js";
 import { acceptManagerServiceStop, armManagerServiceObserver, bindManagerServiceIdentity, managerServiceChild, managerServiceStopRequested, type ManagerServiceChild } from "./service-child.js";
@@ -867,6 +868,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
       withAgents = decision.withAgents;
     }
     shuttingDown = true;
+    preservationOf(mgr)?.stopReleasedAdoptionRetry();
     disposeObserver?.();
     let local = false;
     try { local = control?.localWithdrawal?.() === true; }

@@ -2,6 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { launchManagerUnit, ManagerUnit, ManagerUnitIdentityTimeout, type ManagerChild, type ManagerControl } from "./manager-unit.js";
+import { probeReplacementManagerBoot } from "./manager-move-custodied.js";
 import { launchPinned, supervisorLaunchArgs } from "./manager-supervisor.js";
 import { linuxSupervisorPins } from "./manager-host-linux.js";
 import { ManagerStartProgress, managerStartupSilenceMs } from "./manager-start-progress.js";
@@ -529,7 +530,7 @@ function connectorMismatchRepair(version: string, writer: ConnectorWriter) {
 
 export function createHostedManagers(home = homeCotalDir(), version = installedGenerationVersion(), daemonHome?: string, onChange?: () => void, writes?: ManagerWriteObserver, independentUnits?: DaemonPaths, control?: ManagerControl) {
   const notify = () => { try { onChange?.(); } catch {} };
-  const { generationCall, isRateLimited, closeProbeSession, stopChild, spaces } = hostedManagerChildren({ home, notify });
+  const { generationCall, isRateLimited, closeProbeSession, stopChild, stopChildCooperative, spaces } = hostedManagerChildren({ home, notify });
   const homeArg = daemonHome === undefined ? undefined : /^[A-Za-z0-9_./-]+$/.test(daemonHome) ? daemonHome : JSON.stringify(daemonHome);
   const command = (text: string) => homeArg === undefined ? text : text.replace(/cotal daemon (setup|status|login|serve|service-disconnect|repair)\b(?! --daemon-home)/g, (match) => `${match} --daemon-home ${homeArg}`);
   // One connector writer at a time: a repair waits for a running reconcile, and a start waits for the repair.
@@ -790,8 +791,8 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     })().finally(() => { l.refreshing = undefined; });
   };
   const idleMover = createIdleMover({ version, enabled: independentUnits !== undefined, closed: () => closed, held: () => generationPending, probe, generationCall, attempts: generationAttempts, retries, resume: resumeGenerationActivity,
-    stop: stopChild, launch: l => launch(l), failed: (l, error) => launchFailed(l, error), schedule: l => schedule(l), refresh, notify, root: space => daemonManagerRoot(space, home), intent: space => daemonManagerIntentFile(space, home),
-    mismatch: () => repairMismatch(), prerequisites: space => movePrerequisites(home, writer, space),
+    stop: stopChild, stopCooperative: stopChildCooperative, launch: l => launch(l), failed: (l, error) => launchFailed(l, error), schedule: l => schedule(l), refresh, notify, root: space => daemonManagerRoot(space, home), intent: space => daemonManagerIntentFile(space, home),
+    mismatch: () => repairMismatch(), prerequisites: space => movePrerequisites(home, writer, space), probeReplacementBoot: space => probeReplacementManagerBoot(home, version, space),
     reason: error => plainManagerReason(safeDiagnostic(error instanceof Error ? error.message : String(error)), "the replacement could not be prepared").slice(0, 1500) });
   const observe = (l: Live) => {
     if (l.healthTimer) clearTimeout(l.healthTimer);

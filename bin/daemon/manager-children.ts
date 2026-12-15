@@ -21,14 +21,57 @@ export class HostedWorkflowsActive extends Error {
   constructor(readonly space: string, readonly runId?: string) { super(workflowUpdateWait(space, runId)); }
 }
 
-export type HostedGenerationWork = { seats: number; workflowsActive: boolean; runId?: string };
+const GENERATION_REFUSAL_REASONS = new Set([
+  "effect-in-flight",
+  "not-active",
+  "another-attempt",
+  "no-hold",
+  "seat-release-unconfirmed",
+  "handover-unsupported",
+  "not-armed",
+]);
+
+export type GenerationRefusalWord =
+  | "effect-in-flight"
+  | "not-active"
+  | "another-attempt"
+  | "no-hold"
+  | "seat-release-unconfirmed"
+  | "handover-unsupported"
+  | "not-armed"
+  | "unstated";
+
+export type GenerationRefusalReasonWord = GenerationRefusalWord | "timed-out" | "channel-unavailable";
+
+/** Map any parent-IPC refusal reason onto the closed word set; older Managers without one read as "unstated". */
+export function parseGenerationRefusalReason(raw: unknown): GenerationRefusalWord {
+  return typeof raw === "string" && GENERATION_REFUSAL_REASONS.has(raw) ? (raw as GenerationRefusalWord) : "unstated";
+}
+
+export class GenerationRefusalError extends Error {
+  constructor(
+    readonly op: "arm-workflow-gate" | "hold-service" | "release-custody",
+    readonly reason: GenerationRefusalReasonWord,
+  ) {
+    super(`hosted Manager refused ${op} (${reason})`);
+  }
+}
+
+export type HostedGenerationWork = { seats: number; workflowsActive: boolean; workflowEffectInFlight?: boolean; runId?: string };
 type StartupDeadline = { reason: string; lastLine?: string; log: (reason: string) => void };
 export interface HostedManagerChildren {
-  generationCall: (child: ManagerChild, attemptId: string, op: "inspect" | "hold-workflows" | "hold-service" | "prepare" | "abort") => Promise<HostedGenerationWork | undefined>;
+  generationCall: (child: ManagerChild, attemptId: string, op: "inspect" | "hold-workflows" | "arm-workflow-gate" | "hold-service" | "release-custody" | "prepare" | "abort") => Promise<HostedGenerationWork | undefined>;
   isRateLimited: (error: unknown) => boolean;
   closeProbeSession: (l: Live, expected?: ProbeSession) => void;
   stopChild: (l: Live, deadline?: StartupDeadline) => Promise<string | undefined>;
+  stopChildCooperative: (l: Live) => Promise<boolean>;
   spaces: (refusals?: boolean) => string[];
+}
+
+async function awaitChildExit(exited: Promise<void>, ms: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try { return await Promise.race([exited.then(() => true), new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), ms); })]); }
+  finally { if (timer) clearTimeout(timer); }
 }
 
 /** The child-control helpers over one daemon's hosted Managers. Bodies read their deps by the closure's names. */
@@ -42,25 +85,40 @@ export function hostedManagerChildren(deps: HostedManagerChildrenDeps): HostedMa
       error ? reject(error) : resolve(work);
     };
     const receive = (raw: unknown) => {
-      const frame = raw as { kind?: unknown; attemptId?: unknown; op?: unknown; ok?: unknown; seats?: unknown; runId?: unknown } | null;
+      const frame = raw as { kind?: unknown; attemptId?: unknown; op?: unknown; ok?: unknown; seats?: unknown; runId?: unknown; effectInFlight?: unknown; counts?: unknown; words?: unknown; reason?: unknown } | null;
       if (frame?.kind === "machine-generation-result" && frame.attemptId === attemptId && frame.op === op) {
         // A confirmed seat count with ok:false identifies workflow work, not an unreadable fence.
         const seats = typeof frame.seats === "number" && Number.isSafeInteger(frame.seats) && frame.seats >= 0 ? frame.seats : undefined;
         const runId = typeof frame.runId === "string" && /^run-[a-f0-9]{32}$/.test(frame.runId) ? frame.runId : undefined;
         if (op === "inspect") {
           if (seats === undefined || typeof frame.ok !== "boolean") { finish(new Error("hosted Manager did not confirm its seat count")); return; }
-          work = { seats, workflowsActive: !frame.ok, runId };
+          work = { seats, workflowsActive: !frame.ok, ...(frame.effectInFlight === true ? { workflowEffectInFlight: true } : {}), runId };
           finish();
           return;
         }
+        if (op === "release-custody") {
+          const counts = frame.counts as { held?: unknown; notHeld?: unknown; noReply?: unknown } | undefined;
+          const words = frame.words;
+          const valid =
+            frame.ok === true &&
+            typeof counts?.held === "number" && Number.isSafeInteger(counts.held) && counts.held >= 0 &&
+            counts.notHeld === 0 && counts.noReply === 0 &&
+            Array.isArray(words) && words.length === counts.held && words.every((w) => w === "held");
+          finish(valid ? undefined : new GenerationRefusalError(op, parseGenerationRefusalReason(frame.reason)));
+          return;
+        }
         if ((op === "prepare" || op === "hold-workflows") && frame.ok === false && seats !== undefined) { work = { seats, workflowsActive: true, runId }; finish(); return; }
+        if ((op === "hold-service" || op === "arm-workflow-gate") && frame.ok === false) { finish(new GenerationRefusalError(op, parseGenerationRefusalReason(frame.reason))); return; }
         finish(frame.ok === true ? undefined : new Error("hosted Manager still holds seats or cannot confirm an idle preservation fence"));
       }
     };
     let work: HostedGenerationWork | undefined;
-    const timer = setTimeout(() => finish(new Error("hosted Manager did not confirm the generation request; retrying without stopping it")), 10_000);
+    const timeoutMs = op === "release-custody" ? 15_000 : 10_000;
+    const timer = setTimeout(() => finish(op === "arm-workflow-gate" ? new GenerationRefusalError(op, "timed-out") : new Error("hosted Manager did not confirm the generation request; retrying without stopping it")), timeoutMs);
     child.on("message", receive);
-    child.send({ kind: "machine-generation", attemptId, op }, (error) => { if (error) finish(new Error("hosted Manager parent channel is unavailable")); });
+    child.send({ kind: "machine-generation", attemptId, op }, (error) => {
+      if (error) finish(op === "arm-workflow-gate" ? new GenerationRefusalError(op, "channel-unavailable") : new Error("hosted Manager parent channel is unavailable"));
+    });
   });
   const isRateLimited = (error: unknown): boolean =>
     (isConnectRefusal(error) && error.native?.code === "RATE_LIMITED")
@@ -95,18 +153,13 @@ export function hostedManagerChildren(deps: HostedManagerChildrenDeps): HostedMa
     }
     else if (child.connected) { child.disconnect(); requested = true; }
     // Signal only this retained ChildProcess. Never rediscover a child from a recorded pid.
-    const ended = async (ms: number) => {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try { return await Promise.race([l.exited!.then(() => true), new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), ms); })]); }
-      finally { if (timer) clearTimeout(timer); }
-    };
-    if (await ended(graceMs)) l.view = { ...l.view, lastStop: "graceful" };
+    if (await awaitChildExit(l.exited!, graceMs)) l.view = { ...l.view, lastStop: "graceful" };
     else {
       if (child instanceof ManagerUnit ? await child.signal("SIGTERM") : child.exitCode === null && child.signalCode === null && child.kill("SIGTERM")) requested = true;
-      if (await ended(2000)) l.view = { ...l.view, lastStop: "terminated" };
+      if (await awaitChildExit(l.exited!, 2000)) l.view = { ...l.view, lastStop: "terminated" };
       else {
         if (child instanceof ManagerUnit ? await child.signal("SIGKILL") : child.exitCode === null && child.signalCode === null && child.kill("SIGKILL")) requested = true;
-        if (!(await ended(2000))) throw new Error("the daemon's owned Manager child did not confirm exit after SIGKILL");
+        if (!(await awaitChildExit(l.exited!, 2000))) throw new Error("the daemon's owned Manager child did not confirm exit after SIGKILL");
         l.view = { ...l.view, lastStop: "killed" };
       }
     }
@@ -120,6 +173,28 @@ export function hostedManagerChildren(deps: HostedManagerChildrenDeps): HostedMa
     }
     notify();
     return deadlineReason;
+  }
+  async function stopChildCooperative(l: Live): Promise<boolean> {
+    closeProbeSession(l);
+    const child = l.child;
+    if (!child) return true;
+    l.view = { ...l.view, state: "stopping" };
+    let seats: number | undefined;
+    if (child.connected) {
+      try { seats = (await generationCall(child, randomUUID(), "inspect"))?.seats; }
+      catch { /* Unknown inventory receives the ceiling. */ }
+    }
+    const graceMs = seats === undefined ? 60_000 : Math.min(60_000, 15_000 + seats * 5000);
+    if (child instanceof ManagerUnit) {
+      try { await child.stop(); }
+      catch { await child.signal("SIGTERM"); }
+    } else if (child.connected) child.disconnect();
+    if (!(await awaitChildExit(l.exited!, graceMs))) return false;
+    l.view = { ...l.view, lastStop: "graceful" };
+    l.child = undefined;
+    l.agents = undefined;
+    notify();
+    return true;
   }
   const spaces = (refusals = false): string[] => {
     let entries: string[];
@@ -135,5 +210,5 @@ export function hostedManagerChildren(deps: HostedManagerChildrenDeps): HostedMa
       return [space];
     });
   };
-  return { generationCall, isRateLimited, closeProbeSession, stopChild, spaces };
+  return { generationCall, isRateLimited, closeProbeSession, stopChild, stopChildCooperative, spaces };
 }
