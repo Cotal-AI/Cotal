@@ -2,6 +2,59 @@
  "kind": "cotal-linux-package-update-cases",
  "schema": 1,
  "design": "8118-worker-result-record-v8",
+ "linuxPhases": [
+  "unconfigured",
+  "unsupported",
+  "idle",
+  "current",
+  "available",
+  "installing",
+  "ready",
+  "failed",
+  "setup-incomplete",
+  "setup-unreadable"
+ ],
+ "unsupportedReasons": [
+  "image-based",
+  "no-systemd",
+  "no-polkit",
+  "no-apt",
+  "no-dnf",
+  "unknown-format"
+ ],
+ "failureReasons": [
+  "signature",
+  "network",
+  "metadata",
+  "install",
+  "unsupported",
+  "locked",
+  "interrupted",
+  "unreadable-result"
+ ],
+ "sentences": {
+  "available": "Cotal {version} is available.",
+  "installing": "Installing Cotal {version}…",
+  "ready": "Cotal {version} is installed.",
+  "current": "You are up to date.",
+  "idle": "Updates have not been checked yet.",
+  "unsupported": "Automatic updates aren’t available on this Linux system.",
+  "setup-incomplete": "Cotal’s updater isn’t set up.",
+  "setup-unreadable": "Cotal couldn’t check the updater.",
+  "unconfirmed": "Cotal couldn’t confirm whether the update finished.",
+  "partial": "Cotal’s installation is incomplete.",
+  "unconfigured": "existing"
+ },
+ "failureSentences": {
+  "signature": "Cotal couldn’t verify the update.",
+  "network": "Cotal couldn’t reach the update service.",
+  "metadata": "Cotal couldn’t read the update information.",
+  "install": "Cotal couldn’t install the update.",
+  "unsupported": "The update didn’t start.",
+  "locked": null,
+  "interrupted": null,
+  "unreadable-result": null
+ },
  "cases": [
   {
    "name": "parse: up to date",

@@ -216,6 +216,26 @@ mod tests {
             assert!(kinds.contains(&case["kind"].as_str().unwrap_or("")), "{name}: unknown kind");
             assert!(case["input"].is_object() && case["expect"].is_object(), "{name}: input and expect");
         }
+        let words = |key: &str| -> Vec<String> {
+            doc[key].as_array().unwrap_or_else(|| panic!("{key} is a list")).iter()
+                .map(|word| word.as_str().unwrap_or_else(|| panic!("{key} holds words")).to_owned()).collect()
+        };
+        let phases = words("linuxPhases");
+        for list in ["linuxPhases", "unsupportedReasons", "failureReasons"] {
+            let list = words(list);
+            assert_eq!(list.iter().collect::<std::collections::HashSet<_>>().len(), list.len(), "no word twice");
+        }
+        let sentences = doc["sentences"].as_object().expect("sentences");
+        for phase in phases.iter().filter(|phase| !matches!(phase.as_str(), "failed")) {
+            assert!(sentences.contains_key(phase), "{phase} has a sentences entry");
+        }
+        let failures = doc["failureSentences"].as_object().expect("failureSentences");
+        for reason in words("failureReasons") {
+            assert!(failures.contains_key(&reason), "{reason} has a failureSentences entry");
+        }
+        for sentence in sentences.values().chain(failures.values()).filter_map(|value| value.as_str()) {
+            assert!(!sentence.contains('\''), "a sentence uses the typographic apostrophe: {sentence}");
+        }
     }
 }
 
