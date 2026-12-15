@@ -368,6 +368,17 @@ they have not loaded within 10 seconds, because the list is incomplete until the
 OpenCode's cold server bootstrap can take longer than the generic 30-second manager check;
 the connector declares a two-minute readiness window for this check and the mesh join.
 
+On 2.x the connector also stores the pinned model, with its variant, on the session it creates, and
+on a session it continues, reopens or forks that stores none. OpenCode ends a turn on a stored model
+that it does not list with Model unavailable, and the agent shows a model condition. The naming
+request's session stores the same model. These limits apply:
+
+- On OpenCode 1.x the model is set on the agent only, because 1.x has no route that sets a session's model.
+- A session that already stores a different model, such as one an owner switched to, keeps it.
+- A model that leaves OpenCode's list ends each turn with Model unavailable until an owner switches the model.
+- A launch ends when OpenCode answers a session without the model it was asked to store, including an answer in a shape this release does not read.
+- A naming request ends without a label when its session does not store the model.
+
 ### Switching the model
 
 On OpenCode 2.4.3 and 2.5.1, the owner can search the running seat's model and effort IDs with

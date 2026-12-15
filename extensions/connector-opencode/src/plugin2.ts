@@ -57,7 +57,7 @@ import { readSettledModels } from "./settled-models.js";
 import { resolveManagedSession } from "./session-continuation.js";
 import { startSleepControl, persistQuitState, reasonWhenInFlight, tuiCaller } from "./sleep-gate.js";
 import { activeSessionsOf, sessionRecordIdle } from "./native-idle.js";
-import { clearOpencode2Launch, opencode2Launch, provisionOpencode2Instructions, resolveOpencode2Root } from "./opencode2-launch.js";
+import { clearOpencode2Launch, opencode2Launch, pinnedModelRef, provisionOpencode2Instructions, resolveOpencode2Root } from "./opencode2-launch.js";
 import { createTakeover, type LoopGate, type Takeover } from "./seat-takeover.js";
 
 function log(msg: string): void {
@@ -271,7 +271,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void): Promise
         modelChoicesUnsupported: () => unqualifiedOpenCode2(version),
       }),
     },
-    naming: opencode2Naming({ api: opencodeApi, session: () => sessionReady, log, launchPrompt }),
+    naming: opencode2Naming({ api: opencodeApi, session: () => sessionReady, log, launchPrompt, model: () => pinnedModelRef(config) }),
   });
 
   const asks = opencode2Asks({ desk: () => agent.prompts, warn: log, send: askSender(opencodeApi), session: () => sessionID });
