@@ -564,7 +564,7 @@ export class AgentApps {
     const found = shown ? this.elsewhereText() : undefined;
     if (!found) this.elsewhere = undefined;
     const existing = detail.root.querySelector<HTMLElement>(":scope > .app-detail-notice");
-    const key = found ? `${found.app.name}:${found.text}` : "";
+    const key = found ? JSON.stringify([found.app.name, found.app.title, found.text]) : "";
     if ((existing?.dataset.key ?? "") === key) return;
     const focused = !!existing && existing.contains(document.activeElement);
     existing?.remove();
@@ -577,6 +577,7 @@ export class AgentApps {
       open.addEventListener("click", () => this.open(name));
       notice.append(document.createTextNode(`${found.text} `), open);
       detail.body.before(notice);
+      if (focused) open.focus({ preventScroll: true });
     } else if (focused) detail.title.focus({ preventScroll: true });
   }
 
