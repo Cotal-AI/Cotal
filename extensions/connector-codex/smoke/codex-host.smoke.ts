@@ -1345,6 +1345,47 @@ try {
     noauthBoots.map((e) => e.pid),
   );
 
+  // (10b) Codex's app-server does not read OPENAI_API_KEY from the environment: a seat with the
+  // variable set and no saved login sends no key, so every turn fails 401. The variable must not
+  // pass the auth check.
+  const envKeyLog = join(dir, "envkey.log.jsonl");
+  const envKey = spawn(TSX, [HOST_ENTRY], {
+    env: {
+      ...noauthEnv,
+      OPENAI_API_KEY: "sk-test-env-only",
+      COTAL_SPACE: space,
+      COTAL_NAME: "envkeypeer",
+      COTAL_SERVERS: servers,
+      COTAL_SUBSCRIBE: "team",
+      COTAL_CODEX_BIN: BIN,
+      COTAL_CODEX_HOME: dir,
+      FAKE_CODEX_LOG: envKeyLog,
+      FAKE_CODEX_NOAUTH: "1",
+    },
+    stdio: ["ignore", "ignore", "pipe"],
+  });
+  let envKeyErr = "";
+  envKey.stderr!.setEncoding("utf8");
+  envKey.stderr!.on("data", (d: string) => (envKeyErr += d));
+  let envKeyEverOnline = false;
+  const onEnvKeyPresence = (e: { type: string; presence: { card: { name: string } } }): void => {
+    if (e.presence.card.name === "envkeypeer" && e.type !== "offline") envKeyEverOnline = true;
+  };
+  operator.on("presence", onEnvKeyPresence);
+  const envKeyExit = await Promise.race([
+    new Promise<number | null>((r) => envKey.on("exit", (code) => r(code))),
+    sleep(20_000).then(() => "timeout" as const),
+  ]);
+  await sleep(500);
+  operator.off("presence", onEnvKeyPresence);
+  if (envKeyExit === "timeout") envKey.kill("SIGTERM");
+  check(
+    "OPENAI_API_KEY in the environment is not a Codex login (fatal at startup)",
+    typeof envKeyExit === "number" && envKeyExit !== 0 && /no credentials/.test(envKeyErr),
+    { envKeyExit, err: envKeyErr.slice(-200) },
+  );
+  check("a seat with only OPENAI_API_KEY NEVER advertised online", !envKeyEverOnline);
+
   // (12) the Codex TUI. `cotal spawn --agent codex` must land the operator in Codex proper,
   // attached to the SAME thread the mesh drives — not a private session of its own, which would
   // be mute on the mesh. Proven on the wire: the host launches `codex resume --remote <url>` with
