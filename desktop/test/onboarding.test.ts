@@ -4887,3 +4887,248 @@ for (const op of ["restart", "remove-service"] as const) {
     } finally { a.dom.window.close(); }
   });
 }
+
+// After a Restart that succeeds, what Settings holds about the service is the answer from before the Restart. Until a read that started after the success answers, Settings says it is checking and
+// offers no new Restart, Remove or Stop. A read that started before the success cannot be that answer, also when Settings is closed and opened again, and a read is not started while Settings is closed.
+// An ordinary background read, with no Restart, changes nothing. `counts` is the test's own counter of service reads started, not a product value.
+const CHECKING = "Checking the background service\u2026";
+const restartService = (options: { holdOlder?: Hold<Record<string, unknown>>; holdAfter?: Hold<Record<string, unknown>>; counts: { reads: number }; firstRows?: readonly ReturnType<typeof agentRow>[]; laterRows?: readonly ReturnType<typeof agentRow>[] }) => {
+  let reads = 0;
+  const after = options.holdOlder ? 3 : 2;
+  return (r: Request): Record<string, unknown> | Promise<Record<string, unknown> | undefined> | undefined => {
+    if (r.op === "service") {
+      reads++;
+      options.counts.reads = reads;
+      if (reads === 1) return versioned(options.firstRows ?? [FIRST], "0.192.1");
+      if (reads === 2 && options.holdOlder) return options.holdOlder.promise;
+      if (reads === after && options.holdAfter) return options.holdAfter.promise;
+      return versioned(options.laterRows ?? [FIRST], `0.193.${reads}`);
+    }
+    if (r.op !== "restart") return undefined;
+    return r.confirm === true ? { state: "restarted" } : { state: "needs-confirm", agents: [FIRST.label], lines: [FIRST] };
+  };
+};
+/** A service reply the app cannot read: its availability is none of the four it knows, so the read ends in the Repair outcome the app already shows for a read that fails. */
+const UNREADABLE_REPLY = { availability: "unsupported" };
+const READ_FAILED = "The background service could not be read.";
+const restartAndRemoveOffered = (a: Awaited<ReturnType<typeof app>>): boolean[] => ["restart-service", "remove-service"].map(id => (a.node(id) as HTMLButtonElement).closest("[hidden]") === null && !(a.node(id) as HTMLButtonElement).disabled);
+type RestartApp = Awaited<ReturnType<typeof app>>;
+const mountRestart = (options: Parameters<typeof restartService>[0]): Promise<RestartApp> =>
+  app({ installed: true, connected: true, serviceControl: restartService(options), homeStatus: inventoryStatus("one") });
+const serviceLine = (a: RestartApp): string => a.node("service-portrait").textContent ?? "";
+const newControls = (a: RestartApp): boolean[] => ["restart-service", "remove-service", "stop-service"].map(id => {
+  const control = a.node(id) as HTMLButtonElement;
+  return control.closest("[hidden]") === null && !control.disabled;
+});
+/** Read A starts before the Restart is confirmed, and is held; the Restart then succeeds. */
+const restartWhileReadHeld = async (a: RestartApp): Promise<void> => {
+  await a.click("view-settings");
+  a.options.homeStatus = inventoryStatus("two");
+  await a.push();
+  await a.click("restart-service");
+  await a.click("service-manage-confirm");
+};
+
+test("restart: a read held after a success that had no read in flight leaves no old summary and no new Restart, Remove or Stop until it answers", async () => {
+  const holdAfter = hold<Record<string, unknown>>();
+  const counts = { reads: 0 };
+  const a = await mountRestart({ holdAfter, counts });
+  try {
+    await a.click("view-settings");
+    assert.match(serviceLine(a), /version 0\.192\.1/, "the first read is shown");
+    assert.deepEqual(newControls(a), [true, true, true], "before the Restart, Restart, Remove and Stop are offered");
+    await a.click("restart-service");
+    await a.click("service-manage-confirm");
+    assert.equal(counts.reads, 2, "a read started after the success");
+    assert.ok(serviceLine(a).includes(CHECKING), "after the success Settings says it is checking, and not the answer from before the Restart");
+    assert.deepEqual(newControls(a), [false, false, false], "no new Restart, Remove or Stop is offered while the check is held");
+    holdAfter.release(versioned([FIRST], "0.193.0"));
+    await settle();
+    assert.match(serviceLine(a), /version 0\.193\.0/, "the answer made after the success is shown");
+    assert.deepEqual(newControls(a), [true, true, true], "the controls are offered again");
+  } finally { a.dom.window.close(); }
+});
+
+test("restart: a read that started before the success is held, and Settings says it is checking and offers no new Restart, Remove or Stop", async () => {
+  const holdOlder = hold<Record<string, unknown>>();
+  const counts = { reads: 0 };
+  const a = await mountRestart({ holdOlder, counts });
+  try {
+    await restartWhileReadHeld(a);
+    assert.equal(counts.reads, 2, "the older read started before the confirm press and is held");
+    assert.ok(serviceLine(a).includes(CHECKING), "after the success Settings says it is checking, and not the answer from before the Restart");
+    assert.deepEqual(newControls(a), [false, false, false], "no new Restart, Remove or Stop is offered");
+  } finally { a.dom.window.close(); }
+});
+
+test("restart: the older read answering does not satisfy the check, and a read made after the success does", async () => {
+  const holdOlder = hold<Record<string, unknown>>();
+  const holdAfter = hold<Record<string, unknown>>();
+  const counts = { reads: 0 };
+  const a = await mountRestart({ holdOlder, holdAfter, counts });
+  try {
+    await restartWhileReadHeld(a);
+    holdOlder.release(versioned([FIRST], "0.192.9"));
+    await settle();
+    assert.equal(counts.reads, 3, "a read started after the success, once the older read answered");
+    assert.ok(!serviceLine(a).includes("0.192.9"), "the older read's answer is not shown as the service's state");
+    assert.deepEqual(newControls(a), [false, false, false], "no new Restart, Remove or Stop is offered until the later read answers");
+    holdAfter.release(versioned([FIRST], "0.193.0"));
+    await settle();
+    assert.match(serviceLine(a), /version 0\.193\.0/, "the answer made after the success is shown");
+    assert.deepEqual(newControls(a), [true, true, true], "the controls are offered again");
+  } finally { a.dom.window.close(); }
+});
+
+test("restart: Settings closed and opened again before the older read answers says it is checking, and the older answer does not end the check", async () => {
+  const holdOlder = hold<Record<string, unknown>>();
+  const holdAfter = hold<Record<string, unknown>>();
+  const counts = { reads: 0 };
+  const a = await mountRestart({ holdOlder, holdAfter, counts });
+  try {
+    await restartWhileReadHeld(a);
+    await a.click("view-connection");
+    assert.equal(counts.reads, 2, "no read starts while Settings is closed");
+    await a.click("view-settings");
+    assert.ok(serviceLine(a).includes(CHECKING), "reopened, Settings says it is checking, and not the answer from before the Restart");
+    assert.deepEqual(newControls(a), [false, false, false], "no new Restart, Remove or Stop is offered after reopening");
+    holdOlder.release(versioned([FIRST], "0.192.9"));
+    await settle();
+    assert.equal(counts.reads, 3, "a read started after the success once the older read answered");
+    assert.ok(!serviceLine(a).includes("0.192.9"), "the older read's answer is not shown as the service's state");
+    holdAfter.release(versioned([FIRST], "0.193.0"));
+    await settle();
+    assert.match(serviceLine(a), /version 0\.193\.0/, "the answer made after the success is shown");
+    assert.deepEqual(newControls(a), [true, true, true], "the controls are offered again");
+  } finally { a.dom.window.close(); }
+});
+
+test("restart: Settings closed while the older read answers, then opened, starts a read and says it is checking until that read answers", async () => {
+  const holdOlder = hold<Record<string, unknown>>();
+  const holdAfter = hold<Record<string, unknown>>();
+  const counts = { reads: 0 };
+  const a = await mountRestart({ holdOlder, holdAfter, counts });
+  try {
+    await restartWhileReadHeld(a);
+    await a.click("view-connection");
+    holdOlder.release(versioned([FIRST], "0.192.9"));
+    await settle();
+    assert.equal(counts.reads, 2, "no read starts while Settings is closed, and the older answer does not start one");
+    await a.click("view-settings");
+    assert.equal(counts.reads, 3, "opening Settings starts a read after the success");
+    assert.ok(serviceLine(a).includes(CHECKING), "reopened, Settings says it is checking, and not the older read's answer");
+    assert.deepEqual(newControls(a), [false, false, false], "no new Restart, Remove or Stop is offered after reopening");
+    holdAfter.release(versioned([FIRST], "0.193.0"));
+    await settle();
+    assert.match(serviceLine(a), /version 0\.193\.0/, "the answer made after the success is shown");
+    assert.deepEqual(newControls(a), [true, true, true], "the controls are offered again");
+  } finally { a.dom.window.close(); }
+});
+
+// GUARD, predicted GREEN at main: with no Restart, a background read that is held leaves the summary and the controls as they were, and its answer is shown when it arrives.
+// It turns red if a product retires the summary on any read and not only after a successful Restart.
+test("restart: an ordinary background read leaves the summary and the controls alone while it is held, and shows its answer", async () => {
+  const holdOlder = hold<Record<string, unknown>>();
+  const counts = { reads: 0 };
+  const a = await mountRestart({ holdOlder, counts });
+  try {
+    await a.click("view-settings");
+    a.options.homeStatus = inventoryStatus("two");
+    await a.push();
+    assert.equal(counts.reads, 2, "a background read started and is held");
+    assert.match(serviceLine(a), /version 0\.192\.1/, "the summary is the one already shown");
+    assert.deepEqual(newControls(a), [true, true, true], "Restart, Remove and Stop are offered");
+    holdOlder.release(versioned([FIRST], "0.192.9"));
+    await settle();
+    assert.match(serviceLine(a), /version 0\.192\.9/, "the background read's answer is shown");
+    assert.deepEqual(newControls(a), [true, true, true], "the controls are offered");
+  } finally { a.dom.window.close(); }
+});
+
+// GUARD, predicted GREEN at main: a question that is open stays as it is while a background read is held and when it answers. It turns red if a product closes or rewrites an open question on a read.
+test("restart: an open question is unchanged while a background read is held and when it answers", async () => {
+  const holdOlder = hold<Record<string, unknown>>();
+  const counts = { reads: 0 };
+  const a = await mountRestart({ holdOlder, counts });
+  try {
+    await a.click("view-settings");
+    a.options.homeStatus = inventoryStatus("two");
+    await a.push();
+    await a.click("restart-service");
+    assert.deepEqual(reviewLabels(a), [FIRST.label], "the question names the agent");
+    assert.equal((a.node("service-manage-confirm") as HTMLButtonElement).disabled, false, "Confirm is offered while the read is held");
+    holdOlder.release(versioned([FIRST], "0.192.9"));
+    await settle();
+    assert.deepEqual(reviewLabels(a), [FIRST.label], "the question is unchanged after the read answers");
+    assert.equal((a.node("service-manage-confirm") as HTMLButtonElement).disabled, false, "Confirm is offered after the read answers");
+  } finally { a.dom.window.close(); }
+});
+
+// A read made after the success that fails ends the check with the Repair outcome the app already shows, and that outcome offers Repair and no new Restart or Remove. Predicted RED at main at
+// its first assertion: Settings keeps the answer from before the Restart while the read is held. Its later lines pass at main when the read is not held, so they guard the fix and do not detect a defect.
+test("restart: a read made after the success that fails ends the check with Repair, and offers no new Restart or Remove", async () => {
+  const holdAfter = hold<Record<string, unknown>>();
+  const counts = { reads: 0 };
+  const a = await mountRestart({ holdAfter, counts });
+  try {
+    await a.click("view-settings");
+    await a.click("restart-service");
+    await a.click("service-manage-confirm");
+    assert.equal(counts.reads, 2, "a read started after the success");
+    assert.ok(serviceLine(a).includes(CHECKING), "after the success Settings says it is checking, and not the answer from before the Restart");
+    holdAfter.release(UNREADABLE_REPLY);
+    await settle();
+    assert.ok(!serviceLine(a).includes(CHECKING), "the failed read ends the check");
+    assert.ok(serviceLine(a).includes(READ_FAILED), "Settings says the service could not be read");
+    assert.equal(a.node("service-manage-action").textContent, "Repair", "the outcome offers Repair");
+    assert.equal((a.node("service-manage-action") as HTMLButtonElement).closest("[hidden]"), null, "Repair is offered");
+    assert.deepEqual(restartAndRemoveOffered(a), [false, false], "no new Restart or Remove is offered");
+  } finally { a.dom.window.close(); }
+});
+
+// A read that started before the success and fails cannot end the check. Settings keeps saying it is checking, shows no Repair outcome, a read starts after the success, and its answer ends the check.
+// Predicted RED at main at the read count: the older read's failure ends in the Repair outcome and no read is started after it.
+test("restart: a read that started before the success and fails does not end the check, and a read made after the success does", async () => {
+  const holdOlder = hold<Record<string, unknown>>();
+  const holdAfter = hold<Record<string, unknown>>();
+  const counts = { reads: 0 };
+  const a = await mountRestart({ holdOlder, holdAfter, counts });
+  try {
+    await restartWhileReadHeld(a);
+    holdOlder.release(UNREADABLE_REPLY);
+    await settle();
+    assert.equal(counts.reads, 3, "a read started after the success once the older read failed");
+    assert.ok(serviceLine(a).includes(CHECKING), "Settings says it is checking: the older failure does not end the check");
+    assert.ok(!serviceLine(a).includes(READ_FAILED), "the older failure is not shown as the service's state");
+    assert.notEqual(a.node("service-manage-action").textContent, "Repair", "no Repair outcome is offered for the older failure");
+    assert.deepEqual(newControls(a), [false, false, false], "no new Restart, Remove or Stop is offered while the later read is held");
+    holdAfter.release(versioned([FIRST], "0.193.0"));
+    await settle();
+    assert.match(serviceLine(a), /version 0\.193\.0/, "the answer made after the success is shown");
+    assert.deepEqual(newControls(a), [true, true, true], "the controls are offered again");
+  } finally { a.dom.window.close(); }
+});
+
+// The read made after the success differs from the first in its agent, and so in the history warning of a new Restart. The summary shows the new agent and not the old host, and a Restart asked
+// after the check lists the new agent with the warning. Predicted RED at main at the first assertion, the same as the cells above; the lines after it are what the fixed product must satisfy.
+test("restart: after the check ends, Settings shows the changed agent and a new Restart asks about it with the history warning", async () => {
+  const holdAfter = hold<Record<string, unknown>>();
+  const counts = { reads: 0 };
+  const a = await mountRestart({ holdAfter, counts, firstRows: [HOST_ROW], laterRows: [SECOND] });
+  try {
+    await a.click("view-settings");
+    assert.ok(portraitText(a).includes(HOST_ROW.label), "before the Restart, Settings lists the agent host");
+    await a.click("restart-service");
+    await a.click("service-manage-confirm");
+    assert.ok(serviceLine(a).includes(CHECKING), "after the success Settings says it is checking, and not the answer from before the Restart");
+    assert.ok(!portraitText(a).includes(HOST_ROW.label), "the host from before the Restart is not listed while the check is held");
+    holdAfter.release(versioned([SECOND], "0.193.0"));
+    await settle();
+    assert.match(serviceLine(a), /version 0\.193\.0/, "the answer made after the success is shown");
+    assert.ok(portraitText(a).includes(SECOND.label) && !portraitText(a).includes(HOST_ROW.label), "Settings lists the changed agent and not the host");
+    await a.click("restart-service");
+    assert.deepEqual(reviewLabels(a), [SECOND.label], "a new Restart asks about the changed agent");
+    assert.ok((a.node("service-manage-copy").textContent ?? "").includes("Some agents may lose their conversation history"), "the question carries the history warning");
+    assert.ok((a.node("service-manage-title").getAttribute("aria-describedby") ?? "").split(/\s+/).includes("service-manage-copy"), "the heading points at the warning");
+  } finally { a.dom.window.close(); }
+});
