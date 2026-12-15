@@ -1,6 +1,6 @@
 /**
- * HELD OUT of the gate: no package script and no ci-suites.d fragment names this file. Its red cells read RED today and move into the
- * gate with the commit that turns them green.
+ * HELD OUT of the gate: no package script and no ci-suites.d fragment names this file. The start half's cells (K0 to A2, P5) read
+ * green since the start half; R7 and R9 read RED until the result half, and the file moves into the gate with that commit.
  *
  * On a Linux install that came from the desktop package, `cotal update --self` updates that installation through the system updater
  * the desktop's Update button and the automatic trigger use, and does not refuse.
@@ -38,7 +38,13 @@
  *  A1, A2  the two properties an access review reads, over every run: the only units started are the system updater's install and check
  *      instances, always with `--system --no-ask-password`; and the unit's definition was read before any start. Both read NOT REACHED
  *      while no run made a start;
- *  P5  RED: `update --check` on a package-owned layout starts the unit once, in check mode.
+ *  P5  `update --check` on a package-owned layout starts the unit once, in check mode;
+ *  R7  RED: when the system updater's install unit is already activating, `update --self` starts nothing, says once that an update is
+ *      installing, and waits for that run to leave activating. The stand-in answers activating for its first reads of the unit;
+ *  R8  over every run, the entry never calls a package manager (dpkg, apt, apt-get, rpm, dnf): each is a stand-in first on PATH
+ *      that records its call. It guards the result half, which reads the worker's record and asks no package manager;
+ *  R9  RED: over every run, the start half's placeholder ("its result was not read") is never said. The entry's output is read
+ *      for that one fixed phrase and is never printed.
  * A cell whose run did not reach its end, or whose precondition did not hold, is NOT REACHED, counts as neither passed nor failed, and
  * makes the suite exit 1. Every printed line is a fixed label or a count: nothing the CLI printed, no path.
  *
@@ -59,7 +65,10 @@ if (!existsSync(join(repo, "bin/dist/cotal.js"))) {
   process.exit(1);
 }
 
-const EXPECTED_CELLS = 12;
+const EXPECTED_CELLS = 15;
+const PACKAGE_MANAGERS = ["dpkg", "apt", "apt-get", "rpm", "dnf"];
+const PLACEHOLDER = "its result was not read";
+const INSTALLING = "A Cotal update is installing.";
 const RUN_MS = 90_000;
 const STATE_DIRECTORY = "/var/lib/cotal-package-update";
 const START_INSTALL = "--system --no-ask-password start cotal-package-update@install.service";
@@ -97,14 +106,21 @@ writeFileSync(join(tools, "systemctl"), [
   "case \"$*\" in",
   "  *\" start \"*) ls -A \"$COTAL_HOME\" > \"$STAND_IN_HOME_AT_START\" 2>&1; exit \"${STAND_IN_START_EXIT:-0}\" ;;",
   "  *ExecStart*) [ \"${STAND_IN_SHOW_EXIT:-0}\" = 0 ] || exit \"$STAND_IN_SHOW_EXIT\"; printf '%s\\n' \"$STAND_IN_EXECSTART\"; exit 0 ;;",
+  "  *\"show --property=ActiveState\"*cotal-package-update*)",
+  "    n=$(cat \"$STAND_IN_ACTIVE_COUNT\" 2>/dev/null || echo 0); echo $((n + 1)) > \"$STAND_IN_ACTIVE_COUNT\"",
+  "    if [ \"$n\" -lt \"${STAND_IN_ACTIVE_READS:-0}\" ]; then echo activating; else echo inactive; fi; exit 0 ;;",
   "  *\"show --property=ActiveState\"*) echo inactive; exit 0 ;;",
   "esac",
   "exit 1",
   "",
 ].join("\n"));
 chmodSync(join(tools, "systemctl"), 0o755);
+for (const name of PACKAGE_MANAGERS) {
+  writeFileSync(join(tools, name), `#!/bin/sh\nprintf '%s\\n' "${name}" >> "$STAND_IN_PACKAGE_LOG"\nexit 1\n`);
+  chmodSync(join(tools, name), 0o755);
+}
 
-interface Run { readonly status: number | null; readonly calls: readonly string[]; readonly atStart: readonly string[] | undefined; readonly recordsAfter: number }
+interface Run { readonly status: number | null; readonly calls: readonly string[]; readonly atStart: readonly string[] | undefined; readonly recordsAfter: number; readonly packageCalls: number; readonly output: string }
 let runs = 0;
 type Show = "valid" | "other" | "empty" | "fails";
 /** What the stand-in prints for a show of the unit's ExecStart. The row is systemctl's property form as remembered, NOT as read from a manual (the D-Bus page types the property `a(sasbttttuii)` and does not print the text form), and it is the one place these cells hold a guess about real output: the worker's path is in it as its own word, and the cells that use it say so. The hosted run, which has the real systemctl, reads the real text and decides whether the entry's reading of it holds. */
@@ -114,16 +130,18 @@ const execStart = (show: Show): { readonly text: string; readonly exit: number }
   if (show === "other") return { text: row("/opt/elsewhere/package-update"), exit: 0 };
   return { text: "", exit: show === "fails" ? 1 : 0 };
 };
-function run(entry: string, args: readonly string[], startExit: number, npm = false, show: Show = "valid"): Run {
+function run(entry: string, args: readonly string[], startExit: number, npm = false, show: Show = "valid", activeReads = 0): Run {
   const dir = join(root, `run${++runs}`);
   const home = join(dir, "home"), config = join(dir, "config"), cotal = join(dir, "cotal"), runtime = join(dir, "runtime");
   for (const path of [home, config, cotal, runtime]) mkdirSync(path, { recursive: true, mode: 0o700 });
-  const log = join(dir, "calls.log"), atStartFile = join(dir, "home-at-start.log");
+  const log = join(dir, "calls.log"), atStartFile = join(dir, "home-at-start.log"), packageLog = join(dir, "package-calls.log");
   writeFileSync(log, "");
+  writeFileSync(packageLog, "");
   const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(?:cotal_|(?:https?_proxy|all_proxy|proxy|no_proxy|npm_config_(?:https?_)?proxy)$)/i.test(key)));
   const env: NodeJS.ProcessEnv = {
     ...clean, HOME: home, XDG_CONFIG_HOME: config, XDG_RUNTIME_DIR: runtime, COTAL_HOME: cotal, COTAL_NO_UPDATE_CHECK: "1", DO_NOT_TRACK: "1", NO_COLOR: "1",
     PATH: `${tools}:${process.env.PATH ?? ""}`, STAND_IN_LOG: log, STAND_IN_HOME_AT_START: atStartFile, STAND_IN_START_EXIT: String(startExit),
+    STAND_IN_PACKAGE_LOG: packageLog, STAND_IN_ACTIVE_COUNT: join(dir, "active-reads"), STAND_IN_ACTIVE_READS: String(activeReads),
     ...(existsSync(worker) ? { STAND_IN_EXECSTART: execStart(show).text, STAND_IN_SHOW_EXIT: String(execStart(show).exit) } : { STAND_IN_EXECSTART: "", STAND_IN_SHOW_EXIT: "0" }),
     npm_config_registry: "http://127.0.0.1:1", npm_config_fetch_retries: "0", npm_config_fetch_timeout: "1000",
     ...(npm ? { npm_config_prefix: npmPrefix } : {}),
@@ -132,7 +150,8 @@ function run(entry: string, args: readonly string[], startExit: number, npm = fa
   const calls = readFileSync(log, "utf8").split("\n").filter(line => line !== "");
   const atStart = existsSync(atStartFile) ? readFileSync(atStartFile, "utf8").split("\n").filter(line => line !== "") : undefined;
   const recordsAfter = readdirSync(cotal).filter(name => RECORDS.includes(name)).length;
-  return { status: result.status, calls, atStart, recordsAfter };
+  const packageCalls = readFileSync(packageLog, "utf8").split("\n").filter(line => line !== "").length;
+  return { status: result.status, calls, atStart, recordsAfter, packageCalls, output: `${result.stdout ?? ""}${result.stderr ?? ""}` };
 }
 /** The calls that name the system updater's unit. The CLI's own reads of the user instance reach the same stand-in and are not the updater's. */
 const updaterCalls = (r: Run): readonly string[] => r.calls.filter(call => call.includes("cotal-package-update"));
@@ -159,6 +178,9 @@ const names = {
   a1: "the only units the entry starts are the system updater's install and check instances, with --system --no-ask-password, in every run",
   a2: "in every run that started the system updater, the unit's definition was read before the start",
   p5: "on a package-owned install, update --check reads the unit's definition, then starts the system updater once, in check mode",
+  r7: "an install unit already activating gets no start, one installing line, and is waited for",
+  r8: "no run calls a package manager",
+  r9: "no run says the start half's placeholder",
 };
 
 try {
@@ -211,6 +233,17 @@ try {
   if (check.status === null) notReached(names.p5, "the run did not end");
   else cell(names.p5, starts(check) === 1 && startCalls(check)[0] === START_CHECK && unitReadFirst(check));
 
+  // An install already running: the stand-in answers activating for the unit's first two state reads, then inactive.
+  const alreadyActive = run(bundleEntry, ["update", "--self"], 0, false, "valid", 2);
+  allRuns.push(alreadyActive);
+  line("package_owned_unit_activating", alreadyActive);
+  const stateReads = alreadyActive.calls.filter(call => call.includes("--property=ActiveState") && call.includes("cotal-package-update")).length;
+  const installingLines = alreadyActive.output.split(INSTALLING).length - 1;
+  console.log(`  COUNT unit_activating state_reads=${stateReads} installing_lines=${installingLines}`);
+  if (alreadyActive.status === null) notReached(names.r7, "the run did not end");
+  else if (!validStarted) notReached(names.r7, "the valid answer did not read and start the unit in this run of the suite, so no start here says nothing about the running unit");
+  else cell(names.r7, starts(alreadyActive) === 0 && installingLines === 1 && stateReads >= 3);
+
   // The two properties an access review reads, over every run above. Both are NOT REACHED while no run made a start, so they never
   // pass for want of anything to look at.
   const started = allRuns.filter(r => starts(r) > 0);
@@ -221,6 +254,13 @@ try {
     cell(names.a1, everyStart.every(call => call === START_INSTALL || call === START_CHECK));
     cell(names.a2, started.every(r => unitReadFirst(r)));
   }
+
+  const ended = allRuns.filter(r => r.status !== null);
+  const packageCalls = ended.reduce((sum, r) => sum + r.packageCalls, 0);
+  const placeholders = ended.filter(r => r.output.includes(PLACEHOLDER)).length;
+  console.log(`  COUNT over_all_runs runs=${ended.length} package_manager_calls=${packageCalls} runs_saying_the_placeholder=${placeholders}`);
+  if (ended.length === 0) { notReached(names.r8, "no run ended"); notReached(names.r9, "no run ended"); }
+  else { cell(names.r8, packageCalls === 0); cell(names.r9, placeholders === 0); }
 } catch {
   failed++;
   console.log("  ✗ FAIL: the suite could not run to its cells");
