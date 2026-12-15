@@ -1,0 +1,265 @@
+/**
+ * HELD OUT of the gate: no package script and no ci-suites.d fragment names this file. Its red cells read RED until the commits that
+ * give the Linux package worker its run record, and move into the gate with them.
+ *
+ * The worker `desktop/src-tauri/installers/linux-update/package-update` runs as root, one systemd instance per mode. These cells run
+ * it as root in a disposable container (debian:12, no `--privileged`, no host path or socket mounted, removed by its recorded id),
+ * started directly with `bash`, with `INVOCATION_ID` set as systemd would set it and no systemd. The worker fixes its own PATH, so
+ * the package tools it calls are replaced inside the container: `apt-get`, `apt-cache`, `apt-config`, `dpkg-query`, `dpkg-deb` and
+ * `dpkg` are one stand-in that records each call, answers the calls the worker makes for a check and an install, and exits 1 for
+ * any other (fail closed). The stand-in `dpkg --install` records the candidate as installed; nothing is fetched or installed.
+ *
+ * Cells:
+ *  C0  control: an unknown mode exits 2 and writes nothing in the state folder;
+ *  C1  control: with automatic installs on, a plain install of a newer candidate installs it once;
+ *  W1  RED: a check writes `runs/<INVOCATION_ID>.json`, ended, newer-available, changed no;
+ *  W2  RED: without INVOCATION_ID the worker refuses, installs nothing and writes no run file;
+ *  W3  RED: with automatic installs off, the plain install unit ends `refused opted-out` at stage check and fetches nothing;
+ *  W4  RED: with automatic installs off, the administrator unit installs, and its run file reads installed, changed yes;
+ *  W5  RED: a held package ends `refused held` at stage check under the plain install unit and fetches nothing;
+ *  W6  RED: a held package also stops the administrator unit with automatic installs off: `refused held`, nothing fetched;
+ *  W7  RED: an install writes `last-install.json` and `last-installed.json`, both naming its run;
+ *  W8  RED: after a check that fails at the network, no file in the state folder holds the version 0.0.0;
+ *  W9  RED: killed during the install command, the run file stays at stage install with changed maybe;
+ *  W10 RED: with 40 ended runs already recorded, a check leaves at most 38 run files, its own among them.
+ * A cell whose container could not be prepared, or whose run did not end, is NOT REACHED, counts as neither passed nor failed, and
+ * makes the suite exit 1. Every printed line is a fixed label or a count: no file content, no path, no tool output.
+ *
+ * Needs docker and the debian:12 image. Run: tsx bin/smoke/linux-package-worker.smoke.ts
+ */
+import { spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
+
+if (process.platform !== "linux") skipSuite("the package worker is Linux only");
+if (spawnSync("docker", ["version"], { stdio: "ignore", timeout: 30_000 }).status !== 0) skipSuite("docker is not available");
+
+const repo = resolve(import.meta.dirname, "../..");
+const WORKER = join(repo, "desktop/src-tauri/installers/linux-update/package-update");
+const IMAGE = "debian:12";
+const STATE = "/var/lib/cotal-package-update";
+const EXPECTED_CELLS = 12;
+const TOOLS = ["apt-get", "apt-cache", "apt-config", "dpkg-query", "dpkg-deb", "dpkg"];
+let passed = 0, failed = 0, unreached = 0;
+const cell = (name: string, ok: boolean): void => { if (ok) { passed++; console.log(`  ✓ ${name}`); } else { failed++; console.log(`  ✗ FAIL: ${name}`); } };
+const notReached = (name: string, why: string): void => { unreached++; console.log(`  NOT REACHED ${name}: ${why}`); };
+
+/** One stand-in for every package tool the worker calls, chosen by the name it was called by. */
+const STAND_IN = String.raw`#!/bin/bash
+name=${"$"}{0##*/}
+printf '%s %s\n' "$name" "$*" >> /run/standin.log
+installed=$(cat /run/standin-installed 2>/dev/null || echo "${"$"}{STANDIN_INSTALLED:-0.206.0}")
+candidate=${"$"}{STANDIN_CANDIDATE:-0.207.0}
+case $name in
+  dpkg-query) printf 'installed %s\n' "$installed"; exit 0 ;;
+  apt-config) exit 0 ;;
+  apt-cache) [[ " $* " == *" policy cotal "* ]] && { printf 'cotal:\n  Installed: %s\n  Candidate: %s\n' "$installed" "$candidate"; exit 0; } ;;
+  apt-get)
+    case " $* " in
+      *" update "*) exit "${"$"}{STANDIN_UPDATE_EXIT:-0}" ;;
+      *" download cotal="*) : > "cotal_${"$"}{candidate}_amd64.deb"; printf 'download\n' >> /run/standin.events; exit 0 ;;
+      *" --simulate "*) printf 'Inst cotal [%s] (%s Cotal:stable [amd64])\nConf cotal (%s Cotal:stable [amd64])\n' "$installed" "$candidate" "$candidate"; exit 0 ;;
+    esac ;;
+  dpkg-deb)
+    case $3 in Package) echo cotal; exit 0 ;; Version) echo "$candidate"; exit 0 ;; Replaces*) exit 0 ;; esac ;;
+  dpkg)
+    case " $* " in
+      *" --get-selections "*) printf 'cotal\t%s\n' "${"$"}{STANDIN_SELECTION:-install}"; exit 0 ;;
+      *" --install "*)
+        printf 'install\n' >> /run/standin.events
+        if [[ -n ${"$"}{STANDIN_KILL_WORKER:-} ]]; then kill -KILL "$(cat /run/worker.pid)"; sleep 5; fi
+        printf '%s\n' "$candidate" > /run/standin-installed; exit 0 ;;
+    esac ;;
+esac
+printf 'unrecognized\n' >> /run/standin.events
+exit 1
+`;
+
+const scratch = mkdtempSync(join(tmpdir(), "linux-package-worker-"));
+const standInFile = join(scratch, "stand-in");
+writeFileSync(standInFile, STAND_IN, { mode: 0o755 });
+
+const docker = (args: readonly string[], timeout = 120_000) => spawnSync("docker", args, { encoding: "utf8", timeout });
+
+interface Box { readonly id: string }
+/** A container with the worker at /usr/lib/Cotal, its state folder, a key file, and the stand-in under each tool's name. */
+function prepare(): Box | undefined {
+  const created = docker(["run", "-d", "--network", "none", IMAGE, "sleep", "infinity"]);
+  const id = created.stdout.trim();
+  if (created.status !== 0 || !/^[0-9a-f]{64}$/.test(id)) return undefined;
+  const box = { id };
+  boxes.push(box);
+  const steps: (readonly string[])[] = [
+    ["exec", id, "install", "-d", "-m", "755", "/usr/lib/Cotal", STATE, "/usr/share/keyrings"],
+    ["cp", WORKER, `${id}:/usr/lib/Cotal/package-update`],
+    ["cp", standInFile, `${id}:/run/stand-in`],
+    ["exec", id, "bash", "-c", [
+      "printf 'deb\\n' > /usr/lib/Cotal/package-format",
+      ": > /usr/lib/Cotal/cotal.sources",
+      ": > /usr/share/keyrings/cotal-archive.asc",
+      ": > /run/standin.events",
+      ...TOOLS.map(tool => `install -m 755 /run/stand-in /usr/bin/${tool}`),
+    ].join(" && ")],
+  ];
+  return steps.every(step => docker(step).status === 0) ? box : undefined;
+}
+
+interface Run { readonly status: number | null; readonly events: readonly string[] }
+/** Run the worker in `mode` as root, as its unit would, after `setup`. `id` is the INVOCATION_ID, or undefined for none. */
+function work(box: Box, mode: string, id: string | undefined, env: Readonly<Record<string, string>> = {}): Run {
+  const flags = [...Object.entries(env).flatMap(([key, value]) => ["-e", `${key}=${value}`]), ...(id ? ["-e", `INVOCATION_ID=${id}`] : [])];
+  const ran = docker(["exec", ...flags, box.id, "bash", "-c", `echo $$ > /run/worker.pid; exec bash /usr/lib/Cotal/package-update ${mode}`], 300_000);
+  const events = docker(["exec", box.id, "cat", "/run/standin.events"]).stdout.split("\n").filter(line => line !== "");
+  return { status: ran.status, events };
+}
+
+const shell = (box: Box, script: string) => docker(["exec", box.id, "bash", "-c", script]);
+function json(box: Box, path: string): Record<string, unknown> | undefined {
+  const read = docker(["exec", box.id, "cat", path]);
+  if (read.status !== 0) return undefined;
+  try { return JSON.parse(read.stdout) as Record<string, unknown>; } catch { return undefined; }
+}
+const runFile = (box: Box, id: string) => json(box, `${STATE}/runs/${id}.json`);
+const runId = (): string => randomBytes(16).toString("hex");
+const count = (events: readonly string[], word: string): number => events.filter(event => event === word).length;
+const line = (name: string, r: Run): void =>
+  console.log(`  COUNT ${name} exit=${r.status ?? "none"} downloads=${count(r.events, "download")} installs=${count(r.events, "install")} unrecognized=${count(r.events, "unrecognized")}`);
+const ended = (file: Record<string, unknown> | undefined, outcome: string, code: string | null, stage: string, changed: string): boolean =>
+  file?.state === "ended" && file.outcome === outcome && file.code === code && file.stage === stage && file.changed === changed;
+
+const names = {
+  c0: "an unknown mode exits 2 and writes nothing in the state folder",
+  c1: "with automatic installs on, a plain install of a newer candidate installs it once",
+  w1: "a check writes its run file, ended, newer-available, changed no",
+  w2: "without INVOCATION_ID the worker installs nothing and writes no run file",
+  w3: "with automatic installs off, the plain install unit ends refused opted-out at check and fetches nothing",
+  w4: "with automatic installs off, the administrator unit installs and its run file reads installed, changed yes",
+  w5: "a held package ends refused held at check under the plain install unit and fetches nothing",
+  w6: "a held package also stops the administrator unit with automatic installs off",
+  w7: "an install writes both pointers, naming its run",
+  w8: "after a check that fails at the network, no state file holds the version 0.0.0",
+  w9: "killed during the install command, the run file stays at stage install with changed maybe",
+  w10: "with 40 ended runs recorded, a check leaves at most 38 run files, its own among them",
+};
+
+/** One cell in its own container: NOT REACHED when the container could not be prepared or the run did not end. */
+function inBox(name: string, body: (box: Box) => boolean | "unreached"): void {
+  const box = prepare();
+  if (!box) { notReached(name, "the container could not be prepared"); return; }
+  const result = body(box);
+  if (result === "unreached") notReached(name, "the worker run did not end");
+  else cell(name, result);
+}
+
+const boxes: Box[] = [];
+try {
+  inBox(names.c0, box => {
+    const r = work(box, "unknown", runId());
+    line("unknown_mode", r);
+    if (r.status === null) return "unreached";
+    return r.status === 2 && shell(box, `[ -z "$(ls -A ${STATE})" ]`).status === 0;
+  });
+  inBox(names.c1, box => {
+    const r = work(box, "install", runId());
+    line("install_on", r);
+    if (r.status === null) return "unreached";
+    return r.status === 0 && count(r.events, "install") === 1;
+  });
+  inBox(names.w1, box => {
+    const id = runId();
+    const r = work(box, "check", id);
+    line("check_newer", r);
+    if (r.status === null) return "unreached";
+    const file = runFile(box, id);
+    return file?.kind === "cotal-linux-package-update-run" && file.run === id && file.mode === "check" && ended(file, "newer-available", null, "check", "no");
+  });
+  inBox(names.w2, box => {
+    const r = work(box, "install", undefined);
+    line("install_without_invocation_id", r);
+    if (r.status === null) return "unreached";
+    return r.status !== 0 && count(r.events, "install") === 0 && shell(box, `[ -z "$(ls -A ${STATE}/runs 2>/dev/null)" ]`).status === 0;
+  });
+  inBox(names.w3, box => {
+    shell(box, `touch ${STATE}/automatic-off`);
+    const id = runId();
+    const r = work(box, "install", id);
+    line("install_off_plain", r);
+    if (r.status === null) return "unreached";
+    return count(r.events, "download") === 0 && count(r.events, "install") === 0 && ended(runFile(box, id), "refused", "opted-out", "check", "no");
+  });
+  inBox(names.w4, box => {
+    shell(box, `touch ${STATE}/automatic-off`);
+    const id = runId();
+    const r = work(box, "admin-install", id);
+    line("install_off_admin", r);
+    if (r.status === null) return "unreached";
+    const file = runFile(box, id);
+    return r.status === 0 && count(r.events, "install") === 1 && ended(file, "installed", null, "install", "yes") && file?.installedAfter === "0.207.0";
+  });
+  inBox(names.w5, box => {
+    const id = runId();
+    const r = work(box, "install", id, { STANDIN_SELECTION: "hold" });
+    line("install_held", r);
+    if (r.status === null) return "unreached";
+    return count(r.events, "download") === 0 && count(r.events, "install") === 0 && ended(runFile(box, id), "refused", "held", "check", "no");
+  });
+  inBox(names.w6, box => {
+    shell(box, `touch ${STATE}/automatic-off`);
+    const id = runId();
+    const r = work(box, "admin-install", id, { STANDIN_SELECTION: "hold" });
+    line("install_held_admin_off", r);
+    if (r.status === null) return "unreached";
+    return count(r.events, "download") === 0 && count(r.events, "install") === 0 && ended(runFile(box, id), "refused", "held", "check", "no");
+  });
+  inBox(names.w7, box => {
+    const id = runId();
+    const r = work(box, "install", id);
+    line("install_pointers", r);
+    if (r.status === null) return "unreached";
+    const pointer = (file: string) => json(box, `${STATE}/${file}`);
+    const named = (p: Record<string, unknown> | undefined) => p?.kind === "cotal-linux-package-update-pointer" && p.schema === 1 && p.run === id;
+    return named(pointer("last-install.json")) && named(pointer("last-installed.json"));
+  });
+  inBox(names.w8, box => {
+    const r = work(box, "check", runId(), { STANDIN_UPDATE_EXIT: "100" });
+    line("check_network_failure", r);
+    if (r.status === null) return "unreached";
+    return shell(box, `! grep -rqF 0.0.0 ${STATE}`).status === 0;
+  });
+  inBox(names.w9, box => {
+    const id = runId();
+    const r = work(box, "install", id, { STANDIN_KILL_WORKER: "1" });
+    line("install_killed", r);
+    const file = runFile(box, id);
+    return file?.stage === "install" && file.changed === "maybe" && file.state === "running" && file.outcome === null;
+  });
+  inBox(names.w10, box => {
+    const seeded = shell(box, [
+      `install -d -m 755 ${STATE}/runs`,
+      `for i in $(seq 1 40); do id=$(printf '%032x' "$i"); printf '{"kind":"cotal-linux-package-update-run","schema":1,"run":"%s","mode":"check","started":%d,"state":"ended","stage":"check","outcome":"none","code":null,"changed":"no","installedBefore":"0.206.0","candidate":"0.206.0","installedAfter":"0.206.0","resolvedBy":null,"ended":%d}\\n' "$id" "$i" "$i" > ${STATE}/runs/$id.json; done`,
+    ].join(" && "));
+    if (seeded.status !== 0) return "unreached";
+    const id = runId();
+    const r = work(box, "check", id);
+    line("check_retention", r);
+    if (r.status === null) return "unreached";
+    const files = shell(box, `ls -A ${STATE}/runs | grep -cE '^[0-9a-f]{32}\\.json$'`).stdout.trim();
+    console.log(`  COUNT retention run_files=${files}`);
+    return Number(files) <= 38 && runFile(box, id) !== undefined;
+  });
+} catch {
+  failed++;
+  console.log("  ✗ FAIL: the suite could not run to its cells");
+} finally {
+  for (const box of boxes) docker(["rm", "-f", box.id]);
+  rmSync(scratch, { recursive: true, force: true });
+}
+
+if (passed + failed + unreached !== EXPECTED_CELLS) { failed++; console.log(`  ✗ FAIL: the suite ran ${passed + failed + unreached} of its ${EXPECTED_CELLS} cells`); }
+if (unreached > 0) console.log(`NOT REACHED: ${unreached} cell(s) were not put to the code, so this run proves nothing for them`);
+console.log(`linux-package-worker.smoke: ${passed} passed, ${failed} failed, ${unreached} not reached`);
+emitSentinel({ passed, failed });
+process.exit(failed > 0 || unreached > 0 ? 1 : 0);
