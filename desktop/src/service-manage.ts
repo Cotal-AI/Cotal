@@ -3,6 +3,7 @@
 import { DaemonRefusal, forTerminal, type Request } from "./model";
 import { progressCopy } from "./action-progress";
 import { revealInScroller } from "./reveal";
+import { MAX_MANAGER_MAX_AGENTS as MAX_HELD_AGENTS } from "../../packages/workspace/src/manager-seat-limit.js";
 
 export interface ServiceLine {
   readonly id: string;
@@ -22,6 +23,35 @@ export interface ServicePortrait {
   readonly busy?: boolean;
   readonly agents: readonly string[] | null;
   readonly lines?: readonly ServiceLine[] | null;
+  /** Display only, on a stopped service: how many agents a custodian holds, or that the daemon could not tell. Absent for an older daemon. */
+  readonly heldAgents?: { readonly state: "known"; readonly count: number } | { readonly state: "unknown" };
+}
+
+type Held = NonNullable<ServicePortrait["heldAgents"]>;
+
+/** A held member that is present and is not a known count in range or an unknown with no other key reads as unknown, never as zero. */
+function readHeld(value: unknown): Held {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    const member = value as { state?: unknown; count?: unknown };
+    const keys = Object.keys(member);
+    if (member.state === "unknown" && keys.length === 1) return { state: "unknown" };
+    if (member.state === "known" && keys.length === 2 && typeof member.count === "number" && Number.isInteger(member.count) && member.count >= 0 && member.count <= MAX_HELD_AGENTS)
+      return { state: "known", count: member.count };
+  }
+  return { state: "unknown" };
+}
+
+/** Whether held agents, or a held state that could not be read, rule out saying that no agents are running. */
+function heldBlocksNone(held: Held | undefined): boolean {
+  return held !== undefined && (held.state === "unknown" || held.count > 0);
+}
+
+/** The one sentence about held agents. A known zero says nothing. An unchecked state says "other" only beside an ordinary agent, since a host is not a running agent, and says nothing beside an unreadable list. */
+function heldNote(held: Held | undefined, listed: readonly Pick<ServiceLine, "kind">[] | null): string {
+  if (held === undefined) return "";
+  if (held.state === "known") return held.count === 0 ? "" : `${held.count} agent${held.count === 1 ? " is" : "s are"} still running while the service is stopped.`;
+  if (listed === null) return "";
+  return listed.some((line) => line.kind !== "host") ? "Cotal couldn\u2019t check whether any other agents are running." : "Cotal couldn\u2019t check whether any agents are running.";
 }
 
 export type ServiceFix = "check" | "start" | "setup" | "repair";
@@ -55,8 +85,8 @@ export function warnsOfHistory(lines: readonly Pick<ServiceLine, "kind">[]): boo
 }
 
 /** What Restart says. An agent host starts again with the service; an agent may lose its conversation history. */
-export function restartAsk(lines: readonly Pick<ServiceLine, "kind">[]): string {
-  if (!lines.length) return "No agents are running.";
+export function restartAsk(lines: readonly Pick<ServiceLine, "kind">[], held?: ServicePortrait["heldAgents"]): string {
+  if (!lines.length) return heldBlocksNone(held) ? "" : "No agents are running.";
   const hosts = lines.some(line => line.kind === "host");
   if (!warnsOfHistory(lines)) return "These agent hosts stop, and they start again with the background service:";
   if (hosts) return "Restarting can interrupt work in progress. Some agents may lose their conversation history. Agent hosts restart with the service. Affected agents and hosts:";
@@ -101,8 +131,9 @@ export function servicePortraitCopy(portrait: ServicePortrait): { line: string; 
   const limited = !portrait.own || portrait.kind === null;
   const line = limited ? `${state} \u00b7 ${version} \u00b7 ${kind}. This app can't restart or remove it.` : `${state} \u00b7 ${version} \u00b7 ${kind}.`;
   if (portrait.agents === null) return { line, agents: "The agents could not be read.", names: [], fix: limited ? "repair" : "check" };
-  if (limited) return { line, agents: portrait.agents.length ? "Agents running now:" : "No agents are running.", names: portrait.agents, fix: "repair" };
-  return { line, agents: portrait.agents.length ? "Agents running now:" : "No agents are running.", names: portrait.agents, fix: null };
+  const agents = portrait.agents.length ? "Agents running now:" : heldBlocksNone(portrait.heldAgents) ? null : "No agents are running.";
+  if (limited) return { line, agents, names: portrait.agents, fix: "repair" };
+  return { line, agents, names: portrait.agents, fix: null };
 }
 
 export function serviceFix(native: string | undefined): { label: string; fix: ServiceFix | null } {
@@ -134,7 +165,8 @@ function readPortrait(result: Record<string, unknown>): ServicePortrait {
   if (result.agents !== null && agents === null) throw new Error("The background service reply is unsupported.");
   const lines = result.lines === undefined ? agents?.map((label) => ({ id: label, label, kind: label.endsWith("'s agent host") ? "host" as const : "agent" as const })) ?? null : result.lines === null ? null : readServiceLines(result.lines);
   if (result.lines !== undefined && result.lines !== null && lines === undefined) throw new Error("The background service reply is unsupported.");
-  return { availability, version, location, kind, own: result.own === true, identityKnown: true, agents, lines: lines ?? null };
+  const held = availability === "stopped" && "heldAgents" in result ? { heldAgents: readHeld(result.heldAgents) } : {};
+  return { availability, version, location, kind, own: result.own === true, identityKnown: true, agents, lines: lines ?? null, ...held };
 }
 
 function shownLines(current: ServicePortrait): ServiceLine[] {
@@ -194,10 +226,19 @@ function paint(): void {
   names.replaceChildren(...(showingOutcome || review ? [] : copy.names).map((name) => Object.assign(document.createElement("li"), { textContent: name })));
   const asking = review !== undefined && !showingOutcome;
   node("service-manage-confirmation").hidden = !asking;
+  const held = portrait?.availability === "stopped" ? portrait.heldAgents : undefined;
+  const summaryNote = showingOutcome || review || !portrait ? "" : heldNote(held, portrait.agents === null ? null : shownLines(portrait));
+  node("service-held-note").textContent = summaryNote;
+  node("service-held-note").hidden = !summaryNote;
+  const reviewNote = review && !showingOutcome ? heldNote(held, review.lines) : "";
+  node("service-manage-held").textContent = reviewNote;
+  node("service-manage-held").hidden = !reviewNote;
   if (review) {
     const ask = ASK[review.op];
     node("service-manage-title").textContent = ask.title;
-    node("service-manage-copy").textContent = review.op === "restart" ? restartAsk(review.lines) : ask.copy;
+    const asked = review.op === "restart" ? restartAsk(review.lines, held) : ask.copy;
+    node("service-manage-copy").textContent = asked;
+    node("service-manage-copy").hidden = !asked;
     describeWarning(node("service-manage-title"), "service-manage-copy", review.op === "restart" && warnsOfHistory(review.lines));
     node("service-manage-confirm").textContent = ask.confirm;
     const listed = node("service-manage-agents");
