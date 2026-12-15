@@ -1024,6 +1024,7 @@
     "smoke:live-conformance-steer-pending": "tsx packages/workspace/smoke/live-conformance-steer-pending.smoke.ts",
     "smoke:preserve-state": "tsx implementations/manager/smoke/preserve-state.smoke.ts",
     "smoke:manager-console-label": "tsx implementations/manager/smoke/console-blank-label.smoke.ts",
+    "smoke:admission-whole-path": "pnpm --filter cotal-ai... build && tsx implementations/cli/smoke/admission-whole-path.smoke.ts",
     "smoke:manager-status-observation": "tsx implementations/manager/smoke/status-observation.smoke.ts",
     "smoke:manager-launch-admission": "tsx implementations/manager/smoke/launch-admission.smoke.ts",
     "smoke:maintenance-controller": "tsx packages/workspace/smoke/maintenance-controller.smoke.ts",

@@ -783,11 +783,14 @@ export function writeMaintenanceResumeDocument<Inventory extends JsonValue, Laun
   return serialized.descriptor;
 }
 
-/** Read exactly the fixed resume file after size, mode, SHA-256, version, and JSON-shape verification. */
-export function readMaintenanceResumeDocument<
-  Inventory extends JsonValue = JsonValue,
-  Launch extends JsonValue = JsonValue,
->(root: string, descriptor: MaintenanceResumeDescriptor): MaintenanceResumeDocument<Inventory, Launch> {
+/** The way out of a resume document that is not the one its cut wrote. */
+export const RESTORE_EXACT_RESUME_DOCUMENT = "Restore the exact resume document before using this maintenance cut.";
+
+/** Read exactly the fixed resume file after size, mode, SHA-256, version, and JSON-shape verification. The inventory
+ *  is returned unread: only `parseResumeInventory` yields its fields, so a resume never acts on an unparsed one. */
+export function readMaintenanceResumeDocument<Launch extends JsonValue = JsonValue>(
+  root: string, descriptor: MaintenanceResumeDescriptor,
+): Omit<MaintenanceResumeDocument<JsonValue, Launch>, "inventory"> & { readonly inventory: unknown } {
   const paths = maintenancePaths(root);
   if (!validResumeDescriptor(descriptor))
     maintenanceError("resume-invalid", "maintenance resume descriptor is invalid", { paths: [paths.journal] });
@@ -800,7 +803,7 @@ export function readMaintenanceResumeDocument<
       maintenanceError("resume-missing", "maintenance resume document is missing", {
         root: paths.root,
         paths: [paths.resume],
-        recourse: [{ action: "repair", description: "Restore the exact resume document before using this maintenance cut.", paths: [paths.resume] }],
+        recourse: [{ action: "repair", description: RESTORE_EXACT_RESUME_DOCUMENT, paths: [paths.resume] }],
       });
     if (errno(error) === "ELOOP")
       maintenanceError("resume-mismatch", "maintenance resume document must not be a symlink", { paths: [paths.resume] });
@@ -850,7 +853,7 @@ export function readMaintenanceResumeDocument<
   const normalized = resumeBytes(parsed as MaintenanceResumeDocument).document;
   if (normalized.version !== descriptor.version)
     maintenanceError("resume-mismatch", "maintenance resume document version does not match its descriptor", { root: paths.root, paths: [paths.resume] });
-  return normalized as MaintenanceResumeDocument<Inventory, Launch>;
+  return normalized as MaintenanceResumeDocument<JsonValue, Launch>;
 }
 
 export function validRecourse(value: unknown): value is readonly MaintenanceRecourse[] {
