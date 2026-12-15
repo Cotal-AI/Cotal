@@ -35,6 +35,9 @@
  *      through systemctl and requires its worker path to equal the realpath of its sibling package-update. A different path, an empty
  *      answer and a failed read each mean no start, a non-zero exit and no update record. They read NOT REACHED while the entry never
  *      reads the unit's definition (today it refuses before any call), and turn red only if a start is made after such an answer;
+ *  A1, A2  the two properties an access review reads, over every run: the only units started are the system updater's install and check
+ *      instances, always with `--system --no-ask-password`; and the unit's definition was read before any start. Both read NOT REACHED
+ *      while no run made a start;
  *  P5  RED: `update --check` on a package-owned layout starts the unit once, in check mode.
  * A cell whose run did not reach its end, or whose precondition did not hold, is NOT REACHED, counts as neither passed nor failed, and
  * makes the suite exit 1. Every printed line is a fixed label or a count: nothing the CLI printed, no path.
@@ -56,13 +59,14 @@ if (!existsSync(join(repo, "bin/dist/cotal.js"))) {
   process.exit(1);
 }
 
-const EXPECTED_CELLS = 10;
+const EXPECTED_CELLS = 12;
 const RUN_MS = 90_000;
 const STATE_DIRECTORY = "/var/lib/cotal-package-update";
 const START_INSTALL = "--system --no-ask-password start cotal-package-update@install.service";
 const START_CHECK = "--system --no-ask-password start cotal-package-update@check.service";
 const RECORDS = ["update-attempt.json", "update-recovery.json", "update-recovery-observed.json"];
 let passed = 0, failed = 0, unreached = 0;
+const allRuns: Run[] = [];
 const cell = (name: string, ok: boolean): void => { if (ok) { passed++; console.log(`  ✓ ${name}`); } else { failed++; console.log(`  ✗ FAIL: ${name}`); } };
 const notReached = (name: string, why: string): void => { unreached++; console.log(`  NOT REACHED ${name}: ${why}`); };
 
@@ -152,6 +156,8 @@ const names = {
   v1: "a unit whose worker is another path than this installation's package-update is not this installation's updater: no start",
   v2: "a unit whose definition reads as empty is not this installation's updater: no start",
   v3: "a unit whose definition cannot be read is not this installation's updater: no start",
+  a1: "the only units the entry starts are the system updater's install and check instances, with --system --no-ask-password, in every run",
+  a2: "in every run that started the system updater, the unit's definition was read before the start",
   p5: "on a package-owned install, update --check reads the unit's definition, then starts the system updater once, in check mode",
 };
 
@@ -185,18 +191,36 @@ try {
   else if (starts(refused) !== 1) notReached(names.p3, "no start of the system updater was made, so no refusal of a start was read");
   else cell(names.p3, refused.status !== 0 && refused.recordsAfter === 0);
 
+  // A different answer is a reason not to start only when the VALID answer is read and starts the unit: otherwise "no start" could be
+  // the entry failing to read any answer at all, and the cell would pass for the wrong reason.
+  const validStarted = owned.status !== null && starts(owned) === 1 && unitReadFirst(owned);
+  allRuns.push(npmRun, noWorker, owned, refused);
   for (const [show, name] of [["other", names.v1], ["empty", names.v2], ["fails", names.v3]] as const) {
     const answered = run(bundleEntry, ["update", "--self"], 0, false, show);
+    allRuns.push(answered);
     line(`unit_definition_${show}`, answered);
     if (answered.status === null) notReached(name, "the run did not end");
+    else if (!validStarted) notReached(name, "the valid answer did not read and start the unit in this run of the suite, so no start after another answer says nothing about the answer");
     else if (!answered.calls.some(call => call.includes("ExecStart"))) notReached(name, "the unit's definition was never read, so the answer was never put to the code");
     else cell(name, starts(answered) === 0 && answered.status !== 0 && answered.recordsAfter === 0);
   }
 
   const check = run(bundleEntry, ["update", "--check"], 0);
+  allRuns.push(check);
   line("package_owned_check", check);
   if (check.status === null) notReached(names.p5, "the run did not end");
   else cell(names.p5, starts(check) === 1 && startCalls(check)[0] === START_CHECK && unitReadFirst(check));
+
+  // The two properties an access review reads, over every run above. Both are NOT REACHED while no run made a start, so they never
+  // pass for want of anything to look at.
+  const started = allRuns.filter(r => starts(r) > 0);
+  if (started.length === 0) { notReached(names.a1, "no run started the system updater, so there is no start to read"); notReached(names.a2, "no run started the system updater, so there is no start to read"); }
+  else {
+    const everyStart = started.flatMap(r => startCalls(r));
+    console.log(`  COUNT starts_over_all_runs runs_with_a_start=${started.length} starts=${everyStart.length} install_starts=${everyStart.filter(call => call === START_INSTALL).length} check_starts=${everyStart.filter(call => call === START_CHECK).length} other_starts=${everyStart.filter(call => call !== START_INSTALL && call !== START_CHECK).length} runs_with_a_start_before_the_unit_was_read=${started.filter(r => !unitReadFirst(r)).length}`);
+    cell(names.a1, everyStart.every(call => call === START_INSTALL || call === START_CHECK));
+    cell(names.a2, started.every(r => unitReadFirst(r)));
+  }
 } catch {
   failed++;
   console.log("  ✗ FAIL: the suite could not run to its cells");
