@@ -133,6 +133,10 @@ for (const c of CASES) for (const where of ["list", "detail"] as const) {
       assert.equal(shown.action, c.action, "the action belongs to the app the list now describes");
       // Plain list reads are allowed; the only action requests are the ones that failed, and nothing is sent after them.
       assert.deepEqual(a.sent().filter(request => request !== "agent-apps"), c.sent, "no action request after the failure");
+    } catch (error) {
+      // A run's receipt keeps a line that starts with FAILED but not the assertion message, so the failing check is printed.
+      console.log(`  FAILED: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`);
+      throw error;
     } finally { a.dom.window.close(); }
   });
 }
