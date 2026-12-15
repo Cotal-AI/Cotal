@@ -43,7 +43,7 @@ type List = "older-service" | "version-conflict" | "other-copy-app" | "other-cop
 /** "initial": the list is blocked from the first read. "focus": it is first supported, and a read on window focus learns the block. */
 type Learned = "initial" | "focus";
 /** What an ownership read answers: another copy or this one, a lost read, or an answer the window can't read. */
-type OwnerAnswer = "another-installation" | "same-installation" | "unreadable" | "malformed";
+type OwnerAnswer = "another-installation" | "same-installation" | "not-recorded" | "unreadable" | "malformed";
 
 const MUTATIONS = ["setup", "install", "restart", "start", "stop", "repair-apply", "service-disconnect"];
 /** Repair's answers after running a plan: everything fixed, or the version step left for a later run. */
@@ -206,7 +206,8 @@ async function app(list: List, learned: Learned = "initial", sameVersion = false
     holdList: () => { holdList = true; },
     releaseList: async () => { holdList = false; for (const resolve of listWaiters.splice(0)) resolve(); await advance(1_000); },
     ownerAnswer: (answer: OwnerAnswer) => { ownerAnswer = answer; },
-    holdOwner: () => { holdOwner = true; },
+    /** Hold the ownership reads asked for from now on, or, with false, let new ones answer while held ones stay held. */
+    holdOwner: (on = true) => { holdOwner = on; },
     releaseOwner: async () => { holdOwner = false; for (const resolve of ownerWaiters.splice(0)) resolve(); await advance(1_000); },
   };
   return { dom, node, advance, card, ops, openApps, calls, end, repair, block, service, unblock: () => { blocked = false; } };
@@ -639,3 +640,87 @@ for (const answer of ["unreadable", "malformed", "another-installation", "same-i
     });
   }
 }
+
+// A later ownership read decides the unknown-owner prompt, and an older one superseded by it decides nothing. Home starts with this
+// copy proved, so the warning is already false; the next accepted list says another copy. Settings' Repair is the reachable way a
+// later ordinary read comes (Refresh status is hidden on a connected Home): it reads ownership beside its plan, and Cancel closes it.
+const ownerReadsSince = (a: Awaited<ReturnType<typeof app>>, since: number) => a.ops(since).filter(op => op === "ownership").length;
+async function promptWithWarningFalse(a: Awaited<ReturnType<typeof app>>): Promise<void> {
+  await a.advance(1_000);
+  a.service.listSays("other-copy-app");
+  a.node<HTMLButtonElement>("view-apps").click(); await a.advance(1_000);
+  a.node<HTMLButtonElement>("apps-refresh").click(); await a.advance(2_000);
+  a.service.ownerAnswer("unreadable");
+  a.node<HTMLButtonElement>("apps-fix-connection").click(); await a.advance(1_000);
+  check("the prompt, with the warning false", a, 0, () => assert.equal(a.card().title, UNKNOWN_OWNER));
+}
+/** Open Repair from Settings, let its plan and ownership read answer, then cancel it and see Connection. */
+async function settingsRepairThenCancel(a: Awaited<ReturnType<typeof app>>): Promise<void> {
+  a.node<HTMLButtonElement>("view-settings").click(); await a.advance(1_000);
+  a.node<HTMLButtonElement>("settings-repair").click(); await a.advance(2_000);
+  a.node<HTMLButtonElement>("repair-cancel").click(); await a.advance(1_000);
+}
+
+for (const answer of ["same-installation", "not-recorded", "another-installation", "unreadable"] as const) {
+  test(`after the unknown-owner prompt with the warning already false, a later ordinary read answering ${answer} ${answer === "another-installation" ? "shows the proved owner" : answer === "unreadable" ? "keeps the prompt" : "retires the prompt"}`, async () => {
+    const a = await app("service");
+    try {
+      await promptWithWarningFalse(a);
+      a.service.ownerAnswer(answer);
+      const since = a.calls.length;
+      await settingsRepairThenCancel(a);
+      const after = a.calls.length;
+      await a.advance(5_000);
+      check(`later read ${answer}`, a, since, () => {
+        if (answer === "another-installation") { assert.equal(a.card().title, OTHER_OWNER); assert.equal(a.card().recover?.label, "Repair"); }
+        else if (answer === "unreadable") { assert.equal(a.card().title, UNKNOWN_OWNER); assert.deepEqual(a.card().recover, { label: "Repair", action: "repair", disabled: false }); }
+        else { assert.notEqual(a.card().title, UNKNOWN_OWNER, "a valid answer retires the prompt"); assert.equal(a.card().title, "This computer is connected"); }
+        assert.deepEqual([ownerReadsSince(a, since), a.ops(since).filter(op => op === "repair-plan").length], [1, 1], "Repair's one read and one plan");
+        assert.deepEqual(a.ops(after).filter(op => op === "ownership" || op === "repair-plan" || MUTATIONS.includes(op)), [], "nothing read, set up or planned because of the answer");
+        assert.deepEqual(a.ops(since).filter(op => MUTATIONS.includes(op)), []);
+      });
+    } finally { await a.end(); }
+  });
+}
+
+test("a startup read superseded by a newer read while Fix waits decides nothing; the newer one decides", async () => {
+  const a = await app("service", "initial", false, "ready", true);
+  try {
+    await a.advance(1_000);
+    a.service.listSays("other-copy-app");
+    a.node<HTMLButtonElement>("view-apps").click(); await a.advance(1_000);
+    a.node<HTMLButtonElement>("apps-refresh").click(); await a.advance(2_000);
+    const since = a.calls.length;
+    a.node<HTMLButtonElement>("apps-fix-connection").click(); await a.advance(500);
+    // A newer read answers this copy while the startup read is still held; then the startup read answers unreadable.
+    a.service.ownerAnswer("same-installation"); a.service.holdOwner(false);
+    await settingsRepairThenCancel(a);
+    a.service.ownerAnswer("malformed");
+    await a.service.releaseOwner(); await a.advance(2_000);
+    check("superseded startup read", a, since, () => {
+      assert.notEqual(a.card().title, UNKNOWN_OWNER, "the superseded read's unreadable answer shows nothing");
+      assert.equal(a.card().title, "This computer is connected");
+      assert.equal(ownerReads(a), 2, "the startup read and Repair's, and no other");
+      assert.deepEqual(a.ops(since).filter(op => MUTATIONS.includes(op)), []);
+    });
+  } finally { await a.end(); }
+});
+
+test("the startup read's own follow-up is the same whether or not Fix waited on it", async () => {
+  const after: string[][] = [];
+  for (const press of [false, true]) {
+    const a = await app("service", "initial", false, "ready", true);
+    try {
+      await a.advance(1_000);
+      a.service.listSays("other-copy-app");
+      a.node<HTMLButtonElement>("view-apps").click(); await a.advance(1_000);
+      a.node<HTMLButtonElement>("apps-refresh").click(); await a.advance(2_000);
+      if (press) { a.node<HTMLButtonElement>("apps-fix-connection").click(); await a.advance(500); }
+      a.service.ownerAnswer("same-installation");
+      const since = a.calls.length;
+      await a.service.releaseOwner(); await a.advance(5_000);
+      after.push(a.ops(since).filter(op => op === "ownership" || op === "repair-plan" || op === "agent-apps" || MUTATIONS.includes(op)));
+    } finally { await a.end(); }
+  }
+  assert.deepEqual(after[1], after[0], "the press adds no read, plan or change to what the startup read's answer starts");
+});
