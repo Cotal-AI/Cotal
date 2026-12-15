@@ -1,7 +1,10 @@
 // The Linux package update proof's receipt: three parts graded apart, from fixed words only.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { authorityWord, gradeReceipt, timerFired } from './linux-package-update-grade.mjs';
+import { authorityWord, gradeReceipt } from './linux-package-update-grade.mjs';
+
+// Exports a pending product adds are loaded inside each test, so a missing one fails that test alone.
+const grade = () => import('./linux-package-update-grade.mjs');
 
 const row = (at, extra = {}) => ({ at, service: 'new', manager: 'new', connectorLoaded: 'old', seatLifecycle: 'same', seatAlive: 'yes', ...extra });
 const steady = [row(0, { service: 'old', manager: 'old' }), row(5, { manager: 'old' }), row(15), row(30), row(60), row(120), row(300)];
@@ -102,12 +105,14 @@ test('a route without a seat grades no continuity and says so', () => {
 const unitRead = (id, trigger, extra = {}) => ({ complete: true, InvocationID: id, ActiveState: 'inactive', Result: 'success', LastTriggerUSecMonotonic: trigger, ...extra });
 const idA = 'a'.repeat(32), idB = 'b'.repeat(32);
 
-test('the timer fired only when both reads are complete, the job is new and the trigger moved forward', () => {
+test('the timer fired only when both reads are complete, the job is new and the trigger moved forward', async () => {
+  const { timerFired } = await grade();
   assert.equal(timerFired(unitRead('', '0'), unitRead(idB, '100')), true, 'control: a first run after no earlier one');
   assert.equal(timerFired(unitRead(idA, '100'), unitRead(idB, '200')), true, 'control: a later run');
 });
 
-test('a lost or partial read is not a timer start', () => {
+test('a lost or partial read is not a timer start', async () => {
+  const { timerFired } = await grade();
   for (const [label, before, after] of [
     ['the after read lost', unitRead(idA, '100'), { complete: false }],
     ['the before read lost', { complete: false }, unitRead(idB, '200')],
@@ -118,7 +123,8 @@ test('a lost or partial read is not a timer start', () => {
   ]) assert.equal(timerFired(before, after), false, label);
 });
 
-test('a job that did not change, a trigger that went back or stayed, or a unit still running is not a timer start', () => {
+test('a job that did not change, a trigger that went back or stayed, or a unit still running is not a timer start', async () => {
+  const { timerFired } = await grade();
   for (const [label, before, after] of [
     ['the same job', unitRead(idA, '100'), unitRead(idA, '200')],
     ['the trigger went back', unitRead(idA, '100'), unitRead(idB, '0')],
