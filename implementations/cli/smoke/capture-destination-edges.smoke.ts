@@ -29,14 +29,11 @@ import {
   type MaintenanceResumeDescriptor,
   writeMaintenanceResumeDocument,
 } from "@cotal-ai/workspace";
-import { createSuite } from "@cotal-ai/smoke-kit";
+import { createSuite, skipSuite } from "@cotal-ai/smoke-kit";
 import { resumeEntry, resumeInventory } from "./_resume-entry.js";
 import { captureSeatCheckpoints } from "../src/commands/down-preserve.js";
 
-if (process.platform !== "linux") {
-  console.log("GATED the capture runs git and tar in a seat folder; this suite is checked on Linux");
-  process.exit(0);
-}
+if (process.platform !== "linux") skipSuite("the capture runs git and tar in a seat folder; this suite is checked on Linux");
 
 const { check, finish } = createSuite();
 const scratch = realpathSync(mkdtempSync(join(tmpdir(), "cotal-capture-edges-")));
