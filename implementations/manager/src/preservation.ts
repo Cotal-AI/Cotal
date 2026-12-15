@@ -16,6 +16,7 @@ import { custodyRoot } from "./runtime/custodial-pty.js";
 import { RetainedAgentRefusalError } from "./remote-authority.js";
 import type { ReleaseOutcome } from "@cotal-ai/seat";
 import { requireRuntimeReap } from "./runtime/index.js";
+import { recordsItsStop, unendedRecorded } from "./runtime/linux-stop.js";
 import type { AgentHandle } from "./runtime/index.js";
 import type { ManagedAgent } from "./seat-types.js";
 import type { ManagerConfig } from "./manager-config.js";
@@ -587,7 +588,7 @@ export class Preservation {
       // has left the process group keeps running after `cotal down`. The runtime still escalates to
       // SIGKILL after its grace.
       this.recordContinuityAtStop(a, "shutdown");
-      if (process.platform !== "win32" || a.handle.kind !== "pty") {
+      if ((process.platform !== "win32" || a.handle.kind !== "pty") && !recordsItsStop(a.handle)) {
         this.agents.delete(a.name);
         this.dropSeatRecord(a);
       }
@@ -605,13 +606,13 @@ export class Preservation {
     await Promise.all(stopped.map(async (a) => {
       try {
         await this.awaitHandleExit(a.handle);
-        if (process.platform === "win32" && a.handle.kind === "pty") {
+        if ((process.platform === "win32" && a.handle.kind === "pty") || recordsItsStop(a.handle)) {
           this.agents.delete(a.name);
           this.dropSeatRecord(a);
         }
         this.logSeatReaped(a, { kind: "stopped-shutdown" });
       } catch (e) {
-        failures.push(`${a.name}: ${rejectionText(e)}`);
+        failures.push(`${a.name}: ${recordsItsStop(a.handle) ? this.recordedShutdownRefusal(a, e) : rejectionText(e)}`);
       }
     }));
     // Deprovision EVERY snapshot entry regardless of whether its stop failed (allSettled + a loud log).
@@ -625,6 +626,15 @@ export class Preservation {
     );
     if (failures.length)
       throw new Error(`manager shutdown could not prove every seat exited: ${failures.join("; ")}`);
+  }
+
+  /** A shutdown's refusal for a seat whose recorded processes had not ended: the count and the bound
+   *  in the error, and the pids in this manager's own log, which are the seat's own processes. */
+  private recordedShutdownRefusal(a: ManagedAgent, error: unknown): string {
+    const pids = unendedRecorded(a.handle) ?? [];
+    if (pids.length === 0) return rejectionText(error);
+    console.error(`stop ${a.name} (${a.id}): ${pids.length} recorded processes had not ended: ${pids.join(" ")}`);
+    return `${pids.length} of its recorded processes had not ended within ${Math.round(this.config.preserveStopTimeoutMs / 1000)} s`;
   }
 
   isProcessBoundSeat(agent: ManagedAgent): boolean {
