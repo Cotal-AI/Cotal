@@ -121,6 +121,27 @@ That sign-in runs in a terminal. It installs Cotal with `curl -fsSL https://get.
 
 ## How threads map to agents [#threads]
 
+```mermaid
+sequenceDiagram
+  accTitle: ACP client thread to Cotal agent lifecycle
+  accDescr: An ACP editor thread starts cotal acp over stdio, lazily spawns a mesh agent on the first prompt, streams owner-session updates back, and forwards prompts and approvals.
+
+  participant Ed as ACP Client<br/>(Zed / T3 Code)
+  participant Bridge as cotal acp<br/>(stdio bridge)
+  participant Mgr as Manager and Space
+  participant Ag as Mesh Agent
+
+  Ed->>Bridge: session/new (thread created, no agent yet)
+  Ed->>Bridge: session/prompt (first message)
+  Bridge->>Mgr: spawn agent and persist thread link
+  Mgr->>Ag: start seat
+  Bridge->>Ag: deliver turn (owner-session)
+  Ag-->>Bridge: event frames and prompts/approvals
+  Bridge-->>Ed: session/update and permission request
+  Ed->>Bridge: later prompts and slash commands
+  Bridge->>Ag: relay turn on existing agent
+```
+
 | In the client | On the mesh |
 | --- | --- |
 | A new thread | Nothing yet. A thread that is opened and dropped leaves no agent. |
