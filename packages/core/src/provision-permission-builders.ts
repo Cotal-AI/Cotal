@@ -830,6 +830,7 @@ export {
   sessionLedgerPermissions,
   endpointServeExecutorPermissions,
   deprovisionerPermissions,
+  boundaryPauserPermissions,
   deliveryPermissions,
   membershipRwPermissions,
   membershipObserverPermissions,

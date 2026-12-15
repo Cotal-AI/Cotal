@@ -112,6 +112,7 @@ import {
   waitForReleasePreflight,
 } from "./update-release.js";
 import { admitReconciliation, refusal, reportRunningManagers } from "./update-continuity.js";
+import { cutoverLocalLegacyManagers, hasEligibleLocalLegacyCutover } from "./update-legacy-cutover-live.js";
 import { recordUpdateStop, standingUpdateRefusal, takeStandingStop } from "./update-refusal-record.js";
 export { hasUnreadMappedUpdateManager, isStoppedLocalMesh, reportRunningManagers, readUpdateManagerContinuity, readManagerContinuity, printLegacyReport } from "./update-continuity.js";
 
@@ -186,6 +187,10 @@ export interface UpdateRuntime {
    *  extensions that provide them are current. Return completed refreshes and report individual failures. */
   refreshClients(onFailure?: (problem: string, error?: unknown) => void): Promise<readonly string[]>;
   reportRunningManager(target: Record<string, unknown>): Promise<"none" | "legacy">;
+  /** Whether a registered same-home local legacy Manager is eligible for CLI boundary-hold cutover. */
+  hasEligibleLegacyCutover?(target: Record<string, unknown>): Promise<boolean>;
+  /** Cut over eligible local legacy Managers after connector seeding has completed. */
+  cutoverLegacyManagers?(target: Record<string, unknown>, targetVersion: string): Promise<{ ok: boolean; userLines?: readonly string[] }>;
   /** Authenticate and retain an installed same-version repair before its connector writes. */
   prepareReconciliation?(target: Record<string, unknown>): Promise<void>;
   /** Wait for the replacement, or return why native daemon activation remains incomplete. */
@@ -270,6 +275,8 @@ export const updateRuntime: UpdateRuntime = {
     ] }, "rich", process.stdout)}\n`);
   },
   reportRunningManager: (target) => reportRunningManagers(target),
+  hasEligibleLegacyCutover: hasEligibleLocalLegacyCutover,
+  cutoverLegacyManagers: cutoverLocalLegacyManagers,
   automaticUpdateAdvice: async () => "Automatic installation requires the machine daemon service. Run `cotal daemon install`, then inspect `cotal daemon status`.",
   extensions: () => loadExtensionsManifest().extensions,
   verifyExtension: verifyCurrentExtension,
@@ -869,7 +876,16 @@ async function reconcileCurrent(
   } finally {
     releaseMutation();
   }
-  return finish(extensionsCurrent && await refreshClients(rt), false, latest);
+  let cutoverOk = true;
+  if (extensionsCurrent && rt.cutoverLegacyManagers) {
+    const eligible = rt.hasEligibleLegacyCutover ? await rt.hasEligibleLegacyCutover(target) : true;
+    if (eligible) {
+      const cutover = await rt.cutoverLegacyManagers(target, current);
+      for (const line of cutover.userLines ?? []) rt.out(line);
+      cutoverOk = cutover.ok;
+    }
+  }
+  return finish(extensionsCurrent && cutoverOk && await refreshClients(rt), false, latest);
 }
 
 function reportManagedPiUpdate(rt: UpdateRuntime): void {
