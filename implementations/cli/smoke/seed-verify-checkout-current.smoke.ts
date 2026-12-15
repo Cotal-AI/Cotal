@@ -16,12 +16,18 @@
  *  5. `added-source-file-missing-from-stale-packed-and-install-refused`: verifies that a new file
  *     added to the live checkout source after the packed copy and install were made is refused
  *     under `comparePacked = true` so `cotal update` reinstalls.
+ *  6. `offline-update-leaves-healthy-checkout-builtins-unrepaired`: runs `cotal update --self`
+ *     in offline mode after a healthy seed, asserting the exact offline-skip line, zero offline
+ *     repair output, and unchanged installed inode/mtime.
+ *  7. `auto-reconcile-skips-same-generation-reinstall-in-checkout`: moves `stamp.json` to an older
+ *     generation while installed entries stay current, runs `cotal ext seed` (`mode = "auto"`),
+ *     and asserts zero `refreshed` built-ins, updated stamp, and unchanged installed inode/mtime.
  *
  * Broker-free; requires `bin/dist/cotal.js`, `bin/seeded-connectors/`, `npm`, and `tar`.
  * Run: pnpm smoke:seed-verify-checkout-current
  */
 import { spawnSync } from "node:child_process";
-import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -181,6 +187,79 @@ function runPublishedRealpathCell(): void {
   }
 }
 
+function runOfflineAndAutoSkipCells(env: ReturnType<typeof makeScratchHome>): void {
+  const offlineCell = "offline-update-leaves-healthy-checkout-builtins-unrepaired";
+  const autoSkipCell = "auto-reconcile-skips-same-generation-reinstall-in-checkout";
+  const codexPkgJson = withCliIdentity(BIN, env, () => join(extensionPackageDir(SEEDED_EXTENSIONS.codex!.pkg), "package.json"));
+
+  const beforeOffline = statSync(codexPkgJson);
+  const unreachableProxy = "http://127.0.0.1:1";
+  const offlineEnv: NodeJS.ProcessEnv = {
+    ...env.childEnv,
+    npm_config_offline: "true",
+    HTTP_PROXY: unreachableProxy,
+    HTTPS_PROXY: unreachableProxy,
+    http_proxy: unreachableProxy,
+    https_proxy: unreachableProxy,
+  };
+  // Mirror the exact command and flags in implementations/cli/src/seed/verify.ts:52-55.
+  const npmPackStartedAt = Date.now();
+  const npmPackCheck = spawnSync(
+    "npm",
+    ["pack", "--dry-run", "--json", "--ignore-scripts", "--logs-max=0", "--update-notifier=false"],
+    {
+      cwd: join(REPO_ROOT, SEEDED_EXTENSIONS.codex!.srcDir),
+      env: offlineEnv,
+      encoding: "utf8",
+      timeout: 30_000,
+    },
+  );
+  const npmPackMs = Date.now() - npmPackStartedAt;
+  const npmPackStderrEmpty = (npmPackCheck.stderr ?? "").trim() === "";
+  console.log(`NPM_OFFLINE exit=${String(npmPackCheck.status)} ms=${npmPackMs} stderrEmpty=${npmPackStderrEmpty ? "yes" : "no"}`);
+
+  const offlineRun = spawnSync(process.execPath, [BIN, "update", "--self"], {
+    cwd: env.scratch,
+    env: offlineEnv,
+    encoding: "utf8",
+    timeout: 180_000,
+  });
+  const afterOffline = statSync(codexPkgJson);
+  const offlineStdout = offlineRun.stdout ?? "";
+  const offlineStderr = offlineRun.stderr ?? "";
+  const offlineSkipLine = offlineStdout.includes("npm is in offline mode. The latest-version check was skipped.");
+  const noRepairErr = !offlineStderr.includes("Offline extension repair") && offlineStderr.trim() === "";
+  const offlineUnchanged = afterOffline.ino === beforeOffline.ino && afterOffline.mtimeMs === beforeOffline.mtimeMs;
+  record(
+    offlineCell,
+    npmPackCheck.status === 0 && npmPackStderrEmpty && offlineRun.status === 0 && offlineSkipLine && noRepairErr && offlineUnchanged,
+    `npmExit=${String(npmPackCheck.status)} rc=${String(offlineRun.status)} skipLine=${offlineSkipLine} stderrEmpty=${offlineStderr.trim() === ""} unchanged=${offlineUnchanged}`,
+  );
+
+  const stampFile = join(env.xdgHome, "cotal", "seed", "stamp.json");
+  const stampBefore = JSON.parse(readFileSync(stampFile, "utf8")) as { generation: string; writtenBy?: string; writtenAt?: string };
+  writeFileSync(stampFile, `${JSON.stringify({ ...stampBefore, generation: "0.0.1" }, null, 2)}\n`, { mode: 0o600 });
+  const beforeAuto = statSync(codexPkgJson);
+  const autoRun = spawnSync(process.execPath, [BIN, "ext", "seed"], {
+    cwd: env.scratch,
+    env: env.childEnv,
+    encoding: "utf8",
+    timeout: 180_000,
+  });
+  const afterAuto = statSync(codexPkgJson);
+  const autoCombined = `${autoRun.stdout ?? ""}\n${autoRun.stderr ?? ""}`;
+  const stampAfter = JSON.parse(readFileSync(stampFile, "utf8")) as { generation: string };
+  const noRefreshed = !/\brefreshed\b/.test(autoCombined);
+  const reconciledLine = autoCombined.includes("connectors reconciled");
+  const stampRestored = stampAfter.generation === stampBefore.generation;
+  const autoUnchanged = afterAuto.ino === beforeAuto.ino && afterAuto.mtimeMs === beforeAuto.mtimeMs;
+  record(
+    autoSkipCell,
+    autoRun.status === 0 && reconciledLine && noRefreshed && stampRestored && autoUnchanged,
+    `rc=${String(autoRun.status)} reconciled=${reconciledLine} noRefreshed=${noRefreshed} stampRestored=${stampRestored} unchanged=${autoUnchanged}`,
+  );
+}
+
 function runCheckoutSeedCells(): void {
   const currentCell = "built-checkout-seed-installation-current-after-verified-seed";
   const extraFileCell = "installed-copy-with-extra-file-still-refused-with-compare-packed";
@@ -191,6 +270,8 @@ function runCheckoutSeedCells(): void {
     console.log(`NOT REACHED ${extraFileCell} (built-checkout-packed-connectors-absent)`);
     console.log(`NOT REACHED ${addedSourceCell} (built-checkout-packed-connectors-absent)`);
     console.log(`NOT REACHED ${stalePackedCell} (built-checkout-packed-connectors-absent)`);
+    console.log("NOT REACHED offline-update-leaves-healthy-checkout-builtins-unrepaired (built-checkout-packed-connectors-absent)");
+    console.log("NOT REACHED auto-reconcile-skips-same-generation-reinstall-in-checkout (built-checkout-packed-connectors-absent)");
     return;
   }
 
@@ -243,7 +324,7 @@ function runCheckoutSeedCells(): void {
       const extraPath = join(installedDir, "unexpected-extra-file.txt");
       writeFileSync(extraPath, "extra\n", { mode: 0o600 });
       try {
-        const differs = seededInstallDiffers(targetName, seedGeneration(), entry, true);
+        const differs = seededInstallDiffers(targetName, seedGeneration(), entry);
         const stillCurrent = seedInstallationCurrent();
         const want = `the installed copy holds ${baseCount + 1} files, the shipped payload ${baseCount}`;
         return {
@@ -266,7 +347,7 @@ function runCheckoutSeedCells(): void {
       rmSync(addedSourcePath, { force: true });
       writeFileSync(addedSourcePath, "new-source-file\n", { mode: 0o600 });
       try {
-        const differs = seededInstallDiffers(targetName, seedGeneration(), entry, true);
+        const differs = seededInstallDiffers(targetName, seedGeneration(), entry);
         const stillCurrent = seedInstallationCurrent();
         const want = `the seed store copy holds ${baseCount} files, the shipped payload ${baseCount + 1}`;
         return {
@@ -278,6 +359,7 @@ function runCheckoutSeedCells(): void {
       }
     });
     record(addedSourceCell, addedSourceResult.ok, addedSourceResult.detail);
+    runOfflineAndAutoSkipCells(env);
 
     const staleBin = join(env.scratch, "stale-bin");
     mkdirSync(join(staleBin, "dist"), { recursive: true, mode: 0o700 });
@@ -296,7 +378,7 @@ function runCheckoutSeedCells(): void {
       flipLastByte(join(staleBin, "seeded-connectors", targetName, rel));
       flipLastByte(join(extensionPackageDir(pkg), rel));
       flipLastByte(join(seedStorePath(gen, targetName), rel));
-      const differs = seededInstallDiffers(targetName, gen, entry, true);
+      const differs = seededInstallDiffers(targetName, gen, entry);
       const stillCurrent = seedInstallationCurrent();
       const want = `the seed store copy differs at ${rel}`;
       return {
