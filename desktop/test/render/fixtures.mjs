@@ -989,7 +989,7 @@ const appsScenarios = [
     act: async page => {
       await openApps(page);
       await appButton(page, "Sign in: Codex").click();
-      await page.waitForFunction(() => document.querySelector("#apps-message")?.textContent === "Codex is ready.");
+      await page.waitForFunction(() => document.querySelector("#apps-message")?.textContent === "Codex is signed in.");
       const asked = (await page.evaluate(() => window.__renderState.appsRequests)).length;
       if (how === "refresh") await page.click("#apps-refresh");
       else { await page.click("#view-connection"); await openApps(page); }
@@ -998,7 +998,7 @@ const appsScenarios = [
     },
     expect: async page => {
       const kept = listed === "signed-in";
-      assert.equal(await page.locator("#apps-message").textContent(), kept ? "Codex is ready." : "");
+      assert.equal(await page.locator("#apps-message").textContent(), kept ? "Codex is signed in." : "");
       assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), ["agent-app-sign-in:codex"]);
     },
   }))),

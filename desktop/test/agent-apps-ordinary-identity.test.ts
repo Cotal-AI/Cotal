@@ -108,7 +108,8 @@ for (const route of ROUTES) for (const how of ["passive", "check-again"] as cons
     const a = await openPanel([opencode, missing]);
     try {
       a.answer(`agent-app-install:${installed.name}`, { app: route.make({ ...v.installed, state: route.make({}).signIn ? "signed-out" : "installed" }) });
-      if (route.make({}).signIn) a.answer(`agent-app-sign-in:${installed.name}`, { app: installed });
+      // The service reports the signed-in installation ready, the one fact a service sign-in's "ready" rests on.
+      if (route.make({}).signIn) a.answer(`agent-app-sign-in:${installed.name}`, { app: { ...installed, serviceReadiness: "ready" } });
       await a.press(route.press);
       assert.equal(a.message.textContent, route.said, "the success shows first");
       const before = a.requests.length;
@@ -127,12 +128,13 @@ for (const route of ROUTES) for (const how of ["passive", "check-again"] as cons
 
 // Extra guards, outside the measured matrix: a direct sign-in, an install that added a PATH line, the official Hermes uv install, an
 // unchanged list, and a sign-in reply whose package differs from the row listed before it.
-test("guard: a direct successful sign-in for Claude Code, then another package under its name: the ready notice goes", reported(async () => {
+test("guard: a direct successful sign-in for Claude Code, then another package under its name: the signed-in notice goes", reported(async () => {
   const a = await openPanel([opencode, claudeApp({ state: "signed-out" })]);
   try {
     a.answer("agent-app-sign-in:claude", { app: claudeApp() });
     await a.press("Sign in: Claude Code");
-    assert.equal(a.message.textContent, "Claude Code is ready.", "the success shows first");
+    // A plain list carries no pickup answer, so the sign-in shows the account, not the service.
+    assert.equal(a.message.textContent, "Claude Code is signed in.", "the success shows first");
     a.list([opencode, claudeApp({ package: "community-build" })]);
     await a.read("passive");
     assert.equal(a.message.textContent, "", "another package retires the success");
@@ -180,10 +182,10 @@ test("guard: a sign-in reply names another package than the row listed before it
   try {
     a.answer("agent-app-sign-in:claude", { app: claudeApp({ package: "community-build" }) });
     await a.press("Sign in: Claude Code");
-    assert.equal(a.message.textContent, "Claude Code is ready.", "the success shows first");
+    assert.equal(a.message.textContent, "Claude Code is signed in.", "the success shows first");
     a.list([opencode, claudeApp({ package: "community-build" })]);
     await a.read("passive");
-    assert.equal(a.message.textContent, "Claude Code is ready.", "the reply's own package keeps the success");
+    assert.equal(a.message.textContent, "Claude Code is signed in.", "the reply's own package keeps the success");
     a.list([opencode, claudeApp()]);
     await a.read("passive");
     assert.equal(a.message.textContent, "", "the official package, which the reply did not name, retires it");

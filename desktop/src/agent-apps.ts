@@ -514,7 +514,13 @@ export class AgentApps {
           this.say(generalWait(this.waitingForAgents ? "agents-running" : "unconfirmed"), "wait");
           this.host.announce(`${title} is signed in.`);
         } else {
-          this.say(installedMessage(title, installed, true), installed.serviceRefresh?.state === "pending" ? "wait" : "success");
+          // A sign-in shows the account, not the service: under a service, ready rests only on the signed-in row's own readiness fact.
+          const known = this.management !== "service" || result.app.serviceReadiness === "ready";
+          // An explicit pending fact says the service is not confirmed; it points to Check again only while that control can be used.
+          const pending = this.management === "service" && (result.app.serviceReadiness === "pending-unconfirmed" || result.app.serviceReadiness === "pending-agents-running");
+          const unconfirmed = pending ? ` Cotal couldn't confirm that the background service can use it.${this.showCheckAgain && !this.busy && !this.checkingAgain ? " Choose Check again." : ""}` : "";
+          const signedIn = `${title} is signed in.${installed.pathAdded ? ` Cotal added its folder to PATH in ${installed.pathAdded}.` : ""}${unconfirmed}`;
+          this.say(known ? installedMessage(title, installed, true) : signedIn, installed.serviceRefresh?.state === "pending" || pending ? "wait" : "success");
           if (installed.serviceRefresh?.state !== "pending") this.claim = { name, ...(result.app.package ? { package: result.app.package } : {}), kind: "sign-in" };
           this.host.announce(this.message);
         }

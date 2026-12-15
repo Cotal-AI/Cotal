@@ -4,6 +4,7 @@ import { DaemonRefusal } from "./model";
 export type AgentAppState = "signed-in" | "installed" | "signed-out" | "auth-unknown" | "missing";
 export interface AgentApp {
   name: string; title: string; maker?: string; state: AgentAppState; version?: string;
+  serviceReadiness?: "ready" | "pending-unconfirmed" | "pending-agents-running";
   selectedByUpdate?: true;
   pendingCodexUpdate?: string;
   missing?: string[]; install?: { source: string; needs?: string[] }; signIn?: true;
