@@ -1,7 +1,8 @@
 use crate::{update_receipt::{self, Receipt}, updater::UpdateView};
-use crate::linux_update_decide::{decide, setup_reason, timer_state, ReceiptRevision, UNSUPPORTED};
-pub use crate::linux_update_decide::{apply_action, check_result, check_skips, install_mode, ApplyAction};
-use crate::linux_update_decide::prompts;
+use crate::linux_update_decide::{decide, policy_word, prompts, request_word, schedule_word, setup_reason, support_word, RequestError, ReceiptRevision, StatRead};
+pub use crate::linux_update_decide::{apply_request, check_result, check_skips};
+use crate::linux_update_decide::{Policy, Schedule};
+use std::io::ErrorKind;
 use std::{fs, os::unix::fs::MetadataExt, path::Path, process::{Command, Stdio}};
 
 const STATE: &str = "/var/lib/cotal-package-update";
@@ -26,6 +27,7 @@ pub fn snapshot(current: &str) -> Result<UpdateView, String> {
         return Ok(view);
     }
     view.phase = "idle";
+    view.policy = Some(policy().word());
     let receipt = match receipt() {
         Ok(Some(receipt)) => receipt,
         Ok(None) => return Ok(view),
@@ -65,30 +67,51 @@ pub fn applied() -> Result<Option<Receipt>, String> {
     update_receipt::read(Path::new(STATE).join("applied.json").as_path())
 }
 
+/// Ask the system updater to start `mode`. A failure is one closed word from `requestWords`, never text.
 pub async fn request(mode: &'static str) -> Result<(), String> {
-    if !packaged() { return Err(UNSUPPORTED.into()); }
-    if let Some(reason) = unsupported_reason() { return Err(reason.into()); }
-    tauri::async_runtime::spawn_blocking(move || {
+    if !packaged() { return Err(request_word(&RequestError::Unpackaged)); }
+    if let Some(word) = unsupported_word() { return Err(request_word(&RequestError::Unsupported(word))); }
+    let started = tauri::async_runtime::spawn_blocking(move || {
         let unit = format!("cotal-package-update@{mode}.service");
         let args: &[&str] = if prompts(mode) { &["--system", "start", unit.as_str()] } else { &["--system", "--no-ask-password", "start", unit.as_str()] };
-        Command::new("/usr/bin/systemctl").args(args)
-            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status()
-            .map_err(|_| "Cotal couldn't reach the system updater. Check again.".to_string())
-            .and_then(|status| if status.success() { Ok(()) } else { Err("The system updater couldn't complete this request. Check again.".into()) })
-    }).await.map_err(|_| "The system updater did not answer. Check again.".to_string())?
+        match Command::new("/usr/bin/systemctl").args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status() {
+            Ok(status) if status.success() => Ok(()),
+            Ok(_) => Err(RequestError::Exit),
+            Err(_) => Err(RequestError::Spawn),
+        }
+    }).await.unwrap_or(Err(RequestError::Lost));
+    started.map_err(|error| request_word(&error))
 }
 
-/// Whether automatic installs are on, read as the worker's own gate reads it: the machine's `automatic-off` file.
-pub fn automatic_installs() -> bool { !Path::new(STATE).join("automatic-off").exists() }
+fn unsupported_word() -> Option<&'static str> {
+    let format = fs::read_to_string("/usr/lib/Cotal/package-format").ok();
+    support_word(format.as_deref().map(str::trim), |path| Path::new(path).exists())
+        .or_else(|| (!Path::new(STATE).is_dir()).then_some("setup-incomplete"))
+}
 
-pub async fn preference(auto: Option<bool>) -> Result<bool, String> {
+fn stat(path: &Path, want_dir: bool) -> StatRead {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !want_dir || meta.is_dir() => StatRead::Present,
+        Ok(_) => StatRead::NotDirectory,
+        Err(error) if error.kind() == ErrorKind::NotFound => StatRead::Missing,
+        Err(_) => StatRead::Error,
+    }
+}
+
+/// The machine's automatic-install policy, from the root-owned marker only, read as the worker's own gate reads it.
+pub fn policy() -> Policy {
+    let state = Path::new(STATE);
+    policy_word(stat(state, true), stat(&state.join("automatic-off"), false))
+}
+
+/// Change the policy when asked, then read it and the timer's health apart.
+pub async fn preference(auto: Option<bool>) -> Result<(Policy, Schedule), String> {
     if let Some(value) = auto { request(if value { "enable" } else { "disable" }).await?; }
-    if !Path::new(STATE).is_dir() || Path::new(STATE).join("automatic-off").exists() { return Ok(false); }
     let observed = tauri::async_runtime::spawn_blocking(|| {
         Command::new("/usr/bin/timeout").args(["2", "/usr/bin/systemctl", "--system", "--no-pager", "show",
             "--property=SubState", "--property=Triggers", "cotal-package-update.timer"])
             .stdin(Stdio::null()).stderr(Stdio::null()).output().ok()
             .map(|out| (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned()))
     }).await.ok().flatten();
-    Ok(timer_state(observed.as_ref().map(|(success, properties)| (*success, properties.as_str()))))
+    Ok((policy(), schedule_word(observed.as_ref().map(|(success, properties)| (*success, properties.as_str())))))
 }

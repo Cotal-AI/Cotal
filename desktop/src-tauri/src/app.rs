@@ -144,8 +144,8 @@ pub(crate) async fn run_held(app: &AppHandle, request: DesktopRequest, on_event:
     #[cfg(target_os = "linux")]
     if crate::linux_update::packaged() {
         if let DesktopRequest::UpdatePolicy { auto, .. } = &request {
-            let auto = crate::linux_update::preference(*auto).await?;
-            return Ok(serde_json::json!({"v":1,"event":"result","ok":true,"result":{"v":1,"auto":auto,"notify":true}}));
+            let (policy, schedule) = crate::linux_update::preference(*auto).await?;
+            return Ok(serde_json::json!({"v":1,"event":"result","ok":true,"result":{"v":1,"policy":policy.word(),"schedule":schedule.word(),"notify":true}}));
         }
     }
     let operation = match &request {

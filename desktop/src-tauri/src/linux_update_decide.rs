@@ -12,16 +12,26 @@ pub(crate) fn setup_reason(format: Option<&str>, exists: impl Fn(&str) -> bool, 
 }
 
 fn support_reason(format: Option<&str>, exists: impl Fn(&str) -> bool) -> Option<&'static str> {
-    if exists("/run/ostree-booted") { return Some("Automatic updates aren't available on this image-based Linux system."); }
-    if !exists("/run/systemd/system") || !exists("/usr/bin/systemctl") { return Some("Automatic updates need systemd on this Linux system."); }
-    if !exists("/usr/lib/polkit-1/polkitd") && !exists("/usr/libexec/polkitd") {
-        return Some("Automatic updates need the system authorization service on this Linux system.");
-    }
+    support_word(format, exists).map(|word| match word {
+        "image-based" => "Automatic updates aren't available on this image-based Linux system.",
+        "no-systemd" => "Automatic updates need systemd on this Linux system.",
+        "no-polkit" => "Automatic updates need the system authorization service on this Linux system.",
+        "no-apt" => "Automatic updates need APT on this Linux system.",
+        "no-dnf" => "Automatic updates need DNF on this Linux system.",
+        _ => "Automatic updates aren't available because Cotal couldn't identify its Linux package format.",
+    })
+}
+
+/// What this machine lacks for the updater, as one of the closed unsupported reasons, or None when it has everything.
+pub(crate) fn support_word(format: Option<&str>, exists: impl Fn(&str) -> bool) -> Option<&'static str> {
+    if exists("/run/ostree-booted") { return Some("image-based"); }
+    if !exists("/run/systemd/system") || !exists("/usr/bin/systemctl") { return Some("no-systemd"); }
+    if !exists("/usr/lib/polkit-1/polkitd") && !exists("/usr/libexec/polkitd") { return Some("no-polkit"); }
     match format {
-        Some("deb") if !exists("/usr/bin/apt-get") => Some("Automatic updates need APT on this Linux system."),
-        Some("rpm") if !exists("/usr/bin/dnf") => Some("Automatic updates need DNF on this Linux system."),
+        Some("deb") if !exists("/usr/bin/apt-get") => Some("no-apt"),
+        Some("rpm") if !exists("/usr/bin/dnf") => Some("no-dnf"),
         Some("deb" | "rpm") => None,
-        _ => Some("Automatic updates aren't available because Cotal couldn't identify its Linux package format."),
+        _ => Some("unknown-format"),
     }
 }
 
@@ -66,9 +76,70 @@ pub fn check_skips(phase: &str) -> bool { matches!(phase, "unconfigured" | "unsu
 
 pub enum ApplyAction { Nothing, Install }
 
+/// Whether automatic installs are on, read from the root-owned `automatic-off` marker and nothing else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Policy { On, Off, Unknown }
+
+impl Policy {
+    pub fn word(self) -> &'static str { match self { Policy::On => "on", Policy::Off => "off", Policy::Unknown => "unknown" } }
+}
+
+/// One file system read, as far as the policy needs it.
+#[derive(Clone, Copy, Debug)]
+pub enum StatRead { Present, NotDirectory, Missing, Error }
+
+/// The policy from the state folder's read and the marker's. Only a readable folder with a proven-absent marker is on; any
+/// read that failed is unknown, never on.
+pub fn policy_word(folder: StatRead, marker: StatRead) -> Policy {
+    match (folder, marker) {
+        (StatRead::Present, StatRead::Missing) => Policy::On,
+        (StatRead::Present, StatRead::Present | StatRead::NotDirectory) => Policy::Off,
+        _ => Policy::Unknown,
+    }
+}
+
+/// Whether the timer schedules updates. It is shown on its own and is never the policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Schedule { Scheduled, NotScheduled, Unread }
+
+impl Schedule {
+    pub fn word(self) -> &'static str { match self { Schedule::Scheduled => "scheduled", Schedule::NotScheduled => "not-scheduled", Schedule::Unread => "unread" } }
+}
+
+pub fn schedule_word(observed: Option<(bool, &str)>) -> Schedule {
+    match observed {
+        Some((true, properties)) if timer_schedules_updates(properties) => Schedule::Scheduled,
+        Some((true, _)) => Schedule::NotScheduled,
+        _ => Schedule::Unread,
+    }
+}
+
 /// The worker mode an explicit install starts: the administrator's while automatic installs are off, so a local user never
-/// installs past a machine's choice. The CLI picks by the same rows in `result-cases.json`.
-pub fn install_mode(automatic: bool) -> &'static str { if automatic { "install" } else { "admin-install" } }
+/// installs past a machine's choice, and none while the policy is unread. The CLI picks by the same rows in
+/// `result-cases.json`.
+pub fn install_mode(policy: Policy) -> Option<&'static str> {
+    match policy { Policy::On => Some("install"), Policy::Off => Some("admin-install"), Policy::Unknown => None }
+}
+
+/// The request an explicit Update sends, by the phase before it and the policy: none unless an update is available and the
+/// policy is known.
+pub fn apply_request(phase: &str, policy: Policy) -> Option<&'static str> {
+    match apply_action(phase) { ApplyAction::Install => install_mode(policy), ApplyAction::Nothing => None }
+}
+
+/// Why a request to the system updater did not succeed, closed. The window reads only the word it maps to.
+pub enum RequestError { Unpackaged, Unsupported(&'static str), Spawn, Exit, Lost }
+
+const UNSUPPORTED_WORDS: [&str; 6] = ["image-based", "no-systemd", "no-polkit", "no-apt", "no-dnf", "unknown-format"];
+
+/// The only thing a request sends back across the bridge. Anything the list does not name is request-unconfirmed.
+pub fn request_word(error: &RequestError) -> String {
+    match error {
+        RequestError::Unpackaged => "unsupported:unpackaged".into(),
+        RequestError::Unsupported(reason) if UNSUPPORTED_WORDS.contains(reason) => format!("unsupported:{reason}"),
+        _ => "request-unconfirmed".into(),
+    }
+}
 
 /// Whether starting this mode may show the session's authorization prompt. Only the modes the polkit rule answers with an
 /// administrator may; every other start keeps refusing to ask.
@@ -347,11 +418,6 @@ mod tests {
         }
         assert!(!prompts("scheduled"), "the timer's unit never prompts");
     }
-}
-
-/// Whether the timer read says automatic updates run. `observed` is the read's success and output, or None when it never answered.
-pub(crate) fn timer_state(observed: Option<(bool, &str)>) -> bool {
-    observed.is_some_and(|(success, properties)| success && timer_schedules_updates(properties))
 }
 
 fn timer_schedules_updates(properties: &str) -> bool {
