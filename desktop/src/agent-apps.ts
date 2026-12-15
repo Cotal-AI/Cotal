@@ -165,6 +165,12 @@ function renderDetail(body: HTMLElement, heading: HTMLElement, app: AgentApp, vi
 /** A finished sign-in that left the app signed out, as its failure says, so the notice on another detail can tell it from a refusal. */
 const STILL_SIGNED_OUT = "the sign-in finished, but the app still reports it is signed out";
 
+/** The service's own wait, when no install of this window's is named in the notice. */
+function generalWait(reason: "agents-running" | "unconfirmed"): string {
+  return reason === "agents-running" ? "Your spaces can use the new apps once the running agents finish."
+    : "Cotal couldn't confirm that the background service can use the new apps. Choose Check again.";
+}
+
 /** The window's parts for one app's detail, inside the Agent apps panel. */
 export interface AppDetailView { root: HTMLElement; logo: HTMLElement; title: HTMLElement; body: HTMLElement }
 
@@ -203,10 +209,15 @@ export class AgentApps {
   private checkingAgain = false;
   private readonly activity = new Map<string, Activity>();
   private text = "";
+  /** What the notice says: an ordinary success, the service's wait, or anything else (an owner, an error, an unknown outcome).
+   *  A later answer about the service replaces only a success or a wait. Any write through `message` is "other" unless it says so. */
+  private notice: "success" | "wait" | "other" | undefined;
   /** What the notice says about one app, so a later list can retire it. Any other write to the notice drops it. */
   private claim: { name: string; kind: "sign-in" | "install" } | undefined;
   private get message(): string { return this.text; }
-  private set message(value: string) { this.text = value; this.claim = undefined; }
+  private set message(value: string) { this.text = value; this.claim = undefined; this.notice = value ? "other" : undefined; }
+  /** Write the notice and say what kind it is. */
+  private say(value: string, kind: "success" | "wait"): void { this.message = value; this.notice = value ? kind : undefined; }
   /** An install the service could not pick up while agents ran. Checked again once they stop. */
   private waitingForAgents = false;
   private lastIdlePickup = -Infinity;
@@ -214,6 +225,9 @@ export class AgentApps {
   private actionsStarted = 0;
   /** The message says the service has not picked an install up; a refresh that succeeds clears it. */
   private servicePending = false;
+  /** The install that left the service waiting, by name and package, and the latest reason the service gave. It is dropped for good
+   *  once an accepted list omits that app, lists it missing or lists another package under its name, even if the app returns. */
+  private pendingInstall: { name: string; package?: string; title: string; reason: "agents-running" | "unconfirmed"; signedIn?: true } | undefined;
   /** The app whose detail is shown, by name, so a refresh that reorders the list keeps it. */
   private selected: string | undefined;
   /** Where focus goes on the next render: the shown detail's heading, or the row it was opened from. */
@@ -312,17 +326,32 @@ export class AgentApps {
         const stillInstalled = claimed && this.apps.some(item => item.name === claimed.name && item.package === claimed.package && item.state !== "missing");
         if (this.management !== "other-copy" || !stillInstalled) this.installedBeforeOwnerChanged = undefined;
         if (observeOnly) { this.unknownChange = false; this.message = ""; }
+        const owed = this.pendingInstall;
+        if (owed && !this.apps.some(item => item.name === owed.name && item.package === owed.package && item.state !== "missing")) {
+          this.pendingInstall = undefined;
+          // The install's own sentence names an app the list does not hold; only the service's general wait remains.
+          if (this.servicePending) this.say(generalWait(this.waitingForAgents ? "agents-running" : "unconfirmed"), "wait");
+        } else if (owed?.signedIn && !this.apps.some(item => item.name === owed.name && item.package === owed.package && item.state === "signed-in")) {
+          // A signed-in sentence needs the app to read signed in; without that, the install's own wait is what stands.
+          owed.signedIn = undefined;
+          if (this.servicePending && this.notice === "wait") this.say(installedMessage(owed.title, { serviceRefresh: { state: "pending", reason: owed.reason } }), "wait");
+        }
         if (this.readOnly) {
           if (this.servicePending) this.message = "";
-          this.servicePending = this.waitingForAgents = false;
+          this.servicePending = this.waitingForAgents = false; this.pendingInstall = undefined;
         } else if (result.serviceRefresh?.state === "refreshed") {
           if (this.servicePending) this.message = "";
-          this.servicePending = this.waitingForAgents = false;
+          this.servicePending = this.waitingForAgents = false; this.pendingInstall = undefined;
         } else if (result.serviceRefresh?.state === "pending") {
+          const reason = result.serviceRefresh.reason === "agents-running" ? "agents-running" : "unconfirmed";
           this.servicePending = true;
-          this.waitingForAgents = result.serviceRefresh.reason === "agents-running";
-          if (!this.waitingForAgents) this.message = "Cotal couldn't confirm that the background service can use the new apps. Choose Check again.";
-          else if (!this.message) this.message = "Your spaces can use the new apps once the running agents finish.";
+          this.waitingForAgents = reason === "agents-running";
+          const owed = this.pendingInstall;
+          if (owed) owed.reason = reason;
+          // The latest reason replaces an earlier wait or an ordinary success; an owner, an error or an unknown outcome stays.
+          if (this.notice !== "other") {
+            this.say(owed ? installedMessage(owed.title, { serviceRefresh: { state: "pending", reason } }, !!owed.signedIn) : generalWait(reason), "wait");
+          }
         }
       } catch (error) {
         if (!backgroundRead?.superseded && (refresh || this.actionsStarted === sentAfter)) reportReadFailure(error, reason => { if (refresh || !this.checkingAgain) this.error = refusalMessage(reason); });
@@ -387,7 +416,9 @@ export class AgentApps {
     const folder = active?.kind === "replace-required" || active?.kind === "update-failed" ? active.folder : pending || undefined;
     const title = app?.title ?? name;
     const kind = replace ? "updating" : "installing";
-    this.activity.set(name, { kind }); this.message = ""; this.actionsStarted++; this.elsewhere = undefined; this.host.changed();
+    // A wait the service owes stays in view while another install runs; anything else gives way to the new install.
+    if (!this.servicePending) this.message = "";
+    this.activity.set(name, { kind }); this.actionsStarted++; this.elsewhere = undefined; this.host.changed();
     this.lastIdlePickup = -Infinity;
     this.host.announce(replace ? "Checking Codex." : app && usesUv(app) ? "Installing uv for Hermes." : `Installing ${title}.`);
     try {
@@ -401,13 +432,19 @@ export class AgentApps {
         this.serviceOwner = result.serviceOwner;
         const installedPackage = result.app?.package ?? app?.package;
         this.installedBeforeOwnerChanged = { name, ...(installedPackage ? { package: installedPackage } : {}), title, uv: !!app && usesUv(app) };
+        // Another copy runs the service now: this window's wait and the install it named are over, and the owner notice speaks instead.
         this.servicePending = this.waitingForAgents = false;
+        this.message = ""; this.pendingInstall = undefined;
         this.host.announce(this.ownerMessage);
         return;
       }
       this.servicePending = result.serviceRefresh?.state === "pending";
       this.waitingForAgents = result.serviceRefresh?.state === "pending" && result.serviceRefresh.reason === "agents-running";
-      this.message = installedMessage(title, result, false, !!app && usesUv(app));
+      const installedApp = result.app ?? app;
+      this.pendingInstall = result.serviceRefresh?.state === "pending" && !(app && usesUv(app))
+        ? { name, ...(installedApp?.package ? { package: installedApp.package } : {}), title, reason: this.waitingForAgents ? "agents-running" : "unconfirmed" }
+        : undefined;
+      this.say(installedMessage(title, result, false, !!app && usesUv(app)), result.serviceRefresh?.state === "pending" ? "wait" : "success");
       if (result.serviceRefresh?.state !== "pending") this.claim = { name, kind: "install" };
       this.host.announce(this.message);
       if (!replace && result.app?.state === "signed-out") { signingIn?.(); await this.signIn(name, result); }
@@ -458,9 +495,22 @@ export class AgentApps {
         this.host.announce(`Cotal couldn’t check whether you’re signed in to ${title}.`);
       }
       else if (result.app?.state === "signed-in") {
-        this.message = installedMessage(title, installed, true);
-        if (installed.serviceRefresh?.state !== "pending") this.claim = { name, kind: "sign-in" };
-        this.host.announce(this.message);
+        const owed = this.pendingInstall;
+        const ownWait = owed && owed.name === name && owed.package === result.app.package;
+        if (ownWait) {
+          // The install this app is still waiting on: one sentence names it signed in and keeps the latest reason.
+          owed.signedIn = true;
+          this.say(installedMessage(title, { serviceRefresh: { state: "pending", reason: owed.reason } }, true), "wait");
+          this.host.announce(this.message);
+        } else if (this.servicePending) {
+          // The service still waits, but not on this app's install: the general wait stays, and only the sign-in is announced.
+          this.say(generalWait(this.waitingForAgents ? "agents-running" : "unconfirmed"), "wait");
+          this.host.announce(`${title} is signed in.`);
+        } else {
+          this.say(installedMessage(title, installed, true), installed.serviceRefresh?.state === "pending" ? "wait" : "success");
+          if (installed.serviceRefresh?.state !== "pending") this.claim = { name, kind: "sign-in" };
+          this.host.announce(this.message);
+        }
       }
     } catch (error) {
       if (this.recheckAfterRefusal(name, error)) return;

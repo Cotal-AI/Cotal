@@ -244,7 +244,8 @@ for (const listed of ["missing", "absent"] as const) {
   }
 }
 
-// The service-pending notice has its own rule: only a refresh that ran clears it. A list that no longer says signed in does not.
+// The service's wait has its own rule: only a refresh that ran clears it. The signed-in claim beside it needs the app to read signed in,
+// so a list that says signed out keeps the wait and drops the claim.
 test("a service-pending notice is kept when the next list says the app is signed out, because a read that ran no pickup cannot clear it", async () => {
   const { dom, panel, world, shown } = await openPanel(apps(["claude", "missing", "Claude Code"]), { state: "pending", reason: "unconfirmed" });
   try {
@@ -253,7 +254,7 @@ test("a service-pending notice is kept when the next list says the app is signed
     assert.equal(shown(), pending);
     world.listed = becomes(world.listed, "claude", "signed-out");
     await panel.load(true);
-    assert.equal(shown(), pending);
+    assert.equal(shown(), "Claude Code is installed. Cotal couldn't confirm that the background service can use it. Choose Check again.");
     assert.deepEqual(world.requests, ["agent-apps", "agent-app-install:claude", "agent-app-sign-in:claude", "agent-apps"]);
   } finally { dom.window.close(); }
 });
