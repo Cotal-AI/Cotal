@@ -83,6 +83,8 @@ cotal spawn --harness opencode --model PROVIDER/MODEL --variant VARIANT
 
 Omit `--variant` if you want the default. The model list isn't a launch guarantee. Cotal checks an explicitly selected model against the OpenCode session that's starting, and refuses the launch if the session can't see it. Check the provider sign-in on the execution computer before retrying.
 
+If OpenCode stops listing the model after the launch, the agent's next turn ends with Model unavailable and the agent shows a model condition.
+
 Cold startup waits up to two minutes for the Cotal session, with five more seconds for the manager to receive a boot failure.
 On OpenCode 1.19.5, a model-catalog lookup on a fresh home can leave dependency-install locks that OpenCode recovers after about a minute.
 Each launch keeps its server boot output in `<workspace>/.cotal/opencode-boot/<name>.<token>.log`, including failed launches.

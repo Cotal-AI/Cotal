@@ -86,7 +86,25 @@ check("supports:the connector declares askPermissions, so the Manager passes it 
   check("control:a launch without it carries nothing", material({}).reasoningEvents === undefined);
 }
 
-const EXPECTED = 15;
+{
+  type Pinned = Record<string, unknown> & { model?: unknown; default_agent?: unknown; agent?: Record<string, { model?: unknown }> };
+  const launch = (extra: Record<string, unknown>) => {
+    const env = opencodeConnector.buildLaunch({ space: "s", name: "seat", workspaceRoot: WS, ...extra } as never).env as Record<string, string>;
+    return { env, config: JSON.parse(env.OPENCODE_CONFIG_CONTENT!) as Pinned };
+  };
+  const pinned = launch({ model: "prov/m" });
+  check("pin:a launch with a model names it on the config, on the cotal agent, on the plan agent and in COTAL_MODEL",
+    pinned.config.model === "prov/m" && pinned.config.agent?.cotal?.model === "prov/m" && pinned.config.agent?.["cotal-plan"]?.model === "prov/m"
+      && pinned.config.default_agent === "cotal" && pinned.env.COTAL_MODEL === "prov/m", { config: pinned.config, model: pinned.env.COTAL_MODEL });
+  check("pin:the launch names no provider list, no small model and no fallback, so OpenCode alone decides what runs when the pin cannot",
+    ["enabled_providers", "disabled_providers", "small_model", "provider", "providers"].every((k) => !(k in pinned.config)), Object.keys(pinned.config));
+  const bare = launch({});
+  check("pin:a launch with no model pins nothing, on the config or in the env",
+    bare.config.model === undefined && bare.config.agent === undefined && bare.config.default_agent === undefined && bare.env.COTAL_MODEL === undefined,
+    { config: bare.config, model: bare.env.COTAL_MODEL });
+}
+
+const EXPECTED = 18;
 check(`meta:every cell ran - ${EXPECTED} expected`, pass + fail === EXPECTED, `${pass + fail} cells reported`);
 console.log(`opencode-launch-fields smoke: ${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);
