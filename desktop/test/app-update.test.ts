@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createRequire } from "node:module";
 import { forTerminal } from "../src/model";
-import { appUpdateNotice, renderAppUpdate, appliedUpdateProgress, appliedUpdateSummary, connectorRepairProgress, updateStillClosing, stoppedPartwayRecovery, type AppUpdate, type AppUpdateReceipt } from "../src/app-update";
+import { appUpdateNotice, appUpdateSummary, renderAppUpdate, appliedUpdateProgress, appliedUpdateSummary, connectorRepairProgress, updateStillClosing, stoppedPartwayRecovery, type AppUpdate, type AppUpdateReceipt } from "../src/app-update";
 import { STUCK_SERVICE_REASON } from "./render/stuck-service-reason.mjs";
 const { JSDOM } = createRequire(import.meta.url)("jsdom");
 
@@ -10,7 +10,10 @@ for (const [state, automatic, expected] of [
   [{ phase: "unconfigured" }, true, "This build cannot update itself. Use the installer to update Cotal."],
   [{ phase: "idle" }, true, "Updates have not been checked yet."],
   [{ phase: "checking" }, true, "Checking for desktop updates…"],
-  [{ phase: "current" }, true, "You are up to date."],
+  [{ phase: "current", checkedAt: 1 }, true, "You are up to date."],
+  [{ phase: "current" }, true, "Latest version unknown."],
+  [{ phase: "current" }, false, "Automatic updates are off. Latest version unknown."],
+  [{ phase: "current", checkedAt: 1 }, false, "Automatic updates are off. You are up to date."],
   [{ phase: "available", version: "0.165.0" }, false, "Version 0.165.0 is available. Automatic updates are off. Choose Download update."],
   [{ phase: "downloading", version: "0.165.0", downloaded: 25, total: 100 }, true, "Downloading Cotal 0.165.0 (25%)…"],
   [{ phase: "ready", version: "0.165.0" }, true, "Cotal 0.165.0 is downloaded and verified. Restart to update, or close the window to update automatically."],
@@ -32,6 +35,13 @@ for (const [state, automatic, expected] of [
     } finally { dom.window.close(); }
   });
 }
+test("a current phase without a check time claims no latest version, whatever the preference, and keeps the unreadable guidance", () => {
+  assert.equal(appUpdateSummary({ phase: "current" }, true), "Latest version unknown.");
+  assert.equal(appUpdateSummary({ phase: "current" }, false), "Automatic updates are off. Latest version unknown.");
+  assert.equal(appUpdateSummary({ phase: "current" }, "unreadable"), "Latest version unknown. Could not read the automatic update preference.");
+  assert.equal(appUpdateSummary({ phase: "current", checkedAt: 1 }, "unreadable"), "You are up to date. Could not read the automatic update preference.");
+  assert.equal(appUpdateSummary({ phase: "current", checkedAt: 1 }, true), "You are up to date.", "a dated check keeps its claim");
+});
 test("publication gaps cannot turn a registry-only version into a main-view notice", () => {
   assert.equal(appUpdateNotice({ phase: "preparing" }), undefined);
   assert.equal(appUpdateNotice({ phase: "preparing", version: "0.165.0" }), "0.165.0");
