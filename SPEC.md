@@ -1006,7 +1006,7 @@ Durable consumers. Per-instance durables are keyed on the principal's **dash-for
 
 | Durable | Stream | Filter | Policy |
 | --- | --- | --- | --- |
-| `chathist_<owner>-<actor>-<uid>` | CHAT, or EXT for a plugin channel (§7.1) | one `cotal.<space>.chat.*.*.<channel>` per read, or on EXT one `cotal.<space>.ext.*.*.<plugin>.<resource...>` | transient single-filter consumer for history reads (join-backfill / focus-recall); created per read scoped to one channel in `allowSubscribe`, then deleted; `AckNone`. History is ACL-bounded by the pinned filter, not membership-gated (§7, §9) |
+| `chathist_<owner>-<actor>-<uid>` | CHAT, or EXT for a plugin channel (§7.1) | one `cotal.<space>.chat.*.*.<channel>` per read, or on EXT one `cotal.<space>.ext.*.*.<plugin>.<resource...>` | transient single-filter consumer for history reads (join-backfill / focus-recall); created per read scoped to one channel in `allowSubscribe`, then deleted; `AckNone`. History is ACL-bounded by the pinned filter, not membership-gated (§7, §9). In a policy-enabled space (§15) the name is `chathist_<owner>-<actor>-<uid>-<cg>`, where `<cg>` is the credential generation of the credential that holds it (§15.5) |
 | `dm_<owner>-<actor>-<uid>` | DM | `cotal.<space>.inst.<owner>.<actor>.>` | provisioner-created in auth mode at lifecycle activation; bind only; `DeliverPolicy.ByStartSequence` with `OptStartSeq = activationFrontier + 1`, where the **activation frontier** is the DM-stream's last sequence captured at activation (`0` on an empty stream, so the start is `1`): `ByStartSequence` is inclusive and the lifecycle interval is half-open, so the consumer starts strictly AFTER the frontier, never `All`, which would replay a recycled alias's history and the inactive-gap backlog; `AckExplicit`; `ack_wait=60000ms` |
 | `svc_<role>` | TASK | `cotal.<space>.svc.<role>.>` | provisioner-created in auth mode; bind only; `AckExplicit`; `ack_wait=60000ms`. **Intentionally role-shared, not lifecycle-scoped**: anycast work belongs to the role, and successive holders draining one pool is the contract |
 
@@ -1124,7 +1124,7 @@ acked. A receiver still handling a copy MAY restart its ack wait with JetStream'
 so a receiver SHOULD stop renewing a copy once its ack wait may have run out since the last
 renewal, because the broker may by then have delivered that sequence to another consumer.
 
-History on join uses the pinned single-filter `chathist_<owner>-<actor>-<uid>` consumer create above, bounded to
+History on join uses the pinned single-filter `chathist_` consumer create above, bounded to
 `allowSubscribe`; agents are not granted unfiltered Direct Get. DM and TASK MUST NOT enable Direct Get
 because it would bypass the consumer-create deny that is part of the confidentiality boundary.
 
@@ -1366,7 +1366,7 @@ credential diverge (§2): the principal keys subjects/durables/presence; the con
 
 | Profile | Application publish | Read surface | Notes |
 | --- | --- | --- | --- |
-| `agent` | own `chat.<owner>.<actor>.<ch>` for each `allowPublish` channel (post ACL, default-deny), `inst.*.*.<owner>.<actor>`, `svc.*.<owner>.<actor>`; endpoint request forms per minted capability (`ep.one`/`ep.all`/`ep.inst` with the capability's authz-mode/target pattern, caller triple `<owner>.<actor>.<uid>` pinned; `describe` by default; `epj` submissions for journaled capabilities; §13.9); own presence key | own `_INBOX_<connId>.>` + own endpoint reply rail (`ep.reply.*.*.*.<owner>.<actor>.<uid>.*`, exact arity); channel live tail via native `sub.allow` subscriptions to `chat.*.*.<channel>` per `allowSubscribe` (wildcards preserved); `STREAM.INFO` (stream-level state only, no body read) on `CHAT` and the world-readable KVs, plus `TASK` when the credential carries a `role`; presence and channel-registry KV watches, including create/info of their client-managed ordered consumers on those two streams only, and no `CONSUMER.DELETE` on either; CHAT history via single-filter `chathist_<owner>-<actor>-<uid>` creates, one per `allowSubscribe` channel (ACL-bounded); a credential minted from an interactive ledger row also subscribes `chat.<owner>.*.events.<owner>.*` and holds one `chathist_` create with that filter (§13.21); own lifecycle-scoped `dm_…`/`svc_…` bind-only; durable backstop via own bind-only lifecycle-scoped `dlv_…` DELIVER consumer, **no** grant on the mixed pre-auth fan-out stream; granted record-key/event-topic read subtrees per capability | read bounded by `allowSubscribe`; no watch-consumer delete: the broker removes a watch's ordered consumer at its inactive threshold, and a client treats a refused delete of its own watch consumer as that outcome (Appendix B); durable copies re-authorized (current ACL + membership + lifecycle) by the trusted reader before the `dlv` handoff; no Direct Get; DM/TASK/DLV create denied. The `manager-caller` view narrows this endpoint control set to `ep.inst.manager.<managerInstanceId>.<command>` only, plus the exact instance `describe`, contract reads, own reply/progress rows, and own inbox. It carries no agent messaging, delivery, class, or scatter rows. When the actor holds `spawn`, the view also carries `status`, `models`, `resolve-cwd`, `list-dir`, `harness-commands` and `ps` on that instance. The first five are the reads a launch there needs. `ps` lists the caller's own agents, because the manager bounds it to the caller's owner unless the caller holds `admin`. When the actor holds `admin`, the view also carries the operator instrument set on that instance, which includes these reads and `slots`. No other scope adds any of them, and no view gains `slots` from `spawn`. A view minted from an interactive ledger row carries `inspect` and `ps` on that instance whatever its scope, and owner-mode `despawn`, `attach`, `input` and `interrupt`, the target owner pinned to the caller's own (§13.21). When that row's scope holds `spawn`, the view also carries `harness-sessions` on that instance (§13.22); no other view carries it. |
+| `agent` | own `chat.<owner>.<actor>.<ch>` for each `allowPublish` channel (post ACL, default-deny), `inst.*.*.<owner>.<actor>`, `svc.*.<owner>.<actor>`; endpoint request forms per minted capability (`ep.one`/`ep.all`/`ep.inst` with the capability's authz-mode/target pattern, caller triple `<owner>.<actor>.<uid>` pinned; `describe` by default; `epj` submissions for journaled capabilities; §13.9); own presence key | own `_INBOX_<connId>.>` + own endpoint reply rail (`ep.reply.*.*.*.<owner>.<actor>.<uid>.*`, exact arity); channel live tail via native `sub.allow` subscriptions to `chat.*.*.<channel>` per `allowSubscribe` (wildcards preserved); `STREAM.INFO` (stream-level state only, no body read) on `CHAT` and the world-readable KVs, plus `TASK` when the credential carries a `role`; presence and channel-registry KV watches, including create/info of their client-managed ordered consumers on those two streams only, and no `CONSUMER.DELETE` on either; CHAT history via single-filter `chathist_<owner>-<actor>-<uid>` creates (the name carries the credential generation in a policy-enabled space, §15.5), one per `allowSubscribe` channel (ACL-bounded); a credential minted from an interactive ledger row also subscribes `chat.<owner>.*.events.<owner>.*` and holds one `chathist_` create with that filter (§13.21); own lifecycle-scoped `dm_…`/`svc_…` bind-only; durable backstop via own bind-only lifecycle-scoped `dlv_…` DELIVER consumer, **no** grant on the mixed pre-auth fan-out stream; granted record-key/event-topic read subtrees per capability | read bounded by `allowSubscribe`; no watch-consumer delete: the broker removes a watch's ordered consumer at its inactive threshold, and a client treats a refused delete of its own watch consumer as that outcome (Appendix B); durable copies re-authorized (current ACL + membership + lifecycle) by the trusted reader before the `dlv` handoff; no Direct Get; DM/TASK/DLV create denied. The `manager-caller` view narrows this endpoint control set to `ep.inst.manager.<managerInstanceId>.<command>` only, plus the exact instance `describe`, contract reads, own reply/progress rows, and own inbox. It carries no agent messaging, delivery, class, or scatter rows. When the actor holds `spawn`, the view also carries `status`, `models`, `resolve-cwd`, `list-dir`, `harness-commands` and `ps` on that instance. The first five are the reads a launch there needs. `ps` lists the caller's own agents, because the manager bounds it to the caller's owner unless the caller holds `admin`. When the actor holds `admin`, the view also carries the operator instrument set on that instance, which includes these reads and `slots`. No other scope adds any of them, and no view gains `slots` from `spawn`. A view minted from an interactive ledger row carries `inspect` and `ps` on that instance whatever its scope, and owner-mode `despawn`, `attach`, `input` and `interrupt`, the target owner pinned to the caller's own (§13.21). When that row's scope holds `spawn`, the view also carries `harness-sessions` on that instance (§13.22); no other view carries it. |
 | `observer` | none | chat, CHAT history, presence, channel registry | DMs invisible |
 | `admin` | none | whole space live tap plus DM history | plaintext god-view, opt-in |
 | `transfer-writer` | one carried transcript's chunk and meta subjects in one manager instance's transfer bucket (§8) | a last-message Direct Get on those two subjects | one-shot per CLI call, minted after the transcript is hashed; no consumer and no other object |
@@ -1627,7 +1627,10 @@ barriers' job, §13.1). Because the id is incarnation-stable, a crash after the 
 CAS re-exports the SAME id on the next exchange (that id IS the incarnation's live root, so there
 is nothing unobserved to revoke); the only pre-release crash window is a durable active-but-
 unstamped row, which the head-equality check denies. Rotating an incarnation's root credential is
-exclusively a lifecycle barrier's job, never a bare re-mint. A bearer MAY carry a server-authored
+exclusively a lifecycle barrier's job, never a bare re-mint, with one exception: a §15.5
+same-lifecycle reissue MAY rotate `cred.<lifecycleUid>.<credentialId>` to a fresh id, so the
+superseded credential can be revoked and its own `{serverId, cid}` connections evicted while the
+lifecycle continues. A bearer MAY carry a server-authored
 **view** claim, selected only by the exchange and re-authorized against the live grant ledger at
 every connect. The callout then mints the connection as that closed profile instead of `agent`.
 
@@ -5335,11 +5338,20 @@ endpoints; a space MAY narrow it. Because the subject shape is verb-invariant (�
 publish row covers call and cast of a command. Minted credentials MUST stay within the
 deployment's JWT size envelope, and the envelope is validated against a **normative
 maximum-capability fixture**, not an adjective: the reference fixture is an agent holding
-every baseline grant plus capabilities on 3 endpoints x 12 commands each, each targeted
+every baseline grant plus capabilities on 3 endpoints x 6 commands each, each targeted
 command in both `self` and `owner` modes, plus journaled submissions and per-goal read
 scopes for all of them. Minting MUST fail loud before emitting a credential that exceeds the
-policy gate of 65,024 bytes on every mint path, auth callout included; the transport bound is
-the CONNECT control line (`max_control_line`, §13.12) and the policy gate MUST be the tighter of the two. The mint
+policy gate of 65,024 bytes on every mint path, auth callout included. Each path checks the
+smaller of that gate and its own transport bound: the CONNECT control line
+(`max_control_line`, §13.12) for a credential presented on CONNECT, and the sealed callout
+response bound below for a callout. At concrete maximum-length identities (space and actor 64
+bytes, lifecycle UID 32) the reference encoding of the interactive fixture is 58,929 bytes. The
+earlier fixture of 3 endpoints x 12 commands encodes to 89,153 bytes and no longer fits: an agent
+whose capabilities encode past the gate, such as one holding 3 endpoints x 8 such commands at
+maximum lengths (68,993 bytes), is refused at mint with a reason. A deployment turns the gate on
+for a path that did not enforce it only once every live credential on that path fits: an enable
+request while any credential is over the gate MUST be refused, with a reply that names the
+over-limit principals. The mint
 MUST also refuse, before any issuance record is written, a user JWT that it releases for the
 CONNECT line whose byte size exceeds the control line minus the CONNECT envelope
 (`MAX_MINTED_JWT_BYTES`), so a composition of individually valid grants can never produce a
@@ -5955,13 +5967,16 @@ maximum-capability CONNECT line. The two floors are checked at the tier that can
   maximum-command serve credential, the encoded credentials, the resulting CONNECT
   lengths), so the floor is a measured quantity; the reference deployment's configured value
   is 65536; a derived number, not an assertion. The 65,024-byte policy gate remains a distinct
-  mint-time cap on credential authority, refused loudly at minting. The same assertion pass
+  mint-time cap on credential authority, refused loudly at minting on every mint path. Every
+  acceptor of a minted credential, including a manager that accepts credentials from a remote
+  authority, MUST accept a credential up to that gate. The same assertion pass
   checks `max_payload ≥` the largest serialized **bounded decision fact** fixture (the
   maximum `RejectionFact`/`QuarantineFact` under the token and detail bounds, §13.4) AND
   `max_payload ≥` the 256 KiB contract-artifact document bound plus envelope margin
   (§13.7; a contract artifact is one message on its digest subject) AND `max_payload ≥` the
   sealed auth callout response of the §13.9 maximum-capability agent (the reference: 263,168
-  bytes, the least a manager-backed space starts on), so
+  bytes, the least a manager-backed space starts on; this figure is pending re-measure against
+  the revised fixture), so
   "the rejection fact always fits by construction" and "an artifact is a single message"
   are measured floors, not assumptions.
 
@@ -9217,40 +9232,50 @@ The space authority owns the shared tag and access rule store, the evaluator, an
 A client copy is not an authority source. A later revision defines the read and write interface for
 these records. No client or server writer may store or edit them until that interface is specified.
 The audit trail is part of the same store (§15.6).
-A space can enable policy writes only in user-auth mode with enforced revocation and verified
+A space can enable policy writes only in user mode (§2, §10) with enforced revocation and verified
 eviction (§13.1, §13.9). The authority MUST refuse to enable or accept tag, grant, and forbid
-writes in open mode, in static credential mode, or while any credential that could carry
-affected access cannot be revoked and its live connections verified evicted. In particular,
-waiting for a copied static credential to expire (§13.15) does not meet this requirement. If a
-space uses more than one credential mode, credentials outside §15 MUST NOT provide another way
-for a governed principal to exercise that access. A policy-enabled space MUST NOT switch to a
-mode that cannot enforce its stored policy.
+writes in open dev mode, for principals that authenticate with a static credential, or while any
+credential that could carry affected access cannot be revoked and its live connections verified
+evicted. In particular, waiting for a copied static credential to expire (§13.15) does not meet
+this requirement. If a space uses more than one credential mode, credentials outside §15 MUST NOT
+provide another way for a governed principal to exercise that access. A policy-enabled space MUST
+NOT switch to a mode that cannot enforce its stored policy.
+
+A **policy-enabled space** is a space in which the authority has enabled policy writes. A
+**governed principal** is any principal of a policy-enabled space, people included. An open dev
+space has no access control.
 
 A tag groups objects for discovery. It affects access only if an access rule matches it. Tags on an
 agent card (§6) are self-reported and MUST NOT enter the authority store or affect access.
 In this section, a tag is an access tag: a record in the authority store that rules can read. A
 channel display label (§13.24) is a separate record with the same spelling. It is not an access
-tag, no rule reads it, and it is never policy input. §13.24 also checks a scope named `tags`.
-That check does not make a display label policy input.
+tag, no rule reads it, and it is never policy input. The `tags` and `access` of this section are
+management actions (§15.1, §15.2). They are not the signed `tags` scope that §13.24 checks, and
+holding that scope alone never authorizes an access tag or access rule write.
 
 ### 15.1 Record schema
 
 Records are scoped to one authenticated space. The following JSON shapes are closed. All fields are
-required except `same` on a rule and the legacy assignment case below. The authority sets `v`, the rule
-`id`, writer identity, and timestamps. Timestamps are positive safe integers in Unix milliseconds.
+required except `same` on a rule. The authority sets `v`, the rule `id`, writer identity,
+`authorOwner`, `reach`, `spaceOwnerTags`, and timestamps. Timestamps are positive safe integers in
+Unix milliseconds.
 
 | Record | Fields | Key within the space |
 | --- | --- | --- |
 | Tag assignment | `{ v: 1, object, tag, writerOwner, addedBy, addedAt }` | `(object.kind, object.id, tag, writerOwner)` |
-| Access rule | `{ v: 1, id, who, action, which, same?, effect, author, createdAt }` | `id`, 32 lowercase hexadecimal characters drawn at random by the authority and never reused within the space |
+| Access rule | `{ v: 1, id, who, action, which, same?, effect, author, authorOwner, reach, spaceOwnerTags, createdAt }` | `id`, 32 lowercase hexadecimal characters drawn at random by the authority and never reused within the space |
+
+A **person key** is the derived owner token of §2 (`u_` followed by 26 base32-lower characters)
+for that person. It is the same token §13.1 records as `owner` in `agentid.<agentUid>`.
 
 A tag is `name` or `name:value`. Each component MUST match `[a-z0-9][a-z0-9_-]{0,63}`.
 The limit is 64 ASCII bytes per component, or 129 bytes for a tag with a value. Tags compare
 exactly. The authority MUST reject invalid spellings, not normalize them. `writerOwner` is the
-person key of the writer if the writer is a person, or of the agent's owner at the time of the
-write. The authority MUST derive it from the authenticated identity and MUST NOT store more than
-64 assignments for one owner on one object. A person and their agents share that limit and share
-one assignment for the same tag. Separate owners' assignments do not use each other's quota.
+person key of the writer if the writer is a person, or the `owner` of the writing agent's identity
+record (§13.1) at the time of the write. The authority MUST derive it from the authenticated
+identity and MUST NOT store more than 64 assignments for one owner on one object, tested on the
+result the write would commit. A person and their agents share that limit and share one
+assignment for the same tag. Separate owners' assignments do not use each other's quota.
 A repeated add under the same owner MUST leave the record unchanged, except when the recorded
 writer is retired and the new writer is live. In that case the authority MUST check the add as
 specified in §15.2 and replace `addedBy` without changing the owner key. It MUST preserve
@@ -9259,71 +9284,83 @@ any of its assignments remains, subject to the visibility rule in §15.2.
 
 A **set** write names one object and one valued tag `n:v`. In one commit it removes every
 assignment `n:w` with `w` other than `v` that the writer's owner holds on that object, and adds
-`n:v` under that owner if it is absent. It does not touch a bare `n` or other owners' assignments.
-Each removal and the add MUST pass the checks of §15.2 against the same policy revision. If any
-of them is refused, nothing is stored. A set that changes nothing stores nothing. Each assignment
-it removes or adds gets its own audit record, committed with the set (§15.6).
-
-A legacy assignment with no stored `writerOwner` keeps its recorded writer and timestamp. A
-reader of this revision MUST derive its key from that writer's verified owner at the original
-write, not the current holder of a reusable alias. If that owner cannot be verified, the authority
-MUST fail closed for dependent policy. Upgrade does not rewrite assignments or audit snapshots.
-An older reader sees only the original single assignment per object and tag in legacy storage.
-It cannot safely read multiple assignments or authorize using the new key. See §15.3 for
-mixed-version checks.
+`n:v` under that owner if it is absent. If that owner already holds `n:v` with a retired
+`addedBy`, the set replaces `addedBy` as a repeated add does. It does not touch a bare `n` or
+other owners' assignments. Each removal, the add and the replacement MUST pass the checks of
+§15.2 against the same policy revision. If any of them is refused, nothing is stored. A set that
+changes nothing stores nothing. Each assignment it removes, adds or replaces gets its own audit
+record, committed with the set (§15.6).
 
 `object` is `{ kind, id }`. The kind determines the exact shape of the stable ID:
 
 | `kind` | `id` |
 | --- | --- |
 | `agent` | Permanent `agentUid` (§13.1), never an alias or a lifecycle UID |
-| `person` | `[issuer, sub]` from the identity provider's verified `iss` and `sub`, not the Cotal bearer's claims, each a nonempty UTF-8 string of at most 1,024 bytes |
-| `channel` | Concrete channel name (§3) |
+| `person` | The person key |
+| `channel` | Concrete channel name (§3, §7.1) |
 | `endpoint` | `[name, owner]`, using the endpoint name and owner token (§2, §13.2). This identifies the object that carries tags, not the instance a `call` rule may reach. |
-| `template` | Stable space template ID, 1 to 64 ASCII letters, digits, underscores, or hyphens |
+| `template` | Reserved. A writer of this revision refuses it. |
 
-A template is a saved launch configuration registered under a stable ID in that space. `launch`
-means asking the authority to start an agent from that configuration. It does not bypass any
-admission requirements for starting an agent. This section defines neither the configuration
-format nor a way to write a template or request its launch.
-
+The authority MUST reject an ID that does not match its kind's grammar and MUST NOT sanitize it.
 When storing an assignment or rule, the authority MUST resolve exact non-channel references to
-existing objects in this space. Valid channel names are policy objects whether or not a channel
+existing objects in this space. It MUST refuse a revoked permanent agent ID as a new exact
+reference. Valid channel names are policy objects whether or not a channel
 exists under that name. A channel name stays under every rule that names it by ID or pattern,
 and in every tag selector its retained assignments satisfy, for tag-edit checks and compiled
 permission rows. Deleting a channel does not remove its policy records. The name does not appear
 in channel listings while the channel is absent. The channel's return under that name does not by
-itself change any policy decision or cause credential reissue. To change tag-based policy for
-the name, change its assignments through the ordinary authorized and fenced tag write (§15.2, §15.5).
-A revoked permanent agent ID cannot pass tags or exact access rules to an agent that later uses
-the same alias. A new lifecycle inherits that ID's policy only through an authorized link under
-§13.1.
+itself change any policy decision; it changes only the compiled rows of §15.4. To change tag-based
+policy for the name, change its assignments through the ordinary authorized and fenced tag write
+(§15.2, §15.5). A revoked permanent agent ID cannot pass tags or exact access rules to an agent
+that later uses the same alias. A new lifecycle inherits that ID's policy only as the current
+committed link of that ID's active identity record (§13.1).
 
-`addedBy` and `author` are either `{ kind: "person", id }` using the person key above, or
+`addedBy` and `author` are either `{ kind: "person", id }` using the person key, or
 `{ kind: "agent", agentUid }` using the writer's permanent agent ID. The authority MUST derive
-that ID from the authenticated lifecycle's committed active link under §13.1. It MUST NOT accept
-a caller-supplied ID or use a run, lifecycle, or alias in its place. Until the permanent-ID link
-is available and committed for the writing lifecycle, the authority MUST refuse agent tag and
+that ID from the active identity record whose current committed link names the writing lifecycle
+(§13.1). It MUST NOT accept a caller-supplied ID or use a run, lifecycle, or alias in its place.
+Until such a link is committed for the writing lifecycle, the authority MUST refuse agent tag and
 rule writes. The writer fields are not editable except for the retired-writer replacement above.
 
-An agent-authored rule survives restarts and later lifecycles linked to the same permanent ID.
-Retirement here means permanent revocation of that ID, not the end of one lifecycle.
-At each evaluation a grant is capped by its author's authority (§15.3). When that permanent ID
-is retired, the author holds no access and its grants supply none. A forbid has no such cap.
-It remains in force within its recorded reach until a caller with `access` and authority to
-write that rule removes it. Retirement does not widen that authority. The authority MUST retain
-the rule's original delegation and reach after retirement. If it cannot verify that delegation,
-evaluation MUST fail closed, not skip the rule. The audit reader marks the retired author (§15.6).
-Retirement also leaves the agent's tag assignments on their objects. A rule still reads them by
-assignment owner, but a retired recorded writer cannot supply the writer cap for a grant (§15.3).
+`authorOwner` is the person key of a person author, or the identity record `owner` of an agent
+author, at the write. `reach` is `space` when the author is a space owner acting as a person, and
+`owner` otherwise; `owner` reach covers only the agents whose identity record `owner` is
+`authorOwner`. `spaceOwnerTags` is `true` when a space owner acting as a person could have written
+the rule at the time of the write (§15.3), and `false` otherwise. The authority computes these
+three fields when it admits the write and retains them; they are not editable.
+
+A writer is **live** while it is a member with active membership (a person) or while its identity
+record is active (an agent). It is **retired** when that membership ends or that identity record is
+revoked. The end of one lifecycle does not retire an agent. An agent-authored rule survives
+restarts and later lifecycles linked to the same permanent ID. A **parent** is a person, and the
+parent's **children** are the agents whose identity record `owner` is that person's key.
+
+A retired writer's rules and assignments stay stored. At each evaluation a grant is capped by its
+author's authority (§15.3). A retired author holds no access and its grants supply none. A forbid
+has no such cap. It remains in force within its recorded reach until a caller with `access` and
+authority to write that rule removes it. A space owner acting as a person may remove a retired
+writer's rules and assignments under the ordinary checks of §15.2. Retirement does not widen any
+authority. The authority MUST retain the rule's recorded `authorOwner`, `reach` and
+`spaceOwnerTags` after retirement. If it cannot read them, evaluation MUST fail closed, not skip
+the rule. The audit reader marks the retired author (§15.6). A rule still reads a retired writer's
+assignments by assignment owner, but a retired recorded writer cannot supply the writer cap for a
+grant (§15.3).
 
 `who` selects agents or people. `which` selects objects of one kind, including people. A person
 can be the target even when `who` selects an agent. The action MUST permit the selected target
-kind. Each selector is either an exact `{ kind, id }` or `{ kind, tags }`. The latter requires all
-of 1 to 16 distinct tag conditions. Their order does not affect the match. In addition, `which` can be
-`{ kind: "channel", pattern }` with a channel pattern under §3. Each rule has exactly one
-`action` and an `effect` of `may` (grant) or
-`may-not` (forbid).
+kind. A selector is one of these forms:
+
+| Selector | Matches |
+| --- | --- |
+| `{ kind, id }` | The one object with that exact ID |
+| `{ kind, tags }` | Objects of that kind that satisfy all of 1 to 16 distinct tag conditions, in any order |
+| `{ kind }` | Every principal or object of that kind within the rule's reach. Not valid for a channel `which`. |
+| `{ kind: "channel", pattern }` | Channel names that the channel pattern (§3, §7.1) covers. Valid only for `which`. |
+
+In a policy-enabled space the authority MUST refuse admission to an agent lifecycle that is not the
+current committed link of an active identity record (§13.1) until it is linked, so every governed
+agent has a permanent ID that a selector can match. Each rule has exactly one `action` and an
+`effect` of `may` (grant) or `may-not` (forbid).
 
 A tag condition takes one of these forms. `name` is one tag component and `prefix` is 1 to 63
 bytes matching `[a-z0-9][a-z0-9_-]{0,62}`. `*` is valid only as the last character of a
@@ -9342,27 +9379,39 @@ no readable valued `n` tag does not match, so a grant gives nothing and a forbid
 With several values on either side, one shared value is enough. A bare `n` tag is not a value. For
 example, `{ who: { kind: "agent", tags: ["project:*"] }, action: "read", which: { kind: "channel",
 pattern: ">" }, same: ["project"], effect: "may" }` lets agents read channels that share their
-`project` value. Groups nested in groups are not part of this contract. A deployment MAY restrict
-the values a category takes or limit a category to one value per object. It MUST apply that
-setting before the write reaches the authority, and the setting MUST NOT change evaluation.
+`project` value. Groups nested in groups are not part of this contract.
 
-The actions for channels are `read`, including retained content, and `post`. For an endpoint the
-action has the shape `{ call: command, instanceId }`, where `command` is one exact name from the
-registered contract (§13.7) and `instanceId` names one exact registered endpoint instance (§13.2).
+*(Informative.)* A deployment may restrict the values a category takes or limit a category to one
+value per object. Such a setting is applied at write admission, before the authority commits, and
+does not change evaluation.
+
+Each action names the kinds it may target:
+
+| `action` | `which` kind | Grants or forbids |
+| --- | --- | --- |
+| `read` | `channel` | Reading the channel's live and retained content |
+| `post` | `channel` | Posting to the channel |
+| `{ call: commands, instanceId }` | `endpoint` | Calling each listed command on one endpoint instance |
+| `tags` | any kind this revision accepts | Adding and removing tag assignments on the target (§15.2) |
+| `access` | `person`, `agent` | Writing and removing rules whose `who` governs the target (§15.2) |
+| `launch` | `template` | Reserved. A writer of this revision refuses it. |
+
+For `call`, `commands` is an array of 1 to 16 distinct exact command names from the one contract
+registered for `instanceId` (§13.7), and `instanceId` names one exact registered endpoint instance
+(§13.2). Each command is evaluated as its own decision under the same rule `id` and `effect`.
 `which` MUST match the endpoint of that registration. A tag match does not authorize any other
-instance. The intended registration MUST still be current for a match to take effect. For a
-template the action is `launch`. The management actions are `tags` on the object being tagged
-and `access` on the people or agents the edited rule governs. A specification for another action
-MUST define its target kind and access paths before a reader or writer accepts it. A rule MUST NOT
-change an object's identity, confer ownership, or bypass the action's existing admission checks.
-This revision defines rules written from the subject's side, by delegation. A separate
+instance. The intended registration MUST still be current for a match to take effect. A writer
+MUST refuse a `may` rule whose action is `tags` or `access` (§15.2). A specification for another
+action MUST define its target kind and access paths before a reader or writer accepts it. A rule
+MUST NOT change an object's identity, confer ownership, or bypass the action's existing admission
+checks. This revision defines rules written from the subject's side, by delegation. A separate
 specification defines rules written from the object's side, using the same tag trust rule (§15.3).
 
 Direct messages, anycast, and the principal route retain their baseline grants (§4, §13.21 and
 Appendix B). This section does not govern them until a later revision specifies their actions
 and access paths. This section does not extend the message envelope or define a management
-endpoint, request subject, error code, or CLI exit status. It specifies the tag-edit refusal
-that the later write interface MUST return (§15.2).
+endpoint, request subject, error code, or CLI exit status. It specifies the refusal shape that
+the later write interface MUST return (§15.2).
 
 ### 15.2 Who may write
 
@@ -9373,16 +9422,31 @@ are the baseline permissions for a member acting as a person. They include `tags
 An agent's **Manager persona** (§13.7) is its launch configuration, not the member defaults.
 The **default persona** is the agent persona used when no other persona is selected. It holds
 `tags` and `access`. An agent whose persona does not grant a permission does not hold it. The
-later interface MUST define how a persona grants these permissions. Rules can narrow or
-forbid either management action, and a person can withdraw either permission from an agent under
-their authority. An agent's management actions MUST stay within its own reach and never reach
-past the person it acts for.
+later interface MUST define how a persona grants these permissions. A persona's grant of `tags`
+or `access` is a ceiling: rules can only narrow or forbid either management action, and a writer
+MUST refuse a `may` rule whose action is `tags` or `access`. A person can withdraw either
+permission from an agent under their authority. An agent's management actions MUST stay within
+its own reach and never reach past the person it acts for. This revision cannot limit which tag
+names an agent holding `tags` may write; that is a named limit of this revision.
+
+Each object kind has a **controller**, the principal the authority recognizes as having control of
+the object, not merely visibility:
+
+| Object kind | Controller |
+| --- | --- |
+| `agent` | Its owner, the person whose key is the identity record `owner`, acting as a person or through one of their agents |
+| `channel` | A space owner |
+| `person` | That person |
+| `endpoint` | Its proved owner (§13.1, §13.15) |
+
+A caller can **see** an agent or endpoint that §6 discovery lists to it or that §13.2 `describe`
+answers for it, a channel that the channel registry (§7) lists to it, and every member of the
+space. A caller holding `tags` may also tag a valid channel name that has no channel.
 
 `tags` permits adding and removing assignments on objects the caller can see, subject to the tag
-edit check below. Only the owner identified by `writerOwner`, the object's controller, or the
+edit check below. Only the owner identified by `writerOwner`, the object's controller, or a
 space owner may remove an assignment. The assigning owner may act as a person or through one of
-their agents. In every case the caller MUST hold `tags`. The object's controller is a principal
-the authority recognizes as having control of that object, not merely visibility. Removal names
+their agents. In every case the caller MUST hold `tags`. Removal names
 one full assignment key and MUST NOT remove another assignment as a side effect. A tag is visible
 only to a caller who can see the object it is on. The policy interface may resolve an absent
 channel by its known name for a caller who may see its retained policy. This does not add the
@@ -9390,100 +9454,122 @@ channel to listings. `access` permits writing and removing access rules within t
 authorized reach. Neither permission grants access to the target by itself.
 Authority over an assignment lets the caller request its removal, not bypass the rule edit check.
 The authority MUST check these actions against committed policy before applying the proposed
-write. For an `access` check, the caller MUST be allowed to manage rules for the entire scope
-of `who` that the write governs, not only the subjects that match at the time of the write.
+write. For an `access` check, every subject the `who` selector can match, now or later, MUST lie
+within the caller's reach. The authority MUST refuse an exact subject over which the caller is
+forbidden `access`. It MUST NOT refuse a tag-selected or all-of-kind rule because some subject is
+one the caller is forbidden `access` over; §15.3 excludes such subjects from the rule's grants.
 
 An authenticated space owner acting as a person can write rules for people and for every agent in
 the space. Any other member can write rules only for agents that member owns. An agent, including
-one acting for the space owner, can write rules only for agents under its own owner. A selector
+one acting for a space owner, can write rules only for agents under its own owner. A selector
 does not expand that reach: this test is on `who`, not `which`. The authority MUST reject an
-out-of-reach exact subject at write time and MUST restrict tag matches to the writer's reach at
-evaluation time. `which` can name a person without widening who the writer can govern. Removal
-requires the same delegation authority and reach as writing the rule. An agent acting for an
-ordinary member cannot remove a forbid the space owner or another member wrote, or edit an
-assignment that such a forbid reads. Within its own owner's reach, an agent holding `access`
-can remove a forbid that restrains it if it could
+out-of-reach exact subject at write time and MUST restrict tag and all-of-kind matches to the
+rule's recorded reach at evaluation time. `which` can name a person without widening who the
+writer can govern. Removal requires the same delegation authority and reach as writing the rule.
+An agent acting for an ordinary member cannot remove a forbid a space owner or another member
+wrote, or edit an assignment that such a forbid reads. Within its own owner's reach, an agent
+holding `access` can remove a forbid that restrains it if it could
 write that rule under the same delegation. It can remove a matching assignment if it also
 holds `tags` and meets the assignment removal and tag edit checks. A person who wants a restraint
 the agent cannot lift can withdraw `access` and `tags` from that agent. This is ordinary permission
 removal.
 
-An **owner-wide rule** is one written by the space owner acting as a person, with a `who`
-selector that can reach a person or an agent the writer does not own. Only a space owner acting
-as a person may remove an owner-wide rule.
-A rule is not owner-wide just because the space owner wrote it. These checks apply to grants and
+An **owner-wide rule** is one whose `reach` is `space` and whose `who` selector can match a person
+or an agent that `authorOwner` does not own. Only a space owner acting as a person may remove an
+owner-wide rule.
+A rule is not owner-wide just because a space owner wrote it. These checks apply to grants and
 forbids alike.
 A writer does not need to hold an action to forbid it.
-For both grants and forbids of `call`, the writer MUST also act as the proved owner of the
-targeted service instance under §13.1 and §13.15. Ownership of the calling agent, membership,
-space ownership, and possession of a callable command do not supply service owner authority. A `call` grant
-retains the existing service-owner issuance, caller lifecycle, and instance checks. A rule
-naming a permanent agent ID can be resolved only through its committed active link (§13.1).
-It does not let the old caller lifecycle use the command or grant any class-wide request form.
+
+A `call` grant needs the writer to act as the proved owner of the targeted service instance under
+§13.1 and §13.15. That owner grants callers, and its `who` may name principals of other owners;
+the reach test above does not apply to a `call` grant. Ownership of the calling agent,
+membership, space ownership, and possession of a callable command do not supply service owner
+authority. A `call` grant retains the existing service-owner issuance, caller lifecycle, and
+instance checks. A `call` forbid does not need service ownership. Any writer holding `access`
+whose reach covers the caller may write it: the caller's owner, or a space owner acting as a
+person. A rule naming a permanent agent ID can be resolved only through the current committed
+link of its active identity record (§13.1). It does not let the old caller lifecycle use a
+command or grant any class-wide request form.
+
+A caller may read a rule that it could write under this section. A space owner acting as a
+person may read every rule. An ordinary member never reads an owner-wide rule.
 
 Before adding or removing a tag assignment, the authority MUST check every stored rule that
-reads or would read that assignment, regardless of which side wrote the rule. The tag must
-satisfy one of the rule's tag conditions or `same` names on the edited object kind, and the
-assignment owner must satisfy the tag trust rule in §15.3. A set write is checked as its removals
-and its add. An assignment a rule cannot read is not subject to that rule's edit check. The
-authority MUST check the same delegation authority to write each such rule as if the editor were
-its author, including `access`, reach, and any additional action-specific restriction. The check MUST cover
-the full scope of the existing rule within its recorded reach, including eligible subjects that
-could match later, not a copy whose reach is narrowed to the editor's. For example, an ordinary
-member cannot edit an assignment that an owner-wide rule reads. The check applies to both effects
-even when other required tags do not match or no principal's effective access would change. On a
-committed policy snapshot, an edit checks each distinct rule that reads the assignment once. A
-restart is not a reason to exclude a rule. A forbid remains subject to this check even after its
-author retires. The worst case is every rule in the space. The authority MUST refuse an edit
-if it cannot enumerate all rules that read the assignment or verify the editor's authority for
-each. The check and the write MUST use the same policy revision. If a concurrent write changes the
-candidate set or the editor's authority, the authority MUST recheck before commit.
+reads or would read that assignment, regardless of which side wrote it. A rule reads the
+assignment only when the edited object can match one side of the rule: the object is of that
+side's kind, it matches that side's exact ID or channel pattern where the side has one, and the tag
+satisfies one of that side's tag conditions or `same` names. The assignment owner MUST also satisfy
+the tag trust rule in §15.3. A set write is checked as its removals,
+its add and its replacement. An assignment a rule cannot read is not subject to that rule's edit
+check. The authority MUST check the same delegation authority to write each such rule as if the
+editor were its author, including `access`, reach, and any additional action-specific restriction.
+The check MUST cover the full scope of the existing rule within its recorded reach, including
+eligible subjects that could match later, not a copy whose reach is narrowed to the editor's. For
+example, an ordinary member cannot edit an assignment that an owner-wide rule reads. The check
+applies to both effects even when other required tags do not match or no principal's effective
+access would change. On a committed policy snapshot, an edit checks each distinct rule that reads
+the assignment once. A restart is not a reason to exclude a rule. A forbid remains subject to this
+check even after its author retires. The worst case is every rule in the space. The authority MUST
+refuse an edit if it cannot enumerate all rules that read the assignment or verify the editor's
+authority for each. The check and the write MUST use the same policy revision. If a concurrent
+write changes the candidate set or the editor's authority, the authority MUST recheck before commit.
 
 For example, under a future object-side message rule, Blue's controller tags another member's
 agent Red `banned` and forbids agents they tagged `banned` from messaging Blue. Red's controller
 can see the tag and can request removal, but the authority refuses because Red's controller
 cannot write the rule on Blue. The assignment can stay on Red even if its controller wants to
-remove it. The rule narrows only access to Blue, and the space owner can remove the assignment
+remove it. The rule narrows only access to Blue, and a space owner can remove the assignment
 under the same edit check. A `banned` assignment from another owner does not count toward the rule
-or trigger its edit check unless that owner is the space owner and could write the rule. This
+or trigger its edit check unless that owner is a space owner and could write the rule. This
 example does not define or enable a message rule in this revision.
 
-If the space owner grants agents tagged `team:eng` read access to a channel, the rule does not
+If a space owner grants agents tagged `team:eng` read access to a channel, the rule does not
 read a member's `team:eng` assignment on their own agent. That rule neither grants access from
 the member's assignment nor blocks the member's write. The member can instead write a rule over
 their own tags for their own agents, capped by the access the member holds.
 
-If a rule blocks the edit for lack of delegation authority, the authority MUST refuse before
-changing the assignment. The later write interface MUST return an `EndpointReply` (§13.3) with
-`ok: false`, `error.code` set to `permission-denied`, and `error.outcome` set to `not-executed`.
+Every refusal that stores nothing MUST be returned, by the later write interface, as an
+`EndpointReply` (§13.3) with `ok: false`, `error.outcome` set to `not-executed`, and an
+`error.details` entry `{ kind: "ai.cotal.access.refused", clause }`, where `clause` names the
+subsection whose requirement refused the write, such as `"15.2"` or `"15.5"`, and `error.message`
+says that nothing was stored and why. The later interface defines the `error.code` values, except
+for the tag-edit refusal below.
+
+If a rule blocks a tag edit for lack of delegation authority, the authority MUST refuse before
+changing the assignment, with `error.code` set to `permission-denied`.
 If the editor may read a blocking rule, `error.message` MUST name one such rule by its stored ID
-and `error.details` MUST include `{ kind: "ai.cotal.access.tag-edit-rule", ruleId }` for that same
-rule. The reply MUST NOT identify any blocking rule the editor may not read. If the editor may
+and `error.details` MUST also include `{ kind: "ai.cotal.access.tag-edit-rule", ruleId }` for that
+same rule. The reply MUST NOT identify any blocking rule the editor may not read. If the editor may
 not read any blocking rule, the reply MUST omit the rule-ID detail and say that a rule the editor
-cannot see uses the tag and to ask the space owner. A reply MUST NOT disclose a blocking rule's
+cannot see uses the tag and to ask a space owner. A reply MUST NOT disclose a blocking rule's
 selectors, action, effect, or author.
 This refusal does not grant access to any rule record.
 
 The authority authenticates and authorizes the caller at the write. A stored rule is the recorded
-decision. Evaluation, renewal, and reissue MUST NOT require the writer or the space owner to be
+decision. Evaluation, renewal, and reissue MUST NOT require the writer or a space owner to be
 online, to give fresh approval, or to renew a permission solely to keep that decision effective.
-The authority MUST NOT copy rule results into standing grants.
+The authority MUST NOT store a rule's result as a separate grant record; each evaluation reads the
+rules.
 
 ### 15.3 Evaluation and mixed versions
 
 The evaluator computes access from the current authoritative records before releasing any dependent
 credential. Trusted readers and operation handlers MUST apply the same decision where the broker
 does not enforce it. The evaluator decides access for a concrete subject, action, and object in one
-space. A direct grant is the `may` form with exact `who` and `which` and goes through the same
-policy decision. Access given at launch is also a grant input, not an exception.
+space. A **direct grant** is a `may` rule with exact `who` and `which`; it is stored and evaluated
+as any other rule. Access given at launch is also a grant input, not an exception.
+
+With no rules stored, a principal keeps its launch and Appendix B grants. Under the stock
+default, those include the open read default `>`, which is a grant of `read` on every chat channel
+(§9). Rules narrow those grants, or add access within the writer's reach.
 
 For every rule, regardless of which side wrote it, the evaluator MUST read a tag only from an
-assignment whose `writerOwner` is the rule author's owner, or the space owner if the space owner
-could write that rule. A person author is their own owner for this test. Space ownership alone
-does not supply the proof of service-instance ownership required for a `call` rule (§15.2).
-A service owner's `call` rule therefore reads assignments of the rule author's owner, not a
-space owner's assignments solely by virtue of space ownership. The authority MUST retain the verified owner identity at the
-time of the rule write as part of the rule's recorded delegation. This test applies to `who`,
+assignment whose `writerOwner` is the rule's `authorOwner`, or the person key of a current space
+owner when the rule's `spaceOwnerTags` is `true`. Space ownership alone does not supply the proof
+of service-instance ownership required for a `call` grant (§15.2), so a `call` grant's
+`spaceOwnerTags` is `false` unless its author is a space owner who also owns the service.
+This test applies to `who`,
 `which`, `same`, and any tag-based exceptions a later revision defines. Other assignments still
 group objects for discovery but neither satisfy the rule nor trigger its tag edit check. The test is independent
 of which subjects match the rule and does not expand the rule's reach. A tag condition matches if
@@ -9496,19 +9582,21 @@ space's authority or membership and does not depend on any rule. Launch and othe
 grants retain their existing authority limits. At each evaluation, a grant's author and the
 recorded writer of each assignment that supplies a match MUST hold the authority that kind of
 grant requires of its author. Each tag condition needs its own eligible record: one assignment
-that satisfies it, which the rule can read and whose `addedBy` meets the cap. Each `same` name
+that satisfies it, which the rule can read and whose `addedBy` meets the cap. One assignment may be
+the eligible record for several conditions. Each `same` name
 needs one such record on the subject and one on the object, with the same value. A writer who lacks that
-authority does not invalidate another eligible assignment. These caps do not apply to forbids.
+authority does not invalidate another eligible assignment. A grant does not apply to a subject
+over which its author is forbidden `access` at that evaluation. These caps do not apply to forbids.
 
 A subject-side delegation requires its author and each contributing recorded tag writer to hold
-the concrete access being granted. For an agent subject, the subject's owner must also hold that
+the concrete access being granted. For an agent subject, the subject's owner MUST also hold that
 access. Evaluate the caps against the same effective access, including forbids. Keep adding
 justified grants until there are no more.
 Rules that depend only on each other do not create authority. Loss of a prerequisite removes the
 access it supported.
 
 A future object-side grant written by the object's controller is an admission. Its author and
-each contributing recorded tag writer must hold `access` reaching that object, not the admitted
+each contributing recorded tag writer MUST hold `access` reaching that object, not the admitted
 action. Tagging someone into an admission requires the same authority as admitting them directly.
 If the author loses that authority or is retired, the admission supplies no access until an
 authorized writer writes it again. This revision does not define an admission record or write
@@ -9525,22 +9613,25 @@ An evaluator that cannot read and validate every applicable policy record MUST r
 credential and MUST NOT skip an unreadable record. An unreadable record cannot be assumed out of
 scope. The same failure MUST refuse any dependent operation authorized by a trusted handler.
 All readers MUST support forbids and fail closed on unknown records in a release before any writer
-can store a forbid. Only the authority can set the durable per-space forbid-write enable marker.
-Without the marker no writer may store a forbid. The authority MUST set it only after a complete
-census confirms support in every issuer and authorizer and verifies that no incompatible process
-or issuer session still holds authority.
+can store a forbid.
+
+Enablement runs in two steps. First, before enabling any policy write, the authority MUST fence
+readers and writers that do not understand the person key of §15.1. Only then may it enable tag
+and grant writes. Second, as a later step, the authority sets the durable per-space forbid-write
+enable marker. Only the authority can set it, and without it no writer may store a forbid. The
+authority MUST set it only after a complete census confirms support in every issuer and authorizer
+and verifies that no incompatible process or issuer session still holds authority.
 The census MUST use the space authority's registry of issuers and authorizers as its expected set.
 It MUST cover all serving replicas and credential and operation paths, including renewals and
-trusted readers. An incomplete census MUST NOT enable writes.
+trusted readers. An incomplete census MUST NOT enable writes. An enable request, for either step,
+that finds incompatible processes MUST be refused with a reply that gives their count.
 The authority MUST serialize enablement with issuer and authorizer admission and enforce the same
 compatibility check on later starts, reconnects, and session renewal, before allowing issuance or
 authorization to resume. While any forbid is stored, the authority MUST refuse downgrade or
 restore to a reader that cannot enforce forbids. Restore MUST check for stored forbids before
-serving and MUST NOT treat a missing marker as permission to start an incompatible reader.
-
-Before enabling writes under the owner key, the authority MUST fence readers and writers that
-do not understand that key. The authority MUST refuse admission, downgrade, or restore to an
-incompatible reader or writer while owner-keyed policy is enabled or owner-keyed records exist.
+serving and MUST NOT treat a missing marker as permission to start an incompatible reader. The
+authority MUST refuse admission, downgrade, or restore to a reader or writer that does not
+understand the person key while policy writes are enabled or policy records exist.
 
 ### 15.4 Broker enforcement and reissue
 
@@ -9549,78 +9640,122 @@ and `deny` for `post`, and subscribe `allow` and `deny` for `read`. Preserve the
 bounds in §9. NATS rejects a denied literal publish or subscription even when an allow matches.
 A wildcard subscription can overlap a deny and still be admitted. The broker MUST filter messages
 on denied subjects before delivery. An empty allow list MUST NOT become an unrestricted grant.
-For a `call` forbid, the authority MUST enforce the decision on every request form that can reach
-the named instance, including a preexisting class grant. It MUST NOT release a credential whose
-broker access can bypass that decision. If a class request can reach the forbidden instance and
-cannot be confined at the broker, the authority MUST omit that grant or enforce the decision at
-instance admission. The authority MUST also check the decision before admitting a template launch.
+A publish or subscription that a deny, or the absence of an allow, refuses gets the broker's
+permissions-violation error on that connection, so the sender is told. A wildcard subscription
+that overlaps a deny is admitted and its denied messages are filtered without notice; this is the
+one refused case that is not reported.
+
+Channel names and patterns follow the rails of §7.1. In a space whose plugin route is enabled, a
+chat pattern, including `>`, lowers only to chat subjects and covers no plugin channel. A forbid
+that must cover plugin channels names `ext.<plugin>` entries, such as `ext.<plugin>.>`. A concrete
+plugin channel lowers to its `ext` subject (§3) and its history create on `EXT_<space>`. A `read`
+forbid that covers `events.<owner>.<actor>` also denies `cotal.<space>.evp.<owner>.<actor>` and
+removes the matching `EVP_<space>` reader rows. Only an exact channel grant of
+`events.<owner>.<actor>` confers the foreign payload reads of §13.19; a tag or pattern compile
+never does.
+
+For a `call` forbid, the authority MUST enforce the decision at the broker on every request form
+that can reach the named instance and each listed command, including a preexisting class grant.
+It MUST NOT release a credential whose broker access can bypass that decision. If a class request
+subject can reach the forbidden instance and cannot be confined at the broker, the authority MUST
+omit that grant. Instance admission MAY check the decision again but MUST NOT be the only
+enforcement of a forbid.
 
 A deny on a live channel subject does not govern JetStream requests or deliveries on other subjects.
 The authority MUST compute the read decision for retained history, replay, mentions carrying
 content, and the durable backstop. Under §8 and Appendix B, a direct history read can keep a pinned
-single-filter create grant only if every channel in the filter is allowed. An exact forbid on a
-history create subject does not make a broader filter safe. Omit any overlapping create grant,
-issue provably disjoint grants if they suffice, or serve the read through a trusted history reader.
-That reader MUST choose concrete allowed channel filters, not read a broader filter and rely on a
-client to discard forbidden messages. A stream-wide body read, including unfiltered
+single-filter create grant only if every existing channel matching the filter is allowed. An exact
+forbid on a history create subject does not make a broader filter safe. Omit any overlapping create
+grant, issue provably disjoint grants if they suffice, or serve the read through a trusted history
+reader. That reader MUST choose concrete allowed channel filters, not read a broader filter and rely
+on a client to discard forbidden messages. A stream-wide body read, including unfiltered
 `DIRECT.GET` or `STREAM.MSG.GET` on a shared content stream, MUST NOT be available if it can
 return a forbidden message. Consumer fetch names a stream and a reader, not a channel. The
 authority MUST ensure that a client cannot bind or fetch from a
 consumer whose filter or buffered content includes forbidden messages. The trusted reader MUST
 check the effective broker credential and committed policy as specified in §9 item 6, including
-for previously enqueued copies. For a governed person, this section narrows the Observer and
-Admin channel rows in Appendix B. The issuer MUST enforce forbids on `P.chat.>` live reads and
-on CHAT consumer creation and fetch grants. It MUST omit the wide CHAT history rows if a
-forbid cannot be enforced through disjoint grants, and MAY serve those reads through a trusted
-history reader instead. Section 9's separate stream metadata surface does not grant access to
-message bodies or stored tag records.
+for previously enqueued copies.
+
+For a governed person, this section narrows the Observer and Admin rows in Appendix B. Those
+profiles omit the `P.chat.>` subscribe and the bare and `.>` CHAT consumer-create rows, and, in a
+space whose plugin route is enabled, the same wide rows on `EXT_<space>`. Their consumer info and
+fetch rows name only their own `hist_<readerId>_<n>` readers. Their live reads are the rows this
+section compiles for that person. Their history reads use the pinned single-filter create for each
+allowed channel or the trusted history reader. Section 9's separate stream metadata surface does
+not grant access to message bodies or stored tag records.
 A `read` forbid does not hide channel names, sender IDs, or counts exposed by that surface.
 
-A tag condition or `same` lowers to literal rows. The authority evaluates the rule for each
-subject against current assignments and emits one row for each concrete channel name it matches,
-including an absent name that keeps matching assignments (§15.1). For example, a `same: ["project"]`
-read grant gives an agent with `project:checkout` one subscribe `allow` row for each channel name
-that carries `project:checkout`. A forbid lowers the same way to `deny` rows. Neither form lowers to
-a wildcard row. A `which` pattern without tag conditions or `same` lowers to the pattern subject.
-A tag write that changes which names match is a policy change under §15.5.
+A `which` channel pattern lowers to the pattern subject, including when `who` carries tag
+conditions: tag conditions on `who` are evaluated for each principal at issuance and decide whether
+that principal's credential carries the row. Only tag conditions on the channel side and `same`
+lower to literal rows. The authority evaluates such a rule for each subject against current
+assignments. For each matching name that has a channel, it emits one row. For a matching name with
+no channel, a grant is not compiled, since there is nothing to read; a forbid is compiled as a
+`deny` row, so that it stands before the channel appears. When a channel appears under a name that
+a literal grant matches, the authority reissues each affected credential as a pure widening
+(§15.5). For example, a `same: ["project"]` read grant gives an agent with `project:checkout` one
+subscribe `allow` row for each existing channel that carries `project:checkout`. Neither form
+lowers to a wildcard row. A tag write that changes which names match is a policy change under
+§15.5.
 
-The §13.9 JWT policy gate of 65,024 bytes applies to every rule-derived JWT on every mint path.
-Before recording an issuance under this section, the issuer MUST check that gate and the
-applicable §13.9 transport bounds. For a callout, the full sealed response MUST fit the smaller
-of the cluster-asserted and connection `max_payload` bounds. The signed denial requirements of
-§13.9 still apply. The issuer MUST NOT truncate a list, drop a deny, or issue a broader credential.
-Equivalent compression is permitted only if it preserves all access bounds.
-The reference callout records the issuance before it checks the sealed response size, a known
-gap against this section's pre-record check. Recording an issuance does not prove that the
-broker received or accepted the response.
+A **literal channel row** is a row that names one concrete channel: an exact `which` ID or a
+match compiled above. Each literal name costs its live row, its history-create row and, for an
+exact grant of `events.<owner>.<actor>`, the payload reader rows of `EVP_<space>` (one per history
+reader, `HISTORY_READERS` in the reference). A credential's **literal row budget** is what remains
+under the §13.9 policy gate after every row that is not a literal channel row. The issuer places
+literal `deny` rows first, then literal `post` rows, then literal `read` rows in lexical order of
+channel name, and stops at the budget:
+
+- A forbid whose rows cannot fit is refused at write time with a reason, and nothing is stored
+  (§15.5).
+- A `post` grant whose rows cannot fit is refused at write time with a reason, and nothing is
+  stored. The write check charges a post row for every matching name, with or without a channel,
+  so that a channel's appearance cannot push post rows past the budget.
+- A `read` grant past the budget is not compiled. The principal reads that channel through the
+  trusted reader under the committed decision (§9 item 6), for retained history and the durable
+  backstop, and has no broker live tail of it.
+
+The issuer MUST NOT truncate a list or drop any other row to make a literal row fit.
+
+The §13.9 policy gate of 65,024 bytes applies to every JWT on every mint path. Each path checks
+the smaller of that gate and its own transport bound: the CONNECT control line
+(`MAX_MINTED_JWT_BYTES`) for a credential presented on CONNECT, and the smaller of the
+cluster-asserted and connection `max_payload` bounds for the full sealed callout response. The
+issuer MUST check them before recording an issuance under this section. The signed denial
+requirements of §13.9 still apply. The issuer MUST NOT truncate a list, drop a deny, or issue a
+broader credential. Equivalent compression is permitted only if it preserves all access bounds.
+Recording an issuance does not prove that the broker received or accepted the response.
 
 ### 15.5 Policy changes and credential replacement
 
 The authority MUST evaluate the proposed result before committing a tag or rule write, including a
-removal. It MUST refuse without changing stored policy if it cannot verify the credential modes
+removal. Deployment value settings (§15.1) apply at write admission, before this evaluation. The
+authority MUST refuse without changing stored policy if it cannot verify the credential modes
 that would be affected or if the resulting credential for any affected principal cannot fit the
-§13.9 budgets. A protective write, such as a forbid that adds `deny` rows, gets the same refusal.
-The authority MUST NOT drop other access to make room for it. A precommit refusal MUST tell the
-writer that nothing was stored and why, so the writer can narrow the write.
+§13.9 budgets and the literal row budget of §15.4. A protective write, such as a forbid that adds
+`deny` rows, gets the same refusal. The authority MUST NOT drop other access to make room for it.
+A precommit refusal MUST tell the writer that nothing was stored and why (§15.2), so the writer can
+narrow the write.
 
 A tag, rule, direct grant, or membership change MUST be evaluated on the server, including when
-an agent writer's permanent ID is retired or the writer otherwise loses authority. A parent
-change MUST reevaluate each dependent child and reissue each affected child separately. Replacing
-a parent's credential does not change a child's credential. The authority MUST NOT reissue or
-reconnect a principal whose effective access is unchanged as a result of the change.
+a writer retires or otherwise loses authority. A parent change MUST reevaluate each dependent
+child and reissue each affected child separately. Replacing a parent's credential does not change
+a child's credential. The authority MUST NOT reissue or reconnect a principal whose effective
+access is unchanged as a result of the change.
 
 Before committing the change, the authority MUST fence issuance and renewal under the previous
 policy for affected principals, including any issuance already in progress. The authority MUST
 order concurrent policy mutations and credential releases against the same committed policy so
-that a credential checked before a change cannot escape its fence. The committed change remains
-stored even if later enforcement cannot be confirmed. Trusted readers and operation handlers
-MUST enforce its denials from commit, without widening the effective broker credential. Except
-for the overlap below, before releasing any credential for an affected principal under the new
-policy, the authority MUST
+that a credential checked before a change cannot escape its fence. A fence with no commit after
+it, such as one left by a crash before commit, is lifted on recovery, and issuance resumes under
+the stored policy. The committed change remains stored even if later enforcement cannot be
+confirmed. Trusted readers and operation handlers MUST enforce its denials from commit, without
+widening the effective broker credential. Except for a pure widening and the overlap below, before
+releasing any credential for an affected principal under the new policy, the authority MUST
 revoke superseded credentials, verify eviction of their live connections (§13.1, §13.9),
 and complete both of these steps for affected reads:
 
-1. On a narrowing of channel read access, delete existing lifecycle-scoped `chathist_` consumers
+1. On a narrowing of channel read access, delete existing `chathist_` consumers of that lifecycle
    on each channel stream the credential could use, and verify their absence. Reusing the consumer
    name does not prove its filter changed.
 2. Fence the existing lifecycle-scoped `dlv_` handoff and prevent new forbidden copies from entering
@@ -9630,6 +9765,14 @@ and complete both of these steps for affected reads:
    returning it. In both cases preserve authorized durable backlog and its acknowledgement state.
    A lifecycle filter is not a channel filter.
 
+In a policy-enabled space each credential the authority releases for a lifecycle carries a
+**credential generation** `<cg>`, a positive safe integer that increases with each credential
+released for that lifecycle, and its `chathist_` reader name carries it (§8). A credential holds
+create, info, fetch and delete rows only for the reader of its own generation, so a replacement
+credential can never read a consumer that a superseded credential created during the overlap.
+From commit the trusted reader moves into `dlv_` only copies that the committed policy allows
+(§9 item 6), so the overlap leaves no direct fetch path to a copy forbidden at commit.
+
 The authority MUST report success only after confirming the boundary. If it cannot confirm the
 boundary, it MUST withhold affected credentials, keep the issuance fence, and tell the writer
 that the change is stored but enforcement is not confirmed, with the reason. It MUST NOT report
@@ -9637,22 +9780,31 @@ success while old access may still be usable. Recovery MUST finish enforcement a
 policy, not restore the old grants. A later issuance MUST read the committed policy and MUST NOT
 bypass an incomplete enforcement boundary.
 
-A narrowing MAY overlap. For a change that only narrows a principal's access, the authority MAY
-release the replacement credential after the two read steps above and before it verifies eviction
-of the superseded connections, so the new connection can start while the old one ends. The old
-broker access MUST end within 3 seconds of commit, measured from commit to verified eviction. If
-eviction is not verified within that bound, enforcement is not confirmed: the authority MUST
-release no further credential for that principal and tell the writer as the previous paragraph
-says. Revoking an agent or a credential has no overlap: the authority MUST revoke and
-verify eviction before it releases any credential for that principal, and a revoked principal
-gets none.
+A pure widening releases the replacement credential at once, without evicting the superseded
+connection. A pure narrowing of an online principal whose reconnect fits §10 Connect limits MUST
+overlap. The authority releases the replacement credential once the change is committed, both read
+steps above are complete, and the server that will evict has acknowledged revocation of the
+superseded credential. It then keeps verifying eviction of the superseded connections. Eviction
+targets the superseded credential's `{serverId, cid}` pairs (Appendix B, `evictSessionConnections`),
+never the whole principal. The operator target from commit to verified eviction is about 3
+seconds, measured by a conformance cell; stock NATS does not guarantee it. If verified eviction
+misses the target, the result is that the change is stored and enforcement is not confirmed: the
+authority MUST revoke the replacement credential as well, tell the writer as the previous paragraph
+says, and release nothing further for that principal until recovery verifies eviction and confirms
+the boundary. A successful handoff loses no still-authorized traffic, in-flight replies included:
+the client keeps the superseded connection open for its pending replies until it is evicted, and
+durable backlog is consumer state that the replacement connection resumes. A mixed change, such as
+a `set` that swaps one value for another, does not overlap, and neither does a narrowing outside
+§10 Connect limits. Revoking an agent or a credential has no overlap: the authority MUST release
+nothing for that principal until revocation is acknowledged and eviction verified, and a revoked
+principal gets no credential.
 
-The authority MUST automatically reissue and reconnect affected online agents without another
-owner sign-in or approval and without replacing their lifecycle. For a large set it MUST reconnect
-in batches that fit the credential exchange rate limit (§10, Connect limits), without postponing
-revocation or verified eviction until a reconnect batch. Reconnect MUST preserve authorized
-durable backlog within retention and subscription state. It can lose live-channel copies and
-replies in flight.
+The authority MUST automatically reissue affected online agents without another owner sign-in or
+approval and without replacing their lifecycle. Their reconnects are paced by exchange and callout
+admission (§10, Connect limits): a client refused with `RATE_LIMITED` waits for its `Retry-After`.
+The authority does not dial connections, and pacing never postpones revocation or verified
+eviction. Reconnect MUST preserve authorized durable backlog within retention and subscription
+state. A reconnect without overlap can lose live-channel copies and replies in flight.
 
 For an affected asleep or offline principal, the same revocation and consumer steps apply even
 when there is no live connection to evict. Do not reconnect it solely because its access changed.
@@ -9661,12 +9813,18 @@ the principal remains admitted, after confirming the enforcement boundary. Super
 MUST NOT be reused. A policy change alone MUST NOT make wake refuse or require a new agent or
 fresh owner approval. This does not authorize a revoked principal to wake or reconnect.
 
+`kind: "person"` governs every connection that authenticates as that person's owner token as a
+human: interactive ledger rows (§13.21), user-mode chat sessions (§10), and the `operator`,
+Observer and Admin profiles (Appendix B). A change to a person's access reissues and, when it
+narrows, evicts each of those connections under this section.
+
 ### 15.6 Audit trail
 
 The authority MUST append an audit record in the same store for every committed tag or rule
 creation or removal and every retired-writer replacement. The mutation and its audit record MUST
 commit atomically. A refusal that stores nothing creates no mutation record. A committed write
-whose enforcement is not confirmed still creates one.
+whose enforcement is not confirmed still creates one. A set write's records are appended in
+assignment key order and share one `at`.
 
 An audit record has the closed JSON shape `{ v: 1, seq, op, writer, at, before, after }`.
 The authority assigns `seq` as a positive safe integer that increases within the space and is
@@ -9680,9 +9838,9 @@ replacement, `op` is `write` and `before` and `after` are full snapshots of the 
 with the old and new `addedBy`, respectively. The original audit entry remains. The snapshots
 identify the record even after it is gone. No other in-place replacement is defined.
 
-When a rule snapshot names an agent author whose permanent ID has been retired, the audit reader
-MUST mark that author as retired without changing the stored snapshot. The audit read interface
-defines how to present the mark.
+When a snapshot names an author or writer that has retired, the audit reader MUST mark it as
+retired without changing the stored snapshot. The audit read interface defines how to present the
+mark.
 
 Only a current space owner acting as an authenticated person may read the audit trail. Holding
 `tags` or `access`, or visibility into the object, does not grant audit access. No policy writer
@@ -9723,10 +9881,13 @@ placeholders:
 - `<owner>.<actor> = the authenticated principal` (§2): `<owner>` and `<actor>` are its two tokens; the dot-form is the wire/KV form, the dash-form `<owner>-<actor>` is the durable-name form
 - `connId = the authenticated connection id` (the connection nkey in static mode; the client-chosen connection name in user mode); distinct from the principal, and keys ONLY the reply inbox
 - `role = authenticated agent role`
-- `chatHistD = chathist_<owner>-<actor>-<uid>`, `dmD = dm_<owner>-<actor>-<uid>`, `dlvD = dlv_<owner>-<actor>-<uid>`, `svcD = svc_<role>` (per-instance durables are lifecycle-scoped from v0.4: keyed on the dash-form + lifecycle UID, §8/§13.1; `svcD` stays role-scoped)
+- `chatHistD = chathist_<owner>-<actor>-<uid>`, or `chathist_<owner>-<actor>-<uid>-<cg>` with the credential generation in a policy-enabled space (§8, §15.5), `dmD = dm_<owner>-<actor>-<uid>`, `dlvD = dlv_<owner>-<actor>-<uid>`, `svcD = svc_<role>` (per-instance durables are lifecycle-scoped from v0.4: keyed on the dash-form + lifecycle UID, §8/§13.1; `svcD` stays role-scoped)
 - `inbox = _INBOX_<connId>.>`
 
 Grouped placeholders such as `<CHAT|DM|TASK>` mean one concrete subject per listed token.
+
+In a policy-enabled space, §15.4 compiles the channel rows of every governed principal and
+narrows the Observer and Admin rows for a governed person.
 
 ### Agent
 
@@ -9853,6 +10014,10 @@ Nothing else: no presence, channel, delivery, endpoint or serve row.
 
 ### Observer
 
+For a governed person (§15), §15.4 narrows this profile: it omits the `P.chat.>` subscribe and the
+bare and `.>` CHAT consumer-create rows, and its history reads use the pinned single-filter create
+or the trusted history reader.
+
 `sub.allow`:
 
 - `P.chat.>`
@@ -9917,6 +10082,9 @@ publish claims exclude the subject. Unknown claims or an unrecorded consumer do 
 exception. A skipped delete does not prove the consumer is gone and grants no additional authority.
 
 ### Admin
+
+For a governed person (§15), §15.4 narrows the channel and history rows of this profile as it
+narrows Observer's.
 
 Admin has observer grants, with `sub.allow = [P.chat.>, P.inst.>, P.svc.>, inbox]`, the
 god-view is the **messaging plane only**, enumerated: it deliberately excludes `P.ep.>`,
@@ -10172,7 +10340,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
-| 2026-12-15 | **Tags and access rule contract (§9, §13.9, §13.24, §15, Appendix B), additive.** Define access tags, tag conditions (`name:*`, `name:prefix*` and `same`), the atomic set write, rule reach and evaluation, authorized tag edits, the audit trail, reader-first rollout, and verified credential replacement with a bounded overlap for a narrowing. §13.9's policy gate is 65,024 bytes on every mint path. §13.24 display labels are not access tags. This revision defines no management endpoint and enables no writes. |
+| 2026-12-15 | **Tags and access rule contract (§8, §9, §10, §13.9, §13.12, §13.24, §15, Appendix B), additive.** Define access tags, tag conditions (`name:*`, `name:prefix*` and `same`), the atomic set write, the all-of-kind selector, `call` rules over 1 to 16 commands, rule reach and evaluation, authorized tag edits, the audit trail, two-step enablement, and verified credential replacement with a required overlap for a pure narrowing. People are keyed on the derived owner token. New detail kinds `ai.cotal.access.refused` and `ai.cotal.access.tag-edit-rule`. In a policy-enabled space a `chathist_` reader name carries the credential generation (§8, Appendix B), and a §15.5 reissue may rotate the lifecycle's root credential id (§10). §13.9's policy gate is 65,024 bytes on every mint path, and its maximum-capability fixture shrinks to 3 endpoints x 6 commands so it fits; the §13.12 sealed response figure is pending re-measure. Known gap of the reference: its callout records an issuance before it checks the sealed response size. §13.24 display labels are not access tags. This revision defines no management endpoint and enables no writes. |
 | 2026-12-13 | **A steer's read-back row names its words' message (§13.22), additive.** A steer item's `run` gains `messageId` once its words were appended, the id of the message they show as in that run, when the connector can name it. A caller ties a steer to a transcript message only by an equal `messageId`. No revision change. |
 | 2026-12-10 | **The agent's `turn-now` (§6, §13.22), additive.** The `agent` endpoint is revision 13. `turn-now` gives the agent a turn on its owner's words ahead of everything queued and stops the turn it runs, in one step; the agent starts nothing until the stop answers, so the stop never reaches the new words. It answers `{ id, stopped, where, ahead?, as }` within 10 s, so a caller sets a deadline of at least 11 s, and a key or a second delivery answers the first answer. Presence `agentEndpoint` gains an optional `turnNow`. Earlier commands and their digests are unchanged. |
 | 2026-12-10 | **A steer whose words wait in the connector's list is `pending`, and is an item of the read-back store (§6, §13.22), clarification and additive presence.** `steer` no longer answers `delivered` for words a connector holds in its own list and the harness has not taken. The `steer-state` detail gains the state `pending`, answered as `unavailable`, outcome `unknown`, so the first answer and a repeat read what the steer is in: `delivered` once the harness accepted the words for the turn, `refused` with `failed-precondition` when the turn ended first, `unknown` when the connector cannot tell. At most 5 steers wait at once. Each steer is a `sent` item from its hand-over, `taken` until it settles, so the store's `seq` moves when it does. Presence `agentEndpoint` gains the optional words `steerReach` (`next-request` or `tool-boundary`) and `steerAs` (`user` or `note`), shown only while `steer` is true and the connector can say. No command, schema or digest of the `agent` cluster changes. |
