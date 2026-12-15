@@ -6,7 +6,7 @@ import { loadIdpSession } from "@cotal-ai/auth";
 import { findMesh, isDiskFull, seatRecordPath } from "@cotal-ai/workspace";
 import type { ConnectorWriter } from "./connector-writer.js";
 import type { GenerationRetries } from "./generation-retry.js";
-import type { HostedManagerChildren } from "./manager-children.js";
+import type { HostedGenerationWork, HostedManagerChildren } from "./manager-children.js";
 import type { Live } from "./manager.js";
 import type { HostedManager } from "./protocol.js";
 import { ManagerUnit, ManagerUnitIdentityTimeout, type ManagerChild } from "./manager-unit.js";
@@ -202,8 +202,13 @@ export function createIdleMover(d: MoverDeps) {
       return;
     }
     const sleepers = () => readSleepers(d.root(space), space);
-    const inspect = () => d.generationCall(child, randomUUID(), "inspect");
+    const seen: { work?: HostedGenerationWork } = {};
+    const inspect = async () => (seen.work = await d.generationCall(child, randomUUID(), "inspect"));
     const idle = await hostsNothing({ status: () => d.probe(l, instance), inspect, sleepers });
+    if (!idle && seen.work?.workflowsActive === true && seen.work.seats === 0) {
+      await custodied(l, child, current);
+      return;
+    }
     if (!idle) l.moveBlock = undefined;
     const now = clock();
     if (l.quietAt !== undefined && now - l.quietAt > QUIET_GAP_MS) l.quiet = undefined;
