@@ -239,3 +239,13 @@ test('the Manager adopting the seat is counted from its own unit, and its proces
   assert.ok(lines.includes('log evidence (not graded): adopted the seat 1'));
   assert.ok(lines.includes('manager at final: target, process new, instance new'));
 });
+
+// A reading that did not read the seat is never same, and the receipt counts every reading by its word, so a FAIL for a
+// missing field is told apart from a FAIL for a changed seat.
+test('the receipt counts the seat readings by word, and a reading with no agents field keeps continuity at FAIL', () => {
+  const rows = steady.map((item, index) => index === 1 || index === 2 ? { ...item, seatLifecycle: 'no-agents-field' } : item);
+  const lines = gradeReceipt(timer({ rows }));
+  assert.ok(lines.includes('seat readings: same 5, no-agents-field 2'));
+  assert.match(line(lines, 'c'), /: FAIL \(seat lifecycle no-agents-field at 5 s\)$/);
+  assert.ok(gradeReceipt(timer()).includes('seat readings: same 7'));
+});
