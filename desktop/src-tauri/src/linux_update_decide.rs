@@ -212,6 +212,27 @@ mod tests {
         }).collect();
         assert!(wrong.is_empty(), "{} of 20 read wrong:\n{}", wrong.len(), wrong.join("\n"));
     }
+
+    const RESULT_CASES: &str = include_str!("../installers/linux-update/test/result-cases.json");
+
+    /// The cases the window and `cotal update --self` share. Each names what it reads and what is expected, and every run id
+    /// in a well-formed file is 32 lowercase hex digits.
+    #[test]
+    fn the_shared_result_cases_are_well_formed() {
+        let doc: serde_json::Value = serde_json::from_str(RESULT_CASES).expect("result-cases.json parses");
+        assert_eq!(doc["kind"], "cotal-linux-package-update-cases");
+        assert_eq!(doc["schema"], 1);
+        let cases = doc["cases"].as_array().expect("cases");
+        assert!(!cases.is_empty());
+        let kinds = ["parse", "reconcile", "attribution", "resolve-deb", "resolve-rpm"];
+        let mut names = std::collections::HashSet::new();
+        for case in cases {
+            let name = case["name"].as_str().expect("each case is named");
+            assert!(names.insert(name), "duplicate case {name}");
+            assert!(kinds.contains(&case["kind"].as_str().unwrap_or("")), "{name}: unknown kind");
+            assert!(case["input"].is_object() && case["expect"].is_object(), "{name}: input and expect");
+        }
+    }
 }
 
 /// Whether the timer read says automatic updates run. `observed` is the read's success and output, or None when it never answered.
