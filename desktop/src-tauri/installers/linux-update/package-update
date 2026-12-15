@@ -8,9 +8,12 @@ app=/usr/lib/Cotal
 key=/usr/share/keyrings/cotal-archive.asc
 mode=${1:-}
 case $mode in scheduled|check|install|enable|disable) ;; *) exit 2 ;; esac
-[[ $EUID == 0 && -d $state && ! -e /run/ostree-booted ]] || exit 1
+[[ $EUID == 0 && ! -e /run/ostree-booted ]] || exit 1
+can_run() { [[ -d $state && ! -e $state/removing && -f $app/package-update ]]; }
+can_run || exit 0
 exec 9> "$state/lock"
 flock -w 600 9
+can_run || exit 0
 case $mode in
   enable) rm -f -- "$state/automatic-off"; exit 0 ;;
   disable) touch -- "$state/automatic-off"; exit 0 ;;
@@ -22,6 +25,7 @@ cd "$work"
 from=0.0.0 target=0.0.0
 
 receipt() {
+  can_run || exit 0
   # Versions and reasons are validated package versions or fixed internal tokens.
   printf '{"schema":1,"from":"%s","target":"%s","phase":"%s","reopen":false,"reason":"%s"}\n' \
     "$from" "$target" "$1" "${2:-}" > "$state/receipt.new"
@@ -31,6 +35,18 @@ receipt() {
 fail() { receipt failed "$1"; exit 1; }
 version() { [[ $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; }
 
+installed_version() {
+  if [[ $kind == deb ]]; then
+    dpkg-query -W -f='${db:Status-Status} ${Version}\n' cotal | awk '$1 == "installed" { print $2 }'
+  else
+    rpm -q --queryformat '%{VERSION}' cotal
+  fi
+}
+
+before_install() {
+  can_run && [[ $(installed_version 2>/dev/null) == "$from" ]] && can_run || exit 0
+}
+
 run() {
   if "$@" > "$work/output" 2> "$work/error"; then return; fi
   cat "$work/output" "$work/error" >&2
@@ -39,18 +55,26 @@ run() {
   fail "$failure"
 }
 
+apt_proxy_options() {
+  # Read only static HTTP/HTTPS proxy URLs and host overrides (including DIRECT). No commands or hooks.
+  env -u APT_CONFIG apt-config dump | awk '
+    tolower($1) ~ /^acquire::https?::proxy(::[a-z0-9.:-]+)?$/ && $0 ~ /^[^ ]+ "[^"\\[:cntrl:]]+";$/ { print }
+  ' >> "$work/apt.conf" || fail install
+}
+
 apt_candidate() {
   local installed candidate
-  installed=$(dpkg-query -W -f='${Version}' cotal) || fail unsupported
+  installed=$(installed_version) || fail unsupported
   version "$installed" || fail unsupported
   from=$installed
   mkdir "$work/lists" "$work/no-config"
-  printf 'Dir::Etc::Parts "%s/no-config";\nDir::Etc::Main "/dev/null";\n' "$work" > "$work/apt.conf"
-  export APT_CONFIG=$work/apt.conf
+  (umask 077; printf 'Dir::Etc::Parts "%s/no-config";\nDir::Etc::Main "/dev/null";\n' "$work" > "$work/apt.conf")
   apt_opts=(-o "Dir::Etc::sourcelist=$app/cotal.sources" -o Dir::Etc::sourceparts=-
     -o "Dir::State::lists=$work/lists" -o "Dir::Cache=$work" -o Acquire::AllowInsecureRepositories=false)
+  apt_proxy_options
+  export APT_CONFIG=$work/apt.conf
   failure=network
-  run timeout 120 apt-get "${apt_opts[@]}" -o APT::Update::Error-Mode=any update
+  run timeout -k 15 120 apt-get "${apt_opts[@]}" -o APT::Update::Error-Mode=any update
   candidate=$(apt-cache "${apt_opts[@]}" policy cotal | awk '/Candidate:/ { print $2 }')
   version "$candidate" || fail metadata
   target=$candidate
@@ -58,7 +82,7 @@ apt_candidate() {
 
 rpm_candidate() {
   local installed candidate
-  installed=$(rpm -q --queryformat '%{VERSION}' cotal) || fail unsupported
+  installed=$(installed_version) || fail unsupported
   version "$installed" || fail unsupported
   from=$installed
   arch=$(rpm -E '%{_arch}')
@@ -67,7 +91,7 @@ rpm_candidate() {
   dnf_opts=(-qy --setopt="reposdir=$work/repos" --setopt="cachedir=$work/cache" --setopt="system_cachedir=$work/cache"
     --setopt=plugins=0 --repo=cotal-desktop)
   failure=network
-  run timeout 120 dnf "${dnf_opts[@]}" --refresh repoquery --upgrades --latest-limit=1 --arch="$arch" --queryformat '%{version}' cotal
+  run timeout -k 15 120 dnf "${dnf_opts[@]}" --refresh repoquery --upgrades --latest-limit=1 --arch="$arch" --queryformat '%{version}' cotal
   candidate=$(cat "$work/output")
   candidate=${candidate:-$from}
   version "$candidate" || fail metadata
@@ -75,21 +99,22 @@ rpm_candidate() {
 }
 
 install_deb() {
-  run timeout 300 apt-get "${apt_opts[@]}" download "cotal=$target"
+  run timeout -k 15 300 apt-get "${apt_opts[@]}" download "cotal=$target"
   shopt -s nullglob
   local files=(*.deb)
   [[ ${#files[@]} == 1 && $(dpkg-deb -f "${files[0]}" Package) == cotal && $(dpkg-deb -f "${files[0]}" Version) == "$target" ]] || fail metadata
   [[ -z $(dpkg-deb -f "${files[0]}" Replaces Breaks Conflicts) ]] || fail metadata
   # Check the package against the installed dependencies, without allowing the resolver to change them.
   failure=install
-  run apt-get "${apt_opts[@]}" --simulate --only-upgrade --no-remove --no-install-recommends install "./${files[0]}"
+  run timeout -k 15 120 apt-get "${apt_opts[@]}" --simulate --only-upgrade --no-remove --no-install-recommends install "./${files[0]}"
   awk '/^(Inst|Conf|Remv) / { if ($2 != "cotal") exit 1; if ($1 == "Inst") n++ } END { if (n != 1) exit 1 }' "$work/output" || fail install
-  run dpkg --refuse-downgrade --install "${files[0]}"
-  [[ $(dpkg-query -W -f='${Version}' cotal) == "$target" ]] || fail install
+  before_install
+  run timeout -k 30 600 dpkg --refuse-downgrade --install "${files[0]}"
+  [[ $(installed_version) == "$target" ]] || fail install
 }
 
 install_rpm() {
-  run timeout 300 dnf "${dnf_opts[@]}" download --arch="$arch" "cotal-$target"
+  run timeout -k 15 300 dnf "${dnf_opts[@]}" download --arch="$arch" "cotal-$target"
   shopt -s nullglob
   local files=(*.rpm)
   [[ ${#files[@]} == 1 && $(rpm -qp --queryformat '%{NAME} %{VERSION} %{ARCH}' "${files[0]}") == "cotal $target $arch" ]] || fail metadata
@@ -99,9 +124,10 @@ install_rpm() {
   rpmkeys --dbpath "$work/keys" --define '_pkgverify_level signature' --checksig "${files[0]}" || fail signature
   # The private keyring above authenticates the staged file. Do not import into the system RPM keyring.
   failure=install
-  run rpm --nosignature -U --test "${files[0]}"
-  run rpm --nosignature -U "${files[0]}"
-  [[ $(rpm -q --queryformat '%{VERSION}' cotal) == "$target" ]] || fail install
+  run timeout -k 15 120 rpm --nosignature -F --test "${files[0]}"
+  before_install
+  run timeout -k 30 600 rpm --nosignature -F "${files[0]}"
+  [[ $(installed_version) == "$target" ]] || fail install
 }
 
 kind=$(cat "$app/package-format")

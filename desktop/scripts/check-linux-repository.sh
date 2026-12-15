@@ -36,9 +36,29 @@ apt_check() {
   printf 'Package: cotal\nVersion: 1.0.1\nArchitecture: %s\nMaintainer: Cotal Test <repo@example.invalid>\nDescription: Disposable repository test package\n' "$arch" > "$root/pkg/DEBIAN/control"
   dpkg-deb --build --root-owner-group "$root/pkg" "$root/cotal-new.deb"
   bash "$builder" "$root/good" "$root/cotal-new.deb"
+  local signed expiry released
+  signed=$(gpg --batch --decrypt "$root/good/apt/dists/stable/InRelease")
+  expiry=$(date -d "$(awk '/^Valid-Until: / {sub(/^Valid-Until: /, ""); print}' <<< "$signed")" +%s)
+  released=$(date -d "$(awk '/^Date: / {sub(/^Date: /, ""); print}' <<< "$signed")" +%s)
+  (( expiry - released >= 1209590 && expiry - released <= 1209600 ))
+  printf '%s\n' 'PASS: signed APT metadata expires in 14 days'
+  cp -a "$root/good" "$root/expired"
+  local expired_release="$root/expired/apt/dists/stable/Release" started ended
+  started=$(date -Ru -d '16 days ago')
+  ended=$(date -Ru -d '2 days ago')
+  awk -v started="$started" -v ended="$ended" '
+    /^Date: / { print "Date: " started; next }
+    /^Valid-Until: / { print "Valid-Until: " ended; next }
+    { print }
+  ' "$expired_release" > "$root/expired-release"
+  gpg --batch --yes --local-user "$COTAL_LINUX_REPO_SIGNING_FINGERPRINT" --clearsign --output "${expired_release%/*}/InRelease" "$root/expired-release"
   GNUPGHOME="$root/wrong" COTAL_LINUX_REPO_SIGNING_FINGERPRINT=$wrong bash "$builder" "$root/bad" "$root/cotal-new.deb"
   local -a apt_opts=(-o "Dir::Etc::sourcelist=$source" -o Dir::Etc::sourceparts=- -o "Dir::State::lists=$root/lists" -o "Dir::Cache=$root/apt-cache" -o "Dir::State::status=$installroot/var/lib/dpkg/status" -o "DPkg::Options::=--root=$installroot")
   dpkg --root="$installroot" -i "$root/cotal-old.deb"
+  apt_source expired
+  if apt-get "${apt_opts[@]}" -o APT::Update::Error-Mode=any update > "$root/expired.log" 2>&1; then exit 1; fi
+  grep -Ei 'Release file .* is expired' "$root/expired.log"
+  test "$(dpkg-query --admindir="$installroot/var/lib/dpkg" -W -f='${Version}' cotal)" = 1.0.0
   apt_source bad
   if apt-get "${apt_opts[@]}" -o APT::Update::Error-Mode=any update > "$root/bad.log" 2>&1; then exit 1; fi
   grep -E 'NO_PUBKEY|not signed' "$root/bad.log"
