@@ -9,7 +9,7 @@ const grade = () => import('./linux-package-update-grade.mjs');
 const row = (at, extra = {}) => ({ at, service: 'new', manager: 'new', connectorLoaded: 'old', seatLifecycle: 'same', seatAlive: 'yes', ...extra });
 const steady = [row(0, { service: 'old', manager: 'old' }), row(5, { manager: 'old' }), row(15), row(30), row(60), row(120), row(300)];
 const installed = { packageAfter: 'N+1', receiptPhase: 'installed', receiptFrom: 'N', receiptTo: 'N+1', applied: 'equal to the receipt' };
-const queued = { beforeInstall: 0, replies: 1, lifecycle: 'same', later: 'answered' };
+const queued = { beforeInstall: 0, replies: 1, lifecycle: 'same', later: 'answered', releasedAfterTarget: true, seatProcessAtReply: 'alive', windowSeconds: 10 };
 const timer = (extra = {}) => ({ route: 'timer', authority: 'system-timer', install: installed, rows: steady, queued, ...extra });
 const line = (lines, part) => lines.find(text => text.startsWith(`(${part}) `));
 
@@ -135,4 +135,73 @@ test('a job that did not change, a trigger that went back or stayed, or a unit s
 
 test('the first hop line names its scope: the proof package, not the released bootstrap', () => {
   assert.ok(gradeReceipt(timer()).includes('first-hop scope: the system timer on an already provisioned proof package; the released 0.206.0 bootstrap was not exercised'));
+});
+
+// A seat reading names which part of the status was missing, so a gap is never read as the seat.
+test('each shape of a seat reading is its own word', async () => {
+  const { seatWord } = await grade();
+  const lifecycle = 'l'.repeat(26), space = 'proof';
+  const status = agents => ({ state: 'ready', ...(agents === undefined ? {} : { agents }) });
+  const row = (state, list) => ({ space, observedAt: '2026-12-15T00:00:00.000Z', state, ...(list ? { agents: list } : { message: 'x' }) });
+  const seat = uid => ({ name: 'seat', lifecycleUid: uid, state: 'running' });
+  for (const [label, observed, word] of [
+    ['no status', undefined, 'unread'],
+    ['no agents field', status(undefined), 'no-agents-field'],
+    ['no row for this space', status([{ ...row('read', []), space: 'other' }]), 'no-space-row'],
+    ['the space unreadable', status([row('unreadable')]), 'unreadable'],
+    ['read without the seat', status([row('read', [])]), 'absent'],
+    ['the same seat', status([row('read', [seat(lifecycle)])]), 'same'],
+    ['another lifecycle', status([row('read', [seat('m'.repeat(26))])]), 'changed'],
+  ]) assert.equal(seatWord(observed, { space, name: 'seat', lifecycle }), word, label);
+});
+
+// The service's own account of its switch, matched against the fixed texts the owner writes.
+test('the generation the service is waiting on reads as a closed word', async () => {
+  const { generationWord } = await grade();
+  const waiting = text => ({ generation: { installed: '1.0.1', running: '1.0.0', waiting: text } });
+  for (const [label, status, word] of [
+    ['no generation', {}, 'none'],
+    ['preparing', waiting('preparing activation'), 'preparing'],
+    ['verifying', waiting('Daemon worker verified retained Managers'), 'verifying'],
+    ['the worker exited', waiting('worker exited; waiting for systemd to restart it'), 'worker-exited'],
+    ['failed', waiting('activation failed: anything'), 'failed'],
+    ['any other text', waiting('something else'), 'other'],
+  ]) assert.equal(generationWord(status), word, label);
+});
+
+const app = (extra = {}) => ({ route: 'app', authority: 'root-stand-in-for-button', install: installed,
+  rows: steady.map(item => ({ ...item, seatLifecycle: 'none', seatAlive: 'none' })), queued: null,
+  noAgent: { adminInstall: 'refused', packageAfter: 'N', disable: 'refused', automaticOff: 'unchanged' }, ...extra });
+const noAgentLine = lines => lines.find(text => text.startsWith('(a2) '));
+const switchLine = lines => lines.find(text => text.startsWith('(a3) '));
+
+test('the administrator unit started with no polkit agent is refused and installs nothing', () => {
+  assert.equal(noAgentLine(gradeReceipt(app())), '(a2) administrator install with no polkit agent: refused, installs 0: PASS');
+  for (const [change, reason] of [[{ adminInstall: 'started' }, 'started'], [{ packageAfter: 'N+1' }, 'package after: N+1'], [{ adminInstall: 'unread' }, 'unread']]) {
+    const lines = gradeReceipt(app({ noAgent: { ...app().noAgent, ...change } }));
+    assert.match(noAgentLine(lines), new RegExp(`: FAIL \\(${reason}\\)$`), reason);
+  }
+});
+
+test('turning automatic updates off with no polkit agent is refused and leaves the setting as it was', () => {
+  assert.equal(switchLine(gradeReceipt(app())), '(a3) turning automatic updates off with no polkit agent: refused, setting unchanged: PASS');
+  for (const [change, reason] of [[{ disable: 'started' }, 'started'], [{ automaticOff: 'changed' }, 'setting changed']]) {
+    const lines = gradeReceipt(app({ noAgent: { ...app().noAgent, ...change } }));
+    assert.match(switchLine(lines), new RegExp(`: FAIL \\(${reason}\\)$`), reason);
+  }
+});
+
+test('the queued message counts only when it is released after both reached the target, to a seat still running', () => {
+  assert.ok(gradeReceipt(timer()).includes('queued message: released after both reached the target; duplicates counted for 10 s'));
+  for (const [change, reason] of [[{ releasedAfterTarget: false }, 'released before both reached the target'],
+    [{ seatProcessAtReply: 'gone' }, 'seat process gone at the reply']]) {
+    assert.match(line(gradeReceipt(timer({ queued: { ...queued, ...change } })), 'c'), new RegExp(`: FAIL \\(${reason}\\)$`), reason);
+  }
+});
+
+test('the daemon log lines are printed as evidence and never decide a grade', () => {
+  const journal = { 'generation changed': 1, 'activated worker': 0 };
+  const lines = gradeReceipt(timer({ journal }));
+  assert.ok(lines.includes('log evidence (not graded): generation changed 1, activated worker 0 (absent)'));
+  assert.match(line(lines, 'b'), /: PASS$/);
 });
