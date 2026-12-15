@@ -19,6 +19,21 @@ export function nativeStub(scenario) {
     state.fixedDateNow = Date.now();
     Date.now = () => state.fixedDateNow;
   }
+  // Cells that drive the window's own poll keep every timer of a second or more by id, cancellable, and run them all
+  // on window.__runTimers(), as a clock reaching them would. Shorter waits run as usual.
+  if (state.keepLongTimers) {
+    const schedule = window.setTimeout, cancel = window.clearTimeout;
+    const kept = new Map(); let next = 1_000_000;
+    window.setTimeout = function (callback, delay, ...args) {
+      if ((delay ?? 0) < 1000) return schedule.call(this, callback, delay, ...args);
+      const id = ++next; kept.set(id, () => callback(...args)); return id;
+    };
+    window.clearTimeout = function (id) { if (kept.has(id)) kept.delete(id); else cancel.call(this, id); };
+    window.__runTimers = async () => {
+      const due = [...kept.entries()]; kept.clear();
+      for (const [, run] of due) await run();
+    };
+  }
   if (state.trackOwnerTimer) {
     const schedule = window.setTimeout;
     window.setTimeout = function (callback, delay, ...args) {
@@ -60,8 +75,21 @@ export function nativeStub(scenario) {
         if (state.appUpdateAfterCheck && args?.manual === true) state.appUpdate = state.appUpdateAfterCheck;
         return state.appUpdate ?? { phase: "unconfigured" };
       }
-      if (command === "app_update_receipt") return state.appReceipt;
-      if (command === "app_update_service_record") return state.serviceRecord ?? null;
+      // The agreed contract, for the cells that set `resultScript`: each ask takes the next scripted answer — a deferred
+      // one, a rejection, or an outcome kept and handed out again on later asks. Counts every kind. Other cells keep the
+      // bare record of today's reader.
+      if (command === "app_update_receipt") {
+        if (!state.resultScript) return state.appReceipt;
+        state.resultAsks = (state.resultAsks ?? 0) + 1;
+        let next = state.resultScript.length > 1 ? state.resultScript.shift() : state.resultScript[0];
+        // An entry can move the app on as it answers: { answer, set } applies `set` to the stub's state first.
+        if (next && next.answer !== undefined) { Object.assign(state, next.set ?? {}); if (next.set && "statusRefusal" in next.set && next.set.statusRefusal === undefined) delete state.statusRefusal; next = next.answer; }
+        if (next === "reject") { state.resultRejected = (state.resultRejected ?? 0) + 1; throw new Error("The window could not reach the app."); }
+        if (next.deferred) { state.resultDeferred = (state.resultDeferred ?? 0) + 1; return next; }
+        if (state.resultKept?.attempt !== next.attempt) { state.resultTakes = (state.resultTakes ?? 0) + 1; state.resultKept = next; }
+        return next;
+      }
+      if (command === "app_update_service_record") { state.serviceRecordReads = (state.serviceRecordReads ?? 0) + 1; return state.serviceRecord ?? null; }
       if (command === "app_platform") return state.platform ?? "darwin";
       if (command === "linux_package_format") return state.linuxPackage ?? null;
       if (command === "app_update_apply") {
@@ -1453,7 +1481,65 @@ const appsScenarios = [
     assert.equal(await page.locator('[data-app="pi"] .app-action button').count(), 0);
   } },
 ];
+// A window that settled on a start-up result, then a later setup: held, a status push while held, two answers that
+// cannot say with a push after each, the bound with Check again at the third, then the confirmed end. And a late code
+// 25 that offers Install again and dispatches nothing by itself. Driven on the window's own poll by running its kept timers.
+const heldOutcome = (attempt, taken, result) => ({ attempt, taken, result });
+const startupSuccess = heldOutcome("p-1", "startup", { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true });
+const lateSuccess = heldOutcome("p-2", "late", { schema: 1, from: "0.156.0", target: "0.156.0", phase: "installed", reopen: true });
+const pollOnce = async page => { await page.evaluate(() => window.__runTimers()); await page.waitForTimeout(150); };
+const pushNow = page => page.evaluate(() => window.__pushStatus?.());
+const earlyWindowRenderScenarios = [
+  ...["unknown", "reject"].map(miss => ({
+    name: `setup-held-two-${miss === "reject" ? "rejected" : "unknown"}-then-bound-then-end`,
+    state: { installed: true, signedIn: true, connected: true, platform: "win32", arch: "x64", autoUpdates: false, update: { ...update, automatic: false }, recordApplyVersion: true, keepLongTimers: true,
+      appUpdate: { phase: "current" },
+      resultScript: [startupSuccess, startupSuccess, { deferred: "held" }, miss === "reject" ? "reject" : { deferred: "unknown" }, miss === "reject" ? "reject" : { deferred: "unknown" }, miss === "reject" ? "reject" : { deferred: "unknown" }, lateSuccess] },
+    expect: async page => {
+      await page.waitForFunction(() => typeof window.__pushStatus === "function" && typeof window.__runTimers === "function");
+      await pollOnce(page);
+      // held, and a push while held
+      await pollOnce(page); await pushNow(page); await page.waitForTimeout(150);
+      assert.equal(await page.locator("#connection-title").textContent(), "Cotal is updating", "held");
+      for (let n = 1; n <= 3; n++) {
+        await pollOnce(page); await pushNow(page); await page.waitForTimeout(150);
+        const title = await page.locator("#connection-title").textContent();
+        if (n < 3) assert.equal(title, "Cotal is updating", `still in progress after miss ${n}`);
+        else {
+          assert.equal(await page.locator("#recover").textContent(), "Check again", "the bound at the third");
+          assert.match(await page.locator("main").innerText(), /Cotal couldn't read the update result\./);
+        }
+      }
+      await pollOnce(page); await pushNow(page); await page.waitForTimeout(150);
+      assert.equal(await page.locator("#connection-title").textContent(), "This computer is connected", "the confirmed end");
+      assert.deepEqual(await page.evaluate(() => ({ takes: window.__renderState.resultTakes, applies: window.__renderState.appApplies ?? [], urls: window.__renderState.openedUrls ?? [] })),
+        { takes: 2, applies: [], urls: [] }, "two takes, nothing dispatched");
+    } })),
+  // Setup runs while the window is open (every request refused as setup running), then stops partway: the previous app
+  // stays and every request is refused as interrupted. Automatic updates are off, so nothing but the finish could apply.
+  { name: "setup-late-code-25-install-again-no-dispatch",
+    state: { installed: true, signedIn: true, connected: true, platform: "win32", arch: "x64", autoUpdates: false, update: { ...update, automatic: false },
+      recordApplyVersion: true, keepLongTimers: true,
+      statusRefusal: { code: "SETUP_RUNNING", message: "Cotal is being updated. This window updates when it finishes." },
+      appUpdate: { phase: "available", version: "0.161.0" },
+      resultScript: [{ deferred: "held" }, { deferred: "held" },
+        { answer: heldOutcome("p-1", "late", { schema: 1, from: "0.156.0", target: "0.161.0", phase: "failed", reopen: true, code: 25,
+          reason: "Setup code 25: Setup could not replace a file and stopped partway. Run the installer again to finish." }),
+          set: { statusRefusal: { code: "SETUP_INTERRUPTED", message: "Run the installer again to finish updating Cotal." } } }] },
+    expect: async page => {
+      await page.waitForFunction(() => typeof window.__runTimers === "function");
+      for (let i = 0; i < 4; i++) await pollOnce(page);
+      await page.waitForFunction(() => document.querySelector("#recover")?.textContent === "Install again", null, { timeout: 5000 });
+      assert.deepEqual(await page.evaluate(() => ({ takes: window.__renderState.resultTakes, presented: window.__renderState.serviceRecordReads,
+        applies: window.__renderState.appApplies ?? [], urls: window.__renderState.openedUrls ?? [] })),
+        { takes: 1, presented: 1, applies: [], urls: [] }, "the late result is taken and shown once, nothing applied by itself");
+      await page.click("#recover");
+      await page.waitForFunction(() => (window.__renderState.appApplies ?? []).length === 1, null, { timeout: 5000 });
+      assert.deepEqual(await page.evaluate(() => window.__renderState.appApplies), [{ explicit: true, version: "0.161.0" }], "one press, one apply");
+    } },
+];
 export const scenarios = [
+  ...earlyWindowRenderScenarios,
   ...appsScenarios,
   ...[false, true].map(confirm => ({
     name: `custody-recovery-${confirm ? "confirm" : "cancel"}`,
