@@ -2304,12 +2304,14 @@ function timeRelease(manager: Manager): { ms: number | undefined } {
         !sealedRestore.session.pointer!.restore!.path.startsWith("/"),
       [sealedRestore.session.pointer?.restore, sealedRestore.session.store[0]?.restore],
     );
+    // The status is a member of the repository shape only; a seat whose folder is no repository records none.
+    const recordedStatus = "status" in sealedRestore.repository ? sealedRestore.repository.status : undefined;
     // The status travels under the SAME selection rule the untracked set was produced under, or
     // every restore of a seat whose cwd is a mesh root would refuse on the control directory.
     check(
       "the recorded status excludes the control directory the capture excludes",
-      sealedRestore.repository.status === "MM tracked.txt\n?? untracked.txt\n",
-      JSON.stringify(sealedRestore.repository.status),
+      recordedStatus === "MM tracked.txt\n?? untracked.txt\n",
+      JSON.stringify(recordedStatus),
     );
 
     const restoreAt = (attempt: string, seatName = "seat") => {
@@ -2325,7 +2327,7 @@ function timeRelease(manager: Manager): { ms: number | undefined } {
     const restoredStatus = execFileSync("git", ["status", "--porcelain"], { cwd: seatCwd, encoding: "utf8" });
     check(
       "the restored tree reproduces the source's staging state, not just its file contents",
-      restoredStatus === sealedRestore.repository.status, JSON.stringify(restoredStatus),
+      restoredStatus === recordedStatus, JSON.stringify(restoredStatus),
     );
     check(
       "the staged content is restored to the index, not only to the worktree",
@@ -2552,7 +2554,7 @@ function timeRelease(manager: Manager): { ms: number | undefined } {
       });
       check(
         "a matching incarnation restores the tree and claims the successor generation",
-        execFileSync("git", ["status", "--porcelain"], { cwd: mismatchCwd, encoding: "utf8" }) === sealedRestore.repository.status &&
+        execFileSync("git", ["status", "--porcelain"], { cwd: mismatchCwd, encoding: "utf8" }) === recordedStatus &&
           loadSeatWriterGeneration(mismatchRoot, "restore-space", "seat")?.generation === 1,
       );
       rmSync(mismatchRoot, { recursive: true, force: true });
