@@ -3695,6 +3695,82 @@ test("the approval set is the managed ids whatever the held member says", async 
   }
 });
 
+const REMOVE_EXPLANATION = "The background service and the agents it runs on this computer stop. The app and Cotal in the terminal stay available. Agents on other computers keep running. Your sign-in and spaces stay in Cotal. After Set up again, you can reconnect this computer to your spaces.";
+
+test("Settings keeps the version and setup line in the portrait beside the stopped sentence", async () => {
+  const a = await stoppedSettings({ heldAgents: known(1) });
+  try {
+    assert.match(a.node("service-portrait").textContent!, /version 0\.192\.0/);
+    assert.match(a.node("service-portrait").textContent!, /set up by this app/);
+  } finally { a.dom.window.close(); }
+});
+
+test("unreadable agents and an unreadable held state show the version line then the unreadable sentence, with no second unknown sentence", async () => {
+  const a = await stoppedSettings({ agents: null, lines: null, heldAgents: { state: "unknown" } });
+  try {
+    const row = visibleText(a.node("service-manage-row"));
+    assert.equal(occurrences(row, UNREADABLE), 1);
+    assert.equal(occurrences(row, UNCHECKED) + occurrences(row, UNCHECKED_OTHER), 0);
+    assert.ok(row.indexOf("version 0.192.0") < row.indexOf(UNREADABLE), "the version line sits before the unreadable sentence");
+    assert.equal(a.node("service-manage-action").textContent, "Check again");
+  } finally { a.dom.window.close(); }
+});
+
+test("Remove with no managed agent keeps its full explanation and shows the held note once, after the explanation", async () => {
+  const a = await stoppedSettings({ heldAgents: known(2) });
+  try {
+    await a.click("remove-service");
+    const panel = visibleText(a.node("service-manage-confirmation"));
+    assert.equal(a.node("service-manage-copy").textContent, REMOVE_EXPLANATION);
+    assert.equal(occurrences(panel, heldSentence(2)), 1);
+    assert.ok(panel.indexOf(REMOVE_EXPLANATION) < panel.indexOf(heldSentence(2)));
+    assert.ok(!panel.includes(NONE));
+  } finally { a.dom.window.close(); }
+});
+
+test("Remove with a known count of zero shows no held note and never a none-running line", async () => {
+  const a = await stoppedSettings({ heldAgents: known(0) });
+  try {
+    await a.click("remove-service");
+    const panel = visibleText(a.node("service-manage-confirmation"));
+    assert.equal(a.node("service-manage-copy").textContent, REMOVE_EXPLANATION);
+    assert.ok(!panel.includes(NONE) && !panel.includes("still running while the service is stopped") && !panel.includes("couldn’t check"));
+  } finally { a.dom.window.close(); }
+});
+
+test("Restart with managed agents keeps the history warning and its accessible description and shows the held note once", async () => {
+  const a = await stoppedSettings({ agents: [reviewer.label], lines: [reviewer], heldAgents: known(2) });
+  try {
+    await a.click("restart-service");
+    assert.equal(a.node("service-manage-copy").textContent, "Restarting can interrupt work in progress. Some agents may lose their conversation history. Affected agents:");
+    assert.ok((a.node("service-manage-title").getAttribute("aria-describedby") ?? "").split(/\s+/).includes("service-manage-copy"));
+    assert.equal(occurrences(visibleText(a.node("service-manage-confirmation")), heldSentence(2)), 1);
+  } finally { a.dom.window.close(); }
+});
+
+test("the held note is said once across the summary and an open review", async () => {
+  const a = await stoppedSettings({ heldAgents: known(2) });
+  try {
+    assert.equal(occurrences(visibleText(a.node("service-manage-row")), heldSentence(2)), 1);
+    await a.click("restart-service");
+    assert.equal(occurrences(visibleText(a.node("service-manage-row")), heldSentence(2)), 1, "the note is said once across the summary and the review");
+    await a.click("service-manage-cancel");
+    assert.equal(occurrences(visibleText(a.node("service-manage-row")), heldSentence(2)), 1, "and returns once when the review closes");
+  } finally { a.dom.window.close(); }
+});
+
+test("no held note stays on an outcome", async () => {
+  const a = await app({ installed: true, connected: true, serviceControl: r => r.op === "service" ? { ...stoppedPortraitReply, heldAgents: known(2) }
+    : r.op === "remove-service" ? (r.confirm === true ? { state: "removed", unit: "test-service" } : { state: "needs-confirm", agents: [], lines: [] }) : undefined });
+  try {
+    await a.click("view-settings");
+    await a.click("remove-service");
+    await a.click("service-manage-confirm");
+    const row = visibleText(a.node("service-manage-row"));
+    assert.ok(!row.includes("still running while the service is stopped") && !row.includes("couldn’t check") && !row.includes(NONE));
+  } finally { a.dom.window.close(); }
+});
+
 test("connected and pending spaces retain the connected view and waiting row", async () => {
   const a = await app({ installed: true, connected: true, count: 2, serviceState: "approval-pending" });
   try {
