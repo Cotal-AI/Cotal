@@ -5782,3 +5782,117 @@ for (const outcome of ["success", "partial", "refusal", "unknown"]) {
     assert.doesNotMatch(copy, /(?:acme-team|research):/, `E5: ${outcome} outcome does not use raw slug labels`);
   });
 }
+
+// An agent row whose agent goes missing and returns while the row's removal fade runs. A paused fade ends only when the cell finishes it.
+const returnState = { installed: true, signedIn: true, connected: true, agentTerminal: true, agents: [runningWriter] };
+const returnCounts = { omitted: "(could not read)", empty: "(0)", unreadable: "(could not read)" };
+const returnOps = ["agent-stop", "agent-terminal"];
+const rowsShown = page => page.locator("#agent-list .agent-row").count();
+const buttonsShown = page => page.locator("#agent-list button").count();
+const enabledShown = page => page.locator("#agent-list button:visible:enabled").count();
+const focusedId = page => page.evaluate(() => document.activeElement?.id);
+const countIs = (page, text) => page.waitForFunction(text => document.querySelector("#agents-heading .agent-count")?.textContent === text, text, PRESS_READ);
+const pushAgents = (page, kind) => page.evaluate(({ kind, row }) => {
+  const state = window.__renderState, agent = row.agents[0];
+  const marked = { ...agent, model: "pushed-model" };
+  state.omitAgents = kind === "omitted";
+  state.agents = { omitted: [], empty: [], unreadable: [{ space: row.space, state: "unreadable" }], present: [row],
+    marked: [{ ...row, agents: [marked] }], replaced: [{ ...row, agents: [{ ...marked, lifecycleUid: "lc-writer-2" }] }] }[kind];
+  window.__pushStatus();
+}, { kind, row: runningWriter });
+const holdFades = page => page.evaluate(() => {
+  const animate = Element.prototype.animate;
+  window.__fades = [];
+  Element.prototype.animate = function (...args) {
+    const animation = animate.apply(this, args);
+    if (this.classList.contains("agent-row")) { animation.pause(); window.__fades.push(animation); }
+    return animation;
+  };
+});
+const holdAgentRequests = page => page.evaluate(() => {
+  const invoke = window.__TAURI_INTERNALS__.invoke;
+  window.__agentRequests = [];
+  window.__TAURI_INTERNALS__.invoke = (command, args) => {
+    if (command !== "daemon_request" || !["agent-stop", "agent-terminal"].includes(args.request.op)) return invoke(command, args);
+    window.__agentRequests.push(args.request);
+    return new Promise(resolve => { window.__releaseAgent = () => resolve({ v: 1, event: "result", ok: false, error: { code: "TARGET_NOT_FOUND", message: "The selected local agent is no longer running." } }); });
+  };
+});
+const readyReturnRow = async (page, prepare) => {
+  await page.locator("#agent-list .agent-row button:visible").first().waitFor();
+  await prepare(page);
+};
+const leave = async (page, kind) => { await pushAgents(page, kind); await countIs(page, returnCounts[kind]); };
+const comeBack = async (page) => {
+  await pushAgents(page, "present");
+  await countIs(page, "(1)");
+  await page.evaluate(() => { for (const fade of window.__fades) fade.finish(); });
+  await page.waitForTimeout(230);
+};
+const expectReturned = async (page, label) => {
+  assert.equal(await rowsShown(page), 1, `${label}: rows`);
+  assert.equal(await enabledShown(page), 2, `${label}: enabled buttons`);
+  assert.equal(await page.locator("#agents-heading .agent-count").textContent(), "(1)", `${label}: count`);
+};
+
+for (const kind of Object.keys(returnCounts)) {
+  scenarios.push({
+    name: `agents-row-return-bug-${kind}`,
+    state: returnState,
+    act: page => readyReturnRow(page, holdFades),
+    expect: async page => {
+      await leave(page, kind);
+      await comeBack(page);
+      await expectReturned(page, `${kind}, back within the fade`);
+    },
+  });
+  for (const op of returnOps) {
+    scenarios.push({
+      name: `agents-row-return-design-${kind}-${op}`,
+      state: returnState,
+      act: page => readyReturnRow(page, async page => { await holdFades(page); await page.locator(`#agent-list button[data-op="${op}"]`).focus(); }),
+      expect: async page => {
+        await leave(page, kind);
+        assert.equal(await rowsShown(page), 0, `${kind}: rows while the agent is missing`);
+        assert.equal(await buttonsShown(page), 0, `${kind}: buttons while the agent is missing`);
+        assert.equal(await focusedId(page), "agents-heading", `${kind}: focus while the agent is missing`);
+        await comeBack(page);
+        await expectReturned(page, `${kind}, back within the fade`);
+        assert.equal(await focusedId(page), "agents-heading", `${kind}: focus after the return`);
+      },
+    });
+  }
+}
+
+// Pressing twice sends one request. Whatever the next status says, the pressed row keeps its pending state until the held reply is released.
+const heldCases = [["design", "empty", 0], ["design", "unreadable", 0], ["control", "marked", 2], ["design", "replaced", 2]];
+for (const op of returnOps) for (const [label, kind, enabledAfter] of heldCases) {
+  scenarios.push({
+    name: `agents-row-return-held-${label}-${kind}-${op}`,
+    state: returnState,
+    act: page => readyReturnRow(page, holdAgentRequests),
+    expect: async page => {
+      await page.evaluate(op => {
+        const button = document.querySelector(`#agent-list button[data-op="${op}"]`);
+        window.__pressedButton = button;
+        button.click(); button.click();
+      }, op);
+      await page.waitForFunction(() => window.__agentRequests.length > 0, undefined, PRESS_READ);
+      assert.equal(await enabledShown(page), 0, "disabled at once");
+      assert.deepEqual(await page.evaluate(() => window.__agentRequests), [{ op, space: "acme-team", lifecycleUid: "lc-writer" }], "one request, only op, space and the original lifecycleUid");
+      await pushAgents(page, kind);
+      if (kind === "empty" || kind === "unreadable") await countIs(page, returnCounts[kind]);
+      else await page.getByText("Codex · pushed-model").waitFor();
+      if (kind === "unreadable") assert.equal(await rowsShown(page), 0, "rows after an unreadable status");
+      else assert.equal(await rowsShown(page), 1, `rows after a ${kind} status`);
+      if (kind === "empty") assert.doesNotMatch(await page.locator(".agent-time").textContent(), /^Running/, "the pending row does not claim Running");
+      if (kind === "replaced") assert.equal(await page.evaluate(() => window.__pressedButton.isConnected), false, "the pressed button is a different one");
+      assert.equal(await enabledShown(page), kind === "replaced" ? 2 : 0, `enabled buttons after a ${kind} status`);
+      await page.evaluate(() => window.__releaseAgent());
+      await page.waitForFunction(() => document.querySelector("#refusal-detail").textContent.includes("The selected local agent is no longer running."), undefined, PRESS_READ);
+      await page.waitForTimeout(300);
+      assert.equal(await page.evaluate(() => window.__agentRequests.length), 1, "no replay after TARGET_NOT_FOUND");
+      assert.equal(await enabledShown(page), enabledAfter, `enabled buttons after the reply`);
+    },
+  });
+}
