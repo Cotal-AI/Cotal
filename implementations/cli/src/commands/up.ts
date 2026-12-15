@@ -706,6 +706,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
         }
       } else if (journal && (journal.state === "commit-intent" || journal.state === "manager-committed" || journal.state === "degraded")) {
         recoveredRestore = resumeInterruptedRestore(root, journal);
+        parseResumeInventory(journal.cut.attemptId, recoveredRestore.inventory);
         pendingRestores.set(recoveredRestore.attemptId, recoveredRestore);
       } else if (journal?.state === "active") {
         if (!isManagerCommittedRestore(journal))
@@ -822,6 +823,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
         pendingOrdinaryResumes.set(attemptId, pending);
       } else if (journal && (journal.state === "resume-intent" || journal.state === "resume-active" || journal.state === "resume-committed" || journal.state === "resume-degraded")) {
         const resume = readMaintenanceResumeDocument(root, journal.resume);
+        parseResumeInventory(journal.cut.attemptId, resume.inventory);
         const launch = journal.ordinaryResume.launch as {
           server?: unknown; storeDir?: unknown; maxFileStore?: unknown; runtime?: unknown; detached?: unknown;
           serverName?: unknown; serverNonce?: unknown;
