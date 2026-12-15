@@ -66,6 +66,8 @@ interface Space { readonly space: string; readonly instance: string; readonly co
 interface Fixture { readonly base: string; readonly homeDir: string; readonly cotalHome: string; readonly seatRoot: string; readonly files: number; readonly largest: number; readonly total: number }
 type Pad = "realistic" | "max";
 
+// A Manager instance id is a lifecycle token, 26 to 32 lowercase letters and digits, or the cleanup record that carries it is refused as invalid.
+const INSTANCE_A = "measureheldreaderinstancea0", INSTANCE_B = "measureheldreaderinstanceb0";
 const lifecycleOf = (n: number): string => `measureheldreaderlifecycle${String(n).padStart(4, "0")}`;
 const padded = (text: string, pad: Pad): string => pad === "max" ? `${text}${" ".repeat(FILE_LIMIT - 1 - Buffer.byteLength(text))}` : `${text}\n`;
 
@@ -130,7 +132,7 @@ const fixed = (value: number): string => value.toFixed(1);
 const loadNow = (): string => loadavg()[0]!.toFixed(2);
 
 interface Group { readonly passes: Pass[]; readonly fixture: Fixture }
-const one = [{ space: "space-a", instance: "measure-held-reader-instance-a", count: RECORDS }] as const;
+const one = [{ space: "space-a", instance: INSTANCE_A, count: RECORDS }] as const;
 
 /** `PASSES` homes, each written and passed once and removed: the first reader pass after fixture creation. */
 async function firstPasses(pad: Pad): Promise<Group> {
@@ -186,7 +188,7 @@ try {
     { largestRealistic: realistic.largest, largestMax: maximal.largest, files: maximal.files, perSeat: 2, cleanupRecords: 1 });
 
   // Two spaces: the bound is aggregate, so one more than the bound across them reads unknown, and the bound itself across them reads known.
-  const two = (a: number, b: number): readonly Space[] => [{ space: "space-a", instance: "measure-held-reader-instance-a", count: a }, { space: "space-b", instance: "measure-held-reader-instance-b", count: b }];
+  const two = (a: number, b: number): readonly Space[] => [{ space: "space-a", instance: INSTANCE_A, count: a }, { space: "space-b", instance: INSTANCE_B, count: b }];
   const over = writeFixture("realistic", two(61, RECORDS + 1 - 61));
   const at = writeFixture("realistic", two(61, RECORDS - 61));
   try {
