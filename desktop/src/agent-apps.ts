@@ -265,9 +265,16 @@ export class AgentApps {
         const result = await appRequest(this.host.request, { op: "agent-apps", ...(!observeOnly && (refresh || this.waitingForAgents) ? { refresh: true } : {}) }, undefined, backgroundRead ?? false);
         if (!refresh && (this.checkingAgain || this.actionsStarted !== sentAfter)) return;
         const listedBefore = this.apps?.find(item => item.name === "codex");
+        const earlier = this.apps;
         this.apps = orderedApps(result.apps ?? []); this.error = undefined;
         // A finished update's result stands until a list is accepted; from then on the row reads what the list says.
         for (const [name, activity] of this.activity) if (activity.kind === "updated") this.activity.delete(name);
+        // A failure belongs to the app it was tried on: a list without that app, or with another package under its name, retires it.
+        for (const [name, activity] of this.activity) {
+          if (activity.kind !== "failed") continue;
+          const now = this.apps.find(app => app.name === name), before = earlier?.find(app => app.name === name);
+          if (!now || (before && before.package !== now.package)) this.activity.delete(name);
+        }
         // A failure stands while the list would still offer the same action; an unknown sign-in keeps a failed sign-in.
         for (const app of this.apps) {
           const activity = this.activity.get(app.name);
