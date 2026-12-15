@@ -31,11 +31,13 @@ export function desktopOwnershipReader(read: () => Promise<Record<string, unknow
     } finally {
       if (current === generation) {
         pending = false;
+        // Waiting checks are released before the calls below, so none of them can keep a check waiting; their continuations still
+        // run after these calls, so they read the answer as published.
+        const woken = waiting; waiting = [];
+        for (const wake of woken) wake();
         if (flipped) changed();
         if (answered && outcome !== "unknown") valid();
         if (answered && !observeOnly) settled();
-        const woken = waiting; waiting = [];
-        for (const wake of woken) wake();
       }
     }
   }
