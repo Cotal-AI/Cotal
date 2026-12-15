@@ -2655,7 +2655,10 @@ el("apps-fix-connection").addEventListener("click", () => {
   const check = ++ownerCheck;
   // A read already out is the check: the press waits on it rather than sending another or changing what that read starts.
   if (management === "other-copy" && ready && stage === "finished") void showActionProgress(progressCopy.checkConnection, async () => {
-    await (refreshOwnership.pending() ? refreshOwnership.latest() : refreshOwnership.inspect());
+    // Start a check only when none is out, then wait for whichever read is current when it ends: a newer read, such as Repair's,
+    // decides, and a superseded reply is never waited for.
+    if (!refreshOwnership.pending()) void refreshOwnership.inspect();
+    await refreshOwnership.latest();
     // Only this press's check, on a ready Home whose accepted list still says another copy, and only when the answer is unreadable.
     if (check !== ownerCheck || !ready || !refreshOwnership.unknown() || agentApps.management !== "other-copy") return;
     appsOwnerUnconfirmed = true; appsOwnerUnconfirmedList = agentApps.listsAccepted;
