@@ -463,3 +463,66 @@ test('promotion waits for the macOS jobs as well as every Linux job', () => {
   for (const name of ['native-build', 'release', ...MAC, ...LINUX]) assert.ok(needs.includes(name), `promote-release needs ${name}`);
   assert.equal(workflow.jobs.release.needs, undefined, 'the release job waits by its own loop, not by needs');
 });
+
+// ---------------------------------------------------------------------------------------------------------
+// The Linux package update proof runs alone on its dispatch, and a run without its input starts the same jobs as before.
+const PROOF_ONLY = "github.event_name == 'workflow_dispatch' && inputs.linux_package_update";
+const DEFAULT_GUARD = "!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == 'off' || !inputs.updater_windows_install_again)";
+// Each job's `if` before the proof input existed. A job that runs by default gains the one negated term and nothing else.
+const RECORDED = {
+  'render': DEFAULT_GUARD,
+  'mac-proofs': DEFAULT_GUARD,
+  'linux-package': DEFAULT_GUARD,
+  'linux-daemon': DEFAULT_GUARD,
+  'linux-systemd-installed': DEFAULT_GUARD,
+  'linux-systemd-hosted': DEFAULT_GUARD,
+  'linux-desktop-unit': DEFAULT_GUARD,
+  'linux-rpm-files': DEFAULT_GUARD,
+  'linux-deb': DEFAULT_GUARD,
+  'linux-rpm-command': DEFAULT_GUARD,
+  'native-build': "!inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == 'off' || !inputs.updater_windows_install_again)",
+  'control-feedback': undefined,
+  'mac-stage': "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')",
+  'linux-stage': "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')",
+  'updater-arm': "inputs.updater_apply",
+  'updater-followup': "inputs.updater_apply",
+  'updater-closed-window': "github.event_name == 'workflow_dispatch' && inputs.updater_closed_window",
+  'updater-closed-window-preference': "github.event_name == 'workflow_dispatch' && inputs.updater_closed_window_preference",
+  'updater-windows': "inputs.updater_apply || inputs.updater_windows_resume_service || inputs.updater_windows_idle_manager || inputs.updater_windows_automatic_agent_retry || inputs.updater_windows_install_again == 'automatic' || inputs.updater_windows_install_again == 'manual'",
+  'release': "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')",
+};
+const DEFAULTS = Object.keys(RECORDED).filter(name => RECORDED[name] === undefined || RECORDED[name].startsWith('!inputs.'));
+const runs = (condition, event, inputs) => condition === undefined || new Function('inputs', 'github', 'startsWith', `return (${condition});`)(
+  inputs, { event_name: event, ref: event === 'pull_request' ? 'refs/pull/1/merge' : 'refs/heads/branch' }, (text, prefix) => String(text).startsWith(prefix)) === true;
+
+test('the package update proof runs only on its own dispatch input', () => {
+  assert.equal(workflow.on.workflow_dispatch.inputs.linux_package_update.type, 'boolean');
+  assert.equal(workflow.on.workflow_dispatch.inputs.linux_package_update.default, false);
+  assert.equal(workflow.jobs['package-update-build'].if, PROOF_ONLY);
+  assert.equal(workflow.jobs['package-update-proof'].if, PROOF_ONLY);
+  assert.deepEqual(workflow.jobs['package-update-proof'].needs, ['package-update-build']);
+  assert.deepEqual(workflow.jobs['package-update-proof'].strategy.matrix.route, ['timer', 'cli', 'app']);
+  for (const [name, job] of Object.entries(workflow.jobs)) {
+    if (name.startsWith('package-update-')) continue;
+    assert.ok(!JSON.stringify(job.needs ?? []).includes('package-update-'), `${name} does not wait for the proof`);
+  }
+});
+
+test('every job that runs by default gains only the negated proof term, and every other job keeps its condition', () => {
+  assert.deepEqual(Object.keys(workflow.jobs).filter(name => !name.startsWith('package-update-') && name !== 'promote-release').sort(), Object.keys(RECORDED).sort());
+  for (const name of DEFAULTS) {
+    const expected = RECORDED[name] === undefined ? '!inputs.linux_package_update' : `!inputs.linux_package_update && ${RECORDED[name]}`;
+    assert.equal(workflow.jobs[name].if, expected, name);
+  }
+  for (const name of Object.keys(RECORDED).filter(name => !DEFAULTS.includes(name))) assert.equal(workflow.jobs[name].if, RECORDED[name], name);
+  assert.equal(workflow.jobs['promote-release'].if, undefined);
+});
+
+test('a pull request starts the same jobs as before, and the proof dispatch starts only the proof', () => {
+  const started = (event, inputs) => Object.keys(workflow.jobs).filter(name => name !== 'promote-release' && runs(workflow.jobs[name].if, event, inputs)).sort();
+  const before = Object.keys(RECORDED).filter(name => runs(RECORDED[name], 'pull_request', {})).sort();
+  assert.deepEqual(before, [...DEFAULTS].sort());
+  assert.deepEqual(started('pull_request', {}), before);
+  assert.deepEqual(started('schedule', {}), before);
+  assert.deepEqual(started('workflow_dispatch', { linux_package_update: true }), ['package-update-build', 'package-update-proof']);
+});
