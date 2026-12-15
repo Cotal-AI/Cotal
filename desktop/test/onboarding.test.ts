@@ -58,7 +58,7 @@ const bundle = build({ root: fileURLToPath(new URL("..", import.meta.url)), logL
   const entry = output.output.find(file => file.type === "chunk" && file.isEntry);
   assert.ok(entry && "code" in entry); return entry.code;
 });
-async function app(options: { commandLineUnavailable?: boolean; takeCommandLineNote?: () => boolean; homeStatus?: Record<string, unknown>; serviceControl?: (request: Request) => Record<string, unknown> | undefined; relocated?: string; moveFails?: string; openFails?: string; installCode?: string; logoutError?: Frame["error"] | ((r: Request & Record<string, unknown>) => Frame["error"] | undefined); repairPlan?: Record<string, unknown>; repairApply?: Record<string, unknown>; removedAccount?: boolean; managerRefused?: boolean; seedFailed?: boolean; seedRepairFails?: boolean; managerStarting?: { reason: string; startedAgoMs: number }; recovery?: boolean; browserFailureAt?: number; copyFailure?: boolean; appReceipt?: AppUpdateReceipt; serviceRecord?: { target: string; outcome: string; code: number } | null; platform?: string; appVersion?: string; update?: UpdateStatus; nativeCheckError?: boolean; nativeCheckPending?: boolean; policyError?: boolean; policyPending?: boolean; policyHold?: boolean; appUpdate?: AppUpdate; autoUpdates?: boolean; registryLatest?: string; personal?: boolean; label?: string; kind?: string; account?: Record<string, unknown>; provider?: string; link?: string; installed?: boolean; installNotAnswering?: string | boolean; connected?: boolean; count?: number; serviceState?: string; loginReason?: string; setupCode?: string; statusError?: boolean | string; interrupted?: boolean; interruptedAbout?: boolean; runningAbout?: boolean; mismatch?: boolean; loading?: boolean; otherProviderFailed?: boolean; ownProviderFailed?: boolean; oldDaemon?: boolean; switched?: boolean; credentialsKept?: { space: string; path: string; reason: string }[] } = {}, managerRows?: Record<string, unknown>[]) {
+async function app(options: { commandLineUnavailable?: boolean; takeCommandLineNote?: () => boolean; homeStatus?: Record<string, unknown>; serviceControl?: (request: Request) => Record<string, unknown> | undefined; relocated?: string; moveFails?: string; openFails?: string; installCode?: string; logoutError?: Frame["error"] | ((r: Request & Record<string, unknown>) => Frame["error"] | undefined); repairPlan?: Record<string, unknown>; repairApply?: Record<string, unknown>; removedAccount?: boolean; managerRefused?: boolean; seedFailed?: boolean; seedRepairFails?: boolean; managerStarting?: { reason: string; startedAgoMs: number }; recovery?: boolean; browserFailureAt?: number; copyFailure?: boolean; appReceipt?: AppUpdateReceipt; serviceRecord?: { target: string; outcome: string; code: number } | null; platform?: string; appVersion?: string; update?: UpdateStatus; nativeCheckError?: boolean; nativeCheckPending?: boolean; policyError?: boolean; policyPending?: boolean; policyHold?: boolean; appUpdate?: AppUpdate; autoUpdates?: boolean; registryLatest?: string; personal?: boolean; label?: string; kind?: string; account?: Record<string, unknown>; provider?: string; link?: string; installed?: boolean; installNotAnswering?: string | boolean; connected?: boolean; count?: number; serviceState?: string; loginReason?: string; setupCode?: string; statusError?: boolean | string; interrupted?: boolean; interruptedAbout?: boolean; runningAbout?: boolean; setup?: { phase: "running" | "ready" | "ended"; mutex: "held" | "released" | "unknown" }; loadedReceipt?: AppUpdateReceipt; agentsRead?: boolean; unreadableResult?: boolean; deliveryFailures?: { count: number; when: "before-take" | "after-take" }; storageFrom?: { local: Record<string, string>; session: Record<string, string> }; retainedOutcome?: { result: unknown; taken?: "startup" | "late"; attempt?: string }; sessionStorageThrows?: boolean; holdResultRead?: boolean; legacyStartup?: boolean; applyRefusedReason?: string; setupEndsAtFirstRead?: Record<string, unknown>; finishedStoppedUpdate?: string; mismatch?: boolean; loading?: boolean; otherProviderFailed?: boolean; ownProviderFailed?: boolean; oldDaemon?: boolean; switched?: boolean; credentialsKept?: { space: string; path: string; reason: string }[] } = {}, managerRows?: Record<string, unknown>[]) {
   const html = readFileSync(new URL("../index.html", import.meta.url), "utf8").replace(/<script\b[^>]*><\/script>/g, "");
   const dom = new JSDOM(html, { url: "http://localhost/", pretendToBeVisual: true, runScripts: "outside-only" });
   const win = dom.window, doc = win.document as Document;
@@ -83,7 +83,26 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
     return () => { applyWait = undefined; release(); };
   };
   let installed = options.installed ?? false, stopped = false, stoppedByYou = false;
-  let releaseLogin: (() => void) | undefined, releaseSetup: (() => void) | undefined;
+  // setup: the native side of a Windows setup the window may open during. While the handover phase is
+  // "running" every bridge request is refused as setup running; from "ready" the bridge answers. While the
+  // setup mutex is held, or cannot be told apart from held, the update result is deferred, which is not the
+  // same as no result; once the mutex is gone it is taken once, atomically, and never again.
+  // The native contract the window is held to. A record taken at process open, because no setup mutex existed then,
+  // is delivered as today: the bare result, once. Any other take is late: while the mutex is held the answer is
+  // { deferred: "held" }, while its check cannot answer { deferred: "unknown" } (never completion), and once it is
+  // absent the record is taken once and the outcome { attempt, taken: "late", result } is kept and redelivered,
+  // unchanged, to every ask in the same app process (a reload of the window included) until a new install starts.
+  // A setup that holds the mutex again drops it; that setup's end is a new attempt.
+  // taken: takes of a record from disk; delivered: answers that reached the window; after: asks after one reached it;
+  // failed: asks that rejected.
+  const startupTake = options.setup?.mutex === "released" && !options.setupEndsAtFirstRead && !options.retainedOutcome;
+  let attempts = options.retainedOutcome ? 1 : 0;
+  // The native side's own kept outcome, with its own attempt name: a reload asks the same app process.
+  let retained: { attempt: string; taken: "startup" | "late"; result: unknown } | undefined = options.retainedOutcome
+    ? { attempt: options.retainedOutcome.attempt ?? "attempt-1", taken: options.retainedOutcome.taken ?? "late", result: options.retainedOutcome.result } : undefined;
+  let failuresLeft = options.deliveryFailures?.count ?? 0, startupSuperseded = false;
+  const receiptReads = { deferred: 0, held: 0, unknown: 0, taken: options.retainedOutcome ? 1 : 0, delivered: 0, after: 0, failed: 0, loaded: 0, serviceRecord: 0 };
+  let releaseLogin: (() => void) | undefined, releaseSetup: (() => void) | undefined, releaseResultRead: (() => void) | undefined;
   let releaseOwnership: (() => void) | undefined;
   let holdManualCheck = false;
   let releaseManualCheck: (() => void) | undefined;
@@ -98,7 +117,26 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
   let clock: (() => void) | undefined;
   let now = Date.now();
   win.Date.now = () => now;
-  win.setTimeout = (fn: () => Promise<void>) => { tick = fn; return 1; }; win.clearTimeout = () => {};
+  // The setup cells keep the poll captured but let the window's short waits (250 ms and the like) run, so a wait
+  // loop in an action does not take the poll's place and never return.
+  // The setup cells run short waits (250 ms and the like) at once, and keep every longer timer by id with its due
+  // time, cancellable, so a quiet tick runs whatever is due, the poll among them, as a clock would. Other cells keep
+  // the single captured poll they were written against.
+  const timers = new Map<number, { fn: () => unknown; due: number; delay: number }>();
+  let nextTimer = 10;
+  win.setTimeout = (fn: () => Promise<void>, delay?: number) => {
+    if (options.setup && (delay ?? 0) < 1000) { realTimeout(() => void fn(), 0); return 3; }
+    if (!options.setup) { tick = fn; return 1; }
+    const id = ++nextTimer;
+    timers.set(id, { fn, due: now + (delay ?? 0), delay: delay ?? 0 });
+    return id;
+  };
+  win.clearTimeout = (id?: number) => { if (options.setup && id !== undefined) timers.delete(id); };
+  // Runs every timer due by the clock, in due order; a timer armed while they run waits for its own time.
+  const runDue = async () => {
+    const due = [...timers.entries()].filter(([, timer]) => timer.due <= now).sort((x, y) => x[1].due - y[1].due);
+    for (const [id, timer] of due) { if (!timers.has(id)) continue; timers.delete(id); await timer.fn(); }
+  };
   win.setInterval = (fn: () => void) => { clock = fn; return 2; }; win.clearInterval = () => { clock = undefined; };
   let copied = "";
   Object.defineProperty(win.navigator, "clipboard", { value: { writeText: async (value: string) => { if (options.copyFailure) throw new Error("Clipboard unavailable"); copied = value; } } });
@@ -116,6 +154,7 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
       if (cmd === "prepare_command_line") return options.commandLineUnavailable ? "tcsh" : null;
       if (cmd === "take_command_line_note") return options.takeCommandLineNote?.() ?? false;
       if (cmd === "set_connection_state") return;
+      if (cmd === "app_platform" && options.platform) return options.platform;
       nativeCalls.push(cmd);
       if (cmd === "app_update_check") {
         checkArgs.push({ manual: args.manual });
@@ -125,10 +164,55 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
         if (!args.manual && holdAutomaticCheck) await new Promise<void>(resolve => { releaseAutomaticCheck = resolve; });
         return options.appUpdate ?? { phase: "unconfigured" };
       }
-      if (cmd === "app_update_receipt") return options.appReceipt;
-      if (cmd === "app_update_service_record") return options.serviceRecord ?? null;
+      if (cmd === "app_update_receipt") {
+        if (!options.setup) return options.appReceipt;
+        // A cell can hold one read open, to see what the window shows while it waits for the answer.
+        if (options.holdResultRead) { options.holdResultRead = false; await new Promise<void>(resolve => { releaseResultRead = resolve; }); }
+        // An older result the app took at start-up, before it saw this setup's mutex.
+        if (options.loadedReceipt) {
+          const loaded = options.loadedReceipt; options.loadedReceipt = undefined; receiptReads.loaded++;
+          return options.legacyStartup ? loaded : { attempt: "attempt-0", taken: "startup", result: loaded };
+        }
+        // Setup ends between the refused about and the window's first request for the result.
+        if (options.setupEndsAtFirstRead) { const after = options.setupEndsAtFirstRead; options.setupEndsAtFirstRead = undefined; moveSetup({ phase: "ended", mutex: "released" }, after as Partial<typeof options>); }
+        // A record taken at process open: today's app hands it over bare (legacyStartup, the controls of today's
+        // reader); under the agreed contract it is { attempt, taken: "startup", result }, retained like a late one.
+        if (startupTake && options.setup.mutex === "released" && !startupSuperseded) {
+          if (options.legacyStartup) {
+            if (receiptReads.taken > 0) { receiptReads.after++; return null; }
+            receiptReads.taken++; receiptReads.delivered++;
+            return options.appReceipt ?? null;
+          }
+          if (retained === undefined) { receiptReads.taken++; attempts++; retained = { attempt: `attempt-${attempts}`, taken: "startup", result: options.appReceipt ?? null }; }
+          if (receiptReads.delivered > 0) receiptReads.after++;
+          receiptReads.delivered++;
+          return retained;
+        }
+        if (options.setup.mutex !== "released") {
+          receiptReads.deferred++; receiptReads[options.setup.mutex]++;
+          // A setup that holds the mutex again drops what was kept, a start-up result included; its end is a new, late attempt.
+          if (options.setup.mutex === "held" && retained !== undefined) { retained = undefined; receiptReads.delivered = 0; }
+          if (options.setup.mutex === "held") startupSuperseded = true;
+          return { deferred: options.setup.mutex };
+        }
+        if (receiptReads.delivered > 0) receiptReads.after++;
+        if (failuresLeft > 0 && options.deliveryFailures?.when === "before-take" && retained === undefined) {
+          failuresLeft--; receiptReads.failed++; throw new Error("The window could not reach the app.");
+        }
+        if (retained === undefined) {
+          receiptReads.taken++; attempts++;
+          retained = { attempt: `attempt-${attempts}`, taken: "late", result: options.unreadableResult ? { unreadable: true } : options.appReceipt ?? null };
+        }
+        if (failuresLeft > 0) { failuresLeft--; receiptReads.failed++; throw new Error("The window could not reach the app."); }
+        receiptReads.delivered++;
+        return retained;
+      }
+      if (cmd === "app_update_service_record") { receiptReads.serviceRecord++; return options.serviceRecord ?? null; }
       if (cmd === "app_update_apply") {
         applyArgs.push({ explicit: args.explicit });
+        // In the setup cells an apply that is accepted starts installing, as the native updater reports it.
+        if (options.setup && options.applyRefusedReason && options.appUpdate?.version) return { phase: "available", version: options.appUpdate.version, reason: options.applyRefusedReason };
+        if (options.setup && options.appUpdate?.version) options.appUpdate = { phase: "installing", version: options.appUpdate.version };
         if (applyWait) await applyWait;
         if (applyFailure) {
           fire("desktop-update", applyFailure);
@@ -145,6 +229,10 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
         return;
       }
       assert.equal(cmd, "daemon_request"); const r = args.request! as Request & { ownership?: boolean }; calls.push(r);
+      if (options.setup?.phase === "running") return { v: 1, event: "result", ok: false, error: { code: "SETUP_RUNNING", message: "Cotal is being updated. This window updates when it finishes." } } satisfies Frame;
+      // After a setup that stopped partway the app refuses every bridge request, the update preference included
+      // (app.rs run_held), until the update is finished.
+      if (options.setup && options.interrupted) return { v: 1, event: "result", ok: false, error: { code: "SETUP_INTERRUPTED", message: "Run the installer again to finish updating Cotal." } } satisfies Frame;
       const ok = (result: Record<string, unknown>): Frame => ({ v: 1, event: "result", ok: true, result });
       const serviceControl = options.serviceControl?.(r);
       if (serviceControl) return ok(serviceControl);
@@ -235,7 +323,7 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
         return ok({ idp: r.idp ?? COTAL_CLOUD_IDP, localLoginCleared: true, idpSessionRevoked: !(r as Record<string, unknown>).localOnly, disconnectedSpaces: ["team"] });
       }
       if (stopped) return { v: 1, event: "result", ok: false, error: { code: "NOT_RUNNING", message: "The background service is installed but stopped. Choose Start service to start it.", ...(stoppedByYou ? { detail: { installed: true, stopped: "by-you", ...(options.account?.mode !== "signed-out" ? { account: { idpUrl: String(options.account?.idpUrl ?? COTAL_CLOUD_IDP) } } : {}) } } : {}) } } satisfies Frame;
-      const statusPayload = () => options.homeStatus ?? ({ ...(options.recovery ? { recovery: { reason: "another-installation", owner: { kind: "cli" } } } : {}), account: options.account ? { idpUrl: COTAL_CLOUD_IDP, sub: "user-1", mode: "static", hostSupport: "none", spaces: [], ...options.account } : undefined, state: "ready", version: options.mismatch ? "old" : (options.appVersion ?? "test"), update: update ?? (options.registryLatest ? { channel: "desktop", current: options.appVersion ?? "test", latest: options.registryLatest, automatic: false, notify: true, lastResult: "available" } : undefined), managers: managerRows ?? (options.seedFailed ? [{ space: "team", state: "refused", restarts: 0, hostingIntent: true, reason: SEED_REASON, next: "correct the connector cause, run `cotal ext seed --repair` with the daemon's installed CLI, then retry setup; the daemon will retry automatically" }] : options.managerRefused ? [{ space: "team", state: "refused", restarts: 3, reason: "Manager cleanup identity differs from its recorded instance", next: "inspect the registration, then run `cotal endpoint deregister manager i-old --space team --yes`" }] : options.managerStarting ? [{ space: "team", state: "starting", reason: options.managerStarting.reason, observedAt: new Date(now - options.managerStarting.startedAgoMs).toISOString() }] : [...managers.values()]), ...options.serviceControl?.({ op: "status" }) });
+      const statusPayload = () => options.homeStatus ?? ({ ...(options.recovery ? { recovery: { reason: "another-installation", owner: { kind: "cli" } } } : {}), account: options.account ? { idpUrl: COTAL_CLOUD_IDP, sub: "user-1", mode: "static", hostSupport: "none", spaces: [], ...options.account } : undefined, state: "ready", ...(options.agentsRead ? { agents: [] } : {}), version: options.mismatch ? "old" : (options.appVersion ?? "test"), update: update ?? (options.registryLatest ? { channel: "desktop", current: options.appVersion ?? "test", latest: options.registryLatest, automatic: false, notify: true, lastResult: "available" } : undefined), managers: managerRows ?? (options.seedFailed ? [{ space: "team", state: "refused", restarts: 0, hostingIntent: true, reason: SEED_REASON, next: "correct the connector cause, run `cotal ext seed --repair` with the daemon's installed CLI, then retry setup; the daemon will retry automatically" }] : options.managerRefused ? [{ space: "team", state: "refused", restarts: 3, reason: "Manager cleanup identity differs from its recorded instance", next: "inspect the registration, then run `cotal endpoint deregister manager i-old --space team --yes`" }] : options.managerStarting ? [{ space: "team", state: "starting", reason: options.managerStarting.reason, observedAt: new Date(now - options.managerStarting.startedAgoMs).toISOString() }] : [...managers.values()]), ...options.serviceControl?.({ op: "status" }) });
       if (r.op === "status-watch") {
         if (options.interrupted) return { v: 1, event: "result", ok: false, error: { code: "SETUP_INTERRUPTED", message: "Run the installer again to finish updating Cotal." } };
         if (options.statusError) return { v: 1, event: "result", ok: false, error: { code: typeof options.statusError === "string" ? options.statusError : "NOT_ANSWERING", message: "The service did not answer." } };
@@ -295,6 +383,8 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
         }
         return ok({ launchReady: true, manager: added });
       }
+      // The setup cells' window may read its agent apps once the bridge answers; none are installed here.
+      if (options.setup && r.op === "agent-apps") return ok({ management: "local", apps: [] });
       throw new Error(`Unexpected ${r.op}`);
     },
   };
@@ -305,6 +395,11 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
       super(value, base);
     }
   };
+  if (options.finishedStoppedUpdate) win.localStorage.setItem("finished-stopped-update", options.finishedStoppedUpdate);
+  if (options.sessionStorageThrows) Object.defineProperty(win, "sessionStorage", { get() { throw new Error("Session storage is unavailable."); } });
+  // A reload of the same window keeps its storage: both kinds carry over.
+  for (const [key, value] of Object.entries(options.storageFrom?.local ?? {})) win.localStorage.setItem(key, value);
+  if (!options.sessionStorageThrows) for (const [key, value] of Object.entries(options.storageFrom?.session ?? {})) win.sessionStorage.setItem(key, value);
   win.eval(await bundle); await settle();
   const node = <T extends HTMLElement = HTMLElement>(id: string) => doc.getElementById(id) as T;
   const click = async (id: string) => { node<HTMLButtonElement>(id).click(); await settle(); };
@@ -314,7 +409,19 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
   const finishPolicy = async () => { assert.ok(releasePolicy); options.policyHold = false; releasePolicy(); await settle(); };
   const pauseAutomaticCheck = () => { holdAutomaticCheck = true; };
   const finishAutomaticCheck = async () => { assert.ok(releaseAutomaticCheck); holdAutomaticCheck = false; releaseAutomaticCheck(); await settle(); };
-  return { finishPolicy, finishOwnership, pauseCheck, finishCheck, pauseAutomaticCheck, finishAutomaticCheck, failApply, returnApply, holdApply, push: async () => { pushWatchStatus?.(); await settle(); }, dom, doc, node, click, calls, urls, nativeCalls, checkArgs, applyArgs, moveArgs, options, connect: () => { managers.set(manager.space, manager); }, arm: () => { installed = true; stopped = false; stoppedByYou = false; }, stop: () => { stopped = true; stoppedByYou = false; pushWatchStatus = undefined; closeWatch?.({ v: 1, event: "result", ok: true, result: { closed: true, watchMode: "push" } }); closeWatch = undefined; return new Promise(resolve => realTimeout(resolve, 0)); }, stopByYou: () => { stopped = true; stoppedByYou = true; pushWatchStatus = undefined; closeWatch?.({ v: 1, event: "result", ok: true, result: { closed: true, watchMode: "push" } }); closeWatch = undefined; return new Promise(resolve => realTimeout(resolve, 0)); }, emit: async (event: string, payload: unknown = null) => { fire(event, payload); await settle(); }, copied: () => copied, advance: (ms: number) => { now += ms; clock?.(); }, tick: async () => { pushWatchStatus?.(); await tick?.(); await settle(); }, login: async () => { assert.ok(releaseLogin); releaseLogin(); await settle(); }, setup: async () => { assert.ok(releaseSetup); releaseSetup(); await settle(); } };
+  // Setup moves on. The window is told nothing: it learns only through what it already does.
+  function moveSetup(setup: NonNullable<typeof options.setup>, after: Partial<typeof options> = {}) {
+    Object.assign(options, after, { setup });
+    if (after.installed !== undefined) installed = after.installed;
+    if (after.connected) managers.set(manager.space, manager);
+  }
+  // The window's own poll with no new status frame pushed first.
+  const quietTick = async () => { if (options.setup) await runDue(); else await tick?.(); await settle(); };
+  const holdNextResultRead = () => { options.holdResultRead = true; };
+  const finishResultRead = async () => { assert.ok(releaseResultRead, "a result read is held"); const release = releaseResultRead; releaseResultRead = undefined; release(); await settle(); };
+  const storage = () => ({ local: { ...win.localStorage }, session: options.sessionStorageThrows ? {} : { ...win.sessionStorage } }) as { local: Record<string, string>; session: Record<string, string> };
+  const retainedAttempt = () => retained?.attempt;
+  return { moveSetup, quietTick, retainedAttempt, holdNextResultRead, finishResultRead, receiptReads, storage, finishPolicy, finishOwnership, pauseCheck, finishCheck, pauseAutomaticCheck, finishAutomaticCheck, failApply, returnApply, holdApply, push: async () => { pushWatchStatus?.(); await settle(); }, dom, doc, node, click, calls, urls, nativeCalls, checkArgs, applyArgs, moveArgs, options, connect: () => { managers.set(manager.space, manager); }, arm: () => { installed = true; stopped = false; stoppedByYou = false; }, stop: () => { stopped = true; stoppedByYou = false; pushWatchStatus = undefined; closeWatch?.({ v: 1, event: "result", ok: true, result: { closed: true, watchMode: "push" } }); closeWatch = undefined; return new Promise(resolve => realTimeout(resolve, 0)); }, stopByYou: () => { stopped = true; stoppedByYou = true; pushWatchStatus = undefined; closeWatch?.({ v: 1, event: "result", ok: true, result: { closed: true, watchMode: "push" } }); closeWatch = undefined; return new Promise(resolve => realTimeout(resolve, 0)); }, emit: async (event: string, payload: unknown = null) => { fire(event, payload); await settle(); }, copied: () => copied, advance: (ms: number) => { now += ms; clock?.(); }, tick: async () => { pushWatchStatus?.(); if (options.setup) await runDue(); else await tick?.(); await settle(); }, login: async () => { assert.ok(releaseLogin); releaseLogin(); await settle(); }, setup: async () => { assert.ok(releaseSetup); releaseSetup(); await settle(); } };
 }
 
 const installerStatus: UpdateStatus = { channel: "desktop", current: "0.164.7", latest: "0.165.0", lastCheck: "2026-11-14T07:00:00Z", lastResult: "available", automatic: false, notify: true };
@@ -1125,6 +1232,656 @@ test("a window opened during a running setup offers no retry, download or second
     assert.equal(a.node("recovery-panel").hidden, true);
     assert.equal(a.node("notice").textContent, "");
     assert.equal(a.calls.some(call => call.op === "install" || call.op === "status"), false);
+  } finally { a.dom.window.close(); }
+});
+
+// A window opened while a Windows setup still runs, then setup ends. The window is told nothing: it learns only
+// through what it already does (its own tick, being shown, focus), never from a relaunch, and it ends where a
+// window opened after the same setup is. The update result is deferred while the setup mutex is held or cannot be
+// told apart from held, deferred is not "no result", and the result is taken once, after setup ended, and never
+// again on focus, a tick or an update check. Outcomes: success, code 23 (the new service did not answer), code 25
+// (stopped partway: the previous app, the same update still offered) with its once-only automatic finish used
+// and unused, and a setup that ends with no result at all.
+const earlyTarget = "0.199.0";
+const installedReceipt = { schema: 1, from: "0.198.0", target: earlyTarget, phase: "installed", reopen: true } as AppUpdateReceipt;
+const setupEnds = {
+  "success": { installed: true, connected: true, appVersion: earlyTarget, agentsRead: true, statusError: false, interrupted: false, interruptedAbout: false,
+    appUpdate: { phase: "current" } as AppUpdate, appReceipt: installedReceipt },
+  "code 23": { installed: true, connected: false, appVersion: earlyTarget, statusError: "NOT_RUNNING", interrupted: false, interruptedAbout: false,
+    appUpdate: { phase: "current" } as AppUpdate, appReceipt: { ...installedReceipt, code: 23, outcome: "started-unconfirmed" } as AppUpdateReceipt },
+  "code 25, finish used": { installed: true, connected: true, appVersion: "0.198.0", agentsRead: true, statusError: false, interrupted: true, interruptedAbout: true,
+    appUpdate: { phase: "available", version: earlyTarget } as AppUpdate,
+    appReceipt: { schema: 1, from: "0.198.0", target: earlyTarget, phase: "failed", reopen: true, code: 25,
+      reason: "Setup code 25: Setup could not replace a file and stopped partway. Run the installer again to finish." } as AppUpdateReceipt },
+  "code 25, finish unused": { installed: true, connected: true, appVersion: "0.198.0", agentsRead: true, statusError: false, interrupted: true, interruptedAbout: true,
+    appUpdate: { phase: "available", version: earlyTarget } as AppUpdate,
+    appReceipt: { schema: 1, from: "0.198.0", target: earlyTarget, phase: "failed", reopen: true, code: 25,
+      reason: "Setup code 25: Setup could not replace a file and stopped partway. Run the installer again to finish." } as AppUpdateReceipt },
+  "no result": { installed: true, connected: true, appVersion: earlyTarget, agentsRead: true, statusError: false, interrupted: false, interruptedAbout: false,
+    appUpdate: { phase: "current" } as AppUpdate, appReceipt: undefined },
+} as const;
+type SetupEnd = keyof typeof setupEnds;
+const finishUsed = (end: SetupEnd) => end === "code 25, finish unused" ? undefined : earlyTarget;
+// Mutex held and handover phase ready: the copy is done and the bridge answers, the service is not started yet and
+// no result is written (service-update.mjs:333-346).
+const readyHeld = { installed: true, connected: false, appVersion: earlyTarget, statusError: "NOT_RUNNING", interrupted: false, interruptedAbout: false,
+  appUpdate: { phase: "current" } as AppUpdate, appReceipt: undefined };
+const ended = { phase: "ended", mutex: "released" } as const;
+type SetupApp = Awaited<ReturnType<typeof app>>;
+const seen = (a: SetupApp) => ({
+  title: a.node("connection-title").textContent,
+  description: a.node("connection-description").textContent,
+  applied: a.node("applied-update").hidden ? null : a.node("applied-update").textContent,
+  recover: a.node("recovery-panel").hidden ? null : a.node("recover").textContent,
+  version: a.node("version").textContent,
+  machine: a.node("machine-details").textContent,
+  storedFinish: a.dom.window.localStorage.getItem("finished-stopped-update"),
+});
+// The window's own ways of learning: its tick with no new status frame, being shown, focus from the tray.
+const ownTicks = async (a: SetupApp) => {
+  for (let i = 0; i < 3; i++) { a.advance(60_000); await a.quietTick(); }
+};
+const shownAndFocused = async (a: SetupApp) => {
+  await a.emit("desktop-shown"); await a.emit("desktop-tray-open");
+  a.advance(60_000); await a.tick();
+};
+// Only a window that opens after setup ended keeps the existing start-up finish for code 25 (main.ts:2710-2712). A
+// window that was already open and learns the result late makes no apply by itself: it offers Install again.
+// [Owner expectation, held apart for Core and Access: no unsolicited dispatch from a surviving window.]
+const startedNothing = (a: SetupApp, end?: SetupEnd, openedAfterSetup = false) => {
+  const automatic = openedAfterSetup && end === "code 25, finish unused" ? [{ explicit: true }] : [];
+  assert.deepEqual(a.applyArgs, automatic, "no apply of the window's own, beyond the start-up finish of a window opened after setup");
+  assert.equal(a.calls.some(call => call.op === "setup" || call.op === "install"), false, "no setup or install request");
+  assert.deepEqual(a.urls, [], "no installer opened");
+};
+const fresh = async (end: SetupEnd, legacyStartup = false) => {
+  const a = await app({ platform: "win32", finishedStoppedUpdate: finishUsed(end), setup: ended, legacyStartup, ...setupEnds[end] });
+  if (setupEnds[end].connected) a.connect();
+  await shownAndFocused(a); await ownTicks(a);
+  return a;
+};
+const expectedAfter = async (end: SetupEnd) => {
+  const a = await fresh(end, true);
+  try { return { view: seen(a), applies: [...a.applyArgs] }; } finally { a.dom.window.close(); }
+};
+type AppOptions = NonNullable<Parameters<typeof app>[0]>;
+const early = (setup: AppOptions["setup"], end: SetupEnd, state: Partial<AppOptions> = {}) =>
+  app({ platform: "win32", finishedStoppedUpdate: finishUsed(end), installed: true, appUpdate: setupEnds[end].appUpdate, setup, ...state });
+const endAndLearn = async (a: SetupApp, end: SetupEnd) => {
+  a.moveSetup(ended, setupEnds[end]);
+  await ownTicks(a);
+};
+const noSecondTake = async (a: SetupApp) => {
+  await shownAndFocused(a); await ownTicks(a);
+  await a.emit("desktop-open-settings");
+  if (!a.node("check-updates").hidden) await a.click("check-updates");
+  // A settled window keeps asking on its existing tick, so that it can see a later setup; asking again is not taking
+  // again, and the same attempt is not acted on twice.
+  const applied = seen(a).applied, applies = a.applyArgs.length;
+  const abouts = () => a.calls.filter(call => call.op === "about").length;
+  const aboutsBefore = abouts();
+  await ownTicks(a);
+  assert.equal(a.receiptReads.taken, 1, "the result is taken once");
+  assert.equal(seen(a).applied, applied, "the same attempt is not presented again");
+  assert.equal(a.applyArgs.length, applies, "and not applied again: no second automatic finish");
+  // The repeated ask is cheap: it reads the result answer only, and does not read about or ownership again each tick.
+  assert.equal(abouts(), aboutsBefore, "no about or ownership request per tick once settled");
+};
+
+// A window opened after setup ended, under today's bare start-up answer (legacy, labelled: these are the controls
+// of today's reader) and under the agreed start-up envelope { attempt, taken: "startup", result } (the contract the
+// product must meet). Only a start-up result keeps the start-up finish for code 25.
+// GREEN ON TODAY'S READER FOR THE WRONG REASON, measured (ogw30): the start-up envelope with no result. Today's reader
+// stores the envelope object as a receipt, and the first update check reading "current" drops it because its target is
+// not the app's version (main.ts:418), so the window shows no result row, which is also what the contract asks. It turns
+// red if a reader renders the envelope as a receipt before a check answers, or keeps a result row for a null result.
+for (const legacy of [true, false]) for (const end of Object.keys(setupEnds) as SetupEnd[]) {
+  test(`${legacy ? "control (today's bare start-up answer)" : "start-up envelope"}: a window opened after setup ended (${end}) takes the result once and shows it`, async () => {
+    const a = await fresh(end, legacy);
+    try {
+      assert.deepEqual({ deferred: a.receiptReads.deferred, taken: a.receiptReads.taken }, { deferred: 0, taken: 1 });
+      if (end === "success") assert.match(seen(a).applied ?? "", /0\.199\.0/);
+      if (end === "no result") assert.equal(seen(a).applied, null, "no result shows no result row");
+      if (end === "code 23") assert.equal(seen(a).recover, "Repair");
+      if (end === "code 25, finish used") assert.equal(seen(a).recover, "Install again");
+      // Unused, the window finishes the update once by itself, and the card shows that update installing.
+      if (end === "code 25, finish unused") assert.equal(a.node("connection-title").textContent, "Cotal is updating");
+      startedNothing(a, end, true);
+      await noSecondTake(a);
+    } finally { a.dom.window.close(); }
+  });
+}
+
+// Opened while setup runs (every request refused as setup running, the result deferred), then setup ends.
+for (const end of Object.keys(setupEnds) as SetupEnd[]) {
+  test(`a window opened while setup runs ends where one opened after it is (${end})`, async () => {
+    // A late code 25 is shown as a window opened after setup shows it before any finish: Install again, the once
+    // key untouched, nothing applied by itself.
+    const expected = end === "code 25, finish unused"
+      ? await expectedAfter("code 25, finish used").then(({ view }) => ({ view: { ...view, storedFinish: null }, applies: [] as { explicit?: boolean }[] }))
+      : await expectedAfter(end);
+    const a = await early({ phase: "running", mutex: "held" }, end);
+    try {
+      assert.equal(a.node("connection-title").textContent, "Cotal is updating", "opened while setup runs");
+      await ownTicks(a);
+      assert.equal(a.receiptReads.taken, 0, "nothing is taken while setup runs");
+      const before = a.calls.length;
+      await endAndLearn(a, end);
+      await shownAndFocused(a);
+      assert.deepEqual(seen(a), expected.view);
+      assert.deepEqual(a.applyArgs, expected.applies);
+      startedNothing(a, end);
+      if (!end.startsWith("code 25")) {
+        assert.ok(a.calls.slice(before).some(call => call.op === "about" && !(call as { ownership?: boolean }).ownership), "about is read again once the bridge answers");
+        assert.ok(a.calls.slice(before).some(call => call.op === "about" && (call as { ownership?: boolean }).ownership), "ownership is read once the bridge answers");
+      }
+      await noSecondTake(a);
+      if (end.startsWith("code 25")) {
+        await a.click("recover");
+        assert.equal(a.applyArgs.length, expected.applies.length + 1, "one press, one apply");
+        assert.deepEqual(a.urls, []);
+      }
+    } finally { a.dom.window.close(); }
+  });
+}
+
+// The handover says ready (so the bridge answers and nothing reads as interrupted) while the setup mutex is still
+// held and no result is written; then the mutex goes with no new status frame, so only the window's tick can learn it.
+for (const end of ["success", "code 23"] as const) {
+  test(`opened while setup runs, through ready with the mutex held, released with no new status frame (${end})`, async () => {
+    const expected = await expectedAfter(end);
+    const a = await early({ phase: "running", mutex: "held" }, end);
+    try {
+      a.moveSetup({ phase: "ready", mutex: "held" }, readyHeld);
+      await ownTicks(a); await shownAndFocused(a);
+      assert.equal(a.receiptReads.taken, 0, "ready with the mutex held is not the end of setup");
+      assert.ok(a.receiptReads.deferred > 0);
+      if (end === "success") a.connect();
+      a.moveSetup(ended, setupEnds[end]);
+      await ownTicks(a);
+      assert.deepEqual(seen(a), expected.view);
+      startedNothing(a, end);
+      await noSecondTake(a);
+    } finally { a.dom.window.close(); }
+  });
+}
+
+test("opened after ready with the mutex still held, then released with no new status frame", async () => {
+  const expected = await expectedAfter("success");
+  const a = await early({ phase: "ready", mutex: "held" }, "success", readyHeld);
+  try {
+    await ownTicks(a);
+    assert.equal(a.receiptReads.taken, 0, "the about answered, but setup has not ended");
+    a.connect();
+    a.moveSetup(ended, setupEnds.success);
+    await ownTicks(a);
+    assert.deepEqual(seen(a), expected.view);
+    startedNothing(a, "success");
+    await noSecondTake(a);
+  } finally { a.dom.window.close(); }
+});
+
+// Never seeing SETUP_RUNNING: the window opens after the handover is ready, with a successful about, a valid
+// version and a live pushed status, while the mutex is still held and no result is written. And the same from a
+// window opened during the copy, whose version is missing until the bridge answers. After the release no new
+// status frame is needed: the tick learns it even while the push watch is active.
+const readyLive = { installed: true, connected: true, appVersion: earlyTarget, agentsRead: true, statusError: false, interrupted: false, interruptedAbout: false,
+  appUpdate: { phase: "current" } as AppUpdate, appReceipt: undefined };
+for (const opened of ["after ready", "during the copy"] as const) {
+  test(`opened ${opened} with a live pushed status, released with no new status frame, shows the success`, async () => {
+    const expected = await expectedAfter("success");
+    const a = await early(opened === "after ready" ? { phase: "ready", mutex: "held" } : { phase: "running", mutex: "held" }, "success",
+      opened === "after ready" ? readyLive : {});
+    try {
+      if (opened === "during the copy") { a.moveSetup({ phase: "ready", mutex: "held" }, readyLive); await ownTicks(a); }
+      assert.ok(a.calls.some(call => call.op === "status-watch"), "the push watch is live before the release");
+      assert.equal(a.receiptReads.taken, 0, "nothing is taken while the mutex is held");
+      a.moveSetup(ended, setupEnds.success);
+      await ownTicks(a); await shownAndFocused(a); await a.push();
+      assert.deepEqual(seen(a), expected.view);
+      startedNothing(a, "success");
+      await noSecondTake(a);
+    } finally { a.dom.window.close(); }
+  });
+}
+
+// Zero deferral: about is refused as setup running at start-up, setup ends before the window's first request for the
+// result, and that first read is already the final result while the version is still unknown. The version is
+// recovered from the bridge and the result is not fetched a second time.
+for (const end of ["success", "code 23"] as const) {
+  test(`setup ends between the refused about and the first result read (${end}): version recovered, no second fetch`, async () => {
+    const expected = await expectedAfter(end);
+    const a = await early({ phase: "running", mutex: "held" }, end, { setupEndsAtFirstRead: setupEnds[end] });
+    try {
+      assert.equal(a.receiptReads.taken, 1, "the first read is the final result");
+      await ownTicks(a); await shownAndFocused(a);
+      assert.deepEqual(seen(a), expected.view);
+      startedNothing(a, end);
+      await noSecondTake(a);
+    } finally { a.dom.window.close(); }
+  });
+}
+
+// The app took an older success at start-up (updater.rs:142 ran before this setup's mutex existed), then about is
+// refused as setup running, so the version is missing. The window says the update is installing and offers no
+// installer beside it (main.ts:552 reads a missing version as a mismatch).
+// An older success the app took at start-up, before this setup's mutex existed, then about refused as setup running.
+// Kept twice: under today's bare reply (the regression the desktop review measured: Download installer beside
+// Installing Cotal, a red of today's reader) and under the start-up envelope of the agreed contract.
+// GREEN ON TODAY'S READER FOR THE WRONG REASON, measured (ogw30) and by the desktop review: under the envelope, today's
+// reader stores an object with no phase, so main.ts:552 never reads it as an installed result on another version and
+// offers no Download installer. It turns red if a reader unwraps the envelope's result while setup runs and treats a
+// missing version as a mismatch; the bare-reply arm above is the one that is red on today's reader.
+for (const legacyStartup of [true, false]) test(`an older success taken at start-up shows no Download installer beside Installing Cotal while setup runs (${legacyStartup ? "today's bare reply" : "start-up envelope"})`, async () => {
+  const a = await early({ phase: "running", mutex: "held" }, "success",
+    // The updater has not answered a check yet (the shipped setup-running fixture's "idle"); a check that reads current
+    // would drop the older result by itself (main.ts:418) and hide what the window shows before it.
+    { legacyStartup, loadedReceipt: { schema: 1, from: "0.197.0", target: "0.198.0", phase: "installed", reopen: true } as AppUpdateReceipt, appUpdate: { phase: "idle" } as AppUpdate });
+  try {
+    await ownTicks(a);
+    assert.equal(a.receiptReads.loaded, 1);
+    assert.equal(a.node("connection-description").textContent, "Installing Cotal…");
+    const retry = a.node("applied-update-retry");
+    assert.ok(retry.hidden || retry.textContent !== "Download installer", "no Download installer while setup runs");
+    startedNothing(a);
+  } finally { a.dom.window.close(); }
+});
+
+// Delivery of the result after setup ended. The native side takes the record from disk once and keeps the outcome
+// for the same attempt; an ask whose delivery was lost gets the same outcome again, and nothing is taken twice. A
+// record that cannot be read is a final answer of its own, not a lost delivery.
+const endedEarly = async (end: SetupEnd, state: Partial<AppOptions> = {}) => {
+  const a = await early({ phase: "running", mutex: "held" }, end, state);
+  await ownTicks(a);
+  a.moveSetup(ended, setupEnds[end]);
+  return a;
+};
+for (const when of ["before-take", "after-take"] as const) {
+  test(`a delivery of the result that is lost ${when === "before-take" ? "before the take" : "after the take"} is asked again and shows the same result`, async () => {
+    const expected = await expectedAfter("success");
+    const a = await endedEarly("success", { deliveryFailures: { count: 1, when } });
+    try {
+      await ownTicks(a); await shownAndFocused(a);
+      assert.equal(a.receiptReads.failed, 1, "one ask was rejected");
+      assert.equal(a.receiptReads.taken, 1, "the record is taken from disk once");
+      // The window keeps asking on its tick, so the kept answer comes back again; it is presented once. One
+      // presentation reads the service record once, and the row and card stay as they were through further polling.
+      assert.ok(a.receiptReads.delivered >= 2, `the same attempt was answered again (${a.receiptReads.delivered} answers)`);
+      assert.equal(a.receiptReads.serviceRecord, 1, "one presentation");
+      assert.deepEqual(seen(a), expected.view);
+      for (let i = 0; i < 3; i++) { a.advance(60_000); await a.quietTick(); }
+      assert.equal(a.receiptReads.serviceRecord, 1, "still one presentation after more polling");
+      assert.deepEqual(seen(a), expected.view, "the row and card are unchanged by more polling");
+      startedNothing(a, "success");
+      await noSecondTake(a);
+    } finally { a.dom.window.close(); }
+  });
+}
+
+test("an update check that reads current between the take and the delivery does not turn the result into none", async () => {
+  const expected = await expectedAfter("success");
+  const a = await endedEarly("success", { deliveryFailures: { count: 1, when: "after-take" } });
+  try {
+    a.advance(60_000); await a.quietTick();
+    assert.equal(a.receiptReads.taken, 1);
+    await a.emit("desktop-open-settings");
+    await a.click("check-updates");
+    await a.emit("desktop-open-settings");
+    await ownTicks(a); await shownAndFocused(a);
+    assert.deepEqual(seen(a), expected.view);
+    await noSecondTake(a);
+  } finally { a.dom.window.close(); }
+});
+
+test("an update check that reads current while the result is deferred does not make it none", async () => {
+  const expected = await expectedAfter("success");
+  const a = await early({ phase: "ready", mutex: "held" }, "success", readyLive);
+  try {
+    await ownTicks(a);
+    await a.emit("desktop-open-settings");
+    await a.click("check-updates");
+    assert.equal(a.receiptReads.taken, 0);
+    a.moveSetup(ended, setupEnds.success);
+    await ownTicks(a); await shownAndFocused(a);
+    assert.deepEqual(seen(a), expected.view);
+    await noSecondTake(a);
+  } finally { a.dom.window.close(); }
+});
+
+test("a result record that cannot be read is a final answer: the window says so, leaves Installing, and asks once", async () => {
+  const a = await endedEarly("success", { unreadableResult: true });
+  try {
+    await ownTicks(a); await shownAndFocused(a);
+    assert.match(a.doc.body.textContent ?? "", /Cotal couldn't read the update result\./);
+    assert.notEqual(a.node("connection-title").textContent, "Cotal is updating");
+    assert.doesNotMatch(a.doc.body.textContent ?? "", /Updated to Cotal/);
+    assert.equal(a.receiptReads.taken, 1);
+    startedNothing(a);
+    await noSecondTake(a);
+  } finally { a.dom.window.close(); }
+});
+
+test("a delivery that keeps failing is not setup running: the window leaves Installing, shows no success and starts nothing", async () => {
+  const a = await endedEarly("success", { deliveryFailures: { count: Number.POSITIVE_INFINITY, when: "after-take" } });
+  try {
+    for (let i = 0; i < 5; i++) { a.advance(60_000); await a.quietTick(); }
+    await shownAndFocused(a);
+    assert.ok(a.receiptReads.failed >= 3);
+    assert.equal(a.receiptReads.taken, 1, "never taken twice");
+    assert.notEqual(a.node("connection-title").textContent, "Cotal is updating", "no perpetual Installing");
+    assert.match(a.doc.body.textContent ?? "", /Cotal couldn't read the update result\./);
+    assert.doesNotMatch(a.doc.body.textContent ?? "", /Updated to Cotal/, "no success it was never told");
+    startedNothing(a);
+  } finally { a.dom.window.close(); }
+});
+
+// A late code 25: the surviving window gets the recoverable result and offers Install again, dispatching nothing by
+// itself; a reload of that window neither shows the result again nor acts on it, and a newer install's window does
+// not act on the old result.
+for (const sessionStorageThrows of [false, true]) test(`late code 25 offers Install again with no dispatch of its own, and a reload of the window neither re-presents nor applies it${sessionStorageThrows ? " (session storage unavailable)" : ""}`, async () => {
+  const a = await endedEarly("code 25, finish unused", { sessionStorageThrows });
+  let kept: ReturnType<SetupApp["storage"]>;
+  let attempt: string | undefined;
+  try {
+    await ownTicks(a); await shownAndFocused(a);
+    assert.deepEqual({ taken: a.receiptReads.taken, delivered: a.receiptReads.delivered > 0 }, { taken: 1, delivered: true }, "the late result was taken and reached the window");
+    assert.equal(seen(a).recover, "Install again");
+    assert.deepEqual(a.applyArgs, [], "no unsolicited dispatch");
+    kept = a.storage();
+    attempt = a.retainedAttempt();
+  } finally { a.dom.window.close(); }
+  // The same app process: the native side still holds the outcome it took, under the same attempt.
+  const reloaded = await app({ platform: "win32", installed: true, connected: true, agentsRead: true, appVersion: "0.198.0", interrupted: true, interruptedAbout: true,
+    setup: ended, storageFrom: kept!, sessionStorageThrows, appUpdate: { phase: "available", version: earlyTarget } as AppUpdate,
+    retainedOutcome: { result: setupEnds["code 25, finish unused"].appReceipt, taken: "late", attempt } });
+  try {
+    await ownTicks(reloaded); await shownAndFocused(reloaded);
+    assert.ok(reloaded.receiptReads.delivered >= 1, "the reloaded window received the retained late outcome");
+    assert.equal(reloaded.receiptReads.taken, 1, "and nothing was taken again");
+    assert.deepEqual(reloaded.applyArgs, [], "a reload does not act on the result again: it was taken late");
+    if (!sessionStorageThrows) {
+      assert.equal(reloaded.receiptReads.serviceRecord, 0, "with storage intact the reload does not present the same attempt again");
+      assert.doesNotMatch(reloaded.doc.body.textContent ?? "", /stopped partway through installing/, "and does not show it again");
+    }
+  } finally { reloaded.dom.window.close(); }
+  const newer = await app({ platform: "win32", installed: true, connected: true, agentsRead: true, appVersion: "0.200.0",
+    setup: ended, storageFrom: kept!, appUpdate: { phase: "current" } as AppUpdate });
+  try {
+    await ownTicks(newer); await shownAndFocused(newer);
+    assert.deepEqual(newer.applyArgs, [], "a newer install does not act on the old result");
+    assert.doesNotMatch(newer.doc.body.textContent ?? "", /stopped partway through installing|0\.199\.0/);
+  } finally { newer.dom.window.close(); }
+});
+
+// A late code 25 over many ticks: no apply of the window's own; one press of Install again sends one apply, and when
+// the updater refuses it, nothing follows it by itself.
+test("late code 25: no apply over many ticks, one press sends one, and a refused press is not followed by another", async () => {
+  const a = await endedEarly("code 25, finish unused", { applyRefusedReason: "An app operation is still running." });
+  try {
+    for (let i = 0; i < 5; i++) { a.advance(60_000); await a.quietTick(); }
+    await shownAndFocused(a);
+    assert.deepEqual({ taken: a.receiptReads.taken, delivered: a.receiptReads.delivered > 0 }, { taken: 1, delivered: true }, "the late result was taken and reached the window");
+    assert.deepEqual(a.applyArgs, [], "no unsolicited dispatch");
+    assert.equal(seen(a).recover, "Install again");
+    await a.click("recover");
+    for (let i = 0; i < 5; i++) { a.advance(60_000); await a.quietTick(); }
+    await shownAndFocused(a);
+    assert.deepEqual(a.applyArgs, [{ explicit: true }], "one press, one apply, and nothing after a refusal");
+  } finally { a.dom.window.close(); }
+});
+
+// Held and unknown are different answers. A setup that really runs is waited for however long it takes; only
+// consecutive answers that cannot say (an unknown mutex, or a request that rejects) end the wait, after three of them,
+// with the sentence and an action that asks for the result again. Unknown is never completion.
+test("a setup that holds its mutex for many ticks is waited for, with no warning", async () => {
+  const a = await early({ phase: "running", mutex: "held" }, "success");
+  try {
+    for (let i = 0; i < 10; i++) { a.advance(60_000); await a.quietTick(); }
+    await shownAndFocused(a);
+    assert.equal(a.node("connection-title").textContent, "Cotal is updating");
+    assert.doesNotMatch(a.doc.body.textContent ?? "", /Cotal couldn't read the update result/);
+    assert.ok(a.receiptReads.held >= 10, `the window asked on its own ticks and was told held each time (${a.receiptReads.held} held answers)`);
+    assert.equal(a.receiptReads.unknown, 0);
+    assert.equal(a.receiptReads.taken, 0);
+  } finally { a.dom.window.close(); }
+});
+
+test("three unknown answers in a row show the sentence and an action that asks for the result again", async () => {
+  const a = await early({ phase: "running", mutex: "held" }, "success");
+  try {
+    a.connect();
+    a.moveSetup({ phase: "ended", mutex: "unknown" }, setupEnds.success);
+    // Count answers, not ticks: tick until two unknown answers have reached the window, at most ten ticks.
+    for (let i = 0; i < 10 && a.receiptReads.unknown < 2; i++) { a.advance(60_000); await a.quietTick(); }
+    assert.equal(a.receiptReads.unknown, 2, "two unknown answers reached the window");
+    assert.doesNotMatch(a.doc.body.textContent ?? "", /Cotal couldn't read the update result/, "not after two");
+    a.advance(60_000); await a.quietTick();
+    assert.equal(a.receiptReads.unknown, 3, "the third unknown answer reached the window");
+    assert.match(a.doc.body.textContent ?? "", /Cotal couldn't read the update result\./);
+    assert.notEqual(a.node("connection-title").textContent, "Cotal is updating");
+    assert.doesNotMatch(a.doc.body.textContent ?? "", /Updated to Cotal/);
+    assert.equal(a.node("recovery-panel").hidden, false, "an action is offered");
+    assert.equal(a.node("recover").textContent, "Check again");
+    a.moveSetup(ended, setupEnds.success);
+    const checks = a.checkArgs.length, calls = a.calls.length, applies = a.applyArgs.length;
+    a.holdNextResultRead();
+    a.node<HTMLButtonElement>("recover").click(); await settle();
+    // One observation: it says so at once and cannot be pressed again while it runs.
+    assert.equal(a.node("recover").textContent, "Checking the update result…");
+    assert.equal(a.node<HTMLButtonElement>("recover").disabled, true);
+    await a.finishResultRead();
+    assert.equal(a.receiptReads.taken, 1, "the action read the result");
+    assert.equal(a.checkArgs.length, checks, "it does not check for updates");
+    assert.equal(a.calls.slice(calls).some(call => ["install", "setup", "start"].includes(call.op)), false, "it starts nothing");
+    assert.equal(a.applyArgs.length, applies, "it applies nothing and runs no finish");
+    assert.match(seen(a).applied ?? "", /0\.199\.0/);
+    startedNothing(a);
+  } finally { a.dom.window.close(); }
+});
+
+// A setup that starts again after the result was taken: the window goes back to waiting, and that setup's end is a
+// new attempt, presented even when its record is identical (a same-version retry).
+test("a later setup returns the window to waiting, and its identical result is a new attempt that is presented", async () => {
+  const a = await endedEarly("code 23");
+  try {
+    await ownTicks(a);
+    assert.equal(seen(a).recover, "Repair");
+    a.moveSetup({ phase: "running", mutex: "held" }, readyHeld);
+    await ownTicks(a);
+    assert.equal(a.node("connection-title").textContent, "Cotal is updating");
+    a.moveSetup(ended, setupEnds["code 23"]);
+    await ownTicks(a); await shownAndFocused(a);
+    assert.equal(a.receiptReads.taken, 2, "two setups, two takes");
+    assert.equal(seen(a).recover, "Repair", "the second, identical result is presented");
+    startedNothing(a);
+  } finally { a.dom.window.close(); }
+});
+
+// A window that settled on a result keeps asking on its existing tick, so a setup that starts later is seen: the
+// window goes back to waiting, and that setup's end is a new, late attempt that is presented and dispatches nothing.
+// First start: a start-up result, then a later setup.
+test("a window settled on a start-up result sees a later setup and presents its end as a late attempt, dispatching nothing", async () => {
+  const a = await fresh("success");
+  try {
+    a.connect();
+    await ownTicks(a);
+    assert.match(seen(a).applied ?? "", /0\.199\.0/);
+    a.moveSetup({ phase: "running", mutex: "held" }, readyHeld);
+    await ownTicks(a);
+    assert.ok(a.receiptReads.held >= 1, "the settled window asked again and saw the setup");
+    assert.equal(a.node("connection-title").textContent, "Cotal is updating");
+    a.moveSetup(ended, setupEnds["code 23"]);
+    // The window's own learning, with no status push: its ticks, being shown, and focus from the tray.
+    await ownTicks(a);
+    await a.emit("desktop-shown"); await a.emit("desktop-tray-open");
+    a.advance(60_000); await a.quietTick();
+    assert.equal(a.receiptReads.taken, 2, "the later setup's result is a new take");
+    assert.equal(seen(a).recover, "Repair", "and is presented");
+    startedNothing(a);
+    // Then a status push that answers ready at the target version retires Repair, as a real matching answer does.
+    await a.push();
+    assert.equal(seen(a).recover, null, "Repair is not kept after a matching ready answer");
+    assert.equal(a.node("connection-title").textContent, "This computer is connected");
+    assert.equal(a.receiptReads.taken, 2);
+    startedNothing(a);
+  } finally { a.dom.window.close(); }
+});
+
+// While a later setup holds the mutex, a status push from the still-running service does not end "Cotal is updating":
+// only the result's end, or the bound on answers that cannot say, does.
+test("a status push while a later setup holds the mutex keeps the window saying the update is in progress", async () => {
+  const a = await fresh("success");
+  try {
+    a.connect();
+    await ownTicks(a);
+    a.moveSetup({ phase: "running", mutex: "held" }, { ...readyLive, appVersion: earlyTarget });
+    for (let i = 0; i < 2; i++) { a.advance(60_000); await a.quietTick(); }
+    assert.ok(a.receiptReads.held >= 1);
+    assert.equal(a.node("connection-title").textContent, "Cotal is updating");
+    await a.push();
+    assert.equal(a.node("connection-title").textContent, "Cotal is updating", "a push while held does not clear it");
+    startedNothing(a);
+    // After the setup ends, its result is learned on a tick, and a matching ready push then shows the window connected.
+    a.moveSetup(ended, setupEnds.success);
+    for (let i = 0; i < 2; i++) { a.advance(60_000); await a.quietTick(); }
+    assert.equal(a.receiptReads.taken, 2, "the later setup's end is a new take");
+    await a.push();
+    assert.equal(a.node("connection-title").textContent, "This computer is connected", "a matching ready answer after the release is not held back");
+    startedNothing(a);
+  } finally { a.dom.window.close(); }
+});
+
+// A later setup was seen held, then the answers stop saying: the mutex check cannot tell, or the ask itself is
+// rejected. The update stays in progress through the first two such answers, also when a status push arrives after
+// each, and the third shows the bound with Check again. Nothing is taken or dispatched meanwhile; once the real
+// result arrives it is taken and the window is connected.
+for (const miss of ["unknown", "rejected"] as const) for (const pushed of [false, true]) {
+  test(`after a held answer, ${miss} answers keep the update in progress until the third${pushed ? ", with a status push after each" : ""}`, async () => {
+    const a = await app({ platform: "win32", setup: ended, ...setupEnds.success,
+      ...(miss === "rejected" ? { deliveryFailures: { count: 3, when: "before-take" as const } } : {}) });
+    try {
+      a.connect();
+      await ownTicks(a);
+      a.moveSetup({ phase: "running", mutex: "held" }, { ...readyLive, appVersion: earlyTarget });
+      a.advance(60_000); await a.quietTick(); await a.push();
+      assert.equal(a.node("connection-title").textContent, "Cotal is updating", "held");
+      if (miss === "unknown") a.moveSetup({ phase: "ended", mutex: "unknown" }, setupEnds.success);
+      else a.moveSetup(ended, setupEnds.success);
+      for (let n = 1; n <= 3; n++) {
+        a.advance(60_000); await a.quietTick();
+        if (pushed) await a.push();
+        assert.equal(miss === "unknown" ? a.receiptReads.unknown : a.receiptReads.failed, n, `miss ${n} reached the window`);
+        if (n < 3) assert.equal(a.node("connection-title").textContent, "Cotal is updating", `still in progress after miss ${n}`);
+        else assert.equal(seen(a).recover, "Check again", "the bound at the third");
+      }
+      assert.equal(a.receiptReads.taken, 1, "nothing taken while it could not say");
+      startedNothing(a);
+      if (miss === "unknown") a.moveSetup(ended, setupEnds.success);
+      for (let i = 0; i < 2; i++) { a.advance(60_000); await a.quietTick(); }
+      await a.push();
+      assert.equal(a.receiptReads.taken, 2, "the real result is taken");
+      assert.equal(a.node("connection-title").textContent, "This computer is connected");
+      startedNothing(a);
+    } finally { a.dom.window.close(); }
+  });
+}
+
+// A stopped service with no problem of its own on the card: a later setup that holds its mutex shows the update in
+// progress, which is correct; it is not a higher-priority problem that the update must leave in place.
+test("a later setup that holds its mutex shows the update in progress over a stopped service with no problem of its own", async () => {
+  const a = await fresh("success");
+  try {
+    a.connect();
+    await ownTicks(a);
+    await a.stop();
+    for (let i = 0; i < 2; i++) { a.advance(60_000); await a.quietTick(); }
+    const before = a.node("connection-title").textContent;
+    assert.notEqual(before, "Cotal is updating", `before the setup the window shows its own state (${before})`);
+    assert.equal(seen(a).recover, null, "with no action");
+    const held = a.receiptReads.held;
+    a.moveSetup({ phase: "running", mutex: "held" }, {});
+    for (let i = 0; i < 2; i++) { a.advance(60_000); await a.quietTick(); }
+    assert.ok(a.receiptReads.held >= held + 1, "the window asked and was told held");
+    assert.equal(a.node("connection-title").textContent, "Cotal is updating");
+    startedNothing(a);
+  } finally { a.dom.window.close(); }
+});
+
+// A problem of higher priority already on the card, another copy running the background service, stays with its
+// Repair while a later setup holds its mutex.
+test("a held answer does not replace a higher-priority problem already standing on the card", async () => {
+  const a = await app({ platform: "win32", setup: ended, ...setupEnds.success, recovery: true });
+  try {
+    a.connect();
+    await ownTicks(a);
+    await a.finishOwnership();
+    for (let i = 0; i < 2; i++) { a.advance(60_000); await a.quietTick(); }
+    assert.equal(a.node("connection-title").textContent, "Another copy of Cotal runs the background service");
+    assert.equal(seen(a).recover, "Repair");
+    const held = a.receiptReads.held;
+    a.moveSetup({ phase: "running", mutex: "held" }, {});
+    for (let i = 0; i < 2; i++) { a.advance(60_000); await a.quietTick(); }
+    assert.ok(a.receiptReads.held >= held + 1, "the window asked and was told held");
+    assert.equal(a.node("connection-title").textContent, "Another copy of Cotal runs the background service", "the standing problem stays");
+    assert.equal(seen(a).recover, "Repair", "with its Repair");
+    assert.equal(a.calls.some(call => ["repair-plan", "repair-apply", "setup", "install"].includes(call.op)), false, "no plan, apply or setup");
+    assert.deepEqual(a.applyArgs, []);
+  } finally { a.dom.window.close(); }
+});
+
+// A start-up code 25 finished once, then a later setup ending in code 25 for the same version: the late result offers
+// Install again and applies nothing, and a reload of that window applies nothing either. No duplicate apply.
+test("a start-up code 25 finished once and a later late code 25 apply exactly once in all, across a reload", async () => {
+  const a = await fresh("code 25, finish unused");
+  let kept: ReturnType<SetupApp["storage"]>;
+  let attempt: string | undefined;
+  try {
+    await ownTicks(a);
+    assert.deepEqual(a.applyArgs, [{ explicit: true }], "the start-up finish, once");
+    a.moveSetup({ phase: "running", mutex: "held" }, { ...readyHeld, interrupted: false, interruptedAbout: false });
+    await ownTicks(a);
+    a.moveSetup(ended, { ...setupEnds["code 25, finish used"], appUpdate: { phase: "available", version: earlyTarget } as AppUpdate });
+    await ownTicks(a); await shownAndFocused(a);
+    assert.equal(a.receiptReads.taken, 2);
+    assert.equal(seen(a).recover, "Install again", "the late code 25 is offered, not acted on");
+    assert.deepEqual(a.applyArgs, [{ explicit: true }], "no second apply");
+    kept = a.storage();
+    attempt = a.retainedAttempt();
+  } finally { a.dom.window.close(); }
+  const reloaded = await app({ platform: "win32", installed: true, connected: true, agentsRead: true, appVersion: "0.198.0", interrupted: true, interruptedAbout: true,
+    setup: ended, storageFrom: kept!, appUpdate: { phase: "available", version: earlyTarget } as AppUpdate,
+    retainedOutcome: { result: setupEnds["code 25, finish used"].appReceipt, taken: "late", attempt } });
+  try {
+    await ownTicks(reloaded); await shownAndFocused(reloaded);
+    assert.ok(reloaded.receiptReads.delivered >= 1, "the reload received the retained late outcome");
+    assert.equal(reloaded.receiptReads.taken, 1, "nothing is taken again");
+    assert.equal(reloaded.receiptReads.serviceRecord, 0, "the same attempt is not presented again");
+    assert.deepEqual(reloaded.applyArgs, [], "a reload applies nothing");
+  } finally { reloaded.dom.window.close(); }
+});
+
+// Native behaviour the renderer cannot show; these wait for the native function and the hosted desktop job.
+const NOT_REACHED = "NOT REACHED: the native setup state and retained outcome do not exist yet; the hosted desktop job runs this once they do";
+test("native: a late outcome does not change whether a relaunched app reopens its window (updater.rs reopen)", { skip: NOT_REACHED }, () => {});
+test("native: a declined or skipped apply keeps an outcome the window has not received (updater.rs apply)", { skip: NOT_REACHED }, () => {});
+test("native: a setup that starts and ends between two asks leaves a newer record that the next ask takes as a new attempt", { skip: NOT_REACHED }, () => {});
+test("native: an OpenMutexW error other than not found is unknown, never absent (setup_state.rs)", { skip: NOT_REACHED }, () => {});
+test("native: only a record taken at process open, with no setup mutex then, is delivered as a start-up result", { skip: NOT_REACHED }, () => {});
+
+// The mutex check could not answer (neither present nor absent): that is not confirmed completion.
+test("a setup end that cannot be confirmed takes nothing and shows no result until it is confirmed", async () => {
+  const expected = await expectedAfter("success");
+  const a = await early({ phase: "running", mutex: "held" }, "success");
+  try {
+    a.connect();
+    a.moveSetup({ phase: "ended", mutex: "unknown" }, setupEnds.success);
+    await ownTicks(a); await shownAndFocused(a);
+    assert.equal(a.receiptReads.taken, 0, "an indeterminate read is not completion");
+    assert.equal(seen(a).applied, null, "no result is shown from an unconfirmed end");
+    a.moveSetup(ended, setupEnds.success);
+    await ownTicks(a);
+    assert.deepEqual(seen(a), expected.view);
+    await noSecondTake(a);
   } finally { a.dom.window.close(); }
 });
 
