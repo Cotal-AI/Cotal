@@ -15,7 +15,11 @@ import { daemonPaths } from "../daemon/endpoint.js";
 import { openVerified, readLine } from "../daemon/client.js";
 import { exchangeDesktopRequest, parseDesktopRequest, readDesktopRequest, runDesktopBridge } from "../daemon/desktop.js";
 import { holdLifetime } from "../daemon/lifetime.js";
-import { serveDaemon, type RunningDaemon } from "../daemon/server.js";
+import { createDiskFullState } from "../daemon/disk-state.js";
+import { serveDaemon, type DaemonRequestWorker, type RunningDaemon, type ServerCounters } from "../daemon/server.js";
+import { createHostedManagers, HostedManagerRefusal } from "../daemon/manager.js";
+import { createDaemonWorker } from "../daemon/worker.js";
+import { DAEMON_OWNER_PROTOCOLS } from "../daemon/worker-protocol.js";
 import { parseRequest } from "../daemon/protocol.js";
 import { desktopNativeFixture } from "./fixtures/daemon-desktop-native.js";
 
@@ -59,7 +63,7 @@ const paths = daemonPaths();
 const native = desktopNativeFixture(root);
 const version = (JSON.parse(readFileSync(join(repo, "bin/package.json"), "utf8")) as { version: string }).version;
 let daemon: RunningDaemon | undefined;
-async function request(value: unknown, opts: { runtime?: boolean | string; daemonHome?: string; cli?: string[]; exit?: number } = {}): Promise<Record<string, any>> {
+async function request(value: unknown, opts: { runtime?: boolean | string; daemonHome?: string; cli?: string[]; exit?: number; timeoutMs?: number } = {}): Promise<Record<string, any>> {
   const env: NodeJS.ProcessEnv = {
     HOME: process.env.HOME, COTAL_HOME: process.env.COTAL_HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
     XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR, XDG_DATA_HOME: process.env.XDG_DATA_HOME, XDG_CACHE_HOME: process.env.XDG_CACHE_HOME,
@@ -69,9 +73,9 @@ async function request(value: unknown, opts: { runtime?: boolean | string; daemo
   if (opts.runtime === false) delete env.XDG_RUNTIME_DIR;
   else if (typeof opts.runtime === "string") env.XDG_RUNTIME_DIR = opts.runtime;
   return await new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [...(typeof opts.runtime === "string" ? ["--import", noPerUserRuntime] : []), "--import", native.preload, "--import", import.meta.resolve("tsx"), join(repo, "bin/cotal.ts"), "daemon", ...(opts.cli ?? ["desktop"]), ...(opts.daemonHome ? ["--daemon-home", opts.daemonHome] : [])], { cwd: root, env: smokeTelemetryEnv(env), stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(process.execPath, [...(typeof opts.runtime === "string" ? [`--import=${noPerUserRuntime}`] : []), `--import=${native.preload}`, `--import=${import.meta.resolve("tsx")}`, join(repo, "bin/cotal.ts"), "daemon", ...(opts.cli ?? ["desktop"]), ...(opts.daemonHome ? ["--daemon-home", opts.daemonHome] : [])], { cwd: root, env: smokeTelemetryEnv(env), stdio: ["pipe", "pipe", "pipe"] });
     let stdout = "", stderr = "";
-    const deadline = setTimeout(() => { child.kill("SIGKILL"); }, 30_000);
+    const deadline = setTimeout(() => { child.kill("SIGKILL"); }, opts.timeoutMs ?? 30_000);
     child.stdout.on("data", (chunk: Buffer) => { stdout += chunk.toString(); if (stdout.length > 256 * 1024) child.kill("SIGKILL"); });
     child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString(); if (stderr.length > 256 * 1024) child.kill("SIGKILL"); });
     child.once("error", (e) => { clearTimeout(deadline); reject(e); });
@@ -304,6 +308,277 @@ try {
     rmSync(receipt); rmSync(native.unitPath);
   }
 
+  // `install` picks up an older service without touching any space. Every daemon below counts the requests its worker handles.
+  const seen: string[] = [];
+  const counters: ServerCounters = { accepted: 0, peerRejected: 0, framesDecoded: 0, requestsRefused: 0, statusAnswered: 0, spacesAnswered: 0, loginsStarted: 0, loginsRefused: 0, cancelsAnswered: 0, connectChecksAnswered: 0, registersAnswered: 0, serviceAnswered: 0, socketsRecovered: 0, connectionsResumed: 0 };
+  type Hosted = ReturnType<typeof createHostedManagers>;
+  const countingDaemon = (served: string, hosted?: (real: Hosted) => Partial<Hosted>) => serveDaemon({ paths, version: served, worker: async (opts, home, services, notify): Promise<DaemonRequestWorker> => {
+    const createManagers = (...args: Parameters<typeof createHostedManagers>): Hosted => { const real = createHostedManagers(...args); return hosted ? { ...real, ...hosted(real) } as Hosted : real; };
+    const real = await createDaemonWorker(DAEMON_OWNER_PROTOCOLS, { opts, machineHome: home, services, diskFull: createDiskFullState(notify), counters, notifyStatusWatchers: notify, createManagers });
+    return { ...real, handle: (req: Parameters<DaemonRequestWorker["handle"]>[0], ...rest: unknown[]) => { seen.push(req.op); return (real.handle as (...args: unknown[]) => unknown)(req, ...rest) as ReturnType<DaemonRequestWorker["handle"]>; } };
+  } });
+  const spaceOps = ["space-intent", "manager-start", "register", "register-again", "service-connect"];
+  const changingOps = ["stop", "start", "restart", "daemon-reload", "enable", "disable"];
+  const nativeChanges = () => native.operations().filter(op => changingOps.includes(op));
+  const olderVersion = "0.0.0-older";
+  const owned = (entry = join(repo, "bin/cotal.ts")) => {
+    mkdirSync(dirname(native.unitPath), { recursive: true, mode: 0o700 });
+    const text = `[Service]\nExecStart="${process.execPath}" "${entry}" daemon serve\n`;
+    writeFileSync(native.unitPath, text, { mode: 0o600 });
+    writeFileSync(join(paths.state, "service-unit.json"), JSON.stringify({ v: 1, unit: "cotal-daemon.service", unitPath: native.unitPath, unitSha256: createHash("sha256").update(text).digest("hex"), installedAt: new Date().toISOString() }), { mode: 0o600 });
+    return () => { rmSync(join(paths.state, "service-unit.json"), { force: true }); rmSync(native.unitPath, { force: true }); };
+  };
+  // A stand-in Manager set (the worker's own `createManagers` parameter) answers the restart fence and the resume. This harness stands no live agent and no
+  // running hosted Manager, so those two are read at the daemon's own calls. The stand-in swaps in a daemon of the served version when the recorder sees `stop`.
+  const alpha = { space: "alpha", state: "answering", restarts: 0 } as ReturnType<Hosted["all"]>[number];
+  const refuse = (code: "SEATS_ACTIVE" | "GENERATION_PENDING") => new HostedManagerRefusal(code, `hosted Manager for alpha: ${code}`, "wait");
+  const swapOnStop = (served: string, hosted?: (real: Hosted) => Partial<Hosted>) => {
+    const stops = native.operations().filter(op => op === "stop").length;
+    let swapped: Promise<void> | undefined;
+    const timer = setInterval(() => {
+      if (swapped || native.operations().filter(op => op === "stop").length === stops) return;
+      swapped = (async () => { await daemon?.close(); daemon = await countingDaemon(served, hosted); })();
+    }, 20);
+    return async () => { clearInterval(timer); await swapped; };
+  };
+  // Every row of this block records its own reading, so one failing row does not hide the rows after it. The suite ends 1 with the list.
+  const failedRows: string[] = [];
+  let rowTotal = 0;
+  const row = (id: string, name: string, ok: unknown, detail = "") => {
+    rowTotal++;
+    if (ok) { checks++; console.log(`  ✓ ${id} ${name}`); return; }
+    failedRows.push(id);
+    console.log(`  ✗ ${id} ${name}${detail ? ` | ${detail}` : ""}`);
+  };
+  const shape = (r: Record<string, any>) => JSON.stringify({ ok: r.ok, code: r.error?.code, installed: r.result?.installed, refresh: r.result?.serviceRefresh, owner: r.result?.serviceOwner, version: r.result?.status?.version });
+  const FIELD = "acceptsPending";
+  const pickup = { op: "install", [FIELD]: true };
+  const group = async (name: string, run: () => Promise<void>) => {
+    try { await run(); } catch (error) { failedRows.push(name); console.log(`  ✗ ${name} threw | ${String((error as Error).message ?? error).slice(0, 200)}`); }
+  };
+  await group("G1-controls", async () => {
+    daemon = await countingDaemon(version);
+    const undo = owned();
+    try {
+      const changes = nativeChanges().length;
+      const same = await request({ op: "install" });
+      row("R1", "install at the same version returns the installed status", same.ok === true && same.result?.installed === true && same.result.status?.version === version, shape(same));
+      row("R2", "install at the same version changes nothing native", nativeChanges().length === changes, `native changes=${nativeChanges().length - changes}`);
+    } finally { undo(); await daemon?.close(); daemon = undefined; }
+  });
+  await group("G2-unowned", async () => {
+    daemon = await countingDaemon(olderVersion);
+    try {
+      const before = native.operations().length;
+      const foreign = await request({ op: "install" });
+      row("R3", "install against an older daemon this installation does not own answers CONFLICT", foreign.ok === false && foreign.error?.code === "CONFLICT" && foreign.error.message === "an unowned daemon is already running; no service was installed", shape(foreign));
+      row("R4", "that refusal reads only the native unit directory", JSON.stringify(native.operations().slice(before)) === JSON.stringify(["directory-read"]), JSON.stringify(native.operations().slice(before)));
+    } finally { await daemon?.close(); daemon = undefined; }
+  });
+  await group("G3-older-owned", async () => {
+    daemon = await countingDaemon(olderVersion);
+    const undo = owned();
+    const settle = swapOnStop(version);
+    try {
+      const counted = await request({ op: "register", space: "counted" });
+      row("R5", "the stand-in counts a request the bridge forwards", counted.v === 1 && seen.filter(op => op === "register").length === 1, `register seen=${seen.filter(op => op === "register").length}`);
+      seen.length = 0;
+      const opsBefore = native.operations().length;
+      const picked = await request(pickup);
+      await settle();
+      row("R6", "install against an older owned daemon sends no space-intent, manager-start, registration or service-connect", spaceOps.every(op => !seen.includes(op)), `seen=${seen.join(",")}`);
+      row("R7", "install against an older owned daemon is not refused as a conflict", picked.error?.code !== "CONFLICT" && picked.ok === true && picked.result?.installed === true, shape(picked));
+      const ran = native.operations().slice(opsBefore);
+      row("R8", "the recorded service was stopped and started to load this version", ran.includes("stop") && ran.includes("start"), `native changes=${ran.filter(op => changingOps.includes(op)).length}`);
+      const after = await request({ op: "status" });
+      row("R9", "the service answers at this version after install", after.ok === true && after.result?.version === version, `status version=${after.result?.version}`);
+    } finally { await settle(); undo(); await daemon?.close(); daemon = undefined; }
+  });
+  await group("G4-other-installation", async () => {
+    daemon = await countingDaemon(olderVersion);
+    const undo = owned(join(root, "other-installation", "cotal.ts"));
+    try {
+      const changes = nativeChanges().length;
+      seen.length = 0;
+      const other = await request(pickup);
+      row("R10", "install against an older daemon another installation owns restarts nothing", nativeChanges().length === changes, `native changes=${nativeChanges().length - changes}`);
+      row("R11", "that daemon still answers at its own version", (await request({ op: "status" })).result?.version === olderVersion);
+      row("R12", "the result names the installation that owns the service, and no restart was requested", other.ok === true && other.result?.serviceOwner?.kind === "cli" && other.result?.serviceRefresh?.state !== "refreshed" && nativeChanges().length === changes, shape(other));
+      row("R13", "the closed reason is another-installation", other.result?.serviceRefresh?.state === "pending" && other.result.serviceRefresh.reason === "another-installation", shape(other));
+      row("R14", "no space operation reached the daemon while that was answered", spaceOps.every(op => !seen.includes(op)), `seen=${seen.join(",")}`);
+    } finally { undo(); await daemon?.close(); daemon = undefined; }
+  });
+  await group("G6-fence", async () => {
+    let fenced = 0;
+    daemon = await countingDaemon(olderVersion, () => ({ all: () => [alpha], prepareGenerationRestart: async () => { fenced++; throw refuse("SEATS_ACTIVE"); } }));
+    const undo = owned();
+    try {
+      seen.length = 0;
+      const changes = nativeChanges().length;
+      const held = await request(pickup);
+      row("R15", "install with a seat held asks the restart fence once", fenced === 1 && seen.includes("managers-prepare-restart"), `fence calls=${fenced}`);
+      row("R16", "the fence's refusal restarts nothing and stops no agent", nativeChanges().length === changes && !seen.includes("managers-stop"), `native changes=${nativeChanges().length - changes}`);
+      row("R17", "the result says the refresh is pending because agents are running", held.ok === true && held.result?.serviceRefresh?.state === "pending" && held.result.serviceRefresh.reason === "agents-running", shape(held));
+    } finally { undo(); await daemon?.close(); daemon = undefined; }
+  });
+  await group("G7-space-stays-on", async () => {
+    const intent = join(homeCotalDir(), "daemon", spaceSegment("alpha"), "manager-host.json");
+    mkdirSync(dirname(intent), { recursive: true, mode: 0o700 });
+    writeFileSync(intent, JSON.stringify({ v: 1, space: "alpha" }), { mode: 0o600 });
+    const resumed: boolean[] = [];
+    const resuming = () => ({ resume: async () => { resumed.push(existsSync(intent)); } });
+    daemon = await countingDaemon(olderVersion, resuming);
+    const undo = owned();
+    const settle = swapOnStop(version, resuming);
+    try {
+      seen.length = 0;
+      const picked = await request(pickup);
+      await settle();
+      await daemon?.workerReady;
+      row("R18", "install picks the older service up", picked.ok === true && picked.result?.installed === true, shape(picked));
+      row("R19", "the new daemon resumed the hosted spaces itself, from the intent still on disk", resumed.length === 2 && resumed[1] === true && existsSync(intent), `resumes=${JSON.stringify(resumed)}`);
+      row("R20", "no space operation was sent to turn that space on", spaceOps.every(op => !seen.includes(op)), `seen=${seen.join(",")}`);
+    } finally { await settle(); undo(); rmSync(dirname(intent), { recursive: true, force: true }); await daemon?.close(); daemon = undefined; }
+  });
+  await group("G8-unconfirmed", async () => {
+    daemon = await countingDaemon(olderVersion);
+    const undo = owned();
+    try {
+      const opsBefore = native.operations().length;
+      const silent = await request(pickup, { timeoutMs: 100_000 });
+      const ran = native.operations().slice(opsBefore);
+      row("R21", "install requested the restart", ran.includes("stop") && ran.includes("start"), `native changes=${ran.filter(op => changingOps.includes(op)).length}`);
+      row("R22", "a restart not confirmed within the wait answers pending and unconfirmed", silent.ok === true && silent.result?.serviceRefresh?.state === "pending" && silent.result.serviceRefresh.reason === "unconfirmed", shape(silent));
+      row("R23", "it does not answer installed with the current version", silent.result?.status?.version !== version, shape(silent));
+    } finally { undo(); await daemon?.close(); daemon = undefined; }
+  });
+  await group("G9-failed-restart", async () => {
+    const nativeContext = join(root, "native-context.json");
+    const contextBefore = readFileSync(nativeContext, "utf8");
+    let prepared = 0, aborted = 0;
+    daemon = await countingDaemon(olderVersion, () => ({ all: () => [alpha], prepareGenerationRestart: async () => { prepared++; }, abortGenerationRestart: async () => { aborted++; } }));
+    const undo = owned();
+    writeFileSync(nativeContext, JSON.stringify({ ...JSON.parse(contextBefore), failStart: true }), { mode: 0o600 });
+    try {
+      seen.length = 0;
+      const opsBefore = native.operations().length;
+      const failed = await request(pickup, { timeoutMs: 100_000 });
+      row("R24", "a failed restart answers an error, not an installed result", failed.ok === false && failed.result === undefined && typeof failed.error?.code === "string", shape(failed));
+      row("R25", "the native start was attempted", native.operations().slice(opsBefore).filter(op => op === "start").length >= 1, `starts=${native.operations().slice(opsBefore).filter(op => op === "start").length}`);
+      row("R26", "the fence was taken once and released once", prepared === 1 && aborted === 1 && seen.filter(op => op === "managers-abort-restart").length === 1, `taken=${prepared} released=${aborted}`);
+      row("R27", "no agent was stopped", !seen.includes("managers-stop") && !seen.includes("despawn"), `seen=${seen.join(",")}`);
+    } finally { writeFileSync(nativeContext, contextBefore, { mode: 0o600 }); undo(); await daemon?.close(); daemon = undefined; }
+  });
+
+  await group("G10-generation-pending", async () => {
+    daemon = await countingDaemon(olderVersion, () => ({ all: () => [alpha], prepareGenerationRestart: async () => { throw refuse("GENERATION_PENDING"); } }));
+    const undo = owned();
+    try {
+      seen.length = 0;
+      const changes = nativeChanges().length;
+      const pending = await request(pickup);
+      row("R28", "the fence answering generation-pending gives pending and generation-pending, and restarts nothing", pending.ok === true && pending.result?.serviceRefresh?.state === "pending" && pending.result.serviceRefresh.reason === "generation-pending" && nativeChanges().length === changes && !seen.includes("managers-stop"), shape(pending));
+    } finally { undo(); await daemon?.close(); daemon = undefined; }
+  });
+
+  const mainRefusal = "the installed daemon does not match this app; no service was started";
+  await group("G11-earlier-window", async () => {
+    // An earlier window sends the plain request. It must read main's refusal and change nothing, for every pending reason.
+    const plain = async (id: string, name: string, hosted: ((real: Hosted) => Partial<Hosted>) | undefined, unit: string | undefined, fenceCalls: () => number) => {
+      daemon = await countingDaemon(olderVersion, hosted);
+      const undo = owned(unit);
+      try {
+        seen.length = 0;
+        const changes = nativeChanges().length;
+        const reply = await request({ op: "install" });
+        const stayed = (await request({ op: "status" })).result?.version === olderVersion;
+        row(id, name, reply.ok === false && reply.error?.code === "CONFLICT" && reply.error.message === mainRefusal && reply.result === undefined && nativeChanges().length === changes && fenceCalls() === 0 && !seen.includes("managers-prepare-restart") && stayed, `${shape(reply)} native changes=${nativeChanges().length - changes} fence calls=${fenceCalls()}`);
+      } finally { undo(); await daemon?.close(); daemon = undefined; }
+    };
+    let asked = 0;
+    await plain("R29", "a plain install against an older owned daemon, the fence saying seats active, reads the conflict and asks nothing", () => ({ all: () => [alpha], prepareGenerationRestart: async () => { asked++; throw refuse("SEATS_ACTIVE"); } }), undefined, () => asked);
+    asked = 0;
+    await plain("R30", "a plain install, the fence saying generation-pending, reads the conflict and asks nothing", () => ({ all: () => [alpha], prepareGenerationRestart: async () => { asked++; throw refuse("GENERATION_PENDING"); } }), undefined, () => asked);
+    await plain("R31", "a plain install, nothing to confirm a restart, reads the conflict and restarts nothing", undefined, undefined, () => 0);
+    await plain("R32", "a plain install against a service another installation owns reads the conflict and names no owner", undefined, join(root, "other-installation", "cotal.ts"), () => 0);
+  });
+  await group("G12-strict-field", async () => {
+    // Only the exact request gets the pickup. Every other shape is refused by the bridge before any daemon request or native change.
+    daemon = await countingDaemon(olderVersion);
+    const undo = owned();
+    const idp = "https://example.test/api/auth";
+    const refused = async (id: string, name: string, body: Record<string, unknown>, without: Record<string, unknown>) => {
+      let parsesWithout = true;
+      try { parseDesktopRequest(without); } catch { parsesWithout = false; }
+      const frames = daemon!.counters.framesDecoded, changes = nativeChanges().length;
+      seen.length = 0;
+      const reply = await request(body);
+      row(id, name, parsesWithout && reply.ok === false && reply.error?.code === "BAD_REQUEST" && daemon!.counters.framesDecoded === frames && nativeChanges().length === changes && seen.length === 0, `${shape(reply)} parses without the field=${parsesWithout} frames=${daemon!.counters.framesDecoded - frames}`);
+    };
+    try {
+      await refused("R33", "the field as the string true is refused before any effect", { op: "install", [FIELD]: "true" }, { op: "install" });
+      await refused("R34", "the field on status is refused before any effect", { op: "status", [FIELD]: true }, { op: "status" });
+      await refused("R39", "the field as false is refused before any effect", { op: "install", [FIELD]: false }, { op: "install" });
+      await refused("R40", "the field as null is refused before any effect", { op: "install", [FIELD]: null }, { op: "install" });
+      await refused("R41", "the field as a number is refused before any effect", { op: "install", [FIELD]: 1 }, { op: "install" });
+      await refused("R42", "the field in snake case is refused before any effect", { op: "install", accepts_pending: true }, { op: "install" });
+      await refused("R43", "the field with an extra field is refused before any effect", { op: "install", [FIELD]: true, space: "alpha" }, { op: "install" });
+      await refused("R44", "the field on setup is refused before any effect", { op: "setup", space: "alpha", idp, [FIELD]: true }, { op: "setup", space: "alpha", idp });
+    } finally { undo(); await daemon?.close(); daemon = undefined; }
+  });
+  await group("G13-already-current-and-unowned", async () => {
+    daemon = await countingDaemon(version);
+    let undo = owned();
+    try {
+      const changes = nativeChanges().length;
+      const current = await request(pickup);
+      row("R36", "the field against a service already at this version answers the status with no refresh and changes nothing", current.ok === true && current.result?.installed === true && !("serviceRefresh" in (current.result ?? {})) && current.result.status?.version === version && nativeChanges().length === changes, shape(current));
+    } finally { undo(); await daemon?.close(); daemon = undefined; }
+    daemon = await countingDaemon(olderVersion);
+    try {
+      const before = native.operations().length;
+      const foreign = await request(pickup);
+      row("R37", "the field against an older daemon this installation does not own answers the unowned conflict", foreign.ok === false && foreign.error?.code === "CONFLICT" && foreign.error.message === "an unowned daemon is already running; no service was installed" && JSON.stringify(native.operations().slice(before)) === JSON.stringify(["directory-read"]), shape(foreign));
+    } finally { await daemon?.close(); daemon = undefined; }
+  });
+  await group("G14-handwritten-service", async () => {
+    // A hand-written service stands for one this daemon code cannot be: it reports no inventory, or does not know the restart fence.
+    const handwritten = async (managers: unknown[] | undefined, run: (got: string[]) => Promise<void>) => {
+      const got: string[] = [];
+      const lock = holdLifetime(paths.lock);
+      const server = createServer((sock) => {
+        sock.setEncoding("utf8");
+        let buf = "";
+        sock.on("data", (chunk: string) => {
+          buf += chunk;
+          const nl = buf.indexOf("\n");
+          if (nl < 0) return;
+          const req = JSON.parse(buf.slice(0, nl)) as { id: string; op: string };
+          buf = buf.slice(nl + 1);
+          got.push(req.op);
+          sock.end(`${JSON.stringify(req.op === "status"
+            ? { v: 1, id: req.id, ok: true, result: { state: "ready", protocol: 1, version: olderVersion, pid: process.pid, startedAt: new Date().toISOString(), uptimeMs: 10, ...(managers ? { managers } : {}), agents: [] } }
+            : { v: 1, id: req.id, ok: false, error: { code: "UNKNOWN_OP", message: `unknown op "${req.op}"` } })}\n`);
+        });
+      });
+      await new Promise<void>((resolve) => server.listen(paths.socket, () => resolve()));
+      chmodSync(paths.socket, 0o600);
+      const undo = owned();
+      try { await run(got); }
+      finally { undo(); await new Promise<void>((resolve) => server.close(() => resolve())); rmSync(paths.socket, { force: true }); lock.release(); }
+    };
+    await handwritten(undefined, async (got) => {
+      const changes = nativeChanges().length;
+      const unknown = await request(pickup);
+      row("R35", "a service that reports no inventory is refused with nothing restarted and no fence asked", unknown.ok === false && unknown.error?.code === "LIFECYCLE_BLOCKED" && unknown.error.message === "This service did not report its running agents. Nothing was restarted." && nativeChanges().length === changes && !got.includes("managers-prepare-restart"), `${shape(unknown)} native changes=${nativeChanges().length - changes} got=${got.join(",")}`);
+    });
+    await handwritten([{ space: "alpha", state: "answering", restarts: 0 }], async (got) => {
+      const changes = nativeChanges().length;
+      const earlier = await request(pickup);
+      row("R38", "a service that does not know the restart fence is refused as unsupported, with nothing restarted and no space request", earlier.ok === false && earlier.error?.code === "UNKNOWN_OP" && nativeChanges().length === changes && got.every(op => op === "status" || op === "managers-prepare-restart") && got.includes("managers-prepare-restart"), `${shape(earlier)} native changes=${nativeChanges().length - changes} got=${got.join(",")}`);
+    });
+  });
+
   // Simulate an older pre-status-watch daemon that replies UNKNOWN_OP to status-watch and answers status.
   const lock = holdLifetime(paths.lock);
   const oldServer = createServer((sock) => {
@@ -344,6 +619,8 @@ try {
   assert.equal(confirmedEmptyRestart.error?.native?.code, "SERVICE_ABSENT",
     `confirming an empty list must reach service dispatch: ${JSON.stringify(confirmedEmptyRestart)}`);
   checks++;
+  console.log(`install rows: ${rowTotal - failedRows.length} PASS, ${failedRows.length} FAIL of ${rowTotal}`);
+  assert.equal(failedRows.length, 0, `install rows that failed: ${failedRows.join(" ")}`);
   console.log(`daemon-desktop: ${checks} passed, 0 failed (native Linux IPC; no service install, login or broker)`);
 } finally {
   await daemon?.close();
