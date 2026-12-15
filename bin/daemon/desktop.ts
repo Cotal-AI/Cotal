@@ -17,7 +17,7 @@ import { holdServiceAgents, manageDesktopService, runningAgentNames, type Servic
 import { otherRuntimeRefusal } from "./guidance.js";
 import { canFixOwnedEntryModeOnPlatform, runStoppedDaemonLogout, type LogoutErrorEnvelope, type LogoutLocalStateDetail, type LogoutLocalStateFile } from "./logout-computer.js";
 import { logTimePrefix, nativeDaemonLog, nativeDaemonLogBytes, previousNativeDaemonLog } from "./native-log.js";
-import { DAEMON_MANAGER_START_READ_TIMEOUT_MS, encode, isAgentLifecycleUid, isDaemonSpaceName, type AgentRowRequest, type DaemonResponse } from "./protocol.js";
+import { DAEMON_MANAGER_START_READ_TIMEOUT_MS, encode, isAgentLifecycleUid, isDaemonSpaceName, type AgentRowRequest, type DaemonGenerationState, type DaemonResponse } from "./protocol.js";
 import { runSetup } from "./setup.js";
 import { applyRepair, planRepair, REPAIR_CONSENTS, type RepairConsent, type RepairHandover } from "./repair.js";
 import type { ServiceOwner } from "./repair.js";
@@ -569,18 +569,57 @@ function desktopReply(reply: DaemonResponse, version: string) {
 }
 
 function desktopStatus(status: import("./protocol.js").DaemonStatus, version: string) {
-  return { ...status, ...desktopActivation(status, version) };
+  const { generation: _rawGeneration, ...rest } = status;
+  return { ...rest, ...desktopActivation(status, version) };
+}
+
+const AGENTS_WAIT_PREFIX = /^(?:waiting for \d+ seat\(s\) on |The new Cotal version is waiting for the running agents to finish\.|The background service will switch to the new version after the running agents finish\.)/;
+const VALID_DAEMON_STATES = new Set<DaemonGenerationState>(["preparing", "switching", "retry-pending", "attempt-failed", "worker-restarting"]);
+type DesktopGenerationState = DaemonGenerationState | "not-confirmed";
+
+const ATTEMPT_FAILED_WAITING = "activation failed: Cotal could not switch to the new version.";
+
+function bridgeGenerationWaiting(state: DesktopGenerationState | undefined, pending: boolean): string {
+  if (pending) return "The background service will switch to the new version after the running agents finish.";
+  switch (state) {
+    case "preparing": return "The background service is preparing the installed version.";
+    case "switching": return "The background service is switching to the installed version.";
+    case "retry-pending": return "The background service will retry activating the installed version.";
+    case "attempt-failed": return ATTEMPT_FAILED_WAITING;
+    case "worker-restarting": return "The background service worker is restarting.";
+    case "not-confirmed": return "The background service version is not confirmed.";
+    default: return "The background service is checking the installed version.";
+  }
 }
 
 function desktopActivation(status: import("./protocol.js").DaemonStatus, version: string) {
   const generation = status.generation;
-  if (process.platform !== "linux") return {};
-  const compatible = status.version !== version && status.state === "ready" && typeof status.pid === "number" && typeof status.startedAt === "string";
-  const pending = generation?.installed === version && /^(?:waiting for \d+ seat\(s\) on |The new Cotal version is waiting for the running agents to finish\.|The background service will switch to the new version after the running agents finish\.)/.test(generation.waiting);
-  return { ...(compatible ? { compatibleServiceVersion: true } : {}), ...(generation ? {
-    generation: { installed: generation.installed, running: generation.running,
-      waiting: pending ? "The background service will switch to the new version after the running agents finish." : "The background service is checking the installed version." },
-  } : {}), ...(pending ? { serviceActivationPending: true } : {}) };
+  const linux = process.platform === "linux";
+  const mismatch = status.version !== version;
+  const compatible = linux && mismatch && status.state === "ready" && typeof status.pid === "number" && typeof status.startedAt === "string";
+  const pending = generation?.installed === version && (generation.agentsWaiting === true || AGENTS_WAIT_PREFIX.test(generation.waiting));
+  const hostState = generation?.state && VALID_DAEMON_STATES.has(generation.state) ? generation.state : undefined;
+  const state: DesktopGenerationState | undefined = hostState ?? (linux && mismatch ? "not-confirmed" : undefined);
+  const projectedGeneration = generation
+    ? {
+        installed: generation.installed,
+        running: generation.running,
+        ...(state ? { state } : {}),
+        waiting: bridgeGenerationWaiting(state, pending),
+      }
+    : linux && state === "not-confirmed"
+      ? {
+          installed: version,
+          running: status.version,
+          state,
+          waiting: bridgeGenerationWaiting(state, false),
+        }
+      : undefined;
+  return {
+    ...(compatible ? { compatibleServiceVersion: true } : {}),
+    ...(projectedGeneration ? { generation: projectedGeneration } : {}),
+    ...(pending ? { serviceActivationPending: true } : {}),
+  };
 }
 
 /** Only fixed text belongs in a window. Native diagnostics can contain commands, paths and task IDs. */
@@ -727,7 +766,7 @@ async function watchDesktopStatus(client: Pick<QueryOptions, "paths" | "peerUid"
           },
         },
       },
-      ...(currentStatus?.ok ? { result: { status: currentStatus.result } } : {}),
+      ...(currentStatus?.ok ? { result: { status: desktopStatus(currentStatus.result, version) } } : {}),
     });
     return;
   }
@@ -752,7 +791,7 @@ async function watchDesktopStatus(client: Pick<QueryOptions, "paths" | "peerUid"
           },
         },
       },
-      result: { status: outcome.status },
+      result: { status: desktopStatus(outcome.status, version) },
     });
     return;
   }
