@@ -310,3 +310,34 @@ for (const name of ["codex", "claude"] as const) {
     } finally { a.dom.window.close(); }
   }));
 }
+
+// A plain list that renames only the failed app (same name and package) while the notice's button has focus: the notice names the
+// app as now titled, focus stays on its button, and pressing it opens the renamed app's setup. Nothing else is sent. The same
+// list with the title unchanged is the control.
+const renameCases: { label: string; app: AgentApp; press: string; end: End; renamed: string; notice: string }[] = [
+  { label: "Jcode's install refused", app: jcode, press: "Install: Jcode", end: "refused", renamed: "Jcode Next", notice: "Cotal couldn’t install Jcode Next." },
+  { label: "Codex's sign-in refused", app: signIn("codex"), press: "Sign in: Codex", end: "refused", renamed: "Codex CLI", notice: "Codex CLI sign-in did not finish." },
+  { label: "Hermes's official uv install refused", app: hermesUv, press: "Install: Hermes", end: "refused", renamed: "Hermes Agent", notice: "Cotal couldn’t install uv for Hermes." },
+];
+for (const c of renameCases) for (const renamed of [true, false]) {
+  test(`${renamed ? "" : "control: "}${c.label} on OpenCode's setup, its button focused, then a plain list ${renamed ? `renaming it ${c.renamed}` : "with nothing changed"}: the notice and its button follow, focus stays, and Enter opens it`, reported(async () => {
+    const { a } = await failElsewhere(c);
+    try {
+      assert.equal(a.notices().length, 1, "the notice shows first");
+      a.notices()[0]!.querySelector<HTMLButtonElement>("button")!.focus();
+      const sent = a.requests().length;
+      const title = renamed ? c.renamed : c.app.title;
+      await accepted(a, [opencode, { ...c.app, title }]);
+      const shown = a.notices();
+      assert.equal(shown.length, 1, "the notice stays");
+      const button = shown[0]!.querySelector<HTMLButtonElement>("button")!;
+      assert.equal(button.textContent, `Open ${title} setup`, "the button names the app as now titled");
+      assert.equal(shown[0]!.textContent?.replace(button.textContent ?? "", "").trim(), renamed ? c.notice : c.notice.replace(c.renamed, c.app.title), "the notice's words");
+      assert.equal(a.doc.activeElement, button, "focus stays on the notice's button");
+      button.click(); await settle(); a.render();
+      assert.equal(a.detail.title.textContent, title, "pressing it opens the app's setup");
+      assert.equal(a.doc.activeElement, a.detail.title, "at its heading");
+      assert.deepEqual(a.requests().slice(sent), ["agent-apps"], "only the list was read, and pressing sent nothing");
+    } finally { a.dom.window.close(); }
+  }));
+}
