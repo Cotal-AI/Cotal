@@ -1,0 +1,2 @@
+# Seat custody: protocol v2 controller generation, one holder per custodian, fenced claims and releases.
+smoke:seat-controller-generation

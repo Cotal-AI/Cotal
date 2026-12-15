@@ -1,7 +1,6 @@
 import { rmSync } from "node:fs";
-import { DEV_OWNER, firstFreeName, managedRetirementOpId, parsePrincipalKey, rejectionText, seatCapRefused, spawnNameError, type EpEnvelopeError, type Presence } from "@cotal-ai/core";
+import { DEV_OWNER, firstFreeName, managedRetirementOpId, parsePrincipalKey, rejectionText, removeSeatStore, seatCapRefused, spawnNameError, type EpEnvelopeError, type Presence } from "@cotal-ai/core";
 import { SEAT_CAP_UNLIMITED } from "@cotal-ai/workspace";
-import { MAX_AGENTS } from "./resume.js";
 import type { ManagedAgent, FreeSlotCause, StartAgentOpts } from "./manager.js";
 import type { RetirementHold, TeardownTarget } from "./retirement.js";
 import type { AttachEndReason } from "./session/index.js";
@@ -45,6 +44,7 @@ export interface NamesCapacityDeps {
   roster(): readonly Presence[];
   agentFor(name: string): ManagedAgent | undefined;
   hasAgent(name: string): boolean;
+  hasAsleep(name: string): boolean;
   removeAgent(name: string): void;
   managedCount(): number;
   predecessor(name: string): { principal: string; lifecycleUid: string } | undefined;
@@ -70,6 +70,7 @@ export function namesCapacityDeps(m: Manager): NamesCapacityDeps {
     roster: () => m["ep"].getRoster(),
     agentFor: (name) => m["agents"].get(name),
     hasAgent: (name) => m["agents"].has(name),
+    hasAsleep: (name) => m["sleepComponent"].hasAsleep(name),
     removeAgent: (name) => { m["agents"].delete(name); },
     managedCount: () => m["agents"].size,
     predecessor: (name) => m["retirement"].predecessor(name),
@@ -158,7 +159,11 @@ export class NamesCapacity {
    *  reserves/manages/retires it OR a roster-live occupant already holds it. Pass a pre-built
    *  {@link liveRosterNames} set when checking many names in one allocation. */
   nameInUse(name: string, live: Set<string> = this.liveRosterNames()): boolean {
-    return this.deps.hasAgent(name) || this.reserved.has(name) || this.deps.hasRetirementHold(name) || live.has(name);
+    return this.deps.hasAgent(name) || this.deps.hasAsleep(name) || this.reserved.has(name) || this.deps.hasRetirementHold(name) || live.has(name);
+  }
+
+  hasAsleep(name: string): boolean {
+    return this.deps.hasAsleep(name);
   }
 
   /** First free name in the series `base`, `base_2`, `base_3`, … - checked against live slots,
@@ -214,7 +219,7 @@ export class NamesCapacity {
     // Fires once per agent on every free path (despawn / self-stop / reap / exit) via the `agents`
     // guard above; a no-op when no plane or no live session for the target.
     this.deps.endSessionsForTarget(a.name, a.lifecycleUid, typeof cause === "string" ? FREE_SLOT_ATTACH_END[cause] : "target-despawn");
-    // The turn relay's reap hook: every pending turn addressed to THIS incarnation is stamped
+    // The turn relay's reap hook: every pending run turn addressed to THIS incarnation is stamped
     // with the death, and its deadline terminal carries it as `agentDownAt`. The addressee is gone
     // and no successor may answer for it; the terminal is still the deadline's, not a new reason.
     this.deps.failSeatTurns(a.name, a.lifecycleUid);
@@ -251,6 +256,8 @@ export class NamesCapacity {
       // Settled means the file is gone or the seat never had one. A removal that failed is left to
       // the teardown, which retries it and reports what it could not remove.
       if (a.launch.source.kind !== "inline" || this.deps.dropInlineSnapshot(a.name, a.lifecycleUid)) target.snapshotSettled = true;
+      // The seat's harness store goes with it the same way, since nothing else removes it.
+      removeSeatStore(this.config.workspaceRoot, a.lifecycleUid);
       this.deps.trackDeprovision(target);
     }
   }
@@ -291,7 +298,11 @@ export class NamesCapacity {
   }
 
   occupancyText(o: Occupancy): string {
-    return `${o.used} of ${MAX_AGENTS} slots: ${o.managed} managed, ${o.reserved} reserved, ${o.cooling} cooling`;
+    return `${o.used} of ${this.config.maxAgents} slots: ${o.managed} managed, ${o.reserved} reserved, ${o.cooling} cooling`;
+  }
+
+  exceedsCapacity(o: Occupancy, additional = 1): boolean {
+    return o.used + additional > this.config.maxAgents;
   }
 
   /** The capacity refusal states the split it enforces and whether waiting can free a slot: a
@@ -303,7 +314,7 @@ export class NamesCapacity {
       : o.launching
         ? `waiting frees a slot only if an unsettled launch fails (${o.launching} pending); otherwise despawn one`
         : "waiting frees no slot; despawn one";
-    return `at capacity (${this.occupancyText(o)}); ${remedy}`;
+    return `at capacity (${this.occupancyText(o)}); ${remedy}. On an authenticated space, the owner can raise the limit with \`cotal manager set --max-agents <n>\`.`;
   }
 
   /**

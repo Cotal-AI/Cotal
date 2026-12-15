@@ -280,6 +280,10 @@ export function serviceRegisterHostRequest(r: { owner: string; endpoint: string;
       publicRequest: { requestId: r.requestId, requestDigest: r.requestDigest } } };
 }
 
+export function serviceProposalBodyDigest(body: { accountPublicKey: string; space: string; owner: string; endpoint: string; instanceId: string; clusterDigests: string[]; commands: Command[] }): string {
+  return contractDigest({ v: 1, kind: "service-proposal-body", ...body });
+}
+
 /** Structural admission of the internal register request. */
 function parseServiceRegisterRequest(raw: unknown): ServiceRegisterRequest {
   let o: Rec, input: Rec, g: Rec;
@@ -391,7 +395,7 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
   // ---- register (R1-R7) ---------------------------------------------------------------------------
 
   const proposalBodyDigest = (sel: { owner: string; endpoint: string; instanceId: string }, clusterDigests: string[], commands: Command[]) =>
-    contractDigest({ v: 1, kind: "service-proposal-body", accountPublicKey, space, ...sel, clusterDigests, commands });
+    serviceProposalBodyDigest({ accountPublicKey, space, ...sel, clusterDigests, commands });
 
   type Selector = { owner: string; endpoint: string; instanceId: string };
   type Registered = { state: "registered"; outcome: ServiceHostOutcome; operationId: string; proposalId: string; proposalDigest: string; revision: number; expiresAtMs: number; debt?: ServiceHostDebt[] };

@@ -16,13 +16,15 @@ import { openChannelRegistry } from "./channels.js";
 import { drainAndClose } from "./connection-cleanup.js";
 import { withDeadline } from "./deadline.js";
 import { watchCleanupScope } from "./endpoint-reply-waits.js";
-import { bearerRenewalDeadlineMs, RepeatedRefusal, dialerFor, authOpts, describeStatusError, expiryAwareErrorEvent, isAuthRejection, kvWatchConsumer } from "./endpoint-dial.js";
+import { bearerExpiryMs, bearerRenewalDeadlineMs, RepeatedRefusal, dialerFor, authOpts, describeStatusError, expiryAwareErrorEvent, isAuthRejection, kvWatchConsumer } from "./endpoint-dial.js";
 import type { TransportState } from "./endpoint-options.js";
 import { credsRenewalDelayMs, credsClaims } from "./identity.js";
-import { type IssuedSubjectPermission, importNativeSubjectPermissions, issuedPermitsSubject, readAcceptedRow } from "./issued-authority.js";
+import { type IssuedSubjectPermission, type IssuedSubjectPermissions, importNativeSubjectPermissions, issuedPermitsSubject, readAcceptedRow } from "./issued-authority.js";
 import { isStreamNotFound } from "./jetstream-missing.js";
-import { type NativeConnectionBinding, nativeBindingAfter, nativeConnectionBinding } from "./native-connection.js";
+import { type NativeConnectionBinding, nativeBindingAfter, nativeConnectionBinding, watchNativeConnection } from "./native-connection.js";
 import { nextHeartbeat } from "./presence-heartbeat.js";
+import { readPluginChannelRouteProjection } from "./plugin-channel-projection.js";
+import { PLUGIN_CHANNEL_ROOT } from "./plugin-channel-route.js";
 import { PRESENCE_STORAGE } from "./streams.js";
 import { presenceBucket, dmStream, dmDurable, parseSubject } from "./subjects.js";
 import { isFromSubjectSender, authenticatedMessage, isReadableMessagePart } from "./endpoint-messages.js";
@@ -85,13 +87,112 @@ export class EndpointConnection {
    *  {@link stop} or a rebuild moved the epoch retires its watch and starts that delete itself, so
    *  the same two paths wait for these first. */
   private readonly kvWatchBinds = new Set<Promise<unknown>>();
+  private readonly projectionWires = new WeakMap<NatsConnection, ReturnType<typeof watchNativeConnection>>();
+  private readonly admittedProjection = new WeakMap<NatsConnection, NativeConnectionBinding & { permissions?: IssuedSubjectPermissions }>();
+  private readonly presentedPermissions = new WeakMap<NatsConnection, () => IssuedSubjectPermissions | undefined>();
 
   constructor(private readonly identity: Readonly<EndpointIdentity>, private readonly conn: ConnectionState, private readonly lifecycle: LifecycleState, private readonly cred: CredentialState, private readonly channelRegistry: ChannelRegistryState, private readonly delivery: Readonly<DeliveryState>, private readonly deps: EndpointConnectionDeps, private readonly parts: Pick<EndpointParts, "anycastRail" | "channelDiscovery" | "consumers" | "credentials" | "deliveryLease" | "deliveryPlane" | "liveness" | "presence" | "principalServe" | "provisioning" | "reconnection" | "subscriptions">) {}
 
   private get authed() { return this.deps.authed(); }
+
+  private get mayCreatePresenceBucket(): boolean { return !this.authed && !this.identity.readOnce; }
+
+  private createPresenceBucket(kvm: Kvm): Promise<KV> {
+    return kvm.create(presenceBucket(this.identity.space), { ttl: this.identity.ttlMs, storage: PRESENCE_STORAGE });
+  }
+
+  async restorePresenceBucket(kv: KV, epoch: number): Promise<boolean> {
+    const nc = this.conn.nc;
+    const current = () => !this.lifecycle.stopped && this.lifecycle.presenceEpoch === epoch && this.conn.kv === kv;
+    if (!nc || !this.mayCreatePresenceBucket || !current()) return false;
+    // A publish with no responders also looks this way when JetStream is unavailable. Only
+    // broker-confirmed stream absence authorizes a create; never alter an existing bucket.
+    if (!await bucketExists(kv)) {
+      if (!current()) return false;
+      await this.createPresenceBucket(new Kvm(nc));
+    }
+    return current();
+  }
   private requireLifecycleUid(what: string): string { return this.deps.requireLifecycleUid(what); }
   private emitRecoverable(err: Error): void { return this.deps.emitRecoverable(err); }
   private emit(event: string, ...args: unknown[]) { return this.deps.emit(event, ...args); }
+
+  /** True only after this exact wire has a valid route. A native reconnect cannot install a new
+   *  rail or epoch over the old subscriptions. That requires the full bind path. */
+  private async validatePluginChannelProjection(nc: NatsConnection): Promise<boolean> {
+    if (this.lifecycle.stopped || this.conn.nc !== nc || nc.isClosed()) return false;
+    if (!this.authed || this.identity.dmOnly || this.identity.card.kind === "endpoint") return true;
+    let wire = this.projectionWires.get(nc);
+    if (!wire) {
+      wire = watchNativeConnection(nc, "plugin channel projection");
+      this.projectionWires.set(nc, wire);
+    }
+    const { serverId, cid } = wire.binding();
+    const permissions = this.presentedPermissions.get(nc)?.();
+    const result = await readPluginChannelRouteProjection(nc, this.identity.space).then(
+      (projection) => ({ projection }),
+      (error: unknown) => ({ error }),
+    );
+    if (this.lifecycle.stopped || this.conn.nc !== nc) return false;
+    // This status reader keeps moving while the endpoint's status handler awaits the KV read.
+    try {
+      const current = wire.binding();
+      if (current.serverId !== serverId || current.cid !== cid) return false;
+    } catch {
+      return false;
+    }
+    if ("error" in result) throw result.error;
+    const { enabled, epoch } = result.projection;
+    if (this.conn.pluginChannelEpoch !== undefined &&
+        (epoch !== this.conn.pluginChannelEpoch || enabled !== this.conn.pluginChannelsEnabled))
+      throw new Error("plugin channel routing changed; a full endpoint bind is required");
+    this.conn.pluginChannelsEnabled = enabled;
+    this.conn.pluginChannelEpoch = epoch;
+    this.admittedProjection.set(nc, { serverId, cid, permissions });
+    return true;
+  }
+
+  private channelRoutingMode(): "legacy" | "isolated" | undefined {
+    const nc = this.conn.nc;
+    if (!nc || nc.isClosed() || this.lifecycle.stopped || !this.conn.nativeBound || this.identity.dmOnly) return undefined;
+    if (!this.authed) return "legacy";
+    const admitted = this.admittedProjection.get(nc);
+    if (!admitted) return undefined;
+    try {
+      const current = this.projectionWires.get(nc)?.binding();
+      if (current?.cid !== admitted.cid || current.serverId !== admitted.serverId) return undefined;
+      return this.conn.pluginChannelsEnabled ? "isolated" : "legacy";
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Only the credential presented on this admitted wire can contribute plugin discovery rows. */
+  admittedPluginPermissions(nc: NatsConnection): IssuedSubjectPermissions | undefined {
+    if (this.conn.nc !== nc || this.channelRoutingMode() !== "isolated") return undefined;
+    return this.admittedProjection.get(nc)?.permissions;
+  }
+
+  private recoverPluginChannelsOnNativeReconnect(nc: NatsConnection): void {
+    const wire = this.projectionWires.get(nc);
+    if (!this.conn.pluginChannelsEnabled || !wire) return;
+    let validated: NativeConnectionBinding;
+    try { validated = wire.binding(); }
+    catch { return; }
+    const epoch = this.conn.pluginChannelEpoch;
+    const stillCurrent = () => {
+      if (this.lifecycle.stopped || this.conn.nc !== nc || this.conn.pluginChannelEpoch !== epoch) return false;
+      try {
+        const binding = wire.binding();
+        return binding.serverId === validated.serverId && binding.cid === validated.cid;
+      } catch {
+        return false;
+      }
+    };
+    void this.parts.consumers.recoverPluginChannels(stillCurrent).catch((error: Error) => {
+      if (stillCurrent()) this.emitRecoverable(error);
+    });
+  }
 
   async bindConnection(): Promise<void> {
     this.clearConnectionScoped();
@@ -137,6 +238,7 @@ export class EndpointConnection {
     // library closes that attempt, and the reestablish loop's capped backoff re-enters here — where
     // the source re-fetch above is what recovers a renewable endpoint.
     let watchDeletePermission: IssuedSubjectPermission | undefined;
+    let presentedPermissions: IssuedSubjectPermissions | undefined;
     this.conn.nc = await dialerFor(this.identity.servers)({
       servers: this.identity.servers,
       // Keep native failures without eagerly capturing a request-origin stack on every operation.
@@ -168,10 +270,13 @@ export class EndpointConnection {
       ...authOpts({ token: this.identity.token, user: this.identity.user, pass: this.identity.pass, creds: this.cred.currentCreds !== undefined || this.identity.credsSource ? () => this.parts.credentials.presentCreds() : undefined, bearer: this.identity.userMode ? () => this.parts.credentials.presentBearer() : undefined, sentinelCreds: this.identity.sentinelCreds, tls: this.identity.tls,
         onCreds: (creds) => {
           watchDeletePermission = undefined;
+          presentedPermissions = undefined;
           try {
             const nats = credsClaims(creds).nats;
             if (nats?.pub !== undefined)
               watchDeletePermission = importNativeSubjectPermissions({ pub: nats.pub }).publish;
+            if (nats?.sub !== undefined)
+              presentedPermissions = importNativeSubjectPermissions({ ...(nats.pub === undefined ? {} : { pub: nats.pub }), sub: nats.sub });
           } catch {
             // Unknown/malformed claims cannot prove a denial. Keep the existing broker check.
           }
@@ -181,12 +286,17 @@ export class EndpointConnection {
     // SPEC §13.12: the control surface requires nats-server >= 2.12; this runs on every
     // fresh connection, including the reconnects the library performs on its own here.
     this.conn.watchDeletePermissions.set(this.conn.nc, () => watchDeletePermission);
+    this.presentedPermissions.set(this.conn.nc, () => presentedPermissions);
     this.conn.ownedConnections.add(this.conn.nc);
     const owned = this.conn.nc;
     void owned.closed().then(() => this.conn.ownedConnections.delete(owned));
     this.identity.onConnection?.(this.conn.nc);
     requireBrokerFloor(this.conn.nc);
     this.parts.credentials.armAuthExpiryReconnectFence(this.conn.nc);
+    if (!(await this.validatePluginChannelProjection(this.conn.nc))) {
+      if (this.lifecycle.stopped) return;
+      throw new Error("transport changed during plugin channel projection validation");
+    }
     this.watchStatus();
     this.conn.js = jetstream(this.conn.nc);
 
@@ -222,8 +332,8 @@ export class EndpointConnection {
     const createBuckets = !this.authed && !this.identity.readOnce;
     if (this.identity.doWatch || this.identity.doRegister) {
       const kvm = new Kvm(this.conn.nc);
-      this.conn.kv = createBuckets
-        ? await kvm.create(presenceBucket(this.identity.space), { ttl: this.identity.ttlMs, storage: PRESENCE_STORAGE })
+      this.conn.kv = this.mayCreatePresenceBucket
+        ? await this.createPresenceBucket(kvm)
         : await kvm.open(presenceBucket(this.identity.space));
       if (!this.authed && this.identity.readOnce && !(await bucketExists(this.conn.kv))) this.conn.kv = undefined;
     }
@@ -366,6 +476,7 @@ export class EndpointConnection {
     // armPlane3 after a successful first bind and lands stop() in that window (#1028).
     // Shared-line reasoning is no longer the rebuild proof.
     if (this.lifecycle.stopped) return;
+    this.conn.bound = this.conn.nc;
     this.emit("connection", { connected: true });
     if (this.conn.nc) {
       for (const follower of this.delivery.activeGoalFollowers) {
@@ -397,7 +508,8 @@ export class EndpointConnection {
           decoded = undefined;
         }
         const parsed = parseSubject(m.subject);
-        if (decoded !== undefined && (parsed?.kind === "chat" || parsed?.kind === "evp" || parsed?.kind === "inst" || parsed?.kind === "svc")) {
+        if (parsed?.kind === PLUGIN_CHANNEL_ROOT && (this.channelRoutingMode() !== "isolated" || decoded === undefined)) continue;
+        if (decoded !== undefined && (parsed?.kind === PLUGIN_CHANNEL_ROOT || parsed?.kind === "chat" || parsed?.kind === "evp" || parsed?.kind === "inst" || parsed?.kind === "svc")) {
           if (!isFromSubjectSender(decoded, parsed)) continue;
           // A message whose parts cannot be read is dropped, as history drops it (#7060).
           if (parsed.kind !== "evp" && (!Array.isArray(decoded.parts) || !decoded.parts.every(isReadableMessagePart))) continue;
@@ -498,13 +610,14 @@ export class EndpointConnection {
     void nc.closed().then((err) => {
       if (this.lifecycle.stopped) return;
       if (this.conn.nc !== nc) return; // epoch-stale — a rebuild already swapped this connection
+      const refusal = this.cred.currentBearer && this.cred.bearerRenewalRefusal && bearerExpiryMs(this.cred.currentBearer) <= Date.now() ? this.cred.bearerRenewalRefusal : undefined;
       // ORDER IS PART OF THE DIAGNOSTIC CONTRACT. MeshAgent retains endpoint errors only while it is
       // not bound, so readiness must turn false before the matching terminal-close error is emitted.
       // Reversing these two lines silently loses the only post-drop reason an agent can report.
       this.emit("connection", { connected: false });
       this.emit(
         expiryAwareErrorEvent(err, this.deps.listenerCount("error") > 0),
-        new Error(`mesh connection closed${err ? `: ${err.message || err.name}` : ""} - re-establishing`),
+        new Error(refusal ?? `mesh connection closed${err ? `: ${err.message || err.name}` : ""} - re-establishing`),
       );
       void this.reestablishLoop();
     });
@@ -572,6 +685,25 @@ export class EndpointConnection {
         }
         if (s.type === "reconnect") {
           this.parts.credentials.armAuthExpiryReconnectFence(nc);
+          try {
+            if (!(await this.validatePluginChannelProjection(nc))) continue;
+            if (!(await this.parts.deliveryPlane.validateDaemonPluginRoute(nc))) continue;
+          } catch (error) {
+            if (this.lifecycle.stopped || this.conn.nc !== nc) continue;
+            this.conn.nativeBound = false;
+            this.emitRecoverable(error as Error);
+            // Close rather than reuse subscriptions bound under an unproved route. The terminal
+            // supervisor owns the full bind and retry backoff. A failed read cannot throw out of
+            // this status loop or fire a ready event.
+            await this.parts.credentials.closeWithoutLibraryReconnect(nc).catch((e: Error) => this.emitRecoverable(e));
+            continue;
+          }
+          if (this.lifecycle.stopped || this.conn.nc !== nc || nc.isClosed()) continue;
+          this.recoverPluginChannelsOnNativeReconnect(nc);
+          if (this.mayCreatePresenceBucket) this.parts.presence.presenceTransportReconnected();
+          // A broker that restarted takes its consumers with it, and the client notices only after
+          // two missed idle heartbeats. Bind the membership watches again now.
+          this.parts.subscriptions.rearmMembershipWatchesAfterReconnect();
           // The library re-subscribed on a connection the broker authorized again: re-run the check.
           this.parts.principalServe.rebindPrincipalServes(true);
           this.emit("transport", { connected: true, server: s.server } satisfies TransportState);
@@ -721,6 +853,8 @@ export class EndpointConnection {
   /** Disarm connection timers, consumers and watches. A connection kept for replies also
    *  disarms its serve and tap subscriptions before waiting. */
   clearConnectionScoped(): void {
+    this.conn.pluginChannelsEnabled = false;
+    this.conn.pluginChannelEpoch = undefined;
     if (this.cred.authExpiryReconnectTimer) {
       clearTimeout(this.cred.authExpiryReconnectTimer);
       this.cred.authExpiryReconnectTimer = undefined;
@@ -741,6 +875,9 @@ export class EndpointConnection {
       }
     }
     this.delivery.streamMsgs.length = 0;
+    this.conn.boundConsumers.clear();
+    this.conn.pendingDurableNaks.clear();
+    this.conn.bound = undefined;
     this.lifecycle.presenceEpoch++;
     this.parts.presence.cancelRebind();
     this.parts.presence.retireWatch();
@@ -772,8 +909,11 @@ export class EndpointConnection {
     this.channelRegistry.channelRead = undefined;
     this.channelRegistry.channelReadGeneration++;
     this.channelRegistry.channelReadApplied = this.channelRegistry.channelReadGeneration;
-    for (const watch of this.conn.membershipFeedWatches)
+    for (const watch of this.conn.membershipFeedWatches) {
+      watch.retiredEpoch = this.conn.nc;
+      watch.wake?.abort();
       watch.arm = watch.arm.catch(() => {}).then(() => this.parts.subscriptions.disarmMembershipWatch(watch)).catch((err) => { this.emit("error", err as Error); });
+    }
   }
 
   /** A transport can connect before a later JetStream/KV/subscription bind fails. The caller will
@@ -889,9 +1029,10 @@ export class EndpointConnection {
     return true;
   }
 
-  async stopOnce(): Promise<void> {
+  async stopOnce(publishOffline = true): Promise<void> {
     if (this.conn.nc) this.parts.credentials.disableLibraryReconnect(this.conn.nc);
     this.lifecycle.stopped = true;
+    this.parts.deliveryPlane.clearPluginRouteRetry();
     this.conn.retiringConnection?.stop.abort();
     for (const follower of this.delivery.activeGoalFollowers) {
       follower.cancel();
@@ -912,29 +1053,36 @@ export class EndpointConnection {
     this.cred.cancelBearerRenewal?.();
     this.parts.credentials.cancelCredsRefresh();
     if (this.cred.authExpiryReconnectTimer) clearTimeout(this.cred.authExpiryReconnectTimer);
+    // A terminal endpoint has no future epoch to retry a watch delete. Keep each result for its
+    // stop handle, and defer the endpoint's rejection until shutdown is complete.
     for (const watch of this.conn.membershipFeedWatches) {
       watch.stopped = true;
       watch.arm = watch.arm.catch(() => {}).then(async () => {
         await this.parts.subscriptions.disarmMembershipWatch(watch);
         await this.parts.subscriptions.deleteRetainedMembershipConsumer(watch);
+      }).catch((err) => {
+        if (!this.conn.nc || this.conn.nc.isClosed()) return;
+        watch.rejectStop?.(err);
+        throw err;
       });
+      watch.stopPromise ??= watch.arm;
     }
-    // Permanent endpoint shutdown has no future epoch. Try strict cleanup on the current live epoch;
-    // if the broker is already gone, terminate local ownership rather than hanging shutdown forever.
-    await Promise.all([...this.conn.membershipFeedWatches].map((watch) => watch.arm.catch((err) => {
-      if (this.conn.nc && !this.conn.nc.isClosed()) throw err;
-    })));
+    const membershipStops = await Promise.allSettled([...this.conn.membershipFeedWatches].map((watch) => watch.arm));
     for (const watch of this.conn.membershipFeedWatches) {
       watch.resolveStop?.();
       watch.resolveStop = undefined;
       watch.rejectStop = undefined;
     }
     this.conn.membershipFeedWatches.clear();
-    for (const msgs of this.delivery.streamMsgs) {
-      try {
-        msgs.stop();
-      } catch {
-        /* already closed */
+    if (!publishOffline) {
+      await Promise.allSettled(this.delivery.streamMsgs.map((msgs) => msgs.close()));
+    } else {
+      for (const msgs of this.delivery.streamMsgs) {
+        try {
+          msgs.stop();
+        } catch {
+          /* already closed */
+        }
       }
     }
     this.parts.presence.retireWatch();
@@ -943,7 +1091,7 @@ export class EndpointConnection {
     this.parts.deliveryLease.stopDeliveryLeaseWatch();
     await Promise.all(principalStops);
     try {
-      if (this.identity.doRegister) {
+      if (this.identity.doRegister && publishOffline) {
         await this.parts.presence.publishOffline();
       }
     } catch {
@@ -958,6 +1106,18 @@ export class EndpointConnection {
       dmOnlyUnsettled = await withDeadline(this.delivery.dmOnlyInFlight.then(() => false), settleMs, () => new Error("unsettled"))
         .catch(() => true);
     }
+    if (!publishOffline && this.conn.nc && !this.conn.nc.isClosed()) {
+      // Flush UNSUBs from closed pull consumers before sending -NAK so nats-server cannot re-deliver to this socket.
+      await this.conn.nc.flush().catch(() => {});
+      const naks = [...this.conn.pendingDurableNaks];
+      this.conn.pendingDurableNaks.clear();
+      for (const nak of naks) {
+        try { nak(); } catch { /* closing */ }
+      }
+      if (naks.length > 0) await this.conn.nc.flush().catch(() => {});
+    } else {
+      this.conn.pendingDurableNaks.clear();
+    }
     await this.parts.credentials.closeWithoutLibraryReconnect(this.conn.nc);
     // #1356: stop() does its own teardown and never runs clearConnectionScoped, so clear here too —
     // AFTER the best-effort offline publish above, which would otherwise re-record a refusal on its
@@ -969,10 +1129,13 @@ export class EndpointConnection {
     // publish a late consuming connection. doRebuild closes its stopped epoch before resolving.
     await this.lifecycle.rebuildPromise;
     await this.lifecycle.startPromise;
+    await this.parts.credentials.waitForServingSwap();
     if ([...this.conn.ownedConnections].some((nc) => !nc.isClosed()))
       throw new Error("endpoint stop could not prove its connection closed; local consumer custody must be retained");
     if (dmOnlyUnsettled)
       throw new Error(`endpoint stop closed the connection but the DM-only handler did not settle within ${this.identity.dmOnly?.settleTimeoutMs ?? 30_000}ms; its copy stays unacked and handler custody must be retained`);
+    const membershipFailure = membershipStops.find((result) => result.status === "rejected");
+    if (membershipFailure) throw membershipFailure.reason;
   }
 
   /** The native binding of every connection this endpoint holds. A host compares the list with a

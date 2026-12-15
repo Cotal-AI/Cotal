@@ -126,7 +126,7 @@ try {
   ok("refresh rewrites the copy every project runs, and installs nothing new", () => {
     assert.notEqual(folderVersion(), first);
     assert.deepEqual(folderCli(), cli("two"));
-    assert.equal(text, `cotal@cotal-mesh ${folderVersion()}; reload plugins or reopen Claude to load it in running sessions; user MCP entry cotal current`);
+    assert.equal(text, `cotal@cotal-mesh ${folderVersion()}; start a new Claude Code process to use the updated connector; user MCP entry cotal current`);
     assert.deepEqual(installs(), ["user"]);
   });
   ok("after the refresh both projects start the rewritten copy, which is the one Claude Code resolves", () => {

@@ -1,61 +1,38 @@
 /**
- * Keeping a conversation reachable when an Agent SDK host runs it. Such a host, T3 Code among them,
- * stops an idle session's Claude Code process: T3 Code does so 30 minutes after the last turn. That
- * ends this plugin's server, the conversation's Cotal connection and its native reader, so a later
- * message wakes nothing. A host keeps a session that has a background task running, so the
- * conversation runs a silent hold (`monitor.cjs --hold <session>`) as one.
+ * Keeping a conversation held when an app runs Claude Code for the person. Such a host, T3 Code and
+ * Orca among them, stops an idle session's Claude Code process unless the session has open
+ * background work. That ends this plugin's server, the conversation's Cotal connection or its
+ * pending request, and its native reader, so a later message or the person's decision wakes
+ * nothing. So while this server follows a conversation's pending request or holds its connection,
+ * the plugin's hooks module keeps a silent hold (`monitor.cjs --hold <session>`) running for it as
+ * a background command.
  *
- * Claude Code stops a background command at its `timeout`, 30 minutes unless the call sets a longer
- * one and 2 hours at most, and tells Claude not to restart one that had the longest. So the hold is
- * started with the longest timeout and ends by itself before it, with a line that asks Claude to
- * start the next. That is one short turn every HOLD_MS while the conversation is otherwise idle.
- *
- * Claude may still not start one. So the server marks each session it holds a connection for, the
- * hold marks itself, and the plugin's Stop hook does not let such a session end a turn without a
- * live hold ({@link holdAnswer}). Each mark names the pid that keeps it, so a mark whose process
- * ended counts as gone.
+ * Claude Code stops a background command at its `timeout`, 2 hours at most, and a command that ends
+ * by itself or at that limit starts a model turn with a task notice. The hooks module starts each
+ * hold with that limit and ends every hold itself with TaskStop, which shows the model nothing: a
+ * renewal starts the next hold before the limit and then stops the one it replaces, and a
+ * disconnect, the session's end, or a check that no live server marks the conversation any more
+ * stops the running one. The server marks each session it follows or holds a connection for, and a
+ * mark names the pid that keeps it, so a mark whose server ended counts as gone.
  */
 import { lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-
-/** The longest `timeout` Claude Code allows a background command. */
-export const HOLD_TIMEOUT_MS = 2 * 60 * 60 * 1000;
-
-/** How long one hold runs before it ends and asks for the next: inside HOLD_TIMEOUT_MS. */
-export const HOLD_MS = 110 * 60 * 1000;
+import { join } from "node:path";
 
 /** A Claude Code session id as a mark's file name may carry it. */
 export const HOLD_SESSION = /^[A-Za-z0-9_-]{1,128}$/;
 
-/** Whether an Agent SDK host runs this session, from the entrypoint Claude Code exports. */
-export function sdkHosted(env: NodeJS.ProcessEnv): boolean {
+/** How often a hold looks for the shell the session started it in. */
+export const HOLD_CHECK_MS = 5_000;
+
+/** Whether an app runs this session, and so may stop it while it is idle. Only Claude Code's own
+ *  terminal is known to keep an idle session's process, so every other host counts, with no list of
+ *  names: a host chooses the entrypoint it reports (`sdk-ts`, `t3-code`, `orca`), and the Agent SDK
+ *  exports its version to every session it starts whichever name that is. */
+export function hosted(env: NodeJS.ProcessEnv): boolean {
+  if (env.CLAUDE_AGENT_SDK_VERSION) return true;
   const entrypoint = env.CLAUDE_CODE_ENTRYPOINT ?? "";
-  return entrypoint.startsWith("sdk-") || entrypoint === "t3-code";
-}
-
-const quote = (s: string) => `'${s.replace(/'/g, "'\\''")}'`;
-
-/** The command that runs a hold for `session`, from a bundle beside `monitor.cjs`. */
-export function holdCommand(node: string, bundlePath: string, session: string): string {
-  return `${quote(node)} ${quote(join(dirname(bundlePath), "monitor.cjs"))} --hold ${session}`;
-}
-
-/** How to start a hold, which the advice, a hold's last line and the Stop hook all give. */
-const howToRun = (command: string) =>
-  `with the Bash tool, run_in_background set to true and timeout set to ${HOLD_TIMEOUT_MS}: ${command}`;
-
-/** What `cotal_connect` adds in such a session. */
-export function holdAdvice(command: string): string {
-  return "This session runs under a host that stops an idle session (T3 Code does after 30 minutes), " +
-    `which disconnects Cotal and stops incoming messages from waking you. To stay reachable, now run this ${howToRun(command)}\n` +
-    "It prints nothing while it runs, and ends by itself after a while with a line that asks you to run it again; do so each time. " +
-    "Stop it only after cotal_disconnect.";
-}
-
-/** What a hold prints when it ends, which wakes the conversation to start the next one. */
-export function holdEnded(command: string): string {
-  return `Cotal: this session's hold ended on schedule. To stay reachable on Cotal, run it again now ${howToRun(command)}`;
+  return entrypoint !== "" && entrypoint !== "cli";
 }
 
 /** This user's private directory of marks. Windows' temporary directory is already per user. */
@@ -73,49 +50,82 @@ function markDir(): string {
   return dir;
 }
 
-const markPath = (session: string, kind: "need" | "hold") => {
+const markPath = (session: string) => {
   if (!HOLD_SESSION.test(session)) throw new Error("invalid session id for a hold mark");
-  return join(markDir(), `${session}.${kind}`);
+  return join(markDir(), `${session}.need`);
 };
 
+/** Whether `pid` runs: only ESRCH proves it does not, and EPERM proves it does. Any other answer,
+ *  an out-of-range pid's included, says nothing and throws. */
 function alive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
   } catch (e) {
-    return (e as NodeJS.ErrnoException).code === "EPERM";
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === "EPERM") return true;
+    if (code === "ESRCH") return false;
+    throw e;
   }
 }
 
-function marked(session: string, kind: "need" | "hold"): boolean {
-  let pid: number;
-  try { pid = Number(readFileSync(markPath(session, kind), "utf8")); }
-  catch { return false; }
-  return Number.isInteger(pid) && pid > 0 && alive(pid);
+/** Whether a live server follows a request or holds a connection for `session`. Throws when the
+ *  marks cannot be read or a mark is not a pid, which says nothing either way. */
+export function needed(session: string): boolean {
+  let text: string;
+  try { text = readFileSync(markPath(session), "utf8"); }
+  catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw e;
+  }
+  if (!/^[1-9]\d{0,9}$/.test(text) || Number(text) > 0x7fffffff) throw new Error("malformed hold mark");
+  return alive(Number(text));
 }
 
-/** Mark `session` as one this process holds a Cotal connection for, or clear that mark. */
-export function markNeeded(session: string, needed: boolean): void {
-  if (needed) writeFileSync(markPath(session, "need"), String(process.pid), { mode: 0o600 });
-  else rmSync(markPath(session, "need"), { force: true });
+/** Why this process has a session marked: a request the person has yet to decide, a connection. */
+const needs = new Map<string, Set<"request" | "connection">>();
+
+/** Mark `session` as one this process follows a pending request or holds a Cotal connection for,
+ *  or clear that reason. The mark stays while either reason does. */
+export function markNeeded(session: string, why: "request" | "connection", on: boolean): void {
+  const reasons = needs.get(session) ?? new Set();
+  if (on) reasons.add(why);
+  else reasons.delete(why);
+  if (reasons.size > 0) {
+    needs.set(session, reasons);
+    writeFileSync(markPath(session), String(process.pid), { mode: 0o600 });
+  } else {
+    needs.delete(session);
+    rmSync(markPath(session), { force: true });
+  }
 }
 
-/** Mark this process as `session`'s hold until it exits. */
-export function markHold(session: string): void {
-  const path = markPath(session, "hold");
-  writeFileSync(path, String(process.pid), { mode: 0o600 });
-  process.once("exit", () => {
-    try { if (readFileSync(path, "utf8") === String(process.pid)) rmSync(path, { force: true }); } catch { /* already gone */ }
-  });
-}
-
-/** The Stop hook's answer in such a session: a session with a Cotal connection and no live hold
- *  does not end its turn until it starts one. A Stop that a block already continued passes. */
-export function holdAnswer(event: unknown, session: { managed: boolean }): Record<string, unknown> | undefined {
-  if (session.managed || !sdkHosted(process.env)) return undefined;
-  const ev = event as { hook_event_name?: unknown; stop_hook_active?: unknown; session_id?: unknown; agent_id?: unknown } | null;
-  if (ev?.hook_event_name !== "Stop" || ev.stop_hook_active === true || ev.agent_id !== undefined) return undefined;
-  const id = ev.session_id;
-  if (typeof id !== "string" || !HOLD_SESSION.test(id) || !marked(id, "need") || marked(id, "hold")) return undefined;
-  return { decision: "block", reason: holdAdvice(holdCommand(process.execPath, process.argv[1] ?? "", id)) };
+/** The marks of a server's gateway. A host stops following a session's request as the connect it
+ *  became succeeds, before the connection is known; while any connect runs, a request that ends
+ *  keeps its mark until that connect has marked its connection, so nothing reads the conversation
+ *  as unneeded in between. */
+export function connectNeeds() {
+  let opening = 0;
+  const ended = new Set<string>();
+  return {
+    following(session: string, on: boolean): void {
+      if (on) { ended.delete(session); markNeeded(session, "request", true); }
+      else if (opening > 0) ended.add(session);
+      else markNeeded(session, "request", false);
+    },
+    async open<T>(connect: () => Promise<T>, sessionOf: (connection: T) => string | undefined): Promise<T> {
+      opening++;
+      try {
+        const connection = await connect();
+        const session = sessionOf(connection);
+        if (session) markNeeded(session, "connection", true);
+        return connection;
+      } finally {
+        if (--opening === 0) {
+          for (const session of ended) markNeeded(session, "request", false);
+          ended.clear();
+        }
+      }
+    },
+  };
 }

@@ -45,6 +45,7 @@ export interface InboxItem {
 export interface ExactDrainResult {
   items: InboxItem[];
   missingKeys: string[];
+  failedAckKeys?: string[];
 }
 
 // --- drift guard (build-only; not shipped) ---

@@ -4,7 +4,11 @@ import { createServer, request as httpRequest, type Server } from "node:http";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { SignJWT, exportJWK, generateKeyPair } from "jose";
-import { mintCreds, mintLifecycleUid, newIdentity, setupSpaceStreams } from "@cotal-ai/core";
+import { CotalEndpoint, managerBucket, managerLeaseKey, mintCreds, mintLifecycleUid, nativeNkeySigner, newIdentity, provisionAgentDurables, setupSpaceStreams, standaloneConnectOpts, type ManagerLeaseInfo } from "@cotal-ai/core";
+import { encodeUser, fmtCreds } from "@nats-io/jwt";
+import { Kvm } from "@nats-io/kv";
+import { fromPublic } from "@nats-io/nkeys";
+import { connect } from "@nats-io/transport-node";
 import { checkDiscoveryDocument, discoveryDocumentUrl, findMesh, getCurrent, recordMesh, refreshRegistrationPolicy, setCurrent, userAuthStateDir } from "@cotal-ai/workspace";
 import { deriveOwnerForIdpSubject, grantActor, loadOwnerSecret, saveIdpSession, startAuthService } from "../src/index.js";
 import { bootDeliveryDaemon } from "../../manager/smoke/_boot-delivery.js";
@@ -15,11 +19,30 @@ export interface UpdateParticipantContext {
   project: string;
   cotalHome: string;
   report: Record<string, unknown>;
+  label?: string;
+  sessionHome?: string;
+  participantRoute?: (broker: string) => Promise<{ url: string; close: () => Promise<void> }>;
+  prepareRecords?: (context: { server: string; space: string; auth: Parameters<typeof mintCreds>[0]; owner: string }) => Promise<void>;
+  observeHostedManager?: (reader: CotalEndpoint, peer: CotalEndpoint, watchLease: WatchLease) => void;
+}
+
+type WatchLease = (instance: string, record: (row: { operation: string; revision: number; lease?: ManagerLeaseInfo }) => void) => Promise<() => Promise<void>>;
+
+/** Dedicated read-only probe for the test broker. The product deployer only point-reads leases. */
+async function leaseWatchCreds(auth: Parameters<typeof mintCreds>[0], bucket: string): Promise<string> {
+  const identity = newIdentity();
+  const stream = `KV_${bucket}`;
+  const jwt = await encodeUser("update-lease-watch", fromPublic(identity.id), fromPublic(auth.account.pub), {
+    pub: { allow: ["$JS.API.INFO", `$JS.API.STREAM.INFO.${stream}`, `$JS.API.CONSUMER.CREATE.${stream}.>`, `$JS.API.CONSUMER.INFO.${stream}.>`,
+      `$JS.API.CONSUMER.DELETE.${stream}.>`, "$JS.FC.>"] },
+    sub: { allow: [`_INBOX_${identity.id}.>`] },
+  }, { signer: nativeNkeySigner(new TextEncoder().encode(auth.account.signingSeed)), exp: Math.floor(Date.now() / 1000) + 3600 });
+  return new TextDecoder().decode(fmtCreds(jwt, nativeNkeySigner(new TextEncoder().encode(identity.seed))));
 }
 
 /** Uses join-user's broker/auth/IdP composition, selecting the private registry home until close. */
 export async function prepareUpdateParticipant(context: UpdateParticipantContext): Promise<() => Promise<void>> {
-  const { env, project, cotalHome, report } = context;
+  const { env, project, cotalHome, report, observeHostedManager } = context;
   assert(env.HOME && env.COTAL_HOME === cotalHome && env.XDG_CONFIG_HOME && env.TMPDIR, "fixture requires private paths");
   const pathKeys = ["HOME", "COTAL_HOME", "XDG_CONFIG_HOME", "TMPDIR"] as const;
   const prior = Object.fromEntries(pathKeys.map(key => [key, process.env[key]]));
@@ -30,33 +53,28 @@ export async function prepareUpdateParticipant(context: UpdateParticipantContext
   let exchange: Server | undefined;
   let service: Awaited<ReturnType<typeof startAuthService>> | undefined;
   let delivery: Awaited<ReturnType<typeof bootDeliveryDaemon>> | undefined;
+  let reader: CotalEndpoint | undefined;
+  let peer: CotalEndpoint | undefined;
+  let route: Awaited<ReturnType<NonNullable<UpdateParticipantContext["participantRoute"]>>> | undefined;
   let tokenReads = 0;
   const close = async () => {
     report.participant = { ...report.participant as object, tokenReads, localManagerStarted: false };
-    try { await service?.close(); }
-    finally {
-      try { await delivery?.stop(); }
-      finally {
-        try {
-          try {
-            if (exchange?.listening) await new Promise<void>((resolve, reject) => exchange!.close(error => error ? reject(error) : resolve()));
-          } finally {
-            if (idp?.listening) await new Promise<void>((resolve, reject) => idp!.close(error => error ? reject(error) : resolve()));
-          }
-        } finally {
-          try { await fixture?.close(); }
-          finally {
-            for (const key of pathKeys) {
-              if (prior[key] === undefined) delete process.env[key];
-              else process.env[key] = prior[key];
-            }
-          }
-        }
-      }
+    const errors: unknown[] = [];
+    const closeServer = async (server: Server | undefined) => {
+      if (server?.listening) await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    };
+    for (const step of [() => reader?.stop(), () => peer?.stop(), () => service?.close(), () => delivery?.stop(),
+      () => closeServer(exchange), () => closeServer(idp), () => route?.close(), () => fixture?.close()]) {
+      try { await step(); } catch (error) { errors.push(error); }
     }
+    for (const key of pathKeys) {
+      if (prior[key] === undefined) delete process.env[key];
+      else process.env[key] = prior[key];
+    }
+    if (errors.length) throw new AggregateError(errors, "update participant cleanup failed");
   };
   try {
-    fixture = await startHostedAuthFixture("update-participant", 1);
+    fixture = await startHostedAuthFixture(context.label ?? "update-participant", 1);
     const account = fixture.accounts[0]!;
     const key = await generateKeyPair("EdDSA");
     const jwk = { ...await exportJWK(key.publicKey), kid: "update-participant-idp" };
@@ -81,9 +99,11 @@ export async function prepareUpdateParticipant(context: UpdateParticipantContext
     const secret = await loadOwnerSecret(account.store, account.space);
     assert(secret, "fixture owner secret exists");
     const owner = deriveOwnerForIdpSubject(secret, origin, "human");
-    grantActor(account.stateDir, { owner, actor: "cli", lifecycleUid: mintLifecycleUid(), scope: ["admin", "spawn", "supervise"], allowSubscribe: [">"], allowPublish: [">"] });
+    const cliLifecycle = mintLifecycleUid();
+    grantActor(account.stateDir, { owner, actor: "cli", lifecycleUid: cliLifecycle, scope: ["admin", "spawn", "supervise"], allowSubscribe: [">"], allowPublish: [">"] });
     const provisioner = await mintCreds(account.auth, newIdentity(), "provisioner");
     await setupSpaceStreams({ servers: fixture.servers, space: account.space, creds: provisioner });
+    route = await context.participantRoute?.(fixture.servers);
     delivery = await bootDeliveryDaemon({ space: account.space, servers: fixture.servers, auth: account.auth, reloadStoreIdentity: account.store.identity });
     report.deliveryFixture = { kind: "real delivery-admin and Plane-3 endpoint", ready: true };
     // This test broker is plaintext on loopback. Its own discovery must say so, while the
@@ -104,7 +124,7 @@ export async function prepareUpdateParticipant(context: UpdateParticipantContext
           assert(fetched.ok, "fixture discovery upstream must answer");
           const bundle = await fetched.json() as { userAuth: { endpoints: Record<string, unknown> } };
           response.writeHead(200, { "content-type": "application/json" });
-          response.end(JSON.stringify({ ...bundle, tlsRequired: false, userAuth: { ...bundle.userAuth, endpoints: { ...bundle.userAuth.endpoints, url: exchangeUrl, managerAuthorityUrl: `${exchangeUrl}/manager-service-authority` } } }));
+          response.end(JSON.stringify({ ...bundle, ...(route ? { server: route.url } : {}), tlsRequired: false, userAuth: { ...bundle.userAuth, endpoints: { ...bundle.userAuth.endpoints, url: exchangeUrl, managerAuthorityUrl: `${exchangeUrl}/manager-service-authority` } } }));
         } catch { response.writeHead(502); response.end(); }
         return;
       }
@@ -129,13 +149,59 @@ export async function prepareUpdateParticipant(context: UpdateParticipantContext
     writeFileSync(sentinel, bundle.sentinelCreds, { mode: 0o600 });
     recordMesh({ space: bundle.space, server: bundle.server, tlsRequired: bundle.tlsRequired, root: project, mode: "user", origin: "manual", ts: new Date().toISOString(), userAuth: { ...bundle.userAuth, remote: true, sentinelCredsPath: sentinel } });
     await refreshRegistrationPolicy({ space: bundle.space });
-    saveIdpSession(cotalHome, `${origin}/api/auth`, { token: session, expiresAt: Math.floor(Date.now() / 1000) + 3600, sub: "human" });
+    saveIdpSession(context.sessionHome ?? cotalHome, `${origin}/api/auth`, { token: session, expiresAt: Math.floor(Date.now() / 1000) + 3600, sub: "human" });
     setCurrent(account.space);
     assert.equal((await service.readiness()).state, "ready", "real auth service is ready");
     const selected = findMesh(getCurrent()!);
     assert.equal(selected?.space, account.space, "participant is selected");
     assert.equal(selected?.userAuth?.remote, true, "selected participant uses remote user sign-in");
-    report.participant = { space: account.space, server: fixture.servers, owner, remote: true, selected: true, localManagerStarted: false };
+    report.participant = { space: account.space, server: fixture.servers, owner, idp: `${origin}/api/auth`, remote: true, selected: true, localManagerStarted: false };
+    await context.prepareRecords?.({ server: fixture.servers, space: account.space, auth: account.auth, owner });
+    if (observeHostedManager) {
+      const writer = new CotalEndpoint({ space: account.space, servers: fixture.servers, creds: provisioner, channels: [],
+        consume: false, registerPresence: false, watchPresence: false, watchChannels: false, card: { name: "update-provisioner", kind: "endpoint" } });
+      try {
+        await writer.start();
+        await provisionAgentDurables(writer, { owner, actor: "cli", lifecycleUid: cliLifecycle });
+      } finally { await writer.stop(); }
+      const creds = await mintCreds(account.auth, newIdentity(), "deployer", { lifecycleUid: mintLifecycleUid() });
+      reader = new CotalEndpoint({ space: account.space, servers: fixture.servers, creds,
+        channels: [], consume: false, registerPresence: false, watchPresence: false, watchChannels: false,
+        card: { name: "update-lease-reader", kind: "endpoint" } });
+      await reader.start();
+      const bearer = async () => {
+        const token = await fetch(`${origin}/api/auth/token`, { headers: { authorization: `Bearer ${session}` } });
+        assert(token.ok, "fixture IdP must issue a token to the peer");
+        const { token: idpToken } = await token.json() as { token: string };
+        const exchanged = await fetch(`${exchangeUrl}/exchange`, {
+          method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ idpToken, actor: "cli" }),
+        });
+        assert(exchanged.ok, `fixture messaging exchange returned ${exchanged.status}`);
+        return (await exchanged.json() as { token: string }).token;
+      };
+      peer = new CotalEndpoint({ space: account.space, servers: fixture.servers, sentinelCreds: bundle.sentinelCreds, bearer,
+        lifecycleUid: cliLifecycle, channels: [], registerPresence: false, watchPresence: false, watchChannels: false,
+        card: { name: "update-mesh-peer", kind: "endpoint", owner, actor: "cli" } });
+      await peer.start();
+      const watchLease: WatchLease = async (instance, record) => {
+        const bucket = managerBucket(account.space);
+        const watchCreds = await leaseWatchCreds(account.auth, bucket);
+        const nc = await connect({ servers: fixture!.servers, ...standaloneConnectOpts({ creds: watchCreds, tls: false }) });
+        try {
+          const kv = await new Kvm(nc).open(bucket);
+          const watch = await kv.watch({ key: managerLeaseKey(instance) });
+          const observations = (async () => {
+            for await (const row of watch) {
+              record({ operation: row.operation, revision: row.revision,
+                ...(row.operation === "PUT" ? { lease: JSON.parse(row.string()) as ManagerLeaseInfo } : {}) });
+            }
+          })();
+          void observations.catch(() => {});
+          return async () => { watch.stop(); try { await observations; } finally { await nc.close(); } };
+        } catch (error) { await nc.close(); throw error; }
+      };
+      observeHostedManager(reader, peer, watchLease);
+    }
     return close;
   } catch (error) {
     await close();

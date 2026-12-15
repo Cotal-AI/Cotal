@@ -1,6 +1,6 @@
 /** Closed remote retained-agent validation policy cells (broker-free). */
 import assert from "node:assert/strict";
-import { AGENT_LIFECYCLE_HELD, createSpaceAuth, EpEnvelopeError, mintLifecycleUid, newIdentity, remoteManagerActors, resolveAuthProvider, type RemoteRetainedAgentValidationRequest } from "@cotal-ai/core";
+import { AGENT_LIFECYCLE_HELD, createSpaceAuth, EpEnvelopeError, mintLifecycleUid, newIdentity, parseOptionalRootExpiresAt, parseRemoteManagedAgentEnrollmentResult, parseRemoteRetainedAgentValidationResult, remoteManagerActors, resolveAuthProvider, type RemoteRetainedAgentValidationRequest } from "@cotal-ai/core";
 import { recordMesh, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -8,6 +8,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cotalAuthProvider, ensurePinnedIdp, grantActor, saveAuthServiceInfo, saveIdpSession } from "../src/index.js";
+import { validateRetainedManagedAgent } from "../src/continuity.js";
 import { dispatchManagerAuthorityRequest } from "../src/service.js";
 import { authorizeRemoteRetainedAgentValidation, completeRemoteRetainedAgentValidation, parseRemoteRetainedAgentValidationRequest, remoteManagerCurrentRegistrationProof } from "../src/retained-manager-validation.js";
 
@@ -111,6 +112,18 @@ await rejects("host completion cannot return a replacement lifecycle", async () 
   const retained = await run();
   return completeRemoteRetainedAgentValidation(retained, owner, { ...authority, lifecycleUid: mintLifecycleUid() });
 }, /replacement principal or lifecycle/);
+await cell("rootExpiresAt may be omitted and, when present, must be a positive safe integer", async () => {
+  assert.equal(parseOptionalRootExpiresAt(undefined, "retained agent authority"), undefined);
+  assert.equal(parseRemoteRetainedAgentValidationResult({ authority }).rootExpiresAt, undefined);
+  assert.equal(parseRemoteManagedAgentEnrollmentResult({ material: {} }).rootExpiresAt, undefined);
+  const exp = 1_700_000_000_000;
+  assert.equal(parseRemoteRetainedAgentValidationResult({ authority: { ...authority, rootExpiresAt: exp } }).rootExpiresAt, exp);
+  assert.equal(parseRemoteManagedAgentEnrollmentResult({ material: { rootExpiresAt: exp } }).rootExpiresAt, exp);
+  for (const bad of [0, -1, 1.5, Number.POSITIVE_INFINITY, "1700000000000"])
+    assert.throws(() => parseOptionalRootExpiresAt(bad, "retained agent authority"), /positive safe integer/);
+  assert.throws(() => parseRemoteRetainedAgentValidationResult({ authority: { ...authority, rootExpiresAt: "no" } }), /positive safe integer/);
+  assert.throws(() => parseRemoteManagedAgentEnrollmentResult({ material: { rootExpiresAt: -1 } }), /positive safe integer/);
+});
 await cell("valid host validation returns only bound coordinates and non-secret authority", async () => {
   const retained = await run();
   const result = completeRemoteRetainedAgentValidation(retained, owner, authority);
@@ -126,7 +139,7 @@ await cell("valid host validation returns only bound coordinates and non-secret 
     "registrationProof", "requestId", "serveEpoch", "space", "target", "v",
   ]);
 });
-await cell("actual host dispatcher runs the fixed provider validation and returns no secrets", async () => {
+await cell("the host dispatcher keeps the v1 retained authority shape and returns no secrets", async () => {
   const root = mkdtempSync(join(tmpdir(), "cotal-retained-rpc-"));
   const dir = userAuthStateDir(root, space);
   const store = workspaceSecretStore(root);
@@ -161,6 +174,10 @@ await cell("actual host dispatcher runs the fixed provider validation and return
         }),
     }, owner, { request: actualRequest }) as { authority: typeof authority };
     assert.deepEqual(result.authority, authority);
+    const local = { store, dir, space, owner, actor: target.actor, actorToken: retained.actorToken, sentinelCreds: retained.sentinelCreds };
+    assert.equal((await validateRetainedManagedAgent(local)).rootExpiresAt, undefined);
+    assert.equal((await validateRetainedManagedAgent({ ...local, rootExpiresAt: 1_700_000_000_000 })).rootExpiresAt, 1_700_000_000_000);
+    await assert.rejects(() => validateRetainedManagedAgent({ ...local, rootExpiresAt: -1 }), /positive safe integer/);
     const encoded = JSON.stringify(result);
     assert.equal(encoded.includes(retained.actorToken), false);
     assert.equal(encoded.includes(retained.sentinelCreds), false);
@@ -339,7 +356,7 @@ await cell("every shared provider method decodes manager-authority answers from 
   }
 });
 
-const expected = 22;
+const expected = 23;
 if (pass !== expected || fail !== 0) {
   console.error(`manager retained validation smoke failed: ${pass}/${expected} passed, ${fail} failed`);
   process.exit(1);

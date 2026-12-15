@@ -1,5 +1,181 @@
 # @cotal-ai/seat
 
+## 0.206.0
+
+### Minor Changes
+
+- f17d698: A Manager the machine daemon runs as its own service unit on Linux starts its terminal agents under custodians outside its own process. Each agent runs under a custodian in a systemd user scope of its own. An agent that cannot be held that way runs in the Manager's process as before, and `cotal manager seats` and `cotal doctor auth` now list every agent a Manager's next stop ends. `@cotal-ai/workspace/control` exports `seatsOutsideCustodyLines` and `readLocalManagerStatuses`, and `launchSeat` in `@cotal-ai/seat` takes a `wrapper` for the program that starts the custodian.
+
+## 0.205.2
+
+No changes in this release.
+
+## 0.205.1
+
+No changes in this release.
+
+## 0.205.0
+
+No changes in this release.
+
+## 0.204.0
+
+No changes in this release.
+
+## 0.203.6
+
+No changes in this release.
+
+## 0.203.5
+
+No changes in this release.
+
+## 0.203.4
+
+### Patch Changes
+
+- 9e47591: A seat keeps its current controller when the previous controller's process status cannot be verified.
+
+## 0.203.3
+
+No changes in this release.
+
+## 0.203.2
+
+No changes in this release.
+
+## 0.203.1
+
+No changes in this release.
+
+## 0.203.0
+
+### Minor Changes
+
+- 818f7d0: The Manager's connection to a custodial seat now claims the seat under protocol 2, so a Manager that lost a seat to its successor stops using it at once instead of writing to it. When the seat record names a space and Manager instance, `adoptSeat` says `hello` with them, claims the next generation before any other request, and sends `release` on a clean stop. A custodian that answers without a generation is protocol 1: nothing is claimed and `custody()` reports protocol 1. A refused claim or a `superseded` event fires `onSuperseded` once and refuses every later request, with no second claim. A custodian now closes a protocol 2 connection that has not claimed within five seconds of its `hello`. `CustodialPtyRuntime` takes an optional assignment and passes it to the launch.
+- 818f7d0: A seat custodian now accepts one controller at a time, so a stopped Manager can no longer send input to an agent after another Manager has taken it over. A controller names the seat, its space and its Manager instance in `hello`, then claims the next generation with `claim`, and gives it up with `release`. A claim is refused while the current holder's process still runs. Once a claim is granted, every other connection is closed with a `superseded` event, and any request from a connection that does not hold the current generation is refused. `launchSeat` takes an optional `space` and `managerInstanceId` and writes them to the seat record. A Manager that speaks protocol 1 keeps working until the first claim. `PROTOCOL_VERSION` is now 2.
+
+## 0.202.8
+
+No changes in this release.
+
+## 0.202.7
+
+No changes in this release.
+
+## 0.202.6
+
+No changes in this release.
+
+## 0.202.5
+
+No changes in this release.
+
+## 0.202.4
+
+No changes in this release.
+
+## 0.202.3
+
+No changes in this release.
+
+## 0.202.2
+
+No changes in this release.
+
+## 0.202.1
+
+No changes in this release.
+
+## 0.202.0
+
+No changes in this release.
+
+## 0.201.1
+
+No changes in this release.
+
+## 0.201.0
+
+No changes in this release.
+
+## 0.200.0
+
+No changes in this release.
+
+## 0.199.7
+
+No changes in this release.
+
+## 0.199.6
+
+No changes in this release.
+
+## 0.199.5
+
+No changes in this release.
+
+## 0.199.4
+
+No changes in this release.
+
+## 0.199.3
+
+No changes in this release.
+
+## 0.199.2
+
+No changes in this release.
+
+## 0.199.1
+
+No changes in this release.
+
+## 0.199.0
+
+No changes in this release.
+
+## 0.198.0
+
+No changes in this release.
+
+## 0.197.1
+
+No changes in this release.
+
+## 0.197.0
+
+No changes in this release.
+
+## 0.196.0
+
+### Patch Changes
+
+- 5b11c07: Linux background service updates keep local status watches and machine endpoint connections open. The service keeps those connections while systemd replaces its worker. An update from 0.192.0 or 0.193.1 keeps the machine registration and re-establishes the connections once.
+- b16c75e: Windows npm updates can restore the previous version when connector reconciliation refuses. The updater avoids loading the installed seat DLL when no background service needs it. Connector retention still requires a private config folder, and the shared Windows path check rejects Network Service-owned drive roots for both retention and CLI extension staging.
+
+## 0.195.0
+
+No changes in this release.
+
+## 0.194.0
+
+No changes in this release.
+
+## 0.193.1
+
+No changes in this release.
+
+## 0.193.0
+
+No changes in this release.
+
+## 0.192.0
+
+### Patch Changes
+
+- 1cc5c76: Keep seat locks, hosted Manager cleanup, and computer vitals working when an update removes the previous release files.
+
 ## 0.191.0
 
 No changes in this release.

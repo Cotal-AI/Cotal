@@ -831,7 +831,10 @@ try {
     } finally {
       await new Promise<void>((done) => occupant.close(() => done()));
     }
-    const free = cli(second, "history", "--space", other, "general", "--json");
+    // A cross-folder remedy names the `cotal` on PATH, else this process's own node and loader, so the read runs with a launcher first on PATH.
+    const historyLauncher = mkdtempSync(join(home, "launcher-"));
+    writeFileSync(join(historyLauncher, "cotal"), `#!/bin/sh\nexec ${shellPath(process.execPath)} --import ${shellPath(TSX_IMPORT)} ${shellPath(CLI)} "$@"\n`, { mode: 0o700 });
+    const free = cliAs({ ...env, PATH: `${historyLauncher}${delimiter}${process.env.PATH ?? ""}` }, second, "history", "--space", other, "general", "--json");
     check("history goes back to ordinary stopped-stack guidance when the address is clear", free.status === 2 && free.env?.error?.remedy?.startsWith("start it again with `cotal up --no-manager` in ") === true, shown(free));
     if (launcher !== undefined && foregroundRetry === `${launcher} up --foreground --no-manager`) {
       const previousOperation = readStackJournal(second)?.journal.operation.id;

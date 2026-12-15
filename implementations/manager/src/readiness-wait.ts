@@ -180,7 +180,11 @@ export class ReadinessWait {
       };
       // A process this runtime owns reports its own exit, so one still running here is running.
       const uncertain = (): void => {
-        const running = s !== undefined && a.handle.status() === "running";
+        const running = (s !== undefined || a.handle.headless === true) && a.handle.status() === "running";
+        if (a.handle.headless) {
+          finish({ ok: false, uncertain: true, running, detail: `Structured session did not join the mesh within ${readinessTimeoutMs}ms. Check its status with \`cotal ps\`.` });
+          return;
+        }
         finish({
           ok: false,
           uncertain: true,

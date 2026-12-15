@@ -2,15 +2,19 @@
  *  account's PATH finds it, and its maker's installer and sign-in. The webview names a connector and
  *  nothing else; every command comes from that connector's cached install declaration. */
 import { spawn } from "node:child_process";
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { basename, dirname, join, posix, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
+import { stripVTControlCharacters } from "node:util";
 import type { HarnessInstall, HarnessInstaller } from "@cotal-ai/core";
-import { checkedHarnessInstall, cmdSpawnSpec, CommandFailure, extensionConnectors, extensionsManifestPath, loadExtensionsManifest, OFFICIAL_CONNECTORS, resolveOnPath } from "@cotal-ai/workspace";
+import { alternateCodexIdentity, checkedHarnessInstall, cmdSpawnSpec, codexReplacementIdentity, CommandFailure, extensionConnectors, extensionsManifestPath, loadExtensionsManifest, OFFICIAL_CONNECTORS, ownedAlternateWindowsCodexFolder, readCodexReplacementJournal, reserveAlternateWindowsCodexFolder, resolveOnPath, saveCodexSelection, verifiedCodexReplacementVersion, windowsCodexSelection } from "@cotal-ai/workspace";
 import { discoverDesktopApplicationPath, serviceApplicationPath } from "./desktop-path.js";
+import { codexReplaceBlocked, codexReplacementFailure, codexWindowsInstaller, replaceStandaloneCodex, requireOlderCodexFolder } from "./desktop-codex-replace.js";
+import { AGENT_APP_SIGN_IN_TIMEOUT_MS } from "./worker-protocol.js";
+import { windowsPowerShellModules } from "./windows-powershell-modules.js";
 
-export type AgentAppState = "signed-in" | "installed" | "signed-out" | "missing";
+export type AgentAppState = "signed-in" | "installed" | "signed-out" | "auth-unknown" | "missing";
 
 /** One application row the app shows. */
 export interface AgentApp {
@@ -19,6 +23,8 @@ export interface AgentApp {
   readonly maker?: string;
   readonly state: AgentAppState;
   readonly version?: string;
+  readonly selectedByUpdate?: true;
+  readonly pendingCodexUpdate?: string;
   /** Required executables this account's PATH does not find. */
   readonly missing?: readonly string[];
   /** The maker's installer for this system: where it downloads from, and the executables it needs
@@ -33,6 +39,17 @@ export interface AgentApp {
 
 interface Declared { readonly name: string; readonly pkg: string; readonly requires: readonly string[]; readonly install?: HarnessInstall }
 type Emit = (line: string) => void;
+type ApprovalOutput = { url: (line: string) => string | undefined; local: boolean };
+const installerTimeoutMs = 15 * 60_000;
+
+/** Use the shared pin only for the official Codex connector's declared Codex command. */
+export function desktopAppBinary(app: Pick<Declared, "name" | "pkg">, command: string): string {
+  return codexSelection(app, command)?.executable ?? command;
+}
+
+function codexSelection(app: Pick<Declared, "name" | "pkg">, command: string) {
+  if (app.name === "codex" && app.pkg === OFFICIAL_CONNECTORS.codex && command === "codex") return windowsCodexSelection();
+}
 
 /** The Windows system directory, from which PowerShell and taskkill run. Never a PATH lookup. */
 function systemRoot(): string | undefined {
@@ -69,16 +86,17 @@ export function shownLine(raw: string): string {
   return line.length > 200 ? `${line.slice(0, 199)}…` : line;
 }
 
-interface Ran { readonly code: number | null; readonly timedOut: boolean; readonly tail: readonly string[] }
+interface Ran { readonly code: number | null; readonly timedOut: boolean; readonly tail: readonly string[]; readonly blockedFolder?: string; readonly codexRoot?: string }
 
 /** Run a child with no terminal and report each output line. On POSIX it leads its own session, so
  *  a script that looks for /dev/tty finds none, and the whole group ends at the time limit. */
-function run(file: string, args: readonly string[], opts: { env: NodeJS.ProcessEnv; timeoutMs: number; emit?: Emit; approval?: (line: string) => string | undefined; input?: NodeJS.ReadableStream; verbatim?: boolean }): Promise<Ran> {
+function run(file: string, args: readonly string[], opts: { env: NodeJS.ProcessEnv; timeoutMs: number; emit?: Emit; approval?: ApprovalOutput; input?: NodeJS.ReadableStream; verbatim?: boolean }): Promise<Ran> {
   return new Promise((resolve, reject) => {
     const posixGroup = process.platform !== "win32";
     const child = spawn(file, args, { env: opts.env, stdio: [opts.input ? "pipe" : "ignore", "pipe", "pipe"], detached: posixGroup, windowsHide: true, windowsVerbatimArguments: opts.verbatim === true });
     const tail: string[] = [];
     let timedOut = false, partial = "";
+    let blockedFolder: string | undefined;
     const take = (chunk: Buffer) => {
       const parts = (partial + chunk.toString("utf8")).split(/\r\n|\r|\n/);
       partial = parts.pop() ?? "";
@@ -86,10 +104,13 @@ function run(file: string, args: readonly string[], opts: { env: NodeJS.ProcessE
       for (const part of parts) {
         const line = shownLine(part);
         if (!line) continue;
+        const plain = stripVTControlCharacters(part).trim();
+        if (plain.length <= 4096 && plain.startsWith(codexReplaceBlocked)) blockedFolder = plain.slice(codexReplaceBlocked.length).trim();
         tail.push(line); if (tail.length > 40) tail.shift();
         if (opts.approval) {
-          const url = opts.approval(part);
+          const url = opts.approval.url(part);
           if (url) opts.emit?.(url);
+          else if (opts.approval.local && !/https:\/\//i.test(plain)) opts.emit?.(line);
         } else opts.emit?.(line);
       }
     };
@@ -109,21 +130,21 @@ function run(file: string, args: readonly string[], opts: { env: NodeJS.ProcessE
     const watch = setInterval(() => { try { process.kill(caller, 0); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") kill(); } }, 2_000);
     const settle = () => { clearTimeout(timer); clearInterval(watch); };
     child.once("error", error => { settle(); reject(error); });
-    child.once("close", code => { settle(); if (partial.trim()) take(Buffer.from("\n")); resolve({ code, timedOut, tail }); });
+    child.once("close", code => { settle(); if (partial.trim()) take(Buffer.from("\n")); resolve({ code, timedOut, tail, blockedFolder }); });
   });
 }
 
 /** Run an executable found on `path`, through cmd.exe when Windows finds a batch shim. */
-function runFound(command: string, args: readonly string[], path: string, timeoutMs: number, emit?: Emit, approval?: (line: string) => string | undefined): Promise<Ran> {
+function runFound(command: string, args: readonly string[], path: string, timeoutMs: number, emit?: Emit, approval?: ApprovalOutput): Promise<Ran> {
   const env = { ...process.env, PATH: path };
   const spec = cmdSpawnSpec(process.platform === "win32" ? command : resolveOnPath(command, env) ?? command, args, env);
   return run(spec.file, spec.args, { env, timeoutMs, verbatim: spec.windowsVerbatimArguments, ...(emit ? { emit } : {}), ...(approval ? { approval } : {}) });
 }
 
-async function versionOf(command: string, path: string): Promise<string | undefined> {
+async function versionOf(command: string, path: string, timeoutMs = 10_000): Promise<string | undefined> {
   try {
-    const ran = await runFound(command, ["--version"], path, 10_000);
-    return ran.code === 0 ? /\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?/.exec(ran.tail.join(" "))?.[0] : undefined;
+    const ran = await runFound(command, ["--version"], path, timeoutMs);
+    return !ran.timedOut && ran.code === 0 ? /\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?/.exec(ran.tail.join(" "))?.[0] : undefined;
   } catch { return undefined; }
 }
 
@@ -133,25 +154,47 @@ async function signedIn(app: Declared, path: string): Promise<boolean | undefine
   const status = app.install?.signIn?.status;
   if (!status) return undefined;
   try {
-    const ran = await runFound(status[0]!, status.slice(1), path, 15_000);
+    const ran = await runFound(desktopAppBinary(app, status[0]!), status.slice(1), path, 15_000);
     return ran.timedOut ? undefined : ran.code === 0 ? true : ran.code === 1 ? false : undefined;
   } catch { return undefined; }
 }
 
-async function row(app: Declared, path: string): Promise<AgentApp> {
+async function row(app: Declared, path: string, verifiedCodexVersion?: string): Promise<AgentApp> {
   const env = { ...process.env, PATH: path };
-  const missing = app.requires.filter(command => !resolveOnPath(command, env));
+  const selected = codexSelection(app, app.requires[0]!);
+  const missing = app.requires.filter(command => !resolveOnPath(desktopAppBinary(app, command), env));
   const installer = system ? app.install?.installers[system] : undefined;
+  const pending = !selected?.updated && canReplaceCodex(app, installer) && win32.isAbsolute(process.env.LOCALAPPDATA ?? "")
+    ? pendingCodexReplacement(folder(installer.binDir)) : undefined;
   const needs = installer?.needs?.filter(command => !resolveOnPath(command, env));
   const base = {
     name: app.name, title: app.install?.title ?? app.name, ...(app.install ? { maker: app.install.maker } : {}),
+    ...(selected?.updated ? { selectedByUpdate: true as const } : {}),
+    ...(pending ? { pendingCodexUpdate: pending.folder } : {}),
     ...(installer ? { install: { source: new URL(installer.script).host, ...(needs?.length ? { needs } : {}) } } : {}),
     ...(app.install?.signIn ? { signIn: true as const } : {}),
     ...(Object.hasOwn(OFFICIAL_CONNECTORS, app.name) && OFFICIAL_CONNECTORS[app.name] === app.pkg ? {} : { package: app.pkg }),
   };
   if (missing.length) return { ...base, state: "missing", missing };
-  const [version, signed] = await Promise.all([versionOf(app.requires[0]!, path), signedIn(app, path)]);
-  return { ...base, ...(version ? { version } : {}), state: signed === true ? "signed-in" : signed === false ? "signed-out" : "installed" };
+  const [version, signed] = await Promise.all([
+    selected?.updated && verifiedCodexVersion ? verifiedCodexVersion : versionOf(desktopAppBinary(app, app.requires[0]!), path),
+    signedIn(app, path),
+  ]);
+  return { ...base, ...(version ? { version } : {}), state: signed === true ? "signed-in" : signed === false ? "signed-out" : app.install?.signIn?.status ? "auth-unknown" : "installed" };
+}
+
+function canReplaceCodex(app: Declared, installer: HarnessInstaller | undefined): installer is HarnessInstaller {
+  return system === "win32" && app.name === "codex" && app.pkg === OFFICIAL_CONNECTORS.codex
+    && installer?.script === codexWindowsInstaller && installer.binDir === "%LOCALAPPDATA%\\Programs\\OpenAI\\Codex\\bin";
+}
+
+function pendingCodexReplacement(folder: string) {
+  const alternate = alternateCodexIdentity();
+  if (alternate) return alternate;
+  const root = readCodexReplacementJournal(folder);
+  if (!root) return;
+  const identity = codexReplacementIdentity(folder, root);
+  if (identity) return { folder, identity };
 }
 
 /** Every agent application and where it stands on this account. */
@@ -234,18 +277,35 @@ export function serviceAgentAppBinDirs(os: "darwin" | "linux", home = userHome()
  *  that checks the PATH it runs with does not stop to ask about it with no terminal. One that reads
  *  the stored user PATH (Codex on Windows) still adds its folder there itself.
  *  curl and the shell are still found on the account's own PATH. */
-async function runInstaller(installer: HarnessInstaller, path: string, emit?: Emit): Promise<Ran> {
+async function runInstaller(installer: HarnessInstaller, path: string, emit?: Emit, replacement?: Emit, alternate?: string): Promise<Ran> {
   const env = { ...process.env, PATH: path, ...installer.env };
   const dir = folder(installer.binDir);
   const installerEnv = { ...env, PATH: process.platform === "win32" ? `${path.replace(/;+$/, "")};${dir}` : `${dir}:${path}` };
-  const timeoutMs = 15 * 60_000;
+  const timeoutMs = installerTimeoutMs;
   if (process.platform === "win32") {
     const root = systemRoot();
     if (!root) throw new CommandFailure("refused", "UNSUPPORTED", "the Windows system directory is unavailable; no installer was run");
     const powershell = win32.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    // The desktop sidecar starts with a reduced environment; OpenAI's script checks $env:OS.
+    const windowsEnv = { ...installerEnv, OS: "Windows_NT" };
+    if (installer.script === codexWindowsInstaller) {
+      const codexHome = process.env.CODEX_HOME?.trim();
+      for (const key of Object.keys(windowsEnv)) if (key.toUpperCase() === "CODEX_HOME") delete (windowsEnv as NodeJS.ProcessEnv)[key];
+      if (codexHome && win32.isAbsolute(codexHome)) Object.assign(windowsEnv, { CODEX_HOME: codexHome });
+    }
     // A script that stops by throwing leaves its own sentence as the last line, not a PowerShell error record.
-    const command = `[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); try { irm '${installer.script}' | iex } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }`;
-    return await run(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command], { env: installerEnv, timeoutMs, ...(emit ? { emit } : {}) });
+    const fetch = installer.script === codexWindowsInstaller
+      ? `try { $installer = irm '${installer.script}' -ErrorAction Stop } catch { throw "Could not download OpenAI’s Codex installer: $($_.Exception.Message)" }; $installer | iex`
+      : `irm '${installer.script}' | iex`;
+    const command = `[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); try { ${fetch} } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }`;
+    if (replacement) {
+      // ConPTY builds its environment block from these entries verbatim, including differently cased Path keys.
+      const replaceEnv = Object.fromEntries(Object.entries(windowsEnv).filter(([key]) => key === "PATH" || key.toUpperCase() !== "PATH"));
+      Object.assign(replaceEnv, { CODEX_NON_INTERACTIVE: "0", CODEX_INSTALL_DIR: dir, CODEX_INSTALL_DAEMON_ONLY: "0", CODEX_INSTALL_DEFER_SELECTION: "0" });
+      return await replaceStandaloneCodex(powershell, win32.join(root, "System32", "taskkill.exe"), command, dir, replaceEnv, timeoutMs, replacement, shownLine);
+    }
+    if (alternate) Object.assign(windowsEnv, { CODEX_NON_INTERACTIVE: "1", CODEX_INSTALL_DIR: alternate, CODEX_INSTALL_DAEMON_ONLY: "0", CODEX_INSTALL_DEFER_SELECTION: "0" });
+    return await run(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command], { env: windowsEnv, timeoutMs, ...(emit ? { emit } : {}) });
   }
   const curl = resolveOnPath("curl", env);
   const shell = resolveOnPath(installer.shell ?? "sh", env);
@@ -290,7 +350,7 @@ async function addToAccountPath(dir: string): Promise<string> {
     // are ([Environment]::SetEnvironmentVariable would expand them and store REG_SZ); running
     // programs are then told the environment changed, as that call would have done.
     const script = [
-      "$ErrorActionPreference = 'Stop'",
+      windowsPowerShellModules("Utility"),
       "$d = $env:COTAL_ADD_PATH",
       "$key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')",
       "try {",
@@ -322,21 +382,52 @@ async function addToAccountPath(dir: string): Promise<string> {
 }
 
 /** Install one application with its maker's installer, then make sure this account's PATH finds it. */
-async function installAgentApp(app: Declared, download: Emit, emit?: Emit) {
+async function installAgentApp(app: Declared, download: Emit, emit?: Emit, replace?: true) {
   const { name } = app;
   const installer = system ? app.install?.installers[system] : undefined;
+  const canReplace = canReplaceCodex(app, installer);
+  if (replace && !canReplace) throw codexReplacementFailure("This installation of Cotal cannot replace the older Codex. Choose Check again.", "", "check-again");
   if (!app.install || !installer) throw new CommandFailure("refused", "UNSUPPORTED", `${app.install?.title ?? name} has no installer for this operating system`);
+  if (canReplace) {
+    const dir = folder(installer.binDir);
+    const alternate = ownedAlternateWindowsCodexFolder();
+    const savedVersion = alternate && verifiedCodexReplacementVersion(alternate);
+    if (savedVersion) return { app: await row(app, await accountPath(), savedVersion) };
+    const resumed = pendingCodexReplacement(dir);
+    if (resumed && (replace || resumed.folder === alternate)) return await finishCodexReplacement(app, resumed.folder, "", download, resumed.identity);
+    if (alternate || mixedCodexFolder(dir)) return await installSeparateCodex(app, installer, download);
+  }
+  if (replace) {
+    const dir = folder(installer.binDir);
+    const savedVersion = verifiedCodexReplacementVersion(dir);
+    if (savedVersion) return { app: await row(app, await accountPath(), savedVersion) };
+    requireOlderCodexFolder(dir);
+  }
   const before = await accountPath();
   const missingNeeds = installer.needs?.filter(command => !resolveOnPath(command, { ...process.env, PATH: before })) ?? [];
   if (missingNeeds.length) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the ${app.install.title} installer needs ${missingNeeds.join(" and ")} on PATH`, { native: { code: "INSTALLER_NEEDS", detail: missingNeeds.join(",") } });
   // Name what is downloaded: Hermes runs through uv, so its installer is uv's.
   const installs = app.requires.every(command => command === app.name) ? app.install.title : new Intl.ListFormat("en", { type: "conjunction" }).format(app.requires);
   download(shownLine(`Downloading the ${installs} installer from ${new URL(installer.script).host}`));
-  const ran = await runInstaller(installer, before, emit);
+  const ran = await runInstaller(installer, before, replace ? undefined : emit, replace ? download : undefined);
   if (ran.timedOut) throw new CommandFailure("failed", "OPERATION_FAILED", `the ${app.install.title} installer did not finish within 15 minutes and was stopped`, { native: { code: "INSTALLER_FAILED", detail: ran.tail.join("\n") } });
   // On Windows the last line is the reason the script gave; elsewhere the output is in Details.
   const reason = process.platform === "win32" && ran.tail.length ? `: ${ran.tail.at(-1)}` : "";
-  if (ran.code !== 0) throw new CommandFailure("failed", "OPERATION_FAILED", `the ${app.install.title} installer stopped with exit code ${ran.code}${reason}`, { native: { code: "INSTALLER_FAILED", detail: ran.tail.join("\n") } });
+  if (ran.code !== 0) {
+    if (canReplace && ran.blockedFolder !== undefined) {
+      const reported = ran.blockedFolder;
+      if (reported.toLowerCase() !== folder(installer.binDir).toLowerCase()) {
+        throw codexReplacementFailure("OpenAI’s installer found older Codex in a different folder. Choose Check again.", shownLine(`${codexReplaceBlocked} ${reported}`), "check-again");
+      }
+      requireOlderCodexFolder(reported);
+      throw new CommandFailure("failed", "OPERATION_FAILED", "An older standalone Codex installation blocks setup.", { native: { code: "CODEX_REPLACE_REQUIRED", detail: { folder: reported } } });
+    }
+    throw new CommandFailure("failed", "OPERATION_FAILED", `the ${app.install.title} installer stopped with exit code ${ran.code}${reason}`, { native: { code: "INSTALLER_FAILED", detail: ran.tail.join("\n") } });
+  }
+  if (replace) {
+    const dir = folder(installer.binDir);
+    return await finishCodexReplacement(app, dir, ran.tail.join("\n"), download, ran.codexRoot ? codexReplacementIdentity(dir, ran.codexRoot) : undefined);
+  }
   let path = await accountPath();
   let pathAdded: string | undefined;
   const unresolved = () => app.requires.filter(command => !resolveOnPath(command, { ...process.env, PATH: path }));
@@ -352,14 +443,61 @@ async function installAgentApp(app: Declared, download: Emit, emit?: Emit) {
   return { app: await row(app, path), ...(pathAdded ? { pathAdded } : {}) };
 }
 
+function mixedCodexFolder(dir: string): boolean {
+  const folder = lstatSync(dir, { throwIfNoEntry: false });
+  if (!folder?.isDirectory() || folder.isSymbolicLink()) return false;
+  const known = new Set(["codex.exe", "rg.exe", "codex-command-runner.exe", "codex-windows-sandbox.exe", "codex-windows-sandbox-setup.exe"]);
+  const entries = readdirSync(dir, { withFileTypes: true });
+  return entries.some(entry => !entry.isFile() || !known.has(entry.name.toLowerCase()));
+}
+
+async function installSeparateCodex(app: Declared, installer: HarnessInstaller, progress: Emit) {
+  let dir: string;
+  try { dir = reserveAlternateWindowsCodexFolder(); }
+  catch (error) { throw separateCodexFailure(String(error), (error as NodeJS.ErrnoException).code === "ENOSPC"); }
+  const path = await accountPath();
+  progress("Downloading the Codex installer from chatgpt.com");
+  progress("Installing Codex in its own folder, so your other files stay where they are.");
+  let ran: Ran;
+  try { ran = await runInstaller(installer, path, undefined, undefined, dir); }
+  catch (error) { throw separateCodexFailure(String(error), (error as NodeJS.ErrnoException).code === "ENOSPC"); }
+  if (ran.code !== 0 || ran.timedOut) throw separateCodexFailure(ran.tail.join("\n"), false, ran.timedOut);
+  return await finishCodexReplacement(app, dir, ran.tail.join("\n"), progress, alternateCodexIdentity()?.identity);
+}
+
+function separateCodexFailure(detail: string, diskFull = false, stoppedUnconfirmed = false) {
+  const reason = diskFull || /disk is full|not enough space|ENOSPC/i.test(detail) ? "There is not enough free disk space."
+    : /could not download|download failed|connection.*(?:failed|closed|reset)|internet connection/i.test(detail) ? "The download failed." : "The installer stopped before finishing.";
+  return codexReplacementFailure(`Cotal couldn't finish installing Codex. ${reason}`, detail, stoppedUnconfirmed ? "check-again" : undefined);
+}
+
+async function finishCodexReplacement(app: Declared, dir: string, detail: string, progress: Emit, identity: ReturnType<typeof codexReplacementIdentity>) {
+  try {
+    if (!identity) throw new Error("OpenAI’s standalone Codex executable was not found at the expected location");
+    progress("Verifying the updated Codex executable…");
+    const executable = win32.join(dir, "codex.exe");
+    const path = await accountPath();
+    const version = await versionOf(executable, path, 60_000);
+    if (version !== identity.version) throw new Error("The new Codex did not report the expected version");
+    try { saveCodexSelection(dir, version, identity); }
+    catch (error) {
+      throw codexReplacementFailure("Codex was verified, but Cotal couldn’t save the update. Try again to finish saving it.", shownLine(String(error)));
+    }
+    return { app: await row(app, path, version) };
+  } catch (error) {
+    if (error instanceof CommandFailure && error.native?.code === "CODEX_REPLACE_FAILED") throw error;
+    throw codexReplacementFailure("Codex was replaced, but Cotal couldn’t verify that Windows can find it.", `${detail}\n${shownLine(String(error))}`);
+  }
+}
+
 /** Start the harness's own browser sign-in and wait for it to finish, then check it. */
 async function signInAgentApp(name: string, emit: Emit, service: boolean): Promise<AgentApp> {
   const app = declared(name);
   const login = app.install?.signIn?.login;
   if (!login) throw new CommandFailure("refused", "UNSUPPORTED", `${app.install?.title ?? name} has no sign-in the app can start`);
   const path = await accountPath();
-  const ran = await runFound(login[0]!, login.slice(1), path, 10 * 60_000, emit,
-    service ? line => daemonAppApproval(name, line) : undefined);
+  const ran = await runFound(desktopAppBinary(app, login[0]!), login.slice(1), path, AGENT_APP_SIGN_IN_TIMEOUT_MS, emit,
+    { url: line => daemonAppApproval(name, line), local: !service });
   if (ran.timedOut) throw new CommandFailure("failed", "OPERATION_FAILED", `sign-in did not finish within 10 minutes and was stopped`, { native: { code: "SIGN_IN_FAILED", detail: ran.tail.join("\n") } });
   if (ran.code !== 0) throw new CommandFailure("failed", "OPERATION_FAILED", `${app.install!.title} sign-in stopped with exit code ${ran.code}`, { native: { code: "SIGN_IN_FAILED", detail: ran.tail.join("\n") } });
   return await row(app, path);
@@ -367,7 +505,7 @@ async function signInAgentApp(name: string, emit: Emit, service: boolean): Promi
 
 export type AgentAppRequest =
   | { readonly op: "agent-apps"; readonly refresh?: boolean }
-  | { readonly op: "agent-app-install"; readonly name: string }
+  | { readonly op: "agent-app-install"; readonly name: string; readonly replace?: true }
   | { readonly op: "agent-app-sign-in"; readonly name: string };
 export type AppManagement = "service" | "local" | "other-copy" | "checking" | "foreground" | "unrecorded-service" | "no-user-services" | "version-conflict" | "older-service";
 type ServiceRefresh = { readonly state: "refreshed" } | { readonly state: "pending"; readonly reason: "agents-running" | "unconfirmed" };
@@ -407,8 +545,9 @@ export function daemonAppApproval(name: string, line: string): string | undefine
 
 function serviceAppDirs(app: Declared, path: string): string[] {
   return app.requires.flatMap(command => {
-    if (resolveOnPath(command)) return [];
-    const executable = resolveOnPath(command, { ...process.env, PATH: path });
+    const binary = desktopAppBinary(app, command);
+    if (resolveOnPath(binary)) return [];
+    const executable = resolveOnPath(binary, { ...process.env, PATH: path });
     return executable ? [dirname(executable)] : [];
   });
 }
@@ -430,9 +569,10 @@ export async function agentAppRequest(req: AgentAppRequest, management: "service
   }
   if (req.op === "agent-app-sign-in") return { app: await signInAgentApp(req.name, progress, management === "service") };
   try {
-    return await installAgentApp(declared(req.name), progress, management === "local" ? progress : undefined);
+    return await installAgentApp(declared(req.name), progress, management === "local" ? progress : undefined, req.replace);
   } catch (error) {
-    if (management === "local") throw error;
+    if (management === "local" || error instanceof CommandFailure &&
+        (error.native?.code === "CODEX_REPLACE_REQUIRED" || error.native?.code === "CODEX_REPLACE_FAILED")) throw error;
     throw new CommandFailure("failed", "OPERATION_FAILED", "The agent app operation could not finish.");
   }
 }

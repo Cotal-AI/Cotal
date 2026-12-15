@@ -1,5 +1,169 @@
 # @cotal-ai/cmux
 
+## 0.206.0
+
+No changes in this release.
+
+## 0.205.2
+
+No changes in this release.
+
+## 0.205.1
+
+No changes in this release.
+
+## 0.205.0
+
+No changes in this release.
+
+## 0.204.0
+
+No changes in this release.
+
+## 0.203.6
+
+No changes in this release.
+
+## 0.203.5
+
+No changes in this release.
+
+## 0.203.4
+
+No changes in this release.
+
+## 0.203.3
+
+No changes in this release.
+
+## 0.203.2
+
+No changes in this release.
+
+## 0.203.1
+
+No changes in this release.
+
+## 0.203.0
+
+No changes in this release.
+
+## 0.202.8
+
+No changes in this release.
+
+## 0.202.7
+
+No changes in this release.
+
+## 0.202.6
+
+No changes in this release.
+
+## 0.202.5
+
+No changes in this release.
+
+## 0.202.4
+
+No changes in this release.
+
+## 0.202.3
+
+No changes in this release.
+
+## 0.202.2
+
+No changes in this release.
+
+## 0.202.1
+
+No changes in this release.
+
+## 0.202.0
+
+No changes in this release.
+
+## 0.201.1
+
+No changes in this release.
+
+## 0.201.0
+
+No changes in this release.
+
+## 0.200.0
+
+No changes in this release.
+
+## 0.199.7
+
+No changes in this release.
+
+## 0.199.6
+
+No changes in this release.
+
+## 0.199.5
+
+No changes in this release.
+
+## 0.199.4
+
+No changes in this release.
+
+## 0.199.3
+
+No changes in this release.
+
+## 0.199.2
+
+No changes in this release.
+
+## 0.199.1
+
+No changes in this release.
+
+## 0.199.0
+
+No changes in this release.
+
+## 0.198.0
+
+No changes in this release.
+
+## 0.197.1
+
+No changes in this release.
+
+## 0.197.0
+
+No changes in this release.
+
+## 0.196.0
+
+No changes in this release.
+
+## 0.195.0
+
+No changes in this release.
+
+## 0.194.0
+
+No changes in this release.
+
+## 0.193.1
+
+No changes in this release.
+
+## 0.193.0
+
+No changes in this release.
+
+## 0.192.0
+
+No changes in this release.
+
 ## 0.191.0
 
 No changes in this release.

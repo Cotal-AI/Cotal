@@ -20,11 +20,15 @@ async function teardownAuth(server: string, space: string): Promise<SpaceAuth | 
  *  Self-sizing (mirrors App) so the command just renders it. See docs/watch-a-mesh.mdx. */
 export function SpacePicker({
   server,
+  mesh,
+  tls,
   creds,
   canWrite,
   onSelect,
 }: {
   server: string;
+  mesh?: string;
+  tls?: boolean;
   creds?: string;
   canWrite?: boolean;
   onSelect: (space: string) => void;
@@ -49,7 +53,7 @@ export function SpacePicker({
     let alive = true;
     setSpaces(null);
     setError(undefined);
-    listSpaces({ servers: server, creds })
+    listSpaces({ servers: server, space: mesh, tls, creds })
       .then((s) => alive && setSpaces(s))
       .catch((e) => {
         if (!alive) return;
@@ -59,7 +63,7 @@ export function SpacePicker({
     return () => {
       alive = false;
     };
-  }, [server, creds, nonce]);
+  }, [server, mesh, tls, creds, nonce]);
 
   const list = spaces ?? [];
   const { index: selClamped, up, down } = useListCursor(list.length);
@@ -86,7 +90,7 @@ export function SpacePicker({
           const space = del.space;
           setDel(null);
           void teardownAuth(server, space)
-            .then((auth) => deleteSpace({ servers: server, ...(auth ? { auth } : { creds }), space }))
+            .then((auth) => deleteSpace({ servers: server, tls, ...(auth ? { auth } : { creds }), space }))
             .then(() => setNonce((n) => n + 1), (e: Error) => setError(e.message));
         }}
         onCancel={() => setDel(null)}

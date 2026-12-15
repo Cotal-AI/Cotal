@@ -1,7 +1,7 @@
 import * as prompts from "../lib/prompts.js";
 import { chatStream, dmStream, dialerFor, isPublishPermissionDenied, isStreamNotFound, mintCreds, newIdentity, readPluginMaintenanceState, standaloneConnectOpts } from "@cotal-ai/core";
 import { jetstreamManager } from "@nats-io/jetstream";
-import { ConfirmationRequired, CommandFailure, recordOperationSpace, brokerAddressForDisplay, codeSpan, connectOrThrow, credentialRefusalMessage, findCotalRoot, findMesh, hasUserAuthState, isConnectRefusal, isWorkspaceTargetError, oneLine, presentationOf, resolveMeshTarget, userViewAuth, writeResult, type Connection, type Presentation, type Report } from "@cotal-ai/workspace";
+import { ConfirmationRequired, CommandFailure, recordOperationSpace, brokerAddressForDisplay, codeSpan, connectOrThrow, connectSpace, credentialRefusalMessage, findCotalRoot, findMesh, hasUserAuthState, isConnectRefusal, isWorkspaceTargetError, oneLine, presentationOf, resolveMeshTarget, userViewAuth, writeResult, type Connection, type Presentation, type Report } from "@cotal-ai/workspace";
 import { canPrompt } from "./meshes-wizard.js";
 import { targetWords, yesRequired } from "../lib/confirmation-required.js";
 import { noticeOnInterrupt } from "../lib/interrupt-notice.js";
@@ -14,7 +14,11 @@ interface PurgeReceipt { stream: string; purged: number }
 const brokerLabel = (server: string): string => brokerAddressForDisplay(server) ?? "selected broker (address unavailable)";
 
 function clearRemedy(values: Values, presentation: Presentation): string {
-  const command = `cotal history clear${targetWords(values)}${values.dms ? " --dms" : ""}`;
+  const implicit = values.space === undefined && values.server === undefined && values.creds === undefined;
+  const space = implicit ? connectSpace(values) : values.space;
+  if (implicit && (space === undefined || presentation !== "json" && oneLine(space) !== space))
+    return "name the intended space with --space in the original command, then review the preview before confirming";
+  const command = `cotal history clear${targetWords({ ...values, space })}${values.dms ? " --dms" : ""}`;
   if (presentation !== "json" && oneLine(command) !== command) {
     return "keep all arguments in your original command. Add `--dry-run` to preview the space-wide scope, then use `--yes` instead to confirm. Put the new flag before `--` if present";
   }

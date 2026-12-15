@@ -1,14 +1,19 @@
 /** Closed remote manager-service authority policy cells (broker-free). */
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { EpEnvelopeError, REMOTE_MANAGER_AUTHORITY_OPERATIONS, REMOTE_MANAGER_IDENTITY_NAMES, createSpaceAuth, managedRetirementOpId, mintLifecycleUid, mintPublicUserJwt, newIdentity, permissionsFor, principalKey, remoteManagerActors, remoteManagerServePrincipal, type RemoteManagerAuthorityMaterial, type RemoteManagerAuthorityRequest } from "@cotal-ai/core";
 import { remoteManagerIssuerGrants } from "@cotal-ai/auth";
 import { authorizeRemoteManagerMaintenance, issueRemoteManagerAuthority, parseRemoteManagerAuthorityRequest, USER_TOKEN_VIEWS } from "@cotal-ai/auth";
 import { authorizeRemoteManagerRenewal } from "@cotal-ai/auth";
 import { remoteManagerCurrentRegistrationProof } from "../src/retained-manager-validation.js";
-import { authorizeRemoteManagerRetirement } from "../src/service.js";
+import { authorizeRemoteManagerRetirement, dispatchManagerAuthorityRequest } from "../src/service.js";
 import { authorizeRetirementOperation } from "../src/auth-admin.js";
-import { authorizeServeGrant, contractDigest, recordSpecKey, RECORD_KINDS, singleDocumentClosure, type EpGateState } from "@cotal-ai/core";
+import { authorizeServeGrant, contractDigest, epgateKey, recordSpecKey, RECORD_KINDS, remoteManagerRegistrationProof, serveIssuanceGateKv, singleDocumentClosure, type EpGateState } from "@cotal-ai/core";
+import { workspaceSecretStore } from "@cotal-ai/workspace";
+import { grantActor } from "../src/ledger.js";
+import { managerIssuanceAuthority, type ManagerIssuanceDeps } from "../src/service-manager-issuance.js";
 import { reconstructRemoteManagerServeGrant, remoteManagerServeGrantFromCluster } from "../src/manager-contract.js";
 import { managerClusterArtifacts } from "../../manager/src/manager-service-contract.js";
 
@@ -392,6 +397,7 @@ const expectedRequiredByOperation: Record<(typeof REMOTE_MANAGER_AUTHORITY_OPERA
   renew: ["supervisor", "executor"],
   session: ["sessionServing"],
   retire: ["retirementRequester"],
+  keepPresence: ["presenceKeeper"],
   renewStandingBundle: REMOTE_MANAGER_IDENTITY_NAMES,
   renewRunDriver: ["runDriver", "runMediator"],
   transferReader: ["transferReader"],
@@ -402,10 +408,121 @@ const operationRequests: Record<(typeof REMOTE_MANAGER_AUTHORITY_OPERATIONS)[num
   renew: { ...request, operation: "renew", registrationProof },
   session: { ...request, operation: "session", registrationProof, session: { id: newIdentity().id, endpoint: "manager", sessionId: "sess-1", epoch: 0, exp: 300 } },
   retire: retireRequest,
+  keepPresence: { ...request, operation: "keepPresence", registrationProof, serveEpoch: 0,
+    keeper: { id: newIdentity().id, target: retirementTarget } },
   renewStandingBundle: renewWithProof,
   renewRunDriver: runWithProof,
   transferReader: { ...request, operation: "transferReader", registrationProof, transferReader: { id: newIdentity().id } },
 };
+
+async function checkIssuanceGateDispatch(dir: string): Promise<void> {
+  const { space, actor } = request;
+  const principal = remoteManagerServePrincipal(owner, instanceId);
+  grantActor(dir, { owner, actor, scope: ["supervise"], allowSubscribe: [], allowPublish: [] });
+  const auth = await createSpaceAuth(space);
+  const dataAccount = { pub: auth.account.pub, signingSeed: auth.account.signingSeed };
+  const rows = new Map<string, { operation: "PUT"; revision: number; value: Uint8Array }>();
+  let gateReadError: Error | undefined;
+  const kv = {
+    get: async (key: string) => {
+      if (gateReadError) throw gateReadError;
+      return rows.get(key) ?? null;
+    },
+    put: async (key: string, value: Uint8Array, { previousSeq }: { previousSeq: number }) => {
+      assert.equal(previousSeq, 0);
+      assert.equal(rows.has(key), false);
+      rows.set(key, { operation: "PUT", revision: 1, value });
+      return 1;
+    },
+  } as ManagerIssuanceDeps["authKv"];
+  const managerIssuanceGate = (instanceId: string) => serveIssuanceGateKv(kv, space, { endpoint: "manager", instanceId });
+  const observeManagerGate = async (id: string) => managerIssuanceGate(id).observe();
+  const unreachable = () => { throw new Error("unexpected authority dependency"); };
+  let canSign = true;
+  const { issueManagerServiceAuthority } = managerIssuanceAuthority({
+    server: "", space, dataAccount, log: unreachable, standingTtl: 600, remoteIssuer: {} as never, scanner: {} as never,
+    authKv: kv, managerIssuanceGate, observeManagerGate, observeLegacyManagerGate: observeManagerGate,
+    registeredManagerCluster: unreachable, refuseIfFenced: () => {}, issuerAuth: () => {
+      assert.equal(canSign, true, "refused requests must not reach signing");
+      return auth;
+    },
+    composedSourceIsLive: unreachable, onConnection: undefined,
+  });
+  const dispatchCtx = {
+    space, dir, secrets: workspaceSecretStore(dir), managerServiceAuthority: issueManagerServiceAuthority,
+    maintainRemoteManager: unreachable, validateRetainedAgent: unreachable, enrollManagedAgent: unreachable,
+    prepareManagedAgentRetirement: unreachable, scanManagerGoalIndex: unreachable, authorizeManagerAdmin: unreachable,
+    authorizeManagerParticipation: undefined, admitManagerRun: unreachable, submitManagerRun: undefined,
+    issueManagerRunAttempt: unreachable, revokeManagerRun: undefined, cancelManagerRun: undefined,
+  };
+  const call = (candidate: RemoteManagerAuthorityRequest) =>
+    dispatchManagerAuthorityRequest(dispatchCtx, owner, { request: candidate }) as Promise<RemoteManagerAuthorityMaterial>;
+  const key = epgateKey("manager", instanceId);
+  await cell("first prepare still provisions an absent gate and issues the standing pair", async () => {
+    assert.equal(await observeManagerGate(instanceId), null);
+    assert.deepEqual(Object.keys((await call(request)).credentials), ["supervisor", "executor"]);
+    assert.equal((await observeManagerGate(instanceId))?.principal, principal);
+  });
+
+  const coords = { processEpoch: retirement.serveEpoch, registrationRevision: 3 };
+  const putGate = (principal: string, state: EpGateState["state"] = "open") => rows.set(key, {
+    operation: "PUT", revision: 3,
+    value: new TextEncoder().encode(JSON.stringify({
+      state, principal, generation: 1, nameAuthorityRevision: 1, ...coords,
+      ...(state === "open" ? {} : { op: { opId: mintLifecycleUid(), kind: state === "frozen" ? "registration" : "retirement" } }),
+    })),
+  });
+  putGate(principal);
+  const lifecycleProof = remoteManagerRegistrationProof(owner, { space, instanceId, lifecycleUid, identities });
+  const calls = {
+    renew: { ...operationRequests.renew, registrationProof: remoteManagerCurrentRegistrationProof(dataAccount.signingSeed, owner, request, coords) },
+    retire: { ...retireRequest, registrationProof: lifecycleProof },
+    transferReader: { ...operationRequests.transferReader, registrationProof: lifecycleProof },
+    session: { ...operationRequests.session, registrationProof: lifecycleProof,
+      session: { ...operationRequests.session.session!, exp: Math.floor(Date.now() / 1000) + 60 } },
+  };
+  for (const [operation, candidate] of Object.entries(calls)) {
+    await cell(`${operation} issues only the expected credentials to the registered holder`, async () => {
+      assert.deepEqual(Object.keys((await call(candidate)).credentials), expectedRequiredByOperation[candidate.operation]);
+    });
+  }
+
+  // Only the stored binding changes. The broker-free fixture disables signing for all refusal cells.
+  putGate(remoteManagerServePrincipal("u_bbbbbbbbbbbbbbbbbbbbbbbbbb", instanceId));
+  canSign = false;
+  for (const [operation, candidate] of Object.entries(calls)) {
+    await cell(`${operation} refuses a caller who does not hold the gate with permission-denied`, async () => {
+      await assert.rejects(() => call(candidate), (error) =>
+        error instanceof EpEnvelopeError && error.code === "permission-denied" && /not serve principal/.test(error.message));
+    });
+  }
+
+  const auxiliary = ["transferReader", "session"] as const;
+  for (const state of ["absent", "retired", "frozen"] as const) {
+    if (state === "absent") rows.delete(key);
+    else putGate(principal, state);
+    for (const operation of auxiliary) {
+      await cell(`${operation} returns failed-precondition when the gate is ${state}`, async () => {
+        await assert.rejects(() => call(calls[operation]), (error) =>
+          error instanceof EpEnvelopeError && error.code === "failed-precondition" && /no current open manager gate/.test(error.message));
+      });
+    }
+  }
+
+  putGate(principal);
+  const readFailure = new Error("fixture gate read timed out");
+  gateReadError = readFailure;
+  for (const operation of auxiliary) {
+    await cell(`${operation} propagates a gate read timeout without issuing credentials`, async () => {
+      await assert.rejects(() => call(calls[operation]), (error) => error === readFailure);
+    });
+  }
+}
+
+const dispatchDir = mkdtempSync(join(tmpdir(), "manager-issuance-gate-"));
+try { await checkIssuanceGateDispatch(dispatchDir); }
+finally { rmSync(dispatchDir, { recursive: true, force: true }); }
+
 await cell("every operation in REMOTE_MANAGER_AUTHORITY_OPERATIONS requires its exact credential family and refuses each omitted credential", async () => {
   const credsFor = (names: readonly (keyof RemoteManagerAuthorityMaterial["credentials"])[]) =>
     Object.fromEntries(names.map((name, idx) => [name, { jwt: "a.b.c", exp: 200 + idx }])) as RemoteManagerAuthorityMaterial["credentials"];

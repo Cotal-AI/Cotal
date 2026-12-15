@@ -10,8 +10,14 @@ import { assertLifecycleToken } from "@cotal-ai/core/subjects";
 import type { AgentAuthHealth } from "@cotal-ai/workspace";
 import { CONVERSATION_RESUME_PREFIX, conversationDeviceKeyPath, conversationResumeToken } from "@cotal-ai/workspace/conversation-resume";
 import { probeLiveness } from "@cotal-ai/workspace/liveness";
+import { exchangeWithRetry, type ExchangeLimits } from "./exchange-retry.js";
 import { exchangeRateLimit, readAuthResponseJson } from "./response-json.js";
 import { loadAuthServiceInfo } from "./store-file.js";
+
+// Callers kill this command after 30 s by default, so both attempts and the pause fit inside 28.
+const EXCHANGE_LIMITS: ExchangeLimits = {
+  attemptMs: 15_000, budgetMs: 28_000, minLeftMs: 5_000, waitMs: () => 1_000 + Math.random() * 1_000, retryAfterCapSeconds: 10,
+};
 
 /** Record one `agent-bearer` attempt in the manager-composed health file, 0o600 and never through a
  *  symlink ({@link writePrivateRecord}). */
@@ -104,20 +110,15 @@ async function runAgentBearer(args: ParsedArgs): Promise<void> {
       exchangeUrl = `${info.url}/exchange`;
       headers = { ...headers, authorization: `Bearer ${info.cap}` };
     }
+    const requestBody = JSON.stringify({
+      owner,
+      actor,
+      actorToken,
+      ...(managerCall ? { view: "manager-caller", ...(managerInstance !== undefined ? { managerInstanceId: managerInstance } : {}) } : {}),
+    });
     let res: Response;
     try {
-      res = await fetch(exchangeUrl, {
-        method: "POST",
-        headers,
-        redirect: "manual",
-        body: JSON.stringify({
-          owner,
-          actor,
-          actorToken,
-          ...(managerCall ? { view: "manager-caller", ...(managerInstance !== undefined ? { managerInstanceId: managerInstance } : {}) } : {}),
-        }),
-        signal: AbortSignal.timeout(15_000),
-      });
+      res = await exchangeWithRetry((signal) => fetch(exchangeUrl, { method: "POST", headers, redirect: "manual", body: requestBody, signal }), EXCHANGE_LIMITS);
     } catch (e) {
       throw new Error(
         remote

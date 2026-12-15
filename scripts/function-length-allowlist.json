@@ -2,7 +2,6 @@
   "version": 1,
   "files": {
     "bin/daemon/account.ts": [166],
-    "bin/daemon/auto-update.ts": [157],
     "bin/daemon/desktop.ts": [287],
     "bin/daemon/install.ts": [192, 168],
     "bin/daemon/manager.ts": [901, 215],
@@ -122,7 +121,7 @@
     "packages/core/src/endpoint-goal-follow.ts": [270],
     "packages/core/src/endpoint-reconcile.ts": [229],
     "packages/core/src/endpoint-serve.ts": [247],
-    "packages/core/src/endpoint-service.ts": [337],
+    "packages/core/src/endpoint-service.ts": [287],
     "packages/core/src/endpoint-session-rail.ts": [237],
     "packages/core/src/endpoint-verbs.ts": [209],
     "packages/core/src/endpoint.ts": [159],

@@ -1,9 +1,13 @@
+import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
 import "./update-isolation.js";
-import assert from "node:assert/strict";
+import assertBase from "node:assert/strict";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { executeUpdate, updateRuntime, type UpdateRuntime } from "../src/commands/update.js";
 import { reconcileCursorPath, reconcileRecoveryPath, SEED_BUILTINS, seedDir } from "../src/seed/paths.js";
 import { assertReadableSeedState } from "../src/seed/reconcile.js";
+
+const counted = countedAssert(assertBase);
+const assert: typeof assertBase = counted.assert;
 
 mkdirSync(seedDir(), { mode: 0o700 });
 writeFileSync(reconcileCursorPath(), "{");
@@ -37,3 +41,4 @@ assert.throws(assertReadableSeedState, /corrupt recovery journal/);
 assert.equal(readFileSync(reconcileCursorPath(), "utf8"), validCursor);
 assert.equal(readFileSync(reconcileRecoveryPath(), "utf8"), "{}");
 console.log("update seed preflight: corrupt journals refused, valid recovery preserved");
+emitSentinel({ passed: counted.cells(), failed: 0 });

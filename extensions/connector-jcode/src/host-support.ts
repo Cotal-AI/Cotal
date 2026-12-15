@@ -1,5 +1,6 @@
 // Host support moved verbatim from host.ts: timing bounds, the bridge-recovery classifier, the seat home,
 // MCP config, relay server and env scrub. host.ts re-exports the public names so importers keep their paths.
+import { execFile } from "node:child_process";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, openSync, closeSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:net";
@@ -13,6 +14,13 @@ import { JCODE_READINESS_TIMEOUT_MS } from "./readiness-bound.js";
 import { MeshAgent, briefing, parseToolArgs, cotalToolSpecs, type AgentConfig, type ToolResult } from "@cotal-ai/connector-core";
 
 const MAX_RELAY_BYTES = 4 * 1024 * 1024;
+
+/** A tool result as the relay sends it. Images ride only while the reply stays under the MCP side's
+ *  reply limit (the same 4 MiB as this relay's request limit); the text says where the file is either
+ *  way. */
+export function relayedResult(result: ToolResult): ToolResult {
+  return Buffer.byteLength(JSON.stringify({ result })) >= MAX_RELAY_BYTES ? { ...result, images: undefined } : result;
+}
 /** How often the relay checks that its socket path still exists. See the re-bind in `startRelay`. */
 const RELAY_REBIND_POLL_MS = 1_000;
 /** How long a stop waits for the TUI to exit after SIGTERM, and again after SIGKILL. A TUI exits in
@@ -32,6 +40,13 @@ export const RUN_ACCEPT_WINDOW_MS = 10_000;
  *  down the broken tree spends it too. Exported so a test waiting on a recovery step allows the
  *  host the same window instead of a shorter guess. */
 export const BRIDGE_RECOVERY_WINDOW_MS = 60_000;
+
+/** The SDK names the bridge crate. Read the selected Jcode release from the launched binary. */
+export function probeJcodeRelease(binary: string, remaining?: number): Promise<string | undefined> {
+  return new Promise((resolve) => execFile(binary, ["--version"], {
+    env: { ...noCotalEnv(), JCODE_NO_AUTO_UPDATE: "1" }, timeout: Math.min(2_000, remaining ?? 2_000), maxBuffer: 4096, windowsHide: true,
+  }, (error, stdout) => resolve(error ? undefined : /^jcode v(\d+\.\d+\.\d+)(?: \([0-9a-f]+\))?$/.exec(stdout.trim())?.[1])));
+}
 
 export function readinessTurnTimeoutMs(): number {
   const raw = process.env.COTAL_JCODE_READINESS_TIMEOUT_MS?.trim();
@@ -100,6 +115,14 @@ export function jcodeTurnCondition(error: unknown, since = Date.now()): Presence
   const source = String(error.code);
   const code = (PRESENCE_CONDITION_CODES.has(source) ? source : "failed") as PresenceConditionCode;
   return { code, source, message: error.message, since };
+}
+
+/** The activity line for a non-empty automatic queue. It names when the oldest item arrived, a fixed
+ *  instant, so the line does not age on screen while nothing changes. An unknown arrival time is left
+ *  out rather than shown as zero. */
+export function inboundQueueActivity(queued: number, oldestReceivedAt: number | undefined, previousTurnFailed = false): string {
+  const since = oldestReceivedAt === undefined ? "" : `, oldest since ${new Date(oldestReceivedAt).toISOString()}`;
+  return `inbound: ${queued} automatic queued${since}${previousTurnFailed ? ", previous Cotal turn failed" : ""}`;
 }
 
 /** Jcode acknowledges a plain send with `message_accepted` before it checks whether this connection
@@ -277,7 +300,7 @@ export async function startRelay(agent: MeshAgent, config: AgentConfig, endpoint
             config,
             spec.name === "cotal_inbox" ? { ...args, scope: "pull-only" } : args,
           );
-          socket.end(JSON.stringify({ result }) + "\n");
+          socket.end(JSON.stringify({ result: relayedResult(result) }) + "\n");
         } catch (error) {
           socket.end(JSON.stringify({ error: (error as Error).message }) + "\n");
         }

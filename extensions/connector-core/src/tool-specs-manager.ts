@@ -5,6 +5,7 @@ import { execFileSync } from "node:child_process";
 import { z } from "zod";
 import { peerLabel, assertLifecycleToken, isPermissionDenied, renderLifecycleBlocked, LANG_PROBLEM_DETAIL_KIND, parseDuration, type ControlReply, type InlinePersona, type PersonaEndpoint } from "@cotal-ai/core";
 import type { AgentConfig } from "./config.js";
+import { DELEGATION_GUIDANCE } from "./delegation.js";
 import { submitFeedback, type FeedbackInput } from "./feedback.js";
 import { ok, err, type CotalToolSpecDecl, type ToolResult } from "./tool-specs-shared.js";
 
@@ -84,18 +85,18 @@ export function shownSpawnName(name: string, id: string | undefined, role?: stri
   return role !== undefined && role.trim() ? peerLabel({ name: ident, role }) : ident;
 }
 
-/** The `cotal_spawn` line for a seat the manager reports started: who it is, where it is and the next
- *  move. It names only the `join` channels the caller passed. The reply carries no channel list, and
- *  a persona the caller does not own may list channels the caller cannot read, so without `join` it
- *  says the seat has only what its persona lists. A rename leads, so the caller addresses the seat it
+/** The `cotal_spawn` line for a seat the manager reports started: who it is, which harness it runs,
+ *  where it is and the next move. It names only the `join` channels the caller passed. The reply
+ *  carries no channel list, and a persona the caller does not own may list channels the caller cannot
+ *  read, so without `join` it says the seat has only what its persona lists. A rename leads, so the caller addresses the seat it
  *  got. A seat waiting at an operator screen has not joined the mesh yet, and the line says so. A once
  *  seat is stopped by its manager, so it is not told to despawn it. */
 export function spawnResult(s: {
-  requested: string; started: string; renamed: boolean; mode?: string; model?: string;
+  requested: string; started: string; renamed: boolean; agent?: string; mode?: string; model?: string;
   join?: readonly string[]; waitingFor?: string; once: boolean;
 }): string {
   const lead = s.renamed ? `Started ${s.started} ("${s.requested}" was taken)` : `Started ${s.started}`;
-  const facts = [s.mode, s.model ? `recorded model ${JSON.stringify(s.model)}` : undefined].filter(Boolean);
+  const facts = [s.agent ? `harness ${s.agent}` : undefined, s.mode, s.model ? `recorded model ${JSON.stringify(s.model)}` : undefined].filter(Boolean);
   const about = facts.length ? ` (${facts.join(", ")})` : "";
   const on = s.join?.length ? s.join.map((c) => `#${c}`).join(", ") : undefined;
   const persona = "it starts only on the channels its persona lists, which may be none";
@@ -115,7 +116,7 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
       title: "Cotal: spawn a new teammate",
       description:
         "Start another agent on the mesh to do a job. It runs as its own process: it shows up on the roster, the user can watch it work, and any agent can message it. " +
-        "A subagent that your own harness starts, such as Claude Code's Task tool, runs inside your session, where nobody else can see or reach it. Prefer cotal_spawn. Use a subagent only for a self-contained job nobody else needs to follow, where it keeps the work contained and can be more efficient, depending on the harness. " +
+        "A subagent that your own harness starts, such as Claude Code's Task tool, runs inside your session, where nobody else can see or reach it. " + DELEGATION_GUIDANCE + " " +
         "Usually you write the new agent's persona here: pass persona, whose prompt says who it is, and a name. The top-level prompt is the first message it works on, so say there what to do. If others could use its work, put it on the task's channel with join and say in the prompt where the brief is. " +
         "To start a saved persona instead, pass its name and no persona; cotal_personas lists them. Pass persona.save: true, or use cotal_persona, only for a persona worth reusing. " +
         'Example: `{name: "reviewer", join: ["review.login-page"], persona: {prompt: "You review the login page change and report each finding with its file and line.", allowSubscribe: ["review.login-page"], allowPublish: ["review.login-page"]}, prompt: "Read the brief on #review.login-page, post your findings there, then despawn yourself."}` ' +
@@ -248,7 +249,7 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
           }
           if (!reply.ok && !pending) return err(`Couldn't spawn ${name}: ${renderLifecycleBlocked(reply.error ?? "manager refused", reply)}`);
           const d = reply.data as {
-            name?: string; goalId?: string; mode?: string; model?: string; id?: string; actor?: string; executor?: { lifecycleUid: string };
+            name?: string; goalId?: string; agent?: string; mode?: string; model?: string; id?: string; actor?: string; executor?: { lifecycleUid: string };
             pinAudit?: { requested: string; error: string; unreported?: true };
             once?: { goalId: string; deadlineAt?: number }; waitingFor?: string; startupNotice?: string;
           } | undefined;
@@ -269,12 +270,12 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
             const state = pending ? "it has not joined the mesh within its readiness window and may still be booting" : "it joined the mesh";
             const audit = unreported ? "was not reported by this manager" : "could not be audited";
             const error = pinAuditResultError(auditError);
-            const message = `${lead} (id ${id}, manager ${manager}${mode ? `, runtime ${mode}` : ""})${d.goalId ? `, accepted goal "${d.goalId}"` : ""}: ${state}, but its model pin ${JSON.stringify(requested)} ${audit} (${error}). ` +
+            const message = `${lead} (id ${id}, manager ${manager}${d.agent ? `, harness ${d.agent}` : ""}${mode ? `, runtime ${mode}` : ""})${d.goalId ? `, accepted goal "${d.goalId}"` : ""}: ${state}, but its model pin ${JSON.stringify(requested)} ${audit} (${error}). ` +
               (pending ? "An identical retry in this session while it is starting returns the same goal. To check on it, inspect it with cotal_invoke on the manager endpoint rather than spawning with different options." : "It is running, so spawning it again would start a second agent. To check which model it runs, inspect it with cotal_invoke on the manager endpoint.");
             return {
               text: message,
               structured: {
-                status: "partial", name: actual, id, manager, goalId: d.goalId, ...(mode ? { runtime: mode } : {}), joined: !pending,
+                status: "partial", name: actual, id, manager, goalId: d.goalId, ...(d.agent ? { agent: d.agent } : {}), ...(mode ? { runtime: mode } : {}), joined: !pending,
                 model: { requested, audited: false, reported: !unreported, error }, message,
               },
             };
@@ -291,7 +292,7 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
           // The manager's word that nothing wakes the seat while idle: a DM to it waits for a turn
           // somebody else starts, so the spawner must not hand it work and go idle waiting.
           const wake = d?.startupNotice ? ` It joined, but ${d.startupNotice}. A message to it waits until someone starts its next turn.` : "";
-          return ok(spawnResult({ requested: name, started: who, renamed: actual !== name, mode, model: d?.model, join, waitingFor: d?.waitingFor, once: d?.once !== undefined }) + task + wake);
+          return ok(spawnResult({ requested: name, started: who, renamed: actual !== name, agent: d?.agent, mode, model: d?.model, join, waitingFor: d?.waitingFor, once: d?.once !== undefined }) + task + wake);
         } catch (e) {
           return controlFailure(`Couldn't spawn ${name}`, e);
         }
@@ -460,11 +461,11 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
             if (missing) return missing;
             const reply = await agent.run("status", { runId: a.runId, endpoint: a.endpoint }, a.instance);
             if (!reply.ok) return err(renderRunRefusal("status", reply));
-            const v = reply.data as { runId: string; endpoint: string; status?: { state: string; holder: string; epoch: number }; journal: Array<{ n: number; kind: string; holder?: string; epoch?: number; replayedTo?: number; step?: string; outcome?: string; asks?: string; addressee?: string }> };
+            const v = reply.data as { runId: string; endpoint: string; status?: { state: string; holder: string; epoch: number }; journal: Array<{ n: number; kind: string; holder?: string; epoch?: number; replayedTo?: number; step?: string; outcome?: string; asks?: string; addressee?: string; errorCode?: string; errorMessage?: string }> };
             const head = `run ${v.runId} on ${v.endpoint}: ${v.status ? `${v.status.state}, holder ${v.status.holder}, epoch ${v.status.epoch}` : "(no status)"}`;
             const lines = v.journal.map((r) => r.kind === "activation"
               ? `#${r.n}  activation  holder=${r.holder} epoch=${r.epoch} replayedTo=${r.replayedTo}`
-              : `#${r.n}  step  ${r.step}  ${r.outcome}${r.asks !== undefined ? `\n      asks: ${r.asks}${r.addressee !== undefined ? ` (escalates to ${r.addressee})` : ""}` : ""}`);
+              : `#${r.n}  step  ${r.step}  ${r.outcome}${r.asks !== undefined ? `\n      asks: ${r.asks}${r.addressee !== undefined ? ` (escalates to ${r.addressee})` : ""}` : ""}${r.errorCode || r.errorMessage ? `\n      error: ${r.errorCode && r.errorMessage ? `${r.errorCode}: ${r.errorMessage}` : (r.errorCode ?? r.errorMessage)}` : ""}`);
             return ok([head, ...(lines.length ? lines : ["(no journal records: never started, or retired)"])].join("\n"));
           }
           const missing = need("runId", "answer") ?? need("stepKey", "answer");

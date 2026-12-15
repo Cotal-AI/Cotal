@@ -520,7 +520,7 @@ Content type: `application/json`.
 POST /manager-service-authority
 ```
 
-Fresh JSON idpToken derives the owner; request.actor is checked against its current interactive ledger grant. Native request kinds and phase-specific results are not a stable cloud API. Manager lifecycle prepare/activate/renew/retire, enrollment, retirement preparation, retained validation, goal-index scan, admin authorization and run operations dispatch to their native contracts. Stock runtime-create/runtime-status and delegated intent kinds require host interception; the HTTP wrapper currently reports those refusals as 403 (not 501). Missing IdP proof is 400; a native conflict, such as a name another lifecycle holds or a stale serve epoch, is 409; failed proof, native parser/authority/unsupported failures are 403. A 403 or 409 refusal is 429 instead when the peer is throttled. A temporarily unavailable run credential issuer answers 503 and does not spend the refusal budget. Origin is refused. Credential verification and other native dispatch failures share the public peer refusal budget.
+Fresh JSON idpToken derives the owner; request.actor is checked against its current interactive ledger grant. Native request kinds and phase-specific results are not a stable cloud API. Manager lifecycle prepare/activate/renew/retire, presence keeper issuance, enrollment, retirement preparation, retained validation, goal-index scan, admin authorization and run operations dispatch to their native contracts. The keepPresence operation requires the Manager's current serve epoch, registration proof, and a fresh public user nkey for a same-owner active lifecycle. The result echoes the keeper and serve epoch and returns only credentials.presenceKeeper. Stock runtime-create/runtime-status and delegated intent kinds require host interception; the HTTP wrapper currently reports those refusals as 403 (not 501). Missing IdP proof is 400; a native conflict, such as a name another lifecycle holds or a stale serve epoch, is 409; failed proof, native parser/authority/unsupported failures are 403. A 403 or 409 refusal is 429 instead when the peer is throttled. A temporarily unavailable run credential issuer answers 503 and does not spend the refusal budget. Origin is refused. Credential verification and other native dispatch failures share the public peer refusal budget.
 
 ### Parameters
 
@@ -2693,6 +2693,23 @@ These schemas describe the HTTP request and response wrappers. The downloadable 
       "required": [
         "actor"
       ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "manager-service-authority"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "$ref": "#/components/schemas/ManagerAuthorityRequest"
+          }
+        }
+      ],
       "description": "Transport envelope only. Nested native fields and operation-specific constraints are defined by RemoteManagerAuthorityRequest and dispatchManagerAuthorityRequest request union in the linked source; this schema is not a complete native command contract.",
       "x-native-contract": {
         "name": "RemoteManagerAuthorityRequest and dispatchManagerAuthorityRequest request union",
@@ -2704,6 +2721,116 @@ These schemas describe the HTTP request and response wrappers. The downloadable 
     "idpToken",
     "request"
   ]
+}
+```
+
+### ManagerAuthorityRequest
+
+```json
+{
+  "type": "object",
+  "description": "The manager-service-authority arm of ManagerRequest. The native parser checks the full registration envelope and each operation's fields.",
+  "properties": {
+    "operation": {
+      "type": "string",
+      "enum": [
+        "prepare",
+        "activate",
+        "renew",
+        "session",
+        "retire",
+        "keepPresence",
+        "renewStandingBundle",
+        "renewRunDriver",
+        "transferReader"
+      ]
+    },
+    "registrationProof": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "serveEpoch": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991,
+      "description": "The current Manager serve epoch. This top-level field is for keepPresence only."
+    },
+    "keeper": {
+      "$ref": "#/components/schemas/ManagerPresenceKeeper"
+    }
+  },
+  "required": [
+    "operation"
+  ],
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "operation": {
+            "const": "keepPresence"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "registrationProof",
+          "serveEpoch",
+          "keeper"
+        ]
+      },
+      "else": {
+        "properties": {
+          "serveEpoch": false,
+          "keeper": false
+        }
+      }
+    }
+  ]
+}
+```
+
+### ManagerPresenceKeeper
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id",
+    "target"
+  ],
+  "properties": {
+    "id": {
+      "type": "string",
+      "pattern": "^U[A-Z2-7]{55}$",
+      "description": "A fresh public user nkey. The caller keeps its seed."
+    },
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "owner",
+        "actor",
+        "lifecycleUid"
+      ],
+      "properties": {
+        "owner": {
+          "type": "string",
+          "pattern": "^u_[a-z2-7]{26}$",
+          "description": "Must equal the owner authenticated for the HTTP request."
+        },
+        "actor": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_]+$"
+        },
+        "lifecycleUid": {
+          "type": "string",
+          "pattern": "^[a-z0-9]{26,32}$",
+          "description": "Must be the current active lifecycle for the target alias."
+        }
+      }
+    }
+  }
 }
 ```
 
@@ -2745,6 +2872,15 @@ These schemas describe the HTTP request and response wrappers. The downloadable 
     "requestId": {
       "type": "string",
       "minLength": 1
+    },
+    "serveEpoch": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991,
+      "description": "The serve epoch echoed by keepPresence."
+    },
+    "keeper": {
+      "$ref": "#/components/schemas/ManagerPresenceKeeper"
     },
     "issuedAt": {
       "type": "integer",
@@ -2910,6 +3046,25 @@ These schemas describe the HTTP request and response wrappers. The downloadable 
             }
           }
         },
+        "presenceKeeper": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "jwt",
+            "exp"
+          ],
+          "properties": {
+            "jwt": {
+              "type": "string",
+              "minLength": 1
+            },
+            "exp": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "JWT expiry in Unix seconds."
+            }
+          }
+        },
         "transferReader": {
           "type": "object",
           "required": [
@@ -2939,7 +3094,39 @@ These schemas describe the HTTP request and response wrappers. The downloadable 
   "x-native-contract": {
     "name": "dispatchManagerAuthorityRequest return union; RemoteManagerAuthorityMaterial and native result types",
     "url": "https://github.com/Cotal-AI/Cotal/blob/main/implementations/auth/src/service.ts"
-  }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "manager-service-authority"
+          },
+          "operation": {
+            "const": "keepPresence"
+          }
+        },
+        "required": [
+          "operation"
+        ]
+      },
+      "then": {
+        "required": [
+          "serveEpoch",
+          "keeper",
+          "credentials"
+        ],
+        "properties": {
+          "credentials": {
+            "required": [
+              "presenceKeeper"
+            ],
+            "maxProperties": 1
+          }
+        }
+      }
+    }
+  ]
 }
 ```
 

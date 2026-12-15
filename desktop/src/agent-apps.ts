@@ -1,9 +1,12 @@
 /** Agent apps: the harnesses this computer's connectors run, where each stands, and the buttons that
  *  install one or sign it in. The service names an application; this file only shows it. */
 import { Channel, invoke } from "@tauri-apps/api/core";
-import { DaemonRefusal, requireResult, type Frame } from "./model";
+import type { daemonRequests, DeferredRead, RequestOrigin } from "./daemon-requests";
+import { DaemonRefusal, reportReadFailure, requireResult, type Frame } from "./model";
 import { icon } from "./icons";
-import { appManagementMessages, appManagementRefusals, installedMessage, orderedApps, otherCopyMessage, parseApps, refusalDetail, refusalMessage, rowView, serviceOwnerOf, signInUrl, unknownAppChange, type Activity, type AgentApp, type AppManagement, type RowView, type ServiceOwner, type ServiceRefresh } from "./agent-apps-model";
+import { revealInScroller } from "./reveal";
+import { beginActionProgress, progressCopy, showActionProgress } from "./action-progress";
+import { appManagementMessages, appManagementRefusals, codexUpdateStatus, installedMessage, orderedApps, otherCopyMessage, parseApps, refusalDetail, refusalMessage, rowView, serviceOwnerOf, signInUrl, unknownAppChange, usesUv, type Activity, type AgentApp, type AppManagement, type RowView, type ServiceOwner, type ServiceRefresh } from "./agent-apps-model";
 import claudeLogo from "../../assets/agents/claude-code.svg";
 import codexLogo from "../../assets/agents/codex.svg";
 import opencodeLogo from "../../assets/agents/opencode.svg";
@@ -31,74 +34,149 @@ function logo(name: string): HTMLElement {
 export interface AppResult { app?: AgentApp; apps?: AgentApp[]; management?: AppManagement; serviceOwner?: ServiceOwner; serviceRefresh?: ServiceRefresh; pathAdded?: string }
 
 /** One bridge request; progress lines arrive through `onLine`. */
-export async function appRequest(request: { op: "agent-apps"; refresh?: boolean } | { op: "agent-app-install" | "agent-app-sign-in"; name: string }, onLine?: (line: string) => void): Promise<AppResult> {
+async function appRequest(send: AgentAppsHost["request"], request: { op: "agent-apps"; refresh?: boolean } | { op: "agent-app-install"; name: string; replace?: true } | { op: "agent-app-sign-in"; name: string }, onLine?: (line: string) => void, origin: RequestOrigin = false): Promise<AppResult> {
   const events = new Channel<Frame & { name?: string }>();
   events.onmessage = frame => { if ((frame.event as string) === "agent-app-progress" && typeof frame.line === "string") onLine?.(frame.line); };
-  const result = requireResult(await invoke<Frame>("daemon_request", { request, onEvent: events }));
+  const result = requireResult(await send(request, events, origin));
   if (request.op === "agent-apps" && result.management !== "local" && result.management !== "service" && (typeof result.management !== "string" || !Object.hasOwn(appManagementMessages, result.management))) {
     throw new Error("Cotal could not confirm how this copy can manage agent apps.");
   }
   return { ...result, serviceOwner: serviceOwnerOf(result.serviceOwner), ...(Array.isArray(result.apps) ? { apps: parseApps(result) } : {}), ...(result.app ? { app: parseApps({ apps: [result.app] })[0] } : {}) } as AppResult;
 }
 
-/** Render one row into `row`, reusing its nodes so a progress line does not rebuild it. */
-export function renderRow(row: HTMLElement, app: AgentApp, view: RowView, act: (kind: NonNullable<RowView["action"]>["kind"]) => void): void {
-  row.className = "app-row"; row.dataset.state = view.tone; row.dataset.app = app.name;
-  if (!row.firstChild) {
-    const copy = document.createElement("div"); copy.className = "app-copy";
-    const name = document.createElement("div"); name.className = "app-name";
-    const status = document.createElement("p"); status.className = "app-status";
-    copy.append(name, status);
-    const action = document.createElement("div"); action.className = "app-action";
-    row.append(logo(app.name), copy, action);
-  }
-  const copy = row.children[1] as HTMLElement;
-  const name = copy.querySelector<HTMLElement>(".app-name")!;
-  const nameText = `${app.title}${app.maker ? ` ${app.maker}` : ""}`;
-  if (name.dataset.text !== nameText) {
-    name.dataset.text = nameText;
-    const maker = document.createElement("span"); maker.className = "app-maker"; maker.textContent = app.maker ?? "";
-    name.replaceChildren(document.createTextNode(app.title), ...(app.maker ? [document.createTextNode(" "), maker] : []));
-  }
-  const status = copy.querySelector<HTMLElement>(".app-status")!;
+type ActionKind = NonNullable<RowView["action"]>["kind"];
+
+function statusNodes(view: RowView): Node[] {
   const mark = view.tone === "warn" || view.tone === "failed" ? "warning" : view.tone === "busy" ? "spinner" : undefined;
-  if (status.dataset.text !== `${mark}:${view.status}`) {
-    status.dataset.text = `${mark}:${view.status}`;
-    status.replaceChildren(...(mark ? [icon(mark)] : []), document.createTextNode(view.status));
-  }
-  let line = copy.querySelector<HTMLElement>(".app-line");
+  return [...(mark ? [icon(mark)] : []), document.createTextNode(view.status)];
+}
+
+function actionButton(app: AgentApp, action: NonNullable<RowView["action"]>, act: (kind: ActionKind) => void): HTMLButtonElement {
+  const button = document.createElement("button");
+  button.type = "button"; button.className = action.kind === "open-page" ? "text-button" : "button secondary";
+  button.textContent = action.label;
+  if (action.kind !== "update") button.setAttribute("aria-label", `${action.label}: ${app.title}`);
+  button.addEventListener("click", () => act(action.kind));
+  return button;
+}
+
+/** The progress line, its bar and the installer's Details, kept outside any navigation button. */
+function renderExtra(holder: HTMLElement, view: RowView): void {
+  let line = holder.querySelector<HTMLElement>(".app-line");
   if (view.line || view.tone === "busy") {
-    if (!line) { line = document.createElement("p"); line.className = "app-line"; copy.append(line); const bar = document.createElement("div"); bar.className = "app-bar"; bar.setAttribute("aria-hidden", "true"); copy.append(bar); }
+    if (!line) { line = document.createElement("p"); line.className = "app-line"; holder.prepend(line); }
     line.textContent = view.line ?? ""; line.title = view.line ?? "";
-  } else { line?.remove(); copy.querySelector(".app-bar")?.remove(); }
-  let details = copy.querySelector<HTMLDetailsElement>("details");
+  } else line?.remove();
+  const bar = holder.querySelector(".app-bar");
+  if (view.tone === "busy" && !bar) {
+    const progress = document.createElement("div"); progress.className = "app-bar"; progress.setAttribute("aria-hidden", "true");
+    holder.querySelector(".app-line")!.after(progress);
+  } else if (view.tone !== "busy") bar?.remove();
+  let details = holder.querySelector<HTMLDetailsElement>("details");
   if (view.detail) {
-    if (!details) { details = document.createElement("details"); const summary = document.createElement("summary"); summary.textContent = "Details"; details.append(summary, document.createElement("pre")); copy.append(details); }
+    if (!details) { details = document.createElement("details"); const summary = document.createElement("summary"); summary.textContent = "Details"; details.append(summary, document.createElement("pre")); holder.append(details); }
     details.querySelector("pre")!.textContent = view.detail;
   } else details?.remove();
-  const holder = row.children[2] as HTMLElement;
-  const key = view.action ? `${view.action.kind}:${view.action.label}` : view.tone === "ready" ? "ready" : "";
+}
+
+/** Render one row into `row`, reusing its nodes so a progress line does not rebuild it. The navigation button holds
+ *  the app's visible title, so its name "Open {title} setup" contains what it shows; the maker and status beside it
+ *  describe it, and its click area covers them. An action the row offers stays beside it, so one click still installs or signs in. */
+export function renderRow(row: HTMLElement, app: AgentApp, view: RowView, act: (kind: ActionKind) => void, open: () => void): void {
+  row.className = "app-row"; row.dataset.state = view.tone; row.dataset.app = app.name;
+  if (!row.firstChild) {
+    const main = document.createElement("div"); main.className = "app-main";
+    const head = document.createElement("span"); head.className = "app-head";
+    const nav = document.createElement("button"); nav.type = "button"; nav.className = "app-open";
+    const name = document.createElement("span"); name.className = "app-name";
+    const maker = document.createElement("span"); maker.className = "app-maker";
+    const status = document.createElement("span"); status.className = "app-status";
+    nav.append(name);
+    nav.addEventListener("click", open);
+    head.append(nav, maker);
+    main.append(logo(app.name), head, status, icon("chevron"));
+    const action = document.createElement("div"); action.className = "app-action";
+    const extra = document.createElement("div"); extra.className = "app-extra";
+    row.append(main, action, extra);
+  }
+  const main = row.children[0] as HTMLElement;
+  const nav = main.querySelector<HTMLButtonElement>(".app-open")!;
+  const name = nav.querySelector<HTMLElement>(".app-name")!;
+  const maker = main.querySelector<HTMLElement>(".app-maker")!;
+  if (name.textContent !== app.title) { name.textContent = app.title; nav.setAttribute("aria-label", `Open ${app.title} setup`); }
+  if (maker.textContent !== (app.maker ?? "")) maker.textContent = app.maker ?? "";
+  maker.id = `app-maker-${app.name}`;
+  const status = main.querySelector<HTMLElement>(".app-status")!;
+  status.id = `app-status-${app.name}`;
+  nav.setAttribute("aria-describedby", app.maker ? `${maker.id} ${status.id}` : status.id);
+  if (status.dataset.text !== `${view.tone}:${view.status}`) {
+    status.dataset.text = `${view.tone}:${view.status}`;
+    status.replaceChildren(...statusNodes(view));
+  }
+  renderExtra(row.children[2] as HTMLElement, view);
+  const holder = row.children[1] as HTMLElement;
+  // The button is bound to this app object, so it is rebuilt when the app it names, installs or installs from changes.
+  const key = view.action ? JSON.stringify([view.action.kind, view.action.label, app.title, app.install?.source, app.package]) : "";
   if (holder.dataset.key === key) return;
   holder.dataset.key = key;
-  if (view.action) {
-    const button = document.createElement("button");
-    button.type = "button"; button.className = "button secondary";
-    if (view.action.kind === "open-page") button.className = "text-button";
-    button.textContent = view.action.label;
-    button.setAttribute("aria-label", `${view.action.label}: ${app.title}`);
-    const kind = view.action.kind;
-    button.addEventListener("click", () => act(kind));
-    holder.replaceChildren(button);
-  } else if (view.tone === "ready") {
-    const ready = document.createElement("span"); ready.className = "app-pill";
-    const dot = document.createElement("span"); dot.className = "dot connected"; dot.setAttribute("aria-hidden", "true");
-    ready.append(dot, "Ready", icon("chevron"));
-    holder.replaceChildren(ready);
-  } else holder.replaceChildren();
+  const focused = holder.contains(document.activeElement);
+  holder.replaceChildren(...(view.action ? [actionButton(app, view.action, act)] : []));
+  // A replaced action keeps the keyboard on its row: the new action, or the row's own button.
+  if (focused) (holder.querySelector<HTMLElement>("button") ?? nav).focus();
 }
+
+/** One app's detail: what is known about its installation and account, and the action its row offers. */
+function renderDetail(body: HTMLElement, heading: HTMLElement, app: AgentApp, view: RowView, active: boolean, act: (kind: ActionKind) => void, disabled: boolean): void {
+  const installed = app.state !== "missing";
+  const version = installed && app.version ? ` · version ${app.version}` : "";
+  const installation = `${usesUv(app) ? installed ? "uv installed" : "uv not installed" : installed ? "Installed" : "Not installed"}${version}`;
+  const account = app.state === "signed-in" ? "Signed in" : app.state === "signed-out" ? "Not signed in"
+    : app.state === "auth-unknown" ? "Cotal couldn't check whether you're signed in." : undefined;
+  // The state's own words are the facts below; the row's sentence shows only for an action, a source or a blocker. A running
+  // action's sentence is the panel's progress line, so the detail does not repeat it.
+  const status = view.tone !== "busy" && (active || view.tone === "missing" || view.tone === "off" || app.pendingCodexUpdate) ? view.status : undefined;
+  const key = JSON.stringify([app.name, app.title, app.maker, app.install?.source, app.package, installation, account, status, view.tone, view.line, view.detail, view.action, disabled]);
+  if (body.dataset.key === key) return;
+  body.dataset.key = key; body.dataset.state = view.tone;
+  const text = (className: string, value: string) => { const node = document.createElement("p"); node.className = className; node.textContent = value; return node; };
+  const fact = (label: string, value: string) => {
+    const row = document.createElement("div"), term = document.createElement("dt"), detail = document.createElement("dd");
+    term.textContent = label; detail.textContent = value; row.append(term, detail); return row;
+  };
+  const parts: Node[] = app.maker ? [text("app-detail-maker", app.maker)] : [];
+  if (status) { const line = document.createElement("p"); line.className = "app-status"; line.append(...statusNodes(view)); parts.push(line); }
+  const extra = document.createElement("div"); extra.className = "app-extra"; renderExtra(extra, view); parts.push(extra);
+  const facts = document.createElement("dl"); facts.className = "row-group app-facts";
+  facts.append(fact("Installation", installation), ...(account ? [fact("Account", account)] : []));
+  parts.push(facts);
+  if (usesUv(app)) parts.push(text("app-detail-note", "Cotal uses uv to set up Hermes when you start an agent."));
+  if (view.action) {
+    const holder = document.createElement("div"); holder.className = "app-action";
+    const button = actionButton(app, view.action, act);
+    if (view.action.kind !== "open-page") button.disabled = disabled;
+    holder.append(button); parts.push(holder);
+  }
+  const focused = body.contains(document.activeElement);
+  body.replaceChildren(...parts);
+  // Focus the person left in the body stays in the detail: on its new action, or on the heading.
+  if (focused) (body.querySelector<HTMLElement>(".app-action button:not(:disabled)") ?? heading).focus();
+}
+
+/** A finished sign-in that left the app signed out, as its failure says, so the notice on another detail can tell it from a refusal. */
+const STILL_SIGNED_OUT = "the sign-in finished, but the app still reports it is signed out";
+
+/** The service's own wait, when no install of this window's is named in the notice. */
+function generalWait(reason: "agents-running" | "unconfirmed"): string {
+  return reason === "agents-running" ? "Your spaces can use the new apps once the running agents finish."
+    : "Cotal couldn't confirm that the background service can use the new apps. Choose Check again.";
+}
+
+/** The window's parts for one app's detail, inside the Agent apps panel. */
+export interface AppDetailView { root: HTMLElement; logo: HTMLElement; title: HTMLElement; body: HTMLElement }
 
 export interface AgentAppsHost {
   platform(): string;
+  request: ReturnType<typeof daemonRequests>["send"];
   announce(message: string): void;
   openUrl(url: string): void;
   /** Something the main window shows changed: readiness, a running action or the list. */
@@ -108,9 +186,12 @@ export interface AgentAppsHost {
 /** State and actions for the Agent apps pane. */
 export class AgentApps {
   apps: AgentApp[] | undefined;
+  /** Counts the lists the service answered and this panel accepted. An action's refusal or result can change `management` too; only
+   *  this counts an accepted list. */
+  listsAccepted = 0;
   management: AppResult["management"];
   private serviceOwner: ServiceOwner | undefined;
-  private installedBeforeOwnerChanged: string | undefined;
+  private installedBeforeOwnerChanged: { name: string; package?: string; title: string; uv: boolean } | undefined;
   get readOnly(): boolean { return this.unknownChange || !!this.error || this.management !== undefined && this.management !== "local" && this.management !== "service"; }
   get showCheckAgain(): boolean { return this.unknownChange || !!this.error || !this.readOnly || this.management === "no-user-services"; }
   get showFixConnection(): boolean { return this.readOnly && !this.showCheckAgain && this.management !== "checking"; }
@@ -124,16 +205,59 @@ export class AgentApps {
   private unknownChange = false;
   private error: string | undefined;
   private loading: Promise<void> | undefined;
+  private backgroundRead: DeferredRead | undefined;
+  private checkingAgain = false;
   private readonly activity = new Map<string, Activity>();
-  private message = "";
+  private text = "";
+  /** What the notice says: an ordinary success, the service's wait, or anything else (an owner, an error, an unknown outcome).
+   *  A later answer about the service replaces only a success or a wait. Any write through `message` is "other" unless it says so. */
+  private notice: "success" | "wait" | "other" | undefined;
+  /** What the notice says about one app, by name and package, so a later list can retire it. Any other write to the notice drops it. */
+  private claim: { name: string; package?: string; kind: "sign-in" | "install" } | undefined;
+  private get message(): string { return this.text; }
+  private set message(value: string) { this.text = value; this.claim = undefined; this.notice = value ? "other" : undefined; }
+  /** Write the notice and say what kind it is. */
+  private say(value: string, kind: "success" | "wait"): void { this.message = value; this.notice = value ? kind : undefined; }
   /** An install the service could not pick up while agents ran. Checked again once they stop. */
   private waitingForAgents = false;
   private lastIdlePickup = -Infinity;
+  /** Counts the actions that have started. A plain read sent before one started says nothing about what the action then did, so it is dropped when it arrives. */
+  private actionsStarted = 0;
   /** The message says the service has not picked an install up; a refresh that succeeds clears it. */
   private servicePending = false;
+  /** The install that left the service waiting, by name and package, and the latest reason the service gave. It is dropped for good
+   *  once an accepted list omits that app, lists it missing or lists another package under its name, even if the app returns. */
+  private pendingInstall: { name: string; package?: string; title: string; reason: "agents-running" | "unconfirmed"; signedIn?: true } | undefined;
+  /** The app whose detail is shown, by name, so a refresh that reorders the list keeps it. */
+  private selected: string | undefined;
+  /** Where focus goes on the next render: the shown detail's heading, or the row it was opened from. */
+  private focusNext: "detail" | string | undefined;
+  /** A failure that ended while another app's detail was open: which app, the detail it shows on, and its package then, so the
+   *  notice goes once the person moves on or the failure no longer stands. */
+  private elsewhere: { name: string; on: string; package?: string; unknown?: true } | undefined;
   constructor(private readonly host: AgentAppsHost) {}
 
-  get busy(): boolean { return [...this.activity.values()].some(item => item.kind === "installing" || item.kind === "signing-in"); }
+  /** Whether an app's detail is shown in place of the list. */
+  get detailOpen(): boolean { return this.selected !== undefined; }
+
+  /** Show one app's detail. Nothing is requested: it reads the list and the activity this window already has. */
+  open(name: string): void {
+    if (!this.apps?.some(app => app.name === name)) return;
+    this.elsewhere = undefined;
+    this.selected = name; this.focusNext = "detail"; this.host.changed();
+  }
+
+  /** Leaving the Agent apps view returns it to its list, with nothing to focus. */
+  leave(): void { this.selected = undefined; this.focusNext = undefined; this.elsewhere = undefined; }
+
+  /** Back to the list, with focus on the row the detail was opened from. */
+  close(): void {
+    if (this.selected === undefined) return;
+    this.elsewhere = undefined;
+    this.focusNext = this.selected; this.selected = undefined; this.host.changed();
+  }
+
+  get busy(): boolean { return [...this.activity.values()].some(item => item.kind === "installing" || item.kind === "updating" || item.kind === "signing-in" || item.kind === "opening-recovery"); }
 
   observeRunningAgents(count: number | undefined, now = Date.now()): void {
     if (typeof count !== "number") return;
@@ -145,45 +269,131 @@ export class AgentApps {
 
   /** Read the list again. `refresh` also lets the service pick up applications it cannot find yet. */
   load(refresh = false): Promise<void> {
-    if (this.loading) return this.loading;
+    if (this.checkingAgain || (this.loading && !refresh)) return this.loading!;
     if (this.busy) return Promise.resolve();
     if (this.unknownChange && !refresh) return Promise.resolve();
-    const observeOnly = this.unknownChange;
-    this.loading = (async () => {
+    const superseded = refresh && this.backgroundRead?.supersede?.();
+    const previous = superseded ? undefined : this.loading;
+    const backgroundRead: DeferredRead | undefined = refresh ? undefined : {};
+    this.backgroundRead = backgroundRead;
+    if (refresh) {
+      this.checkingAgain = true;
+      for (const [name, activity] of this.activity) {
+        if (activity.kind === "updated" || activity.kind === "update-failed" || activity.kind === "replace-required" || activity.kind === "failed") this.activity.delete(name);
+      }
+    }
+    const check = (async () => {
+      if (previous) await previous;
+      const observeOnly = this.unknownChange;
+      const sentAfter = this.actionsStarted;
       try {
-        const result = await appRequest({ op: "agent-apps", ...(!observeOnly && (refresh || this.waitingForAgents) ? { refresh: true } : {}) });
-        this.apps = orderedApps(result.apps ?? []); this.error = undefined;
+        const result = await appRequest(this.host.request, { op: "agent-apps", ...(!observeOnly && (refresh || this.waitingForAgents) ? { refresh: true } : {}) }, undefined, backgroundRead ?? false);
+        if (!refresh && (this.checkingAgain || this.actionsStarted !== sentAfter)) return;
+        const listedBefore = this.apps?.find(item => item.name === "codex");
+        const earlier = this.apps;
+        this.apps = orderedApps(result.apps ?? []); this.error = undefined; this.listsAccepted++;
+        // A finished update's result stands until a list is accepted; from then on the row reads what the list says.
+        for (const [name, activity] of this.activity) if (activity.kind === "updated") this.activity.delete(name);
+        // A failure belongs to the app it was tried on: a list without that app, or with another package under its name, retires it.
+        for (const [name, activity] of this.activity) {
+          if (activity.kind !== "failed") continue;
+          const now = this.apps.find(app => app.name === name), before = earlier?.find(app => app.name === name);
+          if (!now || (before && before.package !== now.package)) this.activity.delete(name);
+        }
+        // A failure stands while the list would still offer the same action; an unknown sign-in keeps a failed sign-in.
+        for (const app of this.apps) {
+          const activity = this.activity.get(app.name);
+          if (activity?.kind !== "failed") continue;
+          const next = rowView(app, undefined, this.host.platform()).action?.kind;
+          if (activity.action === "sign-in" && next === "check-again" && app.state === "auth-unknown") continue;
+          if (next !== activity.action) this.activity.delete(app.name);
+        }
+        // A replace prompt or a failed update gives way to the update's verified copy, or to a verification pending in a folder
+        // the previous list did not have pending; Windows folders compare without regard to letter case.
+        const codex = this.apps.find(item => item.name === "codex");
+        const recovery = this.activity.get("codex")?.kind;
+        if (codex && (recovery === "replace-required" || recovery === "update-failed")) {
+          const previousPending = listedBefore?.pendingCodexUpdate;
+          const pending = codex.pendingCodexUpdate;
+          const newlyPending = typeof pending === "string" && pending.length > 0 && (typeof previousPending !== "string" || pending.toLowerCase() !== previousPending.toLowerCase());
+          if (codex.selectedByUpdate === true && codex.state !== "missing" || newlyPending) this.activity.delete("codex");
+        }
+        this.retireClaim();
         this.management = result.management;
         this.serviceOwner = result.serviceOwner;
-        if (this.management !== "other-copy") this.installedBeforeOwnerChanged = undefined;
+        // The install's own sentence stands only while another copy runs the service and the same app is still installed.
+        const claimed = this.installedBeforeOwnerChanged;
+        const stillInstalled = claimed && this.apps.some(item => item.name === claimed.name && item.package === claimed.package && item.state !== "missing");
+        if (this.management !== "other-copy" || !stillInstalled) this.installedBeforeOwnerChanged = undefined;
         if (observeOnly) { this.unknownChange = false; this.message = ""; }
+        const owed = this.pendingInstall;
+        if (owed && !this.apps.some(item => item.name === owed.name && item.package === owed.package && item.state !== "missing")) {
+          this.pendingInstall = undefined;
+          // The install's own sentence names an app the list does not hold; only the service's general wait remains.
+          if (this.servicePending) this.say(generalWait(this.waitingForAgents ? "agents-running" : "unconfirmed"), "wait");
+        } else if (owed?.signedIn && !this.apps.some(item => item.name === owed.name && item.package === owed.package && item.state === "signed-in")) {
+          // A signed-in sentence needs the app to read signed in; without that, the install's own wait is what stands.
+          owed.signedIn = undefined;
+          if (this.servicePending && this.notice === "wait") this.say(installedMessage(owed.title, { serviceRefresh: { state: "pending", reason: owed.reason } }), "wait");
+        }
         if (this.readOnly) {
           if (this.servicePending) this.message = "";
-          this.servicePending = this.waitingForAgents = false;
+          this.servicePending = this.waitingForAgents = false; this.pendingInstall = undefined;
         } else if (result.serviceRefresh?.state === "refreshed") {
           if (this.servicePending) this.message = "";
-          this.servicePending = this.waitingForAgents = false;
+          this.servicePending = this.waitingForAgents = false; this.pendingInstall = undefined;
         } else if (result.serviceRefresh?.state === "pending") {
+          const reason = result.serviceRefresh.reason === "agents-running" ? "agents-running" : "unconfirmed";
           this.servicePending = true;
-          this.waitingForAgents = result.serviceRefresh.reason === "agents-running";
-          if (!this.waitingForAgents) this.message = "Cotal couldn't confirm that the background service can use the new apps. Choose Check again.";
-          else if (!this.message) this.message = "Your spaces can use the new apps once the running agents finish.";
+          this.waitingForAgents = reason === "agents-running";
+          const owed = this.pendingInstall;
+          if (owed) owed.reason = reason;
+          // The latest reason replaces an earlier wait or an ordinary success; an owner, an error or an unknown outcome stays.
+          if (this.notice !== "other") this.say(this.pendingNotice(reason), "wait");
         }
-      } catch (error) { this.error = refusalMessage(error); }
-      finally { this.loading = undefined; this.host.changed(); }
+        // The read that settles an unknown outcome asks for no pickup, so the wait the service owes comes back as this list leaves it.
+        if (observeOnly && this.servicePending) this.say(this.pendingNotice(this.waitingForAgents ? "agents-running" : "unconfirmed"), "wait");
+      } catch (error) {
+        if (!backgroundRead?.superseded && (refresh || this.actionsStarted === sentAfter)) reportReadFailure(error, reason => { if (refresh || !this.checkingAgain) this.error = refusalMessage(reason); });
+      }
     })();
+    this.loading = check.finally(() => {
+      if (backgroundRead?.superseded || !refresh && this.checkingAgain) return;
+      this.backgroundRead = undefined;
+      this.loading = undefined; this.checkingAgain = false; this.host.changed();
+    });
+    if (refresh) this.host.changed();
     return this.loading;
+  }
+
+  /** The service's wait in the notice's words: the install still associated with it, signed in or not, or the general wait. */
+  private pendingNotice(reason: "agents-running" | "unconfirmed"): string {
+    const owed = this.pendingInstall;
+    return owed ? installedMessage(owed.title, { serviceRefresh: { state: "pending", reason } }, !!owed.signedIn) : generalWait(reason);
+  }
+
+  /** A sign-in notice needs the app still signed in; an install notice needs it still installed. */
+  private retireClaim(): void {
+    const claim = this.claim;
+    if (!claim) return;
+    const app = this.apps?.find(item => item.name === claim.name);
+    // A list that holds another package under the name, official included, is about another app.
+    if (app?.package !== claim.package || (claim.kind === "sign-in" ? app?.state !== "signed-in" : !app || app.state === "missing")) this.message = "";
   }
 
   private replace(app: AgentApp): void {
     this.apps = orderedApps([...(this.apps ?? []).filter(item => item.name !== app.name), app]);
   }
 
-  private progress(name: string, kind: "installing" | "signing-in"): (line: string) => void {
+  private progress(name: string, kind: "installing" | "updating" | "signing-in"): (line: string) => void {
     return line => {
       const current = this.activity.get(name);
+      if (kind === "updating" && codexUpdateStatus(current?.kind === "updating" ? current.line : undefined) !== codexUpdateStatus(line)) {
+        this.host.announce(codexUpdateStatus(line).replace(/…$/, "."));
+      }
       const url = kind === "signing-in" ? signInUrl(line) : undefined;
-      this.activity.set(name, { kind, line, ...(current && "url" in current && current.url ? { url: current.url } : {}), ...(url ? { url } : {}) });
+      const displayed = line.length > 200 && url ? `${line.slice(0, 199)}…` : line;
+      this.activity.set(name, { kind, line: displayed, ...(current && "url" in current && current.url ? { url: current.url } : {}), ...(url ? { url } : {}) });
       this.host.changed();
     };
   }
@@ -203,67 +413,164 @@ export class AgentApps {
     return true;
   }
 
-  async install(name: string): Promise<void> {
-    if (this.busy || this.readOnly) return;
-    const title = this.apps?.find(app => app.name === name)?.title ?? name;
-    this.activity.set(name, { kind: "installing" }); this.message = ""; this.host.changed();
+  /** `signingIn` runs when the install hands over to the sign-in it goes on to, before that sign-in starts. */
+  async install(name: string, replace?: true, signingIn?: () => void): Promise<void> {
+    if (this.busy || this.checkingAgain || this.readOnly) return;
+    const active = this.activity.get(name);
+    const app = this.apps?.find(app => app.name === name);
+    const pending = typeof app?.pendingCodexUpdate === "string" && app.pendingCodexUpdate;
+    if (replace && (name !== "codex" || !(active?.kind === "replace-required" || active?.kind === "update-failed" && !active.recovery || !active && pending))) return;
+    const folder = active?.kind === "replace-required" || active?.kind === "update-failed" ? active.folder : pending || undefined;
+    const title = app?.title ?? name;
+    const kind = replace ? "updating" : "installing";
+    // A wait the service owes stays in view while another install runs; anything else gives way to the new install.
+    if (!this.servicePending) this.message = "";
+    this.activity.set(name, { kind }); this.actionsStarted++; this.elsewhere = undefined; this.host.changed();
     this.lastIdlePickup = -Infinity;
-    this.host.announce(`Installing ${title}.`);
+    this.host.announce(replace ? "Checking Codex." : app && usesUv(app) ? "Installing uv for Hermes." : `Installing ${title}.`);
     try {
-      const result = await appRequest({ op: "agent-app-install", name }, this.progress(name, "installing"));
+      const result = await appRequest(this.host.request, { op: "agent-app-install", name, ...(replace ? { replace } : {}) }, this.progress(name, kind));
+      if (replace && (!result.app || result.app.state === "missing")) throw new Error("Cotal could not verify the installed Codex.");
       this.activity.delete(name);
       if (result.app) this.replace(result.app);
+      if (replace) this.activity.set(name, { kind: "updated" });
       if (result.serviceOwner) {
         this.management = "other-copy";
         this.serviceOwner = result.serviceOwner;
-        this.installedBeforeOwnerChanged = title;
+        const installedPackage = result.app?.package ?? app?.package;
+        this.installedBeforeOwnerChanged = { name, ...(installedPackage ? { package: installedPackage } : {}), title, uv: !!app && usesUv(app) };
+        // Another copy runs the service now: this window's wait and the install it named are over, and the owner notice speaks instead.
         this.servicePending = this.waitingForAgents = false;
+        this.message = ""; this.pendingInstall = undefined;
         this.host.announce(this.ownerMessage);
         return;
       }
       this.servicePending = result.serviceRefresh?.state === "pending";
       this.waitingForAgents = result.serviceRefresh?.state === "pending" && result.serviceRefresh.reason === "agents-running";
-      this.message = installedMessage(title, result);
+      const installedApp = result.app ?? app;
+      this.pendingInstall = result.serviceRefresh?.state === "pending" && !(app && usesUv(app))
+        ? { name, ...(installedApp?.package ? { package: installedApp.package } : {}), title, reason: this.waitingForAgents ? "agents-running" : "unconfirmed" }
+        : undefined;
+      this.say(installedMessage(title, result, false, !!app && usesUv(app)), result.serviceRefresh?.state === "pending" ? "wait" : "success");
+      if (result.serviceRefresh?.state !== "pending") this.claim = { name, ...(installedApp?.package ? { package: installedApp.package } : {}), kind: "install" };
       this.host.announce(this.message);
-      if (result.app?.state === "signed-out") await this.signIn(name, result);
+      if (!replace && result.app?.state === "signed-out") { signingIn?.(); await this.signIn(name, result); }
     } catch (error) {
       if (this.recheckAfterRefusal(name, error)) return;
-      this.activity.set(name, { kind: "failed", action: "install", message: refusalMessage(error), ...(refusalDetail(error) ? { detail: refusalDetail(error)! } : {}) });
-      this.host.announce(`${title} could not be installed.`);
+      const detail = refusalDetail(error);
+      if (replace) {
+        const failure = error instanceof DaemonRefusal && error.native === "CODEX_REPLACE_FAILED" ? error : undefined;
+        const recovery = failure?.detail?.recovery;
+        const output = failure?.detail?.output;
+        const message = refusalMessage(error);
+        this.activity.set(name, { kind: "update-failed", message, folder: message.startsWith("Cotal couldn't finish installing Codex.") ? undefined : folder, detail: typeof output === "string" ? output : detail, ...(recovery === "folder" || recovery === "check-again" ? { recovery } : {}) });
+        this.host.announce(message);
+      } else if (name === "codex" && error instanceof DaemonRefusal && error.native === "CODEX_REPLACE_FAILED" && error.detail?.recovery === "check-again") {
+        const message = refusalMessage(error);
+        const output = error.detail.output;
+        this.activity.set(name, { kind: "update-failed", message, recovery: "check-again", ...(typeof output === "string" ? { detail: output } : {}) });
+        this.host.announce(message);
+      } else if (name === "codex" && this.host.platform() === "win32" && error instanceof DaemonRefusal && error.native === "CODEX_REPLACE_REQUIRED") {
+        const folder = error.detail?.folder ?? /^Cannot replace older standalone install without confirmation: ([^\r\n]+)$/m.exec(detail ?? "")?.[1];
+        this.activity.set(name, { kind: "replace-required", ...(typeof folder === "string" ? { folder } : {}) });
+        this.host.announce("Choose Update Codex to replace your older standalone Codex installation.");
+      } else {
+        this.activity.set(name, { kind: "failed", action: "install", message: refusalMessage(error), detail });
+        this.failedElsewhere(name);
+        this.host.announce(`${title} could not be installed.`);
+      }
     } finally { this.host.changed(); }
   }
 
   /** `installed` is the install this sign-in follows, whose service state the message keeps. */
   async signIn(name: string, installed: AppResult = {}): Promise<void> {
-    if (this.busy || this.readOnly) return;
+    if (this.busy || this.checkingAgain || this.readOnly) return;
     const title = this.apps?.find(app => app.name === name)?.title ?? name;
-    this.activity.set(name, { kind: "signing-in" }); this.host.changed();
+    this.activity.set(name, { kind: "signing-in" }); this.actionsStarted++; this.elsewhere = undefined; this.host.changed();
     this.host.announce(`Sign in to ${title} in your browser.`);
     try {
-      const result = await appRequest({ op: "agent-app-sign-in", name }, this.progress(name, "signing-in"));
+      const result = await appRequest(this.host.request, { op: "agent-app-sign-in", name }, this.progress(name, "signing-in"));
       this.activity.delete(name);
       if (result.app) this.replace(result.app);
-      if (result.app?.state === "signed-out") this.activity.set(name, { kind: "failed", action: "sign-in", message: "the sign-in finished, but the app still reports it is signed out" });
-      else { this.message = installedMessage(title, installed, true); this.host.announce(this.message); }
+      if (result.app?.state === "signed-out") {
+        this.activity.set(name, { kind: "failed", action: "sign-in", message: STILL_SIGNED_OUT });
+        this.failedElsewhere(name);
+        this.host.announce(`You’re still signed out of ${title}.`);
+      } else if (result.app?.state === "auth-unknown") {
+        // Not a failure: the sign-in finished, and only its result could not be read. The row offers Check again.
+        this.failedElsewhere(name, true);
+        this.host.announce(`Cotal couldn’t check whether you’re signed in to ${title}.`);
+      }
+      else if (result.app?.state === "signed-in") {
+        const owed = this.pendingInstall;
+        const ownWait = owed && owed.name === name && owed.package === result.app.package;
+        if (ownWait) {
+          // The install this app is still waiting on: one sentence names it signed in and keeps the latest reason.
+          owed.signedIn = true;
+          this.say(installedMessage(title, { serviceRefresh: { state: "pending", reason: owed.reason } }, true), "wait");
+          this.host.announce(this.message);
+        } else if (this.servicePending) {
+          // The service still waits, but not on this app's install: the general wait stays, and only the sign-in is announced.
+          this.say(generalWait(this.waitingForAgents ? "agents-running" : "unconfirmed"), "wait");
+          this.host.announce(`${title} is signed in.`);
+        } else {
+          this.say(installedMessage(title, installed, true), installed.serviceRefresh?.state === "pending" ? "wait" : "success");
+          if (installed.serviceRefresh?.state !== "pending") this.claim = { name, ...(result.app.package ? { package: result.app.package } : {}), kind: "sign-in" };
+          this.host.announce(this.message);
+        }
+      }
     } catch (error) {
       if (this.recheckAfterRefusal(name, error)) return;
       this.activity.set(name, { kind: "failed", action: "sign-in", message: refusalMessage(error), ...(refusalDetail(error) ? { detail: refusalDetail(error)! } : {}) });
+      this.failedElsewhere(name);
       this.host.announce(`${title} sign-in did not finish.`);
+    } finally { this.host.changed(); }
+  }
+
+  private async openRecovery(name: string): Promise<void> {
+    const activity = this.activity.get(name);
+    if (this.busy || this.checkingAgain || this.readOnly || activity?.kind !== "update-failed" || activity.recovery !== "folder") return;
+    this.activity.set(name, { kind: "opening-recovery", folder: activity.folder });
+    this.host.announce("Opening Windows…");
+    this.host.changed();
+    try {
+      await invoke("open_codex_recovery");
+      this.activity.set(name, { ...activity, recovery: undefined });
+      this.host.announce("The Codex folder opened. Move unrelated files out, then choose Try again.");
+    } catch (error) {
+      const message = refusalMessage(error);
+      this.activity.set(name, { ...activity, message, recovery: "check-again" });
+      this.host.announce(message);
     } finally { this.host.changed(); }
   }
 
   private act(app: AgentApp, kind: NonNullable<RowView["action"]>["kind"]): void {
     if (kind === "open-page") { const activity = this.activity.get(app.name); if (activity && "url" in activity && activity.url) this.host.openUrl(activity.url); return; }
-    void (kind === "install" ? this.install(app.name) : this.signIn(app.name));
+    if (kind === "check-again") { void showActionProgress(progressCopy.readApps, () => this.load(true)); return; }
+    if (kind === "open-codex-folder") {
+      void showActionProgress(progressCopy.openCodexFolder, () => this.openRecovery(app.name));
+    } else if (kind === "retry-update" || kind === "update") void showActionProgress(progressCopy.replaceCodex, () => this.install(app.name, true));
+    else if (kind === "install") {
+      // One line for the whole action: an install that goes on to sign in changes it to the sign-in's own.
+      const progress = beginActionProgress(progressCopy.installAgentApp(usesUv(app) ? "uv for Hermes" : app.title, app.install?.source ?? "its maker"));
+      void this.install(app.name, undefined, () => progress.update(progressCopy.signInAgentApp(app.title))).finally(progress);
+    }
+    else void showActionProgress(progressCopy.signInAgentApp(app.title), () => this.signIn(app.name));
   }
 
-  renderPanel(list: HTMLElement, message: HTMLElement, refresh: HTMLButtonElement): void {
+  renderPanel(list: HTMLElement, message: HTMLElement, refresh: HTMLButtonElement, detail: AppDetailView, listParts: readonly HTMLElement[]): void {
     const text = this.error ?? this.message;
     if (message.textContent !== text) message.textContent = text;
     message.classList.toggle("error", !!this.error);
     message.classList.toggle("warning", !this.error && this.servicePending && !this.waitingForAgents && !!text);
-    refresh.disabled = this.busy || !!this.loading;
+    refresh.disabled = this.busy || this.checkingAgain;
+    refresh.textContent = "Check again";
+    list.setAttribute("aria-busy", String(this.checkingAgain));
     refresh.hidden = !this.showCheckAgain;
+    if (this.selected !== undefined && !this.apps?.some(app => app.name === this.selected)) { this.selected = undefined; this.focusNext = undefined; }
+    // The list stays in place while a detail shows, so rows keep their nodes, progress and positions.
+    for (const part of listParts) part.hidden = this.selected !== undefined && (part !== refresh.parentElement || !this.detailNeedsCheckAgain());
+    detail.root.hidden = this.selected === undefined;
     if (!this.apps) { if (!list.children.length) list.replaceChildren(); return; }
     const keys = new Set(this.apps.map(app => app.name));
     for (const node of Array.from(list.children)) if (!keys.has((node as HTMLElement).dataset.app ?? "")) node.remove();
@@ -271,11 +578,98 @@ export class AgentApps {
       let row = Array.from(list.children).find(node => (node as HTMLElement).dataset.app === app.name) as HTMLElement | undefined;
       if (!row) { row = document.createElement("li"); row.dataset.app = app.name; }
       if (list.children[index] !== row) list.insertBefore(row, list.children[index] ?? null);
-      const view = rowView(app, this.activity.get(app.name), this.host.platform());
-      if (this.readOnly && view.action?.kind !== "open-page") delete view.action;
-      renderRow(row, app, view, kind => this.act(app, kind));
-      row.querySelectorAll<HTMLButtonElement>(".app-action button:not(.text-button)").forEach(button => { button.disabled = this.busy; });
+      const view = this.view(app);
+      renderRow(row, app, view, kind => this.act(app, kind), () => this.open(app.name));
+      row.querySelectorAll<HTMLButtonElement>(".app-action button:not(.text-button)").forEach(button => { button.disabled = this.busy || this.checkingAgain; });
     });
+    const shown = this.apps.find(app => app.name === this.selected);
+    if (shown) {
+      if (detail.root.dataset.app !== shown.name) {
+        detail.root.dataset.app = shown.name;
+        detail.logo.replaceChildren(logo(shown.name));
+      }
+      detail.title.textContent = shown.title;
+      const view = this.detailView(shown);
+      renderDetail(detail.body, detail.title, shown, view, this.activity.has(shown.name), kind => this.act(shown, kind), this.busy || this.checkingAgain);
+    }
+    this.renderElsewhere(detail, shown);
+    const target = this.focusNext;
+    this.focusNext = undefined;
+    if (target === "detail" && shown) detail.title.focus({ preventScroll: true });
+    else if (target !== undefined && target !== "detail") {
+      const main = (Array.from(list.children) as HTMLElement[]).find(row => row.dataset.app === target)?.querySelector<HTMLElement>(".app-main");
+      main?.querySelector<HTMLElement>(".app-open")?.focus({ preventScroll: true });
+      if (main) revealInScroller(main);
+    }
+  }
+
+  /** Note a failure, or a sign-in whose result could not be read, that ended while another app's detail was open, so that detail
+   *  can say so. */
+  private failedElsewhere(name: string, unknown?: true): void {
+    if (this.selected === undefined || this.selected === name) return;
+    this.elsewhere = { name, on: this.selected, package: this.apps?.find(app => app.name === name)?.package, ...(unknown ? { unknown } : {}) };
+  }
+
+  /** What the notice says, or nothing once what it says no longer stands: a resolved, removed or replaced app, a read-only panel, a
+   *  signed-out notice whose app no longer reads signed out, or an unread sign-in whose app no longer reads unknown. */
+  private elsewhereText(): { text: string; app: AgentApp } | undefined {
+    const note = this.elsewhere;
+    if (!note || this.readOnly || this.selected !== note.on) return undefined;
+    const app = this.apps?.find(item => item.name === note.name);
+    if (!app || app.package !== note.package) return undefined;
+    // An unread sign-in result stands only while the app still reads that way; it is never a failure.
+    if (note.unknown) return app.state === "auth-unknown" ? { text: `Cotal couldn’t check whether you’re signed in to ${app.title}.`, app } : undefined;
+    const activity = this.activity.get(note.name);
+    if (activity?.kind !== "failed") return undefined;
+    if (activity.action === "install") return { text: `Cotal couldn’t install ${usesUv(app) ? "uv for Hermes" : app.title}.`, app };
+    if (activity.message === STILL_SIGNED_OUT) {
+      return app.state === "signed-out" ? { text: `You’re still signed out of ${app.title}.`, app } : undefined;
+    }
+    return { text: `${app.title} sign-in did not finish.`, app };
+  }
+
+  /** One notice inside the open detail, after its heading and before its body, with one button that only opens the failed app. */
+  private renderElsewhere(detail: AppDetailView, shown: AgentApp | undefined): void {
+    const found = shown ? this.elsewhereText() : undefined;
+    if (!found) this.elsewhere = undefined;
+    const existing = detail.root.querySelector<HTMLElement>(":scope > .app-detail-notice");
+    const key = found ? JSON.stringify([found.app.name, found.app.title, found.text]) : "";
+    if ((existing?.dataset.key ?? "") === key) return;
+    const focused = !!existing && existing.contains(document.activeElement);
+    existing?.remove();
+    if (found) {
+      const notice = document.createElement("p");
+      notice.className = "app-detail-notice"; notice.dataset.key = key;
+      const open = document.createElement("button");
+      open.type = "button"; open.className = "text-button"; open.textContent = `Open ${found.app.title} setup`;
+      const name = found.app.name;
+      open.addEventListener("click", () => this.open(name));
+      notice.append(document.createTextNode(`${found.text} `), open);
+      detail.body.before(notice);
+      if (focused) open.focus({ preventScroll: true });
+    } else if (focused) detail.title.focus({ preventScroll: true });
+  }
+
+  /** A detail keeps the list's Check again only while what it shows says to choose it and the action it renders is not one. */
+  private detailNeedsCheckAgain(): boolean {
+    const shown = this.apps?.find(app => app.name === this.selected);
+    if (!shown || !this.showCheckAgain || this.detailView(shown).action?.kind === "check-again") return false;
+    const activity = this.activity.get(shown.name);
+    return this.unknownChange || !!this.error || this.management === "no-user-services" || this.servicePending && !this.waitingForAgents
+      || shown.state === "auth-unknown" || activity?.kind === "update-failed" && activity.recovery === "check-again";
+  }
+
+  /** What a detail renders: a read-only copy shows the facts and no action, as its list does; only an open sign-in page stays. */
+  private detailView(app: AgentApp): RowView {
+    const view = this.view(app);
+    if (this.readOnly && view.action?.kind !== "open-page") delete view.action;
+    return view;
+  }
+
+  private view(app: AgentApp): RowView {
+    const view = rowView(app, this.activity.get(app.name), this.host.platform());
+    if (this.readOnly && view.action?.kind !== "open-page" && view.action?.kind !== "check-again") delete view.action;
+    return view;
   }
 
 }

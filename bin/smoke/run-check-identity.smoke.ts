@@ -27,17 +27,27 @@ const call = async (...args: string[]) => {
     const options = { cwd: project, env, timeout: 60_000 };
     assertSmokeSandboxDown(anchor, args, options);
     const out = await exec(process.execPath, [cli, ...args], options);
-    return { code: 0, text: out.stdout + out.stderr };
+    return { code: 0, stdout: out.stdout, text: out.stdout + out.stderr };
   } catch (error) {
     const out = error as Error & { code?: number | string; stdout?: string; stderr?: string };
     if (typeof out.code !== "number") throw error;
-    return { code: out.code, text: (out.stdout ?? "") + (out.stderr ?? "") };
+    return { code: out.code, stdout: out.stdout ?? "", text: (out.stdout ?? "") + (out.stderr ?? "") };
   }
 };
 const succeed = async (...args: string[]) => {
   const out = await call(...args);
   assert.equal(out.code, 0, out.text);
   return out.text;
+};
+/** The JSON a `--json` command writes. stderr can carry a notice of its own, so only stdout is read, and it must be one document. */
+const parseStdout = (out: { stdout: string; text: string }) => {
+  try { return JSON.parse(out.stdout); }
+  catch (error) { throw new Error(`stdout is not one JSON document (${(error as Error).message}): ${out.text}`); }
+};
+const succeedJson = async (...args: string[]) => {
+  const out = await call(...args);
+  assert.equal(out.code, 0, out.text);
+  return parseStdout(out);
 };
 let passed = 0, failed = 0;
 const check = (name: string, condition: boolean, output: string) => {
@@ -50,7 +60,7 @@ writeFileSync(join(project, "good.cotal.js"), source);
 writeFileSync(join(project, quotedProgram), source);
 writeFileSync(join(project, "edited.cotal.js"), source.replace('"resolved"', '"resolved-edited"'));
 writeFileSync(join(project, "diverged.cotal.js"), source.replace('"Ship it?"', '"Changed question?"'));
-const read = async (id: string) => JSON.parse(await succeed("run", "show", id, "--json")).result.view as {
+const read = async (id: string) => (await succeedJson("run", "show", id, "--json")).result.view as {
   programHash: string; status?: { state: string }; journal: Array<{ step?: string; state?: string }>;
 };
 const until = async (id: string, ready: (view: Awaited<ReturnType<typeof read>>) => boolean) => {
@@ -82,37 +92,33 @@ try {
       && !out.text.includes(`write ${flag}`) && !out.text.includes("no mesh"), out.text);
   }
   const unsupportedFile = await call("run", "resume", "run-example", "--file", "good.cotal.js", "--json");
-  const fileRefusal = JSON.parse(unsupportedFile.text);
+  const fileRefusal = parseStdout(unsupportedFile);
   check("hosted resume --file returns a structured usage refusal without a mesh", unsupportedFile.code === 1 && fileRefusal.error.code === "USAGE_INVALID" && fileRefusal.error.remedy.startsWith("remove only --file and its value from the original command"), unsupportedFile.text);
   const other = join(project, "other-workflows");
   for (const folder of [other, join(project, "selection")]) mkdirSync(folder, { mode: 0o700 });
   await succeed("space", "create", "workflow-target", "--root", other);
   await succeed("space", "create", "workflow-selected", "--root", join(project, "selection"));
   await succeed("use", "workflow-selected");
-  for (const [verb, operands, expected] of [
-    ["resume", ["run-example", "--file", "good.cotal.js"], ["run-example"]],
-    ["start", [quotedProgram, "--admit-read", "none", "--admit-publish", "none"], ["--file", quotedProgram]],
+  for (const [verb, operands] of [
+    ["resume", ["run-example", "--file", "good.cotal.js"]],
+    ["start", [quotedProgram, "--admit-read", "none", "--admit-publish", "none"]],
   ] as const) {
     const refused = await call("run", verb, ...operands, "--local", "--space", "workflow-target", "--json");
-    const error = JSON.parse(refused.text).error;
-    const words = retryWords(error.remedy);
-    assert.deepEqual(words, ["run", verb, ...expected, "--json", "--space", "workflow-target"]);
-    const retried = await call(...words);
-    const receipt = JSON.parse(retried.text);
-    check(`the ${verb} retry reaches the requested manager's space, not the selected space`,
-      refused.code === 1 && error.code === "USAGE_INVALID" && retried.code === 2 && receipt.error.code === "TARGET_UNAVAILABLE"
-        && receipt.target.space === "workflow-target", retried.text);
+    const error = parseStdout(refused).error;
+    check(`a local ${verb} that refuses --json keeps the original command and offers no hosted one`,
+      refused.code === 1 && error.code === "USAGE_INVALID"
+        && error.remedy === "remove --json from the original command to keep driving it locally", refused.text);
   }
   await succeed("use", "--clear");
   const server = `nats://127.0.0.1:${await freePort()}`;
   await succeed("up", "--detach", "--server", server);
   up = true;
-  const managers = JSON.parse(await succeed("ps", "--json")).result.managers;
+  const managers = (await succeedJson("ps", "--json")).result.managers;
   const selection = ["--space", "project", "--on", managers[0].instanceId];
   const recoveryServer = `nats://127.0.0.1:${await freePort()}`;
   const recoveryTarget = ["--space", "recovery-lab", "--server", recoveryServer, "--on", managers[0].instanceId, "--json"];
   const missingResume = await call("run", "resume", ...recoveryTarget);
-  const resumeError = JSON.parse(missingResume.text).error;
+  const resumeError = parseStdout(missingResume).error;
   assert.equal(missingResume.code, 1, missingResume.text);
   assert.equal(resumeError.code, "USAGE_INVALID", missingResume.text);
   const correction = ". Then add a run ID after `run resume` in the original command";
@@ -121,30 +127,30 @@ try {
   const resumeLookup = retryWords(resumeRemedy.slice(0, -correction.length));
   assert.deepEqual(resumeLookup, ["run", "list", ...recoveryTarget]);
   const recoveryList = await call(...resumeLookup);
-  const recoveryReceipt = JSON.parse(recoveryList.text);
+  const recoveryReceipt = parseStdout(recoveryList);
   check("the missing hosted resume ID lookup reaches the requested broker instead of the project broker",
     recoveryList.code === 2 && recoveryReceipt.error.code === "TARGET_UNAVAILABLE"
       && recoveryReceipt.error.message.includes(recoveryServer) && recoveryReceipt.target.space === "recovery-lab", recoveryList.text);
   const unknownShow = await call("run", "show", "run-missing", "--local", "--space", "project", "--server", server, "--endpoint", "manager", "--json");
-  const unknownShowError = JSON.parse(unknownShow.text).error;
+  const unknownShowError = parseStdout(unknownShow).error;
   assert.equal(unknownShow.code, 2, unknownShow.text);
   assert.equal(unknownShowError.code, "TARGET_NOT_FOUND", unknownShow.text);
   const showRetry = retryWords(unknownShowError.remedy);
   assert.deepEqual(showRetry, ["run", "list", "--local", "--space", "project", "--server", server, "--endpoint", "manager", "--json"]);
-  const listed = JSON.parse(await succeed(...showRetry));
+  const listed = await succeedJson(...showRetry);
   check("the local show retry lists the recorded runs on the same target", listed.target.space === "project"
     && listed.warnings.some((warning: { code: string; target?: { endpoint?: string } }) => warning.code === "ENDPOINT_HAS_NO_RUNS" && warning.target?.endpoint === "manager")
     && Array.isArray(listed.result.items) && listed.result.items.length === 0, JSON.stringify(listed));
   for (const verb of ["answer", "amend"]) for (const local of [false, true]) {
     const flags = local ? ["--space", "project", "--local", "--by", "operator"] : selection;
     const out = await call("run", verb, "run-missing", "/checkpoint:approve#0", "--value", "true", ...flags, "--json");
-    const refusal = JSON.parse(out.text);
+    const refusal = parseStdout(out);
     const remedy = refusal.error.remedy as string;
     check(`${verb}${local ? " --local" : ""} for an unknown run lists the same target`, out.code === 2 && refusal.error.code === "TARGET_NOT_FOUND" && remedy.includes("--space project") && (local ? remedy.includes("--local") : remedy.includes(`--on ${managers[0].instanceId}`)) && !remedy.includes("run show"), out.text);
     const followup = /`([^`]+)`/.exec(remedy)![1]!.split(" ").slice(1);
     check(`${verb}${local ? " --local" : ""} missing-run remedy succeeds`, (await call(...followup)).code === 0, remedy);
   }
-  const started = JSON.parse(await succeed("run", "start", "good.cotal.js", "--json"));
+  const started = await succeedJson("run", "start", "good.cotal.js", "--json");
   const id = started.target.run as string;
   assert.ok(id);
   const running = await until(id, view => view.journal.some(row => row.step === "/checkpoint:approve#0" && row.state === "pending"));
@@ -160,7 +166,7 @@ try {
   check("the check retry keeps the quoted program and explicit target", checked.code === 0 && /admissible/.test(checked.text) && /program unchanged/.test(checked.text), checked.text);
   for (const verb of ["answer", "amend"]) {
     const out = await call("run", verb, id, "/checkpoint:missing#0", ...selection, "--json");
-    const refusal = JSON.parse(out.text);
+    const refusal = parseStdout(out);
     check(`${verb} for a missing step reads its existing run on the same target`, out.code === 2 && refusal.error.remedy.includes(`cotal run show ${id} --space project --on ${managers[0].instanceId}`), out.text);
   }
   assert.match(current, /^sha256:[0-9a-f]{64}$/);
@@ -188,11 +194,11 @@ try {
   const answerTarget = ["--space", "project", "--server", server, "--endpoint", "manager", "--on", managers[0].instanceId];
   const refusedAnswer = await call("run", "answer", id, "approve", "--value", value, "--artifact", artifact, ...answerTarget, "--json");
   assert.equal(refusedAnswer.code, 2, refusedAnswer.text);
-  const refusal = JSON.parse(refusedAnswer.text);
+  const refusal = parseStdout(refusedAnswer);
   assert.equal(refusal.error.code, "TARGET_NOT_FOUND");
   const answerRetry = retryWords(refusal.error.remedy);
   assert.deepEqual(answerRetry, ["run", "answer", id, "/checkpoint:approve#0", "--value", value, "--artifact", artifact, ...answerTarget, "--json"]);
-  const answer = JSON.parse(await succeed(...answerRetry));
+  const answer = await succeedJson(...answerRetry);
   assert.deepEqual(answer.result.answer.value, JSON.parse(value));
   check("the answer retry is accepted with the original JSON, artifact, and target", answer.outcome === "ok" && answer.result.answer.artifact === artifact, JSON.stringify(answer));
   await until(id, view => view.status?.state === "completed");

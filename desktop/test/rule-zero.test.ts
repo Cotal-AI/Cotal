@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { refusalView, requireResult, DaemonRefusal } from "../src/model.ts";
+import { refusalView, requireResult, DaemonRefusal, moveFailure } from "../src/model.ts";
 import { failedDetail } from "../src/repair.ts";
 import { COMMAND_TEXT, REFUSAL_CODES } from "./rule-zero-cases.ts";
 
@@ -70,4 +70,20 @@ test("rule 0: Details after a failed Repair step never carries a command line or
   }
   const words = "this installation's background service did not start (it did not answer within 60s)";
   assert.equal(failedDetail({ step: "service-owner", outcome: "fix", found: "f", failed: plain, detail: words }), words, "plain service words still reach Details");
+});
+
+test("rule 0: each move failure from the native command gets its own screen, never the generic retry", () => {
+  for (const code of ["MOVE_DESTINATION_EXISTS", "MOVE_NOT_PERMITTED", "MOVE_COPY_FAILED", "MOVE_COPY_INCOMPLETE", "MOVE_REOPEN_FAILED", "MOVE_NOT_NEEDED", "MOVE_INSTALLED_MISSING", "MOVE_OPEN_FAILED", "MOVE_QUARANTINE_KEPT"]) {
+    const refusal = moveFailure(`${code}: the native sentence`);
+    assert.ok(refusal instanceof DaemonRefusal, code);
+    assert.equal(refusal.code, code);
+    assert.equal(refusal.native, code, "the window shows native ?? code");
+    assert.notEqual(refusalView(code).action, "repair", `${code} has its own view`);
+  }
+  assert.equal(moveFailure("Cotal could not be copied."), "Cotal could not be copied.", "an uncoded error is left as it is");
+  assert.equal(moveFailure("SOMETHING_ELSE: text"), "SOMETHING_ELSE: text", "only the move's own codes are read");
+  const repeated = moveFailure("MOVE_QUARANTINE_KEPT: again", "MOVE_QUARANTINE_KEPT");
+  assert.ok(repeated instanceof DaemonRefusal);
+  assert.equal(repeated.code, "MOVE_QUARANTINE_REPEATED", "a second confirmation failure in a row gets its own step");
+  assert.equal((moveFailure("MOVE_QUARANTINE_KEPT: once", "MOVE_COPY_FAILED") as DaemonRefusal).code, "MOVE_QUARANTINE_KEPT", "only a repeat of the same failure");
 });

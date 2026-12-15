@@ -148,7 +148,7 @@ try {
   poster.on("error", (error: Error) => { errors.push(error); });
   endpoints.push(poster);
   await poster.start();
-  const startFeed = async () => startMembershipFeed({ servers, space, accountId: auth.account.pub,
+  const startFeed = async () => startMembershipFeed({ servers, tls: false, space, accountId: auth.account.pub,
     observerCreds: await mintMembershipObserverCreds(auth, newIdentity()),
     rwCreds: await mintCreds(auth, newIdentity(), "membership-rw") });
   feed = await startFeed();

@@ -15,7 +15,7 @@ export class SetupCodexMissing extends Error {
 
 interface SetupCodex {
   readonly path: string;
-  readonly source: "PATH" | "ChatGPT desktop app";
+  readonly source: "PATH" | "Cotal’s selected executable" | "ChatGPT desktop app";
 }
 
 function executable(path: string): boolean {
@@ -38,8 +38,8 @@ export function resolveChatgptCodex(): SetupCodex | undefined {
 }
 
 /** Resolve personal plugin commands, independently of managed launch requirements. */
-export function resolveSetupCodex(): SetupCodex {
-  if (process.platform === "win32") return { path: "codex", source: "PATH" };
+export function resolveSetupCodex(selected?: string): SetupCodex {
+  if (process.platform === "win32") return selected ? { path: selected, source: "Cotal’s selected executable" } : { path: "codex", source: "PATH" };
   let problem: unknown;
   const find = (paths: Iterable<string>): string | undefined => {
     for (const path of paths) {

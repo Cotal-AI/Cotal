@@ -1,3 +1,4 @@
+import '../../packages/smoke-kit/src/telemetry-env.mjs';
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
@@ -864,7 +865,7 @@ exec npm "$@"
           import { automaticUpdates } from ${JSON.stringify(pathToFileURL(automatic).href)};
           globalThis[Symbol.for('cotal.execution.identity')] = Object.freeze({ logicalEntry: ${JSON.stringify(entry)}, loadedEntry: ${JSON.stringify(entry)} });
           const timer = setTimeout(() => process.exit(2), 120000);
-          const updates = automaticUpdates({ version: ${JSON.stringify(previous)}, eligible: () => true, prepare: async () => {}, abort: async () => {}, report(line) { console.log(line); clearTimeout(timer); } });
+          const updates = automaticUpdates({ version: ${JSON.stringify(previous)}, testDetachedUpdater: true, eligible: () => true, prepare: async () => {}, abort: async () => {}, report(line) { console.log(line); clearTimeout(timer); } });
           await new Promise(resolve => process.once('beforeExit', resolve));
           await updates.close();
         `], 130000);
@@ -1012,7 +1013,7 @@ exec npm "$@"
           import { automaticUpdates } from ${JSON.stringify(pathToFileURL(automatic).href)};
           globalThis[Symbol.for('cotal.execution.identity')] = Object.freeze({ logicalEntry: ${JSON.stringify(entry)}, loadedEntry: ${JSON.stringify(entry)} });
           const timer = setTimeout(() => process.exit(2), 120000);
-          const updates = automaticUpdates({ version: ${JSON.stringify(previous)}, eligible: () => true, prepare: async () => {}, abort: async () => {}, report(line) { console.log(line); clearTimeout(timer); } });
+          const updates = automaticUpdates({ version: ${JSON.stringify(previous)}, testDetachedUpdater: true, eligible: () => true, prepare: async () => {}, abort: async () => {}, report(line) { console.log(line); clearTimeout(timer); } });
           await new Promise(resolve => process.once('beforeExit', resolve));
           await updates.close();
         `], 130000);

@@ -9,10 +9,13 @@ import { headers, PermissionViolationError, TimeoutError } from "@nats-io/transp
 import { JetStreamApiCodes } from "@nats-io/jetstream";
 import { eventPayloadSubject, eventPayloadStream } from "./event-payloads.js";
 import { assertIdToken } from "./endpoint-subjects.js";
-import { isCasLoss } from "./endpoint-records.js";
+import { casLossSubjectTip, isCasLoss } from "./endpoint-records.js";
+import { endpointChannelRoute } from "./endpoint-channel-route.js";
 import { isJetStreamMissing } from "./jetstream-missing.js";
 import {
   anycastSubject,
+  dmAddressFenceSubject,
+  dmStream,
   assertValidOwnerToken,
   assertValidRole,
   chatStream,
@@ -23,6 +26,8 @@ import {
   unicastSubject,
 } from "./subjects.js";
 import type { CotalMessage, EndpointRef, HistoryMessage, Part } from "./types.js";
+
+const DM_PUBLISH_TIMEOUT_MS = 5_000;
 
 /** The options of a multicast: the concrete channel (default: the first concrete one joined), parts,
  *  thread and context links, and mentions. */
@@ -82,7 +87,8 @@ export class EndpointMessaging {
       replyTo: opts?.replyTo,
       contextId: opts?.contextId,
     };
-    const ack = await this.publishMsg(chatSubject(this.identity.space, this.identity.owner, this.identity.actor, channel), msg);
+    const route = endpointChannelRoute(this.identity.space, this.conn.pluginChannelsEnabled, channel);
+    const ack = await this.publishMsg(route.subject(this.identity.owner, this.identity.actor), msg, route.kind === "chat" ? undefined : route.stream);
     return { msg, seq: ack.seq, duplicate: ack.duplicate };
   }
 
@@ -210,6 +216,8 @@ export class EndpointMessaging {
     // would have been refused before it ever reached the wire.
     if (!isConcreteChannel(opts.channel))
       throw new Error(`cannot publish to wildcard channel "${opts.channel}" - pick a concrete sub-channel`);
+    if (endpointChannelRoute(this.identity.space, this.conn.pluginChannelsEnabled, opts.channel).kind !== "chat")
+      throw new Error("serialized appends require a chat channel");
     assertIdToken(opts.id, "publish id");
     if (!Number.isSafeInteger(opts.expectedLastSubjectSeq) || opts.expectedLastSubjectSeq < 0)
       throw new Error(
@@ -272,6 +280,8 @@ export class EndpointMessaging {
     if (!this.conn.js) throw new Error(this.notLiveMsg());
     if (!isConcreteChannel(opts.channel))
       throw new Error(`cannot publish to wildcard channel "${opts.channel}" - pick a concrete sub-channel`);
+    if (endpointChannelRoute(this.identity.space, this.conn.pluginChannelsEnabled, opts.channel).kind !== "chat")
+      throw new Error("serialized appends require a chat channel");
     // Reuse the existing id grammar rather than mint a second one: [A-Za-z0-9_-]{1,64} admits a
     // UUID and rejects every character that could break a wire header (CR, LF, space, colon).
     assertIdToken(opts.id, "publish id");
@@ -311,9 +321,9 @@ export class EndpointMessaging {
         { msgID: opts.id, expect: { lastSubjectSequence: opts.expectedLastSubjectSeq } });
       return { ack: { seq: ack.seq, duplicate: ack.duplicate === true } };
     } catch (error) {
-      if (!retry || !isCasLoss(error) || !(error instanceof Error)) throw error;
-      const tip = Number(/^wrong last sequence: (\d+)$/.exec(error.message)?.[1]);
-      if (!Number.isSafeInteger(tip) || tip <= opts.expectedLastSubjectSeq) throw error;
+      if (!retry) throw error;
+      const tip = casLossSubjectTip(error);
+      if (tip === undefined || tip <= opts.expectedLastSubjectSeq) throw error;
       const rows = await this.parts.history.streamHistory(eventPayloadStream(this.identity.space), [subject], 1,
         undefined, AbortSignal.timeout(5000)).catch(() => []);
       const row = rows.at(-1);
@@ -370,9 +380,10 @@ export class EndpointMessaging {
   async unicastAttributed(
     instanceId: string,
     text: string,
-    opts?: { parts?: Part[]; replyTo?: string; contextId?: string },
+    opts?: { parts?: Part[]; replyTo?: string; contextId?: string; addressFence?: { lifecycleUid: string; sequence: number } },
   ): Promise<{ msg: CotalMessage; ack: { seq: number; duplicate: boolean } }> {
-    if (!this.conn.js) throw new Error(this.notLiveMsg());
+    const js = this.conn.js;
+    if (!js) throw new Error(this.notLiveMsg());
     const msg: CotalMessage = {
       id: randomUUID(),
       ts: Date.now(),
@@ -391,16 +402,31 @@ export class EndpointMessaging {
     // Publish DIRECTLY rather than through publishMsg, the way multicastExpecting does: this path
     // must read the ack, and publishMsg deliberately discards it.
     const subject = unicastSubject(this.identity.space, recip.owner, recip.actor, this.identity.owner, this.identity.actor);
+    const fence = opts?.addressFence;
+    if (fence && (!Number.isSafeInteger(fence.sequence) || fence.sequence <= 0))
+      throw new Error("offline DM requires a positive address revision; nothing sent");
+    const expect = fence ? { streamName: dmStream(this.identity.space), lastSubjectSequence: fence.sequence,
+      lastSubjectSequenceSubject: dmAddressFenceSubject(this.identity.space, recip.owner, recip.actor, fence.lifecycleUid) } : undefined;
+    const payload = JSON.stringify(msg);
+    const publish = (timeout: number) => js.publish(subject, payload, { msgID: msg.id, ...(expect ? { expect } : {}), timeout });
+    const deadline = performance.now() + DM_PUBLISH_TIMEOUT_MS;
     try {
-      const ack = await this.conn.js.publish(subject, JSON.stringify(msg), { msgID: msg.id });
+      const ack = await publish(DM_PUBLISH_TIMEOUT_MS / 2);
       return { msg, ack: { seq: ack.seq, duplicate: ack.duplicate === true } };
     } catch (error) {
-      if (error instanceof TimeoutError)
-        throw new Error(
-          `${error.message} publishing to ${JSON.stringify(subject)}. The send outcome is unknown: the broker may have stored the message. Check before resending.`,
-          { cause: error },
-        );
-      throw error;
+      if (fence && isCasLoss(error)) throw new Error("the offline recipient address changed or expired; the message was not stored", { cause: error });
+      if (!(error instanceof TimeoutError)) throw error;
+      const remaining = Math.floor(deadline - performance.now());
+      if (remaining > 0) {
+        try {
+          const ack = await publish(remaining);
+          return { msg, ack: { seq: ack.seq, duplicate: ack.duplicate === true } };
+        } catch (retryError) {
+          // A refusal of the retry cannot prove that the original attempt failed to store.
+          throw unconfirmedDm(subject, msg.id, new AggregateError([error, retryError], "DM publish and retry were not acknowledged"));
+        }
+      }
+      throw unconfirmedDm(subject, msg.id, error);
     }
   }
 
@@ -445,12 +471,12 @@ export class EndpointMessaging {
     return { msg, ack: { seq: ack.seq, duplicate: ack.duplicate === true } };
   }
 
-  private async publishMsg(subject: string, msg: CotalMessage): Promise<{ seq: number; duplicate: boolean }> {
+  private async publishMsg(subject: string, msg: CotalMessage, stream?: string): Promise<{ seq: number; duplicate: boolean }> {
     if (!this.conn.js) throw new Error(this.notLiveMsg());
     assertPartsSerializable(msg.parts);
     // msgID = message id → free server-side dedup across JetStream redelivery.
     try {
-      const ack = await this.conn.js.publish(subject, JSON.stringify(msg), { msgID: msg.id });
+      const ack = await this.conn.js.publish(subject, JSON.stringify(msg), { msgID: msg.id, ...(stream ? { expect: { streamName: stream } } : {}) });
       return { seq: ack.seq, duplicate: ack.duplicate === true };
     } catch (error) {
       if (error instanceof TimeoutError)
@@ -461,6 +487,13 @@ export class EndpointMessaging {
       throw error;
     }
   }
+}
+
+function unconfirmedDm(subject: string, id: string, cause: unknown): Error {
+  return new Error(
+    `Delivery is not confirmed: no storage acknowledgement was received for ${JSON.stringify(subject)}. If the broker stored the message, it remains subject to DM retention and can still be delivered. Check before resending.\nmessage_id: ${id}`,
+    { cause },
+  );
 }
 
 /** A `data` part value the wire can carry faithfully: a JSON value at EVERY depth (SPEC §5's

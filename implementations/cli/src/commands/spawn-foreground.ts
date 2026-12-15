@@ -52,7 +52,7 @@ import { meshRelease } from "./spawn-managed-launch.js";
  */
 export async function uniqueMeshName(
   requested: string,
-  target: { space: string; server: string; auth?: SpaceAuth },
+  target: { space: string; server: string; tls: boolean; auth?: SpaceAuth },
 ): Promise<string> {
   const taken = await liveMeshNames(target);
   return taken ? firstFreeName(requested, (n) => taken.has(n)) : requested;
@@ -302,7 +302,7 @@ export async function provisionUserForeground(
     const targetId = principalKey(owner, name).key;
     await attemptCleanup(failed, "deprovision", () =>
       mintCreds(infra, newIdentity(), "deprovisioner", { deprovisionTarget: { principal: targetId, lifecycleUid: opts.lifecycleUid } })
-        .then((creds) => deprovisionAgent({ servers: server, space, targetId, lifecycleUid: opts.lifecycleUid, creds })));
+        .then((creds) => deprovisionAgent({ servers: server, space, tls: target.tlsRequired, targetId, lifecycleUid: opts.lifecycleUid, creds })));
     return failed;
   };
   try {

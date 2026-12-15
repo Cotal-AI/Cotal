@@ -7,7 +7,7 @@
  * Broker -D stderr and JSONL observations are retained under the printed evidence directory.
  * Never use -V here: protocol traces can contain credential payloads.
  */
-import assert from "node:assert/strict";
+import assertBase from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { appendFileSync, closeSync, mkdtempSync, openSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -22,7 +22,7 @@ import {
   type AgentHandle, type EpCaller, type Identity, type RemoteManagerAuthorityMaterial,
   type RemoteManagerAuthorityRequest,
 } from "@cotal-ai/core";
-import { SMOKE_BROKER_TOKEN, awaitBrokerReady, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { SMOKE_BROKER_TOKEN, awaitBrokerReady, countedAssert, emitSentinel, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { authorizeRemoteManagerRenewal, issueRemoteManagerAuthority } from "../../auth/src/manager-authority.js";
 import { remoteManagerCurrentRegistrationProof } from "../../auth/src/retained-manager-validation.js";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
@@ -30,6 +30,9 @@ import { Manager } from "../src/manager.js";
 import { MANAGER_CONTRACTS, MANAGER_ENDPOINT } from "../src/manager-service-contract.js";
 import { remoteManagerRenewalCredentials } from "../src/remote-authority.js";
 import { registerRemoteManagerAuthority } from "../src/remote-register.js";
+
+const counted = countedAssert(assertBase);
+const assert: typeof assertBase = counted.assert;
 
 const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 const TTL = 120;
@@ -151,6 +154,7 @@ function observeConnection(nc: NatsConnection, duty: string) {
     }
   })());
 }
+let normalRenewal: Promise<void> | undefined;
 try {
   await awaitBrokerReady(() => isReachable(servers), { servers, attempts: 50, delayMs: 100 });
   await new Promise<void>((resolve) => relay.listen(0, "127.0.0.1", resolve));
@@ -333,14 +337,19 @@ try {
   const normalDiagnostics: string[] = [];
   const originalError = console.error;
   console.error = (...args: unknown[]) => { normalDiagnostics.push(args.map(String).join(" ")); originalError(...args); };
-  const normalRenewal = renew();
-  await wait(300);
+  let normalRenewalSettled = false;
+  normalRenewal = renew();
+  normalRenewal.then(() => { normalRenewalSettled = true; }, () => { normalRenewalSettled = true; });
+  for (const deadline = Date.now() + 10_000; !normalRenewalSettled && m.servePlane.serviceServe!.nc === normalOldNc && Date.now() < deadline; ) {
+    await wait(25);
+  }
   assert.notEqual(m.servePlane.serviceServe!.nc, normalOldNc, "replacement adopted while original public ps is pending");
   assert.equal(normalOldNc.isClosed(), false, "old transport retains pending native public ps");
   resume();
   assert.equal((await slowCall).ok, true, "slow public ps retains original reply through renewal");
   slowRead = undefined;
   await normalRenewal;
+  normalRenewal = undefined;
   console.error = originalError;
   assert.equal(normalDiagnostics.some((line) => line.includes("retired serve drainage")), false, "successful drain reports no unfinished work");
   const old = m.servePlane.serviceServe! as NonNullable<Internals["servePlane"]["serviceServe"]> & { handle: { stop(): Promise<void> } };
@@ -375,11 +384,13 @@ try {
   await Promise.race([manager.stop({ withAgents: true }), wait(5000).then(() => { throw new Error("Manager stop did not complete after broker recovery"); })]);
   manager = undefined;
   console.log("PASS: bounded real serve retirement, replacement retained, Manager stop completed");
+  emitSentinel({ passed: counted.cells(), failed: 0 });
 } finally {
   broker.kill("SIGCONT");
   record("cleanup", { setupComplete, renewals });
   for (const child of children) if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
   await manager?.stop({ withAgents: true }).catch(() => {});
+  await normalRenewal?.catch(() => {});
   await Promise.all(clients.map((nc) => nc.close()));
   await Promise.allSettled(watchers);
   for (const socket of sockets) socket.destroy();

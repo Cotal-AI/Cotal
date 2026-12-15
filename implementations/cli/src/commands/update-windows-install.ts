@@ -1,8 +1,9 @@
 import { spawn } from "node:child_process";
 import { closeSync, existsSync, fstatSync, openSync, readSync, writeFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
+import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { win32ProcessBinding, windowsCommandLine, windowsEnvironmentBlock } from "@cotal-ai/workspace";
+import { win32ProcessBindingFromCopy, windowsCommandLine, windowsEnvironmentBlock } from "@cotal-ai/workspace";
 import { scrubProjectedNpmrc } from "../lib/npm-reachability.js";
 import { latestNotAvailable } from "./update-process.js";
 
@@ -43,7 +44,10 @@ function runNpm(job: InstallJob): void {
 
 async function runJob(job: InstallJob): Promise<void> {
   try {
-    const native = win32ProcessBinding();
+    // npm replaces the installed package while this worker runs, so the worker maps a private copy of
+    // the helper, never the installed file. The copy sits in the job's cache folder, which the updater
+    // removes after this worker has exited and released it.
+    const native = win32ProcessBindingFromCopy(dirname(job.log));
     writeFileSync(job.log, "", { flag: "wx", mode: 0o600 });
     const commandLine = windowsCommandLine(process.execPath, [fileURLToPath(import.meta.url)]);
     native.launch({ application: process.execPath, commandLine, cwd: job.cwd, environment: windowsEnvironmentBlock({ ...process.env, [npmJob]: JSON.stringify(job) }), log: job.log });

@@ -50,7 +50,7 @@ import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { peerCredentials } from "@cotal-ai/seat";
-import { emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
+import { emitSentinel, skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
 import { loadIdpSession } from "@cotal-ai/auth";
 import { daemonPaths } from "../daemon/endpoint.js";
 import { serveDaemon } from "../daemon/server.js";
@@ -220,7 +220,7 @@ const sessionSaved = (home: string) => existsSync(join(home, "idp-sessions.json"
 /** `cotal daemon login --idp <idp> --json` through the composition root, against the daemon at `rt`. */
 async function runCli(rt: string, idp: string, args: string[] = ["--json"]): Promise<{ status: number | null; out: string; err: string }> {
   const child = spawn(join(repo, "node_modules", ".bin", "tsx"), [join(repo, "bin", "cotal.ts"), "daemon", "login", "--idp", idp, ...args], {
-    cwd: root, env: { ...process.env, XDG_RUNTIME_DIR: rt, COTAL_HOME: cliHome, COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1" }, stdio: ["ignore", "pipe", "pipe"],
+    cwd: root, env: smokeTelemetryEnv({ ...process.env, XDG_RUNTIME_DIR: rt, COTAL_HOME: cliHome, COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1" }), stdio: ["ignore", "pipe", "pipe"],
   });
   const exited = new Promise<number | null>((r) => child.once("exit", (c) => r(c)));
   let out = "", err = "";
@@ -471,7 +471,7 @@ try {
     const d = await serveDaemon({ paths, version: "x", peerUid, sessionDir: home } as Parameters<typeof serveDaemon>[0]);
     try {
       const child = spawn(join(repo, "node_modules", ".bin", "tsx"), [join(repo, "bin", "cotal.ts"), "daemon", "login", "--idp", base, "--json"], {
-        cwd: root, env: { ...process.env, XDG_RUNTIME_DIR: rt, COTAL_HOME: cliHome, COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1" }, stdio: ["ignore", "pipe", "pipe"],
+        cwd: root, env: smokeTelemetryEnv({ ...process.env, XDG_RUNTIME_DIR: rt, COTAL_HOME: cliHome, COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1" }), stdio: ["ignore", "pipe", "pipe"],
       });
       const exited = new Promise<number | null>((r) => child.once("exit", (c) => r(c)));
       let out = "", err = "";

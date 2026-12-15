@@ -27,6 +27,11 @@ function parseModels2(stdout: string): ModelInfo[] {
     // JSON.parse quotes the input in its message, and this input can hold provider keys.
     throw new Error("the reply is not JSON");
   }
+  return projectModels2(reply);
+}
+
+/** Model identity and variant names from the native inventory, with provider settings left out. */
+export function projectModels2(reply: unknown): ModelInfo[] {
   const data = (reply as { data?: unknown } | null)?.data;
   if (!Array.isArray(data)) throw new Error("the reply has no model list");
   return data.map((raw: unknown, i) => {

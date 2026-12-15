@@ -170,6 +170,47 @@ cell("the paragraphs split cleanly on blank lines, so a harness that takes a lis
   }
 });
 
+const DELEGATION = [
+  "When you delegate work that someone needs to see, steer, or pick up later, use a Cotal peer.",
+  "Contact an existing peer or start one with cotal_spawn.",
+  "For a workflow with handoffs, waits, or approval steps, use cotal_run so it can resume where it stopped.",
+  "Keep private subagents for scratch work inside your own turn.",
+  "If you lack spawn or run, say what's missing instead of silently switching to a private helper.",
+] as const;
+const delegationAuth = { ...cfg, creds: "CREDS" };
+
+cell("the briefing carries the delegation paragraph, and a session lacking spawn or run reads only the sentences that name tools it holds", () => {
+  const cases: [string, AgentConfig, readonly number[]][] = [
+    ["spawn and run held", { ...delegationAuth, capabilities: ["spawn", "run"] }, [0, 1, 2, 3, 4]],
+    ["open mesh", cfg, [0, 1, 2, 3, 4]],
+    ["spawn only", { ...delegationAuth, capabilities: ["spawn"] }, [0, 1, 3, 4]],
+    ["run only", { ...delegationAuth, capabilities: ["run"] }, [0, 2, 3, 4]],
+    ["neither held", { ...delegationAuth, capabilities: [] }, [0, 3, 4]],
+  ];
+  for (const [label, config, kept] of cases) {
+    for (const harness of native) {
+      const text = briefing(config, harness);
+      assert.ok(text.includes(kept.map((i) => DELEGATION[i]).join(" ")), `${label} / ${harness}: the surviving sentences are not in the briefing in order`);
+      for (const i of [0, 1, 2, 3, 4].filter((n) => !kept.includes(n)))
+        assert.ok(!text.includes(DELEGATION[i]), `${label} / ${harness}: sentence ${i + 1} should be dropped`);
+    }
+  }
+});
+
+cell("no briefing still calls shared work a self-contained job", () => {
+  for (const [h, text] of all) assert.ok(!text.includes("self-contained job"), `${h}: still says self-contained job`);
+  for (const config of [cfg, { ...delegationAuth, capabilities: [] }])
+    assert.ok(!briefing(config, "codex").includes("self-contained job"));
+});
+
+cell("the cotal_spawn description carries the delegation paragraph and no longer calls shared work a self-contained job", () => {
+  const spawn = cotalToolSpecs(cfg, "codex").find((spec) => spec.name === "cotal_spawn");
+  assert.ok(spawn, "cotal_spawn is served on an open mesh");
+  assert.ok(spawn.description.includes(DELEGATION.join(" ")), spawn.description.slice(0, 400));
+  assert.ok(!spawn.description.includes("self-contained job"), "still says self-contained job");
+  assert.ok(!spawn.description.includes("Prefer cotal_spawn."), "still carries the old preference sentence");
+});
+
 console.log(`\nBRIEFING SMOKE ${failed === 0 ? "OK ✅" : "FAILED ❌"} — ${passed} passed, ${failed} failed`);
 emitSentinel({ passed, failed });
 process.exit(failed === 0 ? 0 : 1);

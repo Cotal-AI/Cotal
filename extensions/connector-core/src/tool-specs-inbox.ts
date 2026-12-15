@@ -2,10 +2,19 @@
  *  the notes on what it leaves buffered, the part reads of an oversized message, and the clearing of
  *  exactly what went out. `cotalToolSpecs` places it in the tool set. */
 import { z } from "zod";
-import { afterRecallMark, type MeshAgent, type InboxItem, type InboxScope } from "./agent.js";
+import { afterRecallMark, AUTOMATIC_QUEUE_STALL_MS, type MeshAgent, type InboxItem, type InboxScope } from "./agent.js";
 import { attributionSafe, fmtDeliveryItem, fmtFrom } from "./framing.js";
 import type { AgentConfig } from "./config.js";
 import { ok, type CotalToolSpecDecl, type ToolCall, type ToolResult } from "./tool-specs-shared.js";
+
+/** A notice that does not take, hold, or acknowledge any queued delivery. */
+export function stalledInboxNotice(agent: MeshAgent): string | undefined {
+  if ((agent.automaticQueueStalledForMs() ?? 0) < AUTOMATIC_QUEUE_STALL_MS || agent.connectionState !== "stalled") return undefined;
+  const oldest = agent.oldestAutomaticReceivedAt();
+  const count = agent.inboxCount("automatic");
+  if (oldest === undefined || !count) return undefined;
+  return `${count} Cotal message${count === 1 ? " is" : "s are"} waiting. The oldest has been queued since ${new Date(oldest).toISOString()}. Read ${count === 1 ? "it" : "them"} with \`cotal_inbox\`.`;
+}
 
 /** Why an empty local buffer says nothing about the mesh while the session cannot hear from it, or
  *  "" when it can. */

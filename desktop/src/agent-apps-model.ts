@@ -1,9 +1,11 @@
 /** What the Agent apps screen shows for each application, as plain data. No window or asset needed. */
 import { DaemonRefusal } from "./model";
 
-export type AgentAppState = "signed-in" | "installed" | "signed-out" | "missing";
+export type AgentAppState = "signed-in" | "installed" | "signed-out" | "auth-unknown" | "missing";
 export interface AgentApp {
   name: string; title: string; maker?: string; state: AgentAppState; version?: string;
+  selectedByUpdate?: true;
+  pendingCodexUpdate?: string;
   missing?: string[]; install?: { source: string; needs?: string[] }; signIn?: true;
   /** Set only for a connector that is not Cotal's own: the npm package that declared the installer. */
   package?: string;
@@ -11,6 +13,11 @@ export interface AgentApp {
 /** What the person started on one row, and how it went. */
 export type Activity =
   | { kind: "installing" | "signing-in"; line?: string; url?: string }
+  | { kind: "updating"; line?: string }
+  | { kind: "replace-required"; folder?: string }
+  | { kind: "updated" }
+  | { kind: "update-failed"; message: string; folder?: string; recovery?: "folder" | "check-again"; detail?: string }
+  | { kind: "opening-recovery"; folder?: string }
   | { kind: "failed"; action: "install" | "sign-in"; message: string; detail?: string };
 
 const ORDER = ["claude", "codex", "opencode", "pi", "jcode", "hermes"];
@@ -26,33 +33,55 @@ export function parseApps(result: Record<string, unknown>): AgentApp[] {
   if (!Array.isArray(result.apps)) throw new Error("The agent app list is unsupported.");
   return result.apps.map(raw => {
     const app = raw as AgentApp;
-    if (!app || typeof app.name !== "string" || typeof app.title !== "string" || !["signed-in", "installed", "signed-out", "missing"].includes(app.state)) throw new Error("The agent app list is unsupported.");
-    return app;
+    if (!app || typeof app.name !== "string" || typeof app.title !== "string" || !["signed-in", "installed", "signed-out", "auth-unknown", "missing"].includes(app.state)) throw new Error("The agent app list is unsupported.");
+    return app.state === "installed" && app.signIn === true ? { ...app, state: "auth-unknown" } : app;
   });
 }
 
-export const isReady = (app: AgentApp) => app.state === "signed-in" || app.state === "installed";
+/** Cotal's own Hermes connector checks and versions uv, which sets Hermes up when an agent starts. Only Cotal's own
+ *  connector has no package field, so a connector merely named Hermes is not it. */
+export const usesUv = (app: AgentApp) => app.name === "hermes" && !app.package;
 
 export interface RowView {
-  tone: "ready" | "warn" | "missing" | "busy" | "failed" | "off";
+  /** `installed`: only installation is known, since the connector declares no sign-in check. */
+  tone: "ready" | "installed" | "warn" | "missing" | "busy" | "failed" | "off";
   status: string;
   line?: string;
-  action?: { kind: "install" | "sign-in" | "open-page"; label: string; primary?: boolean };
+  action?: { kind: "install" | "update" | "retry-update" | "sign-in" | "check-again" | "open-page" | "open-codex-folder"; label: string; primary?: boolean };
   detail?: string;
 }
 
 /** What one row says and offers. Pure, so every state is tested without a window. */
 export function rowView(app: AgentApp, activity: Activity | undefined, platform: string): RowView {
   if (activity?.kind === "installing") return { tone: "busy", status: `Installing from ${app.install?.source ?? "its maker"}…`, ...(activity.line ? { line: activity.line } : {}) };
+  if (activity?.kind === "updating") return { tone: "busy", status: codexUpdateStatus(activity.line), ...(activity.line ? { line: activity.line } : {}) };
   if (activity?.kind === "signing-in") return { tone: "busy", status: "Finish signing in in your browser", ...(activity.line ? { line: activity.line } : {}), ...(activity.url ? { action: { kind: "open-page", label: "Open sign-in page" } } : {}) };
+  if (activity?.kind === "replace-required") return { tone: "warn", status: "Update Codex lets OpenAI’s installer replace your older standalone Codex installation.", line: activity.folder, action: { kind: "update", label: "Update Codex" } };
+  if (activity?.kind === "opening-recovery") return { tone: "busy", status: "Opening Windows…", line: activity.folder };
+  if (activity?.kind === "update-failed") {
+    const action = activity.recovery === "folder" ? { kind: "open-codex-folder", label: "Open folder" } as const
+      : activity.recovery === "check-again" ? undefined : { kind: "retry-update", label: "Try again" } as const;
+    return { tone: "failed", status: activity.message, line: activity.folder, ...(action ? { action } : {}), ...(activity.detail ? { detail: activity.detail } : {}) };
+  }
   const version = app.version ? ` · version ${app.version}` : "";
+  const selection = app.selectedByUpdate === true ? { line: "Cotal uses the standalone copy in the location chosen by Update Codex." } : {};
+  if (activity?.kind === "updated") return { tone: app.state === "signed-in" ? "ready" : app.state === "installed" ? "installed" : "warn", status: "Codex is installed", ...selection, ...(app.state === "signed-out" ? { action: { kind: "sign-in", label: "Sign in" } } : {}) };
   if (activity?.kind === "failed") return { tone: "failed", status: `${activity.action === "install" ? "Couldn’t install" : "Couldn’t sign in"}: ${activity.message}`, action: { kind: activity.action, label: "Try again" }, ...(activity.detail ? { detail: activity.detail } : {}) };
-  if (app.state === "signed-in") return { tone: "ready", status: `Signed in${version}` };
-  if (app.state === "installed") return { tone: "ready", status: `Installed${version}` };
-  if (app.state === "signed-out") return { tone: "warn", status: `Installed${version}, not signed in`, action: { kind: "sign-in", label: "Sign in", primary: true } };
+  if (app.name === "codex" && typeof app.pendingCodexUpdate === "string" && app.pendingCodexUpdate) return {
+    tone: "warn", status: "Finish verifying the Codex update.", line: app.pendingCodexUpdate, action: { kind: "retry-update", label: "Try again" },
+  };
+  if (app.state === "signed-in") return { tone: "ready", status: `Signed in${version}`, ...selection };
+  if (app.state === "installed") return { tone: "installed", status: `${usesUv(app) ? "uv installed" : "Installed"}${version}`, ...selection };
+  if (app.state === "auth-unknown") return { tone: "warn", status: "Cotal couldn't check whether you're signed in.", ...selection, action: { kind: "check-again", label: "Check again" } };
+  if (app.state === "signed-out") return { tone: "warn", status: `Installed${version}, not signed in`, ...selection, action: { kind: "sign-in", label: "Sign in", primary: true } };
   if (!app.install) return { tone: "off", status: SYSTEM_NAMES[platform] && app.maker ? `No installer for ${SYSTEM_NAMES[platform]}` : "Not installed" };
   if (app.install.needs?.length) return { tone: "off", status: `Needs ${new Intl.ListFormat("en", { type: "conjunction" }).format(app.install.needs)} installed first` };
   return { tone: "missing", status: `Not installed · ${installsFrom(app)}`, action: { kind: "install", label: "Install" } };
+}
+
+export function codexUpdateStatus(line?: string): string {
+  if (!line) return "Checking Codex…";
+  return line === "Verifying the updated Codex executable…" ? "Verifying Codex…" : "Updating Codex…";
 }
 
 /** What the app says once an install finished, and again once the sign-in that follows it finished, so
@@ -76,10 +105,11 @@ export function serviceOwnerOf(value: unknown): ServiceOwner | undefined {
 
 /** Another copy of Cotal runs the service. The one next step is the Fix in Connection button, where
  *  Repair offers to move the service to this app, so this sentence names the copy and no other step. */
-export function otherCopyMessage(owner: ServiceOwner, installed?: string): string {
+export function otherCopyMessage(owner: ServiceOwner, installed?: { title: string; uv: boolean }): string {
   const where = owner.kind === "app" ? "the Cotal app" : "a command-line install of Cotal";
-  const blocked = installed ? `, so ${installed} can't be used yet.` : ". This copy can show your agent apps but can't change them.";
-  return `${installed ? `${installed} is installed. ` : ""}Another copy of Cotal runs the background service (${where})${blocked}`;
+  if (installed?.uv) return `uv is installed. Another copy of Cotal runs the background service (${where}), so this copy can't finish setting up Hermes.`;
+  const blocked = installed ? `, so ${installed.title} can't be used yet.` : ". This copy can show your agent apps but can't change them.";
+  return `${installed ? `${installed.title} is installed. ` : ""}Another copy of Cotal runs the background service (${where})${blocked}`;
 }
 
 export const unknownAppChange = "Cotal couldn’t confirm whether the app changed. Choose Check again to see its current status.";
@@ -89,12 +119,14 @@ export const appManagementRefusals: Partial<Record<string, AppManagement>> = {
 };
 export type ServiceRefresh = { state: "refreshed" } | { state: "pending"; reason?: "agents-running" | "unconfirmed" };
 
-export function installedMessage(title: string, result: { serviceRefresh?: ServiceRefresh; pathAdded?: string }, signedIn = false): string {
+/** `uv`: the official Hermes install, which installs only uv, so the sentence names uv. */
+export function installedMessage(title: string, result: { serviceRefresh?: ServiceRefresh; pathAdded?: string }, signedIn = false, uv = false): string {
   const state = signedIn ? "signed in" : "installed";
+  const subject = uv ? "uv is installed." : `${title} is ${state}.`;
   if (result.serviceRefresh?.state === "pending") return result.serviceRefresh.reason === "agents-running"
-    ? `${title} is ${state}. Your spaces can use it once the running agents finish.`
-    : `${title} is ${state}. Cotal couldn't confirm that the background service can use it. Choose Check again.`;
-  const done = signedIn ? `${title} is ready.` : `${title} is installed.`;
+    ? uv ? `${subject} The background service can’t pick it up while agents are running.` : `${subject} Your spaces can use it once the running agents finish.`
+    : `${subject} Cotal couldn't confirm that the background service can use it. Choose Check again.`;
+  const done = uv ? subject : signedIn ? `${title} is ready.` : `${title} is installed.`;
   return result.pathAdded ? `${done} Cotal added its folder to PATH in ${result.pathAdded}.` : done;
 }
 

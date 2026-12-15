@@ -1,8 +1,9 @@
 // The inbox item shapes, limits and small pure helpers the AgentInbox class works with, moved verbatim
 // from agent-inbox.ts. agent-inbox.ts re-exports the ones other modules import, so their paths are unchanged.
 import { createHash } from "node:crypto";
-import { ANYCAST_NOTICE_KEY, MENTION_NOTICE_KEY, type CotalEndpoint, type CotalMessage, type Delivery } from "@cotal-ai/core";
+import { ANYCAST_NOTICE_KEY, MENTION_NOTICE_KEY, type CotalMessage, type Delivery } from "@cotal-ai/core";
 import type { AgentConfig } from "./config.js";
+import type { LogicPort, ReceiptResult } from "./agent-port.js";
 
 /** A short reconnect or modest sender-clock skew must not turn a current request into history. */
 export const CHANNEL_CATCHUP_AGE_MS = 5 * 60_000;
@@ -10,12 +11,17 @@ export const CHANNEL_CATCHUP_AGE_MS = 5 * 60_000;
 
 /** The endpoint and host operations the inbox reads when each call runs. */
 export interface AgentInboxDeps {
-  endpoint: () => CotalEndpoint;
+  /** The agent logic's port: the inbox reads and writes the mesh only through it. */
+  port: () => LogicPort;
   config: () => AgentConfig;
   transportConnected: () => boolean;
+  /** Whether the endpoint finished its bind. It stays true across a transport blip the client redials
+   *  itself, and is false from a rebuild's start until its bind completes. */
+  connected: () => boolean;
   emit: (event: "incoming" | "mention-wake", item: InboxItem) => void;
   warning: (error: Error) => void;
   noteDirected: (item: InboxItem) => void;
+  replyExcerpt: (message: CotalMessage, kind: InboxItem["kind"]) => InboxItem["replyExcerpt"];
   inOrder: (write: () => Promise<void>) => Promise<void>;
   requireConnected: () => Promise<void>;
 }
@@ -51,6 +57,8 @@ export interface InboxItem {
   /** Text parts only when the full rendering also contains structured parts or artifact handles. */
   previewText?: string;
   replyTo?: string;
+  /** A bounded quote from this session's own sends, never from the wire or a history read. */
+  replyExcerpt?: { ts: number; text: string };
   contextId?: string;
   /** How many times the broker has delivered this copy, 1 on the first; absent on a live copy.
    *  Broker-derived, never read from the payload: above 1, an earlier delivery of this message went
@@ -81,8 +89,11 @@ export interface InboxSnapshot {
 /** An inbox entry: the normalized message plus its JetStream ack handle. */
 export interface Pending {
   item: InboxItem;
-  /** Ack the backing stream message — called only once the item is actually surfaced. */
-  ack: () => void;
+  /** Ack the backing stream message — called only once the item is actually surfaced. A receipt
+   *  that waits for a reconnect's bind answers `waiting`. */
+  ack: () => ReceiptResult | void;
+  /** Nak the backing durable stream message so JetStream redelivers it immediately on live worker swap. */
+  nak?: () => void;
   /** The current copy's redelivery state, and the time until which this reader can vouch it still
    *  holds that copy. Both absent on a live copy. */
   redelivery?: Delivery["redelivery"];
@@ -198,6 +209,8 @@ export type InboxScope = "all" | "automatic" | "pull-only";
 export interface ExactDrainResult {
   items: InboxItem[];
   missingKeys: string[];
+  /** Receive keys whose acknowledgments failed and are awaiting broker redelivery. */
+  failedAckKeys?: string[];
 }
 
 /** What a delivery daemon's notice is about. */

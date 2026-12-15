@@ -32,13 +32,19 @@ import { EpEnvelopeError } from "./endpoint-envelope.js";
  * A subscription violation can come from the acknowledgment inbox after a successful publish.
  * A permission-shaped string has no operation and cannot distinguish these outcomes. */
 export function isPublishPermissionDenied(e: unknown): boolean {
+  return publishViolation(e) !== undefined;
+}
+
+/** The typed publish violation behind `e`, itself or its `cause`; the same proof as
+ *  {@link isPublishPermissionDenied}, for a caller that also needs the denied subject. */
+export function publishViolation(e: unknown): PermissionViolationError | undefined {
   const typed =
     e instanceof PermissionViolationError
       ? e
       : (e as { cause?: unknown } | null)?.cause instanceof PermissionViolationError
         ? ((e as { cause: PermissionViolationError }).cause)
         : undefined;
-  return typed?.operation === "publish";
+  return typed?.operation === "publish" ? typed : undefined;
 }
 
 /** What a broker refusal can mean, for every refusal message (SPEC 13.2). The broker fixes a

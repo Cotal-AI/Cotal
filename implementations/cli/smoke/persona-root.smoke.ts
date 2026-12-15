@@ -25,6 +25,7 @@
  * registry, and NO BROKER is needed — catalog and completion resolution are offline by contract,
  * which is itself part of the claim. Run: pnpm smoke:persona-root
  */
+import "@cotal-ai/smoke-kit";
 import { strict as assert } from "node:assert";
 import { spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { fileURLToPath } from "node:url";

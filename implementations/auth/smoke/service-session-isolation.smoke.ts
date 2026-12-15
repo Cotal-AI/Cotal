@@ -1,5 +1,5 @@
 /** Real direct-unit discovery and production session propagation, without services or network. */
-import assert from "node:assert/strict";
+import assertBase from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
@@ -9,6 +9,10 @@ import { pathToFileURL } from "node:url";
 import { CommandFailure, serviceLoginRecovery, serviceLoginStores, spaceKey } from "@cotal-ai/workspace";
 import { loadIdpSession, requireIdpSession, saveIdpSession, type IdpSession } from "../src/login.js";
 import { clearSharedServiceSessions, refreshServiceSessions } from "../src/service-sessions.js";
+import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
+
+const counted = countedAssert(assertBase);
+const assert: typeof assertBase = counted.assert;
 
 assert.equal(process.platform, "linux", "this smoke exercises Linux direct-unit discovery");
 const root = mkdtempSync(join(tmpdir(), "service-session-isolation-"));
@@ -177,6 +181,7 @@ try {
   }
   assert.throws(() => requireIdpSession(join(root, "absent-session-store"), idp), (error: unknown) => (error as { code?: string }).code === "signed-out", "confirmed ENOENT remains signed out");
   console.log("PASS session absence remains distinct from unreadable session state");
+  emitSentinel({ passed: counted.cells(), failed: 0 });
 } finally {
   for (const key of Object.keys(process.env)) if (!(key in originalEnv)) delete process.env[key];
   Object.assign(process.env, originalEnv);

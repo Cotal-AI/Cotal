@@ -62,45 +62,11 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const BROKEN = "BROKEN:";
 
 type UngatedExemption = { reason: string; recheckBy: string };
-// 26 → 25: `smoke:delivery-broker-coupling` left the untriaged set by being gated, not by being
-// re-explained. It had been exempt as debt while silently grading nothing, the daemon it spawned
-// refused at startup, and the refusal satisfied its own "exits when the broker is gone" assertion.
-// 25 → 15: the whole remaining untriaged set went the same way on 2026-10-01, ten suites run and
-// then gated. What is left is standing decisions plus the five BROKEN backup suites below.
-// 15 → 16 on 2026-10-19: the Claude plugin refresh suite drives a real claude CLI, as the user-mode
-// manifest suite does.
-// 16 → 17 on 2026-11-01: the auth-oracle-order suite takes an installed npm prefix and an evidence
-// directory as arguments, which no CI job supplies.
-// The personal Codex native suite also needs an installed Codex CLI; its model is local and scripted.
-// The personal Codex local-mesh suite needs the same Codex CLI.
-// 20 → 21 on 2026-11-13: the deleted-manager-entry fixture runs a self-contained installed cotal-ai
-// directory and an approved nats-server named by two variables, which no CI job supplies.
-// 21 → 22 on 2026-11-17: the seed-child suite takes two packed closures and a new private root as
-// arguments, which no CI job supplies.
-// 22 → 23 on 2026-11-17: the retained-reads suite takes three packed closures and a new private root.
-// 23 → 24 on 2026-11-20: the Claude permission prompts suite drives a real, signed-in claude CLI.
-// 24 → 25 on 2026-11-23: the Claude command mod cells need Claude Code 2.1.330 for `claude plugin
-// test`, until a CI step installs it.
-// 25 → 26 on 2026-11-24: the first-command live suite drives the real harnesses on PATH under the
-// operator's own Claude, OpenCode, pi and Codex logins.
-// 26 → 27 on 2026-11-24: the Claude effort suite reads its catalog from a real, signed-in claude CLI.
-// 27 → 28 on 2026-11-30: the live conformance suite drives every installed harness CLI.
-const EXPECTED_EXEMPTIONS = 28;
 // Reviewed 2026-12-01, when every date below fell due and reddened this gate. The entries written with
 // `standing` each name a tool, a login or an argument that no CI job supplies: the workflows install
 // no codex, pi, orca, jcode, opencode or hermes CLI and hold no model login, and none passes an
 // installed prefix or packed closures to a suite. Those facts are unchanged, so they are re-dated.
 const standing = (reason: string): UngatedExemption => ({ reason, recheckBy: "2027-01-15" });
-/** An entry whose stated reason this review could not confirm, on a short date: it is run by then and
- *  either gated through a `ci-suites.d` fragment or given a reason that was measured. */
-const rerunOwed = (reason: string): UngatedExemption => ({ reason, recheckBy: "2026-12-08" });
-/** Each BROKEN backup entry below names its issue, commit and failed assertion, with a review
- *  date tied to that investigated debt. Premise
- *  re-verified 2026-10-01: #643 and #1285 were both still OPEN. Reviewed again 2026-12-01: both are
- *  now CLOSED, so the cause each entry states is no longer established, and none of the five has
- *  been run since. They keep their wording as the last measured state and take the short date: each
- *  is run by then and gated if it passes, or re-explained with what the run showed. */
-const brokenExemption = (reason: string): UngatedExemption => rerunOwed(reason);
 
 const UNGATED: Record<string, UngatedExemption> = {
   // Need external tooling no CI runner has.
@@ -110,11 +76,29 @@ const UNGATED: Record<string, UngatedExemption> = {
   "smoke:personal-codex-native:live": standing("needs an installed codex CLI with native plugins and thread queue APIs; uses an isolated home and a local scripted model"),
   "smoke:personal-codex-local:live": standing("needs an installed codex CLI with native plugins and thread queue APIs; uses an isolated home, local meshes and a local scripted model"),
   "smoke:jcode-live": standing("needs an installed, authenticated jcode CLI (COTAL_E2E_JCODE=1)"),
-  // A CI job installs a claude CLI for the plugin checks, so "no claude on PATH" may no longer hold.
-  "smoke:down-manifest-usermode:live": rerunOwed("needs a claude CLI on PATH to boot a real connector child"),
+  "smoke:opencode2-idle:live": standing("needs a qualified OpenCode CLI; uses a private mesh and loopback model"),
+  "smoke:opencode2-saved-sessions": standing("needs a qualified OpenCode CLI (COTAL_OPENCODE_BIN) and its background service; uses a private home and a local mock model"),
+  "smoke:legacy-opencode-live-243:live": standing("needs a pinned OpenCode 2.4.3 binary on the machine (COTAL_OPENCODE_LIVE_BIN or /var/tmp/core-oc243/bin/opencode); Linux-only live probe"),
+  "smoke:claude-live-fork-host": standing("drives two real claude CLIs (COTAL_CLAUDE_FORK_BIN) in terminals on a local broker with a mock Messages endpoint; the fixture arm is gated as smoke:claude-live-fork"),
+  "smoke:codex-live-fork": standing("drives the installed codex app-server (COTAL_CODEX_FORK_BIN) against a mock Responses endpoint; the saved-session arm is gated as smoke:codex-saved-sessions"),
+  "smoke:codex-live-fork-host": standing("drives two real codex hosts (COTAL_CODEX_FORK_BIN) on a local broker against a mock Responses endpoint"),
+  "smoke:hermes-live-fork-host": standing("drives two real Hermes gateways through an installed uv (COTAL_HERMES_FORK_UV) on a local broker; the fixture arm is gated as smoke:hermes-live-fork"),
+  "smoke:jcode-live-fork-host": standing("drives two real jcode seats (COTAL_JCODE_FORK_BIN) on a local broker with a mock provider; the fixture arm is gated as smoke:jcode-live-fork"),
+  "smoke:jcode-saved-sessions-live": standing("drives an installed jcode (COTAL_JCODE_FORK_BIN) against a mock model; the fixture arm is gated as smoke:jcode-saved-sessions"),
+  "smoke:pi-live-fork-host": standing("drives two real pi seats (COTAL_PI_FORK_BIN) in terminals on a local broker with a mock provider; the fixture arm is gated as smoke:pi-live-fork"),
+  "smoke:held-display-reads": standing("reads the held-agents answer of a stopped service in its own process: off Linux with no read, and two real inputs that could make the reader throw; no daemon, no service manager and no signal"),
+  "smoke:held-reader-measure": standing("a measurement of the held-seat reader at 120 records on a test machine under load; it prints figures against the reader bounds for the access reviewer and is not a gate"),
+  "smoke:down-manifest-usermode:live": { reason: BROKEN + " run on 2026-12-08 with Claude Code 2.1.332 on PATH, not signed in: `spawn --detach` is refused because the fixture declares no cotal server in Claude's configuration, and the steps after it fail with it (#12657); it boots a real claude connector child, so a claude CLI must be on PATH, which the CI live job supplies for its smoke:claude-presence:live step only", recheckBy: "2026-12-22" },
+  "smoke:dm-pending-permissions": { reason: BROKEN + " a new broker check, not yet run: it is gated through a `ci-suites.d` fragment once it has read green on a broker", recheckBy: "2026-12-22" },
   "smoke:claude-plugin-refresh:live": standing("drives the real claude CLI on PATH against a scratch Claude config"),
+  "smoke:pi-model-read-no-write": standing("needs a pi install named by its input: COTAL_PI_BIN for the second pi it grades, and the extension's own pi dependency for the first; it exits 1 when a cell is not reached, so a runner without both pis cannot gate it"),
   "smoke:claude-registration-home:live": standing("drives the real claude CLI against isolated profiles and Cotal homes"),
-  "smoke:claude-command-mod": { reason: "needs Claude Code 2.1.330 on PATH for `claude plugin test`; its CI step waits on a token with the workflow scope", recheckBy: "2026-12-07" },
+  "smoke:manager-hosted-custody-scope:live": standing("starts real systemd user scopes, so it runs only under a real user service manager on a disposable hosted runner, which no CI job provides"),
+  "smoke:manager-hosted-custody-stop-held-retire:live": standing("starts real systemd user scopes and needs a machine to itself, so it runs only under a real user service manager on a test machine, which no CI job provides"),
+  "smoke:manager-hosted-custody-long-home": standing("reads this login's user service manager to show a hosted Manager starts a seat whose socket path would be 109 bytes in its own process, which no CI job provides"),
+  "smoke:error-turn-publishes": standing("drives a real Claude Code seat through a real Manager and needs a claude program and a nats-server on PATH; where either is missing it prints a skip and exits 0 without running a cell, so it cannot be a gated fragment"),
+  "smoke:manager-hosted-custody-handover:live": standing("starts real systemd user scopes, so it runs only under a real user service manager on a disposable hosted runner, which no CI job provides"),
+  "smoke:claude-command-mod": { reason: BROKEN + " run on 2026-12-08 with Claude Code 2.1.330 and with 2.1.332 on PATH: 80 of 83 cells pass and three steer cells fail (#12656); it needs a Claude Code CLI on PATH for `claude plugin test`, which no CI job installs for it", recheckBy: "2026-12-22" },
   "smoke:first-command:live": standing("drives the real claude, opencode, pi and codex CLIs on PATH with the operator's own logins; the broker-free arms are gated as smoke:first-command and smoke:command-catalogs"),
   "smoke:live-conformance:live": standing("drives every installed harness CLI (codex, opencode, pi, hermes, claude, jcode) through real seats; run by packages/workspace/smoke/live-conformance/run.sh on a machine that has them"),
   "smoke:claude-permission-prompts:live": standing("drives a real claude CLI under a PTY with the operator's Claude login and a model; the offline arm is gated as smoke:claude-permission-prompts"),
@@ -122,13 +106,13 @@ const UNGATED: Record<string, UngatedExemption> = {
   "smoke:auth-oracle-order:live": standing("takes an installed npm prefix and a new evidence directory as arguments"),
   "smoke:seed-child:live": standing("takes a source pack, a target pack and a new private root as arguments"),
   "smoke:retained-reads:live": standing("takes three normal packed closures and a new private root as arguments"),
+  "smoke:manager-unit-supervisor:live": standing("starts a throwaway systemd user service and real transient hosted Manager units, and needs a systemd user manager on cgroup v2 and python3, which no CI job provides"),
+  "smoke:auto-update-linux-timeout": standing("starts real transient systemd user units and needs --real-systemd in a disposable account with a systemd user manager"),
+  "smoke:auto-update-refusal-supervisors": standing("starts a real transient systemd user unit on Linux and a real launchd job in the gui domain on macOS, and skips the arm of the other platform"),
+  "smoke:service-legacy-unit-start": standing("packs three releases, installs and updates them from loopback registries, seeds real connector sets from the npm registry and needs a machine to itself; ran 1205 s alone, beyond any CI shard's room; its store arm is gated as smoke:service-private-store"),
   "smoke:deleted-manager-entry": standing("needs an installed cotal-ai directory and an approved nats-server (COTAL_DELETED_MANAGER_INSTALL, COTAL_DELETED_MANAGER_BROKER)"),
-  "smoke:backup-usermode:live": brokenExemption("BROKEN: red; cause unconfirmed (measured on a host with a live stack); #1285; already-red so it cannot enter CI"),
-  // These four are #643's to fix (backup live coverage that can fail), not an inventory mystery.
-  "smoke:backup-perms:live": brokenExemption("BROKEN: red on CI at 2850a5a2e (backup-live.smoke.ts:125 zero-delivery New consumer preserves its creation frontier, 1 !== 2); #643; already-red so it cannot enter CI"),
-  "smoke:backup-restore:live": brokenExemption("BROKEN: never executed; blocked behind failing backup-perms:live on the && chain at 2850a5a2e; status unknown; #643"),
-  "smoke:backup-conservation:live": brokenExemption("BROKEN: never executed; blocked behind failing backup-perms:live on the && chain at 2850a5a2e; status unknown; #643"),
-  "smoke:backup-faults:live": brokenExemption("BROKEN: never executed; blocked behind failing backup-perms:live on the && chain at 2850a5a2e; status unknown; #643"),
+  "smoke:backup-restore:live": { reason: "passes every assertion it reaches but ran 3600 s alone in a private home without finishing, still in a scenario that starts a mesh in open mode; the CI smoke shards already carry 42 to 44 of their 60 minutes by their recorded costs", recheckBy: "2027-01-15" },
+  "smoke:backup-faults:live": { reason: "passes, in 1289 s alone in a private home; the CI smoke shards already carry 42 to 44 of their 60 minutes by their recorded costs, so it does not fit one", recheckBy: "2027-01-15" },
   // A STANDING DECISION, and only for the REAL-SESSION arm. The same suite is GATED as
   // `smoke:agui-map`, pointed at a fixture DERIVED from a real session by
   // `scripts/redact-claude-session.mjs` (whitelist by construction, identifiers pseudonymised
@@ -138,9 +122,9 @@ const UNGATED: Record<string, UngatedExemption> = {
   // it shows up in production; and it shares no assumption with the redactor, which itself encodes
   // a belief about which fields matter and could be wrong in the same direction as the mapper.
   "smoke:agui-map:real": standing("names an operator's own uncommittable session JSONL (COTAL_AGUI_SESSION); the fixture arm is gated as smoke:agui-map"),
-  // Full-stack live suites: boot a real broker + install tree, too slow/stateful for the PR gate.
-  // Neither reason names anything CI lacks, and "too slow" has been wrong here before: both are run.
-  "smoke:manager-singleton:live": rerunOwed("full live stack"), "smoke:seed-tarball:live": rerunOwed("packs a tarball"),
+  "smoke:daemon-unbound-signout": { reason: BROKEN + " written on 2026-12-15 as a red reproduction, not yet run: a local sign-out of a space whose hosted Manager record names no instance, beside a saved refusal that names one, leaves no notice that a registration may stay at the space; held out until a fix is decided", recheckBy: "2026-12-29" },
+  "smoke:daemon-unbound-cleanup": { reason: BROKEN + " written on 2026-12-15 as a red reproduction, not yet run: a Remove or a Repair of a space whose cleanup record was written without an instance, beside an identity of an earlier life, is refused and then changes nothing; held out until a fix is decided", recheckBy: "2026-12-29" },
+  "smoke:seed-tarball:live": { reason: BROKEN + " run on 2026-12-14 at f17d698501 on a hosted runner: the suite ended on ENOENT for extensions/extensions.json of a connector copy that `ext remove` had replaced, because it reads `ext root` before the remove; it needs a machine with no other Manager visible and does not fit a shard", recheckBy: "2026-12-22" },
   // `smoke:user-spawn:live` left this list when it was gated: it had thrown at section B1e on a
   // missing explicit `tls` and stopped after 14 of its 66 cells, and being ungated is why nobody
   // heard about it. "Too slow for the gate" was 105 seconds.
@@ -325,8 +309,12 @@ if (unexplained.length) {
   console.log(`  ✓ every ungated suite is listed with a reason`);
 }
 
-console.log(`  exemption freshness examined: ${exemptionReviews.examined} of ${EXPECTED_EXEMPTIONS}`);
-if (exemptionReviews.examined !== EXPECTED_EXEMPTIONS) {
+// The walk must have looked at every entry of the table. The table's own length is the expected number, so adding or removing an entry
+// edits no other line. An empty table would read 0 of 0 here and not go red; the table is never empty, and the expiry control below
+// has its own one-entry table.
+const exemptionCount = Object.keys(UNGATED).length;
+console.log(`  exemption freshness examined: ${exemptionReviews.examined} of ${exemptionCount}`);
+if (exemptionReviews.examined !== exemptionCount) {
   fail++;
   console.log(`  ✗ FAIL: exemption freshness did not examine every UNGATED entry`);
 } else if (expiryControl.examined !== 1 || expiryControl.expired.length !== 1) {

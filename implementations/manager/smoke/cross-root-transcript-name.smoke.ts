@@ -52,13 +52,15 @@ async function seat(): Promise<void> {
 }
 
 async function main(): Promise<void> {
-  const assert: typeof import("node:assert/strict") = (await import("node:assert/strict")).default;
+  const assertBase: typeof import("node:assert/strict") = (await import("node:assert/strict")).default;
   const { spawn, execFileSync } = await import("node:child_process");
   const { createServer } = await import("node:http");
   const { mkdirSync, mkdtempSync, writeFileSync, readFileSync, existsSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
-  const { freePort, SMOKE_BROKER_TOKEN, teardownOnSignal, killAndAwaitExit } = await import("@cotal-ai/smoke-kit");
+  const { freePort, SMOKE_BROKER_TOKEN, teardownOnSignal, killAndAwaitExit, countedAssert, emitSentinel } = await import("@cotal-ai/smoke-kit");
+  const counted = countedAssert(assertBase);
+  const assert: typeof assertBase = counted.assert;
   const { createSpaceAuth, mintCreds, newIdentity, serverConfig, setupSpaceStreams, isReachable, remoteManagerActors, remoteManagerRegistrationProof, registry, eventChannel } = await import("@cotal-ai/core");
   const { authDir, userAuthStateDir, workspaceSecretStore, saveSpaceAuth } = await import("@cotal-ai/workspace");
   const { cotalAuthProvider, saveIdpSession, grantActor, loadAuthServiceInfo } = await import("@cotal-ai/auth");
@@ -277,6 +279,7 @@ async function main(): Promise<void> {
       internals.ep = originalEndpoint;
     }
     console.log("PASS all cross-root controls; final receipts", JSON.stringify(rows()));
+    emitSentinel({ passed: counted.cells(), failed: 0 });
   } finally {
     for (const manager of managers.reverse()) await manager.stop({ withAgents: true }).catch(() => {});
     await delivery?.stop().catch(() => {});

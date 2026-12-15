@@ -9,6 +9,9 @@ fn desktop_environment(command: &mut Command) -> &mut Command {
 }
 
 #[cfg(target_os = "linux")]
+const CHECK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[cfg(target_os = "linux")]
 fn linux_terminal() -> Option<std::path::PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     let path = std::env::var_os("PATH")?;
@@ -16,7 +19,25 @@ fn linux_terminal() -> Option<std::path::PathBuf> {
         .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join("xdg-terminal-exec"))
         .find(|file| file.metadata().is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0))
-        .filter(|file| desktop_environment(Command::new(file).arg("--print-id")).status().is_ok_and(|status| status.success()))
+        .filter(|file| answers_in_time(file))
+}
+
+/// The terminal helper's own answer to `--print-id`. A helper that has not answered by the deadline is not a terminal.
+#[cfg(target_os = "linux")]
+fn answers_in_time(file: &Path) -> bool {
+    let Ok(mut child) = desktop_environment(Command::new(file).arg("--print-id")).spawn() else { return false };
+    let deadline = std::time::Instant::now() + CHECK_DEADLINE;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
 }
 
 pub(crate) fn available() -> bool {
@@ -107,6 +128,27 @@ mod tests {
         assert!(!validate(&relative));
         argv[3] = "--creds".into();
         assert!(!validate(&argv));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_hanging_terminal_check_does_not_hold_up_the_answer() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+        let dir = std::env::temp_dir().join(format!("cotal-terminal-check-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tool = dir.join("xdg-terminal-exec");
+        std::fs::write(&tool, "#!/bin/sh\nsleep 20\n").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::var_os("PATH");
+        std::env::set_var("PATH", format!("{}:/usr/bin:/bin", dir.display()));
+        let started = Instant::now();
+        let found = available();
+        let elapsed = started.elapsed();
+        match path { Some(path) => std::env::set_var("PATH", path), None => std::env::remove_var("PATH") }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(elapsed < Duration::from_secs(5), "the check took {elapsed:?}");
+        assert!(!found, "a check that does not answer is not a terminal");
     }
 
     #[test]

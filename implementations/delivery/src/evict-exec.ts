@@ -50,6 +50,8 @@ import { loadSysPair, observerTenancyProblem, repairAdvice, tornRotationProblem,
 export interface ScanTarget {
   /** The mesh root resolved ONCE at daemon start — never re-resolved per request. */
   root: string;
+  /** Whether each connection opened for the scan or kick must require TLS. */
+  tls: boolean;
   /** The operator named {@link root} with `--root`, so no cwd walk chose it and there is no walk to
    *  re-check it against per request. */
   named?: boolean;
@@ -178,7 +180,7 @@ export async function executeEviction(server: string, target: ScanTarget, princi
 
 /** {@link executeEviction} for a SET of principals in one shared sweep (`evictPrincipals`): the
  *  same per-principal validation, one observer connection and one scan → KICK → verify for all. */
-export async function executeEvictions(server: string, target: ScanTarget, principals: readonly string[], verb = "evictPrincipals", authority?: KickAuthority, connections?: KickTarget[]): Promise<EvictionResult[]> {
+export async function executeEvictions(server: string, target: ScanTarget, principals: readonly string[], verb = "evictPrincipals", authority?: KickAuthority, connections?: KickTarget[], userKeys?: readonly string[]): Promise<EvictionResult[]> {
   // Fail-closed principal validation — the KICK targets come from the observer's own CONNZ scan,
   // but the FILTER must be a REAL principal: syntax alone is not enough, because the eviction sweep's
   // CONNZ attribution only ever surfaces owners that pass isPrincipalOwnerToken with allowPlatform
@@ -199,12 +201,13 @@ export async function executeEvictions(server: string, target: ScanTarget, princ
   const sys = await loadCheckedSys(target, verb, "observer");
   return evictDeniedPrincipalsWithCreds({
     servers: server,
+    tls: target.tls,
     observerCreds: sys.observer,
     accountId,
     principals,
-    ...(connections !== undefined ? { options: { connections } } : {}),
+    ...(connections !== undefined || userKeys !== undefined ? { options: { ...(connections !== undefined ? { connections } : {}), ...(userKeys !== undefined ? { userKeys } : {}) } } : {}),
     ...(authority !== undefined
-      ? { kick: (t: KickTarget) => authority.kick({ accountId, observerCreds: sys.observer, target: t }) }
+      ? { kick: (t: KickTarget) => authority.kick({ accountId, observerCreds: sys.observer, target: t, tls: target.tls }) }
       : { openEvictor: async () => (await loadCheckedSys(target, verb, "both")).evictor as string }),
   });
 }
@@ -233,6 +236,7 @@ export async function executePlaneLiveness(server: string, target: ScanTarget, q
   const sys = await loadCheckedSys(target, "planeConnLiveness", "observer");
   return observePlaneLivenessWithCreds({
     servers: server,
+    tls: target.tls,
     observerCreds: sys.observer,
     accountId,
     query: { ledger: q.ledger, records: q.records },
@@ -268,6 +272,7 @@ export async function executePrincipalLiveness(server: string, target: ScanTarge
   const sys = await loadCheckedSys(target, "principalLiveness", "observer");
   return observePrincipalLivenessWithCreds({
     servers: server,
+    tls: target.tls,
     observerCreds: sys.observer,
     accountId,
     principal: wanted,

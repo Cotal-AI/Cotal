@@ -48,7 +48,9 @@ const configDir = join(home, "xdg");
 const sandbox = recordSmokeSandbox({ root, cotalHome: home, xdgConfigHome: configDir });
 // The runner may be a managed seat: its COTAL_ variables must not reach the CLI under test.
 const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("COTAL_")));
-const env = { ...cleanEnv, COTAL_HOME: home, XDG_CONFIG_HOME: configDir, COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1" };
+const env = { ...cleanEnv, COTAL_HOME: home, XDG_CONFIG_HOME: configDir, COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1", COTAL_TELEMETRY: "off", DO_NOT_TRACK: "1" };
+// No run of this suite reports usage: not the CLI it spawns, nor the agents it runs in this process.
+process.env.COTAL_TELEMETRY = "off";
 const run = (...args: string[]) => {
   const options = { cwd: root, env, encoding: "utf8" as const, timeout: 240_000 };
   assertSmokeSandboxDown(sandbox, args, options);

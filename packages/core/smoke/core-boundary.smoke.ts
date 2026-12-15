@@ -163,10 +163,34 @@ if (privateOffenders.length) {
   for (const o of privateOffenders) console.error(`  - ${o}`);
 }
 
+// Rail 5: the reference direct store is a test double. It stays private, and it reaches Cotal only
+// through `@cotal-ai/core`'s public entry, so it tests the store contract as any store sees it.
+const refDir = join(repo, "packages", "reference-direct-store");
+const refPkg = JSON.parse(readFileSync(join(refDir, "package.json"), "utf8")) as Record<string, unknown>;
+if (refPkg["private"] !== true) {
+  failed = true;
+  console.error("✗ @cotal-ai/reference-direct-store must stay private: true — it is a test double and must never publish");
+}
+const refFiles = tsFiles(join(refDir, "src"));
+const refOffenders: string[] = [];
+for (const file of refFiles) {
+  for (const m of readFileSync(file, "utf8").matchAll(/(?:from|import)\s*\(?\s*["']([^"']+)["']/g)) {
+    const spec = m[1]!;
+    if (spec.startsWith("node:") || spec.startsWith("./") || spec === "@cotal-ai/core") continue;
+    refOffenders.push(`${relative(repo, file)} imports ${spec}`);
+  }
+}
+if (refFiles.length === 0 || refOffenders.length) {
+  failed = true;
+  console.error("✗ @cotal-ai/reference-direct-store may import only node builtins, its own files and @cotal-ai/core's public entry:");
+  for (const o of refFiles.length === 0 ? ["no source files were found"] : refOffenders) console.error(`  - ${o}`);
+}
+
 if (failed) process.exit(1);
 
 console.log(`core-boundary smoke: ${coreFiles.length} core/src files scanned, 0 import @cotal-ai/workspace`);
 console.log(`core-boundary smoke: ${kitFiles.length} shipped files across ${srcRoots.length} src trees plus the bin entry points scanned, 0 import @cotal-ai/smoke-kit`);
 console.log("core-boundary smoke: @cotal-ai/smoke-kit is private and declares no dependencies of any kind");
 console.log(`core-boundary smoke: ${manifests.size - privateNames.length} published packages scanned, 0 import any of the ${privateNames.length} private ones (${privateNames.join(", ")})`);
+console.log(`core-boundary smoke: @cotal-ai/reference-direct-store is private, and its ${refFiles.length} source files import only node builtins and @cotal-ai/core`);
 process.exit(0);

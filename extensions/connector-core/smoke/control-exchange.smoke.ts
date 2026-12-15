@@ -38,6 +38,7 @@ import { controlEndpoint } from "../src/runtime.js";
 import { materialEnv } from "../src/launch.js";
 import { controlFromEnv } from "../src/session-env.js";
 import type { MeshAgent } from "../src/agent.js";
+import { DOCS_VERSION } from "../src/docs.js";
 
 const { check, finish } = createSuite();
 const isWin = process.platform === "win32";
@@ -184,6 +185,9 @@ try {
     if (process.platform === "linux") check("the key is not in the hook process's arguments (/proc/<pid>/cmdline)", argvHasKey === false, argvHasKey);
     const session = await controlCall(ep, { op: "session" }, { timeoutMs: 2000, maxReplyBytes: 16 * 1024 }).catch((e: Error) => e.message);
     check("the Manager's call path round-trips a proven op", session === JSON.stringify({ ok: false, error: "session not ready" }), session);
+    const version = await controlCall(ep, { op: "version" }, { timeoutMs: 2000, maxReplyBytes: 16 * 1024 }).catch((e: Error) => e.message);
+    check("a proven version op answers the connector version", version === JSON.stringify({ ok: true, version: DOCS_VERSION }), version);
+    check("the version op is a control op and never reaches the hook handler", seen.length === 1, seen);
     await closed(server);
   }
 
@@ -316,6 +320,14 @@ try {
       sock.write(`${specMac("not-the-key", LABEL, "client", nc2, ns, req)} ${req}\n`);
     }, JSON.stringify({ v: 1, nonce: nc2 }) + "\n");
     check("no unproven frame reaches the handler or the shutdown hook", seen.length === 0 && shutdowns === 0, { seen, shutdowns });
+    const nc3 = freshNonce();
+    const unprovenVersion = await rawClient(ep.path, (line, n, sock) => {
+      if (n !== 0) return;
+      const ns = (JSON.parse(line) as { nonce: string }).nonce;
+      const req = JSON.stringify({ op: "version" });
+      sock.write(`${specMac("not-the-key", LABEL, "client", nc3, ns, req)} ${req}\n`);
+    }, JSON.stringify({ v: 1, nonce: nc3 }) + "\n");
+    check("a client that cannot prove the key gets no version", unprovenVersion.got.split("\n").filter(Boolean).length === 1 && !unprovenVersion.got.includes(DOCS_VERSION), unprovenVersion);
     const started = Date.now();
     const silent = await rawClient(ep.path, () => {}, JSON.stringify({ v: 1, nonce: freshNonce() }) + "\n", CONTROL_SERVER_AUTH_DEADLINE_MS + 2000);
     const held = Date.now() - started;

@@ -83,6 +83,7 @@ export interface CredentialRenewalDeps {
   mintAndStageSessionLedger: (...args: Parameters<Manager["mintAndStageSessionLedger"]>) => ReturnType<Manager["mintAndStageSessionLedger"]>;
   probeStaticCredential: (...args: Parameters<Manager["probeStaticCredential"]>) => ReturnType<Manager["probeStaticCredential"]>;
   renewManagedStaticCred: (...args: Parameters<Manager["renewManagedStaticCred"]>) => ReturnType<Manager["renewManagedStaticCred"]>;
+  renewSleepingStaticCredentials: (nextPassSec: number) => Promise<void>;
   withEndpointServeExecutor: <T>(fn: (kvs: { recordsKv: KV; authKv: KV; nc: NatsConnection }) => Promise<T>) => Promise<T>;
   renewRemoteStandingBundle: (...args: Parameters<Manager["renewRemoteStandingBundle"]>) => ReturnType<Manager["renewRemoteStandingBundle"]>;
 }
@@ -103,6 +104,7 @@ export function credentialRenewalDeps(m: Manager): CredentialRenewalDeps {
     mintAndStageSessionLedger: (...args) => m["mintAndStageSessionLedger"](...args),
     probeStaticCredential: (...args) => m["probeStaticCredential"](...args),
     renewManagedStaticCred: (...args) => m["renewManagedStaticCred"](...args),
+    renewSleepingStaticCredentials: (nextPassSec) => m["sleepComponent"].renewStaticCredentials(nextPassSec),
     withEndpointServeExecutor: (fn) => m["withEndpointServeExecutor"](fn),
     renewRemoteStandingBundle: (...args) => m["renewRemoteStandingBundle"](...args),
   };
@@ -476,66 +478,55 @@ export class CredentialRenewal {
     return out;
   }
 
-  /** One class-2 renewal pass: re-sign `.cotal/delivery.creds` + `.cotal/membership-rw.creds`
-   *  for their existing nkeys, then request the delivery daemon's EXPLICIT `reloadCreds` adoption on the
-   *  delivery-admin rail and persist the audit record (`.cotal/renewal.<spaceKey>.json`) that `cotal doctor auth`
-   *  renders — so "file re-signed" and "daemon adopted" are distinguishable states. A missing daemon
-   *  (no responder) is recorded honestly: each daemon's own 75% renewal timer remains the adoption backstop.
-   *  Never throws — renewal failure must be LOUD (log + record), not fatal to the supervisor. */
+  /** Re-sign delivery-owned credentials after proving ownership, and record adoption separately. */
+  private async renewDeliveryCredentials(): Promise<void> {
+    // Re-check the store and lease on every pass; either can move while this manager is live.
+    await this.claimDaemonRenewalOwnership();
+    if (!this.daemonRenewalOwner) return;
+
+    // Prove broker acceptance before overwriting even when the signer is valid for this space label.
+    const results = await remintDaemonCreds(this.config.workspaceRoot, this.config.space, this.config.secrets, {
+      preflight: (creds) => this.probeStaticCredential(creds).then((r) => r.ok),
+    });
+    const resigned = results.filter((r) => r.ok);
+    let adoption: RenewalRecord["adoption"];
+    if (resigned.length) {
+      // Hand the daemon the EXPECTED generation per component (SHA-256 of the JWT we just
+      // re-signed) so its reply proves it adopted THIS generation, not merely re-read some file.
+      const expected: { delivery?: string; membership?: string } = {};
+      for (const r of resigned) {
+        if (r.file === DELIVERY_CREDS_KIND && r.fingerprint) expected.delivery = r.fingerprint;
+        else if (r.file === MEMBERSHIP_RW_CREDS_KIND && r.fingerprint) expected.membership = r.fingerprint;
+      }
+      try {
+        const reply = await this.ep.requestDeliveryAdmin("reloadCreds", { expected }, DELIVERY_ADMIN_RELOAD_TIMEOUT_MS);
+        // Keep the component outcomes on both replies; `doctor auth` renders partial adoption.
+        adoption = reply.ok
+          ? { ok: true, detail: reply.data }
+          : { ok: false, error: reply.error, detail: reply.data };
+      } catch (e) {
+        adoption = { ok: false, error: `no delivery-admin responder (${rejectionText(e)}) - the daemon's 75% re-read backstop adopts the re-signed file` };
+      }
+    }
+    for (const r of results.filter((x) => !x.ok && !x.skipped))
+      console.error(`! credential renewal: could not re-sign ${r.file}: ${r.error} - the daemon dies loud at this cred's expiry unless it is reminted`);
+    if (adoption && !adoption.ok) console.error(`! credential renewal: daemon adoption failed: ${adoption.error}`);
+    if (this.daemonRenewalOwner) results.push(...await this.renewDaemonEndpoints());
+    if (this.daemonRenewalOwner)
+      writeRenewalRecord(this.config.workspaceRoot, this.config.space, { ts: new Date().toISOString(), owner: "manager", results, adoption });
+  }
+
+  /** Run one renewal pass under the manager's lifecycle admission. Delivery renewal and
+   *  manager-owned credentials have separate authority and failure paths. */
   async renewDaemonCreds(): Promise<void> {
     const release = this.beginLifecycle();
     if (!release) return;
     try {
-      // #1634: re-decide every pass, so a daemon that moved onto this manager's store becomes
-      // ownable, one that moved off retires this manager's ownership, and a crashed owner's expired
-      // lease is taken over by a survivor.
-      await this.claimDaemonRenewalOwnership();
-      // Re-sign through the manager's ONE store — the SAME store the delivery daemon reads
-      // (`runDelivery(args, store)`), so a hosted remint writes the store the daemon renews from,
-      // never a divergent one. Locally this is the workstation FS store (`.cotal/*.creds`).
-      // `this.config.space` gates cross-space signer swaps; the `preflight` proves broker acceptance before
-      // overwriting from ANY signer form (full or stripped). A same-label alternate full bundle is
-      // self-bound, not broker-bound, so the manager-hosted path proves every re-sign before it could
-      // clobber the last-good with a broker-dead cred; a wrong-account signer's cred is refused here.
-      const results = this.daemonRenewalOwner
-        ? await remintDaemonCreds(this.config.workspaceRoot, this.config.space, this.config.secrets, {
-            preflight: (creds) => this.probeStaticCredential(creds).then((r) => r.ok),
-          })
-        : [];
-      const resigned = results.filter((r) => r.ok);
-      let adoption: RenewalRecord["adoption"];
-      if (resigned.length) {
-        // Hand the daemon the EXPECTED generation per component (SHA-256 of the JWT we just
-        // re-signed) so its reply proves it adopted THIS generation, not merely re-read some file.
-        const expected: { delivery?: string; membership?: string } = {};
-        for (const r of resigned) {
-          if (r.file === DELIVERY_CREDS_KIND && r.fingerprint) expected.delivery = r.fingerprint;
-          else if (r.file === MEMBERSHIP_RW_CREDS_KIND && r.fingerprint) expected.membership = r.fingerprint;
-        }
-        try {
-          const reply = await this.ep.requestDeliveryAdmin("reloadCreds", { expected }, DELIVERY_ADMIN_RELOAD_TIMEOUT_MS);
-          // Keep the per-component aggregate on BOTH outcomes: on a top-level failure `reply.data`
-          // still carries which component adopted and which was refused, which `doctor auth` renders.
-          adoption = reply.ok
-            ? { ok: true, detail: reply.data }
-            : { ok: false, error: reply.error, detail: reply.data };
-        } catch (e) {
-          adoption = { ok: false, error: `no delivery-admin responder (${rejectionText(e)}) - the daemon's 75% re-read backstop adopts the re-signed file` };
-        }
+      try {
+        await this.renewDeliveryCredentials();
+      } catch (e) {
+        console.error(`! delivery credential renewal failed: ${rejectionText(e)}`);
       }
-      for (const r of results.filter((x) => !x.ok && !x.skipped))
-        console.error(`! credential renewal: could not re-sign ${r.file}: ${r.error} - the daemon dies loud at this cred's expiry unless it is reminted`);
-      if (adoption && !adoption.ok) console.error(`! credential renewal: daemon adoption failed: ${adoption.error}`);
-      // The delivery-served endpoints' three credentials (A1): renewed by the same owner, in the same
-      // pass, and adopted only on the daemon's own bind proof. One that fails leaves its last-good
-      // connection serving and is recorded beside the daemon's own results.
-      if (this.daemonRenewalOwner) results.push(...await this.renewDaemonEndpoints());
-      // `writeRenewalRecord` redacts the ephemeral fingerprint at the persistence boundary (covering
-      // the `doctor auth --fix` writer too), so the results pass straight through.
-      // A non-owner (#1634) re-signed nothing, so it writes no record: an empty one renders in
-      // `doctor auth` as a pass that never ran.
-      if (this.daemonRenewalOwner)
-        writeRenewalRecord(this.config.workspaceRoot, this.config.space, { ts: new Date().toISOString(), owner: "manager", results, adoption });
       this.warnOnSystemCredExpiry();
       // The MANAGER is the renewal owner for its managed-static agent creds —
       // supervisor-side PUSH remint for recorded LIVE slots (the child JWT is never proof of
@@ -551,6 +542,7 @@ export class CredentialRenewal {
       // expired.
       const nextPassSec = Math.floor(Date.now() / 1000) + Math.ceil(credRenewIntervalMs(STANDING_RENEWABLE_TTL_SEC) / 1000);
       if (!this.userMode) {
+        await this.deps.renewSleepingStaticCredentials(nextPassSec);
         for (const a of [...this.agents.values()]) {
           // The `terminalizing` test here is an OPTIMISATION, NOT THE GUARD. There are awaits below
           // it, so an agent can latch mid-iteration and this filter will have already let it

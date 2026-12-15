@@ -2,7 +2,8 @@
  * The Claude Code seat's commands on its `agent` endpoint (SPEC 13.22). The plugin's command mod
  * (`hooks/commands.js`) lists, runs and interrupts inside Claude Code, and the seat's command socket
  * (`command-feed.ts`) carries each request to it. It also switches the model of later turns
- * (`model-switch.ts`). The mod lists only what may run remotely, and
+ * (`model-switch.ts`) and hands an owner's words to the turn that is running (`steer.ts`). The mod
+ * lists only what may run remotely, and
  * Claude's list does not say which entries are skills, so every entry is a `command`.
  */
 import { CommandRefused, type AgentTurn, type AgentUsage, type CommandDispatcher, type MeshAgent } from "@cotal-ai/connector-core";
@@ -10,6 +11,7 @@ import type { CommandEntry } from "@cotal-ai/core";
 import type { CommandFeed } from "./command-feed.js";
 import type { ModAnswer } from "./command-frames.js";
 import { switchClaudeModel, type ClaudeModelSwitch } from "./model-switch.js";
+import { claudeSteer, type ClaudeSteerHost } from "./steer.js";
 import { promptWithImages } from "./turn-images.js";
 
 /** How long Claude Code has to start a command or take a prompt, and the mod to stop a turn. A panel
@@ -41,6 +43,11 @@ interface ClaudeCommandsOptions {
    *  Code's transcript records an owner's prompt as a human turn, and the plane publishes it as a user
    *  message, so a turn admitted while this is true is marked `published` (SPEC 13.22). */
   publishes?(): boolean;
+  /** The event plane's view the steer lane reads (`steer.ts`). Without it the seat serves no steer. */
+  steer?: Omit<ClaudeSteerHost, "feed">;
+  /** The event plane's open run, given only on a seat whose plane is armed: the prompt it began with
+   *  names the turn `turn-now` stops. Without it the seat serves no `turn-now`. */
+  openTurn?: ClaudeSteerHost["openTurn"];
   bounds?: typeof BOUNDS;
 }
 
@@ -75,6 +82,7 @@ export function claudeCommands(o: ClaudeCommandsOptions): CommandDispatcher {
       return o.publishes?.() === true;
     },
     unsupported,
+    awaiting: () => o.feed()?.awaiting() ?? false,
     watch(changed) {
       const stop = o.feed()?.watch(changed);
       if (stop) o.onStop?.(stop);
@@ -111,11 +119,14 @@ export function claudeCommands(o: ClaudeCommandsOptions): CommandDispatcher {
         return expect(await within(served().request(ask), bounds.interruptMs, late), "model");
       }),
     } : {}),
-    async interrupt() {
+    ...(o.steer ? { steer: claudeSteer({ ...o.steer, feed: o.feed }) } : {}),
+    ...(o.openTurn ? { running: () => o.openTurn!()?.promptId } : {}),
+    async interrupt(handle?: unknown) {
       const feed = served();
       const stopped = o.interrupting();
       const late = `the command mod did not answer within ${bounds.interruptMs / 1000} s`;
-      const answer = expect(await within(feed.request({ op: "interrupt" }), bounds.interruptMs, late), "interrupt");
+      const ask = typeof handle === "string" ? { op: "interrupt" as const, prompt: handle } : { op: "interrupt" as const };
+      const answer = expect(await within(feed.request(ask), bounds.interruptMs, late), "interrupt");
       if (answer.reason) o.warn(`a remote interrupt stopped the turn, and ${answer.reason}`);
       if (answer.outcome === "interrupted") await stopped?.();
       return answer.outcome;

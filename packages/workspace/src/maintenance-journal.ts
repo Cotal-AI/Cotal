@@ -32,8 +32,10 @@ import {
   DURABLE_COMMIT_TOKEN,
   type JsonValue,
   type ListenerProof,
+  LABELS_ONLY_JOURNAL_VERSION,
   MAINTENANCE_JOURNAL_VERSION,
   MAINTENANCE_RESUME_DOCUMENT_VERSION,
+  WIDE_MAINTENANCE_RESUME_DOCUMENT_VERSION,
   MAX_MAINTENANCE_RESUME_BYTES,
   type MaintenanceCutCompletionEvidence,
   type MaintenanceCutContext,
@@ -705,10 +707,10 @@ function resumeBytes(document: MaintenanceResumeDocument): {
   if ((prototype !== Object.prototype && prototype !== null) || Reflect.ownKeys(document).length !== 3 ||
       keys.join(",") !== "inventory,launch,version" ||
       keys.some((key) => !descriptors[key]!.enumerable || descriptors[key]!.get || descriptors[key]!.set) ||
-      descriptors.version!.value !== MAINTENANCE_RESUME_DOCUMENT_VERSION)
+      !validResumeVersion(descriptors.version!.value))
     maintenanceError("resume-invalid", "maintenance resume document must be exactly { version, inventory, launch }");
   const normalized: MaintenanceResumeDocument = {
-    version: MAINTENANCE_RESUME_DOCUMENT_VERSION,
+    version: descriptors.version!.value,
     inventory: cloneJsonValue(descriptors.inventory!.value, new Set()),
     launch: cloneJsonValue(descriptors.launch!.value, new Set()),
   };
@@ -720,7 +722,7 @@ function resumeBytes(document: MaintenanceResumeDocument): {
     document: normalized,
     data,
     descriptor: {
-      version: MAINTENANCE_RESUME_DOCUMENT_VERSION,
+      version: normalized.version,
       file: "resume.json",
       bytes,
       sha256: createHash("sha256").update(data).digest("hex"),
@@ -728,10 +730,19 @@ function resumeBytes(document: MaintenanceResumeDocument): {
   };
 }
 
+function validResumeVersion(value: unknown): value is MaintenanceResumeDescriptor["version"] {
+  return value === MAINTENANCE_RESUME_DOCUMENT_VERSION || value === WIDE_MAINTENANCE_RESUME_DOCUMENT_VERSION;
+}
+
+export function maintenanceResumeVersion(inventory: unknown): MaintenanceResumeDescriptor["version"] {
+  return (inventory as { version?: unknown } | null)?.version === "cotal-manager-resume/v3"
+    ? WIDE_MAINTENANCE_RESUME_DOCUMENT_VERSION : MAINTENANCE_RESUME_DOCUMENT_VERSION;
+}
+
 function validResumeDescriptor(value: unknown): value is MaintenanceResumeDescriptor {
   const descriptor = value as MaintenanceResumeDescriptor;
   return Boolean(descriptor && typeof descriptor === "object" &&
-    descriptor.version === MAINTENANCE_RESUME_DOCUMENT_VERSION && descriptor.file === "resume.json" &&
+    validResumeVersion(descriptor.version) && descriptor.file === "resume.json" &&
     Number.isInteger(descriptor.bytes) && descriptor.bytes > 0 && descriptor.bytes <= MAX_MAINTENANCE_RESUME_BYTES &&
     typeof descriptor.sha256 === "string" && /^[0-9a-f]{64}$/.test(descriptor.sha256));
 }
@@ -772,11 +783,14 @@ export function writeMaintenanceResumeDocument<Inventory extends JsonValue, Laun
   return serialized.descriptor;
 }
 
-/** Read exactly the fixed resume file after size, mode, SHA-256, version, and JSON-shape verification. */
-export function readMaintenanceResumeDocument<
-  Inventory extends JsonValue = JsonValue,
-  Launch extends JsonValue = JsonValue,
->(root: string, descriptor: MaintenanceResumeDescriptor): MaintenanceResumeDocument<Inventory, Launch> {
+/** The way out of a resume document that is not the one its cut wrote. */
+export const RESTORE_EXACT_RESUME_DOCUMENT = "Restore the exact resume document before using this maintenance cut.";
+
+/** Read exactly the fixed resume file after size, mode, SHA-256, version, and JSON-shape verification. The inventory
+ *  is returned unread: only `parseResumeInventory` yields its fields, so a resume never acts on an unparsed one. */
+export function readMaintenanceResumeDocument<Launch extends JsonValue = JsonValue>(
+  root: string, descriptor: MaintenanceResumeDescriptor,
+): Omit<MaintenanceResumeDocument<JsonValue, Launch>, "inventory"> & { readonly inventory: unknown } {
   const paths = maintenancePaths(root);
   if (!validResumeDescriptor(descriptor))
     maintenanceError("resume-invalid", "maintenance resume descriptor is invalid", { paths: [paths.journal] });
@@ -789,7 +803,7 @@ export function readMaintenanceResumeDocument<
       maintenanceError("resume-missing", "maintenance resume document is missing", {
         root: paths.root,
         paths: [paths.resume],
-        recourse: [{ action: "repair", description: "Restore the exact resume document before using this maintenance cut.", paths: [paths.resume] }],
+        recourse: [{ action: "repair", description: RESTORE_EXACT_RESUME_DOCUMENT, paths: [paths.resume] }],
       });
     if (errno(error) === "ELOOP")
       maintenanceError("resume-mismatch", "maintenance resume document must not be a symlink", { paths: [paths.resume] });
@@ -837,7 +851,9 @@ export function readMaintenanceResumeDocument<
     maintenanceError("resume-invalid", "maintenance resume document is not valid JSON", { paths: [paths.resume] });
   }
   const normalized = resumeBytes(parsed as MaintenanceResumeDocument).document;
-  return normalized as MaintenanceResumeDocument<Inventory, Launch>;
+  if (normalized.version !== descriptor.version)
+    maintenanceError("resume-mismatch", "maintenance resume document version does not match its descriptor", { root: paths.root, paths: [paths.resume] });
+  return normalized as MaintenanceResumeDocument<JsonValue, Launch>;
 }
 
 export function validRecourse(value: unknown): value is readonly MaintenanceRecourse[] {
@@ -1025,11 +1041,17 @@ function validateOrdinaryResume(record: OrdinaryResumeRecord, path: string): voi
     maintenanceError("journal-corrupt", "retired ordinary resume is invalid", { paths: [path] });
 }
 
+/** Version 2 is exactly a journal that records a restore keeping its previous store only for display label history. */
+function journalVersion(record: unknown): number {
+  const launch = (record as { launch?: { labelsOnlyReason?: unknown } }).launch;
+  return launch?.labelsOnlyReason === true ? LABELS_ONLY_JOURNAL_VERSION : MAINTENANCE_JOURNAL_VERSION;
+}
+
 function validateJournal(value: unknown, path: string): MaintenanceJournal {
   const record = value as MaintenanceJournal;
   if (!record || typeof record !== "object")
     maintenanceError("journal-corrupt", "maintenance journal is not an object", { paths: [path] });
-  if ((record as { version?: unknown }).version !== MAINTENANCE_JOURNAL_VERSION)
+  if ((record as { version?: unknown }).version !== journalVersion(record))
     maintenanceError("journal-version", "unsupported maintenance journal version", { paths: [path] });
   if (!Number.isInteger(record.revision) || record.revision <= 0 || typeof record.updatedAt !== "string" ||
       !Number.isFinite(Date.parse(record.updatedAt)) ||
@@ -1198,7 +1220,7 @@ export function writeJournal<T extends Omit<MaintenanceJournal, "version" | "rev
   ensureLayout(paths);
   const record = {
     ...next,
-    version: MAINTENANCE_JOURNAL_VERSION,
+    version: journalVersion(next),
     revision: (previous?.revision ?? 0) + 1,
     updatedAt: new Date().toISOString(),
   } as MaintenanceJournal;

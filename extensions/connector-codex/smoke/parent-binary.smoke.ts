@@ -27,12 +27,18 @@ function impostor(name: string): string {
 }
 
 /** Start `parent`, which starts a child that asks codexParentBinary() about its own parent. */
-function ask(parent: string): { bin?: string; error?: string } {
+function ask(parent: string, replace = false): { bin?: string; error?: string } {
   const child = `
     import { codexParentBinary } from ${JSON.stringify(source)};
     try { console.log(JSON.stringify({ bin: codexParentBinary() })); }
     catch (e) { console.log(JSON.stringify({ error: e.message })); }`;
   const relay = `
+    if (${replace}) {
+      const fs = require("node:fs");
+      const path = ${JSON.stringify(parent)};
+      fs.unlinkSync(path);
+      fs.copyFileSync(${JSON.stringify(process.execPath)}, path);
+    }
     const r = require("node:child_process").spawnSync(${JSON.stringify(process.execPath)},
       ["--import", ${JSON.stringify(import.meta.resolve("tsx"))}, "--input-type=module", "-e", ${JSON.stringify(child)}],
       { stdio: "inherit", windowsHide: true });
@@ -129,6 +135,16 @@ try {
   const node = impostor(win ? "node.exe" : "node");
   assert.deepEqual(ask(node), { error: "this Cotal server was not started by Codex" });
   checks++;
+
+  if (process.platform === "linux") {
+    assert.deepEqual(ask(codex, true), {
+      error: "Codex was updated or moved while this conversation was open. Restart Codex and reopen this conversation.",
+    });
+    checks++;
+    const literal = impostor("codex (deleted)");
+    assert.deepEqual(ask(literal), { bin: literal });
+    checks++;
+  }
 
   if (win) {
     // Windows names the executable codex.exe; a different program whose name starts with codex is not it.

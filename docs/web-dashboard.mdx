@@ -21,7 +21,7 @@ It cannot substitute a cached operator login, an account signer, or an open conn
 User-auth targets need a supported caller handoff and remain unavailable through this service route.
 See the [dashboard service instructions](cli-observation.mdx#web-dashboard) for the full requirements.
 
-![The browser dashboard shows the roster, activity, and agents needing attention](../assets/dashboard.png)
+![Activity in the workbench dashboard shows live agents, attention alerts, and recent channel messages](../assets/web-dashboard-activity.webp)
 
 ```bash
 cotal service start web --space main
@@ -127,6 +127,13 @@ To change the theme, choose **Settings** at the foot of the rail, or at the foot
 phone. Choose **System** to follow your device, or choose **Light** or **Dark**. The browser remembers
 your choice.
 
+<Video
+  src="../assets/web-dashboard-walkthrough.webm"
+  poster="../assets/web-dashboard-activity.webp"
+  title="Walkthrough of the local Cotal web dashboard"
+  caption="Browsing Activity, Channels, Agents, live agent work, Topology, and dark mode in the local web dashboard."
+/>
+
 | View | What it shows |
 | --- | --- |
 | Activity | A live feed of messages the dashboard can read, with delivery-mode filters. |
@@ -135,6 +142,8 @@ your choice.
 | Agents | Every agent grouped by status or by host, with each working agent's running step. |
 | Topology | Agents and channels connected by channel membership, with links that glow as messages flow. |
 | Agent page | One agent at `#/agent/<id>`, with Work, Messages and Profile tabs. |
+
+![The review channel shows live messages, agents at work, a waiting card for reviewer, and the Members panel](../assets/web-dashboard-channels.webp)
 
 The roster shows status by shape and color, role, activity, and harness. A role that is only
 whitespace is shown as no role. A name that does not fit ends with an ellipsis. Hover over it to
@@ -146,6 +155,8 @@ Missing stamps stay undated. Ages use the same whole-unit rounding down as the C
 The Agents view groups peers by the host they report, with counts. Peers without a host appear under `host not reported`.
 Seats do not report their owning manager, so the roster does not group them by manager.
 DM threads use authenticated ids, and names, roles, and statuses come from the roster rather than message payloads.
+
+![The Agents view lists six active agents with their roles, harnesses, and statuses](../assets/web-dashboard-agents.webp)
 
 **Telling agents apart.** Agents on one harness share a character, so each avatar also carries a
 badge. The badge holds the first letter of the agent's name, plus its number when the name ends in
@@ -192,6 +203,8 @@ when presence reports one. Messages lists the agent's own verified channel posts
 newest first. Profile is the agent's card: its status and conditions, the attach and stop commands,
 its harness, model, host, heartbeat, channels and skills, and whether it publishes work events.
 
+![Lead's Work tab shows tool calls with inputs and results alongside highlighted code](../assets/web-dashboard-agent-work.webp)
+
 The dashboard reads an agent's events only while its page or its peek is open, unless its card says
 it publishes no work events. It reads the newest 200 messages on the agent's event channel first;
 Load earlier reads 200 more each time, up to 2,000, and the browser then says `Showing the newest
@@ -224,6 +237,8 @@ The view draws those links once it has read each channel's delivery class, inclu
 Use **hide-offline** to hide durable members that are away.
 When the graph is crowded, hover over an avatar to read the agent's name or select it to open the agent's details.
 
+![The Topology view connects agents to their channels in workbench](../assets/web-dashboard-topology.webp)
+
 | Feed state | Meaning |
 | --- | --- |
 | `live` | Current broker-reported membership is available. |
@@ -249,7 +264,10 @@ One peer whose heartbeat expires while the watch is live still leaves the online
 The browser connection pill describes its local SSE connection, not the observer's upstream freshness.
 A short upstream stall may not reconnect, so the watch's freshness check detects it separately.
 
-All-activity reads have an 8000 ms deadline.
+All-activity reads have an 8000 ms deadline. When the dashboard uses a fixed credential with
+history grants for named channels only, it requests those channels with separate broker filters
+and merges the results by stream sequence. It does not need a broader credential. This read
+uses the dashboard connection's grants; a browser cookie does not select a different reader.
 `partial: activity` means only some sources answered. The response counts answered and requested sources, names missing ones, and records their reasons.
 A deadline reports `the read did not finish within <deadline>ms`; a refusal reports `the read failed:` with its error.
 Unfinished history pulls are canceled and their ephemeral consumers removed when the deadline wins.
@@ -298,5 +316,5 @@ It does not mint a replacement admin credential. The default `web.creds` include
 A chat-only file hides DM views.
 A restricted read is not an empty mesh and does not prove that a hidden DM is absent.
 
-See [Identity](identity-and-auth.mdx) for credential scopes and [MeshView](mesh-view.mdx) for the terminal observer API.
+See [Identity](identity-authority.mdx) for credential scopes and [MeshView](mesh-view.mdx) for the terminal observer API.
 The [wire specification](../SPEC.md) defines delivery and visibility guarantees.

@@ -5,9 +5,10 @@
  * enforces the token-specific invariants (derived owner, `act.scope` as the single capability authority)
  * and resolves the agent's channel ACL server-side, then hands core a `MintPrincipal`.
  */
-import { capabilityRole, permissionsFor as corePermissionsFor, assertDerivedOwnerToken, type IssuedBinding, type ListingBinding, type MintPrincipal, type MintOpts } from "@cotal-ai/core";
+import { capabilityRole, permissionsFor as corePermissionsFor, assertDerivedOwnerToken, DISPLAY_LABEL_PURGE_SCOPE, TAGS_CAPABILITY, type IssuedBinding, type ListingBinding, type MintPrincipal, type MintOpts } from "@cotal-ai/core";
 import { VIEW_REQUIRED_SCOPE } from "./token.js";
 import type { UserTokenSession, ValidatedUserToken } from "./token.js";
+import type { ParentAdmissionEvidence } from "./managed-parent-admission.js";
 
 /** #2312: the identity plane's session decision (see `session-redemption.ts`). */
 export type SessionVerifier = (
@@ -29,6 +30,7 @@ export type EndpointCallerResolver = (t: ValidatedUserToken) => Promise<{ capabi
 export type UserCallerIssuer = (args: {
   t: ValidatedUserToken;
   connId: string;
+  grantOccurrence?: ParentAdmissionEvidence;
   mint: (issued: IssuedBinding) => Record<string, unknown>;
 }) => Promise<Record<string, unknown>>;
 
@@ -48,7 +50,10 @@ export type ListingIssuer = (args: {
 export type AclResolver = (
   t: ValidatedUserToken,
   pluginChannelsEnabled?: boolean,
-) => Pick<MintOpts, "allowSubscribe" | "allowPublish" | "role" | "lifecycleUid" | "eventPayloads"> & {
+) => ResolvedAcl | Promise<ResolvedAcl>;
+
+/** What an {@link AclResolver} answers for one bearer. */
+export type ResolvedAcl = Pick<MintOpts, "allowSubscribe" | "allowPublish" | "role" | "lifecycleUid" | "eventPayloads"> & {
   /** The actor's CURRENT capability grant (the row's scope), so the mint can re-contain the
    *  bearer's capabilities against the row AS OF THE MINT, not only as of the connect gate. */
   scope: string[];
@@ -57,6 +62,7 @@ export type AclResolver = (
   /** Fresh direct-parent grant, independently of the child's persona-derived scope. An admin
    *  parent's containment bypass does not imply this grant (SPEC 13.15). */
   parentHasRun?: boolean;
+  grantOccurrence?: ParentAdmissionEvidence;
 };
 
 /**
@@ -74,7 +80,8 @@ export type AclResolver = (
  *    have them agree, else it is rejected (the confused-authority guard the Q4 review required closed the
  *    moment `permissionsFor(validated)` became production).
  */
-export function calloutPermissions(resolveAcl: AclResolver): (t: ValidatedUserToken, connId: string, readerId: string) => Record<string, unknown>;
+export function calloutPermissions(resolveAcl: (t: ValidatedUserToken, pluginChannelsEnabled?: boolean) => ResolvedAcl): (t: ValidatedUserToken, connId: string, readerId: string) => Record<string, unknown>;
+export function calloutPermissions(resolveAcl: AclResolver): (t: ValidatedUserToken, connId: string, readerId: string) => Record<string, unknown> | Promise<Record<string, unknown>>;
 export function calloutPermissions(
   resolveAcl: AclResolver,
   authorizeManagerCaller: (owner: string, instanceId: string) => Promise<void>,
@@ -115,7 +122,7 @@ export function calloutPermissions(
   issueListing?: ListingIssuer,
   resolvePluginChannelState?: (space: string) => Promise<{ enabled: boolean }>,
 ): (t: ValidatedUserToken, connId: string, readerId: string) => Record<string, unknown> | Promise<Record<string, unknown>> {
-  const project = (t: ValidatedUserToken, connId: string, readerId: string, pluginChannelsEnabled = false) => {
+  const project = (t: ValidatedUserToken, connId: string, readerId: string, pluginChannelsEnabled = false, resolved?: ResolvedAcl): Record<string, unknown> | Promise<Record<string, unknown>> => {
     const permissionsFor: typeof corePermissionsFor = (profile, space, principal, opts) =>
       corePermissionsFor(profile, space, principal, pluginChannelsEnabled ? { ...opts, pluginChannelsEnabled } : opts);
     if (t.act.view === "service-endpoint")
@@ -144,7 +151,10 @@ export function calloutPermissions(
     // narrowed or moved row refuses at the mint. Two sequential reads narrow the window rather
     // than linearize it (strict revocation linearization is a gate/CAS write, the 13.1 fence
     // pattern); the mint trusts the SECOND read.
-    const acl = pluginChannelsEnabled ? resolveAcl(t, true) : resolveAcl(t);
+    const answer = resolved ?? (pluginChannelsEnabled ? resolveAcl(t, true) : resolveAcl(t));
+    // A resolver that reads a link answers later; the mint resumes from its answer, checks included.
+    if (answer instanceof Promise) return answer.then((acl) => project(t, connId, readerId, pluginChannelsEnabled, acl));
+    const acl = answer;
     if (acl.lifecycleUid !== t.act.lifecycleUid)
       throw new Error("callout permissions: the current row's lifecycle is not the bearer's - the alias was re-granted during connect; re-exchange for a fresh bearer");
     const current = new Set(acl.scope);
@@ -182,6 +192,9 @@ export function calloutPermissions(
       }
       if (t.act.view === "transfer-writer")
         return permissionsFor("transfer-writer", t.space, principal, { transferWriter: t.act.transferWriter! });
+      if (t.act.view === "channel-purger" && issueListing)
+        return issueListing({ t, connId, mint: listing => permissionsFor("channel-purger", t.space,
+          { ...principal, lifecycleUid: t.act.lifecycleUid }, listing ? { listing } : {}) });
       // #4189: the own-DM reader. Its rows name the lifecycle-keyed `dm_` durable of the CURRENT
       // row, which the equality check above already proved is the bearer's lifecycle.
       if (t.act.view === "dm-reader")
@@ -202,7 +215,8 @@ export function calloutPermissions(
         // and the fresh direct-parent grant. The mint still uses only signed act.scope.
         return authorizeManagerCaller(t.owner, instanceId).then(() =>
           (acl.kind === "interactive" || (acl.kind === "managed-agent" && current.has("run") && acl.parentHasRun === true))
-            && issueUserCaller ? issueUserCaller({ t, connId, mint: (issued) => mint({ issued }) })
+            && issueUserCaller ? issueUserCaller({ t, connId,
+              ...(acl.grantOccurrence ? { grantOccurrence: acl.grantOccurrence } : {}), mint: (issued) => mint({ issued }) })
             : issueListing ? issueListing({ t, connId, mint: (listing) => mint(listing ? { listing } : {}) }) : mint());
       }
       return permissionsFor(
@@ -228,7 +242,9 @@ export function calloutPermissions(
     // principal found in no ledger row space, such as a chat session, carries no kind and gets none.
     const mint = (endpointCapabilities: NonNullable<MintOpts["endpointCapabilities"]> = [], listing?: ListingBinding) => permissionsFor(
       "agent", t.space, { ...principal, lifecycleUid: acl.lifecycleUid },
-      { ...aclOpts, capabilities: minted, endpointCapabilities, ...(listing ? { listing } : {}), ...(kind !== undefined ? { ledgerKind: kind } : {}) },
+      { ...aclOpts, capabilities: minted, endpointCapabilities, ...(listing ? { listing } : {}), ...(kind !== undefined ? { ledgerKind: kind } : {}),
+        ...(listing && kind && t.act.credentialId && minted.includes(TAGS_CAPABILITY) ? { displayLabels: true } : {}),
+        ...(listing && kind === "interactive" && minted.includes(DISPLAY_LABEL_PURGE_SCOPE) ? { displayLabelPurge: true } : {}) },
     );
     // The listing generation is decided on the complete set this connection is minted, endpoint
     // caller rights included, so its evidence is that set.

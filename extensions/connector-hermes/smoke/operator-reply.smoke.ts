@@ -30,7 +30,7 @@ const res = spawnSync(python, ["-I", probe, plugin], { encoding: "utf8", timeout
 const line = res.stdout.split("\n").find((l) => l.startsWith("RESULT "));
 if (res.status !== 0 || !line) throw new Error(`the probe did not run:\n${res.stdout}\n${res.stderr}`);
 
-type Scenario = { records: { k: string; content?: string }[]; mesh: { target: Record<string, string>; text: string }[] };
+type Scenario = { records: { k: string; content?: string }[]; mesh: { target: Record<string, string>; text: string }[]; checkpointHints: number[] };
 const out = JSON.parse(line.slice("RESULT ".length)) as Record<string, Scenario>;
 const kinds = (name: string): string => out[name]!.records.map((r) => (r.content === undefined ? r.k : `${r.k}:${r.content}`)).join(" | ");
 
@@ -50,6 +50,8 @@ check("a run that gives up after a tool step journals only the gateway's last re
 check("a cancelled turn journals no progress line", kinds("cancelled") === "start | assistant:checking | done", kinds("cancelled"));
 check("a peer's answered run does not count as the operator's answer", kinds("peer_answered") === "start | assistant:peer work | reply:API call failed | done", kinds("peer_answered"));
 check("no operator reply reaches the mesh with a target", Object.values(out).every((s) => s.mesh.every((m) => m.target.peerId === "u_peer.ada" || Object.keys(m.target).length === 0)));
+check("a completed operator turn sends one checkpoint hint with the new busy count", out.model!.checkpointHints.join() === "0");
+check("another chat and a cancelled operator turn send no checkpoint hint", !out.peer_chat!.checkpointHints.length && !out.cancelled!.checkpointHints.length);
 
 console.log(`hermes operator reply: ${pass} passed, ${fail} failed`);
 console.log(`COTAL_SMOKE_SENTINEL cells=${pass + fail} passed=${pass} failed=${fail}`);

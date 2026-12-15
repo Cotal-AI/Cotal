@@ -19,11 +19,12 @@ import {
   hasUserAuthState, localProcessPathCandidates, MANAGER_DELIVERY_AWARE_MARKER, MANAGER_LOGFILE, MANAGER_PIDFILE, MANAGER_SHUTDOWN_INTENT, MANAGER_SPARE_CAPABILITY, retainedLegacyBroker, stopReservationPath,
 } from "@cotal-ai/workspace";
 import { brokerLaunchAt } from "../lib/broker-service.js";
-import { brokerStoreWrite, fullStoreStopRefusal, jetStreamDisabled, jetStreamDisabledRefusal, readStoredBytes, recordedStore, storeFull, storeRefusedWrite, storeWriteError, storeWriteFailedRefusal } from "../lib/broker-store-health.js";
+import { brokerStoreWrite, fullStoreStopRefusal, jetStreamDisabled, jetStreamDisabledRefusal, preparationTimeout, readStoredBytes, recordedStore, storeFull, storeRefusedWrite, storeWriteError, storeWriteFailedRefusal } from "../lib/broker-store-health.js";
 import { targetWords, yesRequired } from "../lib/confirmation-required.js";
 import { noticeOnInterrupt } from "../lib/interrupt-notice.js";
 import { cotalRoot } from "../lib/paths.js";
 import { releaseDeadForegroundHold } from "../lib/foreground-hold.js";
+import { removeAuthRelaunchRecord } from "../lib/auth-relaunch-record.js";
 import { shellWord } from "../lib/endpoint-errors.js";
 import { localDiagnostic, recordTelemetryFailure } from "../telemetry.js";
 import { stackStoreWarnings } from "../lib/store-identity.js";
@@ -171,15 +172,17 @@ async function managerImpact(journal: StackJournal, members: readonly Member[], 
       try { store = recordedStore(journal.root, journal.space); } catch { store = undefined; }
       throw fullStoreStop(journal, manager, store);
     }
+    // A credential that timed out before any request was sent is read as the broker's own timeout.
+    const issuance = preparationTimeout(caught) ?? caught;
     // Nothing was submitted: the stop's credential could not be recorded on a broker without JetStream.
     const disabled = jetStreamDisabled(journal.root, journal.space);
-    if (disabled && !(isCommandFailure(caught) && caught.outcome !== "unknown")) throw disabledJetStreamStop(journal, manager, disabled);
+    if (disabled && !(isCommandFailure(issuance) && issuance.outcome !== "unknown")) throw disabledJetStreamStop(journal, manager, disabled);
     // A failed issuance may time out or return the broker's native store error. An explicit error
     // must match the current broker log before it gains that log's recovery guidance.
-    if ((caught as { name?: unknown } | undefined)?.name === "TimeoutError" || (isCommandFailure(caught) && caught.outcome === "unknown") || storeWriteError(caught)) {
+    if ((issuance as { name?: unknown } | undefined)?.name === "TimeoutError" || (isCommandFailure(issuance) && issuance.outcome === "unknown") || storeWriteError(issuance)) {
       const write = brokerStoreWrite(journal.root, journal.space);
-      if (write.state === "write-failed" && (!storeWriteError(caught) || write.cause === caught.message))
-        throw storeWriteFailedRefusal(write, journal.root, journal.space, "the manager's stop", caught, "no member was stopped", { root: journal.root, space: journal.space, manager: manager.instance.name }, manager.instance.record.value.process?.pid);
+      if (write.state === "write-failed" && (!storeWriteError(issuance) || write.cause === issuance.message))
+        throw storeWriteFailedRefusal(write, journal.root, journal.space, "the manager's stop", issuance, "no member was stopped", { root: journal.root, space: journal.space, manager: manager.instance.name }, manager.instance.record.value.process?.pid);
     }
     // The read connects through the broker, so a gone broker surfaces as the connect refusal.
     const error = isConnectRefusal(caught) ? caught.failure() : caught;
@@ -504,7 +507,9 @@ function stopTarget(root: string, values: ParsedArgs["values"]) {
     if (elsewhere !== undefined) refuseInaccessibleDownRoot(elsewhere, space);
     throw localDiagnostic(new CommandFailure("refused", "CONFLICT", `--space ${space} ${elsewhere ? `names a stack rooted at ${elsewhere}` : "is not this folder's stack"}, and \`cotal down\` stops only the stack of the folder it runs in; this folder's stack is ${journal0.space}, so no member was stopped`, {
       target: { root, space, recordedSpace: journal0.space, ...(elsewhere ? { stackRoot: elsewhere } : {}) },
-      remedy: elsewhere ? downInOwningRoot(elsewhere, values) : `run \`${sameDown(values)}\` from the folder whose stack is ${space}, or drop --space to stop ${journal0.space} here`,
+      remedy: elsewhere ? downInOwningRoot(elsewhere, values)
+        : values["dry-run"] === true ? `locate the project folder for space ${JSON.stringify(space)}, then repeat the original preview there with the same options`
+        : `run \`${sameDown(values)}\` from the folder whose stack is ${space}, or drop --space to stop ${journal0.space} here`,
     }));
   }
   recordOperationSpace(journal0.space);
@@ -759,8 +764,9 @@ async function applyStackStop(root: string, values: ParsedArgs["values"], presen
     try { cleared = removeStaleLocalRecords(root, journal.space); }
     catch (error) { failure = new CommandFailure("partial", "OPERATION_PARTIAL", `every member stopped, but a stale process record under the root was not removed (${(error as Error).message})`, { target, changed, remedy: "inspect the process records under the root's .cotal; nothing was retried" }); }
   }
-  // A foreground holder that was killed leaves its record, and a stopped stack has no holder.
-  if (!failure) releaseDeadForegroundHold(root);
+  // A foreground holder that was killed leaves its record, and a stopped stack has no holder. A
+  // stopped stack's auth member starts with no relaunch history.
+  if (!failure) { releaseDeadForegroundHold(root); removeAuthRelaunchRecord(root, journal.space); }
   settle(failure ? (failure.outcome === "unknown" ? "unknown" : failure.outcome === "partial" ? "partial" : failure.outcome === "failed" ? "failed" : "refused") : "completed");
   const warnings: OutputWarning[] = [
     ...storeWarnings,

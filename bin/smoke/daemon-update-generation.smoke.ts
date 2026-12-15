@@ -1,17 +1,23 @@
 import strictAssert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
+import dns from "node:dns";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { syncBuiltinESMExports } from "node:module";
+import { createServer as createTcpServer, type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { killAndAwaitExit } from "@cotal-ai/smoke-kit";
-import { claimUpdateClosureAccess, clearUpdateRecovery, readUpdateRecovery, SEEDED_EXTENSIONS, updateClosureOwner, writeUpdateRecovery } from "@cotal-ai/workspace";
+import { freePort, killAndAwaitExit } from "@cotal-ai/smoke-kit";
+import { claimUpdateClosureAccess, clearUpdateRecovery, readUpdateRecovery, recordMesh, removeMesh, SEEDED_EXTENSIONS, updateClosureOwner, writeUpdateRecovery } from "@cotal-ai/workspace";
 import { countedAssert, emitSentinel } from "./sentinel.mjs";
+import { brokerUnavailable } from "../daemon/broker-reachability.js";
 import { managerViaDaemon, queryDaemon } from "../daemon/client.js";
 import { daemonPaths, EndpointRefusal } from "../daemon/endpoint.js";
 import { serveDaemon } from "../daemon/server.js";
-import { waitForInstalledDaemonGeneration } from "../daemon/update-generation.js";
+import { daemonWaitLine, waitForInstalledDaemonGeneration } from "../daemon/update-generation.js";
+import { printsWaitLine } from "./_wait-line.js";
 import { installedDaemonIdentity, preflightInstalledDaemon, reconcileMissingShellRuntime, unitReceiptFile } from "../daemon/install.js";
 import { currentParentWaits } from "../daemon/update-entry.js";
 import { executeUpdate, update, updateRuntime, type UpdateRuntime } from "@cotal-ai/cli/update";
@@ -51,15 +57,258 @@ function scripted(steps: (Reply | Error)[]) {
   assert.equal(run.calls(), 6, "the wait continued through two status refusals, an endpoint gap, the old generation and a starting Manager");
 }
 
+// Replayed counts and endpoint churn cannot renew the wait or erase a required space.
+{
+  let samples = 0;
+  const query = async (): Promise<Reply> => {
+    const sample = ++samples;
+    assert.ok(sample < 12, "replayed observations kept the wait open");
+    return { ok: true, v: 1, id: null, result: {
+      state: "ready", protocol: 1, version: "2.0.0", pid: sample, startedAt: new Date().toISOString(), uptimeMs: sample * 1000,
+      managers: sample % 2 === 0 ? [] : [{ space: "alpha", state: "starting", pid: sample + 1, restarts: sample,
+        startup: { progress: 1, elapsedSeconds: sample, lastLine: "one startup step completed" } }],
+    } };
+  };
+  await assert.rejects(waitForInstalledDaemonGeneration("2.0.0", { installed: () => true, query, timeoutMs: 1200 }), /no convergence progress.*hosted Manager alpha/);
+  assert.ok(samples > 1);
+}
+
+// A confirmed broker outage settles only the affected space, not another Manager that is starting.
+{
+  const server = `nats://127.0.0.1:${await freePort()}`;
+  recordMesh({ space: "alpha", server, root, ts: new Date().toISOString(), origin: "manual", mode: "open" });
+  const withManagers = (state: "restarting" | "answering"): Reply => ({
+    ok: true, v: 1, id: null,
+    result: { state: "ready", protocol: 1, version: "2.0.0", pid: 1, startedAt: new Date().toISOString(), uptimeMs: 0,
+      managers: [
+        { space: "alpha", state: "restarting", pid: 2, restarts: 1, connection: { state: "offline", reason: "broker lookup failed" } },
+        { space: "beta", state, pid: 3, restarts: 1 },
+      ] },
+  });
+  const run = scripted([withManagers("restarting"), withManagers("answering")]);
+  await waitForInstalledDaemonGeneration("2.0.0", { installed: () => true, query: run.query, timeoutMs: 5_000 });
+  assert.equal(run.calls(), 2, "the unrelated startup must still settle");
+  removeMesh("alpha");
+  await assert.rejects(waitForInstalledDaemonGeneration("2.0.0", { installed: () => true, query: run.query, timeoutMs: 4000 }), /hosted Manager alpha: restarting/, "missing registration cannot confirm an outage");
+}
+
+// Probe only a registered endpoint. HTTP refusals and redirects, TLS errors, and a connected
+// socket that never answers are all evidence against calling the broker offline.
+{
+  const requests: { url?: string; auth?: string }[] = [];
+  const edge = createServer((req, res) => {
+    requests.push({ url: req.url, auth: req.headers.authorization });
+    if (req.url === "/hang") return;
+    if (req.url === "/redirect") res.writeHead(302, { location: "/never-follow" }).end();
+    else res.writeHead(403).end();
+  });
+  await new Promise<void>(resolve => edge.listen(0, "127.0.0.1", resolve));
+  const port = (edge.address() as AddressInfo).port;
+  const refused = `ws://127.0.0.1:${await freePort()}`;
+  const probe = (server: string) => brokerUnavailable(server, false);
+  try {
+    const [closed, unsupported, forbidden, redirect, tls, stalled, list] = await Promise.all([
+      probe(refused), probe(`ftp://127.0.0.1:${port}`),
+      probe(`ws://fake:secret@127.0.0.1:${port}/refuse?token=secret#fragment`),
+      probe(`ws://127.0.0.1:${port}/redirect`), probe(`wss://127.0.0.1:${port}`),
+      probe(`ws://127.0.0.1:${port}/hang`), probe(`${refused},ws://127.0.0.1:${port}/list`),
+    ]);
+    assert.deepEqual([closed, unsupported, forbidden, redirect, tls, stalled, list], [true, false, false, false, false, false, false]);
+    assert.equal(await probe(`${refused},nats://127.0.0.1:${await freePort()}`), true, "every broker in the list is down");
+    assert.ok(requests.some(request => request.url === "/refuse" && request.auth === undefined));
+    assert.ok(!requests.some(request => request.url === "/never-follow"));
+    const originalLookup = dns.lookup;
+    dns.lookup = ((host: string, options: unknown, callback: (...args: unknown[]) => void) => {
+      if (host === "missing.invalid") queueMicrotask(() => callback(Object.assign(new Error("fixture lookup failed"), { code: "ENOTFOUND" })));
+    }) as typeof dns.lookup;
+    syncBuiltinESMExports();
+    try {
+      assert.deepEqual(await Promise.all([probe("nats://missing.invalid"), probe("nats://stall.invalid")]), [true, true]);
+    } finally { dns.lookup = originalLookup; syncBuiltinESMExports(); }
+    for (const variable of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]) {
+      const saved = process.env[variable];
+      process.env[variable] = `http://fake:secret@127.0.0.1:${port}`;
+      try { assert.equal(await probe(refused), false, `${variable} makes a direct refusal indeterminate`); }
+      finally { if (saved === undefined) delete process.env[variable]; else process.env[variable] = saved; }
+    }
+  } finally { edge.closeAllConnections(); await new Promise<void>(resolve => edge.close(() => resolve())); }
+}
+
+// NATS can greet a plain socket or require a TLS ClientHello before sending any bytes.
+{
+  const sockets = new Set<Socket>();
+  let clientHello = false;
+  const hold = (socket: Socket) => {
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+    socket.on("error", () => socket.destroy());
+  };
+  const plain = createTcpServer(socket => {
+    hold(socket);
+    socket.write('INFO {"server_id":"fixture"}\r\n');
+  });
+  const tlsFirst = createTcpServer(socket => {
+    hold(socket);
+    socket.once("data", bytes => {
+      clientHello ||= bytes[0] === 0x16; // TLS handshake record
+      socket.end();
+    });
+  });
+  const servers = [plain, tlsFirst];
+  try {
+    await Promise.all(servers.map(server => new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))));
+    const [plainPort, tlsPort] = servers.map(server => (server.address() as AddressInfo).port);
+    const [plainDown, tlsDown] = await Promise.all([
+      brokerUnavailable(`nats://127.0.0.1:${plainPort}`, false),
+      brokerUnavailable(`tls://127.0.0.1:${tlsPort}`, false),
+    ]);
+    assert.equal(plainDown, false, "a NATS INFO greeting rules out an outage");
+    assert.equal(tlsDown, false, "the TLS-first endpoint accepted the connection");
+    assert.ok(clientHello, "a tls: endpoint is probed with a TLS handshake, not just a passive TCP read");
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    await Promise.all(servers.map(server => new Promise<void>(resolve => server.close(() => resolve()))));
+  }
+}
+
+// An old daemon's outage and a new Manager that starts and then crashes do not settle continuity.
+{
+  const old = status("1.0.0", "restarting");
+  assert.ok(old.ok);
+  Object.assign(old.result.managers![0], { connection: { state: "offline", reason: "broker lookup failed" } });
+  const run = scripted([old, status("2.0.0", "starting"), status("2.0.0", "restarting")]);
+  await assert.rejects(waitForInstalledDaemonGeneration("2.0.0", { installed: () => true, query: run.query, timeoutMs: 1200 }), /hosted Manager alpha: restarting/);
+  assert.ok(run.calls() >= 3);
+}
+
 // A refusal that never clears ends at the bound and names the daemon's own reason.
 {
   const run = scripted([refused("MANAGER_UNAVAILABLE", "the daemon could not complete status: hosted Manager parent channel is unavailable")]);
   await assert.rejects(waitForInstalledDaemonGeneration("2.0.0", { installed: () => true, query: run.query, timeoutMs: 800 }), (error: Error) => {
-    assert.match(error.message, /did not become ready within 1s/);
+    assert.match(error.message, /no convergence progress for 1s/);
     assert.match(error.message, /MANAGER_UNAVAILABLE the daemon could not complete status: hosted Manager parent channel is unavailable/);
     return true;
   });
   assert.ok(run.calls() >= 2, "the refusal was retried until the bound");
+}
+
+// The daemon, not the update, owns the restart of a hosted Manager it stops for a silent startup. The wait renews
+// once per stop it observes, at most twice per space, and the relaunch counts its startup afresh. The wait polls every
+// 250 ms from its first read, so each frame below sits 125 ms off that beat and is first seen by the poll after it.
+const hostedMany = (rows: readonly (readonly [space: string, state: string, progress?: number])[]): Reply => ({ ok: true, v: 1, id: null, result: {
+  state: "ready", protocol: 1, version: "2.0.0", pid: 1, startedAt: new Date().toISOString(), uptimeMs: 0,
+  managers: rows.map(([space, state, progress], index) => ({ space, state, pid: index + 2, restarts: 0,
+    ...(progress === undefined ? {} : { startup: { progress, elapsedSeconds: 1, lastLine: "one startup step completed" } }) })),
+} }) as unknown as Reply;
+const hosted = (state: string, progress?: number): Reply => hostedMany([["alpha", state, progress]]);
+
+/** Answer each status read with the last frame whose start has passed, counted from the first read. */
+function timeline(frames: readonly (readonly [number, Reply])[]) {
+  let start: number | undefined;
+  return (async () => {
+    start ??= Date.now();
+    const at = Date.now() - start;
+    return frames.filter(([from]) => from <= at).at(-1)![1];
+  }) as NonNullable<Parameters<typeof waitForInstalledDaemonGeneration>[1]>["query"];
+}
+
+/** One two-second wait, with the lines it printed about a Manager the daemon restarts. */
+async function waited(query: NonNullable<Parameters<typeof waitForInstalledDaemonGeneration>[1]>["query"], extra: NonNullable<Parameters<typeof waitForInstalledDaemonGeneration>[1]> = {}) {
+  const lines: string[] = [];
+  const prior = console.log;
+  console.log = (line?: unknown) => { lines.push(String(line)); };
+  try {
+    const error = await waitForInstalledDaemonGeneration("2.0.0", { installed: () => true, query, timeoutMs: 2000, ...extra })
+      .then(() => undefined, (cause: unknown) => cause as Error & { remedy?: string });
+    return { error, restartLines: lines.filter(line => line.startsWith("machine daemon: the hosted Manager for ")) };
+  } finally { console.log = prior; }
+}
+
+const oneRestart = "no convergence progress for 2s while waiting for Cotal 2.0.0 and its hosted Managers: hosted Manager alpha: stopping; connector reconciliation was not started by this update; the background service restarted it once during this update. Run `cotal daemon status`; when its hosted Managers answer, run `cotal update` again";
+const afterRestartRemedy = "run `cotal daemon status`; when its hosted Managers answer, run `cotal update` again";
+const todaysRemedy = "read `cotal daemon status` and the recorded daemon user service, restore the daemon and its hosted Managers, then run `cotal update` again";
+
+// A stop renews the window once and clears the space's high-water mark. The stop is seen at 500 and renews to 2500;
+// the relaunch's first step (count 1, after a launch that reached 3) is seen at 1500 and, because the mark is clear,
+// renews again to 3500. Without the clear that step earns nothing and the wait ends at 2500, before the answer at 3000.
+// Without the renewal the wait ends at 2000.
+{
+  const run = await waited(timeline([[0, hosted("starting", 3)], [375, hosted("stopping")], [1375, hosted("starting", 1)], [2875, hosted("answering")]]));
+  assert.equal(run.error?.message, undefined, "a Manager the daemon stops and starts again keeps the update waiting, and the relaunch's first startup step earns a new window");
+  assert.equal(run.restartLines.length, 1, "the one stop is announced once");
+  assert.match(run.restartLines[0]!, / \(1 of 2\)$/);
+}
+
+// At most two renewals per space. The stops are seen at 500, 1500 and 2500. The first two renew to 3500; a third
+// renewal would have kept the wait open to 4500, so the answer seen at 4250 would have ended it in success. The
+// message counts all three stops the service made, though the wait only waited for two.
+{
+  const run = await waited(timeline([
+    [0, hosted("starting")], [375, hosted("stopping")], [875, hosted("starting")], [1375, hosted("stopping")],
+    [1875, hosted("starting")], [2375, hosted("stopping")], [2875, hosted("starting")], [4125, hosted("answering")],
+  ]));
+  assert.equal(run.error?.message.split(":")[0], "no convergence progress for 2s while waiting for Cotal 2.0.0 and its hosted Managers", "a third stop renews nothing, so the wait still ends LIFECYCLE_BLOCKED at its window");
+  assert.match(run.error?.message ?? "", /: hosted Manager alpha: starting; connector reconciliation was not started by this update; the background service restarted it 3 times during this update\. Run `cotal daemon status`; /);
+  assert.equal(run.restartLines.length, 2, "only the first two stops are waited for");
+  assert.match(run.restartLines[1]!, / \(2 of 2\)$/);
+}
+
+// Two stops of one Manager read "twice". The stops are seen at 500 and 1500 and both renew, so the wait ends at 3500.
+{
+  const run = await waited(timeline([[0, hosted("starting")], [375, hosted("stopping")], [875, hosted("starting")], [1375, hosted("stopping")], [1875, hosted("starting")]]));
+  assert.match(run.error?.message ?? "", /; the background service restarted it twice during this update\. Run `cotal daemon status`; when its hosted Managers answer, run `cotal update` again$/);
+  assert.equal(run.error?.remedy, afterRestartRemedy);
+}
+
+// Stops are counted for each Manager. Two Managers stopped once each is two restarts of two Managers, never one
+// Manager restarted twice, and each stop still renews the window: the stops are seen at 500 and 1500, so the wait ends at 3500.
+{
+  const run = await waited(timeline([
+    [0, hostedMany([["alpha", "starting"], ["beta", "starting"]])], [375, hostedMany([["alpha", "stopping"], ["beta", "starting"]])],
+    [875, hostedMany([["alpha", "starting"], ["beta", "starting"]])], [1375, hostedMany([["alpha", "starting"], ["beta", "stopping"]])],
+    [1875, hostedMany([["alpha", "starting"], ["beta", "starting"]])],
+  ]));
+  const message = run.error?.message ?? "";
+  assert.match(message, /^no convergence progress for 2s while waiting for Cotal 2\.0\.0 and its hosted Managers: hosted Manager alpha: starting; hosted Manager beta: starting; connector reconciliation was not started by this update; the background service restarted hosted Managers 2 times during this update\. Run `cotal daemon status`; when its hosted Managers answer, run `cotal update` again$/);
+  assert.equal(run.restartLines.length, 2, "each Manager's first stop is waited for");
+  assert.deepEqual(run.restartLines.map(line => line.replace(/^machine daemon: the hosted Manager for (\w+) .* \((\d of 2)\)$/, "$1 $2")), ["alpha 1 of 2", "beta 1 of 2"], "each Manager has its own count");
+  assert.doesNotMatch(message, /restarted it/);
+}
+
+// One stop is one renewal however many polls see it. After a renewal the failure keeps today's prefix, carries the
+// count and no longer tells a person to restore the daemon, which keeps restarting the Manager by itself.
+{
+  const run = await waited(timeline([[0, hosted("starting", 1)], [375, hosted("stopping")]]));
+  assert.equal(run.restartLines.length, 1, "a Manager that stays stopping through many polls is one renewal");
+  assert.equal(run.restartLines[0], "machine daemon: the hosted Manager for alpha made no startup progress, so the background service is stopping it to start it again; this update waits for it (1 of 2)");
+  assert.equal(run.error?.message, oneRestart);
+  assert.equal(run.error?.remedy, afterRestartRemedy);
+  assert.doesNotMatch(run.error?.message ?? "", /restore the daemon and its hosted Managers/);
+}
+
+// A Manager the daemon never stops (a crash loop, a restart with no stop, a refusal) gets no renewal and ends as before.
+{
+  const cycle: (readonly [number, Reply])[] = [[0, hosted("starting")]];
+  for (let at = 500; at < 6000; at += 500) cycle.push([at + 125, hosted(at % 1000 === 0 ? "starting" : "restarting")]);
+  cycle.push([6125, hosted("answering")]);
+  const run = await waited(timeline(cycle));
+  assert.equal(run.restartLines.length, 0, "a Manager that restarts without a stop is not waited for");
+  assert.match(run.error?.message ?? "", /^no convergence progress for 2s while waiting for Cotal 2\.0\.0 and its hosted Managers: hosted Manager alpha: (starting|restarting); connector reconciliation was not started by this update\. Read `cotal daemon status` and the recorded daemon user service, restore the daemon and its hosted Managers, then run `cotal update` again$/);
+  assert.equal(run.error?.remedy, todaysRemedy);
+  const refusedRun = await waited(timeline([[0, hosted("refused")]]));
+  assert.equal(refusedRun.restartLines.length, 0);
+  assert.match(refusedRun.error?.message ?? "", /^hosted Manager alpha: /, "a refusal still ends the wait at once");
+}
+
+// The renewal does not depend on who reports to the person. The stop seen at 500 renews to 2500, so the answer seen at
+// 2250 ends the wait in success; without it the wait ended at 2000. A quiet wait still prints the line, as the
+// standalone update's hosted wait is quiet; a reconcile child whose parent reports leaves the line to that parent.
+{
+  for (const [extra, lines] of [[{ quiet: true }, 1], [{ reportConnection: false }, 0]] as const) {
+    const run = await waited(timeline([[0, hosted("starting", 1)], [375, hosted("stopping")], [2125, hosted("answering")]]), extra);
+    assert.equal(run.error?.message, undefined, `the renewal does not depend on ${JSON.stringify(extra)}`);
+    assert.equal(run.restartLines.length, lines, `a wait with ${JSON.stringify(extra)} prints the restart line ${lines} time(s)`);
+  }
 }
 
 // Ownership and authentication refusals still stop the wait at once.
@@ -197,7 +446,7 @@ if (process.platform === "linux") {
     const globalModules = join(globalPrefix, "lib", "node_modules");
     mkdirSync(globalModules, { recursive: true, mode: 0o700 });
     const lines: string[] = [];
-    const say = (line: string) => { if (line.includes("waiting up to") || line.includes("service is")) lines.push(line); };
+     const say = (line: string) => { if (line.includes("machine daemon: waiting") || line.includes("service is")) lines.push(line); };
     const child = async (env: NodeJS.ProcessEnv) => {
       const prior = console.log;
       console.log = (line?: unknown) => say(String(line));
@@ -222,12 +471,13 @@ if (process.platform === "linux") {
         return { status: 0, stdout: JSON.stringify({ name: "cotal-ai", version: v, dist: { tarball: "https://registry.example/p.tgz", integrity: "sha512-x" }, dependencies: {} }), stderr: "" };
       },
       spawnGlobal: async (_r, op, _f, _a, env) => op === "reconcile" && env.COTAL_UPDATE_PARENT ? child(env) : { status: 0, stdout: "", stderr: "" },
-      waitForInstalledGeneration: async () => { say("machine daemon: waiting up to 120s"); },
+      waitForInstalledGeneration: async () => { say(daemonWaitLine("0.13.2", 120, true)); },
       out: say, err: say,
     };
     await update({ values: { self: true }, positionals: [] } as never, rt);
-    if (rt.generationWaited !== true) say("machine daemon: waiting up to 120s");
-    assert.equal(lines.filter(line => line.includes("waiting up to")).length, 1, newer ? "parent and child print the wait once" : "a current install prints the wait once");
+    if (rt.generationWaited !== true) say(daemonWaitLine("0.13.2", 120, true));
+     assert.equal(lines.filter(line => line.includes("machine daemon: waiting")).length, 1, newer ? "parent and child print the wait once" : "a current install prints the wait once");
+    assert.ok(lines.filter(line => line.includes("machine daemon: waiting")).every(line => line.startsWith("machine daemon: waiting for Cotal ")), "the test double prints the line the product prints");
   }
 }
 
@@ -247,7 +497,7 @@ if (process.platform === "linux") {
       query: (async () => status("0.13.2")) as NonNullable<Parameters<typeof waitForInstalledDaemonGeneration>[1]>["query"],
     });
   } finally { console.log = prior; }
-  assert.equal(lines.filter(line => line.includes("waiting up to")).length, 1, "the child of an older parent prints the wait once");
+  assert.equal(lines.filter(line => line.includes("machine daemon: waiting")).length, 1, "the child of an older parent prints the wait once");
 }
 
 // A quiet child's refused wait keeps the progress line its parent will never reach.
@@ -260,9 +510,9 @@ for (const ownership of [false, true]) {
     await assert.rejects(waitForInstalledDaemonGeneration("2.0.0", {
       installed: () => true, quiet: true, timeoutMs: 50,
       query: scripted([ownership ? refusal : status("1.0.0")]).query,
-    }), ownership ? error => error === refusal : /did not become ready/);
+    }), ownership ? error => error === refusal : /no convergence progress.*daemon PID 1 still runs Cotal 1\.0\.0/);
   } finally { console.log = prior; }
-  assert.deepEqual(lines, ["machine daemon: waiting up to 0s for Cotal 2.0.0 and its hosted Managers before the continuity check"], "a quiet refusal prints exactly the suppressed wait line");
+  assert.deepEqual(lines, ["machine daemon: waiting for Cotal 2.0.0 and its hosted Managers before the continuity check (0s without progress)"], "a quiet refusal prints exactly the suppressed wait line");
 }
 
 // A stale recorded service is knowable before either replacement or connector writes.
@@ -298,7 +548,7 @@ for (const self of [true, false]) {
   const paths = { state, lock: join(state, "lock"), socket: join(state, "socket") };
   assert.equal(preflightInstalledDaemon({ state }), false);
   writeFileSync(unitReceiptFile(paths), "not json");
-  assert.throws(() => preflightInstalledDaemon(paths), /no installed unit recorded/);
+  assert.throws(() => preflightInstalledDaemon(paths), /couldn't read its background service record/);
   if (process.platform === "linux") {
     const native = join(root, "native"), config = join(root, "config"), directory = join(config, "systemd", "user");
     mkdirSync(native, { mode: 0o700 });
@@ -403,12 +653,11 @@ for (const self of [true, false]) {
 // Platform lifecycle observation shares the existing wait deadline and always releases its pin.
 for (const fail of [false, true]) {
   const order: string[] = [];
-  const started = Date.now();
   const waiting = waitForInstalledDaemonGeneration("2.0.0", {
     installed: () => true, timeoutMs: 1000,
-    lifecycle: async (paths, deadline) => {
+    lifecycle: async (paths, remaining) => {
       assert.ok(paths.socket);
-      assert.ok(deadline >= started && deadline <= Date.now() + 1000);
+      assert.ok(remaining() > 0 && remaining() <= 1000);
       return { async poll(remaining) { order.push("poll"); assert.ok(remaining > 0 && remaining <= 1000); if (fail) throw new Error("native lifecycle refused"); }, close() { order.push("close"); } };
     },
     query: (async () => { order.push("query"); return status("2.0.0"); }) as NonNullable<Parameters<typeof waitForInstalledDaemonGeneration>[1]>["query"],
@@ -416,6 +665,22 @@ for (const fail of [false, true]) {
   if (fail) await assert.rejects(waiting, /native lifecycle refused/);
   else await waiting;
   assert.deepEqual(order, fail ? ["poll", "close"] : ["poll", "query", "close"]);
+}
+
+{
+  await waitForInstalledDaemonGeneration("2.0.0", {
+    installed: () => true, timeoutMs: 1000,
+    lifecycle: async (_paths, remaining, onStartupProgress) => ({
+      async poll() {
+        await new Promise(resolve => setTimeout(resolve, 600));
+        onStartupProgress();
+        await new Promise(resolve => setTimeout(resolve, 600));
+        assert.ok(remaining() > 0);
+      },
+      close() {},
+    }),
+    query: async () => status("2.0.0"),
+  });
 }
 
 // A disabled or foreign stopped service returning false from lifecycle.poll stops waiting without querying the socket.
@@ -469,7 +734,7 @@ for (const outcome of ["not-ready", "reconcile-failed", "activation-deferred"] a
         return { status: 0, stdout: JSON.stringify({ name: "cotal-ai", version: v, dist: { tarball: "https://registry.example/p.tgz", integrity: "sha512-x" }, dependencies: {} }), stderr: "" };
       },
       spawnGlobal: async (_r, op) => {
-        if (op === "reconcile" && ++reconcileCalls === 1 && outcome === "reconcile-failed") return { status: 1, stdout: "", stderr: "transient reconcile error" };
+        if (op === "reconcile" && ++reconcileCalls === 1 && outcome === "reconcile-failed") return { status: 1, stdout: "", stderr: "transient reconcile error\n" };
         return { status: 0, stdout: "", stderr: "" };
       },
       waitForInstalledGeneration: async v => {
@@ -497,6 +762,70 @@ for (const outcome of ["not-ready", "reconcile-failed", "activation-deferred"] a
     if (priorCotal === undefined) delete process.env.COTAL_HOME; else process.env.COTAL_HOME = priorCotal;
     if (priorXdg === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = priorXdg;
   }
+}
+
+// The wait line the product prints, against every smoke check that looks for it, each written as it stands. A trigger or a presence check must
+// recognise the line the product really prints, and an absence check must fail when that line is printed: an absence check that cannot fail guards nothing.
+{
+  const lines: string[] = [];
+  const prior = console.log;
+  console.log = (line?: unknown) => { lines.push(String(line)); };
+  try {
+    await waitForInstalledDaemonGeneration("0.13.2", {
+      installed: () => true, timeoutMs: 120_000,
+      query: (async () => status("0.13.2")) as NonNullable<Parameters<typeof waitForInstalledDaemonGeneration>[1]>["query"],
+    });
+  } finally { console.log = prior; }
+  const printed = lines.filter(line => line.startsWith("machine daemon: waiting"));
+  assert.equal(printed.length, 1, "the product prints one wait line");
+  const real = printed[0]!;
+  assert.equal(real, daemonWaitLine("0.13.2", 120, true), "the builder is the line the product prints");
+  // Each check below uses the one shared matcher, so what is put to the real line is what the checks run.
+  const sites: { site: string; kind: "trigger" | "presence" | "absence" }[] = [
+    { site: "daemon-update-path.smoke.ts, the --generation-race trigger", kind: "trigger" },
+    { site: "daemon-startup-recovery.smoke.ts, native daemon serve with preparedRestart", kind: "absence" },
+    { site: "daemon-startup-recovery.smoke.ts, native daemon serve with deferred admission", kind: "absence" },
+    { site: "daemon-startup-recovery.smoke.ts, foreground daemon serve child", kind: "presence" },
+    { site: "daemon-startup-recovery.smoke.ts, cotal update parent child", kind: "presence" },
+    { site: "daemon-startup-recovery.smoke.ts, interrupted upgrade restore", kind: "absence" },
+  ];
+  // Every check is put to the real line before any is reported, so one run names all the stale ones.
+  const stale: string[] = [];
+  for (const { site, kind } of sites) {
+    if (kind === "absence" && !printsWaitLine(real)) stale.push(`${site}: the absence check cannot fail, it passes with the real wait line printed`);
+    if (kind !== "absence" && !printsWaitLine(real)) stale.push(`${site}: the ${kind} check does not recognise the real wait line`);
+  }
+  assert.deepEqual(stale, [], `checks that do not match the wait line the product prints ("${real}")`);
+  assert.equal(printsWaitLine(daemonWaitLine("9.9.9", 1, false)), true, "the matcher holds for any version, bound and form of the line");
+  assert.equal(printsWaitLine("cotal-daemon.service: service is disabled; not started\n"), false, "it matches nothing but the wait line");
+}
+
+// A Manager that fails at start and is retried: the daemon sets a new start's reason to its placeholder, so the wait's
+// limit can land in a retry's start. The update then names the failure this wait observed, not the placeholder. The
+// script is the sequence the daemon writes (a start, its failure while restarting, the retry's start); the last frame
+// repeats, and nothing reports startup progress, so the limit always falls in the retry's start.
+{
+  const placeholder = "waiting for the hosted Manager to initialize and register";
+  const seatCap = "the manager seat-cap record /home/u/.cotal/daemon/manager.alpha.seat-cap.json is not valid JSON";
+  const lastExit = `Manager exited (code 1): 2026-12-13T19:00:00.000Z ✗ ${seatCap}`;
+  const frame = (state: string, restarts: number, reason: string, exit?: string): Reply => ({ ok: true, v: 1, id: null, result: {
+    state: "ready", protocol: 1, version: "2.0.0", pid: 1, startedAt: new Date().toISOString(), uptimeMs: 0,
+    managers: [{ space: "alpha", state, pid: 2, restarts, reason, ...(exit ? { lastExit: exit } : {}) }],
+  } } as unknown as Reply);
+  const failureOf = async (steps: Reply[]): Promise<string> => {
+    const run = scripted(steps);
+    try { await waitForInstalledDaemonGeneration("2.0.0", { installed: () => true, query: run.query, timeoutMs: 1200 }); }
+    catch (error) { return (error as Error).message; }
+    return "the wait settled";
+  };
+  const first = await failureOf([frame("starting", 0, placeholder)]);
+  assert.match(first, /hosted Manager alpha: starting \(waiting for the hosted Manager to initialize and register\)/, "a first start keeps the placeholder");
+  const unseen = await failureOf([frame("starting", 1, placeholder, lastExit)]);
+  assert.match(unseen, /hosted Manager alpha: starting \(waiting for the hosted Manager to initialize and register\)/,
+    "a retry whose failure this wait never observed keeps the placeholder");
+  const retried = await failureOf([frame("starting", 0, placeholder), frame("restarting", 1, seatCap, lastExit), frame("starting", 1, placeholder, lastExit)]);
+  assert.match(retried, /hosted Manager alpha: starting \(the manager seat-cap record .* is not valid JSON\)/,
+    "the update names the failure it observed while the Manager restarted, not the retry's placeholder");
 }
 
 emitSentinel({ passed: counted.cells(), failed: 0 });

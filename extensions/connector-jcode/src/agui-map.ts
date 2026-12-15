@@ -142,6 +142,17 @@ function takeKey(keys: Keys, kind: StreamDelta["kind"]): string | undefined {
   return key;
 }
 
+function toolName(part: JcodeContentBlock): string {
+  const name = typeof part.name === "string" ? part.name : "";
+  const input = part.input;
+  if ((name === "mcp_call" || name === "mcp") && input && typeof input === "object" &&
+      (name === "mcp_call" || ("action" in input && input.action === "call")) &&
+      "server" in input && typeof input.server === "string" && "tool" in input && typeof input.tool === "string") {
+    return `mcp__${input.server}__${input.tool}`;
+  }
+  return name;
+}
+
 function partEvents(s: JcodeMapState, message: JcodeMessage, part: JcodeContentBlock, keys: Keys, observationId: string, timestamp: number, timeMeta: TimeMeta): AguiEvent[] {
   if (message.role === "assistant" && part.type === "text" && typeof part.text === "string" && part.text.length > 0)
     return savedPart(s, "text", takeKey(keys, "text"), part.text, observationId, timestamp, timeMeta);
@@ -152,7 +163,7 @@ function partEvents(s: JcodeMapState, message: JcodeMessage, part: JcodeContentB
     return [
       toolCallStart({
         toolCallId: part.id,
-        toolCallName: typeof part.name === "string" ? part.name : "",
+        toolCallName: toolName(part),
         parentMessageId: observationId,
         timestamp,
         ...timeMeta,

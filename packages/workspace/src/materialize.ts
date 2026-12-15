@@ -16,7 +16,9 @@ import {
   type InstalledExtensionPackage,
 } from "./extensions.js";
 import { extensionCorePeerProblem } from "./extension-core-peer.js";
+import { pinConnectorConfig } from "./connector-retention.js";
 import { claimExtensionMutationLockAsync } from "./extension-mutation.js";
+import { runInClosureHold } from "./update-closure.js";
 import { diagnosePeerSkew, upgradeRemedy } from "./import-diagnosis.js";
 import { SEEDED_EXTENSIONS } from "./official-connectors.js";
 
@@ -151,6 +153,12 @@ export async function importExtensionEntry(pkg: string, version: string, remedy:
 /** Process-wide single-flight serializer: two `import()`s must not share a staging/validation window,
  *  so their advertised-key checks can't interleave. */
 let loadChain: Promise<void> = Promise.resolve();
+const installedProviders = new WeakMap<Extension, string>();
+
+/** Identify a live provider registered by materializing an installed package. */
+export function installedProviderPackage(provider: Extension): string | undefined {
+  return installedProviders.get(provider);
+}
 
 function enqueueLoad(load: () => Promise<void>): Promise<void> {
   const run = loadChain.then(load);
@@ -167,14 +175,14 @@ function enqueueLoad(load: () => Promise<void>): Promise<void> {
  *  succeeded a moment later. The wait is asynchronous so the caller's event loop keeps running. */
 const EXTENSION_LOCK_WAIT_MS = 5_000;
 
-async function withExtensionLock(load: () => Promise<void>): Promise<void> {
+async function withExtensionLock(load: () => Promise<void>, localLaunch = false): Promise<void> {
   const release = await claimExtensionMutationLockAsync({
     label: "extension materialization",
     waitMs: EXTENSION_LOCK_WAIT_MS,
     timeoutMessage: (pid) => `extension install/remove is in progress (pid ${pid}) - retry after the active \`cotal ext\` command finishes`,
-  });
+  }, localLaunch);
   try {
-    await load();
+    await runInClosureHold(load);
   } finally {
     release();
   }
@@ -233,6 +241,7 @@ async function loadOne(ext: InstalledExtension, advertised: ExtensionRef): Promi
     );
   }
   registry.commitStaged(staged);
+  for (const provider of staged) installedProviders.set(provider, pkg);
 }
 
 /**
@@ -255,13 +264,18 @@ export function manifestExtensionNames(kind: string): string[] {
  * ALWAYS consults the machine manifest. `hint(ref)` phrases the not-found error (the CLI names the
  * exact `cotal ext add <pkg>` for an official name; a bare caller gets the generic form).
  * `expectedGeneration` checks first-party manifest pins under the extension lock, even on a cache hit.
+ * `localLaunch` is for the load a local seat launch makes, the same launch whose seat reservation
+ * passes another installation's proven abandoned update; every other load refuses that record.
  */
 export async function materializeFromManifest<T extends Extension = Extension>(
   ref: ExtensionRef,
-  opts: { hint?: (ref: ExtensionRef) => string; expectedGeneration?: string } = {},
+  opts: { hint?: (ref: ExtensionRef) => string; expectedGeneration?: string; localLaunch?: boolean } = {},
 ): Promise<T> {
   await enqueueLoad(() =>
     withExtensionLock(async () => {
+      // Fix this process on one connector copy before it reads the manifest it imports from. Its later reads and
+      // every launch then use the copy this code came from, and a holder keeps that copy while the process lives.
+      pinConnectorConfig();
       const ext = loadExtensionsManifest().extensions.find((candidate) =>
         extensionProvides(candidate).some((provided) => provided.kind === ref.kind && provided.name === ref.name),
       );
@@ -288,7 +302,7 @@ export async function materializeFromManifest<T extends Extension = Extension>(
         }
       }
       await loadOne(ext, ref);
-    }),
+    }, opts.localLaunch),
   );
   return registry.resolve<T>(ref.kind, ref.name);
 }

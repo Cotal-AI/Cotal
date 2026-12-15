@@ -269,13 +269,15 @@ function serviceHostEndpoint(dir: string, space: string, what: string): ServiceH
 }
 
 /** POST one host request to the resolved host with a fresh IdP proof and return the engine's parsed answer. */
-async function postServiceEndpointHost(target: ServiceHostTarget, request: ServiceHostRouteRequest): Promise<ServiceHostResult> {
-  const idpToken = await fetchIdpJwt(target.idpUrl, requireIdpSession(homeCotalDir(), target.idpUrl).token);
+export async function postServiceEndpointHost(target: ServiceHostTarget, request: ServiceHostRouteRequest, home = homeCotalDir(), signal?: AbortSignal): Promise<ServiceHostResult> {
+  const budget = AbortSignal.timeout(30_000);
+  const bounded = signal ? AbortSignal.any([signal, budget]) : budget;
+  const idpToken = await fetchIdpJwt(target.idpUrl, requireIdpSession(home, target.idpUrl).token, bounded);
   const res = await fetch(target.endpoint, {
     method: "POST", redirect: "manual",
     headers: { "content-type": "application/json", ...(target.authorization !== undefined ? { authorization: target.authorization } : {}) },
     body: JSON.stringify({ idpToken, request }),
-    signal: AbortSignal.timeout(30_000),
+    signal: bounded,
   });
   if (res.status >= 300 && res.status < 400) throw new Error(`the service endpoint host answered ${res.status} with a redirect - redirects are refused`);
   const body = (await res.json().catch(() => ({}))) as { error?: unknown };

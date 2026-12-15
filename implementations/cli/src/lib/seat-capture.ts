@@ -10,17 +10,20 @@
  * The git work shells out to the operator's own git rather than reimplementing bundle and diff
  * formats, so a self-hoster can verify every artifact by hand with the same commands.
  */
-import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { sessionContinuityClass, type Connector, type SessionContinuityClass } from "@cotal-ai/core";
+import { SeatCaptureRefusal } from "./seat-capture-refusal.js";
 import {
   createSeatCheckpointWriter,
   type SeatCheckpoint,
   type SeatCheckpointDestination,
   type SeatCheckpointFile,
+  type SeatCheckpointRepository,
   type SeatCheckpointSession,
+  type SeatCheckpointWriter,
 } from "@cotal-ai/workspace";
 
 /** The selection rule the untracked set is produced under, recorded in the checkpoint so a
@@ -43,8 +46,58 @@ const CONTROL_DIR = ".cotal/";
  *  destination and an operator cannot disagree about what was promised. */
 export const DEFAULT_RECENCY_HORIZON_MS = 24 * 60 * 60 * 1000;
 
+/** The environment of every child of the capture. A `GIT_` variable left in the cut's environment, such as `GIT_DIR`, would make a folder answer for another repository. */
+function captureEnv(): NodeJS.ProcessEnv {
+  return Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
+}
+
 function git(cwd: string, args: string[]): Buffer {
-  return execFileSync("git", args, { cwd, maxBuffer: 1024 * 1024 * 1024, windowsHide: true });
+  return execFileSync("git", args, { cwd, env: captureEnv(), maxBuffer: 1024 * 1024 * 1024, windowsHide: true });
+}
+
+/** Whether `.git` exists, as a folder or a file, in `start` or any folder above it. Only existence is read: git's own sentences depend on its version and locale. */
+function hasGitEntry(start: string): boolean {
+  for (let dir = resolve(start); ; dir = dirname(dir)) {
+    try {
+      lstatSync(join(dir, ".git"));
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT" && (error as NodeJS.ErrnoException).code !== "ENOTDIR") return true;
+    }
+    if (dirname(dir) === dir) return false;
+  }
+}
+
+/**
+ * Whether a seat's folder is a repository the capture can bundle, or a folder with no repository.
+ * "None" needs git to answer 128 and no `.git` entry anywhere above the folder, so a damaged or
+ * unreadable repository is refused and never recorded as a folder with nothing to capture.
+ */
+function classifyFolder(cwd: string, seat: string): "repository" | "none" {
+  let folder;
+  try {
+    folder = statSync(cwd);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR")
+      throw new SeatCaptureRefusal("folder-absent", `seat ${seat}: its working folder ${cwd} does not exist on this computer, so nothing can be captured from it. Create the folder.`);
+    throw new SeatCaptureRefusal("folder-unreadable", `seat ${seat}: its working folder ${cwd} cannot be read (${code ?? "unknown error"}). Make it readable by this account.`);
+  }
+  if (!folder.isDirectory())
+    throw new SeatCaptureRefusal("folder-not-a-directory", `seat ${seat}: ${cwd} is not a folder, so nothing can be captured from it. Replace it with a folder.`);
+  const probe = spawnSync("git", ["rev-parse", "--git-dir"], { cwd, env: captureEnv(), stdio: "ignore", windowsHide: true });
+  if (probe.error) {
+    const missing = (probe.error as NodeJS.ErrnoException).code === "ENOENT";
+    throw missing
+      ? new SeatCaptureRefusal("git-missing", `seat ${seat}: git is not installed or not on PATH, so the folder ${cwd} cannot be captured. Install git.`)
+      : new SeatCaptureRefusal("git-not-run", `seat ${seat}: git could not be run in ${cwd}. Check that git works for this account.`);
+  }
+  if (probe.status === 0) return "repository";
+  if (probe.status !== 128)
+    throw new SeatCaptureRefusal("git-not-read", `seat ${seat}: git could not read ${cwd}. Check that git works there.`);
+  if (hasGitEntry(cwd))
+    throw new SeatCaptureRefusal("git-entry-unreadable", `seat ${seat}: ${cwd} is in or under a folder with a .git entry that git cannot open. Repair or remove that .git entry.`);
+  return "none";
 }
 
 export interface SeatCaptureRequest {
@@ -117,6 +170,49 @@ function storeFiles(path: string): string[] {
   return found;
 }
 
+/** The repository half of a checkpoint for a folder git reads: the base, the staged and unstaged diffs, the untracked bytes and the status, with the untracked names the capture took. */
+function captureRepository(cwd: string, staging: string, writer: SeatCheckpointWriter): { repository: SeatCheckpointRepository; names: string[] } {
+  const base = git(cwd, ["rev-parse", "HEAD"]).toString("utf8").trim();
+  if (!/^[0-9a-f]{40,64}$/.test(base))
+    throw new Error(`seat checkpoint: ${cwd} did not report a full base object id (got ${JSON.stringify(base)})`);
+  const bundlePath = join(staging, "repo.bundle");
+  git(cwd, ["bundle", "create", bundlePath, "--all"]);
+  // Two diffs, not one. A single diff against the base records the difference between that
+  // commit and the worktree without recording which parts were STAGED, so a restore from it
+  // reports every change as unstaged. Base-to-index and index-to-worktree, applied in that
+  // order, reproduce the source's `git status --porcelain`, worktree bytes and staged content
+  // together.
+  const indexDiffPath = join(staging, "repo.index.diff");
+  writeFileSync(indexDiffPath, git(cwd, ["diff", "--binary", "--cached"]));
+  const worktreeDiffPath = join(staging, "repo.worktree.diff");
+  writeFileSync(worktreeDiffPath, git(cwd, ["diff", "--binary"]));
+  // The untracked set has to travel as BYTES. Digesting a `git status` listing would record that
+  // the files exist without recording what is in them.
+  const untrackedPath = join(staging, "repo.untracked.tar");
+  const names = git(cwd, ["ls-files", "--others", "--exclude-standard", "-z"])
+    .toString("utf8").split("\0").filter(Boolean)
+    // Drop the control directory and everything under it: see UNTRACKED_SELECTION.
+    .filter((name) => name !== CONTROL_DIR.slice(0, -1) && !name.startsWith(CONTROL_DIR));
+  const namesFile = join(staging, "untracked.list");
+  writeFileSync(namesFile, names.length ? `${names.join("\0")}\0` : "");
+  execFileSync("tar", ["--null", "--files-from", namesFile, "-cf", untrackedPath], { cwd, env: captureEnv(), maxBuffer: 1024 * 1024 * 1024, windowsHide: true });
+  // The status a destination compares its promoted tree against, read under the same selection
+  // rule the untracked set was produced under. `git status --porcelain` reports the control
+  // directory the capture deliberately excludes, so a raw reading would describe a tree these
+  // bytes cannot reproduce and every restore would refuse.
+  const status = git(cwd, ["status", "--porcelain"]).toString("utf8")
+    .split("\n").filter(Boolean)
+    .filter((line) => !(line.startsWith("?? ") && (line.slice(3) === CONTROL_DIR || line.slice(3).startsWith(CONTROL_DIR))))
+    .map((line) => `${line}\n`).join("");
+
+  const bundle = writer.captureFile("repo.bundle", "bundle", bundlePath);
+  const indexDiff = writer.captureFile("repo.index.diff", "index-diff", indexDiffPath);
+  const worktreeDiff = writer.captureFile("repo.worktree.diff", "worktree-diff", worktreeDiffPath);
+  const untracked = writer.captureFile("repo.untracked.tar", "untracked", untrackedPath);
+
+  return { repository: { base, untrackedSelection: UNTRACKED_SELECTION, status, bundle, indexDiff, worktreeDiff, untracked }, names };
+}
+
 /**
  * Capture and seal. Returns the sealed record. Throws, leaving no checkpoint directory behind,
  * when anything cannot be captured: a partial checkpoint that looks complete is worse than none.
@@ -127,53 +223,20 @@ export function captureSeatCheckpoint<Entry>(
   request: SeatCaptureRequest,
 ): SeatCheckpoint<Entry> {
   const { cwd } = request;
-  const base = git(cwd, ["rev-parse", "HEAD"]).toString("utf8").trim();
-  if (!/^[0-9a-f]{40,64}$/.test(base))
-    throw new Error(`seat checkpoint: ${cwd} did not report a full base object id (got ${JSON.stringify(base)})`);
+  const folder = classifyFolder(cwd, request.name);
 
   // git writes the bundle and the diffs here first, so the checkpoint writer only ever copies a
   // finished file and digests what it copied. The parent is the checkpoint destination's own
   // parent, which the caller may not have created yet on a first cut.
   const parent = dirname(resolve(destination));
   mkdirSync(parent, { recursive: true, mode: 0o700 });
-  const staging = mkdtempSync(join(parent, "cotal-seat-capture-"));
-  const writer = createSeatCheckpointWriter(destination);
+  let staging: string | undefined;
+  let opened: SeatCheckpointWriter | undefined;
   try {
-    const bundlePath = join(staging, "repo.bundle");
-    git(cwd, ["bundle", "create", bundlePath, "--all"]);
-    // Two diffs, not one. A single diff against the base records the difference between that
-    // commit and the worktree without recording which parts were STAGED, so a restore from it
-    // reports every change as unstaged. Base-to-index and index-to-worktree, applied in that
-    // order, reproduce the source's `git status --porcelain`, worktree bytes and staged content
-    // together.
-    const indexDiffPath = join(staging, "repo.index.diff");
-    writeFileSync(indexDiffPath, git(cwd, ["diff", "--binary", "--cached"]));
-    const worktreeDiffPath = join(staging, "repo.worktree.diff");
-    writeFileSync(worktreeDiffPath, git(cwd, ["diff", "--binary"]));
-    // The untracked set has to travel as BYTES. Digesting a `git status` listing would record that
-    // the files exist without recording what is in them.
-    const untrackedPath = join(staging, "repo.untracked.tar");
-    const names = git(cwd, ["ls-files", "--others", "--exclude-standard", "-z"])
-      .toString("utf8").split("\0").filter(Boolean)
-      // Drop the control directory and everything under it: see UNTRACKED_SELECTION.
-      .filter((name) => name !== CONTROL_DIR.slice(0, -1) && !name.startsWith(CONTROL_DIR));
-    const namesFile = join(staging, "untracked.list");
-    writeFileSync(namesFile, names.length ? `${names.join("\0")}\0` : "");
-    execFileSync("tar", ["--null", "--files-from", namesFile, "-cf", untrackedPath], { cwd, maxBuffer: 1024 * 1024 * 1024, windowsHide: true });
-    // The status a destination compares its promoted tree against, read under the same selection
-    // rule the untracked set was produced under. `git status --porcelain` reports the control
-    // directory the capture deliberately excludes, so a raw reading would describe a tree these
-    // bytes cannot reproduce and every restore would refuse.
-    const status = git(cwd, ["status", "--porcelain"]).toString("utf8")
-      .split("\n").filter(Boolean)
-      .filter((line) => !(line.startsWith("?? ") && (line.slice(3) === CONTROL_DIR || line.slice(3).startsWith(CONTROL_DIR))))
-      .map((line) => `${line}\n`).join("");
-
-    const bundle = writer.captureFile("repo.bundle", "bundle", bundlePath);
-    const indexDiff = writer.captureFile("repo.index.diff", "index-diff", indexDiffPath);
-    const worktreeDiff = writer.captureFile("repo.worktree.diff", "worktree-diff", worktreeDiffPath);
-    const untracked = writer.captureFile("repo.untracked.tar", "untracked", untrackedPath);
-
+    staging = mkdtempSync(join(parent, "cotal-seat-capture-"));
+    opened = createSeatCheckpointWriter(destination);
+    const writer = opened;
+    const { repository, names } = folder === "none" ? { repository: { kind: "none" } as const, names: [] as string[] } : captureRepository(cwd, staging, writer);
     const untrackedSet = new Set(names);
     // A store file the untracked archive already carries would be captured twice and restored
     // twice, and the second placement would land on a file the extraction just wrote. Refuse at
@@ -225,13 +288,13 @@ export function captureSeatCheckpoint<Entry>(
       capturedAt: new Date().toISOString(),
       recencyHorizonMs: request.recencyHorizonMs ?? DEFAULT_RECENCY_HORIZON_MS,
       profile: request.profile,
-      repository: { base, untrackedSelection: UNTRACKED_SELECTION, status, bundle, indexDiff, worktreeDiff, untracked },
+      repository,
       session,
     });
   } catch (error) {
-    writer.cleanup();
+    opened?.cleanup();
     throw error;
   } finally {
-    rmSync(staging, { recursive: true, force: true });
+    if (staging !== undefined) rmSync(staging, { recursive: true, force: true });
   }
 }

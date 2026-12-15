@@ -15,12 +15,13 @@ export interface ConversationAuthority {
 }
 
 /** Discover without human proof, then bind every returned trust pin to the selected registration. */
-export async function discoverConversationAuthority(target: Pick<MeshTarget, "space" | "server" | "tlsRequired" | "userAuth">): Promise<ConversationAuthority> {
+export async function discoverConversationAuthority(target: Pick<MeshTarget, "space" | "server" | "tlsRequired" | "userAuth">, signal?: AbortSignal): Promise<ConversationAuthority> {
   const pinned = target.userAuth;
   if (!pinned?.endpoints?.url) throw new Error("the selected mesh has no pinned user-auth exchange");
   const url = discoveryDocumentUrl(new URL(pinned.endpoints.url));
   secureUrl(url.href);
-  const response = await fetch(url, { redirect: "manual", credentials: "omit", signal: AbortSignal.timeout(5_000) });
+  const timeout = AbortSignal.timeout(5_000);
+  const response = await fetch(url, { redirect: "manual", credentials: "omit", signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
   if (!response.ok) throw new Error(`conversation identity discovery answered HTTP ${response.status}; no identity was requested`);
   const raw = await response.text();
   const checked = checkUserBundle(raw);
@@ -101,7 +102,7 @@ function secureUrl(value: string): URL {
  *  client saw. */
 export function checkConversationMaterial(
   value: unknown, authority: ConversationAuthority, requestId: string, selection?: ConversationSelection,
-  approval?: { required: true; id?: string },
+  approval?: { required: true; id?: string }, use: "connect" | "retire" = "connect",
 ): ConversationMaterial {
   const body = object(value);
   const known = ["v", "requestId", "space", "owner", "actor", "lifecycleUid", "grant", "policy", "sentinelCreds", "exchangeUrl", "retire", "approval"];
@@ -123,7 +124,8 @@ export function checkConversationMaterial(
     if (canonicalJson(object(body.grant)) !== canonicalJson(conversationGrant(principal, decision.approved)))
       throw new Error("conversation identity grant is not the exact grant the person approved");
   }
-  if (JSON.stringify(body.policy ?? null) !== JSON.stringify(authority.bundle.policy ?? null))
+  // Ending an exact lifecycle does not adopt its event policy. Every grant and trust pin still binds it.
+  if (use === "connect" && canonicalJson(body.policy ?? null) !== canonicalJson(authority.bundle.policy ?? null))
     throw new Error("conversation identity response changed the selected event policy");
   if (body.sentinelCreds !== authority.bundle.sentinelCreds || body.exchangeUrl !== authority.bundle.userAuth.endpoints.url)
     throw new Error("conversation identity response changed the sentinel or exchange pin");
@@ -158,23 +160,20 @@ export function selectionRefusal(status: number, value: unknown): string | undef
 }
 
 /** Only a request-bound, terminal name refusal proves that this unissued request can be dropped. */
-export function nameTakenRefusal(status: number, value: unknown, requestId: string): string | undefined {
-  if (status !== 409 || !value || typeof value !== "object" || Array.isArray(value)) return undefined;
+export function nameTakenRefusal(status: number, value: unknown, requestId: string): boolean {
+  if (status !== 409 || !value || typeof value !== "object" || Array.isArray(value)) return false;
   const body = value as Record<string, unknown>;
   const keys = ["v", "requestId", "status", "error"];
   if (Object.keys(body).length !== keys.length || keys.some((key) => !Object.hasOwn(body, key)) ||
-      body.v !== 1 || body.requestId !== requestId || body.status !== "refused" || body.error !== "name-taken") return undefined;
-  return "The name is already held by one of your agents in this space. No identity was issued for this request. " +
-    "Connect with another name, or retire the earlier agent you no longer use before connecting again.";
+      body.v !== 1 || body.requestId !== requestId || body.status !== "refused" || body.error !== "name-taken") return false;
+  return true;
 }
 
 /** An older name conflict explains the refusal but does not prove that the saved request is terminal. */
-export function legacyNameTakenRefusal(status: number, value: unknown): string | undefined {
-  if (status !== 409 || !value || typeof value !== "object" || Array.isArray(value)) return undefined;
+export function legacyNameTakenRefusal(status: number, value: unknown): boolean {
+  if (status !== 409 || !value || typeof value !== "object" || Array.isArray(value)) return false;
   const body = value as Record<string, unknown>;
-  if (body.error !== "name-taken" || Object.keys(body).some((key) => !["error", "reason", "agentsUrl"].includes(key))) return undefined;
-  return "The name is already held by one of your agents in this space. The original request was retained because " +
-    "this authority did not confirm a terminal refusal; no automatic retry will be made.";
+  return body.error === "name-taken" && Object.keys(body).every((key) => ["error", "reason", "agentsUrl"].includes(key));
 }
 
 /** A request-bound, terminal agent-cap refusal. Only this versioned answer proves that a replay

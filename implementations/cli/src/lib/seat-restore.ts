@@ -31,11 +31,12 @@
  */
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, constants, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeSync } from "node:fs";
+import { closeSync, constants, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
   assertSeatCheckpointIntegrity,
+  canonicalRoot,
   type SeatCheckpoint,
   type SeatCheckpointDestination,
   type SeatCheckpointFile,
@@ -134,6 +135,12 @@ function placeSessionFile(seat: SeatRestoreRequest, file: SeatCheckpointFile, ro
   }
 }
 
+/** The captured session pointer and store files of one seat, each placed by the anchor rules. */
+function placeSessionFiles(seat: SeatRestoreRequest, root: string, created: string[]): void {
+  if (seat.checkpoint.session.pointer) placeSessionFile(seat, seat.checkpoint.session.pointer, root, created);
+  for (const file of seat.checkpoint.session.store) placeSessionFile(seat, file, root, created);
+}
+
 /** The sha256-verified pointer's own session id, refused when it is not the one this seat reopens. */
 function assertPointerSession(seat: SeatRestoreRequest, pointer: SeatCheckpointFile): void {
   const recorded = seat.checkpoint.session.sessionId ?? seat.inventorySessionId;
@@ -151,22 +158,17 @@ function assertPointerSession(seat: SeatRestoreRequest, pointer: SeatCheckpointF
 }
 
 /** Stage one seat: everything up to and including the extraction, inside `<cwd>.incoming` alone. */
-function stageSeat(seat: SeatRestoreRequest, staging: string): void {
-  // THE ONE TREE A PROMOTION MAY NOT REPLACE.
-  //
-  // A checkpoint deliberately excludes the control directory (see `UNTRACKED_SELECTION`): it holds
-  // the broker trust material, the space account, the seat's own credentials and the maintenance
-  // journal this very resume is reading, and a checkpoint carries credential references rather than
-  // values. Promotion replaces the whole `cwd`, so when the seat's `cwd` IS a workspace root, which
-  // is the ordinary layout an operator gets by running `cotal up` and `cotal spawn` in one
-  // directory, promoting a clone that cannot contain `.cotal/` moves the live control directory
-  // aside and leaves the destination with none.
-  //
-  // Moving the control directory across the promotion is not the answer: its contents are live
-  // while this command runs. So this refuses, and names the remedy rather than degrading.
-  const control = join(resolve(seat.cwd), ".cotal");
-  if (existsSync(control))
-    throw new SeatRestoreError(`seat ${seat.name}: ${resolve(seat.cwd)} holds a control directory at ${control}, and a checkpoint never carries one, so promoting the restored tree over it would move this destination's live trust material and maintenance state aside; give the seat a working tree that is not a workspace root, then resume`);
+function stageSeat(seat: SeatRestoreRequest, staging: string, workspaceControl: string): void {
+  // Promotion moves the entire cwd, including the live control directory of a workspace inside it.
+  // Resolve the cwd's parent, not its final entry: rename moves a final symlink, not its target.
+  const cwd = resolve(seat.cwd);
+  const nested = relative(join(canonicalRoot(dirname(cwd)), basename(cwd)), workspaceControl);
+  const direct = join(cwd, ".cotal");
+  const control = existsSync(direct) ? direct
+    : !isAbsolute(nested) && nested !== ".." && !nested.startsWith(`..${sep}`) && existsSync(workspaceControl)
+      ? workspaceControl : undefined;
+  if (control)
+    throw new SeatRestoreError(`seat ${seat.name}: ${cwd} holds a control directory at ${control}, and a checkpoint never carries one, so promoting the restored tree over it would move this destination's live trust material and maintenance state aside; give the seat a working tree that is not a workspace root and does not contain this workspace, then resume`);
   // The digests again, over the files as they are NOW. Gate 1 ran before custody moved; a
   // checkpoint that changed between the gate and the bytes being applied is not the admitted one.
   try {
@@ -182,15 +184,27 @@ function stageSeat(seat: SeatRestoreRequest, staging: string): void {
   // here removes it.
   if (existsSync(staging))
     throw new SeatRestoreError(`seat ${seat.name}: ${staging} already exists; a staging directory from a failed restore is evidence - inspect it and remove it by hand, then resume`);
+  const repository = seat.checkpoint.repository;
+  if ("kind" in repository) {
+    assertFolderPresent(seat, cwd);
+    return;
+  }
   const parent = dirname(staging);
   mkdirSync(parent, { recursive: true });
-  const repository = seat.checkpoint.repository;
   run("git", ["clone", "--quiet", join(seat.directory, repository.bundle.path), staging], parent, seat.name, "cloning the bundle");
   run("git", ["rev-parse", "--verify", `${repository.base}^{commit}`], staging, seat.name, `verifying the recorded base ${repository.base}`);
   run("git", ["checkout", "--quiet", "--detach", repository.base], staging, seat.name, "checking out the recorded base");
   run("git", ["apply", "--binary", "--allow-empty", "--index", join(seat.directory, repository.indexDiff.path)], staging, seat.name, "applying the index diff");
   run("git", ["apply", "--binary", "--allow-empty", join(seat.directory, repository.worktreeDiff.path)], staging, seat.name, "applying the worktree diff");
   run("tar", ["-xf", join(seat.directory, repository.untracked.path)], staging, seat.name, "extracting the untracked archive");
+}
+
+/** A seat whose folder is no repository is restored by leaving its folder where it is, so the folder has to be there: a launch that fails after custody is claimed is the worse state. */
+function assertFolderPresent(seat: SeatRestoreRequest, cwd: string): void {
+  let kind: "directory" | "other" | "absent" = "absent";
+  try { kind = lstatSync(cwd).isDirectory() ? "directory" : "other"; } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  if (kind !== "directory")
+    throw new SeatRestoreError(`seat ${seat.name}: its working folder ${cwd} ${kind === "absent" ? "does not exist" : "is not a folder"} on this computer, and its checkpoint holds no repository to restore it from. ${kind === "absent" ? "Create the folder" : "Replace it with a folder"}, then resume.`);
 }
 
 /**
@@ -234,26 +248,32 @@ function supersede(cwd: string, seat: string): string {
  * whole set can be retried once the refusal is understood.
  */
 export function restoreSeatCheckpoints(options: SeatRestoreOptions): void {
+  const workspaceControl = join(canonicalRoot(options.root), ".cotal");
   const staged = options.seats.map((seat) => ({ seat, staging: `${resolve(seat.cwd)}.incoming` }));
-  for (const { seat, staging } of staged) stageSeat(seat, staging);
+  for (const { seat, staging } of staged) stageSeat(seat, staging, workspaceControl);
 
   const promoted: Array<{ cwd: string; staging: string; superseded?: string }> = [];
   const created: string[] = [];
   try {
     for (const { seat, staging } of staged) {
       const cwd = resolve(seat.cwd);
+      const repository = seat.checkpoint.repository;
+      if ("kind" in repository) {
+        placeSessionFiles(seat, options.root, created);
+        options.onPromoted?.({ name: seat.name, cwd });
+        continue;
+      }
       const superseded = existsSync(cwd) ? supersede(cwd, seat.name) : undefined;
       renameSync(staging, cwd);
       promoted.push({ cwd, staging, ...(superseded ? { superseded } : {}) });
       // Before the status is read, for the same reason the capture read it with the store in place:
       // a store file inside the tree is part of the state the checkpoint recorded.
-      if (seat.checkpoint.session.pointer) placeSessionFile(seat, seat.checkpoint.session.pointer, options.root, created);
-      for (const file of seat.checkpoint.session.store) placeSessionFile(seat, file, options.root, created);
+      placeSessionFiles(seat, options.root, created);
       // The bytes landed and git accepted them; this is the only check that sees a restore which
       // applied cleanly and still produced a different index.
       const status = run("git", ["status", "--porcelain"], cwd, seat.name, "re-reading the restored working tree status");
-      if (status !== seat.checkpoint.repository.status)
-        throw new SeatRestoreError(`seat ${seat.name}: the restored tree reports a different status than the checkpoint recorded\n  recorded: ${JSON.stringify(seat.checkpoint.repository.status)}\n  restored: ${JSON.stringify(status)}`);
+      if (status !== repository.status)
+        throw new SeatRestoreError(`seat ${seat.name}: the restored tree reports a different status than the checkpoint recorded\n  recorded: ${JSON.stringify(repository.status)}\n  restored: ${JSON.stringify(status)}`);
       options.onPromoted?.({ name: seat.name, cwd, ...(superseded ? { superseded } : {}) });
     }
   } catch (error) {

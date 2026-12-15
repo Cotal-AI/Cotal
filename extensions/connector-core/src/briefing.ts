@@ -9,6 +9,7 @@
  * reads the text each harness receives, and `pnpm check:docsbundle` fails when the page drifts.
  */
 import { feedbackLine, type AgentConfig } from "./config.js";
+import { DELEGATION_GUIDANCE } from "./delegation.js";
 import { CHANNEL_GUIDANCE, MESH_FIRST_STEER, ORIENTATION_BOOTSTRAP, TOOL_STEER, WORKFLOW_STEER } from "./orientation.js";
 import { cotalToolSpecs } from "./tool-specs.js";
 
@@ -58,7 +59,7 @@ export function briefing(config: AgentConfig, harness: BriefingHarness, offered?
   const tools = new Set(cotalToolSpecs(config, harness, undefined, offered).map((spec) => spec.name));
   const meshFirst = tools.has("cotal_spawn") ? MESH_FIRST_STEER :
     "Keep multi-agent work on the mesh. Use cotal_dm or cotal_anycast to reach a peer so the work stays visible to the user and addressable by peers. " +
-    "Use a harness subagent only for a self-contained job nobody else needs to follow.";
+    DELEGATION_GUIDANCE;
   const guidance = [
     ORIENTATION_BOOTSTRAP,
     TOOL_STEER,

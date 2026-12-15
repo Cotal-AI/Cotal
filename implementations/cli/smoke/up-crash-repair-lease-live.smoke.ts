@@ -12,7 +12,9 @@
  *       broker-gone window) exits on its own with no pidfile and leaves its row: `down --yes` on an
  *       80-column terminal waits the row out, wraps the line that says so, and exits 0. Before the
  *       fix it read that row as a live daemon and refused.
- *   M1  manager SIGKILLed, repair at once: the new manager waits out the dead pid's row, and `up` exits 0.
+ *   M1  manager SIGKILLed, repair at once: `up` exits 0 and the new manager holds the lease. It waits out
+ *       the dead pid's row when that row was still there at its create. A row that lapsed first needs no
+ *       wait, and the manager's timestamped log and the row's write time say which it was.
  *   M2  manager SIGKILLed while something keeps rewriting its row: the new manager refuses at the
  *       first rewrite, and `up` exits 1. A live holder is never waited past.
  *   D1  broker SIGKILLed just after the daemon renews its row, so the daemon exits on its own:
@@ -37,7 +39,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { connect, credsAuthenticator } from "@nats-io/transport-node";
 import { Kvm } from "@nats-io/kv";
-import { CotalEndpoint, deliveryBucket, deliveryLeaseHolderFor, idFromCreds, LEASE_TTL_MS, leaseKey, mintCreds, newIdentity } from "@cotal-ai/core";
+import { CotalEndpoint, deliveryBucket, deliveryLeaseHolderFor, idFromCreds, LEASE_TTL_MS, leaseKey, MANAGER_LEASE_ATTEMPT_MS, MANAGER_LEASE_TTL_MS, mintCreds, newIdentity } from "@cotal-ai/core";
 import { canonicalLocalProcessPath, deliveryCredsKey, DELIVERY_LOGFILE, DELIVERY_PIDFILE, getSpaceAuth, MANAGER_LOGFILE, MANAGER_PIDFILE, parsePid, workspaceSecretStore } from "@cotal-ai/workspace";
 import { assertSmokeSandboxDown, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
@@ -214,23 +216,57 @@ try {
     }
   }
 
+  /** A started endpoint that can read this space's manager lease rows. */
+  const leaseEndpoint = async (name: string): Promise<CotalEndpoint> => {
+    const auth = (await getSpaceAuth(workspaceSecretStore(root), SPACE))!;
+    const id = newIdentity();
+    const ep = new CotalEndpoint({ space: SPACE, servers: SERVER, creds: await mintCreds(auth, id, "supervisor"), card: { id: id.id, name, kind: "endpoint" }, consume: false, watchChannels: false, watchPresence: false, registerPresence: false });
+    ep.on("error", () => {});
+    await ep.start();
+    return ep;
+  };
+
   // M1
+  // The instance id comes from the live row, before the crash, so it is known whether or not the dead row
+  // has lapsed by the time it is read again.
+  type LeaseRow = Awaited<ReturnType<CotalEndpoint["readOwnManagerLease"]>>;
+  const readLease = async <T>(read: (ep: CotalEndpoint) => Promise<T>): Promise<T> => {
+    const ep = await leaseEndpoint("lease-reader");
+    try { return await read(ep); } finally { await ep.stop(); }
+  };
+  const instanceId = (await readLease((ep) => ep.readManagerLease()))?.instanceId;
+  ok("M1 the running manager's lease row names its instance", instanceId !== undefined);
   const deadManager = await crash(MANAGER_PIDFILE, "manager");
+  // The row lapses MANAGER_LEASE_TTL_MS after the broker's stamp of its last write. Whether the new manager
+  // found it at its create depends on how long `up` took to get there, so the cell records the stamp now
+  // (undefined if the row has already lapsed) and takes the create's time from the manager's own log. The
+  // reader is closed while `up` runs, which blocks this process.
+  const deadRow: LeaseRow = await readLease((ep) => ep.readOwnManagerLease(instanceId!));
   const m1 = up();
+  const holder: LeaseRow = await readLease((ep) => ep.readOwnManagerLease(instanceId!));
   ok("M1 repair up after a manager SIGKILL exits 0", m1.status === 0, m1.out);
   ok("M1 the manager is restored by that one run", /restored in the background: manager/.test(m1.out) && alive(pidOf(MANAGER_PIDFILE)), m1.out);
   ok(
-    "M1 the new manager waited out the dead pid's lease",
-    readLog(MANAGER_LOGFILE).includes(`its lease is still held by pid ${deadManager}, which is not running on this host; waiting`),
-    readLog(MANAGER_LOGFILE).slice(-1500),
+    "M1 the new manager holds the instance's lease, and the dead pid does not",
+    holder !== undefined && holder.info.pid === pidOf(MANAGER_PIDFILE) && holder.info.pid !== deadManager,
+    { deadRow: deadRow?.info, holder: holder?.info, managerPid: pidOf(MANAGER_PIDFILE) },
+  );
+  const managerLog = readLog(MANAGER_LOGFILE);
+  const createdAt = [...managerLog.matchAll(/^(\d{4}-\d\d-\d\dT[\d:.]+Z) manager startup: acquiring the instance liveness lease$/gm)].at(-1)?.[1];
+  const createAt = createdAt === undefined ? undefined : Date.parse(createdAt);
+  const lapsesAt = deadRow === undefined ? undefined : deadRow.created + MANAGER_LEASE_TTL_MS;
+  // The create goes out just after that line and its answer can take one attempt deadline, so a row that
+  // lapses within that margin of the line may have been seen either way, and neither outcome is required.
+  const heldAtCreate = createAt !== undefined && lapsesAt !== undefined && createAt + MANAGER_LEASE_ATTEMPT_MS < lapsesAt;
+  const waited = managerLog.includes(`its lease is still held by pid ${deadManager}, which is not running on this host; waiting`);
+  ok(
+    "M1 the new manager logged its create, and waited out the dead pid's lease when that row was still there at it",
+    createAt !== undefined && (!heldAtCreate || waited),
+    { createAt: createdAt, rowWrittenAt: deadRow === undefined ? undefined : new Date(deadRow.created).toISOString(), rowLapsesAt: lapsesAt === undefined ? undefined : new Date(lapsesAt).toISOString(), heldAtCreate, waited, log: managerLog.slice(-1500) },
   );
 
   // M2
-  const auth = (await getSpaceAuth(workspaceSecretStore(root), SPACE))!;
-  const supId = newIdentity();
-  const sup = new CotalEndpoint({ space: SPACE, servers: SERVER, creds: await mintCreds(auth, supId, "supervisor"), card: { id: supId.id, name: "lease-rewriter", kind: "endpoint" }, consume: false, watchChannels: false, watchPresence: false, registerPresence: false });
-  sup.on("error", () => {});
-  await sup.start();
+  const sup = await leaseEndpoint("lease-rewriter");
   try {
     const crashedManager = await crash(MANAGER_PIDFILE, "manager");
     const held = await sup.readManagerLease();

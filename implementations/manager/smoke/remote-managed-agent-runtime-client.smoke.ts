@@ -28,9 +28,9 @@ import { Kvm } from "@nats-io/kv";
 import { jetstreamManager } from "@nats-io/jetstream";
 import {
   createSpaceAuth, createEndpointStreams, ensureAuthorityStores, epAuthBucket, epgateKey, EpEnvelopeError,
-  isReachable, mintLifecycleUid, newIdentity, parseRemoteManagedAgentRuntimeCreateRequest,
+  isReachable, mintLifecycleUid, newIdentity, parseRemoteDelegatedUserIntentExecutionResult, parseRemoteManagedAgentRuntimeCreateRequest,
   parseRemoteManagedAgentRuntimeStatusRequest, remoteManagedAgentRuntimeResult, remoteManagerActors, serverConfig,
-  type ManagedAgentRuntimeReadiness, type ManagedAgentRuntimeState, type RemoteManagedAgentEnrollmentResult,
+  type ManagedAgentRuntimeReadiness, type ManagedAgentRuntimeState, type RemoteDelegatedUserIntentExecutionRequest, type RemoteManagedAgentEnrollmentResult,
   type RemoteManagedAgentRuntimeRequest,
 } from "@cotal-ai/core";
 import { userAuthStateDir } from "@cotal-ai/workspace";
@@ -187,7 +187,8 @@ try {
     let fromOlder: unknown;
     try { fromOlder = remoteManagedAgentEnrollmentMaterial(older, enroll); }
     catch (e) { fromOlder = (e as Error).message; }
-    check("an older host that omits runtimeIntent still enrolls", JSON.stringify(fromOlder) === JSON.stringify(material), fromOlder);
+    check("an older host that omits runtimeIntent and root expiry still enrolls unchanged",
+      JSON.stringify(fromOlder) === JSON.stringify(material), fromOlder);
     let fromCurrent: unknown;
     try { fromCurrent = remoteManagedAgentEnrollmentMaterial({ ...older, runtimeIntent: { state: "reserved" } }, enroll); }
     catch (e) { fromCurrent = (e as Error).message; }
@@ -197,6 +198,19 @@ try {
       () => remoteManagedAgentEnrollmentMaterial({ ...older, runtimeIntent: { state: "bound" } } as never, enroll), /runtimeIntent other than/);
     throws("a runtimeIntent carrying a provider handle is refused",
       () => remoteManagedAgentEnrollmentMaterial({ ...older, runtimeIntent: { state: "reserved", handle: "prov-123" } } as never, enroll), /runtimeIntent other than/);
+    const withExpiry = { ...material, rootExpiresAt: 1_700_000_000_000 };
+    let returnedExpiry: unknown;
+    try { returnedExpiry = remoteManagedAgentEnrollmentMaterial({ ...older, material: withExpiry }, enroll); }
+    catch (e) { returnedExpiry = (e as Error).message; }
+    check("a valid root expiry is preserved in enrollment material", returnedExpiry === withExpiry, returnedExpiry);
+    for (const rootExpiresAt of [null, "1700000000000", 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+      throws(`enrollment material refuses root expiry ${JSON.stringify(rootExpiresAt)}`,
+        () => remoteManagedAgentEnrollmentMaterial({ ...older, material: { ...material, rootExpiresAt } } as never, enroll), /positive safe integer/);
+    }
+    const extraMaterial = { ...withExpiry, unexpected: true };
+    throws("enrollment material still refuses unknown fields with a valid root expiry",
+      () => remoteManagedAgentEnrollmentMaterial({ ...older, material: extraMaterial }, enroll), /non-closed result/);
+    checkDelegatedRootExpiry(enroll, material, withExpiry);
     // Only the returned exchange URL varies: HTTPS and loopback IP literals are allowed, names
     // over HTTP are not. Keep literal expectations independent of the validator under test.
     for (const [url, allowed] of [
@@ -242,6 +256,29 @@ try {
   rmSync(tmp, { recursive: true, force: true });
   releaseBroker();
 }
-const EXPECTED = 21;
+const EXPECTED = 32;
 console.log(`\nMANAGED-AGENT-RUNTIME-CLIENT SMOKE ${fail === 0 && pass + fail === EXPECTED ? "OK ✅" : "FAILED ❌"}  (${pass} passed, ${fail} failed, expected ${EXPECTED})`);
 process.exit(fail === 0 && pass + fail === EXPECTED ? 0 : 1);
+
+function checkDelegatedRootExpiry(
+  enrollment: ReturnType<typeof remoteManagedAgentEnrollmentRequest>,
+  material: RemoteManagedAgentEnrollmentResult["material"],
+  withExpiry: RemoteManagedAgentEnrollmentResult["material"],
+): void {
+  const request: RemoteDelegatedUserIntentExecutionRequest = {
+    ...enrollment, actor: "cli", kind: "manager-delegated-user-intent-execution", accountPublicKey: auth.account.pub,
+    assignmentRevision: 1, intentId: mintLifecycleUid(),
+    execute: { operation: "launch", target: { actor: enrollment.target.actor, tokenHash: enrollment.target.tokenHash } },
+  };
+  const result = {
+    v: 1, kind: request.kind, operation: "launch", space, instanceId: request.instanceId, managerLifecycleUid: request.managerLifecycleUid,
+    requestId: request.requestId, serveEpoch: request.serveEpoch, intentId: request.intentId,
+  };
+  for (const supplied of [material, withExpiry]) {
+    const parsed = parseRemoteDelegatedUserIntentExecutionResult({ ...result, material: supplied }, request);
+    check(`delegated launch preserves enrollment material with root expiry ${supplied.rootExpiresAt === undefined ? "omitted" : "present"}`,
+      parsed.operation === "launch" && parsed.material === supplied);
+  }
+  throws("delegated launch refuses a malformed root expiry",
+    () => parseRemoteDelegatedUserIntentExecutionResult({ ...result, material: { ...material, rootExpiresAt: null } }, request), /positive safe integer/);
+}

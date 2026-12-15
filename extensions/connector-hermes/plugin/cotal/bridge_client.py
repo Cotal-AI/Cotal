@@ -21,6 +21,7 @@ import uuid
 from typing import Any, Callable, Optional
 
 from .control_exchange import ClientExchange, ExchangeRefused, bridge_token, control_key, socket_dir_problem
+from .native import managed_inventory_available
 from .transport import PipeStream, dial
 
 _BACKOFF_S = 2.0
@@ -127,7 +128,8 @@ class BridgeClient:
                 if self._sock is None:
                     continue
                 if os.name != "nt":
-                    self._send({"t": "subscribe", "token": self._token})  # (re)subscribe after every (re)connect
+                    native_inventory = managed_inventory_available()
+                    self._send({"t": "subscribe", "token": self._token, "nativeTasks": native_inventory, "nativeCheckpoints": native_inventory})
                 self._send({"t": "busy", "count": self._busy})
                 if os.name == "nt":
                     buf = b""
@@ -211,7 +213,8 @@ class BridgeClient:
         if isinstance(sock, PipeStream):
             try:
                 exchange = ClientExchange(sock, self._token)
-                exchange.open({"t": "subscribe"})
+                native_inventory = managed_inventory_available()
+                exchange.open({"t": "subscribe", "nativeTasks": native_inventory, "nativeCheckpoints": native_inventory})
                 exchange.reply(1.0)
                 exchange.continue_on_pipe()
                 sock.settimeout(None)
@@ -250,7 +253,7 @@ class BridgeClient:
             cb = self._on_turn
             if cb:
                 cb(frame)
-        elif t in ("interrupt", "usage", "commands", "model") or (os.name == "nt" and t == "shutdown"):
+        elif t in ("interrupt", "usage", "commands", "model", "model_choices", "native", "native_act", "fork_source") or (os.name == "nt" and t == "shutdown"):
             cb = self._on_request
             if cb:
                 cb(frame)
@@ -300,10 +303,13 @@ class BridgeClient:
         """Tell the sidecar whether the gateway took turn ``turn_id``."""
         self._send({"t": "turn_taken", "id": turn_id} if error is None else {"t": "turn_refused", "id": turn_id, "error": error})
 
-    def busy(self, count: int) -> None:
-        """Report how many Cotal messages and turns the gateway has in progress."""
+    def busy(self, count: int, *, checkpoints_changed: bool = False) -> None:
+        """Report the busy count and, on completion, a content-free operator transcript hint."""
         self._busy = count
-        self._send({"t": "busy", "count": count})
+        frame = {"t": "busy", "count": count}
+        if checkpoints_changed:
+            frame["checkpointsChanged"] = True
+        self._send(frame)
 
     def answer(self, request_id: str, data: Optional[dict] = None, error: Optional[str] = None, code: Optional[str] = None) -> None:
         """Answer the sidecar's request ``request_id`` with its data, or why it failed. ``code`` names a

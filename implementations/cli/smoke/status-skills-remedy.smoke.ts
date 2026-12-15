@@ -245,9 +245,9 @@ try {
   assert.doesNotMatch(compact.stdout, /^  Claude (?:plugin|wake channel):/m);
 
   const guide = readFileSync(join(repoRoot, "docs", "connect-claude.mdx"), "utf8");
-  const start = guide.split("### Start the mesh\n")[1]?.split("```")[1];
+  const start = guide.split("### Check the installation\n")[1]?.split("```")[1];
   const command = start?.match(/^cotal (status.*)$/m)?.[1];
-  assert.ok(command, "the guide provides a status command in Start the mesh");
+  assert.ok(command, "the guide provides a status command in Check the installation");
   const wide = await run(command.split(/\s+/), configured.env, configured.cwd);
   assert.equal(wide.code, 0, wide.stderr);
   assert.match(wide.stdout, /^  Claude plugin: +(?:● )?current \(user scope\)$/m);

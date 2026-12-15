@@ -4,14 +4,17 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import test from 'node:test';
 import {
   EXPECTED_PROJECT_TRUST_ENV,
   EXPECTED_PROJECT_TRUST_MCP,
   EXPECTED_PROJECT_TRUST_OPTION,
+  buildIsolatedProfile,
   buildStandinClaude,
   expectedTrustRemedy,
+  removeProfileDirs,
+  windowsProfileDir,
   validProjectTrustLaunchRecord,
   validProjectTrustRefusalRecord,
   verifyProjectTrustEvidence,
@@ -359,6 +362,36 @@ test('cleanup is not done while a recorded process is still alive', async () => 
   let seen = false;
   clock = 0;
   await waitUntilGone([4321], () => { const gone = seen; seen = true; return gone; }, () => { clock += 200; return Promise.resolve(); }, () => clock);
+});
+
+test('a Windows profile is built without XDG_CONFIG_HOME and a failed build removes only its own folders', () => {
+  const scratch = mkdtempSync(join(tmpdir(), 'project-trust-profile-'));
+  const cells = join(scratch, '.cotal-cells');
+  const cellRoot = join(scratch, 'work', 'cell-one');
+  const previous = process.env.USERPROFILE;
+  process.env.USERPROFILE = scratch;
+  try {
+    const dir = windowsProfileDir('primary', cellRoot, 'win32');
+    assert.equal(dir, join(cells, `project-trust-${basename(cellRoot)}-primary`));
+    assert.notEqual(windowsProfileDir('primary', join(scratch, 'work', 'cell-two'), 'win32'), dir);
+    assert.equal(windowsProfileDir('primary', cellRoot, 'linux'), undefined);
+    const built = buildIsolatedProfile({}, dir, join(scratch, 'bin'), join(scratch, 'tmp'), 'win32');
+    assert.equal(built.env.XDG_CONFIG_HOME, undefined);
+    assert.equal(existsSync(join(dir, 'config')), false);
+    assert.equal(existsSync(built.home), true);
+    assert.equal(built.configDir, join(built.home, 'AppData', 'Roaming', 'cotal'));
+    const kept = join(cells, 'project-trust-other');
+    mkdirSync(kept, { recursive: true });
+    removeProfileDirs([dir, scratch, join(scratch, 'elsewhere', 'primary')]);
+    assert.equal(existsSync(dir), false);
+    assert.equal(existsSync(scratch), true);
+    assert.equal(existsSync(kept), true);
+    assert.equal(basename(dirname(dir)), '.cotal-cells');
+  } finally {
+    if (previous === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previous;
+    rmSync(scratch, { recursive: true, force: true });
+  }
 });
 
 test('both phases require Linux, macOS and Windows project-trust-migration cells', () => {

@@ -91,6 +91,7 @@ async function checkPackageLockOverride(
   root: string,
   digest: (path: string) => string,
   check: (name: string, value: boolean) => void,
+  checkSeedCollision: (registry: string) => Promise<void>,
 ): Promise<void> {
   const strippedEnv: NodeJS.ProcessEnv = Object.fromEntries(
     Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_") && !key.toLowerCase().startsWith("npm_config_")),
@@ -215,29 +216,33 @@ async function checkPackageLockOverride(
     const address = server.address();
     assert.ok(address && typeof address !== "string");
     registryUrl = `http://127.0.0.1:${address.port}`;
+    await checkSeedCollision(registryUrl);
 
     const { dir, userNpmrc, env, entry } = makeIsolated(join(root, "lock-override-installed"));
     env.npm_config_registry = registryUrl;
-    const extPrefix = await queryExtRoot(entry, dir, env);
-    const lockPath = join(extPrefix, "package-lock.json");
+    const selectedPrefix = () => queryExtRoot(entry, dir, env);
+    let extPrefix = await selectedPrefix();
+    const lockPath = () => join(extPrefix, "package-lock.json");
     const run = async (args: string[], opts?: { cwd?: string; env?: NodeJS.ProcessEnv }): Promise<{ code: number; stdout: string; stderr: string }> => {
+      let out: { stdout: string; stderr: string };
       try {
-        const out = await execFileAsync(process.execPath, [entry, ...args], {
+        out = await execFileAsync(process.execPath, [entry, ...args], {
           cwd: opts?.cwd ?? dir, env: { ...env, ...opts?.env }, timeout: 180_000, maxBuffer: 16 * 1024 * 1024,
         });
-        return { code: 0, stdout: out.stdout, stderr: out.stderr };
       } catch (err) {
         const e = err as { code?: number; stdout?: string; stderr?: string };
         return { code: typeof e.code === "number" ? e.code : 1, stdout: e.stdout ?? "", stderr: e.stderr ?? "" };
       }
+      extPrefix = await selectedPrefix();
+      return { code: 0, stdout: out.stdout, stderr: out.stderr };
     };
     const builtInPkgs = [
       "@cotal-ai/connector-claude-code", "@cotal-ai/connector-opencode", "@cotal-ai/connector-codex",
       "@cotal-ai/connector-hermes", "@cotal-ai/connector-jcode", "@cotal-ai/pi", "@cotal-ai/web",
     ];
     const lockCoversBuiltIns = (): boolean => {
-      if (!existsSync(lockPath)) return false;
-      const lock = JSON.parse(readFileSync(lockPath, "utf8")) as { packages?: Record<string, { version?: string }> };
+      if (!existsSync(lockPath())) return false;
+      const lock = JSON.parse(readFileSync(lockPath(), "utf8")) as { packages?: Record<string, { version?: string }> };
       return builtInPkgs.every(name => lock.packages?.[`node_modules/${name}`]?.version === version);
     };
 
@@ -261,11 +266,11 @@ async function checkPackageLockOverride(
       && verified.code === 0 && !/reinstalling every built-in|Reconciling built-in/.test(verified.stdout + verified.stderr)
       && selfCurrent.code === 0 && selfCurrent.stdout.includes("installed package closure is current")
       && lockCoversBuiltIns() && readFileSync(userNpmrc).equals(npmrcBefore),
-      { repaired, verified, selfCurrent, hasLock: existsSync(lockPath) });
+      { repaired, verified, selfCurrent, hasLock: existsSync(lockPath()) });
 
     // Environment npm_config_package_lock=false and managed <extensions>/.npmrc package-lock=false both write package-lock.json and converge.
     writeFileSync(userNpmrc, "");
-    rmSync(lockPath);
+    rmSync(lockPath());
     const envRepair = await run(["update"], { env: { npm_config_package_lock: "false" } });
     const envVerify = await run(["update"], { env: { npm_config_package_lock: "false" } });
     checkWithDiag("env npm_config_package_lock=false: update writes package-lock.json and next update verifies built-ins",
@@ -273,30 +278,30 @@ async function checkPackageLockOverride(
       && envVerify.code === 0 && !/reinstalling every built-in|Reconciling built-in/.test(envVerify.stdout + envVerify.stderr),
       { envRepair, envVerify });
 
-    const prefixNpmrc = join(extPrefix, ".npmrc");
-    writeFileSync(prefixNpmrc, "package-lock=false\n");
-    const prefixNpmrcBefore = readFileSync(prefixNpmrc);
-    rmSync(lockPath);
+    const prefixNpmrc = () => join(extPrefix, ".npmrc");
+    writeFileSync(prefixNpmrc(), "package-lock=false\n");
+    const prefixNpmrcBefore = readFileSync(prefixNpmrc());
+    rmSync(lockPath());
     const pfxRepair = await run(["update"]);
     const pfxVerify = await run(["update"]);
     checkWithDiag("extensions/.npmrc package-lock=false: update writes package-lock.json, next update verifies built-ins, and prefix .npmrc is untouched",
       pfxRepair.code === 0 && lockCoversBuiltIns()
       && pfxVerify.code === 0 && !/reinstalling every built-in|Reconciling built-in/.test(pfxVerify.stdout + pfxVerify.stderr)
-      && readFileSync(prefixNpmrc).equals(prefixNpmrcBefore),
+      && readFileSync(prefixNpmrc()).equals(prefixNpmrcBefore),
       { pfxRepair, pfxVerify });
-    rmSync(prefixNpmrc);
+    rmSync(prefixNpmrc());
 
     // Stale prefix without package-lock.json: first update reinstalls built-ins once and writes package-lock.json, second update changes nothing.
     writeFileSync(userNpmrc, "package-lock=false\n");
-    rmSync(lockPath);
+    rmSync(lockPath());
     const staleFirst = await run(["update"]);
-    const lockDigestAfterFirst = existsSync(lockPath) ? digest(lockPath) : "";
+    const lockDigestAfterFirst = existsSync(lockPath()) ? digest(lockPath()) : "";
     const staleSecond = await run(["update"]);
     checkWithDiag("stale prefix without package-lock.json repairs built-ins once and next update changes nothing",
       staleFirst.code === 0 && /reinstalling every built-in: the prefix lock is unreadable/.test(staleFirst.stdout + staleFirst.stderr)
       && lockCoversBuiltIns()
       && staleSecond.code === 0 && !/reinstalling every built-in|Reconciling built-in/.test(staleSecond.stdout + staleSecond.stderr)
-      && digest(lockPath) === lockDigestAfterFirst,
+      && digest(lockPath()) === lockDigestAfterFirst,
       { staleFirst, staleSecond });
 
     assert.deepEqual(unexpectedRequests, []);
@@ -409,10 +414,11 @@ async function main(): Promise<void> {
       const seeded = child([entry, "ext", "seed"]);
       assert.equal(seeded.status, 0, seeded.stdout + seeded.stderr);
       const after = child([entry, "ext", "root"]);
-      check("initial seeding keeps the advertised installed root", after.status === 0 && after.stdout === before.stdout && existsSync(expected));
       const helpAfter = child([entry, "acp", "--help"]);
       check("initial seeding keeps the installed ACP command", helpAfter.status === 0 && helpAfter.stdout === helpBefore.stdout);
       const listAfter = child([entry, "ext", "list", "--json"]);
+      check("initial seeding publishes an installed root reported by both commands", after.status === 0 && listAfter.status === 0
+        && after.stdout.trim() === JSON.parse(listAfter.stdout).result.root && existsSync(after.stdout.trim()));
       const items = listAfter.status === 0 ? JSON.parse(listAfter.stdout).result.items as { pkg: string; seeded: boolean }[] : [];
       check("initial seeding keeps ACP alongside the seven built-ins", items.some(item => item.pkg === "@cotal-ai/acp" && !item.seeded) && items.filter(item => item.seeded).length === 7);
     }
@@ -462,9 +468,9 @@ async function main(): Promise<void> {
     }
     // A fresh seed child installs in place. The renamed Claude bundle already owns the same
     // providers, so the real seed refuses after npm installs the candidate and must remove it.
-    {
+    const checkSeedCollision = async (registry: string) => {
       const dir = join(root, "seed-refusal");
-      const { prefix, cli, offline } = sandbox(dir);
+      const { prefix, cli, env, offline } = sandbox(dir);
       const alternateName = "cotal-ext-copy-claude";
       const alternate = join(dir, alternateName);
       mkdirSync(alternate);
@@ -474,7 +480,14 @@ async function main(): Promise<void> {
       assert.equal(added.status, 0, added.stderr);
       const manifestPath = join(prefix, "extensions.json");
       const manifestBefore = readFileSync(manifestPath, "utf8");
-      const refused = cli(["ext", "seed", "--force"], { ...offline, COTAL_ALLOW_CHECKOUT_SEED: "1" });
+      const { dependencies } = JSON.parse(readFileSync(join(source, "package.json"), "utf8")) as { dependencies: Record<string, string> };
+      const npm = resolveOnPath("npm", env);
+      assert.ok(npm, "npm must be on PATH");
+      const cacheEnv = { ...env, ...offline, npm_config_registry: registry };
+      await execFileAsync(npm, ["cache", "add", ...Object.entries(dependencies).map(([name, range]) => `${name}@${range}`)], {
+        cwd: dir, env: { ...cacheEnv, npm_config_offline: "false" }, shell: process.platform === "win32", timeout: 60_000,
+      });
+      const refused = cli(["ext", "seed", "--force"], { ...cacheEnv, COTAL_ALLOW_CHECKOUT_SEED: "1" });
       const collision = refused.status === 1 && refused.stderr.includes('failed to seed connector "claude"')
         && refused.stderr.includes(`already provided by installed extension ${alternateName}@1.0.0`);
       if (!collision) console.error(refused.stdout + refused.stderr);
@@ -492,7 +505,7 @@ async function main(): Promise<void> {
       check("seed: the installed connector stays a copy with unchanged bytes",
         !lstatSync(kept).isSymbolicLink() && digest(join(kept, "index.js")) === sourceDigest);
       check("seed: the surviving core peer matches the running CLI", realpathSync(join(kept, "node_modules", "@cotal-ai", "core")) === hostCore);
-    }
+    };
     for (const [form, exports] of [
       ["nested", { ".": { import: "./greet.mjs" } }],
       ["shorthand", { import: "./greet.mjs" }],
@@ -603,7 +616,7 @@ registry.register({ kind: "command", name: "greet-fallback", summary: "Fallback 
       check(`${name}: diagnosis keeps the validated peer floor`, added.stderr.includes("The installed @cotal-ai/workspace is BEHIND") && added.stderr.includes(">=99.0.0") && !added.stderr.includes("is corrupt or unreadable"));
       check(`${name}: failed add leaves no installed candidate`, !existsSync(join(prefix, "node_modules", name)));
     }
-    await checkPackageLockOverride(repo, root, digest, check);
+    await checkPackageLockOverride(repo, root, digest, check, checkSeedCollision);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

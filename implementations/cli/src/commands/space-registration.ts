@@ -29,7 +29,7 @@ import {
   meshFile,
   readMeshRegistry,
   personaDir,
-  pinnedFetch,
+  pinnedRegistrationFetch,
   PinnedFetchRefused,
   preparedRecordSpace,
   preparedRootRemedy,
@@ -342,7 +342,7 @@ export async function addFromBundle(name: string | undefined, v: AddValues, prom
     if ((await io.confirm({ message: `Fetch trust pins from ${disco}?`, initialValue: false })) !== true) return undefined;
     let res: Response;
     try {
-      res = await pinnedFetch(disco.toString(), `--from ${disco}`);
+      res = await pinnedRegistrationFetch(disco.toString(), `--from ${disco}`);
     } catch (e) {
       if (e instanceof PinnedFetchRefused) throw refuse("UNSUPPORTED", e.message, target);
       throw refuse("TARGET_UNAVAILABLE", `could not fetch ${disco} (${(e as Error).message})`, target);
@@ -360,7 +360,7 @@ export async function addFromBundle(name: string | undefined, v: AddValues, prom
   const root = take(checkRoot(v.root, process.cwd()), spaceTarget);
   take(checkMode(space, root, [], "user", true), spaceTarget);
   const replaced = registrationBeforeAdd(space, v.force === true, spaceTarget, presentation) !== undefined;
-  take(await verifyUserExchange(bundle.userAuth.endpoints.url, userExchangeIssuer(bundle.space)), spaceTarget);
+  take(await verifyUserExchange(bundle.userAuth.endpoints.url, userExchangeIssuer(bundle.space), "registration"), spaceTarget);
   take(await checkEnforcementAt("user", server, space, root, v.server === undefined ? "the bundle's server" : "--server"), spaceTarget);
   const rows: [string, string][] = [
     ["space", space],
@@ -506,6 +506,11 @@ export async function spaceCreate(name: string, rootFlag: string | undefined, ad
 /** Where a space this machine starts stands at a root: prepared now, prepared before, or started
  *  there before. */
 export type LocalSpaceState = "created" | "prepared" | "started";
+
+/** Only an omitted root can use the command's default folder. */
+export function validateRootFlag(root: string | undefined): void {
+  if (root !== undefined && !root.trim()) throw usage("--root cannot be empty", "pass --root <dir> with the intended project folder");
+}
 
 /** A local space must have a name that `up` can start. */
 export function validateLocalSpaceName(name: string): void {

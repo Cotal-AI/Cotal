@@ -14,7 +14,7 @@ const ROOT = join(import.meta.dirname, "..", "..", "..");
 const BIN = join(ROOT, "bin", "dist", "cotal.js");
 const home = mkdtempSync(join(tmpdir(), "cotal-setup-start-"));
 const host = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_") && !["FORCE_COLOR", "NO_COLOR"].includes(key)));
-const env: Record<string, string | undefined> = { ...host, HOME: home, USERPROFILE: home, COTAL_HOME: join(home, "home"), XDG_CONFIG_HOME: join(home, "xdg"), COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_NO_PROMPT: "1", NO_COLOR: "1" };
+const env: Record<string, string | undefined> = { ...host, HOME: home, USERPROFILE: home, LOCALAPPDATA: home, DO_NOT_TRACK: "1", COTAL_HOME: join(home, "home"), XDG_CONFIG_HOME: join(home, "xdg"), COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_NO_PROMPT: "1", NO_COLOR: "1" };
 for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
 Object.assign(process.env, env);
 const { check, finish } = createSuite();
@@ -289,6 +289,7 @@ try {
       if (listening) await new Promise<void>((resolve, reject) => socket.close((error) => error ? reject(error) : resolve()));
     }
   }
+  check("setup fixture commands create no telemetry identity", !existsSync(join(home, process.platform === "win32" ? "Cotal" : ".cotal", "telemetry.json")));
   finish();
 } finally {
   // This reservation belongs to the fixture. Remove it before cleanup so a refused

@@ -37,6 +37,8 @@ import { epjStreamName, epfStreamName, canonDurable, IDEMPOTENCY_HORIZON_MS_DEFA
 import { recordsBucket } from "./endpoint-records.js";
 import { AUTHORITY_STORE_IMMUTABLE_FLAGS, WRITE_ONCE_PER_KEY, ensureIssuedStores, issuedStoreStreamNames } from "./issued-authority.js";
 import { admissionBucket, ensureAdmissionStore } from "./run-admission.js";
+import { readStream } from "./stream-read.js";
+import { addUnlessSettled } from "./settled-adds.js";
 
 // Re-exported so the binding module presents the complete §13.12 name table even though the
 // journal/records helpers own the definitions their own logic is written against.
@@ -368,7 +370,7 @@ export async function createEndpointStreams(
   space: string,
   opts: EndpointStreamOptions = {},
 ): Promise<void> {
-  for (const definition of endpointDataStreamConfigs(space, opts)) await jsm.streams.add(definition);
+  for (const definition of endpointDataStreamConfigs(space, opts)) await addUnlessSettled(jsm, definition);
   await ensureContractStore(jsm, space);
   await ensureAuthorityStores(jsm, kvm, space);
   // The issued-authority stores (SPEC 13.15) and the run admission store (SPEC 14.8) join the
@@ -462,15 +464,16 @@ export async function ensureContractStore(jsm: JetStreamManager, space: string):
   const definition = endpointContractStreamConfig(space);
   const name = definition.name;
   const hardening = WRITE_ONCE_PER_KEY;
-  if (await jsm.streams.info(name).catch(() => undefined) === undefined) {
+  const existing = await readStream(jsm, name);
+  let settled = existing;
+  if (existing === undefined) {
     await jsm.streams.add(definition);
   } else {
     // Upgrade path: an EPC stream from a pre-hardening release lacks the per-subject cap. Add it
     // idempotently (a live update of max_msgs_per_subject + discard settings is allowed and, tested,
     // leaves a CLEAN store's artifacts intact). A stream that WON'T take the update surfaces at the
     // verify below.
-    const info = await jsm.streams.info(name);
-    const cur = info.config;
+    const cur = existing.config;
     if (cur.max_msgs_per_subject !== 1 || cur.discard !== DiscardPolicy.New || cur.discard_new_per_subject !== true) {
       // HEAL-OR-FAIL, never cement (critic upgrade-trim residual): applying max_msgs_per_subject:1
       // TRIMS each subject to its NEWEST message. On a CLEAN legacy store (create-only, ≤1 message
@@ -482,13 +485,15 @@ export async function ensureContractStore(jsm: JetStreamManager, space: string):
       // daemon silently trim-cementing a pre-existing shadow. (Fresh deploys are born at config B and
       // never reach this; the check only guards a legacy store that was shadowed before its first
       // config-B boot.)
-      const { messages, num_subjects } = info.state;
+      const { messages, num_subjects } = existing.state;
       if (messages > 0 && (num_subjects === undefined || messages > num_subjects))
         throw new Error(`the contract store ${name} is a pre-hardening stream that cannot be proven clean (${messages} messages across ${String(num_subjects)} subjects) - a subject holding more than one message means a shadow-append predates this immutability upgrade, and applying the per-subject cap would TRIM to the newest (shadow) message and delete the honest artifact; reprovision a clean store rather than cement the shadow (SPEC 13.7/13.12)`);
       await jsm.streams.update(name, { ...cur, ...hardening });
+      settled = undefined;
     }
   }
-  const cfg = (await jsm.streams.info(name)).config as StreamConfig & { discard_new_per_subject?: boolean };
+  // A store this call added or updated is read back; one it found clean is already read.
+  const cfg = (settled ?? await jsm.streams.info(name)).config as StreamConfig & { discard_new_per_subject?: boolean };
   assertContractStoreConfig(cfg, space);
 }
 
@@ -531,19 +536,21 @@ export async function ensureAuthorityStores(jsm: JetStreamManager, kvm: Kvm, spa
   const definitions = endpointAuthorityStoreDefinitions(space);
   const recordBucket = definitions.records.bucket;
   const recordStream = `KV_${recordBucket}`;
-  if (await jsm.streams.info(recordStream).catch(() => undefined) === undefined) {
+  // A store found here is verified from that read; one this call created is read back.
+  const foundRecords = await readStream(jsm, recordStream);
+  if (foundRecords === undefined) {
     await kvm.create(recordBucket, definitions.records.createOptions);
     const recordConfig = (await jsm.streams.info(recordStream)).config;
     await jsm.streams.update(recordStream, { ...recordConfig, ...definitions.records.hardenAfterCreate });
   }
-  const recordCfg = (await jsm.streams.info(recordStream)).config;
+  const recordCfg = (foundRecords ?? await jsm.streams.info(recordStream)).config;
   assertRecordsStoreConfig(recordCfg, space);
 
   const authBucket = definitions.auth.bucket;
   const authStream = `KV_${authBucket}`;
-  if (await jsm.streams.info(authStream).catch(() => undefined) === undefined)
-    await kvm.create(authBucket, definitions.auth.createOptions);
-  const authCfg = (await jsm.streams.info(authStream)).config as StreamConfig & { allow_msg_ttl?: boolean };
+  const foundAuth = await readStream(jsm, authStream);
+  if (foundAuth === undefined) await kvm.create(authBucket, definitions.auth.createOptions);
+  const authCfg = (foundAuth ?? await jsm.streams.info(authStream)).config as StreamConfig & { allow_msg_ttl?: boolean };
   assertAuthStoreConfig(authCfg, space);
 }
 
@@ -562,9 +569,9 @@ export async function createSessionsStore(jsm: JetStreamManager, kvm: Kvm, space
   const definition = endpointSessionStoreDefinition(space);
   const bucket = definition.bucket;
   const stream = `KV_${bucket}`;
-  if (await jsm.streams.info(stream).catch(() => undefined) === undefined)
-    await kvm.create(bucket, definition.createOptions);
-  const cfg = (await jsm.streams.info(stream)).config as StreamConfig & { allow_msg_ttl?: boolean };
+  const found = await readStream(jsm, stream);
+  if (found === undefined) await kvm.create(bucket, definition.createOptions);
+  const cfg = (found ?? await jsm.streams.info(stream)).config as StreamConfig & { allow_msg_ttl?: boolean };
   assertSessionsStoreConfig(cfg, space);
 }
 

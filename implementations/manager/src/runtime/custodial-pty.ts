@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { homedir } from "node:os";
 import { discardLaunchArtifacts, type AgentHandle, type AttachSession, type LaunchSpec, type RuntimeReference } from "@cotal-ai/core";
 import type { CustodialRuntime, RuntimeReapEvidence } from "./index.js";
-import { adoptSeatSync, launchSeat, loadSeat, reapSeat, seatId, unsupportedTransport, type SeatRecord } from "@cotal-ai/seat";
+import { adoptSeatSync, launchSeat, loadSeat, reapSeat, seatId, unsupportedTransport, type LaunchSeatOpts, type SeatRecord } from "@cotal-ai/seat";
 
 /** Where custodial pty seats keep their records: `COTAL_SEAT_ROOT`, else `~/.cotal/seats`. */
 export function custodyRoot(): string {
@@ -21,6 +21,7 @@ export class CustodialPtyRuntime implements CustodialRuntime {
   readonly kind = "pty" as const;
   readonly streamsTerminal = true;
   readonly supportsRelease = true;
+  readonly sleepPolicy = "stop" as const;
   /**
    * Private cache of active SeatRecords keyed by custody reference id, populated on spawn and adopt
    * and pruned on reap or release. Custody records are retained on disk across seat exit so that
@@ -30,7 +31,12 @@ export class CustodialPtyRuntime implements CustodialRuntime {
    */
   private readonly records = new Map<string, SeatRecord>();
 
-  constructor(private readonly root: string = custodyRoot()) {
+  /** `assignment` names the space and Manager instance every seat this runtime launches serves, so
+   *  its custodian accepts that Manager's protocol 2 claim. Without one, seats speak protocol 1. */
+  constructor(
+    private readonly root: string = custodyRoot(),
+    private readonly assignment?: { space: string; managerInstanceId: string },
+  ) {
     mkdirSync(this.root, { recursive: true, mode: 0o700 });
   }
 
@@ -43,7 +49,14 @@ export class CustodialPtyRuntime implements CustodialRuntime {
   }
 
   spawn(name: string, spec: LaunchSpec, cwd: string, reference?: RuntimeReference): AgentHandle {
+    return this.spawnWrapped(name, spec, cwd, reference, undefined);
+  }
+
+  /** {@link spawn}, with the custodian started through `wrapper` (see `LaunchSeatOpts.wrapper`), and held
+   *  for the next claim after its holder releases it when `holdLifecycleUid` is given. */
+  spawnWrapped(name: string, spec: LaunchSpec, cwd: string, reference: RuntimeReference | undefined, wrapper: LaunchSeatOpts["wrapper"], holdLifecycleUid?: string): AgentHandle {
     try {
+      if (spec.headless) throw new Error("The custodial terminal runtime cannot supervise a headless connector.");
       if (process.platform !== "linux") throw unsupportedTransport();
       if (reference !== undefined && reference.kind !== "pty")
         throw new Error(`cannot spawn under runtime kind "${reference.kind}" with pty`);
@@ -59,6 +72,9 @@ export class CustodialPtyRuntime implements CustodialRuntime {
       spec: { command: spec.command, args: spec.args, env: spec.env ?? {}, confirm: spec.confirm, confirmBefore: spec.confirmBefore, confirmReady: spec.confirmReady, confirmBlockers: spec.confirmBlockers, artifacts: spec.artifacts },
       cwd,
       ...(reference ? { id: reference.id } : {}),
+      ...this.assignment,
+      ...(wrapper ? { wrapper } : {}),
+      ...(holdLifecycleUid === undefined ? {} : { holdLifecycleUid }),
     });
     this.records.set(rec.id, rec);
     const seat = adoptSeatSync(rec);
@@ -66,7 +82,11 @@ export class CustodialPtyRuntime implements CustodialRuntime {
       ...seat,
       release: () => {
         this.records.delete(rec.id);
-        seat.close();
+        seat.release();
+      },
+      releaseConfirmed: (timeoutMs?: number) => {
+        this.records.delete(rec.id);
+        return seat.releaseConfirmed(timeoutMs);
       },
     } as AgentHandle;
   }
@@ -81,7 +101,11 @@ export class CustodialPtyRuntime implements CustodialRuntime {
       ...seat,
       release: () => {
         this.records.delete(rec.id);
-        seat.close();
+        seat.release();
+      },
+      releaseConfirmed: (timeoutMs?: number) => {
+        this.records.delete(rec.id);
+        return seat.releaseConfirmed(timeoutMs);
       },
     } as AgentHandle;
   }

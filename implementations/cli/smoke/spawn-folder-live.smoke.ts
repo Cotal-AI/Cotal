@@ -260,10 +260,12 @@ try {
         createRes.status === 1 && createRes.stderr.includes("--root cannot be empty") && findPreparedSpace("empty7562") === undefined,
         { status: createRes.status, stderr: createRes.stderr.slice(0, 200) });
 
-      const addRes = cli("space", "add", "emptyadd7562", "--server", SERVER, "--root", blank, "--force");
-      check(`#7562: space add --root ${JSON.stringify(blank)} refuses with exit 1 without registering a space`,
-        addRes.status === 1 && addRes.stderr.includes("--root cannot be empty") && findMesh("emptyadd7562") === undefined,
-        { status: addRes.status, stderr: addRes.stderr.slice(0, 200) });
+      for (const command of ["space", "meshes"]) {
+        const addRes = cli(command, "add", "emptyadd7562", "--server", SERVER, "--root", blank, "--force");
+        check(`#7562: ${command} add --root ${JSON.stringify(blank)} refuses with exit 1 without registering a space`,
+          addRes.status === 1 && addRes.stderr.includes("--root cannot be empty") && findMesh("emptyadd7562") === undefined,
+          { status: addRes.status, stderr: addRes.stderr.slice(0, 200) });
+      }
 
       const svcRes = cli("service", "add", "emptysvc7562", "--exec", "echo hi", "--cwd", blank, "--space", SPACE);
       check(`#7562: service add --cwd ${JSON.stringify(blank)} refuses with exit 1 without saving definition`,
@@ -323,6 +325,11 @@ try {
       stop.status === 2 && stop.stderr === "" && receipt?.command === "stop" && receipt.outcome === "refused"
       && receipt.error?.code === "TARGET_UNAVAILABLE" && receipt.error.remedy === "run `cotal up` there to restart",
       { status: stop.status, stdout: stop.stdout, stderr: stop.stderr });
+    const plain = cli("stop", "absent", "--plain", ...pin);
+    check(`plain stop ${pin.length ? "with" : "without"} a manager pin refuses TARGET_UNAVAILABLE with exit 2 after down`,
+      plain.status === 2 && plain.stdout === "" && /Code:\s+TARGET_UNAVAILABLE/.test(plain.stderr)
+      && plain.stderr.includes("run `cotal up` there to restart"),
+      { status: plain.status, stdout: plain.stdout, stderr: plain.stderr });
   }
   const stopped = await pty(["spawn", "default", "-d", "--on", on]);
   check("a launch on a stopped mesh is refused TARGET_UNAVAILABLE with no question asked",

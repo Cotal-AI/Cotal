@@ -458,7 +458,7 @@ const VERBS = ["start", "resume", "ps", "journal", "answer", "amend", "revoke", 
   const write = process.stdout.write;
   try {
     writeFileSync(program, example("workflows", "## An example program", "js"));
-    writeFileSync(handler, example("cli-runs", "### Offline commands", "json"));
+    writeFileSync(handler, example("cli-runs-reference", "### Offline commands", "json"));
     process.stdout.write = ((chunk: string | Uint8Array) => { chunks.push(String(chunk)); return true; }) as typeof process.stdout.write;
     await runWorkflow({ values: { handler, json: true }, positionals: ["simulate", program], raw: [] });
   } finally {

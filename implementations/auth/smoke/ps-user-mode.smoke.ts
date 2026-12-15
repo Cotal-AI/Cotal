@@ -574,14 +574,20 @@ try {
         firstPage.items.some((m) => m.parts.some((p) => p.kind === "text" && p.text === historyText)));
       const internals = held as unknown as { conn: { nc: import("@nats-io/transport-node").NatsConnection; js: import("@nats-io/jetstream").JetStreamClient } };
       const predecessor = internals.conn.nc;
-      const get = internals.conn.js.consumers.get.bind(internals.conn.js.consumers);
+      const bind = internals.conn.js.consumers.getConsumerFromInfo;
       let enteredPull!: () => void;
       const entered = new Promise<void>((resolve) => { enteredPull = resolve; });
       const release = new Promise<void>((resolve) => { releasePull = resolve; });
-      internals.conn.js.consumers.get = async (...args) => {
-        const consumer = await get(...args);
-        enteredPull();
-        await release;
+      // A read step binds its consumer from the create reply, synchronously, and then pulls with
+      // `consume`: the channel holds rows, so the whole-channel read pulls before its final INFO.
+      internals.conn.js.consumers.getConsumerFromInfo = function (...args: Parameters<typeof bind>) {
+        const consumer = bind.apply(this, args);
+        const consume = consumer.consume.bind(consumer);
+        consumer.consume = async (...consumeArgs) => {
+          enteredPull();
+          await release;
+          return consume(...consumeArgs);
+        };
         return consumer;
       };
       const pending = held.channelHistoryPage("general").then(

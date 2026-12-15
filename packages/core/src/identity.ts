@@ -167,6 +167,8 @@ export interface NatsUserClaims {
   sub?: { allow?: string[]; deny?: string[] };
   /** The account that ISSUED this user (for a data-account cred, the data account). */
   issuer_account?: string;
+  /** The user's tags; a Cotal credential carries its `principal:<owner>.<actor>` tag here. */
+  tags?: string[];
 }
 
 /** The decoded (UNVERIFIED) claims of a creds file's user JWT — shared parse for every local

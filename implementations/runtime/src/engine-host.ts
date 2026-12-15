@@ -162,7 +162,7 @@ function rehydrate(failed: WorkerRunFailed, store: WitnessedStore): Error {
     case "cancelled":
       return new Cancelled(failed.reason);
     case "released":
-      return new RunReleased(failed.reason);
+      return new RunReleased(failed.reason, failed.pending === true, failed.handover === true);
     case "held":
       return new RunHeld(failed.step, failed.reason, failed.pending);
     // An effect failure carries its domain across whole, because callers branch on `kind` exactly as

@@ -275,9 +275,11 @@ assert.ok(!backupPerms.pub.allow.some((subject) => subject.includes("RESTORE") |
 const inspectRegistry = backupProfilePermissions(space, connId, {
   operation: "inspect",
   selection: "registry",
-}) as { pub: { allow: string[] } };
+}) as { pub: { allow: string[] }; sub: { allow: string[] } };
 assert.deepEqual(inspectRegistry.pub.allow, [
   "$JS.API.STREAM.NAMES",
+  `$JS.API.STREAM.INFO.KV_cotal_display_labels_${space}`,
+  `$JS.API.CONSUMER.LIST.KV_cotal_display_labels_${space}`,
   `$JS.API.STREAM.INFO.${inventory.registry[0]}`,
   `$JS.API.CONSUMER.LIST.${inventory.registry[0]}`,
 ]);
@@ -285,8 +287,22 @@ assert.ok(!inspectRegistry.pub.allow.some((subject) => subject.includes("MSG.GET
 const inspectFull = backupProfilePermissions(space, connId, {
   operation: "inspect",
   selection: "full",
-}) as { pub: { allow: string[] } };
-assert.equal(inspectFull.pub.allow.length, 1 + inventory.full.length * 2);
+}) as { pub: { allow: string[] }; sub: { allow: string[] } };
+assert.equal(inspectFull.pub.allow.length, 1 + (inventory.full.length + 1) * 2);
+assert.ok(inspectFull.pub.allow.includes(`$JS.API.CONSUMER.LIST.KV_cotal_display_labels_${space}`));
+const inspectCovered = [...spaceBackupInventory(space, false, true).full];
+assert.deepEqual(inspectFull.pub.allow, [
+  "$JS.API.STREAM.NAMES",
+  ...inspectCovered.flatMap((stream) => [`$JS.API.STREAM.INFO.${stream}`, `$JS.API.CONSUMER.LIST.${stream}`]),
+]);
+assert.ok(inspectCovered.includes(`KV_cotal_display_labels_${space}`));
+assert.equal(inspectCovered.length, 13);
+assert.deepEqual(inspectFull.sub, { allow: [`_INBOX_${connId}.>`] });
+assert.deepEqual(inspectRegistry.sub, { allow: [`_INBOX_${connId}.>`] });
+assert.ok(inspectFull.pub.allow.every((subject) => /^\$JS\.API\.(STREAM\.NAMES|(STREAM\.INFO|CONSUMER\.LIST)\.[A-Za-z0-9_-]+)$/.test(subject)));
+
+const restoreInventory = restoreProfilePermissions(space, connId, { operation: "inventory" });
+assert.deepEqual(restoreInventory, { pub: { allow: ["$JS.API.STREAM.NAMES"] }, sub: { allow: [`_INBOX_${connId}.>`] } });
 
 const restoreInit = restoreProfilePermissions(space, connId, {
   operation: "initiate",

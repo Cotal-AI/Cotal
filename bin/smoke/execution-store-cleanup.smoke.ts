@@ -46,7 +46,7 @@ if (["linux", "darwin"].includes(process.platform)) {
     assert.equal(existsSync(dirname(first.root)), true, "third publication retains oldest generation");
     assert.equal(selectExecutionProgram(installed).root, third.root);
     assert.equal(existsSync(second.root), true, "previous remains for rollback and loaded processes");
-    assert.equal(JSON.parse(readFileSync(executionDescriptorPath(installed), "utf8")).previous, undefined);
+    assert.deepEqual(JSON.parse(readFileSync(executionDescriptorPath(installed), "utf8")).previous, { id: second.id, version: second.version, inventorySha256: second.inventorySha256 }, "the descriptor names the generation it replaced");
     assert.equal(warnings.length, 0);
 
     mkdirSync(join(store, ".installing-Ab1234"));
@@ -191,6 +191,7 @@ if (["linux", "darwin"].includes(process.platform)) {
     const otherInstall = join(scratch, "shared/lib/node_modules/cotal-ai");
     cpSync(installed, otherInstall, { recursive: true });
     // An in-place package-manager copy has no descriptor in its new store yet.
+    cpSync(join(import.meta.dirname, "../dist/cotal.js"), join(otherInstall, "dist/cotal.js"));
     const legacy: { journal: string; root: string }[] = [];
     for (const version of ["0.5.0", "0.6.0", "0.7.0"]) {
       writeFileSync(join(source, "package.json"), JSON.stringify({ name: "cotal-ai", version, bin: { cotal: "./dist/cotal.js" } }));

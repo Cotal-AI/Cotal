@@ -313,10 +313,12 @@ class MemoryHidden implements HiddenSessions {
   add(id: string) { this.ids.add(id); }
 }
 
-function connect(open: () => Promise<Mesh>, terminal = true, canSignIn = async () => true) {
+function connect(open: () => Promise<Mesh>, terminal = true, canSignIn = async () => true, forms = false) {
   const updates: SessionNotification[] = [];
   const asked: RequestPermissionRequest[] = [];
   const answers: { pick: (r: RequestPermissionRequest) => RequestPermissionResponse | Promise<RequestPermissionResponse> } = { pick: () => ({ outcome: { outcome: "cancelled" } }) };
+  const elicited: { message: string; requestedSchema: unknown }[] = [];
+  const formReply: { reply: () => unknown } = { reply: () => ({ action: "cancel" }) };
   const hidden = new MemoryHidden();
   const links = new MemoryLinks();
   const logs: string[] = [];
@@ -325,13 +327,24 @@ function connect(open: () => Promise<Mesh>, terminal = true, canSignIn = async (
   const conn = client({ name: "smoke" })
     .onNotification(methods.client.session.update, ({ params }) => void updates.push(params))
     .onRequest(methods.client.session.requestPermission, async ({ params }) => { asked.push(params); return answers.pick(params); })
+    .onRequest(methods.client.elicitation.create, async ({ params }) => { elicited.push(params as { message: string; requestedSchema: unknown }); return formReply.reply() as never; })
     .connect(app);
-  const init = conn.agent.request(methods.agent.initialize, { protocolVersion: PROTOCOL_VERSION, clientCapabilities: terminal ? { auth: { terminal: true } } : {} });
-  return { agent: conn.agent, conn, updates, hidden, links, init, asked, answers, logs };
+  const init = conn.agent.request(methods.agent.initialize, { protocolVersion: PROTOCOL_VERSION, clientCapabilities: { ...(terminal ? { auth: { terminal: true } } : {}), ...(forms ? { elicitation: { form: {} } } : {}) } as never });
+  return { agent: conn.agent, conn, updates, hidden, links, init, asked, answers, logs, elicited, formReply };
 }
 const errorOf = async (p: Promise<unknown>): Promise<{ code?: number; message?: string; data?: unknown } | undefined> => {
   try { await p; return undefined; } catch (e) { return e as { code?: number; message?: string; data?: unknown }; }
 };
+const finish = (): never => {
+  rmSync(dir, { recursive: true, force: true });
+  console.log(`\n${pass} passed, ${fail} failed`);
+  process.exit(fail ? 1 : 0);
+};
+
+if (process.argv.includes("--thread-titles")) {
+  await threadTitles();
+  finish();
+}
 
 // initialize and sign-in
 {
@@ -1262,6 +1275,69 @@ check("a thread's agent name is a valid user-mode actor token", (() => { try { r
   c.conn.close();
 }
 
+// Review-7 Y2: a form's accept sends only the one option the person was shown. A prompt with two
+// form options, one for this time and one that persists, is not offered as a form: the bridge never
+// picks one of them. A prompt with one form option names it, its effect and how long it lasts.
+{
+  const space = new FakeMesh();
+  space.serving = { interrupt: true, turn: true, images: true, usage: true };
+  const c = connect(async () => space, true, async () => true, true);
+  await c.init;
+  const at = new Date().toISOString();
+  const form = { schema: { type: "object", properties: { reason: { type: "string", title: "Reason" } } } };
+  const twoForms: PromptContent = {
+    kind: "permission", title: "Grant access?", form,
+    options: [
+      { id: "once", label: "Allow with reason", effect: "proceed", form: "required" },
+      { id: "forever", label: "Always allow with reason", effect: "proceed", persists: "every session", form: "required" },
+      { id: "deny", label: "Deny", effect: "refuse" },
+    ],
+    source: { harness: "claude", toolCallId: "tc-form2" },
+  } as PromptContent;
+  const oneForm: PromptContent = { ...twoForms, options: [twoForms.options[1]!, twoForms.options[2]!], source: { harness: "claude", toolCallId: "tc-form1" } } as PromptContent;
+  const promptOf = (id: string, content: PromptContent): AgentPrompt => ({ id, digest: agentPromptDigest(content), openedAt: at, expiresAt: at, state: { kind: "open" }, content });
+  const prompts = new Map<string, AgentPrompt>();
+  let seq = 1;
+  space.onAgentCall = (_seat, command, args) => {
+    switch (command) {
+      case "prompts": return { runtime: { id: "rt", startedAt: 1 }, seq, open: [...prompts.values()].map((p) => ({ id: p.id, digest: p.digest, openedAt: at, expiresAt: at, state: p.state, kind: p.content.kind, title: p.content.title, contentBytes: 1 })), closed: [] };
+      case "prompt": return { prompt: prompts.get(args.id as string) };
+      case "prompt-answer": return { state: { kind: "sent" } };
+      case "commands": return { supported: true, commands: [] };
+      case "turn": return { id: "turn1" };
+      case "usage": return { supported: false };
+    }
+    throw new AgentCallFailed(`unexpected ${command}`, "unimplemented");
+  };
+  const answered = () => space.agentCalls.filter((x) => x.command === "prompt-answer");
+  c.formReply.reply = () => ({ action: "accept", content: { reason: "needed" } });
+  c.answers.pick = (r) => ({ outcome: { outcome: "selected", optionId: r.options.find((o) => o.kind === "reject_once")!.optionId } });
+  const s = await c.agent.request(methods.agent.session.new, { cwd: dir, mcpServers: [] });
+  space.script = { before: [[{ type: "RUN_STARTED", runId: "r1" }]], after: [] };
+  const first = within(c.agent.request(methods.agent.session.prompt, { sessionId: s.sessionId, prompt: [{ type: "text", text: "go" }] }), 10_000);
+  await tick(50);
+  const seat: SeatRef = { name: "acp-s1", owner: "local", actor: "actor-acp-s1", lifecycleUid: "life-acp-s1" };
+  prompts.set("f2", promptOf("f2", twoForms));
+  space.counters.set(seat.actor, { runtime: "rt", open: 1, seq });
+  await tick(700);
+  const sent2 = answered().filter((a) => a.args.id === "f2");
+  check("Y2: a prompt with two form options is not answered with a form option the person was never shown", !sent2.some((a) => a.args.option === "once" || a.args.option === "forever"), sent2.map((a) => a.args));
+  check("...it is not sent to the client as one form", c.elicited.length === 0, c.elicited.map((e) => e.message));
+  prompts.delete("f2");
+  prompts.set("f1", promptOf("f1", oneForm));
+  seq += 1;
+  space.counters.set(seat.actor, { runtime: "rt", open: 1, seq });
+  await tick(700);
+  const message = c.elicited.at(-1)?.message ?? "";
+  check("Y2 control: a prompt with one form option is a form whose message names that option, its effect and how long it lasts", message.includes("Always allow with reason") && message.includes("allows it") && message.includes("every session"), message);
+  const sent1 = answered().filter((a) => a.args.id === "f1");
+  check("...and accepting it sends that option with the values", sent1.length === 1 && sent1[0]!.args.option === "forever" && (sent1[0]!.args.values as { reason?: string } | undefined)?.reason === "needed", sent1.map((a) => a.args));
+  space.present.set(seat.actor, "idle");
+  space.emit(seat, [{ type: "RUN_FINISHED", runId: "r1" }]);
+  await first;
+  c.conn.close();
+}
+
 // The seat's agent endpoint: the prompts its harness opens and the commands it runs.
 {
   const space = new FakeMesh();
@@ -1311,7 +1387,8 @@ check("a thread's agent name is a valid user-mode actor token", (() => { try { r
   c.answers.pick = (r) => ({ outcome: { outcome: "selected", optionId: r.options.find((o) => o.kind === "allow_once")!.optionId } });
   const s = await c.agent.request(methods.agent.session.new, { cwd: dir, mcpServers: [] });
   space.script = { before: [[{ type: "RUN_STARTED", runId: "r1" }]], after: [] };
-  const first = within(c.agent.request(methods.agent.session.prompt, { sessionId: s.sessionId, prompt: [{ type: "text", text: "go" }] }));
+  // One turn spans every prompt cell below, about 7 s of their waits, so it gets a longer bound.
+  const first = within(c.agent.request(methods.agent.session.prompt, { sessionId: s.sessionId, prompt: [{ type: "text", text: "go" }] }), 15_000);
   await tick(50);
   const seat: SeatRef = { name: "acp-s1", owner: "local", actor: "actor-acp-s1", lifecycleUid: "life-acp-s1" };
   space.counters.set(seat.actor, { runtime: "rt", open: 1, seq });
@@ -1332,6 +1409,146 @@ check("a thread's agent name is a valid user-mode actor token", (() => { try { r
   space.counters.set(seat.actor, { runtime: "rt", open: 2, seq });
   await tick(600);
   check("a prompt whose content does not match its digest is not asked", c.asked.length === 1 && callsOf("prompt").some((x) => x.args.id === "p2"), c.asked.length);
+  const twins = { ...content, options: [content.options[0]!, { ...content.options[2]!, id: "yes" }] };
+  prompts.set("p3", { id: "p3", digest: agentPromptDigest(twins), openedAt: at, expiresAt: at, state: { kind: "open" }, content: twins });
+  seq = 4;
+  space.counters.set(seat.actor, { runtime: "rt", open: 3, seq });
+  await tick(600);
+  check("a prompt whose options share an id is not asked, though its digest matches", c.asked.length === 1 && callsOf("prompt").some((x) => x.args.id === "p3"), c.asked.length);
+  // The list still shows p4 open, but its full read is already sent: the most advanced state wins.
+  const sentState: AgentPrompt["state"] = { kind: "sent", answer: { by: { id: "local.owner", uid: "u1", authority: "owner" }, option: "yes", effect: "proceed", at }, delivery: "unconfirmed" };
+  prompts.set("p4", { ...promptOf("p4"), state: { kind: "open" } });
+  const full = new Map<string, AgentPrompt>([["p4", { ...promptOf("p4"), state: sentState }], ["p5", promptOf("p1")]]);
+  prompts.set("p5", promptOf("p5"));
+  const listed = space.onAgentCall;
+  space.onAgentCall = (s2, command, args) => command === "prompt" && full.has(args.id as string) ? { prompt: full.get(args.id as string) } : listed!(s2, command, args);
+  const listsBefore = callsOf("prompts").length;
+  seq = 5;
+  space.counters.set(seat.actor, { runtime: "rt", open: 5, seq });
+  await tick(600);
+  check("a listed prompt whose full read is already sent is not asked", c.asked.length === 1 && callsOf("prompt").some((x) => x.args.id === "p4"), c.asked.map((a) => a.toolCall.toolCallId));
+  check("a full read that answers with another prompt's id is not asked", c.asked.length === 1 && callsOf("prompt").some((x) => x.args.id === "p5"), c.asked.length);
+  check("that mismatched read leaves the list unread, so it is read again", callsOf("prompt").filter((x) => x.args.id === "p5").length >= 2 && callsOf("prompts").length > listsBefore + 1,
+    { p5: callsOf("prompt").filter((x) => x.args.id === "p5").length, lists: callsOf("prompts").length - listsBefore });
+  space.onAgentCall = listed;
+  prompts.delete("p4"); prompts.delete("p5");
+  // Review-4 C2 (ACP_OFFER_AFTER_REPLACEMENT): a valid full read of rt's prompt is out when presence
+  // moves to rt2 with no prompts. The reply then lands, correctly addressed and digest-valid, and is
+  // not asked; nor is one held from rt once presence shows another runtime.
+  let releaseFull!: () => void;
+  const fullGate = new Promise<void>((r) => { releaseFull = r; });
+  prompts.set("p6", promptOf("p6"));
+  space.onAgentCall = (s2, command, args) => command === "prompt" && args.id === "p6" ? fullGate.then(() => ({ prompt: promptOf("p6") })) : listed!(s2, command, args);
+  const askedBefore = c.asked.length;
+  seq = 6;
+  space.counters.set(seat.actor, { runtime: "rt", open: 2, seq });
+  await tick(400);
+  check("ACP_OFFER_AFTER_REPLACEMENT: the full read of rt's prompt is out (control)", callsOf("prompt").some((x) => x.args.id === "p6") && c.asked.length === askedBefore, c.asked.length - askedBefore);
+  space.counters.set(seat.actor, { runtime: "rt2", open: 0, seq: 1 });
+  prompts.delete("p6");
+  releaseFull();
+  await tick(600);
+  check("ACP_OFFER_AFTER_REPLACEMENT: a valid prompt of rt whose read lands after presence moved to rt2 is not asked", c.asked.length === askedBefore, c.asked.slice(askedBefore).map((a) => a.toolCall.toolCallId));
+  space.counters.delete(seat.actor);
+  await tick(400);
+  check("...and presence with no prompt counter asks nothing held", c.asked.length === askedBefore, c.asked.length - askedBefore);
+  // Review-5 R3: the same process reports a newer counter while a full read of its prompt is out.
+  // The reply lands valid, but the snapshot is known dirty: nothing is asked until a list says the
+  // prompt is still open. With open:0 the next list drops it; with the prompt still listed it is asked.
+  for (const stillOpen of [false, true]) {
+    let releaseOld!: () => void;
+    const oldGate = new Promise<void>((r) => { releaseOld = r; });
+    const pid = stillOpen ? "p8" : "p7";
+    prompts.set(pid, promptOf(pid));
+    let held = true;
+    space.onAgentCall = (s2, command, args) => command === "prompt" && args.id === pid && held ? oldGate.then(() => ({ prompt: promptOf(pid) })) : listed!(s2, command, args);
+    const before = c.asked.length;
+    seq += 10;
+    space.counters.set(seat.actor, { runtime: "rt", open: 1, seq });
+    await tick(400);
+    // The same runtime moves on: its prompt is answered elsewhere (open:0), or another one opens.
+    if (!stillOpen) prompts.delete(pid);
+    seq += 1;
+    space.counters.set(seat.actor, { runtime: "rt", open: stillOpen ? 1 : 0, seq });
+    releaseOld();
+    held = false;
+    await tick(700);
+    const asked = c.asked.slice(before).map((a) => a.toolCall.title);
+    check(stillOpen ? "ACP_SAME_RUNTIME_NEWER_COUNTER control: a prompt the newer list still names open is asked once" : "ACP_SAME_RUNTIME_NEWER_COUNTER: a full read landing after the same process's counter moved to open:0 is not asked", stillOpen ? asked.length === 1 : asked.length === 0, asked);
+    prompts.delete(pid);
+  }
+  // Review-6 X3 (ACP_PRESENCE_GAP_SAME_CURSOR): presence loses the counter for a moment and comes
+  // back at the same runtime and seq. A prompt opened just before the gap, whose full read lands in
+  // it, is dropped then; back at the same cursor the list is read again and the prompt is asked.
+  {
+    const pid = "p9";
+    prompts.set(pid, promptOf(pid));
+    let releaseGap!: () => void;
+    const gapGate = new Promise<void>((r) => { releaseGap = r; });
+    let gated = true;
+    space.onAgentCall = (s2, command, args) => command === "prompt" && args.id === pid && gated ? gapGate.then(() => ({ prompt: promptOf(pid) })) : listed!(s2, command, args);
+    seq += 1;
+    const gapSeq = seq;
+    space.counters.set(seat.actor, { runtime: "rt", open: 1, seq: gapSeq });
+    await tick(400);
+    const before = c.asked.length;
+    space.counters.delete(seat.actor);
+    gated = false;
+    releaseGap();
+    await tick(400);
+    const askedInGap = c.asked.length - before;
+    space.counters.set(seat.actor, { runtime: "rt", open: 1, seq: gapSeq });
+    await tick(700);
+    const asked = c.asked.slice(before).map((a) => a.toolCall.title);
+    check("ACP_PRESENCE_GAP_SAME_CURSOR: nothing is asked while presence shows no counter (control)", askedInGap === 0, askedInGap);
+    check("ACP_PRESENCE_GAP_SAME_CURSOR: back at the same runtime and seq, a still-open prompt is read again and asked", asked.length === 1, asked);
+    prompts.delete(pid);
+  }
+  // Review-7 X3 (ACP_PARALLEL_READS_STRADDLE_GAP): one list names two open prompts. The first full
+  // read lands during a presence gap, the second after the same counter came back. The first must not
+  // be lost: the list is read again and both are asked.
+  {
+    const [pa, pb] = ["q1", "q2"];
+    prompts.set(pa, promptOf(pa)); prompts.set(pb, promptOf(pb));
+    let releaseA!: () => void, releaseB!: () => void;
+    const gateA = new Promise<void>((r) => { releaseA = r; }), gateB = new Promise<void>((r) => { releaseB = r; });
+    let gated = true;
+    space.onAgentCall = (s2, command, args) => gated && command === "prompt" && (args.id === pa || args.id === pb)
+      ? (args.id === pa ? gateA : gateB).then(() => ({ prompt: promptOf(args.id as string) }))
+      : listed!(s2, command, args);
+    seq += 1;
+    const straddleSeq = seq;
+    const before = c.asked.length;
+    space.counters.set(seat.actor, { runtime: "rt", open: 2, seq: straddleSeq });
+    await tick(400);
+    space.counters.delete(seat.actor);
+    await tick(50);
+    releaseA();
+    await tick(50);
+    space.counters.set(seat.actor, { runtime: "rt", open: 2, seq: straddleSeq });
+    gated = false;
+    releaseB();
+    await tick(900);
+    const asked = c.asked.slice(before).map((a) => a.toolCall.toolCallId);
+    check("ACP_PARALLEL_READS_STRADDLE_GAP: both prompts of a list whose reads straddle a presence gap are asked", asked.length === 2, asked);
+    prompts.delete(pa); prompts.delete(pb);
+  }
+  // Review-7 X4: the title of an asked prompt shows U+061C ARABIC LETTER MARK, as every direction mark.
+  {
+    const marked: PromptContent = { ...content, title: "Run \u061Cls?", source: { harness: "claude", toolCallId: "tc-alm" } };
+    const pm: AgentPrompt = { id: "q3", digest: agentPromptDigest(marked), openedAt: at, expiresAt: at, state: { kind: "open" }, content: marked };
+    prompts.set("q3", pm);
+    space.onAgentCall = listed;
+    const before = c.asked.length;
+    seq += 1;
+    space.counters.set(seat.actor, { runtime: "rt", open: 1, seq });
+    await tick(700);
+    const title = c.asked.slice(before).find((a) => a.toolCall.toolCallId === "tc-alm")?.toolCall.title;
+    check("X4: an asked prompt's title shows U+061C as a visible code point", title === "acp-s1 asks: Run <U+061C>ls?", title);
+    prompts.delete("q3");
+  }
+  space.onAgentCall = listed;
+  space.counters.set(seat.actor, { runtime: "rt", open: 1, seq: 7 });
   space.present.set(seat.actor, "idle");
   space.emit(seat, [{ type: "RUN_FINISHED", runId: "r1" }]);
   check("the turn still ends on its run", (await first)?.stopReason === "end_turn");
@@ -1670,13 +1887,15 @@ check("a thread's agent name is a valid user-mode actor token", (() => { try { r
 }
 
 // The client's thread server: a stand-in for T3 Code's `t3-code`, listed in session/new.
-{
+async function threadTitles() {
   const space = new FakeMesh();
   const c = connect(async () => space);
   await c.init;
   const at = (name: string) => join(dir, name);
   const state = at("thread.json");
-  const setThread = (t: { title: string; failRead?: string }, file = state, threadId = "t3-thread-1") => writeFileSync(file, JSON.stringify({ threadId, ...t }));
+  type ThreadState = { threadId: string; title: string; active?: boolean; failRead?: string; failWrite?: string };
+  const setThread = (t: Omit<ThreadState, "threadId">, file = state, threadId = "t3-thread-1") => writeFileSync(file, JSON.stringify({ threadId, ...t }));
+  const thread = (file = state): ThreadState => JSON.parse(readFileSync(file, "utf8")) as ThreadState;
   setThread({ title: "New thread" });
   const fixture = fileURLToPath(new URL("./fake-thread-server.mjs", import.meta.url));
   const server = (name: string, env: Record<string, string>, tools?: string): McpServerStdio =>
@@ -1685,7 +1904,7 @@ check("a thread's agent name is a valid user-mode actor token", (() => { try { r
   const newThread = (mcpServers: McpServerStdio[]) => c.agent.request(methods.agent.session.new, { cwd: dir, mcpServers }) as Promise<NewSessionResponse>;
   const servers = (calls: string, file = state) =>
     [server("other", { THREAD_STATE: file, THREAD_CALLS: at("other-calls.jsonl") }, "t3_thread_read"), server("t3-code", { THREAD_STATE: file, THREAD_CALLS: calls })];
-  type Event = { start?: string[]; list?: true; tool?: string; args?: { title?: string } };
+  type Event = { start?: string[]; list?: true; tool?: string; args?: { title?: string }; active?: boolean };
   const events = (file: string): Event[] => {
     try {
       return readFileSync(file, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Event);
@@ -1694,8 +1913,9 @@ check("a thread's agent name is a valid user-mode actor token", (() => { try { r
     }
   };
   const kinds = (file: string) => events(file).map((e) => (e.start ? "start" : e.list ? "list" : e.tool));
-  const title = (file = state) => (JSON.parse(readFileSync(file, "utf8")) as { title: string }).title;
-  const writes = (file: string) => events(file).filter((e) => e.tool === "t3_thread_update").map((e) => e.args?.title);
+  const renames = (file: string) => events(file).filter((e) => e.tool === "t3_thread_update");
+  const title = (file = state) => thread(file).title;
+  const writes = (file: string) => renames(file).map((e) => e.args?.title);
   const until = async (done: () => boolean, ms = 10_000) => {
     for (const end = Date.now() + ms; !done() && Date.now() < end; ) await tick(50);
     return done();
@@ -1703,15 +1923,27 @@ check("a thread's agent name is a valid user-mode actor token", (() => { try { r
   const calls = at("thread-calls.jsonl");
   const s = await newThread(servers(calls));
   const said = (): string => c.updates.filter((u) => u.sessionId === s.sessionId && u.update.sessionUpdate === "agent_message_chunk").map((u) => (u.update as { content: { text: string } }).content.text).join("\n");
-  space.script = { before: [[{ type: "RUN_STARTED", runId: "r1" }]], after: [[{ type: "RUN_FINISHED", runId: "r1" }]] };
-  await within(c.agent.request(methods.agent.session.prompt, { sessionId: s.sessionId, prompt: [{ type: "text", text: "go" }] }));
-  await until(() => title() === "acp-s1");
+  const prompt = async (text: string, sessionId = s.sessionId, file = state, bridge = c) => {
+    writeFileSync(file, JSON.stringify({ ...thread(file), active: true }));
+    try {
+      return await within(bridge.agent.request(methods.agent.session.prompt, { sessionId, prompt: [{ type: "text", text }] }));
+    } finally {
+      writeFileSync(file, JSON.stringify({ ...thread(file), active: false }));
+    }
+  };
+  const startSeat = async (sessionId: string, file: string) => {
+    space.script = { before: [[{ type: "RUN_STARTED", runId: "r1" }]], after: [] };
+    const go = prompt("go", sessionId, file);
+    await until(() => title(file) === sessionId, 2500);
+    space.emit({ name: sessionId, owner: "local", actor: `actor-${sessionId}`, lifecycleUid: `life-${sessionId}` }, [{ type: "RUN_FINISHED", runId: "r1" }]);
+    return go;
+  };
+  await startSeat(s.sessionId, state);
   check("once the agent starts, the client's thread server titles the thread with its name", title() === "acp-s1" && JSON.stringify(writes(calls)) === '["acp-s1"]', { title: title(), writes: writes(calls) });
   check("the bridge starts the thread server with only the variables the client gave it", JSON.stringify(events(calls)[0]?.start) === '["THREAD_CALLS","THREAD_STATE"]', events(calls)[0]);
   check("a listed server without the thread tools is started and listed once, and never called", JSON.stringify(kinds(at("other-calls.jsonl"))) === '["start","list"]', kinds(at("other-calls.jsonl")));
   let labelledAtInput = -1;
   space.onInput = (seat) => { labelledAtInput = space.relabelled.length; space.present.set(seat.actor, "working"); setTimeout(() => space.present.set(seat.actor, "idle"), 20); };
-  const prompt = (text: string, sessionId = s.sessionId) => within(c.agent.request(methods.agent.session.prompt, { sessionId, prompt: [{ type: "text", text }] }));
   setThread({ title: "Login work" });
   space.present.set("actor-acp-s1", "asleep");
   const callsBeforeSleep = events(calls).length;
@@ -1724,12 +1956,19 @@ check("a thread's agent name is a valid user-mode actor token", (() => { try { r
     JSON.stringify(space.relabelled) === '[{"seat":"acp-s1","label":"Login work"}]' && space.renamed.length === 0 && labelledAtInput === 1 && space.typed.at(-1)?.text === "next",
     { relabelled: space.relabelled, renamed: space.renamed, labelledAtInput, typed: space.typed.at(-1) });
   check("and is not written back to the client", !writes(calls).includes("Login work"), writes(calls));
-  space.show("actor-acp-s1", "Fixing login");
-  await until(() => title() === "Fixing login");
-  await prompt("again");
-  check("a name the agent shows is written to the client, and is not read back as a rename",
-    title() === "Fixing login" && JSON.stringify(writes(calls)) === '["acp-s1","Fixing login"]' && space.relabelled.length === 1 && space.typed.at(-1)?.text === "again",
-    { title: title(), writes: writes(calls), relabelled: space.relabelled });
+  const notActive = '{"_tag":"OrchestratorMcpFailure","code":"parent_not_active","message":"The calling provider no longer owns an active thread run."}';
+  const refusedWrite = `Could not set this thread's title in the client: t3_thread_update failed: ${notActive}`;
+  const notes = () => said().split("\n").filter((line) => line.startsWith("Could not set this thread's title in the client:"));
+  const actor = "actor-acp-s1";
+  space.show(actor, "Login draft");
+  space.show(actor, "Fixing login");
+  await until(() => notes().length > 0, 250);
+  const between = { title: title(), writes: writes(calls) };
+  const again = await prompt("again");
+  check("an idle rename makes no client write or note and the next prompt applies the newest title once",
+    between.title === "Login work" && JSON.stringify(between.writes) === '["acp-s1"]' && notes().length === 0 && title() === "Fixing login" &&
+      JSON.stringify(writes(calls)) === '["acp-s1","Fixing login"]' && renames(calls).every((e) => e.active) && space.relabelled.length === 1 && again?.stopReason === "end_turn",
+    { between, title: title(), writes: renames(calls), notes: notes(), relabelled: space.relabelled, again });
   setThread({ title: "Fixing login", failRead: "the thread store is down" });
   c.updates.length = 0;
   await prompt("still");
@@ -1751,11 +1990,35 @@ check("a thread's agent name is a valid user-mode actor token", (() => { try { r
   setThread({ title: "New thread" }, state2, "t3-thread-2");
   const calls2 = at("thread-calls-2.jsonl");
   const s2 = await newThread(servers(calls2, state2));
-  await prompt("go", s2.sessionId);
-  await until(() => title(state2) === "acp-s2");
+  await startSeat(s2.sessionId, state2);
   check("a second session starts the thread server with its own variables, and the bridge lists no server again",
     title(state2) === "acp-s2" && title() === "Fixing login" && kinds(calls2)[0] === "start" && !kinds(calls2).includes("list") && JSON.stringify(kinds(at("other-calls.jsonl"))) === '["start","list"]',
     { title: title(state2), calls: kinds(calls2), other: kinds(at("other-calls.jsonl")) });
+
+  const renameDuring = async (name: string, failWrite?: string) => {
+    setThread({ title: title(), failWrite });
+    c.updates.length = 0;
+    const before = renames(calls).length;
+    space.onInput = (seat) => { space.present.set(seat.actor, "working"); space.show(seat.actor, name); };
+    const turn = prompt(`go ${name}`);
+    let replied = false;
+    void turn.then(() => { replied = true; });
+    await until(() => failWrite ? notes().length > 0 : title() === name, 2500);
+    const result = { title: title(), writes: renames(calls).slice(before), notes: notes(), replied };
+    space.present.set(actor, "idle");
+    await turn;
+    return result;
+  };
+  const live = await renameDuring("Live title");
+  check("a mesh rename during a prompt is written once before the prompt replies",
+    live.title === "Live title" && live.writes.length === 1 && live.writes[0]?.active === true && live.writes[0].args?.title === "Live title" && live.notes.length === 0 && !live.replied, live);
+  const logsBefore = c.logs.length;
+  const refused = await renameDuring("Refused title", notActive);
+  check("a client refusal during an active prompt is reported once with its original error",
+    refused.title === "Live title" && refused.writes.length === 1 && refused.writes[0]?.active === true && refused.writes[0].args?.title === "Refused title" &&
+      JSON.stringify(refused.notes) === JSON.stringify([refusedWrite]) && !refused.replied && c.logs.slice(logsBefore).filter((line) => line.endsWith(refusedWrite)).length === 1, refused);
+  setThread({ title: "Live title" });
+  space.onInput = (seat) => { space.present.set(seat.actor, "working"); setTimeout(() => space.present.set(seat.actor, "idle"), 20); };
   c.conn.close();
   await tick(50);
 
@@ -1771,9 +2034,11 @@ check("a thread's agent name is a valid user-mode actor token", (() => { try { r
   const labels = space.relabelled.length;
   space.show("actor-acp-s1", "Login v2");
   const first = await loadIn(c.links.rows, at("load-1.jsonl"));
-  await until(() => title() === "Login v2");
-  check("a load in a new bridge titles the client's thread with the name the agent shows now, when the thread kept the title its link stored",
-    title() === "Login v2" && space.relabelled.length === labels, { title: title(), relabelled: space.relabelled });
+  await until(() => kinds(at("load-1.jsonl")).includes("t3_thread_read"));
+  const loadedTitle = title();
+  await prompt("after load", s.sessionId, state, first);
+  check("after a load in a new bridge, the next prompt writes the mesh name when the client kept the stored title",
+    loadedTitle === "Live title" && title() === "Login v2" && JSON.stringify(writes(at("load-1.jsonl"))) === '["Login v2"]' && space.relabelled.length === labels, { title: title(), relabelled: space.relabelled });
   first.conn.close();
   await tick(50);
   setThread({ title: "Signup flow" });
@@ -1787,11 +2052,12 @@ check("a thread's agent name is a valid user-mode actor token", (() => { try { r
   await tick(50);
   setThread({ title: "Picked elsewhere" });
   const third = await loadIn(c.links.rows.filter((r) => r.title === undefined), at("load-3.jsonl"));
-  await until(() => title() !== "Picked elsewhere");
-  check("with no title stored with the link, a load titles the client's thread with the name the agent shows",
+  await prompt("after load", s.sessionId, state, third);
+  check("with no title stored with the link, the next prompt after load writes the mesh name",
     title() === "Signup flow" && space.relabelled.length === labels + 1, { title: title(), relabelled: space.relabelled });
   third.conn.close();
 }
+await threadTitles();
 
 // A space whose persona catalog and channel list are longer than a client select shows.
 {
@@ -1951,6 +2217,4 @@ await Promise.all([
   })(),
 ]);
 
-rmSync(dir, { recursive: true, force: true });
-console.log(`\n${pass} passed, ${fail} failed`);
-process.exit(fail ? 1 : 0);
+finish();

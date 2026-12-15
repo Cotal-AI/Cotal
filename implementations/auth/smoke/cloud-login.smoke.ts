@@ -1,3 +1,4 @@
+import "@cotal-ai/smoke-kit";
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -195,7 +196,7 @@ try {
       assert.equal(switchTimedOut, false, `login was killed by its own 30s deadline before it finished:\n${switchedText}`);
       assert.equal(switched, 0, switchedText);
       await switchedApproved;
-      const expectedLine = `The previous account still has 1 resumable conversation approval on this computer. Sign in to that account with \`cotal login --idp ${base}\` and run \`cotal logout --idp ${base}\`, or revoke it at the space authority, to end it.`;
+      const expectedLine = `This computer still holds 1 conversation approval for the previous account or with no recorded account at its provider. Sign in to the previous account with \`cotal login --idp ${base}\` and run \`cotal logout --idp ${base}\`, or revoke it at the space authority, to end it.`;
       assert.equal(switchedText.includes(expectedLine), expectNotice, switchedText);
     } finally { clearTimeout(switchDeadline); }
     console.log(`Account login (${attempt}) conversation approval notice: passed`);

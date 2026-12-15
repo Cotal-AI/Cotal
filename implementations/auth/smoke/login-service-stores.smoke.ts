@@ -1,6 +1,6 @@
 /** Live device approvals and a real no-execution Manager, with isolated operator/service stores.
  * Run with tsx. Requires nats-server on PATH. No Cloud, OS services, or external stores. */
-import assert from "node:assert/strict";
+import assertBase from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -15,13 +15,16 @@ import { bearer } from "better-auth/plugins/bearer";
 import { toNodeHandler } from "better-auth/node";
 import { mintCreds, mintLifecycleUid, newIdentity, setupSpaceStreams, type RemoteManagerAuthorityRequest, type RemoteManagerAuthorityMaterial } from "@cotal-ai/core";
 import { spaceKey } from "@cotal-ai/workspace";
-import { killAndAwaitExit } from "@cotal-ai/smoke-kit";
+import { countedAssert, emitSentinel, killAndAwaitExit } from "@cotal-ai/smoke-kit";
 import { Manager, remoteManagerClient as client, registerRemoteManagerAuthority, managerClusterArtifacts, type ManagerOptions } from "../../manager/dist/index.js";
 import { startAuthService, fetchIdpJwt, requireIdpSession, revokeIdpSession, loadIdpSession, IdpSessionRejectedError } from "../src/index.js";
 import { remoteManagerRegistrationProof } from "../src/authority-client.js";
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
 import { approveDevice } from "./_device-approval.js";
 import { bootDeliveryDaemon } from "../../manager/smoke/_boot-delivery.js";
+
+const counted = countedAssert(assertBase);
+const assert: typeof assertBase = counted.assert;
 
 const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 async function until(check: () => boolean, label: string, timeout = 35_000) {
@@ -221,6 +224,7 @@ try {
   }
   await logout();
   console.log("PASS real CLI mixed proven/per-instance-drop-in login and logout");
+  emitSentinel({ passed: counted.cells(), failed: 0 });
 } finally {
   for (const child of children) await killAndAwaitExit(child, "SIGKILL");
   try { await manager?.stop({ withAgents: true }); } finally {

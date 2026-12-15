@@ -60,7 +60,7 @@ other revoke and the admission operations are the operator's, served on the loop
 exchange capability only, with the proved subject as the audit id (the admission operations have no
 engine handler yet and answer `unsupported`). Mint requestIds unpredictably: they share one
 space-wide namespace. `cotal service-endpoint` drives that route as the signed-in user
-([docs/cli.mdx](cli.mdx#service-endpoint)). Register admission is reachable only through [the service authority route](embedding-service-access.mdx#authority-routes). `name-bind` needs an operator granter and `expectedRevision: 0`. It creates
+([docs/cli.mdx](cli-reference.mdx#service-endpoint)). Register admission is reachable only through [the service authority route](embedding-service-access.mdx#authority-routes). `name-bind` needs an operator granter and `expectedRevision: 0`. It creates
 the endpoint's name binding once, with your `claimReference`, and only the identical request recovers
 it; nothing updates, transfers or releases a name. The host checks no domain control, so verify the
 claim, or delegate a namespace you control, before you bind. The host runs over the plane's claim hold, data account and
@@ -83,7 +83,7 @@ take over the claim.
 
 On a multi-space host the setting is per space. The manifest entry's `serviceEndpoints` is the only
 place it is set, and `--service-endpoints` refuses beside `--spaces`
-([server daemons](cli.mdx#server-daemons)). Check a manifest you write with
+([server daemons](cli-reference.mdx#server-daemons)). Check a manifest you write with
 `parseAuthHostManifest(text)` from `@cotal-ai/auth` before you rename it into place: it is the parser
 the host applies. A callout replica cannot issue a service-endpoint connection, so it refuses a space
 whose admission is open: a single-space replica refuses to start, and a callout host names the space

@@ -39,6 +39,7 @@ export interface ManagerBootDeps {
   ep: () => Manager["ep"];
   setEp: (value: Manager["ep"]) => void;
   leaseStopping: () => Manager["leaseStopping"];
+  maintenanceState: () => Manager["maintenanceState"];
   managerServeIdentity: () => Manager["managerServeIdentity"];
   setManagerServeIdentity: (value: Manager["managerServeIdentity"]) => void;
   resumeCredRenewal: () => Manager["resumeCredRenewal"];
@@ -57,6 +58,7 @@ export interface ManagerBootDeps {
   logSeatMeshTransitions: (...args: Parameters<Manager["logSeatMeshTransitions"]>) => ReturnType<Manager["logSeatMeshTransitions"]>;
   reconcileGoalIndex: (...args: Parameters<Manager["reconcileGoalIndex"]>) => ReturnType<Manager["reconcileGoalIndex"]>;
   reconcileStaticLifecycles: (...args: Parameters<Manager["reconcileStaticLifecycles"]>) => ReturnType<Manager["reconcileStaticLifecycles"]>;
+  recoverBootSleepers: () => Promise<void>;
   registerManagerService: (...args: Parameters<Manager["registerManagerService"]>) => ReturnType<Manager["registerManagerService"]>;
   renewDaemonCreds: (...args: Parameters<Manager["renewDaemonCreds"]>) => ReturnType<Manager["renewDaemonCreds"]>;
   renewRemoteExecutor: (...args: Parameters<Manager["renewRemoteExecutor"]>) => ReturnType<Manager["renewRemoteExecutor"]>;
@@ -78,6 +80,7 @@ export function bootDeps(m: Manager): ManagerBootDeps {
     ep: () => m["ep"],
     setEp: (value) => { m["ep"] = value; },
     leaseStopping: () => m["leaseStopping"],
+    maintenanceState: () => m["maintenanceState"],
     managerServeIdentity: () => m["managerServeIdentity"],
     setManagerServeIdentity: (value) => { m["managerServeIdentity"] = value; },
     resumeCredRenewal: () => m["resumeCredRenewal"],
@@ -96,6 +99,7 @@ export function bootDeps(m: Manager): ManagerBootDeps {
     logSeatMeshTransitions: (...args) => m["logSeatMeshTransitions"](...args),
     reconcileGoalIndex: (...args) => m["reconcileGoalIndex"](...args),
     reconcileStaticLifecycles: (...args) => m["reconcileStaticLifecycles"](...args),
+    recoverBootSleepers: () => m["sleepComponent"].recoverBootSleepers(),
     registerManagerService: (...args) => m["registerManagerService"](...args),
     renewDaemonCreds: (...args) => m["renewDaemonCreds"](...args),
     renewRemoteExecutor: (...args) => m["renewRemoteExecutor"](...args),
@@ -489,6 +493,8 @@ export class ManagerBoot {
     console.error("manager startup: binding the service endpoint");
     await this.registerManagerService();
     if (this.staticLifecycle.stopping) return;
+    await this.deps.recoverBootSleepers();
+    if (this.staticLifecycle.stopping) return;
     // Stand up the standing goal-writer connection for spawn-as-action — AFTER
     // registration (it writes this endpoint's goal facts/records), disjoint from the serve cred.
     await this.parts.goalWriter.startGoalWriter();
@@ -502,12 +508,11 @@ export class ManagerBoot {
     console.error("manager startup: reconciling predecessor goals");
     await this.reconcileGoalIndex();
     // SPEC 14.3: the manager hosts workflow runs. Stood up AFTER registration (it names this
-    // instance's coordinates) and reconciled AFTER the goal index, for the same reason: a fresh
-    // incarnation takes back every run a dead predecessor was driving before it accepts new ones.
-    // The serve surface is already live by here, so the family itself holds the gate: `runHost()`
-    // refuses `run-start`/`run-resume` as `unavailable` until the host exists and `RunHosting`
-    // refuses them until its reconcile has returned. A remote user-auth manager uses its four
-    // registered issuer callbacks instead of holding a signer; a local user mesh stands none up.
+    // instance's coordinates) and AFTER the goal index. The run reconcile runs in the background
+    // without delaying Manager readiness. `runHost()` refuses `run-start`/`run-resume` until the
+    // host exists, and `RunHosting` refuses them as `unavailable` until the first reconcile returns.
+    // A remote user-auth manager uses its four registered issuer callbacks instead of holding a
+    // signer; a local user mesh stands none up.
     const remoteRuns = this.remoteAuthority?.runHosting;
     if (this.config.execution !== "none" && this.remoteAuthority && remoteRuns) {
       this.runHosting = new RunHosting({
@@ -517,6 +522,8 @@ export class ManagerBoot {
         instanceId: this.managerInstanceId,
         holder: { id: this.remoteAuthority.identities.supervisor.id, lifecycleUid: this.config.managerLifecycleUid },
         auth: undefined,
+        shutdownSignal: this.config.shutdownReadiness.signal,
+        canClaimInternally: () => this.deps.maintenanceState() === "active" && !this.leaseStopping,
         log: (line) => console.error(line),
         stateDir: interruptedRunRecoveryDir(this.config.workspaceRoot, this.config.space),
         admitRun: remoteRuns.admitRun,
@@ -527,7 +534,7 @@ export class ManagerBoot {
         issueOperator: remoteRuns.issueOperator,
         renewRun: remoteRuns.renewRun,
       });
-      await this.runHosting.reconcile();
+      void this.runHosting.reconcile().catch((e) => console.error(`! workflow-run boot reconcile failed: ${rejectionText(e)}`));
     } else if (!this.remoteAuthority && !this.userMode) {
       this.runHosting = new RunHosting({
         space: this.config.space,
@@ -536,10 +543,12 @@ export class ManagerBoot {
         instanceId: this.managerInstanceId,
         holder: { id: this.ep.ref().id, lifecycleUid: this.config.managerLifecycleUid },
         auth: this.auth,
+        shutdownSignal: this.config.shutdownReadiness.signal,
+        canClaimInternally: () => this.deps.maintenanceState() === "active" && !this.leaseStopping,
         log: (line) => console.error(line),
         stateDir: interruptedRunRecoveryDir(this.config.workspaceRoot, this.config.space),
       });
-      await this.runHosting.reconcile();
+      void this.runHosting.reconcile().catch((e) => console.error(`! workflow-run boot reconcile failed: ${rejectionText(e)}`));
     }
     // A carried resume (#1499) needs this instance's transfer reader: minted from the space's signing
     // seed, issued by the host to a remote manager, or none on an open mesh.

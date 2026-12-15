@@ -3,11 +3,11 @@
 import type { ConnectionState } from "./endpoint-connection-state.js";
 import type { EndpointIdentity } from "./endpoint-identity.js";
 import type { EndpointParts } from "./endpoint-parts.js";
-import { JetStreamApiCodes } from "@nats-io/jetstream";
+import { DeliverPolicy, JetStreamApiCodes } from "@nats-io/jetstream";
 import { isJetStreamMissing } from "./jetstream-missing.js";
 import { isPermissionDenied } from "./permission-denied.js";
 import { createSpaceStreams, dmDurableConfig, dlvDurableConfig, taskDurableConfig } from "./streams.js";
-import { dlvStream, dmDurable, dmStream, taskStream } from "./subjects.js";
+import { dlvStream, dmDurable, dmStream, taskStream, unicastRecvFilter } from "./subjects.js";
 
 /** What the provisioning component reads from its endpoint. State is read when it is used, never
  *  copied, and every method is looked up on the endpoint at call time. */
@@ -55,6 +55,19 @@ export class EndpointProvisioning {
    */
   async provisionDmInbox(owner: string, actor: string, lifecycleUid: string): Promise<void> {
     await this.ensureDmDurable(owner, actor, lifecycleUid, {});
+  }
+
+  /** Check the configured start of a newly issued inbox without moving it. After backup restore
+   * this start may be a replay checkpoint; it cannot establish the original issuance boundary. */
+  async assertDmAddressInbox(owner: string, actor: string, uid: string, activation: number): Promise<void> {
+    if (!Number.isSafeInteger(activation) || activation <= 0) throw new Error("a DM address requires a positive activation revision");
+    const space = this.identity.space;
+    const jsm = await this.parts.consumers.manager();
+    const { config } = await jsm.consumers.info(dmStream(space), dmDurable(owner, actor, uid));
+    if (config.filter_subject !== unicastRecvFilter(space, owner, actor) || config.filter_subjects?.length ||
+        config.deliver_policy !== DeliverPolicy.StartSequence || !Number.isSafeInteger(config.opt_start_seq) ||
+        (config.opt_start_seq ?? 0) <= activation)
+      throw new Error("the DM inbox does not start after address activation on the expected recipient filter; do not issue the address");
   }
 
   /** Idempotent-PER-LIFECYCLE create of a `dm_<o>-<a>-<uid>` durable with its ACTIVATION FRONTIER

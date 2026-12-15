@@ -827,13 +827,13 @@ try {
   await waitFor("app-server death recorded", () => logEntries().find((e) => e.ev === "died"));
   await waitFor("app-server respawned (second boot)", () => (boots() > bootsBefore ? true : undefined));
   check("host SURVIVES the app-server crash (lifecycle preserved)", hostExited === "alive", hostExited);
-  // The un-acked batch re-drives into the NEW thread — this is the redelivery the docs promise.
+  // The un-acked batch re-drives after the app-server resumes the thread.
   await waitFor(
     "crashed batch re-driven on the restarted thread",
     () => (turnStarts().filter((t) => t.includes("DIE now")).length > startsBefore ? true : undefined),
   );
   check("un-acked crashed batch redelivers to the SAME incarnation", true);
-  // ...and the loop is healthy afterwards: a fresh DM still drives a turn on the new thread.
+  // A fresh DM still drives a turn after recovery.
   await dm("post-crash");
   const t8 = await waitFor("post-crash turn", () => turnStarts().find((t) => t.includes("post-crash")));
   check("turn loop healthy after the restart", t8 !== undefined);
@@ -1177,8 +1177,16 @@ try {
       const [code] = await once(meshFail, "close", { signal: AbortSignal.timeout(30_000) });
       const entries = readJsonLines<LogEntry>(meshFailLog);
       const launches = entries.filter((entry) => entry.ev === "argv" && entry.argv?.[0] === "app-server").length;
-      check(`${label} exercised the expected startup path`, launches === (restart ? 2 : 1) && (!restart || meshFailErr.includes("restarting it")), launches);
-      check(`${label} fails with a handled mesh readiness diagnostic`, code === 1 && /^\[cotal-codex\] fatal: .*mesh did not become ready/m.test(meshFailErr) && meshFailErr.includes(deadServers), { code });
+      // What a wrong count came from: the journal the entries were read from, as the fake wrote it, and the host's own stderr.
+      const journalExists = existsSync(meshFailLog);
+      const explained = {
+        launches, code, journal: { path: meshFailLog, exists: journalExists, bytes: journalExists ? statSync(meshFailLog).size : undefined, counted: entries.length,
+          entries: entries.map((entry) => ({ ev: entry.ev, argv0: entry.argv?.[0], method: entry.method })),
+          tail: journalExists ? readFileSync(meshFailLog, "utf8").slice(-600) : undefined },
+        stderrTail: meshFailErr.slice(-1500),
+      };
+      check(`${label} exercised the expected startup path`, launches === (restart ? 2 : 1) && (!restart || meshFailErr.includes("restarting it")), explained);
+      check(`${label} fails with a handled mesh readiness diagnostic`, code === 1 && /^\[cotal-codex\] fatal: .*mesh did not become ready/m.test(meshFailErr) && meshFailErr.includes(deadServers), explained);
       check(`${label} never announces ready or opens a TUI`, !/^\[cotal-codex\] ready —/m.test(meshFailErr) && !entries.some((entry) => entry.ev === "tui"));
       reaped = await waitFor(`${label} process group to be reaped`, () => {
         try { process.kill(-meshFail.pid!, 0); }

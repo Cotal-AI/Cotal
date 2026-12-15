@@ -26,7 +26,7 @@
  * only when the old credential eventually expires. A downed reader never comes back without a
  * service restart; there is no file-only fallback.
  */
-import { AuthorizationError, UserAuthenticationExpiredError, type NatsConnection } from "@nats-io/transport-node";
+import { AuthorizationError, ProtocolError, UserAuthenticationExpiredError, type NatsConnection } from "@nats-io/transport-node";
 import { encodeUser, type ClaimsData, type User } from "@nats-io/jwt";
 import { encode, fromPublic } from "@nats-io/nkeys";
 import { decodeNatsJwt, ReconnectBusyError, requestSafeReconnect } from "@cotal-ai/core";
@@ -150,6 +150,10 @@ export function remoteManagerIssuerGrants(space: string, connId: string): { publ
       // issuance family is reachable through this server-side connection.
       `$KV.${epAuthBucket(space)}.epgate.manager.>`,
       `$KV.${epAuthBucket(space)}.epcred.manager.>`,
+      `$KV.${epAuthBucket(space)}.agentlinkchildprepared.*`,
+      `$KV.${epAuthBucket(space)}.agentlinkchildadmitted.*`,
+      `$KV.${epAuthBucket(space)}.agentlinkchildreleased.*`,
+      `$KV.${epAuthBucket(space)}.agentlinkchildconsumed.*`,
       // Standing renewal re-derives the serve surface from the registered spec's content-addressed
       // cluster artifacts: read-only Direct Get on the space's contract store, nothing else.
       `$JS.API.DIRECT.GET.${epcStreamName(space)}.${spacePrefix(space)}.epc.>`,
@@ -586,6 +590,9 @@ export interface AuthorityClient {
    *  resolves it; the composition's `closing` flag tells a deliberate teardown from a mid-life
    *  death). */
   gone?: Promise<void>;
+  /** Resolves once this connection has ended closed, never while it reconnects, with the fixed class of
+   *  the error that closed it: authorization, authentication-expired, protocol, socket[:<code>] or none. */
+  closeClass: Promise<string>;
   /** {@link AuthorityClientOpts.onRenewalDue} clients only: the expiry, in epoch seconds, of the
    *  JWT this connection authenticates with for its whole life. */
   exp?: number;
@@ -751,13 +758,16 @@ export async function openAuthorityClientInternal(opts: AuthorityClientOpts, pro
     }
     tuple = { serverId: info.server_id, cid: info.client_id, userNkey: identity.id };
   }
-  if (opts.planeCandidate || invocation) gone = nc.closed().then(() => undefined, () => undefined);
+  const closed = nc.closed().then((e) => e instanceof Error ? e : undefined, (e: unknown) => e instanceof Error ? e : undefined);
+  if (opts.planeCandidate || invocation) gone = closed.then(() => undefined);
+  const closeClass = closed.then(connectionCloseClass);
   return {
     nc,
     connId: identity.id,
     ...(opts.principal ? { principal: principalKey(opts.principal.owner, opts.principal.actor).key } : {}),
     ...(tuple ? { tuple } : {}),
     ...(gone ? { gone } : {}),
+    closeClass,
     ...(opts.onRenewalDue ? { exp: decodeNatsJwt<ClaimsData<User>>(currentJwt).exp } : {}),
     close: async () => {
       stopRenewal();
@@ -767,6 +777,21 @@ export async function openAuthorityClientInternal(opts: AuthorityClientOpts, pro
     },
   };
 }
+
+/** A closing error's fixed class, read from its type or code alone, never its message. nats-core reports
+ *  the transport's socket error or else the last broker error it kept, and an earlier `-ERR` that left
+ *  the link up stays kept, so the class names the last error seen, not proof of what closed it. */
+function connectionCloseClass(error: Error | undefined): string {
+  if (error === undefined) return "none";
+  if (error instanceof AuthorizationError) return "authorization";
+  if (error instanceof UserAuthenticationExpiredError) return "authentication-expired";
+  if (error instanceof ProtocolError) return "protocol";
+  const code = (error as { code?: unknown }).code;
+  return typeof code === "string" && SOCKET_CODES.has(code) ? `socket:${code}` : "socket";
+}
+
+/** The socket error codes an operator line may name; any other code is reported as plain socket. */
+const SOCKET_CODES: ReadonlySet<string> = new Set(["ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EPIPE", "ENOTFOUND", "EHOSTUNREACH", "ENETUNREACH", "ECONNABORTED", "EAI_AGAIN"]);
 
 /** nats-core keeps a connection's outstanding requests on its protocol handler, the same pinned
  *  internal surface CotalEndpoint uses for its reconnect switch; there is no public count. */

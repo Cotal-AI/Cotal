@@ -1,0 +1,235 @@
+{
+ "commands": {
+  "abort-preservation": {
+   "capability": "manager.admin",
+   "input": "sha256:b863e0912fbf9344b346a1f69179a1039254fad2a5dec27cb691fd7812617976",
+   "output": "sha256:959dbd34809db2f410c4f983b1cb0bf7a7fbf24d275ceb5fd097979e46e1fee7"
+  },
+  "attach": {
+   "capability": "manager.lifecycle",
+   "input": "sha256:1db0472aaee8e6b9d8d3d430ee021a1b6efc559ab7c0b99186898c972c53dd2d",
+   "output": "sha256:db9b6af74cba69ac9d3a08c9d313b3f65dca9df6e19ad19cc1753956dcf937c3"
+  },
+  "cancel": {
+   "capability": "manager.lifecycle",
+   "input": "sha256:57768d63b61c55c1590cf549cba7e0b4ee1b4de62dc711ec036eea8576511583",
+   "output": "sha256:63909e8274cd7febd74f46b4932af8e1a27d6d5b7c16dd5d8dbd2955142bd013"
+  },
+  "chat-session-open": {
+   "capability": "manager.chat",
+   "input": "sha256:372937ec2609c503be78ec18b88ab69171560fb513f4e086d35929f154024897",
+   "output": "sha256:d06af8eb81792c588149d46884195f7e969e6b588bc452ff6890e0a1ec848b96"
+  },
+  "chat-session-retire": {
+   "capability": "manager.chat",
+   "input": "sha256:090530663f13f4091fd291e08c8680a6dc50bf07f9978308ce704eab07178353",
+   "output": "sha256:4f7241c6c87230f843a0fd9b85f38d148384c914faecdab8299a10a8a3ab83d2"
+  },
+  "commit-preservation": {
+   "capability": "manager.admin",
+   "input": "sha256:b863e0912fbf9344b346a1f69179a1039254fad2a5dec27cb691fd7812617976",
+   "output": "sha256:241df3a8f87af62ea53beb2267ab5309af830a357180952924a0fca26e748efb"
+  },
+  "commit-resume": {
+   "capability": "manager.admin",
+   "input": "sha256:b863e0912fbf9344b346a1f69179a1039254fad2a5dec27cb691fd7812617976",
+   "output": "sha256:b89dc03ca8afa323c4e36ad54e8af032fa084aba04e0c3f6b27ef5df4788f46c"
+  },
+  "define-persona": {
+   "capability": "manager.persona",
+   "input": "sha256:b1aa72d7b2aa88cde94bde2e97e3fd612dfada752b52e8c9b0acbae5f528dea4",
+   "output": "sha256:a121baba27357c3710b20023422927b0c11d4d1d58a542f909efd7ad1152751c"
+  },
+  "despawn": {
+   "capability": "manager.lifecycle",
+   "input": "sha256:2fde1dce4a65d3dad7991113b4b98f51f10b94109898f049154759bc456567ef",
+   "output": "sha256:7ec7cf7c8d9011fc57022db68577851eb1fb57cdbef94766e4d6ca26bc70131e"
+  },
+  "finalize-resume": {
+   "capability": "manager.admin",
+   "input": "sha256:7df6373748333f8c0907dc38eaca8596714aad3a05cf11974bef97cd328f238c",
+   "output": "sha256:959dbd34809db2f410c4f983b1cb0bf7a7fbf24d275ceb5fd097979e46e1fee7"
+  },
+  "goal-result": {
+   "capability": "manager.read",
+   "input": "sha256:d85c21db12518b997058347762cabad0a41f6f63d32a9b487abbeae49a51ecd1",
+   "output": "sha256:df1e8e4a9c3b5865f022b39638db4fc6ef9199a924ea5e70f82a165beb022d46"
+  },
+  "harness-commands": {
+   "capability": "manager.spawn",
+   "input": "sha256:fff3f606a4bd40ae560030fece5721aaebe93b5716cf26430f9047dd4ef67a52",
+   "output": "sha256:2fe44dc081c04877ad72771495ebf36d5bf0940f95f531fe2b602bb621456370"
+  },
+  "input": {
+   "capability": "manager.lifecycle",
+   "input": "sha256:31b92d1926fc84652ca043f8b9a2c443ed272932e99935b64ab35e24d88c0052",
+   "output": "sha256:165c6b378b4731d23598bf42d390998da55afeac3690cfdad700820b0ad5b126"
+  },
+  "inspect": {
+   "capability": "manager.read",
+   "input": "sha256:c74bfe6c0426cf31f56796a48992639eb08a46c36f7dd7205b497cf2c83a8382",
+   "output": "sha256:a3cda221ec4afbdf90578b619232bd5c4ab4af2872a12df1ad8cd7ef58ab0aa2"
+  },
+  "interrupt": {
+   "capability": "manager.lifecycle",
+   "input": "sha256:1db0472aaee8e6b9d8d3d430ee021a1b6efc559ab7c0b99186898c972c53dd2d",
+   "output": "sha256:e1786e14b9f948f90ccd31cae7b7b535f77a5d86e88f5ccea0030347f660e7f7"
+  },
+  "launch": {
+   "capability": "manager.admin",
+   "input": "sha256:dc33bfbeba9027bba4e06e0d96ea5ea0bdb2f412899707288ba0e534d88dc565",
+   "output": "sha256:8db6027204c85b301a3fb109d3fd53dac815204b55d433824cff566d8b766154"
+  },
+  "list-dir": {
+   "capability": "manager.spawn",
+   "input": "sha256:cd830419944dff608fe70ec9d2b8c717d36eeb1a8730cfe9808aa5eb1f4e3691",
+   "output": "sha256:f3dfedb507a0f5e590cc11de3072cfa94c1d66b5c557cde666f965c144e5115f"
+  },
+  "list-personas": {
+   "capability": "manager.read",
+   "input": "sha256:1db0472aaee8e6b9d8d3d430ee021a1b6efc559ab7c0b99186898c972c53dd2d",
+   "output": "sha256:bb37634698c67b4468dd1c85dfbcfa0c13125f91aed9fd0769ee813438048c49"
+  },
+  "models": {
+   "capability": "manager.read",
+   "input": "sha256:edcf1dcdeede38991ec59b6bf2a44fc2a36bb6252fce5d80e399717ec85df88c",
+   "output": "sha256:66c9c24fef33a9cf69afdb59324a37591e600ce8106ed61e71b46dddcbc124f6"
+  },
+  "prepare-preservation": {
+   "capability": "manager.admin",
+   "input": "sha256:b863e0912fbf9344b346a1f69179a1039254fad2a5dec27cb691fd7812617976",
+   "output": "sha256:241df3a8f87af62ea53beb2267ab5309af830a357180952924a0fca26e748efb"
+  },
+  "ps": {
+   "capability": "manager.read",
+   "input": "sha256:1db0472aaee8e6b9d8d3d430ee021a1b6efc559ab7c0b99186898c972c53dd2d",
+   "output": "sha256:d5d9fbb35faf16c8f4ff7992dcf7d30bd6b25cd44c41f46985cde237279699b4"
+  },
+  "purge": {
+   "capability": "manager.admin",
+   "input": "sha256:fc7eb2289bcdc583558efe1127c5f8ab988649ecbe0a0e950dd175c512b4cd86",
+   "output": "sha256:dc91365525849af1bd5dfacedd4b5b6fbdc611db99c2478a803ee8995191ee4e"
+  },
+  "remove-persona": {
+   "capability": "manager.persona",
+   "input": "sha256:f73163e07e3006cd60057db30a9a73f97922c4933307ac3eff25940fc7bc5c2b",
+   "output": "sha256:e1786e14b9f948f90ccd31cae7b7b535f77a5d86e88f5ccea0030347f660e7f7"
+  },
+  "resolve-agent": {
+   "capability": "manager.spawn",
+   "input": "sha256:4e082d960896c6bfffe62657e42a56694a1e371fa9aaf9fb4dee5e0a93713db9",
+   "output": "sha256:bd5150fceb1ed179f0cb3db78c67e4adba7be6501db228a619556c355474a295"
+  },
+  "resolve-cwd": {
+   "capability": "manager.spawn",
+   "input": "sha256:ea591334a950e26e492ad4be32c44ac5687ba73c01929064c41e7ae59efa3d22",
+   "output": "sha256:5c3dc3539b27d9a7c95379984bb8e9eba33d0bffb68817681f014d4b0646ef79"
+  },
+  "resume-preserved": {
+   "capability": "manager.admin",
+   "input": "sha256:204aa0baa9794e9c0183cf62666928f0a8a04811aa92b4ce73e5c12a0574b5b9",
+   "output": "sha256:241df3a8f87af62ea53beb2267ab5309af830a357180952924a0fca26e748efb"
+  },
+  "run-answer": {
+   "capability": "manager.run",
+   "input": "sha256:6866b0ca9769bce89c5d1a20e1bfaa8615631ca3aeb305bfc984a6b723521830",
+   "output": "sha256:25a531f5a7cdb8ae96563e0af24afbcb18edd63b72bd769c530a07f90221a235"
+  },
+  "run-cancel": {
+   "capability": "manager.run",
+   "input": "sha256:81f3d6efcfe85e94b0b99a9fa37c1594715149ef28a287a977928f47bef1d100",
+   "output": "sha256:690ac1173589459bbfa9d694754deb01933b47b0487c8c2e35d5ff8447cfdee4"
+  },
+  "run-ps": {
+   "capability": "manager.read",
+   "input": "sha256:dffa73003c2d1326c8b5f388133795b1413a51859d792f54faa88247951f5f4c",
+   "output": "sha256:b8fb0446dd0c7f7656a874b6e703aa1130702642dc9ee646682a0440c3fa0237"
+  },
+  "run-resume": {
+   "capability": "manager.run",
+   "input": "sha256:caf250696cca5065b7bf9056decccba83775b1ff3d8941d285350b6575c0dfe1",
+   "output": "sha256:137ba8c3bf03a825cce5b1f3958db9a9f7a8788ee4fb1f1137cb98b34a04578c"
+  },
+  "run-start": {
+   "capability": "manager.run",
+   "input": "sha256:8e362b51f48d3895be78889490dcc402d3dad77f8f444c7041a5f38a770ce8d5",
+   "output": "sha256:137ba8c3bf03a825cce5b1f3958db9a9f7a8788ee4fb1f1137cb98b34a04578c"
+  },
+  "run-start-keyed": {
+   "capability": "manager.run",
+   "input": "sha256:8e362b51f48d3895be78889490dcc402d3dad77f8f444c7041a5f38a770ce8d5",
+   "output": "sha256:23f2d21f7cd2876c8739e17986e07c1042194d3e4e967b64995c81a951039b66"
+  },
+  "run-status": {
+   "capability": "manager.read",
+   "input": "sha256:67695dbcf54a9f34a8d1fdf88c46da0808c5cc3a045e14b8a55cad725944999d",
+   "output": "sha256:b0979319b29095b917451e3de9b8a9d80827e07cad3cba44047acd30c05c827f"
+  },
+  "run-submission-status": {
+   "capability": "manager.run",
+   "input": "sha256:f1d18fe0ca475aa2308a6c333eeb3ad5c2e6490df8ff3d00048e35327ca3c86f",
+   "output": "sha256:23f2d21f7cd2876c8739e17986e07c1042194d3e4e967b64995c81a951039b66"
+  },
+  "show-persona": {
+   "capability": "manager.read",
+   "input": "sha256:c74bfe6c0426cf31f56796a48992639eb08a46c36f7dd7205b497cf2c83a8382",
+   "output": "sha256:45118d9dfc9803469c095dc2d34d8f6bec6b48eec90d8017f4617acc9d6fb7d2"
+  },
+  "slots": {
+   "capability": "manager.read",
+   "input": "sha256:60ec4285f99501ea9b3419ff63645f517f4c95edb43faa53ac2d8a1502ba4c7d",
+   "output": "sha256:da5feb93000530a54705e4699c81390bbb3e1d3acd4ebfbab0349544b75f47a9"
+  },
+  "spawn": {
+   "capability": "manager.spawn",
+   "input": "sha256:5e9e02eceb581747bc7f14825a533baf2d6b177fc6edfacabedb7ee0eb1e03aa",
+   "output": "sha256:8db6027204c85b301a3fb109d3fd53dac815204b55d433824cff566d8b766154"
+  },
+  "status": {
+   "capability": "manager.read",
+   "input": "sha256:1db0472aaee8e6b9d8d3d430ee021a1b6efc559ab7c0b99186898c972c53dd2d",
+   "output": "sha256:7ddc01b2950b21aa624051d4cc8f679f63a189101833422af3869171f02ad4f4"
+  },
+  "stop": {
+   "capability": "manager.self",
+   "input": "sha256:2fde1dce4a65d3dad7991113b4b98f51f10b94109898f049154759bc456567ef",
+   "output": "sha256:7ec7cf7c8d9011fc57022db68577851eb1fb57cdbef94766e4d6ca26bc70131e"
+  },
+  "transcript-receive": {
+   "capability": "manager.admin",
+   "input": "sha256:af7e6146da1d67b985d06171139d1cba1e8bd812ac2f96b1b481db9ef1918e1f",
+   "output": "sha256:1ee2030f621873f348aee7f7daca6411f1814e4ad4bdbe1065377c8030d4afa8"
+  },
+  "turn": {
+   "capability": "manager.lifecycle",
+   "input": "sha256:89dfd09e59fbbef6db68f62f6ab2bbeb8ba7223ea89be008cb327b25723754e7",
+   "output": "sha256:b9d570154853a000e00e612c8051b21aaedaf96586b4ccca76bf4572b24b050d"
+  },
+  "turn-participate": {
+   "capability": "manager.self",
+   "input": "sha256:1db0472aaee8e6b9d8d3d430ee021a1b6efc559ab7c0b99186898c972c53dd2d",
+   "output": "sha256:4afc76abda2042d3792fcaea09a7b0fbb39298bd98b46d1b1f10723e77570ef8"
+  },
+  "turn-pending": {
+   "capability": "manager.self",
+   "input": "sha256:1db0472aaee8e6b9d8d3d430ee021a1b6efc559ab7c0b99186898c972c53dd2d",
+   "output": "sha256:36938254cd92614ab832a2c410cdd9f48b2498d8da36b53f9aa565e280328490"
+  },
+  "turn-unconfirmed": {
+   "capability": "manager.self",
+   "input": "sha256:d85c21db12518b997058347762cabad0a41f6f63d32a9b487abbeae49a51ecd1",
+   "output": "sha256:63909e8274cd7febd74f46b4932af8e1a27d6d5b7c16dd5d8dbd2955142bd013"
+  },
+  "turn-yield": {
+   "capability": "manager.self",
+   "input": "sha256:dc992f7975be5cec5c3f90153288ad6821380867fe004056fbcf8eb227656542",
+   "output": "sha256:63909e8274cd7febd74f46b4932af8e1a27d6d5b7c16dd5d8dbd2955142bd013"
+  },
+  "vitals": {
+   "capability": "manager.vitals",
+   "input": "sha256:1db0472aaee8e6b9d8d3d430ee021a1b6efc559ab7c0b99186898c972c53dd2d",
+   "output": "sha256:2e2481b4e4fde9392355035231323b1468873ffa47038e89f003eb9806f1f5ab"
+  }
+ },
+ "revision": 58
+}

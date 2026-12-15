@@ -1,6 +1,9 @@
 /** Settings copy for what the background service is running, and for Restart and Remove.
- *  A failure is one sentence and one button. Nothing here is a command or a path. */
+ *  A failure has one sentence and a button when there is a step to take. */
 import { DaemonRefusal, forTerminal, type Request } from "./model";
+import { progressCopy } from "./action-progress";
+import { revealInScroller } from "./reveal";
+import { MAX_MANAGER_MAX_AGENTS as MAX_HELD_AGENTS } from "../../packages/workspace/src/manager-seat-limit.js";
 
 export interface ServiceLine {
   readonly id: string;
@@ -11,6 +14,7 @@ export interface ServiceLine {
 export interface ServicePortrait {
   readonly availability: "running" | "stopped" | "absent" | "unknown";
   readonly version: string | null;
+  readonly location?: string;
   readonly kind: "app" | "cli" | null;
   readonly own: boolean;
   /** False when the installation could not be read. `own` is then not a claim. */
@@ -19,6 +23,35 @@ export interface ServicePortrait {
   readonly busy?: boolean;
   readonly agents: readonly string[] | null;
   readonly lines?: readonly ServiceLine[] | null;
+  /** Display only, on a stopped service: how many agents a custodian holds, or that the daemon could not tell. Absent for an older daemon. */
+  readonly heldAgents?: { readonly state: "known"; readonly count: number } | { readonly state: "unknown" };
+}
+
+type Held = NonNullable<ServicePortrait["heldAgents"]>;
+
+/** A held member that is present and is not a known count in range or an unknown with no other key reads as unknown, never as zero. */
+function readHeld(value: unknown): Held {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    const member = value as { state?: unknown; count?: unknown };
+    const keys = Object.keys(member);
+    if (member.state === "unknown" && keys.length === 1) return { state: "unknown" };
+    if (member.state === "known" && keys.length === 2 && typeof member.count === "number" && Number.isInteger(member.count) && member.count >= 0 && member.count <= MAX_HELD_AGENTS)
+      return { state: "known", count: member.count };
+  }
+  return { state: "unknown" };
+}
+
+/** Whether held agents, or a held state that could not be read, rule out saying that no agents are running. */
+function heldBlocksNone(held: Held | undefined): boolean {
+  return held !== undefined && (held.state === "unknown" || held.count > 0);
+}
+
+/** The one sentence about held agents. A known zero says nothing. An unchecked state says "other" only beside an ordinary agent, since a host is not a running agent, and says nothing beside an unreadable list. */
+function heldNote(held: Held | undefined, listed: readonly Pick<ServiceLine, "kind">[] | null): string {
+  if (held === undefined) return "";
+  if (held.state === "known") return held.count === 0 ? "" : `${held.count} agent${held.count === 1 ? " is" : "s are"} still running while the service is stopped.`;
+  if (listed === null) return "";
+  return listed.some((line) => line.kind !== "host") ? "Cotal couldn\u2019t check whether any other agents are running." : "Cotal couldn\u2019t check whether any agents are running.";
 }
 
 export type ServiceFix = "check" | "start" | "setup" | "repair";
@@ -45,13 +78,36 @@ function shownLabel(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= 256 && !value.includes("\n");
 }
 
-/** What Restart says. An agent host starts again with the service. An agent does not. */
-export function restartAsk(lines: readonly Pick<ServiceLine, "kind">[]): string {
+/** Whether a Restart or Stop list warns that conversation history can be lost: any list with an agent, since nothing yet
+ *  reports that an agent's recovery is verified. */
+export function warnsOfHistory(lines: readonly Pick<ServiceLine, "kind">[]): boolean {
+  return lines.some(line => line.kind !== "host");
+}
+
+/** What Restart says. An agent host starts again with the service; an agent may lose its conversation history. */
+export function restartAsk(lines: readonly Pick<ServiceLine, "kind">[], held?: ServicePortrait["heldAgents"]): string {
+  if (!lines.length) return heldBlocksNone(held) ? "" : "No agents are running.";
   const hosts = lines.some(line => line.kind === "host");
-  const agents = lines.some(line => line.kind !== "host");
-  if (hosts && agents) return "These agents stop, and you'll need to start them again. These agent hosts stop, and they start again with the background service:";
-  if (hosts) return "These agent hosts stop, and they start again with the background service:";
-  return "These agents stop, and you'll need to start them again:";
+  if (!warnsOfHistory(lines)) return "These agent hosts stop, and they start again with the background service:";
+  if (hosts) return "Restarting can interrupt work in progress. Some agents may lose their conversation history. Agent hosts restart with the service. Affected agents and hosts:";
+  return "Restarting can interrupt work in progress. Some agents may lose their conversation history. Affected agents:";
+}
+
+/** What Stop says, for the same lists. */
+export function stopAsk(lines: readonly Pick<ServiceLine, "kind">[]): string {
+  if (!lines.length) return "No agents are running.";
+  const hosts = lines.some(line => line.kind === "host");
+  if (!warnsOfHistory(lines)) return "These agent hosts will stop:";
+  if (hosts) return "Stopping the background service can interrupt work in progress. Some agents may lose their conversation history. Affected agents and hosts:";
+  return "Stopping the background service can interrupt work in progress. Some agents may lose their conversation history. Affected agents:";
+}
+
+/** A heading points at its confirmation's sentence while that sentence warns, so the warning is read with the heading. */
+export function describeWarning(title: HTMLElement, copy: string, warns: boolean): void {
+  const ids = (title.getAttribute("aria-describedby") ?? "").split(/\s+/).filter(id => id && id !== copy);
+  if (warns) ids.push(copy);
+  if (ids.length) title.setAttribute("aria-describedby", ids.join(" "));
+  else title.removeAttribute("aria-describedby");
 }
 
 /** The first unreadable-agent press checks again. The same result then offers Repair. */
@@ -75,11 +131,13 @@ export function servicePortraitCopy(portrait: ServicePortrait): { line: string; 
   const limited = !portrait.own || portrait.kind === null;
   const line = limited ? `${state} \u00b7 ${version} \u00b7 ${kind}. This app can't restart or remove it.` : `${state} \u00b7 ${version} \u00b7 ${kind}.`;
   if (portrait.agents === null) return { line, agents: "The agents could not be read.", names: [], fix: limited ? "repair" : "check" };
-  if (limited) return { line, agents: portrait.agents.length ? "Agents running now:" : "No agents are running.", names: portrait.agents, fix: "repair" };
-  return { line, agents: portrait.agents.length ? "Agents running now:" : "No agents are running.", names: portrait.agents, fix: null };
+  const agents = portrait.agents.length ? "Agents running now:" : heldBlocksNone(portrait.heldAgents) ? null : "No agents are running.";
+  if (limited) return { line, agents, names: portrait.agents, fix: "repair" };
+  return { line, agents, names: portrait.agents, fix: null };
 }
 
-export function serviceFix(native: string | undefined): { label: string; fix: ServiceFix } {
+export function serviceFix(native: string | undefined): { label: string; fix: ServiceFix | null } {
+  if (native === "RESTART_ADMISSION_UNSUPPORTED") return { label: "", fix: null };
   if (native === "AGENTS_UNREADABLE" || native === "LIFECYCLE_BLOCKED") return { label: "Check again", fix: "check" };
   if (native === "RESTART_STOPPED") return { label: "Start service", fix: "start" };
   if (native === "SERVICE_ABSENT") return { label: "Set up again", fix: "setup" };
@@ -91,8 +149,8 @@ export function serviceSentence(error: unknown, fallback: string): string {
 }
 
 const ASK = {
-  restart: { title: "Restart the background service?", copy: "These agents stop, and you'll need to start them again:", confirm: "Restart" },
-  "remove-service": { title: "Remove the background service?", copy: "This stops the background service and every agent it runs, and disconnects this computer from your spaces. Your sign-in and your spaces stay in Cotal. After Set up again, you connect this computer to them again.", confirm: "Remove" },
+  restart: { title: "Restart the background service?", copy: "Restarting can interrupt work in progress. Some agents may lose their conversation history. Affected agents:", confirm: "Restart" },
+  "remove-service": { title: "Remove the background service?", copy: "The background service and the agents it runs on this computer stop. The app and Cotal in the terminal stay available. Agents on other computers keep running. Your sign-in and spaces stay in Cotal. After Set up again, you can reconnect this computer to your spaces.", confirm: "Remove" },
 } as const;
 
 function readPortrait(result: Record<string, unknown>): ServicePortrait {
@@ -101,12 +159,14 @@ function readPortrait(result: Record<string, unknown>): ServicePortrait {
   if (result.identityKnown === false) return { availability: "unknown", version: null, kind: null, own: false, identityKnown: false, agents: null, lines: null, ...(result.busy === true ? { busy: true } : {}) };
   if (availability === "absent") return { availability, version: null, kind: null, own: false, identityKnown: true, agents: [], lines: [] };
   const version = typeof result.version === "string" && /^\d+\.\d+\.\d+$/.test(result.version) ? result.version : null;
+  const location = typeof result.location === "string" && result.location && !/[\r\n]/.test(result.location) ? result.location : undefined;
   const kind = result.kind === "app" || result.kind === "cli" ? result.kind : null;
   const agents = result.agents === null ? null : Array.isArray(result.agents) && result.agents.every((name) => shownLabel(name)) ? result.agents as string[] : null;
   if (result.agents !== null && agents === null) throw new Error("The background service reply is unsupported.");
   const lines = result.lines === undefined ? agents?.map((label) => ({ id: label, label, kind: label.endsWith("'s agent host") ? "host" as const : "agent" as const })) ?? null : result.lines === null ? null : readServiceLines(result.lines);
   if (result.lines !== undefined && result.lines !== null && lines === undefined) throw new Error("The background service reply is unsupported.");
-  return { availability, version, kind, own: result.own === true, identityKnown: true, agents, lines: lines ?? null };
+  const held = availability === "stopped" && "heldAgents" in result ? { heldAgents: readHeld(result.heldAgents) } : {};
+  return { availability, version, location, kind, own: result.own === true, identityKnown: true, agents, lines: lines ?? null, ...held };
 }
 
 function shownLines(current: ServicePortrait): ServiceLine[] {
@@ -115,8 +175,8 @@ function shownLines(current: ServicePortrait): ServiceLine[] {
 }
 
 type Deps = {
-  request: (body: Request) => Promise<Record<string, unknown>>;
-  action: (fn: () => Promise<void>) => Promise<void>;
+  request: (body: Request, background?: boolean) => Promise<Record<string, unknown>>;
+  action: (message: string, fn: () => Promise<void>) => Promise<void>;
   busy: () => boolean;
   start: () => Promise<void>;
   setup: () => Promise<void>;
@@ -130,9 +190,31 @@ let deps: Deps | undefined;
 let portrait: ServicePortrait | undefined;
 let review: { op: "restart" | "remove-service"; lines: ServiceLine[] } | undefined;
 let outcome: { sentence: string; label: string; fix: ServiceFix | null } | undefined;
+let stopSentence: string | undefined;
 let loading = false;
 let shown = false;
 let agentRechecked = false;
+let inventorySnapshot: string | undefined;
+let reloadInventory = false;
+/** The managed lines the last changed question put into the portrait, and how many times that has happened. A full read that started before the latest refresh keeps its own service fields and takes these lines. */
+let refreshedLines: ServiceLine[] | undefined;
+let refreshes = 0;
+/** Restarts that succeeded. A read that started under an earlier count cannot say what the service is after the latest one. */
+let restarts = 0;
+/** True from a successful Restart until a read that started after it answers. Settings holds no summary meanwhile, and offers no new Restart, Remove or Stop. */
+let checking = false;
+let settingsShown = false;
+const CHECKING_LINE = "Checking the background service\u2026";
+
+/** A portrait whose managed lines can be replaced: the service is owned, known and readable, and running or stopped. */
+function replaceable(current: ServicePortrait): boolean {
+  return current.own && current.kind !== null && current.identityKnown !== false && current.busy !== true && current.agents !== null
+    && (current.availability === "running" || current.availability === "stopped");
+}
+
+function withLines(current: ServicePortrait, lines: readonly ServiceLine[]): ServicePortrait {
+  return { ...current, agents: lines.map((line) => line.label), lines: [...lines] };
+}
 
 const node = <T extends HTMLElement>(id: string): T => {
   const found = document.getElementById(id);
@@ -142,33 +224,50 @@ const node = <T extends HTMLElement>(id: string): T => {
 
 /** The button this row shows is the button its click runs. Busy and still restarting stay Check again. */
 function offeredFix(): ServiceFix | null {
+  if (stopSentence !== undefined) return null;
   if (outcome) return outcome.fix;
-  if (review || !portrait) return null;
+  if (review || !portrait || checking) return null;
   return portraitFix(servicePortraitCopy(portrait), agentRechecked);
 }
 
 function paint(): void {
-  const copy = portrait ? servicePortraitCopy(portrait) : { line: loading ? "Checking the background service\u2026" : "", agents: null, names: [] as readonly string[], fix: null as ServiceFix | null };
+  const showingOutcome = stopSentence !== undefined || outcome !== undefined;
+  const waiting = checking && !showingOutcome;
+  const copy = waiting ? { line: CHECKING_LINE, agents: null, names: [] as readonly string[], fix: null as ServiceFix | null }
+    : portrait ? servicePortraitCopy(portrait) : { line: loading ? CHECKING_LINE : "", agents: null, names: [] as readonly string[], fix: null as ServiceFix | null };
   const fix = offeredFix();
-  const label = outcome ? outcome.label : fix === "setup" ? "Set up again" : fix === "check" ? "Check again" : fix === "repair" ? "Repair" : "";
-  node("service-portrait").textContent = outcome?.sentence || copy.line;
-  node("service-agents").textContent = outcome || review ? "" : copy.agents ?? "";
+  const label = stopSentence !== undefined ? "" : outcome ? outcome.label : fix === "setup" ? "Set up again" : fix === "check" ? "Check again" : fix === "repair" ? "Repair" : "";
+  node("service-portrait").textContent = stopSentence ?? (outcome?.sentence || copy.line);
+  const location = node("service-location");
+  location.textContent = portrait?.location && !waiting ? `Runs from ${portrait.location}` : "";
+  location.hidden = !location.textContent;
+  node("service-agents").textContent = showingOutcome || review ? "" : copy.agents ?? "";
   node("service-agents").hidden = !node("service-agents").textContent;
   const names = node("service-agent-names");
-  names.replaceChildren(...(outcome || review ? [] : copy.names).map((name) => Object.assign(document.createElement("li"), { textContent: name })));
-  const asking = review !== undefined && !outcome;
+  names.replaceChildren(...(showingOutcome || review ? [] : copy.names).map((name) => Object.assign(document.createElement("li"), { textContent: name })));
+  const asking = review !== undefined && !showingOutcome;
   node("service-manage-confirmation").hidden = !asking;
+  const held = portrait?.availability === "stopped" ? portrait.heldAgents : undefined;
+  const summaryNote = showingOutcome || review || waiting || !portrait ? "" : heldNote(held, portrait.agents === null ? null : shownLines(portrait));
+  node("service-held-note").textContent = summaryNote;
+  node("service-held-note").hidden = !summaryNote;
+  const reviewNote = review && !showingOutcome ? heldNote(held, review.lines) : "";
+  node("service-manage-held").textContent = reviewNote;
+  node("service-manage-held").hidden = !reviewNote;
   if (review) {
     const ask = ASK[review.op];
     node("service-manage-title").textContent = ask.title;
-    node("service-manage-copy").textContent = review.op === "restart" ? restartAsk(review.lines) : ask.copy;
+    const asked = review.op === "restart" ? restartAsk(review.lines, held) : ask.copy;
+    node("service-manage-copy").textContent = asked;
+    node("service-manage-copy").hidden = !asked;
+    describeWarning(node("service-manage-title"), "service-manage-copy", review.op === "restart" && warnsOfHistory(review.lines));
     node("service-manage-confirm").textContent = ask.confirm;
     const listed = node("service-manage-agents");
     listed.replaceChildren(...review.lines.map((line) => Object.assign(document.createElement("li"), { textContent: line.label })));
   }
   const busy = deps?.busy() === true;
-  node<HTMLButtonElement>("restart-service").hidden = asking || fix !== null;
-  node<HTMLButtonElement>("remove-service").hidden = asking || fix !== null;
+  node<HTMLButtonElement>("restart-service").hidden = asking || showingOutcome || waiting || fix !== null;
+  node<HTMLButtonElement>("remove-service").hidden = asking || showingOutcome || waiting || fix !== null;
   node<HTMLButtonElement>("restart-service").disabled = busy;
   node<HTMLButtonElement>("remove-service").disabled = busy;
   const action = node<HTMLButtonElement>("service-manage-action");
@@ -183,7 +282,8 @@ function paint(): void {
 
 /** Stop and Start for this panel. Undefined until the portrait has been read. */
 export function servicePowerShown(): { stop: boolean; start: boolean } | undefined {
-  if (!portrait || review || offeredFix()) return portrait ? { stop: false, start: false } : undefined;
+  if (stopSentence !== undefined || checking) return { stop: false, start: false };
+  if (!portrait || review || outcome || offeredFix()) return portrait ? { stop: false, start: false } : undefined;
   const manageable = portrait.own && portrait.kind !== null && portrait.identityKnown !== false && (portrait.availability === "running" || portrait.availability === "stopped");
   return { stop: manageable && portrait.availability === "running", start: manageable && portrait.availability === "stopped" };
 }
@@ -200,18 +300,34 @@ function syncPowerButtons(): void {
   start.hidden = unknown || retrying || !shown.start;
 }
 
-async function load(): Promise<void> {
+async function load(background = false): Promise<void> {
   if (!deps || loading) return;
   loading = true;
   paint();
+  const started = refreshes;
+  const generation = restarts;
+  let older = false;
   try {
-    portrait = readPortrait(await deps.request({ op: "service" }));
-    if (portrait.agents !== null || portrait.busy === true) agentRechecked = false;
-    shown = true;
+    const read = readPortrait(await deps.request({ op: "service" }, background));
+    if (generation !== restarts) older = true;
+    else {
+      portrait = refreshes !== started && refreshedLines && replaceable(read) ? withLines(read, refreshedLines) : read;
+      if (portrait.agents !== null || portrait.busy === true) agentRechecked = false;
+      shown = true;
+      checking = false;
+    }
   } catch (error) {
-    portrait = undefined;
-    outcome = { sentence: serviceSentence(error, "The background service could not be read."), label: "Repair", fix: "repair" };
-  } finally { loading = false; paint(); }
+    if (generation !== restarts) older = true;
+    else {
+      portrait = undefined;
+      outcome = { sentence: serviceSentence(error, "The background service could not be read."), label: "Repair", fix: "repair" };
+      checking = false;
+    }
+  } finally {
+    loading = false;
+    if (reloadInventory || (older && settingsShown)) { reloadInventory = false; void load(true); }
+    else paint();
+  }
 }
 
 function acceptedLines(result: Record<string, unknown>): ServiceLine[] | undefined {
@@ -233,49 +349,42 @@ async function perform(fix: ServiceFix): Promise<void> {
 async function submit(op: "restart" | "remove-service", lines?: readonly ServiceLine[]): Promise<void> {
   if (!deps) return;
   deps.clearStop();
-  await deps.action(async () => {
-    let pending: Request | undefined = lines ? { op, confirm: true, agents: lines.map((line) => line.id) } : { op };
-    let retriedEmpty = false;
-    let result: Record<string, unknown> | undefined;
-    while (pending) {
-      const body = pending;
-      pending = undefined;
-      try { result = await deps!.request(body); }
-      catch (error) {
-        const native = error instanceof DaemonRefusal ? error.native ?? error.code : undefined;
-        const fix = serviceFix(native);
-        outcome = { sentence: serviceSentence(error, op === "restart" ? "The background service could not be restarted." : "The background service could not be removed."), ...fix };
-        review = undefined;
-        paint();
-        return;
-      }
-      const next = acceptedLines(result);
-      if (next && !next.length && op === "restart" && !retriedEmpty) {
-        retriedEmpty = true;
-        review = undefined;
-        outcome = undefined;
-        paint();
-        pending = { op: "restart" };
-        continue;
-      }
-      if (next?.length) {
-        review = { op, lines: next };
-        outcome = undefined;
-        paint();
-        node("service-manage-title").focus();
-        return;
-      }
+  let reload = false;
+  await deps.action(op === "restart" ? progressCopy.restartService : progressCopy.removeService, async () => {
+    const body: Request = lines ? { op, confirm: true, agents: lines.map((line) => line.id) } : { op };
+    let result: Record<string, unknown>;
+    try { result = await deps!.request(body); }
+    catch (error) {
+      const native = error instanceof DaemonRefusal ? error.native ?? error.code : undefined;
+      const fix = serviceFix(native);
+      outcome = { sentence: serviceSentence(error, op === "restart" ? "The background service could not be restarted." : "The background service could not be removed."), ...fix };
+      review = undefined;
+      paint();
+      return;
+    }
+    const next = acceptedLines(result);
+    if (next) {
+      review = { op, lines: next };
+      if (portrait && replaceable(portrait)) { portrait = withLines(portrait, next); refreshedLines = next; refreshes++; }
+      outcome = undefined;
+      paint();
+      node("service-manage-title").focus();
+      // A question asked again comes fully into view.
+      revealInScroller(node("service-manage-confirmation"));
+      return;
     }
     review = undefined;
+    refreshedLines = undefined;
     if (op === "remove-service" && (result?.state === "removed" || result?.state === "absent")) {
-      outcome = { sentence: result.state === "absent" ? "No background service is set up." : "The background service is removed. Agents won't run on this computer until you set it up again.", label: "Set up again", fix: "setup" };
+      outcome = { sentence: result.state === "absent" ? "No background service is set up." : "The background service is removed.", label: "Set up again", fix: "setup" };
       deps!.disconnected();
     } else if (result?.state === "kept") outcome = { sentence: "Another copy of Cotal runs the background service, so it was not removed.", label: "Repair", fix: "repair" };
-    else if (op === "restart" && result?.state === "restarted") outcome = { sentence: "The background service restarted.", label: "", fix: null };
     else outcome = undefined;
+    if (op === "restart" && result?.state === "restarted") { restarts++; checking = true; paint(); }
     shown = false;
-    await load();
+    reload = true;
   });
+  if (reload) void load();
 }
 
 export function clearServiceReview(): void {
@@ -283,18 +392,41 @@ export function clearServiceReview(): void {
   if (document.getElementById("service-portrait")) paint();
 }
 
-export function renderServiceManagement(settingsOpen: boolean): void {
+export function renderServiceManagement(settingsOpen: boolean, status?: Record<string, unknown>, skipLoad = false, stopRefusal?: string): void {
   if (!document.getElementById("service-portrait")) return;
-  if (!settingsOpen) { shown = false; review = undefined; return; }
+  stopSentence = settingsOpen ? stopRefusal : undefined;
+  settingsShown = settingsOpen;
+  if (!settingsOpen) {
+    if (outcome?.fix === null) outcome = undefined;
+    shown = false; review = undefined; inventorySnapshot = undefined; reloadInventory = false; refreshedLines = undefined;
+    return;
+  }
+  const snapshot = serviceInventorySnapshot(status);
+  if (inventorySnapshot !== undefined && inventorySnapshot !== snapshot) {
+    shown = false;
+    if (loading) reloadInventory = true;
+  }
+  inventorySnapshot = snapshot;
   paint();
-  if (!shown && !loading) void load();
+  if (!shown && !loading && !skipLoad) void load(true);
+}
+
+/** Ignore timestamps and other observations that cannot change the service's running list. */
+function serviceInventorySnapshot(status: Record<string, unknown> | undefined): string {
+  const starting = Array.isArray(status?.managers) ? status.managers.filter(row => row?.state === "starting").map(row => row.space) : [];
+  const agents = Array.isArray(status?.agents) ? status.agents.map(row => {
+    const inventory: { state?: string; name?: string; lifecycleUid?: string }[] = Array.isArray(row?.agents) ? row.agents : [];
+    const running = inventory.filter(agent => agent?.state === "running").map(agent => [agent.name, agent.lifecycleUid]);
+    return [row?.space, row?.state, running];
+  }) : [];
+  return JSON.stringify([starting, agents]);
 }
 
 export function bindServiceManagement(next: Deps): void {
   deps = next;
   node("restart-service").addEventListener("click", () => {
     const lines = portrait ? shownLines(portrait) : [];
-    if (lines.length) { next.clearStop(); review = { op: "restart", lines }; outcome = undefined; paint(); node("service-manage-title").focus(); return; }
+    if (portrait?.lines) { next.clearStop(); review = { op: "restart", lines }; outcome = undefined; paint(); node("service-manage-title").focus(); revealInScroller(node("service-manage-confirmation")); return; }
     void submit("restart");
   });
   node("remove-service").addEventListener("click", () => {
@@ -304,15 +436,19 @@ export function bindServiceManagement(next: Deps): void {
     outcome = undefined;
     paint();
     node("service-manage-title").focus();
+    revealInScroller(node("service-manage-confirmation"));
   });
   node("service-manage-confirm").addEventListener("click", () => { if (review) void submit(review.op, review.lines); });
-  node("service-manage-cancel").addEventListener("click", () => { review = undefined; paint(); node("restart-service").focus(); });
+  node("service-manage-cancel").addEventListener("click", () => {
+    const asked = review?.op === "remove-service" ? "remove-service" : "restart-service";
+    review = undefined; paint(); node(asked).focus();
+  });
   node("service-manage-action").addEventListener("click", () => {
     const fix = offeredFix();
-    if (fix) void next.action(() => perform(fix));
+    if (fix) void next.action(fix === "check" ? progressCopy.readService : fix === "start" ? progressCopy.startService : fix === "setup" ? progressCopy.installService : progressCopy.planRepair, () => perform(fix));
   });
   document.getElementById("start-service")?.addEventListener("click", () => {
     if (next.busy()) return;
-    void next.action(() => perform("start"));
+    void next.action(progressCopy.startService, () => perform("start"));
   });
 }

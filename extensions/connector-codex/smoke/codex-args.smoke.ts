@@ -3,9 +3,9 @@
  * rendering and every declared fail-loud edge. Run: pnpm smoke:codex-args
  */
 import { strict as assert } from "node:assert";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { LAUNCH_MATERIAL_ENV, readLaunchMaterial, registry } from "@cotal-ai/core";
 import { configFromEnv, controlFromEnv } from "@cotal-ai/connector-core";
 import { codexConnector } from "../src/index.js";
@@ -71,6 +71,29 @@ try {
   // Workspace root pins the data root.
   const rooted = launch({ space: "s", name: "n", workspaceRoot: dir });
   check("workspaceRoot pins the codex data root", rooted.env?.COTAL_CODEX_HOME === dir);
+
+  const lifecycle = { space: "s", name: "n", workspaceRoot: dir, lifecycleUid: "test-lifecycle" };
+  const target = "050b8455-0435-4588-a960-76f4c10eebae";
+  const continued = launch({ ...lifecycle, continueSession: target });
+  assert(continued.sessionStatePath);
+  mkdirSync(dirname(continued.sessionStatePath), { recursive: true });
+  writeFileSync(continued.sessionStatePath, "stale");
+  launch({ ...lifecycle, reopenSession: target, validateOnly: true });
+  check("validation leaves the prior state file alone", existsSync(continued.sessionStatePath));
+  const reopened = launch({ ...lifecycle, reopenSession: target });
+  check("launch clears stale state for the same lifecycle", reopened.sessionStatePath === continued.sessionStatePath && !existsSync(continued.sessionStatePath));
+  check("continuation and reopen targets are distinct env-only launch inputs",
+    continued.env?.COTAL_CODEX_CONTINUE_SESSION === target && continued.env.COTAL_CODEX_REOPEN_SESSION === undefined && !continued.args.includes(target) &&
+    reopened.env?.COTAL_CODEX_REOPEN_SESSION === target && reopened.env.COTAL_CODEX_CONTINUE_SESSION === undefined && !reopened.args.includes(target));
+  check("the state file is launch-pinned and lifecycle-specific", reopened.env?.COTAL_CODEX_SESSION_STATE === reopened.sessionStatePath &&
+    launch({ ...lifecycle, lifecycleUid: "successor" }).sessionStatePath !== reopened.sessionStatePath);
+  throws("continuation and reopen cannot be combined", () => launch({ ...lifecycle, continueSession: target, reopenSession: target }), /mutually exclusive/);
+  throws("fork and reopen cannot be combined", () => launch({ ...lifecycle, resume: target, reopenSession: target }), /mutually exclusive/);
+  for (const invalid of ["", " ", "x\ny", "x\u0000y", "x\u0085y"]) {
+    throws(`rejects invalid continuation target ${JSON.stringify(invalid)}`, () => launch({ ...lifecycle, continueSession: invalid }), /without control characters/);
+    throws(`rejects invalid reopen target ${JSON.stringify(invalid)}`, () => launch({ ...lifecycle, reopenSession: invalid }), /without control characters/);
+  }
+  check("declares continuation, reopen, and sleep capability", codexConnector.supportsSessionContinuation === true && codexConnector.supportsSessionReopen === true && codexConnector.supportsSleep === true);
 
   // Model + variant flags.
   const modeled = launch({ space: "s", name: "n", model: "gpt-5.6-sol", variant: "high" });
@@ -249,7 +272,7 @@ try {
 
   // Declared-unsupported features fail loud.
   throws(
-    "resume is refused (a resumed thread has no cotal_* MCP tools)",
+    "operator resume is refused because it requires a fork",
     () => launch({ space: "s", name: "n", resume: "0199-abc" }),
     /resum/i,
   );

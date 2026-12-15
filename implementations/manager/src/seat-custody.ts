@@ -1,22 +1,33 @@
 import { resolve } from "node:path";
 import {
-  copyPersonaEndpoints, DEV_OWNER, identityFromCreds, inspectCredHealth, principalKey, rejectionText,
+  copyPersonaEndpoints, DEV_OWNER, identityFromCreds, inspectCredHealth, ownedLaunchArtifactDirs, principalKey, rejectionText, SpawnRefused,
   type CotalEndpoint, type LaunchSpec, type LifecycleStateTransport, type StaticManagedSlotRow,
 } from "@cotal-ai/core";
 import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, retainConnectorSeat } from "@cotal-ai/workspace";
-import { isCustodialRuntime, requireRuntimeReap, RuntimeReapUnproven, watchProvedExit, type AgentHandle, type Runtime } from "./runtime/index.js";
+import { triggerLiveConnectorMove } from "./connector-live-move.js";
+import { adoptRetainedControlEndpoint } from "./control-custody.js";
+import { isCustodialRuntime, removeOwned, requireRuntimeReap, RuntimeReapUnproven, watchProvedExit, type AgentHandle, type ExecutionRuntime } from "./runtime/index.js";
 import type { RuntimeReference } from "@cotal-ai/core";
 import type { ManagedAgent, ManagerResumeAgent, SupervisedRestart } from "./manager.js";
 import { checkV2SeatRecordLaunch, HeldSeatRecordError, readSeatRecord, removeReleasedSeatReference, removeSeatRecord, reportHeldSeatRecord, seatRecordPath, writeSeatRecord, type SeatRecord } from "./resume.js";
 import { optInLaunchFields } from "./harness-resolution.js";
 import { casStaticSlot, readStaticSlot } from "./static-lifecycle.js";
 import { RESTART_WORK_EXIT_MS, withTimeout } from "./manager-timeout.js";
+import { pinsSession, recordLaunchPin } from "./launch-pin.js";
+import { HostedPtyRuntime, type NotCarried } from "./runtime/hosted-pty.js";
 import type { Manager } from "./manager.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 
+/** Why a hosted runtime starts this launch in the Manager's process: a once task, whose startup
+ *  outcome only the in-process runtime reports. Undefined for every other runtime and launch. */
+function inProcessSeat(runtime: ExecutionRuntime, spec: LaunchSpec, once: boolean): NotCarried | undefined {
+  if (!(runtime instanceof HostedPtyRuntime)) return undefined;
+  return once && !spec.headless ? "once" : undefined;
+}
+
 /** Keep launch provenance independent of status and runtime wire contracts. */
-export function watchConnectorHolder(handle: AgentHandle, holder: ReturnType<typeof retainConnectorSeat>): void {
+export function watchConnectorHolder(handle: AgentHandle, holder: Awaited<ReturnType<typeof retainConnectorSeat>>): void {
   if (!holder.active) return;
   holder.launched(handle.pid);
   // A released handle may outlive its Manager. Only an authoritative exit removes
@@ -26,15 +37,18 @@ export function watchConnectorHolder(handle: AgentHandle, holder: ReturnType<typ
 
 /** Manager-owned authority and lifecycle operations used while recording and recovering seats. */
 export interface SeatCustodyDeps {
+  /** The PATH a resolved program runs with: the connector inventory's `launchPath`. */
+  launchPath: () => string | undefined;
   staticAuth: () => boolean;
   endpoint: () => CotalEndpoint;
-  runtimeFor: (kind: string) => Runtime;
-  requiredRuntime: () => Runtime;
+  runtimeFor: (kind: string) => ExecutionRuntime;
+  requiredRuntime: () => ExecutionRuntime;
   withLifecycleExecutor: <T>(pin: { owner: string; actor: string; lifecycleUid: string; alias: string }, fn: (t: LifecycleStateTransport) => Promise<T>) => Promise<T>;
-  watchConnectorHolder: (handle: AgentHandle, holder: ReturnType<typeof retainConnectorSeat>) => void;
+  watchConnectorHolder: typeof watchConnectorHolder;
   resumeEntryOf: (agent: ManagedAgent) => ManagerResumeAgent;
   inventoryReferenceError: (entry: ManagerResumeAgent) => string | undefined;
   registerAgent: (name: string, agent: ManagedAgent) => void;
+  agents: () => Map<string, ManagedAgent>;
   agentFor: (name: string) => ManagedAgent | undefined;
   watchExit: (agent: ManagedAgent) => void;
   bindOnceSeat: (agent: ManagedAgent) => Promise<void>;
@@ -46,6 +60,7 @@ export interface SeatCustodyDeps {
  *  field the Manager assigns later is current and a member a test replaces on the instance is the one that runs. */
 export function seatCustodyDeps(m: Manager): SeatCustodyDeps {
   return {
+    launchPath: () => m["parts"].connectorInventory.launchPath,
     staticAuth: () => !!m["auth"] && !m["userMode"],
     endpoint: () => m["ep"],
     runtimeFor: (kind) => m["runtimeFor"](kind),
@@ -55,6 +70,7 @@ export function seatCustodyDeps(m: Manager): SeatCustodyDeps {
     resumeEntryOf: (agent) => m["resumeEntryOf"](agent),
     inventoryReferenceError: (entry) => m["inventoryReferenceError"](entry),
     registerAgent: (name, agent) => { m["agents"].set(name, agent); },
+    agents: () => m["agents"],
     agentFor: (name) => m["agents"].get(name),
     watchExit: (agent) => m["watchExit"](agent),
     bindOnceSeat: (agent) => m["bindOnceSeat"](agent),
@@ -97,23 +113,69 @@ export class SeatCustody {
     }
   }
 
+  /** Clear just the reservation from a wake proved not to have started a process. */
+  async clearRefusedWakeCustody(a: { name: string; id: string; lifecycleUid: string }, reserved: RuntimeReference): Promise<void> {
+    if (!this.deps.staticAuth()) return;
+    const pin = { owner: DEV_OWNER, actor: a.id, lifecycleUid: a.lifecycleUid, alias: a.name };
+    const clear = async (t: LifecycleStateTransport) => {
+      const slot = await readStaticSlot(t, DEV_OWNER, a.name);
+      const ref = slot?.row.runtime;
+      if (!slot || slot.row.lifecycleUid !== a.lifecycleUid || ref?.kind !== reserved.kind || ref.id !== reserved.id) return;
+      if (slot.row.phase !== "active") throw new Error(`the static slot for ${a.name} is ${slot.row.phase}`);
+      await casStaticSlot(t, { ...slot.row, runtime: undefined }, slot.revision);
+    };
+    try {
+      await this.deps.withLifecycleExecutor(pin, clear);
+    } catch {
+      // Re-read with a fresh connection: the CAS could have lost its revision or committed without an acknowledgement.
+      await this.deps.withLifecycleExecutor(pin, clear);
+    }
+  }
+
   /** Mint the custody reference for a seat this manager is about to spawn, BEFORE the processes
    *  exist. Absent for a runtime with no durable custody (there is nothing a successor could reap
    *  by reference), which is the only case that still spawns unreserved. */
-  reserveCustody(runtime: Runtime): RuntimeReference | undefined {
+  reserveCustody(runtime: ExecutionRuntime): RuntimeReference | Promise<RuntimeReference> | undefined {
     return isCustodialRuntime(runtime) ? runtime.reserve() : undefined;
   }
 
   /** Spawn under a reserved reference and prove the runtime honoured it. A runtime that minted its
    *  own id instead would leave every durable record addressing a seat that does not exist, so the
    *  mismatch tears the new seat down and throws rather than returning an unaddressable handle. */
-  async spawnCustodied(runtime: Runtime, name: string, spec: LaunchSpec, cwd: string, reserved: RuntimeReference | undefined, localLaunch = false): Promise<AgentHandle> {
-    const holder = retainConnectorSeat(this.managerInstanceId, name, localLaunch);
-    const handle = runtime.spawn(name, spec, cwd, reserved);
-    this.deps.watchConnectorHolder(handle, holder);
-    if (reserved === undefined) return handle;
-    const got = handle.reference;
-    if (got?.kind === reserved.kind && got.id === reserved.id) return handle;
+  async spawnCustodied(runtime: ExecutionRuntime, name: string, spec: LaunchSpec, cwd: string, reserved: RuntimeReference | undefined, localLaunch = false, connector?: string, once = false): Promise<AgentHandle> {
+    let holder: Awaited<ReturnType<typeof retainConnectorSeat>>;
+    try {
+      holder = await retainConnectorSeat(this.managerInstanceId, name, localLaunch);
+    } catch (error) {
+      removeOwned(name, ownedLaunchArtifactDirs(spec.artifacts));
+      throw new SpawnRefused(rejectionText(error));
+    }
+    if (connector !== undefined && pinsSession(connector)) recordLaunchPin(spec);
+    // A program runs with the PATH it was found on, so what it starts by name from its own folder is there too.
+    const path = this.deps.launchPath();
+    if (path !== undefined && spec.env?.PATH !== undefined) spec = { ...spec, env: { ...spec.env, PATH: path } };
+    let handle: AgentHandle;
+    // A hosted runtime starts a seat it cannot hold in this process, as the built-in pty runtime does;
+    // that handle has no reference, and the reservation names nothing.
+    const inProcess = inProcessSeat(runtime, spec, once);
+    try {
+      handle = inProcess && runtime instanceof HostedPtyRuntime ? runtime.spawnInProcess(name, spec, cwd, inProcess) : await runtime.spawn(name, spec, cwd, reserved);
+    } catch (error) {
+      if (error instanceof SpawnRefused) holder.ended();
+      throw error;
+    }
+    let got: RuntimeReference | undefined;
+    try {
+      this.deps.watchConnectorHolder(handle, holder);
+      if (reserved === undefined || (runtime instanceof HostedPtyRuntime && handle.reference === undefined)) return handle;
+      const reference = handle.reference;
+      got = reference === undefined ? undefined : { kind: reference.kind, id: reference.id };
+      if (got?.kind === reserved.kind && got.id === reserved.id) return handle;
+    } catch (error) {
+      // The runtime has already returned a handle; none of its hooks can prove a refusal now.
+      if (error instanceof SpawnRefused) throw new Error(rejectionText(error), { cause: error });
+      throw error;
+    }
     // A live seat now exists under a reference no durable row names, and the rollback will reap the
     // RESERVED one, which addresses nothing. `handle.stop` cannot close this: it is fire-and-forget
     // over the seat socket and swallows its own errors, so it proves nothing about the process. Reap
@@ -147,14 +209,17 @@ export class SeatCustody {
 
   /** Persist what a successor needs to take this seat back if this process ends without stopping
    *  it: a supervised seat, which a successor restarts (#4094), and a seat on a runtime that can adopt
-   *  it by reference, which a successor adopts while it still runs (#4095). Static meshes only: a
-   *  successor finds the seat through its active slot row, and only a static mesh keeps one. Throws
+   *  it by reference, which a successor adopts while it still runs (#4095). Static meshes, where a
+   *  successor finds the seat through its active slot row, and a hosted Manager's custodied seats. Throws
    *  when a supervised seat's entry could not be resumed, because a policy this host cannot keep
    *  across a manager restart is one it cannot enforce. */
   recordSeat(a: ManagedAgent): void {
-    if (!this.deps.staticAuth()) return;
-    const policy = a.restart?.policy;
     const runtime = this.deps.runtimeFor(a.handle.kind);
+    // A hosted Manager keeps no slot row, so a seat held by a custodian outside it is recorded here
+    // at launch: a successor of the same instance finds it only through this record.
+    const hostedCustody = runtime instanceof HostedPtyRuntime && a.handle.reference !== undefined;
+    if (!this.deps.staticAuth() && !hostedCustody) return;
+    const policy = a.restart?.policy;
     const adoptable = a.handle.reference !== undefined && typeof runtime.adopt === "function";
     if (!policy && !adoptable) return;
     const agent = this.deps.resumeEntryOf(a);
@@ -191,8 +256,8 @@ export class SeatCustody {
     }
   }
 
-  /** An exact asleep record holds the active slot. Only an unlinked live record can authorize recovery. */
-  seatRecordFor(row: StaticManagedSlotRow, recoverLive: boolean): SeatRecord | "held" | undefined {
+  /** An exact asleep record keeps its active slot; contradictory/unsupported records suspend reconciliation. Only an unlinked live record can authorize recovery. */
+  seatRecordFor(row: StaticManagedSlotRow, recoverLive: boolean): SeatRecord | "asleep" | "held" | undefined {
     let record: SeatRecord | undefined;
     try {
       record = readSeatRecord(this.config.workspaceRoot, this.config.space, row.alias);
@@ -208,6 +273,10 @@ export class SeatCustody {
     const identity = record.agent.identity;
     if (identity.mode !== "static" || identity.id !== row.actor || identity.lifecycleUid !== row.lifecycleUid) return undefined;
     if (record.instanceId !== this.managerInstanceId || record.agent.space !== this.config.space) return undefined;
+    if (record.state === "waking") return "held";
+    if (record.state === "asleep" && row.phase === "active") {
+      return "asleep";
+    }
     if (record.state !== "asleep" || row.phase === "active") {
       try {
         if (record.state !== "ended" || record.agentUid !== undefined)
@@ -259,10 +328,19 @@ export class SeatCustody {
     }
     let adopted: AgentHandle;
     try {
-      adopted = runtime.adopt(row.runtime);
+      adopted = await runtime.adopt(row.runtime);
     } catch (error) {
       return `the seat ${row.runtime.kind}:${row.runtime.id} could not be adopted: ${rejectionText(error)}`;
     }
+    const adoptedControl = await adoptRetainedControlEndpoint({
+      root: this.config.workspaceRoot,
+      space: this.config.space,
+      name: entry.name,
+      lifecycleUid: entry.identity.lifecycleUid,
+      instanceId: this.managerInstanceId,
+      expectedSessionId: entry.launch.sessionId,
+    });
+    const controlPath = agentLifecycleSecretFilePaths(this.config.workspaceRoot, this.config.space, entry.name, entry.identity.lifecycleUid).control;
     const managed: ManagedAgent = {
       name: entry.name,
       ...(entry.displayName !== undefined ? { displayName: entry.displayName } : {}),
@@ -272,12 +350,13 @@ export class SeatCustody {
       seed,
       ...(entry.identity.issued ? { issued: entry.identity.issued } : {}),
       lifecycleUid: entry.identity.lifecycleUid,
-      secretPaths: { creds: entry.identity.credential.path },
+      secretPaths: { creds: entry.identity.credential.path, control: controlPath },
       spawner: entry.spawner,
       authorityParent: entry.authorityParent,
       startedAt: Date.parse(entry.startedAt),
       // The runtime names an adopted handle by what it holds; the record names the seat.
       handle: { ...adopted, name: entry.name },
+      ...(adoptedControl ? { control: adoptedControl.control } : {}),
       launch: {
         runtime: entry.launch.runtime,
         source: entry.launch.source,
@@ -313,6 +392,15 @@ export class SeatCustody {
     }
     console.error(`! ${entry.name}: adopted the seat its previous manager left (${row.runtime.kind}:${row.runtime.id})`);
     await this.deps.bindOnceSeat(managed);
+    if (managed.control) {
+      void triggerLiveConnectorMove({
+        ep: this.deps.endpoint(),
+        agents: this.deps.agents(),
+        managerInstanceId: this.managerInstanceId,
+        expectedGeneration: this.config.expectedConnectorGeneration,
+        agent: managed,
+      });
+    }
     // A credential that came close to its expiry while no manager ran is renewed now, not at the
     // next pass.
     const health = inspectCredHealth(stored).state;

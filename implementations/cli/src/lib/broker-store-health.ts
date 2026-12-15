@@ -32,10 +32,14 @@ export function recordedStore(root: string, space: string): { path: string; cap?
 
 /** Local store details only when the journal or a local start record names this broker. */
 export function recordedStoreAtBroker(root: string, space: string, server: string): ReturnType<typeof recordedStore> | undefined {
-  const stack = readStackJournal(root)?.journal;
-  if (stack) return stack.space === space && stack.broker && brokerUrlKey(stack.server) === brokerUrlKey(server) ? storeLocation(root, stack.broker) : undefined;
-  const entry = loadMeshes().find(mesh => mesh.space === space && mesh.root === root && mesh.origin === "up" && brokerUrlKey(mesh.server) === brokerUrlKey(server));
-  return entry && storeLocation(root, entry);
+  const inputs = localBrokerInputs(root, space, server, readStackJournal(root));
+  return inputs && storeLocation(root, inputs);
+}
+
+function localBrokerInputs(root: string, space: string, server: string, record: ReturnType<typeof readStackJournal>) {
+  const stack = record?.journal;
+  if (stack) return stack.space === space && brokerUrlKey(stack.server) === brokerUrlKey(server) ? stack.broker : undefined;
+  return loadMeshes().find(mesh => mesh.space === space && mesh.root === root && mesh.origin === "up" && brokerUrlKey(mesh.server) === brokerUrlKey(server));
 }
 
 function storeLocation(root: string, recorded: { storeDir?: string; maxFileStore?: number } | undefined): { path: string; cap?: number } {
@@ -47,6 +51,14 @@ function storeLocation(root: string, recorded: { storeDir?: string; maxFileStore
 export function storeRefusedWrite(error: unknown): boolean {
   for (let e: unknown = error; e instanceof Error; e = e.cause) if (e instanceof JetStreamApiError && e.code === 10023) return true;
   return false;
+}
+
+/** The broker's timeout behind a control credential that could not be prepared: the refused
+ *  TARGET_UNAVAILABLE the workspace raises with that timeout as its cause. Undefined for every other
+ *  error, so a manager's own answer is never read as one. */
+export function preparationTimeout(error: unknown): Error | undefined {
+  if (!isCommandFailure(error) || error.outcome !== "refused" || error.code !== "TARGET_UNAVAILABLE") return undefined;
+  return error.cause instanceof Error && error.cause.name === "TimeoutError" ? error.cause : undefined;
 }
 
 /** JetStream's stream-store failure, whose message is the native write error. */
@@ -126,10 +138,12 @@ const STORE_DAMAGE = /^\[\d+\] (\S+ \S+) \[WRN\] +((?:Filestore \[[^\]]+\] index
 
 /** The newest native store write failure the running broker logged since it started, else the newest
  *  damage it logged in a stored file. */
-export function brokerStoreWrite(root: string, space: string): StoreWriteObservation {
+export function brokerStoreWrite(root: string, space: string, server?: string): StoreWriteObservation {
   let broker: { pid: number; read: () => { lines: string[]; path: string | null } } | undefined;
   try {
-    if (readStackJournal(root)?.journal.space === space) {
+    const record = readStackJournal(root);
+    if (server !== undefined && !localBrokerInputs(root, space, server, record)) return { state: "not-checked", reason: "no local start record matches the selected broker" };
+    if (record?.journal.space === space) {
       const row = serviceInstances(space).map(instanceProjection).find((item) => item.definition === STACK_DEFINITION.broker && item.observedProcess === "running");
       if (row?.pid) broker = { pid: row.pid, read: () => readServiceLog(space, row.instanceId, 20_000) };
     } else {

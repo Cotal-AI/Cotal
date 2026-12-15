@@ -85,7 +85,7 @@ An unguessable, never-reused id for one managed lifecycle under a principal. It 
 
 ## Manager
 
-The supervisor that launches and manages agent nodes through a pluggable runtime. Its provisioning path prepares agent durables and records read ACLs. The delivery daemon records durable channel membership when agents join. See [Run a mesh](run-a-mesh.mdx).
+The supervisor that launches and manages agent nodes through a pluggable runtime. Its provisioning path prepares agent durables and records read ACLs. The delivery daemon records durable channel membership when agents join. See [Run a mesh](self-hosted-mesh.mdx).
 
 ## Manifest
 
@@ -113,7 +113,7 @@ The per-space directory keyed by principal. Each record reports a participant's 
 
 ## Principal (`owner.actor`)
 
-An instance's wire identity, formed from two routing tokens. The owner identifies the account the instance acts for. The actor is its handle within that owner. Authenticated owners use derived `u_…` tokens. Open mode uses `local`. The connection nkey is a transport credential. See [SPEC §2](../SPEC.md#2-identity) and [Identity and auth](identity-and-auth.mdx).
+An instance's wire identity, formed from two routing tokens. The owner identifies the account the instance acts for. The actor is its handle within that owner. Authenticated owners use derived `u_…` tokens. Open mode uses `local`. The connection nkey is a transport credential. See [SPEC §2](../SPEC.md#2-identity) and [Identity and auth](identity-authority.mdx).
 
 ## Profile
 
@@ -125,7 +125,7 @@ A privileged role that prepares streams, durables, and agent read-ACL records du
 
 ## Retirement
 
-The terminal teardown of a lifecycle when an agent is permanently removed, such as by despawn or terminal supervision escalation. It settles accepted work, revokes and evicts credentials, and records retirement before releasing the name. A supervised restart preserves the lifecycle UID. See [SPEC §13.1](../SPEC.md#131-lifecycle-identity) and [Identity and auth](identity-and-auth.mdx).
+The terminal teardown of a lifecycle when an agent is permanently removed, such as by despawn or terminal supervision escalation. It settles accepted work, revokes and evicts credentials, and records retirement before releasing the name. A supervised restart preserves the lifecycle UID. See [SPEC §13.1](../SPEC.md#131-lifecycle-identity) and [Identity and auth](identity-authority.mdx).
 
 ## Role
 
@@ -133,11 +133,11 @@ A named anycast messaging target shared by consumers. Each message reaches one c
 
 ## Runtime
 
-The backend through which the manager runs agent processes. `pty` is built in. Extensions provide `tmux`, `cmux`, `orca`, and `herdr` runtimes. See [Launch agents](launch-agents.mdx).
+The backend through which the manager runs agent processes. `pty` is built in. Extensions provide `tmux`, `cmux`, `orca`, and `herdr` runtimes. See [Launch agents](agents.mdx).
 
 ## Space
 
-An isolated coordination context and tenant boundary. In the NATS binding, each space maps to one account. A broker can host several spaces. See [SPEC §1](../SPEC.md#1-scope-and-terminology) and [Spaces](spaces.mdx).
+An isolated coordination context and tenant boundary. In the NATS binding, each space maps to one account. A broker can host several spaces. See [SPEC §1](../SPEC.md#1-scope-and-terminology) and [Spaces](spaces-and-teams.mdx).
 
 ## Spawn capability
 

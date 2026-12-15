@@ -3,9 +3,11 @@
 import { register as registerCommands } from './commands.js';
 import { register as registerStream } from './stream.js';
 import { register as registerWake } from './native-wake.js';
+import { register as registerHold } from './hold.js';
 
 export function register(on) {
   registerWake(on);
   registerCommands(on);
   registerStream(on);
+  registerHold(on);
 }

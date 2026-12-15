@@ -641,7 +641,7 @@ log("winner", r.index);
   let dirtyId: string | undefined;
   const dirty = {
     now: () => handler.now(),
-    discharge: (entries: readonly JournalEntry[]) => handler.discharge(entries),
+    discharge: (entries: readonly JournalEntry[]) => handler.discharge(entries, "discharge"),
     sleep: (r: never, kc: never) => handler.sleep(r, kc),
     checkpoint: (r: never, kc: never) => handler.checkpoint(r, kc),
     notify: (r: never, kc: never) => handler.notify(r, kc),
@@ -693,7 +693,7 @@ log("winner", r.index);
   let holdId: string | undefined;
   const dirty = {
     now: () => handler.now(),
-    discharge: (entries: readonly JournalEntry[]) => handler.discharge(entries),
+    discharge: (entries: readonly JournalEntry[]) => handler.discharge(entries, "discharge"),
     sleep: (r: never, kc: never) => handler.sleep(r, kc),
     checkpoint: (r: never, kc: never) => handler.checkpoint(r, kc),
     notify: (r: never, kc: never) => handler.notify(r, kc),

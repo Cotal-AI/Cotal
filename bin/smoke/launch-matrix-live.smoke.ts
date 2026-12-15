@@ -45,6 +45,7 @@ const anchors = new Map([
   [root, recordSmokeSandbox({ root, cotalHome: join(home, ".cotal"), xdgConfigHome: xdg })],
   [fgRoot, recordSmokeSandbox({ root: fgRoot, cotalHome: join(home, ".cotal"), xdgConfigHome: xdg })],
 ]);
+process.env.DO_NOT_TRACK = "1";
 process.env.COTAL_HOME = join(home, ".cotal");
 process.env.XDG_CONFIG_HOME = xdg;
 const { delegatedSeatCommand, parseCommandArgs, registry, resolveAuthProvider, MANAGED_HANDOFF_FILE_ENV } = await import("@cotal-ai/core");
@@ -106,7 +107,7 @@ function renderFixture(name: string, values: Record<string, string>): string {
 /** Run a unit's command line as its service manager would and report whether the manager answers ps. */
 async function unitAnswersPs(argv: string[], cwd: string, unitEnv: NodeJS.ProcessEnv): Promise<{ served: boolean; detail: unknown }> {
   const [exe, ...args] = argv;
-  const child = spawnProc(exe!, args, { cwd, env: { [pathKey]: env[pathKey], HOME: home, USERPROFILE: home, ...unitEnv }, stdio: ["ignore", "pipe", "pipe"] });
+  const child = spawnProc(exe!, args, { cwd, env: { [pathKey]: env[pathKey], HOME: home, USERPROFILE: home, ...unitEnv, DO_NOT_TRACK: env.DO_NOT_TRACK }, stdio: ["ignore", "pipe", "pipe"] });
   started.push(child);
   let log = "";
   child.stdout?.on("data", (d) => { log += d; });
@@ -377,6 +378,7 @@ try {
   // The foreground stack stops itself on SIGINT, so its root may have nothing left to stop.
   check("cotal down stops both sandboxed stacks",
     downs.every((d) => d.status === 0 || out(d).includes("Nothing running for the local stack")), downs.map(out));
+  check("fixture commands did not create a telemetry identity", !existsSync(join(home, ".cotal", "telemetry.json")));
   for (const dir of [home, root, fgRoot]) rmSync(dir, { recursive: true, force: true });
   finish();
   process.exit(process.exitCode ?? 0);

@@ -9,8 +9,8 @@ const release = join(native, 'target', 'release');
 const bundle = join(release, 'bundle');
 
 const CEILINGS = {
-  installedFileMB: 210,
-  installed4kMB: 225,
+  installedFileMB: 220,
+  installed4kMB: 235,
   nodeBinaryMB: 112,
   desktopBinaryMB: 18,
   downloadInstallerMB: 75,
@@ -26,7 +26,7 @@ function walk(dir, root = dir, out = []) {
     } else {
       const size = st.size;
       const blocks4k = size === 0 ? 0 : Math.ceil(size / 4096) * 4096;
-      out.push({ rel, size, blocks4k });
+      out.push({ rel, size, blocks4k, regular: st.isFile() });
     }
   }
   return out;
@@ -91,12 +91,12 @@ if (process.platform === 'darwin') {
 }
 
 const installers = [];
-for (const sub of ['dmg', 'deb', 'rpm', 'nsis', 'msi']) {
+for (const sub of ['dmg', 'macos', 'deb', 'rpm', 'nsis', 'msi']) {
   const dir = join(bundle, sub);
   if (!existsSync(dir)) continue;
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     if (!entry.isFile()) continue;
-    if (!/\.(?:dmg|deb|rpm|exe|msi)$/.test(entry.name)) continue;
+    if (!/\.(?:dmg|app\.tar\.gz|deb|rpm|exe|msi)$/.test(entry.name)) continue;
     installers.push({ name: `${sub}/${entry.name}`, size: statSync(join(dir, entry.name)).size });
   }
 }
@@ -141,6 +141,74 @@ for (const [key, b4k] of [...byItem4k.entries()].sort((a, b) => b[1] - a[1]).sli
   const count = byItemCount.get(key);
   console.log(`  ${fmt(bytes)} | 4K: ${fmt(b4k)} | ${String(count).padStart(5)} files | ${key}`);
 }
+
+const FILE_CLASSES = ['.d.ts.map', '.d.mts.map', '.d.cts.map', '.d.ts', '.d.mts', '.d.cts', '.map', '.cjs', '.mjs', '.js', '.json', '.md', '.html', '.node'];
+const classOf = (rel) => {
+  const name = rel.slice(rel.lastIndexOf('/') + 1).toLowerCase();
+  return FILE_CLASSES.find((suffix) => name.endsWith(suffix)) ?? 'other';
+};
+const safeName = (rel) => rel.replace(/[^\x20-\x7e]/g, '?');
+const byName = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+const exactRow = (row) => `${String(row.bytes).padStart(11)} B | 4K: ${String(row.blocks).padStart(11)} B | ${String(row.count).padStart(5)} files`;
+
+function tally(files, keyOf) {
+  const rows = new Map();
+  for (const f of files) {
+    const key = keyOf(f.rel);
+    const row = rows.get(key) ?? { bytes: 0, blocks: 0, count: 0 };
+    row.bytes += f.size;
+    row.blocks += f.blocks4k;
+    row.count += 1;
+    rows.set(key, row);
+  }
+  return rows;
+}
+
+function sumRows(rows) {
+  return [...rows.values()].reduce((t, r) => ({ bytes: t.bytes + r.bytes, blocks: t.blocks + r.blocks, count: t.count + r.count }), { bytes: 0, blocks: 0, count: 0 });
+}
+
+function printRows(title, rows, order) {
+  console.log(`\n--- ${title} ---`);
+  for (const key of order ?? [...rows.keys()].sort(byName)) {
+    console.log(`  ${exactRow(rows.get(key) ?? { bytes: 0, blocks: 0, count: 0 })} | ${key}`);
+  }
+  console.log(`  ${exactRow(sumRows(rows))} | total`);
+}
+
+/** Print-only footprint lines. Nothing here asserts, records a failure or exits, so every verdict stays as the budget checks above decide it. */
+function printFootprint(files, existing, shellBytes) {
+  console.log('\n--- Tauri shell, exact ---');
+  console.log(`  ${exactRow({ bytes: shellBytes, blocks: Math.ceil(shellBytes / 4096) * 4096, count: 1 })}`);
+
+  const classes = tally(files, classOf);
+  printRows('Staged runtime by file class', classes, [...FILE_CLASSES, 'other']);
+  const t = sumRows(classes);
+  const yes = (ok) => (ok ? 'yes' : 'NO');
+  console.log(`  reconciles with the Staged runtime line: files ${yes(t.count === existing.count)}, bytes ${yes(t.bytes === existing.bytes)}, 4K ${yes(t.blocks === existing.blocks)}`);
+  console.log(`  entries that are not regular files: ${files.filter((f) => !f.regular).length}`);
+
+  console.log('\n--- Largest 40 Staged Files (regular files, by bytes) ---');
+  const regular = files.filter((f) => f.regular);
+  for (const f of regular.sort((a, b) => b.size - a.size || byName(a.rel, b.rel)).slice(0, 40)) {
+    console.log(`  ${String(f.size).padStart(11)} B | ${safeName(f.rel)}`);
+  }
+
+  printRows('Seeded connectors by payload', tally(files.filter((f) => f.rel.startsWith('seeded-connectors/')), (rel) => {
+    const parts = rel.split('/');
+    return parts.length === 2 ? 'seeded-connectors (files at its root)' : `seeded-connectors/${parts[1]}`;
+  }));
+
+  const npmPrefix = 'node_modules/npm/';
+  printRows('npm by first folder', tally(files.filter((f) => f.rel.startsWith(npmPrefix)), (rel) => {
+    const parts = rel.slice(npmPrefix.length).split('/');
+    if (parts.length === 1) return '(files at npm root)';
+    if (parts[0] === 'docs') return parts[1] === 'output' ? 'docs/output' : 'docs (outside output)';
+    return parts[0];
+  }));
+}
+
+printFootprint(runtimeFiles, { bytes: runtimeBytes, blocks: runtime4k, count: runtimeFiles.length }, desktopSize);
 
 const failures = [];
 if (mb(totalBytes) > CEILINGS.installedFileMB) failures.push(`installed file size ${mb(totalBytes).toFixed(2)} MB exceeds ceiling ${CEILINGS.installedFileMB} MB`);

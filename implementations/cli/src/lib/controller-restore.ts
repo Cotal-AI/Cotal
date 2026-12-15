@@ -87,18 +87,27 @@ export function assertControllerRestorable(root: string, journal: MaintenanceRea
 
 /** Core's own JetStream block for the source store must occur once in the configuration, naming the
  *  store as {@link configuredStoreDir} does or, in a configuration an earlier release wrote, by its
- *  absolute path. The rewrite names the target the same way. */
-function jetStreamRewrite(config: string, root: string, sourcePath: string, maxFileStore: number | undefined): { text: string; block: string; storePath: (path: string) => string } {
+ *  absolute path. The preserved config identifies the broker version's block format, and the rewrite
+ *  uses that same format for the target. */
+function jetStreamRewrite(config: string, root: string, sourcePath: string, maxFileStore: number | undefined): { text: string; block: string; render: (path: string) => string } {
   const bytes = readLocalRecordSource(config, CONFIG_LIMIT);
   if (!bytes) return refuse("TARGET_UNAVAILABLE", "the broker configuration is missing; nothing was restored", { config });
   const text = bytes.toString("utf8");
   const forms = [(path: string) => configuredStoreDir(root, path), (path: string) => resolve(path)];
-  const storePath = forms.find((form) => text.includes(brokerJetStreamBlock(form(sourcePath), maxFileStore))) ?? forms[0]!;
-  const block = brokerJetStreamBlock(storePath(sourcePath), maxFileStore);
-  const count = text.split(block).length - 1;
+  const candidates = new Map<string, (path: string) => string>();
+  for (const form of forms) {
+    for (const version of ["2.14.0", "2.15.0"]) {
+      const render = (path: string) => brokerJetStreamBlock(form(path), maxFileStore, version);
+      const block = render(sourcePath);
+      if (!candidates.has(block)) candidates.set(block, render);
+    }
+  }
+  const matches = [...candidates].filter(([block]) => text.includes(block));
+  const count = matches.reduce((total, [block]) => total + text.split(block).length - 1, 0);
   if (count !== 1)
     refuse("CONFLICT", `the broker configuration holds ${count} copies of the JetStream block for the preserved store, not one; an alternate-target restore cannot rewrite it`, { config });
-  return { text, block, storePath };
+  const [block, render] = matches[0]!;
+  return { text, block, render };
 }
 
 /** Rewrite the broker definition before commit intent and under the maintenance lock. The rendered
@@ -113,10 +122,10 @@ export function reconfigureControllerBroker(lock: MaintenanceLock): void {
   const stack = assertControllerCoupling(lock.root, cut, record.cut.launch.server, record.source.path);
   assertControllerResumeEligible(record.space, cut, record.cutCompletion.controllerStops ?? [], cut.brokerDefinitionRevision);
   const { definition, options, configSha256 } = assertControllerBrokerConfig(record.space, cut);
-  const { text, block, storePath } = jetStreamRewrite(options.config, lock.root, record.source.path, stack.broker?.maxFileStore);
+  const { text, block, render } = jetStreamRewrite(options.config, lock.root, record.source.path, stack.broker?.maxFileStore);
   if (createHash("sha256").update(text, "utf8").digest("hex") !== configSha256)
     refuse("CONFLICT", "the broker configuration changed while it was read; the broker definition was not changed", { config: options.config });
-  const rendered = text.split(block).join(brokerJetStreamBlock(storePath(record.restore.targetPath), stack.broker?.maxFileStore));
+  const rendered = text.split(block).join(render(record.restore.targetPath));
   const toConfigPath = join(dirname(options.config), `server.restore-${record.restore.attemptId}.conf`);
   writeSecretFileCreateOnly(toConfigPath, rendered);
   const stat = lstatSync(toConfigPath, { bigint: true });

@@ -17,6 +17,9 @@ if (process.argv[2] === "agent-bearer") {
   process.exit(0);
 }
 if (process.argv[2] === "worker") {
+  // Loading the smoke kit above set DO_NOT_TRACK in this worker. A telemetry cell launches the worker
+  // without it and names its local intake, so restore that choice before the CLI runs in process.
+  if (process.env.COTAL_TELEMETRY_URL !== undefined) delete process.env.DO_NOT_TRACK;
   await import("../src/index.js");
   const { runCli } = await import("../src/command.js");
   const { registry, eventChannel, AGENT_LIFECYCLE_HELD, agentLifecycleHeld, EpEnvelopeError, writeLaunchArtifact } = await import("@cotal-ai/core");
@@ -426,6 +429,7 @@ try {
       if (exit === 129) worker.child.kill("SIGHUP");
       else worker.child.stdin.write("stop\n");
       assert.equal(await worker.closed, exit, "the CLI preserves the child or signal exit code");
+      await intake.waitForCommand(offset);
       const events = intake.received.slice(offset).filter(event => event.event === "command");
       assert.equal(events.length, 1, "one command event for the foreground exit");
       const [event] = events;
@@ -444,6 +448,7 @@ try {
     assert(!await worker.ready, "the harness never started");
     assert(worker.output.includes(`failed to launch ${executable}:`) && worker.output.includes("ENOENT"), "a failed exec names the executable and system error locally");
     assert(worker.output.includes(`retired creds for ${name} (exec failed)`), "a failed exec retires the allocated credentials");
+    await intake.waitForCommand(offset);
     const events = intake.received.slice(offset).filter(event => event.event === "command");
     assert.equal(events.length, 1, "one command event for a failed foreground exec");
     const [event] = events;

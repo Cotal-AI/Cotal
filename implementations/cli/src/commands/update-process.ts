@@ -4,7 +4,8 @@ import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, unlinkSync
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { cmdSpawnSpec, beginGlobalUpdateChild, processGroupMembers, processStartToken } from "@cotal-ai/workspace";
+import { runningTimer, type RunningTimer } from "@cotal-ai/core";
+import { cmdSpawnSpec, beginGlobalUpdateChild, defaultStartToken, endWindowsProcessTree, processGroupMembers, processStartToken } from "@cotal-ai/workspace";
 import { withInstallUmask } from "../lib/install-umask.js";
 import { npmInvocation, npmLifecycleEnvironment, npmUpdateChildEnvironment } from "../lib/npm-invocation.js";
 import { compareSemver } from "../seed/reconcile.js";
@@ -19,6 +20,9 @@ export interface CommandResult {
   readonly scrub?: (text: string) => string;
   readonly stagingFailure?: Error;
   readonly missingVersion?: string | null;
+  /** The caller stopped this call through its abort signal. Its status and signal are the stop's, not npm's own answer. */
+  readonly stopped?: true;
+  readonly stopUnconfirmed?: true;
 }
 
 export class RegistryUnavailable extends Error {}
@@ -296,8 +300,53 @@ export function releaseChildGate(
 
 const STOP_GRACE_MS = 2000;
 const STOP_REAP_MS = 1000;
-const FORWARDED_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+export const FORWARDED_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 const SIGNAL_EXIT_CODE: Record<(typeof FORWARDED_SIGNALS)[number], number> = { SIGHUP: 129, SIGINT: 130, SIGTERM: 143 };
+
+class ArchiveStopUnconfirmed extends Error {
+  constructor() { super("npm process group could not be confirmed stopped"); }
+}
+
+interface ArchiveGroupReader {
+  members(pgid: number): number[];
+  start(pid: number): string | undefined;
+}
+
+/** The most times one inspection of an archive group lists it, while a listed member's start token cannot be read. */
+const ARCHIVE_GROUP_LISTINGS = 3;
+
+function archiveGroupCustody(child: ChildProcess, pgid: number, reader: ArchiveGroupReader) {
+  const known = new Map<number, string>();
+  let exited = false;
+  child.once("exit", () => { exited = true; known.delete(pgid); });
+  const leaderStart = reader.start(pgid);
+  if (leaderStart === undefined) throw new ArchiveStopUnconfirmed();
+  const inspect = () => {
+    let members: number[] = [];
+    let owned = false;
+    // A member that exits between its listing and its token read leaves nothing to end, so a pid whose token cannot be read makes the group
+    // be listed again. Only the latest listing counts: a pid it holds is a member whether or not it was read before, and one that cannot be
+    // read adds no ownership, so the stop stays unconfirmed while it is listed.
+    for (let listing = 1; listing <= ARCHIVE_GROUP_LISTINGS; listing++) {
+      members = reader.members(pgid);
+      const leaderOwned = !exited && child.exitCode === null && child.signalCode === null &&
+        reader.start(pgid) === leaderStart;
+      owned = false;
+      let unread = false;
+      for (const pid of members) {
+        const token = reader.start(pid);
+        if (token === undefined) { unread = true; continue; }
+        if (leaderOwned) known.set(pid, token);
+        if (known.get(pid) === token) owned = true;
+      }
+      if (!exited && !leaderOwned) throw new ArchiveStopUnconfirmed();
+      if (!unread) break;
+    }
+    return { members, owned };
+  };
+  inspect();
+  return inspect;
+}
 
 function stopDetachedGroup(
   child: ChildProcess,
@@ -305,21 +354,32 @@ function stopDetachedGroup(
   label: string,
   initial: NodeJS.Signals,
   rejectClose: (error: unknown) => void,
+  inspect?: ReturnType<typeof archiveGroupCustody>,
 ): Promise<void> {
+  const members = () => {
+    if (!inspect) return processGroupMembers(pgid);
+    let state: ReturnType<typeof inspect>;
+    try { state = inspect(); } catch { throw new ArchiveStopUnconfirmed(); }
+    if (state.members.length && !state.owned) throw new ArchiveStopUnconfirmed();
+    return state.members;
+  };
   const signalGroup = (signal: NodeJS.Signals) => {
+    if (inspect && !members().length) return;
     try { process.kill(-pgid, signal); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
   };
   const stopping = (async () => {
     signalGroup(initial);
     const graceDeadline = performance.now() + STOP_GRACE_MS;
-    while (processGroupMembers(pgid).length && performance.now() < graceDeadline) {
+    while (performance.now() < graceDeadline) {
+      if (!members().length) return;
       await new Promise(resolve => setTimeout(resolve, 25));
     }
-    if (processGroupMembers(pgid).length) signalGroup("SIGKILL");
+    if (!members().length) return;
+    signalGroup("SIGKILL");
     const deadline = performance.now() + STOP_REAP_MS;
-    while (processGroupMembers(pgid).length) {
-      if (performance.now() >= deadline) throw new Error(`could not stop ${label} npm process group ${pgid}`);
+    while (members().length) {
+      if (performance.now() >= deadline) throw inspect ? new ArchiveStopUnconfirmed() : new Error(`could not stop ${label} npm process group ${pgid}`);
       await new Promise(resolve => setTimeout(resolve, 25));
     }
   })();
@@ -333,8 +393,15 @@ function stopDetachedGroup(
   return stopping;
 }
 
-function finishInterrupt(interrupted: (typeof FORWARDED_SIGNALS)[number], removeSignals?: () => void): Promise<void> | void {
+/** The only signal names libuv carries out on Windows, each as TerminateProcess with status 1. For any other name uv_kill returns ENOSYS. */
+const WINDOWS_TERMINATING_SIGNALS: readonly string[] = ["SIGINT", "SIGTERM", "SIGKILL", "SIGQUIT"];
+const WINDOWS_INTERRUPT_EXIT_CODE = 1;
+
+export function finishInterrupt(interrupted: (typeof FORWARDED_SIGNALS)[number], removeSignals?: () => void): Promise<void> | void {
   removeSignals?.();
+  // A signal ends the process through process.kill on itself. On Windows that throws ENOSYS for every name outside the list above, such
+  // as the SIGHUP of a console close, so the process ends here with the status TerminateProcess gives the others.
+  if (process.platform === "win32" && !WINDOWS_TERMINATING_SIGNALS.includes(interrupted)) process.exit(WINDOWS_INTERRUPT_EXIT_CODE);
   if (process.listenerCount(interrupted) === 0) {
     process.kill(process.pid, interrupted);
     setTimeout(() => process.exit(SIGNAL_EXIT_CODE[interrupted]), 100).unref();
@@ -343,11 +410,18 @@ function finishInterrupt(interrupted: (typeof FORWARDED_SIGNALS)[number], remove
   process.kill(process.pid, interrupted);
 }
 
-export async function runNpmAsync(args: string[], cache?: string, stopOnSignal = false): Promise<CommandResult> {
+/** Run npm and wait for it. `stop` ends the call from outside: where the call has its own process group (POSIX, with a cache) the whole group
+ *  is stopped, SIGTERM then SIGKILL, and the call returns only once the group is gone; on Windows the tree under the cmd.exe child is
+ *  ended from cmd.exe's identity, read when the stop comes while this call still holds it; elsewhere only the child process is stopped. A stopped
+ *  call returns with `stopped` set, and an aborted signal given up front starts nothing. */
+export async function runNpmAsync(args: string[], cache?: string, stopOnSignal = false, stop?: AbortSignal, groupReader: ArchiveGroupReader = { members: processGroupMembers, start: defaultStartToken }): Promise<CommandResult> {
   let interrupted: (typeof FORWARDED_SIGNALS)[number] | undefined;
   let removeSignals: (() => void) | undefined;
+  let removeStop: (() => void) | undefined;
+  let stoppedByCaller = false;
   let npm: ReturnType<typeof npmInvocation> | undefined;
   try {
+    if (stop?.aborted) return { status: null, stdout: "", stderr: "", stopped: true };
     const prefix = args.indexOf("--prefix");
     npm = npmInvocation(process.env, args, args[0] === "install" && prefix >= 0 ? args[prefix + 1] : undefined);
     const { file, args: spawnArgs, windowsVerbatimArguments } = cmdSpawnSpec(npm.file, npm.args, npm.env);
@@ -360,6 +434,7 @@ export async function runNpmAsync(args: string[], cache?: string, stopOnSignal =
     });
     let stdout = "", stderr = "", error: string | undefined;
     let stopping: Promise<void> | undefined;
+    let inspect: ReturnType<typeof archiveGroupCustody> | undefined;
     let rejectClose!: (cause: unknown) => void;
     const close = new Promise<{ status: number | null; signal: NodeJS.Signals | null }>((resolveClose, reject) => {
       rejectClose = reject;
@@ -374,6 +449,7 @@ export async function runNpmAsync(args: string[], cache?: string, stopOnSignal =
         try {
           writeFileSync(join(cache!, `.worker-${child.pid}`), "", { mode: 0o600, flag: "wx" });
           permitted = true;
+          if (stop && child.pid > 1) inspect = archiveGroupCustody(child, child.pid, groupReader);
           if (stopOnSignal) {
             const pgid = child.pid;
             const handlers = FORWARDED_SIGNALS.map(signal => {
@@ -386,9 +462,49 @@ export async function runNpmAsync(args: string[], cache?: string, stopOnSignal =
             });
             removeSignals = () => { for (const [signal, handler] of handlers) process.off(signal, handler); };
           }
-        } catch (cause) { error = message(cause); }
+        } catch (cause) {
+          if (stop) { permitted = false; error = "npm process group identity could not be read"; }
+          else error = message(cause);
+        }
       }
-      releaseChildGate(child, permitted, launch.envPayload, cause => { error = message(cause); }, launch.groupCleanup);
+      releaseChildGate(child, permitted, launch.envPayload, cause => { error = message(cause); }, !stop && launch.groupCleanup);
+    }
+    if (stop) {
+      const stopChild = (): void => {
+        stoppedByCaller = true;
+        if (child.exitCode !== null || child.signalCode !== null) {
+          // cmd.exe is gone and there is no root left to end a tree from; something it started may still hold the pipes.
+          if (process.platform === "win32") closeAfterTreeEnd(child, rejectClose);
+          return;
+        }
+        if (launch && child.pid !== undefined && child.pid > 1 && inspect) stopping ??= stopDetachedGroup(child, child.pid, "release-check", "SIGTERM", rejectClose, inspect);
+        else if (launch || (process.platform === "win32" && !endWindowsProcessTree(child))) {
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          child.unref();
+          rejectClose(new ArchiveStopUnconfirmed());
+        }
+        else if (process.platform === "win32") closeAfterTreeEnd(child, rejectClose);
+        else child.kill();
+      };
+      if (stop.aborted) stopChild();
+      else {
+        stop.addEventListener("abort", stopChild, { once: true });
+        removeStop = () => stop.removeEventListener("abort", stopChild);
+        child.once("exit", () => {
+          // On Windows a stop after cmd.exe's exit still has work to do while the pipes stay open, so it stays armed until the call returns.
+          if (process.platform !== "win32") removeStop?.();
+          if (!stopping && inspect) {
+            try {
+              if (inspect().members.length) throw new ArchiveStopUnconfirmed();
+            } catch {
+              child.stdout?.destroy();
+              child.stderr?.destroy();
+              rejectClose(new ArchiveStopUnconfirmed());
+            }
+          }
+        });
+      }
     }
     const result = await close;
     if (stopping) await stopping;
@@ -399,7 +515,7 @@ export async function runNpmAsync(args: string[], cache?: string, stopOnSignal =
     }
     return {
       ...result, signal: result.signal ?? interrupted ?? null, stdout, stderr,
-      ...(error ? { error } : {}), ...(npm.config && { scrub: npm.config.scrub }),
+      ...(error ? { error } : {}), ...(npm.config && { scrub: npm.config.scrub }), ...(stoppedByCaller ? { stopped: true as const } : {}),
     };
   } catch (error) {
     if (interrupted) {
@@ -407,11 +523,31 @@ export async function runNpmAsync(args: string[], cache?: string, stopOnSignal =
       await finishInterrupt(interrupted, removeSignals);
       removeSignals = undefined;
     }
-    return { status: null, stdout: "", stderr: "", error: message(error), scrub: npm?.config?.scrub };
+    const unconfirmed = stoppedByCaller || error instanceof ArchiveStopUnconfirmed;
+    return { status: null, stdout: "", stderr: "", error: unconfirmed ? "npm process group could not be confirmed stopped" : message(error), scrub: npm?.config?.scrub, ...(stoppedByCaller ? { stopped: true as const } : {}), ...(unconfirmed ? { stopUnconfirmed: true as const } : {}) };
   } finally {
+    removeStop?.();
     removeSignals?.();
     npm?.config?.dispose();
   }
+}
+
+/** How long the pipes of a stopped Windows call may stay open after cmd.exe has exited. */
+const WINDOWS_PIPE_GRACE_MS = 1000;
+
+/** A process the stop could not end, such as one whose parent exited earlier or one started after cmd.exe was gone, can still hold the
+ *  pipes, and then the call would never close. Once cmd.exe has exited, the pipes get a short grace; still open, the stop is unconfirmed.
+ *  Armed only by a stop, never at every exit, so a healthy call whose output is still draining is not refused. */
+function closeAfterTreeEnd(child: ChildProcess, rejectClose: (error: unknown) => void): void {
+  const unconfirmed = () => {
+    child.stdout?.destroy();
+    child.stderr?.destroy();
+    child.unref();
+    rejectClose(new ArchiveStopUnconfirmed());
+  };
+  const afterExit = () => { const timer = setTimeout(unconfirmed, WINDOWS_PIPE_GRACE_MS); child.once("close", () => clearTimeout(timer)); };
+  if (child.exitCode !== null || child.signalCode !== null) afterExit();
+  else child.once("exit", afterExit);
 }
 
 export function runNpm(args: string[], inherit = false): CommandResult {
@@ -482,8 +618,8 @@ async function runGlobalChild(
   let published = false;
   let preservePending = false;
   const watchers: FSWatcher[] = [];
-  let elapsed: ReturnType<typeof setTimeout> | undefined;
-  let idle: ReturnType<typeof setTimeout> | undefined;
+  let elapsed: RunningTimer | undefined;
+  let idle: RunningTimer | undefined;
   let stopping: Promise<void> | undefined;
   try {
     if (operation === "reconcile") env = npmUpdateChildEnvironment(env);
@@ -511,7 +647,7 @@ async function runGlobalChild(
       // the private prefix changes as packages unpack. Neither depends on terminal output.
       for (const path of [cache, staging]) {
         const watcher = watch(path, { recursive: true }, () => idle?.refresh());
-        watcher.on("error", () => { clearTimeout(idle); idle = undefined; watcher.close(); });
+        watcher.on("error", () => { idle?.clear(); idle = undefined; watcher.close(); });
         watchers.push(watcher);
       }
     }
@@ -557,20 +693,20 @@ async function runGlobalChild(
       const pgid = child.pid;
       const stop = () => {
         if (stopping) return;
-        clearTimeout(elapsed);
-        clearTimeout(idle);
+        elapsed?.clear();
+        idle?.clear();
         stopping = stopDetachedGroup(child, pgid, "staging", "SIGTERM", rejectClose);
       };
       // Leave room for TERM and KILL within the five-minute staging budget. Idle time
       // covers three 15-second fetch attempts plus their one- and two-second backoffs.
-      elapsed = setTimeout(stop, 300_000 - STOP_GRACE_MS - STOP_REAP_MS);
-      idle = setTimeout(stop, 50_000);
+      elapsed = runningTimer(300_000 - STOP_GRACE_MS - STOP_REAP_MS, stop);
+      idle = runningTimer(50_000, stop);
     }
     const closed = await close;
     const scrub = npm?.config?.scrub;
     if (inherit && scrub) { process.stdout.write(scrub(stdout)); process.stderr.write(scrub(stderr)); stdout = stderr = ""; }
-    clearTimeout(elapsed);
-    clearTimeout(idle);
+    elapsed?.clear();
+    idle?.clear();
     if (stopping) {
       await stopping;
       if (published) mutation.clear();
@@ -590,8 +726,8 @@ async function runGlobalChild(
     return { status: null, stdout: "", stderr: "", error: npm?.config?.scrub(message(e)) ?? message(e) };
   } finally {
     for (const watcher of watchers) watcher.close();
-    clearTimeout(elapsed);
-    clearTimeout(idle);
+    elapsed?.clear();
+    idle?.clear();
     if (!published && !preservePending) mutation.clear();
     lifecycle?.dispose();
     npm?.config?.dispose();

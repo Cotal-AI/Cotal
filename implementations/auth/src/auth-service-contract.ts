@@ -11,13 +11,16 @@
 import {
   buildClusterArtifacts,
   buildClusterDocument,
+  displayLabelRows,
   serviceContractTable,
   type ClusterDocument,
   type ContractClosureManifest,
+  type DisplayLabelCommand,
   type EpAuthzMode,
   type EpCommandDef,
   type EpServeContext,
 } from "@cotal-ai/core";
+import type { BrowserContractSource } from "@cotal-ai/core/browser-validators-build";
 
 /** The auth plane's endpoint NAME (matches `AUTH_ENDPOINT` in `@cotal-ai/core`). */
 export const AUTH_SERVICE_ENDPOINT = "auth";
@@ -71,6 +74,7 @@ interface CommandRow {
 
 const ROWS: CommandRow[] = [
   { name: "retire-lifecycle", capability: "auth.admin", input: RETIRE_LIFECYCLE_INPUT_SCHEMA, output: RETIRE_LIFECYCLE_OUTPUT_SCHEMA, targeted: true, modes: ["exact"], handler: "retireLifecycle" },
+  ...displayLabelRows,
 ];
 
 const TABLE = serviceContractTable(ROWS);
@@ -84,9 +88,9 @@ export const AUTH_CONTRACTS = TABLE.contracts;
 export const authContractArtifactValues = TABLE.artifactValues;
 
 /** The §13.7 cluster DOCUMENT: the content-addressed authority for the auth plane's served
- *  command surface. Revision 1: the single `retire-lifecycle` command. */
+ *  command surface. Revision 5 adds channel display label purging. */
 export function authClusterDocument(): ClusterDocument {
-  return buildClusterDocument(AUTH_CLUSTER_URN, 1, ROWS);
+  return buildClusterDocument(AUTH_CLUSTER_URN, 5, ROWS);
 }
 
 /** The two-digest §13.7 content addressing for the auth document: both artifacts publish to the
@@ -101,13 +105,21 @@ export function authClusterArtifacts(): {
   return buildClusterArtifacts(authClusterDocument());
 }
 
+/** The registered auth cluster and its schema roots for the host's build-time browser generator. */
+export function authBrowserContractSource(): BrowserContractSource {
+  const { document, closureDigest } = authClusterArtifacts();
+  // The registration table emits each distinct schema root followed by its closure manifest.
+  const roots = authContractArtifactValues().filter((_, index) => index % 2 === 0);
+  return { label: `${document.urn}@${document.revision}`, clusterDigest: closureDigest, document, roots };
+}
+
 /** The handler the auth plane supplies to back `retire-lifecycle`. Receives the serve CONTEXT
  *  (broker-authenticated subject shape beside the validated args/target); returns the command's
  *  output value (the compiled output contract validates it at the serve boundary). Kept as a
  *  narrow interface so the contract module stays broker-free. */
-export interface AuthServiceHandlers {
+export type AuthServiceHandlers = Record<DisplayLabelCommand, (ctx: EpServeContext) => unknown | Promise<unknown>> & {
   retireLifecycle(ctx: EpServeContext): unknown | Promise<unknown>;
-}
+};
 
 /** Build the `EpCommandDef[]` `serveEndpoint` consumes. */
 export function authCommandDefs(handlers: AuthServiceHandlers): EpCommandDef[] {

@@ -21,7 +21,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { connect } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
 import type { AgentConfig } from "../src/config.js";
-import { isReachable, chatStream, chatSubject, dmStream, unicastSubject, parsePrincipalKey, setupSpaceStreams, type Presence } from "../../../packages/core/dist/index.js";
+import { isReachable, chatStream, chatSubject, dmStream, channelBucket, unicastSubject, parsePrincipalKey, setupSpaceStreams, type Presence } from "../../../packages/core/dist/index.js";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
 import { assertEphemeralBroker, scrubAmbientBrokerEnv } from "../../../packages/core/smoke/_ephemeral-only.js";
 import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
@@ -890,16 +890,46 @@ try {
     refusedReconnect,
   );
 
+  // The refused reconnect above leaves the endpoint's own rebuild loop running. Its attempt can be
+  // waiting out a JetStream request the reload swallowed, and a reconnect made meanwhile joins that
+  // attempt and fails with its timeout. Wait for JetStream to answer on a separate connection, then
+  // for no rebuild to be in flight. A loop asleep in its backoff is fine: the reconnect cuts it short.
   writeJsConfig(true);
   jsBroker.kill("SIGHUP");
-  await sleep(500);
+  const sighupAt = Date.now();
+  const jsEp = jsAgent.ep as unknown as { lifecycle: { rebuildPromise?: Promise<void> } };
+  const probeStreams = [dmStream(jsCfg.space), `KV_${channelBucket(jsCfg.space)}`];
+  let jsServing = false;
+  const probe = await connect({ servers: jsServers });
+  try {
+    while (!jsServing && Date.now() - sighupAt < 20_000) {
+      try {
+        const jsm = await jetstreamManager(probe, { timeout: 1_500 });
+        for (const stream of probeStreams) await jsm.streams.info(stream);
+        jsServing = true;
+      } catch { await sleep(100); }
+    }
+  } finally { await probe.close(); }
+  const servedAfterMs = jsServing ? Date.now() - sighupAt : undefined;
+  const noRebuildInFlight = await until(() => jsEp.lifecycle.rebuildPromise === undefined, 20_000);
+  const quietAfterMs = Date.now() - sighupAt;
+  const before = await jsStatus();
+  const edges: boolean[] = [];
+  const onEdge = (event: { connected: boolean }): void => { edges.push(event.connected); };
+  jsAgent.on("connection", onEdge);
+  const reconnectAt = Date.now();
   const restoredReconnect = await tool("cotal_reconnect");
+  const reconnectMs = Date.now() - reconnectAt;
+  jsAgent.off("connection", onEdge);
   const restoredJs = await jsStatus();
+  const dropped = edges.indexOf(false);
   check(
     "a successful REAL rebind clears the write failure and restores ready",
-    restoredReconnect.isError !== true && restoredJs.state === "ready" &&
-      !("connectionIssue" in restoredJs) && !("presenceWriteFailure" in restoredJs),
-    { restoredReconnect, restoredJs },
+    jsServing && noRebuildInFlight &&
+      restoredReconnect.isError !== true && restoredJs.state === "ready" &&
+      !("connectionIssue" in restoredJs) && !("presenceWriteFailure" in restoredJs) &&
+      dropped >= 0 && edges.indexOf(true, dropped) > dropped,
+    { restoredReconnect, restoredJs, before, edges, servedAfterMs, quietAfterMs, reconnectMs, sinceSighupMs: Date.now() - sighupAt, jsServing, noRebuildInFlight },
   );
   const fresh = new MeshAgent({ ...jsCfg, name: "not-started" });
   const freshServer = new McpServer({ name: "unbound-inbox", version: "0.0.0" });
@@ -955,6 +985,28 @@ try {
     check("an accepted status whose REAL acknowledgement times out reports outcome unknown", accepted && reply.isError === true && JSON.stringify(reply).includes("presence write outcome is unknown") && JSON.stringify(reply).includes("Read the roster before retrying"), reply);
     await ackAgent.setActivity("recovery control");
     check("ack-loss fixture can store presence again after the proxy releases replies", (await observer.readRoster()).roster.some((p) => p.card.name === "ack-loss-agent" && p.activity === "recovery control"));
+
+    // Drop the sender's roster response and first publish acknowledgement. Bob receives while
+    // replies are dropped; the second same-id publish can be acknowledged once replies resume.
+    const dmMarker = `ack-lost-dm-${ackPort}`;
+    await ackAgent.readRoster();
+    const auditNc = await connect({ servers });
+    const dmInfo = async () => (await jetstreamManager(auditNc)).streams.info(dmStream(ackSpace));
+    const before = await dmInfo().finally(() => auditNc.close());
+    check("the DM duplicate window covers the entire bounded retry", before.config.duplicate_window === 120_000_000_000);
+    holdAck = true;
+    const sending = ackClient.callTool({ name: "cotal_dm", arguments: { to: observer.ep.card.name, text: dmMarker } });
+    const arrived = await until(() => observer.inboxSnapshot(8).items.some((item) => item.text === dmMarker), 7_000);
+    holdAck = false;
+    const dmReply = await sending;
+    const dmResult = JSON.stringify(dmReply);
+    const copies = observer.inboxSnapshot(8).items.filter((item) => item.text === dmMarker);
+    const storedNc = await connect({ servers });
+    const after = await (await jetstreamManager(storedNc)).streams.info(dmStream(ackSpace)).finally(() => storedNc.close());
+    check("a DM already delivered during reply loss resolves as sent with a duplicate acknowledgement",
+      arrived && dmReply.isError !== true && dmResult.includes("duplicate publication") && copies.length === 1 && dmResult.includes(copies[0]!.id),
+      { arrived, copies: copies.length, reply: dmResult });
+    check("the retry stores exactly one DM in JetStream", after.state.last_seq === before.state.last_seq + 1);
   } finally {
     holdAck = false;
     await ackAgent.stop(); await observer.stop(); await ackClient.close(); await ackServer.close();
@@ -1006,10 +1058,11 @@ try {
     const stored = await manager.streams.getMessage(dmName, { last_by_subj: dmSubject });
     if (stored === null) throw new Error("the timed-out DM was not stored by the owned broker");
     check(
-      "a REAL DM publish timeout names its subject and unknown outcome while the message is stored",
+      "a REAL DM with no acknowledgement reports unconfirmed delivery and the stored message ID",
       dmError?.message.includes(JSON.stringify(dmSubject)) === true &&
-        dmError.message.includes("The send outcome is unknown") && dmError.cause instanceof Error &&
-        dmError.cause.name === "TimeoutError" && stored.json<{ parts: Array<{ text?: string }> }>().parts[0]?.text === dmText,
+        dmError.message.includes("Delivery is not confirmed") && dmError.cause instanceof AggregateError &&
+        dmError.cause.errors.length === 2 && dmError.message.includes(`message_id: ${stored.json<{ id: string }>().id}`) &&
+        stored.json<{ parts: Array<{ text?: string }> }>().parts[0]?.text === dmText,
       { error: dmError?.message, cause: (dmError?.cause as Error | undefined)?.name, stored: stored.seq },
     );
     await manager.streams.update(dmName, { no_ack: false });
@@ -1139,7 +1192,7 @@ try {
   for (const release of releases) release();
 }
 
-const EXPECTED_CELLS = 54;
+const EXPECTED_CELLS = 57;
 const ran = pass + fail;
 console.log(`\n${fail === 0 ? "PASS" : "FAIL"}: ${pass} passed, ${fail} failed`);
 console.log(`SUITE COMPLETE: ${ran} cells`);

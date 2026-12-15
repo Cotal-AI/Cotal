@@ -25,6 +25,7 @@ async function checkFailedRefresh(marketplace: string, cwd: string, env: NodeJS.
       assert.ok(stderr.includes(`Could not list the plugin at ${marketplace}`), stderr);
       return true;
     });
+    await intake.waitForCommand();
     const event = intake.received.find((row) => row.event === "command" && row.command === "update");
     assert.equal(event?.exitCode, 1);
     assert.equal(event?.outcome, "error");
@@ -402,12 +403,17 @@ function checkMissingClaude(
   const remedy = ["cotal update", "pnpm cotal update"];
   const installed = readFileSync(records, "utf8");
   writeFileSync(manifest, stale);
+  // Filtering PATH only creates a machine with no Claude executable; the deferral's cause is the missing program.
   env.PATH = path.split(":").filter((dir) => dir && !existsSync(join(dir, "claude"))).join(":");
   try {
     const update = execCli("update");
     assert.equal(update.status, 0, update.output);
-    assert.match(update.output, /Claude plugin refresh deferred: `claude` was not found on PATH/);
-    assert.match(update.output, /The installed Cotal plugins are unchanged/);
+    assert.ok(update.output.includes("Claude plugin refresh deferred: Cotal couldn’t find Claude Code. The installed Cotal plugins are unchanged."), update.output);
+    assert.ok(update.output.split("\n").some((line) => line.includes("Claude plugin refresh deferred") && !line.includes("✓")), "the deferral line carries no check mark");
+    assert.ok(update.output.includes("Connector refresh incomplete."), update.output);
+    // A later run retries the refresh, so nothing tells the person to run the update again from another shell.
+    assert.doesNotMatch(update.output, /not found on PATH|from a shell that has `claude`/);
+    assert.doesNotMatch(update.output, /✓ connector integrations refreshed/);
     assert.doesNotMatch(update.output, /Refreshing Refresh the Claude Code plugin/);
     assert.equal(readFileSync(records, "utf8"), installed);
     assert.equal(readFileSync(manifest, "utf8"), stale);
@@ -415,7 +421,8 @@ function checkMissingClaude(
     const row = status.output.split("\n").find((line) => line.includes("Claude plugin:")) ?? "";
     assert.equal(status.status, 0, status.output);
     assert.ok(row.includes(`v0.1.0 ≠ v${release} · stale`), status.output);
-    assert.ok(remedy.some((cmd) => row.includes(`run \`${cmd}\` from a shell that has \`claude\``)), status.output);
+    assert.doesNotMatch(row, /from a shell that has `claude`/, status.output);
+    assert.doesNotMatch(row, /· *$|·\s*·/, "no dangling separator after stale");
   } finally { env.PATH = path; }
   const beforeRetry = execCli("status");
   const row = beforeRetry.output.split("\n").find((line) => line.includes("Claude plugin:")) ?? "";

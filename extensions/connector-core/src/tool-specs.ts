@@ -14,12 +14,15 @@ import type { MeshAgent, InboxItem } from "./agent.js";
 // the auto-injected block, and are used here rather than restated. See that file for the rule.
 import { attributionSafe, fmtFrom } from "./framing.js";
 import { isAuthed, type AgentConfig } from "./config.js";
+import { logicPortOf } from "./agent-port-held.js";
 import { buildOrientation, presenceLiveness, renderOrientation, type OrientationTool } from "./orientation.js";
 import { runDocs } from "./docs.js";
+import { connectorVersion } from "./connector-version.js";
 import { ok, err, type CotalToolInput, type CotalToolSpec, type CotalToolSpecDecl, type ToolResult } from "./tool-specs-shared.js";
 import { inboxToolSpecs } from "./tool-specs-inbox.js";
 import { overviewToolSpec } from "./tool-overview.js";
 import { managerToolSpecs } from "./tool-specs-manager.js";
+import { artifactFetchSpec, artifactsOffered } from "./tool-specs-artifacts.js";
 export type { CotalToolInput, CotalToolSpec, ToolCall, ToolResult } from "./tool-specs-shared.js";
 
 /** How many holders a `cotal_anycast` result names before it counts the rest. */
@@ -432,7 +435,8 @@ export function cotalToolSpecs(
         "`lastConnectionIssue` on a stopped session, where it is a post-mortem rather than a live " +
         "problem. Also reports how many automatic (connector-managed) deliveries are still queued, " +
         "the local receive time of the oldest of those, and how long that queue has gone without " +
-        "committing anything, so a seat that cannot be steered can say so. Read-only and local: it " +
+        "committing anything, so a seat that cannot be steered can say so. Also reports " +
+        "`connectorVersion`, the version of the connector this session runs. Read-only and local: it " +
         "reads this session's MeshAgent directly and does not call the manager or the broker.",
       run(agent) {
         const state = agent.connectionState;
@@ -479,6 +483,7 @@ export function cotalToolSpecs(
           JSON.stringify(
             {
               state,
+              connectorVersion: connectorVersion(),
               // The facts the state is derived from, so a caller that reads the combination
               // differently is not stuck with our reading of it.
               connected: agent.connected,
@@ -631,7 +636,7 @@ export function cotalToolSpecs(
             );
           const receipt = await agent.describeSendChannel(target);
           const m = await agent.send(msg, target, mentions);
-          return ok(sendResult(m.channel ?? target, m.mentions ?? [], receipt, agent.channelInfo(m.channel ?? target).replay));
+          return ok(sendResult(m.channel ?? target, m.mentions ?? [], receipt, agent.channelInfo(m.channel ?? target).replay) + `\nmessage_id: ${m.id}`);
         } catch (e) {
           return err(`Couldn't send: ${(e as Error).message}`);
         }
@@ -655,7 +660,7 @@ export function cotalToolSpecs(
       },
       async run(agent, _config, { to, text: msg, replyTo }: { to: string; text: string; replyTo?: string }) {
         try {
-          const { recipient, ack, recipientStatusAtSend } = await agent.dm(to, msg, { replyTo });
+          const { msg: sent, recipient, ack, recipientStatusAtSend } = await agent.dm(to, msg, { replyTo });
           const dup = ack.duplicate ? " duplicate publication." : "";
           const who = recipient.name.trim() ? recipient.name : shownParticipant(recipient.name, recipient.id);
           const unrostered = recipientStatusAtSend === "unrostered"
@@ -664,8 +669,10 @@ export function cotalToolSpecs(
           const offline = recipientStatusAtSend === "offline"
             ? ` ${who} is offline. The message is stored, but delivery is not confirmed. Only the same lifecycle can receive it, and only if its inbox still exists. A new session with the same name does not receive it.`
             : "";
-          const asleep = sleepingDmNotice(recipientStatusAtSend);
-          return ok(`Sent to ${who}.${unrostered}${offline}${asleep ? ` ${asleep}` : ""} Other agents can't read it. If others could use it, post it on the task's channel.${dup}`);
+          const unobserved = recipientStatusAtSend === "unobserved" ? " The message is stored; delivery is not confirmed." : "";
+          const asleep = sleepingDmNotice(recipientStatusAtSend === "unobserved" ? undefined : recipientStatusAtSend);
+          const receipt = `Sent to ${who}.${unrostered}${offline}${unobserved}${asleep ? ` ${asleep}` : ""} Other agents can't read it. If others could use it, post it on the task's channel.${dup}`;
+          return ok(receipt + `\nmessage_id: ${sent.id}`);
         } catch (e) {
           if (e instanceof AmbiguousPeerError) {
             const who = e.candidates
@@ -678,7 +685,7 @@ export function cotalToolSpecs(
           }
           if (payloadRefused(e)) {
             let limit: number | undefined;
-            try { limit = agent.ep.maxPayload; } catch { /* the connection can close after the refusal */ }
+            try { limit = logicPortOf(agent).read.maxPayload(); } catch { /* the connection can close after the refusal */ }
             const ceiling = limit === undefined ? "message limit" : `${limit}-byte message limit`;
             return err(`Couldn't DM: the message with its envelope exceeds this broker's ${ceiling}. Nothing was sent. Shorten the message or split it across several DMs.`);
           }
@@ -989,7 +996,7 @@ export function cotalToolSpecs(
         const label = view === "manager" ? "the manager-call credential" : "this session";
         try {
           const input = { ...(after !== undefined ? { after } : {}), ...(limit !== undefined ? { limit } : {}) };
-          const r = view === "manager" ? await agent.listManagerEndpoints(input, instance) : await agent.ep.listEndpoints(input);
+          const r = view === "manager" ? await agent.listManagerEndpoints(input, instance) : await logicPortOf(agent).call.listEndpoints(input);
           if ("none" in r) return err(`There is no manager view: ${r.none}.`);
           if (r.unbound)
             return err(`The credential of ${label} has no listing binding, so the registry cannot list what it may call. A credential issued before the listing existed, or one with no expiry, has none; a new credential does.`);
@@ -1020,7 +1027,7 @@ export function cotalToolSpecs(
       async run(agent, config, { endpoint, instance, refresh }: { endpoint: string; instance?: string; refresh?: boolean }) {
         try {
           const instanceId = instance ?? (endpoint === "manager" && !isAuthed(config) ? config.managerInstanceId : undefined);
-          const svc = await agent.ep.describeService(endpoint, { refresh, ...(instanceId !== undefined ? { instanceId } : {}) });
+          const svc = await logicPortOf(agent).call.describeService(endpoint, { refresh, ...(instanceId !== undefined ? { instanceId } : {}) });
           const commands = [...svc.commands.values()]
             .sort((a, b) => a.command.localeCompare(b.command))
             .map((c) => ({
@@ -1094,9 +1101,9 @@ export function cotalToolSpecs(
   // with `{owner, actor}` therefore succeeded on all five hosts while this factory advertised that
   // it had closed the seam. A no-argument tool gets a closed EMPTY object, so the refusal is the
   // same refusal everywhere and "takes nothing" never degrades into "takes anything".
-  return specs
+  return [...specs, artifactFetchSpec(env)]
     .filter((spec) => canSpawn || (spec.name !== "cotal_spawn" && spec.name !== "cotal_persona" && spec.name !== "cotal_personas"))
     .filter((spec) => canRun || spec.name !== "cotal_run")
-    .filter((spec) => !offered || offered.has(spec.name))
+    .filter((spec) => artifactsOffered(config, spec.name) && (!offered || offered.has(spec.name)))
     .map((spec) => ({ ...spec, schema: z.strictObject(spec.schema ?? {}) }));
 }

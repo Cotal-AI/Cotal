@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, cpSync, readFileSync, readdirSync, realpathSync, rmSync, existsSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { mkdtempSync, mkdirSync, cpSync, readFileSync, readdirSync, realpathSync, rmSync, existsSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
@@ -70,6 +70,68 @@ function checkBundledNpm() {
   console.log('PASS relocated npm preserves PATH priority, missing-npm refusal and user npm configuration');
 }
 
+// With no npm on PATH, only the bundled npm can complete the add, so a pass shows which npm the install route selected.
+function checkExtensionInstall() {
+  if (process.platform !== 'linux') { console.log('SKIP the offline extension install is checked on the Linux runtime only'); return; }
+  const fixture = join(scratch, 'ext-fixture'); mkdirSync(fixture);
+  writeFileSync(join(fixture, 'package.json'), JSON.stringify({ name: 'cotal-extfixture', version: '1.0.0', type: 'module', main: 'index.js', peerDependencies: { '@cotal-ai/core': '*' } }));
+  writeFileSync(join(fixture, 'index.js'), 'import { registry } from "@cotal-ai/core";\nregistry.register({ kind: "connector", name: "extfixture", requires: ["extfixture"], buildLaunch() { throw new Error("fixture"); } });\n');
+  // The npm shipped beside the launching Node is the other bundled candidate. It must not exist here, so the empty-PATH add can only have used the runtime's own npm,
+  // which the no-PATH control in checkBundledNpm has already shown is the one selected.
+  assert.equal(existsSync(join(dirname(dirname(node)), 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js')), false, 'an npm beside the launching Node is present');
+  const emptyPath = join(scratch, 'ext-empty-path'); mkdirSync(emptyPath);
+  const offline = Object.fromEntries(Object.entries(env).filter(([key]) => !key.toLowerCase().startsWith('npm_config_') && key.toLowerCase() !== 'path'));
+  Object.assign(offline, { PATH: emptyPath, npm_config_offline: 'true', npm_config_registry: 'http://127.0.0.1:9/' });
+  const added = spawnSync(node, [join(relocated, 'dist/cotal.js'), 'ext', 'add', fixture], { cwd: scratch, env: offline, encoding: 'utf8', timeout: 120_000 });
+  // Failures name the exit status and a fixed message only: the child's output is never printed.
+  assert.equal(added.status, 0, `cotal ext add exited with status ${added.status}`);
+  assert.equal(/added cotal-extfixture@1\.0\.0/.test(added.stdout + added.stderr), true, 'cotal ext add did not report the package as added');
+  // The relocated runtime keeps its extensions in a retained set under the config folder, so the CLI names the prefix.
+  const root = spawnSync(node, [join(relocated, 'dist/cotal.js'), 'ext', 'root'], { cwd: scratch, env: offline, encoding: 'utf8', timeout: 60_000 });
+  assert.equal(root.status, 0, `cotal ext root exited with status ${root.status}`);
+  const prefix = root.stdout.trim();
+  assert.equal(isAbsolute(prefix) && existsSync(prefix), true, 'the extensions prefix named by the CLI is not a folder that exists');
+  const within = relative(realpathSync(home), realpathSync(prefix));
+  assert.equal(isAbsolute(prefix) && within !== '' && within !== '..' && !within.startsWith(`..${sep}`) && !isAbsolute(within), true, 'the extensions prefix is outside the synthetic home');
+  const installed = join(prefix, 'node_modules', 'cotal-extfixture', 'package.json');
+  assert.equal(existsSync(installed), true, 'the fixture package is not in the extensions prefix');
+  assert.equal(JSON.parse(readFileSync(installed, 'utf8')).version, '1.0.0');
+  assert.equal(JSON.parse(readFileSync(join(prefix, 'extensions.json'), 'utf8')).extensions.some((entry) => entry.pkg === 'cotal-extfixture'), true, 'the fixture package is not in the extensions manifest');
+  console.log('PASS cotal ext add installs an inert local package offline through the bundled npm, with no npm on PATH');
+}
+
+function filesUnder(dir) {
+  let count = 0, bytes = 0;
+  if (!existsSync(dir)) return { count, bytes };
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) { const inner = filesUnder(path); count += inner.count; bytes += inner.bytes; }
+    else if (entry.isFile()) { count++; bytes += statSync(path).size; }
+  }
+  return { count, bytes };
+}
+
+// The Linux runtime carries no npm manual pages.
+function checkNpmManualPagesAbsent() {
+  if (process.platform !== 'linux') { console.log('SKIP npm manual pages are checked on the Linux runtime only'); return; }
+  const npmDir = join(relocated, 'node_modules', 'npm');
+  const prefixes = ['node_modules/npm/docs/output', 'node_modules/npm/man'];
+  for (const prefix of prefixes) {
+    const found = filesUnder(join(relocated, prefix));
+    const listed = manifest.files.filter((file) => file.path.startsWith(`${prefix}/`)).length;
+    console.log(`${prefix}: ${found.count} files, ${found.bytes} B on disk, ${listed} files in the inventory`);
+  }
+  for (const rel of ['package.json', 'bin/npm-cli.js', 'LICENSE']) assert.equal(existsSync(join(npmDir, rel)), true, `npm lost ${rel}`);
+  const otherDocs = filesUnder(join(npmDir, 'docs')).count - filesUnder(join(npmDir, 'docs', 'output')).count;
+  assert.ok(otherDocs >= 1, 'npm docs outside docs/output were removed');
+  console.log(`PASS bundled npm keeps its package, entry, license and ${otherDocs} docs file outside docs/output`);
+  for (const prefix of prefixes) {
+    assert.equal(filesUnder(join(relocated, prefix)).count, 0, `${prefix} is in the runtime`);
+    assert.equal(manifest.files.some((file) => file.path.startsWith(`${prefix}/`)), false, `${prefix} is in the runtime inventory`);
+  }
+  console.log('PASS bundled npm has no docs/output and no man pages, on disk or in the inventory');
+}
+
 try {
   const cli = join(relocated, 'dist/cotal.js');
   const run = (args, input, customEnv = env) => spawnSync(node, [cli, ...args], { cwd: scratch, env: customEnv, input, encoding: 'utf8', timeout: 30000 });
@@ -91,6 +153,10 @@ try {
   const update = run(['update', '--self']); assert.notEqual(update.status, 0); assert.match(update.stdout + update.stderr, /runtime belongs to the desktop app/);
   console.log('PASS bundled runtime refuses npm self-update');
   checkBundledNpm();
+  // Its failure is raised after the remaining checks, so one red does not hide another.
+  let manualPagesFailure;
+  try { checkNpmManualPagesAbsent(); } catch (error) { manualPagesFailure = error; console.log(`FAIL ${error.message}`); }
+  checkExtensionInstall();
 
   const lazyRuntimeFiles = [
     'package.json',
@@ -103,6 +169,7 @@ try {
     'seeded-connectors/claude/.claude-plugin/plugin.json',
     'seeded-connectors/claude/.mcp.json',
     'seeded-connectors/claude/hooks/hooks.json',
+    'seeded-connectors/claude/types/index.d.ts',
     'seeded-connectors/claude/dist/mcp.cjs',
     'seeded-connectors/claude/dist/seat.cjs',
     'seeded-connectors/claude/dist/hook.cjs',
@@ -228,4 +295,5 @@ try {
     }
   }
   console.log(`PASS ${manifest.files.length} packaged file hashes unchanged after checks`);
+  if (manualPagesFailure) throw manualPagesFailure;
 } finally { rmSync(scratch, { recursive: true, force: true }); }

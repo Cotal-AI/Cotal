@@ -40,6 +40,8 @@ import { isMappedInstallManager, localUpdateManagers, recordedUpdateManagers, sk
 import { assertRecordIdentity, brokerAddressKey, brokerUrlKey } from "@cotal-ai/workspace";
 import { registryFailure } from "../lib/registry-errors.js";
 import { recordTelemetryFailure } from "../telemetry.js";
+import { failUpdate } from "./update-failure-note.js";
+import { recordUpdateStop } from "./update-refusal-record.js";
 import { message } from "./update-process.js";
 import type { UpdateRuntime } from "./update.js";
 
@@ -62,6 +64,12 @@ function isNoMeshRefusal(e: unknown): boolean {
 export async function isStoppedLocalMesh(target: MeshTarget): Promise<boolean> {
   const registered = localMeshesForRoot(target.root).some((m) => m.space === target.space && m.server === target.server);
   if (!registered && target.source !== "local-space") return false;
+  if (process.platform === "win32") {
+    // A broker not proven stopped cannot use this shortcut. Read Manager custody normally;
+    // ordinary Windows users cannot inspect every other account's process command lines.
+    const brokerStopped = await assertEndpointUnreachable(target.server).then(() => true, () => false);
+    return brokerStopped && !supervisorMayServe(target.space);
+  }
   if (supervisorMayServe(target.space)) return false;
   return assertEndpointUnreachable(target.server).then(() => true, () => false);
 }
@@ -123,7 +131,7 @@ export function reportUncheckedPreparedRecords(rt: UpdateRuntime, target: Record
 export async function admitReconciliation(current: string, rt: UpdateRuntime, target: Record<string, unknown>): Promise<boolean> {
   try { await rt.prepareReconciliation?.(target); }
   catch (error) {
-    rt.err(c.red(`✗ installed connector reconciliation admission: ${refusal(error)}`));
+    failUpdate(rt, "installed connector reconciliation admission", c.red(`✗ installed connector reconciliation admission: ${refusal(error)}`));
     return false;
   }
   try {
@@ -132,8 +140,8 @@ export async function admitReconciliation(current: string, rt: UpdateRuntime, ta
       return false;
     }
   } catch (e) {
-    if (rt.env.COTAL_AUTO_UPDATE === "1") recordUpdateDeferral(current, "waiting for agents to stop");
-    rt.err(c.red(`✗ running manager continuity check: ${refusal(e)}`));
+    if (rt.env.COTAL_AUTO_UPDATE === "1") recordUpdateStop(current, "waiting for agents to stop", e);
+    failUpdate(rt, "running manager continuity check", c.red(`✗ running manager continuity check: ${refusal(e)}`));
     if (isMeshRegistryError(e)) {
       const { outcome, code } = registryFailure(e);
       recordTelemetryFailure(outcome, code, "the mesh registry could not be read during the Manager continuity check");
@@ -149,8 +157,8 @@ export async function admitReconciliation(current: string, rt: UpdateRuntime, ta
 
   try { await rt.preflightReplacement?.(); }
   catch (error) {
-    if (rt.env.COTAL_AUTO_UPDATE === "1") recordUpdateDeferral(current, "installed daemon preflight refused");
-    rt.err(c.red(`✗ installed daemon preflight: ${refusal(error)}`));
+    if (rt.env.COTAL_AUTO_UPDATE === "1") recordUpdateStop(current, "installed daemon preflight refused", error);
+    failUpdate(rt, "installed daemon preflight", c.red(`✗ installed daemon preflight: ${refusal(error)}`));
     return false;
   }
   return true;
@@ -411,7 +419,7 @@ export async function readManagerContinuity(flags: Record<string, unknown>, opti
         return verdict;
       }
       if (recorded.length === 1) on = recorded[0]!.instanceId;
-      if (on === undefined && process.platform !== "win32" && !supervisorMayServe(peek.space, options.installedEntry)) {
+      if (on === undefined && !supervisorMayServe(peek.space, options.installedEntry)) {
         console.log(c.dim(`  ${peek.space}: this mesh's manager runs elsewhere; no custody on this machine`));
         return "none";
       }
@@ -486,6 +494,8 @@ export async function readManagerContinuity(flags: Record<string, unknown>, opti
   return "legacy";
 }
 
+export const LEGACY_REPORT_HEADLINE = "legacy manager custody: PTY continuity is impossible; this update is not a hot update";
+
 /** Name legacy custody and the cold update sequence without guessing its hosting lifecycle.
  *  An endpoint identity is not a saved service instance or proof of its original starter.
  *  The third argument is retained for callers, but an unverified stop command is not a remedy. */
@@ -497,7 +507,7 @@ export function printLegacyReport(
   manager?: string,
   recorded?: RecordedStackRemedy,
 ): void {
-  out(c.yellow("! legacy manager custody: PTY continuity is impossible; this update is not a hot update"));
+  out(c.yellow(`! ${LEGACY_REPORT_HEADLINE}`));
   out(`  Manager ${manager ?? "(instance unavailable)"} in space ${JSON.stringify(space)}: ${report.seats.length} seats`);
   for (const seat of report.seats)
     out(c.dim(`  ${legacySeatLabel(seat)}: ${seat.continuity}`));

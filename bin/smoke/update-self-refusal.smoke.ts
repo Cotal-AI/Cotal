@@ -352,7 +352,7 @@ syncBuiltinESMExports();\n`);
   check.equal(existsSync(join(prefix, "lib/.cotal-generations")), false);
   check.equal(readFileSync(join(installed, "package.json"), "utf8"), packageBefore);
   // On Linux the daemon of this installation runs the same updater when a newer release is due. It
-  // records the refusal sentence once, counts no failed attempt and schedules no retry.
+  // records the refusal sentence once, counts no failed attempt and schedules the next attempt an hour out.
   if (process.platform === "linux") {
     const sentence = refused.stderr.match(/This installation cannot update itself from this account: .*; no changes were made/)?.[0];
     check.ok(sentence, refused.stderr);
@@ -363,7 +363,7 @@ syncBuiltinESMExports();\n`);
     Object.assign(process.env, { HOME: home, XDG_CONFIG_HOME: config, XDG_RUNTIME_DIR: runtime, COTAL_HOME: cotal, DO_NOT_TRACK: "1", NO_COLOR: "1", NODE_OPTIONS: env.NODE_OPTIONS });
     const { automaticUpdates } = await import(pathToFileURL(join(installed, "dist/daemon/auto-update.js")).href) as typeof import("../daemon/auto-update.js");
     const reports: string[] = [];
-    const daemon = automaticUpdates({ version: "0.0.1", eligible: () => true, prepare: async () => {}, abort: async () => {}, report: line => reports.push(line) });
+    const daemon = automaticUpdates({ version: "0.0.1", testDetachedUpdater: true, eligible: () => true, prepare: async () => {}, abort: async () => {}, report: line => reports.push(line) });
     try {
       const deadline = Date.now() + 60_000;
       while (!reports.length && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 500));
@@ -371,8 +371,9 @@ syncBuiltinESMExports();\n`);
       const attempt = JSON.parse(readFileSync(attemptPath, "utf8"));
       check.equal(attempt.result, sentence);
       check.equal(attempt.failures, 1, "a refusal before any change is not a failed attempt");
-      check.equal(attempt.next, Number.MAX_SAFE_INTEGER, "no retry is scheduled");
-      check.equal(daemon.status().nextAttempt, undefined);
+      check.ok(attempt.next > Date.now() + 3_300_000 && attempt.next <= Date.now() + 3_600_000, "the next attempt is an hour out");
+      check.equal(attempt.deferred, sentence, "the refusal is recorded as a deferral");
+      check.equal(typeof daemon.status().nextAttempt, "string");
       check.equal(daemon.status().lastResult, sentence);
       await new Promise(resolve => setTimeout(resolve, 31_000));
       check.equal(reports.length, 1, "the next scheduler tick starts no updater");

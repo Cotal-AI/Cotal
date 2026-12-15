@@ -376,6 +376,7 @@ export class PersonaCatalog {
         name,
         ...(def.role ? { role: def.role } : {}),
         ...(def.model ? { model: def.model } : {}),
+        ...(def.variant === undefined ? {} : { variant: def.variant }),
         ...(description ? { description } : {}),
         ...(def.owner ? { owner: def.owner } : {}),
         ...(def.persona ? { persona: def.persona } : {}),

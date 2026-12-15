@@ -1,5 +1,545 @@
 # @cotal-ai/auth
 
+## 0.206.0
+
+### Minor Changes
+
+- 29b892a: Hosted retained-agent validation now returns typed refusals for revoked, retired, superseded and unknown lifecycles so a Manager can tell a permanently invalid seat apart from a damaged local token or a transient registry fault.
+
+### Patch Changes
+
+- Updated dependencies [d440d6a]
+- Updated dependencies [7c4515f]
+- Updated dependencies [f17d698]
+- Updated dependencies [29b892a]
+- Updated dependencies [719af3c]
+  - @cotal-ai/workspace@0.206.0
+  - @cotal-ai/core@0.206.0
+  - @cotal-ai/lang@0.206.0
+
+## 0.205.2
+
+### Patch Changes
+
+- 2ab1231: The auth service's fence line now names the class of the last error its lost connection reported at close. It appends "Last connection error class: <class>." with authorization, authentication-expired, protocol, socket with a known socket code (or plain socket) or none, read from the error's type or code and never its text. That error can be older than the close itself, so the class is a lead for the next report and no proof of what closed the connection.
+- 2ab1231: An auth service whose registry registration connection closes now fences and shuts down cleanly instead of keeping its plane claim held. A closed registration connection fences the plane through the registry's own failure path. A stop whose exited status write was lost with that connection logs that the status is unconfirmed and still closes the connection and releases the claim; any other exited write failure still fails the stop and keeps the claim held.
+- 2ab1231: The auth service now stops instead of staying up with a broker connection it can no longer use. Its standing authority connections reconnect without limit, but the broker client still closes one after repeated authorization errors, and the service then kept answering `/health` while every mint failed with "closed connection". When the mint writer, remote-manager issuer, barrier, service callout writer, display-label or auth-admin connection ends closed, the plane fences as it does when a scanner connection is lost: requests refuse as unavailable, a single-space service exits non-zero and a hosted lane closes. Service host discovery keeps its existing closed state.
+- Updated dependencies [7c0e519]
+- Updated dependencies [64df901]
+- Updated dependencies [10f5d38]
+  - @cotal-ai/workspace@0.205.2
+  - @cotal-ai/core@0.205.2
+  - @cotal-ai/lang@0.205.2
+
+## 0.205.1
+
+### Patch Changes
+
+- Updated dependencies [e167d8e]
+- Updated dependencies [9c0ee4d]
+  - @cotal-ai/core@0.205.1
+  - @cotal-ai/workspace@0.205.1
+  - @cotal-ai/lang@0.205.1
+
+## 0.205.0
+
+### Patch Changes
+
+- Updated dependencies [ac4e910]
+  - @cotal-ai/core@0.205.0
+  - @cotal-ai/workspace@0.205.0
+  - @cotal-ai/lang@0.205.0
+
+## 0.204.0
+
+### Patch Changes
+
+- Updated dependencies [98e6b79]
+  - @cotal-ai/core@0.204.0
+  - @cotal-ai/workspace@0.204.0
+  - @cotal-ai/lang@0.204.0
+
+## 0.203.6
+
+### Patch Changes
+
+- @cotal-ai/core@0.203.6
+  - @cotal-ai/lang@0.203.6
+  - @cotal-ai/workspace@0.203.6
+
+## 0.203.5
+
+### Patch Changes
+
+- Updated dependencies [e2b2354]
+  - @cotal-ai/core@0.203.5
+  - @cotal-ai/workspace@0.203.5
+  - @cotal-ai/lang@0.203.5
+
+## 0.203.4
+
+### Patch Changes
+
+- 1a0f8f3: Every root credential mint or reuse in a user-auth space now makes one extra read of the space's authority store, and agent links stay off. A lifecycle whose agent-link binding key holds a deletion marker, or whose authority store cannot be read, is refused before anything is issued.
+- Updated dependencies [e4f71bc]
+  - @cotal-ai/core@0.203.4
+  - @cotal-ai/workspace@0.203.4
+  - @cotal-ai/lang@0.203.4
+
+## 0.203.3
+
+### Patch Changes
+
+- @cotal-ai/core@0.203.3
+  - @cotal-ai/lang@0.203.3
+  - @cotal-ai/workspace@0.203.3
+
+## 0.203.2
+
+### Patch Changes
+
+- Updated dependencies [7758150]
+  - @cotal-ai/core@0.203.2
+  - @cotal-ai/workspace@0.203.2
+  - @cotal-ai/lang@0.203.2
+
+## 0.203.1
+
+### Patch Changes
+
+- 40d5315: A command waiting for another process to finish refreshing the space catalog now says so. It prints `waiting for another cotal command (pid <id>) to finish refreshing the space catalog` once on stderr, then waits up to 30 seconds as before.
+- Updated dependencies [0a5a392]
+- Updated dependencies [397cb36]
+- Updated dependencies [c7bf595]
+  - @cotal-ai/core@0.203.1
+  - @cotal-ai/workspace@0.203.1
+  - @cotal-ai/lang@0.203.1
+
+## 0.203.0
+
+### Patch Changes
+
+- fb83f4f: `cotal update` no longer fails with a false "did not answer the continuity exchange" message when the check of hosted Managers, or a stop-agents prompt, takes more than two minutes. Each credential exchange now gets its own two-minute retry budget, so time spent reading other Managers or answering a prompt no longer counts against it. When the sign-in service does not hand out its login proof in time, the update now names the sign-in service instead of blaming the exchange host, which never received a request. The update also prints how many hosted Managers it is checking and each agent it stops.
+- Updated dependencies [a4a0469]
+- Updated dependencies [0c14c06]
+  - @cotal-ai/workspace@0.203.0
+  - @cotal-ai/core@0.203.0
+  - @cotal-ai/lang@0.203.0
+
+## 0.202.8
+
+### Patch Changes
+
+- Updated dependencies [3132fa1]
+  - @cotal-ai/core@0.202.8
+  - @cotal-ai/workspace@0.202.8
+  - @cotal-ai/lang@0.202.8
+
+## 0.202.7
+
+### Patch Changes
+
+- Updated dependencies [4644446]
+  - @cotal-ai/core@0.202.7
+  - @cotal-ai/workspace@0.202.7
+  - @cotal-ai/lang@0.202.7
+
+## 0.202.6
+
+### Patch Changes
+
+- 6c315c6: An idle space no longer makes the auth service and its callout replicas send a failing read to the broker every second.
+  
+  The session connection sweep now reads the auth stream's position first and walks the receipts only when that position moved, the last walk met a receipt or has not reached the end, a retry is pending, or the position could not be read. A space with no receipt costs one successful stream info read per second for each process instead of one read answered "no message found". Only an empty walk that started at sequence 1 of the same stream and ran to the end lets the sweep skip the walk. A stream whose creation time changed, or a last sequence lower than the last one read, restarts the walk at sequence 1. A stream restored with the same creation time and a higher sequence is not detected this way. A failed position read is not an empty pass and does not stop the walk. A live receipt keeps its session read on every pass.
+- Updated dependencies [1d05ce5]
+  - @cotal-ai/core@0.202.6
+  - @cotal-ai/workspace@0.202.6
+  - @cotal-ai/lang@0.202.6
+
+## 0.202.5
+
+### Patch Changes
+
+- @cotal-ai/core@0.202.5
+  - @cotal-ai/lang@0.202.5
+  - @cotal-ai/workspace@0.202.5
+
+## 0.202.4
+
+### Patch Changes
+
+- Updated dependencies [892f704]
+- Updated dependencies [bb14cb5]
+- Updated dependencies [76998d2]
+  - @cotal-ai/core@0.202.4
+  - @cotal-ai/workspace@0.202.4
+  - @cotal-ai/lang@0.202.4
+
+## 0.202.3
+
+### Patch Changes
+
+- @cotal-ai/core@0.202.3
+  - @cotal-ai/lang@0.202.3
+  - @cotal-ai/workspace@0.202.3
+
+## 0.202.2
+
+### Patch Changes
+
+- @cotal-ai/core@0.202.2
+  - @cotal-ai/lang@0.202.2
+  - @cotal-ai/workspace@0.202.2
+
+## 0.202.1
+
+### Patch Changes
+
+- Updated dependencies [ebe7144]
+  - @cotal-ai/core@0.202.1
+  - @cotal-ai/workspace@0.202.1
+  - @cotal-ai/lang@0.202.1
+
+## 0.202.0
+
+### Patch Changes
+
+- Updated dependencies [13a4a64]
+- Updated dependencies [697bde4]
+- Updated dependencies [5699a4b]
+- Updated dependencies [454dbb0]
+- Updated dependencies [6ca5463]
+  - @cotal-ai/core@0.202.0
+  - @cotal-ai/workspace@0.202.0
+  - @cotal-ai/lang@0.202.0
+
+## 0.201.1
+
+### Patch Changes
+
+- @cotal-ai/core@0.201.1
+  - @cotal-ai/lang@0.201.1
+  - @cotal-ai/workspace@0.201.1
+
+## 0.201.0
+
+### Patch Changes
+
+- Updated dependencies [19f1411]
+- Updated dependencies [19f1411]
+  - @cotal-ai/lang@0.201.0
+  - @cotal-ai/core@0.201.0
+  - @cotal-ai/workspace@0.201.0
+
+## 0.200.0
+
+### Minor Changes
+
+- 4116e42: Add shared display labels for channels on user-auth meshes. People can list and edit labels from their own signed-in web or terminal sessions. Started agents and connected chats cannot yet use these commands.
+  
+  A signed-in browser can call the auth endpoint's label commands with its own session and build-time validators.
+  After a restore, signed-in readers see the restored labels and their recorded cut when available. The restored label store is read-only.
+  Channel purge checks the signed-in caller's purge right and clears labels before removing history or metadata. A restored space refuses purges of channels with saved labels.
+  A channel-purger credentials file minted by an earlier release must be minted again only when the purge is run without the space's signing material at hand.
+  While plain `cotal up` serves the live listener of a restore that an earlier release began, display labels are off for that space and refuse reads, edits and purges by name until the mesh is stopped and started once.
+  An embedder that calls the channel clear on a user-auth space must now pass the signed-in session bearer as `labelDiscoveryBearer`: a purge with only the channel-purger bearer refuses by name before anything is removed.
+  `cotal actor grant --full` now includes `tags` for people, existing rows keep their scope, and the default persona is unchanged.
+  A channel purge of a name that never existed on a user-auth space writes no label row: the command line refuses it as an unknown channel, the dashboard's delete answers that there were no labels to clear, and the console's delete answers success with no messages purged.
+
+### Patch Changes
+
+- Updated dependencies [4116e42]
+- Updated dependencies [4116e42]
+- Updated dependencies [4116e42]
+  - @cotal-ai/core@0.200.0
+  - @cotal-ai/workspace@0.200.0
+  - @cotal-ai/lang@0.200.0
+
+## 0.199.7
+
+### Patch Changes
+
+- Updated dependencies [a368b45]
+- Updated dependencies [859632f]
+  - @cotal-ai/workspace@0.199.7
+  - @cotal-ai/lang@0.199.7
+  - @cotal-ai/core@0.199.7
+
+## 0.199.6
+
+### Patch Changes
+
+- 2c7b014: The sign-in exchange no longer follows redirects. When the auth service or the pinned exchange answers with a redirect, sign-in stops and names the address it was sent to, and nothing is sent there. Every other answer is handled as before.
+- 2c7b014: Signing in, refreshing a sign-in proof and retiring an actor's lifecycle no longer follow redirects from the provider or the auth service. A redirect from the provider's token or device routes stops the request and names the status and the address it was given, and so does one from the retirement request, which reports its outcome as unknown. Every other answer is handled as before.
+- Updated dependencies [5af2e10]
+- Updated dependencies [b6152ec]
+  - @cotal-ai/workspace@0.199.6
+  - @cotal-ai/core@0.199.6
+  - @cotal-ai/lang@0.199.6
+
+## 0.199.5
+
+### Patch Changes
+
+- b9a2ed0: A seat's sign-in exchange survives the auth service holding its first request for about 15 seconds, for example while a backend restarts. `cotal agent-bearer` sends the same request once more to the same address when the first attempt times out, after a pause of one to two seconds, or when it is answered 503 with a `Retry-After` of 1 to 10 whole seconds, after that pause. That is one retry in all, and the two attempts and the pause take at most 28 seconds, inside the 30 seconds its callers allow. A refused connection, any other answer, including a rate limit, a 502 and a 503 without a usable `Retry-After`, and a malformed answer still fail on the first attempt as before.
+- Updated dependencies [57e13bb]
+- Updated dependencies [dd49032]
+- Updated dependencies [c6c41ed]
+  - @cotal-ai/workspace@0.199.5
+  - @cotal-ai/core@0.199.5
+  - @cotal-ai/lang@0.199.5
+
+## 0.199.4
+
+### Patch Changes
+
+- @cotal-ai/core@0.199.4
+  - @cotal-ai/lang@0.199.4
+  - @cotal-ai/workspace@0.199.4
+
+## 0.199.3
+
+### Patch Changes
+
+- e375c43: The auth service now refuses a Manager prepare request for an instance that has been retired.
+- @cotal-ai/core@0.199.3
+  - @cotal-ai/lang@0.199.3
+  - @cotal-ai/workspace@0.199.3
+
+## 0.199.2
+
+### Patch Changes
+
+- 7567943: The auth service now refuses a Manager prepare request for an instance registered by another member.
+- Updated dependencies [72caf00]
+  - @cotal-ai/core@0.199.2
+  - @cotal-ai/workspace@0.199.2
+  - @cotal-ai/lang@0.199.2
+
+## 0.199.1
+
+### Patch Changes
+
+- @cotal-ai/core@0.199.1
+  - @cotal-ai/lang@0.199.1
+  - @cotal-ai/workspace@0.199.1
+
+## 0.199.0
+
+### Patch Changes
+
+- ffcbab5: Retry a busy local catalog cache save once without repeating the provider request or registry update. If the file remains busy, report the failed save instead of an unknown command outcome.
+- 57a3296: Auth records the original parent grant and the delegation ceiling for eligible hosted starts, and an admitted start can create only one attested grant. Starts without usable evidence keep their existing grant format.
+- c12b8d9: Cotal refuses connections that rely on a permanent agent link it cannot verify.
+- eafa6c1: Auth refuses legacy bearer exchanges for grants that carry a permanent agent link before creating a root credential.
+- f103cb0: Cotal retries ending saved conversations before sign-out and checks pending cleanup the next time you sign in to the same account.
+- ffcbab5: When no catalog refresh succeeds, print a runnable sync retry that keeps the selected account and output format.
+- Updated dependencies [285794c]
+- Updated dependencies [82d5a36]
+- Updated dependencies [ffcbab5]
+- Updated dependencies [f103cb0]
+- Updated dependencies [ffcbab5]
+- Updated dependencies [64f885c]
+- Updated dependencies [301e213]
+  - @cotal-ai/core@0.199.0
+  - @cotal-ai/workspace@0.199.0
+  - @cotal-ai/lang@0.199.0
+
+## 0.198.0
+
+### Patch Changes
+
+- b76ff3f: Desktop keeps an in-progress sign-in available from Home and lets you retry when the sign-in service doesn't answer.
+- e088aa7: Repair can restore a space's connection to this computer when an old registration blocks it. Cotal checks that the old registration is gone before replacing the local identity, and leaves registrations it cannot verify in place.
+- 261d0ba: Sign-out reports make clear when spaces were removed from this computer.
+- 3ca0795: Desktop reports when saved conversation access could not be retired at sign-out. Cotal refuses redirects from the provider's sign-out endpoint and keeps the local sign-in if revocation was not confirmed.
+- Updated dependencies [b8f0fef]
+- Updated dependencies [1ec212a]
+- Updated dependencies [8d7f825]
+- Updated dependencies [edb6664]
+- Updated dependencies [b05210b]
+- Updated dependencies [012a127]
+- Updated dependencies [d0a69e4]
+  - @cotal-ai/core@0.198.0
+  - @cotal-ai/workspace@0.198.0
+  - @cotal-ai/lang@0.198.0
+
+## 0.197.1
+
+### Patch Changes
+
+- Updated dependencies [31d0d96]
+  - @cotal-ai/workspace@0.197.1
+  - @cotal-ai/core@0.197.1
+  - @cotal-ai/lang@0.197.1
+
+## 0.197.0
+
+### Patch Changes
+
+- 9b96efc: Managed siblings can receive different service endpoint commands when their ancestors hold covering grants. Grant planning records a covering set that shares the same exact ancestor grants and rechecks those grants before recording the new policy.
+- Updated dependencies [7f8807b]
+- Updated dependencies [fd2b793]
+- Updated dependencies [40c86bb]
+- Updated dependencies [1b4c40a]
+- Updated dependencies [9240325]
+  - @cotal-ai/workspace@0.197.0
+  - @cotal-ai/core@0.197.0
+  - @cotal-ai/lang@0.197.0
+
+## 0.196.0
+
+### Patch Changes
+
+- 182dd48: The daemon keeps answering status requests while a space catalog refresh waits for another process to release the catalog lock.
+- Updated dependencies [e416666]
+- Updated dependencies [2f42199]
+- Updated dependencies [d094b0c]
+- Updated dependencies [5b11c07]
+- Updated dependencies [241fb0c]
+- Updated dependencies [b93a11e]
+- Updated dependencies [025ae27]
+- Updated dependencies [16079b6]
+- Updated dependencies [b16c75e]
+  - @cotal-ai/core@0.196.0
+  - @cotal-ai/workspace@0.196.0
+  - @cotal-ai/lang@0.196.0
+
+## 0.195.0
+
+### Patch Changes
+
+- 2b058ea: The auth service keeps sweeping expired chat sessions when it finds an unreadable or invalid session file. It logs the refused file and continues with the remaining sessions.
+  If the session directory itself is unreadable, the sweep reports the error and continues checking holder indexes and quotas.
+- Updated dependencies [2d95004]
+  - @cotal-ai/workspace@0.195.0
+  - @cotal-ai/core@0.195.0
+  - @cotal-ai/lang@0.195.0
+
+## 0.194.0
+
+### Patch Changes
+
+- dfc735d: Signing out now reports when a newer login was kept and preserves the daemon's saved account space records. The CLI and desktop explain that the newer sign-in was kept.
+- 40dbfb0: Keep running agents and their hosted Managers connected when the Linux background service activates an installed update or recovers from a crash. Status shows the version of each retained Manager. The desktop app can use compatible controls while an older background service waits for its agents to finish.
+  
+  Signing out on this computer stops its hosted Managers without revoking remote registrations. Explicitly enable the space again to resume hosting after a local sign-out.
+  
+  A slow Linux Manager launch has the same identity wait as the Manager startup budget. If identity arrives after that wait, the daemon can adopt the original unit without another setup command.
+- c6a5438: Manager embeddings can put idle Pi seats to sleep and wake them under the same lifecycle. Sleeping seats keep their name and queued messages across Manager restarts without occupying a live seat slot. User-auth sleep checks the retained root expiry before it touches the seat.
+- Updated dependencies [bd423aa]
+- Updated dependencies [d60d6d3]
+- Updated dependencies [4bafe54]
+- Updated dependencies [40dbfb0]
+- Updated dependencies [210c1b4]
+- Updated dependencies [ae8b47f]
+- Updated dependencies [5ef9fd0]
+- Updated dependencies [e7587ef]
+- Updated dependencies [672f458]
+- Updated dependencies [c6a5438]
+- Updated dependencies [2a5e1d9]
+  - @cotal-ai/workspace@0.194.0
+  - @cotal-ai/core@0.194.0
+  - @cotal-ai/lang@0.194.0
+
+## 0.193.1
+
+### Patch Changes
+
+- Updated dependencies [5076c22]
+  - @cotal-ai/workspace@0.193.1
+  - @cotal-ai/core@0.193.1
+  - @cotal-ai/lang@0.193.1
+
+## 0.193.0
+
+### Patch Changes
+
+- ba05bae: Closing the auth service now drains its callout subscription before it releases the plane claim and closes its connections. A broker connect the callout had already accepted gets its reply instead of failing with "connection refused". The wait is bounded by the broker auth timeout and ends early if the plane is fenced.
+- 93b87ad: Remote and pooled Managers can request a short-lived credential to keep a sleeping seat visible. The authority checks the Manager's serve epoch and the seat's active lifecycle, and records the keeper in the Manager credential family so it can be evicted separately from the Manager's serving connection.
+- 427d6c3: Retry a native conversation resume refusal once, keep approvals when the authority reports an incomplete check, and accept grants that differ only in order.
+- 5f78961: Let signed-in connectors use an address supplied by their host to store a DM for an agent they never saw online. The broker refuses the send if that address has changed or expired. Hosts must integrate issuance and retirement before enabling lookup.
+- 9b67c97: Managers can read a root credential expiry when one is supplied, while stock auth keeps v1 HTTP responses unchanged. The local auth authority can read the retained agent's current root expiry without minting a credential. Readers reject an expiry that is not a positive safe integer in epoch milliseconds.
+- 2365009: A busy or failing sign-in provider while a space starts no longer reports that the Manager could not start or offers Repair; it reports that the space can't be used from this computer right now, and the sign-in is kept.
+- 9725948: Finish updates without rolling back or pausing automatic updates when a hosted Manager cannot reach its broker after restart.
+- Updated dependencies [93b87ad]
+- Updated dependencies [5731bb2]
+- Updated dependencies [3ee646e]
+- Updated dependencies [8e93317]
+- Updated dependencies [442a616]
+- Updated dependencies [340c237]
+- Updated dependencies [2e030f0]
+- Updated dependencies [07a5b9a]
+- Updated dependencies [253ee13]
+- Updated dependencies [0a93307]
+- Updated dependencies [75d84a4]
+- Updated dependencies [0bafb85]
+- Updated dependencies [19ca372]
+- Updated dependencies [dc71cca]
+- Updated dependencies [266fb23]
+- Updated dependencies [8847fce]
+- Updated dependencies [0649c1b]
+- Updated dependencies [7cfb917]
+- Updated dependencies [1165bfa]
+- Updated dependencies [418acaa]
+- Updated dependencies [b160b3c]
+- Updated dependencies [9cf50b0]
+- Updated dependencies [c5b90f0]
+- Updated dependencies [7413e98]
+- Updated dependencies [77b1120]
+- Updated dependencies [329441e]
+- Updated dependencies [5f78961]
+- Updated dependencies [6ba071c]
+- Updated dependencies [9b67c97]
+- Updated dependencies [0752230]
+  - @cotal-ai/core@0.193.0
+  - @cotal-ai/workspace@0.193.0
+  - @cotal-ai/lang@0.193.0
+
+## 0.192.0
+
+### Patch Changes
+
+- 8cf84fe: Classify a provider refusal to start device authorization in login telemetry. Keep the provider response local and preserve exit 1.
+- 32eb7a8: Show the reason when `cotal_connect` fails during CLI startup or the account service rejects the computer's sign-in.
+- 8458792: Let hosts snapshot and revoke a managed grant subtree without deleting anything if its descendants or their parent links change before revocation.
+- cfecdb5: Keep signed-in native conversation grants across restarts and fresh approval requests, and tell agents when a missing spawner grant prevents renewal.
+- 4035edc: Issue Manager transfer reader and session credentials only to the holder of an open registration gate for that instance.
+- Updated dependencies [514ac83]
+- Updated dependencies [f9d2250]
+- Updated dependencies [3190afb]
+- Updated dependencies [7656b13]
+- Updated dependencies [8279621]
+- Updated dependencies [80e3722]
+- Updated dependencies [7503f8c]
+- Updated dependencies [2adf323]
+- Updated dependencies [440df45]
+- Updated dependencies [e4ce290]
+- Updated dependencies [f1c71d7]
+- Updated dependencies [e71774a]
+- Updated dependencies [84d6d95]
+- Updated dependencies [37a1e8f]
+- Updated dependencies [cfecdb5]
+- Updated dependencies [2270745]
+- Updated dependencies [425276a]
+- Updated dependencies [1686957]
+- Updated dependencies [2338abf]
+- Updated dependencies [9affd39]
+- Updated dependencies [4e2a411]
+- Updated dependencies [01c3b9a]
+- Updated dependencies [3be50e0]
+- Updated dependencies [ec42adc]
+- Updated dependencies [ef3710b]
+- Updated dependencies [41f3259]
+- Updated dependencies [65db4ce]
+- Updated dependencies [b094ade]
+- Updated dependencies [8953706]
+- Updated dependencies [40024db]
+- Updated dependencies [8100f4f]
+  - @cotal-ai/core@0.192.0
+  - @cotal-ai/workspace@0.192.0
+  - @cotal-ai/lang@0.192.0
+
 ## 0.191.0
 
 ### Minor Changes

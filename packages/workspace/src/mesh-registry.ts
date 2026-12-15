@@ -5,9 +5,9 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { mkSecretDir, writeSecretFile, writeSecretFileAtomic } from "@cotal-ai/core";
 import { findCotalRoot, movedRootRemedy, spaceSegment, stackJournalRoot, userAuthStateDir } from "./auth-paths.js";
 import { homeCotalDir } from "./cotal-home.js";
-import { prepareCotalHomeForWrite } from "./protected-records.js";
+import { decodeLocalJson, prepareCotalHomeForWrite, protectedLocalDirectory } from "./protected-records.js";
 import { migrateProjectTrust } from "./trusted-projects.js";
-import { shellPath } from "./local-record-source.js";
+import { readLocalRecordSource, shellPath } from "./local-record-source.js";
 
 export { homeCotalDir, userCotalDir } from "./cotal-home.js";
 
@@ -254,6 +254,18 @@ function meshFileName(space: string): string {
 /** The registry file that holds a space's registration. */
 export function meshFile(space: string): string {
   return join(meshesDir(), meshFileName(space));
+}
+
+/** Read an exact canonical registration from a home already resolved by the caller. */
+export function readProtectedMeshAt(home: string, space: string): MeshEntry | undefined {
+  const dir = join(home, "meshes");
+  protectedLocalDirectory(dir);
+  const file = join(dir, meshFileName(space));
+  const bytes = readLocalRecordSource(file, undefined, true);
+  if (!bytes) return undefined;
+  const entry = decodeLocalJson(bytes) as MeshEntry;
+  assertMeshEntryShape(entry, file);
+  if (entry.space === space) return entry;
 }
 
 /** Every PRE-HEX registry file (`<encodeURIComponent>.json` stems from older builds), by the space it

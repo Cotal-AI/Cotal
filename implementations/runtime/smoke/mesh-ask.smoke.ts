@@ -461,6 +461,10 @@ const relayOf = (tok: unknown): { invoke?: (typeof turnInvokes)[number]; ask?: R
     pending?.external?.attempt === 1 && pending?.external?.askToken === pending?.requestId
       && typeof pending?.external?.deadlineAt === "number",
     JSON.stringify(pending?.external));
+  const spawned = allocations.map((a) => `${a.name}#${a.uid}`);
+  c("and with the agent it asks, as the handle the run spawned",
+    typeof pending?.external?.agent === "string" && spawned.filter((h) => h === pending.external!.agent).length === 1,
+    JSON.stringify({ bound: pending?.external?.agent, spawned }));
   const relay = relayOf(pending?.external?.askToken);
   c("the agent was TOLD: the attempt rode the turn relay under its own token, pinned to the spawned seat's incarnation",
     relay.count === 1 && relay.invoke?.target.lifecycleUid === allocations[0]?.uid && relay.run === "ak-1" && String(relay.step).includes("ask:size"),
@@ -487,11 +491,15 @@ const relayOf = (tok: unknown): { invoke?: (typeof turnInvokes)[number]; ask?: R
   c("the refusal names the field and the kind it wants, judged by the same check that refused it",
     typeof second?.external?.refused === "string" && second.external.refused.includes('"estimate" wants number'),
     second?.external?.refused);
+  if (typeof second?.external?.askToken === "string") {
+    for (let i = 0; i < 100 && relayOf(second.external.askToken).count === 0; i += 1) await wait(100);
+  }
   const relay2 = relayOf(second?.external?.askToken);
+  if (relay2.count === 0) console.log("  NOT REACHED: attempt 2 relay did not arrive within 10s");
   c("attempt 2 is relayed under its derived token, and the seat is told why its last answer was refused",
     relay2.count === 1 && relay2.ask?.attempt === 2 && relay2.ask?.attempts === 2
       && typeof relay2.ask?.refused === "string" && String(relay2.ask?.refused).includes('"estimate" wants number'),
-    JSON.stringify(relay2.ask));
+    relay2.count === 0 ? "NOT REACHED" : JSON.stringify(relay2.ask));
   await answerRun("ak-2", 2, { estimate: 7, tags: ["s"] });
   const out = await withDeadline(drv, 30_000, "the re-asked run");
   c("the conforming second answer completes the run", (out as { status?: string } | undefined)?.status === "completed", JSON.stringify(out));
@@ -684,7 +692,7 @@ const relayOf = (tok: unknown): { invoke?: (typeof turnInvokes)[number]; ask?: R
     external: { attempt: 2, askToken: second, deadlineAt: s.bound.deadlineAt },
   } as unknown as JournalEntry;
   c("the discharge ended within its deadline",
-    await withDeadline(h.discharge([entry]).then(() => true), 20_000, "the discharge") === true);
+    await withDeadline(h.discharge([entry], "discharge").then(() => true), 20_000, "the discharge") === true);
   const settled = await readCheckpointSettle(jsm, SPACE, { endpoint: EP, token: second });
   c("the discharge settled the CURRENT attempt's pause, so its timer cannot fire into the run",
     settled !== undefined, settled);
@@ -881,7 +889,7 @@ const relayOf = (tok: unknown): { invoke?: (typeof turnInvokes)[number]; ask?: R
 
 await Promise.allSettled(terminals);
 await serve.stop().catch(() => { /* teardown */ });
-const EXPECTED_CELLS = 55;
+const EXPECTED_CELLS = 56;
 const ran = ok + fail;
 console.log(`mesh-ask.smoke: ${ok} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {

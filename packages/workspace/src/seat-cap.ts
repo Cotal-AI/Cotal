@@ -9,7 +9,7 @@ import { localRecordObject, readLocalRecordSource } from "./protected-records.js
  * started the manager and is recorded for that root, the way the manager name is.
  *
  * A number is the ceiling; `unlimited` is the shipped default, under which the manager's own
- * `MAX_AGENTS` ceiling stays the only bound. A single-owner mesh therefore keeps every slot it
+ * host ceiling stays the only bound. A single-owner mesh therefore keeps every slot it
  * had, and an operator hosting several owners on one manager sets a number so that one owner
  * cannot take the whole host.
  */

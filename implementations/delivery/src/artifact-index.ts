@@ -100,6 +100,20 @@ export class ArtifactIndex {
     await this.kv.reserve.delete(principalDigestKey(digest, caller));
   }
 
+  /** A direct store's confirm: delete the caller's reservation only when it carries `reservationId`
+   *  and `epoch`, at the revision read. A reservation a newer re-put wrote is left alone. */
+  async consumeReservation(digest: string, caller: Caller, reservationId: string, epoch: string, guard: WriteGuard): Promise<void> {
+    const key = principalDigestKey(digest, caller);
+    const e = await this.kv.reserve.get(key);
+    if (e === null || e.operation !== "PUT") return;
+    let row: { reservationId?: string; pointerEpoch?: string };
+    try { row = e.json(); } catch { return; }
+    if (row.reservationId !== reservationId || row.pointerEpoch !== epoch) return;
+    guard("consuming the reservation");
+    try { await this.kv.reserve.delete(key, { previousSeq: e.revision }); }
+    catch (err) { if (!isCasLoss(err)) throw err; }
+  }
+
   /** Insert-if-absent attach, index row first (S19). Returns `false` when a live channel row already
    *  exists, which is left exactly as it is: attach is idempotent and lifetime-neutral. An `expired`
    *  tombstone is not live, so a confirm over one is a new attachment with a new expiry. */

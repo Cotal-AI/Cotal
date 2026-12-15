@@ -3,29 +3,163 @@ import { readFileSync, writeFileSync, copyFileSync, mkdirSync, mkdtempSync, rmSy
 import { Buffer } from 'node:buffer';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { parse } from 'yaml';
-import { planRelease } from './upgrade-matrix-plan.mjs';
+import { planRelease, splitJobsMatrix } from './upgrade-matrix-plan.mjs';
 import { expectedTrustRemedy } from './project-trust-upgrade.mjs';
 import { knownRefusals } from './upgrade-matrix-refusals.mjs';
 import { matchSource16410Refusal, source16410Refusals } from './source-16410-refusal.mjs';
-const workflow = parse(readFileSync(new URL('../.github/workflows/automatic-update-platforms.yml', import.meta.url), 'utf8'));
+import { manualNpmProbeFixture } from './candidate-manual-npm-test-fixture.mjs';
+import { endedSeatAssertion, retainedSeatAssertion } from './hosted-consent-seat.mjs';
+const text = readFileSync(new URL('../.github/workflows/automatic-update-platforms.yml', import.meta.url), 'utf8');
+const workflow = parse(text);
 const summary = workflow.jobs['release-summary'].steps.find(s => s.name === 'Verify expected coordinate census and assertion contract').run;
 const program = summary.split("<<'NODE'\n")[1].split('\nNODE')[0];
-test('all required release coordinates fit in the concurrency budget without waiting for macOS', () => {
-  const plan = planRelease({ inputs: { phase: 'candidate', source_sha: 'a'.repeat(40), target_version: '0.164.9', profile: 'bounded' } }, { eventName: 'workflow_dispatch', sourceVersion: '0.164.8' });
+test('the cells outside arm64 Macs start together and the arm64 Mac cells run at most four at a time', () => {
+  const plan = planRelease({ inputs: { phase: 'candidate', source_sha: 'a'.repeat(40), target_version: '0.195.1', profile: 'bounded' } }, { eventName: 'workflow_dispatch', sourceVersion: '0.195.0' });
+  const { armMac, other } = splitJobsMatrix(plan.cells);
   const cells = workflow.jobs['release-cells'];
-  assert.equal(plan.matrix.include.length, 53);
-  assert.equal(cells.strategy['max-parallel'], plan.matrix.include.length);
+  const arm = workflow.jobs['release-cells-arm-mac'];
+  assert.equal(plan.matrix.include.length, 56);
+  assert.equal(other.include.length, 38);
+  assert.equal(cells.strategy['max-parallel'], 56);
+  assert(cells.strategy['max-parallel'] >= other.include.length, 'the uncapped job must not wait');
+  assert.equal(arm.strategy['max-parallel'], 4);
+  assert(armMac.include.length > arm.strategy['max-parallel'], 'the cap must bind');
   assert.deepEqual(cells.needs, ['select', 'release-pack', 'release-next']);
+  assert.deepEqual(arm.needs, cells.needs);
+  assert.equal(arm.if, cells.if);
+  assert(cells.if.includes("needs.select.outputs.applicable == 'true'"), 'a plan with no cells must skip both jobs before their matrices are read');
   assert.equal(cells.strategy['fail-fast'], false);
+  assert.equal(arm.strategy['fail-fast'], false);
   assert.equal(cells['runs-on'], '${{ matrix.runner }}');
+  assert.equal(arm['runs-on'], cells['runs-on']);
+  assert.equal(arm.name, cells.name);
+  assert.equal(arm['timeout-minutes'], cells['timeout-minutes']);
+  assert.equal(cells.strategy.matrix, '${{ fromJSON(needs.select.outputs.matrix-other) }}');
+  assert.equal(arm.strategy.matrix, '${{ fromJSON(needs.select.outputs.matrix-arm-mac) }}');
+  assert.equal(cells.concurrency, undefined);
+  assert.equal(arm.concurrency, undefined);
   assert(plan.matrix.include.some(cell => cell.platform === 'darwin'));
   assert(plan.matrix.include.some(cell => cell.platform === 'linux'));
   assert(plan.matrix.include.some(cell => cell.platform === 'win32'));
   assert.equal(workflow.jobs['release-native'].strategy['max-parallel'], 3);
+});
+test('both cell jobs run the same steps, every required cell is in exactly one matrix, and the summary waits for both', () => {
+  const cells = workflow.jobs['release-cells'];
+  const arm = workflow.jobs['release-cells-arm-mac'];
+  assert(cells.steps.length > 0);
+  assert.deepEqual(arm.steps, cells.steps, 'the two cell jobs must run the same step list');
+  assert.equal(text.match(/^    steps: &cell-steps$/gm)?.length, 1);
+  assert.equal(text.match(/^    steps: \*cell-steps$/gm)?.length, 1);
+  for (const phase of ['candidate', 'published']) {
+    const plan = planRelease({ inputs: { phase, source_sha: 'a'.repeat(40), target_version: '0.195.1', profile: 'bounded' } }, { eventName: 'workflow_dispatch', sourceVersion: '0.195.0' });
+    const { armMac, other } = splitJobsMatrix(plan.cells);
+    const ids = [...armMac.include, ...other.include].map(cell => cell.id);
+    assert.equal(new Set(ids).size, ids.length, 'a cell is in both matrices');
+    assert.deepEqual([...ids].sort(), [...plan.expectedIDs].sort(), 'every required cell is in exactly one matrix');
+  }
+  const needs = workflow.jobs['release-summary'].needs;
+  for (const name of ['select', 'release-native', 'release-native-arm-mac', 'release-native-arm-mac-retry', 'release-pack', 'release-next', 'release-cells', 'release-cells-arm-mac']) assert(needs.includes(name), `release-summary must need ${name}`);
+  assert.equal(needs.length, 8);
+  for (const [name, job] of Object.entries(workflow.jobs)) {
+    if (name === 'release-summary') continue;
+    const dependencies = [job.needs ?? []].flat();
+    assert(!dependencies.includes('release-cells-arm-mac'), `${name} would wait for the capped arm64 Mac job`);
+  }
+});
+test('no darwin arm64 cell can land in the uncapped job, and no other cell in the capped one', () => {
+  assert.deepEqual(Object.keys(workflow.jobs.select.outputs).filter(key => key.startsWith('matrix')).sort(), ['matrix-arm-mac', 'matrix-other']);
+  const script = workflow.jobs.select.steps.find(s => s.id === 'plan').with.script;
+  assert(script.includes("'matrix-arm-mac': JSON.stringify(matrices.armMac)"));
+  assert(script.includes("'matrix-other': JSON.stringify(matrices.other)"));
+  assert(!script.includes('jobsMatrix'), 'the selector must publish the split matrices only');
+  assert(!script.includes('head_commit'), 'the planned cells must not depend on a commit message, so no switch can empty a matrix');
+  for (const phase of ['candidate', 'published']) {
+    for (const version of ['0.195.1', '0.164.7']) {
+      const plan = planRelease({ inputs: { phase, source_sha: 'a'.repeat(40), target_version: version, profile: 'bounded' } }, { eventName: 'workflow_dispatch', sourceVersion: version === '0.195.1' ? '0.195.0' : '0.164.6' });
+      const { armMac, other } = splitJobsMatrix(plan.cells);
+      const uncapped = other.include.filter(cell => cell.platform === 'darwin' || cell.runner === 'macos-15');
+      assert.deepEqual(uncapped.map(cell => cell.id), [], 'a darwin arm64 cell is in the uncapped job');
+      assert(armMac.include.every(cell => cell.runner === 'macos-15'));
+      for (const cell of plan.cells.filter(cell => cell.required && cell.runner === 'macos-15')) assert(armMac.include.some(row => row.id === cell.id), `${cell.id} is not in the capped job`);
+    }
+  }
+});
+test('the arm64 Mac builder is retried once in the same run, only when it got no machine', () => {
+  const native = workflow.jobs['release-native'];
+  const first = workflow.jobs['release-native-arm-mac'];
+  const retry = workflow.jobs['release-native-arm-mac-retry'];
+  const arm = { platform: 'darwin', arch: 'arm64', runner: 'macos-15' };
+  assert(!native.strategy.matrix.include.some(row => row.runner === 'macos-15'), 'the arm64 Mac builder is in the shared matrix');
+  assert.equal(native.strategy.matrix.include.length, 5);
+  for (const job of [first, retry]) {
+    assert.deepEqual(job.strategy.matrix.include, [arm]);
+    assert.equal(job['runs-on'], native['runs-on']);
+    assert.equal(job['timeout-minutes'], native['timeout-minutes']);
+    assert.deepEqual(job.steps, native.steps, 'every builder runs the same steps');
+    assert.equal(job.permissions, undefined);
+    assert.equal(job.environment, undefined);
+  }
+  assert.equal(text.match(/^    steps: &native-steps$/gm)?.length, 1);
+  assert.equal(text.match(/^    steps: \*native-steps$/gm)?.length, 2);
+  assert.equal(native.steps[0].id, 'acquired');
+  assert.equal(native.steps[0].run, 'echo "acquired=true" >> "$GITHUB_OUTPUT"');
+  assert.equal(native.steps[0].if, undefined, 'the marker must be the first step and always run');
+  assert.equal(first.outputs.acquired, '${{ steps.acquired.outputs.acquired }}');
+  assert.equal(first.needs, 'select');
+  assert.equal(first.if, native.if);
+  assert.deepEqual(retry.needs, ['select', 'release-native-arm-mac']);
+  assert.equal(retry.if, "${{ !cancelled() && needs.select.result == 'success' && needs.select.outputs.applicable == 'true' && needs.release-native-arm-mac.outputs.acquired != 'true' }}");
+  assert(!retry.if.includes("'cancelled'"), 'the result of a job the host gave no machine is not documented');
+  const uploads = native.steps.filter(step => step.uses?.startsWith('actions/upload-artifact@'));
+  for (const step of uploads) {
+    assert.equal(step.with['if-no-files-found'], 'error');
+    assert.equal(step.with.overwrite, undefined, 'a retry must not replace an upload');
+  }
+  const waiting = Object.entries(workflow.jobs).filter(([, job]) => [job.needs ?? []].flat().includes('release-native-arm-mac')).map(([name]) => name);
+  assert.deepEqual(waiting.sort(), ['release-native-arm-mac-retry', 'release-pack', 'release-summary']);
+});
+test('the pack runs on either arm64 Mac builder and never after a cancel, and nothing after it is skipped by the unused one', () => {
+  const pack = workflow.jobs['release-pack'];
+  assert.deepEqual(pack.needs, ['select', 'release-native', 'release-native-arm-mac', 'release-native-arm-mac-retry']);
+  assert.equal(pack.if, "${{ !cancelled() && needs.select.result == 'success' && needs.select.outputs.applicable == 'true' && needs.release-native.result == 'success' && (needs.release-native-arm-mac.result == 'success' || needs.release-native-arm-mac-retry.result == 'success') }}");
+  const next = workflow.jobs['release-next'];
+  assert.deepEqual(next.needs, ['select', 'release-native', 'release-pack']);
+  assert(next.if.startsWith("${{ !cancelled() && needs.select.result == 'success' && needs.select.outputs.applicable == 'true' && needs.release-native.result == 'success' && needs.release-pack.result == 'success' && "));
+  assert(next.if.endsWith(" }}"));
+  for (const job of [pack, next]) {
+    const assemble = job.steps.find(step => step.name === 'Assemble and guard the complete source-matched native closure');
+    assert(assemble.run.includes('node scripts/seat-assemble-natives.mjs'));
+    assert(assemble.run.includes('node scripts/workspace-assemble-natives.mjs'));
+    assert.equal(assemble.env.SEAT_NATIVE_DARWIN_ARM64, '${{ runner.temp }}/release-natives/release-seat-darwin-arm64/peercred.node');
+    assert.equal(assemble.env.WORKSPACE_NATIVE_DARWIN_ARM64, '${{ runner.temp }}/release-natives/release-workspace-darwin-arm64');
+    assert.equal(job.steps.find(step => step.with?.pattern === 'release-*')?.uses.startsWith('actions/download-artifact@'), true);
+  }
+  const record = workflow.jobs['release-summary'].steps.find(step => step.name === 'Record the arm64 Mac builder and its retry');
+  assert.equal(record.if, 'always()');
+  // The host refuses a workflow that calls a status function outside an `if:`.
+  for (const [name, job] of Object.entries(workflow.jobs)) {
+    for (const part of [job.env, job.outputs, ...(job.steps ?? []).flatMap(step => [step.env, step.with, step.run])]) {
+      assert(!/\b(?:cancelled|success|failure|always)\(\)/.test(JSON.stringify(part ?? '')), `${name} calls a status function outside an if`);
+    }
+  }
+  assert.equal(record.env.FIRST_RESULT, '${{ needs.release-native-arm-mac.result }}');
+  assert.equal(record.env.FIRST_ACQUIRED, '${{ needs.release-native-arm-mac.outputs.acquired }}');
+  assert.equal(record.env.RETRY_RESULT, '${{ needs.release-native-arm-mac-retry.result }}');
+  const notice = "The first builder stays a cancelled job, so this run's conclusion reads cancelled or failure even when every cell passed. Read this job's result and the coordinate census below instead.";
+  const lines = record.run.split('\n');
+  const at = lines.findIndex(line => line.includes(notice));
+  assert(at > 0, 'the summary must say how to read a run whose arm64 Mac builder was retried');
+  assert.equal(lines.filter(line => line.includes(notice)).length, 1);
+  const opened = lines.slice(0, at).findLastIndex(line => line.trim().startsWith('if '));
+  assert.equal(lines[opened].trim(), 'if [ "$RETRY_RESULT" = success ]; then', 'the notice is written only after a retry that succeeded');
+  assert(!lines.slice(opened + 1, at).some(line => /^\s*(fi|else|elif)\b/.test(line)), 'the notice must sit inside that condition');
+  assert(lines.slice(at + 1).some(line => line.trim() === 'fi'));
+  const census = workflow.jobs['release-summary'].steps;
+  assert(census.indexOf(record) < census.findIndex(step => step.name === 'Verify expected coordinate census and assertion contract'), 'the census the notice points to comes after it');
 });
 test('paired next-hop builders are explicit in both phases and stamp B and C before building', () => {
   assert(!workflow.jobs['release-native'].if.includes("phase == 'candidate'"));
@@ -41,7 +175,7 @@ test('paired next-hop builders are explicit in both phases and stamp B and C bef
   assert(!next.steps.some(step => step.run?.includes('pnpm --workspace-concurrency 3 build')));
   assert(next.steps.some(step => step.run?.includes('node scripts/pack-candidate-next.mjs --source-root')));
   assert(next.steps.some(step => step.run?.includes('--offset 2000')));
-  assert.equal(workflow.jobs['release-cells'].strategy['max-parallel'], 53);
+  assert.equal(workflow.jobs['release-cells'].strategy['max-parallel'], 56);
   for (const job of ['release-native', 'release-pack', 'release-next']) assert(workflow.jobs[job]);
 });
 test('Corepack Node fallback runs on the frozen source independently of the upgrade coordinates', () => {
@@ -107,17 +241,31 @@ test('durable events run without privileged PR execution, and only a replaced pu
   assert.deepEqual(workflow.permissions, { contents: 'read', actions: 'read' });
   const select = workflow.jobs.select.steps.find(s => s.id === 'plan').with.script;
   for (const token of ['changeset-release/main', 'upgrade-publication', 'publication.sourceSHA', 'publication.runId', "actual.path, '.github/workflows/changesets.yml'"]) assert(select.includes(token), token);
-  assert(workflow.jobs['release-native'].steps[0].with.ref.includes('needs.select.outputs.source'));
+  for (const name of ['release-native', 'release-native-arm-mac', 'release-native-arm-mac-retry']) {
+    const steps = workflow.jobs[name].steps;
+    assert.equal(steps[0].id, 'acquired', `${name} must record that it got a machine before anything else`);
+    assert.equal(steps[0].uses, undefined);
+    assert(steps[1].uses.startsWith('actions/checkout@'), `${name} must check out right after the marker`);
+    assert(steps[1].with.ref.includes('needs.select.outputs.source'));
+  }
   assert(workflow.jobs['release-pack'].steps.some(s => s.with?.path === 'product' && s.with.ref.includes('needs.select.outputs.source')));
   assert(workflow.jobs['release-summary'].if.includes('always()'));
   assert.equal(workflow.jobs['release-cells'].strategy['fail-fast'], false);
+  assert.equal(workflow.jobs['release-cells']['timeout-minutes'], "${{ matrix.platform == 'win32' && startsWith(matrix.scenario, 'project-trust-migration') && 45 || matrix.scenario == 'aged-state' && 60 || 30 }}");
 });
-function fixture(change = () => {}, { scenario = 'configured', channel = 'npm', sourceVersion = '0.164.6', targetVersion = '0.164.7', phase = 'candidate', corrupt = false } = {}) {
+const censusRoots = new Set();
+test.after(() => {
+  for (const root of censusRoots) rmSync(root, { recursive: true, force: true });
+});
+
+function fixture(change = () => {}, { scenario = 'configured', channel = 'npm', sourceVersion = '0.164.6', targetVersion = '0.164.7', phase = 'candidate', corrupt = false, mayReportSkip = false } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'census-guard-'));
+  censusRoots.add(root);
   const base = planRelease({ inputs: { phase: 'candidate', source_sha: 'a'.repeat(40), target_version: targetVersion, profile: 'bounded' } }, { eventName: 'workflow_dispatch', sourceVersion });
   base.phase = phase;
   for (const cell of base.cells) cell.phase = phase;
   const cell = base.cells.find(c => c.id === `linux-${channel}-${scenario}`);
+  if (mayReportSkip) cell.mayReportSkip = true;
   const plan = { ...base, cells: [cell] };
   const directory = join(root, 'upgrade-results', `upgrade-cell-${cell.id}`);
   mkdirSync(directory, { recursive: true, mode: 0o700 }); mkdirSync(join(root, 'upgrade-plan'), { mode: 0o700 });
@@ -140,7 +288,8 @@ function fixture(change = () => {}, { scenario = 'configured', channel = 'npm', 
     .replace("'./scripts/upgrade-matrix-refusals.mjs'", JSON.stringify(new URL('./upgrade-matrix-refusals.mjs', import.meta.url).href))
     .replace("'./scripts/candidate-next-evidence.mjs'", JSON.stringify(new URL('./candidate-next-evidence.mjs', import.meta.url).href))
     .replace("'./scripts/project-trust-upgrade.mjs'", JSON.stringify(new URL('./project-trust-upgrade.mjs', import.meta.url).href))
-    .replace("'./scripts/daemon-manual-acceptance.mjs'", JSON.stringify(new URL('./daemon-manual-acceptance.mjs', import.meta.url).href)));
+    .replace("'./scripts/daemon-manual-acceptance.mjs'", JSON.stringify(new URL('./daemon-manual-acceptance.mjs', import.meta.url).href))
+    .replace("'./scripts/hosted-consent-seat.mjs'", JSON.stringify(new URL('./hosted-consent-seat.mjs', import.meta.url).href)));
   const env = { ...process.env, RUNNER_TEMP: root, GITHUB_STEP_SUMMARY: join(root, 'summary.md'), EXPECTED_CANDIDATE_ARTIFACT: '42', EXPECTED_CANDIDATE_DIGEST: 'sha256:fixed', EXPECTED_NEXT_ARTIFACT: '43', EXPECTED_NEXT_DIGEST: 'sha256:next', EXPECTED_FOLLOW_ON_ARTIFACT: '44', EXPECTED_FOLLOW_ON_DIGEST: 'sha256:follow', EXPECTED_HARNESS_SOURCE: harnessSource };
   try { execFileSync(process.execPath, [join(root, 'summary.mjs')], { env, stdio: 'pipe', cwd: new URL('..', import.meta.url) }); return { exit: 0, root }; }
   catch (error) { return { exit: error.status, stderr: error.stderr.toString(), root }; }
@@ -292,7 +441,8 @@ function followOnEvidence(data, directory, route = 'in-place') {
   data.report.daemonDiagnostics['between-hops'] = middle;
   const firstHopCall = data.report.calls.find(call => call.label === 'upgrade under test');
   Object.assign(firstHopCall, { argv: ['/owned/dist/cotal.js', 'update', '--self'], signal: null, timeout: false, startedAt: '2026-11-14T10:59:58.000Z', finishedAt: '2026-11-14T10:59:59.000Z' });
-  const status = { exit: 0, stdout: JSON.stringify({ result: { state: 'ready', version: b, update: { lastResult: 'updated', restartEvidence: { prepared: false } } } }) };
+  const startedAt = '2026-11-14T10:59:57.000Z';
+  const status = { exit: 0, timeout: false, signal: null, stdout: JSON.stringify({ result: { state: 'ready', version: b, pid: 1234, startedAt, update: { lastResult: 'updated', restartEvidence: { prepared: false } } } }) };
   const updateCheck = { exit: 0, timeout: false, signal: null };
   const commandBytes = JSON.stringify({ status, updateCheck });
   writeFileSync(join(directory, 'between-commands.txt'), commandBytes, { mode: 0o600 });
@@ -310,43 +460,21 @@ function followOnEvidence(data, directory, route = 'in-place') {
   if (data.cell.followOnAction === 'self') {
     data.report.calls.push({ label: 'candidate follow-on self update under test', startedAt: '2026-11-14T11:00:01.000Z', finishedAt: '2026-11-14T11:00:02.000Z', argv: ['/owned/dist/cotal.js', 'update', '--self'], ...followUpdate });
   } else if (data.cell.followOnAction === 'npm') {
-    const bareVersion = { exit: 0, signal: null, timeout: false, stdout: `cotal-ai ${c}\n  Reconciliation pending: Run \`cotal update\` to reconcile this home's extensions.\n`, stderr: '' };
-    const reconciledVersion = { exit: 0, signal: null, timeout: false, stdout: `cotal-ai ${c}\n`, stderr: '' };
-    const bareRuntimes = { exit: 0, signal: null, timeout: false, stdout: JSON.stringify({ result: { items: [{ name: 'tmux', state: 'installed', package: '@cotal-ai/tmux', reachable: null, error: `@cotal-ai/tmux is ${b} and this cotal is ${c} - run \`cotal update --self\` to reconcile this installation` }] } }), stderr: '' };
-    const reconciledRuntimes = { exit: 0, signal: null, timeout: false, stdout: JSON.stringify({ result: { items: [{ name: 'tmux', state: 'installed', package: '@cotal-ai/tmux', reachable: true, error: null }] } }), stderr: '' };
-    const bareDaemonStatus = { exit: 0, signal: null, timeout: false, stdout: JSON.stringify({ result: { state: 'ready', version: c, pid: 1234 } }), stderr: '' };
+    const bareDaemonStatus = { exit: 0, signal: null, timeout: false, stdout: JSON.stringify({ result: { state: 'ready', version: c, pid: 1234, startedAt } }), stderr: '' };
     const bareRoute = { name: 'cotal-ai', version: c, selectedCliVersion: c, packageManagerRecordVersion: c, updateRoute: 'in-place' };
-    const bareExtensions = [{ pkg: '@cotal-ai/tmux', version: b }, ...Array.from({ length: 7 }, (_, i) => ({ pkg: `@cotal-ai/ext-${i}`, version: b }))];
-    const reconciledExtensions = [{ pkg: '@cotal-ai/tmux', version: c }, ...Array.from({ length: 7 }, (_, i) => ({ pkg: `@cotal-ai/ext-${i}`, version: c }))];
+    const probes = manualNpmProbeFixture({previous: b, target: c, cli: '/owned/dist/cotal.js', ready: bareDaemonStatus,
+      before: status, calls: data.report.calls, at: '2026-11-14T11:00:01.000Z', ok: followUpdate});
+    data.report.registryRequests = [probes.service.request];
+    for (const call of data.report.calls) {
+      if ((call.label.startsWith('native manual npm ') && !call.label.endsWith('before install')) || call.label.includes('scheduled reconciliation') || call.label === 'bare manual npm extension root') {
+        call.startedAt = call.finishedAt = '2026-11-14T11:00:02.000Z';
+      }
+    }
     const bareBytes = JSON.stringify({
-      version: bareVersion,
+      ...probes,
       daemonStatus: bareDaemonStatus,
-      runtimes: bareRuntimes,
       route: bareRoute,
       recovery: null,
-      extensions: bareExtensions,
-      installedExtensions: bareExtensions,
-      launchGateRefusal: {
-        command: { exit: 2, signal: null, timeout: false, stdout: '', stderr: `✗ failed to reconcile @cotal-ai/tmux@${c} - run \`cotal update --self\` to reconcile this installation\n` },
-        extensions: bareExtensions,
-        installedExtensions: bareExtensions,
-      },
-      launchGateReconcile: {
-        command: { exit: 2, signal: null, timeout: false, stdout: '', stderr: '' },
-        version: reconciledVersion,
-        runtimes: reconciledRuntimes,
-        extensions: reconciledExtensions,
-        installedExtensions: reconciledExtensions,
-      },
-      scheduledReconcile: {
-        pendingBefore: bareVersion,
-        attempt: { version: c, failures: 0, result: `updated to ${c}`, next: Date.now() + 86400000 },
-        version: reconciledVersion,
-        runtimes: reconciledRuntimes,
-        daemonStatus: bareDaemonStatus,
-        extensions: reconciledExtensions,
-        installedExtensions: reconciledExtensions,
-      },
     });
     writeFileSync(join(directory, 'bare-manual-npm.txt'), bareBytes, { mode: 0o600 });
     data.report.nextHop.followOn.bareNpmObservation = {
@@ -355,11 +483,12 @@ function followOnEvidence(data, directory, route = 'in-place') {
     };
     data.report.calls.push(
       { label: 'manual npm install follow-on target', startedAt: '2026-11-14T11:00:01.000Z', finishedAt: '2026-11-14T11:00:02.000Z', argv: ['install', '-g', '--prefix', '/prefix', `cotal-ai@${c}`, '--no-audit', '--no-fund'], ...followUpdate },
-      { label: 'bare manual npm CLI version observation', startedAt: '2026-11-14T11:00:02.000Z', finishedAt: '2026-11-14T11:00:02.000Z', argv: ['/owned/dist/cotal.js', '--version'], ...bareVersion },
+      { label: 'bare manual npm CLI version observation', startedAt: '2026-11-14T11:00:02.000Z', finishedAt: '2026-11-14T11:00:02.000Z', argv: ['/owned/dist/cotal.js', '--version'], ...probes.version },
       { label: 'bare manual npm daemon status', startedAt: '2026-11-14T11:00:02.000Z', finishedAt: '2026-11-14T11:00:02.000Z', argv: ['/owned/dist/cotal.js', 'daemon', 'status', '--json'], ...bareDaemonStatus },
       { label: 'reconcile manual npm follow-on target', startedAt: '2026-11-14T11:00:02.000Z', finishedAt: '2026-11-14T11:00:03.000Z', argv: ['/owned/dist/cotal.js', 'update', '--self'], ...followUpdate },
     );
     data.report.assertions.push({ name: 'bare manual npm install reaches target in-place and names any pending extension reconciliation', passed: true });
+    if (data.cell.platform === 'linux') data.report.assertions.push({ name: 'native worker reconciles online before publishing the npm generation', passed: true });
   } else {
     data.report.candidateInstaller = { source: data.cell.sourceSHA, sha256: '4'.repeat(64) };
     data.report.calls.push({ label: 'candidate follow-on source installer', startedAt: '2026-11-14T11:00:01.000Z', finishedAt: '2026-11-14T11:00:02.000Z', argv: ['/follow-on/installer.sh', '--version', c, '--no-setup', '--no-modify-path'], ...followUpdate });
@@ -382,6 +511,15 @@ test('actual summary accepts all three follow-on scenarios across phases and rou
     }
     const stagedSecondSelf = fixture((data, directory) => followOnEvidence(data, directory, 'staged'), { scenario: 'candidate-next-second-self', channel: 'npm', phase });
     assert.equal(stagedSecondSelf.exit, 0, stagedSecondSelf.stderr);
+  }
+});
+test('manual npm summary requires an executed isolated refusal and native worker observation', () => {
+  for (const label of ['isolated manual npm stale runtimes', 'native manual npm status during held tmux request']) {
+    const result = fixture((data, directory) => {
+      followOnEvidence(data, directory);
+      data.report.calls = data.report.calls.filter(call => call.label !== label);
+    }, {scenario: 'candidate-next-manual-npm', channel: 'npm'});
+    assert.notEqual(result.exit, 0, label);
   }
 });
 test('actual paired summary accepts candidate-owned B only with both receipts and independent final state', () => {
@@ -476,7 +614,7 @@ function hostedChainEvidence(data, directory) {
     if (stage === 'between hops') report.calls.splice(report.calls.findIndex(call => call.label === 'candidate second hop under test'), 0, ...commands);
     else report.calls.push(...commands);
   }
-  report.assertions.push({name: 'hosted Manager restored after both update hops', passed: true}, {name: 'daemon-hosted consent ends owned seat', passed: true}, {name: 'owned daemon-hosted Manager stop succeeds', passed: true});
+  report.assertions.push({name: 'hosted Manager restored after both update hops', passed: true}, {name: endedSeatAssertion, passed: true}, {name: 'owned daemon-hosted Manager stop succeeds', passed: true});
 }
 test('actual summary accepts hosted consent source chain only with both restored Manager captures', () => {
   for (const phase of ['candidate', 'published']) {
@@ -540,7 +678,7 @@ test('actual hosted consent summary rejects absent, wrong, stale or unbound Mana
     d => { d.report.calls.find(c => c.label === 'after update hosted Manager seats').stdout = '{}'; },
     d => { d.report.calls.find(c => c.label === 'upgrade under test').argv.pop(); },
     d => { d.report.nextHop.secondHop.update.exit = 2; d.report.calls.find(c => c.label === 'candidate second hop under test').exit = 2; },
-    d => { d.report.assertions = d.report.assertions.filter(a => a.name !== 'daemon-hosted consent ends owned seat'); },
+    d => { d.report.assertions = d.report.assertions.filter(a => a.name !== endedSeatAssertion); },
   ]) {
     const result = fixture((data, directory) => { hostedChainEvidence(data, directory); change(data); }, {scenario: 'agent-stop-consent', sourceVersion: '0.164.10', targetVersion: '0.164.11'});
     assert.notEqual(result.exit, 0);
@@ -597,6 +735,24 @@ test('pinned source chain cannot pass without second-hop and whole-machine evide
   }
 });
 test('actual workflow census accepts precisely matching configured evidence', () => assert.equal(fixture().exit, 0));
+test('actual workflow census records a preflight abort as failed and rejects a pass without a source', () => {
+  const options = { scenario: 'candidate-next-second-self', phase: 'published' };
+  const earlyAbort = ({ cell, report }) => {
+    delete report.source;
+    delete report.candidate;
+    Object.assign(report, { state: 'daemon', sourceRequested: cell.sourceVersion, result: 'failed', target: '0.195.0', assertions: [], refusal: 'public target changed before paired published action' });
+  };
+  const aborted = fixture(earlyAbort, options);
+  assert.equal(aborted.exit, 1);
+  assert.equal(aborted.stderr, '');
+  const census = JSON.parse(readFileSync(join(aborted.root, 'upgrade-results/census.json'), 'utf8'));
+  assert.equal(census.acceptance, false);
+  assert.deepEqual(census.knownRefusals, []);
+  assert.deepEqual(census.failures, ['linux-npm-candidate-next-second-self: missing or non-passing result']);
+  const falsePass = fixture(data => { earlyAbort(data); data.report.result = 'passed'; }, options);
+  assert.equal(falsePass.exit, 1);
+  assert.match(falsePass.stderr, /undefined/);
+});
 test('actual workflow census refuses fresh report relabelled configured', () => assert.notEqual(fixture(d => { d.report.state = 'fresh'; d.report.extensionsBefore = []; }).exit, 0));
 test('actual workflow census refuses wrong immutable artifact identity', () => assert.notEqual(fixture(d => { d.origin.artifact = 'foreign'; }).exit, 0));
 test('actual workflow census refuses changed coordinate metadata', () => assert.notEqual(fixture(d => { d.cell.scenario = 'fresh'; }).exit, 0));
@@ -664,6 +820,51 @@ test('daemon consent summary uses daemon cleanup proof and cannot inherit standa
     d.report.assertions.push({ name: 'owned daemon-hosted Manager stop succeeds', passed: true });
   }, { scenario: 'agent-stop-consent' });
   assert.equal(result.exit, 0, result.stderr);
+});
+test('retaining daemon consent summary requires the original seat on an answering Manager', () => {
+  const options = {scenario: 'agent-stop-consent', sourceVersion: '0.197.1', targetVersion: '0.197.2'};
+  const retained = d => {
+    const {report} = d;
+    const space = 'hosted-space';
+    const seat = { name: 'upgrade_proof_worker', id: 'owner.worker', lifecycleUid: 'original-lifecycle', status: 'running' };
+    const inventory = (instanceId, items) => JSON.stringify({result: {kind: 'seats', items, managers: [{instanceId, state: 'answered'}]}});
+    report.state = 'agent'; report.agentHost = 'daemon';
+    report.cleanup = 'receipt-guarded native removal confirmed';
+    report.calls = [{argv: ['update', '--self', '--stop-agents'], exit: 0}];
+    report.agentBefore = inventory('old-manager', [seat]);
+    report.managerHost = {space, after: {exit: 0, stdout: inventory('new-manager', [seat])}, statusAfter: {exit: 0, stdout: JSON.stringify({result: {managers: [{space, state: 'answering', instanceId: 'new-manager'}]}})},
+      turn: {before: 'answered', versionRead: 'reached', versionReads: 2, afterManagerTarget: 'answered-once', replyFrom: 'stand-in', nativeSession: 'not exercised',
+        liveWorkerMove: 'not reached', liveWorkerMoveReason: 'the seat is a stand-in the live mover does not move',
+        versions: {before: {serviceGeneration: 'source', managerVersion: 'source', standInCore: 'source', extensionSetOnDisk: 'source'},
+          after: {serviceGeneration: 'target', managerVersion: 'target', standInCore: 'source', extensionSetOnDisk: 'target'}}}};
+    report.assertions.push({name: retainedSeatAssertion, passed: true}, {name: 'owned daemon-hosted Manager stop succeeds', passed: true});
+  };
+  assert.equal(fixture(retained, options).exit, 0);
+  for (const change of [
+    d => { d.report.assertions.find(a => a.name === retainedSeatAssertion).name = endedSeatAssertion; },
+    d => { const result = JSON.parse(d.report.managerHost.after.stdout); result.result.items[0].lifecycleUid = 'replacement'; d.report.managerHost.after.stdout = JSON.stringify(result); },
+    d => { const result = JSON.parse(d.report.managerHost.after.stdout); result.result.items = []; d.report.managerHost.after.stdout = JSON.stringify(result); },
+    d => { const status = JSON.parse(d.report.managerHost.statusAfter.stdout); status.result.managers[0].state = 'starting'; d.report.managerHost.statusAfter.stdout = JSON.stringify(status); },
+  ]) assert.notEqual(fixture(data => { retained(data); change(data); }, options).exit, 0);
+  for (const change of [
+    d => { delete d.report.managerHost.turn; },
+    d => { d.report.managerHost.turn.afterManagerTarget = 'no-answer'; },
+    d => { d.report.managerHost.turn.liveWorkerMove = 'moved'; },
+    d => { d.report.managerHost.turn.versionRead = 'timeout'; },
+    d => { d.report.managerHost.turn.versions.after.managerVersion = 'unread'; },
+  ]) assert.notEqual(fixture(data => { retained(data); change(data); }, options).exit, 0, 'the retained seat must answer a turn on each side of the reached target');
+});
+test('cell evidence is counted for secret-shaped strings and uploaded only when both counts are zero', () => {
+  for (const name of ['release-cells', 'release-cells-arm-mac']) {
+    const steps = workflow.jobs[name].steps;
+    const upload = steps.findIndex(step => step.uses?.startsWith('actions/upload-artifact@') && step.with?.path === '${{ runner.temp }}/upgrade-evidence');
+    const count = steps.findIndex(step => step.id === 'secret-count');
+    assert(upload >= 0, `${name} uploads the cell evidence`);
+    assert(count >= 0 && count < upload, `${name} counts secret-shaped strings before the evidence upload`);
+    assert.equal(steps[count].if, 'always()');
+    assert.equal(steps[count].run.trim(), 'node scripts/evidence-secret-count.mjs "$RUNNER_TEMP/upgrade-evidence"');
+    assert.equal(steps[upload].if, "always() && steps.secret-count.outcome == 'success'");
+  }
 });
 test('actual workflow census refuses missing manual/recovery/status requirements', () => {
   for (const name of ['no manual step or refusal', 'no paused recovery record', 'cotal status exits zero']) assert.notEqual(fixture(d => { d.report.assertions = d.report.assertions.filter(a => a.name !== name); }).exit, 0);
@@ -826,6 +1027,7 @@ test('the summary step grades every planned project-trust coordinate', () => {
     writeFileSync(join(root, 'upgrade-plan/plan.json'), JSON.stringify({ ...plan, cells }));
     for (const cell of cells) writeTrustCensusCell(root, cell, plan, { harnessSource, harnessSha256: harnessSha256(cell.platform) });
     writeFileSync(join(root, 'summary.mjs'), program
+      .replace("'./scripts/hosted-consent-seat.mjs'", JSON.stringify(new URL('./hosted-consent-seat.mjs', import.meta.url).href))
       .replace("'./scripts/upgrade-matrix-plan.mjs'", JSON.stringify(new URL('./upgrade-matrix-plan.mjs', import.meta.url).href))
       .replace("'./scripts/upgrade-matrix-refusals.mjs'", JSON.stringify(new URL('./upgrade-matrix-refusals.mjs', import.meta.url).href))
       .replace("'./scripts/candidate-next-evidence.mjs'", JSON.stringify(new URL('./candidate-next-evidence.mjs', import.meta.url).href))
@@ -863,7 +1065,8 @@ test('actual publication selector reports a missing receipt without starting the
       { env: { GITHUB_WORKSPACE: new URL('..', import.meta.url).pathname.replace(/\/$/, ''), RUNNER_TEMP: '/fixture' } },
       { setOutput(key, value) { outputs[key] = value; }, summary, info() {} });
     assert.equal(outputs.applicable, 'false');
-    assert.equal(outputs.matrix, '{"include":[]}');
+    assert.equal(outputs['matrix-arm-mac'], '{"include":[]}');
+    assert.equal(outputs['matrix-other'], '{"include":[]}');
     assert.equal(saved['/fixture/upgrade-plan/plan.json'].status, 'skipped');
     assert(messages.some(message => message.includes('publication not confirmed by validated API evidence')));
   }
@@ -895,4 +1098,200 @@ test('publication receipt is isolated from the strict publisher and all downstre
   }
   assert.equal(publisher.jobs['verify-install'].needs, 'publish');
   assert.equal(publisher.jobs['verify-install'].if, "needs.publish.outputs.published == 'true'");
+});
+
+test('actual census counts a skipped cell by name and reason, and only a cell allowed to skip, with a reason', () => {
+  const reason = 'drive root D:\\ owned by S-1-5-32-544; refusal case not applicable';
+  const skipped = (report, withReason = reason) => { report.result = 'skipped'; if (withReason !== null) report.skipReason = withReason; report.assertions = []; };
+  const allowed = fixture(({ report }) => skipped(report), { mayReportSkip: true });
+  assert.equal(allowed.exit, 0, allowed.stderr);
+  const census = JSON.parse(readFileSync(join(allowed.root, 'upgrade-results/census.json')));
+  assert.deepEqual(census.skipped.map(row => row.reason), [reason]);
+  assert.equal(census.passed.length, 0);
+  assert.equal(census.upgradeAcceptance, false);
+  const text = readFileSync(join(allowed.root, 'summary.md'), 'utf8');
+  assert.ok(text.includes('1 cells: 0 ran, 1 skipped.'), text);
+  assert.ok(text.indexOf('SKIPPED linux-npm-configured: ' + reason) < text.indexOf('genuine upgrade passes'), text);
+  const noReason = fixture(({ report }) => skipped(report, null), { mayReportSkip: true });
+  assert.equal(noReason.exit, 1);
+  assert.match(readFileSync(join(noReason.root, 'summary.md'), 'utf8'), /linux-npm-configured: skipped without a reason/);
+  const notAllowed = fixture(({ report }) => skipped(report));
+  assert.equal(notAllowed.exit, 1);
+  assert.match(readFileSync(join(notAllowed.root, 'summary.md'), 'utf8'), /linux-npm-configured: this cell cannot be skipped/);
+});
+
+test('actual census never counts a skipped cell as passed, even when its report still carries passing assertions', () => {
+  const reason = 'drive root D:\\ owned by S-1-5-18; refusal case not applicable';
+  const result = fixture(({ report }) => { report.result = 'skipped'; report.skipReason = reason; }, { mayReportSkip: true });
+  assert.equal(result.exit, 0, result.stderr);
+  const census = JSON.parse(readFileSync(join(result.root, 'upgrade-results/census.json')));
+  assert.deepEqual(census.skipped, [{ id: 'linux-npm-configured', reason }]);
+  assert.ok(!census.passed.includes('linux-npm-configured'), 'a skipped cell is not in the passed list');
+  assert.equal(census.passed.length, 0);
+  assert.equal(census.acceptance, true, 'a skip does not fail the summary');
+  assert.equal(census.upgradeAcceptance, false, 'a skip is never a full upgrade acceptance');
+  assert.ok(readFileSync(join(result.root, 'summary.md'), 'utf8').includes('0/1 genuine upgrade passes'), 'the pass count does not include the skip');
+});
+
+// Run the cell step's own script with the baseline module replaced by one whose matrixCell returns `report`.
+function runCellStep(cell, report, env = {}) {
+  const step = workflow.jobs['release-cells'].steps.find(candidate => candidate.name === 'Run one real product upgrade coordinate').run;
+  const root = mkdtempSync(join(tmpdir(), 'cell-step-'));
+  try {
+    const baseline = join(root, 'baseline.mjs');
+    writeFileSync(baseline, `export const matrixCell = async () => (${JSON.stringify(report)}); export const cellExitCode = report => (report.result === 'skipped' ? (report.skipReason?.trim() && report.cleanupSafety?.passed !== false ? 0 : 1) : (report.result === 'passed' ? 0 : 1));\n`);
+    const refusals = new URL('./upgrade-matrix-refusals.mjs', import.meta.url).href;
+    const script = step.slice(step.indexOf('\n') + 1, step.lastIndexOf('NODE'))
+      .replace("'./scripts/upgrade-matrix-refusals.mjs'", JSON.stringify(refusals))
+      .replace("pathToFileURL(process.cwd() + '/scripts/automatic-update-platform-baseline.mjs')", `pathToFileURL(${JSON.stringify(baseline)})`);
+    writeFileSync(join(root, 'step.mjs'), script);
+    const evidence = join(root, 'temp');
+    mkdirSync(evidence);
+    try {
+      const out = execFileSync(process.execPath, [join(root, 'step.mjs')], { cwd: new URL('..', import.meta.url), env: { ...process.env, RUNNER_TEMP: evidence, CELL: JSON.stringify(cell), PHASE: 'candidate', ...env }, stdio: 'pipe' });
+      return { exit: 0, stdout: out.toString(), stderr: '' };
+    } catch (error) { return { exit: error.status, stdout: error.stdout?.toString() ?? '', stderr: error.stderr?.toString() ?? '' }; }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}
+const rollbackCell = { id: 'win32-npm-windows-rollback-0.182.1', platform: 'win32', channel: 'npm', scenario: 'windows-rollback-0.182.1', phase: 'candidate', sourceVersion: '0.182.1', targetVersion: '0.197.2', sourceSHA: 'a'.repeat(40), windowsRollback: true, mayReportSkip: true };
+const skippedReport = { sourceRequested: '0.182.1', source: '0.182.1', target: '0.197.1', platform: 'win32', environment: { hostedDisposable: true }, result: 'skipped',
+  skipReason: 'drive root D:\\ owned by S-1-5-18, not by Network Service; refusal case not applicable.', cleanupSafety: { passed: true }, assertions: [] };
+
+test('the cell step exits zero and names a skip, without comparing the target a skipped cell never set', () => {
+  const result = runCellStep(rollbackCell, skippedReport);
+  assert.equal(result.exit, 0, result.stderr);
+  assert.ok(result.stdout.includes('SKIPPED win32-npm-windows-rollback-0.182.1: drive root D:\\ owned by S-1-5-18'), result.stdout);
+});
+
+test('the cell step still fails a skip without a reason, with unsafe cleanup, or for another coordinate', () => {
+  assert.equal(runCellStep(rollbackCell, { ...skippedReport, skipReason: '' }).exit, 1);
+  assert.equal(runCellStep(rollbackCell, { ...skippedReport, cleanupSafety: { passed: false } }).exit, 1);
+  assert.match(runCellStep(rollbackCell, { ...skippedReport, cleanupSafety: { passed: false } }).stderr, /cleanup must be confirmed/);
+  assert.match(runCellStep(rollbackCell, { ...skippedReport, sourceRequested: '0.164.6' }).stderr, /0\.164\.6|sourceRequested|Expected values/);
+  assert.match(runCellStep(rollbackCell, { ...skippedReport, platform: 'linux' }).stderr, /Expected values/);
+});
+
+test('the cell step keeps comparing source, target and candidate for a cell that ran', () => {
+  const ran = { ...skippedReport, result: 'passed', skipReason: undefined, target: '0.197.2', candidate: { source: 'a'.repeat(40) } };
+  assert.equal(runCellStep(rollbackCell, ran).exit, 0, 'a passing report for the planned versions is accepted');
+  assert.match(runCellStep(rollbackCell, { ...ran, target: '0.197.1' }).stderr, /0\.197\.1/, 'a wrong target still fails');
+  assert.match(runCellStep(rollbackCell, { ...ran, source: '0.164.6' }).stderr, /0\.164\.6/, 'a wrong source still fails');
+  assert.match(runCellStep(rollbackCell, { ...ran, candidate: { source: 'b'.repeat(40) } }).stderr, /Expected values/, 'a wrong candidate source still fails');
+});
+
+test('the census grades the ACL rollback cell on its own rows and not on the drive-root rows', () => {
+  const summary = workflow.jobs['release-summary'].steps.find(step => step.name === 'Verify expected coordinate census and assertion contract').run;
+  const start = summary.indexOf("'windows-rollback':");
+  const expression = summary.slice(start, summary.indexOf("'project-trust-migrated':", start)).replace(/^'windows-rollback':\s*/, '').replace(/,\s*$/, '');
+  const grade = (cell, passedRows) => new Function('cell', 'ok', `return (${expression});`)(cell, name => passedRows.includes(name));
+  const aclRows = ['unsafe retention folder made', 'update refused for the unsafe retention folder', 'refusal came after the package was replaced', 'previous version restored and reconciled', 'selected CLI is the source version', 'every extension is at the source version', 'cotal status exits zero after rollback', 'no paused recovery record after rollback', 'no temporary package folder left in the prefix'];
+  const driveRows = ['drive root owned by another account', 'update refused for the foreign drive root', 'previous version restored and reconciled', 'selected CLI is the source version', 'every extension is at the source version', 'cotal status exits zero after rollback', 'no paused recovery record after rollback', 'no temporary package folder left in the prefix'];
+  const acl = { windowsRollback: true, windowsRollbackAcl: true }, drive = { windowsRollback: true };
+  assert.equal(grade(acl, aclRows), true);
+  assert.equal(grade(drive, driveRows), true);
+  assert.equal(grade(acl, driveRows), false, 'drive-root rows do not satisfy the ACL cell');
+  for (const missing of aclRows) assert.equal(grade(acl, aclRows.filter(name => name !== missing)), false, `the ACL cell needs: ${missing}`);
+  assert.equal(grade({ windowsRollbackAcl: true }, aclRows), false, 'only a rollback cell can pass');
+});
+
+test('the aged cell reads its target desktop digest in its own step and the product step never holds the token', () => {
+  const steps = workflow.jobs['release-cells'].steps;
+  const read = steps.findIndex(step => step.name === 'Read published desktop release digest');
+  const run = steps.findIndex(step => step.name === 'Run one real product upgrade coordinate');
+  assert(read >= 0 && read < run, 'the digest read comes before the cell runs');
+  assert.equal(steps[read].if, "matrix.scenario == 'aged-state' && needs.select.outputs.phase == 'published'");
+  assert.equal(steps[read].env.GH_TOKEN, '${{ github.token }}');
+  assert(steps[read].run.includes('set -euo pipefail'));
+  assert(!/\$\{?GH_TOKEN|github\.token/.test(steps[read].run), 'the token is read by gh from its environment, not placed on a command line');
+  assert.deepEqual(Object.keys(steps[run].env).sort(), ['AGED_DESKTOP_DIGEST', 'CELL', 'PHASE']);
+  assert.equal(steps[run].env.AGED_DESKTOP_DIGEST, '${{ steps.desktop-digest.outputs.sha256 }}');
+  assert(!/GH_TOKEN|github\.token|secrets\./.test(JSON.stringify(steps[run])));
+  assert(steps[run].run.includes("if (cell.scenario === 'aged-state' && process.env.PHASE === 'published') {"));
+  assert(steps[run].run.includes("assert.match(process.env.AGED_DESKTOP_DIGEST ?? '', /^[a-f0-9]{64}$/, 'the digest step must hand over a sha256 digest');"));
+  assert(steps[run].run.includes("args.push(`--desktop-${cell.targetVersion}-digest`, process.env.AGED_DESKTOP_DIGEST);"));
+  assert.equal(steps[run].run.split('-digest`').length, 2, 'only the aged published cell hands over a digest');
+  assert(steps[read].run.includes('[[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]] || {'), 'an empty or malformed digest fails in the step itself');
+  assert(!JSON.stringify(workflow.permissions ?? {}).includes('write'));
+});
+
+// The digest step's own shell runs against a stand-in gh that answers one line of the plan per call (the last
+// line repeats) and a stand-in sleep that only records its argument, so no run waits. It needs bash and jq.
+const digestStep = workflow.jobs['release-cells'].steps.find(step => step.name === 'Read published desktop release digest');
+const DIGEST_HEX = 'a'.repeat(64);
+const STAND_IN_TOKEN = 'token-for-the-stand-in';
+const ghStandIn = `#!/usr/bin/env node
+const fs = require('node:fs');
+const root = process.env.STUB_ROOT;
+fs.appendFileSync(root + '/gh-args', process.argv.slice(2).join(' ') + '\\n');
+const calls = fs.readFileSync(root + '/gh-args', 'utf8').trim().split('\\n').length;
+const plan = fs.readFileSync(root + '/plan', 'utf8').trim().split('\\n');
+const answer = plan[Math.min(calls, plan.length) - 1];
+const asset = 'Cotal_' + process.env.TARGET_VERSION + '_amd64.deb';
+const release = assets => process.stdout.write(JSON.stringify({ assets }));
+if (answer === 'none') release([{ name: 'Cotal_x_aarch64.dmg', digest: 'sha256:' + 'b'.repeat(64) }]);
+else if (answer === 'null') release([{ name: asset, digest: null }]);
+else if (answer.startsWith('digest ')) release([{ name: asset, digest: answer.slice(7) }]);
+else { process.stderr.write('gh: ' + answer.slice(5) + '\\n'); process.exit(1); }
+`;
+const lines = file => { try { return readFileSync(file, 'utf8').split('\n').filter(Boolean); } catch { return []; } };
+function runDigestStep(plan) {
+  const root = mkdtempSync(join(tmpdir(), 'digest-step-'));
+  try {
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    writeFileSync(join(root, 'plan'), plan.join('\n') + '\n');
+    writeFileSync(join(bin, 'gh'), ghStandIn, { mode: 0o755 });
+    writeFileSync(join(bin, 'sleep'), '#!/usr/bin/env bash\necho "$*" >> "$STUB_ROOT/sleeps"\n', { mode: 0o755 });
+    writeFileSync(join(root, 'step.sh'), digestStep.run);
+    const result = spawnSync('bash', ['--noprofile', '--norc', '-eo', 'pipefail', join(root, 'step.sh')], {
+      encoding: 'utf8',
+      env: { PATH: `${bin}:${process.env.PATH}`, HOME: root, RUNNER_TEMP: root, STUB_ROOT: root, GH_TOKEN: STAND_IN_TOKEN, TARGET_VERSION: '0.199.6', GITHUB_REPOSITORY: 'owner/repo', GITHUB_OUTPUT: join(root, 'output') },
+    });
+    return { status: result.status, stderr: result.stderr, calls: lines(join(root, 'gh-args')), sleeps: lines(join(root, 'sleeps')), output: lines(join(root, 'output')) };
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}
+const noDigest = /release v0\.199\.6 has no sha256 digest for Cotal_0\.199\.6_amd64\.deb/;
+
+test('the desktop digest step waits until the release lists the package digest', () => {
+  const late = [['no asset yet', ['none', 'none', 'none']], ['release not found yet', ['fail Not Found (HTTP 404)', 'fail Not Found (HTTP 404)']], ['digest not set yet', ['null']]];
+  for (const [label, before] of late) {
+    const run = runDigestStep([...before, `digest sha256:${DIGEST_HEX}`]);
+    assert.equal(run.status, 0, `${label}: ${run.stderr}`);
+    assert.equal(run.calls.length, before.length + 1, label);
+    assert.deepEqual(run.sleeps, before.map(() => '30'), label);
+    assert.deepEqual(run.output, [`sha256=${DIGEST_HEX}`], label);
+    assert(run.calls.every(args => args.startsWith('api repos/owner/repo/releases/tags/v0.199.6') && !args.includes(STAND_IN_TOKEN)), `${label}: the token is not on a command line`);
+  }
+});
+
+test('the desktop digest step fails with its sentence and the wait when the digest never appears', () => {
+  const run = runDigestStep(['none']);
+  assert.equal(run.status, 1);
+  assert.match(run.stderr, noDigest);
+  assert.match(run.stderr, /after waiting 2070s/);
+  assert.equal(run.calls.length, 70);
+  assert.equal(run.sleeps.length, 69);
+  assert(run.sleeps.every(seconds => seconds === '30'));
+  assert.deepEqual(run.output, [], 'a missing digest hands nothing on');
+});
+
+test('the desktop digest step keeps a failing read a failure and names its last error', () => {
+  const run = runDigestStep(['fail HTTP 401 Bad credentials']);
+  assert.equal(run.status, 1);
+  assert.match(run.stderr, noDigest);
+  assert.match(run.stderr, /HTTP 401 Bad credentials/);
+  assert.match(run.stderr, /after waiting 2070s/);
+  assert.equal(run.calls.length, 70);
+  assert.deepEqual(run.output, []);
+});
+
+test('the desktop digest step refuses a malformed digest at once, without waiting', () => {
+  for (const digest of ['sha256:abc', `sha512:${DIGEST_HEX}`, `sha256:${'A'.repeat(64)}`, DIGEST_HEX]) {
+    const run = runDigestStep([`digest ${digest}`]);
+    assert.equal(run.status, 1, digest);
+    assert.match(run.stderr, noDigest, digest);
+    assert.equal(run.calls.length, 1, digest);
+    assert.deepEqual(run.sleeps, [], digest);
+    assert.deepEqual(run.output, [], digest);
+  }
 });

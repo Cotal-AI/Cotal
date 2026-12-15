@@ -18,12 +18,13 @@ if (process.argv[2] === "agent-bearer") {
 }
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
+import { setTimeout as deadline } from "node:timers/promises";
 import { join } from "node:path";
 import { mkdirSync, rmSync, writeFileSync, readFileSync } from "node:fs";
 import { connect, credsAuthenticator, tokenAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import {
-  issuedUserCaller, mintCreds, mintLifecycleUid, newIdentity, setupSpaceStreams, standaloneConnectOpts,
+  displayLabelBucket, displayLabelStream, isStreamNotFound, isJetStreamMissing, issuedUserCaller, mintCreds, mintLifecycleUid, newIdentity, registryListingCaller, seedChannelRegistry, setupSpaceStreams, standaloneConnectOpts,
   resolveService, invokeCommand, readRunAdmission, withIssuerSession, actorLedgerSource, importNativeSubjectPermissions,
   permissionsFor, connectionAcceptedToken, mintGeneration, writeAcceptedRow, EP_UNBOUND_CALLER_AUTHORITY,
   type EpCaller, type RemoteManagerAuthorityMaterial, type RemoteRunAdmissionResult, type RemoteRunAttemptResult,
@@ -41,15 +42,17 @@ import {
   VERIFY_ENROLLMENT_PATH,
   type AuthServiceHandle,
 } from "../src/index.js";
-import { remoteManagerRegistrationProof } from "../src/authority-client.js";
+import { openAuthorityClient, remoteManagerRegistrationProof } from "../src/authority-client.js";
 import { Manager, managerClusterArtifacts, registerRemoteManagerAuthority } from "../../manager/src/index.js";
 import * as remote from "../../manager/src/remote-authority.js";
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
 import "../../runtime/src/index.js";
-import { jetstreamManager } from "@nats-io/jetstream";
+import { JetStreamApiCodes, jetstreamManager } from "@nats-io/jetstream";
 import { decode, encodeUser, type AuthorizationRequest, type AuthorizationResponse } from "@nats-io/jwt";
 import { fromCurveSeed, fromPublic, fromSeed } from "@nats-io/nkeys";
 import { agentLifecycleSecretFilePaths } from "@cotal-ai/workspace";
+import { decodeJwt } from "jose";
+import { decodeDisplayLabelRecord } from "../../../packages/core/src/display-label-record.js";
 
 const names = [
   "U1 eligible managed seat receives issued authority and accepted-row read",
@@ -80,6 +83,9 @@ const names = [
   "U1 the verify door refuses a served spawn whose subscribe set reads past its caller",
   "U1 a retried enrollment whose grant records no read set is refused before its subscribe set becomes the read",
   "U1 a no-read enrollment retried with a subscribe set is refused before that set becomes the read",
+  "U1 the signerless Manager becomes ready while its run inventory credential is pending",
+  "an enrolled child with verified original delegation adds a display label and the stored record names it as an agent",
+  "U1 a run's helper wider than the grant its admission froze is refused with one message and status 403 on the verify door and on enrollment",
 ];
 let pass = 0, fail = 0;
 async function cell(index: number, fn: () => Promise<void>) {
@@ -96,7 +102,7 @@ const origin = `http://127.0.0.1:${(idp.address() as import("node:net").AddressI
 rmSync(join(a.stateDir, "idp.json"));
 ensurePinnedIdp(a.stateDir, `${origin}/api/auth`);
 const owner = deriveOwnerForIdpSubject((await loadOwnerSecret(a.store, a.space))!, origin, "u1-human");
-const cli = grantActor(a.stateDir, { owner, actor: "cli", scope: ["admin", "spawn", "run", "supervise"], allowSubscribe: [">"], allowPublish: [">"] });
+const cli = grantActor(a.stateDir, { owner, actor: "cli", scope: ["admin", "spawn", "run", "supervise", "tags"], allowSubscribe: [">"], allowPublish: [">"] });
 const idpToken = await new SignJWT({}).setProtectedHeader({ alg: "EdDSA", kid: "u1-idp" }).setSubject("u1-human").setIssuer(origin).setAudience(origin).setIssuedAt().setExpirationTime("10m").sign(privateKey);
 let service: AuthServiceHandle | undefined;
 let manager: Manager | undefined;
@@ -193,6 +199,13 @@ try {
   const standing = remote.remoteStandingBundleRenewal({ state, owner, registrationProof: proof, supervisorCreds, call: authority });
   const managerRoot = join(fx.dir, "manager-root");
   mkdirSync(join(managerRoot, ".cotal", "agents"), { recursive: true });
+  let markInventoryRequested!: () => void;
+  let releaseInventory!: () => void;
+  const inventoryRequested = new Promise<void>((resolve) => { markInventoryRequested = resolve; });
+  const inventoryReleased = new Promise<void>((resolve) => { releaseInventory = resolve; });
+  const runHosting = remote.remoteRunHosting({ state, owner, registrationProof: proof, accountPublicKey: a.accountPublicKey, processEpoch: registered.processEpoch,
+    requestRunAdmission: (request) => post<RemoteRunAdmissionResult>("/manager-service-authority", { idpToken, request }),
+    requestRunAttempt: (request) => post<RemoteRunAttemptResult>("/manager-service-authority", { idpToken, request }), call: authority });
   manager = new Manager({ space: a.space, servers: fx.servers, workspaceRoot: managerRoot, runtime: "u1-fixture", remoteAuthority: {
     ...standing, owner, actors: prepared.actors, instanceId: state.instanceId, lifecycleUid: state.lifecycleUid,
     identities: state.identities, supervisorCreds,
@@ -217,13 +230,31 @@ try {
     agentBearerExchangeUrl: service.publicUrl!,
     enrollManagedAgent: async ({ target, spawn }) => {
       const request = remote.remoteManagedAgentEnrollmentRequest(state, "cli", proof, registered.processEpoch, target, spawn);
-      return remote.remoteManagedAgentEnrollmentMaterial(await post("/manager-service-authority", { idpToken, request }), request);
+      const enrolled = remote.remoteManagedAgentEnrollmentMaterial(await post("/manager-service-authority", { idpToken, request }), request);
+      if (target.actor === "attested") {
+        const retried = remote.remoteManagedAgentEnrollmentMaterial(await post("/manager-service-authority", { idpToken, request }), request);
+        assert.equal(retried.lifecycleUid, enrolled.lifecycleUid);
+      }
+      return enrolled;
     },
-    runHosting: remote.remoteRunHosting({ state, owner, registrationProof: proof, accountPublicKey: a.accountPublicKey, processEpoch: registered.processEpoch,
-      requestRunAdmission: (request) => post<RemoteRunAdmissionResult>("/manager-service-authority", { idpToken, request }),
-      requestRunAttempt: (request) => post<RemoteRunAttemptResult>("/manager-service-authority", { idpToken, request }), call: authority }),
+    runHosting: { ...runHosting, issueOperator: async (args) => {
+      if (args.runId === undefined) {
+        markInventoryRequested();
+        await inventoryReleased;
+      }
+      return runHosting.issueOperator(args);
+    } },
   } });
-  await manager.start();
+  const ready = manager.start();
+  void ready.catch(() => {});
+  await cell(28, async () => {
+    try {
+      await Promise.race([Promise.all([inventoryRequested, ready]), deadline(15_000, undefined, { ref: false }).then(() => {
+        throw new Error("signerless Manager did not become ready with inventory issuance held");
+      })]);
+    } finally { releaseInventory(); }
+  });
+  await ready;
   const call = async (d: Awaited<ReturnType<typeof dial>>, caller: EpCaller, command: string, args?: Record<string, unknown>): Promise<EndpointReply> => {
     const target = await resolveService(d.nc, a.space, "manager", caller, { instanceId: state.instanceId, deadlineMs: 10000 });
     return (await invokeCommand(d.nc, a.space, target, command, args, { deadlineMs: 30000, currentEpoch: async () => 0,
@@ -283,7 +314,78 @@ try {
   await cell(1, async () => {
     const human = await dial("cli");
     const humanCaller = await issuedUserCaller(human.nc, a.space, human.nonce, { owner, actor: "cli", uid: cli.lifecycleUid! });
+    const ordinary = await call(human, humanCaller, "spawn", { name: "attested", agent: "u1-fixture", events: false,
+      persona: { prompt: "Bound helper", allowSubscribe: ["general"], allowPublish: ["general"] } });
+    assert.ok(ordinary.ok, ordinary.error?.message);
+    const edge = findManagedActor(a.stateDir, owner, "attested")?.originalDelegation;
+    assert.equal(edge?.parent.lifecycleUid, humanCaller.uid);
+    assert.deepEqual(edge?.ceiling.allowPublish, ["general"]);
+    assert.equal(edge?.occurrence.kind, "issued-spawn");
     await workflow(human, humanCaller);
+    writeFileSync(join(managerRoot, ".cotal", "agents", "attestedrun.md"),
+      "---\nname: attestedrun\nagent: u1-fixture\nallowPublish: [general]\n---\n");
+    const started = await call(human, humanCaller, "run-start", { source: 'await spawn("attestedrun", { events: false }); await checkpoint("child", "Child ready?");' });
+    assert.ok(started.ok, started.error?.message);
+    const runId = (started.data as { runId: string }).runId;
+    await readyStatus(human, humanCaller, runId, "pending", "/checkpoint:child#0");
+    const runEdge = findManagedActor(a.stateDir, owner, "attestedrun")?.originalDelegation;
+    assert.equal(runEdge?.parent.lifecycleUid, humanCaller.uid);
+    assert.equal(runEdge?.occurrence.kind, "run-admission");
+    assert.ok((await call(human, humanCaller, "run-answer", { runId, stepKey: "/checkpoint:child#0", value: true })).ok);
+    await readyStatus(human, humanCaller, runId, "completed");
+  });
+  // The person's `cli` (explicit `tags` and read of every channel) asks the real Manager to spawn a child with `tags` and
+  // read of one channel. The child exchanges its own secret and calls `label-add` on that channel with its own credential.
+  // The row's edge is read from the ledger, the reply is the Auth label service's, and the stored record is read from the
+  // broker's label stream: it must name the child as an agent, not the starter.
+  await cell(29, async () => {
+    const actor = "attested_labels";
+    await seedChannelRegistry({ servers: fx.servers, space: a.space, tls: false,
+      creds: await mintCreds(a.auth, newIdentity(), "channel-writer"), file: { channels: { [actor]: { description: "Attested label fixture" } } } });
+    const human = await dial("cli");
+    const parent = await issuedUserCaller(human.nc, a.space, human.nonce, { owner, actor: "cli", uid: cli.lifecycleUid! });
+    const spawned = await call(human, parent, "spawn", { name: actor, agent: "u1-fixture", events: false,
+      persona: { prompt: "Check label authority", allowSubscribe: [actor], allowPublish: [], capabilities: ["tags"] } });
+    assert.ok(spawned.ok, spawned.error?.message);
+    const row = findManagedActor(a.stateDir, owner, actor);
+    assert.ok(row?.lifecycleUid);
+    assert.equal(row.originalDelegation?.parent.lifecycleUid, parent.uid);
+    assert.equal(row.originalDelegation?.parent.generation, parent.generation);
+    assert.equal(row.originalDelegation?.occurrence.kind, "issued-spawn");
+    assert.deepEqual(row.scope, ["tags"]);
+    const actorToken = readFileSync(agentLifecycleSecretFilePaths(managerRoot, a.space, actor, row.lifecycleUid).actorToken, "utf8");
+    const { token } = await post<{ token: string }>("/exchange", { owner, actor, actorToken });
+    const opts = standaloneConnectOpts({ bearer: token, sentinelCreds: a.sentinelCreds, tls: false });
+    const child = await connect({ ...opts, servers: fx.servers, reconnect: false });
+    try {
+      const caller = { owner, actor, uid: row.lifecycleUid };
+      const issued = await registryListingCaller(child, a.space, caller, { connId: String(opts.name), exp: decodeJwt(token).exp });
+      assert.ok(issued);
+      const labels = await resolveService(child, a.space, "auth", caller, { commands: ["label-add"] });
+      const reply = (await invokeCommand(child, a.space, labels, "label-add", { channel: actor, tag: "attested" },
+        { caller: issued, noInstanceRepair: true })).reply;
+      assert.ok(reply.ok, JSON.stringify(reply));
+      assert.deepEqual(reply.data, { channel: actor, labelVersion: 1, status: "stored" });
+      const bucket = displayLabelBucket(a.space), stream = displayLabelStream(a.space);
+      const reader = await openAuthorityClient({ server: fx.servers, space: a.space, log: console.error,
+        dataAccount: { pub: a.accountPublicKey, signingSeed: a.auth.account.signingSeed! }, label: "smoke:attested-label-reader",
+        grants: id => ({ publish: ["$JS.API.INFO", `$JS.API.STREAM.MSG.GET.${stream}`], subscribe: [`_INBOX_${id}.>`] }) });
+      try {
+        const jsm = await jetstreamManager(reader.nc);
+        const stored = await jsm.streams.getMessage(stream, { last_by_subj: `$KV.${bucket}.channel.${actor}` })
+          .catch(error => { if (!isStreamNotFound(error) && !isJetStreamMissing(error, JetStreamApiCodes.NoMessageFound)) throw error; });
+        assert.ok(stored, `${actor}: no stored label record`);
+        const record = decodeDisplayLabelRecord(stored.json(), a.space, actor);
+        assert.ok(typeof record !== "string", `stored record does not decode: ${record}`);
+        assert.ok(record.audit.operation === "add" && record.audit.principal);
+        const { generation, ...principal } = record.audit.principal;
+        assert.match(generation ?? "", /^[0-9a-f]{32}$/);
+        assert.deepEqual(principal, { kind: "agent", owner, actor, uid: row.lifecycleUid });
+        assert.notEqual(principal.uid, parent.uid);
+        assert.deepEqual({ channel: record.channel, labels: record.labels, version: record.version, operation: record.audit.operation, tag: record.audit.tag },
+          { channel: actor, labels: ["attested"], version: 1, operation: "add", tag: "attested" });
+      } finally { await reader.close(); }
+    } finally { await child.close(); }
   });
   await cell(2, async () => {
     assert.ok(d && caller);
@@ -464,6 +566,31 @@ try {
       grantManagedActor(a.stateDir, { custody: { kind: "foreground" }, ...row, tokenHash: row.tokenHash! });
     }
     assert.ok((await call(d, caller, "run-answer", { runId, stepKey: "/checkpoint:verifywiden#0", value: true })).ok);
+    await readyStatus(d, caller, runId, "completed");
+  });
+  // The answer to a run's overreach is pinned whole, status included, on both doors that reach the run check: the verify door and enrollment.
+  await cell(30, async () => {
+    assert.ok(d && caller);
+    const started = await call(d, caller, "run-start", { source: 'await checkpoint("pinwiden", "Widen the starter?");' });
+    assert.ok(started.ok, started.error?.message);
+    const runId = (started.data as { runId: string }).runId;
+    await readyStatus(d, caller, runId, "pending", "/checkpoint:pinwiden#0");
+    const row = findManagedActor(a.stateDir, owner, "runner")!;
+    grantManagedActor(a.stateDir, { custody: { kind: "foreground" }, ...row, allowPublish: [...row.allowPublish, "secret"], tokenHash: row.tokenHash! });
+    try {
+      const refusal = new RegExp(`^HTTP 403: agent "(pinverify|pinenroll)" would exceed what run ${runId}'s starter "${owner}\\.runner" held when the run was admitted - a run hands on only that: post \\[secret\\] beyond \\[[^\\]]*\\] - start the run from a caller that holds these, or spawn the helper without them$`);
+      for (const [actor, door] of [["pinverify", verify], ["pinenroll", (request: RemoteManagedAgentEnrollmentRequest) => post("/manager-service-authority", { idpToken, request })]] as const) {
+        const served = await observeSpawn(mediators.get(runId)!.nc, runDriverCaller(runId, owner), `${actor}${mintLifecycleUid()}`);
+        const request = remote.remoteManagedAgentEnrollmentRequest(state, "cli", proof, registered.processEpoch,
+          { actor, tokenHash: newActorToken().tokenHash, label: actor, allowSubscribe: [], allowPublish: ["secret"] }, { served, runId });
+        const outcome = await door(request).then(() => "enrolled", (error: Error) => error.message);
+        assert.match(outcome, refusal, `${actor}: ${outcome}`);
+        assert.equal(findManagedActor(a.stateDir, owner, actor), undefined);
+      }
+    } finally {
+      grantManagedActor(a.stateDir, { custody: { kind: "foreground" }, ...row, tokenHash: row.tokenHash! });
+    }
+    assert.ok((await call(d, caller, "run-answer", { runId, stepKey: "/checkpoint:pinwiden#0", value: true })).ok);
     await readyStatus(d, caller, runId, "completed");
   });
   await cell(20, async () => {

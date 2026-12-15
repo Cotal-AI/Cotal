@@ -18,8 +18,8 @@ const states = [
   ["offline", "#recovery-panel"],
 ];
 const stableSurfaces = {
-  welcome: { word: "Not set up", title: "Welcome to Cotal", tone: "waiting" },
-  ready: { word: "Connected", title: "This computer is connected", tone: "ok", highlight: "connected" },
+  welcome: { word: "Needs you", title: "Welcome to Cotal", tone: "problem" },
+  ready: { word: "Working", title: "This computer is connected", tone: "ok", highlight: "connected" },
 };
 
 async function assertSurface(page, state) {
@@ -28,7 +28,7 @@ async function assertSurface(page, state) {
   assert.equal(await page.locator("#sidebar-status-word").textContent(), expected.word);
   assert.equal(await page.locator("#connection-title").textContent(), expected.title);
   assert.equal(await page.locator("#sidebar-status-dot").getAttribute("data-tone"), expected.tone);
-  assert.deepEqual(await page.evaluate(() => window.__renderState.nativeConnection), { connected: expected.word === "Connected", label: expected.word });
+  assert.deepEqual(await page.evaluate(() => window.__renderState.nativeConnection), { connected: expected.word === "Working", label: expected.word });
   const highlight = page.locator("#connection-title .status-highlight");
   if (!expected.highlight) assert.equal(await highlight.count(), 0);
   else {

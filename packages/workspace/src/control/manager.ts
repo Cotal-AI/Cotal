@@ -4,6 +4,7 @@ import {
   AGENT_ASLEEP_CODE,
   AGENT_ASLEEP_DETAIL,
   BASELINE_LIFECYCLE_ENDPOINT,
+  MANAGER_SET_LIMITS_COMMAND,
   DEV_OWNER,
   EP_UNANSWERED,
   EpEnvelopeError,
@@ -59,7 +60,7 @@ import { CommandFailure, isCommandFailure, nativeEndpointRefusal, type RefusalCo
 import { codeSpan } from "../text-wrap.js";
 import { presenceSeat } from "./seat-presence.js";
 import { DIAL_TIMEOUT_MS, DialNotAdmitted, dialWithRetry, notAdmittedRefusal } from "./dial-retry.js";
-import { RosterDialTimeout, withControlConnection, withRosterConnection } from "./connection.js";
+import { RosterDialFailure, withControlConnection, withRosterConnection } from "./connection.js";
 export { withControlConnection } from "./connection.js";
 
 /** What the surface making control calls supplies, because only it knows. */
@@ -91,6 +92,7 @@ export const START_TIMEOUT_MS = 40_000;
  *  despawn/attach reach; the wire target is (owner, actor, lifecycleUid), never an alias). */
 const EP_COMMANDS: Record<string, { command: string; targeted?: boolean; self?: boolean }> = {
   managerStatus: { command: "status" },
+  setLimits: { command: MANAGER_SET_LIMITS_COMMAND },
   start: { command: "spawn" },
   resolveAgent: { command: "resolve-agent" },
   resolveCwd: { command: "resolve-cwd" },
@@ -104,6 +106,7 @@ const EP_COMMANDS: Record<string, { command: string; targeted?: boolean; self?: 
   slots: { command: "slots" },
   models: { command: "models" },
   listPersonas: { command: "list-personas" },
+  harnessSessions: { command: "harness-sessions" },
   launch: { command: "launch" },
   purge: { command: "purge" },
   resumePreserved: { command: "resume-preserved" },
@@ -201,6 +204,10 @@ async function askManagerEp(
     const service = await resolveService(nc, space, BASELINE_LIFECYCLE_ENDPOINT, caller, { deadlineMs: 10_000, commands: resolveCommands, ...(followsGoal ? { optionalCommands: ["goal-result"] } : {}), ...(instanceId !== undefined ? { instanceId } : {}), ...(pin?.signal ? { signal: pin.signal } : {}) });
     let target: EpVerbTarget | undefined;
     let sendArgs = args;
+    if (mapped.command === "prepare-preservation" && args) {
+      const wide = { ...args, resumeVersion: 3 };
+      if (service.commands.get(mapped.command)?.contract.input.validate(wide)) sendArgs = wide;
+    }
     if (mapped.self) target = { mode: "self" };
     else if (mapped.targeted) {
       const name = String(args?.name ?? "").trim();
@@ -410,7 +417,7 @@ export interface ManagerPin {
  *  is stated for it either: its message stands alone. `managerVersion` is the version the refusing
  *  manager reported in its own `status`, for a key its contract does not declare. */
 export function epRailFailure(client: ControlClient, e: unknown, pin?: ManagerPin, managerVersion?: string): ManagerReply {
-  if (e instanceof RosterDialTimeout) return { ok: false, code: "unavailable", unanswered: false, error: e.message };
+  if (e instanceof RosterDialFailure) return { ok: false, code: "unavailable", unanswered: false, error: e.message };
   if (!(e instanceof EpEnvelopeError)) return { ok: false, unanswered: false, error: e instanceof Error ? e.message : String(e) };
   return { ...controlReplyFromThrown(e, epRailMessage(client, e, pin, managerVersion)), unanswered: unansweredRequest(e) };
 }
@@ -419,6 +426,8 @@ function epRailMessage(client: ControlClient, e: EpEnvelopeError, pin?: ManagerP
   const instanceId = pin?.instanceId;
   const detail = `${e.code}: ${e.message}`;
   if (unansweredRequest(e)) {
+    // A published command can time out even after the manager carried it out.
+    if (e.code === "deadline-exceeded" && e.details?.some(d => d.kind === EP_UNANSWERED && d.command !== "describe" && typeof d.requestId === "string")) return detail;
     // The verdict is SCOPED TO THE RAIL the request rode (SPEC 13.15). The legacy and versioned rails are
     // disjoint subject spaces at the broker and an endpoint is required to serve both, so a manager
     // built before the versioned rail subscribes `ep` alone and an issued caller can never see it.

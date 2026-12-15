@@ -22,12 +22,14 @@
  * `nats-server` and `npm` on PATH.
  * Run: pnpm smoke:seat-runtime-ext:live
  */
-import { spawnSync } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
+import { promisify } from "node:util";
 import { assertSmokeSandboxDown, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
-import { canonicalLocalProcessPath, MANAGER_PIDFILE } from "@cotal-ai/workspace";
+import { canonicalLocalProcessPath, MANAGER_LOGFILE, MANAGER_PIDFILE } from "@cotal-ai/workspace";
 
 const PORT = await freePort();
 const SERVER = `nats://127.0.0.1:${PORT}`;
@@ -66,6 +68,51 @@ const envelope = (stdout: string): { outcome?: string; result?: Record<string, u
   const line = stdout.split("\n").find((l) => l.startsWith("{\"schemaVersion\""));
   try { return line ? JSON.parse(line) : undefined; } catch { return undefined; }
 };
+
+async function checkInstallClosureWait(on: string): Promise<void> {
+  const workspace = import.meta.resolve("@cotal-ai/workspace");
+  const holder = spawn(process.execPath, ["--input-type=module", "-e", `
+    import { claimUpdateClosureAccess } from ${JSON.stringify(workspace)};
+    const release = claimUpdateClosureAccess();
+    console.log("closure held");
+    process.stdin.resume();
+    process.stdin.once("end", release);
+  `], { env, stdio: ["pipe", "pipe", "inherit"] });
+  const holderDone = once(holder, "close");
+  const run = promisify(execFile);
+  const call = (args: string[]) => run(TSX, [CLI, ...args], { cwd: root, env, timeout: 30_000 }).then(
+    ({ stdout, stderr }) => ({ code: 0, stdout, stderr }),
+    (error: { code?: number; stdout?: string; stderr?: string }) => ({ code: error.code, stdout: error.stdout ?? "", stderr: error.stderr ?? "" }),
+  );
+  let pending: ReturnType<typeof call> | undefined;
+  let settled = false;
+  try {
+    const ready = await Promise.race([once(holder.stdout, "data").then(([data]) => String(data)), holderDone.then(() => "")]);
+    ok("a second process holds the install closure", ready.includes("closure held"));
+    pending = call(["spawn", "default", "-d", "--on", on, "--agent", "e2e", "--no-events", "--name", "closureseat", "--json"]);
+    void pending.then(() => { settled = true; });
+    const waitMessage = `waiting for another cotal command (pid ${holder.pid})`;
+    const log = record(MANAGER_LOGFILE);
+    for (let i = 0; i < 200 && !settled && !readFileSync(log, "utf8").includes(waitMessage); i++) await sleep(50);
+    ok("the spawn reached the Manager and is waiting for the install closure", !settled && readFileSync(log, "utf8").includes(waitMessage));
+    const status = await call(["endpoint", "invoke", "manager", "status", "--on", on, "--timeout", "2500", "--json"]);
+    const reply = envelope(status.stdout);
+    ok("the same Manager answers status before the install closure is released and the spawn is still waiting",
+      !settled && status.code === 0 && (reply?.result?.responder as { instanceId?: string } | undefined)?.instanceId === on,
+      status);
+    const ps = await call(["ps", "--on", on, "--json"]);
+    const seats = (envelope(ps.stdout)?.result?.items ?? []) as { name: string; status: string }[];
+    ok("the existing seat stays running while the spawn is waiting", !settled && ps.code === 0 &&
+      seats.some((seat) => seat.name === "ptyseat" && seat.status === "running"), ps);
+  } finally {
+    holder.stdin.end();
+    await holderDone;
+    const launch = await pending;
+    if (launch?.code === 0) cli("stop", "closureseat", "--on", on);
+  }
+  const launch = await pending;
+  ok("the waiting spawn completes after the install closure is released", launch?.code === 0 && envelope(launch.stdout)?.result?.name === "closureseat", launch);
+}
 
 /** A fixture extension package on disk; `index` is its module body. */
 function fixture(name: string, index: string): string {
@@ -161,6 +208,7 @@ try {
   // 1. the manager's own runtime, so a refusal below is about the runtime step and nothing else.
   const onPty = envelope(cli("spawn", "default", "-d", "--on", on, "--agent", "e2e", "--no-events", "--name", "ptyseat", "--json").stdout);
   ok("a seat with no --runtime launches on the manager's own pty", onPty?.outcome === "ok" && onPty.result?.runtime === "pty" && onPty.result?.name === "ptyseat", onPty);
+  await checkInstallClosureWait(on);
 
   // 2. the installed runtime, imported by the manager the first time a seat names it.
   ok("nothing has spawned through the fixture runtime yet", !existsSync(mark));

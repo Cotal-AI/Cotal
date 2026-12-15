@@ -14,6 +14,7 @@ import { codeSpan, CommandFailure, isCommandFailure, jsonFlag, plainFlag, presen
 import { metadataPositionals } from "../lib/command-path.js";
 import { fileCompletion, spaceCompletion } from "../lib/completion.js";
 import { debugFlag } from "../lib/debug-flag.js";
+import { leadingInvocation } from "../lib/leading-flags.js";
 import { servicePresetCommand } from "../lib/service-presets.js";
 import { commandSurface } from "../ext-loader.js";
 import { changeCompletion, completionOwnership, completionPaths as stubPaths, completionSourceLine, completionUnsafeFolders, readCompletionText } from "../lib/completion-install.js";
@@ -57,28 +58,20 @@ function emit(items: CompletionItem[], directive: NonNullable<CompletionResult["
  *  half-typed line, never parsed). The words after `cotal`, up to and including the (possibly
  *  empty) word being completed, arrive as `args.positionals` verbatim. */
 export async function complete(args: ParsedArgs): Promise<void> {
-  const argv = args.positionals;
+  const { original, args: words } = leadingInvocation(args.positionals);
   // Mirror help()'s visibility: the SAME surface runCli resolved (registered commands plus
   // extension stubs when the root opted in), minus `__`-internal and `hidden` ones. Extension
   // candidates come from the manifest CACHE — a <TAB> never imports an extension.
   const commands = commandSurface().filter((cmd) => !cmd.name.startsWith("__") && !cmd.hidden);
-  // No command word yet: offer the command names. If the lone word is an exact command, many
-  // shells omitted the trailing empty cursor word; complete inside that command instead.
-  if (argv.length === 0) {
-    emit(commands.map((cmd) => ({ value: cmd.name, description: cmd.summary })), "nofiles");
-    return;
-  }
-  // The command word resolves as dispatch resolves it: by exact name or alias, never by prefix. A
-  // lone alias is still the word being typed (`sp` on the way to `spawn`), so only a lone exact name
-  // completes inside its command.
-  const cmd = findCommand(commands, argv[0]);
-  if (argv.length === 1 && cmd?.name === argv[0]) return emitCommandCompletion(cmd, [""]);
-  if (argv.length === 1) {
+  const cmd = original === undefined ? undefined : findCommand(commands, original);
+  // Some shells omit the empty cursor after a command. A lone alias may still be a prefix being
+  // typed (`sp` on the way to `spawn`), so only a completed canonical name enters its command.
+  if (!words.length) {
+    if (cmd && cmd.name === original) return emitCommandCompletion(cmd, [""]);
     emit(commands.map((cmd) => ({ value: cmd.name, description: cmd.summary })), "nofiles");
     return;
   }
   // A finished subcommand word reaches the command's completer by its canonical name.
-  const words = argv.slice(1);
   const sub = cmd && words.length > 1 ? findSubcommand(cmd, words[0]) : undefined;
   return emitCommandCompletion(cmd, sub ? [sub.name, ...words.slice(1)] : words);
 }
@@ -111,7 +104,8 @@ async function emitCommandCompletion(cmd: Command | undefined, argv: string[]): 
   }
   // Every `--space` names a space and every `--creds` a file, so one rule completes each for every
   // command: the spaces `use` offers, and the shell's file names.
-  const value = word.startsWith("-") ? undefined : context?.valueFlag?.name;
+  const attachedSpace = word.startsWith("--space=") && !context?.optionsEnded && !context?.valueFlag && flags.some(flag => flag.name === "space" && flag.type === "string");
+  const value = attachedSpace ? "space" : word.startsWith("-") ? undefined : context?.valueFlag?.name;
   const completer = value === "space" ? spaceCompletion : value === "creds" ? fileCompletion : cmd?.complete;
   if (!completer) {
     const cursor = context?.positionals.find((item) => item.index === argv.length - 1);
@@ -123,7 +117,7 @@ async function emitCommandCompletion(cmd: Command | undefined, argv: string[]): 
   }
   try {
     const res = await completer(argv);
-    emit(res.items, res.directive ?? "nofiles");
+    emit(attachedSpace ? res.items.map(item => ({ ...item, value: `--space=${item.value}` })) : res.items, res.directive ?? "nofiles");
   } catch (e) {
     // No fallback: a completer that can't produce its authoritative set (e.g. a malformed agent
     // file) fails the process — nothing on stdout, non-zero exit — so the shell offers nothing and

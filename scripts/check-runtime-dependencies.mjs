@@ -53,15 +53,27 @@ const COMPUTED_LOADS = new Map([
   ['cotal-ai/dist/cotal.js/pathToFileURL(selected.entry).href', 'inventory-validated retained or installed execution program'],
   ['cotal-ai/dist/daemon-cwd.js/entry.href', 'adjacent CLI file URL'],
   ['cotal-ai/dist/daemon-native.js/entry.href', 'adjacent CLI file URL'],
+  ['cotal-ai/dist/daemon/manager-launchd-entry.js/pathToFileURL(entry).href', 'absolute retained Manager entry supplied by the recorded LaunchAgent argument vector'],
   ['cotal-ai/dist/update-registry.js/entry.href', 'file of the declared @cotal-ai/cli dependency, resolved from its entry'],
+  ['@cotal-ai/connector-claude-code/dist/hook.cjs/(0,import_node_path.join)(__dirname,"..",win32CreationAsset)', 'shipped Windows process-identity binding at the plugin-relative path for the current architecture'],
   ['@cotal-ai/lang/dist/engine/worker-entry.js/module', 'host-provided workflow effect module'],
   ['@cotal-ai/lang/dist/engine/worker-entry.retained.js/module', 'host-provided workflow effect module in the bundled entry'],
   ['@cotal-ai/seat/dist/peercred.js/path', 'shipped native binding path'],
   ['@cotal-ai/workspace/dist/darwin-process.js/fileURLToPath(path)', 'shipped native binding file URL'],
   ['@cotal-ai/workspace/dist/win32-process.js/fileURLToPath(path)', 'shipped native binding file URL'],
+  ['@cotal-ai/workspace/dist/win32-process.js/copyVerifiedBinding(fileURLToPath(creationBindingUrl()), parent)', 'verified private copy of the shipped Windows native binding'],
   ['@cotal-ai/workspace/dist/extensions.js/name', 'declared peer of an operator-installed extension'],
   ['@cotal-ai/workspace/dist/materialize.js/pathToFileURL(resolveExtensionEntry(dir, meta)).href', 'operator-installed extension entry'],
 ]);
+
+// The bundler numbers its aliases (import_node_path6), and the number changes with the bundle's imports.
+// An alias whose module name itself ends in a digit (import_node_http2) loses that digit too, so such an entry would need this pattern narrowed; none exists today.
+const withoutAliasNumber = expression => expression.replace(/\b(import_[A-Za-z_]+)\d+\b/g, '$1');
+const CLASSIFIED_COMPUTED_LOADS = new Set([...COMPUTED_LOADS.keys()].map(withoutAliasNumber));
+
+function isClassifiedComputedLoad(prefix, expression) {
+  return CLASSIFIED_COMPUTED_LOADS.has(prefix + withoutAliasNumber(expression));
+}
 
 export function runtimeDependencyExemption(name, file, specifier) {
   if (name === '@cotal-ai/connector-jcode' && file === 'dist/index.js' && specifier === 'tsx')
@@ -87,8 +99,9 @@ export function auditPackage(directory) {
   for (const file of files) for (const item of runtimeImports(readFileSync(file, 'utf8'), file)) {
     const builtFile = relative(directory, file).split(sep).join('/');
     if (item.expression) {
-      const key = `${manifest.name}/${builtFile}/${item.expression}`;
-      if (COMPUTED_LOADS.has(key)) continue;
+      const prefix = `${manifest.name}/${builtFile}/`;
+      const key = prefix + item.expression;
+      if (isClassifiedComputedLoad(prefix, item.expression)) continue;
       if (manifest.name === '@cotal-ai/web' && /^dist\/web\/assets\/controller-[A-Za-z0-9_-]+\.js$/.test(builtFile) && item.expression === 'e') continue; // Vite's browser-relative preload URL resolver.
       // The bundled broker selects one of the manifest's platform-specific optional dependencies.
       if (key === '@cotal-ai/cli/dist/lib/nats-bin.js/pkg' &&

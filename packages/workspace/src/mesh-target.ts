@@ -247,6 +247,8 @@ function loadTrustOrThrow(root: string, space: string): SpaceAuth | undefined {
   try {
     return loadSpaceAuth(authDir(root), space);
   } catch (e) {
+    if (projectRootProblem(root) === "not-directory")
+      throw new MeshTargetError("unreadable-auth", `the registered project path ${root} is not a directory`, { space, root, rootProblem: "not-directory" }, { cause: e });
     throw new MeshTargetError("unreadable-auth", (e as Error).message, { space, root, ...(isCommandFailure(e) && e.remedy ? { trustRemedy: e.remedy } : {}) });
   }
 }
@@ -317,6 +319,10 @@ export function targetFromEntry(m: MeshEntry, server: string, source: MeshTarget
     // the stale entry and fail loud rather than connect wrong.
     if (!auth) {
       const found = listSpaceAccounts(authDir(m.root));
+      if (found.includes(m.space))
+        throw new MeshTargetError("unreadable-auth", "the space account is present but its static trust is incomplete; the registration was kept", {
+          space: m.space, root: m.root, trustRemedy: "check the broker trust in the registered project directory; if it is missing, restore the matching record from backup and retry",
+        });
       if (found.length) {
         const removed = readOnly ? false : pruneMesh(m.space);
         throw new MeshTargetError(
@@ -992,14 +998,18 @@ export function upCommand(_root: string, _space: string, ...args: string[]): str
 
 /** The space a folder holds that is not running: the one it prepared, the one its stopped stack is
  *  registered for, or the one its own stack journal or rendered broker configuration names after a
- *  legacy `down` dropped its registration. Undefined for a folder that holds none, and for one whose
- *  records are those of a stack that runs elsewhere ({@link recordsRunElsewhere}), which `cotal up`
- *  there does not start. */
+ *  legacy `down` dropped its registration. Undefined when a folder names no single space, and when
+ *  its records are those of a stack that runs elsewhere ({@link recordsRunElsewhere}), which
+ *  `cotal up` there does not start. */
 function heldSpace(folder: { root: string; registered: readonly string[]; prepared?: string }): { space: string; state: "prepared" | "stopped" } | undefined {
   if (folder.prepared !== undefined) return { space: folder.prepared, state: preparedLifecycle(folder.root, folder.prepared).state === "prepared" ? "prepared" : "stopped" };
   if (folder.registered.length === 1) return { space: folder.registered[0]!, state: "stopped" };
   if (recordsRunElsewhere(folder)) return undefined;
-  const named = stackRecord(folder.root)?.stackSpace ?? (retainedLegacyBroker(folder.root) ? soleSpaceOf(authDir(folder.root)) : undefined);
+  let named = stackRecord(folder.root)?.stackSpace;
+  if (named === undefined && retainedLegacyBroker(folder.root)) {
+    const { spaces } = rootInventory(folder.root);
+    if (spaces.length === 1) named = spaces[0];
+  }
   return named === undefined ? undefined : { space: named, state: "stopped" };
 }
 

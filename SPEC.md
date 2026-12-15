@@ -26,12 +26,19 @@ redirect following. The body is:
 }
 ```
 
-`grant` is the exact grant from issuance, compared as canonical JSON, not an empty object or a new selection. The
+`grant` is the exact grant from issuance, not an empty object or a new selection. The authority compares
+the grant as canonical JSON after sorting the `scope`, `allowSubscribe` and `allowPublish` lists without removing duplicates. The
 authority verifies the actor secret in constant time, checks the exact live lifecycle and
 grant, and applies current approval and revocation policy. It MUST NOT issue a bearer,
 recreate a retired lifecycle, or extend an approval. It returns HTTP 200 with
 `{ "v": 1, "lifecycleUid": "<uid>", "status": "resumed" }` only if that approval still holds.
-Its definitive refusal is HTTP 401 with `{ "v": 1, "lifecycleUid": "<uid>", "status": "refused" }`.
+The refusal is HTTP 401 with `{ "v": 1, "lifecycleUid": "<uid>", "status": "refused" }`.
+Before it verifies the secret, the authority uses the same refusal and refusal budget for a missing
+row, a wrong secret, or a failed row read. After it verifies the secret, it returns HTTP 503 for a
+check it cannot complete, without charging the refusal budget. It returns HTTP 401 for a definitive
+denial, subject to that budget. The stock client retries an exact refusal once after 10 seconds if
+the approving account is still signed in. Only a second exact refusal counts as a refusal of the
+saved approval. If the check succeeds on the retry, the client resumes normally.
 An unknown or malformed answer proves neither outcome. The authority sends `Retry-After` on
 HTTP 429. The client retains the approval on 429 or 5xx and reports that it can be retried
 later, including the wait when provided: only whole seconds (one to eight digits, above zero)
@@ -89,10 +96,9 @@ it, including from older daemons. The local daemon protocol version is unchanged
 >
 > **Layered authority.** Message *shapes* are defined by the machine-readable schema,
 > [`spec/cotal.schema.json`](spec/cotal.schema.json) (§5); this document's prose defines
-> *semantics*: routing, delivery guarantees, presence, authorization, and conformance. For
-> the reference implementation's operator surfaces (the CLI, the `cotal_*` tools), see the
-> [Reference docs](docs/README.md#reference); those describe the TypeScript implementation,
-> not this contract.
+> *semantics*: routing, delivery guarantees, presence, authorization, and conformance.
+> The [CLI reference](docs/cli.mdx) and [MCP tool catalog](docs/mcp-tools.mdx) describe the
+> TypeScript implementation's operator commands and `cotal_*` tools.
 >
 > **Editors:** Cotal maintainers. **Last updated:** 2026-10-19. Changes are tracked in
 > [Appendix D](#appendix-d-change-log); versioning rules are §11.
@@ -234,6 +240,7 @@ The **sender** of every delivery is a principal (§2), carried as **two adjacent
 | Purpose | Subject | Sender tokens | Delivery |
 | --- | --- | --- | --- |
 | Multicast | `cotal.<space>.chat.<owner>.<actor>.<channel...>` | 3–4 | §4 multicast |
+| Plugin channel | `cotal.<space>.ext.<owner>.<actor>.<plugin>.<resource...>` | 3–4 | §7.1 plugin channels |
 | Unicast | `cotal.<space>.inst.<recipOwner>.<recipActor>.<sndOwner>.<sndActor>` | 5–6 | §4 unicast |
 | Anycast | `cotal.<space>.svc.<role>.<owner>.<actor>` | 4–5 | §4 anycast |
 | Anycast take | `cotal.<space>.take.<role>.<owner>.<actor>` | 4-5 | §8.1 request/reply |
@@ -249,6 +256,10 @@ Token indexing is zero-based on `subject.split(".")`: `cotal` = 0, `<space>` = 1
 
 - `chat`: sender owner at token 3, actor at token 4; the channel is everything after, tokens 5+,
   so it may be hierarchical (`team.backend`).
+- `ext`: sender owner at token 3 and actor at token 4, as for `chat`. The channel is `ext.` followed
+  by tokens 5 and later: a literal plugin id and a resource path of at least one token, so the
+  subject has at least 7 tokens. A reader of this kind checks the owner and actor tokens and
+  requires the plugin id and the resource, and a subject that fails is treated as having no sender.
 - `svc`: route target at token 3; sender owner at token 4, actor at token 5. The `take` rail
   (§8.1) has the same layout, with the role at token 3.
 - `ep`: per-mode arities with the caller as the trailing identity tokens; §13.2 defines them.
@@ -258,8 +269,8 @@ The two-token sender is what lets a native publish grant **forge-lock** the send
 `inst.*.*.<myOwner>.<myActor>` permits a DM to anyone but only *as me*), so the broker enforces
 sender authenticity and a receiver need not re-verify a payload claim. A subject that does not match
 one of these shapes (wrong prefix or wrong per-kind arity) MUST be treated as having no sender and
-MUST NOT be read as a delivery. `parseSubject` **splits only**: it recovers the tokens but does not
-validate that `<owner>` is a well-formed owner token; trust comes from the broker's forge-locked
+MUST NOT be read as a delivery. `parseSubject` **splits only** for every kind but `ext`: it recovers
+the tokens but does not validate that `<owner>` is a well-formed owner token; trust comes from the broker's forge-locked
 grant, and a reader that surfaces content additionally rejects a non-principal owner token at the
 surfacing boundary (§9). Reference implementation: `parseSubject` in
 `packages/core/src/subjects.ts`.
@@ -328,7 +339,8 @@ covers the channel), so an authorized but offline target still receives it; an `
 deliver channel content to a target outside its read ACL. Durable mention routing resolves each
 lowercased name to a unique current instance id from presence at publish time; an ambiguous
 (multiple live matches) or unresolvable name yields no durable copy, and authorization is checked
-against the resolved id's current `allowSubscribe`. A
+against the resolved id's current `allowSubscribe`. On a plugin channel (§7.1) a mention writes no
+durable copy; a readable target gets the plugin mention notice below instead. A
 target authorized for a channel is **mention-reachable** there whether or not it is currently joined; this is intentional (an `@mention` can pull an authorized peer in) and is distinct
 from membership; a client SHOULD distinguish "joined" (actively subscribed) from "readable /
 mention-reachable" (in `allowSubscribe`) so an unjoined channel is not treated as "cannot reach me
@@ -338,10 +350,32 @@ here."
 whose `allowSubscribe` does not cover the channel, the delivery daemon sends the post's sender a DM
 from its own principal that names those targets. The message has a text part and a data part
 `{ "cotalMentionNotice": { channel, message, names } }`, where `message` is the post's `id`. Its
-`id`, which is also its JetStream message id, is `mention.<seq>.<id>` for the post's CHAT stream
-sequence and `id`, so a fan-out redelivered after a crash sends a duplicate the DM stream drops. A
+`id`, which is also its JetStream message id, is `mention.<seq>.<id>` for the post's stream
+sequence and `id`, so a fan-out redelivered after a crash sends a duplicate the DM stream drops. The
+stream is CHAT, or EXT for a plugin channel post (§7.1). A
 receiver MUST treat it as a notice only under the delivery lease check an anycast notice uses
 (§8.1). A notice is not a question and needs no answer.
+
+**Plugin mention notice.** When a post on a plugin channel (§7.1) mentions a target, the delivery
+daemon sends that target a DM from its own principal, on the unicast subject (§3) with the daemon as
+sender. A mention is resolved as above, and a name that matches none or several present agents yields no
+notice, as does a mention of the post's own sender. A notice goes only to a target whose live
+`allowSubscribe` and issued read list (the list its credential was minted with) both cover the
+channel. A mention of a target they do not cover is named in the mention notice to the sender
+instead. The daemon reads the target's ACL row again when it builds the notice and sends none if
+the row is gone or either list does not cover the channel. It also sends none when the post's
+`ts` is not a finite number or is more than five minutes old. The message has `to` set to the
+target's principal `<owner>.<actor>`, the post's `ts`, and no text part and no channel content. It
+has one data part:
+
+`{ "cotalPluginMention": { channel, message, seq } }`
+
+where `channel` is the plugin channel, `message` is the post's `id` and `seq` is the post's EXT
+stream sequence. Its `id`, which is also its JetStream message id, is
+`plugin-mention.<seq>.<id>.<principal>.<lifecycleUid>`, with `<principal>` the target's
+`<owner>.<actor>` and `<lifecycleUid>` the target's lifecycle from the ACL row, so a fan-out
+redelivered after a crash sends a duplicate the DM stream drops. The notice carries no authority:
+`readPluginMentionHistory` (§7.1) authorizes the caller again before it returns the post.
 
 A message delivered both live and durable is **one logical delivery**: receivers MUST deduplicate
 by `id` across classes (§8); the durable copy owns ack/commit; and a previously seen `id` MUST NOT
@@ -380,6 +414,12 @@ Delivery messages are UTF-8 JSON objects with this shape (`CotalMessage`):
 | `parts` | `Part[]` | MUST | content |
 | `replyTo` | string | MAY | id of the message replied to |
 | `contextId` | string | MAY | thread/conversation correlation id |
+
+After a successful publish, `cotal_dm` and `cotal_send` include the envelope's `id` as
+`message_id` in the tool result. This does not confirm delivery. A connector can show a short
+excerpt and the original send time beside an incoming `replyTo` using its own session's recent
+DMs and channel posts. It does not read other senders' messages to resolve that ID. A private DM's
+excerpt is shown only on a DM back from the original recipient. The excerpt is not a wire field.
 
 `Part` is one of the three core shapes, or an extension object whose `kind` is namespaced
 as described in §11:
@@ -473,9 +513,10 @@ Presence is a per-space directory keyed by instance id. NATS binding: JetStream 
 | `runtime` | `PresenceRuntime` | MAY | the OS process holding this record's mesh connection, as that process observed itself: `{ id, startedAt, source }`. `id` is an opaque CSPRNG token minted once per (OS process, `lifecycleUid`) scope and MUST NOT be reused or span two lifecycle UIDs. A new process or lifecycle scope MUST get a new id. `startedAt` is the epoch ms that OS process started, read in-process (`performance.timeOrigin`), shared by all endpoints in the process. A lifecycle registered later carries the process's age, not its lifecycle age. It MUST NOT date a launch request, registration, heartbeat, activity, separate parent or model harness process. `source` is the closed set `endpoint-process`; an observer treats any other value as unsupported. Status, activity, heartbeats and in-process reconnects within the scope leave it unchanged. An offline record keeps it, so `now - startedAt` dates a running process only while the record is live. It carries no pid, host, path, command line or environment. Missing means not reported, never zero |
 | `channelModes` | `Record<string, ChannelMode>` | MAY | per-channel attention overrides (`ChannelMode` = `quiet` \| `muted`), keyed by concrete channel name. Advisory, **not** access control (the broker still authorises and delivers); a receive-side preference, reset on restart |
 | `prompts` | `PresencePrompts` | MAY | `{ open, seq }`, the prompts this process serves on its `agent` endpoint (§13.22). `open` counts the prompts that are `open` or `sent`. `seq` is an integer that goes up by one each time a prompt opens or changes state; it restarts with the process, so it means something only together with `runtime.id`, and under one `runtime.id` it never goes back, also when the process stops serving the endpoint and serves it again. Present exactly while the process serves that endpoint and the broker accepted its subscription on the current connection (§13.21). Each serve takes a fresh `seq` when it starts, one above every `seq` the process used under its `runtime.id`, and shows `open` 0 with it until the server sets the field, so one `(runtime.id, seq)` never names two states. It carries no prompt content and no authority. An offline record omits it. A reader learns from it that it should read the prompts (§13.22, reader rules) |
-| `agentEndpoint` | `PresenceAgentEndpoint` | MAY | `{ interrupt, turn, images, usage, setModel?, sent?, steer?, options?, setOption? }`, four required booleans and optional ones: which `agent` endpoint commands this process serves now (§13.22). `interrupt` and `turn` are true only while the connector would accept that call, `images` only with `turn` and when the harness takes images, `usage` only while the connector reports the harness's usage, `setModel` only while the connector can switch the harness's model, `sent` only while the process keeps a read-back copy of what its owner sent it, `steer` only while the connector resolves displayed runs to native turns and hands words over with the harness's own expected-turn guard, `options` only while the connector reads the harness's settings, and `setOption` only while it also writes them. A false flag means that call answers `unimplemented`, or `{ supported: false }` for `usage`. A process that predates a flag omits it, and a reader reads its absence as false. It follows what the connector runs at the moment, so it can change within a lifecycle, and the process writes presence when it does. Present under the same gate as `prompts`, with all four flags false when the process serves the endpoint and runs none of them. An offline record omits it. Absent means the process serves none of them. It carries no authority: a caller still gets the endpoint's own answer |
+| `agentEndpoint` | `PresenceAgentEndpoint` | MAY | `{ interrupt, turn, images, usage, setModel?, sent?, steer?, steerReach?, steerAs?, options?, setOption?, nativeControls?, nativeActions?, turnNow? }`, four required booleans and optional ones, and two optional words beside `steer`: which `agent` endpoint commands this process serves now (§13.22). `interrupt` and `turn` are true only while the connector would accept that call, `images` only with `turn` and when the harness takes images, `usage` only while the connector reports the harness's usage, `setModel` only while the connector can switch the harness's model, `sent` only while the process keeps a read-back copy of what its owner sent it, `steer` only while the connector resolves displayed runs to native turns and hands words over with the harness's own expected-turn guard, `steerReach` and `steerAs` only while `steer` is true and the connector can say: `steerReach` is `next-request` or `tool-boundary`, where a steer's words reach the running turn, and `steerAs` is `user` or `note`, how they show in the harness's own record, the owner's own message or a note. A connector that cannot say omits the word, and a reader treats an absent word, and one it does not know, as not known. `options` only while the connector reads the harness's settings, `setOption` only while it also writes them, `nativeControls` only while the connector reads at least one native control kind on a mesh that authenticates the owner, `nativeActions` only while it also carries out at least one native action, and `turnNow` only while the connector names the running turn and stops that turn alone. A false flag means that call answers `unimplemented`, or `{ supported: false }` for `usage`. A process that predates a flag omits it, and a reader reads its absence as false. It follows what the connector runs at the moment, so it can change within a lifecycle, and the process writes presence when it does. Present under the same gate as `prompts`, with all four flags false when the process serves the endpoint and runs none of them. An offline record omits it. Absent means the process serves none of them. It carries no authority: a caller still gets the endpoint's own answer |
 | `sent` | `PresenceSent` | MAY | `{ waiting, seq }`, what this process's read-back store holds (§13.22): `waiting` counts the items it holds `queued`, the launch's first command included, and `seq` is the store's, which moves on every change `sent` would show. Present under the same gate as `prompts`, and only while the process serves `sent`. It restarts with the store, so it means something only together with `runtime.id`. It carries no item and no authority. An offline record omits it. A reader learns from it that it should read `sent` |
 | `options` | `PresenceOptions` | MAY | `{ seq }`, the agent's settings counter (§13.22): it moves on every change `options` would show, including when a write is left unsettled and when one settles. It restarts with the runtime, so it means something only together with `runtime.id`. Present under the same gate as `prompts`, and exactly while `agentEndpoint.options` is true: the process removes it when it stops serving `options` and shows it again when it serves `options` again. An offline record omits it. It carries no setting and no authority |
+| `nativeControls` | `PresenceNativeControls` | MAY | `{ seq }`, the agent's native controls counter (§13.22): it moves on every native change the connector detects and every change of an action's state. It restarts with the runtime, so it means something only together with `runtime.id`. Present under the same gate as `prompts`, and exactly while `agentEndpoint.nativeControls` is true: the process writes the flag and the counter in one record. An offline record omits it. It carries `seq` and nothing else: no row, no state, no URL and no authority. A reader keeps only `seq`, and drops the counter from a record whose `agentEndpoint.nativeControls` is not true. A harness whose changes the connector cannot detect still moves it on its own actions only, so a reader also reads again when it opens a panel, after a write settles, on an explicit refresh and after it reconnects |
 | `ts` | number | MUST | epoch ms of last heartbeat |
 
 `AgentCard`:
@@ -499,7 +540,7 @@ is considered `offline`.
 `asleep` means the agent is not running, keeps its lifecycle, and can be woken by the Manager
 that holds it. Its messages are stored for that lifecycle (§8). A reader MUST omit `runtime`,
 `statusSince`, `activity`, `activitySince`, `activeAt`, `condition`, `environment`, `attention`,
-`channelModes`, `prompts`, `agentEndpoint`, `sent`, and `options` from an `asleep` record it accepts. A reader MUST
+`channelModes`, `prompts`, `agentEndpoint`, `sent`, `options`, and `nativeControls` from an `asleep` record it accepts. A reader MUST
 treat an `asleep` agent as addressable: a direct message, a mention and a name lookup resolve
 to it. Its name remains occupied. A reader MUST NOT treat it as running: it does not prove
 readiness, take a turn, or hold an anycast role. An `asleep` record past the liveness window
@@ -539,9 +580,9 @@ above, whose `ts` is not a finite number, whose
 and is not an object with a string `code`, whose `prompts` is present and is not an object with
 non-negative integer `open` and `seq`, or whose `agentEndpoint` is present and is not an object with
 boolean `interrupt`, `turn`, `images` and `usage` and, where present, a boolean `setModel`, `sent`,
-`steer`, `options` and `setOption`, or whose `sent` is present and is not an object with non-negative
-integer `waiting` and `seq`, or whose `options` is present and is not an object with a non-negative
-integer `seq`, and SHOULD report the rejection on their
+`steer`, `options`, `setOption`, `nativeControls`, `nativeActions` and `turnNow` and a string `steerReach` and `steerAs`, or whose `sent` is present and is not an object with non-negative
+integer `waiting` and `seq`, or whose `options` or `nativeControls` is present and is not an object
+with a non-negative integer `seq`, and SHOULD report the rejection on their
 recoverable diagnostic path. A `condition` of `null`, a bare string or an object with no `code` is dropped.
 A reader that kept a record whose `ts` is missing or text such as `"nope"` could not age it past the liveness window, so it would
 show its peer live after the key expired. Readers print the string fields as text, and an object
@@ -673,6 +714,9 @@ token.
 Space-wide defaults (`ChannelDefaults`: `replay?`, `replayWindow?`, `deliveryClass?`) live under
 the reserved key `=defaults`. Effective replay is `channel.replay ?? defaults.replay ?? true`.
 Effective delivery class is `channel.deliveryClass ?? defaults.deliveryClass ?? "durable"`.
+A plugin channel (§7.1) ignores a per-channel `ChannelConfig` entry: only the space defaults apply
+to its replay, and a post on it is never stored as a per-member copy, whatever the effective
+delivery class.
 `defaults.deliveryClass` MUST be written at space creation from the deployment profile
 (local/self-hosted ⇒ `durable`, persistence on by default; public/web-scale ⇒ `live`, durability
 opt-in per channel), so the effective default is always discoverable on the wire, never inferred
@@ -779,6 +823,134 @@ backstop re-check accepts the copy while any of its covering rows' intervals con
 subscription with `*` or the root `>` takes no durable membership: it is joined live only, and the
 client MUST say so.
 
+### 7.1 Plugin channels
+
+A space can route channels named `ext` or beginning `ext.` to a plugin rail instead of CHAT. A plugin
+channel is `ext.<plugin>.<resource...>`: a literal plugin id, with no `*` and no `>`, and a resource
+path of at least one token. Its posts are published on the `ext` subject (§3) and retained in
+`EXT_<space>` (§8).
+
+**Routing key.** An authenticated client chooses its route from the value at the key
+`=plugin-channel-space` in the channel registry bucket `cotal_channels_<space>`, which it reads from
+the stream leader on each connection. A client that is not authenticated, or that is DM-only, does
+not read it, and neither does a client whose card kind is `endpoint`. Such a client routes every
+channel on CHAT. The value is a JSON object with two fields and no others:
+`enabled` (boolean) and `epoch` (a non-negative safe integer). A key that is absent means the legacy
+route: every channel, including one named `ext`, is on CHAT. A deletion marker, a value that is not
+JSON, or a value with other fields is invalid, and a reader refuses it. `enabled: true` selects the
+plugin rail. The key is not channel configuration, and a reader of the registry skips it.
+
+**Join.** A plugin channel has no durable membership. After the read ACL check, a `durableJoin` for
+one replies `{ durable: false }` and writes no row. A client's join result for a plugin channel has
+`durable: false` and the `reason` `plugin channel posts are retained in channel history, not stored as
+individual copies`.
+
+**`readPluginMentionHistory`.** A target reads the post named by a plugin mention notice (§4) with the
+`readPluginMentionHistory` op of the `delivery` control service. The caller is the authenticated
+subject sender. The arguments are `{ channel, message, seq }`: `channel` is a concrete channel,
+`message` is the post's `id`, a non-empty string, and `seq` is a positive safe integer, the post's EXT
+stream sequence. The reply `data` is `{ item }`, where `item` is the post as a `CotalMessage`, or
+`null`.
+
+The daemon reads the caller's ACL row and requires that both its live `allowSubscribe` and its issued
+read list cover the channel. It then reads the post at `seq` on `EXT_<space>` under the channel's
+filter. `item` is that post when its `id` is `message`, its `channel` is `channel` and its `space` is
+the space; when the post at `seq` is absent or differs in any of these, `item` is `null`. A read never
+moves to a later post. After the read the daemon reads the ACL row again. The reply is the
+`access or delivery binding could not be verified` refusal below when there is no ACL row, when
+either list does not cover the channel, when the second row belongs to another lifecycle than the
+first, and when the daemon's binding to the space's plugin channel route cannot be verified before the
+read or after the second ACL read.
+
+The refusals are replies with `ok: false` and this `error`:
+
+- `readPluginMentionHistory: channel must be a non-blank string`.
+- The channel grammar's own refusal for an invalid channel, without the op name.
+- `readPluginMentionHistory: "<channel>" must be a concrete channel (durable membership is
+  per-concrete-channel, not wildcard)`.
+- `readPluginMentionHistory: expected a concrete channel, message ID and positive safe sequence`,
+  also for a `channel` that has leading or trailing white space.
+- `readPluginMentionHistory: channel is not on the isolated plugin rail`.
+- `readPluginMentionHistory: access or delivery binding could not be verified`.
+- `readPluginMentionHistory: message exceeds broker reply budget`.
+- `readPluginMentionHistory: ` followed by the message of an error raised by the ACL lookup (such as
+  two live rows for the caller) or by the read.
+
+The client reads `ok` first and, when it is false, raises the reply's `error`, or
+`readPluginMentionHistory failed` when there is none. It accepts a reply only when `data` is an object
+with its own `item` field. It maps `null` to no post. It accepts a post only when the post's `id` is
+the requested `message`, its `channel` is the requested channel, its `space` is its own space and its
+`parts` is an array, and otherwise raises `invalid plugin mention history reply`, which it also
+raises for a `data` without `item`.
+
+**Read access.** In a space whose route is enabled, a read ACL entry covers a channel only when the
+entry and the channel are on the same rail. A chat entry, including a pattern with `*` and the root
+`>`, covers no plugin channel, and a plugin entry covers no chat channel. A plugin entry covers a plugin
+channel only when both name the same literal plugin id, so `ext.slack.>` covers `ext.slack.team` and
+not `ext.other.team`. An entry that is not a plugin channel pattern, such as `ext`, `ext.>` or
+`ext.*.x`, which lack a literal plugin id, covers nothing. A family join (§7) must lie within one entry by
+the same rule. In a space whose route is not
+enabled, §7's rule applies unchanged.
+
+On a plugin channel, a `durableJoin`, a plugin mention notice (§4), `readHistory` and
+`readPluginMentionHistory` each require that both the caller's live `allowSubscribe` and its issued read
+list cover the channel. The issued read list is the list the caller's credential was minted with, and a
+plain ACL write cannot raise it.
+
+**Live delivery and history.** A client joins a plugin channel by a native core subscription to
+`cotal.<space>.ext.*.*.<plugin>.<resource...>`. That delivery is at-most-once: the copy has no ack and
+`durable: false`. A client drops its own posts. The delivery daemon writes no per-member copy of a plugin
+channel post, so a client that was not subscribed when a post was published receives it only from history
+(§8). The daemon binds one durable, `fanout`, on `EXT_<space>`, with explicit acks. It creates it to start
+at stream sequence 1, and it also accepts an existing `fanout` durable that was restored or that starts
+at the live frontier. For a plugin channel post its only effects are the mention notice to the sender
+and the plugin mention notices to the targets (§4). A stored copy addressed to a plugin channel is
+acknowledged and dropped, by the daemon's reader and by a client.
+
+The order of a join differs from §7's steps 1 and 2. The client subscribes and waits until the broker has
+accepted the subscription, then reads the last sequence of the channel's filter on `EXT_<space>` as the
+join frontier. If the effective replay (§7, from the space defaults only) is on, it reads retained posts up
+to that frontier, from the start of the retained window or from the `replayWindow` before now, and surfaces
+them with `MessageMeta.historical = true`. A later reconnect on the same route epoch reads from the
+sequence the client last reached up to the new frontier, and a reconnect with no such sequence runs the join
+replay again, whose posts are all `historical`. A post read from the last reached sequence is `historical`
+only when its `ts` is more than five minutes old; five minutes is this client's value, not a wire rule.
+
+A client deduplicates a plugin channel post by its subject and `id`, across live delivery and history,
+and an empty `id` is never coalesced (§4). The reference client keeps the most recent 8192 per channel
+and starts the set again when the route epoch changes. 8192 is this client's value, not a wire rule.
+
+**`readHistory`.** The `readHistory` op of the `delivery` control service reads `EXT_<space>` for a plugin
+channel, under the read access above. It has two refusals that carry no part of the request:
+
+- `readHistory: plugin channel authority is unavailable`, for a channel named `ext` or beginning `ext.`
+  when the daemon has not established the space's route, because it does not know it or because the space
+  is enabled and the daemon's `fanout` durable on `EXT_<space>` is not yet bound. The daemon checks this
+  before the read and also after a read on CHAT of such a name, when the route has since become the plugin
+  rail or unproven.
+- `readHistory: delivery binding could not be verified`, for a plugin channel when the daemon cannot
+  confirm, before the read or after it, that it still serves the shard on the same connection and, when
+  it validates the route, under the same admitted route.
+
+**A route the daemon has not established.** While the daemon has not established the space's route, a
+`durableJoin` for a channel named `ext` or beginning `ext.` is refused with
+`durableJoin: channel "<channel>" is not available yet. Retry the join.`, and a `listMemberships` reply
+omits the rows of such channels. For a plugin channel the daemon makes the same refusal when it cannot
+confirm its binding after reading the caller's ACL row.
+
+**The CHAT subject.** In a space whose route is enabled, a post on a CHAT subject whose channel is `ext`
+or begins `ext.` is not delivered. A client drops it, and the daemon acknowledges its CHAT fan-out entry
+without delivering it, or holds it for redelivery while the daemon has not established the route.
+
+**A changed route.** A client that has bound with a route reads the routing key again on each native
+reconnect. When `enabled` or `epoch` differs from the value it bound with, it raises
+`plugin channel routing changed; a full endpoint bind is required`. On that error, or any other failure
+to read or confirm the route at reconnect, the client closes the connection without a library reconnect
+instead of reusing its subscriptions. The delivery
+daemon raises `delivery plugin channel authority changed; a full endpoint bind is required` when the space's
+plugin channel state it reads from the leader has an `epoch` or `enabled` value that differs from the one it
+bound with, and it withholds the channels above until a full bind.
+
 ---
 
 ## 8. NATS + JetStream binding
@@ -791,6 +963,7 @@ mode.
 | `CHAT_<space>` | `cotal.<space>.chat.>` | Limits | file storage, `max_age` and `max_msgs_per_subject` from the chat history limit below, `discard=Old`, `allow_msg_ttl=false`, `allow_direct=true` |
 | `DM_<space>` | `cotal.<space>.inst.>` | Limits | file storage, `max_age` and `max_msgs_per_subject` from the DM history limit below, no Direct Get |
 | `TASK_<space>` | `cotal.<space>.svc.>` | WorkQueue | file storage, no Direct Get |
+| `EXT_<space>` | `cotal.<space>.ext.*.*.*.>` | Limits | file storage, `max_age` 30 days and `max_msgs_per_subject` 1000 in a new stream, `discard=Old`, no Direct Get; retains plugin channel posts (§7.1) |
 
 **History limits.** A space has one history limit for `CHAT_<space>` and one for `DM_<space>`. Each
 keeps an entry until the limit's count (`max_msgs_per_subject`) of newer entries share its subject,
@@ -833,7 +1006,7 @@ Durable consumers. Per-instance durables are keyed on the principal's **dash-for
 
 | Durable | Stream | Filter | Policy |
 | --- | --- | --- | --- |
-| `chathist_<owner>-<actor>-<uid>` | CHAT | one `cotal.<space>.chat.*.*.<channel>` per read | transient single-filter consumer for history reads (join-backfill / focus-recall); created per read scoped to one channel in `allowSubscribe`, then deleted; `AckNone`. History is ACL-bounded by the pinned filter, not membership-gated (§7, §9) |
+| `chathist_<owner>-<actor>-<uid>` | CHAT, or EXT for a plugin channel (§7.1) | one `cotal.<space>.chat.*.*.<channel>` per read, or on EXT one `cotal.<space>.ext.*.*.<plugin>.<resource...>` | transient single-filter consumer for history reads (join-backfill / focus-recall); created per read scoped to one channel in `allowSubscribe`, then deleted; `AckNone`. History is ACL-bounded by the pinned filter, not membership-gated (§7, §9) |
 | `dm_<owner>-<actor>-<uid>` | DM | `cotal.<space>.inst.<owner>.<actor>.>` | provisioner-created in auth mode at lifecycle activation; bind only; `DeliverPolicy.ByStartSequence` with `OptStartSeq = activationFrontier + 1`, where the **activation frontier** is the DM-stream's last sequence captured at activation (`0` on an empty stream, so the start is `1`): `ByStartSequence` is inclusive and the lifecycle interval is half-open, so the consumer starts strictly AFTER the frontier, never `All`, which would replay a recycled alias's history and the inactive-gap backlog; `AckExplicit`; `ack_wait=60000ms` |
 | `svc_<role>` | TASK | `cotal.<space>.svc.<role>.>` | provisioner-created in auth mode; bind only; `AckExplicit`; `ack_wait=60000ms`. **Intentionally role-shared, not lifecycle-scoped**: anycast work belongs to the role, and successive holders draining one pool is the contract |
 
@@ -862,10 +1035,33 @@ inherits none of its predecessor's pending state: its consumers start after its 
 activation frontier (which is ≥ the predecessor's retirement cutoff), the cutoffs bound the
 predecessor's interval, they are never the successor's start.
 
+A host MAY resolve an approved offline agent name for a signed-in sender within the sender's own
+space and owner. Presence expiry alone MUST NOT retire an address. The issuer MUST NOT resolve an
+ambiguous name, a closed conversation retained for its children, or a retired lifecycle. No lookup
+may return credentials. This lookup is optional; a sender without it MUST NOT guess a principal.
+
+In the JetStream binding, the issuer records a positive DM stream sequence for an activation marker
+on `cotal.<space>.inst.dm-fence.<owner>-<actor>-<lifecycleUid>`. The marker is not a DM. Before
+activating a successor, the issuer MUST invalidate the predecessor's marker. Before releasing the
+new address or credentials, it MUST verify that the successor's original inbox starts strictly
+after the new activation marker. Binding again to the same durable does not move its start. A
+restore may recreate the durable at a later acknowledgement checkpoint. That checkpoint does not
+prove when the address was issued. Before admitting senders to a restored DM stream, the host MUST
+reconcile its restored markers with current issuer state and invalidate any superseded revisions.
+Closing the address MUST invalidate it even if the host keeps other resources for children. A host
+that cannot enforce these conditions across issuance, retirement and restore MUST NOT enable lookup.
+
+The sender publishes the DM on the ordinary unicast subject under its own identity. The broker MUST
+compare the current sequence of the recipient's marker with the resolved sequence in the same
+operation that appends the DM. A failed comparison stores nothing. A missing marker, an uncertain
+lookup, or a broker refusal MUST NOT lead to an unconditional send. A storage acknowledgement does
+not confirm delivery; a missing acknowledgement leaves the outcome unknown.
+
 **Durable backstop (§4).** The per-subscriber durable copy is a delivery contract, not a pinned
 layout: each member has a private durable store, written on publish for a `durable` channel's current
 members and, for an `@mention` on a `live` channel, for each mentioned target authorized to read that
-channel (its `allowSubscribe` covers it), so an authorized but offline target still receives it. The
+channel (its `allowSubscribe` covers it), so an authorized but offline target still receives it. A
+plugin channel (§7.1) writes no such copy. The
 agent holds **no content-bearing read** on this mixed store. A **trusted reader** (the server-side
 delivery daemon) pulls each pending entry, re-authorizes `(instance, channel, message)` against the
 member's **current read ACL** and, for `durable`-channel fan-out entries, its **membership interval**
@@ -1139,7 +1335,7 @@ elapsed time and decoded size. The reference client uses five seconds and 64 KiB
 
 **On by default.** A space is provisioned with decentralized JWT auth. Open unauthenticated
 dev mode is available but out of scope for the security claims here. *(Informative
-operator-facing views of this section: [docs/identity-and-auth.mdx](docs/identity-and-auth.mdx),
+operator-facing views of this section: [docs/identity-authority.mdx](docs/identity-authority.mdx),
 [docs/channels-and-permissions.mdx](docs/channels-and-permissions.mdx); the threat model is
 [docs/security.mdx](docs/security.mdx).)*
 
@@ -1170,13 +1366,14 @@ credential diverge (§2): the principal keys subjects/durables/presence; the con
 
 | Profile | Application publish | Read surface | Notes |
 | --- | --- | --- | --- |
-| `agent` | own `chat.<owner>.<actor>.<ch>` for each `allowPublish` channel (post ACL, default-deny), `inst.*.*.<owner>.<actor>`, `svc.*.<owner>.<actor>`; endpoint request forms per minted capability (`ep.one`/`ep.all`/`ep.inst` with the capability's authz-mode/target pattern, caller triple `<owner>.<actor>.<uid>` pinned; `describe` by default; `epj` submissions for journaled capabilities; §13.9); own presence key | own `_INBOX_<connId>.>` + own endpoint reply rail (`ep.reply.*.*.*.<owner>.<actor>.<uid>.*`, exact arity); channel live tail via native `sub.allow` subscriptions to `chat.*.*.<channel>` per `allowSubscribe` (wildcards preserved); `STREAM.INFO` (stream-level state only, no body read) on `CHAT` and the world-readable KVs, plus `TASK` when the credential carries a `role`; presence and channel-registry KV watches, including create/info of their client-managed ordered consumers on those two streams only, and no `CONSUMER.DELETE` on either; CHAT history via single-filter `chathist_<owner>-<actor>-<uid>` creates, one per `allowSubscribe` channel (ACL-bounded); a credential minted from an interactive ledger row also subscribes `chat.<owner>.*.events.<owner>.*` and holds one `chathist_` create with that filter (§13.21); own lifecycle-scoped `dm_…`/`svc_…` bind-only; durable backstop via own bind-only lifecycle-scoped `dlv_…` DELIVER consumer, **no** grant on the mixed pre-auth fan-out stream; granted record-key/event-topic read subtrees per capability | read bounded by `allowSubscribe`; no watch-consumer delete: the broker removes a watch's ordered consumer at its inactive threshold, and a client treats a refused delete of its own watch consumer as that outcome (Appendix B); durable copies re-authorized (current ACL + membership + lifecycle) by the trusted reader before the `dlv` handoff; no Direct Get; DM/TASK/DLV create denied. The `manager-caller` view narrows this endpoint control set to `ep.inst.manager.<managerInstanceId>.<command>` only, plus the exact instance `describe`, contract reads, own reply/progress rows, and own inbox. It carries no agent messaging, delivery, class, or scatter rows. When the actor holds `spawn`, the view also carries `status`, `models`, `resolve-cwd`, `list-dir`, `harness-commands` and `ps` on that instance. The first five are the reads a launch there needs. `ps` lists the caller's own agents, because the manager bounds it to the caller's owner unless the caller holds `admin`. When the actor holds `admin`, the view also carries the operator instrument set on that instance, which includes these reads and `slots`. No other scope adds any of them, and no view gains `slots` from `spawn`. A view minted from an interactive ledger row carries `inspect` and `ps` on that instance whatever its scope, and owner-mode `despawn`, `attach`, `input` and `interrupt`, the target owner pinned to the caller's own (§13.21). |
+| `agent` | own `chat.<owner>.<actor>.<ch>` for each `allowPublish` channel (post ACL, default-deny), `inst.*.*.<owner>.<actor>`, `svc.*.<owner>.<actor>`; endpoint request forms per minted capability (`ep.one`/`ep.all`/`ep.inst` with the capability's authz-mode/target pattern, caller triple `<owner>.<actor>.<uid>` pinned; `describe` by default; `epj` submissions for journaled capabilities; §13.9); own presence key | own `_INBOX_<connId>.>` + own endpoint reply rail (`ep.reply.*.*.*.<owner>.<actor>.<uid>.*`, exact arity); channel live tail via native `sub.allow` subscriptions to `chat.*.*.<channel>` per `allowSubscribe` (wildcards preserved); `STREAM.INFO` (stream-level state only, no body read) on `CHAT` and the world-readable KVs, plus `TASK` when the credential carries a `role`; presence and channel-registry KV watches, including create/info of their client-managed ordered consumers on those two streams only, and no `CONSUMER.DELETE` on either; CHAT history via single-filter `chathist_<owner>-<actor>-<uid>` creates, one per `allowSubscribe` channel (ACL-bounded); a credential minted from an interactive ledger row also subscribes `chat.<owner>.*.events.<owner>.*` and holds one `chathist_` create with that filter (§13.21); own lifecycle-scoped `dm_…`/`svc_…` bind-only; durable backstop via own bind-only lifecycle-scoped `dlv_…` DELIVER consumer, **no** grant on the mixed pre-auth fan-out stream; granted record-key/event-topic read subtrees per capability | read bounded by `allowSubscribe`; no watch-consumer delete: the broker removes a watch's ordered consumer at its inactive threshold, and a client treats a refused delete of its own watch consumer as that outcome (Appendix B); durable copies re-authorized (current ACL + membership + lifecycle) by the trusted reader before the `dlv` handoff; no Direct Get; DM/TASK/DLV create denied. The `manager-caller` view narrows this endpoint control set to `ep.inst.manager.<managerInstanceId>.<command>` only, plus the exact instance `describe`, contract reads, own reply/progress rows, and own inbox. It carries no agent messaging, delivery, class, or scatter rows. When the actor holds `spawn`, the view also carries `status`, `models`, `resolve-cwd`, `list-dir`, `harness-commands` and `ps` on that instance. The first five are the reads a launch there needs. `ps` lists the caller's own agents, because the manager bounds it to the caller's owner unless the caller holds `admin`. When the actor holds `admin`, the view also carries the operator instrument set on that instance, which includes these reads and `slots`. No other scope adds any of them, and no view gains `slots` from `spawn`. A view minted from an interactive ledger row carries `inspect` and `ps` on that instance whatever its scope, and owner-mode `despawn`, `attach`, `input` and `interrupt`, the target owner pinned to the caller's own (§13.21). When that row's scope holds `spawn`, the view also carries `harness-sessions` on that instance (§13.22); no other view carries it. |
 | `observer` | none | chat, CHAT history, presence, channel registry | DMs invisible |
 | `admin` | none | whole space live tap plus DM history | plaintext god-view, opt-in |
 | `transfer-writer` | one carried transcript's chunk and meta subjects in one manager instance's transfer bucket (§8) | a last-message Direct Get on those two subjects | one-shot per CLI call, minted after the transcript is hashed; no consumer and no other object |
 | `dm-reader` | `CONSUMER.INFO` and `CONSUMER.MSG.NEXT` on its own lifecycle-scoped `dm_…`, and its `$JS.ACK` subtree | own `_INBOX_<connId>.>` | no message publish, presence, channel, CHAT, `dlv_`, `$JS.API.INFO` or stream INFO row; bound to the bearer's expiry |
 | `agent-caller` | the principal-route `owner` row for each command the `agent` cluster admits with `owner`, over the agents under its own owner (§13.21) | own `_INBOX_<connId>.>` and its own principal-route reply read | static mint only, with a lifecycle UID; no presence, channel, delivery or serve row |
 | `transfer-reader` | the stock delete marker on its own transfer bucket's meta subjects | its own `OBJ_cotal_xfer_<space>_<instanceId>` stream: info, message get, its push consumer, purge | one-shot per `transcript-receive` or sweep; no other instance's bucket |
+| `presence-keeper` | `$KV.cotal_presence_<space>.<owner>.<actor>` for one target alias and `$JS.API.INFO` | own `_INBOX_<connId>.>` only | one-shot, one-hour default; the broker checks the subject, not the KV operation, payload, or target lifecycle (§13.6, Appendix B) |
 | scoped host profiles | least-privilege per function | least-privilege per function | The former allow-all `manager` is **deleted**; its host duties split into scoped, single-function creds (`supervisor`, `provisioner`, `delivery`, `membership-rw`, `operator`, `purger`, `teardown`, `channel-writer`, …). No allow-all credential exists. Appendix B summarizes them; the concrete grant lists are **generated from the §13.9 ownership matrix** into `provision.ts` (the matrix is the single oracle; `provision.ts` is its artifact, Appendix B its summary). |
 
 A Manager with explicit `execution: "none"` MUST construct no Runtime or connector workload.
@@ -1257,6 +1454,23 @@ spawn that sets such a mode off, `false` or the choice's `default`, launches. It
 host. It checks against the last catalog it
 read and reads one only when it holds none for the harness files it would launch. A resumed seat
 replays its recorded modes, and a connector that no longer renders them refuses the resume.
+Revision 59 adds the `harness-sessions` launch read, defined with the agent's commands (§13.22,
+saved sessions before launch), and the connector-owned `launchOptions["seat-mode"]` value it lists.
+Every revision 58 command keeps its schemas, digests and capability. `spawn`'s schema is unchanged:
+its `resume` MAY name an `ncs1_` handle, and its `launchOptions` MAY carry `seat-mode`.
+Revision 62 adds an optional live `source` pin to `harness-sessions`. It changes no other command
+or grant.
+Revision 63 adds the optional `outline` request and the `outline` and `outlineUnreadable` reply
+fields to `run-status`. It changes no other command or grant.
+Revision 64 adds the optional `variant` to the closed `show-persona` output. It is the stored
+template's variant, not the connector's default. The Manager MUST omit it if the template has no
+variant. The command keeps its existing visibility rules, and `list-personas` is unchanged.
+Revision 65 adds the optional `agents` field to a `run-status` step row: the handles
+(`name#lifecycleUid`) of the agents the step produced or addressed. A settled `spawn` or
+`participant` names the agent it made. A `turn`, `ask` or `monitor` names the agent it addressed
+once its handler has bound it, and a `notify` names every agent it told. The field is read from
+what the run already records, so a step recorded before its handler bound an agent has none. It
+changes no other command or grant, and no one who may read a run.
 
 On such a runtime, a caller-supplied persona `config` override MUST be refused before resolving,
 checking or reading its host path. Every path shape MUST receive `failed-precondition` and the
@@ -1660,7 +1874,7 @@ Test vectors use these sample principals (`<owner>.<actor>`); `<ownerA>` = `u_aa
 - Bob: `<ownerB>.bob`
 - Reviewer role: `reviewer`
 
-Subject parsing. `parseSubject` **splits only** (§3): it recovers tokens by prefix and per-kind arity
+Subject parsing. `parseSubject` **splits only** (§3, except `ext`): it recovers tokens by prefix and per-kind arity
 but does NOT validate the owner token: a well-formed *split* is necessary, not sufficient, for a
 subject to be surfaced as a delivery. The last row shows an old-shape alias that split-parses yet MUST
 be dropped at the surfacing boundary (§9):
@@ -2004,6 +2218,72 @@ liveness precondition, MAY skip only holders in a cursor whose complete binding 
 restart from empty progress on any mismatch, and MUST reopen only after every current holder
 verifies. Cleanup occurs after reopen; a cursor that
 cannot be deleted cannot authorize a later freeze because that freeze has a different gate revision.
+
+**Broker-enforced revocation of a superseded serve family.** A ledger revoke denies new issuance;
+it does not stop the broker accepting a static JWT already issued. A composition MAY inject a
+broker revocation step into the endpoint barrier and reconciler; when it does:
+- Each serve JWT is minted on a fresh user key, and its `epcred` row records the key as
+  `credentialKey` together with the JWT's `iat`. The two are present together or not at all.
+- After the ledger revoke and before any eviction, the step adds every superseded key to the
+  space account's `revocations` with `at = max(now, row.exp)`. NATS refuses every JWT on the key
+  with `iat <= at`, and no JWT on a superseded key is minted again, so the entry cannot refuse a
+  successor. The barrier returns from the step only after the broker answered the update.
+- A row without `credentialKey` (written before keys were recorded) contributes the key bound to
+  that exact row by retained evidence (a credential whose digest is the row's `credentialId`). A
+  key is never derived from `holderPrincipal`. A row expired more than 60 s ago is skipped; any
+  other unbound row refuses, the gate stays frozen, and the refusal names when the last such row
+  expires. Once the broker has answered the update that revokes a recovered key, the step records
+  that key and its JWT's `iat` on the row, so a later takeover reads a keyed row whose key is
+  already revoked. A row that already records another key refuses and is not overwritten.
+- Eviction and its verification key on the user key (CONNZ `authorized_user`), not the
+  principal, because a successor shares the principal. The repair cursor then also binds the
+  sorted superseded key set (`userKeys`) and records `revokedKeys`, `verifiedKeys` and any
+  `recoveredCredentialId`; these fields are absent when no step is injected.
+- The self-hosted step is the only writer of the account claim besides `auth revoke-credential`;
+  both take the space's claim lock and write only the space's account record. It publishes to
+  one proven standalone server (§13.13) and refuses otherwise. It pushes as a `$SYS` user signed
+  with the broker's system-account seed. A root takes that seed from its space's trust record or
+  its spaces' retained records, since every space on a root shares the system account; an
+  unreadable account record, or a seed that names another account or does not derive it, refuses
+  before anything is written. A root none of whose spaces retained the seed composes no step for a
+  daemon-served endpoint: its takeovers evict the superseded family as before this step existed,
+  without refusing it at the broker, and the daemon logs the reason once, with the rotation that
+  would retain a seed where one is open to that root. Composing no step never settles what an
+  earlier step started, and never stands in for a root that can run it. A space with an
+  unanswered publication note, a space with no trust record, and a stripped signer, which never
+  hosts the broker, each compose the step, which refuses on that cause once it has keys to
+  revoke; an op whose repair cursor already recorded keys for the step refuses an attempt that
+  composes none. One update is in flight per
+  account. Before a push is sent, a durable note records it unconfirmed with the broker run's
+  `server_id`; only "jwt updated" clears the note. While the note names the current run, every
+  later publication refuses. Only a proven replacement of the same controlled broker clears it: the
+  same address and a new `server_id`, and on a root its own records pin the broker process the push
+  went to (kept in the note, only when that process held the address's listening socket) as exited,
+  and now pin a different, running process that holds that listening socket. Where the listener's
+  holder cannot be read (anything but a loopback address on Linux) a root never recovers by itself,
+  and the refusal names the note to remove once the broker run is known to be over. An injected
+  composition must supply its own proof of replacement, and without one never clears the note.
+- Every repair of a family whose registrations run the step runs it too (the reconciler and the
+  operator's gate repair), and refuses with the step's reason rather than reopen on the ledger
+  revoke alone.
+- A recovered pre-upgrade key may already carry an entry an operator wrote before its last JWT
+  was minted; that one entry is raised to the row's `max(now, exp)` and never lowered. Every other
+  existing entry stands.
+- Pruning. An entry protects every JWT on its key whose `iat` is at or before its `at`, so it can
+  be dropped only once every such JWT has expired. A daemon-served endpoint mints each serve JWT
+  on a fresh key, and records that key and the JWT's expiry where it mints it. No other key is
+  recorded, and `auth mint --identity` refuses to sign a recorded key again. A recorded key is spent once its expiry is more than 600 seconds past by the proven
+  broker's own clock, read from that server's replies to the topology proof. In each claim write,
+  under the claim lock, the step neither adds a spent key's entry nor keeps one, so the entries of
+  a family's retained historical rows do not pile up. Every other entry is kept: an operator's
+  entry, a raised entry for a recovered pre-upgrade key, and any key no mint recorded. Nothing is
+  spent when the broker's clock cannot be read, or reads as anything but an RFC 3339 date-time.
+  A record that does not read refuses the step, as does a key named twice.
+- Boundary: a broker that `cotal up` started is restarted by `cotal up`, which renders its
+  configuration from the saved claims. An external reload of a MEMORY-resolver broker re-reads
+  the configuration last rendered and re-admits keys revoked since, until the next `up`.
+- A caller that injects no step keeps the ledger revoke plus principal-keyed verified eviction
+  above.
 
 A standalone user-authorized service gate adds `authorityFamily: "service"` and a required
 `serviceAuthority` value. Its closed fields are `v: 1`, `assignmentDigest`, native
@@ -2998,8 +3278,8 @@ A responder MAY distribute its scatter and instance rails within a queue group n
 forms, one more token, the caller's issued `<generation>` (32 lowercase hex characters), placed
 between `<uid>` and `<nonce>` on every request and reply form. The legacy `ep.` rail and the
 `ep.v1.` rail are disjoint subject spaces at the broker: an issued credential holds rows on the
-versioned rail only, a legacy credential holds rows on the legacy rail only, and an endpoint
-serves both. A responder derives the reply subject from the authenticated request subject on
+versioned rail only, a legacy credential holds rows on the legacy rail except for the listing
+generation grants in §13.15, and an endpoint serves both. A responder derives the reply subject from the authenticated request subject on
 whichever rail it arrived, generation included. `v1` versions the rail encoding, not the
 protocol.
 
@@ -3887,9 +4167,32 @@ family expires or is revoked, the host's verified revocation path closes it; a l
 requires a new successful prepare/activate operation. Same-owner descendant provisioning is
 host-validated at every request, and loss of that validation also refuses a new start or restart.
 
+`keepPresence` is a one-shot `manager-service-authority` operation for a remote Manager to keep a
+sleeping seat's presence. In the closed version 1 registration envelope it MUST carry
+`{ registrationProof, serveEpoch, keeper: { id, target: { owner, actor, lifecycleUid } } }`.
+`serveEpoch` is a non-negative safe integer. `keeper.id` is a fresh public user nkey distinct from
+the standing identity keys. Other operations MUST NOT carry top-level `serveEpoch` or `keeper`.
+
+The host MUST verify the registration proof for the authenticated owner and Manager lifecycle,
+require `target.owner` to equal that owner, and check that the Manager's serve gate is open for its
+server-derived serve principal at `serveEpoch`. It MUST read the target's `lifecycleHeadKey(owner, actor)`
+from the records stream leader and require an active head with the supplied `lifecycleUid`. The
+environment-manager authority family cannot use this operation. The host checks the active lifecycle;
+the holding Manager is responsible for checking that the seat is asleep and writing `status: "asleep"`.
+
+The host signs the one-shot `presence-keeper` JWT for `keeper.id`. Before releasing it, it MUST
+commit a sibling issuance under the observed gate in `epcred.manager.<instanceId>.<credentialId>`.
+The ledger holder's actor is `remoteManagerKeeperActor(instanceId, target.actor)`, separate for each
+Manager instance and target alias and distinct from the serve actor. The result echoes `serveEpoch`
+and `keeper` and contains only `credentials.presenceKeeper: { jwt, exp }` in its credential set.
+The JWT does not give the keeper the seat's own credential or broaden the Manager's standing grants.
+`evict-family-principal` can verify disconnection of the keeper holder without evicting the serve
+principal. For a preloaded JWT, a verified disconnect proves connection absence at the end of the
+scan. It does not revoke the JWT or prevent it from reconnecting before expiry.
+
 **Platform control registration.** A platform-run control manager registers, activates, renews,
 and retires through the same typed `prepare → activate → renew` protocol and operations as the
-remote manager service above: `session`, `retire`, `transferReader`, `renewStandingBundle`, `renewRunDriver`, the
+remote manager service above: `session`, `retire`, `keepPresence`, `transferReader`, `renewStandingBundle`, `renewRunDriver`, the
 host-owned maintenance operations, retained-agent validation, the goal-index scan, admin
 authorization, and run admission and attempt. Each request rides inside one closed
 `platform-control-authority` envelope that adds only the space, the assigned account, and the
@@ -4260,6 +4563,14 @@ incarnation (advanced epoch) refuses old-epoch grants, and a same-name successor
 
 ### 13.7 Contracts and discovery
 
+Manager revision 60 adds optional `resumeVersion: 3` to `prepare-preservation`. A coordinator
+sends it only when its fetched input contract accepts it. A Manager requires this declaration
+before it prepares a cut with more than 50 seats. Such cuts carry a `cotal-manager-resume/v3`
+inventory and a version 2 local resume descriptor. Smaller cuts keep their existing format.
+Manager `status` may include `slotLimit` for an unfiltered caller: the startup `maxAgents`, an
+`aboveLimit` boolean, and an optional `warning` about the saved setting. The limit governs new
+spawns, not activation of retained seats.
+
 **Clusters.** An endpoint's surface is a set of composable **capability clusters**, each
 `{ urn, revision, attributes[], commands[], events[] }`:
 
@@ -4494,8 +4805,9 @@ refs) or referencing other contract-store artifacts **by digest** only. `$id`/`$
 MUST NOT occur. Contract identity is the **closure digest** (above): the digest of the
 manifest naming the complete resolved closure, not of the root document alone. Registration-time bounds (loud `contract-invalid`, distinct from
 invocation-time `bad-request`): document ≤ 256 KiB, closure ≤ 1 MiB, nesting ≤ 32, ref chain
-≤ 32, bounded pattern complexity, compile/validation time budgets, and a bounded compiled-schema cache (reference: 256-entry LRU) (§13.8). Runtime
-validation at the serving boundary is mandatory: args before any effect, replies against the
+≤ 32, bounded pattern complexity, compile/validation time budgets, and a bounded compiled-schema cache (reference: 256-entry LRU) (§13.8).
+Explicit repetition counts in schema patterns MUST NOT exceed 100,000.
+Runtime validation at the serving boundary is mandatory: args before any effect, replies against the
 output schema. Authoring tooling is free (the reference implementation authors in Zod); the
 wire artifact and validation semantics are the JSON Schema documents themselves.
 **Every command declares BOTH an input and an output schema**: a side with no payload
@@ -4575,7 +4887,7 @@ unsplit atomic keys the table marks: the `lifecycle` head, `govern`, `uid`, `obl
 | `govern` | `govern.<endpoint>`; the endpoint's **governance head**: a **single unsplit key** (NOT `.spec`/`.status`-split), value = the endpoint's MONOTONIC binding map, command to governed URN set, the NORMATIVE **admission-policy selector** `{ enforcedPolicyKey, enforcedPolicyRevision, pendingPolicyKey?, pendingPolicyRevision? }` (§13.6: `enforcedPolicyKey` is the exact records key of the immutable `policy` record currently governing admission and `enforcedPolicyRevision` its store revision, so any implementer selects the endpoint-wide enforced policy WITHOUT per-instance guesswork; a mutation stages `pendingPolicy…` and promotes it into `enforcedPolicy…` only after the endpoint's obligation drain, so the selector alone decides which revision governs during the drain window), plus whatever internal serialization state the provisioner's registration CAS needs (that state is non-normative: a second implementer may linearize registration with a different slot shape and conform, provided every registration contends on this head under its frozen gate through spec publication, the policy selector fields carry the meaning above, and the external guarantees hold). One of those external guarantees is LIVENESS of the linearization itself, and it is normative however the slot is shaped: an in-flight registration that stops before its spec publication MUST NOT block the endpoint's registrations permanently. Whatever state a registration holds on this head, an implementation MUST be able to decide that state ABANDONED from durable facts rather than from a liveness probe, and a later registration MUST then be able to take it. The reference implementation decides it by comparing the held state's recorded gate generation against the holder's live issuance gate: a gate that has reopened past it proves the hold can never complete, since completion requires that same generation still frozen. An implementation that cannot make that determination MUST refuse rather than take the hold, because an in-flight registration and an abandoned one are otherwise indistinguishable, and taking a live one would put two registrations through the linearization point at once. Enforcing the governed-attachment no-strip/no-downgrade mandate (Traits, below) is a HISTORY-bearing, ENDPOINT-WIDE property: a fresh instance, a remove-then-re-add, or a concurrent registration must not launder a governed binding away, so this head is also the endpoint's **registration linearization point**. Writer: the provisioner registration path ONLY (§13.9); NEVER-DELETED, per the `lifecycle`-head discipline |
 
 | `run` | `run.<endpoint>.<runId>`; a **workflow run's** last-value-wins state beside its append-only step journal (§14). `.spec`/`.status`-split, and the split is load-bearing: the spec is what the run IS, decided once at start and never rewritten (`{ v: 1, run, pins, createdAt }`, the resolved PIN SET of §14.3), the status is what it is DOING (`{ v: 1, observedSpecRevision, state, holder, epoch, fencingToken, journalHigh, at, failure? }`), so a lease renewal can never rewrite the pins. A `failed` status MAY carry `failure: { code?, message }`, the error the program failed with: its `L` code when it has one, and its message, at most 4000 characters. No other state carries it, and a reader MUST NOT require it, because a status written before it existed has none. `<runId>` is an id token minted by the DRIVER, never caller-supplied and **never reused**: a run is never re-run under its own id (that is a fork, and a fork takes a new id), so a deleted `run` key staying closed is correct and no generation token is owed. A fork's child is a new run under a new id and this revision records no lineage on it (§14.3); a later revision that adds a parent field puts it on the SPEC half and never the status half, because parentage is decided at creation and a status-half lineage could name a different parent after a takeover. Writer: the run driver's commit path ONLY (§13.9) |
-| `answer` | `answer.<endpoint>.<token>.<answerId>`; a checkpoint's ANSWER payload beside its one-use settle fact (§13.6, `answerId`/`settledAnswerId`): a **single unsplit key**, create-only, never updated and never deleted, value `{ v: 1, token, answerId, value?, artifact?, by, at, supersedes? }` (`supersedes` only on an amendment, §14.5). **Keyed per answer rather than per presenter because a workflow checkpoint's holder is the run driver and every resolver reaches the checkpoint through it, so every presenter is the same principal**: a presenter-keyed slot collapses to one, two racing resolvers overwrite it, and the settlement then selects whichever answer was written last rather than the one that won. `<answerId>` is derived from the answer's own content (§14.5), so a retry after a crash lands on its own record with its own bytes; an amendment's is minted fresh per filing (§14.5). Writer: the run driver's commit path ONLY (§13.9) |
+| `answer` | `answer.<endpoint>.<token>.<answerId>`; a checkpoint's ANSWER payload beside its one-use settle fact (§13.6, `answerId`/`settledAnswerId`): a **single unsplit key**, create-only, never updated and never deleted, value `{ v: 1, token, answerId, value?, artifact?, by, at, supersedes? }` (`supersedes` only on an amendment, §14.5). **Keyed per answer rather than per presenter because a workflow checkpoint's holder is the run driver and every resolver reaches the checkpoint through it, so every presenter is the same principal**: a presenter-keyed slot collapses to one, two racing resolvers overwrite it, and the settlement then selects whichever answer was written last rather than the one that won. `<answerId>` is derived from the answer's own content (§14.5), so a retry after a crash reuses the original record; an amendment's is minted fresh per filing (§14.5). Writer: the run driver's commit path ONLY (§13.9) |
 | `notice` | `notice.<endpoint>.<runId>.<addresseeId>.<noticeId>`; one bounded decision a workflow told one agent (`notify`, [`spec/cotal-lang.md`](spec/cotal-lang.md) §6.8), filed onto the run and rendered ahead of that agent's next turn, never a channel message. `.spec`/`.status`-split: the spec is the notice (`{ v: 1, run, step, addressee, fact, at }`) and is create-only, the status is its consumption (`{ v: 1, consumedAt, by, observedSpecRevision }`). **`<addresseeId>` is a digest of the agent's name and never the name, because an agent name is dotted and a dot is the key separator**: a raw name re-tokenizes the key into a key of another shape, and mangling it destroys the identity being keyed on; a reader holding the handle re-derives the same token (§14.5), so per-addressee enumeration stays one prefix scan. `<noticeId>` is derived from the step's request id and the addressee, so a `notify` re-run after a crash lands on the same records. Writer: the run driver's commit path ONLY (§13.9) |
 | `migration` | `migration.<endpoint>.<runId>.<migrationId>`; one run's move onto edited source ([`spec/cotal-lang.md`](spec/cotal-lang.md) §11.2): what the divergence-and-orphan check found, which refusals a person overrode, and who they were. `.spec`/`.status`-split: the spec is the REPORT (`{ v: 1, run, fromHash?, toHash, at, consumedThrough, orphans[], overrides[], actor }`) and is create-only, the status is the APPLICATION (`{ v: 1, appliedAt, by, observedSpecRevision }`) and names the driver that advanced the run. Its own kind because it is neither half of the run record: a migration is append-only history with an actor on it, and a run can migrate more than once, so the status half would let the second erase the first and the spec half cannot be written twice. **`<migrationId>` is a digest of the report's own content and never a counter**, because a migration is decided by a dry walk a crash can force to be re-run, so the same decision must land on the same record rather than filing a second one, and a counter would need a second arbiter for a fact the content already determines (§14.5). **The application is create-only for the same reason the notice's consumption is**: two drivers racing to advance one run both find no status and both write, and the store decides which one moved it. Writer: the run driver's commit path ONLY (§13.9) |
 
@@ -5996,8 +6308,8 @@ issuance never retries on the legacy rail. The `agent` profile and every other v
 apart from a listing generation's rows (below).
 
 **Listing issuance.** A credential on the legacy rail MAY carry one **listing generation**. It lets
-the credential ask the registry's `endpoints` question (§13.20) and nothing else on the versioned
-rail. The issuer adds three rows: the request publish for `registry` `endpoints` on the `one` route
+the credential ask the registry's `endpoints` question (§13.20) on the versioned rail. The issuer
+adds three baseline rows: the request publish for `registry` `endpoints` on the `one` route
 of `ep.v1` under the listing generation, the reply subscribe on that caller's own `ep.v1` reply rail,
 and the per-key `DIRECT.GET` of the listing's accepted row. That row's token is the first 32
 lowercase hex characters of SHA-256 over `"cotal.listing.v1\0"`, the connection id, `"\0"`, and the
@@ -6016,6 +6328,14 @@ credential MAY instead carry the `endpoints` request row on its own generation. 
 fixed at its first issuance, so a renewal of a credential issued without it stays byte-identical.
 An issued credential without that row has no listing generation either. A client reports any
 credential whose `endpoints` request publish the broker refuses as having no listing binding.
+
+For channel display labels (§13.24), a user-auth credential that has a ledger row and holds `tags`
+also holds the five `auth` request rows of `label-add`, `label-remove`, `label-set`, `label-list` and
+`label-list-many` on that listing generation. A principal with no ledger row, such as a chat session,
+receives none of these rows. A credential of an interactive grant with `admin` also holds the sixth
+row, `label-purge`, and the `channel-purger` view holds that one row and no other label row. The generation binds the exact actor
+grant and root credential. Reuse requires matching sources as well as an identical ceiling.
+Static credentials and elevated user-auth views other than `channel-purger` do not receive the label request rows.
 
 **Platform-owned user supervisor.** A trusted host composition MAY issue the closed manager-service
 registration material for one ordinary derived owner without that owner's IdP proof. This is an
@@ -6463,8 +6783,10 @@ An open broker provides no such isolation. A writer may publish only its own pri
 Publication is on by default where the connector maps payloads. Withholding MUST preserve the
 ordinary tool start, end and result-status events. A space policy requiring withholding MUST NOT
 be weakened by a seat. Cotal's registered tool inputs and results MUST be excluded by tool identity,
-not by scanning their text. Native connector mapping and qualification determine which other tools
-are supported; this revision does not claim complete connector coverage.
+not by scanning their text. Exclusion uses the bare tool name regardless of the MCP server name, so
+tools that share a registered Cotal tool's name are excluded as well. Native connector mapping and
+qualification determine which other tools are supported; this revision does not claim complete
+connector coverage.
 
 The reference emitter bounds the encoded frame by the live broker maximum and the positive
 `max_msg_size` and `max_bytes` limits of the payload stream, which requires one replica. If a frame
@@ -6804,7 +7126,7 @@ validators of §13.2, so `<pUid>` is a lifecycle UID and no row can name the sen
 | Mint | Serve rows | Caller rows |
 | --- | --- | --- |
 | User-auth, ledger row of kind `managed-agent` | yes | none |
-| User-auth, ledger row of kind `interactive` | yes | `owner` rows for `describe`, `prompts`, `prompt`, `prompt-answer`, `commands`, `command`, `command-cancel`, `command-state`, `interrupt`, `set-name`, `turn`, `usage`, `set-model`, `set-label`, `sent`, `sent-item`, `steer`, `options` and `set-option`, and the reply read |
+| User-auth, ledger row of kind `interactive` | yes | `owner` rows for `describe` and for every `agent` command whose declaration admits `owner` (§13.22): at revision 13 `prompts`, `prompt`, `prompt-answer`, `commands`, `command`, `command-cancel`, `command-state`, `interrupt`, `set-name`, `turn`, `usage`, `set-model`, `set-label`, `sent`, `sent-item`, `steer`, `options`, `set-option`, `native-controls`, `native-action`, `native-action-state`, `model-choices` and `turn-now`, and the reply read |
 | Static `agent` mint | yes, unless the issuance it renews was made without them (§13.15) | none |
 | Static `agent-caller` mint | no | the same `owner` rows and the reply read |
 | Open mesh | no rows exist | |
@@ -6946,22 +7268,25 @@ The endpoint `agent` on the principal route (§13.21) is the command set an agen
 questions its harness stops to ask (a tool permission, a question, a plan to approve, a form),
 about the harness commands and skills it runs, about its turns, about what its harness reports of
 its usage, about the model it runs, about its display name and label, about what its owner sent
-it, about the turn it is running, and about its harness's settings. Its contract is a core constant:
-cluster URN `ai.cotal.agent`, revision 10, every schema closed and frozen, nothing published
+it, about the turn it is running, about its harness's settings, and about its harness's native
+controls. Its contract is a core constant:
+cluster URN `ai.cotal.agent`, revision 13, every schema closed and frozen, nothing published
 to the contract store. A caller embeds the artifacts and pins their digests. Every command is
 ephemeral and untargeted. The prompt commands declare `authorities: ["owner", "grant"]`; `commands`,
 `command`, `command-cancel`, `command-state`, `interrupt`, `set-name`, `turn`, `usage`, `set-model`,
-`set-label`, `sent`, `sent-item`, `steer`, `options` and `set-option` declare `authorities: ["owner"]`,
+`set-label`, `sent`, `sent-item`, `steer`, `options`, `set-option`, `native-controls`, `native-action`
+`native-action-state`, `model-choices` and `turn-now` declare `authorities: ["owner"]`,
 so only the owner runs an agent's commands, gives it a turn, steers its turn, stops its turn, reads
-its usage, switches its model, reads or changes its settings, renames it, labels it or reads back what
-it sent. The owner
+its usage, lists or switches models, reads or changes its settings, reads or acts on its native controls,
+renames it, labels it or reads back what it sent. The owner
 calls from an interactive session on a user-auth space and from its `agent-caller` on a static space;
 on an open mesh any client calls (§13.21).
 
 Revision 2 adds `commands`, `command`, `command-cancel` and `command-state`, revision 3 adds
 `interrupt`, revision 4 adds `set-name`, revision 5 adds `turn` and `usage`, revision 6 adds
 `set-model`, revision 7 adds `set-label`, revision 8 adds `sent` and `sent-item`, revision 9 adds
-`steer`, and revision 10 adds `options` and `set-option`. The earlier commands and their digests are
+`steer`, revision 10 adds `options` and `set-option`, revision 11 adds `native-controls`,
+`native-action` and `native-action-state`, revision 12 adds `model-choices`, and revision 13 adds `turn-now`. The earlier commands and their digests are
 unchanged, so a caller pinned to an earlier revision still calls them. An agent that serves an earlier
 revision
 answers a command it lacks with `unimplemented`, `not-executed`.
@@ -6987,6 +7312,11 @@ answers a command it lacks with `unimplemented`, `not-executed`.
 | `steer` | `agent.turn.steer` | `{ text, run: { threadId, runId }, key }` | `{ id, delivered: "running-turn" }` |
 | `options` | `agent.options.read` | `{}` | `{ supported: false, runtime, seq, unlisted? }` or `{ supported: true, runtime, seq, options: SessionOption[], unlisted? }` |
 | `set-option` | `agent.options.write` | `{ id, value }` | `{ runtime, seq, written, options: SessionOption[], unlisted? }` |
+| `native-controls` | `agent.native.read` | `{ runtimeId, kind, resourceId?, cursor?, limit? }` | `{ runtime, kind, revision, items, nextCursor? }` |
+| `native-action` | `agent.native.write` | `{ runtimeId, revision, key, action, resourceId, args }` | `{ runtime, key, state: NativeActionState }` |
+| `native-action-state` | `agent.native.read` | `{ runtimeId, key }` | `{ runtime, key, state: NativeActionState }` |
+| `model-choices` | `agent.model.read` | `{ query? }` | `{ runtime, items: { model, variants: string[] }[], more }` |
+| `turn-now` | `agent.turn.now` | `{ text, images?, key }` | `{ id, stopped, where, ahead?, as }` |
 
 `prompts` lists at most 32 prompts in `open`, those that are `open` or `sent`, and at most 32 in
 `closed`, the last prompts of this runtime to close. `runtime` is the `id` and `startedAt` of the
@@ -7316,9 +7646,22 @@ stops, and its outcome leaves with the process.
 | `steer` | `run` is not the run the harness is running | `failed-precondition`, `not-executed` |
 | `steer` | Another steer is still with the harness | `unavailable`, `not-executed` |
 | `steer` | Under 11 s of the request's time is left | `unavailable`, `not-executed` |
-| `steer` | The harness refused the words before its queue, or its turn guard refused them | `failed-precondition`, `not-executed`, with one `steer-state` detail |
+| `steer` | The connector holds the words in its own list and the harness has not taken them | `unavailable`, `unknown`, with one `steer-state` detail, state `pending`: the words are accepted and not yet in the turn |
+| `steer` | `key` names an earlier steer whose words are `pending` | `unavailable`, `not-executed`, with one `steer-state` detail, state `pending` |
+| `steer` | 5 steers are `pending` | `resource-exhausted`, `not-executed`; no key is bound |
+| `steer` | The harness refused the words before its queue, or its turn guard refused them, or the turn ended before the connector's list reached it | `failed-precondition`, `not-executed`, with one `steer-state` detail |
 | `steer` | The harness failed, or did not answer within 10 s | `internal`, `unknown`, with one `steer-state` detail: the words may have arrived |
 | `steer` | Otherwise | `ok`, with `{ id, delivered: "running-turn" }`: the harness enqueued the words into that turn |
+| `turn-now` | The caller principal is the agent itself | `permission-denied`, `not-executed`, whatever its row |
+| `turn-now` | The agent's connector has no `turn`, no stop, no handle of the running turn, or cannot now | `unimplemented`, `not-executed` |
+| `turn-now` | `images` is given and the harness takes none | `unimplemented`, `not-executed` |
+| `turn-now` | `text` is empty and no image is given | `bad-request`, `not-executed` |
+| `turn-now` | The agent is stopping | `unavailable`, `not-executed` |
+| `turn-now` | Under 11 s of the request's time is left | `unavailable`, `not-executed` |
+| `turn-now` | `key` names earlier words other than these | `bad-request`, `not-executed`, with one `turn-now-key-conflict` detail `{ kind, heldId }` |
+| `turn-now` | `key` names the same words, or the request is a second delivery of the same envelope `id` | the first request's answer; nothing more is queued |
+| `turn-now` | The agent holds 256 `turn-now` records, or 8 commands and turns wait | `resource-exhausted`, `not-executed` |
+| `turn-now` | Otherwise | `ok`, with `{ id, stopped, where, ahead?, as }` once the stop answered |
 | `options` | The caller principal is the agent itself | `permission-denied`, `not-executed` |
 | `options` | The agent's connector cannot read its settings, or cannot now | `unimplemented`, `not-executed` |
 | `options` | The agent is stopping | `unavailable`, `not-executed` |
@@ -7372,6 +7715,32 @@ together, and `command-state` and `command-cancel` take its `id` with the same s
 `started` says the harness accepted the turn; it does not say the turn finished. The harness's
 refusal is `refused`, `failed-precondition`, and nothing started.
 
+**Turning now.** `turn-now` gives the agent a turn on its owner's own words ahead of every queued
+command, turn and waiting message, and stops the turn it is running. `text` and `images` are as
+`turn` takes them. In one step the agent puts the item at the front of the queue `command` and `turn`
+use, behind earlier `turn-now` items, takes its connector's handle of the turn running, and asks the
+harness to stop that turn only. A turn that ended first is not stopped, and a turn that starts after
+the step is never stopped. Until the stop answers, at most 10 s, the agent starts no item, this one
+included, so a stop can never reach the owner's new words: a stop that names no turn can at worst
+find the turn already ended and stop nothing. The reply follows the stop's answer at once. `stopped`
+is `interrupted` when the harness stopped the turn, `idle` when none ran, `refused` when the harness
+did not accept the stop and nothing changed, and `unknown` when the harness failed or did not answer
+within 10 s and the turn may have stopped. `where` is the item's place then: `started` when the
+harness accepted the words, `taken` while it is being asked, or `queued`. `ahead`, present exactly
+with `queued`, counts the items that start first: earlier `turn-now` items, and 1 for the running
+turn when `stopped` is `refused` or `unknown`. After `refused` or `unknown` the words stay at the
+front and start when that turn ends, and `command-cancel` with the `id` removes them like any queued
+turn. `as` says how the harness takes the words: `user` as the owner's own message, or `note` as a
+plugin's note. The agent replies within 10 s of the request, so a caller sets a deadline of at
+least 11 s, and SHOULD wait 15 s as for other commands. `key` is 16 to 64 characters of
+`[A-Za-z0-9_-]` that the caller makes for this one request. A key binds when its words are queued and
+keeps that first answer: a repeat with the same key and words, and a second delivery of one envelope
+`id`, answer the first answer and queue nothing. The agent holds a key and an envelope until 60 s
+after the later of the last deadline of a request that met it and the stop's answer, and holds at
+most 256 such records. The `id`, `command-state`, `command-cancel` and `sent` treat the item as a
+`turn`. An agent serves `turn-now` only when its connector names the running turn and either its
+harness stops that turn alone or the connector checks the handle in the same step as the stop.
+
 **Sent.** `sent` and `sent-item` read back what the owner sent the agent, so a reload, a second
 device or a resumed session shows the owner's own words and commands. The agent keeps a read-back
 store per endpoint open, fed by the queue `turn` and `command` share: each accepted turn and command,
@@ -7383,8 +7752,10 @@ the launch's first command included, is one item under the `id` its reply carrie
   moves on every change a list would show, and `runtime` is the presence `runtime`'s `id` and
   `startedAt`. `n`, `seq`, `accepted` and `dropped` only grow within one endpoint open; a later open
   starts an empty store whose `seq` starts above every `seq` the runtime used.
-- **An item.** `id`, `n`, `kind`, `status` and `at` are required. `kind` is `turn` or `command`;
-  `steer` is reserved for a later revision, and a revision 8 agent never lists one. `status` is the
+- **An item.** `id`, `n`, `kind`, `status` and `at` are required. `kind` is `turn`, `command` or
+  `steer`. A steer is an item from the moment its words are handed over, under the `id` its answer
+  names: it starts `taken`, never `queued`, carries its words as `preview`, its `key` and the `run` it
+  was for, and has no cancel. A revision 8 agent never lists one. `status` is the
   `CommandState` kind; `code` is present only with `refused` (`not-found`, `failed-precondition`,
   `unavailable`) or `unknown` (`internal`). `at` is the acceptance time. A turn carries `preview`, 1
   to 200 code points of its text, absent when the text is empty, `images`, 1 to 16, absent for none,
@@ -7392,7 +7763,10 @@ the launch's first command included, is one item under the `id` its reply carrie
   transcript, fixed at acceptance. A command carries `target` and `name`, `args: true` when its args
   were non-empty, and `output: { bytes }`, the UTF-8 size of the answer it took (0 for an empty
   answer), absent before any. `run` is `{ threadId, runId, messageId? }`, each `[^\s\p{C}]{1,128}`,
-  where the item's turn shows in the agent's event transcript, absent while unplaced.
+  where the item's turn shows in the agent's event transcript, absent while unplaced. A steer's
+  `run` gains `messageId` once its words were appended: the id of the message they show as in that
+  run. It stays absent when the connector cannot name that id, and a caller ties a steer to a
+  transcript message only by an equal `messageId`.
 - **What `sent-item` returns.** The item's `state` with its message, `text` (a turn's words or a
   command's args, when there are any), and `output` (a command's answer, when it reported one). A
   body is marked in `cut` as `{ of, kept }`, its UTF-8 bytes as accepted and as returned, exactly when
@@ -7428,7 +7802,21 @@ session's cost so far, `amount` a non-negative number and `currency` an ISO 4217
 harness has not reported yet is absent, so `{ supported: true }` alone means nothing is known yet. The
 agent waits at most 10 s for the harness.
 
-**Models.** `set-model` switches the model and the variant the agent's harness runs, from its next
+**Models.** `model-choices` searches the selectable model IDs of the launch-owned running harness.
+It does not start a harness, make a model request, select a model, or reuse a launch or machine catalog.
+`query` has at most 256 characters and no control, format or line separator characters. Trim its
+leading and trailing spaces and match a case-insensitive substring. With no query all models match.
+An exact case-sensitive match comes first, then model IDs in string order. At most 32 distinct models
+are returned. `more` means other models match, and the caller can refine the search. Each model row
+contains only its model ID and at most 16 distinct explicit variant IDs in string order. An empty
+variant list still permits the model default. The ID bounds match `set-model`. The reply names the
+addressed runtime and is at most 192 KiB. No response includes provider settings, keys, headers,
+location or raw errors. Unsupported connectors and open meshes answer `unimplemented`; a model
+locked by launch policy answers `failed-precondition`; an unreadable or displaced inventory answers
+`unavailable`. An answer too large to represent is `resource-exhausted`. These refusals are
+`not-executed`. The read authorizes nothing about a later write.
+
+`set-model` switches the model and the variant the agent's harness runs, from its next
 turn at the latest. A harness that takes the switch within a running turn runs the rest of that turn
 on it from its next model request. `model` is at most 256 characters and `variant` at most
 64, neither holding whitespace or a Unicode category C character. An absent `model` keeps the model
@@ -7466,13 +7854,30 @@ answers it keeps for second deliveries, and its refusals before a hand-over. At 
 is refused `resource-exhausted`, unless an earlier step refuses the request, and an answer is given
 but not kept. `error.outcome` describes the request that drew the reply, so a request that met a held
 key is `not-executed`, and the steer's own state is in its one detail: `{ kind:
-"ai.cotal.agent.steer-state", id, state, code? }`, `state` one of `handed-over`, `delivered`,
+"ai.cotal.agent.steer-state", id, state, code? }`, `state` one of `handed-over`, `pending`, `delivered`,
 `refused` and `unknown` and `code` exactly with `refused`; or `{ kind:
 "ai.cotal.agent.steer-key-conflict", heldId, heldState }` naming the steer the key is bound to. A
 refusal from `steer` carries at most one detail, and a refusal before the hand-over carries none.
 `delivered` means the harness enqueued the words into that turn, not that the model read them.
 A connector serves `steer` only when its harness offers an expected-turn guard, a success it emits
-only after the words are in that turn's queue, and refusals it emits only when they are not. `text`
+only after the words are in that turn's queue, and refusals it emits only when they are not. A
+connector that cannot enqueue the words at once, because the harness takes a person's words only at a
+boundary of the turn, holds them in its own list and says so: the agent answers `unavailable`, `unknown`,
+with a `steer-state` detail whose state is `pending`, which means the words are accepted and are not yet
+in the turn. That answer frees the one hand-over slot, and the key stays held, with at most 5 steers
+pending at once; a sixth is refused `resource-exhausted`, `not-executed`, and binds no key. When the
+connector learns that the harness accepted the words for that turn, the steer is `delivered`. A
+harness that carries the words with the turn's next request reports its acceptance of them and not
+that a request carried them, so `delivered` on such a seat says the first and never the second; when the turn ended or the
+harness refused the words first, it is `refused` with `failed-precondition`, nothing was enqueued and
+the words are dropped; when the connector cannot tell, it is `unknown`, never `delivered`. A repeat of
+the request under the key reads the state the steer is in, and no other state replaces `delivered`,
+`refused` or `unknown`. Each steer is an item of the read-back store from its hand-over (above),
+`taken` while it is `handed-over` or `pending`, `started` when `delivered`, `refused` with its code
+when `refused`, and `unknown` when `unknown`, and each change moves the store's `seq`, so a reader that
+follows `sent` learns of it without asking for the key. A reader that does not know `pending` reads a
+detail whose state it does not know as no state. On a mesh that keeps no read-back copy the words of a
+dropped steer are not kept and the key is the only way to ask. `text`
 is 1 to 16,384 code points, each run id a token of at most 128 code points with no white space
 and no control, format, surrogate, private-use or unassigned code point. The agent waits at most 10 s
 for the harness before it replies, and a refusal message is at most 512 UTF-8 bytes. A steer is
@@ -7559,6 +7964,138 @@ command. `interrupt` never moves a command's state:
 a `taken` or `started` command whose turn it stops keeps its state, and a `queued` command stays
 queued. A command queued behind a turn that never ends waits until the owner interrupts that turn.
 
+**Native controls.** `native-controls` reads the native controls of the agent's harness as closed,
+typed rows: its MCP servers, its extensions and skills, its saved sessions and their history, its
+checkpoints, its tasks, its accounts, its rate limits, its permission rules, its hooks and its
+settings. `native-action` carries out one offered action on one row, and `native-action-state` reads
+how far an action got. They are never a generic native request: every kind, action, scope, state and
+argument is a closed enum or a bounded field of the revision 11 schemas, and nothing carries a native
+command, a path, a native id or a schema generated from the harness. An action never starts a turn.
+
+All three take `runtimeId`, the presence `runtime.id` the caller pinned. A request whose `runtimeId`
+is not the serving runtime's is `failed-precondition`, `not-executed`. Opaque tokens use
+`[A-Za-z0-9_-]`: a resource id is 16 to 96 characters, issued by the connector and bound by it to the
+row's kind, native identity and scope; a revision is 16 to 64; a cursor is 24 to 96; a `key` is 16 to
+64, made by the caller for one action.
+
+| `kind` | Row fields beside the common header | Actions its rows offer |
+| --- | --- | --- |
+| `mcp` | `origin` (`configured` or `catalog`), `transport` (`stdio`, `http`, `sse`, `sdk`, `other`), `connection` (`connected`, `connecting`, `disconnected`, `failed`, `needs-auth`, `disabled`, `unknown`), `enabled?`, `tools?` | `mcp-enable`, `mcp-disable`, `mcp-reconnect`, `mcp-remove`, `mcp-sign-in` on a configured row; `mcp-add` `{ name? }` on a catalog row only |
+| `extensions` | `category` (`plugin`, `skill`, `extension`, `output-style`), `enabled?`, `version?`, `origin?` (`installed`, `catalog`, `builtin`) | `extension-install`, `extension-remove`, `extension-enable`, `extension-disable`, `extension-reload` |
+| `sessions` | `state` (`saved`, `active`, `archived`, `unknown`), `updatedAt?`, `current?: true`, `parentId?` | `session-rename` `{ title }`, `session-archive`, `session-unarchive` |
+| `history` | `role` (`user`, `assistant`, `system`), `text` (0 to 4096 code points), `at?`, `cut?: true`, `checkpointId?` | none |
+| `checkpoints` | `checkpointType` (`conversation`, `files`), `at?`, `sessionId`, `filesAffected?` | `checkpoint-preview`, `checkpoint-restore` `{ previewKey }` |
+| `tasks` | `taskType` (`agent`, `background`, `terminal`, `goal`), `state` (`running`, `completed`, `failed`, `stopped`, `unknown`), `parentId?`, `startedAt?` | `task-stop` |
+| `accounts` | `state` (`signed-in`, `signed-out`, `managed`, `unknown`), `provider?` | `account-sign-in`, `account-sign-out` |
+| `limits` | `unit` (`percent`, `requests`, `tokens`), `used?`, `limit?`, `resetAt?` | none |
+| `rules` | `effect` (`allow`, `ask`, `deny`), `subject`, `editable` | `rule-remove`, `rule-set-effect` `{ effect }` |
+| `hooks` | `event`, `enabled?`, `editable` | `hook-enable`, `hook-disable` |
+| `settings` | `setting` (`[a-z0-9-]{1,64}`), `value` (a boolean or a token), `choices?` (1 to 16 unique values of the value's type), `editable` | `setting-set` `{ value }`, offered only with `choices` |
+
+Every row has the header `id`, `title` (1 to 120 code points), `description?` (1 to 240), `scope`
+(`session`, `project`, `profile` or `managed`) and `actions`: at most 16 offers, each `{ action,
+availability: "enabled" }` or `{ action, availability: "locked", reason }`, one per action and only of
+the row's kind. An action the connector does not carry out is left out, never offered locked. An
+action with no arguments takes `args: {}`. Text fields are one line with no Unicode category C
+character, except that history `text` keeps newlines. A timestamp has the one form of this section;
+a count is 0 to 2^31 - 1, a measured number 0 to 2^53 - 1, and a `percent` 0 to 100. An optional
+field is absent when the harness does not know it, never a made-up false or zero. A row carries no
+URL, configuration, header, email, workspace id, credential, command text, raw native id or path.
+
+`kind: "catalog"` takes no `resourceId`, `cursor` or `limit` and lists the kinds the seat serves, in
+the table's order, as `{ kind, writable }`; `writable` says the connector carries out at least one
+action of that kind other than `checkpoint-preview`. It never says the caller may. `history` requires
+`resourceId`, a row of the latest `sessions` view; every other kind refuses it. `limit` is 1 to 32,
+20 when absent. A page carries at most `limit` rows, each at most 24576 bytes of JSON, and the whole
+reply at most 196608 bytes and never above the connection's `max_payload`. A page that does not fit
+is `resource-exhausted`, `not-executed`; a longer history text is cut and marked `cut: true` by the
+connector. `nextCursor` names the next page of the same native view and expires 120 s after it was
+issued: an expired or forgotten cursor is `not-found`, a cursor of another kind, resource or page size
+is `bad-request`, and a next page from a view that changed meanwhile is `failed-precondition`. The
+caller then reads from the first page. A failed or unanswered read is `unavailable`, `not-executed`,
+never an empty page; an empty page is a real empty view and grants nothing. The agent waits at most
+10 s for the harness, and a read that breaks the row schema or the rules below is `internal`.
+
+The rules the schemas cannot make, which the agent checks before it replies and a reader before it
+renders: each action at most once in a row and of the row's kind; a `catalog` MCP row offers only
+`mcp-add` and a `configured` one never offers it; a `settings` row offers `setting-set` only with
+`choices`, its choices are unique and hold its `value`; a `limits` row's `used` is not above its
+`limit`; each row id at most once in a page.
+
+`revision` names one kind's view in this runtime. A detectable native change makes every earlier
+revision stale and forgets every cursor, and so does a serve that stops or starts: a read still in
+flight then answers `failed-precondition`, `not-executed`, and leaves no cursor and no view behind. A
+revision is never reissued after a change, even when the connector names the same view again. A
+`history` page belongs to the `sessions` view its `resourceId` came from, and a changed `sessions`
+view ends its paging. Of two first pages of one kind, the one requested later holds admission; the
+other answers `failed-precondition`. The agent validates a whole page and measures the reply before it
+keeps any cursor or view of it, and keeps its own copy of each row's offers and choices, so a row
+the connector changes afterwards changes nothing it admits. `native-action` names the revision it was offered under,
+and is refused before the harness is asked, `not-executed`, and without binding its key:
+
+| Case | Result |
+| --- | --- |
+| The caller principal is the agent itself | `permission-denied` |
+| `runtimeId` is not the serving runtime's | `failed-precondition` |
+| The mesh does not authenticate the owner, or the connector serves no native controls now | `unimplemented` |
+| The agent is stopping | `unavailable` |
+| `key` names an earlier action with another action, resource, revision or args | `bad-request` |
+| `key` names an earlier action, from another envelope or another caller | `failed-precondition`; its state stays readable |
+| `key` names an earlier action, from the same caller triple and the same envelope `id` | that action's current state, `ok` |
+| The connector does not carry out this action | `unimplemented` |
+| The runtime holds 256 action records | `resource-exhausted` |
+| `revision` is not the latest view of the action's kind | `failed-precondition` |
+| `resourceId` is not a row of that view | `not-found` |
+| The row does not offer the action, or offers it `locked` | `failed-precondition` |
+| `setting-set`'s value is not one of the row's choices | `bad-request` |
+| `checkpoint-restore`'s `previewKey` is not this runtime's live, restorable preview of that row | `failed-precondition` |
+| Another action of this runtime is still with the harness | `unavailable` |
+| Under 11 s of the request's time is left | `unavailable` |
+| Otherwise | the action is handed to the harness and the key binds |
+
+One action of a runtime is with the harness at a time. It stays with the harness from the hand-over
+until the harness settles it, also after the agent answered `unknown`, and no timeout ends that. The
+connector checks the row against native state again when it acts, and its launch policy decides
+which actions it offers at all. Once the key bound, `native-action` answers `ok` with
+`{ runtime, key, state }`:
+
+```ts
+type NativeActionState =
+  | { status: "applying" }                       // with the harness, not settled
+  | { status: "applied" }                        // the harness confirmed the effect
+  | { status: "refused"; code: string; reason: string }  // the harness proved it had no effect
+  | { status: "unknown" }                        // the outcome is not known
+  | { status: "authorizing"; url: string; expiresAt: string }  // mcp-sign-in and account-sign-in only
+  | { status: "preview"; restorable: boolean; filesAffected?: number; reason?: string; expiresAt: string };  // checkpoint-preview only
+```
+
+`code` is one of `bad-request`, `not-found`, `failed-precondition`, `permission-denied`,
+`unavailable`, `unimplemented` and `resource-exhausted`; `reason` is one line of 1 to 240 code
+points, the agent's own, never the harness's words. The agent waits at most 10 s for the harness:
+an action it has not answered by then reads `unknown`, a later answer to the hand-over changes
+nothing, and only a later native outcome moves it to `applied` or `refused`. `applying` and
+`authorizing` move the same way. A hand-over answer the agent cannot check (an expiry that is not a
+time, a preview without a boolean `restorable`, a link that breaks the rule below) reads `unknown`.
+No reply, refusal message or log line carries connector text: an error, a refusal reason or a
+reason the connector serves nothing now stays with the connector.
+
+`url` matches `^https://[A-Za-z0-9\[-][!$-?A-~]*$` and is at most 2048 bytes: lowercase `https`,
+then printable ASCII with no `"`, no `#` (no fragment) and no `@` (no user info). The agent
+and every reader check this same rule. The owner opens it once to sign in on the agent's host. It
+appears only in a `native-action` or `native-action-state` reply, never in presence, a log, an event
+or a message. Once `expiresAt` passes, at most 300 s after it was issued, the state becomes
+`unknown`, the URL is gone and the presence counter moves, whether or not anyone read it. A
+`preview` changes nothing and expires within 120 s; `checkpoint-restore` takes its key.
+`native-action-state` answers the current state of a key this runtime holds, and `not-found` for one
+it does not. A caller whose `native-action` reply was lost reads it there on the same runtime, and
+never sends the action again under a new key. Records last as long as the runtime, settled ones
+included, and another runtime never knows them.
+
+The connector opts in on its dispatcher with the kinds it reads, the actions it carries out, an
+optional cause that it serves none now, and an optional change signal. The endpoint serves the three
+commands only on a mesh that authenticates the owner: on an open or shared-token mesh, and for a
+connector that serves no kind, all three answer `unimplemented`, `not-executed`.
+
 **What the agent serves now.** The agent's presence `agentEndpoint` field (§6) says which of
 `interrupt`, `turn`, images with a turn, `usage`, `set-model` and `sent` it serves at the moment, and
 its presence `sent` field (§6) counts the items its store holds `queued` and carries the store's
@@ -7623,6 +8160,95 @@ follows it with `command-state` as it follows any command.
 While the agent waits for its harness to run commands, the first command reads `queued`. An agent
 that never serves its endpoint never runs it, and `command-state` then gets no answer.
 
+**Saved sessions before launch.** A launcher lists the saved sessions a harness keeps for a directory,
+and forks one into a new agent, through the Manager that launches it. Both are part of the Manager
+contract (§13.6). A connector lists saved stores only when it implements `Connector.sessions`.
+Revision 62 also lets a connector with `supportsSnapshotFork` offer a live source. Without a
+supported store or live source the read answers `supported: false`.
+
+The Manager command `harness-sessions` is an untargeted ephemeral read with capability
+`manager.sessions.read`. It MUST be minted only into a `manager-caller` view issued from an
+`interactive` ledger row whose scope holds `spawn`, pinned to that view's one instance (§13.21). It
+MUST NOT be minted into a managed agent's view, a static mint, an operator instrument, or any
+standing or workflow grant. The Manager MUST answer it only when the caller's owner is the owner it
+is registered for. A Manager registered for no single owner, a runtime that starts seats outside its
+host and NONE answer `unimplemented`, `not-executed`. Its closed input is
+`{ agent: string, cwd: string, cursor?: string, limit?: integer, source?: { actor, uid, runtimeId } }`.
+`agent` is 1 to 64 characters, `cwd` an absolute directory on the Manager's host of at most 1024
+characters that it resolves as `resolve-cwd` does, `cursor` 24 to 96 base64url characters, and `limit`
+1 to 32, default 20. `source` uses the principal actor, lifecycle UID and runtime token grammars
+(§13.1, §13.22). It cannot be combined with `cursor`. Its closed output is:
+
+```ts
+{
+  modes?: { id: string; label: string }[];  // 1 to 8; id [a-z0-9-]{1,32}; label 1 to 80 characters
+  sessions:
+    | { supported: true; items: { handle: string; title: string; updatedAt?: string; state: "saved" | "active" | "archived" | "unknown" }[] }  // at most 32
+    | { supported: false; reason: string };
+  nextCursor?: string;
+}
+```
+
+`modes` lists the values the connector takes in `launchOptions["seat-mode"]` on this host, its
+default first. It is absent when the connector offers no selector. On a runtime that does not run
+the seat as the local `pty` child it lists only the default. `items` are the sessions the harness
+keeps for exactly that directory in the store a seat started there would read, newest first. A
+`title` is text with control characters removed, at most 120 code points. `updatedAt` is an RFC 3339
+UTC time with milliseconds, absent when the harness gives none. No reply carries a harness session
+id, a path or a transcript. A Manager MUST replace a title that contains the session id, the
+canonical `cwd`, the connector's store identity or the host's home directory. `supported: false` says
+why the connector offers none, in the Manager's own words. A connector that did not answer is
+`unavailable`, never an empty list. A connector's rejection text and its own `supported: false`
+reason MUST NOT reach a reply; the Manager keeps them in its host log. A refused `cwd` names only the
+value the caller sent. A longer list carries `nextCursor`; a request that passes it with the same
+caller, `agent` and `cwd` receives the next page, once, within 120 s, and any other use is
+`not-found`, including a `cwd` that does not resolve. The Manager checks the cursor, its caller and
+its `agent` before it resolves `cwd`, and a refused use leaves the cursor its page. A Manager MUST NOT
+drop a live handle or cursor before its 120 s end: a listing that would hold more than the Manager
+keeps is refused `resource-exhausted`, `not-executed`, and issues nothing. The read starts no model
+and changes no saved state.
+
+A connector's listing names the native store it read, a string that stays the same for the same
+store and differs for any other, and each session's revision in that store, which changes on any
+write to the record. Neither leaves the Manager's host. A listing without a store identity is
+`internal`.
+
+`handle` is `ncs1_` followed by 24 to 96 base64url characters, opaque to the caller. A `spawn` whose
+`resume` starts with `ncs1_` names a handle. Before anything is provisioned, the Manager MUST resolve
+it to the session it was issued for only when that same Manager process issued it within 120 s, to
+the same caller triple, for the connector and canonical `cwd` the spawn resolves, and either no
+spawn request took it or this same request took it. For a store listing, the Manager MUST then list
+the connector's sessions again and refuse when the listing names another store or none, or that session is gone, or
+its revision or `updatedAt` changed. The Manager claims the handle for the request before that
+listing and, after it, MUST check again that the handle is still held, still claimed by this request
+and not expired, so two requests at once never both resolve it and a listing that ends after the
+120 s refuses. A listing that failed releases a claim the same request made. Every refusal is
+`failed-precondition`, `not-executed`, and MUST NOT fall back to reading the value as a session id.
+For an admitted handle, the Manager passes the resolved native id and host-only `resumeFromHandle`
+to the connector. The connector can refuse launch options that would select a different store or
+source or bypass the fork. The flag is neither a wire argument nor a persisted launch field.
+If the connector supports side-effect-free launch validation, the Manager validates the resolved
+handle launch before provisioning the seat.
+The resolved id forks as any `resume` does: the source session is not written. A Manager that
+restarts holds no handle. A `resume` that does not start with `ncs1_` is unchanged.
+
+A live `source` MUST name a seat that the answering Manager runs on its host for this owner,
+connector and canonical directory. The Manager MUST verify the runtime on the seat's authenticated
+local control endpoint. A live read yields one opaque row and no cursor, or `supported: false` if
+that source is unavailable. The handle binds the same caller and spawn request as a store handle,
+plus the seat's lifecycle, runtime and export digest. On redemption the Manager MUST obtain bytes
+matching that digest and confirm it is still the same local seat before provisioning. If the source
+changed or is unavailable, the handle is revoked and the caller must list again. The connector forks
+the captured bytes in an independent destination. The source ID, export digest and bytes MUST NOT
+appear in mesh replies or retained launch state. Recovery reopens the destination only.
+
+A `spawn` that names `launchOptions["seat-mode"]` MUST be refused before anything is provisioned
+when the connector lists no seat modes or does not list that value, and when the value is not the
+default and the runtime does not run the seat as the local `pty` child. A preserved-Manager resume
+checks the same at preflight and again just before each seat launches, against the connector and
+runtime as they are then. A spawn that names no seat mode keeps the connector's default. The connector
+consumes the value and never passes it to the harness as an argument.
+
 **Reader rules.**
 
 - A reader MUST drop a value that does not match the closed schemas, and a prompt with two options
@@ -7663,21 +8289,31 @@ that never serves its endpoint never runs it, and `command-state` then gets no a
 
 **Contract note.** The names in this section are drafts: the endpoint `artifacts`, its eight
 commands, the capability token `artifacts`, the credential profiles `artifact-data` and
-`artifact-sweeper`, the three index buckets, and the audit event `artifact.unconfirmed-commit`. They
-may change before they are declared stable.
+`artifact-sweeper`, the three index buckets, the audit event `artifact.unconfirmed-commit`, and, from
+revision 3, the input `accept`, the value `link`, the reply fields `upload`, `link` and `length`, and
+the refusal messages of the direct path. They may change before they are declared stable.
+
+**Revision 3 (contract note).** Revision 3 adds a direct path for a store that takes bytes itself, so
+that no artifact byte passes through the server or the broker. `put-begin` and `fetch-chunk` gain an
+optional input `accept`, a list that may hold `link`. On a store that takes bytes directly,
+`put-begin` answers with a short-lived upload link and `fetch-chunk` with a short-lived link for one
+byte range, in place of `put-chunk` and inline `data`. On any other store, revision 3 behaves exactly
+as revision 2, whether or not `accept` is sent. No command is added and no capability row changes.
+Revision 2 callers are unchanged on a store without the direct path. On a direct store they are
+refused by name, never served through the server.
 
 The endpoint `artifacts` serves the bytes an `artifact` part (§5) references. Its contract is a core
-constant: cluster URN `ai.cotal.artifacts`, revision 2, every input schema closed. Every command is
+constant: cluster URN `ai.cotal.artifacts`, revision 3, every input schema closed. Every command is
 ephemeral and untargeted. The reference serves it from the delivery daemon, only when asked
 (`cotal up --serve artifacts`); a daemon not asked serves nothing new.
 
 | command | input | output | repeat-safe |
 |---|---|---|---|
-| `put-begin` | `{name, mediaType, size, digest}` | `{uploadId}` | no |
+| `put-begin` | `{name, mediaType, size, digest, accept?}` | `{uploadId, upload?}` | no |
 | `put-chunk` | `{uploadId, seq, data}` (`data` base64, at most one raw chunk) | `{received}` | no |
 | `put-commit` | `{uploadId}` | `{digest, size}` | no |
 | `fetch-begin` | `{digest, channel}` | `{name, mediaType, size}` | yes |
-| `fetch-chunk` | `{digest, channel, offset}` | `{data, complete}` | yes |
+| `fetch-chunk` | `{digest, channel, offset, accept?}` | `{data, complete}` or `{link, length, complete}` | yes |
 | `list` | `{channel, limit?, after?}` | `{rows, next?}` | yes |
 | `confirm-attach` | `{digest, channel, seq}` | `{}` | no |
 | `pin` | `{digest, channel}` | `{}` | no |
@@ -7744,7 +8380,74 @@ finished and was never confirmed by its committer, the server emits the audit ev
 `artifact.unconfirmed-commit {digest, principal, lifecycleUid}`. The reference emits it as a named
 line in the daemon's log; no audit stream carries it.
 
+**Direct path (revision 3).** A store MAY take bytes directly. On such a store no artifact byte
+passes through the server or the broker, and the server signs short-lived links after the same checks
+as above. `accept` is a list that may hold `link`; a caller that sends it states that it can use a
+link. A store without the direct path answers as revision 2 whether or not `accept` is sent. On a
+direct store:
+
+- `put-begin` without `accept: ["link"]` is refused (`failed-precondition`, `not-executed`): `put-begin:
+  this space's store needs a client that uploads directly; nothing was staged`. With it, the server
+  writes the upload's record before it signs, and the reply carries `upload: {url, headers,
+  expiresAt}`: one PUT, with the declared SHA-256, the length, create-only and
+  `content-type: application/octet-stream` signed in.
+- `put-chunk` is refused: `put-chunk: this space's store takes uploads directly; nothing was staged`.
+- `put-commit` asks the store for its own record of the upload and commits only when it holds a
+  full-object SHA-256 equal to the declared digest and the declared length. A missing upload while its
+  link may still be used is `put-commit: the upload has not arrived at the store; send it, then commit
+  again` (`not-executed`), and the upload stays open. An ambiguous answer is `put-commit: the store did
+  not answer; retry` (`not-executed`). A mismatch is a named refusal (`… the store holds <n> bytes, not
+  the declared <m>`, `… the store recorded no SHA-256 for the upload`, `… the store did not record a
+  full-object SHA-256 for the upload`, `… the store does not hold the declared bytes`), the upload
+  ends, and the refusal carries `outcome: unknown` because that is a write. The uploaded object is
+  removed only once its link can no longer start a request, so the link cannot store it again. A store-side `412` or a
+  lost reply to the PUT is not proof of anything: only the store's record decides. A commit retried
+  after a lost reply returns the same `{digest, size}` for at least 7 days. Possession is written only
+  after the server read back a durable copy of this caller's own upload with the declared SHA-256.
+- `fetch-chunk` without `accept: ["link"]` is refused after the read check: `fetch-chunk: this
+  space's store needs a client that downloads directly`. With it, the reply is `{link: {url, headers,
+  expiresAt}, length, complete}` for one closed range of at most 8 MiB. At `offset` equal to the size
+  the reply is `{data: "", complete: true}`. Each range repeats the read and attachment checks.
+- A link starts no request after `expiresAt`, which is at most 5 minutes after it is issued. A link
+  MUST NOT be written into a message, a history row or a log. A client MUST refuse a redirect, MUST
+  require `206` and the asked `Content-Range` on a range, and MUST verify the whole artifact against the
+  digest.
+- Possession and reservation rows record the epoch of the kept object they were written for. A
+  possession counts for `confirm-attach` and `pin`, and a reservation protects the bytes, only at the
+  current epoch. `confirm-attach` consumes the caller's reservation only when it is the one written
+  with the possession that authorized it. A lapsed reservation is deleted only if it has not changed
+  since it was read.
+
+**Store ownership.** A space's artifact index belongs to one store. The direct path's generation
+marker exists exactly when the index belongs to a direct store, and its `configId` names which one;
+with no marker the index belongs to the default store. A server MUST NOT serve a store that does not
+own the index while the index holds anything live: an attachment in state `attached`, expired or not;
+a reservation before its deadline; a direct upload that has not ended, or its pending marker; or a
+kept object whose removal has started and not finished. It then does not serve `artifacts` and names
+the command that binds the owning store again. With nothing live, it removes the left store's rows
+from the index before it serves the new store, the marker last, after recording what it will remove,
+and finishes such a removal before anything else at its next start. It never removes bytes. It does
+this only when no store is serving, never while a set serves. An index with rows of two stores is
+reported and served as before.
+
+The server checks, at every bind of a direct store, that the stored material is the one its last
+bind proof record names, by a digest over the exact stored bytes; a mismatch refuses the bind.
+
+**Operator reads (delivery-admin).** Both are read-only, on the delivery-admin rail, for `{endpoint:
+"artifacts"}`:
+- `serveState` answers `{bound: true, state}` or `{bound: false, cause}`. On a direct store, `state`
+  carries `proofFailed: boolean`, true while the bound store's last daily proof failed.
+- `artifactHolders` answers, from a scan made for the request by the server that holds the space's
+  lease, `{marker: {configId, generation} | null, live, capped, consistent, serving}`, with `refused`
+  set to the reason only while nothing serves because the last bind was refused. `live` counts live rows as above, at most a bound, with `capped`
+  set past it; it is never zero for a scan that did not finish, which is an error instead.
+  `consistent` is false when the index holds rows of two stores. Fields are closed.
+
 **Residuals (named).**
+- On a direct store, a link already issued stays usable until it expires after the reader loses
+  access, and the store sees each uploader's and reader's network address.
+- On a direct store, the possession proof rests on the store's own SHA-256 check, which the reference
+  tests against the bound store before it serves and daily.
 - The attachment records the lifecycle that confirmed it, not the one that published the post: a
   successor that put the same bytes may confirm a predecessor's post.
 - A reference published on a second channel for a digest already attached elsewhere, whose confirm
@@ -7753,6 +8456,99 @@ line in the daemon's log; no audit stream carries it.
 - `pin` has no quota in this revision; a mesh's admission hook decides any limit.
 - The daemon's data credential reads the index buckets by a body-selected leader read and the chat
   stream by sequence for `confirm-attach`; both reads are sealed in one module each.
+- A store change is judged when it is requested and again when the server starts. A hold that lands
+  between the two is not lost, but leaves `artifacts` unserved at the start until the binding is put
+  back.
+
+---
+
+### 13.24 Channel display labels
+
+Display labels are shared metadata for one concrete channel name in one user-auth space. They
+are stored separately from access policy. No access rule reads a display label. Open and static
+credential spaces do not serve display labels.
+
+Revision 5 of `ai.cotal.auth` serves six untargeted, ephemeral display label commands with a reply expected:
+
+| Command | Input | Success data |
+| --- | --- | --- |
+| `label-add` | `{channel, tag}` | `{channel, labelVersion, status}` |
+| `label-remove` | `{channel, tag}` | `{channel, labelVersion, status}` |
+| `label-set` | `{channel, tag}` | `{channel, labelVersion, status}` |
+| `label-list` | `{channel}` | `{channel, labelVersion, labels, restore?}` |
+| `label-list-many` | `{channels}` | `{channels: [{channel, labelVersion, labels}], restore?}` |
+| `label-purge` | `{channel}` | `{channel, result}` |
+
+The shapes are closed. A tag is `name` or `name:value`. Each component matches
+`[a-z0-9][a-z0-9_-]{0,63}`. `label-set` requires the valued form and replaces all valued labels
+with the same name. A bare label of that name remains independent. `label-list` returns distinct
+labels in lexical order and refuses an absent channel. A label record alone does not make a
+channel exist.
+
+`label-list-many` takes 1 to 50 unique concrete channel names. It returns only channels the caller
+may read and ordinary channel discovery shows to exist, in request order. The service checks the
+live caller and `tags` before discovery. It checks current and issued read authority for each name
+before looking up that name. Absent and unreadable names are omitted without a count or a reason.
+Unconfirmed authority or storage evidence fails the call without identifying the affected channel.
+The service rechecks the full returned set for the same issued caller before sending the reply.
+If the visible reply exceeds the broker limit, the entire call is refused as `resource-exhausted`
+with detail `ai.cotal.tags.channel-label-batch-limit`. The client can request fewer names.
+An unavailable discovery or label-store read returns `unavailable` with detail
+`ai.cotal.tags.channel-label-read-failed`.
+
+In a restored space, a successful list or batch returns `restore` once at the top level, even
+when the batch contains no rows. The closed member is `{restored: true, readOnly: true, history,
+cut}`. `history` is `snapshot` or `empty`; `cut` is the recorded UTC time with milliseconds or
+`null` when the cut was not recorded or history started empty. These values are current in the
+restored space. Never-restored spaces omit `restore`. Unproved stream state fails the read.
+After the ordinary edit checks, a broker-sealed restored store refuses edits with
+`failed-precondition`, outcome `not-executed`, detail `ai.cotal.tags.channel-label-restored-read-only`,
+and “Display labels are read-only in this restored space.” While `cotal up` still serves the live listener of a
+restore that an earlier release began and owes the label seal, every label command is refused with
+`failed-precondition`, outcome `not-executed`, detail `ai.cotal.tags.channel-label-seal-owed`, and a sentence that
+says labels are off for the space until the mesh is stopped and started once.
+
+`labelVersion` starts at zero. It changes when a channel's tags change and when a purge writes its fence, including for an empty set. A mutation
+reports `stored` or `unchanged`. Adding an existing label and removing an absent label are
+unchanged. A channel can hold up to 64 labels; a write over the byte bound is refused as a display
+label limit. Display label records do not expire. A channel removed without purge and created
+again under the same name shows its labels. On a user-auth space, the Auth service checks the
+signed-in caller's live `admin` purge right, clears labels before history or registry removal and clears them again after both, except that `cotal channel remove --purge` skips the second clearing when the channel was absent at discovery and the purge purged and removed nothing. The web dashboard and the console do no discovery, so they always clear twice.
+The channel-purger credential the Auth service mints has no label-store permission. A channel-purger credential minted from the space's signing material holds one `STREAM.INFO` row on the label stream and no row access. The purge writes a fence, including
+for a writable empty set, so an earlier admitted edit cannot restore labels after the purge. The
+audit records the purge and the proved endpoint caller. A restore refuses the purge of a non-empty
+label set before any removal; an empty or absent set can proceed without a label write. The success
+reply member `result` is `cleared`, `restored-empty` or `lost`. `lost` is answered, as not executed with no label write, when the broker reports lost messages in the label stream and the channel's own row is absent or holds no labels; the caller then removes history and registry and reports the labels as not cleared. When the label store holds no row for the name and the Auth service finds no card and no retained history for it, the purge is answered `not-found`, as not executed, and the service writes nothing and creates no store. A space without Auth runs a read-only preflight of
+the native store before any deletion, then purges the history, deletes the registry entry and clears the labels once; it follows
+the same restored rules. The preflight refuses, as not executed, every case it can know in advance, including a label row whose
+version cannot advance. A clear that fails after the deletions is reported as partial. One clear is enough there because a static
+space has no label service and static credentials hold no label request rows. If label clearing is
+unconfirmed before the removal, a user-auth purge MUST leave history and registry alone and report the uncertainty. If the final clearing is unconfirmed, the purge reports that history and registry were removed.
+Neither operation modifies access assignments.
+Deleting a space removes its display label store, including its purge fences.
+
+The ordinary user-auth callout grants the five request subjects of `label-add`, `label-remove`,
+`label-set`, `label-list` and `label-list-many` on the credential's issued
+listing generation (§13.15) when the principal has a ledger row and its signed scope includes `tags`.
+It grants the sixth, `label-purge`,
+when the credential belongs to an interactive grant whose signed scope includes `admin`; the
+`channel-purger` view holds only that one. The handler checks that the
+broker-authenticated caller is a proved interactive delegation root with a live user-auth grant and `tags`.
+A person may use these commands from their own signed-in web or terminal session. A Manager-started
+agent may also use `label-add`, `label-remove` and `label-set`, when every start in its chain is an issued
+spawn, the chain reaches a live interactive root of the same owner, and the agent and each link above
+it hold `tags` and channel read on that channel in their current grant. A started agent cannot call
+`label-list`, `label-list-many` or `label-purge`, and `label-purge` still needs `admin`. An agent started
+by a workflow run and a connected chat cannot call any label command, even if granted `tags`.
+It checks channel read against
+both the current grant and issued subscribe permissions. It checks all three before an admission
+and again before the reply. Revocation blocks new admissions; an edit already admitted may still commit afterward.
+If the final check refuses, a committed label and its audit entry remain.
+
+Each edit and its audit entry commit together. The audit identifies the acting person or started
+agent and its owner, with the issued generation; callers cannot supply attribution. These commands have no
+operation ID and no replay. Clients MUST NOT rerun a mutation whose outcome is unknown. They can
+request a fresh list under current authority.
 
 ---
 
@@ -7853,6 +8649,14 @@ reply lost after submission remains governed by goal reconciliation.
 A migration keeps the original seat's recorded host through its new binding and later takeover.
 A receiving placement request cannot move that seat or invent a host missing from older records.
 Refusing that placement leaves the kept hand-over available for a later valid spawn.
+
+A machine daemon preparing to replace its hosted Manager generation treats a claimed or
+recovering workflow as live, including an attempt waiting on a durable checkpoint. Its private
+parent `machine-generation` reply names a blocking run with `runId` when known. A same-user
+`managers-prepare-restart` request may set `checkWorkflowsOnly: true` for a read-only check, or
+`holdWorkflowsOnly: true` to pause workflow admission before a separately authorized agent stop.
+The hold allows agent controls, grants no authority to restart, and releases on abort or when the
+updater process exits. Full restart preparation drains admitted work and rechecks workflow liveness.
 
 ### 14.2 The language and its version
 
@@ -8051,9 +8855,9 @@ characters**, which is an id token by construction. The reference implementation
   run's handler reads the answer under the id the settle names, never by looking for "the answer to
   this token", and refuses a resumed settle that names none. `answerId` = the digest id of
   `{ token, by, value: value ?? null, artifact: artifact ?? null }`, so a retry of the same answer
-  lands on the same key with the same bytes and two different answers race on the settle, which is
-  what the settle is for. `by` is the answerer as the run's own authorization knows them, never the
-  presenting principal (the driver, for every answer) and never a field in the answer request. A
+  reuses the same record and its original `at`, while two different answers race on the settle.
+  `by` is the answerer as the run's own authorization knows them, never the presenting principal
+  (the driver, for every answer) and never a field in the answer request. A
   baseline managed seat reaches the answer door only through the self-targeted row above, after the
   manager has matched its exact caller incarnation to the pending relay for this open pause.
   An **amendment** is an answer filed after the pause settled: same key grammar under the token
@@ -8278,6 +9082,13 @@ recorded program, which is the value the run list carries for that run. It is re
 program record alone. It is absent when the run has no recorded program. A program record that
 cannot be read or parsed MUST be reported as `programUnreadable: string`, with no `programHash`,
 and never as a hash or as an absent program.
+
+A `run-status` request MAY carry `outline: true`. The view then also carries `outline`, the
+language's outline of the recorded program: every effect and scope its source writes, nested as
+step keys nest, with nothing run. A view MUST NOT carry `outline` unless the request asked for it.
+It is absent when the run has no readable recorded program. A recorded program that the answering
+host reads but refuses to parse MUST be reported as `outlineUnreadable: string` beside its
+`programHash`, with no `outline`, and never as an empty outline.
 
 An open checkpoint's journal step row MAY carry `schema`, the uninterpreted value recorded with
 its question. A status reader MUST preserve a recorded schema, including an empty record or
@@ -8845,7 +9656,7 @@ period is configured, the authority MUST NOT automatically expire audit entries.
 ## Appendix B: Profile ACLs
 
 This appendix is normative for the NATS binding. *(The operator-facing summary of these
-grants is [docs/identity-and-auth.mdx](docs/identity-and-auth.mdx).)* Names below use these
+grants is [docs/identity-authority.mdx](docs/identity-authority.mdx).)* Names below use these
 placeholders:
 
 - `P = cotal.<space>`
@@ -8891,13 +9702,15 @@ Grouped placeholders such as `<CHAT|DM|TASK>` mean one concrete subject per list
 - with the serve row above: `P.ep.prin-reply.agent.<owner>.<actor>.<uid>.*.*.*.*.*`,
   replies under its own principal-route head; from an `interactive` row also
   `P.ep.prin.agent.<owner>.*.*.*.<command>.owner.<owner>.<actor>.<uid>.*` for each of `describe`,
-  `prompts`, `prompt`, `prompt-answer`, `commands`, `command`, `command-cancel`, `command-state`, `interrupt`, `set-name`, `turn`, `usage`, `set-model`, `set-label`, `sent`, `sent-item`, `steer`, `options` and `set-option`. The kind is the ledger row's, never a scope token's. A
+  `prompts`, `prompt`, `prompt-answer`, `commands`, `command`, `command-cancel`, `command-state`, `interrupt`, `set-name`, `turn`, `usage`, `set-model`, `set-label`, `sent`, `sent-item`, `steer`, `options`, `set-option`, `native-controls`, `native-action`, `native-action-state` and `model-choices`. The kind is the ledger row's, never a scope token's. A
   static mint holds no caller row. A principal outside the ledger's row spaces such as a chat
   session, every view, and every observer, admin, delivery, supervisor, serve and infrastructure
   profile hold no principal-route row; the static `agent-caller` profile (below) holds the caller rows
 - with a listing generation `<g>` (§13.15): `P.ep.v1.one.registry.endpoints.<owner>.<actor>.<uid>.<g>.*`
   and `$JS.API.DIRECT.GET.KV_cotal_accepted_<space>.$KV.cotal_accepted_<space>.accepted.v1.<token>`,
-  the listing's own accepted row and no other
+  the listing's own accepted row and no other; with scope `tags` on a user-auth mint, also the five
+  `P.ep.v1.one.auth.<label-add|label-remove|label-set|label-list|label-list-many>.<owner>.<actor>.<uid>.<g>.*`
+  rows, and from an interactive grant with `admin` the sixth, `label-purge` (§13.24)
 - endpoint request forms per minted capability (§13.9): every agent gets the baseline set
   (`describe` on all endpoints; the delivery endpoint's durable join/leave/list commands;
   self-targeted manager commands with authz-mode `self`, including `run-answer`, which the manager
@@ -9228,6 +10041,15 @@ single-function profiles, each granting only the verbs its function needs and no
   five minutes; its own transfer bucket's stream and nothing of any other instance. A remote manager
   receives it from the host's `transferReader` authority operation, which binds it to the
   authenticated manager's own instance.
+- `presence-keeper`: one-shot, with a one-hour default lifetime. A holding Manager with local signing
+  authority mints it locally, or a remote Manager obtains it through `keepPresence` (§13.6). Its
+  only publish rows are `$KV.cotal_presence_<space>.<owner>.<actor>` for the target alias and
+  `$JS.API.INFO`. Its only subscription is its own `_INBOX_<connId>.>`. It has no grant to read
+  presence, consume messages, reply as the seat, or administer streams. NATS KV operations on the
+  allowed key share the same subject. The broker does not inspect the KV header or payload or bind
+  the grant to the seat's `lifecycleUid`. The holding Manager and issuing authority enforce the
+  lifecycle and writer checks. Closing a connection or verifying its eviction does not revoke a
+  preloaded keeper JWT before expiry.
 - `manager-service` is NOT a generic host profile: on a per-user-auth space only the
   loopback/operator exchange may issue this closed, one-owner/one-fixed-manager-actor/one-instance
   view to a signed-in user with ledger scope `supervise` (§13.1/§13.6). It reaches exactly the
@@ -9296,12 +10118,20 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 | Date | Revision |
 | --- | --- |
 | 2026-12-01 | **Tags and access rule contract (§9, §15, Appendix B), additive.** Define tag assignments, rule reach and evaluation, authorized tag edits, the audit trail, reader-first rollout, and verified credential replacement. This revision defines no management endpoint and enables no writes. |
+| 2026-12-13 | **A steer's read-back row names its words' message (§13.22), additive.** A steer item's `run` gains `messageId` once its words were appended, the id of the message they show as in that run, when the connector can name it. A caller ties a steer to a transcript message only by an equal `messageId`. No revision change. |
+| 2026-12-10 | **The agent's `turn-now` (§6, §13.22), additive.** The `agent` endpoint is revision 13. `turn-now` gives the agent a turn on its owner's words ahead of everything queued and stops the turn it runs, in one step; the agent starts nothing until the stop answers, so the stop never reaches the new words. It answers `{ id, stopped, where, ahead?, as }` within 10 s, so a caller sets a deadline of at least 11 s, and a key or a second delivery answers the first answer. Presence `agentEndpoint` gains an optional `turnNow`. Earlier commands and their digests are unchanged. |
+| 2026-12-10 | **A steer whose words wait in the connector's list is `pending`, and is an item of the read-back store (§6, §13.22), clarification and additive presence.** `steer` no longer answers `delivered` for words a connector holds in its own list and the harness has not taken. The `steer-state` detail gains the state `pending`, answered as `unavailable`, outcome `unknown`, so the first answer and a repeat read what the steer is in: `delivered` once the harness accepted the words for the turn, `refused` with `failed-precondition` when the turn ended first, `unknown` when the connector cannot tell. At most 5 steers wait at once. Each steer is a `sent` item from its hand-over, `taken` until it settles, so the store's `seq` moves when it does. Presence `agentEndpoint` gains the optional words `steerReach` (`next-request` or `tool-boundary`) and `steerAs` (`user` or `note`), shown only while `steer` is true and the connector can say. No command, schema or digest of the `agent` cluster changes. |
+| 2026-12-09 | **The plugin channel rail is written down (§7.1), additive.** In a space whose route is enabled, read ACL entries cover a channel only on their own rail and, for a plugin channel, only for the same literal plugin id. Plugin channel joins, mention notices and history reads need both the live and the issued read list. The section states live delivery, replay and deduplication on a plugin channel, the two new `readHistory` refusals, the withheld `durableJoin`, the drop of `ext` names on CHAT, and the refusals on a changed route. |
+| 2026-12-09 | **Plugin channel mention notices and mention history (§3, §4, §7, §7.1, §8), additive.** The delivery daemon sends a target of a mention on a plugin channel a `cotalPluginMention` DM that carries the channel, the post's `id` and its EXT stream sequence and no content, and the `readPluginMentionHistory` op of the `delivery` control service returns that post after authorizing the caller again. The `ext` subject kind, the `EXT_<space>` stream, the `=plugin-channel-space` routing key, history reads on EXT, and the cases where a plugin channel differs from a CHAT channel (no durable copy, per-channel config ignored, the mention notice's stream sequence) are written down. |
+| 2026-12-01 | **Saved-session handles bind the native store, and replies keep native details on the host (§13.22), clarification.** A connector's `sessions.list` names the store it read and each record's revision. A handle binds both, and `spawn` refuses one whose store or revision changed. A request claims a handle before the Manager reads the store again and checks claim and expiry after, so two requests at once launch one seat. Connector rejection text, its `supported: false` reason, titles that show native details and filesystem diagnostics stay off the wire. A cursor is checked before its `cwd`, and a full table refuses `resource-exhausted` instead of dropping a live handle or cursor. A preserved-Manager resume rechecks the seat mode before each launch. Only a connector that implements `Connector.sessions` lists sessions. Revision 59's schemas and digests are unchanged. |
+| 2026-12-01 | **The owner lists a harness's saved sessions before launch (§13.6, §13.21, §13.22, Appendix B), additive.** The Manager cluster advances to revision 59 with `harness-sessions`, capability `manager.sessions.read`, minted only into an interactive ledger row's `manager-caller` view that holds `spawn` and answered only for the owner the Manager is registered for. It lists a directory's saved sessions under opaque `ncs1_` handles, newest first, at most 32 a page with a cursor, and the connector's `launchOptions["seat-mode"]` values. A `spawn` whose `resume` names a handle resolves it before anything is provisioned, for the same caller, connector and directory, within 120 s, and refuses a stale, foreign or retaken handle without falling back. A `spawn` naming a seat mode the connector does not list, or a non-default one on a runtime other than the local `pty` child, is refused before provisioning. Earlier commands and their digests are unchanged; a plain `resume` still names a session id and forks. |
 | 2026-11-30 | **A setting that widens is writable only to what its launch names (§13.22), additive.** `set-option` on an approval policy, a sandbox or another setting that widens what the harness may do without asking takes only the values the launch's `fixedOptions` names; any other setting and any other value stays `locked` and is refused `failed-precondition`. The map rides the launch material file only, the Manager writes it fresh from its launch record on every relaunch, a delegated runtime refuses it, and a launch whose own start value lies outside its set is refused. No public launch field names the map yet. A harness client the seat does not control can still widen: the seat detects it afterwards, writes the allowed value back and interrupts a turn outside the set, and the harness's managed requirements remain the boundary. No cluster revision or digest changes. |
 | 2026-11-30 | **`options` and `set-option` on the `agent` endpoint (§6, §13.21, §13.22), additive.** The `agent` cluster advances to revision 10 with the owner-only `options` (`agent.options.read`) and `set-option` (`agent.options.write`): the harness's session settings, read fresh from the connector, and one write at a time in turn with `set-model`. A write the harness has not answered shows as `unsettled` until its own late answer. Presence `agentEndpoint` gains optional `options` and `setOption` flags, and a new `options: { seq }` field moves on every change a read would show. The earlier commands and their digests are unchanged. |
 | 2026-11-30 | **`steer` on the `agent` endpoint (§6, §13.9, §13.21, §13.22), additive.** The `agent` cluster advances to revision 9 with the owner-only `steer`, capability `agent.turn.steer`: the owner's words for the turn the agent is running, for a named run, with a key that binds when the words are handed over and then keeps its first answer. One steer is with the harness until the harness answers it; a second delivery of one envelope answers what the first answered; the agent holds at most 256 steer records; nothing is handed over once the agent starts to stop; `text` is 1 to 16,384 code points. Presence `agentEndpoint` gains an optional `steer` flag, read as false when absent. §13.9 counts one `owner` row for `describe` and each owner command, and binds `MAX_MINTED_JWT_BYTES` to CONNECT credentials only. The earlier commands and their digests are unchanged. |
 | 2026-11-30 | **The owner reads back what it sent an agent (§6, §13.9, §13.12, §13.21, §13.22, Appendix B), additive.** The `agent` cluster advances to revision 8 with `sent` and `sent-item`, capability `agent.sent.read`, `authorities: ["owner"]`. The agent keeps a read-back store per endpoint open of every turn and command it accepted, at most 128 items and 4 MiB of bodies, evicting ended items oldest first. `sent` returns every kept item in one reply with `accepted` and `dropped`, so `items.length + dropped = accepted` proves the list whole; `sent-item` returns one item's state, text and answer, cut to fit 524,288 bytes and marked `{ of, kept }` when cut. The item schema reserves a `steer` kind no revision 8 agent lists. On a mesh that does not authenticate its owner both answer `unimplemented`. Presence `agentEndpoint` gains an optional boolean `sent`, and presence gains `sent: { waiting, seq }`. The queue takes one command at a time and answers an overlapping take once the first settles. An `interactive` ledger row and a static `agent-caller` gain the `owner` rows for `sent` and `sent-item`; no `grant` row admits them. The mint's `MAX_MINTED_JWT_BYTES` refusal now covers a user JWT released for the CONNECT line; the auth callout refuses, with a signed denial, a sealed authorization response larger than the cluster's smallest `max_payload`, and §13.12's operator assertion adds that response to its `max_payload` check. Earlier commands and their digests are unchanged. No subject changes. |
 | 2026-11-29 | **A principal-route caller refuses a request too large for its connection (§13.21), additive.** Before it subscribes or publishes, a caller refuses a request body over the sending connection's `max_payload` as `resource-exhausted`, `not-executed`, with an `ai.cotal.ep.request-size` detail giving `{ endpoint, command, bytes, limit }`. No subject, schema or digest changes. |
 | 2026-11-29 | **Permanent agent identity readers (§13.1), additive.** Define the agent ID and link operation ID grammars and the closed v1 identity record. No writer, credential, command or wire field is enabled. |
+| 2026-12-05 | **A direct path for the `artifacts` endpoint (§13.23), additive, draft names.** The cluster advances to revision 3. `put-begin` and `fetch-chunk` take an optional `accept: ["link"]`. On a store that takes bytes directly, `put-begin` returns a short-lived upload link with the SHA-256 and length signed in, `put-commit` commits only on the store's own full-object SHA-256 and length, and `fetch-chunk` returns a link for one range of at most 8 MiB; `put-chunk` and a caller without `accept` are refused by name. A link lives at most 5 minutes and is never written to a message, a history row or a log. Possession and reservations count only at the kept object's epoch. A store without the direct path is unchanged. |
 | 2026-11-28 | **The `artifacts` endpoint (§5, §13.23), additive, draft names.** A registered endpoint `artifacts` (cluster `ai.cotal.artifacts`, revision 2) serves the bytes an `artifact` part references: `put-begin`, `put-chunk`, `put-commit`, `fetch-begin`, `fetch-chunk`, `list`, `confirm-attach` and `pin`. An agent holds its request rows only when minted with the capability token `artifacts`; no baseline credential changes. Fetch and list check the channel read before anything that depends on the digest; every `confirm-attach` refusal for an unentitled caller is one tuple with no details; a lapsed reservation of a finished, unconfirmed commit emits `artifact.unconfirmed-commit`. The reference serves it from the delivery daemon only when asked (`cotal up --serve artifacts`). §5 names it as one transport for the referenced bytes. No existing subject, cluster or digest changes. |
 | 2026-11-26 | **Targeted session evictions run outside the in-order admin chain (Appendix B).** A slow eviction can hold one slot without holding the other targeted requests. A delivery daemon runs at most four `evictSessionConnections` requests at once, alongside other admin commands. The verb's request and reply are unchanged. |
 | 2026-11-25 | **A spawn runs only the variant and modes its model catalog lists (§13.6), breaking.** The Manager cluster advances to revision 58. A variant the catalog does not list was launched and then run at another effort by the harness; it is now refused. `spawn` takes `modes`, a map of mode ids to a toggle's boolean or a choice's option id. A `models` row MAY carry `isDefault`, `defaultVariant` and `modes`. Before anything is minted, the Manager refuses a variant or mode the connector's catalog does not list for the launched model, or for the default row when none is named, and refuses `modes` for a connector that does not render them or a runtime that starts seats elsewhere. A seat's modes are recorded with its launch and replayed on resume. A launch that names no variant and no mode is unchanged. |
@@ -9346,7 +10176,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 | 2026-10-30 | **`spawn` takes an inline persona (§13.7).** An agent defines its helper on the spawn itself: the persona body, role, model, channels and capabilities, bounded as a catalog file is. The manager keeps the record in a private per-lifecycle snapshot written after the grant, refuses a restart once the snapshot changed, and removes it at retirement. `save: true` writes a create-only catalog copy of the checked grant under the requested name, owned as `define-persona` would own it for the spawner, or by the run's starter for a run's spawn. `define-persona` takes `capabilities`, bounded against the definer before the write. A run's spawn names its run (`runId`), so a static manager that does not host the run bounds it by the run's admission. The manager cluster advances to revision 45. Additive. |
 | 2026-10-30 | **A static spawn is bounded against the spawner's issued evidence (§13.15), breaking.** A caller that could spawn on a static space could hand its helper any channel or capability, because nothing compared the grant with what the caller held. The manager now resolves the caller's issued authority and refuses, by name, every channel and capability token the evidence does not cover, measured at the caller's own coordinate. A caller with no resolvable authority hands on no grant. Operator instruments and admin spawners are exempt. The helper's role and a workflow run's spawns are outside the bound in this revision. The user-auth ledger's own scope rule learns that `run` carries `spawn`. No wire change. |
 | 2026-10-30 | **The chat stream's history limit is configurable per space (§4, §7, §8).** `CHAT_<space>` keeps a post until it is older than the space's age or its sender has posted the space's count of newer ones on that channel, whichever comes first. A new space starts at 30 days and 1000 per sender. A stream with no age and any count, as every stream before this change was created, stays valid. The durable guarantee is bounded by this limit, and `replayWindow` is a read horizon that removes nothing. The reference implementation moves a stream still on no age and 1000 per sender to the default when `cotal up` starts its broker, which deletes posts older than 30 days. |
-| 2026-10-30 | **A registry lists the endpoints a caller can call (§13.15, §13.20), additive.** A space MAY run a registry, a registered endpoint named `registry` whose `endpoints` command lists the registered endpoints the caller holds a command on, with the request forms its recorded ceiling covers. It leaves out every endpoint the ceiling covers nothing of. On a space with a permission system the question rides `ep.v1`, and a credential on the legacy rail MAY carry a listing generation for it: three rows that reach only `registry` `endpoints` and the listing's own accepted row, with evidence recording the credential's complete ceiling. An issued credential MAY carry the same request row on its own generation, fixed at its first issuance. The registry reads that ceiling with a disclosure read that checks no source liveness and admits no effect. |
+| 2026-10-30 | **A registry lists the endpoints a caller can call (§13.15, §13.20), additive.** A space MAY run a registry, a registered endpoint named `registry` whose `endpoints` command lists the registered endpoints the caller holds a command on, with the request forms its recorded ceiling covers. It leaves out every endpoint the ceiling covers nothing of. On a space with a permission system the question rides `ep.v1`, and a credential on the legacy rail MAY carry a listing generation for it: three baseline rows that reach only `registry` `endpoints` and the listing's own accepted row, with evidence recording the credential's complete ceiling. A user-auth credential with `tags` also holds the `auth` display label request rows on that generation (§13.24). An issued credential MAY carry the same request row on its own generation, fixed at its first issuance. The registry reads that ceiling with a disclosure read that checks no source liveness and admits no effect. |
 | 2026-10-29 | **Manager connector status declares event-plane support (§13.7), additive.** Every `status.connectors` row now requires `eventPlane: boolean`, including rows built from the declared extension inventory before its package is imported. The fact is true only when the connector declares its event channel; it is never defaulted to true. The reference Manager cluster advances to revision 42. |
 | 2026-10-29 | **The Manager persona catalog has a typed removal command (§13.7), additive.** `remove-persona` rides the same `manager.persona` capability as `define-persona`, removes only the machine-local definition, refuses an unknown name, and accepts a safe filename stem even when it exceeds the current spawn-name limit. The reference Manager cluster advances to revision 41. |
 | 2026-10-28 | **A retiring lifecycle's fence is its ACL row (Appendix B).** The fence of the next entry lived only in one daemon's memory and was checked before a join wrote its row, so a join whose ACL lookup outlived the fence, a join from a still-connected seat after a daemon restart, or a join a quiesced predecessor finished after its successor's inventory each kept one row of a retired lifecycle. The manager now narrows the lifecycle's ACL row to an empty `allowSubscribe` before it asks for the inventory. The daemon re-reads that exact row before and after the write that creates a membership row, and removes the row and refuses the join when the channel is no longer within it. Other membership writes only update the revision they read. The daemon's own refusal and its wait for running writes stay, for a manager that does not narrow, as on a hosted daemon serving older managers. No wire change. |

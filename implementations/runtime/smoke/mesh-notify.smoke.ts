@@ -186,6 +186,8 @@ const filed = async (agent: string) => await listRunNotices(kv, EP, RUN, agent);
   await moving.notify(req as never, capturing());
   c("the instant every notice carries is BOUND with the step, not left to the next clock read",
     typeof bound.at === "number", JSON.stringify(bound));
+  c("and so are the agents it told, which a run view names on the step",
+    JSON.stringify(bound.agents) === JSON.stringify([PLANNER]), JSON.stringify(bound));
   const retried = await moving.notify(req as never, capturing({ ...bound }))
     .then(() => "ok" as const, (e: unknown) => (e as Error).message);
   c("so the resumed pass rewrites the same bytes and the create-only store returns its own record",
@@ -354,7 +356,7 @@ const filed = async (agent: string) => await listRunNotices(kv, EP, RUN, agent);
   await handler.discharge([{
     v: 1, seq: 0, run: RUN, scope: "", kind: "notify", name: "withdrawn", occurrence: 0,
     inputHash: "h", requestId: tok("cx"), state: "settled", status: "ok",
-  }] as never);
+  }] as never, "discharge");
 
   const after = await filed(AGENT);
   c("the discharge withdraws it: the notice will not be delivered again",
@@ -368,7 +370,7 @@ const filed = async (agent: string) => await listRunNotices(kv, EP, RUN, agent);
   await handler.discharge([{
     v: 1, seq: 0, run: RUN, scope: "", kind: "notify", name: "withdrawn", occurrence: 0,
     inputHash: "h", requestId: tok("cx"), state: "settled", status: "ok",
-  }] as never);
+  }] as never, "discharge");
   const twice = await filed(AGENT);
   c("a second discharge pass leaves the withdrawal exactly as it was", twice[0]?.consumed?.consumedAt === stamp,
     JSON.stringify({ was: stamp, now: twice[0]?.consumed?.consumedAt }));

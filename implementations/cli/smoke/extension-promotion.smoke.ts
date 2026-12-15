@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, symlinkSync, writeFileSync, rmSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, symlinkSync, unlinkSync, writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
+import { copyConnectorTree } from "@cotal-ai/workspace";
 import { reclaimAbandonedExtensionStages, recoverExtensionPromotion, assertStageVerifier, stageExtensions } from "../src/lib/extension-stage.js";
 
 const originalConfig = process.env.XDG_CONFIG_HOME;
@@ -14,6 +15,37 @@ roots.push(forbidden);
 assert.throws(() => assertStageVerifier(process.ppid, forbidden, "forged"), /no live prefix writer/);
 console.log("forged staged verifier has no mutation authority");
 passed++;
+
+if (process.platform !== "win32") {
+  const root = mkdtempSync(join(tmpdir(), "promotion-copy-mode-"));
+  roots.push(root);
+  const source = join(root, "stage", "node_modules");
+  const actual = join(root, "live", "node_modules");
+  const expected = join(root, "control", "node_modules");
+  const previous = process.umask(0o022);
+  try {
+    for (const prefix of [source, actual, expected]) mkdirSync(join(prefix, ".bin"), { recursive: true });
+    for (const [name, mode] of [["private", 0o700], ["group-write", 0o775]] as const) {
+      const directory = join(source, name);
+      mkdirSync(directory);
+      writeFileSync(join(directory, "cli.js"), "fixture");
+      chmodSync(directory, mode);
+    }
+    symlinkSync("../private/cli.js", join(source, ".bin", "fixture"));
+    for (const destination of [actual, expected]) {
+      const bin = join(destination, ".bin", "fixture");
+      symlinkSync("../old/cli.js", bin);
+      unlinkSync(bin); // Promotion removes the previous link before copying the verified prefix.
+    }
+    cpSync(source, expected, { recursive: true, verbatimSymlinks: true });
+    copyConnectorTree(source, actual);
+    const modes = (prefix: string) => ["private", "group-write"].map(name => (lstatSync(join(prefix, name)).mode & 0o777).toString(8));
+    assert.deepEqual(modes(actual), modes(expected), "promotion must match unfiltered cpSync directory modes");
+    assert.equal(readlinkSync(join(actual, ".bin", "fixture")), "../private/cli.js");
+    console.log(`promotion preserves unfiltered POSIX directory modes (${modes(actual).join(", ")}) and relative bin links`);
+  } finally { process.umask(previous); }
+  passed++;
+}
 
 if (process.platform !== "win32") {
   const root = mkdtempSync(join(tmpdir(), "promotion-linked-"));

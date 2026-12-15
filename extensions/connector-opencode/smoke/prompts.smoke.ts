@@ -111,6 +111,13 @@ console.log("\nOpenCode 2.x: a permission ask");
 }
 {
   const w = world(2);
+  w.asks.event("permission.asked", permission2());
+  const state = await answer(w, only(w).id, "reject");
+  check("reject with no note still sends a message, since OpenCode ends the turn on a reject without one",
+    isDeepStrictEqual(w.sent[0]?.body, { decision: "reject", message: "The user declined this tool call" }) && closedAs(state, { kind: "answered" }), { sent: w.sent, state });
+}
+{
+  const w = world(2);
   w.holds = false;
   w.asks.event("permission.asked", permission2());
   const state = await answer(w, only(w).id, "always");
@@ -228,6 +235,13 @@ console.log("\nOpenCode 1.x");
   const state = await answer(w, p.id, "always");
   check("allow always replies always on the permission route",
     isDeepStrictEqual(w.sent, [{ path: "/permission/per_1/reply", method: "POST", body: { reply: "always" } }]) && closedAs(state, { kind: "answered" }), { sent: w.sent, state });
+}
+{
+  const w = world(1);
+  w.asks.event("permission.asked", { id: "per_1", sessionID: SESSION, permission: "bash", patterns: ["git push"], metadata: {}, always: [], tool: { messageID: "msg_1", callID: "call_1" } });
+  const state = await answer(w, only(w).id, "reject");
+  check("on 1.x a reject with no note also sends a message",
+    isDeepStrictEqual(w.sent, [{ path: "/permission/per_1/reply", method: "POST", body: { reply: "reject", message: "The user declined this tool call" } }]) && closedAs(state, { kind: "answered" }), { sent: w.sent, state });
 }
 {
   const w = world(1);

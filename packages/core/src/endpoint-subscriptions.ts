@@ -15,13 +15,18 @@ import { jetstreamManager, JetStreamApiCodes, type JetStreamManager, type JsMsg,
 import { Kvm, type KV, type KvEntry } from "@nats-io/kv";
 import { Bucket, KvWatchInclude } from "@nats-io/kv/internal";
 import { effectiveDeliveryClass } from "./channels.js";
+import { projectChannelGrants } from "./channel-grants.js";
+import { isRoutedPluginChannel } from "./endpoint-channel-route.js";
 import { isPublishPermissionDenied } from "./endpoint-dial.js";
 import type { ChannelMember } from "./endpoint-options.js";
 import { isJetStreamMissing } from "./jetstream-missing.js";
 import { lastKvEntries } from "./kv-scan.js";
 import { listMembers } from "./members.js";
-import { chatStream, dmStream, isChannelFamily, isConcreteChannel, isPrincipalOwnerToken, membershipBucket, MEMBERSHIP_FEED_KEY, parseSubject, subjectMatches } from "./subjects.js";
+import { PLUGIN_CHANNEL_ROOT } from "./plugin-channel-route.js";
+import { chatStream, dmStream, isChannelFamily, isConcreteChannel, isPrincipalOwnerToken, membershipBucket, MEMBERSHIP_FEED_KEY, parseSubject, patternInAllow, subjectMatches } from "./subjects.js";
 import type { ChannelConfig, ChannelMembership, MembershipChange, MembershipEntry, MembershipSnapshot, Presence } from "./types.js";
+
+const PLUGIN_HISTORY_ONLY_REASON = "plugin channel posts are retained in channel history, not stored as individual copies";
 
 /** One feed entry, decoded the way {@link CotalEndpoint.readMembership} decodes it: the reserved
  *  heartbeat key carries `asOf`, every other key is one agent's record, and an undecodable record
@@ -42,6 +47,24 @@ function membershipChange(e: KvEntry, update: boolean): MembershipChange {
   }
   return { type: "member", id: e.key, operation, revision: e.revision, update, member };
 }
+/** How long a reconnect check leaves a watch to the client library while the library is recreating its consumer. The library
+ *  retries a failed create after 0, 250, 250, 500, 500, 3000 and then 5000 ms, each jittered by 0.5 to 1.5 times, and each
+ *  create waits at most the 5 s API timeout. A healthy recreate is one create, so even a slow one that takes the whole 5 s
+ *  finishes well inside 30 s. A recreate that needs four timed-out creates first is done within 27 s even with every delay at
+ *  its longest. Ten creates that the broker refuses at once take about 30 s (21 to 44 s). A watch still being recreated after
+ *  30 s is not a recreate in flight but one that is not going to finish. */
+export const MEMBERSHIP_RECREATE_GRACE_MS = 30_000;
+
+/** The kind of a failure: the name, code and operation of the innermost error in its cause chain and the first six words of
+ *  its message, so two plain errors with different messages are different kinds. A word that contains a digit is replaced by
+ *  `#`, so counts and most ids do not make a new kind; a word without a digit is kept as it is. */
+function errorClass(err: unknown): string {
+  let inner = err as { name?: string; code?: unknown; message?: unknown; operation?: unknown; cause?: unknown } | undefined;
+  for (let i = 0; i < 6 && inner?.cause !== undefined && inner.cause !== null; i++) inner = inner.cause as typeof inner;
+  const words = String(inner?.message ?? "").toLowerCase().replace(/[0-9a-z_]*\d[0-9a-z_]*/g, "#").split(/\s+/).filter(Boolean).slice(0, 6).join(" ");
+  return `${inner?.name ?? "Error"}/${String(inner?.code ?? "")}/${String(inner?.operation ?? "")}/${words}`;
+}
+
 export type MembershipFeedWatch = {
   onChange: (change: MembershipChange) => void;
   onClosed?: (err: Error) => void;
@@ -51,6 +74,16 @@ export type MembershipFeedWatch = {
   consumerName?: string;
   stopped: boolean;
   arm: Promise<void>;
+  streamCreated?: string;
+  retired?: { stream: string; name: string }[];
+  dirty?: boolean;
+  retiredEpoch?: object;
+  recreatingSince?: number;
+  recheckAt?: number;
+  recreatingName?: string;
+  running?: boolean;
+  wake?: AbortController;
+  reportedClass?: string;
   stopPromise?: Promise<void>;
   resolveStop?: () => void;
   rejectStop?: (err: unknown) => void;
@@ -75,7 +108,7 @@ export class EndpointSubscriptions {
   private readonly replays = new Map<string, RuntimeReplay>();
   private readonly confirmedJoins = new Set<string>();
 
-  constructor(private readonly identity: Readonly<EndpointIdentity>, private readonly conn: ConnectionState, private readonly lifecycle: Readonly<LifecycleState>, private readonly channelRegistry: Readonly<ChannelRegistryState>, private readonly delivery: Readonly<DeliveryState>, private readonly deps: EndpointSubscriptionsDeps, private readonly parts: Pick<EndpointParts, "bootMemberships" | "channelDiscovery" | "connection" | "consumers" | "durable" | "durableBackstop" | "history" | "presence">) {}
+  constructor(private readonly identity: Readonly<EndpointIdentity>, private readonly conn: ConnectionState, private readonly lifecycle: Readonly<LifecycleState>, private readonly channelRegistry: Readonly<ChannelRegistryState>, private readonly delivery: Readonly<DeliveryState>, private readonly deps: EndpointSubscriptionsDeps, private readonly parts: Pick<EndpointParts, "bootMemberships" | "channelDiscovery" | "connection" | "consumers" | "durable" | "durableBackstop" | "history" | "presence" | "reconnection">) {}
 
   private get authed() { return this.deps.authed(); }
   private notLiveMsg() { return this.deps.notLiveMsg(); }
@@ -113,10 +146,13 @@ export class EndpointSubscriptions {
 
   private async completeJoin(channel: string) {
     if (!this.conn.jsm) throw new Error(this.notLiveMsg());
+    const pluginHistoryOnly = isRoutedPluginChannel(this.conn.pluginChannelsEnabled, channel);
     if (this.identity.channels.includes(channel))
-      return { joined: false, backfilled: 0, durable: this.delivery.plane3Channels.has(channel) };
+      return { joined: false, backfilled: 0, durable: this.delivery.plane3Channels.has(channel),
+        ...(pluginHistoryOnly ? { reason: PLUGIN_HISTORY_ONLY_REASON } : {}) };
     // The delivery class below comes from the cache, so a seat reads it current before joining.
     if (this.parts.channelDiscovery.readsChannelsOnDemand) await this.parts.channelDiscovery.readChannels();
+    if (pluginHistoryOnly) return this.completePluginJoin(channel);
     const retry = this.replays.get(channel);
     const replay = retry ?? { through: (await this.armJoin([channel])).get(channel)!, beganAt: Date.now(), seq: 0, liveIds: new Set<string>() };
     const startSeq = replay.seq;
@@ -162,6 +198,27 @@ export class EndpointSubscriptions {
     replay.liveIds.clear();
     if (commit) this.identity.channels.push(channel);
     return this.joinResult(channel, backfilled, commit);
+  }
+
+  private async completePluginJoin(channel: string) {
+    // Capture the frontier only after the live subscription is confirmed. Plugin receipts
+    // coalesce overlap with history on the same connection and route epoch.
+    this.parts.consumers.subscribeChat(channel);
+    try {
+      await this.confirmJoin(channel);
+      this.confirmedJoins.add(channel);
+      const stillJoined = this.parts.consumers.pluginReplayFence(channel);
+      const frontier = await this.parts.history.pluginJoinFrontier(channel);
+      if (!stillJoined()) throw new Error(`cannot join "${channel}": live subscription could not be confirmed`);
+      this.identity.channels.push(channel);
+      const backfilled = frontier === undefined ? 0 : await this.parts.history.backfillPluginJoin(channel, frontier, stillJoined);
+      return { joined: true, backfilled, durable: false, reason: PLUGIN_HISTORY_ONLY_REASON };
+    } catch (error) {
+      const i = this.identity.channels.indexOf(channel);
+      if (i >= 0) this.identity.channels.splice(i, 1);
+      this.parts.consumers.unsubscribeChat(channel);
+      throw error;
+    }
   }
 
   private async restoreConfirmedJoin(channel: string, pending: () => boolean, onLive: (id: string) => void): Promise<void> {
@@ -239,7 +296,8 @@ export class EndpointSubscriptions {
     // tombstone can't be confirmed propagates (live sub stays up, mirror intact) for the caller to retry
     // — reporting `left` while the trusted reader keeps transferring to DLV is the fail-open leak. A
     // genuine no-responder (open / no delivery daemon, no Plane-3) means there is no membership to tombstone.
-    if (this.authed && (isChannelFamily(channel) || isConcreteChannel(channel))) {
+    if (this.authed && !isRoutedPluginChannel(this.conn.pluginChannelsEnabled, channel) &&
+        (isChannelFamily(channel) || isConcreteChannel(channel))) {
       const memberships = await this.parts.bootMemberships.fetchMemberships(channel);
       if (memberships === undefined && this.delivery.plane3Channels.has(channel))
         await this.parts.durable.durableLeaveChannel(channel, this.delivery.plane3Channels.get(channel));
@@ -316,9 +374,10 @@ export class EndpointSubscriptions {
    *  entry (configured-but-empty), each tagged with its {@link ChannelConfig}. Works even on
    *  observer endpoints (no consumers needed). */
   async listChannels(): Promise<{ channel: string; messages: number; config?: ChannelConfig }[]> {
-    if (!this.conn.nc) throw new Error(this.notLiveMsg());
+    const nc = this.conn.nc;
+    if (!nc) throw new Error(this.notLiveMsg());
     if (this.parts.channelDiscovery.readsChannelsOnDemand) await this.parts.channelDiscovery.readChannels();
-    const mgr = await jetstreamManager(this.conn.nc);
+    const mgr = await jetstreamManager(nc);
     // Subjects carry the sender (chat.<sender>.<channel>), so collapse across senders: sum
     // each channel's counts regardless of who published.
     const counts = new Map<string, number>();
@@ -340,12 +399,26 @@ export class EndpointSubscriptions {
       // and must stay loud rather than returning a valid-looking registry-only subset.
       if (!isJetStreamMissing(e, JetStreamApiCodes.StreamNotFound)) throw e;
     }
+    if (this.conn.nc !== nc) throw new Error("connection changed while listing channels");
     const channels = new Set<string>([...counts.keys(), ...this.channelRegistry.channelConfigs.keys()]);
+    const isolated = this.conn.pluginChannelsEnabled;
+    if (isolated) for (const channel of channels) {
+      if (isRoutedPluginChannel(true, channel)) channels.delete(channel);
+    }
+    const permissions = this.parts.connection.admittedPluginPermissions(nc);
+    if (permissions) {
+      const grants = projectChannelGrants(permissions, { space: this.identity.space, mode: "isolated" })
+        .read.filter(({ kind }) => kind === PLUGIN_CHANNEL_ROOT).map(({ channel }) => channel);
+      for (const grant of grants) channels.add(grant);
+      for (const channel of [...(this.identity.allowSubscribe ?? []), ...this.identity.channels, ...this.delivery.plane3Channels.keys()]) {
+        if (isRoutedPluginChannel(true, channel) && patternInAllow(grants, channel, true)) channels.add(channel);
+      }
+    }
     return [...channels]
       .map((channel) => ({
         channel,
-        messages: counts.get(channel) ?? 0,
-        config: this.channelRegistry.channelConfigs.get(channel),
+        messages: isRoutedPluginChannel(isolated, channel) ? 0 : counts.get(channel) ?? 0,
+        config: isRoutedPluginChannel(isolated, channel) ? undefined : this.channelRegistry.channelConfigs.get(channel),
       }))
       .sort((a, b) => a.channel.localeCompare(b.channel));
   }
@@ -476,6 +549,7 @@ export class EndpointSubscriptions {
     return { stop: async () => {
       if (watch.stopPromise) return watch.stopPromise;
       watch.stopped = true;
+      watch.wake?.abort();
       watch.stopPromise = new Promise<void>((resolve, reject) => {
         watch.resolveStop = resolve;
         watch.rejectStop = reject;
@@ -498,7 +572,7 @@ export class EndpointSubscriptions {
   private async armMembershipWatch(watch: MembershipFeedWatch): Promise<void> {
     if (watch.stopped) return;
     const kv = await this.membershipFeedRegistry();
-    await this.deleteRetainedMembershipConsumer(watch);
+    await this.cleanUpBeforeArm(watch);
     if (!(kv instanceof Bucket)) throw new Error("membership watch needs the @nats-io/kv Bucket implementation");
     const { streamInfo: { created } } = await kv.status();
     const cc = kv._buildCC(">", KvWatchInclude.LastValue, { headers_only: false });
@@ -512,29 +586,31 @@ export class EndpointSubscriptions {
     if (permission) this.conn.watchDeletePermissions.set(consumer, permission);
     watch.consumerStream = info.stream_name;
     watch.consumerName = info.name;
+    watch.streamCreated = created;
     // The replay is the bucket's last value per key, bound at `info`; it ends with the entry that
     // leaves nothing pending (the same rule as nats.js `watch()`'s `initializedFn`).
     let replaying = info.num_pending > 0;
     let iter: Awaited<ReturnType<PushConsumer["consume"]>>;
-    try { iter = await consumer.consume({ callback: (jm: JsMsg) => {
-      if (watch.stopped || watch.consumer !== consumer) return;
-      const entry = kv.jmToWatchEntry(jm, !replaying);
-      watch.onChange(membershipChange(entry, !replaying));
-      if (replaying && jm.info.pending === 0) {
-        replaying = false;
-        watch.onChange({ type: "replayed", revision: entry.revision });
+    try {
+      iter = await consumer.consume({ callback: (jm: JsMsg) => {
+        if (watch.stopped || watch.consumer !== consumer) return;
+        const entry = kv.jmToWatchEntry(jm, !replaying);
+        watch.onChange(membershipChange(entry, !replaying));
+        if (replaying && jm.info.pending === 0) {
+          replaying = false;
+          watch.onChange({ type: "replayed", revision: entry.revision });
+        }
+      } });
+      watch.iter = iter;
+      if (watch.stopped) {
+        await this.disarmMembershipWatch(watch);
+        return;
       }
-    } }); }
-    catch (err) {
+      if (!replaying) watch.onChange({ type: "replayed", revision: 0 }); // an empty feed replays nothing
+    } catch (err) {
       await this.disarmMembershipWatch(watch);
       throw err;
     }
-    watch.iter = iter;
-    if (watch.stopped) {
-      await this.disarmMembershipWatch(watch);
-      return;
-    }
-    if (!replaying) watch.onChange({ type: "replayed", revision: 0 }); // an empty feed replays nothing
     iter.closed().then(() => {
       if (watch.stopped || watch.consumer !== consumer) return;
       const err = new Error("membership watch closed");
@@ -542,6 +618,13 @@ export class EndpointSubscriptions {
       this.emit("error", err);
     }).catch(() => {});
     void this.followMembershipConsumer(watch, kv, created, consumer, iter).catch(() => {});
+  }
+
+  /** Delete what earlier passes retired, then arm. A failed delete never stops an arm: the undeleted identity stays in
+   *  the retired list, where a later pass tries it again, and the arm goes on. */
+  private async cleanUpBeforeArm(watch: MembershipFeedWatch): Promise<void> {
+    try { await this.deleteRetainedMembershipConsumer(watch); } catch { /* kept for a later pass */ }
+    this.keepRetiredIdentity(watch, watch);
   }
 
   private async followMembershipConsumer(watch: MembershipFeedWatch, kv: Bucket, created: string, consumer: PushConsumer, iter: Awaited<ReturnType<PushConsumer["consume"]>>): Promise<void> {
@@ -570,10 +653,18 @@ export class EndpointSubscriptions {
       // Report the fault without ending the follower when the endpoint has no error listener.
       await watch.arm.catch((err) => this.emit("error", err)).catch(() => {});
     }
+    // The library ends its status iterator when it gives up recreating the consumer (after 30 failed creates when it never
+    // received anything) and when the consumer is stopped. A watch that was not stopped and still holds this consumer is not
+    // alive: mark it so that a pass replaces it.
+    if (!watch.stopped && watch.consumer === consumer) {
+      watch.iter = undefined;
+      this.requestMembershipWatchPass(watch);
+    }
   }
 
   /** Delete identity retained across a failed/closed-epoch consumer object using the CURRENT connection. */
   async deleteRetainedMembershipConsumer(watch: MembershipFeedWatch): Promise<void> {
+    await this.deleteRetiredMembershipConsumers(watch);
     if (!watch.consumerStream || !watch.consumerName) return;
     // A terminal close is not deletion success and not a public-stop failure. Keep the identity
     // endpoint-owned; rearmMembershipWatches retries it through the next live JetStream manager.
@@ -582,7 +673,7 @@ export class EndpointSubscriptions {
       watch.consumerStream = undefined; watch.consumerName = undefined;
       return;
     }
-    const jsm = await jetstreamManager(this.conn.nc);
+    const jsm = await jetstreamManager(this.conn.nc, { checkAPI: false });
     if (await this.deleteMembershipConsumer(jsm, watch.consumerStream, watch.consumerName)) {
       watch.consumerStream = undefined;
       watch.consumerName = undefined;
@@ -590,7 +681,7 @@ export class EndpointSubscriptions {
   }
 
   private finishMembershipWatchStop(watch: MembershipFeedWatch): void {
-    if (!watch.stopped || watch.consumer || watch.iter || watch.consumerStream || watch.consumerName) return;
+    if (!watch.stopped || watch.consumer || watch.iter || watch.consumerStream || watch.consumerName || watch.retired?.length) return;
     this.conn.membershipFeedWatches.delete(watch);
     watch.resolveStop?.();
     watch.resolveStop = undefined;
@@ -644,14 +735,204 @@ export class EndpointSubscriptions {
       // point the queue is the completing cleanup promise; append fresh-epoch cleanup first.
       watch.arm = watch.arm.catch(() => {}).then(async () => {
         await this.disarmMembershipWatch(watch);
-        await this.deleteRetainedMembershipConsumer(watch);
+        await this.cleanUpBeforeArm(watch);
         if (!watch.stopped) await this.armMembershipWatch(watch);
       });
       try {
         await watch.arm;
         this.finishMembershipWatchStop(watch);
-      } catch (err) { this.emit("error", err as Error); }
+        watch.reportedClass = undefined;
+        // A consumer that could not be deleted before the arm is tried again by the loop, paced by its pause.
+        if (watch.retired?.length) this.requestMembershipWatchPass(watch);
+      } catch (err) {
+        // The retry is armed before anything is reported: an emit with no listener throws, and it must not be
+        // able to stop the watch from being re-armed or fail the rebuild.
+        watch.reportedClass = errorClass(err);
+        this.requestMembershipWatchPass(watch);
+        try { this.emit("error", err as Error); } catch { /* no error listener: the retry reports through warning */ }
+      }
     }));
+  }
+
+  /** Check every membership watch after the transport reconnected on the same connection. A watch whose
+   *  consumer is still on the broker, on the stream it was armed on, is left alone: the client library
+   *  resubscribed it and nothing was lost. Otherwise the broker restarted and took the membership bucket
+   *  and the consumer with it, and the bucket is back only once the space boot has run. The watch then
+   *  keeps its current consumer until a replacement is armed, so a failed attempt leaves the client's own
+   *  recovery in place. */
+  rearmMembershipWatchesAfterReconnect(): void {
+    for (const watch of this.conn.membershipFeedWatches) this.requestMembershipWatchPass(watch);
+  }
+
+  /** The one thing a trigger does: mark the watch dirty and wake its runner. A reconnect, a rebuild that
+   *  failed to re-arm, and a failed pass that wants another one all come through here. It starts the runner
+   *  when none is running and never compares connections. */
+  private requestMembershipWatchPass(watch: MembershipFeedWatch): void {
+    if (watch.stopped) return;
+    watch.dirty = true;
+    watch.wake?.abort();
+    if (watch.running) return;
+    watch.running = true;
+    void this.runMembershipWatch(watch);
+  }
+
+  /** The runner of one watch: one loop, running while the watch is dirty. It clears `dirty` before each pass
+   *  and clears `running` in the same synchronous step in which it reads `dirty` as false, so a trigger lands
+   *  either before that step (and is read) or after it (and starts a new runner). A failed pass sets the
+   *  watch dirty again and sleeps on the reconnection pause, which a trigger ends at once. */
+  private async runMembershipWatch(watch: MembershipFeedWatch): Promise<void> {
+    let failures = 0;
+    try {
+      for (;;) {
+        if (!watch.dirty || watch.stopped || this.lifecycle.stopped || !this.conn.nc || this.conn.nc.isClosed() || this.conn.nc === watch.retiredEpoch) {
+          // Without a usable connection, or on one a rebuild is tearing down, the rebuild re-arms the watch itself.
+          watch.running = false;
+          return;
+        }
+        watch.dirty = false;
+        let failed = false;
+        try {
+          await this.reviveMembershipWatch(watch);
+          failures = 0;
+          watch.reportedClass = undefined;
+        } catch (err) {
+          failed = true;
+          this.reportRearmFailure(watch, err);
+        }
+        if (watch.dirty) { failures = 0; continue; }
+        if (!failed && watch.recheckAt !== undefined) {
+          // A pass left the watch to the client library, which is recreating its consumer: check again when the grace ends.
+          const wait = Math.max(0, watch.recheckAt - Date.now());
+          watch.recheckAt = undefined;
+          watch.dirty = true;
+          watch.wake = new AbortController();
+          await this.parts.reconnection.membershipPause(0, watch.wake.signal, wait);
+          continue;
+        }
+        if (!failed) continue;
+        watch.dirty = true;
+        watch.wake = new AbortController();
+        await this.parts.reconnection.membershipPause(failures++, watch.wake.signal);
+        if (watch.wake.signal.aborted) failures = 0;
+      }
+    } catch (err) {
+      watch.running = false;
+      this.warn(err as Error);
+    }
+  }
+
+  /** Report a failed re-arm once for a run of failures, and again when the kind of failure changes, so a
+   *  permanent failure does not hide behind a transient one that came first. A success starts a new run. */
+  private reportRearmFailure(watch: MembershipFeedWatch, err: unknown): void {
+    if (watch.stopped) return;
+    const kind = errorClass(err);
+    if (watch.reportedClass === kind) return;
+    watch.reportedClass = kind;
+    const pendingDelete = watch.retired?.length && !watch.dirty ? " (the watch is armed; a retired consumer is still waiting to be deleted)" : "";
+    this.warn(new Error(`membership watch not fully re-armed after the reconnect${pendingDelete}, retrying: ${(err as Error).message}`, { cause: err }));
+  }
+
+  private warn(err: Error): void {
+    try { this.emit("warning", err); } catch { /* a throwing listener must not end the retry */ }
+  }
+
+  /** One pass: delete what an earlier pass retired and could not delete, arm a replacement when the consumer
+   *  or the store is gone, and fail the pass while a retired consumer is still on the broker, so that the
+   *  next pass deletes it. A consumer is never deleted twice in one pass. */
+  private reviveMembershipWatch(watch: MembershipFeedWatch): Promise<void> {
+    watch.arm = watch.arm.catch(() => {}).then(async () => {
+      if (watch.stopped || (this.conn.nc && this.conn.nc === watch.retiredEpoch)) return;
+      let leftover: unknown;
+      if (watch.retired?.length) {
+        try { await this.deleteRetiredMembershipConsumers(watch); } catch (err) { leftover = err; }
+      }
+      if (!(await this.membershipWatchIntact(watch))) await this.replaceMembershipWatch(watch);
+      if (leftover !== undefined) throw leftover;
+      if (watch.retired?.length) throw new Error("a retired membership consumer could not be deleted yet");
+      const graceEnd = watch.recreatingSince === undefined ? undefined : watch.recreatingSince + MEMBERSHIP_RECREATE_GRACE_MS;
+      if (graceEnd !== undefined && graceEnd > Date.now()) watch.recheckAt = graceEnd;
+    });
+    return watch.arm;
+  }
+
+  /** True when the watch's consumer is still on the broker and its stream is the one it was armed on. */
+  private async membershipWatchIntact(watch: MembershipFeedWatch): Promise<boolean> {
+    const { consumerStream, consumerName, streamCreated } = watch;
+    if (!watch.iter || !consumerStream || !consumerName || !this.conn.nc) return false;
+    const { streamInfo: { created } } = await (await this.membershipFeedRegistry()).status();
+    if (created !== streamCreated) return false;
+    // The client library renames its consumer when it starts to recreate it and reports the new name only once the broker
+    // has answered the create. A different name is a recreate in flight on this store, which the follower reconciles, and it
+    // is left to the library for MEMBERSHIP_RECREATE_GRACE_MS. After that the lookup below decides, so a recreate that keeps
+    // failing ends in a replacement.
+    // The library renames the consumer again on every retry, so the clock is keyed on the recorded name, which stays.
+    const libraryName = (watch.consumer as { name?: string } | undefined)?.name;
+    if (libraryName === undefined || libraryName === consumerName) watch.recreatingSince = watch.recreatingName = undefined;
+    else {
+      if (watch.recreatingName !== consumerName) { watch.recreatingSince = Date.now(); watch.recreatingName = consumerName; }
+      if (Date.now() - (watch.recreatingSince ?? Date.now()) < MEMBERSHIP_RECREATE_GRACE_MS) return true;
+      // The library has already moved its subscription to the new name, so a consumer that still exists under the recorded
+      // name delivers to nobody, and its presence says nothing about the watch. It stays where the library's own delete of
+      // it is refused, which is what a profile without the delete grant gets. The watch is replaced.
+      return false;
+    }
+    try { await (await jetstreamManager(this.conn.nc, { checkAPI: false })).consumers.info(consumerStream, consumerName); return true; }
+    catch (err) {
+      if (isJetStreamMissing(err, JetStreamApiCodes.ConsumerNotFound, JetStreamApiCodes.StreamNotFound)) return false;
+      throw err;
+    }
+  }
+
+  /** Arm a replacement, then retire the old consumer. A failed arm puts the old one back and keeps the
+   *  identity of any consumer it could not delete for a later pass.
+   *
+   *  What this does not delete: the client library creates its next consumer under a new name and records that name only when
+   *  the broker has answered. A create that the library had already sent when the watch is replaced can land under that name
+   *  after the replacement, and the retire step deletes the name this code recorded, not that one. The late consumer has no
+   *  subscriber, because the library moved its subscription before it sent the create and the replacement stopped it. The
+   *  broker removes it after its inactive threshold, 300 s as the broker reports it for these consumers. How many can exist
+   *  at once is not bounded by one: the library calls `reset()` after a failed create, after two missed idle heartbeats and
+   *  after a gap in delivery sequence, and the last two do not wait for a create that is still in flight. Each replacement can leave
+   *  one such consumer per create the library had in flight at that moment, each for 300 s. Replacements of one watch are
+   *  paced by the loop, but the number of creates in flight at one is not bounded by this code. */
+  private async replaceMembershipWatch(watch: MembershipFeedWatch): Promise<void> {
+    const previous = { iter: watch.iter, consumer: watch.consumer, consumerStream: watch.consumerStream, consumerName: watch.consumerName };
+    watch.iter = watch.consumer = watch.consumerStream = watch.consumerName = undefined;
+    watch.recreatingSince = watch.recreatingName = watch.recheckAt = undefined;
+    try { await this.armMembershipWatch(watch); }
+    catch (err) {
+      this.keepRetiredIdentity(watch, watch);
+      Object.assign(watch, previous);
+      throw err;
+    }
+    const gone: MembershipFeedWatch = { ...watch, ...previous, retired: undefined };
+    try {
+      await this.disarmMembershipWatch(gone);
+      if (!previous.consumer) await this.deleteRetainedMembershipConsumer(gone);
+    } catch (err) { this.warn(err as Error); }
+    this.keepRetiredIdentity(watch, gone);
+  }
+
+  /** Remember a consumer whose delete did not settle, so a later pass deletes it. */
+  private keepRetiredIdentity(watch: MembershipFeedWatch, from: Pick<MembershipFeedWatch, "consumerStream" | "consumerName">): void {
+    if (!from.consumerStream || !from.consumerName) return;
+    (watch.retired ??= []).push({ stream: from.consumerStream, name: from.consumerName });
+    if (from === watch) watch.consumerStream = watch.consumerName = undefined;
+  }
+
+  private async deleteRetiredMembershipConsumers(watch: MembershipFeedWatch): Promise<void> {
+    const retired = watch.retired;
+    if (!retired?.length || !this.conn.nc || this.conn.nc.isClosed() || (this.lifecycle.stopped && !this.conn.nativeBound)) return;
+    const jsm = await jetstreamManager(this.conn.nc, { checkAPI: false });
+    const kept: typeof retired = [];
+    let failure: unknown;
+    for (const one of retired) {
+      if (this.watchConsumerDeleteDenied(one.stream, one.name, this.conn.nc)) continue;
+      try { if (!(await this.deleteMembershipConsumer(jsm, one.stream, one.name))) kept.push(one); }
+      catch (err) { kept.push(one); failure ??= err; }
+    }
+    watch.retired = kept;
+    if (failure !== undefined) throw failure;
   }
 }
 

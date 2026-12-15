@@ -20,7 +20,7 @@ import { pathToFileURL } from "node:url";
 import { fileURLToPath } from "node:url";
 import { writeSecretFile } from "@cotal-ai/core";
 import { peerCredentials } from "@cotal-ai/seat";
-import { skipSuite } from "@cotal-ai/smoke-kit";
+import { skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
 import { spaceSegment } from "@cotal-ai/workspace";
 import { recordMesh, removeMesh } from "@cotal-ai/workspace";
 import { resolveHarness } from "../../implementations/manager/src/harness-resolution.js";
@@ -95,7 +95,7 @@ function childEnv(extra: Record<string, string>): NodeJS.ProcessEnv {
   const copy: NodeJS.ProcessEnv = { ...process.env };
   for (const key of Object.keys(copy)) if (key.startsWith("COTAL_")) delete copy[key];
   copy.COTAL_HOME = process.env.COTAL_HOME;
-  return { ...copy, DO_NOT_TRACK: "1", NO_COLOR: "1", ...extra };
+  return smokeTelemetryEnv({ ...copy, NO_COLOR: "1", ...extra });
 }
 
 const run = (args: string[], program = cli) => new Promise<{ code: number | null; out: string; err: string }>((resolve) => {
@@ -306,6 +306,14 @@ try {
   for (const root of nativePackages) {
     addNative(join(root, "prebuilds", platformNative));
     addNative(join(root, "build", "Release", platformNative));
+  }
+  // The runtime host reads the retained workflow worker from disk instead of importing it, so the load hook
+  // never logs it. Any other file a module reads this way needs the same explicit entry.
+  for (const root of nativePackages) {
+    if ((JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { name?: unknown }).name !== "@cotal-ai/lang") continue;
+    const worker = join(root, "dist", "engine", "worker-entry.retained.js");
+    if (!existsSync(worker)) throw new Error(`the language package has no retained workflow worker at ${worker}; build it first`);
+    closure.add(realpathSync(worker));
   }
   for (const file of [...closure]) {
     let directory = dirname(file);

@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { conversationSelection } from "@cotal-ai/core";
 import { ApprovalRequired } from "@cotal-ai/connector-core";
 import { createCodexPersonalHost, type ApprovalNotice } from "../src/personal-host.js";
 import { approvalNotice, NOTICE } from "../src/personal.js";
@@ -91,6 +92,26 @@ for (const status of ["denied", "expired"] as const) {
     console.log(`  ✓ ${status} stays distinct from a policy refusal and is not replayed`);
   } finally { await s.close(); }
 }
+// A watcher has received the fixture decision. The sentinel at the claim boundary proves
+// which exact provision the notification caused, without making this scripted CLI an issuer.
+{
+  const claim = "fixture claim reached";
+  const s = scenario([pending, { ok: true, env: {} }, { ok: false, error: claim }]);
+  const selected = conversationSelection({ channels: [{ channel: "team", access: "read" }] });
+  try {
+    await assert.rejects(s.host.open(THREAD, "probe", undefined, selected, undefined, "fixture_team"), ApprovalRequired);
+    await until(() => s.notices[0]?.notice.status === "approved");
+    const notice = s.notices[0]!.notice;
+    const before = s.provisions().length;
+    await assert.rejects(s.host.open(THREAD, notice.name, undefined, selected, notice.id, "other_fixture"), /unchanged request/);
+    await assert.rejects(s.host.open(THREAD, notice.name, undefined, conversationSelection({ capabilities: ["run"] }), notice.id), /unchanged request/);
+    assert.equal(s.provisions().length, before, "an explicit change is not sent as a claim");
+    await assert.rejects(s.host.open(THREAD, notice.name, undefined, selected, notice.id), (e: unknown) => e instanceof Error && e.message === claim);
+    assert.deepEqual(s.provisions(), [s.provisions()[0], s.provisions()[0], s.provisions()[0]]);
+    checks++;
+    console.log("  ✓ the notice resumes the original named mesh and permissions");
+  } finally { await s.close(); }
+}
 const transient = scenario([pending, { ok: false, retryable: true, error: "temporary" }, { crash: true }, { ok: false, refused: "denied" }]);
 try {
   await assert.rejects(transient.open(), ApprovalRequired);
@@ -129,5 +150,5 @@ try {
   checks++;
   console.log("  ✓ startup failure reports the final CLI diagnostic, while JSON and empty-stderr failures keep their own results");
 } finally { await diagnostic.close(); }
-assert.equal(checks, 7);
+assert.equal(checks, 8);
 console.log(`personal-approval-resume: ${checks} checks passed`);

@@ -35,6 +35,16 @@ The host implements `GatewayHost`:
   When `options.space` is enabled, `open` receives the requested space. Use the host's default when
   the argument is omitted. Check membership and require permission approval for the resolved space
   before issuing a connection. If the requested space is not available to the account, refuse the call.
+  The connection `open` returns may carry an optional `outcome`. It is display only. `outcome.approved`
+  is the selection the host reports approved, and an empty selection means nothing approved.
+  `outcome.reasons` lists `{ kind, name, code }` for requested items, with `code` `outside-access` or
+  `not-approved`. The connect result shows these beside what the call asked for and what the
+  connection holds. It words each code itself and prints no text a host supplies. An unknown code or a
+  conflicting report gets neutral wording. The whole outcome is ignored when it carries more than 64
+  reasons or an `approved` selection that fails `checkConversationApprovedSelection` or lists more than 64
+  capabilities. A reason or approved item the call did not ask for is dropped.
+  The gateway still compares the call with the opened configuration, so `outcome` cannot grant,
+  hide or add an item, and a connection without it prints what it printed before.
 - `find(account, id)` and `close(account, id)` act only on a connection that account owns.
 - Optional `overview(account, agent?)` reads presence visible to the authenticated account without
   opening or selecting a connection. Return agent rows with `name`, `status` and optional `activity`
@@ -52,7 +62,10 @@ the channels the new connection reads, may join and may post to, from the config
 produced, then carries the connection's orientation card and the shared
 [agent briefing](agent-briefing.mdx), because a conversation that joins here had no launch-time
 system prompt. `GATEWAY_TOOLS` names the default mesh tools, including `cotal_docs`. An embedder
-may use `options.tools` to register tools from `NATIVE_GATEWAY_TOOLS`. The MCP tool list is shared
+may use `options.tools` to register tools from `NATIVE_GATEWAY_TOOLS` and from `GATEWAY_ENDPOINT_TOOLS`,
+the service endpoint tools `cotal_endpoints`, `cotal_describe` and `cotal_invoke`. Registering an endpoint
+tool grants nothing: the endpoint decides each call from its caller grant for the connection's own
+identity. The MCP tool list is shared
 across connections. Each connection can call only the registered tools its host lists in
 `GatewayConnection.tools` (defaults to `GATEWAY_TOOLS`) and its capabilities allow. The briefing
 reflects that narrower set. With `options.selection`, `cotal_connect` takes channels, a role and capabilities,
@@ -60,7 +73,9 @@ builds a canonical proposal with core's `conversationSelection`, and hands it to
 description tells the agent to ask in that first call for the channels, role and capabilities it
 already knows it needs, so the person approves one request. Only the
 person's decision in the authority's authenticated UI is consent. The approved selection may differ
-from the proposal and must stay within their current authority. The empty approved selection still
+from the proposal and must stay within their current authority. When the opened connection holds less
+than the call asked for, the connect result names each channel, lower access, capability or role that was
+asked and not granted. It makes this comparison itself and needs nothing from the host. The empty approved selection still
 includes direct-message send and receive and own activity publication; disclose these before
 approval. A model flag, API bearer or ordinary tool approval cannot approve the request. An HTTP
 endpoint served with `approvalResume` cannot wake its client, so `cotal_connect` holds the call
@@ -244,6 +259,59 @@ only, so a command whose closure spans several documents refuses. The generated 
 The host's bundler must resolve this entry from where it writes the module. Neither the module nor
 the interpreter generates code at runtime.
 
+### Channel labels from a browser [#channel-labels-from-a-browser]
+
+At build time, pass `[authBrowserContractSource()]` from `@cotal-ai/auth` to
+`generateBrowserContracts`. Bundle the generated `contracts` export. Regenerate it when the auth
+cluster changes.
+
+From your backend, send `POST /exchange` to the stock public Auth endpoint with `Content-Type:
+application/json` and a JSON body such as `{ "idpToken": "<person's IdP proof>", "actor": "web" }`.
+Use the actor granted to the person and omit `view`. The exchange rejects `Origin`; leave that header
+out. The loopback endpoint also requires its local exchange capability. The person's IdP proof
+is required on either endpoint.
+
+Return the exchange's `token`, `owner` and `exp` to the page. Use `act.actor` and `act.lifecycleUid`
+from the bearer claims as `actor` and `uid`. Open the broker WebSocket with the person's bearer
+and the space's callout sentinel credential.
+Derive `connId` with `userInboxConnId(owner, actor)`. Set the NATS connection `name` to `connId`
+and `inboxPrefix` to `_INBOX_${connId}`.
+Call `openBrowserEndpointCaller({ nc, space, endpoint: "auth", route: "class", caller, listing, contracts })`.
+Pass the session's `{ owner, actor, uid }` as `caller` and `{ connId, exp }` as `listing`, using the
+connection name and the bearer expiry in Unix seconds. The caller checks the served cluster and reads
+the accepted generation through that connection. The class queue may deliver a command to a different
+responder. The request names the instance and epoch that answered describe, and a different
+incarnation refuses before running the command.
+
+The Auth endpoint lists these commands to any caller that can describe it; being listed is not permission. A person’s own signed-in session can use every one of them under the conditions this page gives. A started agent can use only `label-add`, `label-set` and `label-remove`, under the conditions in Channel display labels below, and none of the others.
+
+Invoke `label-list` with `{ channel }` or `label-list-many` with `{ channels }`. The batch takes 1 to
+50 distinct channel names and returns `{ channels: [{ channel, labelVersion, labels }, ...] }` in input
+order, omitting unreadable or absent channels. A batch that exceeds the reply limit returns
+`resource-exhausted` without any rows. Invoke `label-add`, `label-remove` or `label-set` with
+`{ channel, tag }`. The session needs the `tags` grant and read access to that channel. If the broker
+refuses the command, `invoke` throws `permission-denied` with outcome `not-executed`. A service
+refusal of channel read before execution returns `error-reply` with `reply.error.code` set to
+`permission-denied` and `reply.error.outcome` set to `not-executed`. If read access is withdrawn
+after an edit commits, the same error code can carry `executed`. For an `error-reply`, read
+`reply.error.outcome`. If no reply arrives by the deadline, `invoke` throws `deadline-exceeded`
+with `outcome: "unknown"` on the exception. If either form reports `unknown`, a caller that may list on its
+own authority, such as the person's own signed-in session, lists the channel's current labels before
+deciding what to do. A started agent must not list with a person's credential and must not resend the
+edit. Do not resend the edit blindly. The top-level
+`refused-before-effect` is specific to a verified instance/epoch bind refusal. A cluster mismatch
+throws `unsupported-version` before any command is sent. An older Auth service without display
+labels throws `unimplemented`; update the Auth service.
+
+`label-purge` takes `{ channel }` and returns `{ channel, result }`. It requires a signed-in caller
+with the live `admin` purge grant. The reply gives no label content, count or version. `result` is
+`cleared`, `restored-empty` or `lost`. The second value confirms that the sealed store needed no write. The third means the broker reports lost messages in the label store, nothing was written and the labels were not cleared. A restored non-empty set is refused with `failed-precondition`
+and `not-executed`.
+
+On a restored mesh, both reads return `reply.data.restore` once at the top level of the result,
+including an empty batch. The browser caller exposes its type as `DisplayLabelRestore`. An edit in
+that state returns `failed-precondition` with outcome `not-executed` after the access checks.
+
 ### Selected Manager caller
 
 `openBrowserManagerCaller` opens a Manager caller for ONE instance the person selected; there is no
@@ -260,9 +328,39 @@ grants, and their own agents' commands whatever the scope: `inspect`, `ps`, and 
 (`define-persona`, `remove-persona`, `list-personas`, `show-persona`) and
 `goal-result`, plus the reads `status`, `models`, `resolve-cwd`, `list-dir`, `harness-commands` and `ps` on that one
 instance. That `ps` lists only the person's own agents, unless their grant holds `admin`, whose `ps`
-lists every owner's. Operator reads such as `slots` come only with `admin`, and the broker refuses a
+lists every owner's. A person's own view that carries `spawn` also carries
+[`harness-sessions`](control-discovery.mdx#harness-sessions) there, which no managed agent's or
+operator's view carries. Operator reads such as `slots` come only with `admin`, and the broker refuses a
 command the view does not carry. The connection never reconnects
 on its own; `reopen` acquires again and re-checks every pin.
+
+### Channel display labels
+
+A person's own signed-in web or terminal session can use every one of these commands under the
+conditions this page gives. A started agent can use only `label-add`, `label-set` and `label-remove`,
+one channel per call, with its own credential, when every start in its chain is an issued
+spawn up to a person's own signed-in session and each link holds `tags` and covers that channel.
+A started agent cannot use `label-list`, `label-list-many` or `label-purge`. Connected chats cannot use these
+commands, and an agent started by a run is refused. An eligible Manager-started agent can call these
+three edit commands directly through `resolveDisplayLabelCall` with its own credential.
+
+For a person's own session, use the signed-in person's own user-auth exchange bearer, the space's
+sentinel credential, and the registered broker and TLS settings. A started agent connects with its own
+credential instead. With that connection, use `resolveDisplayLabelCall` from
+`@cotal-ai/core` to discover `auth` and bind one call to the issued generation. The `tags` grant
+and channel read must still hold when the service handles the call. A user ID in the body cannot
+supply attribution. If an edit's outcome is unknown, a person's own signed-in session offers a fresh list on the same channel. Only an independently authorized reader can list after an unknown edit: a started agent must not replay the edit or borrow a person's credential to list.
+
+For a view of several channels, discover `auth` and invoke `label-list-many` on the same issued
+connection. Pass 1 to 50 unique concrete names as `channels`. The reply keeps the request order
+and gives each visible channel the same labels and version as `label-list`. An omitted name may
+be absent or unreadable. If the service refuses the batch with `ai.cotal.tags.channel-label-batch-limit`,
+ask for fewer names.
+
+Successful reads omit `restore` before a space has been restored. In a restored space, `restore`
+contains `restored: true`, `readOnly: true`, `history` (`snapshot` or `empty`), and `cut` (a UTC
+timestamp with milliseconds or `null`). A null cut means either the snapshot cut was not recorded
+or history started empty, as indicated by `history`. The values are current in the restored space.
 
 ### Goal outcomes
 
@@ -290,6 +388,115 @@ contracts, the cluster document and the synchronous digest stay on the package r
 A host generates the agent cluster's validators at its build as it does the Manager's: pass
 `agentBrowserContractSource()` from `@cotal-ai/core` to `generateBrowserContracts`. It returns the
 cluster document, its closure digest and each distinct schema root.
+
+### Owner session reader [#owner-session-reader]
+
+`@cotal-ai/owner-session` reads one agent's session for its owner, in a browser or in Node, at agent
+cluster revision 12. It depends on `@cotal-ai/core/agent-contract` only. `openSession(transport)`
+takes a host's `SessionTransport` for one seat and gives one state a UI subscribes to, with `turn`,
+`steer`, `interrupt`, `prompt`, `answer`, `commands`, `run`, `cancel`, `follow`, `modelChoices`,
+`setModel`, `options`, `setOption`, `sentDetail` and `usage`:
+
+- `modelChoices({ query })` searches the selected process's model and effort IDs when the connector
+  serves that read. A reply is discarded if the process changed. Use `setModel` separately to apply
+  a choice. Readers of revision 11 keep their existing native controls.
+- What the agent serves comes from its presence. A control it does not serve rejects with
+  `NotServed` before anything is sent, and nothing falls back to another path.
+- Calls are pinned to the process presence shows, and a sent item is read back from the process
+  that queued it. A host's refusal is a `CallRefused` with its outcome. A turn, command or steer
+  whose effect is `executed` or `unknown`, or whose reply names no usable id, stays in `sent` as
+  `lost` and is never sent again. A steer whose words wait in the connector's own list is refused
+  with the steer's own state `pending`, which the session records as `taken`. It moves to `started`
+  or `refused` when the seat's `sent` counter moves, and the session reads the list again, so the
+  page needs no second request. `Serves` carries `steerReach` and `steerAs` while the seat serves
+  steer and says so. A steer keeps its key. Asking again with it is a lookup only once
+  the agent has answered for that key, with the steer's item or its own state: the agent binds a key
+  when it hands the words over, and then answers what it answered first without handing them over
+  twice. A steer whose first request got no such answer is not sent again under its key, since that
+  request may never have reached the agent and the same key would start a new steer. The read-back
+  list shows whether its words arrived, and sending them again is a new steer that may hand them
+  over twice. The session keeps its steer keys apart from the rows it shows, at most
+  `STEER_KEYS_MAX`, and sends a lookup only for a key it made, with the same words and run, to the
+  same process, within `STEER_KEY_HELD_MS`, and not while another request under it is out. That
+  age is measured on a monotonic clock (`performance.now()`, or the host's `elapsed`), so a wall
+  clock set back never makes an expired key young.
+- The session holds its transport's one seat. Frames of another seat are refused and counted, and
+  with the delivery subject the decoder checks the sender the broker polices. Frames are ordered by
+  epoch, as history lists them, and by sequence, kept once, and paired. A payload frame that names
+  another thread or run than the event frame at its slot is left out and counted. A missing head
+  shows as a gap, a payload frame with no event frame is counted, and a failed payload read keeps the
+  transcript and says why.
+- Prompts follow the reader rules of SPEC 13.22: the digest is recomputed with Web Crypto, a reply
+  for another prompt or with a malformed state is refused, states never go back from `closed`, the
+  list is read again when presence moves and after a reconnect, and a failed read leaves it stale
+  rather than empty. `unavailable` retires the prompts shown. The settings and the read-back list
+  follow the same rule, and a read-back list that contradicts the one held is read again. A read a
+  reconnect or a second presence move overtook is read again, up to four reads.
+- Every reply is judged against the newest runtime and counter the session has seen, also while a
+  read is out: a reply from a process presence has replaced is not shown as the seat's, for the
+  prompts, the read-back list, the settings, `commands` and `usage`. A prompt a list drops keeps its
+  state while a read that started earlier is out, so a late full read never takes it back from
+  `closed`.
+- It is bounded: 2000 event frames, 256 waiting payload frames, 256 sent items, and a 30 s
+  deadline on its own reads. It notifies a subscriber only when the state it shows changed.
+
+#### Native controls [#owner-session-native-controls]
+
+At agent revision 11 the session reads and acts on the agent's native controls
+([SPEC §13.22](../SPEC.md#1322-the-agent-endpoint)), with three methods and `state().native`:
+
+- `readNativeControls("catalog")` lists the kinds the agent serves. `readNativeControls(kind, { limit?, next?, resourceId? })`
+  reads the first page of that kind's view, or with `next: true` the page after the last one held.
+  `limit` is 1 to 32, 20 when absent. A `history` read names its session with `resourceId`, a row
+  of the latest `sessions` view.
+- `runNativeAction(action, resourceId, args?)` carries out one action on a row of the latest view
+  of its kind. `args` is the action's closed argument object, such as `{ title }` for
+  `session-rename`. Nothing is sent unless the view, from the process presence shows, holds the row
+  and offers the action enabled. The session makes the action's key and never sends the action
+  again.
+- `readNativeActionState(key)` reads how far an action this session sent got, from the process
+  that took it.
+
+The session keeps these rules:
+
+- Every call is pinned to the process presence shows and carries its `runtimeId`. An action's state
+  is read only from the process that took it. When presence shows another runtime, the session
+  drops the catalog and every view, and the actions sent to the old process are marked `gone`. Their
+  state is no longer read, and one that had not settled reads `unknown`.
+- A view holds the pages of one revision, contiguous from the first page. A next page of another
+  revision, or one that repeats a row held, is not taken. A cursor the agent refused, or one older
+  than 120 s on the session's monotonic clock, is not sent again. In each case the rows held stay,
+  marked `restart`, and the next read starts from the first page. A failed read leaves the view
+  held and marked `stale`, never empty. A page that breaks the row rules is refused.
+- `runNativeAction` rejects only when the agent refused before anything ran (`not-executed`). It
+  then keeps no record, and after a stale revision or a missing row it reads the views again. Any
+  other failure, such as a lost reply, resolves with the state `unknown`. The session reads that
+  state again when the presence counter moves.
+- States are typed: `applying`, `applied`, `refused` with its code and reason, `unknown`,
+  `authorizing` and `preview`. A state an action cannot answer reads `unknown`, and `applied`,
+  `refused` and `preview` never change once taken. A preview past its expiry is marked `expired`.
+- A sign-in's link is in the resolved value of `runNativeAction` and `readNativeActionState` only,
+  held in memory until its expiry. `state()` shows the sign-in's expiry and never its link. Past the
+  expiry the state reads `unknown` and the link is dropped.
+- The catalog, the views and the open actions are read again when presence's `nativeControls.seq`
+  moves past the last refresh, after an action settles, and after a reconnect. Nothing is read
+  until the caller asks for a view.
+- A seat whose presence does not show `nativeControls` (or `nativeActions` for an action) is refused
+  with `NotServed` before anything is sent.
+
+`NativeView` is the same reducer with no I/O, for a reader that keeps its own state.
+
+`@cotal-ai/workspace/owner-session` carries the same commands on a `Mesh`: `readNativeControls`,
+`runNativeAction` and `readNativeActionState` each take the seat, the `runtimeId` to pin and the
+command's input without `runtimeId`. They route to that runtime only and never look the runtime up
+again. `nativeCounter(seat)` reads the presence counter. `listHarnessSessions(managerInstanceId, { agent, cwd, cursor?, limit? })`
+asks one Manager instance for a harness's saved sessions before launch
+([`harness-sessions`](control-discovery.mdx#harness-sessions)) and rejects with `AgentCallFailed` when
+that Manager does not list them.
+
+`decodeFrame`, `FrameLog`, `PromptList`, `SentTracker`, `SentList`, `OptionList` and the option
+helpers are exported for a reader that keeps its own state. On this machine,
+`@cotal-ai/workspace/owner-session` reads a space over NATS for the ACP bridge and the CLI console.
 
 ### Manager instance list
 

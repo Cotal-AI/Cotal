@@ -91,11 +91,12 @@ const ok = (name: string, cond: boolean, extra?: unknown) => {
   pass++;
   console.log(`  ✓ ${name}`);
 };
-const cliIn = (cwd: string, ...args: string[]) => {
-  const options = { cwd, env, encoding: "utf8" as const, timeout: 120_000 };
+const cliWithTimeout = (cwd: string, timeout: number, ...args: string[]) => {
+  const options = { cwd, env, encoding: "utf8" as const, timeout };
   assertSmokeSandboxDown(anchors.get(cwd), args, options);
   return spawnSync(TSX, [CLI, ...args], options);
 };
+const cliIn = (cwd: string, ...args: string[]) => cliWithTimeout(cwd, 120_000, ...args);
 const cliInEnv = (cwd: string, extraEnv: NodeJS.ProcessEnv, ...args: string[]) => {
   const options = { cwd, env: { ...env, ...extraEnv }, encoding: "utf8" as const, timeout: 120_000 };
   assertSmokeSandboxDown(anchors.get(cwd), args, options);
@@ -787,7 +788,7 @@ process.report.getReport = () => {
   const emptyError = (() => { try { return (JSON.parse(emptyPs.stdout) as { error?: { code?: string; message?: string; remedy?: string; cause?: { detail?: string } } }).error; } catch { return undefined; } })();
   ok("ps on the broker-only stack refuses TARGET_UNAVAILABLE, exit 2, saying no manager is registered and not that none runs",
     emptyPs.status === 2 && emptyError?.code === "TARGET_UNAVAILABLE" &&
-      emptyError.message?.startsWith("no manager is registered for this space, so none was asked and nothing was listed.") === true &&
+      emptyError.message?.startsWith("no manager is registered for this space, so no roster request was sent.") === true &&
       emptyError.message.includes("this does not show that no manager process runs") &&
       emptyError.cause?.detail === 'failed-precondition: service "manager" has no live registered instances' &&
       emptyError.remedy === `start the stack's manager with bare \`cotal up\` in ${realpathSync(root)}; a stack started with --no-manager has none`,
@@ -819,22 +820,27 @@ process.report.getReport = () => {
   rmSync(clientHome, { recursive: true, force: true });
   // --preserve-state takes its inventory from a manager. With none serving the space it refuses
   // before any stop, where it used to stop the delivery daemon and then wait on a manager that never ran.
+  // The 30 s watchdog guards against hangs; the refusal checks distinguish the old 10 s describe wait.
+  const refusalWatchdogMs = 30_000;
   const preserveStarted = Date.now();
-  const noManagerPreserve = cli("down", "--preserve-state");
+  const noManagerPreserve = cliWithTimeout(root, refusalWatchdogMs, "down", "--preserve-state");
   const noManagerPreserveOut = plain(noManagerPreserve.stdout + noManagerPreserve.stderr);
   ok("a broker-only down --preserve-state refuses TARGET_UNAVAILABLE, exit 2, naming cotal up first",
     noManagerPreserve.status === 2 && /no manager serves this space/.test(noManagerPreserveOut) && /Code:\s+TARGET_UNAVAILABLE/.test(noManagerPreserveOut)
-      && /start this stack's manager with `cotal up`, then run `cotal down --preserve-state` again/.test(noManagerPreserveOut) && Date.now() - preserveStarted < 9_000,
+      && /start this stack's manager with `cotal up`, then run `cotal down --preserve-state` again/.test(noManagerPreserveOut),
     { status: noManagerPreserve.status, ms: Date.now() - preserveStarted, out: noManagerPreserveOut });
   const maintenanceFiles = ["journal.json", "resume.json", "prepare-intent.json", "commit-intent.json"].filter((name) => existsSync(join(root, ".cotal", "maintenance", "v1", name)));
   ok("that refusal stopped nothing: delivery and the broker still run, and no maintenance journal or intent was written",
     alive(boDeliveryPid) && await portOpen() && maintenanceFiles.length === 0, { boDeliveryPid, maintenanceFiles });
   const spawnStarted = Date.now();
-  const noManagerSpawn = cli("spawn", "-d");
+  const noManagerSpawn = cliWithTimeout(root, refusalWatchdogMs, "spawn", "-d");
   const noManagerSpawnOut = plain(noManagerSpawn.stdout + noManagerSpawn.stderr);
-  ok("a broker-only spawn -d refuses TARGET_UNAVAILABLE, exit 2, before sending and naming bare cotal up",
-    noManagerSpawn.status === 2 && /no manager is running for this space to launch an agent/.test(noManagerSpawnOut) && /Code:\s+TARGET_UNAVAILABLE/.test(noManagerSpawnOut)
-      && /start the stack's manager with bare `cotal up`/.test(noManagerSpawnOut) && Date.now() - spawnStarted < 9_000,
+  const noManagerSpawnText = noManagerSpawnOut.replace(/\s+/g, " ");
+  ok("a broker-only spawn -d refuses TARGET_UNAVAILABLE, exit 2, before submitting the launch and names bare cotal up",
+    noManagerSpawn.status === 2 && noManagerSpawnText.includes("no live manager is registered for this space to launch an agent. A manager may still be starting or unable to register") &&
+      noManagerSpawnText.includes("Code: TARGET_UNAVAILABLE") &&
+      noManagerSpawnText.includes('Native detail: failed-precondition: service "manager" has no live registered instances') &&
+      noManagerSpawnText.includes("start the stack's manager with bare `cotal up`"),
     { status: noManagerSpawn.status, ms: Date.now() - spawnStarted, out: noManagerSpawnOut });
   const brokerOnlyDown = cli("down", "--yes");
   ok("broker-only down exits 0", brokerOnlyDown.status === 0, brokerOnlyDown.stdout + brokerOnlyDown.stderr);
@@ -949,6 +955,18 @@ process.report.getReport = () => {
   const fgRoot = mkdtempSync(join(tmpdir(), "cotal-upstack-fgroot-"));
   anchors.set(fgRoot, recordSmokeSandbox({ root: fgRoot, cotalHome: home, xdgConfigHome: configDir }));
   const fgSeatPidFile = join(fgOut, "seat.pid");
+  const modelsProbe = process.env.COTAL_SMOKE_MODELS_PROBE;
+  if (modelsProbe !== undefined && modelsProbe !== "claude" && modelsProbe !== "jcode") throw new Error("COTAL_SMOKE_MODELS_PROBE must be claude or jcode");
+  const probePids = join(fgOut, "model-probe-pids");
+  const stallModelProbe = `
+    require('node:fs').appendFileSync(${JSON.stringify(probePids)}, String(process.pid) + '\\n');
+    const parent = process.ppid;
+    const checkParent = () => { if (process.ppid !== parent) process.exit(0); };
+    process.stdin.resume();
+    process.stdin.once('end', checkParent);
+    setInterval(checkParent, 100);
+    setTimeout(() => process.exit(0), 60_000);
+  `;
   const coreDist = resolve(WT, "packages", "core", "dist", "index.js");
   const shimBody = join(fgOut, "claude-shim-body.js");
   // A REAL mesh endpoint as the seat: presence join is what makes the detached spawn's readiness
@@ -972,8 +990,50 @@ process.report.getReport = () => {
     "void ep.setStatus('working').then(()=>setTimeout(()=>void ep.setStatus('idle'),500));});",
     "setInterval(()=>{},1000);});",
   ].join(""));
-  writeFileSync(join(fgBin, "claude"), "#!/usr/bin/env node\nrequire(process.env.SHIM_BODY);\n");
+  writeFileSync(join(fgBin, "claude"), modelsProbe === undefined ? "#!/usr/bin/env node\nrequire(process.env.SHIM_BODY);\n" : `#!${process.execPath}
+if (process.argv.includes('--no-session-persistence')) {
+  if (${JSON.stringify(modelsProbe)} === 'claude') {
+    process.stdin.once('end', () => process.exit(0));
+    ${stallModelProbe}
+  }
+  else require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+    const request = JSON.parse(line);
+    process.stdout.write(JSON.stringify({type:'control_response',response:{subtype:'success',request_id:request.request_id,response:{models:[],applied:{model:'fixture',ultracode:false,ultracodeAvailable:false}}}}) + '\\n');
+  });
+} else require(process.env.SHIM_BODY);
+`);
   chmodSync(join(fgBin, "claude"), 0o755);
+  if (modelsProbe !== undefined) {
+    const probes = {
+      codex: `require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+        const request = JSON.parse(line);
+        if (request.id) console.log(JSON.stringify({jsonrpc:'2.0',id:request.id,result:request.method === 'model/list' ? {data:[{id:'fixture'}]} : {}}));
+      });`,
+      opencode: `console.log(process.argv.includes('--version') ? '1.2.3' : 'fixture/model');`,
+      uv: `console.log(JSON.stringify({provider:'fixture',models:['fixture'],efforts:['low']}));`,
+      pi: `require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+        const request = JSON.parse(line);
+        console.log(JSON.stringify({type:'response',id:request.id,success:true,data:request.type === 'get_available_models' ? {models:[{provider:'fixture',id:'model'}]} : {levels:['low']}}));
+      });`,
+      // Jcode closes stdin on purpose before any answer. Parent exit, not that EOF, ends the stall.
+      jcode: modelsProbe === "jcode" ? `if (process.argv[2] === 'model') { ${stallModelProbe} } else console.log('0.1.0');` :
+        `console.log(JSON.stringify({provider:'fixture',models:['fixture'],routes:[{model:'fixture',provider:'fixture',available:true}]}));`,
+    };
+    for (const [file, body] of Object.entries(probes)) writeFileSync(join(fgBin, file), `#!${process.execPath}\n${body}\n`, { mode: 0o755 });
+    symlinkSync(process.execPath, join(fgBin, "node"));
+    for (const name of ["npm", "nats-server"]) {
+      const binary = resolveOnPath(name);
+      if (binary) symlinkSync(binary, join(fgBin, name));
+    }
+    for (const dir of ["/usr/bin", "/bin"]) {
+      if (!existsSync(dir)) continue;
+      for (const file of ["git", "npm", "nats-server", "env", "sh", "bash", "ps", "uname", "stty", "sleep", "cat", "curl"]) {
+        const link = join(fgBin, file);
+        const target = join(dir, file);
+        if (!existsSync(link) && existsSync(target)) symlinkSync(target, link);
+      }
+    }
+  }
   mkdirSync(join(fgRoot, ".cotal", "agents"), { recursive: true });
   writeFileSync(join(fgRoot, ".cotal", "agents", "seat.md"), "---\nname: seat\nrole: worker\nsubscribe: []\nallowPublish: []\n---\nA supervised seat that exists to be spared.\n");
   writeFileSync(join(fgRoot, ".cotal", "config.json"), JSON.stringify({ spawn: { env: ["CORE_DIST", "PIDFILE", "SHIM_BODY"] } }));
@@ -986,7 +1046,7 @@ process.report.getReport = () => {
     mcpServers: { cotal: { command: process.execPath, args: [resolve(WT, "extensions", "connector-claude-code", "dist", "seat.cjs")] } },
   }));
   const fgEnv = {
-    ...env, PATH: `${fgBin}:${process.env.PATH ?? ""}`,
+    ...env, PATH: modelsProbe === undefined ? `${fgBin}:${process.env.PATH ?? ""}` : fgBin,
     CORE_DIST: coreDist, PIDFILE: fgSeatPidFile, SHIM_BODY: shimBody,
   };
   let fgUp: ChildProcess | undefined;
@@ -1021,10 +1081,28 @@ process.report.getReport = () => {
     ok("the seat is a live OS process", fgSeatPid !== undefined && alive(fgSeatPid), fgSeatPid);
     const fgPs = cliInEnv(fgRoot, fgEnv, "ps");
     ok("cotal ps lists the managed seat", /bard/.test(plain(fgPs.stdout)), fgPs.stdout + fgPs.stderr);
+    let catalogEvidence: { status: number | null; elapsedMs: number; stdout: string; stderr: string } | undefined;
+    if (modelsProbe !== undefined) {
+      const catalogStarted = performance.now();
+      const catalog = cliInEnv(fgRoot, fgEnv, "models", "--json");
+      catalogEvidence = { elapsedMs: Math.round(performance.now() - catalogStarted), status: catalog.status, stdout: catalog.stdout, stderr: catalog.stderr };
+    }
     const prose = "/despawn is an example, please explain the syntax";
     const proseReply = await withAcp(fgRoot, async (rpc) => {
       await rpc("initialize", { protocolVersion: 1 });
+      const loadStarted = performance.now();
       const load = await rpc("session/load", { sessionId: "bard", cwd: fgRoot, mcpServers: [] });
+      if (catalogEvidence) {
+        const evidence = { slow: modelsProbe, catalog: catalogEvidence, loadMs: Math.round(performance.now() - loadStarted), loadError: load.error };
+        console.log("Model catalog and ACP load evidence", JSON.stringify(evidence));
+        if (modelsProbe === "jcode") {
+          const result = JSON.parse(catalogEvidence.stdout);
+          const rows = result.result?.items as { agent: string; error?: string; models?: unknown[] }[] | undefined;
+          ok("a slow connector leaves a partial catalog with successful peers", catalogEvidence.status === 4 && result.completeness === "partial" &&
+            !!rows?.some(row => row.agent === "jcode" && row.error) &&
+            ["opencode", "codex", "hermes", "pi"].every(name => rows?.some(row => row.agent === name && !row.error && row.models?.length)), evidence);
+        }
+      }
       ok("ACP loads the running seat", load.result !== undefined, load);
       return rpc("session/prompt", { sessionId: "bard", prompt: [{ type: "text", text: prose }] });
     });
@@ -1052,9 +1130,12 @@ process.report.getReport = () => {
     if (fgUp && alive(fgUp.pid ?? 0)) { try { fgUp.kill("SIGKILL"); } catch { /* gone */ } }
     if (fgSeatPid !== undefined && alive(fgSeatPid)) { try { process.kill(fgSeatPid, "SIGKILL"); } catch { /* gone */ } }
     cliIn(fgRoot, "down", "--with-agents", "--yes");
+    const probes = existsSync(probePids) ? readFileSync(probePids, "utf8").trim().split("\n").map(Number) : [];
+    const probesGone = probes.length > 0 && await until(() => probes.every(pid => !alive(pid)), 5_000);
     rmSync(fgBin, { recursive: true, force: true });
     rmSync(fgOut, { recursive: true, force: true });
     rmSync(fgRoot, { recursive: true, force: true });
+    if (modelsProbe !== undefined && probes.length > 0) ok("no stalled model probe survives fixture shutdown", probesGone, probes.filter(alive));
   }
 
   // 4b) #1307 round 2: the spare-capability assert is the SIGNAL GATE. With the capability file

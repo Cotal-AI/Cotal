@@ -110,6 +110,7 @@ import {
   rearmOutstandingPauses,
   type MeshHandlerBinding,
   type RunMeshServices,
+  type SeatEnd,
   type SettleWatcher,
 } from "./mesh-handler-support.js";
 
@@ -405,23 +406,32 @@ export class MeshHandler {
   }
 
   /**
-   * Despawn the seats of a run that completed (the driver's `releaseSeats` is the caller). On the
-   * mediated path the run's own journal decides which seats those are, never the entries handed in.
+   * Despawn the seats of a run that ended (the driver's `releaseSeats` is the caller), after it
+   * `completed` or `failed`. On the mediated path the run's own journal decides which seats those
+   * are, never the entries handed in. Returns the seats it ended, by name.
    */
-  async release(entries: readonly JournalEntry[]): Promise<void> {
+  async release(entries: readonly JournalEntry[], after: "completed" | "failed" = "completed"): Promise<string[]> {
     const owed = this.services ? await this.services.authority.releaseEntries() : entries;
+    const ended: string[] = [];
     for (const e of owed) {
       if (e.kind !== "spawn" || e.requestId === undefined) continue;
+      const handle = (e.result as Partial<AgentHandleValue> | undefined)?.agent;
+      const named = e.external?.name;
+      const seat = typeof handle === "string" ? handle : typeof named === "string" ? named : journalEntryKeyString(e);
       try {
-        await this.dischargeSpawn(e);
+        await this.dischargeSpawn(e, "release");
+        ended.push(seat);
       } catch (err) {
-        // The program finished. A cleanup failure neither changes its outcome nor excuses
+        // The program ended. A cleanup failure neither changes its outcome nor excuses
         // skipping the remaining seats. Cancellation discharge still throws and stays owed.
-        const handle = (e.result as Partial<AgentHandleValue> | undefined)?.agent;
-        const seat = typeof handle === "string" ? handle : e.external?.name ?? journalEntryKeyString(e);
-        console.error(`run ${this.binding.runId}: completion could not confirm release of ${seat} (spawn goal "${e.external?.goalId ?? e.requestId}"): ${String(err)}; inspect it with \`cotal ps\` and stop any remaining seat with \`cotal stop\``);
+        const cause = `(spawn goal "${e.external?.goalId ?? e.requestId}")`;
+        const tail = `inspect it with \`cotal ps\` and stop any remaining seat with \`cotal stop\``;
+        console.error(after === "failed"
+          ? `run ${this.binding.runId}: after the run failed, release of ${seat} ${cause} could not be confirmed: ${String(err)}; ${tail}`
+          : `run ${this.binding.runId}: completion could not confirm release of ${seat} ${cause}: ${String(err)}; ${tail}`);
       }
     }
+    return ended;
   }
 
   /**
@@ -437,7 +447,7 @@ export class MeshHandler {
    * the live path — this is the durable backstop for the process that died before its own cleanup
    * landed, and the flip to `issued: true` happens only after it returns.
    */
-  async discharge(entries: readonly JournalEntry[]): Promise<void> {
+  async discharge(entries: readonly JournalEntry[], by: SeatEnd): Promise<void> {
     const owed = this.services ? await this.services.authority.cleanupEntries() : entries;
     for (const e of owed) {
       if (e.requestId === undefined) continue;
@@ -447,7 +457,7 @@ export class MeshHandler {
       if (e.kind === "turn" || e.kind === "ask" || e.kind === "checkpoint")
         for (const token of pauseTokens(e)) await this.withdrawRelay(token);
       if (e.kind === "spawn") {
-        await this.dischargeSpawn(e);
+        await this.dischargeSpawn(e, by);
         continue;
       }
       if (e.kind === "conclave") {
@@ -539,8 +549,14 @@ export class MeshHandler {
    * driver's next sweep retries idempotently. `succeeded` and `uncertain` both despawn (an
    * uncertain readiness verdict leaves the process running); `failed` was reaped by the manager
    * and `cancelled` means a despawn already drove the teardown, so both are already released.
+   *
+   * A spawn marked `onFork: "adopt"` is never ended by a sweep of a run, `release` or `discharge`: a
+   * fork can share that seat and no run can see whether another still uses it. The mark is the
+   * entry's own, the field `releasableSeats` reads in run-scope-authority.ts. A person's migration
+   * `--release` names the seat on purpose, so `migration` ends it.
    */
-  private async dischargeSpawn(e: JournalEntry): Promise<void> {
+  private async dischargeSpawn(e: JournalEntry, by: SeatEnd | "release"): Promise<void> {
+    if (e.external?.onFork === "adopt" && by !== "migration") return;
     // The bound goal when the entry carries one (a spawn a migration handed a seat binds the
     // ORPHANED spawn's goal, under which its terminal and its seat live); the request id otherwise.
     const goalId = typeof e.external?.goalId === "string" ? e.external.goalId : e.requestId as string;
@@ -1071,7 +1087,8 @@ export class MeshHandler {
     // and the settling append is ordinary, so the retry has to rewrite the same bytes.
     const recorded = ctx.resume?.at;
     const at = typeof recorded === "number" ? recorded : this.now();
-    if (typeof recorded !== "number") await ctx.bind({ at });
+    // The addressees ride along so a run view can name them on the step (run-status `agents`).
+    if (typeof recorded !== "number") await ctx.bind({ at, agents: req.agents.map((a) => a.agent) });
     const step = stepKeyString(ctx.key);
     for (const agent of req.agents) {
       const noticeId = runNoticeId(ctx.requestId, agent.agent);

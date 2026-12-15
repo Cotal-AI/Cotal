@@ -27,7 +27,7 @@
  * No broker: the MeshAgent constructor builds an endpoint but never connects, so `ep` is swapped for
  * one that throws. Run: pnpm smoke:manager-invoke-verdict
  */
-import { EpEnvelopeError, EP_UNANSWERED, EP_UNBOUND_RESPONDER, EP_UNDECLARED_ARG, managerCallerBinding } from "@cotal-ai/core";
+import { EpEnvelopeError, EP_UNANSWERED, EP_UNBOUND_RESPONDER, EP_UNDECLARED_ARG, managerCallerBinding, submitAndFollowGoal } from "@cotal-ai/core";
 import { MeshAgent } from "../src/agent.js";
 import { DOCS_VERSION } from "../src/docs.js";
 import type { AgentConfig } from "../src/config.js";
@@ -264,6 +264,14 @@ for (const [label, config, expected] of [
   check("the unknown result neither resubmits nor claims confirmed acceptance", calls === 1 && result.text.includes("Acceptance has not been confirmed"), { result, calls });
   const pinned = await unknown(submitted, "requested-model");
   check("a requested model does not discard the unknown goal or inspect an unallocated alias", pinned.calls === 1 && pinned.result.structured?.goalId === goalId, pinned);
+  const silentConn = { flush: async () => {}, subscribe: () => ({ unsubscribe: () => {} }) };
+  const fromCore = await submitAndFollowGoal(silentConn as never, "s", "manager", { owner: "local", actor: "caller", uid: "0".repeat(26) }, 200, async () => {
+    throw new EpEnvelopeError("deadline-exceeded", "no reply to manager.spawn within the 50ms budget (SPEC 13.5)", [{ kind: EP_UNANSWERED, endpoint: "manager", command: "spawn", requestId: goalId }], "unknown");
+  }).then(() => undefined, (e: unknown) => e as EpEnvelopeError);
+  const composed = await unknown(fromCore!);
+  check("core unknown-submission guidance in cotal_spawn stays neutral beside goal-result",
+    composed.result.text.includes("do NOT retry without first checking the goal's result or whether the requested change took effect (SPEC 13.6) Next: cotal_invoke")
+      && !composed.result.text.includes("without inspecting 'ps'/'inspect' first"), composed);
   for (const [label, error] of [
     ["describe deadline", new EpEnvelopeError("deadline-exceeded", "no describe reply", [{ kind: EP_UNANSWERED, endpoint: "manager", command: "describe", requestId: goalId }])],
     ["broker no responder", new EpEnvelopeError("unavailable", "no responder", [{ kind: EP_UNANSWERED, endpoint: "manager", command: "spawn", requestId: goalId }], "not-executed")],
@@ -382,7 +390,88 @@ for (const [label, config, expected] of [
   check("verified exact-incarnation join releases the pending claim", launches === 3, launches);
 }
 
-const EXPECTED_CELLS = 94;
+// Constructed run-status replies grade cotal_run's step journal rendering.
+{
+  const runId = "run-0123456789abcdef0123456789abcdef";
+  const runTool = cotalToolSpecs(cfg).find((t) => t.name === "cotal_run")!;
+  const renderRunStatus = async (journal: Array<Record<string, unknown>>) => {
+    const agent = selfAgent(cfg);
+    (agent as unknown as { ep: unknown }).ep = {
+      principal: { owner: "local", actor: "caller" },
+      invokeService: async () => ({
+        responder: { instanceId: "a".repeat(26), epoch: 0 },
+        reply: {
+          ok: true,
+          data: {
+            runId,
+            endpoint: "manager",
+            status: { state: "failed", holder: "m1", epoch: 1 },
+            journal,
+          },
+        },
+      }),
+    };
+    return runTool.run(agent, cfg, { verb: "status", runId });
+  };
+  const reason = "role \"reviewer\" is outside the caller's grant";
+  const withError = await renderRunStatus([
+    { n: 0, kind: "activation", holder: "m1", epoch: 1, replayedTo: 0 },
+    { n: 1, kind: "step", step: "/spawn:reviewer#0", outcome: "failed (L4000)", errorCode: "L4000", errorMessage: reason },
+  ]);
+  check(
+    "cotal_run status renders a failed step's errorCode and errorMessage under the step line",
+    !withError.isError && withError.text === [
+      `run ${runId} on manager: failed, holder m1, epoch 1`,
+      "#0  activation  holder=m1 epoch=1 replayedTo=0",
+      "#1  step  /spawn:reviewer#0  failed (L4000)",
+      `      error: L4000: ${reason}`,
+    ].join("\n"),
+    withError,
+  );
+  const withCodeOnly = await renderRunStatus([
+    { n: 0, kind: "activation", holder: "m1", epoch: 1, replayedTo: 0 },
+    { n: 1, kind: "step", step: "/spawn:reviewer#0", outcome: "failed", errorCode: "L4001" },
+  ]);
+  check(
+    "cotal_run status renders a failed step's errorCode without errorMessage",
+    !withCodeOnly.isError && withCodeOnly.text === [
+      `run ${runId} on manager: failed, holder m1, epoch 1`,
+      "#0  activation  holder=m1 epoch=1 replayedTo=0",
+      "#1  step  /spawn:reviewer#0  failed",
+      "      error: L4001",
+    ].join("\n"),
+    withCodeOnly,
+  );
+  const withMessageOnly = await renderRunStatus([
+    { n: 0, kind: "activation", holder: "m1", epoch: 1, replayedTo: 0 },
+    { n: 1, kind: "step", step: "/spawn:reviewer#0", outcome: "failed", errorMessage: reason },
+  ]);
+  check(
+    "cotal_run status renders a failed step's errorMessage without errorCode",
+    !withMessageOnly.isError && withMessageOnly.text === [
+      `run ${runId} on manager: failed, holder m1, epoch 1`,
+      "#0  activation  holder=m1 epoch=1 replayedTo=0",
+      "#1  step  /spawn:reviewer#0  failed",
+      `      error: ${reason}`,
+    ].join("\n"),
+    withMessageOnly,
+  );
+  const withoutError = await renderRunStatus([
+    { n: 0, kind: "activation", holder: "m1", epoch: 1, replayedTo: 0 },
+    { n: 1, kind: "step", step: "/spawn:reviewer#0", outcome: "ok" },
+  ]);
+  check(
+    "cotal_run status renders a step without errorCode or errorMessage unchanged",
+    !withoutError.isError && withoutError.text === [
+      `run ${runId} on manager: failed, holder m1, epoch 1`,
+      "#0  activation  holder=m1 epoch=1 replayedTo=0",
+      "#1  step  /spawn:reviewer#0  ok",
+    ].join("\n"),
+    withoutError,
+  );
+}
+
+const EXPECTED_CELLS = 99;
 const ran = pass + fail;
 console.log(`\n${fail === 0 ? "PASS" : "FAIL"} — ${pass} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {

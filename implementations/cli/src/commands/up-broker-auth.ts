@@ -29,6 +29,7 @@ import {
   hasUserAuthState,
   preloadSpaceAccounts,
   putSpaceAuth,
+  withAccountClaimLock,
   connectionEvictorCredsKey,
   membershipConfigPath,
   membershipObserverCredsKey,
@@ -183,6 +184,25 @@ export async function authSetup(
   // policy records, so a bare `up` renders what an earlier `up` set. They arrive as one object
   // rather than two trailing optional numbers: a transposed pair of those renders a wrong
   // configuration in silence.
+  requested: { authTimeout?: number; maxPayload?: number; accountResolver?: "memory" | "full"; manager?: boolean; logFile?: string; logfileSizeLimit?: number; logfileMaxNum?: number; wsPort?: number } = {},
+): Promise<{ brokerBinary: NatsServer; confPath: string; mintProvisioner: () => Promise<string>; wsPort: number; moveWebsocketPort: () => Promise<number>; prepared?: AuthPrepared; stateDir?: string; authTimeout?: number; maxPayload?: number; accountResolver: "memory" | "full" }> {
+  // The space's claim lock spans the trust read, any rotation and the render, so the configuration is never
+  // rendered from a claim a concurrent broker revocation is re-signing (SPEC 13.1). Inside the stack lock.
+  return withAccountClaimLock(workspaceSecretStore(cotalRoot()), space, () => authSetupUnderClaimLock(storeDir, server, space, host, user, transport, rotateSys, maxFileStore, quietBoot, requested));
+}
+
+async function authSetupUnderClaimLock(
+  storeDir: string,
+  server: string,
+  space: string,
+  host: string = "127.0.0.1",
+  user: { idpUrl?: string } | undefined,
+  // Required, with no default: the transport `authSetup` was given, passed through unchanged.
+  transport: BrokerTransport,
+  rotateSys = false,
+  maxFileStore?: number,
+  quietBoot = false,
+  // The same requested broker settings `authSetup` was given, passed through unchanged.
   requested: { authTimeout?: number; maxPayload?: number; accountResolver?: "memory" | "full"; manager?: boolean; logFile?: string; logfileSizeLimit?: number; logfileMaxNum?: number; wsPort?: number } = {},
 ): Promise<{ brokerBinary: NatsServer; confPath: string; mintProvisioner: () => Promise<string>; wsPort: number; moveWebsocketPort: () => Promise<number>; prepared?: AuthPrepared; stateDir?: string; authTimeout?: number; maxPayload?: number; accountResolver: "memory" | "full" }> {
   const dir = authDir(cotalRoot()); // the broker config (server.conf) still lands under the FS auth dir

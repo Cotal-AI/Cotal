@@ -8,7 +8,7 @@
  * everything OpenCode 2.x may hand it.
  */
 
-/** One event off `ctx.event.subscribe`. Same shape as `GET /api/event`. */
+/** One event off `ctx.event.subscribe`. HTTP exposes the public location without `workspaceID`. */
 export interface OpenCode2Event {
   id?: string;
   type: string;
@@ -17,6 +17,7 @@ export interface OpenCode2Event {
   /** The event's position in its aggregate's durable log, on every durable event (the
    *  `session.execution.*` lifecycle included, keyed by session). */
   durable?: { aggregateID: string; seq: number };
+  location?: { directory?: unknown; workspaceID?: unknown };
   data?: Record<string, unknown>;
 }
 
@@ -67,4 +68,6 @@ export interface OpenCode2Context {
   session: OpenCode2SessionHooks;
   tool: OpenCode2ToolHooks;
   event: { subscribe: OpenCode2EventSubscribe };
+  /** The location OpenCode made this context for. OpenCode's plugin context types it as required and its plugin host builds it for every context, so a real host always hands one over. The adapter declares both fields optional and reads only the directory and the workspace: OpenCode's `Location.Info` names them `directory` and `workspaceID`, and leaves `workspaceID` out for a location with no workspace. A context is taken over only when it names the seat's directory and no workspace, so a context with no directory, or the same directory under a workspace, is another location and that setup returns nothing. */
+  location?: { directory?: string; workspaceID?: string };
 }

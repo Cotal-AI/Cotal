@@ -584,8 +584,9 @@ keys in a placement record are not projected, and key order never matters (§4.4
 
 Event constructors are pure; they build a descriptor and `wait` observes it: `replied(agent)` (the
 agent finished a reply), `message(channel, { from?, matches? })` (a message landed on the channel,
-optionally filtered by sender or content), `idle(channel, duration)` (the channel went quiet for
-the duration), `down(agent)` (a monitored agent died; the value carries the reason).
+optionally filtered by sender or content; the first argument is a channel handle such as
+`channel("name")`), `idle(channel, duration)` (the channel went quiet for the duration),
+`down(agent)` (a monitored agent died; the value carries the reason).
 
 ### 6.7 Pure primitives
 

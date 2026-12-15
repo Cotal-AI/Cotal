@@ -18,7 +18,7 @@ const { recordMesh, resolveTargetOrThrow } = await import("@cotal-ai/workspace")
 const { cotalAuthProvider } = await import("@cotal-ai/auth");
 const { saveIdpSession } = await import("../../auth/src/login.js");
 const { checkConversationMaterial, discoverConversationAuthority } = await import("../src/lib/conversation-identity.js");
-const { provisionUserApp, retireUserApp } = await import("../src/lib/app-user-identity.js");
+const { provisionUserApp, releaseUserApp, retireUserApp } = await import("../src/lib/app-user-identity.js");
 
 execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=127.0.0.1",
   "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", join(home, "server.key"), "-out", join(home, "server.crt")], { stdio: "ignore" });
@@ -166,6 +166,8 @@ try {
       const material = structuredClone(saved.remote.material);
       mutate(material);
       assert.throws(() => checkConversationMaterial(material, authority, saved.requestId));
+      if (label === "policy") assert.deepEqual(checkConversationMaterial(material, authority, saved.requestId, undefined, undefined, "retire"), material);
+      else assert.throws(() => checkConversationMaterial(material, authority, saved.requestId, undefined, undefined, "retire"));
     });
   }
   await check("provider refuses authenticated redirects", async () => {
@@ -186,6 +188,8 @@ try {
   await check("202 keeps pending identity and secret", async () => {
     await assert.rejects(retireUserApp(a.retire.dir), /pending/);
     assert(readdirSync(a.retire.dir).includes("actor.token"));
+    releaseUserApp(a.retire.dir);
+    assert(readdirSync(a.retire.dir).includes("actor.token"), "release must not discard a pending retirement's secret");
   });
   await check("pending retirement cannot recreate its conversation", async () => {
     await assert.rejects(provisionUserApp(target, "alice", "session-a", true), /retirement is pending/);

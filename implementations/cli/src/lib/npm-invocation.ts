@@ -5,6 +5,7 @@ import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, parse, resolve } from "node:path";
 import { cmdSpawnSpec, logicalExecutionEntry, protectedLocalDirectory, resolveOnPath } from "@cotal-ai/workspace";
+import { withInstallUmask } from "./install-umask.js";
 import { privateNpmrc } from "./npm-reachability.js";
 
 const { satisfies } = createRequire(import.meta.url)("semver") as { satisfies: (version: string, range: string) => boolean };
@@ -443,10 +444,10 @@ function effectiveGlobalConfig(npm: NpmCommand, launcher: string[]): string | un
   try {
     cache = mkdtempSync(join(tmpdir(), "cotal-npm-config-"));
     const probe = cmdSpawnSpec(file, [...launcher, "config", "get", "globalconfig", "--cache", cache, "--json=false", "--logs-max=0", "--timing=false", "--update-notifier=false"], env);
-    const result = spawnSync(probe.file, probe.args, {
+    const result = withInstallUmask(() => spawnSync(probe.file, probe.args, {
       cwd, env, windowsVerbatimArguments: probe.windowsVerbatimArguments, windowsHide: true,
       encoding: "utf8", timeout: 5000, killSignal: "SIGKILL", maxBuffer: 65536,
-    });
+    }));
     const path = result.stdout?.replace(/\r?\n$/, "");
     if (result.status === 0 && path && isAbsolute(path) && !/[\r\n\0]/.test(path)) globalConfig = path;
   } catch { /* Keep npm's normal invocation when it cannot report a path. */ }

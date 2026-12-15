@@ -16,7 +16,7 @@ export function connectorBootstrapPending(): boolean {
     if (!absent(homeCotalDir(), ["claude-plugin", "codex-plugin"])) return false;
     const installs = join(global, "installs");
     const directory = lstatSync(installs, { throwIfNoEntry: false });
-    if (directory && (!directory.isDirectory() || readdirSync(installs).some(name => /^[a-f0-9]{64}$/.test(name)))) return false;
+    if (directory && (!directory.isDirectory() || readdirSync(installs).some(name => /^[a-f0-9]{64}$/.test(name) || process.platform === "win32" && /^[a-f0-9]{24}$/.test(name)))) return false;
     return !hasNativeConnectorRegistration();
   } catch { return false; }
 }

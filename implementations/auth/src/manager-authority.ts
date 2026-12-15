@@ -51,6 +51,7 @@ import {
   isIssuedCaller,
   isUserNkey,
   issuedPermitsSubject,
+  issuedSpawnerStanding,
   parseEpSubject,
   parseEndpointRequest,
   checkRequestSubjectAgreement,
@@ -119,13 +120,38 @@ export function isRenewal(operation: unknown): operation is (typeof RENEWAL_OPER
   return (RENEWAL_OPERATIONS as readonly unknown[]).includes(operation);
 }
 
+function parsePresenceKeeper(o: Record<string, unknown>, allowPlatform?: boolean) {
+  if (o.operation !== "keepPresence") {
+    if (o.keeper !== undefined || o.serveEpoch !== undefined)
+      requestError(`${o.operation} must not carry keeper or serveEpoch`);
+    return undefined;
+  }
+  if (typeof o.serveEpoch !== "number" || !Number.isSafeInteger(o.serveEpoch) || o.serveEpoch < 0)
+    requestError("keepPresence requires a non-negative safe serveEpoch");
+  const keeper = o.keeper as Record<string, unknown> | undefined;
+  if (!keeper || Object.keys(keeper).sort().join(",") !== "id,target" || !isUserNkey(keeper.id))
+    requestError("keepPresence requires keeper exactly { id, target } with a user nkey");
+  const target = keeper.target as Record<string, unknown> | undefined;
+  if (!target || Object.keys(target).sort().join(",") !== "actor,lifecycleUid,owner" ||
+      typeof target.owner !== "string" || typeof target.actor !== "string" || typeof target.lifecycleUid !== "string")
+    requestError("keepPresence requires an exact target { owner, actor, lifecycleUid }");
+  return {
+    serveEpoch: o.serveEpoch,
+    keeper: { id: keeper.id, target: {
+      owner: allowPlatform ? assertPrincipalOwnerToken(target.owner, { allowPlatform: true }) : assertDerivedOwnerToken(target.owner),
+      actor: assertValidOwnerToken(target.actor),
+      lifecycleUid: assertLifecycleToken(target.lifecycleUid, "manager authority keeper target lifecycleUid"),
+    } },
+  };
+}
+
 /** Closed request parser: unknown fields and profile-like extensions are refused, never ignored.
- * `allowPlatform` admits a platform `p_…` retirement target owner, for the platform control holder
- * only (SPEC 13.1); the retirement check still requires the target owner to equal the holder's. */
+ * `allowPlatform` admits `p_…` target owners only for the platform control holder (SPEC 13.1).
+ * Targeted issuance still requires the target owner to equal the holder's. */
 export function parseRemoteManagerAuthorityRequest(raw: unknown, opts: { allowPlatform?: boolean } = {}): RemoteManagerAuthorityRequest {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) requestError("must be an object");
   const o = raw as Record<string, unknown>;
-  const allowed = new Set(["v", "kind", "operation", "space", "actor", "instanceId", "managerLifecycleUid", "requestId", "registrationProof", "session", "retirement", "contractArtifacts", "identities", "accountPublicKey", "processEpoch", "run", "transferReader"]);
+  const allowed = new Set(["v", "kind", "operation", "space", "actor", "instanceId", "managerLifecycleUid", "requestId", "registrationProof", "session", "retirement", "serveEpoch", "keeper", "contractArtifacts", "identities", "accountPublicKey", "processEpoch", "run", "transferReader"]);
   for (const key of Object.keys(o)) if (!allowed.has(key)) requestError(`carries unknown field ${JSON.stringify(key)} (the protocol is closed)`);
   if (!(REMOTE_MANAGER_AUTHORITY_OPERATIONS as readonly unknown[]).includes(o.operation))
     requestError(`operation must be one of ${REMOTE_MANAGER_AUTHORITY_OPERATIONS.join(", ")}`);
@@ -213,6 +239,7 @@ export function parseRemoteManagerAuthorityRequest(raw: unknown, opts: { allowPl
     ...(run ? { run } : {}),
     ...(session ? { session } : {}),
     ...(retirement ? { retirement } : {}),
+    ...parsePresenceKeeper(o, opts.allowPlatform),
     ...(o.operation === "transferReader" ? { transferReader: { id: (o.transferReader as { id: string }).id } } : {}),
     ...(Array.isArray(o.contractArtifacts) ? { contractArtifacts: o.contractArtifacts } : {}),
   };
@@ -224,6 +251,7 @@ const CREDENTIALS: Record<(typeof REMOTE_MANAGER_AUTHORITY_OPERATIONS)[number], 
   renew: Object.freeze({ required: Object.freeze(["supervisor", "executor"]) }),
   session: Object.freeze({ required: Object.freeze(["sessionServing"]) }),
   retire: Object.freeze({ required: Object.freeze(["retirementRequester"]) }),
+  keepPresence: Object.freeze({ required: Object.freeze(["presenceKeeper"]) }),
   renewStandingBundle: Object.freeze({ required: REMOTE_MANAGER_IDENTITY_NAMES, closed: true as const }),
   renewRunDriver: Object.freeze({ required: Object.freeze(["runDriver", "runMediator"]), closed: true as const }),
   transferReader: Object.freeze({ required: Object.freeze(["transferReader"]) }),
@@ -240,6 +268,7 @@ export async function issueRemoteManagerAuthority(args: IssueRemoteManagerAuthor
   const actors = remoteManagerActors(r.instanceId);
   const ids = Object.values(r.identities).map((identity) => identity.id);
   if (r.retirement) ids.push(r.retirement.id);
+  if (r.keeper) ids.push(r.keeper.id);
   if (r.transferReader) ids.push(r.transferReader.id);
   if (r.run) ids.push(r.run.driverId, r.run.mediatorId);
   if (new Set(ids).size !== ids.length)
@@ -255,7 +284,7 @@ export async function issueRemoteManagerAuthority(args: IssueRemoteManagerAuthor
   for (const name of required)
     if (!(name in credentials))
       throw new EpEnvelopeError("internal", `manager-service ${r.operation} did not issue required credential ${name}`);
-  if (isRenewal(r.operation) &&
+  if ((isRenewal(r.operation) || r.operation === "keepPresence") &&
       Object.keys(credentials).sort().join(",") !== [...required].sort().join(","))
     throw new EpEnvelopeError("internal", `manager-service ${r.operation} returned credentials outside its closed profile set`);
   const issuedAt = (args.now ?? Date.now)();
@@ -274,6 +303,7 @@ export async function issueRemoteManagerAuthority(args: IssueRemoteManagerAuthor
     ...(r.accountPublicKey ? { accountPublicKey: r.accountPublicKey, processEpoch: r.processEpoch } : {}),
     ...(r.run ? { run: r.run } : {}),
     ...(r.retirement ? { retirement: r.retirement } : {}),
+    ...(r.keeper ? { keeper: r.keeper, serveEpoch: r.serveEpoch } : {}),
     issuedAt,
     expiresAt: Math.min(...exps),
     actors,
@@ -334,6 +364,7 @@ export async function handleRemoteRunSubmission(args: {
   takeObserved: (subject: string) => Promise<ObservedRunRequest | undefined>;
   /** What the ledger grants a principal now, frozen into the admission as what the run hands on. */
   delegationOf: (owner: string, actor: string) => RunDelegation | undefined;
+  recordParentAdmission?: (admission: RunAdmission, caller: IssuedCaller) => void;
   registeredCommand: (instanceId: string, revision: number, command: string) => Promise<Pick<EpCommandAuthority, "class" | "inputDigest" | "outputDigest">>;
   withStore: <T>(runId: string, submission: { caller: import("@cotal-ai/core").EpCaller; id: string },
     work: (kv: KV, jsm: import("@nats-io/jetstream").JetStreamManager) => Promise<T>) => Promise<T>;
@@ -369,7 +400,7 @@ export async function handleRemoteRunSubmission(args: {
     const admission: RunAdmission = { version: 1, space: r.space, endpoint: args.endpoint, runId, instanceId: r.instanceId,
       caller: c, ceiling: resolved.evidence.permissions, provenance: { kind: "issued", ref, resolvedRevision: resolved.revision }, admittedAt: Date.now(),
       ...(delegation !== undefined ? { delegation } : {}) };
-    return bindAndAdmitRunSubmission({ kv, jsm, admission, submissionId: id, fingerprint: observed.submission!.fingerprint,
+    const result = await bindAndAdmitRunSubmission({ kv, jsm, admission, submissionId: id, fingerprint: observed.submission!.fingerprint,
       processEpoch: r.processEpoch, deadline: { requestEndsAt: observed.submission!.requestEndsAt,
         ...(resolved.evidence.expiresAt !== undefined ? { authorityExpiresAt: resolved.evidence.expiresAt * 1000 } : {}) },
       assertCurrent: async () => {
@@ -377,7 +408,9 @@ export async function handleRemoteRunSubmission(args: {
         const fresh = await args.issued.resolve(ref, args.sourceIsLive);
         if (fresh.revision !== resolved.revision || canonicalJson(fresh.evidence) !== canonicalJson(resolved.evidence))
           throw new EpEnvelopeError("permission-denied", "original keyed admission authority changed; retain its binding");
-      } });
+       } });
+    if (result.winner && result.admission) args.recordParentAdmission?.(result.admission, c);
+    return result;
   });
   return { v: 1, kind: "manager-run-submission", requestId: r.requestId, ...result };
 }
@@ -417,6 +450,7 @@ export async function admitRemoteRun(args: {
   /** What the ledger grants a principal now. The admission freezes it as what the run's spawns may
    *  hand on, so a grant the starter gains later never reaches a helper (SPEC 14.8). */
   delegationOf: (owner: string, actor: string) => RunDelegation | undefined;
+  recordParentAdmission?: (admission: RunAdmission, caller: IssuedCaller) => void;
   admissions: KV;
   now?: () => number;
 }): Promise<RemoteRunAdmissionResult> {
@@ -451,6 +485,7 @@ export async function admitRemoteRun(args: {
   };
   try {
     const revision = await createRunAdmission(args.admissions, admission);
+    args.recordParentAdmission?.(admissionSnapshot(admission), caller);
     return { v: 1, kind: "manager-run-admission", requestId: r.requestId, runId: r.run.runId, revision, admission: admissionSnapshot(admission) };
   } catch (err) {
     if (!(err instanceof EpEnvelopeError) || err.code !== "conflict") throw err;
@@ -725,6 +760,8 @@ async function authorizeServedRunCaller(args: {
   operation: RunRequestOperation;
   /** The admission's owner for a resume; the manager's registered owner for an answer. */
   runOwner: string;
+  /** For a resume, the caller the run's admission names. The resuming caller must be that caller, compared as the check below says. */
+  starter?: import("@cotal-ai/core").EpCaller;
   space: string;
   endpoint: string;
   instanceId: string;
@@ -772,6 +809,20 @@ async function authorizeServedRunCaller(args: {
     const resolved = await args.issued.resolve(ref, args.sourceIsLive);
     if (!issuedPermitsSubject(resolved.evidence.permissions.publish, args.served))
       throw new EpEnvelopeError("permission-denied", `the caller's issued ceiling does not permit this ${command} subject`);
+    // A resume is for the caller that started the run. An issued caller, or a signed in user's, is that caller with the same owner,
+    // actor and lifecycle uid. The operator of a static mesh mints a new instrument for every command, so its uid is never the
+    // starter's, and an instrument is compared by owner and actor alone. The kind is read from the evidence this host resolved above,
+    // never from a field the caller sends. An instrument with the starter's owner and actor passes whatever kind the starter was.
+    // That is accepted: on static auth the actor is computed by the client (staticOperatorActor) and minting an instrument takes the
+    // mesh operator's static credential, which already holds full authority over the mesh. This comparison prevents mistakes. It is
+    // not a boundary between that operator and its own runs, and nobody should read it as one.
+    if (args.starter !== undefined) {
+      const s = args.starter;
+      const same = caller.owner === s.owner && caller.actor === s.actor
+        && (caller.uid === s.uid || issuedSpawnerStanding(resolved.evidence) === "instrument");
+      if (!same)
+        throw new EpEnvelopeError("permission-denied", `run ${args.operation.runId} was started by another caller. Resume it from the caller that started it, or start the run again.`, undefined, "not-executed");
+    }
     return;
   }
   if (command === "run-answer" && caller.owner === args.runOwner && args.isLiveManagedActor(caller.owner, caller.actor, caller.uid)) return;
@@ -834,12 +885,12 @@ export async function authorizeRemoteRunAttempt(args: {
       throw new EpEnvelopeError("permission-denied", `run ${runId} was admitted on another manager instance or endpoint`);
     return view.admission;
   };
-  const served = (subject: string, operation: RunRequestOperation, runOwner: string) => {
+  const served = (subject: string, operation: RunRequestOperation, runOwner: string, starter?: import("@cotal-ai/core").EpCaller) => {
     if (args.issued === undefined || args.sourceIsLive === undefined || args.isLiveManagedActor === undefined || args.takeObserved === undefined ||
         args.registeredCommand === undefined)
       throw new EpEnvelopeError("internal", "a served run request needs the issued store, the actor ledger, the observed requests and the registered declarations on the issuing host");
     return authorizeServedRunCaller({
-      served: subject, operation, runOwner, space: r.space, endpoint: args.endpoint, instanceId: r.instanceId, processEpoch: r.processEpoch,
+      served: subject, operation, runOwner, ...(starter !== undefined ? { starter } : {}), space: r.space, endpoint: args.endpoint, instanceId: r.instanceId, processEpoch: r.processEpoch,
       registrationRevision: gate.registrationRevision,
       issued: args.issued, sourceIsLive: args.sourceIsLive, isLiveManagedActor: args.isLiveManagedActor, takeObserved: args.takeObserved,
       registeredCommand: args.registeredCommand,
@@ -848,7 +899,7 @@ export async function authorizeRemoteRunAttempt(args: {
   if (r.attempt) {
     const a = r.attempt;
     const admission = await admitted(a.runId);
-    if (a.served !== undefined) await served(a.served, { command: "run-resume", runId: a.runId }, admission.caller.owner);
+    if (a.served !== undefined) await served(a.served, { command: "run-resume", runId: a.runId }, admission.caller.owner, admission.caller);
     const status = await args.readRunStatus(a.runId);
     if (status?.state === "completed" || status?.state === "failed")
       throw new EpEnvelopeError("failed-precondition", `run ${a.runId} is ${status.state}; a terminal run gets no new attempt`);

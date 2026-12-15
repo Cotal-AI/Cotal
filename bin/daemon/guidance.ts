@@ -8,6 +8,7 @@ import { processBirth, readLifetimeRecord } from "./lifetime.js";
 import { system32 } from "./install-win32.js";
 import { nativeRun } from "./install-native-run.js";
 import type { NativeResult } from "./install.js";
+import { windowsPowerShellModules } from "./windows-powershell-modules.js";
 
 const REFUSAL: Record<EndpointProblemCode, { code: "UNSUPPORTED" | "TARGET_UNAVAILABLE" | "CONFLICT" | "PERMISSION_DENIED"; remedy?: string | ((home?: string) => string) }> = {
   UNSUPPORTED_PLATFORM: { code: "UNSUPPORTED" },
@@ -19,6 +20,7 @@ const REFUSAL: Record<EndpointProblemCode, { code: "UNSUPPORTED" | "TARGET_UNAVA
   DIR_WRONG_OWNER: { code: "PERMISSION_DENIED", remedy: "inspect the path; nothing was changed" },
   DIR_WRONG_MODE: { code: "PERMISSION_DENIED", remedy: "inspect the directory; the daemon never changes the mode of an existing directory" },
   SOCKET_NOT_SOCKET: { code: "PERMISSION_DENIED", remedy: "inspect the path; nothing was removed" },
+  SOCKET_LOCK_UNSAFE: { code: "PERMISSION_DENIED", remedy: "inspect the daemon socket lock with your operating system; nothing was removed" },
   SOCKET_WRONG_OWNER: { code: "PERMISSION_DENIED", remedy: "inspect the path; nothing was removed" },
   SOCKET_WRONG_MODE: { code: "PERMISSION_DENIED", remedy: "inspect the endpoint owner and protection with your operating system; its permissions differ from the daemon contract and were not repaired" },
   PEER_UID_MISMATCH: { code: "PERMISSION_DENIED", remedy: "another user's process holds the daemon endpoint; nothing was sent" },
@@ -30,7 +32,7 @@ const REFUSAL: Record<EndpointProblemCode, { code: "UNSUPPORTED" | "TARGET_UNAVA
 export function daemonEndpointFailure(e: EndpointRefusal, home?: string): CommandFailure {
   const r = REFUSAL[e.code];
   const remedy = e.remedy ?? (typeof r.remedy === "function" ? r.remedy(home) : r.remedy);
-  return new CommandFailure("refused", r.code, e.message, { ...(remedy ? { remedy } : {}), native: { code: e.code } });
+  return new CommandFailure("refused", r.code, e.message, { ...(remedy ? { remedy } : {}), native: { code: e.code, ...(e.runtimeCause ? { detail: { runtimeCause: e.runtimeCause } } : {}) } });
 }
 
 /** An unavailable systemd installation is different from an unreachable systemd user manager. */
@@ -130,7 +132,7 @@ function windowsServiceEnvironment(read: WindowsAccountValues | undefined): Map<
 
 /** Read raw registry values without expanding them against the calling shell. */
 const READ_WINDOWS_HOME = [
-  "$ErrorActionPreference = 'Stop'",
+  windowsPowerShellModules("Utility"),
   "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false, $true)",
   "$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
   "$machine = [Microsoft.Win32.Registry]::LocalMachine",

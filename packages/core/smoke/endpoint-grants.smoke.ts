@@ -174,6 +174,12 @@ c("a pinned instrument's resolve-cwd row names that one instance and no class ra
   epCallerGrantRows("demo", instancePinnedInstrumentCapabilities("privileged", IID), caller).pub
     .filter((r) => r.includes(".resolve-cwd."))
     .join("|") === `cotal.demo.ep.one.manager.resolve-cwd.u_abc.cli.${UID}.*|cotal.demo.ep.inst.manager.${IID}.resolve-cwd.u_abc.cli.${UID}.*`);
+c("settings writes have one exact instance row on the pinned operator instrument only",
+  epCallerGrantRows("demo", instancePinnedInstrumentCapabilities("admin", IID), caller).pub
+    .filter((r) => r.includes(".set-limits."))
+    .join("|") === `cotal.demo.ep.inst.manager.${IID}.set-limits.u_abc.cli.${UID}.*`
+  && ![...instancePinnedInstrumentCapabilities("privileged", IID), ...operatorInstrumentCapabilities("admin", "u_abc")]
+    .some((cap) => cap.command === "set-limits"));
 // The chat-session pair mints or ends a credential for a fresh session principal, so it rides the
 // operator instruments only. A spawn-capable or run-capable agent must never carry it.
 c("chat-session-open/retire are untargeted operator rows and absent from the spawn and run capability sets",

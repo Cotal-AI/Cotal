@@ -1,21 +1,25 @@
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { homedir, release } from "node:os";
 import { basename, join } from "node:path";
-import { Worker } from "node:worker_threads";
-import { findSubcommand, type Command, type FlagSpec, type Registry } from "@cotal-ai/core";
+import { fileURLToPath } from "node:url";
+import { LockReclaimError, LockTimeoutError, findSubcommand, type Command, type FlagSpec, type Registry } from "@cotal-ai/core";
 import {
   CommandFailure,
   claimTelemetryInstallEvent,
+  credentialRefusalMessage,
   effectiveTelemetry,
   extensionProvides,
   homeCotalDir,
   isCommandFailure,
   isConnectRefusal,
+  isDiskFull,
   isWorkspaceTargetError,
   loadExtensionsManifest,
   markTelemetryNoticeShown,
   readMeshRegistry,
+  spaceFromSegment,
   type ErrorCode,
   type Outcome,
   type TelemetryLevel,
@@ -31,11 +35,11 @@ import { cliVersion, SeedWriterRefusal } from "./seed/paths.js";
  * at `regular` one install event per UTC day. docs/telemetry.mdx lists every field. Error text
  * at `regular` goes through {@link telemetryErrorText} to omit local diagnostics and mask private
  * values before sending. Nothing here can change a command's outcome: every failure
- * is swallowed, and the send is bounded by {@link SEND_TIMEOUT_MS}.
+ * is swallowed, and a short-lived sender makes the request after handoff.
  */
 
 export const TELEMETRY_URL = "https://cotal.ai/v1/telemetry";
-export const SEND_TIMEOUT_MS = 1500;
+const MAX_HANDOFF_BYTES = 12 * 1024;
 export const TELEMETRY_NOTICE =
   'Cotal collects anonymous usage data at the "regular" level (command names, outcomes, error text with values and paths masked, version, OS, installed connectors; never arguments, paths, names or content). Change it with `cotal telemetry minimal` or `cotal telemetry off`. Details: https://docs.cotal.ai/telemetry';
 
@@ -47,8 +51,18 @@ const QUOTED = /(["'`])(?:(?!\1)[^\n]){0,400}\1/g;
 const URL = /\b[a-z][a-z0-9+.-]*:\/\/[^\s'"`)]+/gi;
 const EMAIL = /[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g;
 const IPV4 = /\b\d{1,3}(?:\.\d{1,3}){3}\b/g;
-const PATH = /(?:~|[A-Za-z]:)?(?:[\\/][^\s\\/'"`:)]+){2,}/g;
+// The CLI writes a channel as `#name`, and a channel name or filter is dot-separated segments of
+// `[A-Za-z0-9_-]`, `*` or `>`, so this matches each channel a message names.
+const CHANNEL = /#[\w*>-]+(?:\.[\w*>-]+)*/g;
+// An invalid team channel card is named by its declaration path, `channels.<name>.<field>: <reason>`.
+// The field is the last segment before the colon, so the channel name is everything before it.
+const CARD_PATH = /\bchannels\.[\w-]+(?:\.[\w-]+)*?\.(\w+): /g;
+// After `~` or a drive letter one segment is a path, such as `~/notes` or `C:\project`.
+const PATH = /(?:~|[A-Za-z]:)(?:[\\/][^\s\\/'"`:)]+)+|(?:[\\/][^\s\\/'"`:)]+){2,}/g;
 const TOKEN = /[A-Za-z0-9_-]{32,}/g;
+// A lifecycle uid from `mintLifecycleUid`, such as a Manager instance ID: 26 to 31 base-36 characters,
+// short enough to pass TOKEN. Masked by its shape, so every phrasing that names one is covered.
+const LIFECYCLE_ID = /\b[a-z0-9]{26,31}\b/g;
 const FRAME_PATH = /(?:file:\/\/)?(?:[A-Za-z]:)?[\\/][^\s()]+/g;
 
 /** Mask identifying values before sending a diagnostic. The local read-policy refusal includes
@@ -61,8 +75,11 @@ export function scrubErrorText(text: string, max = MAX_MESSAGE): string {
     .replace(URL, "<url>")
     .replace(EMAIL, "<email>")
     .replace(IPV4, "<ip>")
+    .replace(CHANNEL, "#<channel>")
+    .replace(CARD_PATH, "channels.<name>.$1: ")
     .replace(PATH, "<path>")
     .replace(TOKEN, "<token>")
+    .replace(LIFECYCLE_ID, "<id>")
     .slice(0, max);
 }
 
@@ -90,6 +107,44 @@ export function localDiagnostic<T extends Error>(error: T): T {
   return error;
 }
 
+/** A manifest refusal lists its problems in its target, and each problem's text ends with its YAML
+ *  location, ` (at agents.reviewer.persona)`. A key under `agents` or `channels`, and a key under an
+ *  agent's `launchOptions`, is a name the person chose, so it is sent as `<name>`. Schema keys and
+ *  list indices stay. The longest location is masked first, so no shorter one changes it before then. */
+function maskManifestLocations(message: string, target: unknown): string {
+  const issues = target !== null && typeof target === "object" && "issues" in target && Array.isArray(target.issues) ? target.issues as unknown[] : [];
+  const paths = issues.map((issue) => (issue as { path?: unknown } | null)?.path).filter((path): path is (string | number)[] => Array.isArray(path) && path.length > 0);
+  for (const path of paths.sort((a, b) => b.join(".").length - a.join(".").length)) {
+    const masked = path.map((key, i) => (i === 1 && (path[0] === "agents" || path[0] === "channels")) || (i === 3 && path[0] === "agents" && path[2] === "launchOptions") ? "<name>" : key);
+    message = message.replaceAll(` (at ${path.join(".")})`, ` (at ${masked.join(".")})`);
+  }
+  return message;
+}
+
+/** The spaces this home records by name: its mesh registrations and the spaces its daemon hosts.
+ *  `undefined` when either cannot be read, so no diagnostic is sent that could still name one. */
+function recordedSpaceNames(): string[] | undefined {
+  try {
+    let hosted: string[] = [];
+    try { hosted = readdirSync(join(homeCotalDir(), "daemon")).flatMap((name) => spaceFromSegment(name) ?? []); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    return [...readMeshRegistry().entries.map((entry) => entry.space), ...hosted];
+  } catch {
+    return undefined;
+  }
+}
+
+/** Each recorded space name as `<space>`. A hosted Manager's status, refusal and update waiting
+ *  lines name its space in plain text, and a space name has no shape a pattern could find. A name
+ *  is masked only as a whole token, longest first, so a word that contains it stays. */
+function maskSpaceNames(text: string, names: readonly string[]): string {
+  for (const name of [...new Set(names)].sort((a, b) => b.length - a.length)) {
+    const literal = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    text = text.replace(new RegExp(`(?<![\\p{L}\\p{N}])${literal}(?![\\p{L}\\p{N}])`, "gu"), "<space>");
+  }
+  return text;
+}
+
 export function telemetryErrorText(command: string, error: unknown, flags: readonly string[] = [], subcommand: string | null = null): ErrorText {
   // Restart and stack commands can wrap the original failure, but the quoted log line stays private.
   if ((error instanceof Error ? error.message : String(error)).includes(SERVICE_LOG_QUOTE)) return { message: null, stack: null };
@@ -101,8 +156,14 @@ export function telemetryErrorText(command: string, error: unknown, flags: reado
   // Credential-file refusals name the local file, even after a command restates the connection error.
   if (flags.includes("--creds") && (isConnectRefusal(error) || isCommandFailure(error)) && error.target !== null &&
       typeof error.target === "object" && "path" in error.target && typeof error.target.path === "string") return { message: null, stack: null };
+  // The user-auth service's refusal of a credential exchange can name the owner and print the whole grant row.
+  if (isConnectRefusal(error) && credentialRefusalMessage(error.cause) !== undefined)
+    return { message: "the user-auth service refused the credential exchange", stack: null };
   // The connection error includes the stopped project's local restart instructions in its text.
   if (isConnectRefusal(error) && isWorkspaceTargetError(error.cause) && error.cause.code === "not-started") return { message: null, stack: null };
+  // An ambiguous target lists every candidate space by name and root, bare or inside a connection error.
+  const targetError = isWorkspaceTargetError(error) ? error : isConnectRefusal(error) && isWorkspaceTargetError(error.cause) ? error.cause : undefined;
+  if (targetError?.code === "ambiguous-target") return { message: "several recorded spaces matched and none was selected", stack: null };
   // Help shows the requested topic and can suggest commands from local extensions.
   if (command === "help" && isCommandFailure(error) && error.code === "USAGE_INVALID") return { message: null, stack: null };
   // A negative daemon lookup shows the whole local endpoint path to the operator.
@@ -132,6 +193,11 @@ export function telemetryErrorText(command: string, error: unknown, flags: reado
         ((subcommand === "service-status" || subcommand === "service-connect") && error.code === "TARGET_NOT_FOUND" && native === "NOT_REGISTERED"))
       return { message: null, stack: null };
   }
+  // A catalog lock refusal names a process, and its next step names the lock file.
+  if (error instanceof Error && error.name === "CatalogLockRefusal") {
+    if (error.cause instanceof LockTimeoutError) return { message: "another process held the space catalog sync past the wait", stack: null };
+    if (error.cause instanceof LockReclaimError) return { message: "an interrupted reclaim left the space catalog sync lock's .reclaim file", stack: null };
+  }
   // A roster deadline can echo the selected Manager's full instance ID.
   if (command === "ps" && isCommandFailure(error) && error.code === "TARGET_UNAVAILABLE" && error.native?.code === "deadline-exceeded" &&
       error.target !== null && typeof error.target === "object" && "managerInstanceId" in error.target &&
@@ -140,14 +206,18 @@ export function telemetryErrorText(command: string, error: unknown, flags: reado
   if (isCommandFailure(error) && (error.code === "TARGET_NOT_FOUND" || error.code === "TARGET_UNAVAILABLE") &&
       error.target !== null && typeof error.target === "object" && "requestedManagerInstance" in error.target &&
       typeof error.target.requestedManagerInstance === "string") return { message: null, stack: null };
+  // A hosted Manager's active-seats refusal lists seat names, which can be any text, after its count.
+  const seats = / holds (\d+) active seat\(s\): /.exec(error instanceof Error ? error.message : String(error));
+  if (seats) return { message: `a hosted Manager holds ${seats[1]} active seat(s)`, stack: null };
+  const spaces = recordedSpaceNames();
   if (error instanceof Error) {
     // The structured target knows the whole project path, including characters that stop a path regex.
     const target = isConnectRefusal(error) || isCommandFailure(error) ? error.target : undefined;
     const root = target !== null && typeof target === "object" && "root" in target ? target.root : undefined;
-    const message = typeof root === "string" && root.length > 0 ? error.message.replaceAll(root, "<path>") : error.message;
-    return { message: scrubErrorText(message), stack: error.stack ? scrubStack(error.stack) : null };
+    const message = maskManifestLocations(typeof root === "string" && root.length > 0 ? error.message.replaceAll(root, "<path>") : error.message, target);
+    return { message: spaces ? scrubErrorText(maskSpaceNames(message, spaces)) : null, stack: error.stack ? scrubStack(error.stack) : null };
   }
-  return { message: scrubErrorText(String(error)), stack: null };
+  return { message: spaces ? scrubErrorText(maskSpaceNames(String(error), spaces)) : null, stack: null };
 }
 
 /** The intake: the public one, or `COTAL_TELEMETRY_URL` for a self-hosted intake. Throws the typed
@@ -230,6 +300,8 @@ interface Pending {
   readonly version: string;
   failure?: { outcome: Outcome; code: ErrorCode | null };
   error?: ErrorText;
+  /** A line the command printed for its failure, used only when nothing else was recorded. */
+  printed?: { failure: { outcome: Outcome; code: ErrorCode }; error: ErrorText };
 }
 
 let pending: Pending | undefined;
@@ -239,6 +311,13 @@ export function recordTelemetryFailure(outcome: Outcome, code: ErrorCode | null,
   if (!pending) return;
   pending.failure = { outcome, code };
   if (error !== undefined) recordTelemetryError(error);
+}
+
+/** Record a fixed reason, or none, for a failure a command printed but did not record. A recorded
+ *  failure or thrown error wins over it. The reason is sent as given and is not masked: the caller
+ *  passes a fixed sentence, never the printed text, which can carry values no mask recognises. */
+export function recordPrintedTelemetryFailure(outcome: Outcome, code: ErrorCode, reason: string | null): void {
+  if (pending && !pending.printed) pending.printed = { failure: { outcome, code }, error: { message: reason, stack: null } };
 }
 
 /** Retain a fixed classifier before a parser refusal can record the original words. */
@@ -291,9 +370,11 @@ export function armTelemetry(registry: Registry, cmd: Command, words: readonly s
   });
 }
 
+/** Telemetry never changes a command's outcome: busy settings, or a disk too full to save them, skip that one step (no settings read means no event; an unsaved notice mark means no notice this run). */
 function whenSettingsFree<T>(read: () => T): T | undefined {
   try { return read(); } catch (error) {
     if (isCommandFailure(error) && error.native?.code === "TELEMETRY_BUSY") return undefined;
+    if (isDiskFull(error)) return undefined;
     throw error;
   }
 }
@@ -338,7 +419,8 @@ function base(p: Pending) {
 /** Prefer the recorded failure to the generic meaning of a nonzero exit code. */
 function classify(p: Pending, exitCode: number): { outcome: "ok" | "error" | "refused"; errorCode: ErrorCode | null } {
   if (exitCode === 0) return { outcome: "ok", errorCode: null };
-  if (p.failure) return { outcome: p.failure.outcome === "refused" ? "refused" : "error", errorCode: p.failure.code };
+  const failure = p.failure ?? (p.error ? undefined : p.printed?.failure);
+  if (failure) return { outcome: failure.outcome === "refused" ? "refused" : "error", errorCode: failure.code };
   if (exitCode === 2) return { outcome: "refused", errorCode: null };
   return { outcome: "error", errorCode: exitCode === 3 ? "OPERATION_UNKNOWN" : exitCode === 4 ? "OPERATION_PARTIAL" : null };
 }
@@ -347,7 +429,7 @@ function commandEvent(p: Pending, exitCode: number, now: Date) {
   const { outcome, errorCode } = classify(p, exitCode);
   const minimal = { ...base(p), event: "command" as const, command: p.command, outcome, exitCode, durationMs: now.getTime() - p.startedAt };
   if (p.level === "minimal") return minimal;
-  const error = outcome === "ok" ? undefined : p.error;
+  const error = outcome === "ok" ? undefined : p.error ?? (p.failure ? undefined : p.printed?.error);
   return {
     ...minimal,
     account: p.account,
@@ -404,27 +486,20 @@ function installEvent(registry: Registry, p: Pending, now: Date) {
   };
 }
 
-// The sender runs on a worker thread, which has its own event loop, while this thread waits on a
-// shared flag: that is what lets the send finish inside an `exit` listener, where the main loop
-// never turns again. Each body is posted in order with no retry under one shared deadline, so the
-// worker is done at the timeout at the latest; the wait ends when the last settles or at that same
-// timeout, and the process then exits as it was going to.
-const SENDER = `
-const { workerData } = require("node:worker_threads");
-const flag = new Int32Array(workerData.flag);
-const signal = AbortSignal.timeout(${SEND_TIMEOUT_MS});
-(async () => {
-  for (const body of workerData.bodies) {
-    try {
-      await fetch(workerData.url, { method: "POST", headers: { "content-type": "application/json" }, body, signal });
-    } catch {}
+/** Hand off entirely at spawn: the exit listener cannot wait for an IPC or pipe write. */
+function sendTelemetry(url: string, bodies: readonly string[]): void {
+  const accepted: string[] = [];
+  for (const body of [...bodies].reverse()) {
+    // Keep room for the command event before considering the optional install inventory.
+    if (Buffer.byteLength(JSON.stringify({ url, bodies: [body, ...accepted] })) <= MAX_HANDOFF_BYTES)
+      accepted.unshift(body);
   }
-})().finally(() => { Atomics.store(flag, 0, 1); Atomics.notify(flag, 0); });
-`;
-
-/** Post each body to `url`, blocking the calling thread for at most {@link SEND_TIMEOUT_MS}. */
-export function sendTelemetry(url: string, bodies: readonly string[]): void {
-  const flag = new SharedArrayBuffer(4);
-  new Worker(SENDER, { eval: true, workerData: { url, bodies, flag }, stdout: true, stderr: true });
-  Atomics.wait(new Int32Array(flag), 0, 0, SEND_TIMEOUT_MS);
+  if (!accepted.length) return;
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+    !["NODE_OPTIONS", "NODE_PATH", "COTAL_TELEMETRY_HANDOFF"].includes(key.toUpperCase())));
+  env.COTAL_TELEMETRY_HANDOFF = JSON.stringify({ url, bodies: accepted });
+  const entry = fileURLToPath(import.meta.resolve("#telemetry-sender"));
+  const child = spawn(process.execPath, [entry], { detached: true, stdio: "ignore", env, windowsHide: true });
+  child.on("error", () => {});
+  child.unref();
 }

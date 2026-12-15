@@ -36,8 +36,9 @@ import { isCasLoss, decodeRecordJson } from "./endpoint-records.js";
 import { assertGeneration, callerTokens, type EpCaller } from "./endpoint-subjects.js";
 export { assertGeneration, isIssuedCaller, EP_RAIL_V1, type IssuedCaller } from "./endpoint-subjects.js";
 import type { IssuedCaller } from "./endpoint-subjects.js";
+import { readStream } from "./stream-read.js";
 import { subjectMatches, token } from "./subjects.js";
-import { acceptedBucket, acceptedKey, assertIssuedSpace, closed, issuedCallerOfToken, refSnapshot, type IssuedAuthorityRef } from "./issued-accepted.js";
+import { acceptedBucket, acceptedKey, assertIssuedSpace, closed, issuedCallerOfToken, listingAcceptedMaterial, refSnapshot, type IssuedAuthorityRef } from "./issued-accepted.js";
 export { acceptedBucket, acceptedKey, assertIssuedSpace, issuedCallerOfToken, readAcceptedRow } from "./issued-accepted.js";
 export type { IssuedAuthorityRef } from "./issued-accepted.js";
 
@@ -70,6 +71,16 @@ export const ISSUED_RETAIN_MARGIN_SEC = 60;
 export const STATIC_GENERATION_HORIZON_SEC = 30 * 24 * 60 * 60;
 
 const nowSec = (): number => Math.floor(Date.now() / 1000);
+
+/** The refusal of {@link IssuedStore.stage}'s entry check: the generation reached its horizon before
+ *  the stage read or wrote anything, so this stage recorded nothing. It is the same refusal on the wire
+ *  as every other horizon refusal; only an in-process caller can tell it apart, by its type. */
+export class GenerationExpiredBeforeStage extends EpEnvelopeError {
+  constructor(generation: string, horizon: number) {
+    super("permission-denied", `generation ${generation} expired at ${horizon} (SPEC 13.15)`);
+    this.name = "GenerationExpiredBeforeStage";
+  }
+}
 
 /** Refuse a generation at or past its horizon, before anything of it is read or written: its rows
  *  may already be gone, and a key re-created after that is never its evidence. */
@@ -372,7 +383,7 @@ export interface IssuedStore {
    *  `permissions`. A generation is reused only when its immutable ceiling still matches (SPEC
    *  13.15); a changed ceiling is a fresh issuance on a fresh generation and a new connection,
    *  never an update of this one. */
-  confirm(ref: IssuedAuthorityRef, permissions: IssuedSubjectPermissions): Promise<void>;
+  confirm(ref: IssuedAuthorityRef, permissions: IssuedSubjectPermissions, sources?: readonly IssuedSourceRef[]): Promise<void>;
 }
 
 /** What an issuing mint hands {@link mintCreds}: the store and accepted-row handles of an
@@ -500,8 +511,9 @@ export function openIssuedStore(kv: KV, jsm: JetStreamManager, space: string): I
       const evidence = evidenceSnapshot(input);
       const key = own(evidence.ref);
       // A fresh generation only, before its horizon: an explicit read refuses first, the create-only
-      // CAS is the second line.
-      liveHorizon(evidence.ref.generation, nowSec());
+      // CAS is the second line. Nothing has been read or written yet, which the refusal's type says.
+      const horizon = issuedHorizon(evidence.ref.generation);
+      if (nowSec() >= horizon) throw new GenerationExpiredBeforeStage(evidence.ref.generation, horizon);
       if (await read(key, "first") !== undefined) throw new EpEnvelopeError("conflict", `generation ${evidence.ref.generation} already has issued evidence; a generation is never reused (SPEC 13.15)`);
       const digest = rawDigest(canonicalJson(evidence));
       await create(key, evidence.ref, evidence);
@@ -561,7 +573,7 @@ export function openIssuedStore(kv: KV, jsm: JetStreamManager, space: string): I
       liveHorizon(ref.generation, now());
       return Object.freeze({ evidence, revision: after.revision });
     },
-    async confirm(ref: IssuedAuthorityRef, permissions: IssuedSubjectPermissions): Promise<void> {
+    async confirm(ref: IssuedAuthorityRef, permissions: IssuedSubjectPermissions, sources?: readonly IssuedSourceRef[]): Promise<void> {
       liveHorizon(ref.generation, nowSec());
       const { evidence, digest } = await readEvidence(ref);
       const row = await readAttempt(ref, digest);
@@ -569,6 +581,8 @@ export function openIssuedStore(kv: KV, jsm: JetStreamManager, space: string): I
         throw new EpEnvelopeError("permission-denied", `generation ${ref.generation} is ${row.state}; a renewal rides an active issuance only (SPEC 13.15)`);
       if (canonicalJson(evidence.permissions) !== canonicalJson(readIssuedSubjectPermissions(permissions)))
         throw new EpEnvelopeError("failed-precondition", `generation ${ref.generation} was issued for a different ceiling; a permission change is a fresh generation on a new connection, never a renewal (SPEC 13.15)`);
+      if (sources && canonicalJson(evidence.sources) !== canonicalJson(sources))
+        throw new EpEnvelopeError("failed-precondition", `generation ${ref.generation} was issued for different sources; reconnect under a fresh connection name`);
       liveHorizon(ref.generation, nowSec());
     },
     async retireSource(source: IssuedSourceRef): Promise<number> {
@@ -631,12 +645,13 @@ export async function ensureIssuedStores(jsm: JetStreamManager, kvm: Kvm, space:
   // never read as that generation's row.
   for (const { bucket, createOptions, hardenAfterCreate: shape } of issuedStoreDefinitions(space)) {
     const stream = `KV_${bucket}`;
-    if (await jsm.streams.info(stream).catch(() => undefined) === undefined) {
+    const found = await readStream(jsm, stream);
+    if (found === undefined) {
       await kvm.create(bucket, createOptions);
       const created = (await jsm.streams.info(stream)).config;
       await jsm.streams.update(stream, { ...created, ...shape });
     }
-    const cfg = (await jsm.streams.info(stream)).config;
+    const cfg = (found ?? await jsm.streams.info(stream)).config;
     assertIssuedStoreConfig(cfg, space, bucket);
   }
 }
@@ -709,9 +724,7 @@ export function connectionAcceptedToken(connId: string): string {
  *  client both compute it; it needs no secrecy, because the broker admits the row read only under
  *  the per-key grant and the listing publish only with the generation the credential carries. */
 export function listingAcceptedToken(connId: string, horizon: number): string {
-  if (typeof connId !== "string" || connId.length === 0) throw new Error("listingAcceptedToken: a connection id is required");
-  if (!Number.isSafeInteger(horizon) || horizon <= 0) throw new Error("listingAcceptedToken: the horizon must be a positive unix-seconds integer");
-  return createHash("sha256").update(`cotal.listing.v1\0${connId}\0${horizon}`).digest("hex").slice(0, 32);
+  return createHash("sha256").update(listingAcceptedMaterial(connId, horizon)).digest("hex").slice(0, 32);
 }
 
 /** The issuer-side handles a listing issuance needs: the connection it reads the accepted row on
@@ -746,7 +759,7 @@ export interface PreparedListing {
  */
 export async function prepareListing(
   seam: ListingSeam,
-  args: { space: string; owner: string; actor: string; uid: string; connId: string; horizon: number; sources: readonly IssuedSourceRef[]; expiresAt?: number },
+  args: { space: string; owner: string; actor: string; uid: string; connId: string; horizon: number; sources: readonly IssuedSourceRef[]; expiresAt?: number; beforeRelease?: () => Promise<void> },
   mint: (listing?: ListingBinding) => Record<string, unknown>,
 ): Promise<PreparedListing> {
   const { space, owner, actor, uid, horizon } = args;
@@ -768,7 +781,7 @@ export async function prepareListing(
           version: 1, ref, sources: args.sources, permissions: importNativeSubjectPermissions(permissions),
           ...(args.expiresAt !== undefined ? { expiresAt: args.expiresAt } : {}),
         });
-        await seam.store.release(prepared, async () => {});
+        await seam.store.release(prepared, args.beforeRelease ?? (async () => {}));
         await writeAcceptedRow(seam.accepted, acceptedToken, ref);
       },
     };
@@ -779,13 +792,13 @@ export async function prepareListing(
   if (ref.space !== space || ref.owner !== owner || ref.actor !== actor || ref.uid !== uid) return unbound();
   const permissions = mint({ generation: ref.generation, acceptedToken });
   try {
-    await seam.store.confirm(ref, importNativeSubjectPermissions(permissions));
+    await seam.store.confirm(ref, importNativeSubjectPermissions(permissions), args.sources);
   } catch (e) {
     // A different ceiling, or a generation that no longer authorizes: retired, past its horizon, or its rows gone.
     if (e instanceof EpEnvelopeError && (e.code === "failed-precondition" || e.code === "permission-denied")) return unbound();
     throw e;
   }
-  return { permissions, commit: async () => {} };
+  return { permissions, commit: args.beforeRelease ?? (async () => {}) };
 }
 
 /** Written by the issuer at release, create-only: a token is redeemed once. The row lives as long

@@ -1,0 +1,2 @@
+# Prepare for a manager instance another member already holds refuses before anything is signed.
+smoke:manager-prepare-foreign-owner

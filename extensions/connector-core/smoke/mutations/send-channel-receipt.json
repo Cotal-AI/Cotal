@@ -95,7 +95,7 @@
     {
       "name": "N3 describeSendChannel always reports existing, so a typo looks like a known room",
       "file": "extensions/connector-core/src/agent-messaging.ts",
-      "find": "    if (this.ep.getChannelConfig(channel)) return { known: true, hints: [] };",
+      "find": "    if (this.port.read.channelConfig(channel)) return { known: true, hints: [] };",
       "replace": "    if (true) return { known: true, hints: [] };",
       "expectRed": "cotal_send on a typo says new channel so the caller can TELL",
       "cell": "cotal_send on a typo says new channel so the caller can TELL",

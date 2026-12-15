@@ -120,10 +120,15 @@ export class PiEvents {
     this.path = undefined;
   }
 
+  private principal(): string {
+    const own = this.mesh.eventPlane.principal();
+    return principalKey(own.owner, own.actor).key;
+  }
+
   /** The thread's WAL directory, holding this principal's lock. */
   private async walDir(threadId: string): Promise<HeldEventWalLocation> {
     const workspaceRoot = resolveEventsStateRoot(process.env);
-    const principal = principalKey(this.mesh.ep.principal.owner, this.mesh.ep.principal.actor).key;
+    const principal = this.principal();
     const loc = await ensureEventWalDir({ workspaceRoot, space: this.space, principal, threadId });
     this.lock = loc.lock;
     return loc;
@@ -145,7 +150,7 @@ export class PiEvents {
 
   private async openWal(threadId: string): Promise<{ wal: EventWal; subjectPath: string }> {
     const { walPath, subjectPath } = await this.walDir(threadId);
-    const principal = principalKey(this.mesh.ep.principal.owner, this.mesh.ep.principal.actor).key;
+    const principal = this.principal();
     return { wal: await EventWal.open(walPath, { space: this.space, principal, threadId, subjectMayExist: false }), subjectPath };
   }
 
@@ -172,7 +177,7 @@ export class PiEvents {
       await this.mesh.waitUntilConnected();
       if (!freshFile && !existsSync(path))
         throw new Error("Pi AG-UI: resumed native session file does not exist; refusing to classify copied history as a fresh turn");
-      const principal = principalKey(this.mesh.ep.principal.owner, this.mesh.ep.principal.actor).key;
+      const principal = this.principal();
       const { wal, subjectPath } = await this.openWal(sessionId);
       const subjectFrontier = await FileSubjectFrontier.open(subjectPath, { space: this.space, principal });
       // A re-establish starts this factory again with the cursor the first turns acknowledged, so
@@ -192,7 +197,7 @@ export class PiEvents {
       const map = createPiMapper(sessionId, brackets?.run, brackets?.tools, this.reasoning, await streamSeed(journalPath, at, brackets));
       return AguiEmitter.start({
         withholdPayloads: this.withholdPayloads,
-        endpoint: this.mesh.ep, wal, subjectFrontier, source, map,
+        endpoint: this.mesh.eventPlane.events(), wal, subjectFrontier, source, map,
         onUnreadable: (gap) =>
           console.error(`Pi AG-UI source: skipped an unreadable ${gap.file ? "delta journal line" : "session record"} at offset ${gap.offset} (${gap.bytes} bytes): ${gap.reason}`),
       });

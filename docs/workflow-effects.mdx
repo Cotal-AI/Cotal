@@ -48,9 +48,9 @@ allocated it says so. A seat release gets at most three unanswered attempts, alw
 lifecycle. Completion attempts every owned seat even if an earlier release fails. A release that
 still cannot be confirmed is named in the host log for inspection with `cotal ps` and manual
 cleanup with `cotal stop`; the finished program keeps its `completed` outcome. Cancellation
-cleanup still stays owed when its discharge fails. A run that
-fails or is released keeps its seats until a resume completes it or you stop them with
-`cotal stop`. Start a seat with `cotal spawn` when it should outlive any run.
+cleanup still stays owed when its discharge fails. A run that is released keeps its seats until a
+resume completes it or you stop them with `cotal stop`; a run that fails ends the seats it spawned.
+Start a seat with `cotal spawn` when it should outlive any run.
 
 ## Seat budgets [#seat-budgets]
 
@@ -120,7 +120,9 @@ pause expires and refuses a relay already past it. The seat calls `cotal_describ
 and `args` containing the relayed `runId`, `stepKey` and requested `value`. This uses the native
 connection's own identity even when the harness strips the shell's mesh environment. It needs no
 `run` grant or `run-status` read. On a user-auth mesh, a managed seat with its own bearer command
-sends a matching pending ask answer to the manager instance that delivered the relay. If that
+sends a matching pending ask answer to the manager instance that delivered the relay. When the
+seat's local turn list does not hold that pause, it refreshes its pending turns once from its
+launching manager before falling back to the unpinned route. If that
 instance cannot accept the answer, the seat's answer is refused and is not sent to another manager.
 While the manager still drives the run, an `ask` with no conforming answer by its deadline fails
 with `L4006`. If the manager stops, the drive is released if it reaches its next step during
@@ -208,7 +210,11 @@ still owes a pull. A seat with no turn or pending pull sends no requests after r
 ([SPEC §14.3](../SPEC.md#143-the-run-record)). The payload the seat reads names the run and the
 step and carries the rendered run context, plus any pending notices addressed to it, which the
 turn consumes. The seat yields through `cotal_yield` (`done`, `blocked`, or `handoff` with an
-addressee), and ending its host turn yields `done` for every turn it was shown. A
+addressee), and ending its host turn yields `done` for every ordinary turn it was shown. Ending a
+host turn does not yield `done` on a turn that carries an open `ask` or `checkpoint` token, so the
+pending relay stays valid until answered or until its deadline expires. A host turn
+that its connector reports as failed, as Claude Code's does on `StopFailure`, yields `blocked`
+instead, with the harness's error as the note. A
 `cotal_status` call changes presence only, including when it sets `idle`. It does not yield a turn.
 If a yield times out with an unknown outcome, it may already be recorded. After reconnecting,
 retry the same turn id and intended status. An already-settled reply confirms a terminal turn,
@@ -244,6 +250,17 @@ abandoned turn. A cleanup failure reports both errors without replacing L4025 or
 L4000. Withdrawal must finish before the failure returns and can wait until the relay's
 deadline if the manager is unreachable.
 
+For every effect kind, the host reads the run's journal before it hands the effect to its handler,
+and reads it again after the handler records a binding, to check that the binding landed. A
+NATS client timeout on either read is retried the same way: with bounded backoff, six unanswered
+attempts fail the step with L4026, six attempts affected by measured host starvation fail it with
+L4025, and the two counters are separate. Other errors from that read are not retried. The fetch
+that reads the journal's records ends with a client timeout 20 seconds after it starts, which is the
+broker's 15 second expiry plus 5 seconds, so a broker link that drops during the fetch is reported
+after at most that time. The other requests in the read keep their 5 second client timeout. A step
+that fails on the read after its binding fails with the work already submitted, so a spawn that fails
+this way can leave its seat up.
+
 
 ## Reply waits [#reply-waits]
 
@@ -259,8 +276,9 @@ cancellation, a refused handoff) is never a reply, whatever the seat yields to t
 
 ## Message waits [#message-waits]
 
-`wait(message(channel, { from, matches }))` resolves with the first message posted on the channel
-after the wait opens that passes its filters. A message whose `from.id` differs from the sender its
+`wait(message(channel("name")))` resolves with the first message posted on the channel after the
+wait opens that passes its filters. The first argument to `message` is a channel handle. Pass
+`from` and `matches` in an optional second argument. A message whose `from.id` differs from the sender its
 subject names never matches, whether or not the wait sets `from`
 ([SPEC §5](../SPEC.md#5-envelopes)). `from` matches only messages whose subject sender is the
 principal this run recorded for the handle when it spawned the seat or bound the participant. The

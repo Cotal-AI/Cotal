@@ -205,7 +205,7 @@ export async function downManifest(file: string, flags: DownManifestFlags): Prom
         }
         if (toRemove.length) {
           const writer = connection ? await userViewAuth(connection, "channel-writer") : undefined;
-          await deleteChannels({ servers: ledger.server, space: ledger.space,
+          await deleteChannels({ servers: ledger.server, space: ledger.space, tls: target.tlsRequired,
             ...(writer ? { bearer: writer.bearer, sentinelCreds: writer.sentinelCreds } : { creds }), channels: toRemove });
           removed.push(...toRemove);
         }

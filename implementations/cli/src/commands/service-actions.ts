@@ -1,29 +1,31 @@
 import { spawn } from "node:child_process";
 import { codeSpan, serviceWebSessionPath, readLocalRecordSource, WEB_SERVICE_ADAPTER, webBoundUrl } from "@cotal-ai/workspace";
 import * as prompts from "../lib/prompts.js";
-import { lstatSync, readlinkSync } from "node:fs";
+import { accessSync, constants, lstatSync, readlinkSync, statSync } from "node:fs";
 import type { ParsedArgs } from "@cotal-ai/core";
-import { ConfirmationRequired, CommandFailure, canonicalRoot, commandFailureReport, isCommandFailure, oneLine, presentationOf, processGroupMembers, processGroupOf, protectedLocalDirectory, renderReport, writeResult, type Report, type ServiceAdapterKernelStopPlan, type ServiceAdapterStopPlan } from "@cotal-ai/workspace";
+import { ConfirmationRequired, CommandFailure, canonicalRoot, commandFailureReport, homeCotalDir, isCommandFailure, oneLine, presentationOf, processGroupMembers, processGroupOf, protectedLocalDirectory, renderReport, writeResult, type Report, type ServiceAdapterKernelStopPlan, type ServiceAdapterStopPlan } from "@cotal-ai/workspace";
 import { reportOnInterrupt } from "../lib/interrupt-report.js";
-import { observeRecordedSupervisor, systemdUserUnitDirectory } from "../lib/service-systemd.js";
+import { observeRecordedSupervisor, systemdServiceExit, systemdUserUnitDirectory } from "../lib/service-systemd.js";
 import { observeSystemdAttempt } from "../lib/service-systemd-attempt-read.js";
 import { inspectSystemdInstall } from "../lib/service-systemd-plan.js";
+import { assertSystemdUnitSources } from "../lib/service-systemd-unit.js";
 import { inspectLaunchdInstall } from "../lib/service-launchd-plan.js";
 import { installSystemdService } from "../lib/service-systemd-install.js";
 import { uninstallSystemdService } from "../lib/service-systemd-uninstall.js";
 import { controlSystemdService } from "../lib/service-systemd-control.js";
+import { recoverableReseed } from "../lib/service-systemd-reseed.js";
 import { reserveStoppedServiceInstance } from "../lib/service-stopped-allocation.js";
 import { displayCmd, selfArgv } from "../lib/self-exec.js";
 import { shellWord } from "../lib/endpoint-errors.js";
 import { seedWriterKind } from "../seed/paths.js";
-import { serviceInstallIntentFor, serviceInstallIntentProjection } from "../lib/service-install-intent.js";
-import { serviceUninstallIntentFor, serviceUninstallIntentProjection } from "../lib/service-uninstall-intent.js";
-import { serviceUnitActionFor } from "../lib/service-unit-action.js";
+import { serviceInstallIntentFor, serviceInstallIntentProjection, serviceInstallIntents } from "../lib/service-install-intent.js";
+import { serviceUninstallIntentFor, serviceUninstallIntentProjection, serviceUninstallIntents } from "../lib/service-uninstall-intent.js";
+import { serviceUnitActionFor, serviceUnitActionStore } from "../lib/service-unit-action.js";
 import { followServiceJournal, readServiceJournal } from "../lib/service-journal.js";
 import { followServiceLog } from "./service-log-follow.js";
 import { canPrompt } from "./meshes-wizard.js";
 import { serviceConfirmCommand, yesRequired } from "../lib/confirmation-required.js";
-import { fullStoreStopRefusal, jetStreamDisabled, jetStreamDisabledRefusal, recordedStore, storeRefusedWrite } from "../lib/broker-store-health.js";
+import { fullStoreStopRefusal, jetStreamDisabled, jetStreamDisabledRefusal, preparationTimeout, recordedStore, storeRefusedWrite } from "../lib/broker-store-health.js";
 import { brokerStopBlocked } from "../lib/broker-service.js";
 import { controlsRecordedAdapter, resolveServiceAdapter } from "../lib/service-adapters.js";
 import { assertDefinitionRoot, serviceDefinitionStore, type ServiceDefinitionSnapshot } from "../lib/service-definitions.js";
@@ -76,6 +78,19 @@ function stopSignalText(signal: { scope: "process-group" | "process"; pid: numbe
   return signal.scope === "process-group"
     ? `SIGTERM to process group ${signal.pid} (${signal.processes} ${signal.processes === 1 ? "process" : "processes"}), then SIGKILL to any still in it after ${grace}`
     : `SIGTERM to PID ${signal.pid} alone, then SIGKILL after ${grace} if it still runs`;
+}
+
+/** The install's own unit-path inspection fails for every instance ID when `directory` exists but cannot hold or show a
+ *  child: it is not a folder, or this user cannot search it. Checked through the same path resolution before an instance
+ *  is allocated, so the install's inspection refusal arrives without one. A missing folder is created later. */
+function assertUnitDirectoryInspectable(directory: string, target: object): void {
+  try {
+    if (!statSync(directory).isDirectory()) throw Object.assign(new Error("not a folder"), { code: "ENOTDIR" });
+    accessSync(directory, constants.X_OK);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the proposed unit path could not be inspected; no absent unit was inferred", { target });
+  }
 }
 
 function previewNativeInstall(definition: ServiceDefinitionSnapshot, selected: ServiceInstanceSnapshot | undefined, presentation: ReturnType<typeof presentationOf>, commandName: string): void {
@@ -243,7 +258,12 @@ export async function serviceAction(args: ParsedArgs, space: string, root: strin
   const scope = { space, name, ...(resolved && resolved.requested !== name ? { requested: resolved.requested } : {}) };
   const selected = values["new-instance"] ? undefined : selectServiceInstance(rows, scope, id, mode === "start" || mode === "stop" || mode === "install" || mode === "status" || mode === "logs");
   const target = { ...scope, instanceId: selected?.name ?? null };
-  if (["start", "stop", "restart"].includes(mode)) assertNoServiceUnitAttempts(space, name);
+  // A reseed this CLI may finish is the start's own work. It passes this gate only when it is the one retained attempt
+  // naming the definition; any other attempt still refuses here.
+  const recovering = mode === "start" && selected !== undefined && recoverableReseed(space, selected.name, definition) !== undefined &&
+    ![...serviceInstallIntents(space), ...serviceUninstallIntents(space)].some(row => row.record.value.definition === name) &&
+    serviceUnitActionStore(space).list().every(row => row.record.value.definition !== name || row.name === selected.name);
+  if (["start", "stop", "restart"].includes(mode) && !recovering) assertNoServiceUnitAttempts(space, name);
   // The owned unit entry runs only a direct process, so an adapter definition's install refuses
   // before anything is allocated.
   if (mode === "install" && definition.record.value.launch.type === "adapter") {
@@ -256,11 +276,13 @@ export async function serviceAction(args: ParsedArgs, space: string, root: strin
     if (process.platform !== "linux") throw new CommandFailure("refused", "UNSUPPORTED", "native service installation currently needs the supported Linux user manager; no detached process was substituted", { target });
     const allocated = selected === undefined;
     if (allocated) {
-      systemdUserUnitDirectory();
+      assertUnitDirectoryInspectable(systemdUserUnitDirectory(), target);
       let cli: string[];
       try { cli = selfArgv(); }
       catch { throw new CommandFailure("refused", "UNSUPPORTED", "the native user unit requires a durable installed Cotal executable before allocating an instance"); }
       if (cli.length !== 2) throw new CommandFailure("refused", "UNSUPPORTED", "the native user unit cannot allocate from a transient loader or extra Node launch flags");
+      const launch = definition.record.value.launch;
+      if (launch.type === "process") assertSystemdUnitSources({ controlHome: homeCotalDir(), workingDirectory: launch.cwd, searchPath: process.env.PATH ?? "", cli });
     }
     const owned = selected ?? reserveStoppedServiceInstance(definition);
     let installed: ReturnType<typeof installSystemdService>;
@@ -306,10 +328,14 @@ export async function serviceAction(args: ParsedArgs, space: string, root: strin
     const installObservation = pending ? observeSystemdAttempt(pending) : null;
     const uninstallObservation = removal ? observeSystemdAttempt(removal) : null;
     const actionObservation = action ? observeSystemdAttempt(action) : null;
-    const nativeSupervisor = observeRecordedSupervisor(selected.record.value, result.supervisorRecord);
+    const main = {};
+    const nativeSupervisor = observeRecordedSupervisor(selected.record.value, result.supervisorRecord, main);
+    const exit = systemdServiceExit(selected.record.value, nativeSupervisor, main)?.exit;
+    if (exit) result.exit = exit;
     const incomplete = installIntent !== null || uninstallIntent !== null || unitAction !== null || result.supervisorRecord.mechanism !== "none-recorded" && (nativeSupervisor.state !== "observed" || nativeSupervisor.daemonReloadRequired || nativeSupervisor.dropInsReported || nativeSupervisor.mainProcessAttribution === "different-or-unattributed" || nativeSupervisor.mainProcessAttribution === "not-reported" && result.observedProcess === "running");
     writeResult(presentation, { command: commandName, target, result: { kind: "service-status", ...result, listeners: result.observedProcess === "running" ? definitionListeners(definition) ?? null : [], executable: runningExecutable(result), nativeSupervisor, installIntent, uninstallIntent, unitAction, installObservation, uninstallObservation, actionObservation }, warnings: await readinessAddressSurvivors(space, [name]), ...(incomplete ? { completeness: "partial" as const, partial: { message: installIntent ? "A service installation attempt is retained; its submitted or acknowledged effects are not a completed owned supervisor. Inspect its private store and native unit before any retry." : uninstallIntent ? "A native removal attempt is retained; a disabled or missing unit is not proof its private store and receipt were cleaned. Inspect each named step before reconciliation." : unitAction ? "A native service action is retained; its submission and unit state require reconciliation before a new control request." : "The recorded supervisor could not be established as the unchanged complete loaded configuration with an attributed main process. No direct-process fallback or readiness was inferred." } } : {}) }, (row): Report => ({ sections: [
       ...instanceView(row, "Service instance").sections,
+      ...(row.supervisorRecord.mechanism === "systemd-user" && row.exit ? [{ title: "Process exit", blocks: [{ kind: "fields" as const, rows: [["Exit code", row.exit.code === null ? "not reported" : String(row.exit.code)], ["Signal", row.exit.signal ?? "not reported"]] as const }] }] : []),
       ...(row.listeners === null || row.listeners.length ? [{ title: "Listeners", blocks: [
         row.listeners ? { kind: "fields" as const, rows: row.listeners.map(listenerRow) } : { kind: "lines" as const, lines: ["The broker's configuration could not be read, so its listeners are not listed."] },
         ...(row.listeners && exposedPlaintext(row.listeners) ? [{ kind: "lines" as const, lines: [{ text: exposedPlaintext(row.listeners)!, tone: "waiting" as const }] }] : []),
@@ -436,7 +462,8 @@ export async function serviceAction(args: ParsedArgs, space: string, root: strin
     // The stop's credential could not be recorded, so nothing was submitted, as `down` refuses it.
     if (!storeRefusedWrite(error)) {
       const disabled = jetStreamDisabled(root, space);
-      if (!disabled || isCommandFailure(error) && error.outcome !== "unknown") throw error;
+      const issuance = preparationTimeout(error) ?? error;
+      if (!disabled || isCommandFailure(issuance) && issuance.outcome !== "unknown") throw error;
       throw jetStreamDisabledRefusal(disabled, root, space, `stopping ${oneLine(name)} needs a credential whose issuance record the broker cannot store`, "nothing was stopped", target, selected!.record.value.process?.pid);
     }
     let store: { path: string; cap?: number } | undefined;
@@ -518,6 +545,9 @@ export async function serviceAction(args: ParsedArgs, space: string, root: strin
           // signal this terminal-bound process received is the confirmation, as for a foreground stack.
           await stopProcessService(definition, current, undefined, { plan: await prepareNativeServiceStop(definition, current), withAgents: false });
         } catch (error) {
+          // A signal sent to the whole process group also reaches the child, which stops itself. A stop
+          // that raced that exit has nothing left to report: the exit below records how it ended.
+          if (started.exit!.observed()) return;
           const failure = isCommandFailure(error) ? error : new CommandFailure("unknown", "OPERATION_UNKNOWN", "foreground shutdown did not confirm the owned process exit; its record was retained");
           process.stderr.write(`${renderReport(commandFailureReport(failure), presentation === "plain" ? "plain" : "rich", process.stderr)}\n`);
         } finally { finishShutdown(); }
@@ -536,8 +566,11 @@ export async function serviceAction(args: ParsedArgs, space: string, root: strin
       try {
         const instances = serviceInstanceStore(space), current = instances.read(started.instance.name);
         const value = current?.record.value, startedValue = started.instance.record.value;
-        // A stop still unsettled after releasing the hold keeps its record.
-        if (current && value && value.launchRequestId === startedValue.launchRequestId && value.process?.pid === startedValue.process?.pid && value.process?.token === startedValue.process?.token && value.state !== "stopping" && !retainedStopRequest(value)) instances.commit(current.name, current, { ...value, state: "stopped", readiness: "not-checked", adapterReadiness: undefined, exit, updatedAt: new Date().toISOString() });
+        // A stop still unsettled after releasing the hold keeps its record. A native child that exited
+        // with no native stop receipt, such as a crash or a stop it began on its own signal, is settled
+        // as a background child's exit is: `failed`, which the next start relaunches. A `stopped`
+        // record without that receipt is one no start, stop or remove accepts.
+        if (current && value && value.launchRequestId === startedValue.launchRequestId && value.process?.pid === startedValue.process?.pid && value.process?.token === startedValue.process?.token && value.state !== "stopping" && !retainedStopRequest(value)) instances.commit(current.name, current, { ...value, state: value.nativeStopRequired && !value.nativeStop ? "failed" : "stopped", readiness: "not-checked", adapterReadiness: undefined, exit, updatedAt: new Date().toISOString() });
       } finally { hold.release(); }
       process.exitCode = signal ? foregroundServiceSignalExit(signal) : exit.code === 0 ? 0 : 5;
     } catch (error) {

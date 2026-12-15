@@ -1,7 +1,7 @@
 import type { ParsedArgs } from "@cotal-ai/core";
 import { brokerAddressForDisplay, codeSpan, isWorkspaceTargetError, presentationOf, pruneStaleMeshes, resolveMeshTarget, type Presentation, type ResolveFlags } from "@cotal-ai/workspace";
 import { canPrompt } from "../commands/meshes-wizard.js";
-import { shellWord } from "./endpoint-errors.js";
+import { grantOption, shellWord } from "./endpoint-errors.js";
 import { displayCmd } from "./self-exec.js";
 
 /** Inventory is machine-wide: carry only its output mode, never the refused target. */
@@ -31,10 +31,13 @@ export function spaceChoiceRemedy(error: unknown, command: string, args: ParsedA
   const flags = remove
     ? ["remove", args.positionals[1]!, ...(args.values.json ? ["--json"] : args.values.plain ? ["--plain"] : [])].map(shellWord)
     : (end === -1 ? rest : rest.slice(0, end)).map(shellWord);
-  const words = show ? [cli, "space", "show"] : [cli, command, ...flags, "--space"];
+  const words = show ? [cli, "space", "show"] : [cli, command, ...flags];
   const suffix = show && args.values.json ? ["--json"] : show && args.values.plain ? ["--plain"]
-    : (brokerRead || describe) && end !== -1 ? rest.slice(end).map(shellWord) : [];
-  return `run ${error.details.spaces.map((space) => codeSpan([...words, shellWord(space), ...suffix].join(" "))).join(" or ")}`;
+    : (brokerRead || describe || endpointRead) && end !== -1 ? rest.slice(end).map(shellWord) : [];
+  return `run ${error.details.spaces.map((space) => {
+    if (show && space.startsWith("-")) return codeSpan([...words, ...suffix, "--", shellWord(space)].join(" "));
+    return codeSpan([...words, show ? shellWord(space) : grantOption("--space", space), ...suffix].join(" "));
+  }).join(" or ")}`;
 }
 
 /**

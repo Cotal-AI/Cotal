@@ -44,7 +44,9 @@ export function validateServiceDefinition(input: unknown, space: string, checkRe
  *  is removed and added again, which the refusal names when `saved` gives the definition. */
 function assertLaunchPath(path: string, kind: "executable" | "working directory", space: string, saved: string | undefined): void {
   const shown = oneLine(path), folder = kind === "working directory";
-  const restore = saved === undefined ? `correct launch.${folder ? "cwd" : "executable"} in the definition` : folder ? `create ${shown} or put it back` : `put it back at ${shown}`;
+  const restore = saved === undefined
+    ? (folder ? "correct --cwd on the command line or launch.cwd in the definition file" : "correct the program path in --exec or launch.executable in the definition file")
+    : folder ? `create ${shown} or put it back` : `put it back at ${shown}`;
   const refusal = (problem: string, fix: string, replaceable: boolean) => {
     const replace = replaceable && saved !== undefined ? `; to use another ${folder ? "folder" : "file"}, forget the service with \`cotal service remove ${saved} --space ${oneLine(space)} --yes\` and add it again` : "";
     return new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the declared ${kind} ${shown} ${problem}; no launch or write was attempted`, { remedy: `${fix}, then run the command again${replace}` });

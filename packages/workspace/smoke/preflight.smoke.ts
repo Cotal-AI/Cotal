@@ -25,7 +25,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mock } from "node:test";
-import { TimeoutError } from "@nats-io/transport-node";
+import { ConnectionError, TimeoutError } from "@nats-io/transport-node";
 import type { MeshTarget, PreflightFailure } from "@cotal-ai/workspace"; // erased at runtime — safe before the COTAL_HOME sandbox
 
 // Sandbox the registry BEFORE importing core — homeCotalDir() reads COTAL_HOME per call, so the
@@ -77,6 +77,13 @@ const preparation = controlPreparationError(timeout, controlTarget);
 check("a transport timeout preparing manager access identifies the unsent request and selected space",
   isCommandFailure(preparation) && preparation.outcome === "refused" && preparation.code === "TARGET_UNAVAILABLE" && preparation.cause === timeout &&
   preparation.message.includes("the request was not sent") && preparation.remedy?.includes("JetStream") === true && (preparation.target as { space?: string })?.space === "alpha");
+const handshake = new ConnectionError("error connecting - node provided an undefined error");
+const interrupted = controlPreparationError(handshake, controlTarget);
+check("a failed preparation dial identifies the selected space and unsent request", isCommandFailure(interrupted) &&
+  interrupted.code === "TARGET_UNAVAILABLE" && interrupted.cause === handshake && interrupted.message.includes("request was not sent") &&
+  (interrupted.target as { space?: string })?.space === "alpha");
+for (const unchanged of [new Error(handshake.message), new ConnectionError("server does not support 'tls'")])
+  check("other preparation errors retain their own classification", controlPreparationError(unchanged, controlTarget) === unchanged);
 const other = new Error("timeout");
 check("an error with timeout wording alone keeps its original classification", controlPreparationError(other, controlTarget) === other);
 
@@ -709,8 +716,8 @@ check("stale-auth-root copy claims a removal only when one happened", (() => {
   }
   const s12bElapsed = Date.now() - t12b0;
   check(
-    "S12 held-open plain peer: a peer that took the connection and never greets is not answering, not \"is it running\" (the gate still requires the greeting on a socket it owns, #2156)",
-    s12bMsg !== undefined && s12bMsg.includes("is not answering") && s12bMsg.includes("did not complete within") && !s12bMsg.includes("is it running"),
+    "S12 held-open plain peer: a peer that took the connection and never greets is not answering, not unreachable (the gate still requires the greeting on a socket it owns, #2156)",
+    s12bMsg !== undefined && s12bMsg.includes("is not answering") && s12bMsg.includes("did not complete within") && !s12bMsg.includes("can't reach a broker"),
     s12bMsg,
   );
   check(
@@ -729,8 +736,8 @@ check("stale-auth-root copy claims a removal only when one happened", (() => {
   }
   const s12cElapsed = Date.now() - t12c0;
   check(
-    "S12 dead port: the raw refusal still says is-it-running and spends no confirm budget (#709)",
-    s12cMsg !== undefined && s12cMsg.includes("is it running"),
+    "S12 dead port: the raw refusal still says the broker can't be reached at that address and spends no confirm budget (#709)",
+    s12cMsg !== undefined && s12cMsg.includes(`can't reach a broker at ${DEAD}`) && s12cMsg.includes("check that address and that a broker runs there"),
     s12cMsg,
   );
   check(

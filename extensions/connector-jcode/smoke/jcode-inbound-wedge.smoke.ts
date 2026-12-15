@@ -27,6 +27,9 @@ import { fileURLToPath } from "node:url";
 import { CotalEndpoint, isReachable, mintLifecycleUid, seedChannelRegistry } from "@cotal-ai/core";
 import { freePort, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
+import { inboundQueueActivity } from "../src/host-support.js";
+
+const queueSince = /^inbound: 1 automatic queued, oldest since (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z)$/;
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 async function waitFor<T>(name: string, read: () => T | undefined, timeoutMs = 20_000): Promise<T> {
   const deadline = Date.now() + timeoutMs;
@@ -80,6 +83,14 @@ const steerText = (): string =>
     .filter((entry) => entry.ev === "request" && entry.frame?.req === "soft_interrupt")
     .map((entry) => String(entry.frame?.content ?? ""))
     .join("\n");
+/** The fake's log in the order it was written, one short line per entry: what happened, to what. */
+const ledger = (): string[] =>
+  entries().map((entry, index) => {
+    const what = entry.ev === "request" ? String(entry.frame?.req ?? "")
+      : entry.ev === "turn_run" ? JSON.stringify(String(entry.content ?? "").slice(0, 80))
+      : entry.status ?? "";
+    return `${index} ${entry.ev}${what ? ` ${what}` : ""}`;
+  });
 
 function baseEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
@@ -203,11 +214,13 @@ try {
   let peerStatus = "";
   let peerActivity = "";
   let peerPresenceAt = 0;
-  operator.on("presence", (event: { type: string; presence: { card: { id: string; name: string }; status?: string; activity?: string } }) => {
+  let peerCondition: string | undefined;
+  operator.on("presence", (event: { type: string; presence: { card: { id: string; name: string }; status?: string; activity?: string; condition?: { code: string } } }) => {
     if (event.type !== "offline" && event.presence.card.name === "jcodepeer") {
       peerId = event.presence.card.id;
       peerStatus = event.presence.status ?? "";
       peerActivity = event.presence.activity ?? "";
+      peerCondition = event.presence.condition?.code;
       peerPresenceAt = Date.now();
     }
   });
@@ -216,7 +229,8 @@ try {
   const busyMs = 8_000;
 
   // --- Cell A: the initial automatic batch stays visible while its Cotal-owned run() is open ---
-  child = await spawnHost({ FAKE_JCODE_TURN_DELAY_MS: String(busyMs) }, join(sockRoot, "ci.sock"));
+  const initialMarker = "OPEN_LONG_TURN_INITIAL_1075";
+  child = await spawnHost({ FAKE_JCODE_TURN_DELAY_MS: String(busyMs), FAKE_JCODE_FAIL_ONCE_ON_CONTENT: initialMarker }, join(sockRoot, "ci.sock"));
   // The post-join notice turn (#2001) must complete before Cell A probes, else presence can interleave (#2055).
   await waitFor("the post-join notice turn completes before the initial-drive cell (#2001, #2055)", () =>
     entries().find(
@@ -228,20 +242,38 @@ try {
   );
 
   const initialSentAt = Date.now();
-  await operator.unicast(peerId!, "OPEN_LONG_TURN_INITIAL_1075");
+  await operator.unicast(peerId!, initialMarker);
+  const initialRequests = () => turnRequests().filter((entry) => String(entry.frame?.content).includes(initialMarker));
   await waitFor("the recipient's initial long Harness turn", () =>
-    turnRequests().find((entry) => String(entry.frame?.content).includes("OPEN_LONG_TURN_INITIAL_1075")),
+    initialRequests()[0],
   );
   const initialActivity = await waitFor(
     "presence activity names the initial automatic inbound batch while its run is open (#1075)",
-    () => (peerPresenceAt >= initialSentAt && /^inbound: 1 automatic queued, oldest \d+s$/.test(peerActivity) ? peerActivity : undefined),
+    () => (peerPresenceAt >= initialSentAt && queueSince.test(peerActivity) ? peerActivity : undefined),
     3_000,
   );
   check(
     "presence activity names the initial automatic inbound batch while its run is open (#1075)",
-    Date.now() - initialSentAt < busyMs && /^inbound: 1 automatic queued, oldest \d+s$/.test(initialActivity),
+    Date.now() - initialSentAt < busyMs && queueSince.test(initialActivity),
     { elapsedMs: Date.now() - initialSentAt, peerActivity: initialActivity },
   );
+  const sinceMs = Date.parse(queueSince.exec(initialActivity)![1]!);
+  check(
+    "the queue line names the receive instant of the oldest item, not an age that stays on screen",
+    sinceMs >= initialSentAt - 1_000 && sinceMs <= Date.now(),
+    { sinceMs, initialSentAt },
+  );
+  check(
+    "the queue line leaves the time out when the receive time is unknown, never a zero age",
+    inboundQueueActivity(2, undefined) === "inbound: 2 automatic queued" && inboundQueueActivity(1, 0) === "inbound: 1 automatic queued, oldest since 1970-01-01T00:00:00.000Z",
+  );
+  await waitFor("the initial turn reports a failure", () => peerCondition === "failed" ? true : undefined);
+  await waitFor("the same delivery reaches the Harness a second time", () => initialRequests()[1]);
+  const retryActivity = await waitFor("working retry with prior failure and no current condition", () =>
+    peerStatus === "working" && !peerCondition && peerActivity.includes("previous Cotal turn failed") ? peerActivity : undefined);
+  check("the retry keeps the original queue timestamp", retryActivity === `${initialActivity}, previous Cotal turn failed`, retryActivity);
+  await waitFor("the successful retry clears queue activity and returns to idle", () =>
+    peerStatus === "idle" && !peerCondition && !peerActivity ? true : undefined);
 
   await stopChild(child);
   child = undefined;
@@ -307,20 +339,41 @@ try {
 
   // --- Cell C: TUI-owned working session, host not inside drive() ---
   child = await spawnHost({ FAKE_JCODE_TURN_DELAY_MS: "10", FAKE_JCODE_EXTERNAL_TURN_MS: String(busyMs) }, join(sockRoot, "control-b.sock"));
-  // The post-join notice turn (#2001) must complete before the first DM, else presence can interleave (#2055).
-  await waitFor("the post-join notice turn completes before the TUI-owned cell (#2001, #2055)", () =>
-    entries().find(
-      (entry) => entry.ev === "turn_done_emitted" && String(entry.content).includes("connected to the Cotal mesh"),
-    ) ? true : undefined,
+  // Every wait in this cell names what the fake and the seat had done when it ran out.
+  const explain = (error: Error): never => {
+    throw new Error(`${error.message}\nthe fake's entries in order:\n${ledger().join("\n")}\nthe seat's presence: ${JSON.stringify({ status: peerStatus, activity: peerActivity, condition: peerCondition })}`);
+  };
+  // The fake opens a TUI-owned window 400 ms after EVERY turn that mentions cotal_orientation: the
+  // readiness turn's and the post-join notice's. Each window logs a working entry and, `busyMs` later,
+  // an idle entry, so the two can overlap and the i-th idle belongs to the i-th working. Before it sends,
+  // the cell needs the notice turn done, an open window that began after it, presence working, and no
+  // Cotal-owned run open. Presence is not required to read idle first: it reads idle only in the gap
+  // between the notice turn's end and the second window opening, which a poll can miss. The notice turn's
+  // completion is what keeps the DM out of a Cotal-owned run.
+  const noticeDoneIndex = (): number => entries().findIndex((entry) => entry.ev === "turn_done_emitted" && String(entry.content).includes("connected to the Cotal mesh"));
+  const windows = (): { start: number; end: number | undefined }[] => {
+    const all = entries();
+    const indexes = (status: string): number[] => all.flatMap((entry, index) => (entry.ev === "external_turn" && entry.status === status ? [index] : []));
+    const ends = indexes("idle");
+    return indexes("working").map((start, order) => ({ start, end: ends[order] }));
+  };
+  const openWindow = (): number | undefined => {
+    const done = noticeDoneIndex();
+    if (done === -1) return undefined;
+    const first = windows().find((window) => window.start > done);
+    return first !== undefined && first.end === undefined ? first.start : undefined;
+  };
+  await waitFor("the post-join notice turn completes before the TUI-owned cell (#2001, #2055)", () => (noticeDoneIndex() === -1 ? undefined : true)).catch(explain);
+  await waitFor("mesh presence for the TUI-owned cell", () => peerId).catch(explain);
+  const windowStart = await waitFor("a TUI-owned working window that began after the notice turn ended, which the seat reports as working", () =>
+    peerStatus === "working" ? openWindow() : undefined,
+  ).catch(explain);
+  const hostTurnsSinceNotice = entries().slice(noticeDoneIndex() + 1).filter((entry) => entry.ev === "request" && entry.frame?.req === "send_message" && !entry.frame.no_reply).length;
+  check(
+    "the recipient session is in a TUI-owned working window that began after the notice turn, which the seat reports as working, with no Cotal-owned drive()",
+    openWindow() === windowStart && peerStatus === "working" && hostTurnsSinceNotice === 0,
+    { windowStart, peerStatus, hostTurnsSinceNotice, entries: ledger() },
   );
-  await waitFor("readiness is definitively idle with no stale activity before the TUI-owned cell", () =>
-    peerId && peerStatus === "idle" && peerActivity === "" ? peerId : undefined,
-  );
-  await waitFor("mesh presence for the TUI-owned cell", () => peerId);
-  await waitFor("the fake Harness to mark a TUI-owned working session", () =>
-    entries().find((entry) => entry.ev === "external_turn" && entry.status === "working") ? true : undefined,
-  );
-  check("the recipient session is working without a Cotal-owned drive()", true);
 
   const tuiMarker = "MID_TUI_OWNED_1075";
   const tuiSentAt = Date.now();
@@ -329,7 +382,7 @@ try {
     "a DM during a TUI-owned working session reaches the recipient session (#1075)",
     () => (steerText().includes(tuiMarker) ? steerText() : undefined),
     3_000,
-  );
+  ).catch(explain);
   check(
     "a DM during a TUI-owned working session reaches the recipient session (#1075)",
     Date.now() - tuiSentAt < busyMs && tuiObserved.includes(tuiMarker),
@@ -342,17 +395,17 @@ try {
     "presence activity names the growing automatic inbound queue (#1075)",
     () => (/\binbound: .*queued\b/.test(peerActivity) ? peerActivity : undefined),
     3_000,
-  );
+  ).catch(explain);
   check(
     "presence activity names the growing automatic inbound queue (#1075)",
     /\binbound: .*queued\b/.test(peerActivity),
     { peerActivity },
   );
 
-  await waitFor("the TUI-owned turn to finish", () =>
-    entries().find((entry) => entry.ev === "external_turn" && entry.status === "idle") ? true : undefined,
+  await waitFor("the TUI-owned turn of that window to finish", () =>
+    windows().find((window) => window.start === windowStart)?.end !== undefined ? true : undefined,
     busyMs + 2_000,
-  );
+  ).catch(explain);
   await sleep(500);
   const repeated = turnRequests().filter((entry) => String(entry.frame?.content).includes(tuiMarker));
   check("the TUI-owned turn commits the steered DM instead of starting a second recipient turn", repeated.length === 0, {

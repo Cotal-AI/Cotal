@@ -7,7 +7,7 @@ import { connect as tcpConnect, type AddressInfo } from "node:net";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, readlinkSync, renameSync, rmSync, writeFileSync, mkdirSync, readdirSync } from "node:fs";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { generateKeyPair, exportJWK, SignJWT, decodeJwt } from "jose";
 import { connect } from "@nats-io/transport-node";
@@ -261,7 +261,37 @@ try {
     const inventory: Parameters<Manager["resumePreserved"]>[0] = { version: "cotal-manager-resume/v2", space, createdAt: new Date().toISOString(), agents: [{} as never] };
     const resumed = await manager.resumePreserved(inventory);
     check("public retained workload inventory refuses before recovery", !resumed.ok && /execution: none/.test(resumed.error!));
-    check("native and public denials write no launch files goals admissions or consumers", files() === beforeFiles && await resources() === beforeResources && connectorBuilds === 0 && runtimeResolutions === 0);
+    // The auth service may write an evidence pair when it observes the published spawn request, whatever the
+    // Manager answers. This cell allows no new file or that one pair, and checks the row's top-level keys and
+    // caller identity. It does not check the occurrence or ceiling values.
+    const evidenceDir = join(dir, "parent-evidence");
+    const listed = (listing: string) => new Map(JSON.parse(listing) as Array<[string, string]>);
+    const was = listed(beforeFiles), now = listed(files());
+    const added = [...now.keys()].filter(path => !was.has(path));
+    const removed = [...was.keys()].filter(path => !now.has(path));
+    const changed = [...now.keys()].filter(path => was.has(path) && was.get(path) !== now.get(path));
+    const digestOf = (path: string, family: string) => dirname(path) === evidenceDir ? basename(path).match(new RegExp(`^${family}\\.([0-9a-f]{64})\\.json$`))?.[1] : undefined;
+    const marker = added.find(path => digestOf(path, "spawn-seen")), row = added.find(path => digestOf(path, "spawn"));
+    const pairOnly = added.length === 0 || (added.length === 2 && marker !== undefined && row !== undefined && digestOf(marker, "spawn-seen") === digestOf(row, "spawn"));
+    const pairShape = () => {
+      if (added.length === 0) return true;
+      try {
+        const evidence = JSON.parse(readFileSync(row!, "utf8")) as Record<string, unknown>;
+        const keys = Object.keys(evidence).sort().join(",");
+        return readFileSync(marker!, "utf8") === "1" && (keys === "actor,grantOccurrence,lifecycleUid,owner" || keys === "actor,ceiling,grantOccurrence,lifecycleUid,owner")
+          && evidence.owner === caller.owner && evidence.actor === caller.actor && evidence.lifecycleUid === caller.uid;
+      } catch { return false; }
+    };
+    const resourcesAfter = await resources();
+    const denialsClean = removed.length === 0 && changed.length === 0 && pairOnly && pairShape() && resourcesAfter === beforeResources && connectorBuilds === 0 && runtimeResolutions === 0;
+    check("native and public denials write no launch files, goals, admission messages or consumers, and a refused spawn may leave at most the authority's parent evidence pair", denialsClean);
+    if (!denialsClean) {
+      const shown = (paths: string[]) => JSON.stringify(paths.map(path => path.slice(root.length)));
+      process.stdout.write(`denial cell files added=${shown(added)} removed=${shown(removed)} contentChanged=${shown(changed)}\n`);
+      process.stdout.write(`denial cell evidence pairOnly=${pairOnly} pairShape=${pairOnly ? pairShape() : "unchecked"}\n`);
+      process.stdout.write(`denial cell resources before=${beforeResources} after=${resourcesAfter}\n`);
+      process.stdout.write(`denial cell connectorBuilds=${connectorBuilds} runtimeResolutions=${runtimeResolutions}\n`);
+    }
     let mixedRefused = false;
     try { new Manager({ space, workspaceRoot: root, execution: "none", runtime: "local-none-witness" }); } catch (error) { mixedRefused = error instanceof Error && /no runtime option/.test(error.message); }
     check("NONE plus a valid registered Runtime refuses before resolving it", mixedRefused && runtimeResolutions === 0);

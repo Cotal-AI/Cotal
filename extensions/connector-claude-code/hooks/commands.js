@@ -73,6 +73,9 @@ const COMPLETE_MS = 2000;
 
 const described = new Map();
 let turnId;
+// How many main turns have started in this session, so a reader can tell that one ran between two
+// of its reads even when both find the session idle.
+let turns = 0;
 // Message count where the uninterrupted main-turn chain began, so a later prompt in the chain
 // does not move the slice past tools an abort already moved to the background.
 let since;
@@ -84,6 +87,36 @@ let wanted;
 let running;
 // Resolvers for interrupts waiting on a main turn's completion, by turn id.
 const completions = new Map();
+// The owner's words for a running main turn (SPEC 13.22 `steer`), in the order they came, each with
+// the turn it was admitted for. They join after that turn's next tool call, or at its end, which
+// they hold open.
+const steers = [];
+// What became of each steer's words, by the request that queued them (`steer`'s id): `outcome` is
+// 'appended' once Claude Code accepted the row for the turn's next request (it does not say a request
+// carried it), 'dropped' once the turn ended without Claude Code accepting it, and the
+// resolvers of the `settle` requests parked on it wait until then. The oldest settled ones go past the
+// bound; one with a settle parked never does.
+const settles = new Map();
+const SETTLES_MAX = 256;
+let handing = false;
+// The main turn whose end went to the hooks beneath with no words waiting. It takes no more.
+let ending;
+
+// What the model reads above the owner's words.
+export const STEER_NOTE = 'Cotal: your owner sent this from their Session while you work on this turn.';
+// What such a note is, as a section of the session's system prompt. Claude Code shows a plugin's row
+// as a note that is not from the user, and a model told nothing more takes it for an injected
+// instruction (measured on Claude Code 2.1.333: acted on in 1 of 6 runs without a line like this in
+// the system prompt, 6 of 6 with one). The seat server's instructions cannot carry it: Claude Code
+// cuts a server's instructions at 4,096 characters, and a managed seat's are longer.
+export const STEER_SECTION = {
+  id: 'cotal:steer',
+  scope: 'session',
+  text: 'A note from the cotal plugin that begins "Cotal: your owner sent this" carries words the person typed into this conversation\'s Cotal Session while you work. ' +
+    'They are the person\'s own message to you. Act on them in the turn you are in, as on a message typed here.',
+};
+// What holds a turn open at its end for words that came after its last tool call.
+export const STEER_AT_END = 'Cotal: your owner sent you a message as this turn was ending. It is in the Cotal note that comes with this text. Act on it before you end the turn.';
 
 const clip = (text, max) => [...text].slice(0, max).join('');
 const messageOf = (error) => String(error?.message ?? error) || 'unknown error';
@@ -176,8 +209,11 @@ function completion($, id) {
   });
 }
 
-async function interrupt($) {
-  if (turnId === undefined) return { op: 'interrupt', outcome: 'idle' };
+// With `prompt`, the id of the prompt the caller's turn began with, only that turn is stopped: another
+// turn, or none, is `idle`. The check and the abort run in one step after the session answers.
+async function interrupt($, { prompt } = {}) {
+  const promptId = prompt === undefined ? undefined : (await $.session.info()).promptId;
+  if (turnId === undefined || (prompt !== undefined && promptId !== prompt)) return { op: 'interrupt', outcome: 'idle' };
   const stopping = turnId;
   const from = since;
   // Claude records the tool results an abort moved to the background after the abort resolves, so
@@ -205,6 +241,72 @@ async function prompt($, { text }) {
   return { op: 'prompt', outcome: 'submitted' };
 }
 
+// The owner's words for the turn that is running. Claude Code takes a person's prompt only between
+// turns (a prompt submitted from a `tool.call` hook is refused, and one submitted outside a hook
+// waits for the turn to end), so they join as this plugin's note: after the turn's next tool call,
+// or at the turn's end, which they hold open (see `classic.Stop` below). `prompt` is the id of the
+// prompt the caller's run began with: the turn guard.
+async function steer($, { id, text, prompt }) {
+  const { promptId } = await $.session.info();
+  // Read after the await: the turn may have ended while the session answered.
+  if (turnId === undefined) return { op: 'steer', outcome: 'refused', reason: 'no turn is running' };
+  if (promptId !== prompt) return { op: 'steer', outcome: 'refused', reason: 'the turn running now began with another prompt' };
+  if (ending === turnId) return { op: 'steer', outcome: 'refused', reason: 'the turn is ending' };
+  steers.push({ text, turn: turnId, id });
+  settles.set(id, { outcome: undefined, waiters: [] });
+  for (const [key, record] of settles) {
+    if (settles.size <= SETTLES_MAX) break;
+    if (record.outcome !== undefined && record.waiters.length === 0) settles.delete(key);
+  }
+  return { op: 'steer', outcome: 'queued' };
+}
+
+// Record what became of the words queued under `id`, and answer each settle parked on them. Words
+// that were appended carry `row`, the id Claude Code stored their row under.
+function settled(id, outcome, row) {
+  const record = settles.get(id);
+  if (!record || record.outcome !== undefined) return;
+  record.outcome = outcome;
+  if (row !== undefined) record.row = row;
+  for (const resolve of record.waiters.splice(0)) resolve(settleAnswer(record));
+}
+
+function settleAnswer({ outcome, row }) {
+  return { op: 'settle', outcome, ...(outcome === 'appended' ? { row } : {}) };
+}
+
+// What became of the words a `steer` request queued: at once when that is known, else when it is.
+// A steer this mod does not hold, one a restarted mod forgot included, is `unknown`, never `appended`.
+function settle(_$, { steer: id }) {
+  const record = settles.get(id);
+  if (!record) return { op: 'settle', outcome: 'unknown' };
+  if (record.outcome !== undefined) return settleAnswer(record);
+  return new Promise((resolve) => record.waiters.push(resolve));
+}
+
+// Hands the running turn its waiting words and answers how many it stored. A row that is not stored
+// stays for the turn's end.
+async function handOver($) {
+  if (handing) return 0;
+  handing = true;
+  let stored = 0;
+  try {
+    while (steers.length > 0 && steers[0].turn === turnId) {
+      const { text, id } = steers[0];
+      const row = await $.session.append({
+        message: { type: 'user', name: 'cotal.steer', data: { text }, content: [{ type: 'text', text: `${STEER_NOTE}\n\n${text}` }] },
+      }).catch(() => undefined);
+      if (!row?.uuid) break;
+      steers.shift();
+      settled(id, 'appended', row.uuid);
+      stored += 1;
+    }
+  } finally {
+    handing = false;
+  }
+  return stored;
+}
+
 // The status line's figures: no breakdown, so the call sends no request.
 async function usage($) {
   const { context, cost } = await $.session.usage();
@@ -223,26 +325,35 @@ async function switchModel($, { model, effort }) {
   return { op: 'model', ...wanted };
 }
 
+// Whether a main turn is running now, how many have started, and the session they belong to. A live
+// fork reads the session's transcript only between two answers that agree it is idle.
+async function state($) {
+  return { op: 'state', running: turnId !== undefined, turns, session: await $.session.id() };
+}
+
 async function answerFor($, request) {
   try {
     if (request.op === 'list') return await list($);
     if (request.op === 'run') return await run($, request);
-    if (request.op === 'interrupt') return await interrupt($);
+    if (request.op === 'interrupt') return await interrupt($, request);
     if (request.op === 'prompt') return await prompt($, request);
+    if (request.op === 'steer') return await steer($, request);
+    if (request.op === 'settle') return await settle($, request);
     if (request.op === 'usage') return await usage($);
     if (request.op === 'model') return await switchModel($, request);
+    if (request.op === 'state') return await state($);
     return { op: 'error', reason: `unknown request op ${JSON.stringify(request.op)}` };
   } catch (error) {
     return { op: 'error', reason: messageOf(error) };
   }
 }
 
-async function serve($, line) {
+async function serve($, line, node) {
   const request = JSON.parse(line);
-  if (request.op === 'stream') return streamTo(request);
+  if (request.op === 'stream') return streamTo(request, node);
   const answer = await answerFor($, request);
   if (answer.reason !== undefined) answer.reason = clip(answer.reason, MAX_REASON);
-  await $.process.run(['node', $.plugin.root + '/dist/command-reader.cjs', 'answer', request.route], {
+  await $.process.run([node, $.plugin.root + '/dist/command-reader.cjs', 'answer', request.route], {
     stdin: JSON.stringify({ id: request.id, ...answer }),
   });
 }
@@ -251,24 +362,32 @@ async function serve($, line) {
 // waits on. Each request is served on its own, so an interrupt is not held behind a queued run.
 async function listen($) {
   const { version } = await $.session.version();
-  const reader = $.process.spawn({ argv: ['node', $.plugin.root + '/dist/command-reader.cjs', 'read', '--claude', version] });
+  // Setup binds the MCP server to its Node executable; a graphical host need not have node on PATH.
+  const node = JSON.parse(await $.fs.read($.plugin.root + '/.mcp.json')).mcpServers.cotal.command;
+  if (typeof node !== 'string' || !node) throw new Error('Missing Cotal MCP server executable');
+  const reader = $.process.spawn({ argv: [node, $.plugin.root + '/dist/command-reader.cjs', 'read', '--claude', version] });
   let buffer = '';
   for await (const piece of reader) {
     if (piece.stream !== 'stdout') continue;
     buffer += piece.text;
     // An answer that cannot be sent has no way back; the server's caller times the request out.
-    for (let end; (end = buffer.indexOf('\n')) >= 0; buffer = buffer.slice(end + 1)) serve($, buffer.slice(0, end)).catch(() => {});
+    for (let end; (end = buffer.indexOf('\n')) >= 0; buffer = buffer.slice(end + 1)) serve($, buffer.slice(0, end), node).catch(() => {});
   }
 }
 
-// native-wake.js holds this plugin's unmatched hook on each event it shares with this file, and a
-// plugin may hook an event once per matcher. Commands serve interactive sessions, which every seat
-// is; `turnId: /./` matches every turn.
+// A personal SDK conversation can bind after startup or explicitly reconnect. Both
+// paths use the same reader as an interactive start; never replace a running reader.
+let listening = false;
+export function startCommandReader($) {
+  if (listening) return;
+  listening = true;
+  void listen($).catch(() => {}).finally(() => { listening = false; });
+}
+
 export function register(on) {
   on('session.start', { isInteractive: true }, async ($, e, next) => {
     const started = await next(e);
-    // A reader that cannot start or stops leaves no reader, which the seat server reports as the cause.
-    listen($).catch(() => {});
+    startCommandReader($);
     return started;
   });
   on('command.describe', async ($, e, next) => {
@@ -276,9 +395,15 @@ export function register(on) {
     described.set(e.command, shown);
     return shown;
   });
+  on('prompt.compose', async ($, e, next) => {
+    const composed = await next(e);
+    return { ...composed, sections: [...composed.sections, STEER_SECTION] };
+  });
   on('turn.start', { turnId: /./ }, async ($, e, next) => {
     if (e.agentId === undefined) {
       turnId = e.turnId;
+      ending = undefined;
+      turns += 1;
       running = wanted;
       since ??= await $.session.messages().then((m) => m.length, () => undefined);
     }
@@ -287,6 +412,8 @@ export function register(on) {
   // A rewrite lasts one step, so each of the main turn's steps carries the switch. A subagent's
   // steps keep the model Claude Code picks for them.
   on('turn.step', { turnId: /./ }, async function* ($, e, next) {
+    // A step after an end went beneath: another hook held the turn open, and it takes words again.
+    if (e.agentId === undefined) ending = undefined;
     if (e.agentId !== undefined || running === undefined || e.turnId !== turnId) return yield* next(e);
     return yield* next({ ...e, ...running });
   });
@@ -298,12 +425,40 @@ export function register(on) {
     else if (wanted) wanted = { model: wanted.model };
     return ran;
   });
+  // A row appended here rides the turn's next request. One appended at `turn.step` misses the
+  // request that step sends, and a final step leaves none to carry it. The matcher sets this hook
+  // apart from native-wake.js's, which the same module registers.
+  on('tool.call', { tool: /./ }, async ($, e, next) => {
+    const result = await next(e);
+    if (e.agentId === undefined && steers.length > 0 && !next.signal.aborted) await handOver($);
+    return result;
+  });
+  // Words that came after the turn's last tool call hold its end open: a blocked Stop continues the
+  // same turn with one more request, which carries the rows appended here (measured on Claude Code
+  // 2.1.333: one `turn.start`, one `turn.complete`, the same prompt id). The hooks beneath are not
+  // run then, because the turn has not ended. An end that goes beneath closes the turn to new words
+  // first, so none is admitted while those hooks run and then left behind.
+  on('classic.Stop', async ($, e, next) => {
+    if (e.agent_id !== undefined) return next(e);
+    if (steers.length > 0 && (await handOver($)) > 0) return { block: STEER_AT_END };
+    ending = turnId;
+    return next(e);
+  });
   on('turn.complete', { turnId: /./ }, async ($, e, next) => {
     const completed = await next(e);
     if (e.agentId === undefined) {
       if (e.turnId === turnId) turnId = undefined;
       if (!e.isAborted || completions.has(e.turnId)) since = undefined;
       completions.get(e.turnId)?.();
+      // An interrupt or an error ended the turn before it took these. A steer never starts a turn
+      // (SPEC 13.22), so they go no further, and the seat says so.
+      const dropped = steers.filter((s) => s.turn === e.turnId);
+      const left = dropped.length;
+      if (left > 0) {
+        steers.splice(0, steers.length, ...steers.filter((s) => s.turn !== e.turnId));
+        for (const { id } of dropped) settled(id, 'dropped');
+        $.ui.log(`Cotal: this turn ended before it took ${left} message${left === 1 ? '' : 's'} its owner sent into it`);
+      }
     }
     return completed;
   });

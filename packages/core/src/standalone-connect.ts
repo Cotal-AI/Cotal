@@ -1,8 +1,9 @@
-import { tokenAuthenticator } from "@nats-io/transport-node";
+import { ConnectionError, tokenAuthenticator } from "@nats-io/transport-node";
 import { idFromCreds } from "./identity.js";
 import { nativeCredsAuthenticator } from "./creds-authenticator.js";
-import { decodeBearerPrincipal } from "./endpoint-dial.js";
-import { userInboxConnId } from "./subject-grammar.js";
+import { decodeBearerPrincipal, dialerFor } from "./endpoint-dial.js";
+import { assertUserInboxConnId, userInboxConnId } from "./subject-grammar.js";
+import { oneLine } from "./one-line.js";
 
 /** Auth material for a STANDALONE helper connection: a static/raw creds file, OR the user-mode
  *  pair (a view bearer + the deny-all sentinel creds) — exactly what the endpoint's user mode
@@ -12,6 +13,8 @@ export interface StandaloneAuth {
    *  long-lived connection presents its owner's current credential instead of the one it dialed with. */
   creds?: string | (() => string);
   bearer?: string;
+  /** Preselected principal-bound name when the caller needs its accepted issuance row. */
+  userConnId?: string;
   sentinelCreds?: string;
   /** Whether this connection must REQUIRE TLS rather than merely tolerate it.
    *
@@ -31,6 +34,25 @@ export interface StandaloneAuth {
    *  forces every TYPECHECKED caller to state a transport, not every caller. That is why
    *  `standaloneConnectOpts` also throws at runtime — see there. */
   tls: boolean;
+}
+
+/** Dial a scoped operation with the caller's TLS policy. */
+export async function connectOperation(
+  servers: string,
+  target: Omit<StandaloneAuth, "tls"> & { tls?: boolean; space?: string },
+  options?: Parameters<ReturnType<typeof dialerFor>>[0],
+) {
+  const tls = target.tls === true;
+  const addresses = tls ? servers.split(",").map((address) => address.trim()) : [servers];
+  try {
+    return await dialerFor(servers)({ ...options, servers: addresses.length > 1 ? addresses : servers, ...standaloneConnectOpts({ ...target, tls }) });
+  } catch (error) {
+    if (tls && error instanceof ConnectionError && error.message === "server does not support 'tls'") {
+      const mesh = target.space === undefined ? "The selected mesh" : `Mesh ${JSON.stringify(oneLine(target.space))}`;
+      throw new Error(`${mesh} requires TLS, but the broker does not offer it. Check the broker address and configure TLS on the broker.`, { cause: error });
+    }
+    throw error;
+  }
 }
 
 /** Connection options for a privileged STANDALONE helper (`setupSpaceStreams`, `clearSpaceHistory`,
@@ -64,7 +86,7 @@ export function standaloneConnectOpts(auth: StandaloneAuth): Record<string, unkn
       throw new Error("user-mode standalone connect requires sentinelCreds alongside the bearer");
     if (auth.creds) throw new Error("standalone connect takes creds OR bearer+sentinelCreds, never both");
     const { owner, actor } = decodeBearerPrincipal(auth.bearer);
-    const connId = userInboxConnId(owner, actor);
+    const connId = auth.userConnId === undefined ? userInboxConnId(owner, actor) : assertUserInboxConnId(auth.userConnId, owner, actor);
     return {
       name: connId,
       inboxPrefix: `_INBOX_${connId}`,

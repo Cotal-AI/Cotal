@@ -22,11 +22,12 @@ export async function registryListingCaller(
   space: string,
   caller: EpCaller,
   credential: { connId: string; exp?: number },
+  timeoutMs?: number,
 ): Promise<IssuedCaller | undefined> {
   if (isIssuedCaller(caller)) return caller;
   if (credential.exp === undefined) return undefined;
   try {
-    return await issuedCallerOfToken(nc, space, listingAcceptedToken(credential.connId, credential.exp), caller);
+    return await issuedCallerOfToken(nc, space, listingAcceptedToken(credential.connId, credential.exp), caller, timeoutMs);
   } catch (e) {
     // The broker refused the read: the credential holds no row for this token.
     if (isPermissionDenied(e)) return undefined;

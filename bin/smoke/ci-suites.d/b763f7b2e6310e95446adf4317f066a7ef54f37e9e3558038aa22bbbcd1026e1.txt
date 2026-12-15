@@ -1,0 +1,2 @@
+# A Manager start makes no per-goal request for goals a live sibling host accepted, and still settles its own predecessor's.
+smoke:manager-goal-walk

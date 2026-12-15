@@ -1,0 +1,110 @@
+---
+title: Operate a self-hosted mesh
+description: Supervise your stack, diagnose failures, and protect your data before an upgrade.
+kind: Guide
+audience: "everyone"
+---
+
+Keep a self-hosted mesh running, diagnose failed components, and protect its data before an upgrade.
+
+[Prepare a project folder](self-hosted-mesh.mdx#prepare-a-project-folder) before setting up supervision. The examples use `workbench`. Run each service command on the host that owns the service.
+
+## Choose who supervises the stack
+
+| Setup | Startup | What to monitor |
+| --- | --- | --- |
+| Detached stack | `cotal up --detach --space workbench` | The launcher exits after startup. Check actual component health. Detached processes have no restart policy of their own. |
+| Foreground stack | `cotal up --foreground --space workbench` | The terminal holds the stack. On POSIX, Ctrl-C requests a guarded shutdown. A terminal hangup can leave the stack running. |
+| Linux systemd user service | Set `ExecStart` to `cotal up --foreground` with the space and project shown below. | systemd tracks the foreground launcher and can restart it on failure. Check components separately. |
+| macOS LaunchAgent | Use `cotal up --foreground` with the project as `WorkingDirectory`. | Set `RunAtLoad` and `KeepAlive` with `SuccessfulExit` set to false. The job starts at user login, not at boot before login. |
+
+### Run the stack as a systemd user service
+
+On Linux, point systemd at the foreground launcher so it can observe a failure. Start with a stopped stack so the processes start under the unit. Save this example as `~/.config/systemd/user/cotal-stack.service`. Replace the project and executable paths with yours.
+
+```ini
+[Unit]
+Description=Cotal mesh
+
+[Service]
+Type=simple
+WorkingDirectory=/home/you/workbench
+ExecStart=/home/you/.local/bin/cotal up --foreground --space workbench
+Restart=on-failure
+RestartSec=5s
+KillMode=mixed
+TimeoutStopSec=120s
+OOMPolicy=continue
+
+[Install]
+WantedBy=default.target
+```
+
+Run `systemctl --user daemon-reload`, then `systemctl --user enable --now cotal-stack.service`. Use `systemctl --user stop cotal-stack.service` for maintenance. `KillMode=mixed` sends the first stop signal to `cotal up`, which coordinates shutdown. Set `TimeoutStopSec` long enough for that shutdown to finish. For boot before login or operation after logout, ask your administrator to enable linger for the service user.
+
+Check both the unit and `cotal status --components --space workbench` before you send work. An active unit can still be starting the broker or waiting for the Manager.
+
+## Split the broker from the Manager
+
+Keep the delivery service on the broker host. Run `cotal up --detach --space workbench --no-manager` there with the listener settings for your deployment. The broker binds to loopback by default. On a private overlay, set `--host` to the broker's overlay IP and `--server` to the matching `nats://` URL with a port. Set these on the first start of a prepared stack. Stopping an existing controller stack does not let you replace its recorded broker address. If you started on loopback, use a new project and space for the overlay example rather than trying to rebind the old stack. Use `--allow-unencrypted-overlay` when registering that address and keep the tunnel active. Do not expose a plaintext broker to the internet.
+
+On the Manager host, install the agent applications and [register the remote space](self-hosted-mesh.mdx#register-a-space-that-already-runs-elsewhere) with its trust and Manager authority. Run `cotal manager start --space workbench` and look for `Readiness observation: endpoint-serving`. Use `cotal manager logs --space workbench` if it fails. For user auth, publish the credential exchange as described below and grant the signed-in participant `supervise`. A participant login alone is not enough, and neither `spawn` nor `admin` implies `supervise`.
+
+### Publish the credential exchange for user auth [#split-host-bind]
+
+Participants on other computers reach a user-auth space through its credential exchange. The flags that publish it work only for a legacy user-auth start: run `up` from an unprepared project folder with an unused space name. Do not run `cotal setup` or `cotal space create` there first. A prepared project refuses these flags.
+
+```bash
+cotal up --detach --user-auth --idp https://idp.example/api/auth \
+  --exchange-public-port 7443 \
+  --exchange-public-url https://auth.example
+```
+
+The public listener still binds to `127.0.0.1:7443`. Put an HTTPS reverse proxy you operate in front of it, terminate TLS at the proxy, and forward requests to that listener. `--exchange-public-url` must be the proxy's `https://` URL. Participants fetch discovery only from that origin and dial the advertised broker address. Add `--advertised-server <url>`, such as a `wss://` address, when the `--server` address is not reachable for them. Add `--exchange-trusted-proxy` only when the listener is reachable solely through that proxy. To change these listener flags later, stop and start the stack again.
+
+On the broker host, check the delivery credentials with `cotal doctor auth --space workbench` from the broker project. Run `cotal doctor auth --fix --space workbench` there when renewal is due. A Manager that uses a different credential store cannot renew them for you.
+
+## Diagnose an unresponsive agent
+
+```bash
+cotal status --components --space workbench
+cotal who --all --space workbench
+```
+
+Run the component check on the broker host because it checks the local delivery process. A component can be absent, running but not serving, or refusing the probe. Check the specific component instead of restarting the whole stack based on one failed check. For a broker log on a prepared stack, use `cotal service logs stack-broker --space workbench`.
+
+Compare the roster with `cotal ps --space workbench` for managed agents. For a Manager started by a prepared stack, read `cotal service logs stack-manager --space workbench --tail 30`. For a separately started Manager, use `cotal manager logs --space workbench` on its host. For systemd launcher errors, read `journalctl --user -u cotal-stack.service`. There is no top-level `cotal logs` command.
+
+If the log reports `presence-write-stuck`, a legacy presence bucket can still serve reads while rejecting writes. Treat the roster as last known. Check what a restart will interrupt, then restart the broker through its normal supervisor. Confirm that agents report fresh presence again. Do not delete the presence stream. If systemd has stopped retrying, fix the error in the journal before running `systemctl --user reset-failed cotal-stack.service` and starting the unit again.
+
+## Offline backups
+
+The built-in backup and restore commands need a legacy stack that supports a preserved stop. If `down --preserve-state` is unsupported, use a host-level backup instead. Stop the stack through its normal supervisor and back up the project, the recorded broker store, and the Cotal home together. Keep signing keys and credentials private. Test recovery in isolation before relying on the backup.
+
+On a supported legacy stack, change to its exact project folder and confirm the target with the [shutdown preview](self-hosted-mesh.mdx#stop-the-intended-stack). Stop it with `cotal down --preserve-state`. Wait for the preserved state to be ready and the listener to be down. Choose a new backup directory under an existing private parent outside the broker store:
+
+```bash
+cotal backup create /path/to/private-backups/workbench
+cotal backup verify /path/to/private-backups/workbench
+```
+
+Run `cotal up` from the same project to resume after backup. To restore later, make another preserved stop in the original project and run `cotal backup restore /path/to/private-backups/workbench`. Restore starts the stack. Check which streams it restored and which it recreated empty. Keep the previous store if it holds data the backup left out.
+
+A full backup includes channel settings, stored messages, and durable delivery checkpoints. It excludes presence, credentials, and some service state. Treat the artifact as private: it can contain message history and tool inputs and results.
+
+## Upgrade during a maintenance window
+
+1. Run `cotal --version` and record your startup options. Review release notes for changes that affect your installed version.
+2. Let active jobs finish. Follow the backup procedure above for your stack. For a controller stack, stop it through its supervisor or the [scoped shutdown procedure](self-hosted-mesh.mdx#stop-the-intended-stack) before copying data. For a legacy backup, use a preserved stop rather than a normal stop. Verify the backup before replacing the CLI.
+3. Run `cotal update --self` on each host that uses the standalone CLI. Check the result and confirm the installed version with `cotal --version`.
+4. Restart from the original project with the original options. Check `cotal status --components --space workbench` and launch a test agent before sending work again.
+
+## Good to know
+
+- Start with a stopped stack when moving it under systemd. Taking over a running stack does not move its existing processes into the unit.
+- Agents using the built-in PTY runtime stop with their Manager, even without `--with-agents`. systemd can also stop any agent process still in the unit after the shutdown timeout.
+- A broker-only stack omits the Manager by design. On a prepared stack, keep `--no-manager` when restarting to preserve that arrangement.
+- Built-in backups require an offline, ready preserved stop with no potentially running recorded process and no listener at the broker address. A normal stop does not create that state. Saved controller stacks from `setup` or `space create` do not support the built-in backup and restore flow.
+- `cotal backup verify` checks the declared files, sizes, and hashes. It does not prove a restore will work. A full authenticated restore requires the original trust state, which the backup does not include.
+- `cotal update --self` updates the standalone CLI and reconciles its extensions. It does not replace a separately installed `nats-server`, and it refuses the CLI bundled with Cotal Desktop.
+- The repository's [container example](../deploy/README.md) runs agents in a container that connects to an existing broker. Its image build is unsupported today: the image runs `pnpm cotal setup` from a source checkout, and the CLI refuses to seed connectors from one. Treat it as a starting point, not a verified deployment.

@@ -19,7 +19,6 @@ import {
   openAclRegistry,
   openMembersRegistry,
   principalKey,
-  partsToText,
   peerLabel,
   isConsumerNotFound,
   DmDurableMissingError,
@@ -47,6 +46,7 @@ import { withControlConnection } from "@cotal-ai/workspace/control";
 import { credentialEnded } from "../lib/connect.js";
 import { grantOption, shellWord } from "../lib/endpoint-errors.js";
 import { FlagValueRefusal } from "../lib/flag-value-refusal.js";
+import { joinMessageLine } from "../lib/join-message.js";
 import { withProvisioner } from "../lib/provisioner.js";
 import { resolveSpace } from "../lib/status.js";
 import { activityDetail, c, presenceDetail, statusBadge, stderrLine } from "../ui.js";
@@ -465,17 +465,15 @@ async function joinSpace(args: ParsedArgs): Promise<void> {
   };
 
   ep.on("message", (m: CotalMessage, d: Delivery) => {
+    // A refused ack leaves the copy unacknowledged. Its redelivery has the printed id and is acknowledged
+    // without a second print.
+    const ack = (): void => { try { d.ack(); } catch { /* redelivered under the broker's policy */ } };
     if (alreadyPrinted(m.id)) {
-      d.ack(); // the other path's copy of a message already printed
+      ack(); // the other path's copy of a message already printed
       return;
     }
-    const text = partsToText(m.parts);
-    if (m.to === me)
-      print(`${c.magenta("(DM)")} ${who(m.from)} ${c.dim("→ you:")} ${text}`);
-    else if (m.toService)
-      print(`${c.yellow("(@" + m.toService + ")")} ${who(m.from)}: ${text}`);
-    else print(`${c.cyan("#" + (m.channel ?? "?"))} ${who(m.from)}: ${text}`);
-    d.ack(); // printed = surfaced
+    print(joinMessageLine(m, me, who(m.from)));
+    ack(); // printed = surfaced
   });
 
   ep.on("presence", (ev) => {

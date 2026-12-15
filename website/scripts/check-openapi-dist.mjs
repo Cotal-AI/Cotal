@@ -10,7 +10,7 @@ const website = join(dirname(fileURLToPath(import.meta.url)), '..');
 const dist = join(website, 'dist');
 const sidebar = readFileSync(join(website, 'src/generated/navigation.mjs'), 'utf8');
 const redirects = readFileSync(join(dist, '_redirects'), 'utf8');
-const apiOverview = readFileSync(join(dist, 'api-reference/api-reference/index.html'), 'utf8');
+const apiOverview = readFileSync(join(dist, 'api-reference/overview/index.html'), 'utf8');
 const textOf = node => node.nodeName === '#text' ? node.value : (node.childNodes ?? []).map(textOf).join('');
 const find = (node, predicate) => predicate(node) ? node : (node.childNodes ?? []).map(child => find(child, predicate)).find(Boolean);
 const attribute = (node, name) => node.attrs?.find(attr => attr.name === name)?.value;

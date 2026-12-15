@@ -12,10 +12,11 @@ Add a changeset with each package change. These packages are 0.x, so a breaking 
 minor bump. Write its first sentence as a headline a user can understand on its own. The GitHub
 Release and Discord announcement lead with that sentence; put the mechanism after it.
 
-Every push to `main` that leaves changesets there runs the Changesets workflow. The workflow opens
-or updates the version PR and packs its head with all native binaries. That pack is the release.
-Runs take turns in push order. A run whose commit is no longer the head of `main` when its turn
-comes leaves the version PR alone and packs nothing, because the run for the newer commit follows it.
+Every push to `main` that leaves changesets there runs the Changesets workflow. The workflow selects
+or builds the native binaries, opens or updates the version PR, and packs its head. That pack is the
+release. The version PR includes both verified Windows bindings in the Claude Code Git marketplace
+tree. Version PR writes are serialized. A run whose commit is no longer the head of `main` leaves
+the version PR alone and packs nothing.
 
 Unchanged native inputs can reuse a complete, unexpired artifact set from a successful `main` push
 of this repository's Changesets workflow. Source files, SDK pins, build scripts, install inputs and
@@ -74,9 +75,15 @@ second upload of that version. The patch in `patches/` makes Changesets treat th
 already published version. A re-run of a failed publish job therefore skips what npm already holds
 and publishes the rest.
 
-A transparency-log conflict (`TLOG_CREATE_ENTRY_ERROR`, HTTP 409) fails an upload, and the same
-upload passes on a re-run. For that reason, `pnpm release:cut` re-runs a failed publish job up to
-twice. If the job still fails, inspect the registry before you retry again.
+A transparency-log conflict (`TLOG_CREATE_ENTRY_ERROR`, HTTP 409) fails an upload before npm
+receives the package, and the same upload passes on a second try. For that reason, the publish job
+publishes a package again, up to twice and 20 seconds apart, when its transparency log entry could
+not be created. Each try signs the same packed file again, and the packages of later tiers go on
+once it succeeds. Any other failure, such as a refusal by the registry, fails the job without a
+retry.
+
+`pnpm release:cut` also re-runs a failed publish job up to twice. If the job still fails, inspect
+the registry before you retry again.
 
 To publish again from a dispatch, run:
 
@@ -94,7 +101,13 @@ Inspect the registry and the published-package output first.
 ## Verify the result
 
 The publish action reports the packages it published and pushes one git tag per package. A
-following job then runs direct-mode verification. It checks every exact package version, installs
+separate job then creates the `v<version>` tag at the published commit. That tag starts the
+desktop build, so the installers are built while the install check below runs. The job that holds
+the token able to push the tag has read access to the repository, the publish job holds no such
+token, and nothing waits for it. A tag that already exists at the same commit is left alone. A tag
+anywhere else fails the job and changes nothing.
+
+A following job runs direct-mode verification. It checks every exact package version, installs
 the fixed closure from npm into an isolated prefix, and runs the CLI.
 
 Direct publishing, the default, updates `latest` during the upload, before these checks run. A
@@ -107,7 +120,11 @@ install to succeed. The closure census before it waits as long, so a late `cotal
 fail the job and skip the Release. The install check uses a fresh cache and `--prefer-online` to
 ask npm to revalidate metadata. That does not force npm's upstream caches to converge.
 
-The next job cuts one GitHub Release for the version, tagged `v<version>`. Its notes open with the
+The same job then cuts one GitHub Release for the version, tagged `v<version>`. The desktop
+workflow starts at that tag and makes a draft release for it. When a draft exists, the job writes
+the notes into it and publishes it, so the Release is never public before the install check has
+passed. A release that is already public is left as it is, and when none exists the job creates
+it. Its notes open with the
 install command and a restart reminder, then `## What changed`: one sentence per change, major and
 minor changes before patches. Full summaries follow in a collapsed block, then the merged pull
 requests. The summaries cover versions since the previous Release, including versions that never
@@ -115,9 +132,25 @@ received a Release, and are deduplicated across packages. Both layers keep whole
 the remaining release-body byte budget and name any omissions.
 
 The GitHub Release is public as soon as the notes are ready. GitHub Latest still points to the
-previous release until the desktop workflow verifies that all six installers and the app update
-manifest are attached. If an installer build or upload fails, that run does not change GitHub
-Latest. npm publishing and its `latest` tag are independent of installer publication.
+previous release until all six installers and the app update manifest are attached. Whichever
+finishes last moves it: the release job above when the desktop files were attached before it
+published the draft, or the desktop workflow otherwise. Both use the same list of files and the
+same rule, and a test holds the two equal. The desktop workflow also moves Latest only after the
+install check of the same commit has succeeded. That step is reached only for a public release with all seven
+files, so success is its only green outcome. When the check completed without success, for example it failed after it
+published the release, someone published the draft by hand although it failed, or it was skipped, the job fails with a
+line that says the release is public and complete and was left off Latest because the install check for its commit did
+not succeed. It fails the same way when the check cannot be found or read, or is still running after ten reads thirty
+seconds apart, so a good release is not left unpromoted unseen. In every case Latest is unchanged. If an installer build or upload fails, that run does
+not change GitHub Latest. npm publishing and its `latest` tag are independent of installer
+publication.
+
+If the Release stays a draft, publish it by hand once the install check has passed, then rerun the
+promotion job of the desktop run for that tag. A tag pushed by hand, whose commit has no install check, is never promoted
+by the run.
+
+If the `release-tag` job fails, the Release cut still makes the tag with `gh release create --target` when none exists,
+so the cost is the time the early tag saves, about seventeen minutes on v0.199.5, and nothing else.
 
 The job installs the Markdown parser from the workspace lockfile. If that installation fails, a
 version has no changelog section or summaries, or the detail script fails otherwise, the job keeps

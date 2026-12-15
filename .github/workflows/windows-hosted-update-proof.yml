@@ -1,0 +1,96 @@
+name: Windows hosted update proof
+on:
+  push:
+    branches:
+      - fx/7311-windows-live-update
+    paths:
+      - '.github/workflows/windows-hosted-update-proof.yml'
+      - 'bin/smoke/windows-hosted-update.mjs'
+      - 'bin/smoke/_fixture-space.mjs'
+      - 'bin/smoke/_fixture-seat.mjs'
+      - 'bin/smoke/build-daemon-upgrade-fixture.mjs'
+      - 'bin/daemon/manager-host-win32.ts'
+    # Product changes on the proof branch use the live verdict.
+  workflow_dispatch:
+    inputs:
+      verdict:
+        description: Expected result of the occupied update
+        type: choice
+        options: [defer, live]
+        default: defer
+      source:
+        description: Optional published legacy source for a bridge build
+        type: choice
+        options: [fixture, '0.192.0', '0.193.1']
+        default: fixture
+      method:
+        description: Update trigger for the live case
+        type: choice
+        options: [manual, automatic, renewal-control]
+        default: manual
+
+permissions:
+  contents: read
+
+jobs:
+  hosted-update:
+    runs-on: windows-2022
+    timeout-minutes: 50
+    env:
+      VERDICT: ${{ inputs.verdict || 'live' }}
+      SOURCE: ${{ inputs.source || 'fixture' }}
+      METHOD: ${{ inputs.method || 'manual' }}
+      DO_NOT_TRACK: '1'
+      COTAL_TELEMETRY: 'off'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Confirm baseline product source
+        if: env.VERDICT == 'defer' && env.SOURCE == 'fixture'
+        shell: bash
+        run: |
+          git diff --exit-code 40dbfb0ba699042b838f954a70e50bb8bf3c8a2e HEAD -- . \
+            ':!.github/workflows/windows-hosted-update-proof.yml' \
+            ':!bin/smoke/windows-hosted-update.mjs' ':!bin/smoke/_fixture-space.mjs' \
+            ':!bin/smoke/_fixture-seat.mjs' ':!bin/smoke/build-daemon-upgrade-fixture.mjs' ':!bin/smoke/connector-copy-registry.mjs'
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Compile the Windows process and pipe bindings
+        shell: cmd
+        run: |
+          set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+          for /f "usebackq delims=" %%i in (`"%VSWHERE%" -latest -products * -property installationPath`) do set "VS=%%i"
+          if not defined VS exit /b 1
+          call "%VS%\Common7\Tools\VsDevCmd.bat" -no_logo -arch=amd64 -host_arch=amd64
+          if errorlevel 1 exit /b 1
+          node packages/workspace/scripts/build-native.mjs
+          if errorlevel 1 exit /b 1
+          node packages/seat/scripts/build-native.mjs --host
+          if errorlevel 1 exit /b 1
+      - run: pnpm --workspace-concurrency=3 --filter cotal-ai... build
+      - name: Install fixture broker
+        shell: pwsh
+        run: |
+          $version = '2.12.12'
+          $zip = Join-Path $env:RUNNER_TEMP 'nats.zip'
+          Invoke-WebRequest "https://github.com/nats-io/nats-server/releases/download/v$version/nats-server-v$version-windows-amd64.zip" -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne '66e2ab6250083794321905e1f79db4f4ea53465d84ba0760e9b00d022133050e') { throw 'Fixture broker checksum mismatch' }
+          Expand-Archive $zip (Join-Path $env:RUNNER_TEMP 'nats')
+          (Join-Path $env:RUNNER_TEMP "nats/nats-server-v$version-windows-amd64") >> $env:GITHUB_PATH
+      - name: Pack two complete npm releases
+        run: |
+          if ($env:SOURCE -ne 'fixture') { $env:COTAL_TEST_UPGRADE_FIXTURE_VERSIONS = '0.193.1000,0.193.1001' }
+          node bin/smoke/build-daemon-upgrade-fixture.mjs "$env:RUNNER_TEMP/hosted-update-pack" --workspace-source
+      - name: Exercise the installed scheduled task and update
+        run: pnpm exec tsx bin/smoke/windows-hosted-update.mjs "$env:RUNNER_TEMP/hosted-update-pack" "$env:VERDICT" "$env:RUNNER_TEMP/hosted-update.json" "$env:SOURCE" "$env:METHOD"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: windows-hosted-update
+          path: ${{ runner.temp }}/hosted-update.json

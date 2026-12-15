@@ -194,11 +194,12 @@ jobs:
           import assert from 'node:assert/strict';
           import { readFileSync } from 'node:fs';
           const versions = [];
+          const fixed = JSON.parse(readFileSync(process.env.GITHUB_WORKSPACE + '/.changeset/config.json')).fixed.flat().length;
           for (const name of ['release-candidate', 'release-next']) {
             const manifest = JSON.parse(readFileSync(`${process.env.RUNNER_TEMP}/${name}/manifest.json`));
             assert.equal(manifest.source, process.env.GITHUB_SHA);
-            assert.equal(manifest.packages.length, 25);
-            assert.equal(new Set(manifest.packages.map(pkg => pkg.name)).size, 25);
+            assert.equal(manifest.packages.length, fixed);
+            assert.equal(new Set(manifest.packages.map(pkg => pkg.name)).size, fixed);
             const version = manifest.packages[0].version;
             assert(manifest.packages.every(pkg => pkg.version === version));
             versions.push(version);

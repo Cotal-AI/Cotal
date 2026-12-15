@@ -24,7 +24,7 @@ case "$first" in
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq >/dev/null
     apt-get install -y -qq passwd util-linux >/dev/null
-    install_pkg() { apt-get install -y -qq --allow-downgrades --reinstall "$1" 2>&1 | grep -v -E '^(Selecting|Preparing|Unpacking|Setting up|Processing|\(Reading)' || true; }
+    install_pkg() { apt-get install -y -qq --allow-downgrades --reinstall "$1" 2>&1 | { grep -v -E '^(Selecting|Preparing|Unpacking|Setting up|Processing|\(Reading)' || [ $? = 1 ]; }; }
     version_of() { dpkg-deb -f "$1" Version; }
     remove_pkg() { apt-get remove -y -qq cotal >/dev/null 2>&1; }
     ;;

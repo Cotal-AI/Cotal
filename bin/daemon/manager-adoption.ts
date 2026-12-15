@@ -1,0 +1,64 @@
+import { existsSync } from "node:fs";
+import type { DaemonPaths } from "./endpoint.js";
+import { readManagerCleanup } from "./manager-cleanup.js";
+import type { Live } from "./manager.js";
+import { assertManagerUserService, findManagerUnit, ManagerUnit, type ManagerControl } from "./manager-unit.js";
+import { managerExitReason } from "./manager-unit-log.js";
+
+type Adoption = {
+  home: string;
+  version: string;
+  paths: DaemonPaths;
+  control?: ManagerControl;
+  live: Map<string, Live>;
+  intent: (space: string) => string;
+  exited: (l: Live) => void;
+  ready: (l: Live, instanceId: string) => Promise<void>;
+};
+
+export async function attachHostedManagerUnit(deps: Adoption, space: string, existing?: Live): Promise<boolean> {
+  const { home, version, paths, live, intent, exited, ready } = deps;
+  const unit = await findManagerUnit(home, space, paths, true, undefined, deps.control);
+  if (!unit) return false;
+  let instanceId: string;
+  try {
+    await unit.verifyNative();
+    instanceId = await unit.readyInstance();
+    const cleanup = readManagerCleanup(home, space);
+    if (!existsSync(intent(space)) || cleanup?.phase !== "hosted" || cleanup.instanceId !== instanceId || !unit.connected)
+      throw new Error("The retained hosted Manager has no matching hosting intent and cleanup record");
+  } catch (error) { unit.release(); throw error; }
+  if (live.get(space)?.child) { unit.release(); return true; }
+  const l: Live = existing ?? { view: { space, state: "starting", restarts: 0 }, stopping: false, failures: 0 };
+  l.child = unit;
+  l.view = { ...l.view, state: "starting", pid: unit.pid, managerVersion: unit.version, retained: unit.version !== version };
+  live.set(space, l);
+  l.exited = new Promise(resolve => unit.once("exit", (code: number | null, signal: NodeJS.Signals | null, stderr: string) => {
+    resolve();
+    if (l.child !== unit) return;
+    const reason = managerExitReason(code, signal);
+    const lastExit = l.stopping && code === 0 ? undefined : code !== 0 && stderr ? `${reason}: ${stderr}` : reason;
+    l.view = { ...l.view, pid: undefined, connection: undefined, reason, lastExit };
+    exited(l);
+  }));
+  l.view = { ...l.view, instanceId };
+  await ready(l, instanceId);
+  return true;
+}
+
+export async function attachHostedManagerUnits(spaces: string[], attach: (space: string) => Promise<boolean>, blocked: Map<string, string>): Promise<void> {
+  await Promise.all(spaces.map(async space => {
+    try { await attach(space); }
+    catch (error) { blocked.set(space, error instanceof Error ? error.message : String(error)); }
+  }));
+}
+
+export async function verifyHostedHandoff(live: Map<string, Live>, blocked: Map<string, string>): Promise<boolean> {
+  await assertManagerUserService();
+  await Promise.all([...live.values()].flatMap(l => [l.starting, l.stopTask, l.healthTask]));
+  if (blocked.size) throw new Error("a retained Manager could not be verified; the service will retry without stopping it");
+  const children = [...live.values()].flatMap(l => l.child ? [l.child] : []);
+  if (!children.every(child => child instanceof ManagerUnit)) return false;
+  await Promise.all(children.map(async child => { await child.verifyNative(); await child.observations(); }));
+  return true;
+}

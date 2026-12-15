@@ -1,3 +1,6 @@
+import { startCommandReader } from './commands.js';
+import { release as releaseHold, resume as resumeHold } from './hold.js';
+
 const WAKE = /^Cotal: a new message for connection_id ([A-Za-z0-9_-]{1,128})\. Read it with cotal_inbox\.$/;
 const PREVIEW = /^Cotal preview for connection_id ([A-Za-z0-9_-]{1,128}): (\{.*\})$/;
 const INLINE = /^Cotal: inline messages for connection_id ([A-Za-z0-9_-]{1,128})\.$/;
@@ -296,6 +299,8 @@ export function register(on) {
   on('session.start', async ($, e, next) => {
     const started = await next(e);
     void listen($);
+    // A reload of the hooks module keeps the hold's state but not its timers.
+    void resumeHold($).catch(() => {});
     return started;
   });
   on('prompt.submit', async ($, e, next) => {
@@ -323,6 +328,7 @@ export function register(on) {
         nativeBinding = JSON.parse(binding.stdout);
         if (nativeBinding.session_id !== session) throw new Error('native session mismatch');
         await relayNative($, nativeBinding);
+        startCommandReader($);
         void listen($);
       } catch { return { deny: 'Cotal could not bind this native conversation to its local server. No identity was requested.' }; }
       // The bound session is already on the local server. Leaving the tool input unchanged lets a
@@ -353,6 +359,7 @@ export function register(on) {
     return completed;
   });
   on('session.end', async ($, e, next) => {
+    await releaseHold($);
     await reader?.return();
     reader = undefined;
     readerSession = undefined;

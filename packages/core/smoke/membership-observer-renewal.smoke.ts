@@ -115,7 +115,7 @@ const sees = async (f: MembershipFeedHandle, key: string, channel: string, budge
   until(async () => { await f.poll(); return feedHas(key, channel); }, budget, 300);
 const start = async (observerCreds: string | (() => string | Promise<string>), logs: string[]) =>
   startMembershipFeed({
-    servers: SERVERS, space, accountId, observerCreds, intervalMs: 60_000,
+    servers: SERVERS, tls: false, space, accountId, observerCreds, intervalMs: 60_000,
     rwCreds: await mintCreds(auth, newIdentity(), "membership-rw", { expiresInSeconds: 3600 }),
     log: (m) => logs.push(m),
   });
@@ -206,7 +206,7 @@ try {
     const rwShort = await mintCreds(auth, rwId, "membership-rw", { expiresInSeconds: 4 });
     let rwReads = 0;
     const rwSource = async () => (++rwReads === 1 ? rwShort : mintCreds(auth, rwId, "membership-rw", { expiresInSeconds: 3600 }));
-    const rejected = await startMembershipFeed({ servers: SERVERS, space, accountId, intervalMs: 60_000, observerCreds: async () => noExpObs, rwCreds: rwSource, log: () => {} })
+    const rejected = await startMembershipFeed({ servers: SERVERS, tls: false, space, accountId, intervalMs: 60_000, observerCreds: async () => noExpObs, rwCreds: rwSource, log: () => {} })
       .then((h) => ({ ok: true, e: "", h }), (e: Error) => ({ ok: false, e: e.message, h: undefined }));
     if (rejected.h) await rejected.h.stop();
     const readsAtReject = rwReads;
@@ -222,7 +222,7 @@ try {
     let okReads = 0;
     const okRwId = newIdentity();
     const okShort = await mintCreds(auth, okRwId, "membership-rw", { expiresInSeconds: 4 });
-    feed = await startMembershipFeed({ servers: SERVERS, space, accountId, intervalMs: 60_000,
+    feed = await startMembershipFeed({ servers: SERVERS, tls: false, space, accountId, intervalMs: 60_000,
       observerCreds: async () => observer(3600),
       rwCreds: async () => (++okReads === 1 ? okShort : mintCreds(auth, okRwId, "membership-rw", { expiresInSeconds: 3600 })), log: () => {} });
     await wait(5_500);

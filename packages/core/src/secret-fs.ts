@@ -14,6 +14,7 @@ import {
   constants,
   fchmodSync,
   fstatSync,
+  fsyncSync,
   ftruncateSync,
   linkSync,
   lstatSync,
@@ -23,7 +24,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { dirname, join, resolve, toNamespacedPath } from "node:path";
 
 const isWin = process.platform === "win32";
@@ -74,28 +75,46 @@ export function hardenPrivate(path: string, kind: "file" | "dir"): void {
     else chmodSync(path, 0o700);
     return;
   }
-  const perm = kind === "dir" ? "(OI)(CI)(F)" : "(F)";
-  const removeBroad = BROAD_SIDS.flatMap((sid) => ["/remove:g", `*${sid}`]);
-  const grant = (sid: string): string[] => ["/grant:r", `*${sid}:${perm}`];
   try {
-    execFileSync(
-      sys32("icacls.exe"),
-      [
-        toNamespacedPath(resolve(path)),
-        "/inheritance:r",
-        ...removeBroad,
-        ...grant(ownerSid()),
-        ...grant("S-1-5-18"),
-        ...grant("S-1-5-32-544"),
-      ],
-      { stdio: ["ignore", "ignore", "pipe"], windowsHide: true },
-    );
+    execFileSync(sys32("icacls.exe"), icaclsPrivateArgs(path, kind), { stdio: ["ignore", "ignore", "pipe"], windowsHide: true });
   } catch (e) {
-    throw new Error(
-      `failed to harden ${kind} "${path}" to private via icacls: ${(e as Error).message.trim()}. ` +
-        `Cotal will not leave a secret with a permissive ACL - ensure the path is on an NTFS volume and %SystemRoot%\\System32\\icacls.exe is available.`,
-    );
+    throw hardeningFailure(path, kind, e);
   }
+}
+
+/**
+ * {@link hardenPrivate} without blocking the event loop: the same rule, with `icacls` run as a child
+ * the caller awaits. On win32 a run that does not finish within `timeoutMs` is killed and rejects.
+ * FAIL-CLOSED like the synchronous form.
+ */
+export async function hardenPrivateAsync(path: string, kind: "file" | "dir", timeoutMs: number): Promise<void> {
+  if (!isWin) return hardenPrivate(path, kind);
+  const args = icaclsPrivateArgs(path, kind);
+  await new Promise<void>((done, fail) => {
+    execFile(sys32("icacls.exe"), args, { windowsHide: true, timeout: timeoutMs, killSignal: "SIGKILL" },
+      (error) => error ? fail(hardeningFailure(path, kind, error)) : done());
+  });
+}
+
+/** The `icacls` arguments {@link hardenPrivate} documents: owner, SYSTEM and Administrators only. */
+function icaclsPrivateArgs(path: string, kind: "file" | "dir"): string[] {
+  const perm = kind === "dir" ? "(OI)(CI)(F)" : "(F)";
+  const grant = (sid: string): string[] => ["/grant:r", `*${sid}:${perm}`];
+  return [
+    toNamespacedPath(resolve(path)),
+    "/inheritance:r",
+    ...BROAD_SIDS.flatMap((sid) => ["/remove:g", `*${sid}`]),
+    ...grant(ownerSid()),
+    ...grant("S-1-5-18"),
+    ...grant("S-1-5-32-544"),
+  ];
+}
+
+function hardeningFailure(path: string, kind: "file" | "dir", cause: unknown): Error {
+  return new Error(
+    `failed to harden ${kind} "${path}" to private via icacls: ${(cause as Error).message.trim()}. ` +
+      `Cotal will not leave a secret with a permissive ACL - ensure the path is on an NTFS volume and %SystemRoot%\\System32\\icacls.exe is available.`,
+  );
 }
 
 /** A refused private open. The name was left as it was. */
@@ -231,11 +250,20 @@ function writePrivate(path: string, data: string | Buffer, exclusive: boolean): 
  * a crash mid-write leaves the previous file intact. Use this for a read-modify-write of a shared secret
  * file (e.g. the IdP session cache). NB: this closes torn-file/partial-write hazards; a lost update
  * under two truly-concurrent writers to the same file is a rarer residual that would need file locking.
+ *
+ * A crash of this process leaves the previous file whole. Power loss does too, because the temp's bytes
+ * are flushed before the rename. A flush the filesystem reports it cannot do (`EINVAL`, `ENOTSUP`,
+ * `EOPNOTSUPP`, `ENOSYS`) is skipped and the write goes on; any other flush error throws before the rename.
+ * The folder is flushed after the rename and a failure there is ignored, since the new record is already
+ * published: on a filesystem that does not flush folders, or on Windows where this is skipped, the rename
+ * itself may not survive power loss. On macOS Node's `fsync` asks the drive to flush (libuv
+ * `uv__fs_fsync`, `src/unix/fs.c`: `F_FULLFSYNC`, then `F_BARRIERFSYNC`, then `fsync`).
  */
 export function writeSecretFileAtomic(path: string, data: string | Buffer): void {
   const tmp = `${path}.${process.pid}.${Date.now()}.tmp`;
   try {
     writeSecretFile(tmp, data); // 0o600 at create + win32 ACL harden on the TEMP; the ACL rides the rename
+    flushFile(tmp);
     renameSync(tmp, path);
   } catch (e) {
     try {
@@ -244,6 +272,28 @@ export function writeSecretFileAtomic(path: string, data: string | Buffer): void
       /* ignore — surface the original write/rename error */
     }
     throw e;
+  }
+  if (!isWin) flushFolder(dirname(path));
+}
+
+const NO_FILE_FLUSH = new Set(["EINVAL", "ENOTSUP", "EOPNOTSUPP", "ENOSYS"]);
+
+/** Windows flushes a file only through a handle that can write to it, so the file opens read-write. */
+function flushFile(path: string): void {
+  try {
+    const fd = openSync(path, constants.O_RDWR);
+    try { fsyncSync(fd); } finally { closeSync(fd); }
+  } catch (e) {
+    if (!NO_FILE_FLUSH.has((e as NodeJS.ErrnoException).code ?? "")) throw e;
+  }
+}
+
+function flushFolder(dir: string): void {
+  try {
+    const fd = openSync(dir, constants.O_RDONLY);
+    try { fsyncSync(fd); } finally { closeSync(fd); }
+  } catch {
+    /* the record is published; only its survival of a power cut is in question */
   }
 }
 

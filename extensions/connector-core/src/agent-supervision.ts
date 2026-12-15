@@ -19,6 +19,7 @@ import {
   type PersonaEndpoint,
 } from "@cotal-ai/core";
 import type { MeshAgent } from "./agent.js";
+import type { LogicPort } from "./agent-port.js";
 
 /** Client-side floor for a spawn action's submit + follow. The manager acceptance carries the exact
  *  connector-selected readiness budget, and core extends the follow through that budget plus
@@ -30,8 +31,11 @@ export const SPAWN_TIMEOUT_MS = 40_000;
  *  assigns after construction is always current, and a handler method a suite replaces is the one that runs. */
 export interface AgentSupervisionDeps {
   config: () => MeshAgent["config"];
-  ep: () => MeshAgent["ep"];
-  managerCalls: () => MeshAgent["managerCalls"];
+  /** The agent logic's port: every mesh read goes through it. */
+  port: () => LogicPort;
+  /** The registry listing as the manager-call credential sees it. The credential stays with the
+   *  agent's owner; supervision only asks for the answer. */
+  listManagerEndpoints: (...args: Parameters<MeshAgent["listManagerEndpoints"]>) => ReturnType<MeshAgent["listManagerEndpoints"]>;
   managerInvoke: (...args: Parameters<MeshAgent["managerInvoke"]>) => ReturnType<MeshAgent["managerInvoke"]>;
   requireConnected: (...args: Parameters<MeshAgent["requireConnected"]>) => ReturnType<MeshAgent["requireConnected"]>;
   send: (...args: Parameters<MeshAgent["send"]>) => ReturnType<MeshAgent["send"]>;
@@ -45,8 +49,7 @@ export class AgentSupervision {
   // use, so a field the agent assigns later is current and a method a suite replaces on the agent
   // is the one that runs.
   private get config() { return this.deps.config(); }
-  private get ep() { return this.deps.ep(); }
-  private get managerCalls() { return this.deps.managerCalls(); }
+  private get port() { return this.deps.port(); }
   private managerInvoke(...args: Parameters<MeshAgent["managerInvoke"]>): ReturnType<MeshAgent["managerInvoke"]> { return this.deps.managerInvoke(...args); }
   private requireConnected(...args: Parameters<MeshAgent["requireConnected"]>): ReturnType<MeshAgent["requireConnected"]> { return this.deps.requireConnected(...args); }
   private send(...args: Parameters<MeshAgent["send"]>): ReturnType<MeshAgent["send"]> { return this.deps.send(...args); }
@@ -104,7 +107,7 @@ export class AgentSupervision {
     const args = { name, role, agent: opts?.agent, model: requested || undefined, variant: opts?.variant, launchOptions: opts?.launchOptions, cwd: opts?.cwd, prompt: opts?.prompt, events: opts?.events, runtime: opts?.runtime, join: opts?.join, persona: opts?.persona, callerAcl: { allowSubscribe: this.config.allowSubscribe, allowPublish: this.config.allowPublish }, once: opts?.once };
     // P2 item 2 (2b): spawn is an ACTION — follow the acceptance to the terminal so cotal_spawn
     // stays synchronous (the MCP reply carries the live outcome, not the pre-launch acceptance).
-    const key = canonicalJson(JSON.parse(JSON.stringify({ ...args, instance, caller: this.ep.principal, lifecycleUid: this.config.lifecycleUid })));
+    const key = canonicalJson(JSON.parse(JSON.stringify({ ...args, instance, caller: this.port.read.principal(), lifecycleUid: this.config.lifecycleUid })));
     const previous = this.pendingSpawns.get(key);
     if (previous) {
       const pending = await previous;
@@ -202,7 +205,7 @@ export class AgentSupervision {
     | { unbound: true }
     | { unbound?: false; reply: EpAttributedReply; page?: RegistryEndpointsOutput }
   > {
-    return this.managerCalls.listManagerEndpoints(input, instance);
+    return this.deps.listManagerEndpoints(input, instance);
   }
 
   /** Resolve a managed agent's CURRENT principal triple (owner-mode targets are (owner, actor,
@@ -217,7 +220,7 @@ export class AgentSupervision {
     if (!info.ok) return { error: info };
     const row = info.data as { id: string; lifecycleUid: string };
     const dot = row.id.indexOf(".");
-    const [owner, actor] = dot > 0 ? [row.id.slice(0, dot), row.id.slice(dot + 1)] : [this.ep.principal.owner, row.id];
+    const [owner, actor] = dot > 0 ? [row.id.slice(0, dot), row.id.slice(dot + 1)] : [this.port.read.principal().owner, row.id];
     return { target: { mode: "owner", owner, actor, lifecycleUid: row.lifecycleUid } };
   }
 

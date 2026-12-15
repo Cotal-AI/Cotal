@@ -1,3 +1,4 @@
+import "@cotal-ai/smoke-kit";
 import strictAssert from "node:assert/strict";
 import { countedAssert, emitSentinel } from "./sentinel.mjs";
 const counted = countedAssert(strictAssert);
@@ -33,7 +34,7 @@ function recoveryDuringStartup(): void {
     v: 1, previous: "1.0.0", target: "2.0.0", installed: "2.0.0", phase: "paused", reason: "test interruption", recordedAt: new Date().toISOString(),
   };
   const recoveryFile = join(recoveryHome, "update-recovery.json");
-  writeFileSync(recoveryFile, JSON.stringify(record));
+  writeFileSync(recoveryFile, JSON.stringify(record), { mode: 0o600 });
   const hook = join(root, "fail-surface.mjs");
   writeFileSync(hook, `export async function resolve(specifier, context, next) {
   if (specifier === "@cotal-ai/cli" && context.parentURL?.endsWith("/bin/dist/run.js")) throw new Error("test surface import failed");
@@ -54,7 +55,7 @@ function recoveryDuringStartup(): void {
 
   const start = recoveryProcessStartToken(process.pid);
   assert.ok(start, "the smoke process must have a start token");
-  writeFileSync(recoveryFile, JSON.stringify({ ...record, phase: "replacing", owner: { pid: process.pid, start, nonce: "smoke" } }));
+  writeFileSync(recoveryFile, JSON.stringify({ ...record, phase: "replacing", owner: { pid: process.pid, start, nonce: "smoke" } }), { mode: 0o600 });
   const active = new RegExp(`An update is in progress in pid ${process.pid}\\. Wait for it to finish\\.`, "g");
   const activeFailed = run(["--no-color", "docs"], true, failedImportEnv, 1);
   assert.match(activeFailed, /test surface import failed/);

@@ -1,5 +1,6 @@
 import { drainAndClose } from "./connection-cleanup.js";
-import { jetstreamManager, type JetStreamManager } from "@nats-io/jetstream";
+import { closeDmAddressFence } from "./dm-address-fence.js";
+import { jetstream, jetstreamManager, type JetStreamManager } from "@nats-io/jetstream";
 import { Kvm, type KV } from "@nats-io/kv";
 import { dialerFor } from "./endpoint.js";
 import {
@@ -134,11 +135,15 @@ export async function deprovisionAgent(opts: {
   /** Concrete channels or families (`team.>`) whose membership rows to purge; must equal the cred's
    *  `memberChannels`. */
   memberChannels?: readonly string[];
+  /** Positive active revision retained by an issuer that enabled offline addressing. Close it
+   * before touching the footprint. A retry carries the same revision even if the inbox is gone. */
+  dmAddressFenceSequence?: number;
   creds?: string;
+  tls?: boolean;
 }): Promise<DeprovisionResourceAccounting> {
   const nc = await dialerFor(opts.servers)({
     servers: opts.servers,
-    ...standaloneConnectOpts({ creds: opts.creds, /* not yet wired to a recorded transport - see broker-policy/MeshEntry work */ tls: false }),
+    ...standaloneConnectOpts({ creds: opts.creds, tls: opts.tls === true }),
     // This is a detached, fire-and-forget teardown — it must FAIL FAST, never hang, so the caller's
     // fail-loud `.catch` is load-bearing: no reconnect loop (a wedged broker rejects promptly instead of
     // looping silently) and a bounded initial connect. Without this a broker-down deprovision would sit
@@ -164,6 +169,8 @@ export async function deprovisionAgent(opts: {
     // local owner, PLUS the exact lifecycle uid being torn down — the SAME resolution the
     // deprovisioner cred's permission pin used, so the delete names and the grant can't diverge.
     const t = deprovisionTargetPrincipal({ principal: opts.targetId, lifecycleUid: opts.lifecycleUid, memberChannels: opts.memberChannels });
+    if (opts.dmAddressFenceSequence !== undefined)
+      await closeDmAddressFence(jetstream(nc), opts.space, t.owner, t.actor, t.lifecycleUid, opts.dmAddressFenceSequence);
     const jsm = await jetstreamManager(nc);
     const errors: Error[] = [];
 

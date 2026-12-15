@@ -9,6 +9,11 @@
  * `fetch-chunk` read them back for a channel the caller may read; `list` pages a channel's attachments;
  * `confirm-attach` attaches a committed artifact to the channel the caller published it on; `pin` clears
  * an attachment's expiry. Bytes ride base64 in `data`.
+ *
+ * Revision 3 adds the direct path for a store that takes bytes itself: a caller that sends
+ * `accept: ["link"]` gets, from such a store, an upload link on `put-begin` and one range link per
+ * `fetch-chunk`, and no artifact byte passes through the daemon. On any other store `accept` changes
+ * nothing.
  */
 import { buildClusterArtifacts, buildClusterDocument, type ClusterDocument } from "./endpoint-cluster.js";
 import type { ContractClosureManifest } from "./contract-manifest.js";
@@ -43,6 +48,15 @@ export const ARTIFACT_CHUNK_MAX = 128 * 1024;
 
 /** The most rows one `list` page carries. A page is also cut short to fit a broker message. */
 export const ARTIFACTS_LIST_PAGE_LIMIT = 100;
+
+/** The contract revision this module publishes. */
+export const ARTIFACTS_CONTRACT_REVISION = 3;
+/** What a revision 3 caller may say it can do: take a short-lived link instead of inline bytes. */
+export const ARTIFACTS_ACCEPT_LINK = "link";
+/** The largest range one direct `fetch-chunk` link covers. */
+export const ARTIFACT_RANGE_MAX = 8 * 1024 * 1024;
+/** The longest a store link may stay usable for starting a request. */
+export const ARTIFACT_LINK_MAX_TTL_SECONDS = 300;
 
 /** The digest form every artifact reference carries (SPEC section 5). */
 const DIGEST = { type: "string", pattern: "^sha256:[0-9a-f]{64}$" } as const;
@@ -123,9 +137,32 @@ const MEDIA_TYPE = { type: "string", minLength: 1, maxLength: 256 } as const;
 const SIZE = { type: "integer", minimum: 0, maximum: ARTIFACT_MAX_BYTES } as const;
 const OFFSET = { type: "integer", minimum: 0, maximum: ARTIFACT_MAX_BYTES } as const;
 const SEQ = { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER } as const;
+const ACCEPT = { type: "array", maxItems: 1, uniqueItems: true, items: { const: ARTIFACTS_ACCEPT_LINK } } as const;
+/** A store link. The URL is a bearer for one key or one range: it rides only in this reply and is
+ *  never logged or stored. `headers` are the exact headers signed into it. */
+const LINK = {
+  type: "object",
+  additionalProperties: false,
+  required: ["url", "headers", "expiresAt"],
+  properties: {
+    url: { type: "string", minLength: 1, maxLength: 8192, pattern: "^https?://" },
+    headers: {
+      type: "object",
+      maxProperties: 16,
+      propertyNames: { type: "string", minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9-]+$" },
+      additionalProperties: { type: "string", maxLength: 1024 },
+    },
+    expiresAt: { type: "string", minLength: 1, maxLength: 64 },
+  },
+} as const;
 
-export interface ArtifactsPutBeginInput { name: string; mediaType: string; size: number; digest: string }
-export interface ArtifactsPutBeginOutput { uploadId: string }
+/** What a caller may accept in place of inline bytes (revision 3). */
+export type ArtifactsAccept = (typeof ARTIFACTS_ACCEPT_LINK)[];
+/** A short-lived store link and the exact headers signed into it. */
+export interface ArtifactsLink { url: string; headers: Record<string, string>; expiresAt: string }
+export interface ArtifactsPutBeginInput { name: string; mediaType: string; size: number; digest: string; accept?: ArtifactsAccept }
+/** `upload` is present only on a store that takes bytes directly: PUT the bytes there, then commit. */
+export interface ArtifactsPutBeginOutput { uploadId: string; upload?: ArtifactsLink }
 export interface ArtifactsPutChunkInput { uploadId: string; seq: number; data: string }
 export interface ArtifactsPutChunkOutput { received: number }
 export interface ArtifactsPutCommitInput { uploadId: string }
@@ -133,23 +170,33 @@ export interface ArtifactsPutCommitOutput { digest: string; size: number }
 export interface ArtifactsFetchBeginInput { digest: string; channel: string }
 /** Commit-time store metadata, never the carrying message's claims. */
 export interface ArtifactsFetchBeginOutput { name: string; mediaType: string; size: number }
-export interface ArtifactsFetchChunkInput { digest: string; channel: string; offset: number }
+export interface ArtifactsFetchChunkInput { digest: string; channel: string; offset: number; accept?: ArtifactsAccept }
+/** Inline bytes: every store at revision 2, and a store without the direct path at revision 3. */
 export interface ArtifactsFetchChunkOutput { data: string; complete: boolean }
+/** On a store that takes bytes directly: a link for `length` bytes from `offset`. */
+export interface ArtifactsFetchChunkLinkOutput { link: ArtifactsLink; length: number; complete: boolean }
+/** What `fetch-chunk` may answer at revision 3. */
+export type ArtifactsFetchChunkReply = ArtifactsFetchChunkOutput | ArtifactsFetchChunkLinkOutput;
 /** `seq` is the chat stream sequence the publish acknowledged (see `multicastWithAck`). */
 export interface ArtifactsConfirmAttachInput { digest: string; channel: string; seq: number }
 export interface ArtifactsPinInput { digest: string; channel: string }
 
 const closed = (required: string[], properties: Record<string, unknown>) => ({ type: "object", additionalProperties: false, required, properties });
-const PUT_BEGIN_INPUT = closed(["name", "mediaType", "size", "digest"], { name: NAME, mediaType: MEDIA_TYPE, size: SIZE, digest: DIGEST });
-const PUT_BEGIN_OUTPUT = closed(["uploadId"], { uploadId: UPLOAD_ID });
+const PUT_BEGIN_INPUT = closed(["name", "mediaType", "size", "digest"], { name: NAME, mediaType: MEDIA_TYPE, size: SIZE, digest: DIGEST, accept: ACCEPT });
+const PUT_BEGIN_OUTPUT = closed(["uploadId"], { uploadId: UPLOAD_ID, upload: LINK });
 const PUT_CHUNK_INPUT = closed(["uploadId", "seq", "data"], { uploadId: UPLOAD_ID, seq: SEQ, data: DATA });
 const PUT_CHUNK_OUTPUT = closed(["received"], { received: SIZE });
 const PUT_COMMIT_INPUT = closed(["uploadId"], { uploadId: UPLOAD_ID });
 const PUT_COMMIT_OUTPUT = closed(["digest", "size"], { digest: DIGEST, size: SIZE });
 const FETCH_BEGIN_INPUT = closed(["digest", "channel"], { digest: DIGEST, channel: CHANNEL });
 const FETCH_BEGIN_OUTPUT = closed(["name", "mediaType", "size"], { name: NAME, mediaType: MEDIA_TYPE, size: SIZE });
-const FETCH_CHUNK_INPUT = closed(["digest", "channel", "offset"], { digest: DIGEST, channel: CHANNEL, offset: OFFSET });
-const FETCH_CHUNK_OUTPUT = closed(["data", "complete"], { data: DATA, complete: { type: "boolean" } });
+const FETCH_CHUNK_INPUT = closed(["digest", "channel", "offset"], { digest: DIGEST, channel: CHANNEL, offset: OFFSET, accept: ACCEPT });
+const FETCH_CHUNK_OUTPUT = {
+  oneOf: [
+    closed(["data", "complete"], { data: DATA, complete: { type: "boolean" } }),
+    closed(["link", "length", "complete"], { link: LINK, length: { type: "integer", minimum: 1, maximum: ARTIFACT_RANGE_MAX }, complete: { type: "boolean" } }),
+  ],
+};
 const CONFIRM_ATTACH_INPUT = closed(["digest", "channel", "seq"], { digest: DIGEST, channel: CHANNEL, seq: SEQ });
 const PIN_INPUT = closed(["digest", "channel"], { digest: DIGEST, channel: CHANNEL });
 const EMPTY_OUTPUT = closed([], {});
@@ -176,9 +223,9 @@ export const artifactsContractArtifactValues = TABLE.artifactValues;
 /** The command names this revision serves: the rows the `artifacts` capability token grants. */
 export const ARTIFACTS_COMMANDS: readonly string[] = Object.freeze(ROWS.map((row) => row.name));
 
-/** The cluster document for the served commands. Revision 2: all eight. */
+/** The cluster document for the served commands: all eight, at {@link ARTIFACTS_CONTRACT_REVISION}. */
 export function artifactsClusterDocument(): ClusterDocument {
-  return buildClusterDocument(ARTIFACTS_CLUSTER_URN, 2, ROWS);
+  return buildClusterDocument(ARTIFACTS_CLUSTER_URN, ARTIFACTS_CONTRACT_REVISION, ROWS);
 }
 
 /** The document's two digests: the root artifact and the closure manifest the service spec names. */

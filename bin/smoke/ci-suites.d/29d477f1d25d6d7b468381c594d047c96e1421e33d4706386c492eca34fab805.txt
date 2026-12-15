@@ -1,0 +1,2 @@
+# A forked OpenCode 2.x seat closes every run it opens: the shipped fork launch path against a fake 2.x server that answers as OpenCode 2.4.3 did, graded on the published subject beside an unforked control.
+smoke:opencode2-events-fork

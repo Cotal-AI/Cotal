@@ -1,3 +1,4 @@
+import { withAccountClaimLock } from "./broker-revocation.js";
 import { existsSync, lstatSync, readFileSync } from "node:fs";
 import {
   credsClaims,
@@ -104,6 +105,12 @@ export async function rotateSystemCreds(root: string, expectedSpace: string): Pr
   // becomes a real hosted seam; until then it is a workstation operation and says so.
   assertSingleSpaceBroker(authDir(root), "a system-account rotation (`cotal up --rotate-sys`)");
   const s = workspaceSecretStore(root);
+  // The space's claim lock, as every writer of its trust records takes it (SPEC 13.1): a broker revocation
+  // re-signs the account record, and this re-writes the trust record from its own read.
+  return withAccountClaimLock(s, expectedSpace, () => rotateUnderClaimLock(s, root, expectedSpace));
+}
+
+async function rotateUnderClaimLock(s: ReturnType<typeof workspaceSecretStore>, root: string, expectedSpace: string): Promise<SystemRotationResult> {
   const auth = await getSpaceAuth(s, expectedSpace);
   if (!auth)
     throw new Error(`rotateSystemCreds: no trust record for space "${expectedSpace}" - there is no system account to rotate`);

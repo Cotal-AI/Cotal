@@ -30,5 +30,5 @@ for (const page of pages) {
   visit(document);
 }
 assert.equal(pages.find(p => p.slug === 'cli').url, '/api-reference/cli/');
-assert.equal(pages.find(p => p.slug === 'spec').url, '/docs/spec/');
+assert.equal(pages.find(p => p.slug === 'what-is-cotal').url, '/docs/what-is-cotal/');
 console.log(`check-migration: ${pages.length} pages, Markdown twins, legacy redirects and local links verified`);

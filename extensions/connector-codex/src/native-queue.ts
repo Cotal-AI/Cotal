@@ -16,8 +16,8 @@
  * or a tool result.
  */
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { closeSync, openSync, readlinkSync, readSync } from "node:fs";
-import { basename, isAbsolute, join, resolve } from "node:path";
+import { closeSync, lstatSync, openSync, readlinkSync, readSync, statSync } from "node:fs";
+import { basename, isAbsolute, join, resolve, toNamespacedPath } from "node:path";
 import { createInterface } from "node:readline";
 import { findRollout } from "./agui-rollout.js";
 
@@ -46,17 +46,29 @@ function hasRpcRefusal(error: unknown, kind: CodexRpcRefusal["kind"]): boolean {
   return error instanceof Error && error.cause instanceof CodexRpcRefusal && error.cause.kind === kind;
 }
 
+/** A literal " (deleted)" filename is valid if it still names the running image. */
+function namesLinuxImage(bin: string, exe: string): boolean {
+  try {
+    const running = statSync(exe, { bigint: true });
+    const named = lstatSync(bin, { bigint: true });
+    return named.dev === running.dev && named.ino === running.ino;
+  } catch { return false; }
+}
+
 /** The executable of the Codex process that launched this server. The plugin's server is that
  *  process's direct child, so its own binary, and so its own queue semantics, answer for it. */
 export function codexParentBinary(ppid: number = process.ppid): string {
+  const linuxExe = process.platform === "linux" ? `/proc/${ppid}/exe` : undefined;
   let bin: string;
-  if (process.platform === "linux") bin = readlinkSync(`/proc/${ppid}/exe`);
+  if (linuxExe) bin = readlinkSync(linuxExe);
   else if (process.platform === "darwin") bin = execFileSync("ps", ["-o", "comm=", "-p", String(ppid)], { encoding: "utf8", timeout: 5_000 }).trim();
   else if (process.platform === "win32") bin = windowsImage(ppid);
   else throw new Error(`Cotal cannot wake a Codex conversation on ${process.platform}`);
   const name = basename(bin);
   const codex = process.platform === "win32" ? name.toLowerCase() === "codex.exe" : /^codex/.test(name);
   if (!isAbsolute(bin) || !codex) throw new Error("this Cotal server was not started by Codex");
+  if (linuxExe && bin.endsWith(" (deleted)") && !namesLinuxImage(bin, linuxExe))
+    throw new Error("Codex was updated or moved while this conversation was open. Restart Codex and reopen this conversation.");
   return bin;
 }
 
@@ -81,7 +93,10 @@ function windowsImage(pid: number): string {
  *  finds that same file and its first record is that thread's own session record. */
 function checkRollout(codexHome: string, threadId: string, reported: string): string {
   const found = findRollout(codexHome, threadId);
-  if (!found || resolve(found) !== resolve(reported)) throw new Error("Codex's record of this conversation is not in its own home");
+  // Codex on Windows may report the extended-length spelling. Derive that spelling from
+  // the file we found, not from caller input; still open only the result of the trusted walk.
+  if (!found || (resolve(found) !== resolve(reported) && toNamespacedPath(resolve(found)) !== reported))
+    throw new Error("Codex's record of this conversation is not in its own home");
   const fd = openSync(found, "r");
   let first: string;
   try {
@@ -108,7 +123,7 @@ export class CodexController {
     if (this.ready) return this.ready;
     const env: NodeJS.ProcessEnv = { ...this.o.env, CODEX_HOME: this.o.codexHome };
     for (const key of Object.keys(env)) if (key.startsWith("COTAL_")) delete env[key];
-    const child = spawn(this.o.bin, ["app-server"], { env, stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+    const child = spawn(this.o.bin, ["app-server"], { cwd: this.o.codexHome, env, stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
     this.child = child;
     const fail = (error: Error) => {
       if (this.child !== child) return;

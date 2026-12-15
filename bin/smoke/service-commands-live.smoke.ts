@@ -31,7 +31,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { SMOKE_BROKER_TOKEN, assertSmokeSandboxDown, createSuite, freePort, killAndAwaitExit, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
-import { readManagerSeatCap, spaceKey } from "@cotal-ai/workspace";
+import { readManagerMaxAgents, readManagerSeatCap, spaceKey } from "@cotal-ai/workspace";
 import { inOwnScope } from "../../implementations/cli/src/lib/service-scope.js";
 
 const WT = join(import.meta.dirname, "..", "..");
@@ -344,9 +344,9 @@ try {
     const before = inventory();
     const manager = row(before.services, "manager"), intake = row(before.services, "feedback-intake"), endpoint = row(before.services, "exec-endpoint");
     check("cotal service lists the manager before it is added, with cotal manager start as its next step",
-      manager?.preset === "manager" && manager.definition === null && manager.state === "not started" && manager.next === "cotal manager start", before.services);
+      manager?.preset === "manager" && manager.definition === null && manager.state === "not started" && manager.next === `cotal manager start --space ${SPACE}`, before.services);
     check("  and a preset that needs files with the flags that start it",
-      intake?.state === "not started" && intake.next === "cotal service start feedback-intake --keys <file> --creds <file>", intake);
+      intake?.state === "not started" && intake.next === `cotal service start feedback-intake --keys <file> --creds <file> --space ${SPACE}`, intake);
     check("  and a preset that runs many instances with the add that names one", endpoint?.next.startsWith("cotal service add <name> --preset exec-endpoint") === true, endpoint);
     check("  and nothing is saved by listing", before.definitions.length === 0, before.definitions);
 
@@ -377,7 +377,7 @@ try {
       managerUp && out(start).includes(`saved manager in space ${SPACE} from the manager preset with its defaults`) && /Readiness observation:\s+endpoint-serving/.test(out(start)), out(start));
     const started = inventory();
     check("  and the listing shows it running, with cotal manager status next",
-      row(started.services, "manager")?.state === "running" && row(started.services, "manager")?.next === "cotal manager status" && started.definitions.includes("manager"), started.services);
+      row(started.services, "manager")?.state === "running" && row(started.services, "manager")?.next === `cotal manager status --space ${SPACE}` && started.definitions.includes("manager"), started.services);
     const again = cotal(["manager", "start"]);
     check("a second cotal manager start starts nothing", again.status === 0 && out(again).includes("Already running; nothing was started") && inventory().running.filter((name) => name === "manager").length === 1, out(again));
     // #7642: a start that named its space suggests the logs and stop in that space.
@@ -492,7 +492,7 @@ try {
       stopReceipt.outcome === "ok" && stopReceipt.result?.kind === "service-stop" && stopReceipt.result.instanceId === refusal.target?.instanceId &&
       stopReceipt.result.recordedState === "stopped" && !inventory().running.includes("manager"), out(stop));
     const after = row(inventory().services, "manager");
-    check("  and the listing shows it stopped, with cotal manager start next", after?.state === "stopped" && after.next === "cotal manager start", after);
+    check("  and the listing shows it stopped, with cotal manager start next", after?.state === "stopped" && after.next === `cotal manager start --space ${SPACE}`, after);
     const savedPreview = cotal(preview);
     check("a saved manager preview refuses the same unsupported new instance", savedPreview.status === 2 && out(savedPreview).includes("UNSUPPORTED"), out(savedPreview));
 
@@ -542,7 +542,7 @@ try {
     }
 
     // ---- The manager a plain cotal up starts: logs reads it, stop and install still refuse -------
-    const plainUp = upCotal(["up", "--detach", "--open", "--space", UP_SPACE, "--server", UP_SERVER, "--seat-cap", "3"]);
+    const plainUp = upCotal(["up", "--detach", "--open", "--space", UP_SPACE, "--server", UP_SERVER, "--seat-cap", "3", "--max-agents", "80"]);
     upStackUp = plainUp.status === 0;
     check("a plain cotal up starts a stack with its manager", upStackUp, out(plainUp));
     const unpinned = upCotal(["manager", "status", "--plain"]);
@@ -567,6 +567,7 @@ try {
       upLogs.status === 0 && out(upLogs).includes("Manager log tail") && out(upLogs).includes("manager up") && !out(upLogs).includes("UNSUPPORTED"), out(upLogs));
     const cap = readManagerSeatCap({ root: upProject, space: UP_SPACE });
     check("the retained launcher records the cap after its manager starts", cap === 3, cap);
+    check("the retained launcher records the host limit after its Manager starts", readManagerMaxAgents({ root: upProject, space: UP_SPACE }) === 80);
     type LogsEnvelope = { outcome?: string; result?: { kind?: string; lines?: string[]; path?: string; recordedProcess?: { savedService?: boolean; state?: string } } };
     const envelope = (run: ReturnType<typeof cotal>): LogsEnvelope => { try { return JSON.parse(run.stdout) as LogsEnvelope; } catch { return {}; } };
     const json = envelope(upCotal(["manager", "logs", "--json", "--tail", "5"]));
@@ -709,8 +710,13 @@ try {
     controllerAt = { root: controllerRoot, env, anchor: recordSmokeSandbox({ root: controllerRoot, cotalHome: join(home, ".cotal"), xdgConfigHome: xdg }) };
     const controller = (args: string[]) => cotal(args, 180_000, controllerAt);
     const controllerServer = `nats://127.0.0.1:${await freePort()}`;
-    const controllerUp = controller(["up", "--open", "--space", controllerSpace, "--server", controllerServer, "--seat-cap", "2", "--max-sessions", "3"]);
+    const controllerUp = controller(["up", "--open", "--space", controllerSpace, "--server", controllerServer, "--seat-cap", "2", "--max-sessions", "3", "--max-agents", "75"]);
     check("the controller control starts its broker and manager", controllerUp.status === 0, out(controllerUp));
+    const hostLimit = () => readManagerMaxAgents({ root: controllerRoot, space: controllerSpace });
+    check("the controller launcher records its explicit host limit", hostLimit() === 75);
+    const liveLimit = controller(["up", "--space", controllerSpace, "--max-agents", "80", "--json"]);
+    check("changing the live controller's host limit refuses without a record change", liveLimit.status === 2
+      && JSON.parse(liveLimit.stdout).error?.code === "LIFECYCLE_BLOCKED" && hostLimit() === 75, out(liveLimit));
     checkControllerBrokerRestart(controller, controllerRoot, controllerSpace);
     const controllerDown = controller(["down", "--yes"]);
     check("the controller control stops its whole stack", controllerDown.status === 0, out(controllerDown));

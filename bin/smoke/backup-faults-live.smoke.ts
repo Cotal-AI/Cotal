@@ -250,13 +250,16 @@ function assertArtifactSearchRefusal(root: string, folder: string, artifact: str
 }
 
 /** Parse a published artifact as a real consumer would: the format tag, the exact stream inventory
- *  for the selection, and a files list whose recorded SHA-256 matches the bytes on disk. */
-function assertValidManifest(directory: string, space: string, selection: SpaceBackupSelection): BackupManifest {
+ *  for the selection, and a files list whose recorded SHA-256 matches the bytes on disk. A full backup holds
+ *  the display label stream exactly when the store has one, which a store that a restore filled always does:
+ *  `labelStore` says which of the two the caller's store is. */
+function assertValidManifest(directory: string, space: string, selection: SpaceBackupSelection, labelStore = false): BackupManifest {
   const manifest = JSON.parse(readFileSync(join(directory, "manifest.json"), "utf8")) as BackupManifest;
   assert.equal(manifest.format, BACKUP_MANIFEST_FORMAT, "retried artifact declares the current backup format");
   assert.equal(manifest.space, space);
   assert.equal(manifest.selection, selection);
-  const expected = [...spaceBackupInventory(space)[selection]].sort();
+  assert.equal(manifest.displayLabels, labelStore ? "snapshot" : "absent", "retried artifact holds the label stream exactly when the store has one");
+  const expected = [...spaceBackupInventory(space, false, labelStore)[selection]].sort();
   assert.deepEqual(manifest.streams.map((stream) => stream.stream).sort(), expected, "retried artifact snapshots the whole selection");
   // One snapshot per stream plus the checkpoints file: a partial retry would publish fewer.
   assert.equal(manifest.files.length, expected.length + 1, "retried artifact publishes one file per stream plus checkpoints");
@@ -619,7 +622,7 @@ async function restoreExactIdTimeoutReplayScenario(): Promise<void> {
     must("re-cut the replayed mesh", run("down", "--preserve-state"));
     const verification = join(root, "verification-backup");
     must("verification backup", run("backup", "create", verification));
-    const replayed = assertValidManifest(verification, space, "full");
+    const replayed = assertValidManifest(verification, space, "full", true);
     for (const stream of spaceBackupInventory(space).backedUp.filter((entry) => entry.class === "messages")) {
       const before = manifest.streams.find((entry) => entry.stream === stream.name);
       const after = replayed.streams.find((entry) => entry.stream === stream.name);

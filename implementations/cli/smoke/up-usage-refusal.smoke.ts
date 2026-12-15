@@ -110,6 +110,9 @@ const shown = (r: ReturnType<typeof run>) => ({ status: r.status, stdout: r.stdo
 const cases: { args: string[]; message: RegExp }[] = [
   { args: ["--file", ""], message: /--file is empty, so it names no manifest/ },
   { args: ["-f", "  "], message: /--file is empty, so it names no manifest/ },
+  { args: ["--tls-cert", ""], message: /--tls-cert is empty; name a PEM certificate file/ },
+  { args: ["--tls-key", ""], message: /--tls-key is empty; name a PEM private key file/ },
+  { args: ["--tls-key", "  "], message: /--tls-key is empty; name a PEM private key file/ },
   { args: ["-d", "--foreground"], message: /choose --foreground or --detach, not both/ },
   { args: ["--max-sessions", "0"], message: /--max-sessions must be a positive integer/ },
   { args: ["--max-sessions", "abc"], message: /--max-sessions must be a positive integer/ },
@@ -325,6 +328,20 @@ for (const flag of ["--file", "-f", "--run"]) {
   }
 }
 
+{
+  const project = realpathSync(mkdtempSync(join(tmpdir(), "cotal-down-store-options-")));
+  roots.push(project);
+  sandbox(project);
+  for (const flag of ["--store-dir", "--session-store"]) {
+    for (const mode of ["--json", "--plain"]) {
+      const r = run(["down", flag, "fixture-store", mode], project);
+      const message = mode === "--json" ? r.envelope?.error?.message : r.stderr;
+      check(`down ${flag} without preservation reports its usage error in ${mode}`, r.status === 1 && message?.includes(`${flag} is only valid with down --preserve-state`) === true && (mode !== "--json" || r.envelope?.error?.code === "USAGE_INVALID"), shown(r));
+    }
+  }
+  check("invalid store selection writes no cut or store", readdirSync(join(project, ".cotal")).length === 0 && !existsSync(join(project, "fixture-store")));
+}
+
 const prepared = mkdtempSync(join(tmpdir(), "cotal-up-usage-prepared-"));
 process.on("exit", () => rmSync(prepared, { recursive: true, force: true }));
 const created = run(["space", "create", "upusage", "--root", prepared, "--json"]);
@@ -426,7 +443,14 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
 // Port 1 cannot be bound, so a regression here starts no usable broker.
 const homeUp = run(["up", "--server", "nats://127.0.0.1:1", "--json"], home);
 check("up in the home folder is one CONFLICT refusal, exit 2, naming a project folder", homeUp.status === 2 && homeUp.envelope?.error?.code === "CONFLICT" && /is your home folder/.test(homeUp.envelope.error.message ?? "") && /space create <space> --root <dir>/.test(homeUp.stdout), shown(homeUp));
+check("the home refusal keeps the startup options and the invoking folder", homeUp.envelope?.error?.remedy?.includes("repeat your original startup command from here with `--root <dir>`") === true && !homeUp.envelope.error.remedy.includes("run `cotal up` there"), shown(homeUp));
 check("it wrote no persona, pidfile or store in the home's .cotal", !existsSync(join(home, ".cotal", "agents")) && !existsSync(join(home, ".cotal", "nats.pid")) && !existsSync(join(home, ".cotal", "nats")), existsSync(join(home, ".cotal")) ? readdirSync(join(home, ".cotal")) : []);
+for (const flag of ["--json", "--plain"]) {
+  const refused = run(["up", "-f", "relative.yaml", flag], home);
+  const advice = refused.envelope?.error?.remedy ?? refused.stderr;
+  check(`home-folder manifest recovery keeps the invoking folder and drops ${flag}`,
+    refused.status === 2 && advice.includes("from here with `--root <dir>`") && advice.includes(`omit ${flag}`), shown(refused));
+}
 // With no stack there and none started or registered on this machine, down and its preview say
 // there is nothing to stop or preview, and name `cotal up` in a project as status does.
 sandbox(home);
@@ -434,6 +458,13 @@ const homeDown = run(["down", "--yes"], home);
 check("down --yes in a home with no stack is TARGET_NOT_FOUND, nothing to stop, and names `cotal up` in a project", homeDown.status === 2 && /there is no stack at this folder's root, and this machine has no stack started or registered, so there is nothing to stop/.test(homeDown.stderr) && /run `(?:pnpm )?cotal up` in a project/.test(homeDown.stderr), shown(homeDown));
 const homePreview = run(["down", "--dry-run", "--json"], home);
 check("down --dry-run in a home with no stack is TARGET_NOT_FOUND, nothing to preview, and names `cotal up` in a project", homePreview.status === 2 && homePreview.envelope?.error?.code === "TARGET_NOT_FOUND" && /no stack started or registered, so there is nothing to preview/.test(homePreview.envelope.error.message ?? "") && /^run `(?:pnpm )?cotal up` in a project$/.test(homePreview.envelope.error.remedy ?? ""), shown(homePreview));
+
+const namedPreview = run(["down", "--dry-run", "--space", "missing-preview", "--json"], home);
+const lookup = /`cotal (space show [^`]+)`/.exec(namedPreview.envelope?.error?.remedy ?? "")?.[1];
+const missing = lookup ? run(lookup.split(" "), folder) : undefined;
+check("the empty-machine preview suggests inspecting the requested space from any folder without starting a stack",
+  namedPreview.status === 2 && namedPreview.envelope?.target?.space === "missing-preview" && lookup === "space show missing-preview --json" &&
+  missing?.status === 2 && missing.envelope?.error?.code === "TARGET_NOT_FOUND" && missing.envelope.error.message?.includes('"missing-preview"') === true, shown(namedPreview));
 
 // A fresh folder under the home, whose only .cotal above it is the home's, becomes its own project
 // root on a bare up, also under a home that holds a stack. A run refused before it writes there leaves
@@ -448,6 +479,8 @@ if (process.platform !== "win32") {
   check("a bare up in a fresh folder under the home makes the folder's own .cotal and reaches its own checks", runtimeUp.status === 2 && /Code:\s+DEPENDENCY_UNAVAILABLE/.test(runtimeUp.stderr) && runtimeUp.stderr.includes(`made ${nestedRecords} for this folder's records; the machine's home .cotal was not used`), shown(runtimeUp));
   check("that refused up removed the .cotal it made and wrote nothing in the home's", !existsSync(nestedRecords) && homeWrites().length === 0, homeWrites());
   const inherited = "this folder inherits the machine's home .cotal; up did not start a stack in that home root";
+  const restoreUp = run(["up", "--restore", "fixture-cut", "--json"], nested);
+  check("up --restore under the home keeps the restore after preparation", restoreUp.status === 2 && restoreUp.envelope?.error?.message === inherited && restoreUp.envelope.error.remedy === "prepare this folder with `cotal space create <space> --root .`, then repeat your restore command from this folder" && !existsSync(nestedRecords), shown(restoreUp));
   const prepare = "prepare this folder with `cotal space create <space> --root .`, then repeat your manifest command from this folder";
   for (const flag of ["", "--plain", "--json"]) {
     const manifestUp = run(["up", "-f", "cotal.yaml", ...(flag ? [flag] : [])], nested);
@@ -788,6 +821,18 @@ try {
   // another local address that shares the port number holds nothing here. Only Linux's kernel table
   // shows it.
   if (process.platform === "linux") {
+    // bind() alone reserves a port without a LISTEN row. EOF releases only this fixture's socket.
+    const reserved = spawn("python3", ["-I", "-c", "import socket, sys; s = socket.socket(); s.bind(('127.0.0.1', 0)); print(s.getsockname()[1], flush=True); sys.stdin.read()"], { stdio: ["pipe", "pipe", "inherit"] });
+    const closed = once(reserved, "close");
+    try {
+      let line = "";
+      for await (const chunk of reserved.stdout) { line += chunk; if (line.includes("\n")) break; }
+      const port = Number(line.trim());
+      if (!Number.isInteger(port) || port <= 0) throw new Error("the bound socket did not report its port");
+      const at = `127.0.0.1:${port}`, refusal = run(["up", "--server", `nats://${at}`, "--json"], prepared);
+      check("a reserved port with no observed holder gives an inspection step instead of naming a listener",
+        refusal.status === 2 && refusal.envelope?.error?.code === "CONFLICT" && refusal.envelope.error.message?.includes("holder could not be identified") === true && refusal.envelope.error.remedy?.includes(`inspect what holds ${at}`) === true && !refusal.envelope.error.remedy.includes("stop the process listening"), shown(refusal));
+    } finally { reserved.stdin.end(); await closed; }
     // The kernel's table prints 127.0.0.1 little-endian, plain in tcp and IPv4-mapped in tcp6.
     const states = (port: number, local = ["0100007F", "0000000000000000FFFF00000100007F"]) => ["/proc/net/tcp", "/proc/net/tcp6"].flatMap((table) => readFileSync(table, "utf8").split("\n").slice(1))
       .map((row) => row.trim().split(/\s+/)).filter(([, at]) => at && local.includes(at.slice(0, at.lastIndexOf(":"))) && Number.parseInt(at.slice(at.lastIndexOf(":") + 1), 16) === port).map(([, , , state]) => state);

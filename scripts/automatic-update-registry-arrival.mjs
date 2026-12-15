@@ -6,6 +6,29 @@ import { join, resolve } from 'node:path';
 import { isMainEntry } from './main-entry.mjs';
 import { candidateRegistry } from './automatic-update-platform-baseline.mjs';
 
+const timingParts = ['archives-view', 'archives-cache', 'reconcile-seed', 'reconcile-verify', 'reconcile-refresh', 'reconcile-replay'];
+const timingSteps = ['latest', 'archives', 'closure', 'stage-install', 'stage-verify', 'stage-retain', 'stage-preinstall', 'stage-manager', 'replacement-prep', 'snapshot', 'install', 'reconcile', 'activation', 'cleanup', 'rollback'];
+
+/** A real update leaves one bounded record: every step name, numbers only, and the steps it ran add up to its wall time. */
+export function assertUpdateTiming(timing, wallMs) {
+  assert(timing && typeof timing === 'object', 'update-attempt.json has no lastAttemptTiming');
+  assert.deepEqual(Object.keys(timing).sort(), ['exitCode', 'partsMs', 'startedAt', 'stepsMs', 'totalMs', ...(timing.snapshotEntries === undefined ? [] : ['snapshotEntries'])].sort());
+  assert.deepEqual(Object.keys(timing.partsMs), timingParts);
+  for (const value of Object.values(timing.partsMs)) assert(Number.isFinite(value) && value >= 0, `timing part ${value}`);
+  for (const part of ['archives-view', 'archives-cache', 'reconcile-seed']) assert(timing.partsMs[part] > 0, `part ${part} was not timed`);
+  assert(timing.partsMs['archives-view'] + timing.partsMs['archives-cache'] <= timing.stepsMs.archives + 1, 'the archive parts lie inside the archives step');
+  assert(timing.partsMs['reconcile-verify'] <= timing.partsMs['reconcile-seed'] + 1, 'the verify children run inside the seed set');
+  assert(!('partsHandoff' in timing), 'the child hand-off is not left in the final record');
+  assert.deepEqual(Object.keys(timing.stepsMs), timingSteps);
+  for (const value of [timing.startedAt, timing.totalMs, timing.exitCode, ...Object.values(timing.stepsMs)]) assert(Number.isFinite(value) && value >= 0, `timing value ${value}`);
+  assert.equal(timing.exitCode, 0);
+  for (const step of ['latest', 'archives', 'snapshot', 'reconcile']) assert(timing.stepsMs[step] > 0, `step ${step} was not timed`);
+  for (const step of ['stage-install', 'stage-verify', 'stage-retain', 'stage-preinstall']) assert(timing.stepsMs[step] > 0, `step ${step} was not timed`);
+  assert.equal(timing.stepsMs.rollback, 0);
+  const sum = Object.values(timing.stepsMs).reduce((a, b) => a + b, 0);
+  assert(sum <= timing.totalMs + timingSteps.length && timing.totalMs <= wallMs, `steps ${sum} ms, total ${timing.totalMs} ms, wall ${wallMs} ms`);
+}
+
 /** Upgrade two normal packed closures through the installed entry while the target archive propagates. */
 export async function registryArrivalUpgrade({ oldDirectory, targetDirectory, root }) {
   root = resolve(root);
@@ -66,7 +89,9 @@ export async function registryArrivalUpgrade({ oldDirectory, targetDirectory, ro
     try { recovery = JSON.parse(readFileSync(join(root, 'cotal/update-recovery.json'), 'utf8')); }
     catch (error) { if (error.code !== 'ENOENT') throw error; }
     assert.equal(recovery, null);
-    return { old: old.identity, target: target.identity, calls, requests, misses, recovery };
+    const timing = JSON.parse(readFileSync(join(root, 'cotal/update-attempt.json'), 'utf8')).lastAttemptTiming;
+    assertUpdateTiming(timing, updated.elapsedMs);
+    return { old: old.identity, target: target.identity, calls, requests, misses, recovery, timing };
   } finally {
     writeFileSync(join(root, 'calls.json'), JSON.stringify({ calls, requests, misses }, null, 2));
     if (gate) await new Promise(done => gate.close(done));

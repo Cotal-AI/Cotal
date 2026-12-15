@@ -4,7 +4,8 @@
  * expires it until the client closes. The manager's real close handler then runs. The first
  * all-duty candidate is refused, so the attempt fails with last-good and debt kept. The next
  * attempt adopts the repaired family for the same held nkeys and re-dials. The per-duty executor
- * renewal and every local mint path stay unused.
+ * renewal and every local standing-credential mint path stay unused. Attach exercises the live
+ * session ledger on both connections, with the same seat and session plane.
  *
  * The last cell calls the pre-re-dial check directly with a holder that renewal did not repair.
  *
@@ -18,14 +19,19 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
+import { jetstreamManager } from "@nats-io/jetstream";
+import { Kvm } from "@nats-io/kv";
+import { connect, credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
+import { launchEnv } from "@cotal-ai/connector-core";
 import {
-  createSpaceAuth, credsClaims, inspectCredHealth, isReachable, mintCreds, mintLifecycleUid, newIdentity, remoteManagerActors, serverConfig,
-  type Identity, type SpaceAuth,
+  createSessionsStore, createSpaceAuth, credsClaims, inspectCredHealth, isReachable, mintCreds, mintLifecycleUid, newIdentity, remoteManagerActors, serverConfig,
+  standaloneConnectOpts, type AgentHandle, type Identity, type SpaceAuth,
 } from "@cotal-ai/core";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
+import { createRuntime } from "../src/index.js";
 import { Manager } from "../src/manager.js";
+import type { ManagerSessionPlane, SessionServing } from "../src/session/index.js";
 
 let pass = 0;
 let fail = 0;
@@ -70,11 +76,16 @@ const family = async (ttl: number) =>
 type Internals = {
   dial(opts: object): Promise<NatsConnection>;
   dialServeConnection(state: unknown, readCreds: () => string): Promise<{ nc: NatsConnection; handle: { stop(): Promise<void> } }>;
-  ep: { reconnect(): Promise<void> };
+  ep: { refreshCredsRequestSafe(): Promise<void> };
   leaseStopping: boolean;
+  managerInstanceId: string;
   renewRemoteBeforeRedial(label: string, read: () => string | undefined): Promise<void>;
   servePlane: {
-    dialSessionLedgerConnection(sw: { nc: NatsConnection; creds?: string }, identity: Identity): Promise<void>;
+    startSessionPlane(): Promise<void>;
+    stopSessionPlane(): Promise<void>;
+    sessionPlane?: ManagerSessionPlane;
+    sessionServingCredentials(): SessionServing;
+    syncClassSpawn(): void;
     sessionLedgerIdentity?: Identity;
     sessionLedgerConn?: { nc: NatsConnection; creds?: string };
     sessionLedgerCreds?: string;
@@ -90,8 +101,18 @@ const origError = console.error;
 console.error = (...args: unknown[]) => { logged.push(args.map(String).join(" ")); origError(...args); };
 
 let m!: Internals;
+let seat: AgentHandle | undefined;
 try {
   await awaitBrokerReady(() => isReachable(SERVERS), { servers: SERVERS, attempts: 50, delayMs: 100 });
+  const creds = await mintCreds(auth, newIdentity(), "provisioner");
+  const provisioner = await connect({ servers: SERVERS, ...standaloneConnectOpts({ creds, tls: false }) });
+  try { await createSessionsStore(await jetstreamManager(provisioner), new Kvm(provisioner), space); }
+  finally { await provisioner.close(); }
+  const target = { name: "worker", lifecycleUid: mintLifecycleUid() };
+  const caller = { owner, actor: "operator", uid: mintLifecycleUid() };
+  const worker = seat = createRuntime("pty", "session-ledger-smoke").spawn(target.name, {
+    command: process.execPath, args: ["-e", "process.stdin.resume()"], env: launchEnv(),
+  }, tmp);
   const TTL = 6;
   const initial = await family(TTL);
   let bundleCalls = 0;
@@ -115,13 +136,17 @@ try {
       },
       serveGrant: { epoch: 7 } as never,
       agentBearerExchangeUrl: "https://auth.example.test",
-      mintSessionServing: async () => "", mintRetirementRequester: async () => "",
-      validateRetainedAgent: async () => { throw new Error("zero-agent smoke"); },
+      mintSessionServing: ({ identity, endpoint, sessionId, epoch, exp }) => mintCreds(auth, identity, "session-serving", {
+        sessionServing: { endpoint, sessionId, epoch }, expiresAt: exp,
+      }),
+      mintRetirementRequester: async () => "",
+      validateRetainedAgent: async () => { throw new Error("no retained agents in this fixture"); },
       scanGoalIndex: async () => [], authorizeAdmin: async () => false,
-      prepareAgentRetirement: async () => { throw new Error("zero-agent smoke"); },
+      prepareAgentRetirement: async () => { throw new Error("no retained agents in this fixture"); },
     },
   });
   m = manager as unknown as Internals;
+  m.managerInstanceId = instanceId;
   // The standing holders registerManagerService seeds from the remote authority. The serve,
   // supervisor, executor and goal-writer connections are not dialed here.
   m.credentialRenewal.remoteSupervisorCreds = initial.supervisor;
@@ -129,9 +154,10 @@ try {
   m.goalWriterComponent.goalWriterCreds = initial.goalWriter;
   m.servePlane.sessionLedgerCreds = initial.sessionLedger;
   m.servePlane.sessionLedgerIdentity = held.sessionLedger;
-  m.ep = { reconnect: async () => {} };
+  m.ep = { refreshCredsRequestSafe: async () => {} };
   // Only session-ledger recovery is native here. Serve replacement is a transport seam,
   // not an authorization or dispatch test. Native serve continuity has its own live suite.
+  m.servePlane.syncClassSpawn = () => {};
   m.servePlane.serviceServe = { nc: { flush: async () => {}, close: async () => {} } as never, identity: held.serve, grant: { epoch: 7 }, creds: initial.serve };
   Object.assign(m.servePlane.serviceServe, { handle: { stop: async () => {} } });
   m.dialServeConnection = async (_state, readCreds) => {
@@ -139,13 +165,23 @@ try {
     await nc.flush();
     return { nc, handle: { stop: async () => {} } };
   };
-  const sw: { nc: NatsConnection; creds?: string } = { nc: undefined as never, creds: initial.sessionLedger };
-  m.servePlane.sessionLedgerConn = sw;
-  await m.servePlane.dialSessionLedgerConnection(sw, held.sessionLedger);
+  // The registration gate is outside this fixture; keep the per-session mint and connection real.
+  const serving = m.servePlane.sessionServingCredentials();
+  m.servePlane.sessionServingCredentials = () => ({
+    ...serving,
+    observeGate: async () => ({ key: `epgate.manager.${instanceId}`, revision: 1 }),
+    stage: async () => {}, revoke: async () => {},
+  });
+  await m.servePlane.startSessionPlane();
+  const sw = m.servePlane.sessionLedgerConn!;
   const first = sw.nc;
+  const plane = m.servePlane.sessionPlane!;
 
-  await cell("the manager's session-ledger connection is live under the initial JWT", async () => {
+  await cell("attach succeeds through the initial session-ledger connection", async () => {
     await first.flush();
+    const { grant } = await plane.establishAttach(caller, target, worker.attach());
+    assert.equal(grant.serving.instanceId, instanceId);
+    assert.equal(plane.liveSessions, 1);
   });
   await cell("the broker expires the JWT and the client closes the connection", async () => {
     const closed = await Promise.race([first.closed().then(() => true), wait((TTL + 20) * 1000).then(() => false)]);
@@ -172,6 +208,15 @@ try {
     assert.equal(m.servePlane.serviceServe!.creds, renewed.value!.serve);
     assert.equal(m.goalWriterComponent.goalWriterCreds, renewed.value!.goalWriter);
   });
+  await cell("attach succeeds after the session-ledger re-dial without ending the existing session", async () => {
+    assert.notEqual(sw.nc, first, "attach must exercise the replacement transport");
+    assert.strictEqual(m.servePlane.sessionPlane, plane);
+    assert.equal(worker.status(), "running");
+    assert.equal(plane.liveSessions, 1);
+    const { grant } = await plane.establishAttach(caller, target, worker.attach());
+    assert.equal(grant.serving.instanceId, instanceId);
+    assert.equal(plane.liveSessions, 2);
+  });
   await cell("every duty keeps its held nkey, and no per-duty or local path ran", async () => {
     for (const n of names) assert.equal(credsClaims(renewed.value![n]).sub, held[n].id, `${n} keeps its held nkey`);
     assert.equal(executorCalls, 0);
@@ -188,7 +233,8 @@ try {
 } finally {
   console.error = origError;
   if (m) m.leaseStopping = true;
-  await m?.servePlane.sessionLedgerConn?.nc?.close().catch(() => {});
+  await m?.servePlane.stopSessionPlane();
+  seat?.stop({ graceful: false });
   await m?.servePlane.serviceServe?.nc?.close().catch(() => {});
   releaseBroker();
   await killAndAwaitExit(srv);

@@ -64,75 +64,78 @@ function hasPrivateRegistryHome(source: string): boolean {
   return !RECORD_MESH.test(source) || COTAL_HOME_ASSIGNMENT.test(source);
 }
 
-/** Comments are not child env. The census used to treat a `delete` in prose plus a `startsWith("COTAL_")`
- *  on a different child as a strip of every spread in the file. */
-function codeWithoutComments(src: string): string {
-  let out = "";
-  let i = 0;
-  let state: "code" | "sq" | "dq" | "bt" | "line" | "block" = "code";
-  while (i < src.length) {
-    const c = src[i];
-    const n = src[i + 1];
-    if (state === "line") {
-      if (c === "\n") {
-        state = "code";
-        out += c;
-      } else out += " ";
-      i++;
-      continue;
-    }
-    if (state === "block") {
-      if (c === "*" && n === "/") {
-        state = "code";
-        out += "  ";
+function parseErrorCount(file: ts.SourceFile): number {
+  return ((file as unknown as { parseDiagnostics?: readonly ts.Diagnostic[] }).parseDiagnostics ?? []).length;
+}
+
+const isLineBreakCode = (code: number): boolean => code === 10 || code === 13 || code === 0x2028 || code === 0x2029;
+
+/**
+ * Comments are not child env. Every comment is replaced by spaces, line breaks kept, so offsets and line numbers
+ * stay those of the source. The parser decides what a comment is, so an apostrophe or a quote inside a regular
+ * expression, a template or a nested template is never read as code, and a slash is a comment only where it sits
+ * between tokens. Text between a node and its children holds punctuation, keywords and comments, and the space
+ * ahead of a node holds comments only; those two are the only places searched. A file the parser reads with
+ * errors, or a quote found where only tokens can stand, is named in `problems` and is not judged by guesswork.
+ */
+function stripComments(src: string): { code: string; problems: string[] } {
+  const file = ts.createSourceFile("source.ts", src, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const problems: string[] = [];
+  const errors = parseErrorCount(file);
+  if (errors > 0) problems.push(`the parser reads this file with ${errors} error(s)`);
+  const blank = new Uint8Array(src.length);
+  const markComments = (from: number, to: number, betweenTokens: boolean): void => {
+    let i = from;
+    if (from === 0 && src.startsWith("#!")) while (i < to && !isLineBreakCode(src.charCodeAt(i))) i++;
+    while (i < to) {
+      const ch = src.charCodeAt(i);
+      const next = i + 1 < to ? src.charCodeAt(i + 1) : -1;
+      if (ch === 47 && next === 47) {
+        const start = i;
+        while (i < to && !isLineBreakCode(src.charCodeAt(i))) i++;
+        blank.fill(1, start, i);
+      } else if (ch === 47 && next === 42) {
+        const start = i;
         i += 2;
-        continue;
+        while (i < to && !(src.charCodeAt(i) === 42 && src.charCodeAt(i + 1) === 47)) i++;
+        i = Math.min(i + 2, to);
+        blank.fill(1, start, i);
+      } else {
+        if (betweenTokens && (ch === 34 || ch === 39 || ch === 96))
+          problems.push(`a quote or backtick stands between tokens at line ${lineOf(src, i)}`);
+        i++;
       }
-      out += c === "\n" ? "\n" : " ";
-      i++;
-      continue;
     }
-    if (state === "sq" || state === "dq") {
-      if (c === "\\") {
-        out += c + (n ?? "");
-        i += 2;
-        continue;
-      }
-      out += c;
-      if ((state === "sq" && c === "'") || (state === "dq" && c === '"')) state = "code";
-      i++;
-      continue;
-    }
-    if (state === "bt") {
-      if (c === "\\") {
-        out += c + (n ?? "");
-        i += 2;
-        continue;
-      }
-      if (c === "`") state = "code";
-      out += c;
-      i++;
-      continue;
-    }
-    if (c === "/" && n === "/") {
-      state = "line";
-      out += "  ";
-      i += 2;
-      continue;
-    }
-    if (c === "/" && n === "*") {
-      state = "block";
-      out += "  ";
-      i += 2;
-      continue;
-    }
-    if (c === "'") state = "sq";
-    else if (c === '"') state = "dq";
-    else if (c === "`") state = "bt";
-    out += c;
-    i++;
+  };
+  const visit = (node: ts.Node): void => {
+    const start = node.getStart(file);
+    markComments(node.pos, start, false);
+    // A token is a string, a regular expression, a template piece, a name, a keyword or punctuation. Its own text
+    // is never searched, so a slash or a quote inside it is data. An empty block or object is not a token and
+    // is searched, so a comment inside `{ }` is found.
+    if (node.kind <= ts.SyntaxKind.LastToken) return;
+    let cursor = start;
+    ts.forEachChild(node, (child) => {
+      markComments(cursor, child.pos, true);
+      visit(child);
+      cursor = Math.max(cursor, child.end);
+    });
+    markComments(cursor, node.end, true);
+  };
+  visit(file);
+  let code = "";
+  for (let i = 0; i < src.length; ) {
+    const marked = blank[i] === 1;
+    let j = i;
+    while (j < src.length && (blank[j] === 1) === marked) j++;
+    code += marked ? src.slice(i, j).replace(/[^\n\r\u2028\u2029]/g, " ") : src.slice(i, j);
+    i = j;
   }
-  return out;
+  return { code, problems };
+}
+
+function codeWithoutComments(src: string): string {
+  return stripComments(src).code;
 }
 
 function lineOf(src: string, index: number): number {
@@ -194,6 +197,8 @@ function sourceOffsetsForCookedText(
 
     const escapeStart = rawIndex;
     const escape = rawText[rawIndex + 1];
+    // An unterminated literal can end in a lone backslash, which TypeScript cooks to nothing.
+    if (escape === undefined) break;
     let rawEnd = rawIndex + 2;
     let cookedWidth = 1;
     if (escape === "\r" || escape === "\n" || escape === "\u2028" || escape === "\u2029") {
@@ -725,6 +730,66 @@ assert.deepEqual(
   "a template-span spread without a scrub must remain unsafe",
 );
 
+// Regular-expression literals, and comments that sit beside them. Each row is graded on the regions, like the
+// cells above, and every mismatch is collected so one run names all of them.
+const SCRUB = 'for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];';
+const regexLiteralCells: readonly { label: string; source: string[]; expected: number[] }[] = [
+  {
+    label: "s1: a regex with an apostrophe ahead of a template that holds // must not split the scrub from a later spread",
+    source: [SCRUB, "const re = /it's/;", "const url = `it's http://example.test/x`;", "const safe = { ...process.env };", 'spawn("safe", { env: safe });'],
+    expected: [],
+  },
+  {
+    label: "s2: a scrub that is only a comment must not clear a spread after a regex with an apostrophe",
+    source: ["const re = /it's/;", `// ${SCRUB}`, 'const note = "it\'s";', "const unsafe = { ...process.env };", 'spawn("unsafe", { env: unsafe });'],
+    expected: [4],
+  },
+  {
+    label: "s3: a scrub that is only a comment must not clear a spread after a regex that follows return",
+    source: ["function pick(s) { return /it's/.test(s); }", `// ${SCRUB}`, 'const note = "it\'s";', "const unsafe = { ...process.env };", 'spawn("unsafe", { env: unsafe });'],
+    expected: [4],
+  },
+  {
+    label: "s4: quotes inside a regex character class must not split the scrub from a later spread",
+    source: [SCRUB, "const re = /[/\"']x/;", 'const url = `a " http://example.test/x`;', "const safe = { ...process.env };", 'spawn("safe", { env: safe });'],
+    expected: [],
+  },
+  {
+    label: "s5: a scrub that is only a comment must not clear a spread after a regex that follows a closing parenthesis",
+    source: ["if (ok) /it's/.test(s);", `// ${SCRUB}`, 'const note = "it\'s";', "const unsafe = { ...process.env };", 'spawn("unsafe", { env: unsafe });'],
+    expected: [4],
+  },
+  {
+    label: "s6: // inside a template nested in an interpolation is not a comment and must not split the scrub from a later spread",
+    source: [SCRUB, "const t = `outer ${`inner // not a comment`} tail`;", "const safe = { ...process.env };", 'spawn("safe", { env: safe });'],
+    expected: [],
+  },
+  {
+    label: "c1: division after a name must not be read as a regex when a comment follows it",
+    source: [SCRUB, "const q = a / b; // it's a comment", "const safe = { ...process.env };", 'spawn("safe", { env: safe });'],
+    expected: [],
+  },
+  {
+    label: "c2: division after a closing parenthesis must not be read as a regex when a comment follows it",
+    source: [SCRUB, "const q = (a) / 2; // it's a comment", "const safe = { ...process.env };", 'spawn("safe", { env: safe });'],
+    expected: [],
+  },
+  {
+    label: "c3: division after a closing bracket must not be read as a regex when a comment follows it",
+    source: [SCRUB, "const q = arr[0] / 3; // it's a comment", "const safe = { ...process.env };", 'spawn("safe", { env: safe });'],
+    expected: [],
+  },
+];
+const regexLiteralFailures: string[] = [];
+for (const { label, source, expected } of regexLiteralCells) {
+  const text = source.join("\n");
+  assertFixtureParses(label, text);
+  const got = unstrippedSpreadLines(text);
+  if (JSON.stringify(got) !== JSON.stringify(expected))
+    regexLiteralFailures.push(`${label}: expected [${expected.join(", ")}], got [${got.join(", ")}]`);
+}
+assert.deepEqual(regexLiteralFailures, [], `regex-literal cells failed:\n  ${regexLiteralFailures.join("\n  ")}`);
+
 /**
  * Files that spread the ambient environment and are graded SAFE, each with the measurement.
  *
@@ -762,6 +827,10 @@ const REVIEWED: Record<string, string> = {
     "the spread only saves process.env for restoration around an in-process unit render; every child is spawned with the suite's own private env object, and the snapshot is never passed to a child",
   "packages/workspace/smoke/win32-creation-native.smoke.ts":
     "the spread only saves process.env for restoration in finally; coldOsEnvironment(before) replaces process.env before any child is spawned, and the snapshot is never passed to a child",
+  "bin/smoke/fixtures/legacy-rig-codex.mjs":
+    "the stand-in for the program the shipped connector execs, so its environment is the seat's launch environment by design; it uses COTAL_MCP_TOKEN only as the bearer to the URL it was given and never prints it (:24, :30-37); it starts the fake codex with that environment plus FAKE_CODEX_LOG and FAKE_CODEX_END_MARK, the fake journals an env row naming each COTAL_ variable other than the token and the seat's own attribution names (fake-codex.mjs:95-103, :158-163), and codex-live-move.smoke.ts:761-762 requires at least one env row and no name in any of them",
+  "implementations/manager/smoke/legacy-session-recovery.smoke.ts":
+    "the spread only saves process.env for restoration in finally; every key is deleted, PATH, HOME, TMPDIR and the case's own names are added back, and the saved copy is written back, so the snapshot is never passed to a child (:283-296)",
   "implementations/auth/smoke/personal-native-auth.smoke.ts":
     "strips COTAL_ from process.env first in its parent branch, then sets only the COTAL_ keys its children need; the strip cannot move to module scope because the same file's agent-bearer, auth-service and app-identity child modes read the COTAL_ keys their parent passes",
   "implementations/auth/smoke/personal-native-recovery.smoke.ts":
@@ -865,11 +934,16 @@ let realProcessEnvScrubSpreads = 0;
 const privateRegistryHomes: string[] = [];
 const reviewedRegistryHomes: string[] = [];
 const ambientRegistryHomes: string[] = [];
+const unreadable: string[] = [];
 
 for (const file of suiteSources(repoRoot)) {
   const rel = relative(repoRoot, file).split("\\").join("/");
   const body = readFileSync(file, "utf8");
-  const code = codeWithoutComments(body);
+  const { code, problems } = stripComments(body);
+  if (problems.length > 0) {
+    unreadable.push(`${rel}: ${problems.slice(0, 2).join("; ")}${problems.length > 2 ? ` (+${problems.length - 2} more)` : ""}`);
+    continue;
+  }
   if (RECORD_MESH.test(code)) {
     if (rel in REGISTRY_HOME_REVIEWED) reviewedRegistryHomes.push(rel);
     else if (hasPrivateRegistryHome(code)) privateRegistryHomes.push(rel);
@@ -903,6 +977,11 @@ for (const file of suiteSources(repoRoot)) {
     `${rel} (unstripped spread at line ${unstripped.map((i) => lineOf(code, i)).join(", ")})`,
   );
 }
+assert.deepEqual(
+  unreadable,
+  [],
+  `the census could not read these suite files, so it did not judge them:\n  ${unreadable.join("\n  ")}`,
+);
 
 console.log(
   `• census: ${stripped.length + exempted.length + frozen.length + offenders.length} suite file(s) spread the ambient environment ` +

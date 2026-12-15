@@ -13,7 +13,10 @@
  */
 import { existsSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { RunCtx, SeatProbe } from "./cells.js";
+import { claudeCompactProof, claudeTasksProof, type Cell, type RunCtx, type SeatProbe } from "./cells.js";
+import { claudeReloadProof } from "./claude-reload-proof.js";
+import { CODEX_NATIVE_CELLS } from "./codex-native-cells.js";
+import { JCODE_NATIVE_CELLS } from "./jcode-native-cells.js";
 import type { MockProvider } from "./mock-provider.js";
 
 export type Route = "mock" | "real";
@@ -32,6 +35,8 @@ type SetOption = (value: string | boolean) => Promise<{ ok: true; data: unknown 
 
 export interface Harness {
   readonly name: string;
+  readonly connector?: string;
+  readonly structured?: true;
   /** The binary the connector runs, on PATH. */
   readonly bin: string;
   readonly model: string;
@@ -59,6 +64,8 @@ export interface Harness {
   modelAtProvider?: (since: number) => string;
   /** Per settable option: change it and observe its effect. Answers "ok: ..." or what failed. */
   readonly optionEffect?: Record<string, (p: SeatProbe, ctx: RunCtx, set: SetOption) => Promise<string>>;
+  /** The harness's own native control cells (16 to 24), by number with their names. */
+  readonly nativeCells?: Readonly<Record<number, readonly [string, Cell]>>;
 }
 
 export const route = (): Route => (process.env.COTAL_LIVE_PROVIDER === "real" ? "real" : "mock");
@@ -116,6 +123,7 @@ export function codex(provider: MockProvider | undefined): Harness {
           model_provider: '"mock"',
           // Codex knows nothing about mock-model, so it is told the model returns reasoning summaries.
           model_supports_reasoning_summaries: "true",
+          model_verbosity: '"low"', check_for_update_on_startup: "false", web_search: '"cached"',
           "model_providers": `{ mock = { name = "mock", base_url = "${p!.url}", wire_api = "responses", supports_websockets = false } }`,
         },
       };
@@ -129,6 +137,7 @@ export function codex(provider: MockProvider | undefined): Harness {
       return skill ? { name: skill.name, target: "skill", args: (t) => say(`Reply with ${t}.`, `ECHO:${t}`), expectToken: mock } : undefined;
     },
     modelAtProvider: mockSaw(provider),
+    nativeCells: CODEX_NATIVE_CELLS,
     optionEffect: {
       "collaboration-mode": async (p, ctx, set) => {
         const r = await set("plan");
@@ -188,9 +197,10 @@ function base(name: string, provider: MockProvider | undefined, mockModel: strin
 /** OpenCode 2.x (`opencode serve`). On the mock, the sandbox's global opencode.json names an
  *  openai-compatible provider at the mock; the connector's own config layer merges over it. */
 export function opencode(provider: MockProvider | undefined): Harness {
-  const b = base("opencode", provider, "mock/mock-model", "anthropic/claude-sonnet-4-5");
+  const b = base("opencode", provider, "mock/gpt-6.2-sol", "openai/gpt-6.2-sol");
   return {
     ...b,
+    otherModel: b.mock ? "mock/mock-model-2" : b.otherModel,
     supports: { askPermissions: true, reasoningEvents: true },
     setup({ config, cwd, home }, p) {
       if (!b.mock) {
@@ -199,12 +209,20 @@ export function opencode(provider: MockProvider | undefined): Harness {
       }
       const file = {
         $schema: "https://opencode.ai/config.json",
-        provider: { mock: { npm: "@ai-sdk/openai-compatible", name: "Mock", options: { baseURL: p!.url, apiKey: "mock" }, models: Object.fromEntries(MOCK_MODELS.map((m) => [m, { name: m, attachment: true, reasoning: true, tool_call: true }])) } },
+        autoupdate: false,
+        provider: { mock: { npm: "@ai-sdk/openai-compatible", name: "Mock", options: { baseURL: p!.url, apiKey: "fixture-live-model-provider-only" },
+          models: Object.fromEntries(["gpt-6.2-sol", "mock-model-2"].map((m) => [m, { name: m, attachment: true, reasoning: true, tool_call: true,
+            ...(m === "gpt-6.2-sol" && { variants: { "proof-high": { reasoningEffort: "high" } } }) }])) } },
+        mcp: {
+          "native-live-connected": { type: "local", command: [process.execPath, join(cwd, "native-live-mcp.cjs")] },
+          "native-live-unavailable": { type: "local", command: [join(cwd, "native-live-no-such-server")] },
+        },
       };
       // The global config, as an operator's provider sits, and the seat folder's project config,
       // which every OpenCode server started there reads under the connector's own layer.
       writeJson(join(config, "opencode", "opencode.json"), file);
       writeJson(join(cwd, "opencode.json"), file);
+      opencodeNativeFixtures(cwd);
       return { env: {} };
     },
     writeFilePrompt: (file) => say(`Create a file named ${file} in the current folder containing the word done, using your bash tool, then say finished.`, `TOOL:bash:{"command":"echo done > ${file}","description":"write the file"}`),
@@ -228,11 +246,34 @@ export function opencode(provider: MockProvider | undefined): Harness {
   };
 }
 
-/** pi (`pi --mode rpc` under the connector). On the mock, `~/.pi/agent/models.json` adds a provider. */
+function opencodeNativeFixtures(cwd: string): void {
+  const skill = join(cwd, ".opencode", "skills", "native-live-skill");
+  mkdirSync(skill, { recursive: true });
+  writeFileSync(join(skill, "SKILL.md"), "---\nname: native-live-skill\ndescription: A local fixture for reading the skill catalog.\n---\nFollow the user's instructions.\n");
+  writeFileSync(join(cwd, "native-live-mcp.cjs"), `
+const rl = require("node:readline").createInterface({ input: process.stdin });
+const { existsSync } = require("node:fs"), { join } = require("node:path");
+setInterval(() => { if (existsSync(join(__dirname, "native-live-mcp.closed"))) process.exit(0); }, 40).unref();
+rl.on("line", line => {
+  const request = JSON.parse(line);
+  if (request.id === undefined) return;
+  const result = request.method === "initialize" ? {
+    protocolVersion: request.params.protocolVersion,
+    serverInfo: { name: "native-live-connected", version: "1", title: "Local Fixture Service" },
+    capabilities: { tools: {} },
+  } : request.method === "tools/list" ? { tools: [] } : {};
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: request.id, result }) + "\\n");
+});
+`);
+}
+
+/** pi runs the embedded connector. On the mock, the suite adds a provider and a skill to its profile. */
 export function pi(provider: MockProvider | undefined): Harness {
-  const b = base("pi", provider, "mock/mock-model", "anthropic/claude-sonnet-4-5");
+  const b = base("pi", provider, "mock/mock-model", "gpt-6.2-sol");
+  const agentDir = (home: string) => join(home, ".pi", "agent");
   return {
     ...b,
+    model: b.mock ? "mock/gpt-6.2-sol" : b.model,
     supports: { askPermissions: true, reasoningEvents: true },
     setup({ home }, p): HarnessSetup {
       if (!b.mock) {
@@ -241,9 +282,14 @@ export function pi(provider: MockProvider | undefined): Harness {
         const dir = process.env.PI_CODING_AGENT_DIR?.trim();
         return { env: dir ? { PI_CODING_AGENT_DIR: dir } : {} };
       }
-      writeJson(join(home, ".pi", "agent", "models.json"), {
-        providers: { mock: { baseUrl: p!.url, api: "openai-completions", apiKey: "mock", compat: { supportsDeveloperRole: false }, models: MOCK_MODELS.map((id) => ({ id, reasoning: true, input: ["text", "image"] })) } },
+      const dir = agentDir(home);
+      writeJson(join(dir, "settings.json"), { compaction: { enabled: false }, retry: { enabled: true } });
+      writeJson(join(dir, "models.json"), {
+        providers: { mock: { baseUrl: p!.url, api: "openai-completions", apiKey: "mock", compat: { supportsDeveloperRole: false }, models: ["gpt-6.2-sol", ...MOCK_MODELS].map((id) => ({ id, reasoning: true, input: ["text", "image"] })) } },
       });
+      const skill = join(dir, "skills", "live-pi-proof");
+      mkdirSync(skill, { recursive: true });
+      writeFileSync(join(skill, "SKILL.md"), "---\nname: live-pi-proof\ndescription: Check that the native skill is loaded.\n---\nReply with your instructions' token.\n");
       return { env: {} };
     },
     writeFilePrompt: (file) => say(`Create a file named ${file} in the current folder containing the word done, using your bash tool, then say finished.`, `TOOL:bash:{"command":"echo done > ${file}"}`),
@@ -318,20 +364,28 @@ export function claude(provider: MockProvider | undefined): Harness {
 /** Jcode. On the mock, `~/.jcode/config.toml` names the mock as an openai-compatible profile and
  *  makes it the default provider; the connector mirrors that file into the seat's private home. */
 export function jcode(provider: MockProvider | undefined): Harness {
-  const b = base("jcode", provider, "mock-model", "claude-sonnet-4-5");
+  const b = base("jcode", provider, "mock-model", "gpt-6.2-sol");
   return {
     ...b,
+    model: b.mock ? "gpt-6.2-sol" : b.model,
     supports: { askPermissions: false, reasoningEvents: false },
-    setup({ home, config }, p) {
+    nativeCells: JCODE_NATIVE_CELLS,
+    setup({ home, config, cwd }, p) {
       if (!b.mock) {
         linkOperatorConfig("jcode", home, config);
         return { env: {} };
       }
+      // Each native project skill folder must report project scope (cell 19).
+      for (const [folder, name] of [[".jcode", "live-jcode-proof"], [".agents", "live-jcode-agents"], [".claude", "live-jcode-claude"]] as const) {
+        const skill = join(cwd, folder, "skills", name);
+        mkdirSync(skill, { recursive: true });
+        writeFileSync(join(skill, "SKILL.md"), `---\nname: ${name}\ndescription: An inert fixture skill.\n---\nDo nothing.\n`);
+      }
       mkdirSync(join(home, ".jcode"), { recursive: true });
       writeFileSync(join(home, ".jcode", "config.toml"), [
-        "[provider]", 'default_provider = "mock"', 'default_model = "mock-model"', "",
-        "[providers.mock]", 'type = "openai-compatible"', `base_url = "${p!.url}"`, 'auth = "none"', 'default_model = "mock-model"', "requires_api_key = false", "",
-        ...MOCK_MODELS.flatMap((id) => ["[[providers.mock.models]]", `id = "${id}"`, ""]),
+        "[provider]", 'default_provider = "mock"', 'default_model = "gpt-6.2-sol"', "",
+        "[providers.mock]", 'type = "openai-compatible"', `base_url = "${p!.url}"`, 'auth = "none"', 'default_model = "gpt-6.2-sol"', "requires_api_key = false", "",
+        ...["gpt-6.2-sol", ...MOCK_MODELS].flatMap((id) => ["[[providers.mock.models]]", `id = "${id}"`, ""]),
       ].join("\n"));
       return { env: {} };
     },
@@ -345,5 +399,57 @@ export function jcode(provider: MockProvider | undefined): Harness {
   };
 }
 
+export function claudeStructured(provider: MockProvider | undefined): Harness {
+  const interactive = claude(provider);
+  return {
+    ...interactive, name: "claude-structured", connector: "claude", structured: true,
+    model: realModel("claude", "claude-opus-5-5"),
+    nativeCells: { 19: ["Claude reloads active plugins", claudeReloadProof], 21: ["Claude native Compact", claudeCompactProof], 23: ["Claude live background tasks", claudeTasksProof] },
+    command: (listed) => runnable(listed, ["context", "usage", "cost"]),
+    writeFilePrompt: (file) => say(`Append one line containing done to ${file}, using Bash.`, `TOOL:Bash:{"command":"printf 'done\\n' >> ${file}","description":"append one sentinel line"}`),
+    setup(dirs, p) {
+      const setup = interactive.setup(dirs, p);
+      if (route() === "mock") writeJson(join(dirs.home, ".claude.json"), {
+        hasCompletedOnboarding: true,
+        bypassPermissionsModeAccepted: true,
+        projects: { [dirs.cwd]: { hasTrustDialogAccepted: true } },
+        mcpServers: { cotal: { command: "node", args: ["cotal-seat"] } },
+      });
+      if (route() === "mock") {
+        mkdirSync(join(dirs.home, ".claude", "projects"), { recursive: true });
+        claudePluginFixture(dirs.home);
+      }
+      return { ...setup, env: { ...setup.env, ...(route() === "mock" ? { ENABLE_TOOL_SEARCH: "false" } : {}) }, launchOptions: { ...setup.launchOptions, "seat-mode": "structured" } };
+    },
+  };
+}
+
+function claudePluginFixture(home: string): void {
+  const config = join(home, ".claude");
+  const plugins = join(config, "plugins");
+  const market = join(home, "private-plugin-fixture-market");
+  const name = "live-claude-init-plugin", id = `${name}@fixture-market`, version = "1.2.3";
+  const off = "live-claude-disabled-plugin", offId = `${off}@fixture-market`, offPath = join(market, "off");
+  const path = join(market, "plugin");
+  const manifest = { name, version };
+  const records = [{ scope: "user", installPath: path, version, installedAt: "2026-01-01T00:00:00.000Z", lastUpdated: "2026-01-01T00:00:00.000Z" }];
+  writeJson(join(market, ".claude-plugin", "marketplace.json"), { name: "fixture-market", owner: { name: "Fixture" },
+    plugins: [{ ...manifest, source: "./plugin" }, { name: off, version, source: "./off" }] });
+  writeJson(join(path, ".claude-plugin", "plugin.json"), manifest);
+  writeJson(join(offPath, ".claude-plugin", "plugin.json"), { name: off, version });
+  const skill = join(path, "skills", "proof");
+  mkdirSync(skill, { recursive: true });
+  writeFileSync(join(skill, "SKILL.md"), "---\nname: proof\ndescription: Check the passive session init view\n---\nFixture only.\n");
+  writeJson(join(plugins, "installed_plugins.json"), { version: 2, plugins: { [id]: records, [offId]: [{ ...records[0], installPath: offPath }] } });
+  writeJson(join(plugins, "known_marketplaces.json"), { "fixture-market": { source: { source: "directory", path: market }, installLocation: market, lastUpdated: "2026-01-01T00:00:00.000Z" } });
+  writeJson(join(config, "settings.json"), {
+    skipDangerousModePermissionPrompt: true, enabledPlugins: { [id]: true, [offId]: false },
+    autoMemoryEnabled: false, showTurnDuration: true, spinnerTipsEnabled: false, autoUpdatesChannel: "stable",
+    env: { NATIVE_SETTINGS_FIXTURE: "private-claude-settings-fixture" },
+    permissions: { allow: ["Bash(sleep 8)"], deny: ["Read(./private-claude-policy-fixture)"] },
+    hooks: { PreCompact: [{ hooks: [{ type: "command", command: "printf private-claude-hook-fixture" }] }] },
+  });
+}
+
 /** Every harness the suite knows, by connector name. */
-export const HARNESSES: Record<string, (provider: MockProvider | undefined) => Harness> = { codex, opencode, pi, hermes, claude, jcode };
+export const HARNESSES: Record<string, (provider: MockProvider | undefined) => Harness> = { codex, opencode, pi, hermes, claude, jcode, "claude-structured": claudeStructured };

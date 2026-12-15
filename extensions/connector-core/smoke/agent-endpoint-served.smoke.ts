@@ -12,7 +12,7 @@
  *
  * Run: pnpm smoke:agent-endpoint-served
  */
-import { EpEnvelopeError, type PresenceAgentEndpoint } from "@cotal-ai/core";
+import { AGENT_CONTRACTS, EpEnvelopeError, type PresenceAgentEndpoint } from "@cotal-ai/core";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { createCommandLane, servedCommands, type CommandDispatcher } from "../src/agent-commands.js";
 import { openAgentEndpoint } from "../src/agent-endpoint.js";
@@ -40,6 +40,41 @@ function dispatcher(o: { interrupt?: boolean; turn?: boolean; images?: boolean; 
 }
 
 const PI_LIKE = { interrupt: true, turn: true, images: true, usage: true, setModel: true };
+
+// Must run before creating a command lane: the first read compiles each contract for the whole process.
+{
+  const commands = Object.keys(AGENT_CONTRACTS).sort();
+  let turns = 0, longest = 0, elapsed = 0, registrations = 0, complete = false;
+  const ep = {
+    maxPayload: 1 << 20, runtimeId: "rt-cold-start", on() {}, off() {}, nextPromptsSeq: () => 0,
+    setPromptsPresence: async () => {}, setAgentEndpointPresence: async () => {},
+    setOptionsPresence: async () => {}, setNativeControlsPresence: async () => {}, setSentPresence: async () => {},
+    servePrincipal({ handlers }: { handlers: { command: string; contract: unknown }[] }) {
+      const now = performance.now();
+      elapsed = now - start;
+      longest = Math.max(longest, now - last);
+      clearImmediate(next);
+      registrations++;
+      complete = same(handlers.map(h => h.command).sort(), commands) && handlers.every(h => h.contract === AGENT_CONTRACTS[h.command]);
+      return { ready: Promise.resolve(), failed: new Promise<Error>(() => {}), stop: async () => {} };
+    },
+  };
+  const beat = () => {
+    const now = performance.now();
+    longest = Math.max(longest, now - last);
+    last = now;
+    turns++;
+    next = setImmediate(beat);
+  };
+  const start = performance.now();
+  let last = start, next = setImmediate(beat);
+  const endpoint = await openAgentEndpoint(ep as never, { warn: () => {} }).finally(() => clearImmediate(next));
+  await endpoint.close();
+  console.log(`cold endpoint: turns ${turns}, longest us ${Math.round(longest * 1000)}, total us ${Math.round(elapsed * 1000)}, commands ${commands.length}`);
+  // The longest slice stayed below 49% of setup in 12 runs. Allow 26 more percentage points for host variation.
+  check("unrelated callbacks progress throughout cold endpoint setup", turns >= 2 && longest < elapsed * 0.75);
+  check("the first serve registers every compiled command together", registrations === 1 && complete && commands.length > 0);
+}
 
 console.log("\nthe derivation");
 check("no dispatcher serves nothing", same(servedCommands(undefined), served(false, false, false, false)));
@@ -88,6 +123,7 @@ console.log("\nopenAgentEndpoint shows it and follows the dispatcher");
     setPromptsPresence: async () => {},
     setSentPresence: async () => {},
     setOptionsPresence: async () => {},
+    setNativeControlsPresence: async () => {},
     nextSentSeqStart: () => 0,
     noteSentSeq: () => {},
     setAgentEndpointPresence: async (v: PresenceAgentEndpoint) => void shown.push(v),
@@ -99,7 +135,7 @@ console.log("\nopenAgentEndpoint shows it and follows the dispatcher");
   const endpoint = await openAgentEndpoint(fakeEp as never, { warn: () => {}, dispatcher: d });
   // Unauthenticated, so the seat keeps no read-back copy and shows sent false; it has no steer
   // dispatcher, so steer is false too.
-  const shownAs = (p: PresenceAgentEndpoint) => ({ ...p, sent: false, steer: false, options: false, setOption: false });
+  const shownAs = (p: PresenceAgentEndpoint) => ({ ...p, sent: false, steer: false, options: false, setOption: false, nativeControls: false, nativeActions: false });
   check("it shows the derived value when it serves, and calls watch once", same(shown, [shownAs(served(false, false, false, false))]) && d.watched.length === 1, { shown, watched: d.watched.length });
   cause = undefined;
   d.watched[0]!();
@@ -115,7 +151,7 @@ console.log("\nopenAgentEndpoint shows it and follows the dispatcher");
   await plainEnd.close();
   const authed: PresenceAgentEndpoint[] = [];
   const authedEnd = await openAgentEndpoint({ ...fakeEp, setAgentEndpointPresence: async (v: PresenceAgentEndpoint) => void authed.push(v) } as never, { warn: () => {}, authed: true });
-  check("an authenticated seat shows sent true, and steer false with no steer dispatcher", same(authed, [{ ...served(false, false, false, false), sent: true, steer: false, options: false, setOption: false }]), authed);
+  check("an authenticated seat shows sent true, and steer false with no steer dispatcher", same(authed, [{ ...served(false, false, false, false), sent: true, steer: false, options: false, setOption: false, nativeControls: false, nativeActions: false }]), authed);
   await authedEnd.close();
 }
 
@@ -128,7 +164,7 @@ console.log("\nopenAgentEndpoint serves steer through the runtime's lane, fenced
     const ac = new AbortController();
     const ep = {
       maxPayload: 1 << 20, on() {}, off() {}, nextPromptsSeq: () => 0,
-      setPromptsPresence: async () => {}, setSentPresence: async () => {}, setOptionsPresence: async () => {}, setAgentEndpointPresence: async () => {},
+      setPromptsPresence: async () => {}, setSentPresence: async () => {}, setOptionsPresence: async () => {}, setNativeControlsPresence: async () => {}, setAgentEndpointPresence: async () => {},
       runtimeId,
       servePrincipal: (spec: { handlers: Handler[] }) => { handlers = spec.handlers; return { ready: Promise.resolve(), failed: new Promise<Error>(() => {}), stop: async () => { ac.abort(); } }; },
     };
@@ -181,6 +217,44 @@ console.log("\nopenAgentEndpoint serves steer through the runtime's lane, fenced
   check("after close, a request still draining is refused, nothing handed over", !e.ok && e.code === "unavailable" && calls.length === 2, { e, calls });
 }
 
+console.log("\nhow a steer reaches the turn is shown beside the steer flag");
+{
+  const shown: PresenceAgentEndpoint[] = [];
+  const fakeEp = (into: PresenceAgentEndpoint[]) => ({
+    maxPayload: 1 << 20, on() {}, off() {}, nextPromptsSeq: () => 0,
+    setPromptsPresence: async () => {}, setSentPresence: async () => {}, setOptionsPresence: async () => {}, setNativeControlsPresence: async () => {},
+    nextSentSeqStart: () => 0, noteSentSeq: () => {},
+    setAgentEndpointPresence: async (v: PresenceAgentEndpoint) => void into.push(v),
+    runtimeId: "rt-reach-1",
+    servePrincipal: () => ({ ready: Promise.resolve(), failed: new Promise<Error>(() => {}), stop: async () => {} }),
+  });
+  const steering = (extra: Record<string, unknown>): CommandDispatcher => ({
+    ...dispatcher(PI_LIKE),
+    steer: { steerTarget: (r) => r.runId, steer: async () => {}, ...extra } as CommandDispatcher["steer"],
+  });
+  type Shown = { steer?: boolean; steerReach?: string; steerAs?: string };
+  const last = (rows: PresenceAgentEndpoint[]): Shown => rows.at(-1) as unknown as Shown;
+  const note = await openAgentEndpoint(fakeEp(shown) as never, { warn: () => {}, dispatcher: steering({ reach: "tool-boundary", as: "note" }) });
+  check("a seat that serves steer and names how the words reach the turn shows steerReach and steerAs",
+    last(shown).steer === true && last(shown).steerReach === "tool-boundary" && last(shown).steerAs === "note", shown.at(-1));
+  await note.close();
+  const bare: PresenceAgentEndpoint[] = [];
+  const unsaid = await openAgentEndpoint(fakeEp(bare) as never, { warn: () => {}, dispatcher: steering({}) });
+  check("a seat that serves steer and names neither shows neither: absent, not a guess",
+    last(bare).steer === true && !("steerReach" in last(bare)) && !("steerAs" in last(bare)), bare.at(-1));
+  await unsaid.close();
+  const none: PresenceAgentEndpoint[] = [];
+  const noSteer = await openAgentEndpoint(fakeEp(none) as never, { warn: () => {}, dispatcher: { ...dispatcher(PI_LIKE), steer: undefined } });
+  check("a seat that serves no steer shows neither member",
+    last(none).steer === false && !("steerReach" in last(none)) && !("steerAs" in last(none)), none.at(-1));
+  await noSteer.close();
+  const cause: PresenceAgentEndpoint[] = [];
+  const stopped = await openAgentEndpoint(fakeEp(cause) as never, { warn: () => {}, dispatcher: steering({ reach: "tool-boundary", as: "note", unsupported: () => "the command mod is not running" }) });
+  check("a steer the connector cannot serve now shows steer false and neither member",
+    last(cause).steer === false && !("steerReach" in last(cause)) && !("steerAs" in last(cause)), cause.at(-1));
+  await stopped.close();
+}
+
 console.log("\nopenAgentEndpoint and the settings lane (R10 cold read)");
 {
   type Handler = { command: string; handler: (ctx: unknown) => Promise<unknown> };
@@ -197,6 +271,7 @@ console.log("\nopenAgentEndpoint and the settings lane (R10 cold read)");
     setPromptsPresence: async () => {}, setSentPresence: async () => {},
     setAgentEndpointPresence: async (v: PresenceAgentEndpoint) => void shownFlags.push(v),
     setOptionsPresence: async (v: { seq: number } | undefined) => void cursors.push(v),
+    setNativeControlsPresence: async () => {},
     runtimeId: "rt-options-1",
     servePrincipal: (spec: { handlers: Handler[] }) => {
       if (serving) throw new Error('this endpoint already serves "agent" on the principal route');

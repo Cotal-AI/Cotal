@@ -56,7 +56,7 @@ export function codexSteer(host: CodexSteerHost): SteerDispatcher<CodexSteerTarg
     },
     async steer(target, { text }): Promise<void> {
       const driver = host.driver();
-      // A restart between the target and the hand-over put Codex on a new thread: send nothing.
+      // Check the thread again at handover. The expected turn ID guards a restart on the same thread.
       if (driver.thread !== target.threadId) throw new SteerRefused("Codex runs another thread now");
       let turnId: string | undefined;
       try {

@@ -3,8 +3,9 @@ import { chatSubjectPrefix, credsClaims, dlvStream, dmStream, principalKey, reso
 import { authDir, brokerAddressForDisplay, brokerUrlKey, codeSpan, recordOperationSpace, CLI_USER_ACTOR, CommandFailure, findMesh, hasUserAuthState, isMeshRegistryError, isWorkspaceTargetError, jsonFlag, loadSpaceAuth, MeshTargetError, plainFlag, presentationOf, readCredsFile, recordedRevocation, resolveMeshTarget, serverFlag, spaceFlag, spaceInCreds, userAuthStateDir, workspaceErrorParts, workspaceSecretStore, writeResult, type Cell, type OutputWarning, type Presentation, type Report, type Section } from "@cotal-ai/workspace";
 import { registryFailure } from "../lib/registry-errors.js";
 import { targetWords } from "../lib/confirmation-required.js";
-import { displayRemedy } from "../lib/self-exec.js";
+import { displayCmd, displayRemedy } from "../lib/self-exec.js";
 import { showSpaceCommand } from "../lib/space-show-command.js";
+import { recordTelemetryError } from "../telemetry.js";
 
 const credsFlag = { name: "creds", type: "string", value: "<file>", description: "report what this credential file may do, from its own claims; no broker is contacted" } as const satisfies FlagSpec;
 
@@ -116,6 +117,7 @@ export async function whoami(args: ParsedArgs): Promise<void> {
     const message = t.mode === "open" && !t.auth
       ? `${server} is not registered here and this folder holds no trust for it; whoami does not contact the broker, so whether it authenticates, and what this identity may do there, is unknown`
       : `${server} is not where ${t.space} is registered here; whoami does not contact the broker, so whether it serves ${t.space}, and what this identity may do there, is unknown`;
+    recordTelemetryError("the selected space is not registered at the requested broker address");
     warnings.push({ code: "BROKER_NOT_PROBED", target: { ...target, server }, message });
     result = { ...base, mode: null, modeChecked: null, identity: { kind: "unknown", ...none }, read: null, post: null, dms: null, capabilities: null };
   } else if (t.mode === "open") {
@@ -169,8 +171,10 @@ export async function whoami(args: ParsedArgs): Promise<void> {
     }
   }
   // A mode `space add --force` recorded is what the operator gave, so what it implies is not stated as fact.
-  if (result.modeChecked === false)
+  if (result.modeChecked === false) {
+    recordTelemetryError("the registered identity mode was not checked against the broker");
     warnings.push({ code: "MODE_NOT_CHECKED", target, message: `${t.space} was added with --force, so its ${t.mode} mode was not checked against the broker; whoami does not contact the broker, so whether it enforces that mode, and what this identity may do there, is unknown` });
+  }
   const registeredRead = codeSpan(`cotal whoami${targetWords({ space: t.space })}${presentation === "rich" ? "" : ` --${presentation}`}`);
   writeResult(
     presentation,
@@ -183,7 +187,7 @@ export async function whoami(args: ParsedArgs): Promise<void> {
       ...(warnings.length ? { partial: result.identity.kind === "unknown"
         ? { message: "whoami could not tell what this identity may do at that address; the warning names why", remedy: registered ? `run ${registeredRead} without --server to read it at the address it is registered at` : "add the space with `cotal space add <name> --server <url> --root <dir>`, which checks the broker, then run `cotal whoami --space <name>`" }
         : result.modeChecked === false
-          ? { message: "whoami could not tell whether the broker enforces the registered mode; the warning names why", remedy: `run ${showSpaceCommand(t.space, presentation)} to check the broker without removing its registration` }
+          ? { message: "whoami could not tell whether the broker enforces the registered mode; the warning names why", remedy: `run ${showSpaceCommand(t.space, presentation, displayCmd({ fromAnyFolder: true }))} to check the broker without removing its registration` }
           : { message: "whoami could not read this identity's grant; the warning names why", remedy: "run `cotal whoami` on the machine that hosts the space's auth service" } } : {}),
     },
     (r) => whoamiView(r),

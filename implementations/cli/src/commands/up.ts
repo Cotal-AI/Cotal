@@ -33,15 +33,14 @@ import {
   readManagerName,
   readManagerSeatCap, DEFAULT_SEAT_CAP,
   parseSeatCapFlag,
-  seatCapText,
+  seatCapText, managerMaxAgentsFlag,
   CommandFailure,
   codeSpan,
   failureEnvelope,
   writeEnvelope,
   isCommandFailure,
   protectedLocalDirectory,
-  jsonFlag,
-  plainFlag,
+  jsonFlag, plainFlag,
   renderReport,
   assertSingleSpaceBroker,
   authDir,
@@ -69,6 +68,7 @@ import {
   replaceDeadOrdinaryResumeListener,
   localProcessOwnerStatus,
   readMaintenanceJournal,
+  parseResumeInventory,
   readMaintenanceResumeDocument,
   readStoreIdentity,
   releaseMaintenanceLock,
@@ -78,7 +78,6 @@ import {
   type ListenerProof,
   readBrokerPolicy,
   verifyIdentityPin,
-  processesNaming,
   recordOperationSpace,
   recordOperationWarning,
   NATS_PIDFILE,
@@ -91,8 +90,8 @@ import { admitAndRestoreSeatCheckpoints } from "../lib/seat-resume.js";
 import { NATS_DEFAULT_MAX_PAYLOAD, natsServerLabel, resolveNatsServer, unreadVersion } from "../lib/nats-bin.js";
 import { cotalPath, cotalRoot } from "../lib/paths.js";
 import { channelsReads, loadChannelsFile, readChannelsFile, readDefaultChannelsFile } from "../lib/channel-seed.js";
-import { controllerManifestRemedy, detachedNext, renderDetachedSummary } from "../lib/up-report.js";
-import { seedBeforeLaunch, seedMoveNote } from "../seed/launch.js";
+import { controllerManifestRemedy, detachedNext, exitRecorded, recordDegraded, renderDetachedSummary } from "../lib/up-report.js";
+import { noteSelectedUpRoot, seedBeforeLaunch, seedMoveNote } from "../seed/launch.js";
 import { seedDir } from "../seed/paths.js";
 import { seedStoreMoved } from "../seed/reconcile.js";
 import { upSystemdSupervisionWarning } from "../lib/systemd-supervision.js";
@@ -111,8 +110,9 @@ import {
   stackUpInterrupted,
 } from "./stack-up.js";
 import { handOverStartupNotice, noticeOnInterrupt, releaseStartupNotice } from "../lib/interrupt-notice.js";
-import { claimForegroundHold, foregroundHolder, foregroundStackEnd, foregroundStopLauncher, hangupForegroundStack, releaseForegroundHold } from "../lib/foreground-hold.js";
+import { claimForegroundHold, foregroundHolder, foregroundStopLauncher, hangupForegroundStack, releaseForegroundHold } from "../lib/foreground-hold.js";
 import { settleInterruptedLaunches } from "../lib/service-process.js";
+import { holdAfterStart } from "./up-hold.js";
 import { assertUserStackTransport, preflightUserStack } from "./stack-user-auth.js";
 import { stopForegroundStack } from "./stack-down.js";
 import { acquireStackOperationLock, admittedStackRestore, readStackJournal, type StackJournal } from "../lib/stack-journal.js";
@@ -130,14 +130,18 @@ import {
   restoreArtifactPath,
   restoreLaunch,
   preservedSourceState,
-  rehydratePreparedRestore,
+  resumeInterruptedRestore,
+  completeRestoreLabelRecovery,
+  LabelRecoveryRefusal,
+  assertActiveRestoreLabels,
+  deferRestoreLabelSeal,
   journaledMaxFileStore,
   rearmUnboundRestore,
   replacePreparedDeadRestoreListener,
   type PreparedRestore,
   type RestoreFlags,
 } from "../lib/restore.js";
-import { freezeSmokeRestoreListener, spawnMarkedListener, unreadableUnboundRestoreRefusal } from "../lib/restore-listener-spawn.js";
+import { assertRestoreStoreOpenable, freezeSmokeRestoreListener, spawnMarkedListener } from "../lib/restore-listener-spawn.js";
 import { attemptProcessesGone } from "../lib/isolated-broker.js";
 import { assertEndpointUnreachable } from "../lib/endpoint-cut.js";
 import { freshStackServer, legacyUpRetry, retryRecordedStackAddress, retryStackAddress, serverWithFreePort } from "../lib/up-broker-address.js";
@@ -170,11 +174,12 @@ import {
 } from "./up-stores.js";
 import { brokerVersion, writeOpenBrokerConf, authSetup, provisionWebCreds } from "./up-broker-auth.js";
 import {
-  validateUpArguments,
+  validateUpArguments, resolveUpMaxAgents,
   freshFolderRoot,
   folderNamedSpace,
   recordsNameNoSpace,
   inheritedMachineHomeRoot,
+  emptyAncestorRoot,
   assertFreshTeamBootOwnership,
   publicExchangeArgs,
   serviceEndpointsArgs,
@@ -205,6 +210,7 @@ import {
 } from "./up-detach.js";
 import { holdForegroundListener, recordForegroundUpStop } from "./up-foreground-listener.js";
 import { createUpControlDirectory, removeEmptyRecords, withUpProjectTrust } from "./up-project-trust.js";
+import { noteFoundRoot, noteSplitRoot } from "./up-root-notice.js";
 import { controllerStackNative, manifestFileRefusal, upManifest } from "./up-manifest.js";
 import {
   printRestoreReceipt,
@@ -304,7 +310,7 @@ export const upFlags: FlagSpec[] = [
   { name: "runtime", type: "string", value: "<name>", description: "agent runtime for the mesh manager (default pty; extension runtimes are explicit-only, see `cotal runtimes`); with -f overrides the manifest's runtime" },
   { name: "max-sessions", type: "string", value: "<n>", description: "live-session ceiling for the mesh manager (default 64; one session per console pane, so size for agents × panes). Recorded and reused by later manager launches" },
   { name: "manager-name", type: "string", value: "<name>", description: "name this root's manager for who --all, the manager choice and --on; kept for later starts" },
-  { name: "seat-cap", type: "string", value: "<n|unlimited>", description: "live seats this root's manager admits per owner (default unlimited); kept for later starts" },
+  { name: "seat-cap", type: "string", value: "<n|unlimited>", description: "live seats this root's manager admits per owner (default unlimited); kept for later starts" }, managerMaxAgentsFlag,
   { name: "no-manager", type: "boolean", description: "broker-only boot: start the broker and, in auth mode, the delivery daemon, and no local manager (refuses on a mesh whose manager is live)" },
   { name: "serve", type: "string", value: "<endpoints>", description: "auth mode: the delivery daemon also serves these endpoints (comma-separated, for example artifacts); each is registered and bound before up reports success, and kept for later starts" },
   { name: "file", type: "string", short: "f", value: "<cotal.yaml>", description: "launch a whole mesh from a manifest" },
@@ -374,34 +380,7 @@ async function holdStack(root: string, space: string, start?: () => Promise<void
     if (failure) throw failure.error;
     if (requested) return;
   }
-  return new Promise<void>((resolveHold) => {
-    const observed = held ?? (() => { try { return readStackJournal(root)?.journal; } catch { return undefined; } })();
-    let stopping = false;
-    const checkLifetime = () => {
-      if (stopping) return;
-      const code = foregroundStackEnd(root, observed);
-      if (code === undefined) return;
-      stopping = true;
-      process.off("SIGINT", interrupt); process.off("SIGTERM", terminate); process.off("SIGHUP", hangup);
-      clearInterval(lifetime);
-      process.exitCode = code;
-      resolveHold();
-    }, lifetime = setInterval(checkLifetime, 1000);
-    const stop = (signal: "SIGINT" | "SIGTERM") => {
-      if (stopping) return;
-      stopping = true;
-      process.off("SIGINT", interrupt); process.off("SIGTERM", terminate); process.off("SIGHUP", hangup);
-      clearInterval(lifetime);
-      void stopForegroundStack(root, signal, false, observed?.space).finally(resolveHold);
-    };
-    const interrupt = () => stop("SIGINT");
-    const terminate = () => stop("SIGTERM");
-    const hangup = () => { checkLifetime(); if (!stopping) hangupForegroundStack(root, space, outsideCmd); };
-    process.on("SIGINT", interrupt); process.on("SIGTERM", terminate); process.on("SIGHUP", hangup);
-    releaseStart();
-    handOverStartupNotice();
-    releaseRestoreNotice?.();
-  });
+  return holdAfterStart(root, space, outsideCmd, held, releaseStart, releaseRestoreNotice);
 }
 
 /** The registered `up` command. When a background run is the main process of a systemd unit, it
@@ -412,7 +391,7 @@ export async function upCommand(args: ParsedArgs): Promise<void> {
   try {
     await up(args);
     // A run that started no process, such as one that found its stack running, still reconciles.
-    await seedBeforeLaunch();
+    await seedBeforeLaunch(true);
   } catch (error) {
     throw seedMovedFailure(error);
   }
@@ -450,6 +429,7 @@ export async function up(args: ParsedArgs, inheritedLock?: MaintenanceLock, fres
     const pin = args.values.file ? undefined : await localTlsDial(args.values.server as string | undefined, args.values.host as string | undefined);
     const root = args.values.root === undefined ? undefined : preparedUpRoot(String(args.values.root));
     const fresh = args.values.root === undefined ? freshFolderRoot(args.values) : undefined;
+    const skipped = fresh && !inheritedMachineHomeRoot() ? emptyAncestorRoot() : undefined;
     checkNewUpSpace(args.values.space, root ?? fresh);
     // Validate a seed before writing stack records only on the route that uses it.
     if (typeof args.values.channels === "string" && args.values.file) recordOperationWarning({ code: "MANIFEST_CHANNEL_SEED_IGNORED", target: null, message: "--channels is not used with -f. Set channels and defaults in the manifest." }, { echo: args.values.json !== true });
@@ -460,7 +440,8 @@ export async function up(args: ParsedArgs, inheritedLock?: MaintenanceLock, fres
     // every later step uses this folder. A run that stops before writing there removes it again.
     if (fresh) {
       createUpControlDirectory(fresh);
-      for (const line of hang("", `made ${join(fresh, ".cotal")} for this folder's records; the machine's home .cotal was not used`, terminalWidth(process.stderr), c.dim)) console.error(line);
+      if (skipped) noteSplitRoot(args.values.json === true);
+      else for (const line of hang("", `made ${join(fresh, ".cotal")} for this folder's records; the machine's home .cotal was not used`, terminalWidth(process.stderr), c.dim)) console.error(line);
     }
     const previousCwd = process.cwd();
     // Path flags still mean paths relative to the invoking directory, not the selected root.
@@ -481,6 +462,7 @@ export async function up(args: ParsedArgs, inheritedLock?: MaintenanceLock, fres
         restoreUpCwd(previousCwd);
         throw new CommandFailure("refused", "CONFLICT", "the selected --root changed before startup; no inherited workspace was used", { target: { root } });
       }
+      noteSelectedUpRoot(root);
     }
     try { return await withBrokerStartupDial(pin, () => runUp(invocation, previousCwd, inheritedLock, () => { adopted = true; }, freshTeamBoot, restoreSink, pin?.endpoint)); }
     catch (error) {
@@ -502,8 +484,8 @@ function unfinishedPreservedStop(root: string, space: string): CommandFailure {
   });
 }
 
-function retainedStartupPresentationRefusal(root: string): CommandFailure {
-  return new CommandFailure("refused", "UNSUPPORTED", "this startup uses the retained native launcher, which has no structured or plain receipt; nothing was started", { target: { root }, remedy: "use a fresh prepared root with static auth, --open, or plain-loopback --user-auth for the controller-owned stack, or omit --json/--plain" });
+function retainedStartupPresentationRefusal(target: { root: string; space?: string }, remedy: string): CommandFailure {
+  return new CommandFailure("refused", "UNSUPPORTED", "this startup uses the retained native launcher, which has no structured or plain receipt; nothing was started", { target, remedy });
 }
 
 async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: MaintenanceLock, onAdopt?: () => void, freshTeamBoot = false, restoreSink?: RestoreOutput, tlsEndpoint?: string): Promise<void> {
@@ -516,7 +498,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
     "tls-cert"?: string; "tls-key"?: string;
     "max-sessions"?: string;
     "manager-name"?: string;
-    "seat-cap"?: string;
+    "seat-cap"?: string; "max-agents"?: string;
     "no-manager"?: boolean;
     serve?: string;
     json?: boolean; plain?: boolean;
@@ -524,6 +506,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
     __ordinaryResumeAttempt?: string;
     __invokedRoot?: string;
     __folderNamed?: boolean;
+    __rootNoted?: boolean;
   };
   if (freshTeamBoot && (!values.file || values.restore || values.__restoreAttempt || values.__ordinaryResumeAttempt || values["rotate-sys"] || values["no-manager"])) throw new CommandFailure("refused", "USAGE_INVALID", "fresh team boot accepts one manifest and its selected lifetime, not a restore, rotation or manager-free override");
   if (values["manager-name"] !== undefined && (values.restore || values.file || values["no-manager"])) throw new CommandFailure("refused", "USAGE_INVALID", "--manager-name names the manager a plain `cotal up` starts; it cannot be combined with --restore, --file or --no-manager");
@@ -531,6 +514,9 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
   // `space create` and `down` refuse a root other local accounts can write, so `up` refuses it too,
   // before anything is written: a stack started there could not be stopped from it.
   protectedLocalDirectory(canonicalRoot(cotalRoot()), "the project root");
+  // A restore or a recorded maintenance attempt acts on this root before the split below can run.
+  const restoreQuiet = restoreSink !== undefined || (values.__restoreAttempt !== undefined && restoreSinks.has(values.__restoreAttempt));
+  if (values.restore !== undefined || (!values.file && readMaintenanceJournal(cotalRoot()))) noteFoundRoot(values, invokedFrom, restoreQuiet);
   if (values.restore !== undefined) {
     if (values.file || values.channels)
       throw new Error("--restore cannot be combined with --file/-f or --channels");
@@ -572,7 +558,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
       const wantUser = launch.mode === "user";
       publicExchangeArgs(values, wantUser);
       serviceEndpointsArgs(values, wantUser);
-      if (values.json || values.plain) throw retainedStartupPresentationRefusal(root);
+      if (values.json || values.plain) throw retainedStartupPresentationRefusal({ root, space: launch.space }, `repeat the original restore from the same working directory, removing only ${values.json ? "--json" : "--plain"}`);
       const transport = resolveTransport(values, undefined, root, { persist: false, quiet: true });
       assertTlsIntentServed(launch.server, transport, "--server");
       assertTlsAddressServed(launch.server, transport, root);
@@ -719,7 +705,8 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
           return;
         }
       } else if (journal && (journal.state === "commit-intent" || journal.state === "manager-committed" || journal.state === "degraded")) {
-        recoveredRestore = rehydratePreparedRestore(root, journal);
+        recoveredRestore = resumeInterruptedRestore(root, journal);
+        parseResumeInventory(journal.cut.attemptId, recoveredRestore.inventory);
         pendingRestores.set(recoveredRestore.attemptId, recoveredRestore);
       } else if (journal?.state === "active") {
         if (!isManagerCommittedRestore(journal))
@@ -739,7 +726,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
         const resume = readMaintenanceResumeDocument(root, journal.resume);
         const attemptId = `resume-${randomUUID()}`;
         const launch = resume.launch as { server?: unknown; storeDir?: unknown; maxFileStore?: unknown };
-        const agents = (resume.inventory as { agents?: Array<{ launch?: { runtime?: unknown } }> }).agents ?? [];
+        const agents = parseResumeInventory(journal.cut.attemptId, resume.inventory).agents;
         const runtimes = [...new Set(agents.map((agent) => agent.launch?.runtime).filter((value): value is string => typeof value === "string"))];
         if (runtimes.length > 1) throw new Error(`resume inventory requires multiple runtimes: ${runtimes.join(", ")}`);
         const resumeServer = typeof launch.server === "string" ? launch.server : DEFAULT_SERVER;
@@ -836,6 +823,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
         pendingOrdinaryResumes.set(attemptId, pending);
       } else if (journal && (journal.state === "resume-intent" || journal.state === "resume-active" || journal.state === "resume-committed" || journal.state === "resume-degraded")) {
         const resume = readMaintenanceResumeDocument(root, journal.resume);
+        parseResumeInventory(journal.cut.attemptId, resume.inventory);
         const launch = journal.ordinaryResume.launch as {
           server?: unknown; storeDir?: unknown; maxFileStore?: unknown; runtime?: unknown; detached?: unknown;
           serverName?: unknown; serverNonce?: unknown;
@@ -943,7 +931,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
           }, lock);
         } catch (error) {
           // The nested `up` released the inherited lock on its way out, so this takes its own.
-          markPendingResumeDegraded(recoveredRestore.attemptId, error instanceof Error ? error.message : String(error));
+          if (!(error instanceof LabelRecoveryRefusal)) markPendingResumeDegraded(recoveredRestore.attemptId, error instanceof Error ? error.message : String(error));
           throw error;
         }
         return;
@@ -1031,6 +1019,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
     } else {
       ensureRootForSpace(spaceForRoot, values.root !== undefined || values.json === true || values.plain === true);
     }
+    noteFoundRoot(values, invokedFrom, restoreQuiet);
   }
   // A running manager keeps the name it started with.
   const managerName = values["manager-name"] === undefined ? undefined : assertManagerName(values["manager-name"]);
@@ -1041,6 +1030,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
   }
   // The manager records this cap once it serves. A running manager keeps the cap it started with.
   const managerSeatCap = parseSeatCapFlag("--seat-cap", values["seat-cap"]);
+  const managerMaxAgents = resolveUpMaxAgents(values["max-agents"], cotalRoot(), values.space ?? folderSpace(), noManager || Boolean(values.file));
   if (managerSeatCap !== undefined) {
     const capped = { root: cotalRoot(), space: values.space ?? folderSpace() };
     if ((readManagerSeatCap(capped) ?? DEFAULT_SEAT_CAP) !== managerSeatCap && managerRecordState(capped.space, capped.root).state === "alive")
@@ -1081,7 +1071,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
   // `quiet` suppresses the serving/inheriting lines until that commit (or a dry-run announce).
   // An unprepared manifest preview reads no home policy: applying from this folder would first
   // require its own project root, while dry-run must write nothing to create one.
-  const previewRoot = values.file && values["dry-run"] && !values.root && inheritedMachineHomeRoot() ? process.cwd() : undefined;
+  const previewRoot = values.file && values["dry-run"] && !values.root && (inheritedMachineHomeRoot() || emptyAncestorRoot()) ? process.cwd() : undefined;
   const meshRoot = previewRoot ?? cotalRoot();
   const ownerHome = legacyStackOtherHome(meshRoot);
   if (ownerHome !== undefined) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "this folder's running stack belongs to another Cotal home; nothing was started", { target: { root: meshRoot, home: ownerHome }, remedy: stackHomeRemedy(ownerHome) });
@@ -1128,7 +1118,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
       const prepare = async () => {
         try {
           const stackServer = values.server ?? readStackJournal(meshRoot)?.journal.server ?? localMeshesForRoot(meshRoot).find((m) => m.space === stackSpace)?.server ?? await unrecordedStackServer(meshRoot, stackSpace, values.host);
-          return await stackUp({ maintenanceLock: stackLock, root: meshRoot, space: stackSpace, server: stackServer, transport, runtime: values.runtime ?? "pty", noManager, managerSeatCap, ...(stackMode ? { mode: stackMode } : {}), ...(values.idp ? { idp: values.idp } : {}), ...(values.host ? { host: values.host } : {}), ...(values["store-dir"] ? { storeDir: values["store-dir"] } : {}), ...(values["rotate-sys"] ? { rotateSys: true } : {}), ...(values["recreate-membership-store"] ? { recreateMembershipStore: true } : {}), ...(values["recreate-issued-stores"] !== undefined ? { recreateIssuedStores: resolve(values["recreate-issued-stores"]) } : {}), ...(maxFileStore !== undefined ? { maxFileStore } : {}), ...(logFile !== undefined ? { logFile } : {}), ...(logfileSizeLimit !== undefined ? { logfileSizeLimit } : {}), ...(logfileMaxNum !== undefined ? { logfileMaxNum } : {}), ...(authTimeout !== undefined ? { authTimeout } : {}), ...(maxPayload !== undefined ? { maxPayload } : {}), ...(accountResolver !== undefined ? { accountResolver } : {}), ...(maxSessions !== undefined ? { maxSessions } : {}), ...(serve ? { serve } : {}), ...(values.channels ? { channels: values.channels } : {}), ...(values.__invokedRoot ? { invokedRoot: values.__invokedRoot } : {}), foreground: values.foreground === true, presentation,
+          return await stackUp({ maintenanceLock: stackLock, root: meshRoot, space: stackSpace, server: stackServer, transport, runtime: values.runtime ?? "pty", noManager, managerSeatCap, managerMaxAgents, ...(stackMode ? { mode: stackMode } : {}), ...(values.idp ? { idp: values.idp } : {}), ...(values.host ? { host: values.host } : {}), ...(values["store-dir"] ? { storeDir: values["store-dir"] } : {}), ...(values["rotate-sys"] ? { rotateSys: true } : {}), ...(values["recreate-membership-store"] ? { recreateMembershipStore: true } : {}), ...(values["recreate-issued-stores"] !== undefined ? { recreateIssuedStores: resolve(values["recreate-issued-stores"]) } : {}), ...(maxFileStore !== undefined ? { maxFileStore } : {}), ...(logFile !== undefined ? { logFile } : {}), ...(logfileSizeLimit !== undefined ? { logfileSizeLimit } : {}), ...(logfileMaxNum !== undefined ? { logfileMaxNum } : {}), ...(authTimeout !== undefined ? { authTimeout } : {}), ...(maxPayload !== undefined ? { maxPayload } : {}), ...(accountResolver !== undefined ? { accountResolver } : {}), ...(maxSessions !== undefined ? { maxSessions } : {}), ...(serve ? { serve } : {}), ...(values.channels ? { channels: values.channels } : {}), ...(values.__invokedRoot ? { invokedRoot: values.__invokedRoot } : {}), foreground: values.foreground === true, presentation,
             simpleTargetedStartup: Object.entries(args.values).every(([key, value]) => value === undefined ||
               ["space", "root", "detach", "foreground", "no-manager", "plain", "json", "__invokedRoot", "__folderNamed"].includes(key)),
             managerName, retryAtRecordedAddress: () => retryRecordedStackAddress(args.raw, invokedFrom), retryAtAnotherAddress: (host) => retryStackAddress(args.raw, invokedFrom, stackServer, host),
@@ -1151,7 +1141,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
   // A bare one in a folder holding the records of a space registered for another folder does not take
   // that name over, as `down` there does not stop it.
   if (!values.file && values.space === undefined) await refuseRecordsElsewhere(meshRoot);
-  if (!values.file && (values.json || values.plain)) throw retainedStartupPresentationRefusal(meshRoot);
+  if (!values.file && (values.json || values.plain)) throw retainedStartupPresentationRefusal({ root: meshRoot }, "use a fresh prepared root with static auth, --open, or plain-loopback --user-auth for the controller-owned stack, or omit --json/--plain");
   // `up -f cotal.yaml` is a distinct path: bring up a FRESH mesh described by a manifest (broker +
   // channels + booted agents). It owns the whole space; the additive team deploy route is separate.
   // CLI flags override the manifest (flag > manifest > default) so the same file runs at a different
@@ -1344,7 +1334,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
                   `✗ mesh "${repairSpace}" is recorded at ${server} with store ${heldForRepair.storeDir} - a stopped broker can't change --store-dir (it is fixed at start); repair it with \`cotal up --store-dir ${heldForRepair.storeDir}\`, or \`cotal down\` it first`,
                 ),
               );
-              process.exit(1);
+              exitRecorded("refused", "CONFLICT", "a stopped broker cannot change its recorded store directory");
             }
           } else if (heldForRepair.storeDir !== undefined) {
             values["store-dir"] = heldForRepair.storeDir;
@@ -1374,39 +1364,17 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
     if (interrupted)
       throw new CommandFailure("refused", "CONFLICT", `the broker this folder started for "${interrupted.space}" still runs at ${interrupted.server} (pid ${interrupted.pid}), and no space is registered for it because the start that launched it did not finish; nothing was started`, { target: { root: cotalRoot(), space: interrupted.space, server: interrupted.server, pid: interrupted.pid }, remedy: "stop it with `cotal down`, then repeat your startup command with the same options from this folder" });
     const restoredAttempt = resumeAttempt ? pendingRestores.get(resumeAttempt) : undefined;
-    if (restoredAttempt?.reentry) {
-      if (!restoredAttempt.listenerProof)
-        throw new Error(`restore attempt ${resumeAttempt} re-entry has no bound listener proof; preserving recovery state`);
-      const ownerStatus = localProcessOwnerStatus(restoredAttempt.listenerProof.processOwner);
-      if (ownerStatus === "alive") {
+    if (restoredAttempt) {
+      if (await assertRestoreStoreOpenable(restoredAttempt) === "adopt") {
         await provePreparedRestoreListener(restoredAttempt);
+        deferRestoreLabelSeal(restoredAttempt, startupLock!);
         await adoptProvenListener(restoredAttempt, restoredAttempt.targetPath, "proven restore listener", startupLock);
+        if (!restoreSinks.has(restoredAttempt.attemptId)) printRestoreReceipt(restoredAttempt, values.__invokedRoot);
         return;
       }
-      if (ownerStatus === "unknown")
-        throw new Error(`restore attempt ${resumeAttempt} listener ownership is ambiguous; refusing replacement`);
-      if (restoredAttempt.managerCommit)
-        throw new Error(`restore attempt ${resumeAttempt} is manager-committed but its bound listener is dead; preserving the commit token and retained suppression`);
-      if (await isReachable(restoredAttempt.server))
-        throw new Error(`restore attempt ${resumeAttempt} refuses the occupied foreign listener at ${restoredAttempt.server}`);
-      replacePreparedDeadRestoreListener(restoredAttempt, startupLock);
-    } else if (restoredAttempt) {
-      // No listener is bound. An interrupted spawn may still be opening the restored store, so a
-      // process naming the attempt must be gone. When command lines cannot be read, the attempt's
-      // spawn mark and the published pid's creation-time pin decide. A recorded spawn with no
-      // published pid refuses. A pin that does not match is a reused pid and does not block.
-      const naming = process.env.COTAL_SMOKE_UNREADABLE_PROCESSES === "1"
-        ? { kind: "unreadable" as const, why: "process command lines were not read" }
-        : processesNaming(restoredAttempt.attemptId);
-      if (naming.kind === "unreadable") {
-        const refusal = unreadableUnboundRestoreRefusal(restoredAttempt.root, restoredAttempt.attemptId, restoredAttempt.serverName, naming.why);
-        if (refusal) throw new Error(refusal);
-      }
-      if (naming.kind === "pids" && naming.pids.length)
-        throw new Error(`restore attempt ${resumeAttempt} re-entry has no bound listener proof, and process ${naming.pids.join(", ")} started for it still runs; stop it, then run \`${displayCmd()} up\` again; preserving recovery state`);
-      if (await isReachable(restoredAttempt.server))
-        throw new Error(`restore attempt ${resumeAttempt} refuses the occupied foreign listener at ${restoredAttempt.server}`);
-      rearmUnboundRestore(restoredAttempt, startupLock);
+      await completeRestoreLabelRecovery(restoredAttempt, startupLock);
+      if (restoredAttempt.reentry) replacePreparedDeadRestoreListener(restoredAttempt, startupLock);
+      else rearmUnboundRestore(restoredAttempt, startupLock);
     }
     const ordinaryAttempt = resumeAttempt ? pendingOrdinaryResumes.get(resumeAttempt) : undefined;
     if (ordinaryAttempt?.adoptProof) {
@@ -1460,7 +1428,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
             `✗ mesh "${held.space}" is already running at ${server} - a running broker can't rotate its system account (it would keep serving the retired one); \`cotal down\` it first, then \`cotal up --rotate-sys\``,
           ),
         );
-        process.exit(1);
+        exitRecorded("refused", "LIFECYCLE_BLOCKED", "a running broker cannot rotate its system account");
       }
       if (values["recreate-issued-stores"] !== undefined)
         throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `mesh "${held.space}" is already running at ${server}, and its issued-authority stores are recreated only on a fresh broker start, before any issuer runs; nothing was changed`, { target: { space: held.space }, remedy: "stop the stack first, then run `cotal up --recreate-issued-stores <backup-dir>` again" });
@@ -1490,7 +1458,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
             `✗ mesh "${held.space}" is already running at ${server} - a running broker can't change its transport; \`cotal down\` it first, then \`cotal up --tls-cert <cert> --tls-key <key>\``,
           ),
         );
-        process.exit(1);
+        exitRecorded("refused", "LIFECYCLE_BLOCKED", "a running broker cannot change its transport");
       }
       // The store cap is fixed when nats-server reads its config, and nats-server refuses a reload
       // from its dynamic cap to an explicit one. This branch starts nothing, so a different cap can
@@ -1501,7 +1469,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
             `✗ mesh "${held.space}" is already running at ${server} - a running broker can't change --max-file-store (it is fixed at start); \`cotal down\` it first, then \`cotal up --max-file-store ${maxFileStore}\``,
           ),
         );
-        process.exit(1);
+        exitRecorded("refused", "LIFECYCLE_BLOCKED", "a running broker cannot change its file store limit");
       }
       // So is the auth callout timeout: the running broker keeps the one it was started with, which
       // its broker policy records.
@@ -1513,7 +1481,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
             `✗ mesh "${held.space}" is already running at ${server} - a running broker can't change --auth-timeout (it is fixed at start); \`cotal down\` it first, then \`cotal up --user-auth --auth-timeout ${authTimeout}\``,
           ),
         );
-        process.exit(1);
+        exitRecorded("refused", "LIFECYCLE_BLOCKED", "a running broker cannot change its auth timeout");
       }
       // And so is the payload limit, which the same record carries.
       if (maxPayload !== undefined && maxPayload !== (runningPolicy?.maxPayload ?? NATS_DEFAULT_MAX_PAYLOAD)) {
@@ -1522,7 +1490,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
             `✗ mesh "${held.space}" is already running at ${server} - a running broker can't change --max-payload (it is fixed at start); \`cotal down\` it first, then \`cotal up${noManager ? " --no-manager" : ""} --max-payload ${maxPayload}\``,
           ),
         );
-        process.exit(1);
+        exitRecorded("refused", "LIFECYCLE_BLOCKED", "a running broker cannot change its maximum payload");
       }
       // nats-server switches account resolvers only at start, and refuses a reload that changes one.
       if (accountResolver !== undefined && accountResolver !== (runningPolicy?.accountResolver ?? "memory")) {
@@ -1531,7 +1499,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
             `✗ mesh "${held.space}" is already running at ${server} - a running broker can't change --account-resolver (nats-server switches resolvers only at start); \`cotal down\` it first, then \`cotal up --account-resolver ${accountResolver}\``,
           ),
         );
-        process.exit(1);
+        exitRecorded("refused", "LIFECYCLE_BLOCKED", "a running broker cannot change its account resolver");
       }
       // A bare refresh adds the manager this broker was started without. The manager publishes its
       // contract on the limit the broker already serves, so a recorded one below the floor is refused
@@ -1544,7 +1512,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
           ),
         );
         console.error(`  From the stack's project root, run \`cotal down --yes\`, then \`cotal up --max-payload ${NATS_DEFAULT_MAX_PAYLOAD}\`, or keep it broker-only with \`cotal up --no-manager\`.`);
-        process.exit(1);
+        exitRecorded("refused", "USAGE_INVALID", "the maximum payload is below what the manager needs to start");
       }
       // The store directory is fixed the same way: an explicit --store-dir on a live refresh can
       // only be refused when it disagrees with what the running broker actually opened. Absent
@@ -1555,7 +1523,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
             `✗ mesh "${held.space}" is already running at ${server} - a running broker can't change --store-dir (it is fixed at start); \`cotal down\` it first, then \`cotal up --store-dir ${resolve(values["store-dir"])}\``,
           ),
         );
-        process.exit(1);
+        exitRecorded("refused", "LIFECYCLE_BLOCKED", "a running broker cannot change its store directory");
       }
       // `--max-sessions` is fixed when the manager starts. A refresh reuses a live manager as-is
       // (`ensureManager` returns immediately), then used to persist the requested ceiling anyway.
@@ -1570,7 +1538,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
               `✗ mesh "${held.space}" is already running at ${server} - a running manager can't change --max-sessions (it is fixed at start); \`cotal down\` it first, then \`cotal up --max-sessions ${maxSessions}\``,
             ),
           );
-          process.exit(1);
+          exitRecorded("refused", "LIFECYCLE_BLOCKED", "a running manager cannot change its session limit");
         }
       }
       // `--no-manager` on a refresh whose manager is LIVE is the same class of refusal: this branch
@@ -1588,7 +1556,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
               `✗ mesh "${held.space}" is already running at ${server} with a live manager - \`cotal up --no-manager\` will not keep or stop one, and this stack has no command that stops only its manager; \`cotal down\` stops the whole stack, then \`cotal up --no-manager --space ${held.space}\` starts it broker-only`,
             ),
           );
-          process.exit(1);
+          exitRecorded("refused", "LIFECYCLE_BLOCKED", "a broker-only start cannot keep or stop a live manager");
         }
       }
       // Live INFO must agree with the recorded/requested transport. A bare refresh that greets
@@ -1602,7 +1570,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
             `✗ mesh "${held.space}" at ${server} is recorded/expected TLS-required but the live listener is plaintext - refuse rather than claim it is up; \`cotal down\` then \`cotal up --tls-cert <cert> --tls-key <key>\` (or fix the broker)`,
           ),
         );
-        process.exit(1);
+        exitRecorded("refused", "CONFLICT", "the live listener is plaintext but the mesh requires TLS");
       }
       if (!wantTls && liveTls === true) {
         console.error(
@@ -1610,7 +1578,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
             `✗ mesh "${held.space}" at ${server} is serving TLS but this mesh is recorded plaintext - \`cotal down\` then re-up with matching flags`,
           ),
         );
-        process.exit(1);
+        exitRecorded("refused", "CONFLICT", "the live listener serves TLS but the mesh is recorded plaintext");
       }
       // #286: reconcile the presence/lease bucket TTLs, HERE, before the success line.
       //
@@ -1637,7 +1605,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
           spaceAuth = await getSpaceAuth(workspaceSecretStore(root), held.space);
           if (!spaceAuth) {
             stderrLine("✗ ", `mesh "${held.space}" has no trust material under ${authDir(root)} - cannot reconcile its Memory buckets and lease TTLs; restore or re-provision \`.cotal/auth\``, c.red);
-            process.exit(1);
+            exitRecorded("refused", "PERMISSION_DENIED", "the running mesh has no trust material in this root");
           }
           // Ephemeral, reconcile-only, discarded with the connection. Same enumerated `provisioner`
           // scope the create path mints — no principal gains authority it did not already have, since
@@ -1663,7 +1631,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
       } catch (e) {
         if (isCommandFailure(e) && e.code === "LIFECYCLE_BLOCKED") throw e;
         stderrLine("✗ ", `mesh "${held.space}" is running at ${server} but its Memory buckets and lease TTLs could not be reconciled: ${(e as Error).message}`, c.red);
-        process.exit(1);
+        exitRecorded("failed", "OPERATION_FAILED", "the stores of the running mesh could not be reconciled");
       }
       // A refresh is a receipt like any other start: it names its mesh before it says anything
       // about it, and ends with the steps to take. It used to print this one green line alone, so
@@ -1681,7 +1649,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
         const auth = await getSpaceAuth(workspaceSecretStore(root), held.space);
         if (!auth) {
           stderrLine("✗ ", `mesh "${held.space}" is user-auth but this root has no trust material under ${authDir(root)} - \`cotal down\` it, restore or re-provision \`.cotal/auth\`, then \`cotal up --user-auth\``, c.red);
-          process.exit(1);
+          exitRecorded("refused", "PERMISSION_DENIED", "the running mesh has no trust material in this root");
         }
         const stateDir = userAuthStateDir(root, held.space);
         let prepared: AuthPrepared;
@@ -1696,13 +1664,13 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
           });
         } catch (e) {
           stderrLine("✗ ", `${(e as Error).message}`, c.red);
-          process.exit(1);
+          exitRecorded("failed", "OPERATION_FAILED", "the user-auth service could not be prepared");
         }
         startAuth = async () => {
           const svc = await startUserAuthService(held.space, server, { prepared, stateDir }, [...publicExchange, ...authTimeoutArgs(runningTimeout)]);
           userAuth = svc.userAuth;
           // The refresh IS the recovery command — a heal that didn't heal must not exit 0.
-          if (!svc.ok) process.exitCode = 1;
+          if (!svc.ok) recordDegraded("the user-auth service did not become ready");
         };
       }
       // Re-ensure the control plane on a refresh, in every mode, under the decision the first boot
@@ -1738,10 +1706,10 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
         maxSessions: maxSessionsFor(held.space, maxSessions),
         ...(serveFor(held.space, serve) ? { serve: serveFor(held.space, serve) } : {}),
         managerName,
-        managerSeatCap,
+        managerSeatCap, managerMaxAgents,
         noManager,
       }, startAuth);
-      if (!controlPlane) process.exitCode = 1;
+      if (!controlPlane) recordDegraded("the control plane did not come up");
       // #883: a refresh that HEALED a missing manager must say so — the summary line otherwise reads
       // identically to a refresh that found everything already up, and the operator cannot tell which
       // world they are in without a second command. Only here does a started manager mean one was
@@ -1780,7 +1748,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
         c.red(`✗ ${server} is answering and it is not this root's recorded mesh (${registeredAt ?? occupant})`) +
           c.dim(" - `--rotate-sys` will not start on another port around an unidentified broker: it may be serving this root's own server.conf and JetStream store. Stop whatever is listening there (`cotal down` if it was started here), then rotate."),
       );
-      process.exit(1);
+      exitRecorded("refused", "CONFLICT", "an unidentified listener holds the requested broker address");
     }
     if (values.server === undefined && (!held || held.root !== root)) {
       const next = await serverWithFreePort(server, host);
@@ -1792,7 +1760,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
           `✗ ${server} is ${occupied} - to run "${space}" use \`--server nats://${host}:<port>\` with a free port`,
         ),
       );
-      process.exit(1);
+      exitRecorded("refused", "CONFLICT", "the requested broker address is already in use");
     }
   }
   const openMaxPayload = values.open ? maxPayload ?? readBrokerPolicy(cotalRoot())?.maxPayload : undefined;
@@ -1816,6 +1784,9 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
     else refuseMissingNamedStore(resolve(values["store-dir"]));
     checkStartStore(values["store-dir"], values.space ?? folderSpace());
   }
+  // Cold start of a store a restore left active: every check above showed that nothing else holds it.
+  const activeRestore = resumeAttempt ? undefined : readMaintenanceJournal(cotalRoot());
+  if (activeRestore?.state === "active") await assertActiveRestoreLabels(cotalRoot(), activeRestore, startupLock!);
   const restored = resumeAttempt ? pendingRestores.get(resumeAttempt) : undefined;
   const quietRestore = restored !== undefined && restoreSinks.has(restored.attemptId);
   const boundListener: DetachOpts["boundListener"] = restored ? {
@@ -1868,7 +1839,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
       maxSessions,
       ...(serve ? { serve } : {}),
       managerName,
-      managerSeatCap,
+      managerSeatCap, managerMaxAgents,
       noManager,
       resumeAttempt,
       resumeCommit: commitTokenHandoff(cotalRoot(), (restored?.managerCommit ?? ordinaryAttempt?.managerCommit) !== undefined, startupLock),
@@ -1894,7 +1865,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
     // A user mesh whose auth service never became ready, or a mesh whose control plane is degraded,
     // is recorded + running, but this `up` did NOT deliver what was asked — automation must see that
     // in the exit code, as it does on a refresh, not only in the line printed above.
-    if (!authService || !controlPlane) process.exitCode = 1;
+    if (!authService || !controlPlane) recordDegraded(!authService ? "the user-auth service did not become ready" : "the control plane did not come up");
     await completeResumeActivation(
       resumeAttempt,
       controlPlane && authService,
@@ -2023,7 +1994,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
       maxSessions,
       ...(serve ? { serve } : {}),
       managerName,
-      managerSeatCap,
+      managerSeatCap, managerMaxAgents,
       maxFileStore,
       publicExchange,
       resumeAttempt,

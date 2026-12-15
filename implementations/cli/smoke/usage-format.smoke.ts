@@ -91,6 +91,11 @@ const usageShape = (r: ReturnType<typeof run>, message: RegExp) =>
 
 const parser = run(["status", "--bogus"]);
 check("control: a parser usage error has the documented shape", usageShape(parser, /Unknown option '--bogus'/), shown(parser));
+for (const [verb, option] of [["attach", "--no-reconnect"], ["stop", "--plain"]] as const) {
+  const refusal = run([verb, "--name=-reviewer", "--space", "fixture", option, "--on="]);
+  const example = /`cotal (?:attach|stop) ([^`]+) --on <instance>`/.exec(refusal.stderr)?.[1];
+  check(`${verb} pin repair keeps a leading dash in the agent name`, refusal.status === 1 && example?.includes("--name=-reviewer") === true && example.includes(option) && example.includes("--space fixture"), shown(refusal));
+}
 const dottedOperand = run(["version", "release.3"]);
 check("an unexpected positional keeps the full value in its refusal",
   usageShape(dottedOperand, /^✗ Unexpected argument 'release\.3'\n/m) && dottedOperand.stderr.includes("\ncotal version\n"), shown(dottedOperand));
@@ -161,6 +166,24 @@ for (const args of [
   check(`space add with a name and ${args.includes("--file") ? "--file" : "--server"} tells the caller to drop an unknown option`,
     refusal.status === 1 && refusal.stderr === "" && error?.code === "USAGE_INVALID"
     && error.message === "Unknown option '--no-such-option'" && error.remedy === "drop the unknown option", shown(refusal));
+}
+{
+  const refusal = run(["pending", "sample", "-s", "another-space", "--limit", "1", "--json"]);
+  const error = parsed(refusal)?.error;
+  check("pending names the space option without discarding its value", refusal.status === 1 && error?.code === "USAGE_INVALID"
+    && error.message === "Unknown option '-s'" && error.remedy?.includes("use --space <space> and keep the recipient name") === true, shown(refusal));
+}
+for (const recipient of [["--to", "general"], ["--to=general"]]) {
+  const refusal = run(["history", ...recipient, "--limit", "4", "--json"]);
+  const error = parsed(refusal)?.error;
+  check(`history ${recipient[0]} points to filters without treating the recipient as a channel`, refusal.status === 1 && error?.code === "USAGE_INVALID"
+    && /^history cannot filter by recipient\. See `(?:pnpm )?cotal history --help` for supported filters$/.test(error.remedy ?? ""), shown(refusal));
+}
+for (const body of [["sample"], ["--file", "sample.txt"], ["--stdin"]]) {
+  const refusal = run(["send", "-c", "general", ...body, "--dry-run", "--json"]);
+  const error = parsed(refusal)?.error;
+  check(`send --dry-run with ${body[0]} points to help rather than a real send`, refusal.status === 1 && error?.code === "USAGE_INVALID"
+    && /^send has no dry run; nothing was sent\. See `(?:pnpm )?cotal send --help` for supported options$/.test(error.remedy ?? ""), shown(refusal));
 }
 for (const words of [["sample", "--dry-run"], ["--self", "--force", "--dry-run"], ["--unlisted-stop-option"]]) {
   const refusal = run(["stop", ...words, "--json"]);
@@ -1160,7 +1183,7 @@ const confirmShape = (r: ReturnType<typeof run>, message: RegExp, remedy: string
   r.status === 1 && r.stdout === "" && /^✗ /m.test(r.stderr) && message.test(r.stderr) && r.stderr.includes(remedy) && !/Usage|Options/.test(r.stderr);
 for (const [args, message, remedy] of [
   [["persona", "remove", "p1"], /removing 'p1' .* requires --yes/, "confirm with `cotal persona remove p1 --yes`"],
-  [["history", "clear", "--dms"], /history clear requires --yes/, "then confirm it with `cotal history clear --dms --yes`"],
+  [["history", "clear", "--space", "confirmation", "--dms"], /history clear requires --yes/, "then confirm it with `cotal history clear --space confirmation --dms --yes`"],
   [["space", "delete", "delete-target"], /live space deletion requires a terminal/, "then run `cotal space delete delete-target --yes`"],
   [["reset", "store", "nosuch"], /reset store needs a terminal confirmation/, "then run `cotal reset store nosuch --yes`"],
   [["reset", "space", "nosuch"], /reset space needs a terminal confirmation/, "then run `cotal reset space nosuch --yes`"],

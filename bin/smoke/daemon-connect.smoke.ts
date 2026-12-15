@@ -41,7 +41,7 @@ import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { skipSuite } from "@cotal-ai/smoke-kit";
+import { skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
 import { peerCredentials } from "@cotal-ai/seat";
 import { saveIdpSession } from "@cotal-ai/auth";
 import { recordMesh, userAuthStateDir, type MeshEntry } from "@cotal-ai/workspace";
@@ -205,7 +205,8 @@ try {
         check(`C3b rejected session with expiry ${expiresAt} needs sign-in`, resultOf(r).outcome === "not-signed-in", r);
         check("C3b one token exchange, no authority request or identity", tokenRequests === before + 1 && hits.length === 0 && identityFiles().length === 0);
       }
-      for (const [a, outcome] of [["hang", "unreachable"], [{ status: 503 }, "refused"], [{ status: 200, body: {} }, "refused"]] as const) {
+      // A busy or failing provider is unreachable, as the account poll treats it.
+      for (const [a, outcome] of [["hang", "unreachable"], [{ status: 503 }, "unreachable"], [{ status: 429 }, "unreachable"], [{ status: 200, body: {} }, "refused"]] as const) {
         idpAnswer = a;
         const r = await ask(paths.socket, { op: "connect-check", space: "ready" });
         check(`C3b provider failure is ${outcome}, not a rejected sign-in`, resultOf(r).outcome === outcome, r);
@@ -332,7 +333,7 @@ try {
     await cell("C12 the CLI through the composition root", async () => {
       answer = { status: 200, body: { v: 1, kind: "service-endpoint-authority-info", space: "ready", accountPublicKey: ACCOUNT_A } };
       const child = spawn(join(repo, "node_modules", ".bin", "tsx"), [join(repo, "bin", "cotal.ts"), "daemon", "connect-check", "--space", "ready", "--json"], {
-        cwd: root, env: { ...process.env, XDG_RUNTIME_DIR: rtDir, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1" }, stdio: ["ignore", "pipe", "pipe"],
+        cwd: root, env: smokeTelemetryEnv({ ...process.env, XDG_RUNTIME_DIR: rtDir, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1" }), stdio: ["ignore", "pipe", "pipe"],
       });
       let out = "", err = "";
       child.stdout.on("data", (b) => { out += String(b); });

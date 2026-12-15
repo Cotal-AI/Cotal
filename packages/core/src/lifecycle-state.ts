@@ -16,6 +16,7 @@ import { EpEnvelopeError } from "./endpoint-envelope.js";
 import { LIFECYCLE_HEAD, UID_RESERVATION, recordAtomicKey, decodeRecordJson } from "./endpoint-records.js";
 import { assertLifecycleToken, endpointNameOf, endpointToken } from "./endpoint-subjects.js";
 import { parsePrincipalKey, isPrincipalOwnerToken } from "./subjects.js";
+import { isUserNkey } from "./identity.js";
 
 const isRec = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
 const uint = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
@@ -281,12 +282,30 @@ export interface EndpointRepairCursor {
   holders: string[];
   /** Holders whose eviction was already verified under THIS binding. Subset of `holders`. */
   verified: string[];
+  /** With broker revocation only (SPEC 13.1): the sorted unique superseded user keys this freeze revokes, */
+  userKeys?: string[];
+  /** those the broker has applied, */
+  revokedKeys?: string[];
+  /** those verified absent from the broker, */
+  verifiedKeys?: string[];
+  /** and the pre-upgrade row whose key was recovered from the retained credential, by `credentialId`. */
+  recoveredCredentialId?: string;
+}
+
+/** A sorted unique list of user keys from a repair cursor, or a refusal. */
+function cursorKeys(raw: unknown, key: string, field: string): string[] {
+  if (!Array.isArray(raw) || raw.some((k) => !isUserNkey(k)))
+    throw new EpEnvelopeError("internal", `the repair cursor ${key} ${field} is not an array of user keys`);
+  const sorted = [...new Set(raw as string[])].sort();
+  if (sorted.length !== raw.length || sorted.some((k, i) => k !== raw[i]))
+    throw new EpEnvelopeError("internal", `the repair cursor ${key} ${field} are not unique and sorted`);
+  return sorted;
 }
 
 export function parseEndpointRepairCursor(raw: Uint8Array, key: string): EndpointRepairCursor {
   const o = decodeRecordJson(raw, key);
   if (!isRec(o)) throw new EpEnvelopeError("internal", `the repair cursor ${key} is not an object`);
-  const allowed = new Set(["v", "opId", "freezeToken", "holders", "verified"]);
+  const allowed = new Set(["v", "opId", "freezeToken", "holders", "verified", "userKeys", "revokedKeys", "verifiedKeys", "recoveredCredentialId"]);
   for (const k of Object.keys(o)) if (!allowed.has(k)) throw new EpEnvelopeError("internal", `the repair cursor ${key} carries the unknown field "${k}" (closed schema)`);
   if (o.v !== 1 || typeof o.opId !== "string" || !uint(o.freezeToken) || o.freezeToken < 1)
     throw new EpEnvelopeError("internal", `the repair cursor ${key} does not validate (v/opId/freezeToken)`);
@@ -320,7 +339,24 @@ export function parseEndpointRepairCursor(raw: Uint8Array, key: string): Endpoin
   } catch {
     throw new EpEnvelopeError("internal", `the repair cursor key ${key} does not rebuild from its endpoint/instanceId`);
   }
-  return { v: 1, opId: o.opId, freezeToken: o.freezeToken, holders: sortedHolders, verified: sortedVerified };
+  const keyed: Pick<EndpointRepairCursor, "userKeys" | "revokedKeys" | "verifiedKeys" | "recoveredCredentialId"> = {};
+  if (o.userKeys !== undefined) {
+    const userKeys = cursorKeys(o.userKeys, key, "userKeys");
+    const revokedKeys = cursorKeys(o.revokedKeys ?? [], key, "revokedKeys");
+    const verifiedKeys = cursorKeys(o.verifiedKeys ?? [], key, "verifiedKeys");
+    const all = new Set(userKeys);
+    if (revokedKeys.some((k) => !all.has(k)) || verifiedKeys.some((k) => !revokedKeys.includes(k)))
+      throw new EpEnvelopeError("internal", `the repair cursor ${key} records a key revoked or verified outside the bound key set, or verified before revoked`);
+    Object.assign(keyed, { userKeys, revokedKeys, verifiedKeys });
+  } else if (o.revokedKeys !== undefined || o.verifiedKeys !== undefined) {
+    throw new EpEnvelopeError("internal", `the repair cursor ${key} records key progress without a bound key set`);
+  }
+  if (o.recoveredCredentialId !== undefined) {
+    if (typeof o.recoveredCredentialId !== "string" || !o.recoveredCredentialId || o.userKeys === undefined)
+      throw new EpEnvelopeError("internal", `the repair cursor ${key} carries a malformed recoveredCredentialId`);
+    keyed.recoveredCredentialId = o.recoveredCredentialId;
+  }
+  return { v: 1, opId: o.opId, freezeToken: o.freezeToken, holders: sortedHolders, verified: sortedVerified, ...keyed };
 }
 
 // ---- the endpoint-instance issuance gate (auth store, endpoint family `epgate.<endpoint>.<instanceId>`) ----
@@ -415,6 +451,12 @@ export interface CredentialLedgerRow {
   /** Monotonic: `active → revoked` only; a revoked row is never deleted. */
   state: "active" | "revoked";
   exp: number;
+  /** The user public key the credential authenticates as, recorded at issuance so a revocation can
+   *  name it at the broker. Absent on rows written before it was recorded; a key is never derived
+   *  from `holderPrincipal` (SPEC 13.1). */
+  credentialKey?: string;
+  /** The credential's issue time (JWT `iat`, Unix seconds), recorded with `credentialKey`. */
+  iat?: number;
 }
 
 /** Parse + validate a ledger row at its consuming boundary — closed schema, and the embedded
@@ -423,13 +465,15 @@ export interface CredentialLedgerRow {
 export function parseLedgerRow(raw: Uint8Array, key: string): CredentialLedgerRow {
   const o = decodeRecordJson(raw, key);
   if (!isRec(o)) throw new EpEnvelopeError("internal", `the credential-ledger row ${key} is not an object`);
-  const allowed = new Set(["credentialId", "holderPrincipal", "lifecycleUid", "endpoint", "serviceConnection", "sourceChain", "state", "exp"]);
+  const allowed = new Set(["credentialId", "holderPrincipal", "lifecycleUid", "endpoint", "serviceConnection", "sourceChain", "state", "exp", "credentialKey", "iat"]);
   for (const k of Object.keys(o)) if (!allowed.has(k)) throw new EpEnvelopeError("internal", `the credential-ledger row ${key} carries the unknown field "${k}" (closed schema, SPEC 13.1)`);
   if (
     typeof o.credentialId !== "string" || typeof o.holderPrincipal !== "string" || typeof o.lifecycleUid !== "string" ||
     (o.state !== "active" && o.state !== "revoked") || !uint(o.exp)
   )
     throw new EpEnvelopeError("internal", `the credential-ledger row ${key} does not validate (id/holder/uid/state/exp); a garbled row never authorizes (SPEC 13.1)`);
+  if ((o.credentialKey !== undefined && !isUserNkey(o.credentialKey)) || (o.iat !== undefined && !uint(o.iat)) || ((o.credentialKey === undefined) !== (o.iat === undefined)))
+    throw new EpEnvelopeError("internal", `the credential-ledger row ${key} carries a malformed credentialKey/iat (a user public key and its issue time, recorded together, SPEC 13.1)`);
   try {
     assertSourceChain(o.sourceChain, `row ${key} sourceChain`);
     assertCredentialIdTail(o.credentialId, `row ${key} credentialId`);

@@ -1,0 +1,5 @@
+# Setting up a space that already exists sends few JetStream API requests and ends in the state it
+# started in. A drifted or partly missing space is still reconciled, refused or rebuilt as before.
+# Live-broker only: the request count is the broker's own account counter, and the drift sentences
+# and configs are what the broker answers, so nothing hermetic can see any of it.
+smoke:space-setup-existing

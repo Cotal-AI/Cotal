@@ -1,3 +1,4 @@
+import "@cotal-ai/smoke-kit";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
@@ -86,6 +87,32 @@ if (process.platform === "linux") {
       }
     }
   }
+  // --stop-held ends one held seat. Anything that is not a held seat in the store reads the same closed
+  // refusal, and it never runs alongside --drain.
+  const unknownId = "0".repeat(32);
+  for (const flags of [["--yes", "--json"], ["--yes", "--plain"]]) {
+    check(`stop-held of an id with no record is the closed refusal ${flags.join(" ")}`, () => {
+      const result = run(empty, ["manager", "seats", "--stop-held", unknownId, ...flags]);
+      assert.equal(result.status, 2);
+      const text = flags.includes("--json") ? JSON.parse(result.stdout).error.message : result.stdout + result.stderr;
+      assert.ok(text.includes(`${unknownId} is not a held seat in this store. Nothing was stopped.`), text);
+    });
+  }
+  check("stop-held of a malformed id is the same closed refusal", () => {
+    const result = run(empty, ["manager", "seats", "--stop-held", "../etc", "--yes", "--json"]);
+    assert.equal(result.status, 2);
+    assert.ok(JSON.parse(result.stdout).error.message.includes("../etc is not a held seat in this store. Nothing was stopped."), result.stdout);
+  });
+  check("stop-held refuses alongside --drain", () => {
+    const result = run(empty, ["manager", "seats", "--stop-held", unknownId, "--drain", "--yes", "--json"]);
+    assert.equal(result.status, 1, "a usage refusal exits 1");
+    assert.equal(JSON.parse(result.stdout).error.code, "USAGE_INVALID");
+  });
+  check("stop-held refuses --dry-run", () => {
+    const result = run(empty, ["manager", "seats", "--stop-held", unknownId, "--dry-run", "--json"]);
+    assert.equal(result.status, 1, "a usage refusal exits 1");
+    assert.equal(JSON.parse(result.stdout).error.code, "USAGE_INVALID");
+  });
   check("legacy seats spelling has the same refusal", () => {
     const result = run(file, ["seats", "--json"]);
     const envelope = JSON.parse(result.stdout);

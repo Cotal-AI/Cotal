@@ -33,7 +33,7 @@ import type { JetStreamManager } from "@nats-io/jetstream";
 import type { NatsConnection } from "@nats-io/transport-node";
 import {
   authorizeServeGrant, credsClaims, credsFingerprint, dialerFor, drainAndClose, epAuthBucket, epgateKey,
-  epServeGrantRows, EpEnvelopeError, idFromCreds, parseEndpointGate, principalKey, readSvcRecordLeader,
+  epServeGrantRows, EpEnvelopeError, epcredRowKey, credentialIdOf, idFromCreds, parseEndpointGate, parseLedgerRow, principalFromTags, principalKey, readSvcRecordLeader,
   recordSpecKey, RECORD_KINDS, serveEndpoint, standaloneConnectOpts, watchNativeConnection, DEV_OWNER,
   type ClusterDocument, type ContractClosureManifest, type EpCommandDef, type EpServeGrant,
   type EpServeHandle, type EndpointReply, type NativeConnectionBinding, type ServiceNameAuthority,
@@ -53,7 +53,9 @@ import {
 export interface DaemonServedEndpoint {
   endpoint: string;
   cluster: { document: ClusterDocument; rootDigest: string; manifest: ContractClosureManifest; closureDigest: string };
-  stage?: () => Promise<StagedStores>;
+  /** `stillOurs` throws once this bind's lease or incarnation ended. A stage that writes calls it
+   *  before each write. */
+  stage?: (stillOurs: (step: string) => void) => Promise<StagedStores>;
   defs: (scope: ServeScope) => EpCommandDef[];
   /** The connections the handlers hold, labelled for the native inventory. */
   nativeConnections?: () => { label: string; binding: NativeConnectionBinding }[];
@@ -62,6 +64,11 @@ export interface DaemonServedEndpoint {
   sweepGeneration?: () => number | undefined;
   /** Close the installed store connections. */
   close?: () => Promise<void>;
+  /** delivery-admin `artifactHolders`: what the endpoint's artifact index holds, from a fresh scan, and
+   *  why its last stage was refused when it was. Read-only. Absent for an endpoint with no index. */
+  holders?: () => Promise<unknown>;
+  /** Fields this endpoint adds to a bound `serveState`, such as a direct store's failed daily proof. */
+  serveExtras?: () => Record<string, unknown>;
 }
 
 /** A staged, proven set of store connections, not yet serving. */
@@ -142,6 +149,34 @@ async function readGateLeader(jsm: JetStreamManager, space: string, endpoint: st
   };
 }
 
+/** The candidate must be the ACTIVE ledger row of this instance's family, issued to the persisted serve
+ *  principal on the key it carries, so a JWT that merely carries the right principal tag never binds. A
+ *  leader-served exact-key read, as for the gate. A row written before keys were recorded carries none;
+ *  then the credential must be signed on the persisted serve key itself (SPEC 13.1). */
+export async function assertActiveServeCredential(jsm: JetStreamManager, args: { space: string; endpoint: string; instanceId: string; creds: string; serveId: string }): Promise<void> {
+  const { space, endpoint, instanceId, creds, serveId } = args;
+  const bucket = epAuthBucket(space);
+  const key = epcredRowKey(endpoint, instanceId, credentialIdOf(creds));
+  let m;
+  try {
+    m = await jsm.streams.getMessage(`KV_${bucket}`, { last_by_subj: `$KV.${bucket}.${key}` });
+  } catch (e) {
+    if ((e as { code?: unknown }).code === 10037)
+      throw new EpEnvelopeError("permission-denied", `the ${endpoint} serve credential has no ledger row for ${instanceId}; it was not issued to this instance, so nothing binds`);
+    throw new EpEnvelopeError("unavailable", `the ledger row ${key} is unreadable (leader read): ${(e as Error)?.message ?? String(e)}`);
+  }
+  if (!m || m.header?.get("KV-Operation"))
+    throw new EpEnvelopeError("permission-denied", `the ${endpoint} serve credential's ledger row ${key} is absent or deleted; nothing binds`);
+  const row = parseLedgerRow(m.data, key);
+  const sub = credsClaims(creds).sub;
+  if (row.state !== "active")
+    throw new EpEnvelopeError("permission-denied", `the ${endpoint} serve credential's ledger row is ${row.state}; nothing binds`);
+  if (row.holderPrincipal !== principalKey(DEV_OWNER, serveId).key)
+    throw new EpEnvelopeError("permission-denied", `the ${endpoint} serve credential's ledger row names ${row.holderPrincipal}, not the persisted serve principal; nothing binds`);
+  if (row.credentialKey !== undefined ? row.credentialKey !== sub : sub !== serveId)
+    throw new EpEnvelopeError("permission-denied", `the ${endpoint} serve credential's key does not match its ledger row; nothing binds`);
+}
+
 const sameTuple = (a: GateTuple, b: GateTuple): boolean =>
   a.generation === b.generation && a.processEpoch === b.processEpoch && a.registrationRevision === b.registrationRevision
   && a.nameAuthorityRevision === b.nameAuthorityRevision && a.principal === b.principal;
@@ -193,17 +228,25 @@ export async function deriveDaemonServeGrant(
 
 const sorted = (rows: readonly string[] | undefined): string[] => [...(rows ?? [])].sort();
 
-/** Claims equality: the candidate's JWT names `serveId` and carries exactly the rows `grant` implies,
- *  plus its own inbox. Runs before the candidate dials, so a wrong row never takes a request. */
+/** Claims equality: the candidate's JWT is under the persisted serve principal (`local.<serveId>`), is signed
+ *  on its own key (the creds' seed matches its subject), and carries exactly the rows `grant` implies plus
+ *  that key's own inbox. Runs before the candidate dials, so a wrong row never takes a request. A credential
+ *  minted before each serve credential had its own key is signed on `serveId` itself, which passes too. */
 export function assertServeCandidateClaims(creds: string, grant: EpServeGrant, serveId: string): void {
   const claims = credsClaims(creds);
-  if (claims.sub !== serveId || idFromCreds(creds) !== serveId)
-    throw new EpEnvelopeError("permission-denied", `the ${grant.endpoint} serve credential names ${claims.sub ?? "no subject"}, not the persisted serve nkey ${serveId}`);
+  const key = claims.sub;
+  if (key === undefined || idFromCreds(creds) !== key)
+    throw new EpEnvelopeError("permission-denied", `the ${grant.endpoint} serve credential's seed does not match its subject ${key ?? "(none)"}`);
+  const principal = principalFromTags(claims.nats?.tags);
+  // A legacy credential signed on `serveId` itself carries no principal tag; one that carries a tag must name
+  // the serve principal, whatever key it is signed on.
+  if (principal !== principalKey(DEV_OWNER, serveId).key && !(principal == null && key === serveId))
+    throw new EpEnvelopeError("permission-denied", `the ${grant.endpoint} serve credential is under ${principal ?? "no principal"}, not the persisted serve principal ${principalKey(DEV_OWNER, serveId).key}`);
   const ephemeralCommands = grant.commands.filter((cmd) => grant.surface[cmd].class === "ephemeral");
   if (grant.journalClass || grant.pools.length > 0)
     throw new EpEnvelopeError("failed-precondition", `${grant.endpoint} registers journal commands or pools; a delivery-served endpoint serves ephemeral commands only`);
   const rows = epServeGrantRows(grant.space, { endpoint: grant.endpoint, instanceId: grant.instanceId, epoch: grant.epoch, ephemeralCommands });
-  const want = { pub: sorted(rows.pub), sub: sorted([...rows.sub, `_INBOX_${serveId}.>`]) };
+  const want = { pub: sorted(rows.pub), sub: sorted([...rows.sub, `_INBOX_${key}.>`]) };
   const got = { pub: sorted(claims.nats?.pub?.allow), sub: sorted(claims.nats?.sub?.allow) };
   const diff = (side: "pub" | "sub"): string | undefined => {
     const missing = want[side].filter((r) => !got[side].includes(r));
@@ -224,6 +267,9 @@ export class DaemonEndpointBinder {
   private readonly live = new Set<number>();
   private served: Served | undefined;
   private unbound: string;
+  /** The last bind's refusal, kept apart from {@link unbound}: set only when a bind under an unchanged
+   *  incarnation was refused, cleared by any bind that serves. */
+  private lastRefusal: string | undefined;
   private leaseHeld = true;
   /** Moves on every quiesce and close (E11). A bind captures it before its first await and refuses at
    *  every step once it moved, so a bind started under one lease never installs under the next. */
@@ -271,7 +317,17 @@ export class DaemonEndpointBinder {
    *  any refusal. Binds run one at a time. `jsm` is the delivery connection's JetStream manager, handed
    *  over by the adoption: the gate and spec leader reads ride it. */
   adopt(args: { creds: string; instanceId: string; serveId: string; adoptionOpId: string; jsm: JetStreamManager }): Promise<ServeState> {
-    const run = (this.binding ?? Promise.resolve()).catch(() => undefined).then(() => this.bindCandidate(args));
+    // The incarnation this bind starts under. A quiesce or close moves it and records its own cause,
+    // which is the truer one; only a refusal under the same incarnation replaces the unbound cause.
+    const incarnation = this.incarnation;
+    const run = (this.binding ?? Promise.resolve()).catch(() => undefined).then(() => this.bindCandidate(args)).catch((error: unknown) => {
+      // Nothing serves: the refusal is why, for `serveState` and the operator reads. Last-good keeps its own.
+      if (!this.served && !this.closed && this.incarnation === incarnation) {
+        this.lastRefusal = (error as Error).message;
+        this.unbound = `${this.opts.endpoint.endpoint}: the last bind was refused: ${this.lastRefusal}`;
+      }
+      throw error;
+    });
     this.binding = run.catch(() => undefined);
     return run;
   }
@@ -289,10 +345,11 @@ export class DaemonEndpointBinder {
     const servePrincipal = principalKey(DEV_OWNER, args.serveId).key;
     const grant = await deriveDaemonServeGrant(args.jsm, { space: this.opts.space, endpoint: this.opts.endpoint, instanceId: args.instanceId, servePrincipal });
     assertServeCandidateClaims(args.creds, grant, args.serveId);
+    await assertActiveServeCredential(args.jsm, { space: this.opts.space, endpoint, instanceId: args.instanceId, creds: args.creds, serveId: args.serveId });
     stillOurs("while the grant was derived");
     // Stage the store candidates and prove them before anything dials the serve candidate. Nothing that
     // serves now is touched until the whole set is confirmed.
-    const staged = await this.opts.endpoint.stage?.();
+    const staged = await this.opts.endpoint.stage?.(stillOurs);
     let nc: NatsConnection | undefined;
     let handle: EpServeHandle | undefined;
     // The generation exists, and is live, before the candidate can take a request: a quiesce from here
@@ -335,9 +392,12 @@ export class DaemonEndpointBinder {
     const previous = this.served;
     this.served = { generation, nc, handle, native: watchNativeConnection(nc, `delivery ${endpoint} serve connection`), state };
     this.unbound = "";
+    this.lastRefusal = undefined;
     await this.opts.hold?.("retiring");
-    await retireStores?.().catch(() => { /* a superseded store connection that will not drain is already replaced */ });
+    // The predecessor's handlers drain first, on the stores they began with; only then are those stores
+    // retired, so no request still running loses its store under it.
     if (previous) await this.retire(previous);
+    await retireStores?.().catch(() => { /* a superseded store connection that will not drain is already replaced */ });
     // A quiesce during the retirement awaits ended this generation: what it bound is not serving now.
     if (this.served?.generation !== generation)
       throw new EpEnvelopeError("unavailable", `${endpoint}: the daemon stopped serving its shard while the bind retired its predecessor; nothing is bound`);
@@ -354,8 +414,8 @@ export class DaemonEndpointBinder {
   }
 
   /** `serveState`: what is bound now, or why nothing is. */
-  serveState(): { bound: true; state: ServeState } | { bound: false; cause: string } {
-    return this.served ? { bound: true, state: this.served.state } : { bound: false, cause: this.unbound };
+  serveState(): { bound: true; state: ServeState & Record<string, unknown> } | { bound: false; cause: string } {
+    return this.served ? { bound: true, state: { ...this.served.state, ...(this.opts.endpoint.serveExtras?.() ?? {}) } } : { bound: false, cause: this.unbound };
   }
 
   /** Whether the endpoint's background work runs under the generation that serves now: `false` when
@@ -375,6 +435,19 @@ export class DaemonEndpointBinder {
     this.served = undefined;
     this.unbound = `${this.opts.endpoint.endpoint}: ${cause}`;
     if (served) await this.retire(served);
+  }
+
+  /** Whether this binder still holds the lease (a quiesce clears it, a proven lease sets it again). */
+  leaseIsHeld(): boolean {
+    return !this.closed && this.leaseHeld;
+  }
+
+  /** The endpoint's own `holders`, or a refusal for an endpoint that keeps no index. */
+  async holders(): Promise<unknown> {
+    const h = this.opts.endpoint.holders;
+    if (h === undefined) throw new Error(`${this.opts.endpoint.endpoint} keeps no artifact index`);
+    const answer = await h() as Record<string, unknown>;
+    return this.served || this.lastRefusal === undefined ? answer : { ...answer, refused: this.lastRefusal };
   }
 
   /** The lease is proven again. Nothing rebinds by itself: the signer holder's next adoption does. */

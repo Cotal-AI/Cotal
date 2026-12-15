@@ -37,6 +37,16 @@ await cell("a space stopped on connector setup gets a connectors step before the
   assert.deepEqual(plan.steps.find(step => step.step === "spaces")!.spaces, ["team"], "the spaces step starts 1 space, the stopped one");
   assert.equal(plan.steps.filter(step => step.outcome === "fix").length, 2, "2 fix steps: connectors, then spaces");
   for (const step of plan.steps) assert.doesNotMatch(`${step.found} ${step.change ?? ""}`, /`|cotal\s|npm/, "no command line in what the panel shows");
+  // Local output is main's: the plan JSON (`cotal daemon repair --json`, the app's repair-plan) is byte for byte
+  // main's. What the account's narrowing reads is kept beside the plan, never in it.
+  assert.deepEqual(Object.keys(connectors).sort(), ["change", "found", "outcome", "step"], "the connectors step has main's fields only");
+  assert.doesNotMatch(JSON.stringify(plan), /liveSpaces|soleAccount|ownFailure/, "no account narrowing reaches the local plan");
+});
+
+await cell("the local plan for a connectors fix is byte for byte main's, digest included", () => {
+  // This probe's plan, read with main's planner (origin/main 4911ab868) and with this head's, is the same JSON.
+  const plan = planFrom(probe([{ ...refused("team", SEED), reason: "x", lastRefusal: "x" }, { space: "other", state: "answering", restarts: 0, connectors: [{ agent: "claude", state: "available" }] }]), VERSION);
+  assert.equal(plan.digest, "02d41805aefd7249c1816d869a7fba749eead39f113aeb17e55f773f2170eb9b", "main's digest for the same computer");
 });
 
 await cell("a healthy computer and a replaced installation get no connectors fix", () => {
@@ -47,11 +57,15 @@ await cell("a healthy computer and a replaced installation get no connectors fix
   assert.notEqual(planFrom(probe([refused("team", SEED)]), VERSION).digest, planFrom(probe([refused("team", "other cause")]), VERSION).digest, "the digest covers it");
 });
 
-await cell("the service takes the connectors-repair request, with no fields", () => {
+await cell("the service takes the connectors-repair request, with no fields, or with the spaces of one account", () => {
   const parsed = parseRequest(JSON.stringify({ v: 1, id: "abc123", op: "connectors-repair" }));
   assert.equal(parsed.ok, true, "the daemon admits the request");
   const extra = parseRequest(JSON.stringify({ v: 1, id: "abc123", op: "connectors-repair", space: "team" }));
-  assert.equal(extra.ok, false, "it takes no fields");
+  assert.equal(extra.ok, false, "it takes no other fields");
+  const scoped = parseRequest(JSON.stringify({ v: 1, id: "abc123", op: "connectors-repair", spaces: ["team", "team", "other"] }));
+  assert.deepEqual(scoped.ok && "spaces" in scoped.request ? scoped.request.spaces : undefined, ["team", "other"], "an account's spaces, once each");
+  for (const spaces of ["team", [1], [""], Array.from({ length: 257 }, (_, i) => `s${i}`)])
+    assert.equal(parseRequest(JSON.stringify({ v: 1, id: "abc123", op: "connectors-repair", spaces })).ok, false, `refused: ${JSON.stringify(spaces).slice(0, 40)}`);
 });
 
 await cell("applying runs the connector repair once, then starts the stopped space once", async () => {

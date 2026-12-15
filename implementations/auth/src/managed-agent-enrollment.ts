@@ -13,6 +13,7 @@
  */
 import {
   EpEnvelopeError,
+  isIssuedCaller,
   managedRetirementOpId,
   parseEpSubject,
   principalKey,
@@ -29,6 +30,8 @@ import {
   type RunAdmission,
   type RunDelegation,
 } from "@cotal-ai/core";
+import type { ParentAdmission } from "./managed-parent-edge.js";
+import { runParentAdmissionKey } from "./managed-parent-admission.js";
 import { ledgerAuthorizeGrant } from "./ledger.js";
 import { assertCurrentManagerRegistration } from "./retained-manager-validation.js";
 
@@ -72,7 +75,7 @@ export async function resolveRemoteSpawner(args: {
    *  never observed. */
   takeObserved: (subject: string, enrollment: { actor: string; tokenHash: string }) => Promise<boolean>;
   readAdmission: (runId: string) => Promise<RunAdmission | undefined>;
-}): Promise<{ parent: string; run?: { runId: string; starter: { owner: string; actor: string }; delegation: RunDelegation } }> {
+}): Promise<{ parent: string; proof?: ParentAdmission; run?: { runId: string; starter: { owner: string; actor: string }; delegation: RunDelegation } }> {
   const r = args.request;
   if (r.spawn === undefined) return { parent: principalKey(args.owner, r.actor).key };
   const parsed = parseEpSubject(r.spawn.served);
@@ -84,7 +87,8 @@ export async function resolveRemoteSpawner(args: {
   const caller = parsed.caller;
   if (caller.owner !== args.owner)
     throw new EpEnvelopeError("permission-denied", "a helper is enrolled only for a spawn asked for by a caller of the manager's own owner");
-  if (r.spawn.runId === undefined) return { parent: principalKey(caller.owner, caller.actor).key };
+  if (r.spawn.runId === undefined) return { parent: principalKey(caller.owner, caller.actor).key,
+    ...(isIssuedCaller(caller) ? { proof: { caller, occurrence: { kind: "issued-spawn", subject: r.spawn.served } } } : {}) };
   const runId = r.spawn.runId;
   const admission = await args.readAdmission(runId);
   if (admission === undefined || admission.instanceId !== r.instanceId)
@@ -93,8 +97,15 @@ export async function resolveRemoteSpawner(args: {
   if (driver.owner !== caller.owner || driver.actor !== caller.actor || driver.uid !== caller.uid)
     throw new EpEnvelopeError("permission-denied", `the spawn request was not sent by run ${runId}'s driver`);
   const starter = { owner: admission.caller.owner, actor: admission.caller.actor };
+  const initiating = admission.caller, source = admission.provenance;
+  const proof: ParentAdmission | undefined = admission.delegation !== undefined && admission.space === r.space &&
+    admission.endpoint === "manager" && admission.runId === runId &&
+    source.kind === "issued" && isIssuedCaller(initiating) && source.ref.space === r.space && source.ref.owner === initiating.owner &&
+    source.ref.actor === initiating.actor && source.ref.uid === initiating.uid && source.ref.generation === initiating.generation
+    ? { caller: initiating, occurrence: { kind: "run-admission", runId, admissionDigest: runParentAdmissionKey(admission) } } : undefined;
   return {
     parent: principalKey(starter.owner, starter.actor).key,
+    ...(proof ? { proof } : {}),
     // An admission written before the snapshot existed hands on nothing.
     run: { runId, starter, delegation: admission.delegation ?? { scope: [], allowSubscribe: [], allowPublish: [] } },
   };

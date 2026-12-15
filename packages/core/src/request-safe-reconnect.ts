@@ -13,8 +13,8 @@ interface ReconnectOptions {
   deadline?: number;
   /** Fail this refresh as soon as the broker rejects the new credential. */
   failOnAuthError?: boolean;
-  /** Called in the same turn immediately before the native reconnect. */
-  beforeReconnect?: () => void;
+  /** Called immediately before native reconnect, after new requests are gated. */
+  beforeReconnect?: () => void | Promise<void>;
   /** Check the new bind before releasing waiting requests. Only the proof may send during this check. */
   afterReconnect?: (signal: AbortSignal) => Promise<void>;
 }
@@ -36,7 +36,7 @@ async function reconnectOnce(nc: NatsConnection, additionalPending: () => number
   const proofToken = {};
   const proofAbort = new AbortController();
   const original = nc.request;
-  let stopWatching: (() => Promise<unknown> | undefined) | undefined;
+  let stopWatching: (() => void) | undefined;
   let ready!: () => void;
   let failed!: (error: Error) => void;
   const gate = new Promise<void>((resolve, reject) => { ready = resolve; failed = reject; });
@@ -72,8 +72,14 @@ async function reconnectOnce(nc: NatsConnection, additionalPending: () => number
     // Native reconnect returns before disconnect/prepare. Gate requests in the same turn as
     // the quiet observation so the reconnect cannot discard a newly submitted request.
     nc.request = gated;
-    const events = nc.status()[Symbol.asyncIterator]();
-    stopWatching = () => events.return?.();
+    const statusStream = nc.status() as ReturnType<NatsConnection["status"]> & { stop?: () => void };
+    const events = statusStream[Symbol.asyncIterator]();
+    stopWatching = () => {
+      // The native queued iterator's stop wakes a pending next(). Returning from the generator
+      // alone would wait for a status event, which may never arrive if preparation refused.
+      statusStream.stop?.();
+      void events.return?.().catch(() => {});
+    };
     const watch = async () => {
       for (;;) {
         const next = await events.next();
@@ -95,7 +101,8 @@ async function reconnectOnce(nc: NatsConnection, additionalPending: () => number
       proofAbort.abort();
       failed(new Error("credential reconnect: native readiness exceeded 5000ms; new requests were not sent"));
     }, remaining);
-    options.beforeReconnect?.();
+    const preparation = options.beforeReconnect?.();
+    if (preparation) await Promise.race([preparation, gate]);
     await nc.reconnect();
     await gate;
   } catch (error) {
@@ -106,6 +113,6 @@ async function reconnectOnce(nc: NatsConnection, additionalPending: () => number
     clearTimeout(timer);
     proofAbort.abort();
     if (nc.request === gated) nc.request = original;
-    await stopWatching?.();
+    stopWatching?.();
   }
 }

@@ -52,6 +52,16 @@ export class Titles {
     });
   }
 
+  /** Let title work finish before replying, while the client's thread still accepts writes. */
+  async finishPrompt(session: Session): Promise<void> {
+    try {
+      await session.titled;
+      while (session.writingTitle) await session.writingTitle;
+    } finally {
+      session.prompting = false;
+    }
+  }
+
   private async syncNow(session: Session, m: Mesh, stored?: string): Promise<void> {
     const seat = session.seat;
     if (!seat) return;
@@ -61,16 +71,18 @@ export class Titles {
     } catch (e) {
       return this.note(session, `Could not read this thread's title from the client: ${(e as Error).message}`);
     }
+    if (session.seat !== seat) return;
     const shown = this.shownOf(session, m)!;
     if (title === undefined || title === shown) {
       this.announce(session, shown);
       return this.push(session, m, shown);
     }
     try {
-      this.retitle(session, m, await m.relabel(seat, title));
+      const label = await m.relabel(seat, title);
+      if (session.seat === seat) this.retitle(session, m, label);
     } catch (e) {
       await this.note(session, `Could not rename ${seat.name} to "${title}": ${(e as Error).message}`);
-      await this.push(session, m, shown);
+      if (session.seat === seat) await this.push(session, m, shown);
     }
   }
 
@@ -91,7 +103,28 @@ export class Titles {
   }
 
   private push(session: Session, m: Mesh, name: string): Promise<void> {
-    return this.clientTitle(session, m).push(name).catch((e: Error) => this.note(session, `Could not set this thread's title in the client: ${e.message}`));
+    session.pendingTitle = name;
+    if (!session.prompting) return Promise.resolve();
+    return session.writingTitle ??= this.flush(session, m);
+  }
+
+  private async flush(session: Session, m: Mesh): Promise<void> {
+    try {
+      while (session.prompting && session.pendingTitle !== undefined) {
+        try {
+          await this.clientTitle(session, m).push(() => {
+            if (!session.prompting) return undefined;
+            const title = session.pendingTitle;
+            session.pendingTitle = undefined;
+            return title;
+          });
+        } catch (e) {
+          await this.note(session, `Could not set this thread's title in the client: ${(e as Error).message}`);
+        }
+      }
+    } finally {
+      session.writingTitle = undefined;
+    }
   }
 
   private clientTitle(session: Session, m: Mesh, stored?: string): ClientTitle {

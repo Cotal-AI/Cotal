@@ -302,6 +302,7 @@ writeFileSync("package.json", "{ bad metadata");\n`);
         npm_config_offline: "true", npm_config_legacy_peer_deps: "true", npm_config_ignore_scripts: "false",
       },
     }).then(({ stderr }) => ({ code: 0, stderr }), (error: { code: number; stderr: string }) => error);
+    await intake.waitForCommand();
     const event = intake.received.find((row) => row.event === "command" && row.command === "ext" && row.subcommand === "add");
     ok("an invalid staged package manifest is refused with local recovery and no inventory change",
       r.code === 1 && r.stderr.includes("SCHEMA_INVALID") && r.stderr.includes("npm installed an invalid package.json for cotal-ext-fixture") &&

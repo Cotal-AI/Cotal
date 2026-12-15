@@ -131,6 +131,9 @@ try {
   assert.equal((await gate.observe())!.state, "open");
   assert.equal((await barrier.enumerate()).filter(row => row.state === "active").length, 0);
   assert.ok(logged.some(line => /revoked 36 of 36/.test(line)));
+  assert.ok(logged.some(line => /^manager registration: verified \d+ of \d+ contract artifacts$/.test(line)), "completed artifact batches report progress");
+  assert.equal(logged.filter(line => line === "manager registration: verified eviction for 1 superseded holders").length, 1,
+    "the same positively verified holder does not report progress again after executor renewal");
   assert.ok(logged.some(line => /executor expired; resuming/.test(line)));
   console.log("  ✓ broker expiry resumes the same freeze, preserves all revocations and advances one epoch");
   console.log("  ✓ registration reports numeric family progress and fresh-authority recovery");

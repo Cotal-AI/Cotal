@@ -115,11 +115,11 @@ function addressHolder(target: MeshTarget): string | undefined {
  *  decision (incl. whether the caller SHOULD prune); the caller owns the `removeMesh` + message +
  *  exit. Probes with `probeCreds` when given (the caller's `--creds`/minted creds); otherwise mints
  *  a throwaway identity from the target's own trust material to test mere liveness. If the caller
- *  handles denied PID reads, keep probing the address without inferring local process state. */
+ *  handles a PID path error, keep probing the address without inferring local process state. */
 export async function preflightTarget(
   target: MeshTarget,
   probeCreds?: string,
-  onUnreadablePidfile?: (path: string, error: Error) => void,
+  onUnreadablePidfile?: (path: string, error: Error, code: "EACCES" | "EPERM" | "EISDIR" | "ELOOP") => void,
 ): Promise<{ ok: true } | { ok: false; kind: PreflightFailure; prune: boolean; pid?: number; heldBy?: string }> {
   // A user-mode target has no probe credential by design (its auth is a per-connect bearer) — a
   // credless probe would be DENIED by the callout and misclassified as a stale registry entry
@@ -132,7 +132,8 @@ export async function preflightTarget(
   // Do not prescribe a restart that cannot bind that address, or delete its registration.
   const plain = /^nats:\/\//i.test(target.server) && !target.tlsRequired;
   let ownBroker = false;
-  if (plain && target.origin === "up") {
+  // Local process records describe the recorded broker, not an explicit alternate address.
+  if (plain && target.origin === "up" && (target.recordedServer === undefined || brokerUrlKey(target.recordedServer) === brokerUrlKey(target.server))) {
     let brokerGone = false;
     if (existsSync(stackJournalPath(target.root))) {
       try {
@@ -154,8 +155,8 @@ export async function preflightTarget(
       } catch (error) {
         if (!onUnreadablePidfile || !(error instanceof Error)) throw error;
         const code = (error.cause as NodeJS.ErrnoException | undefined)?.code;
-        if (code !== "EACCES" && code !== "EPERM") throw error;
-        onUnreadablePidfile(path, error);
+        if (code !== "EACCES" && code !== "EPERM" && code !== "EISDIR" && code !== "ELOOP") throw error;
+        onUnreadablePidfile(path, error, code);
       }
       if (rawPid !== null) {
         const pid = rawPid === undefined ? undefined : parsePid(rawPid);

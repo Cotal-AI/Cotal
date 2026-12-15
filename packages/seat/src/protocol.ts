@@ -1,5 +1,6 @@
-/** Protocol version this process speaks. Additive later; M2 is a single implicit controller. */
-export const PROTOCOL_VERSION = 1;
+/** Protocol version this process speaks. v2 adds the claim generation (one controller per custodian);
+ *  a v1 `hello` is still served until the first claim. */
+export const PROTOCOL_VERSION = 2;
 
 export const DEFAULT_COLS = 120;
 export const DEFAULT_ROWS = 32;
@@ -22,6 +23,12 @@ export const GRACE_MS = 3_000;
  * exit that left the child running would trade a 65 MB orphan for a blocked one nobody can address.
  */
 export const UNATTENDED_MS = 10 * 60_000;
+/** How long a protocol v2 socket may stay connected after `hello` without claiming the seat. An
+ *  authenticated socket keeps the unattended bound disarmed, so a stray or half-started controller
+ *  must not be able to hold it off for ever. */
+export const CLAIM_WINDOW_MS = 5_000;
+/** How long a confirmed release waits for the custodian's answer before it reads as no reply. */
+export const RELEASE_REPLY_MS = 2_000;
 
 /** {@link UNATTENDED_MS}, or the override in `COTAL_SEAT_UNATTENDED_MS` (milliseconds, > 0). A
  *  malformed or non-positive value throws rather than silently restoring the default: a test or
@@ -83,7 +90,9 @@ export function assertSocketPathFits(socket: string): string {
 }
 
 export type ClientRequest =
-  | { id: number; op: "hello"; token: string }
+  | { id: number; op: "hello"; token: string; seat?: string; space?: string; managerInstanceId?: string }
+  | { id: number; op: "claim"; gen: number }
+  | { id: number; op: "release"; gen: number }
   | { id: number; op: "snapshot" }
   | { id: number; op: "subscribe-output" }
   | { id: number; op: "unsubscribe-output"; sub: number }
@@ -92,7 +101,9 @@ export type ClientRequest =
   | { id: number; op: "interrupt" }
   | { id: number; op: "stop"; mode: StopMode }
   | { id: number; op: "wait-exit" }
-  | { id: number; op: "health" };
+  | { id: number; op: "health" }
+  // A person ends a held seat without claiming it. Admitted only while the seat is held.
+  | { id: number; op: "stop-held" };
 
 /** How the child ended, as the custodian observed it: node-pty's exit code and signal, and as its
  *  diagnostic either the custodian's own reason when it stopped the child (a startup confirmation
@@ -105,7 +116,9 @@ export type ServerEvent =
   | { event: "output"; sub: number; data: string }
   // `exit` is the status the custodian reaped, so a reader learns how the child ended from the
   // event itself rather than only from a later hello or wait-exit round trip.
-  | { event: "exit"; sub?: number; exit?: SeatExit };
+  | { event: "exit"; sub?: number; exit?: SeatExit }
+  // Sent once to every other socket when a claim takes the seat, before the custodian closes it.
+  | { event: "superseded"; gen: number };
 
 export type ServerReply =
   | {
@@ -118,7 +131,14 @@ export type ServerReply =
       rows: number;
       status: "running" | "exited";
       exit?: SeatExit;
+      /** Present on a v2 hello only. */
+      gen?: number;
+      protocol?: number;
     }
+  | { id: number; ok: true; op: "claim"; gen: number }
+  // `held` is true when the release left the seat held for the next claim. A custodian that predates the
+  // hold leaves it out, which a reader takes as not held.
+  | { id: number; ok: true; op: "release"; gen: number; held?: boolean }
   | { id: number; ok: true; op: "snapshot"; data: string; cols: number; rows: number }
   | { id: number; ok: true; op: "subscribe-output"; sub: number }
   | { id: number; ok: true; op: "unsubscribe-output" }
@@ -126,6 +146,7 @@ export type ServerReply =
   | { id: number; ok: true; op: "resize" }
   | { id: number; ok: true; op: "interrupt" }
   | { id: number; ok: true; op: "stop" }
+  | { id: number; ok: true; op: "stop-held" }
   | { id: number; ok: true; op: "wait-exit"; exit?: SeatExit }
   | {
       id: number;

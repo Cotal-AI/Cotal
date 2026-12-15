@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import { copyVerifiedBinding } from "./win32-binding-copy.js";
 
 /** What one job launch starts: an absolute executable, its full command line (see
  *  {@link windowsCommandLine}), its directory, its environment block (see
@@ -59,10 +60,24 @@ export function win32ProcessBinding(): Win32ProcessBinding {
       const path = creationBindingUrl();
       loaded = require(fileURLToPath(path));
     } catch (cause) { throw new Error("could not load the shipped Windows creation identity binding; reinstall this version", { cause }); }
-    if (loaded === null || typeof loaded !== "object" || !["creationToken", "pinProcess", "processTree", "userSid", "securityInfo", "systemId", "bootId", "accounting", "drain", "launch", "rootExit", "jobProcesses", "inJob", "terminate"].every((name) => typeof (loaded as Record<string, unknown>)[name] === "function"))
-      throw new Error("the shipped Windows creation identity binding is missing a reader");
-    binding = loaded as Win32ProcessBinding;
+    binding = checkedBinding(loaded);
   }
+  return binding;
+}
+
+function checkedBinding(loaded: unknown): Win32ProcessBinding {
+  if (loaded === null || typeof loaded !== "object" || !["creationToken", "pinProcess", "processTree", "userSid", "securityInfo", "systemId", "bootId", "accounting", "drain", "launch", "rootExit", "jobProcesses", "inJob", "terminate"].every((name) => typeof (loaded as Record<string, unknown>)[name] === "function"))
+    throw new Error("the shipped Windows creation identity binding is missing a reader");
+  return loaded as Win32ProcessBinding;
+}
+
+/** Load the binding from a verified private copy in `parent`, for a process that must leave the installed
+ *  tree free while npm replaces it. It never loads the installed file instead, and it refuses once the
+ *  installed file is already loaded. Windows will not delete the copy while this process maps it, so
+ *  whoever owns `parent` removes it after this process exits. */
+export function win32ProcessBindingFromCopy(parent: string): Win32ProcessBinding {
+  if (binding !== undefined) throw new Error("the Windows identity binding is already loaded from the installed tree");
+  binding = checkedBinding(require(copyVerifiedBinding(fileURLToPath(creationBindingUrl()), parent)));
   return binding;
 }
 
@@ -78,6 +93,65 @@ export function nativeWin32CreationToken(pid: number): string | undefined {
     return result.stdout || undefined;
   }
   return win32ProcessBinding().creationToken(pid);
+}
+
+/** Read boot and process evidence without leaving a handle open on the installed addon. */
+export function windowsHolderEvidence(pid: number): { boot: number; start: string; exited: boolean } {
+  return readWindowsBinding((binding, pid) => {
+    const boot = binding.bootId(), pin = binding.pinProcess(pid);
+    try { return { boot, start: pin.token, exited: pin.exited() }; }
+    finally { pin.close(); }
+  }, pid);
+}
+
+/** A self-contained native call. Self-update runs it in a helper so npm can replace the addon.
+ * The callback must close over no values and return JSON data. */
+export function readWindowsBinding<A, T>(read: (binding: Win32ProcessBinding, args: A) => T, args: A, helperMs = 5_000): T {
+  if (!outsideInstall.getStore()) return read(win32ProcessBinding(), args);
+  const script = `const binding = require(process.argv[1]); process.stdout.write(JSON.stringify((${read.toString()})(binding, JSON.parse(process.argv[2]))));`;
+  const result = spawnSync(process.execPath, ["-e", script, fileURLToPath(creationBindingUrl()), JSON.stringify(args)], {
+    timeout: helperMs, encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
+  });
+  if (result.error || result.status !== 0) throw new Error("could not read Windows identity through the update helper");
+  return JSON.parse(result.stdout) as T;
+}
+
+/** How long the members of a stopped tree may take to exit once they were told to. */
+export const WINDOWS_TREE_END_DEADLINE_MS = 3_000;
+/** The helper's own limit under self-update: the exit deadline, plus up to three captures, plus a node start and the addon load on a
+ *  busy computer. When it comes first the stop is unconfirmed, so it is set well clear of the work it bounds. */
+export const WINDOWS_TREE_END_HELPER_MS = 15_000;
+const WINDOWS_TREE_CAPTURES = 3;
+
+/** End the process tree under `pid` through kernel handles captured from the root's creation token, never by a reusable pid or a
+ *  name. With no `token`, the root's token is read here, which is safe only while the caller holds the root as a child it has not
+ *  reaped. A capture that fails, as when a member exits or is born during it, is tried again up to `tries` times; one that still fails
+ *  ends nothing. True only when every captured member exited within `deadlineMs`. It runs in a self-update helper through its source
+ *  text, so it closes over nothing; that text must come from tsc output, since a loader that adds name helpers would break it. */
+export function endProcessTreeWith(binding: Pick<Win32ProcessBinding, "creationToken" | "processTree">, [pid, token, deadlineMs, tries]: [number, string | null, number, number]): boolean {
+  const pause = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  const root = token ?? binding.creationToken(pid);
+  if (root === undefined) return false;
+  let tree: Win32TreePin[] | undefined;
+  for (let attempt = 1; tree === undefined && attempt <= tries; attempt++) {
+    try { tree = binding.processTree(pid, root); }
+    catch { if (attempt < tries) pause(25); }
+  }
+  if (tree === undefined) return false;
+  try {
+    for (const member of [...tree].reverse()) if (!member.exited()) member.terminate();
+    const end = Date.now() + deadlineMs;
+    while (!tree.every((member) => member.exited()) && Date.now() < end) pause(20);
+    return tree.every((member) => member.exited());
+  } finally { for (const member of tree) member.close(); }
+}
+
+/** End the tree under `child`, which this process started and has not reaped, within the budget above. The child's handle keeps its pid
+ *  from being reused, so its identity can be read when the stop comes. A child that has exited, or a tree that cannot be shown ended, is false. */
+export function endWindowsProcessTree(child: { readonly pid?: number; readonly exitCode: number | null; readonly signalCode: NodeJS.Signals | null }): boolean {
+  if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return false;
+  try { return readWindowsBinding(endProcessTreeWith, [child.pid, null, WINDOWS_TREE_END_DEADLINE_MS, WINDOWS_TREE_CAPTURES] as [number, string | null, number, number], WINDOWS_TREE_END_HELPER_MS); }
+  catch { return false; }
 }
 
 /** One argument as the Microsoft C runtime parses it back, quoted the way libuv quotes a spawn's

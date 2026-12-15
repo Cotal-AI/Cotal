@@ -184,6 +184,23 @@ export class CodexEventBinding {
     this.journal = undefined;
   }
 
+  /** Flush and close handles for an in-process worker swap without abandoning or closing the open run. */
+  async suspendForSwap(rolloutPath: string): Promise<{ streaming: string[]; unjournaled: string[] }> {
+    this.holder.flush(rolloutPath);
+    await this.holder.settled();
+    const state = { streaming: [...this.streaming], unjournaled: [...this.unjournaled] };
+    this.close();
+    return state;
+  }
+
+  /** Restore active streaming/unjournaled item sets after reopening the same rollout WAL/journal. */
+  restoreStreamingState(streaming: readonly string[], unjournaled: readonly string[]): void {
+    this.streaming.clear();
+    this.unjournaled.clear();
+    for (const id of streaming) this.streaming.add(id);
+    for (const id of unjournaled) this.unjournaled.add(id);
+  }
+
   /** The thread's journal, opened once per binding. A written line wakes the emitter. */
   private openJournal(path: string, rolloutPath: string): DeltaMergedSource<CodexRecord> {
     this.journal ??= DeltaJournal.open({
@@ -214,7 +231,8 @@ export class CodexEventBinding {
     // another's bytes.
     const threadId = (rolloutPath.match(/rollout-.*?-([0-9a-f-]{36})\.jsonl$/)?.[1]) ?? "";
     if (threadId === "") throw new Error(`cannot derive a thread id from rollout path ${rolloutPath}`);
-    const principal = principalKey(agent.ep.principal.owner, agent.ep.principal.actor).key;
+    const own = agent.eventPlane.principal();
+    const principal = principalKey(own.owner, own.actor).key;
     const { walPath, subjectPath, deltaJournalPath } = await ensureEventWalDir({ workspaceRoot, space: config.space, principal, threadId });
     const subjectFrontier = await FileSubjectFrontier.open(subjectPath, { space: config.space, principal });
     const wal = await EventWal.open(walPath, { space: config.space, threadId, principal, subjectMayExist: false });
@@ -236,7 +254,7 @@ export class CodexEventBinding {
     const source = new BoundStartSource<Merged<CodexRecord>>(merged, merged.start(this.startCursor));
     const em = await AguiEmitter.start<Merged<CodexRecord>>({
       withholdPayloads: config.eventPayloadsWithheld,
-      endpoint: agent.ep,
+      endpoint: agent.eventPlane.events(),
       wal,
       subjectFrontier,
       source,

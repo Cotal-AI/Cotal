@@ -58,7 +58,7 @@ import { shellWord } from "../lib/endpoint-errors.js";
 import { registryFailure } from "../lib/registry-errors.js";
 import { displayCmd, displayRemedy } from "../lib/self-exec.js";
 import { checkRoot, SPACE_MODES } from "./meshes-add.js";
-import { ADD_FLAGS, spaceAdd, spaceCreate, spaceForget, validateLocalSpaceName } from "./space-registration.js";
+import { ADD_FLAGS, spaceAdd, spaceCreate, spaceForget, validateLocalSpaceName, validateRootFlag } from "./space-registration.js";
 import { spaceDelete } from "./space-delete.js";
 import { spaceExport } from "./space-export.js";
 import { journalRecordedElsewhere, stackRootGone } from "../lib/stack-journal.js";
@@ -167,8 +167,7 @@ export function validateSpaceArguments(args: ParsedArgs): void {
       });
     }
   }
-  if ((sub === "add" || sub === "create") && values.root !== undefined && !values.root.trim())
-    throw usage("--root cannot be empty");
+  if (sub === "add" || sub === "create") validateRootFlag(values.root);
   if (sub === "create") {
     if (args.positionals.length !== 2 || !name?.trim())
       throw usage("usage: cotal space create <name> [--root <dir>] [--adopt]");
@@ -410,9 +409,11 @@ function preparedRootCell(p: PreparedRow, problem: ProjectRootProblem | undefine
 
 function spacesView(result: SpacesResult, project: string, moved: ReturnType<typeof journalRecordedElsewhere>, presentation: Presentation): Report {
   const cmd = displayCmd();
+  // The Next rows run from any folder, as the inventory itself may be reached from a refusal elsewhere.
+  const anywhere = displayCmd({ fromAnyFolder: true });
   const addBroker = checkRoot(undefined, process.cwd()).ok
-    ? { command: "cotal space add <name> --server <url>", description: "Register an existing broker" }
-    : { command: "cotal space add <name> --server <url> --root <dir>", description: "Register an existing broker. Use any existing folder for an open space, or the folder whose .cotal/auth holds the space's trust for an auth space." };
+    ? { command: `${anywhere} space add <name> --server <url>`, description: "Register an existing broker" }
+    : { command: `${anywhere} space add <name> --server <url> --root <dir>`, description: "Register an existing broker. Use any existing folder for an open space, or the folder whose .cotal/auth holds the space's trust for an auth space." };
   const movedRow = result.prepared.find((p) => moved?.recordedRoot === p.root && moved.journal.space === p.space);
   const problems = new Map(result.prepared.filter((p) => p.rootMissing).map((p) => [p.space, projectRootProblem(p.root)]));
   // A space that ran and was stopped says so, as `status` does, rather than reading as never started.
@@ -440,7 +441,7 @@ function spacesView(result: SpacesResult, project: string, moved: ReturnType<typ
   }];
   // A prepared space is listed below, so the empty line names what is missing without denying it.
   if (result.items.length === 0)
-    return { sections: [{ title: "Spaces", blocks: [{ kind: "lines", lines: result.prepared.length ? [ran ? "No space is running or registered." : "No space has been started or registered yet."] : ["No spaces registered.", { text: "Sign in to Cotal Cloud with `cotal login`, or prepare a local space.", tone: "hint" }] }] }, ...prepared, { title: "Next", blocks: [{ kind: "commands", items: [...(result.prepared.length ? [] : [{ command: "cotal login", description: "Sign in to Cotal Cloud" }]), { command: "cotal setup", description: "Choose a local or self-hosted space" }, addBroker] }] }] };
+    return { sections: [{ title: "Spaces", blocks: [{ kind: "lines", lines: result.prepared.length ? [ran ? "No space is running or registered." : "No space has been started or registered yet."] : ["No spaces registered.", { text: displayRemedy("Sign in to Cotal Cloud with `cotal login`, or prepare a local space.", anywhere), tone: "hint" }] }] }, ...prepared, { title: "Next", blocks: [{ kind: "commands", items: [...(result.prepared.length ? [] : [{ command: `${anywhere} login`, description: "Sign in to Cotal Cloud" }]), { command: `${anywhere} setup`, description: "Choose a local or self-hosted space" }, addBroker] }] }] };
   const root = canonicalRoot(process.cwd());
   const occupied = movedRow !== undefined || [...result.items, ...result.prepared].some((s) => canonicalRoot(s.root) === root) || listSpaceAccounts(authDir(root)).length > 0;
   return {
@@ -466,11 +467,11 @@ function spacesView(result: SpacesResult, project: string, moved: ReturnType<typ
         })),
       }],
     }, ...prepared, { title: "Next", blocks: [{ kind: "commands", items: [
-      { command: "cotal use <name>", description: "Select the space commands use" },
-      { command: "cotal space show <name>", description: "Inspect its connection and project" },
+      { command: `${anywhere} use <name>`, description: "Select the space commands use" },
+      { command: `${anywhere} space show <name>`, description: "Inspect its connection and project" },
       occupied
-        ? { command: "cotal space create <name> --root <dir>", description: "Prepare another local space in another folder" }
-        : { command: "cotal space create <name>", description: "Prepare another local space in this folder" },
+        ? { command: `${anywhere} space create <name> --root <dir>`, description: "Prepare another local space in another folder" }
+        : { command: `${anywhere} space create <name>`, description: "Prepare another local space in this folder" },
       addBroker,
     ] }] }],
   };

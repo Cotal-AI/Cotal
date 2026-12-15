@@ -26,6 +26,10 @@ export interface SeatPresence {
   /** The seat's settings counter (presence `options`, SPEC 6): it moves on every change `options`
    *  would show, and means something only with `runtime.id`. */
   readonly options?: { readonly seq: number };
+  /** The seat's native controls counter (presence `nativeControls`, SPEC 6): it moves on every
+   *  native change the connector detects and every change of an action's state, and means something
+   *  only with `runtime.id`. */
+  readonly nativeControls?: { readonly seq: number };
 }
 
 /** One call's answer: the command's output and the process that took the call. The host validates

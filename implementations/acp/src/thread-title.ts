@@ -137,12 +137,18 @@ export class ClientTitle {
     return next;
   }
 
-  /** Write `name` as the thread's title, unless the thread carries it already. A failed write leaves
-   *  the title unknown, so the next read is taken as it stands rather than as a rename. */
-  push(name: string): Promise<void> {
+  /** Take the latest title when ready to write, unless the thread carries it already. A failed
+   *  write leaves the title unknown, so the next read is taken as it stands rather than as a rename. */
+  push(take: () => string | undefined): Promise<void> {
     return this.inTurn(async () => {
-      const titles = await this.server;
-      if (!titles || name === this.known) return;
+      let titles: ThreadTitles | undefined;
+      let name: string | undefined;
+      try {
+        titles = await this.server;
+      } finally {
+        name = take();
+      }
+      if (!titles || name === undefined || name === this.known) return;
       this.known = undefined;
       const written = await titles.write(name);
       this.known = written;

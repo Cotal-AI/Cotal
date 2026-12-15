@@ -10,3 +10,24 @@ export function opencodeLine(raw: string, bin: string): 1 | 2 {
       `Install a supported OpenCode in place of ${bin}, for example with \`npm install -g opencode-ai\`, then try again`,
   );
 }
+
+const QUALIFIED_VERSIONS = ["2.4.3", "2.5.1"];
+const VERSION = /^(?:opencode\s+)?v?(\d{1,5}\.\d{1,5}\.\d{1,5}(?:[-+][\w.+-]{1,48})?)$/i;
+
+export function qualifiedOpenCode2Version(version: string | undefined): string | undefined {
+  const reported = VERSION.exec(version?.trim() ?? "")?.[1];
+  return reported && QUALIFIED_VERSIONS.includes(reported) ? reported : undefined;
+}
+
+export function unqualifiedOpenCode2(version: string | undefined): string {
+  const reported = VERSION.exec(version?.trim() ?? "")?.[1];
+  return `OpenCode ${reported ?? "version unknown"} is unsupported here; use ${QUALIFIED_VERSIONS.join(" or ")}.`;
+}
+
+/** OpenCode introduced experimental.location_idle_timeout in 2.1.2. */
+export function supportsLocationIdleTimeout(version: string): boolean {
+  const match = /^(?:opencode\s+)?v?2\.(\d+)\.(\d+)\b/i.exec(version);
+  if (!match) return false;
+  const minor = Number(match[1]);
+  return minor > 1 || (minor === 1 && Number(match[2]) >= 2);
+}

@@ -51,6 +51,9 @@ WorkingDirectory=/srv/cotal-mesh
 ExecStart=/usr/bin/cotal up --foreground --space main --host 0.0.0.0
 Restart=on-failure
 RestartSec=5s
+KillMode=mixed
+TimeoutStopSec=120s
+OOMPolicy=continue
 ```
 For a stack using the older launcher, `cotal up --foreground` refuses with `LIFECYCLE_BLOCKED`
 (exit 2) if the broker is already running. If Cotal started it, inspect and stop the stack from its
@@ -64,14 +67,18 @@ Set the working directory and binary path for the installation.
 If the host should run only the broker and delivery daemon, add `--no-manager` to `ExecStart`.
 Otherwise `up` also starts a local manager.
 
-An active unit proves that the foreground launcher and broker are running.
-It does not prove that every child component serves requests.
-Pair it with the health check below.
+For a user unit, add `[Install]` with `WantedBy=default.target` before enabling it.
+Check `loginctl show-user "$USER" --property=Linger`. With `Linger=no`, a user unit can restart the stack while the user manager runs, but it does not start at boot before login or keep the user manager running after logout. Ask an administrator to enable linger if the stack must run unattended.
+For a system unit, use `WantedBy=multi-user.target` and set `User=` to the account that owns the project and its recorded state.
 
-The broker and foreground launcher share the unit's systemd cgroup.
-Restarting the unit restarts the broker too, so remote managers lose their connection until the broker returns.
-Using a detached launcher does not move the broker out of that cgroup.
-A new process group is not a new systemd cgroup: the default `KillMode=control-group` still signals every process left in the service cgroup.
+An active unit tracks the foreground launcher. It does not prove that the broker has finished starting or that the other components serve requests. Pair it with the health check below.
+
+When systemd identifies foreground `up` as the service's main process, newly started stack members stay in its cgroup. Start with a stopped stack so the unit owns those members from their first launch. Taking over a running controller stack does not move its existing members into the unit.
+Use the unit's stop action to stop the supervised stack. `KillMode=mixed` sends the initial `SIGTERM` only to `up`, which runs the guarded stack stop. Allow enough time for that stop before systemd kills processes that remain in the unit.
+A seat that remains in the unit's cgroup can be killed by systemd even if the Cotal stop spares it.
+`OOMPolicy=continue` lets `up` observe a broker killed under memory pressure and fail the run, instead of asking systemd to stop the unit when any child is killed.
+A new process group is not a new systemd cgroup: the default `KillMode=control-group` signals every process left in the service cgroup at once.
+With a background launcher, controller members can run in separate user scopes. Neither a detached launch nor a scope provides a restart policy.
 
 A separate broker unit or an explicit `KillMode=process` policy changes which processes systemd stops.
 Cotal does not configure that separation for you.
@@ -86,9 +93,12 @@ If the manager or delivery daemon crashes, its lease remains until expiry, norma
 A repair `up` can wait out that lease when it proves the holder is gone.
 It refuses if the lease is still renewed by a live holder.
 
+On macOS, use `cotal up --foreground` as the LaunchAgent program and arguments and set `WorkingDirectory` to the project folder. Use `RunAtLoad` and a `KeepAlive` dictionary with `SuccessfulExit` set to false to restart after a failed exit. Unload the job to stop supervision. A LaunchAgent starts when its user logs in, not at boot before login. An unattended boot requires an administrator-managed LaunchDaemon configured to run as the project owner.
+
 Built-in `pty` seats run with `oom_score_adj` set to `500`.
 Under memory pressure, the kernel prefers them over the broker, manager, and delivery daemon, whose scores are unchanged.
 Extension runtimes do not own the seat process and apply no such preference.
+This preference is not a per-seat memory limit.
 
 ## Check detached component health
 

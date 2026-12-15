@@ -10,6 +10,7 @@ import { epRequestSubject, parseEpSubject, callerRailTokens, epPlaneTokens, asse
 import { EpEnvelopeError, EP_UNBOUND_RESPONDER, EP_UNANSWERED, EP_REGISTRY_READ_FAILED, EP_UNDECLARED_ARG, EP_BIND_REFUSED, EP_REQUEST_SIZE, type EpRequestSizeDetail, bindRefusalMarked, parseEndpointReply, assertArgsValid, assertOutputValid, type EndpointRequest, type EndpointReply, type EpCorrelation, type EpTargetBlock, type EpUnboundResponderDetail, type EpBindRefusedDetail, type EpUnansweredDetail, type EpRegistryReadFailedDetail, type EpErrorDetail, type EpBindBlock } from "./endpoint-envelope.js";
 import type { CompiledContract } from "./schema-profile.js";
 import { trackServiceReply } from "./endpoint-service-replies.js";
+import { assertDisplayLabelReply } from "./display-label-reply.js";
 
 // ---- shared request construction ---------------------------------------------------------------
 
@@ -136,7 +137,11 @@ export function buildRequest(
   op: EpVerbOp,
   verb: { replyExpected: boolean; deadlineMs?: number },
 ): { subject: string; requestId: string; n: string; body: Uint8Array } {
-  const args = validatedArgs(op);
+  return buildValidatedRequest(space, route, op, verb, validatedArgs(op));
+}
+
+function buildValidatedRequest(space: string, route: EpRoute, op: EpVerbOp,
+  verb: { replyExpected: boolean; deadlineMs?: number }, args: Record<string, unknown> | undefined) {
   // The responder refuses these too (§13.3), but a caller that would emit an unservable request
   // should not have to learn it from a round trip: `describe` is what produces a bind, and a
   // scatter addresses every incarnation, so neither can carry one.
@@ -362,7 +367,7 @@ function staleEpochRefusal(
     answeredEpoch: responder.epoch, heldEpoch: held, reference, pinned: rail === "inst",
   };
   return new EpEnvelopeError("expired",
-    `${situation}. THIS SAYS NOTHING ABOUT WHETHER THE COMMAND RAN: ${responder.instanceId} received the request and answered it, so if "${op.command}" mutates, that effect may already have landed; verify the outcome ('ps'/'inspect'/roster) before re-issuing (SPEC 13.2, the stale-reply rejection rule)`,
+    `${situation}. THIS SAYS NOTHING ABOUT WHETHER THE COMMAND RAN: ${responder.instanceId} received the request and answered it, so if "${op.command}" mutates, that effect may already have landed; check whether the requested change took effect before re-issuing (SPEC 13.2, the stale-reply rejection rule)`,
     [detail]);
 }
 
@@ -443,9 +448,13 @@ export async function epCall(
       throw new EpEnvelopeError("unavailable", `${op.endpoint}.${op.command}: the connection reports no payload limit, so the request cannot be sized; nothing was sent`, undefined, "not-executed");
     op = { ...op, args: opts.fitArgs((args) => requestFrameBytes(space, route, { ...op, args }, deadlineMs), max - EP_REQUEST_HEADER_ALLOWANCE) };
   }
-  const req = buildRequest(space, route, op, { replyExpected: true, deadlineMs });
+  const args = validatedArgs(op);
+  const req = buildValidatedRequest(space, route, op, { replyExpected: true, deadlineMs }, args);
   const expect = route.mode === "inst" ? { instanceId: route.instanceId, epoch: route.epoch } : undefined;
-  const started = Date.now();
+  // Timed on the clock the exchange's own deadline timer runs on, so the time left below agrees with
+  // that timer: a reply the timer let through was answered within the budget. The wall clock does not
+  // agree after the computer slept, jumping by the whole sleep while the timer did not fire.
+  const started = performance.now();
   // A no-responders reply-to that lands on THIS caller's OWN rail (within its §13.9 read grant, no
   // inbox prefix needed): responders answer on the DERIVED rail, so this sentinel only ever carries
   // the broker's no-responders 503, which our rail subscription observes and disposes with everything
@@ -504,7 +513,7 @@ export async function epCall(
     // deliberate disposition: a VALID reply that lands with no budget left to verify currency is
     // `deadline-exceeded`, not the reply — the operation could not complete-and-verify within its
     // budget. Recorded for the panel's §13.5 reconciliation (dedicated one-rail currency budget?).
-    const remaining = deadlineMs - (Date.now() - started);
+    const remaining = deadlineMs - (performance.now() - started);
     if (remaining <= 0) throw new EpEnvelopeError("deadline-exceeded", `no budget left to verify the \`one\` responder's currency within ${deadlineMs}ms (SPEC 13.5)`);
     // The hook is an untrusted caller-supplied boundary (same class as scatter's reconcile): its
     // own throw is normalized into the documented catalog, and its VALUE is runtime-fenced — a
@@ -522,6 +531,7 @@ export async function epCall(
     if (attributed.responder.epoch !== cur)
       throw staleEpochRefusal(op, attributed.responder, cur, opts.currencyReference ?? "registry", "one");
   }
+  if (attributed.reply.ok) assertDisplayLabelReply(op.endpoint, op.command, args, attributed.reply.data);
   return attributed;
 }
 

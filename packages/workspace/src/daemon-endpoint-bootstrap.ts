@@ -128,7 +128,7 @@ async function handOver(
   const name = endpoint.endpoint;
   const instanceId = await loadOrCreateDaemonEndpointInstanceId(store, space, name);
   const serveIdentity = await loadOrCreateDaemonEndpointServeIdentity(store, space, name);
-  const reg = { auth: target.auth, servers: target.servers, space, tls: target.tls, instanceId, serveIdentity, log };
+  const reg = { auth: target.auth, servers: target.servers, space, tls: target.tls, instanceId, serveIdentity, log, store };
   const minted = mode === "register" ? await registerDaemonEndpoint(reg, endpoint) : await remintDaemonEndpointServe(reg, endpoint);
   for (const cred of endpoint.storeCreds)
     await store.put(daemonEndpointKey(space, name, cred.kind), await mintCreds(target.auth, newIdentity(), cred.profile));
@@ -147,4 +147,18 @@ async function handOver(
   await writeDaemonEndpointReady(reg, name, minted, { epoch: s.epoch, credentialFingerprint: s.credentialFingerprint });
   log(`✓ ${name}: ${mode === "register" ? "registered" : "renewed"}, bound by the delivery daemon at epoch ${s.epoch}, ready`);
   return { epoch: s.epoch, instanceId };
+}
+
+/** Ask the delivery daemon one read-only question about the `artifacts` endpoint (`serveState` or
+ *  `artifactHolders`), once, with a short wait: an operator command reports a daemon that does not
+ *  answer rather than waiting for one to start. Throws when the rail is unanswered or the daemon
+ *  refuses, with its own text. */
+export async function askArtifactsEndpoint(
+  target: { space: string; servers: string; auth: SpaceAuth; tls?: boolean },
+  op: "serveState" | "artifactHolders",
+): Promise<unknown> {
+  const reply = await withScopedEndpoint({ space: target.space, servers: target.servers, auth: target.auth, tlsRequired: target.tls }, "endpoint-evictor", `artifacts-${op}`,
+    (ep) => ep.requestDeliveryAdmin(op, { endpoint: ARTIFACTS_ENDPOINT }, 20_000));
+  if (!reply.ok) throw new Error(reply.error ?? `${op}: the delivery daemon refused`);
+  return reply.data;
 }

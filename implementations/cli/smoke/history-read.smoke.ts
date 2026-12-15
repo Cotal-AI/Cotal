@@ -2,7 +2,8 @@
  * `cotal history [channel]` on the structured output contract, against brokers this suite owns. Real
  * agents post to channels and DM each other; the CLI child reads with its own one-shot credential.
  * Covers one channel and every channel, `--limit`, `--since` by sequence and by time, `--from` and
- * `--grep`, `--dms`, the usage refusals, a credential that may not read history, writes an observer
+ * `--grep`, `--dms`, the usage refusals, a credential that may not read history and the telemetry
+ * of a grant refusal (sent only to a local sink), writes an observer
  * credential may not make, one another space's
  * account issued (also with `--server`, when that space is registered here at another address),
  * `--follow` as NDJSON
@@ -41,6 +42,8 @@ import {
   dialerFor,
   dmStream,
   idFromCreds,
+  HISTORY_READERS,
+  historyReaderConsumer,
   isReachable,
   mintCreds,
   mintLifecycleUid,
@@ -55,7 +58,7 @@ import {
   unicastSubject,
   type ChannelRegistryRead,
 } from "@cotal-ai/core";
-import { awaitBrokerReady, createSuite, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal, teardownPathOnSignal } from "@cotal-ai/smoke-kit";
+import { awaitBrokerReady, createSuite, killAndAwaitExit, openTelemetryIntake, SMOKE_BROKER_TOKEN, teardownOnSignal, teardownPathOnSignal } from "@cotal-ai/smoke-kit";
 import { authDir, clearCurrent, recordMesh, removeMesh, saveSpaceAuth, setCurrent } from "@cotal-ai/workspace";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
 import { execWords } from "../src/lib/exec-words.js";
@@ -131,6 +134,22 @@ const run = (args: string[], cwd = shell, extra: NodeJS.ProcessEnv = {}, timeout
 const shown = (r: { status: number; stdout: string; stderr: string }) => ({ status: r.status, stdout: r.stdout.slice(0, 1500), stderr: r.stderr.slice(0, 600) });
 const texts = (r: { envelope?: Envelope }) => (r.envelope?.result?.items ?? []).map((i) => i.text);
 const quotedChannel = (name: string) => process.platform === "win32" ? `"#${name}"` : `'#${name}'`;
+
+async function checkHistoryDamageScope(alternate: string[]): Promise<void> {
+  const root = mkdtempSync(join(home, "damage-root-")), machine = mkdtempSync(join(home, "damage-home-"));
+  mkdirSync(join(root, ".cotal"));
+  writeFileSync(join(root, ".cotal", "nats.pid"), `${openBroker.pid}\n`);
+  writeFileSync(join(root, ".cotal", "nats.log"), `[${openBroker.pid}] 2026/10/25 01:28:58.973104 [WRN] Filestore [CHAT_${openSpace}] indexCacheBuf corrupt fixture record\n`, { mode: 0o600 });
+  const prior = process.env.COTAL_HOME;
+  process.env.COTAL_HOME = machine;
+  try { recordMesh({ space: openSpace, root, server: openServers, origin: "up", mode: "open", ts: new Date().toISOString() }); }
+  finally { if (prior === undefined) delete process.env.COTAL_HOME; else process.env.COTAL_HOME = prior; }
+  for (const [label, target, warned] of [["recorded address", ["--space", openSpace, "--server", `${openServers}/`], true], ["alternate address", alternate, false]] as const) {
+    const r = await run(["history", "general", "--json", ...target], root, { COTAL_HOME: machine });
+    check(`history at the ${label} ${warned ? "includes" : "excludes"} the local broker's damage warning`,
+      r.status === 0 && r.envelope?.result?.kind === "history" && r.envelope.warnings.some(w => w.code === "STORE_DAMAGE_LOGGED") === warned, shown(r));
+  }
+}
 
 async function checkHistoryReaderDial(): Promise<void> {
   let connections = 0;
@@ -224,6 +243,8 @@ async function checkHistoryReaderDial(): Promise<void> {
       connections === 3 && plain.status === 2 && plain.stdout.includes(openSpace) &&
       plain.stderr.includes("Observer error: the observer's broker connection timed out") &&
       plain.stderr.includes("Observer ended. No agent stop request was sent."), { connections, ...shown(plain) });
+    forwarded = Infinity;
+    await checkHistoryDamageScope(target);
   } finally {
     for (const socket of peers) socket.destroy();
     await new Promise<void>(resolve => relay.close(() => resolve()));
@@ -458,8 +479,8 @@ async function checkGreekSigmaHistory(): Promise<void> {
 }
 
 /** A follow child: its stdout lines as they arrive, and a way to wait for one. */
-function follow(args: string[]) {
-  const child = spawn(process.execPath, [BIN, ...args], { cwd: shell, env: isolatedEnv, stdio: ["ignore", "pipe", "pipe"] });
+function follow(args: string[], env = isolatedEnv) {
+  const child = spawn(process.execPath, [BIN, ...args], { cwd: shell, env, stdio: ["ignore", "pipe", "pipe"] });
   const lines: string[] = [];
   let buffered = "";
   let stderr = "";
@@ -554,6 +575,7 @@ async function checkFollowResume(alice: CotalEndpoint, bob: CotalEndpoint, times
 
 const endpoints: CotalEndpoint[] = [];
 let provisioner: CotalEndpoint | undefined;
+let signalIntake: Awaited<ReturnType<typeof openTelemetryIntake>> | undefined;
 try {
   for (const s of [servers, openServers]) {
     let ready = false;
@@ -645,6 +667,25 @@ try {
 
   const all = await run(["history", "--json"]);
   check("history with no channel reads every channel, newest last", JSON.stringify(texts(all)) === JSON.stringify(["deploy started", "looks good", "paging ops", "deploy finished"]) && all.envelope?.result?.items[2]?.channel === "ops", texts(all));
+
+  for (const names of [["general"], ["general", "ops"]]) {
+    const id = newIdentity(), file = join(home, `named-${names.length}.creds`);
+    const { pub, sub } = credsClaims(await mintCreds(auth, id, "observer")).nats!;
+    const create = `$JS.API.CONSUMER.CREATE.${chatStream(space)}`;
+    const allow = (pub?.allow ?? []).filter(route => route !== create && !route.startsWith(`${create}.`));
+    for (let slot = 0; slot < HISTORY_READERS; slot++) for (const ch of names)
+      allow.push(`${create}.${historyReaderConsumer(id.id, slot)}.${chatSubject(space, "*", "*", ch)}`);
+    const signer = fromSeed(new TextEncoder().encode(auth.account.signingSeed));
+    try {
+      const jwt = await encodeUser("observer", fromPublic(id.id), fromPublic(auth.account.pub), { pub: { ...pub, allow }, sub }, { signer, exp: Math.floor(Date.now() / 1000) + 60 });
+      writeFileSync(file, credsFromJwt(jwt, id), { mode: 0o600 });
+    } finally { signer.clear(); }
+    const read = await run(["history", "--creds", file, "--space", space, "--server", servers, "--json"]);
+    const partial = names.length === 1;
+    check(`an all-channel read uses ${names.length} named history grants and keeps stream order`,
+      read.status === (partial ? 4 : 0) && read.envelope?.warnings.some(w => w.code === "CHANNELS_DENIED") === partial &&
+      JSON.stringify(read.envelope?.result?.items) === JSON.stringify((partial ? general : all).envelope?.result?.items), shown(read));
+  }
 
   const two = await run(["history", "general", "--limit", "2", "--json"]);
   check("--limit 2 keeps the two newest and says older ones are retained", JSON.stringify(texts(two)) === JSON.stringify(["looks good", "deploy finished"]) && two.envelope?.result?.window.olderRetained === true, two.envelope?.result);
@@ -847,6 +888,18 @@ try {
   const outside = await run(["history", "ops", "--json", "--creds", agentCreds]);
   check("a channel its grant leaves out is PERMISSION_DENIED, quoting the grant it holds",
     outside.status === 2 && outside.envelope?.error?.code === "PERMISSION_DENIED" && outside.envelope.error.message === `this credential may not read #ops in ${space}: its history grant is #general`, shown(outside));
+  // Its telemetry, sent only to a local sink, keeps the code and names no space or channel in any field.
+  const grantIntake = await openTelemetryIntake();
+  try {
+    const measured = await run(["history", "ops", "--json", "--creds", agentCreds], shell, { DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: grantIntake.url });
+    await grantIntake.waitForCommand(0, row => row.command === "history");
+    const events = grantIntake.received.filter(row => row.event === "command" && row.command === "history");
+    const event = events[0], sent = JSON.stringify(grantIntake.received);
+    check("a grant refusal's telemetry is PERMISSION_DENIED with fixed text and no space, requested channel or granted channel",
+      measured.status === 2 && events.length === 1 && event?.outcome === "refused" && event.errorCode === "PERMISSION_DENIED" && event.exitCode === 2 &&
+        event.errorMessage === "the credential may not read the requested channel" && event.errorStack === null &&
+        !sent.includes(space) && !/\bops\b/.test(sent) && !/\bgeneral\b/.test(sent), { event, run: shown(measured) });
+  } finally { grantIntake.server.close(); }
   const everyAgent = await run(["history", "--json", "--creds", agentCreds]);
   check("with no channel named, it reads #general and names #ops as denied, quoting the grant",
     everyAgent.status === 4 && JSON.stringify(texts(everyAgent)) === JSON.stringify(["deploy started", "looks good", "deploy finished"]) &&
@@ -877,7 +930,9 @@ try {
   }
 
   // ── --follow ────────────────────────────────────────────────────────────────────────────────────
-  const f = follow(["history", "general", "--since", "0", "--follow", "--json"]);
+  signalIntake = await openTelemetryIntake();
+  const measured = { ...isolatedEnv, DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: signalIntake.url };
+  const f = follow(["history", "general", "--since", "0", "--follow", "--json"], measured);
   const snap = await f.until((l) => l.includes('"type":"snapshot"'));
   const records = () => f.lines.map((l) => JSON.parse(l) as { schemaVersion: number; stream: string; type: string; data: { text?: string; reason?: string; items?: Item[] } });
   check("--follow --json starts with one snapshot record of the window", snap && records()[0]?.type === "snapshot" && records()[0]?.stream === "history" && records()[0]?.schemaVersion === 1 && records()[0]?.data.items?.length === 3, { lines: f.lines.slice(0, 2), stderr: f.stderr() });
@@ -925,13 +980,19 @@ try {
     timedSnap && timedEvent && timedEvents.map((r) => r.data.text).join() === "after the cutoff", timed.lines);
   await checkFollowResume(alice, bob, midpoint);
 
-  const fp = follow(["history", "--follow", "--plain", "--grep", "plain"]);
+  const fp = follow(["history", "--follow", "--plain", "--grep", "plain"], measured);
   await fp.until((l) => /replay to new members/.test(l));
   await bob.multicast("a plain line", { channel: "ops" });
   await alice.multicast("filtered out", { channel: "general" });
   const shownLine = await fp.until((l) => l.includes("a plain line"));
-  fp.child.kill("SIGINT");
-  await fp.exited;
+  fp.child.kill("SIGTERM");
+  const plainExit = await fp.exited;
+  for (const [signal, status, expected] of [["SIGINT", code, 130], ["SIGTERM", plainExit, 143]] as const) {
+    await signalIntake.waitForCommand(0, row => row.command === "history" && row.exitCode === expected);
+    const event = signalIntake.received.find(row => row.event === "command" && row.command === "history" && row.exitCode === expected);
+    check(`history follow records its handled ${signal} without a stack`, status === expected && event?.outcome === "error" && event.errorCode === null &&
+      event.errorMessage === `history follow ended after ${signal}` && event.errorStack === null);
+  }
   // A followed line is written as watch --plain writes one: [space] time, sender, destination, text.
   const scriptShape = (l: string, sender: string, destination: string, text: string) => new RegExp(`^\\[${space}\\] \\d\\d:\\d\\d:\\d\\d  ${sender}  ${destination}  ${text}$`).test(l);
   check("--follow --plain appends each matching message as a line in watch --plain's form", shownLine && fp.lines.some((l) => scriptShape(l, "bob", "#ops", "a plain line")) && !fp.lines.some((l) => l.includes("filtered out")), fp.lines.slice(-4));
@@ -1059,6 +1120,23 @@ try {
     longPlain.status === 0 && longPlain.stdout.includes(`long ${"y".repeat(495)}`) && !longPlain.stdout.includes("y".repeat(496))
       && longPlain.stdout.includes(`${long.length - 500} text code units not shown; --json carries the whole text`) && texts(longJson)[0] === long,
     { plain: longPlain.stdout.slice(-300), json: texts(longJson)[0]?.length });
+
+  const controlText = "history-fixture\rnext\tline\nend";
+  await bob.multicast("", { channel: "ops", parts: [{
+    kind: "ag-ui.frame", protocol: "ag-ui/0.0.57", threadId: "thread", runId: "run", epoch: "epoch", seq: 1,
+    events: [
+      { type: "TEXT_MESSAGE_START", messageId: "text", role: "assistant" },
+      { type: "TEXT_MESSAGE_CONTENT", messageId: "text", delta: controlText },
+      { type: "TEXT_MESSAGE_END", messageId: "text" },
+    ],
+  }] });
+  const controlPlain = await run(["history", "ops", "--limit", "1", "--plain"]);
+  const controlJson = await run(["history", "ops", "--limit", "1", "--json"]);
+  check("history plain drops carriage returns from a frame and displays tabs and line breaks as escapes",
+    controlPlain.status === 0 && controlPlain.stdout.includes("history-fixturenext\\u0009line\\u000a") && !controlPlain.stdout.includes("\r"));
+  const renderedControlText = "» history-fixture\rnext\tline\n» end";
+  check("history JSON preserves rendered frame text and escapes controls in serialization",
+    controlJson.status === 0 && texts(controlJson)[0] === renderedControlText && controlJson.stdout.includes(JSON.stringify(renderedControlText)));
 
   // Payload times can disagree with broker arrival order across publishers.
   {
@@ -1801,6 +1879,7 @@ try {
   await checkEventShapedChannelHistory();
   await checkGreekSigmaHistory();
 } finally {
+  signalIntake?.server.close();
   for (const ep of endpoints) await ep.stop().catch(() => {});
   await provisioner?.stop().catch(() => {});
   await killAndAwaitExit(broker);

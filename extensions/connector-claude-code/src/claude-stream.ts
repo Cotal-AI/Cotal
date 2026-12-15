@@ -170,6 +170,7 @@ export interface ClaudeTextDelta {
 export class StreamJournal {
   private current?: { transcript: OrderedTranscript; journal: DeltaJournal; journalPath: string; keys: Set<string> };
   private closed = false;
+  private readonly opening = new Map<string, Promise<{ transcript: OrderedTranscript; journalPath: string }>>();
 
   constructor(private readonly opts: {
     /** The thread's journal path, in its WAL directory. */
@@ -179,8 +180,20 @@ export class StreamJournal {
   }) {}
 
   /** Open the journal of the transcript at `path`, once, before anything positions on it, so every
-   *  read and every terminal's position is a merged cursor. */
-  async open(path: string): Promise<{ transcript: OrderedTranscript; journalPath: string }> {
+   *  read and every terminal's position is a merged cursor. A call that arrives while the open of
+   *  the same path is still running joins it, so the path, and the lock it takes, is asked for once. */
+  open(path: string): Promise<{ transcript: OrderedTranscript; journalPath: string }> {
+    if (this.current?.transcript.path === path) return Promise.resolve(this.current);
+    const running = this.opening.get(path);
+    if (running) return running;
+    const attempt: Promise<{ transcript: OrderedTranscript; journalPath: string }> = this.openOnce(path).finally(() => {
+      if (this.opening.get(path) === attempt) this.opening.delete(path);
+    });
+    this.opening.set(path, attempt);
+    return attempt;
+  }
+
+  private async openOnce(path: string): Promise<{ transcript: OrderedTranscript; journalPath: string }> {
     if (this.current?.transcript.path === path) return this.current;
     const journalPath = await this.opts.path(basename(path, ".jsonl"));
     if (this.current?.transcript.path === path) return this.current;

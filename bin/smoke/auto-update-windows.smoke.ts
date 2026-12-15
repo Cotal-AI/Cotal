@@ -7,7 +7,8 @@ import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { countedAssert, emitSentinel } from "./sentinel.mjs";
 import { windowsBootDisposition, readWindowsUpdatePause, clearWindowsUpdateAfterManualSuccess, windowsUpdateManuallyCleared, WINDOWS_INTERRUPTED_UPDATE } from "@cotal-ai/workspace";
-import { renderWindowsUpdateTask, windowsAutomaticPrefix } from "../daemon/update-windows.js";
+import { renderAutomaticUpdateTask, renderWindowsUpdateTask, windowsAutomaticPrefix } from "../daemon/update-windows.js";
+import { WINDOWS_TASK_NO_LIMIT } from "../daemon/update-handoff-limit.js";
 import { daemonServeArgv } from "../daemon/install.js";
 const counted = countedAssert(strictAssert);
 const assert: typeof strictAssert = counted.assert as typeof strictAssert;
@@ -24,6 +25,7 @@ async function registrySelection({ desktop, packageRoot, updaterRoot, path, vers
   const source = `
     import { readFileSync, realpathSync } from 'node:fs';
     import { join } from 'node:path';
+    import { mock } from 'node:test';
     import { setTimeout as delay } from 'node:timers/promises';
     const { automaticUpdates } = await import(${JSON.stringify(pathToFileURL(join(updaterRoot, "dist/daemon/auto-update.js")).href)});
     const entry = realpathSync.native(${JSON.stringify(join(packageRoot, "dist/cotal.js"))});
@@ -31,23 +33,26 @@ async function registrySelection({ desktop, packageRoot, updaterRoot, path, vers
     Object.defineProperty(process, 'execPath', { value: ${JSON.stringify(node)} });
     ${windows ? "Object.defineProperty(process, 'platform', { value: 'win32' });" : ""}
     const reports = [];
+    const read = name => JSON.parse(readFileSync(join(process.env.COTAL_HOME, name), 'utf8'));
+    mock.timers.enable({ apis: ['setInterval'] });
     const updater = automaticUpdates({ version: '1.0.0', eligible: () => true, prepare: async () => { throw new Error('unexpected update'); }, abort: async () => {}, report: line => reports.push(line) });
     try {
-      await delay(32_000);
-      const read = name => JSON.parse(readFileSync(join(process.env.COTAL_HOME, name), 'utf8'));
+      mock.timers.tick(30_000);
+      const deadline = Date.now() + 60_000;
+      while (read('update-attempt.json').next === 0 && reports.length === 0 && Date.now() < deadline) await delay(25);
       const attempt = read('update-attempt.json');
       const cached = read('update-check.json');
       const status = await updater.check();
       console.log(JSON.stringify({ attempt, cached, status, reports }));
-    } finally { await updater.close(); }
+    } finally { await updater.close(); mock.timers.reset(); }
   `;
   const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_") && key.toLowerCase() !== "path")), COTAL_HOME: settings, PATH: path ?? empty, DO_NOT_TRACK: "1", npm_config_registry: "http://127.0.0.1:1" };
-  const child = spawn(process.execPath, ["--input-type=module", "-e", source], { cwd: settings, env, timeout: 45_000, stdio: ["ignore", "pipe", "pipe"] });
+  const child = spawn(process.execPath, ["--input-type=module", "-e", source], { cwd: settings, env, timeout: 90_000, stdio: ["ignore", "pipe", "pipe"] });
   let out = "", err = "";
   child.stdout.on("data", chunk => { out += chunk; });
   child.stderr.on("data", chunk => { err += chunk; });
-  const code = await new Promise<number | null>((resolve, reject) => { child.once("error", reject); child.once("close", resolve); });
-  assert.equal(code, 0, err || out);
+  const { code, signal } = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => { child.once("error", reject); child.once("close", (code, signal) => resolve({ code, signal })); });
+  assert.equal(code, 0, `registry fixture (desktop=${desktop}, registry version=${version ?? "none"}, signal=${signal ?? "none"}): ${err || out}`);
   const { attempt, cached, status, reports } = JSON.parse(out);
   assert.deepEqual(reports, []);
   assert.equal(status.channel, desktop ? "desktop" : "npm");
@@ -101,16 +106,23 @@ try {
   assert.equal(readWindowsUpdatePause()?.nonce, "b".repeat(32), "previous manual completion cannot clear a later attempt");
   writeFileSync(join(home, "update-windows-clear.json"), "{}", { mode: 0o600 });
   assert.throws(() => readWindowsUpdatePause(), /invalid.*clearance/);
-  const bytes = renderWindowsUpdateTask("S-1-5-21-123", ["C:\\node.exe", "C:\\entry with & space.js", nonce, "C:\\private"], "C:\\private");
+  const bytes = renderAutomaticUpdateTask("S-1-5-21-123", ["C:\\node.exe", "C:\\entry with & space.js", nonce, "C:\\private"], "C:\\private");
   assert.equal(bytes[0], 0xff); assert.equal(bytes[1], 0xfe);
   const xml = bytes.subarray(2).toString("utf16le");
   assert.match(xml, /<Triggers\/>/); assert.match(xml, /<RunLevel>LeastPrivilege/); assert.match(xml, /<LogonType>InteractiveToken/);
   assert.doesNotMatch(xml, /RestartOnFailure|LogonTrigger|Repetition|LocalSystem/);
   assert.match(xml, /entry with &amp; space/);
   assert.match(xml, /<AllowStartOnDemand>true/);
-  assert.throws(() => renderWindowsUpdateTask("bad", ["C:\\node.exe", "entry", nonce, home], "C:\\private"));
-  assert.throws(() => renderWindowsUpdateTask("S-1-5-21-123", ["relative", "entry", nonce, home], "C:\\private"));
-  assert.throws(() => renderWindowsUpdateTask("S-1-5-21-123", ["C:\\node.exe", "x".repeat(40000), nonce, "C:\\private"], "C:\\private"));
+  assert.match(xml, /<ExecutionTimeLimit>PT30M<\/ExecutionTimeLimit>/, "the automatic update's task is bounded by the hand-off limit");
+  // The Manager's task keeps no execution limit, byte for byte the task it registered before limits existed.
+  const managerArgv = ["C:\\node.exe", "C:\\manager start.js", "C:\\private\\manager.json", "cotal-manager-unit"];
+  const manager = renderWindowsUpdateTask("S-1-5-21-123", managerArgv, "C:\\private", WINDOWS_TASK_NO_LIMIT);
+  const managerBefore = '<?xml version="1.0" encoding="UTF-16"?><Task version="1.3" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><RegistrationInfo><Description>Cotal one-shot automatic update</Description></RegistrationInfo><Triggers/><Principals><Principal id="Author"><UserId>S-1-5-21-123</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals><Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><AllowStartOnDemand>true</AllowStartOnDemand></Settings><Actions Context="Author"><Exec><Command>C:\\node.exe</Command><Arguments>&quot;C:\\manager start.js&quot; C:\\private\\manager.json cotal-manager-unit</Arguments><WorkingDirectory>C:\\private</WorkingDirectory></Exec></Actions></Task>';
+  assert.ok(manager.equals(Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(managerBefore, "utf16le")])), "the Manager's task bytes, and so its launch digest, are unchanged");
+  assert.throws(() => renderWindowsUpdateTask("S-1-5-21-123", managerArgv, "C:\\private", "P3D"), /execution limit/);
+  assert.throws(() => renderAutomaticUpdateTask("bad", ["C:\\node.exe", "entry", nonce, home], "C:\\private"));
+  assert.throws(() => renderAutomaticUpdateTask("S-1-5-21-123", ["relative", "entry", nonce, home], "C:\\private"));
+  assert.throws(() => renderAutomaticUpdateTask("S-1-5-21-123", ["C:\\node.exe", "x".repeat(40000), nonce, "C:\\private"], "C:\\private"));
   const custodySource = readFileSync(new URL("../daemon/update-windows.ts", import.meta.url), "utf8");
   const gateSource = custodySource.slice(custodySource.indexOf("function gate("), custodySource.indexOf("function assertSource("));
   assert.match(gateSource, /openSync\(path, constants\.O_RDWR \| constants\.O_CREAT, 0o600\)/);
@@ -120,19 +132,16 @@ try {
   assert.match(runner, /writeSecretFile\(logPath, ""\)/);
   assert.doesNotMatch(runner, /ftruncateSync|openPrivateAppend/);
   assert.ok(runner.indexOf('writeSecretFile(logPath, "")') < runner.indexOf("native.launch("));
-  assert.ok(runner.indexOf("native.drain(20_000)") < runner.indexOf("done = true;", runner.indexOf("native.launch(")));
+  assert.ok(runner.indexOf("native.drain(WINDOWS_HELPER_DRAIN_MS)") < runner.indexOf("done = true;", runner.indexOf("native.launch(")));
   assert.match(runner, /if \(drained\) custody.complete\(done\)/);
   assert.doesNotMatch(runner, /OpenJobObject|DuplicateHandle|named-job/);
   assert.match(runner, /captureWindowsAutomaticActivation/);
   assert.ok(runner.indexOf("custody.complete(true)") < runner.indexOf("await activation.activate()"));
-  assert.ok(runner.indexOf("native.drain(20_000)") < runner.indexOf("await activation.activate()"));
+  assert.ok(runner.indexOf("native.drain(WINDOWS_HELPER_DRAIN_MS)") < runner.indexOf("await activation.activate()"));
   const activation = readFileSync(new URL("../daemon/update-windows-activation.ts", import.meta.url), "utf8");
-  assert.match(activation, /WINDOWS_ACTIVATION_TIMEOUT_MS = 240_000/);
-  assert.match(activation, /deadline = startedAt \+ WINDOWS_ACTIVATION_TIMEOUT_MS/);
-  assert.match(activation, /timeoutMs: WINDOWS_ACTIVATION_TIMEOUT_MS/);
-  assert.match(activation, /await restartInstalled\(/);
-  assert.match(activation, /save\("failed"/);
-  assert.doesNotMatch(activation, /spawn\(|execFile|\/Run|startEnabled|\.start\(/);
+  assert.match(activation, /activation: "pending"/);
+  assert.match(activation, /activation: target === source \? "not-needed" : "deferred"/);
+  assert.doesNotMatch(activation, /restartInstalled|daemon-stop|task\.(pause|resume|start|startEnabled)\(/);
   assert.match(custodySource, /if \(boot === "same" && ownerAlive\(r\)\) return "pending"/);
   assert.match(runner, /if \(done\) \{[\s\S]*?\} else failed\(error\)/);
   const prefix = join(home, "owned-prefix"), packageRoot = join(prefix, "node_modules", "cotal-ai"), entry = join(packageRoot, "dist", "cotal.js");
@@ -225,13 +234,11 @@ try {
   writeRegistryNpm(join(nodePrefix, "lib/node_modules/npm"), "1.0.0");
   const binRoot = fileURLToPath(new URL("../", import.meta.url));
   writeFileSync(join(packageRoot, "package.json"), '{"name":"cotal-ai","bin":{"cotal":"./dist/cotal.js"}}');
-  await Promise.all([
-    registrySelection({ desktop: true, packageRoot: bundled, updaterRoot: desktopRoot, node: nodeWithoutNpm, version: "1.0.0" }),
-    registrySelection({ desktop: true, packageRoot: bundled, updaterRoot: desktopRoot, node: nodeWithoutNpm, path, version: "0.9.0" }),
-    registrySelection({ desktop: true, packageRoot: desktopRoot, updaterRoot: desktopRoot, node: nodeWithoutNpm }),
-    registrySelection({ desktop: false, packageRoot, updaterRoot: binRoot, node: nodeWithoutNpm }),
-    registrySelection({ desktop: false, packageRoot, updaterRoot: binRoot, node, windows: false, version: "1.0.0" }),
-  ]);
+  await registrySelection({ desktop: true, packageRoot: bundled, updaterRoot: desktopRoot, node: nodeWithoutNpm, version: "1.0.0" });
+  await registrySelection({ desktop: true, packageRoot: bundled, updaterRoot: desktopRoot, node: nodeWithoutNpm, path, version: "0.9.0" });
+  await registrySelection({ desktop: true, packageRoot: desktopRoot, updaterRoot: desktopRoot, node: nodeWithoutNpm });
+  await registrySelection({ desktop: false, packageRoot, updaterRoot: binRoot, node: nodeWithoutNpm });
+  await registrySelection({ desktop: false, packageRoot, updaterRoot: binRoot, node, windows: false, version: "1.0.0" });
   rmSync(join(desktopRoot, "desktop-runtime.json"));
   const noMarkerOutcome = runRelocatedStart();
   assert.equal(noMarkerOutcome.refused, true);

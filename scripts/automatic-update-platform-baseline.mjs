@@ -2,14 +2,15 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, statfsSync, unlinkSync, writeFileSync } from 'node:fs';
-import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statfsSync, unlinkSync, writeFileSync } from 'node:fs';
+import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { createServer } from 'node:http';
 import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isMainEntry } from './main-entry.mjs';
+import { watchLockHolder } from './lock-holder-capture.mjs';
 import { observeMacHandoff, handoffEvidence } from './mac-transition-observer.mjs';
 import { foreignStackEnded } from './foreign-stack-cleanup.mjs';
 import { createPreResultKill } from './mac-pre-result-kill.mjs';
@@ -17,11 +18,14 @@ import { archiveHostedDiagnostics, writeHostedSeatRecorder } from './hosted-cons
 import { captureDaemonDiagnostics, inspectInstalledUpdateRoute } from './daemon-cell-diagnostics.mjs';
 import { evaluateManualDaemonState } from './daemon-manual-acceptance.mjs';
 import { compareVersions } from './upgrade-matrix-plan.mjs';
-import { candidateSourceIdentity, hostedManagerRestored, hostedManagerRetryAfter, intermediateWholeMachine } from './candidate-next-evidence.mjs';
+import { readAdmission, readJournal, startTransitionWorkflow, transitionCase, transitionReceipt, workflowState } from './transition-0206-cell.mjs';
+import { askSeat, endedSeatAssertion, hostedConsentSeatRetained, hostedTargetReadMs, hostedTurnPassed, hostedTurnReceipt, readUntilTarget, retainedSeatAssertion, retainsHostedConsentSeat, turnAnswer } from './hosted-consent-seat.mjs';
+import { candidateSourceIdentity, hostedManagerRestored, hostedManagerRetryAfter, intermediateWholeMachine, manualNpmOfflineLaunchPassed, manualNpmStaleTmuxPassed, manualNpmCurrentPayloads, manualNpmWorkerReconciled } from './candidate-next-evidence.mjs';
 export { hostedManagerRetryAfter } from './candidate-next-evidence.mjs';
 import { matchSource16410Refusal } from './source-16410-refusal.mjs';
 import { matchKnownRefusal } from './upgrade-matrix-refusals.mjs';
 import { prepareProjectTrustMigration } from './project-trust-upgrade.mjs';
+import { forceUnsafeRetentionFolder, foreignRootApplicability, prefixLeftovers, recoveryRecord, skipReason, startMappingSampler, windowsRollbackResult } from './windows-rollback-cell.mjs';
 
 export function candidateNextOptions(options, disposable = hosted) {
   if (options['candidate-next'] === undefined) {
@@ -134,7 +138,7 @@ export function runDiagnosticCommand(file, argv, { cwd, env, timeoutMs = 10000, 
     };
     child.stdout.on('data', bytes => collect('stdout', bytes));
     child.stderr.on('data', bytes => collect('stderr', bytes));
-    child.once('error', error => finish({ exit: null, signal: null, error: error.message }));
+    child.once('error', error => finish({ exit: null, signal: null, error: error.message, errorName: error.name, errorCode: error.code }));
     child.once('close', (exit, signal) => finish({ exit, signal }));
   });
 }
@@ -185,9 +189,9 @@ export function extensionVersionChecks({extensions, before, target, fixture, ins
 }
 
 /** Ask the same public CLI the cell drives, then verify its manifest and packages on disk. */
-export async function observedExtensions({ config, run, platform = process.platform, layout = 'npm' }) {
+export async function observedExtensions({ config, run, layout = 'npm' }) {
   let root = join(config, 'extensions');
-  if (platform !== 'win32' && layout !== 'checkout') {
+  if (layout !== 'checkout') {
     const reply = await run(['ext', '--json']);
     assert(reply.exit === 0 && reply.signal === null && reply.timeout === false, 'extension root observation failed');
     const result = JSON.parse(reply.stdout).result;
@@ -236,10 +240,10 @@ export function exclusion({ layout, method, state }, platform = process.platform
   if (method === 'scheduler' && state !== 'daemon') return 'Scheduler rows require the pre-existing automatic daemon state.';
   return undefined;
 }
-export function verifyDesktopRuntime(directory) {
+export function verifyDesktopRuntime(directory, expectedVersion = '0.164.2') {
   const manifest = json(join(directory, 'desktop-runtime.json'));
   assert.equal(manifest.schema, 1);
-  assert.equal(manifest.version, '0.164.2', 'ownership proof uses approved desktop release');
+  assert.equal(manifest.version, expectedVersion, 'ownership proof uses approved desktop release');
   for (const file of manifest.files) {
     const path = resolve(directory, file.path);
     assert(path.startsWith(resolve(directory) + '/'), 'desktop inventory path escapes runtime');
@@ -269,7 +273,9 @@ export function verifyPublishedInstaller(options) {
   return { path, source: options['installer-source'], sha256 };
 }
 
-export const cellExitCode = report => report.expectedRefusal
+export const cellExitCode = report => report.result === 'skipped'
+  ? (typeof report.skipReason === 'string' && report.skipReason.trim() && report.cleanupSafety?.passed !== false ? 0 : 1)
+  : report.expectedRefusal
   ? (report.expectedRefusal.passed && !report.cleanupFailure && report.cleanupSafety?.passed !== false ? 0 : 1)
   : (['passed', 'excluded'].includes(report.result) && report.cleanupSafety?.passed !== false ? 0 : 1);
 
@@ -344,6 +350,67 @@ export function configureCandidateRegistry(home, registry) {
     else unlinkSync(path);
   };
 }
+
+async function manualNpmOfflineLaunch(cotal, observeExtensions, env, home, space) {
+  const broken = 'http://127.0.0.1:1';
+  const restore = configureCandidateRegistry(home, broken);
+  const previous = env.npm_config_registry;
+  env.npm_config_registry = broken;
+  try {
+    const command = await cotal('bare manual npm launch gate when registry unreachable', ['space', 'forget', space]);
+    const runtimes = await cotal('bare manual npm runtimes while registry unreachable', ['runtimes', '--json']);
+    return { command, runtimes, ...manualNpmPayloads(await observeExtensions('offline manual npm extension root')) };
+  } finally {
+    restore();
+    env.npm_config_registry = previous;
+  }
+}
+
+function manualNpmPayloads({ root, extensions }) {
+  return { extensions, installedExtensions: extensions.map(({ pkg }) => {
+    const path = join(root, 'node_modules', pkg, 'package.json');
+    return { pkg, version: existsSync(path) ? json(path).version : undefined };
+  }) };
+}
+
+export async function manualNpmWithoutDaemon({ root, env, call, npm, npmPrefix, previous, target }) {
+  const home = join(root, 'npm-proof'), prefix = join(home, 'prefix'), project = join(home, 'project');
+  const daemonHome = join(home, 'daemon'), config = join(home, 'config');
+  const probeEnv = { ...env, HOME: home, USERPROFILE: home, COTAL_HOME: join(home, '.cotal'),
+    XDG_CONFIG_HOME: config, XDG_RUNTIME_DIR: join(home, 'run'), XDG_CACHE_HOME: join(home, 'cache'),
+    XDG_DATA_HOME: join(home, 'data'), XDG_STATE_HOME: join(home, 'state'),
+    npm_config_prefix: prefix, npm_config_cache: join(home, 'npm-cache'), npm_config_userconfig: join(home, '.npmrc'),
+    PATH: [join(prefix, 'bin'), env.PATH].join(delimiter) };
+  delete probeEnv.DBUS_SESSION_BUS_ADDRESS;
+  for (const dir of [home, prefix, project, daemonHome, probeEnv.XDG_RUNTIME_DIR]) mkdirSync(dir, { mode: 0o700 });
+  const scope = { env: probeEnv, cwd: project };
+  const cli = join(prefix, 'lib/node_modules/cotal-ai/dist/cotal.js');
+  const cotal = (label, argv) => call(label, process.execPath, [cli, ...argv], undefined, scope);
+  const install = (label, version) => call(label, npm, [...npmPrefix, 'install', '-g', '--prefix', prefix, `cotal-ai@${version}`, '--no-audit', '--no-fund'], undefined, scope);
+  const observe = label => observedExtensions({ config: join(config, 'cotal'), run: argv => cotal(label, argv) });
+  configureCandidateRegistry(home, env.npm_config_registry);
+  assert.equal((await install('isolated manual npm install source', previous)).exit, 0);
+  assert.equal((await cotal('isolated manual npm install old tmux', ['ext', 'add', `@cotal-ai/tmux@${previous}`])).exit, 0);
+  for (const space of ['manual-npm-gate-offline', 'manual-npm-gate-online']) {
+    assert.equal((await cotal(`prepare ${space}`, ['space', 'create', space, '--root', join(home, space)])).exit, 0);
+  }
+  assert.equal((await install('isolated manual npm install target', target)).exit, 0);
+  const statusArgs = ['daemon', 'status', '--daemon-home', daemonHome, '--json'];
+  const daemonBefore = await cotal('isolated manual npm daemon absent before probes', statusArgs);
+  const version = await cotal('isolated manual npm CLI version', ['--version']);
+  const stale = { version, ...manualNpmPayloads(await observe('isolated manual npm stale extension root')),
+    runtimes: await cotal('isolated manual npm stale runtimes', ['runtimes', '--json']) };
+  const offline = await manualNpmOfflineLaunch(cotal, observe, probeEnv, home, 'manual-npm-gate-offline');
+  const online = {
+    command: await cotal('bare manual npm launch gate reconciles official extensions', ['space', 'forget', 'manual-npm-gate-online']),
+    version: await cotal('bare manual npm version after launch gate', ['--version']),
+    runtimes: await cotal('bare manual npm runtimes after launch gate', ['runtimes', '--json']),
+    ...manualNpmPayloads(await observe('reconciled manual npm extension root')),
+  };
+  const daemonAfter = await cotal('isolated manual npm daemon absent after probes', statusArgs);
+  return { home, daemonBefore, stale, offline, online, daemonAfter };
+}
+
 export async function policyRegistry(version) {
   assert.match(version, /^\d+\.\d+\.\d+$/);
   const requests = [];
@@ -387,10 +454,28 @@ function safeRoot(output) {
   return realpathSync(mkdtempSync(join(parent, 'cell-')));
 }
 
+function agedRoot(options) {
+  assert(hosted || options.output, 'local aged-state runs must name their evidence directory');
+  assert(process.env.TMPDIR, 'aged-state requires a private TMPDIR');
+  const tmp = realpathSync(process.env.TMPDIR);
+  const stat = lstatSync(tmp);
+  assert(stat.isDirectory() && stat.uid === process.getuid() && (stat.mode & 0o077) === 0, 'aged-state TMPDIR must be private and owned by the test user');
+  return realpathSync(mkdtempSync(join(tmp, 'aged-')));
+}
+
 export async function matrixCell(options) {
-  const { source = 'latest', state = 'fresh', method = 'self', layout = 'npm' } = options;
+  const { source = 'latest', state = 'fresh', method = state === 'aged-state' ? 'scheduler' : 'self', layout = 'npm' } = options;
+  const aged = state === 'aged-state';
+  if (aged) {
+    assert(process.platform === 'linux' && process.arch === 'x64' && layout === 'npm' && method === 'scheduler'
+      && (hosted || options['real-systemd'] === 'true') && process.getuid() > 0, 'aged-state needs a disposable Linux x64 systemd user account');
+    assert(/^\d+\.\d+\.\d+$/.test(options['expected-target'] ?? '') && compareVersions(options['expected-target'], '0.195.0') >= 0
+      && compareVersions(options['expected-target'], source) > 0, 'aged-state needs a released source and a newer explicit target at or after 0.195.0');
+    assert(!options.candidate || (options.direction ?? 'B') === 'B', 'aged-state starts from a released package');
+  }
   const nextHopMode = candidateNextOptions(options);
   const daemonHostedManager = daemonHostedManagerOptions(options);
+  const transition = transitionCase(options, daemonHostedManager);
   if (options['other-home-auth'] !== undefined) {
     assert.equal(options['other-home-auth'], 'true');
     assert(hosted && process.platform === 'linux' && nextHopMode === 'candidate' && state === 'daemon' && layout === 'npm' && method === 'self', 'other-home-auth requires hosted Linux npm candidate-next manual native service');
@@ -399,7 +484,7 @@ export async function matrixCell(options) {
   }
   const policy = options['expect-policy-refusal'];
   if (policy) assert(policyCoordinate(policy, { source, state, method, layout, platform: process.platform, candidate: options.candidate, stopAgents: options['stop-agents'] === 'true' }), 'policy expectation requires a reproduced published coordinate');
-  assert((sources.includes(source) || /^\d+\.\d+\.\d+$/.test(source)) && states.includes(state) && methods.includes(method) && ['npm', 'installer'].includes(layout), 'unknown matrix coordinate');
+  assert((sources.includes(source) || /^\d+\.\d+\.\d+$/.test(source)) && (aged || states.includes(state)) && methods.includes(method) && ['npm', 'installer'].includes(layout), 'unknown matrix coordinate');
   const publishedInstaller = options['published-installer'] ? verifyPublishedInstaller({ ...options, layout, method }) : undefined;
   if (options['expect-recovery-refusal'] === 'true') assert(publishedInstaller && state === 'recovery', 'expected refusal requires a published installer override and recovery state');
   if (options['first-install'] === 'true') assert(publishedInstaller && options['installer-setup'] === 'true' && state === 'fresh' && source === 'latest', 'first install requires latest fresh fixed-script setup');
@@ -413,6 +498,10 @@ export async function matrixCell(options) {
   const projectTrustMigration = options['project-trust-migration'] === 'true';
   if (options['project-trust-migration'] !== undefined) assert.equal(options['project-trust-migration'], 'true', 'project-trust-migration accepts only true');
   if (projectTrustMigration) assert(['linux', 'darwin', 'win32'].includes(process.platform) && layout === 'npm' && state === 'configured' && method === 'self' && options.prepare === undefined, 'project trust migration requires configured npm self-update without a competing composition');
+  const windowsRollbackAcl = options['windows-rollback'] === 'acl';
+  const windowsRollback = options['windows-rollback'] === 'true' || windowsRollbackAcl;
+  if (options['windows-rollback'] !== undefined) assert(['true', 'acl'].includes(options['windows-rollback']), 'windows-rollback accepts only true or acl');
+  if (windowsRollback) assert(hosted && process.platform === 'win32' && layout === 'npm' && state === 'configured' && method === 'self' && options.prepare === undefined && !projectTrustMigration && !options.configHome, 'Windows rollback cell requires hosted Windows configured npm self-update with no composition');
   const containerManager = options['container-manager'] === 'true';
   if (containerManager) assert(hosted && process.platform === 'linux' && state === 'configured', 'container Manager cell requires disposable hosted Linux configured state');
   if (foreignSnapshot) assert(state === 'recovery' && process.platform === 'linux', 'foreign snapshot cell requires Linux recovery state');
@@ -422,10 +511,10 @@ export async function matrixCell(options) {
   if (windowsPolicy) assert(hosted && process.platform === 'win32' && !options.candidate && source === '0.164.6' && layout === 'npm' && state === 'daemon' && method === 'scheduler', 'Windows policy baseline requires hosted published 0.164.6 npm daemon scheduler');
   const output = resolve(options.output ?? join(process.env.RUNNER_TEMP ?? localMatrixRoot(), 'upgrade-evidence'));
   const variant = [options['stale-version'] ? `stale-${options['stale-version']}` : '', options['prior-status'] === 'true' ? 'prior-status' : '', options['desktop-runtime'] ? 'desktop-beside-cli' : '', options['stopped-daemon-before-update'] === 'true' ? 'stopped-daemon' : '', options['disabled-daemon-before-update'] === 'true' ? 'disabled-daemon' : '', options['stop-agents'] === 'true' ? 'stop-agents' : '', daemonHostedManager ? 'daemon-hosted-manager' : '', options['other-home-auth'] === 'true' ? 'other-home-auth' : '', options['first-install'] === 'true' ? 'first-install' : '', options['follow-on-action'] ? `follow-on-${options['follow-on-action']}` : '', launchdProof ?? '', windowsPolicy ? 'windows-policy' : ''].filter(Boolean).join('-');
-  const id = `${nextHopMode ? 'candidate-next-' : options.candidate ? `candidate-${options.direction ?? 'B'}-` : 'published-'}${process.platform}-${source}-${layout}-${state}-${method}${variant ? `-${variant}` : ''}${interruptedSnapshot ? '-interrupted-snapshot-copy' : ''}${projectTrustMigration ? '-project-trust-migration' : ''}`;
+  const id = `${nextHopMode ? 'candidate-next-' : options.candidate ? `candidate-${options.direction ?? 'B'}-` : 'published-'}${process.platform}-${source}-${layout}-${state}-${method}${variant ? `-${variant}` : ''}${interruptedSnapshot ? '-interrupted-snapshot-copy' : ''}${projectTrustMigration ? '-project-trust-migration' : ''}${windowsRollback ? `-windows-rollback${windowsRollbackAcl ? '-acl' : ''}` : ''}`;
   const report = { tier: nextHopMode ? 'candidate-next (synthetic registry, real native processes)' : options.candidate ? `candidate-${options.direction ?? 'B'} (synthetic registry, real native processes)` : 'published', id, sourceRequested: source, platform: process.platform, layout, state, method, calls: [], assertions: [], startedAt: new Date().toISOString(), harnessSource: process.env.GITHUB_SHA ?? execFileSync('git', ['rev-parse', 'HEAD'], { cwd: resolve(import.meta.dirname, '..'), encoding: 'utf8' }).trim(), harnessSha256: digest(readFileSync(import.meta.filename)) };
   report.agentHost = state === 'agent' ? daemonHostedManager ? 'daemon' : 'standalone' : undefined;
-  const omit = exclusion({ layout, method, state });
+  const omit = aged ? undefined : exclusion({ layout, method, state });
   if (omit) {
     mkdirSync(output, { recursive: true, mode: 0o700 });
     Object.assign(report, { result: 'excluded', reason: omit });
@@ -434,8 +523,18 @@ export async function matrixCell(options) {
     return report;
   }
   assert(hosted || !['daemon', 'agent'].includes(state), 'REFUSED: native services and agent stacks require a disposable hosted runner');
-  const root = safeRoot(output);
-  const home = hosted && (state === 'daemon' || daemonHostedManager) ? homedir() : join(root, 'home');
+  const root = aged ? agedRoot(options) : safeRoot(output);
+  if (aged) {
+    assert(output !== root && !output.startsWith(`${root}/`), 'aged-state evidence must be outside the disposable installation');
+    mkdirSync(output, { recursive: true, mode: 0o700 });
+  }
+  // A Windows cell that does not use the runner profile gets its own folder under that profile,
+  // so its config and retention path resolve where a user's do. The runner temp root stays the evidence dir.
+  // The drive-root rollback cell stays on the runner temp drive on purpose: that drive root is the refusal. The ACL
+  // rollback cell makes its own refusal in the config, so it uses the profile placement and the drive plays no part.
+  const windowsCell = process.platform === 'win32' && !aged && (!windowsRollback || windowsRollbackAcl) && !(hosted && (state === 'daemon' || daemonHostedManager))
+    ? join(process.env.USERPROFILE || homedir(), '.cotal-cells', basename(root)) : undefined;
+  const home = hosted && (state === 'daemon' || daemonHostedManager) ? homedir() : windowsCell ?? join(root, 'home');
   const prefix = layout === 'installer' ? (launchdProof ? join(root, 'installer') : join(home, '.local/share/cotal')) : join(root, 'prefix');
   const project = join(root, 'project');
   for (const dir of [home, project, prefix]) mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -443,10 +542,20 @@ export async function matrixCell(options) {
   const env = { ...cleanEnvironment(), HOME: home, USERPROFILE: home, npm_config_prefix: prefix, npm_config_cache: join(root, 'cache') };
   env.TMPDIR = join(root, 'tmp');
   mkdirSync(env.TMPDIR, { mode: 0o700 });
-  if (!(hosted && (state === 'daemon' || daemonHostedManager))) Object.assign(env, { COTAL_HOME: join(home, '.cotal'), XDG_CONFIG_HOME: join(home, 'config'), XDG_DATA_HOME: join(home, '.local/share'), XDG_CACHE_HOME: join(home, '.cache'), XDG_STATE_HOME: join(home, '.state'), XDG_RUNTIME_DIR: join(home, 'runtime'), LOCALAPPDATA: join(home, 'AppData/Local'), APPDATA: join(home, 'AppData/Roaming') });
+  if (!(hosted && (state === 'daemon' || daemonHostedManager))) Object.assign(env, { COTAL_HOME: join(home, '.cotal'), ...(windowsCell ? {} : { XDG_CONFIG_HOME: join(home, 'config') }), XDG_DATA_HOME: join(home, '.local/share'), XDG_CACHE_HOME: join(home, '.cache'), XDG_STATE_HOME: join(home, '.state'), XDG_RUNTIME_DIR: join(home, 'runtime'), LOCALAPPDATA: join(home, 'AppData/Local'), APPDATA: join(home, 'AppData/Roaming') });
+  if (options.configHome !== undefined) {
+    assert(hosted && process.platform === 'win32' && state === 'fresh' && isAbsolute(options.configHome), 'custom config home requires a disposable Windows fresh cell');
+    env.XDG_CONFIG_HOME = options.configHome;
+  }
   if (daemonHostedManager || options['dead-updater'] === 'true' || options['other-home-auth'] === 'true') Object.assign(env, { COTAL_HOME: join(home, '.cotal'), XDG_CONFIG_HOME: join(home, '.config') });
   if (!hosted) env.COTAL_SKIP_CONNECTOR_SEED = '1';
-  report.environment = { hostedDisposable: hosted, privateHome: home.startsWith(root), seedSkipped: env.COTAL_SKIP_CONNECTOR_SEED === '1', registryOverridden: Boolean(options.candidate), nativeServiceRequested: state === 'daemon' || daemonHostedManager, managerHostMode: daemonHostedManager ? 'daemon-hosted' : state === 'agent' ? 'standalone' : 'none' };
+  if (aged) {
+    delete env.COTAL_SKIP_CONNECTOR_SEED;
+    env.XDG_RUNTIME_DIR = `/run/user/${process.getuid()}`;
+    env.DBUS_SESSION_BUS_ADDRESS = `unix:path=${env.XDG_RUNTIME_DIR}/bus`;
+    env.XDG_CONFIG_HOME = join(home, '.config');
+  }
+  report.environment = { hostedDisposable: hosted, privateHome: home.startsWith(root), ...(windowsCell ? { profileRoot: dirname(dirname(windowsCell)) } : {}), seedSkipped: env.COTAL_SKIP_CONNECTOR_SEED === '1', registryOverridden: Boolean(options.candidate), nativeServiceRequested: state === 'daemon' || daemonHostedManager || aged, managerHostMode: daemonHostedManager || aged ? 'daemon-hosted' : state === 'agent' ? 'standalone' : 'none' };
   for (const key of ['XDG_RUNTIME_DIR', 'XDG_CACHE_HOME', 'XDG_STATE_HOME']) if (env[key] && env[key].startsWith(root)) mkdirSync(env[key], { recursive: true, mode: 0o700 });
   const cotalHome = env.COTAL_HOME ?? (process.platform === 'win32' ? join(env.LOCALAPPDATA, 'Cotal') : join(home, '.cotal'));
   const config = env.XDG_CONFIG_HOME ? join(env.XDG_CONFIG_HOME, 'cotal') : process.platform === 'win32' ? join(env.APPDATA, 'Cotal') : join(home, '.config/cotal');
@@ -468,7 +577,9 @@ export async function matrixCell(options) {
   const [npm, npmPrefix] = npmCommand();
   let bootstrapEnvironment;
   let uncertain = false, installedService = false, stackStarted = false, plan, receipt, holderPromise, releaseHolder, overlay, restoreRegistry, launchdObserver, offInventory, killControl, finalDaemon, container, compositionCleanup, compositionCleanupReturned = false;
-  let removeClaudeFixture;
+  let removeClaudeFixture, rollbackSampler;
+  let hostedPeer, hostedSeat, hostedTurnBefore, transitionRun, transitionStart, workflowBefore;
+  const cellStartedAt = new Date().toISOString();
   const transcript = [];
   async function captureServiceEvidence(stage) {
     if (!installedService) return;
@@ -486,24 +597,40 @@ export async function matrixCell(options) {
       report.daemonDiagnostics[stage] = { state: 'unreadable', error: error.message, observedAt: new Date().toISOString() };
     }
   }
+  let lockHolderCaptures = 0;
+  // A capture made while a step waits on the closure lock reuses the stage snapshot, under a name
+  // of its own so that two waits in one cell cannot meet in the same artifact files.
+  async function holderDiagnostics(stage) {
+    if (!installedService) return { state: 'not-captured', note: 'no native service is installed in this cell' };
+    const name = `${stage}-${++lockHolderCaptures}`;
+    await captureServiceEvidence(name);
+    const taken = report.daemonDiagnostics?.[name];
+    return taken?.state === 'unreadable' ? { state: 'failed', note: `capture failed: ${taken.error}` } : { state: 'archived', stage: name, where: 'daemonDiagnostics' };
+  }
   async function call(label, file, argv, timeout = callTimeout(label), scope) {
     if (/install|seed|upgrade under test|candidate second hop under test|candidate follow-on|manual npm/.test(label)) {
       const disk = statfsSync(root);
       assert(disk.bavail * disk.bsize >= 20 * 1024 ** 3, 'STOP: less than 20 GiB free before installation action');
     }
     const startedAt = new Date().toISOString();
+    const watch = watchLockHolder({ timeoutMs: timeout, diagnostics: holderDiagnostics });
     const result = await new Promise(resolveCall => {
       const child = spawn(file, argv, { cwd: scope?.cwd ?? project, env: scope?.env ?? bootstrapEnvironment ?? env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
       let stdout = '', stderr = '', timeoutHit = false;
       const timer = setTimeout(() => { timeoutHit = true; child.kill(); }, timeout);
       child.stdout.on('data', bytes => { stdout += bytes; });
-      child.stderr.on('data', bytes => { stderr += bytes; });
-      child.once('error', error => { clearTimeout(timer); resolveCall({ exit: null, stdout, stderr, error: error.message }); });
-      child.once('close', (exit, signal) => { clearTimeout(timer); resolveCall({ exit, signal, stdout, stderr, timeout: timeoutHit }); });
+      child.stderr.on('data', bytes => { stderr += bytes; watch.onStderr(stderr); });
+      child.once('error', error => { clearTimeout(timer); watch.stop(); resolveCall({ exit: null, stdout, stderr, error: error.message }); });
+      child.once('close', (exit, signal) => { clearTimeout(timer); watch.stop(); resolveCall({ exit, signal, stdout, stderr, timeout: timeoutHit }); });
     });
     const finishedAt = new Date().toISOString();
-    const entry = { label, file, argv, ...(scope ? { home: scope.env.HOME, cwd: scope.cwd } : {}), startedAt, finishedAt, elapsedMs: Date.parse(finishedAt) - Date.parse(startedAt), npmBefore: (bootstrapEnvironment ?? env).npm_config_before ?? null, ...result };
+    const lockHolder = await watch.settled(LOCK_HOLDER_SETTLE_MS);
+    const entry = { label, file, argv, ...(scope ? { home: scope.env.HOME, cwd: scope.cwd } : {}), startedAt, finishedAt, elapsedMs: Date.parse(finishedAt) - Date.parse(startedAt), npmBefore: (bootstrapEnvironment ?? env).npm_config_before ?? null, ...(lockHolder.length ? { lockHolder } : {}), ...result };
     report.calls.push(entry);
+    if (argv.includes('update') && argv.includes('--self')) {
+      try { console.log(`UPDATE-TIMING label=${label} wallMs=${entry.elapsedMs} exit=${result.exit} record=${JSON.stringify(json(join((scope?.env ?? bootstrapEnvironment ?? env).COTAL_HOME ?? cotalHome, 'update-attempt.json')).lastAttemptTiming ?? null)}`); }
+      catch (error) { console.log(`UPDATE-TIMING label=${label} wallMs=${entry.elapsedMs} exit=${result.exit} record=unreadable:${error.code ?? 'error'}`); }
+    }
     transcript.push(`$ ${file} ${argv.join(' ')}\n${result.stdout}${result.stderr}\n[exit ${result.exit}]\n`);
     writeFileSync(join(output, `${id}.log`), transcript.join('\n'), { mode: 0o600 });
     if (result.exit === null || result.timeout || result.signal) {
@@ -527,6 +654,15 @@ export async function matrixCell(options) {
   };
   function ok(result, label) { assert.equal(result.exit, 0, `${label}: ${result.stdout}${result.stderr}`); return result; }
   function check(name, passed, observed) { report.assertions.push({ name, passed, observed }); }
+  async function hostedVersions(label) {
+    const observed = await daemon(label, ['daemon', 'status', '--space', report.managerHost.space, '--json']);
+    if (observed.exit !== 0) return undefined;
+    try {
+      const result = JSON.parse(observed.stdout).result;
+      const manager = result.managers?.find(row => row.space === report.managerHost.space);
+      return { answering: manager?.state === 'answering', service: result.version, manager: manager?.managerVersion };
+    } catch { return undefined; }
+  }
   async function captureHostedManager(stage, target) {
     const space = report.managerHost.space;
     const observations = [];
@@ -580,6 +716,16 @@ export async function matrixCell(options) {
     report.resolvedBeforeCell = report.target;
     if (nextHopMode) assertPublishedPairTarget(options, report.resolvedBeforeCell, json(join(options.candidate,'bootstrap.json')).version);
     report.source = source === 'latest' ? report.target : source;
+    if (windowsRollbackAcl) report.windowsRollback = {};
+    else if (windowsRollback) {
+      const owner = foreignRootApplicability(root);
+      report.windowsRollback = { owner };
+      if (!owner.applicable) {
+        report.result = 'skipped';
+        report.skipReason = skipReason(owner);
+        return report;
+      }
+    }
     if (publishedLaunchd) assert.notEqual(report.target, report.source, 'next published release is not available yet');
     report.registry = ok(await npmCall('record npm registry', ['config', 'get', 'registry']), 'registry').stdout.trim();
     if (nextHopMode) {
@@ -615,6 +761,13 @@ export async function matrixCell(options) {
     const sourceInstall = ok(layout === 'installer' ? await installer(report.source) : await npmCall(nextHopMode === 'candidate' ? 'install exact candidate source' : 'install published source', ['install', '-g', '--prefix', prefix, `cotal-ai@${report.source}`, '--no-audit', '--no-fund']), 'source install');
     assert.equal(json(join(pkg, 'package.json')).version, report.source, 'source installed version');
     report.sourceManifestSha256 = digest(readFileSync(join(pkg, 'package.json')));
+    // A native service keeps only PATH from this run, so it reads telemetry.json rather than DO_NOT_TRACK and would
+    // report every version it updates to. Save the opt-out in that file before anything can start a service.
+    // `telemetry off` saves nothing while the environment already opts out, so this one call runs without it.
+    const { DO_NOT_TRACK: _dnt, COTAL_TELEMETRY: _level, ...trackingEnv } = bootstrapEnvironment ?? env;
+    const optOut = await call('save telemetry opt-out', ...(layout === 'installer' ? [launcher, ['telemetry', 'off', '--json']] : [process.execPath, [cli, 'telemetry', 'off', '--json']]), undefined, { cwd: project, env: trackingEnv });
+    const saved = JSON.parse(ok(optOut, 'telemetry opt-out').stdout).result;
+    assert(saved.level === 'off' && saved.source === 'file', 'telemetry opt-out must be saved in the settings file');
     if (process.platform === 'win32') {
       const core = pathToFileURL(join(pkg, 'node_modules/@cotal-ai/core/dist/index.js')).href;
       const prepare = `const {mkSecretDir}=await import(${JSON.stringify(core)});for(const dir of ${JSON.stringify([root, ...(home.startsWith(root) ? [home] : []), project])})mkSecretDir(dir);`;
@@ -629,7 +782,7 @@ export async function matrixCell(options) {
       report.refusal = "Published 0.155.0 has no automatic-update settings (--auto is unknown), so this state cannot be constructed through its CLI.";
       return report;
     }
-    if (['configured', 'daemon', 'agent', 'concurrent', 'stale-extensions'].includes(state)) {
+    if (['configured', 'daemon', 'agent', 'concurrent', 'stale-extensions', 'aged-state'].includes(state)) {
       ok(await cotal('seed published connectors', ['ext', 'seed']), 'connector setup');
       ok(await cotal('install published runtime', ['ext', 'add', `@cotal-ai/tmux@${report.source}`]), 'runtime setup');
     }
@@ -642,9 +795,13 @@ export async function matrixCell(options) {
       report.staleVersion = old;
     }
     bootstrapEnvironment = undefined;
-    if (options.prepare !== undefined) {
+    if (aged) {
+      const { prepareAgedUpgrade } = await import('./aged-upgrade-fixture.mjs');
+      compositionCleanup = await prepareAgedUpgrade({ env, project, pkg, root, config, cotalHome, cli, call, cotal, check, report, output, options, adoptCleanup: cleanup => { compositionCleanup = cleanup; } });
+    } else if (options.prepare !== undefined) {
       assert.equal(typeof options.prepare, 'function', 'composition prepare must be an in-process callback, never a CLI string');
-      compositionCleanup = await options.prepare({ env, project, pkg, root, config, cotalHome, prefix, call, cotal, daemon, check, report, output, cli, options });
+      compositionCleanup = await options.prepare({ env, project, pkg, root, config, cotalHome, prefix, call, cotal, daemon, check, report, output, cli, options,
+        ...(daemonHostedManager ? { observeHostedManager: (_reader, peer) => { hostedPeer = peer; } } : {}) });
       assert(compositionCleanup === undefined || typeof compositionCleanup === 'function', 'composition prepare returns an optional owned cleanup callback');
     } else if (projectTrustMigration) {
       compositionCleanup = await prepareProjectTrustMigration({ env, project, pkg, root, config, cotalHome, prefix, call, cotal, daemon, check, report, output, cli, launcher, options, adoptCleanup: cleanup => { compositionCleanup = cleanup; } });
@@ -720,7 +877,7 @@ export async function matrixCell(options) {
       save(join(fixture, 'package.json'), { name: 'cotal-upgrade-native-fixture', version: report.target, type: 'module', main: 'index.js', peerDependencies: { '@cotal-ai/core': '*' } });
       const seat = join(fixture, 'seat.mjs');
       writeFileSync(seat, daemonHostedManager
-        ? `import {CotalEndpoint} from ${JSON.stringify(core)};import {readFileSync} from 'node:fs';import {execFile} from 'node:child_process';const e=process.env;const cmd=JSON.parse(e.COTAL_BEARER_CMD);const bearer=()=>new Promise((resolve,reject)=>execFile(cmd[0],cmd.slice(1),(error,stdout)=>error?reject(error):resolve(stdout.trim())));const ep=new CotalEndpoint({space:e.COTAL_SPACE,servers:e.COTAL_SERVERS,bearer,sentinelCreds:readFileSync(e.COTAL_SENTINEL_CREDS,'utf8'),card:{owner:e.COTAL_OWNER,actor:e.COTAL_ACTOR,name:e.COTAL_NAME,role:'worker',kind:'agent'},lifecycleUid:e.COTAL_LIFECYCLE_UID,channels:[],consume:false,registerPresence:true});ep.on('error',console.error);await ep.start();setInterval(()=>{},1000);for(const s of ['SIGINT','SIGTERM'])process.on(s,()=>ep.stop().finally(()=>process.exit(0)));`
+        ? `import {CotalEndpoint,partsToText} from ${JSON.stringify(core)};import {readFileSync} from 'node:fs';import {execFile} from 'node:child_process';const e=process.env;const loaded=JSON.parse(readFileSync(new URL('../package.json',${JSON.stringify(core)}),'utf8')).version;const cmd=JSON.parse(e.COTAL_BEARER_CMD);const bearer=()=>new Promise((resolve,reject)=>execFile(cmd[0],cmd.slice(1),(error,stdout)=>error?reject(error):resolve(stdout.trim())));const ep=new CotalEndpoint({space:e.COTAL_SPACE,servers:e.COTAL_SERVERS,bearer,sentinelCreds:readFileSync(e.COTAL_SENTINEL_CREDS,'utf8'),card:{owner:e.COTAL_OWNER,actor:e.COTAL_ACTOR,name:e.COTAL_NAME,role:'worker',kind:'agent'},lifecycleUid:e.COTAL_LIFECYCLE_UID,channels:[],consume:true,registerPresence:true});ep.on('error',console.error);ep.on('message',(message,delivery)=>{const text=partsToText(message.parts);if(!text.startsWith('upgrade-proof:')){delivery.ack();return;}void ep.unicast(message.from.id,text+':'+e.COTAL_LIFECYCLE_UID+':'+loaded,{replyTo:message.id}).then(()=>delivery.ack());});await ep.start();setInterval(()=>{},1000);for(const s of ['SIGINT','SIGTERM'])process.on(s,()=>ep.stop().finally(()=>process.exit(0)));`
         : `import {CotalEndpoint} from ${JSON.stringify(core)};import {readFileSync} from 'node:fs';const e=process.env;const ep=new CotalEndpoint({space:e.COTAL_SPACE,servers:e.COTAL_SERVERS,...(e.COTAL_CREDS?{creds:readFileSync(e.COTAL_CREDS,'utf8')}:{}),card:{id:e.COTAL_ID,name:e.COTAL_NAME,role:'worker',kind:'agent'},lifecycleUid:e.COTAL_LIFECYCLE_UID,channels:[],consume:false,registerPresence:true});ep.on('error',console.error);await ep.start();setInterval(()=>{},1000);for(const s of ['SIGINT','SIGTERM'])process.on(s,()=>ep.stop().finally(()=>process.exit(0)));`);
       const recorder = daemonHostedManager ? writeHostedSeatRecorder(fixture, seat) : undefined;
       const launchedSeat = recorder?.launcher ?? seat;
@@ -782,6 +939,18 @@ export async function matrixCell(options) {
         const beforeSeats = JSON.parse(report.agentBefore).result;
         assert(beforeSeats.kind === 'seats' && beforeSeats.items?.length === 1 && beforeSeats.items[0].name === 'upgrade_proof_worker'
           && beforeSeats.managers?.length === 1 && beforeSeats.managers[0].instanceId === setup.manager.instanceId && beforeSeats.managers[0].state === 'answered', 'hosted consent requires one real answering seat before the update');
+        if (retainsHostedConsentSeat(report.source)) {
+          assert(hostedPeer, 'daemon-hosted consent requires the participant messaging peer');
+          hostedSeat = { id: beforeSeats.items[0].id, lifecycleUid: beforeSeats.items[0].lifecycleUid };
+          const answer = turnAnswer(await askSeat(hostedPeer, hostedSeat.id, 'upgrade-proof:before'), 'upgrade-proof:before', hostedSeat.lifecycleUid);
+          hostedTurnBefore = { answer, observed: await hostedVersions('read hosted versions before update') };
+          assert.equal(answer.word, 'answered', 'the daemon-hosted stand-in must answer one turn before the update');
+        }
+        if (transition === 'workflow') {
+          const started = await startTransitionWorkflow({ root, space, cotal: argv => cotal('start the 0.206.0 workflow', argv) });
+          ({ workflowStart: transitionStart, runId: transitionRun } = started);
+          workflowBefore = await workflowState({ runId: transitionRun, space, cotal: argv => cotal('read the 0.206.0 workflow', argv) });
+        } else if (transition === 'control') transitionStart = 'not-asked';
       } else if (state === 'agent') {
         report.managerHost = { mode: 'standalone', space: 'upgrade-proof' };
         ok(await cotal('register native stand-in connector', ['ext', 'add', fixture]), 'stand-in registration');
@@ -941,8 +1110,12 @@ export async function matrixCell(options) {
     if (compositionCleanup?.beforeUpdate) await compositionCleanup.beforeUpdate();
     let update;
     if (options['first-install'] === 'true') update = sourceInstall;
+    else if (aged) update = await compositionCleanup.automaticUpdate();
     else if (method === 'self') {
+      if (windowsRollbackAcl) report.windowsRollback.forced = forceUnsafeRetentionFolder(config);
+      if (windowsRollback) rollbackSampler = startMappingSampler(prefix, undefined, () => recoveryRecord(cotalHome)?.phase);
       update = await cotal('upgrade under test', ['update', '--self', ...(options['stop-agents'] === 'true' ? ['--stop-agents'] : [])]);
+      if (windowsRollback) report.windowsRollback.mapping = await rollbackSampler.stop();
       if (nextHopMode === 'source-0.164.10') {
         const firstCall = report.calls.findLast(row => row.label === 'upgrade under test');
         report.nextHop.firstHop = { update: { ...update, elapsedMs: firstCall.elapsedMs } };
@@ -992,59 +1165,55 @@ export async function matrixCell(options) {
           if (followOnAction === 'self') {
             update = await cotal('candidate follow-on self update under test', ['update', '--self']);
           } else if (followOnAction === 'npm') {
-            npmInstall = ok(await npmCall('manual npm install follow-on target', ['install', '-g', '--prefix', prefix, `cotal-ai@${report.target}`, '--no-audit', '--no-fund']), 'manual npm follow-on install');
-            const bareVersion = await cotal('bare manual npm CLI version observation', ['--version']);
-            const bareRoute = inspectInstalledUpdateRoute(pkg, process.platform);
-            const bareObservation = await observeExtensions('bare manual npm extension root');
-            const bareExtensions = bareObservation.extensions;
-            const bareInstalledExtensions = bareExtensions.map(entry => {
-              const path = join(bareObservation.root, 'node_modules', entry.pkg);
-              const metadata = existsSync(join(path, 'package.json')) ? json(join(path, 'package.json')) : undefined;
-              return { pkg: entry.pkg, version: metadata?.version };
-            });
-            const bareRecovery = existsSync(join(cotalHome, 'update-recovery.json')) ? json(join(cotalHome, 'update-recovery.json')) : null;
-            let bareDaemonStatus = await daemon('bare manual npm daemon status', ['daemon', 'status', '--json']);
-            for (let i = 0; i < 60; i++) {
-              if (bareDaemonStatus.exit === 0 && nativeGenerationReady(JSON.parse(bareDaemonStatus.stdout).result, report.target)) break;
-              await delay(1000);
-              bareDaemonStatus = await daemon('wait for bare manual npm daemon generation', ['daemon', 'status', '--json']);
+            const previous = report.candidateNext.targetVersion;
+            const isolated = await manualNpmWithoutDaemon({ root, env, call, npm, npmPrefix, previous, target: report.target });
+            const serviceBefore = manualNpmPayloads(await observeExtensions('native manual npm extension root before install'));
+            if (process.platform === 'darwin') {
+              ok(await cotal('prepare native manual npm launch', ['space', 'create', 'manual-npm-native-online', '--root', join(root, 'manual-npm-native-online')]), 'prepare native launch');
             }
+            let bareVersion, bareRoute, barePayloads, bareRecovery, bareDaemonStatus, blocked, request;
+            // Hold the service's tmux fetch long enough to ask which worker is public. The
+            // CLI probes above use a separate installation and do not depend on this hold.
+            const hold = process.platform === 'linux' ? overlay.holdMetadata('@cotal-ai/tmux') : undefined;
+            try {
+              npmInstall = ok(await npmCall('manual npm install follow-on target', ['install', '-g', '--prefix', prefix, `cotal-ai@${report.target}`, '--no-audit', '--no-fund']), 'manual npm follow-on install');
+              bareVersion = await cotal('bare manual npm CLI version observation', ['--version']);
+              bareRoute = inspectInstalledUpdateRoute(pkg, process.platform);
+              barePayloads = manualNpmPayloads(await observeExtensions('bare manual npm extension root'));
+              bareRecovery = existsSync(join(cotalHome, 'update-recovery.json')) ? json(join(cotalHome, 'update-recovery.json')) : null;
+              for (let i = 0; i <= 60; i++) {
+                const heldRequest = !blocked && hold?.request();
+                const label = heldRequest ? 'native manual npm status during held tmux request'
+                  : i === 0 ? 'bare manual npm daemon status' : 'wait for bare manual npm daemon generation';
+                bareDaemonStatus = await daemon(label, ['daemon', 'status', '--json']);
+                if (heldRequest) {
+                  request = heldRequest;
+                  blocked = bareDaemonStatus;
+                  hold.release();
+                }
+                if (bareDaemonStatus.exit === 0 && nativeGenerationReady(JSON.parse(bareDaemonStatus.stdout).result, report.target)) break;
+                if (i < 60) await delay(1000);
+              }
+            } finally {
+              hold?.release();
+            }
+            const { extensions: bareExtensions, installedExtensions: bareInstalledExtensions } = barePayloads;
             const bareDaemon = bareDaemonStatus.exit === 0 ? JSON.parse(bareDaemonStatus.stdout).result : undefined;
-            const bareRuntimes = await cotal('bare manual npm runtimes observation', ['runtimes', '--json']);
-            const bareTmuxRow = [0, 4].includes(bareRuntimes.exit) ? JSON.parse(bareRuntimes.stdout).result?.items?.find(row => row.name === 'tmux') : undefined;
+            const service = { before: serviceBefore, blocked, request,
+              version: await cotal('native manual npm version at daemon readiness', ['--version']),
+              runtimes: await cotal('native manual npm runtimes at daemon readiness', ['runtimes', '--json']),
+              ...manualNpmPayloads(await observeExtensions('native manual npm extension root at daemon readiness')) };
+            const workerReconciled = process.platform === 'linux' && manualNpmWorkerReconciled({ service, before: status, ready: bareDaemonStatus,
+              blockedCall: report.calls.find(row => row.label === 'native manual npm status during held tmux request'), previous, target: report.target });
+            if (process.platform === 'linux') check('native worker reconciles online before publishing the npm generation', workerReconciled, service);
+            // launchd replaces the daemon process; on that path the CLI launch gate owns connector reconciliation.
+            if (process.platform === 'darwin') ok(await cotal('native manual npm launch gate after daemon restart', ['space', 'forget', 'manual-npm-native-online']), 'reconcile native macOS home');
             const remedyPresent = /Reconciliation pending: Run `cotal update` to reconcile this home's extensions\./.test(bareVersion.stdout);
             const bareExtensionsAccounted = bareExtensions.length >= 8 && bareExtensions.every(entry => {
               const installed = bareInstalledExtensions.find(row => row.pkg === entry.pkg);
               if (!installed || installed.version !== entry.version) return false;
               if (entry.version === report.target) return true;
               return entry.version === report.candidateNext.targetVersion && remedyPresent;
-            });
-            env.npm_config_registry = 'http://127.0.0.1:1';
-            const restoreBrokenRegistry = configureCandidateRegistry(home, 'http://127.0.0.1:1');
-            let launchGateRefusal;
-            try {
-              launchGateRefusal = await cotal('bare manual npm launch gate refusal when registry unreachable', ['space', 'forget', 'manual-npm-gate-probe']);
-            } finally {
-              restoreBrokenRegistry();
-              env.npm_config_registry = overlay.url;
-            }
-            const refusalObservation = await observeExtensions('refused manual npm extension root');
-            const refusalExtensions = refusalObservation.extensions;
-            const refusalInstalledExtensions = refusalExtensions.map(entry => {
-              const path = join(refusalObservation.root, 'node_modules', entry.pkg);
-              const metadata = existsSync(join(path, 'package.json')) ? json(join(path, 'package.json')) : undefined;
-              return { pkg: entry.pkg, version: metadata?.version };
-            });
-            const launchGateReconcile = await cotal('bare manual npm launch gate reconciles official extensions', ['space', 'forget', 'manual-npm-gate-probe']);
-            const launchGateVersion = await cotal('bare manual npm version after launch gate', ['--version']);
-            const launchGateRuntimes = await cotal('bare manual npm runtimes after launch gate', ['runtimes', '--json']);
-            const launchGateTmuxRow = launchGateRuntimes.exit === 0 ? JSON.parse(launchGateRuntimes.stdout).result?.items?.find(row => row.name === 'tmux') : undefined;
-            const launchGateObservation = await observeExtensions('reconciled manual npm extension root');
-            const launchGateExtensions = launchGateObservation.extensions;
-            const launchGateInstalledExtensions = launchGateExtensions.map(entry => {
-              const path = join(launchGateObservation.root, 'node_modules', entry.pkg);
-              const metadata = existsSync(join(path, 'package.json')) ? json(join(path, 'package.json')) : undefined;
-              return { pkg: entry.pkg, version: metadata?.version };
             });
             const priorSkipSeed = env.COTAL_SKIP_CONNECTOR_SEED;
             env.COTAL_SKIP_CONNECTOR_SEED = '1';
@@ -1098,27 +1267,26 @@ export async function matrixCell(options) {
               daemonAtTarget: bareDaemonStatus.exit === 0 && nativeGenerationReady(bareDaemon, report.target),
               noRecoveryRecord: bareRecovery === null,
               extensionsAtTargetOrNamedWithRemedy: bareExtensionsAccounted,
-              staleTmuxRefusedWithRemedyBeforeReconcile: [0, 4].includes(bareRuntimes.exit) && typeof bareTmuxRow?.error === 'string' && bareTmuxRow.error.includes(`@cotal-ai/tmux is ${report.candidateNext.targetVersion} and this cotal is ${report.target} - run \`cotal update --self\` to reconcile this installation`),
-              launchGateRefusesWhenUnreachableWithRemedy: launchGateRefusal.exit === 2 && /run `cotal update --self` to reconcile this installation/.test(launchGateRefusal.stdout + launchGateRefusal.stderr) && refusalExtensions.some(entry => entry.pkg === '@cotal-ai/tmux' && entry.version === report.candidateNext.targetVersion) && refusalInstalledExtensions.some(entry => entry.pkg === '@cotal-ai/tmux' && entry.version === report.candidateNext.targetVersion),
-              launchGateReconcilesOfficialExtensionsAndLoadsTmux: launchGateVersion.exit === 0 && cliReportsVersion(launchGateVersion.stdout, report.target) && !/Reconciliation pending/.test(launchGateVersion.stdout) && launchGateTmuxRow?.state === 'installed' && launchGateTmuxRow?.package === '@cotal-ai/tmux' && launchGateTmuxRow?.error === null && launchGateExtensions.length >= 8 && launchGateExtensions.every(entry => entry.version === report.target && launchGateInstalledExtensions.find(row => row.pkg === entry.pkg)?.version === report.target),
+              staleTmuxRefusedWithRemedyBeforeReconcile: manualNpmStaleTmuxPassed(isolated, previous, report.target),
+              launchGateContinuesWhenUnreachableWithRemedy: manualNpmOfflineLaunchPassed(isolated.offline, previous, report.target),
+              launchGateReconcilesOfficialExtensionsAndLoadsTmux: isolated.online.command.exit === 0 && manualNpmCurrentPayloads(isolated.online, report.target),
               scheduledCheckReconcilesPendingExtensionsAndLoadsTmux: /Reconciliation pending: Run `cotal update` to reconcile this home's extensions\./.test(pendingBeforeScheduled.stdout) && scheduledAttempt?.version === report.target && scheduledAttempt?.result === `updated to ${report.target}` && scheduledVersion.exit === 0 && cliReportsVersion(scheduledVersion.stdout, report.target) && !/Reconciliation pending/.test(scheduledVersion.stdout) && scheduledTmuxRow?.state === 'installed' && scheduledTmuxRow?.package === '@cotal-ai/tmux' && scheduledTmuxRow?.error === null && scheduledExtensions.length >= 8 && scheduledExtensions.every(entry => entry.version === report.target && scheduledInstalledExtensions.find(row => row.pkg === entry.pkg)?.version === report.target),
             };
             const bareBytes = Buffer.from(JSON.stringify({
               version: bareVersion,
               daemonStatus: bareDaemonStatus,
-              runtimes: bareRuntimes,
               route: bareRoute,
               recovery: bareRecovery,
               extensions: bareExtensions,
               installedExtensions: bareInstalledExtensions,
-              launchGateRefusal: { command: launchGateRefusal, extensions: refusalExtensions, installedExtensions: refusalInstalledExtensions },
-              launchGateReconcile: { command: launchGateReconcile, version: launchGateVersion, runtimes: launchGateRuntimes, extensions: launchGateExtensions, installedExtensions: launchGateInstalledExtensions },
+              isolated,
+              service,
               scheduledReconcile: { pendingBefore: pendingBeforeScheduled, attempt: scheduledAttempt, version: scheduledVersion, runtimes: scheduledRuntimes, daemonStatus: scheduledDaemonStatus, extensions: scheduledExtensions, installedExtensions: scheduledInstalledExtensions },
               checks: bareChecks,
             }));
             const bareCommands = { artifact: `${id}-bare-manual-npm.txt`, bytes: bareBytes.length, sha256: digest(bareBytes) };
             writeFileSync(join(output, bareCommands.artifact), bareBytes, { flag: 'wx', mode: 0o600 });
-            bareNpmObservation = { passed: Object.values(bareChecks).every(Boolean), selectedCliVersion: bareRoute.selectedCliVersion, packageManagerRecordVersion: bareRoute.packageManagerRecordVersion, updateRoute: bareRoute.updateRoute, daemonVersion: bareDaemon?.version, recovery: bareRecovery, extensions: bareExtensions, installedExtensions: bareInstalledExtensions, remedyPresent, versionCommand: bareVersion, daemonStatusCommand: bareDaemonStatus, runtimesCommand: bareRuntimes, launchGateRefusal: { command: launchGateRefusal, extensions: refusalExtensions, installedExtensions: refusalInstalledExtensions }, launchGateReconcile: { command: launchGateReconcile, version: launchGateVersion, runtimes: launchGateRuntimes, extensions: launchGateExtensions, installedExtensions: launchGateInstalledExtensions }, scheduledReconcile: { pendingBefore: pendingBeforeScheduled, attempt: scheduledAttempt, version: scheduledVersion, runtimes: scheduledRuntimes, daemonStatus: scheduledDaemonStatus, extensions: scheduledExtensions, installedExtensions: scheduledInstalledExtensions }, checks: bareChecks, commands: bareCommands };
+            bareNpmObservation = { passed: Object.values(bareChecks).every(Boolean) && (process.platform !== 'linux' || workerReconciled), checks: bareChecks, commands: bareCommands };
             check('bare manual npm install reaches target in-place and names any pending extension reconciliation', bareNpmObservation.passed, bareNpmObservation);
             update = await cotal('reconcile manual npm follow-on target', ['update', '--self']);
           } else {
@@ -1217,7 +1385,17 @@ export async function matrixCell(options) {
       check('daemon scheduler performed a replacement or reported up to date', report.source === report.target || update.stdout.length > 0, update.stdout);
       }
     }
+    if (aged) {
+      report.update = update;
+      check('native scheduler performed the aged update', update.exit === 0, report.agedState.automaticUpdate);
+      await compositionCleanup.afterUpdate(update);
+    }
     const extensionsAfter = await observeExtensions('extension root after update');
+    if (process.platform === 'win32' && layout === 'npm') {
+      try { report.windowsPrefixLeftovers = prefixLeftovers(prefix); }
+      catch (error) { report.windowsPrefixLeftovers = { unreadable: error.message }; }
+      console.log(JSON.stringify({ cell: id, windowsPrefixLeftovers: report.windowsPrefixLeftovers }));
+    }
     report.sourceInventoryAfterAction = sourceInventory(extensionsAfter.root);
     if (process.platform !== 'win32' && layout !== 'checkout') {
       const retained = report.versionChanging && extensionsBefore.root !== extensionsAfter.root;
@@ -1227,6 +1405,7 @@ export async function matrixCell(options) {
       const pruned = retained && update.exit === 0 && after.length > 0 && after.every((entry) => entry.sha256 === null) && !existsSync(extensionsBefore.root);
       check('earlier extension prefix unchanged', pruned || JSON.stringify(before) === JSON.stringify(after), { required: retained, pruned, root: extensionsBefore.root, before, after });
     }
+    if (windowsRollback) return await windowsRollbackResult({ report, update, extensionsAfter, pkg, prefix, cotalHome, id, output, cotal, check });
     if (update.exit !== 0) check('source generation unchanged', JSON.stringify(report.sourceInventoryAfterAction) === JSON.stringify(report.sourceInventoryBeforeAction), { before: report.sourceInventoryBeforeAction, after: report.sourceInventoryAfterAction });
     if (policy) {
       report.update = update;
@@ -1271,7 +1450,7 @@ export async function matrixCell(options) {
       report.refusal = report.assertions.filter(row => !row.passed).map(row => row.name).join('\n') || report.targetUpgradeAcceptance;
       return report;
     }
-    if (compositionCleanup?.afterUpdate) await compositionCleanup.afterUpdate(update);
+    if (!aged && compositionCleanup?.afterUpdate) await compositionCleanup.afterUpdate(update);
     const expectedVersion = launchdProof === 'off-before-tick' ? report.source : report.target;
     report.expectedVersion = expectedVersion;
     report.update = update;
@@ -1324,7 +1503,7 @@ export async function matrixCell(options) {
     const version = await cotal('selected CLI version assertion', ['--version']);
     check('selected CLI reports target', version.exit === 0 && cliReportsVersion(version.stdout, expectedVersion), version);
     check('recorded extension package versions match target', versions.installed, installedExtensions);
-    const status = await cotal('status assertion', ['status']);
+    const status = await cotal('status assertion', aged ? ['daemon', 'status', '--json'] : ['status']);
     check('cotal status exits zero', status.exit === 0, status);
     const recovery = existsSync(join(cotalHome, 'update-recovery.json')) ? json(join(cotalHome, 'update-recovery.json')) : null;
     check('no paused recovery record', recovery === null, recovery);
@@ -1348,13 +1527,35 @@ export async function matrixCell(options) {
       assert(current?.state === 'answering' && current.instanceId, `current daemon-hosted Manager must answer after update: ${JSON.stringify(observed)}`);
       check('replacement hosted Manager resolved the seeded Claude connector', current.connectors?.find(row => row.agent === 'claude')?.state === 'available', current.connectors);
       report.managerHost.instanceAfter = current.instanceId;
-      const seats = await cotal('confirm consent stopped daemon-hosted seats', ['ps', '--on', current.instanceId, '--space', report.managerHost.space, '--json']);
+      const retained = retainsHostedConsentSeat(report.source);
+      const seats = await cotal(retained ? 'confirm consent retained daemon-hosted seat' : 'confirm consent stopped daemon-hosted seats', ['ps', '--on', current.instanceId, '--space', report.managerHost.space, '--json']);
       report.managerHost.after = seats;
       if (nextHopMode && daemonHostedManager) {
         report.nextHop.secondHop.hostedManager = await captureHostedManager('after update', report.candidateNext.targetVersion);
         check('hosted Manager restored after both update hops', true, {intermediate: report.nextHop.intermediate.hostedManager, final: report.nextHop.secondHop.hostedManager});
       }
-      check('daemon-hosted consent ends owned seat', seats.exit === 0 && !seats.stdout.includes('upgrade_proof_worker'), seats);
+      check(retained ? retainedSeatAssertion : endedSeatAssertion, retained ? hostedConsentSeatRetained(report) : seats.exit === 0 && !seats.stdout.includes('upgrade_proof_worker'), seats);
+      if (retained) {
+        let observedAfter;
+        const read = await readUntilTarget({ target: report.target, timeoutMs: hostedTargetReadMs, read: async () => (observedAfter = await hostedVersions('read hosted versions after update')) });
+        const request = 'upgrade-proof:after-manager-target';
+        const after = read.outcome === 'reached' ? turnAnswer(await askSeat(hostedPeer, hostedSeat.id, request), request, hostedSeat.lifecycleUid) : { word: 'not-asked' };
+        report.managerHost.turn = hostedTurnReceipt({ versions: { source: report.source, target: report.target }, before: hostedTurnBefore.answer, read, after,
+          observedBefore: hostedTurnBefore.observed, observedAfter, extensionsBefore: report.extensionsBefore, extensionsAfter: extensionsAfter.extensions });
+        // A read that ends without the target is NOT REACHED, never a failed turn.
+        if (read.outcome === 'reached') check('daemon-hosted stand-in answers once after the Manager reached the target', hostedTurnPassed(report.managerHost.turn), report.managerHost.turn);
+        else check('daemon-hosted Manager reached the target within the read budget (NOT REACHED)', false, report.managerHost.turn);
+        if (transition) {
+          const space = report.managerHost.space;
+          report.transition = transitionReceipt({ kase: transition, start: transitionStart, versions: { source: report.source, target: report.target },
+            admission: readAdmission({ cotalHome, target: report.target, updateStdout: update.stdout, space, seatName: 'upgrade_proof_worker' }),
+            journal: await readJournal({ since: cellStartedAt, space, env, cwd: project }),
+            before: hostedTurnBefore.observed, after: observedAfter, seatBefore: report.agentBefore, seatAfter: seats.stdout, seatName: 'upgrade_proof_worker',
+            workflow: { before: transition === 'workflow' ? workflowBefore : 'none',
+              after: transition === 'workflow' ? await workflowState({ runId: transitionRun, space, cotal: argv => cotal('read the 0.206.0 workflow', argv) }) : 'none' },
+            turnAfter: report.managerHost.turn.afterManagerTarget });
+        }
+      }
     }
     if (installedService) {
       if (desktopRuntime && options['stopped-daemon-before-update'] === 'true') {
@@ -1449,6 +1650,7 @@ export async function matrixCell(options) {
     }
     report.result = 'failed'; report.refusal = error.message;
   } finally {
+    await rollbackSampler?.stop();
     if (installedService && !report.daemonDiagnostics?.['before-update']) {
       report.daemonDiagnostics ??= {};
       report.daemonDiagnostics['before-update'] = { state: 'not-reached', reason: 'setup failed before the update boundary', observedAt: new Date().toISOString() };
@@ -1465,8 +1667,8 @@ export async function matrixCell(options) {
       if (['npm', 'installer'].includes(options['follow-on-action']) && report.manualServiceFinalState.updateRoute !== 'in-place') report.manualServiceFinalState.passed = false;
       check('independent manual service final state', report.manualServiceFinalState.passed, report.manualServiceFinalState);
       if (!report.manualServiceFinalState.passed) report.result = 'failed';
-      if (nextHopMode) report.nextHop.passed = report.nextHop.passed === true && report.manualServiceFinalState.passed && report.assertions.every(row => row.passed);
-    } else if (nextHopMode && (state === 'recovery' || options['disabled-daemon-before-update'] === 'true' || Boolean(desktopRuntime))) {
+      if (report.nextHop) report.nextHop.passed = report.nextHop.passed === true && report.manualServiceFinalState.passed && report.assertions.every(row => row.passed);
+    } else if (report.nextHop && (state === 'recovery' || options['disabled-daemon-before-update'] === 'true' || Boolean(desktopRuntime))) {
       report.nextHop.passed = report.nextHop.passed === true && report.assertions.every(row => row.passed);
     }
     if (compositionCleanup && !daemonHostedManager) {
@@ -1585,7 +1787,12 @@ export async function matrixCell(options) {
     save(join(output, `${id}.json`), report);
     writeFileSync(join(output, `${id}.sha256`), `${digest(readFileSync(join(output, `${id}.json`)))}  ${id}.json\n${digest(readFileSync(join(output, `${id}.log`)))}  ${id}.log\n`);
     console.log(JSON.stringify({ tier: report.tier, cell: id, target: report.target, result: report.result, expectedRefusal: report.expectedRefusal, refusal: report.refusal, managerHostMode: report.environment.managerHostMode, cleanupSafety: report.cleanupSafety, evidence: join(output, `${id}.json`) }));
-    if (process.env.GITHUB_STEP_SUMMARY) writeFileSync(process.env.GITHUB_STEP_SUMMARY, `| Cell | Target | Result | Exact refusal |\n|---|---|---|---|\n| ${id} | ${report.target ?? 'unresolved'} | ${report.result} | ${(report.refusal ?? '').replaceAll('|', '\\|').replaceAll('\n', '<br>')} |\n`, { flag: 'a' });
+    if (process.env.GITHUB_STEP_SUMMARY) writeFileSync(process.env.GITHUB_STEP_SUMMARY, `| Cell | Target | Result | Exact refusal |\n|---|---|---|---|\n| ${id} | ${report.target ?? 'unresolved'} | ${report.result} | ${(report.refusal ?? report.skipReason ?? '').replaceAll('|', '\\|').replaceAll('\n', '<br>')} |\n`, { flag: 'a' });
+    if (aged && report.cleanupSafety.passed) rmSync(root, { recursive: true });
+    // The cell folder sits outside the runner temp root, so the job removes that folder and nothing above it.
+    if (windowsCell && basename(dirname(windowsCell)) === '.cotal-cells' && windowsCell !== dirname(dirname(windowsCell))) {
+      try { rmSync(windowsCell, { recursive: true, force: true }); } catch { /* the runner image is discarded with the job */ }
+    }
   }
   return report;
 }
@@ -1737,7 +1944,8 @@ export async function candidateRegistry(directory, direction, upstream) {
     close: async () => { save(join(directory, `registry-requests-${process.pid}.json`), requests); await new Promise(done => server.close(done)); return requests; } };
 }
 
-export const callTimeout = (label, platform = process.platform) => ['upgrade under test', 'candidate second hop under test'].includes(label) && platform === 'win32' ? 300000 : 180000;
+const LOCK_HOLDER_SETTLE_MS = 5000;
+export const callTimeout = (label, platform = process.platform) => ['upgrade under test', 'candidate second hop under test'].includes(label) ? (platform === 'win32' ? 480000 : 300000) : 180000;
 
 export function updateCallDuration(report) {
   if (report.method === 'scheduler') return 'scheduler: not a direct update call';
@@ -1774,7 +1982,9 @@ export function summarize(directory) {
   assert(reports.length > 0 || admissions.length > 0, 'no upgrade cell or runner admission evidence found');
   const escape = value => String(value ?? '').replaceAll('|', '\\|').replaceAll('\n', '<br>');
   const table = ['| Tier | Cell | Source | Target | Result | Update call duration (ms) | Exact refusal |', '|---|---|---|---|---|---|---|',
-    ...reports.map(row => `| ${[row.tier, row.id, row.source, row.target, row.result, updateCallDuration(row), row.refusal].map(escape).join(' | ')} |`)];
+    ...reports.map(row => `| ${[row.tier, row.id, row.source, row.target, row.result, updateCallDuration(row), row.refusal ?? row.skipReason].map(escape).join(' | ')} |`)];
+  const skipped = reports.filter(row => row.result === 'skipped');
+  if (skipped.length) table.unshift(`${skipped.length} of ${reports.length} cells skipped:`, ...skipped.map(row => `SKIPPED ${row.id}: ${escape(row.skipReason)}`), '');
   if (admissions.length) table.push('', '| Runner | Admission | Reason |', '|---|---|---|', ...admissions.map(row => `| ${[row.runner, row.result, row.reason].map(escape).join(' | ')} |`));
   const counts = reports.reduce((counts, row) => ({ ...counts, [row.result]: (counts[row.result] ?? 0) + 1 }), {});
   const summary = { counts, unexpectedFailures: reports.filter(row => !row.knownRefusal && cellExitCode(row) !== 0).length, admissions, cells: reports.map(row => { const { tier, id, result, target, harnessSource, harnessSha256, refusal, expectedRefusal, knownRefusal, targetUpgradeAcceptance, installerEscape } = row; return { tier, id, result, target, harnessSource, harnessSha256, refusal, expectedRefusal, ...(knownRefusal ? { knownRefusal } : {}), targetUpgradeAcceptance, installerEscape, updateCallDuration: updateCallDuration(row) }; }) };

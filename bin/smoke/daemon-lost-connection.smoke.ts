@@ -623,9 +623,12 @@ if (control) {
   symlinkSync(join(repo, "implementations", "manager", "node_modules"), join(olderManager, "node_modules"));
   const commandsJs = join(olderManager, "dist", "commands.js");
   const shipped = readFileSync(commandsJs, "utf8");
-  const answers = shipped.match(/if \(answerConnectionQuestion\(frame, mgr\)\)\s*return;/g) ?? [];
-  assert.equal(answers.length, 1, "the built Manager answers the connection question in exactly one place");
-  writeFileSync(commandsJs, shipped.replace(answers[0]!, ""));
+  const definitions = shipped.match(/function answerConnectionQuestion\([^)]*\)\s*\{/g) ?? [];
+  assert.equal(definitions.length, 1, "the built Manager defines the connection answer once");
+  assert.equal(shipped.match(/\banswerConnectionQuestion\(/g)!.length, 2, "and calls it from one place: the definition and one call");
+  const unanswering = shipped.replace(definitions[0]!, `${definitions[0]} return false;`);
+  assert.notEqual(unanswering, shipped);
+  writeFileSync(commandsJs, unanswering);
   await killAndAwaitExit(daemonChild!, "SIGTERM");
   daemonChild = undefined;
   rmSync(managerLink);

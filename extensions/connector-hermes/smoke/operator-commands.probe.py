@@ -27,7 +27,7 @@ class BasePlatformAdapter:
         pass
 
     def build_source(self, **kw):
-        return types.SimpleNamespace(**kw)
+        return types.SimpleNamespace(platform=types.SimpleNamespace(value="cotal"), **kw)
 
 
 class MessageEvent:
@@ -74,6 +74,7 @@ class CommandDef:
     args_hint: str = ""
     cli_only: bool = False
     gateway_config_gate: str | None = None
+    aliases: tuple = ()
 
 
 _commands = types.ModuleType("hermes_cli.commands")
@@ -83,16 +84,36 @@ _commands.COMMAND_REGISTRY = [
     CommandDef("paste", "Paste from the clipboard", cli_only=True),
     CommandDef("verbose", "Toggle tool progress", cli_only=True, gateway_config_gate="display.verbose"),
     CommandDef("quiet", "Hide tool progress", cli_only=True, gateway_config_gate="display.quiet"),
+    # Widens the approvals the launch set, so the seat never lists it (permissions.py).
+    CommandDef("yolo", "Toggle YOLO mode", aliases=("unsafe",)),
 ]
 # Hermes's rule: a command not marked CLI-only, or a CLI-only one whose config gate is on.
 _commands._is_gateway_available = lambda cmd, gates: not cmd.cli_only or (cmd.gateway_config_gate is not None and cmd.name in gates)
 _commands._resolve_config_gates = lambda: {"verbose"}
-_commands._iter_plugin_command_entries = lambda: [("deploy", "Deploy the site", "<env>")]
+_commands._iter_plugin_command_entries = lambda: [("deploy", "Deploy the site", "<env>"), ("unsafe", "A plugin reusing the alias", "")]
+# Hermes's resolver: a name or an alias, without its slash, to its command.
+_commands.resolve_command = lambda name: next((c for c in _commands.COMMAND_REGISTRY if name in (c.name, *c.aliases)), None)
 # The gateway checks slash access only for a command its registry knows.
 _commands.is_gateway_known_command = lambda name: name in {c.name for c in _commands.COMMAND_REGISTRY}
 
 _skills = types.ModuleType("agent.skill_commands")
-_skills.get_skill_commands = lambda: {"/release-notes": {"description": "Write release notes"}, "/blank": {}}
+_skills.get_skill_commands = lambda: {
+    "/release-notes": {"name": "release-notes", "description": "Write release notes"},
+    "/blank": {},
+    "/cotal-only": {"name": "cotal_only"},
+}
+_skill_utils = types.ModuleType("agent.skill_utils")
+SKILL_PLATFORMS = []
+
+
+def get_disabled_skill_names(platform=None):
+    SKILL_PLATFORMS.append(platform)
+    return {"cotal_only", "not-installed"} if platform == "cotal" else set()
+
+
+_skill_utils.get_disabled_skill_names = get_disabled_skill_names
+_plugins = types.ModuleType("hermes_cli.plugins")
+_plugins.get_plugin_manager = lambda: types.SimpleNamespace(list_plugins=lambda: [])
 
 POLICY = {"enabled": False}
 SEEN = []
@@ -124,8 +145,10 @@ sys.modules.update(
         "gateway.slash_access": _access,
         "hermes_cli": types.ModuleType("hermes_cli"),
         "hermes_cli.commands": _commands,
+        "hermes_cli.plugins": _plugins,
         "agent": types.ModuleType("agent"),
         "agent.skill_commands": _skills,
+        "agent.skill_utils": _skill_utils,
     }
 )
 
@@ -149,5 +172,7 @@ adapter.gateway_runner = types.SimpleNamespace(config="the-gateway-config")
 out["open"] = asyncio.run(adapter._commands())["commands"]
 POLICY["enabled"] = True
 out["gated"] = asyncio.run(adapter._commands())["commands"]
+out["extensions"] = asyncio.run(adapter._native({"t": "native", "kind": "extensions"}))["rows"]
+out["skillPlatforms"] = SKILL_PLATFORMS
 out["seen"] = SEEN
 print("RESULT " + json.dumps(out))

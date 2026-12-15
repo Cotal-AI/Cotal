@@ -61,6 +61,7 @@ export {
   assertValidRole,
   chatSubject,
   chatSubjectPrefix,
+  chatStream,
   isConcreteChannel,
   isChannelFamily,
   familiesCovering,
@@ -327,6 +328,12 @@ export function unicastSubject(
   return `${spacePrefix(space)}.inst.${ownerToken(recipOwner)}.${ownerToken(recipActor)}.${ownerToken(sndOwner)}.${ownerToken(sndActor)}`;
 }
 
+/** Authority marker in the DM stream. Its two post-inst tokens cannot be a DM's four,
+ * and its first token cannot be a principal owner. No recipient's inbox filter matches it. */
+export function dmAddressFenceSubject(space: string, owner: string, actor: string, lifecycleUid: string): string {
+  return `${spacePrefix(space)}.inst.dm-fence.${lifecycleNameKey(owner, actor, lifecycleUid)}`;
+}
+
 /** The receive-side DM filter/grant for a recipient principal: `inst.<owner>.<actor>.>` — every DM
  *  addressed to me, from any sender. (The send side is the 4-token {@link unicastSubject}.) */
 export function unicastRecvFilter(space: string, owner: string, actor: string): string {
@@ -483,15 +490,15 @@ export type DeliveryMode = "chat" | "anycast" | "unicast";
 /** A subject parsed into its routing parts (owner+actor grammar, Shape A). `owner`/`actor` are the
  *  publishing principal's two tokens; `sender` is their canonical dot-form `<owner>.<actor>` (=
  *  {@link principalKey}`.key`), so guards that compare `msg.from.id === parsed.sender` keep working
- *  verbatim once `from.id` carries the principal dot-form. `rest` is the channel (chat) or the routed
+ *  verbatim once `from.id` carries the principal dot-form. `rest` is the logical channel (CHAT or plugin) or the routed
  *  target/role/service (inst → recipient principal dot-form; svc → role; ctl → service). */
 export interface ParsedSubject {
-  kind: "chat" | "evp" | "inst" | "svc" | "ctl";
+  kind: "chat" | typeof PLUGIN_CHANNEL_ROOT | "evp" | "inst" | "svc" | "ctl";
   owner: string;
   actor: string;
   /** The sender principal in canonical dot-form `<owner>.<actor>`. */
   sender: string;
-  /** chat → channel (possibly hierarchical); inst → recipient principal `<owner>.<actor>`; svc → role; ctl → service. */
+  /** chat/ext → logical channel (possibly hierarchical); inst → recipient principal `<owner>.<actor>`; svc → role; ctl → service. */
   rest: string;
 }
 
@@ -499,12 +506,13 @@ export interface ParsedSubject {
  * The single authority on the subject layout — every reader of a wire subject goes through this, so the
  * owner+actor sender positions live in exactly one place (`kind` stays at [2]):
  *   chat.<owner>.<actor>.<channel…>              sender owner[3] actor[4], channel is everything after
+ *   ext.<owner>.<actor>.<plugin>.<resource…>    same sender slots, restore `ext.` to the logical channel
  *   inst.<recipOwner>.<recipActor>.<sndOwner>.<sndActor>   sender owner[5] actor[6], recipient = [3].[4]
  *   svc.<role>.<owner>.<actor>                   sender owner[4] actor[5], role = [3]
  *   ctl.<service>.<owner>.<actor>                sender owner[4] actor[5], service = [3]
- * Validates the prefix and per-kind arity first and returns `null` on anything else, so a malformed
- * subject can never be read as if it carried a principal. This SPLITS ONLY (no owner-token validation)
- * — the broker already forge-locked the identity slots via the minted grant; a reader recovers them.
+ * Legacy subjects retain their structural parse. The plugin rail also checks token syntax and
+ * requires a literal plugin ID and a resource path. Parsing a subject does not authenticate its sender,
+ * authorize the route, or say whether the space uses it.
  */
 export function parseSubject(subject: string): ParsedSubject | null {
   const parts = subject.split(".");
@@ -520,6 +528,19 @@ export function parseSubject(subject: string): ParsedSubject | null {
     if (parts.length < 6) return null; // cotal.<space>.chat.<owner>.<actor>.<channel…>
     return mk(kind, parts[3], parts[4], parts.slice(5).join("."));
   }
+  if (kind === PLUGIN_CHANNEL_ROOT) {
+    const space = parts[1];
+    if (parts.length < 7 || !space || space !== token(space)) return null;
+    const rest = `${PLUGIN_CHANNEL_ROOT}.${parts.slice(5).join(".")}`;
+    try {
+      ownerToken(parts[3]);
+      ownerToken(parts[4]);
+      classifyChannel(rest);
+    } catch {
+      return null;
+    }
+    return mk(kind, parts[3], parts[4], rest);
+  }
   if (kind === "inst") {
     if (parts.length !== 7) return null; // cotal.<space>.inst.<recipOwner>.<recipActor>.<sndOwner>.<sndActor>
     return mk(kind, parts[5], parts[6], `${parts[3]}.${parts[4]}`);
@@ -532,8 +553,8 @@ export function parseSubject(subject: string): ParsedSubject | null {
 }
 
 /**
- * Classify a subject's delivery mode, or `null` for control/trace/etc. A thin map over
- * {@link parseSubject}. Observers (e.g. a feed) use this instead of re-parsing the layout.
+ * Classify a subject's legacy delivery mode, or `null` for other rails. A thin map over
+ * {@link parseSubject}. Plugin channels need a scoped route, not the legacy observer mode.
  */
 export function deliveryOf(subject: string): DeliveryMode | null {
   const p = parseSubject(subject);
@@ -552,10 +573,25 @@ export function presenceKeySubject(space: string, owner: string, actor: string):
   return `$KV.${presenceBucket(space)}.${principalKey(owner, actor).key}`;
 }
 
+/** The publish subject of one sleeping agent's presence key (`$KV.cotal_presence_<space>.<owner>.<actor>`),
+ *  using `presenceKeySubject`'s strict `owner` and `actor` token checks (`.`/`*`/`>`/`-` refused,
+ *  never widened). Because NATS KV writes on a key (puts and key-level delete/purge markers) ride
+ *  this `<owner>.<actor>` subject without carrying `lifecycleUid`, broker permissions on it confine
+ *  the writer to this one actor key without inspecting KV headers/payloads or binding `lifecycleUid`;
+ *  verifying the `asleep` table or current lifecycle head before minting, writing `status: "asleep"`,
+ *  and closing/revoking the keeper before wake or handoff belong to the holding Manager and authority. */
+export function presenceAsleepKeySubject(space: string, owner: string, actor: string): string {
+  return presenceKeySubject(space, owner, actor);
+}
+
 const PRESENCE_STATUSES: Record<PresenceStatus, true> = { idle: true, waiting: true, working: true, asleep: true, offline: true };
 const AGENT_ENDPOINT_FLAGS: readonly (keyof PresenceAgentEndpoint)[] = ["interrupt", "turn", "images", "usage"];
 /** A flag a newer process adds: absent from an older one's record, and a boolean where present. */
-const AGENT_ENDPOINT_LATER_FLAGS: readonly (keyof PresenceAgentEndpoint)[] = ["setModel", "sent", "steer", "options", "setOption"];
+const AGENT_ENDPOINT_LATER_FLAGS: readonly (keyof PresenceAgentEndpoint)[] = ["setModel", "sent", "steer", "options", "setOption", "nativeControls", "nativeActions",
+  "turnNow"];
+/** A member a newer process adds that is one word. A reader keeps a word it does not know, as it does
+ *  for `attention`, so a newer process never hides its row from an older reader. */
+const AGENT_ENDPOINT_LATER_WORDS: readonly (keyof PresenceAgentEndpoint)[] = ["steerReach", "steerAs"];
 
 function presenceRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -610,6 +646,10 @@ function presenceRowProblem(value: unknown, key: string): string | undefined {
     if (!presenceRecord(value.options)) return "options";
     if (!Number.isSafeInteger(value.options.seq) || (value.options.seq as number) < 0) return "options.seq";
   }
+  if (value.nativeControls !== undefined) {
+    if (!presenceRecord(value.nativeControls)) return "nativeControls";
+    if (!Number.isSafeInteger(value.nativeControls.seq) || (value.nativeControls.seq as number) < 0) return "nativeControls.seq";
+  }
   if (value.sent !== undefined) {
     if (!presenceRecord(value.sent)) return "sent";
     for (const k of ["waiting", "seq"] as const)
@@ -620,6 +660,8 @@ function presenceRowProblem(value: unknown, key: string): string | undefined {
     for (const k of AGENT_ENDPOINT_FLAGS) if (typeof value.agentEndpoint[k] !== "boolean") return `agentEndpoint.${k}`;
     for (const k of AGENT_ENDPOINT_LATER_FLAGS)
       if (value.agentEndpoint[k] !== undefined && typeof value.agentEndpoint[k] !== "boolean") return `agentEndpoint.${k}`;
+    for (const k of AGENT_ENDPOINT_LATER_WORDS)
+      if (value.agentEndpoint[k] !== undefined && typeof value.agentEndpoint[k] !== "string") return `agentEndpoint.${k}`;
   }
   return undefined;
 }
@@ -636,6 +678,11 @@ export function assertPresenceRow(value: unknown, key: string): asserts value is
 export function channelBucket(space: string): string {
   return `cotal_channels_${token(space)}`;
 }
+
+/** Display label history is held separately from channel settings. */
+export const displayLabelBucket = (space: string): string => `cotal_display_labels_${space}`;
+export const displayLabelStream = (space: string): string => `KV_${displayLabelBucket(space)}`;
+export const DISPLAY_LABEL_KEY_PREFIX = "channel.";
 
 /** Reserved registry key for the space-wide channel defaults. `=` is a valid KV-key
  *  character (`/^[-/=.\w]+$/`) but one `token()` can never produce (it maps every char
@@ -927,11 +974,6 @@ export function partition(n: number, key: string): number {
 }
 
 // ---- JetStream streams (the durable backing for the three delivery modes) ----
-
-/** Stream capturing `chat.>` — multicast backlog + history. */
-export function chatStream(space: string): string {
-  return `CHAT_${token(space)}`;
-}
 
 /** Stream capturing `inst.>` — per-instance direct-message inboxes. */
 export function dmStream(space: string): string {

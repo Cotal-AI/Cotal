@@ -230,10 +230,11 @@ function hostPort(server: string): { host: string; port: number } {
   const raw = (server.split(",")[0] ?? "").trim();
   const scheme = raw.match(/^([a-z][a-z0-9+.-]*):\/\//i)?.[1]?.toLowerCase();
   const first = raw.replace(/^[a-z][a-z0-9+.-]*:\/\//i, ""); // strip scheme
-  const u = new URL(`http://${first}`); // http:// so .hostname/.port resolve (incl. bracketed IPv6)
+  const u = new URL(`http://${first}`); // Normalize the host independently of the broker port.
   // A websocket broker rides the web's ports, not NATS's: `wss://host/path` reaches TCP 443.
   const fallback = scheme === "wss" ? 443 : scheme === "ws" ? 80 : 4222;
-  return { host: u.hostname, port: u.port ? Number(u.port) : fallback };
+  const port = u.port || URL.parse(`nats://${first}`)?.port;
+  return { host: u.hostname.replace(/^\[|\]$/g, ""), port: port ? Number(port) : fallback };
 }
 
 /** Silent credless liveness probe. Opens a plain TCP connection and confirms a NATS server is there

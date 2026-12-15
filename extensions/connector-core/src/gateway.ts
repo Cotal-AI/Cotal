@@ -25,9 +25,10 @@ import { z } from "zod";
 import { assertValidName, conversationSelection, MAX_NAME_LENGTH, SELECTION_MAX_ITEMS, type ConversationPending, type ConversationSelection } from "@cotal-ai/core";
 import { DOCS_VERSION } from "./docs.js";
 import { cotalToolSpecs, orientationCard, parseToolArgs, PATTERN_SEND_HELP, type CotalToolSpec, type ToolResult } from "./tool-specs.js";
-import { connectionNotReadyWarning } from "./tool-specs-inbox.js";
+import { connectionNotReadyWarning, stalledInboxNotice } from "./tool-specs-inbox.js";
 import { hostedOverview, OVERVIEW, type OverviewPresence } from "./tool-overview.js";
 import { briefing } from "./briefing.js";
+import { annotate, leftOut, renderLeftOut, type LeftOut } from "./connect-shortfall.js";
 import type { MeshAgent, NativeTurnParticipationLease } from "./agent.js";
 import type { AgentConfig } from "./config.js";
 import { renderInboxPreview, type RenderedInboxPreview } from "./framing.js";
@@ -67,6 +68,16 @@ export interface GatewayConnection {
   /** The tools this connection may call. Defaults to {@link GATEWAY_TOOLS}.
    *  Only tools the embedder registers count (see {@link GatewayOptions.tools}). */
   readonly tools?: ReadonlySet<string>;
+  /** What the host reports about the request it opened this connection for. Display only: the
+   *  connect result shows it beside what the call asked for and what the configuration holds, and it
+   *  cannot add, hide or change either. `approved` is the selection the host reports approved, with
+   *  an empty selection meaning nothing approved. Each reason names a requested item by kind and name,
+   *  and its `code` is one of `outside-access` or `not-approved`; stock words it and never prints the
+   *  code or any text a host supplies. */
+  readonly outcome?: {
+    readonly approved?: ConversationSelection;
+    readonly reasons?: readonly { readonly kind: LeftOut["kind"]; readonly name: string; readonly code: string }[];
+  };
 }
 
 /** What the embedding service supplies. Every method receives the authenticated account, never a
@@ -101,6 +112,8 @@ export interface GatewayHost {
   overview?(account: string, agent?: string): Promise<readonly OverviewPresence[]>;
   /** Stop and release one connection `account` owns. False when it owns no such connection. */
   close(account: string, id: string): Promise<boolean>;
+  /** Reconnect guidance for the host-bound native session, never selected by a connection ID. */
+  savedApproval?(account: string): Promise<string | undefined>;
   /** Authorize or renew finite workflow-turn participation for this exact personal connection.
    * Omit to offer no participation tool. The host must obtain this lease from manager/auth
    * authority, not construct authority from caller input. */
@@ -144,9 +157,18 @@ export const NATIVE_GATEWAY_TOOLS: ReadonlySet<string> = new Set([
   "cotal_reconnect",
 ]);
 
+/** The service endpoint tools an embedder may also register: list, describe and invoke the endpoints
+ *  a connection's own identity may call. Registering or listing them grants nothing: the endpoint
+ *  decides each call from its caller grant for that identity, as it does for any agent. They are not
+ *  in {@link NATIVE_GATEWAY_TOOLS}, so a host that registers that set offers no endpoint tool unless it
+ *  adds these too. */
+export const GATEWAY_ENDPOINT_TOOLS: ReadonlySet<string> = new Set(["cotal_endpoints", "cotal_describe", "cotal_invoke"]);
+
 const READ_ONLY = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
 const ADDITIVE = { readOnlyHint: false, destructiveHint: false, openWorldHint: false };
 const UPDATING = { readOnlyHint: false, destructiveHint: true, openWorldHint: false };
+/** An invoke runs another service's command, which can change things outside the mesh. */
+const EXTERNAL = { readOnlyHint: false, destructiveHint: true, openWorldHint: true };
 
 // Inbox and wait consume messages, and anycast can cancel a request. Status can change attention,
 // and disconnect, leave and channel mode can remove a connection or subscription. None of those are
@@ -177,6 +199,9 @@ const GATEWAY_ANNOTATIONS: Readonly<Record<string, ToolAnnotations>> = {
   cotal_turn_participate: UPDATING,
   cotal_yield: UPDATING,
   cotal_reconnect: ADDITIVE,
+  cotal_endpoints: READ_ONLY,
+  cotal_describe: READ_ONLY,
+  cotal_invoke: EXTERNAL,
 };
 
 function gatewayAnnotations(name: string): ToolAnnotations {
@@ -235,7 +260,7 @@ export interface GatewayOptions {
   /** A native embedder binds the connect call to a host-observed conversation. The value is only
    * a routing key, never authentication; the host must validate its own binding before issue. */
   connectContext?: boolean;
-  /** The tools to register, within {@link NATIVE_GATEWAY_TOOLS}. Defaults to {@link GATEWAY_TOOLS}.
+  /** The tools to register, within {@link NATIVE_GATEWAY_TOOLS} and {@link GATEWAY_ENDPOINT_TOOLS}. Defaults to {@link GATEWAY_TOOLS}.
    *  Registering a tool offers it to no connection by itself: see {@link GatewayConnection.tools}. */
   tools?: ReadonlySet<string>;
   /** `cotal_connect` takes the channels, role and capabilities a connection requests
@@ -291,6 +316,11 @@ export function gatewayNames(base: string, attempts = GATEWAY_NAME_ATTEMPTS): st
 const CONNECTION_REQUIRED =
   "CONNECTION_REQUIRED: no connection with that connection_id belongs to this account. Call cotal_connect " +
   "for this conversation and pass the connection_id it returns. Nothing was done.";
+
+async function connectionRequired(host: GatewayHost, account: string) {
+  const approved = await host.savedApproval?.(account).catch(() => undefined);
+  return refuse(approved ? `CONNECTION_REQUIRED: no connection with that connection_id belongs to this account. Nothing was done. ${approved}` : CONNECTION_REQUIRED);
+}
 
 /** One tool list serves every connection, so the advertised shapes come from a configuration with
  *  no identity and no channels. Each call still runs against its connection's own configuration. */
@@ -351,7 +381,7 @@ export function appIdentityDiagnostic(stderr: string, upgrade?: string): string 
   if (/Unknown option ['"]--(?:require-approval|name|space|session|events|selection)['"]|unknown command:\s*app-identity\b/i.test(plain))
     return upgrade ?? "The installed Cotal CLI is too old for this connection. Update Cotal with `cotal update --self`, then try again. No connection was started.";
   return plain.trim().split(/\r?\n/).at(-1)
-    ?.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, "").trim().replace(/^✗\s+/, "").slice(0, 500) || undefined;
+    ?.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, "").trim().replace(/^\u2717\s+/, "").slice(0, 500) || undefined;
 }
 
 /** Focus @mentions per agent since a gateway read last cleared them. In `focus` an @mention is
@@ -433,7 +463,12 @@ async function runFor(spec: CotalToolSpec, c: GatewayConnection, args: Record<st
 
 /** The line most routed tools add when messages are waiting, so a
  *  conversation that never polls still learns of them on its next call. */
-function waitingNotice(agent: MeshAgent): { type: "text"; text: string } | undefined {
+function waitingNotice(agent: MeshAgent, suppress: boolean): { type: "text"; text: string } | undefined {
+  if (agent.config.connector === "claude") {
+    const text = stalledInboxNotice(agent);
+    if (text) return { type: "text", text };
+  }
+  if (suppress) return undefined;
   const n = wakeCount(agent);
   if (!n) return undefined;
   return { type: "text", text: `${n} new message${n === 1 ? "" : "s"} waiting. Read ${n === 1 ? "it" : "them"} with cotal_inbox.` };
@@ -474,7 +509,7 @@ function registerRoutedGatewayTools(
           return toContent(await hostedOverview(() => read.call(host, account, rest.agent), rest.agent));
         }
         const c = await host.find(account, connection_id);
-        if (!c) return refuse(CONNECTION_REQUIRED);
+        if (!c) return connectionRequired(host, account);
         // A tool the host did not grant this connection, or whose capability its credential lacks.
         const own = cotalToolSpecs(c.config, source, undefined, toolsOf(c)).find((s) => s.name === spec.name);
         if (!own) return refuse(`${spec.name} is not available on this connection.`);
@@ -487,7 +522,7 @@ function registerRoutedGatewayTools(
         };
         const result = spec.name === "cotal_inbox" ? await holdFor(c, run) : await run();
         // Inbox and overview describe their own unread counts.
-        const notice = overview || spec.name === "cotal_inbox" || wake?.inboxNotice?.(c) === false ? undefined : waitingNotice(c.agent);
+        const notice = overview || spec.name === "cotal_inbox" ? undefined : waitingNotice(c.agent, wake?.inboxNotice?.(c) === false);
         return notice ? { ...result, content: [...result.content, notice] } : result;
       },
     );
@@ -521,7 +556,8 @@ export function registerCotalGatewayTools(
     throw new Error(`approvalHoldSeconds must be a whole number of seconds, 0 or more; got ${approvalHoldSeconds}`);
   }
   const offered = options.tools ?? GATEWAY_TOOLS;
-  for (const name of offered) if (!NATIVE_GATEWAY_TOOLS.has(name)) throw new Error(`the gateway cannot offer ${name}`);
+  for (const name of offered)
+    if (!NATIVE_GATEWAY_TOOLS.has(name) && !GATEWAY_ENDPOINT_TOOLS.has(name)) throw new Error(`the gateway cannot offer ${name}`);
   // What one connection may call: what is registered and what its host granted it.
   const toolsOf = (c: GatewayConnection) => new Set([...offered].filter((name) => (c.tools ?? GATEWAY_TOOLS).has(name)));
   const wake = options.wake;
@@ -588,7 +624,7 @@ export function registerCotalGatewayTools(
       annotations: gatewayAnnotations("cotal_connect"),
       description: options.connectDescription ?? (
         "Request a Cotal connection for THIS conversation. " +
-        (options.space ? "For a hosted connection or on a signed-in mesh, the person must " : "The person must ") +
+        (options.space ? "For a hosted connection or a new connection on a signed-in mesh, the person must " : "The person must ") +
         "review, edit and approve its permissions in Cotal before it receives a connection_id. When approval is pending, show them the " +
         "approval link and stop; never approve for them or poll. After their decision, retry the same request " +
         "as the pending result directs. Keep the returned connection_id and pass it on connection-scoped " +
@@ -596,6 +632,7 @@ export function registerCotalGatewayTools(
         "On an open or static local mesh, the next free name is chosen (name_2, name_3, ...) and reported. " +
         "Never reuse another conversation's connection_id or approval_id." +
         (options.selection ? ` ${SELECTION_TEXT}` : "") +
+        (host.savedApproval && options.space ? " Follow the saved approval guidance to reconnect a signed-in native conversation without a new approval. That requires an existing resume proof. A different request needs its own approval and does not revoke the existing grant." : "") +
         (options.space
           ? " Use space to choose the mesh for this conversation without changing the default. Omit it to use the host's default space. " +
             "If connecting locally to an open or static mesh, no browser approval is needed. The connection holds the channels, role and capabilities of that mesh's default persona, " +
@@ -622,7 +659,10 @@ export function registerCotalGatewayTools(
       try {
         selection = selectionOf(input);
       } catch (e) {
-        return refuse(`cotal_connect: ${errorText(e)}. Nothing was connected.`);
+        const lists = [input.channels, input.capabilities].filter(Array.isArray);
+        const empty = host.savedApproval && options.space && input.role === undefined && lists.length > 0 && lists.every((list) => list.length === 0);
+        const message = empty ? "an explicit empty selection selects no permissions. Omit the permission arguments to use the target's default selection or this conversation's saved approval, if one applies" : errorText(e);
+        return refuse(`cotal_connect: ${message}. Nothing was connected.`);
       }
       const rawSpace = "space" in input && typeof input.space === "string" ? input.space : undefined;
       if (rawSpace !== undefined && !options.space) {
@@ -663,8 +703,9 @@ export function registerCotalGatewayTools(
               // is where it is handed its bearings: the orientation card, then the shared briefing.
               const tools = toolsOf(c);
               const card = await orientationCard(c.agent, c.config, source, undefined, tools);
+              const missing = leftOut(selection, c.config);
               return toContent({
-                text: `Connected as ${c.config.name}${renamed}.\nconnection_id: ${c.id}\nPass this connection_id on connection-scoped cotal_* calls in this conversation.\n${accessLine(c.config)}${listening}\n\n${card}\n\n${briefing(c.config, "gateway", tools)}`,
+                text: `Connected as ${c.config.name}${renamed}.\nconnection_id: ${c.id}\nPass this connection_id on connection-scoped cotal_* calls in this conversation.\n${accessLine(c.config)}${renderLeftOut(missing, annotate(missing, selection, c.outcome))}${listening}\n\n${card}\n\n${briefing(c.config, "gateway", tools)}`,
               });
             } catch (e) {
               if (!(e instanceof ApprovalRequired)) throw e;
@@ -718,7 +759,9 @@ export function registerCotalGatewayTools(
     {
       title: "Cotal: disconnect this conversation",
       annotations: gatewayAnnotations("cotal_disconnect"),
-      description: "Leave the mesh for this conversation's connection. Other conversations stay connected.",
+      description: host.savedApproval
+        ? "Disconnect this native conversation and retire its saved signed-in approvals on this computer. Other conversations stay connected."
+        : "Leave the mesh for this conversation's connection. Other conversations stay connected.",
       inputSchema: z.strictObject({ connection_id: CONNECTION_ID }),
     },
     async ({ connection_id }, extra) => {
@@ -730,7 +773,7 @@ export function registerCotalGatewayTools(
       }
       return (await host.close(account, connection_id))
         ? toContent({ text: `Disconnected ${connection_id}.` })
-        : refuse(CONNECTION_REQUIRED);
+        : connectionRequired(host, account);
     },
   );
 
@@ -747,7 +790,7 @@ export function registerCotalGatewayTools(
       try { account = host.account(extra.authInfo, extra._meta); }
       catch (e) { return refuse(`not authenticated: ${errorText(e)}`); }
       const connection = await host.find(account, connection_id);
-      if (!connection) return refuse(CONNECTION_REQUIRED);
+      if (!connection) return connectionRequired(host, account);
       if (!connection.tools?.has("cotal_turn_participate")) return refuse("cotal_turn_participate is not available on this connection.");
       try {
         const lease = await host.participate!(account, connection);
@@ -788,13 +831,13 @@ export function registerCotalGatewayTools(
         return refuse(`not authenticated: ${errorText(e)}`);
       }
       const c = await host.find(account, connection_id);
-      if (!c) return refuse(CONNECTION_REQUIRED);
+      if (!c) return connectionRequired(host, account);
       const inbox = cotalToolSpecs(c.config, source, undefined, toolsOf(c)).find((s) => s.name === "cotal_inbox");
       if (!inbox) return refuse("cotal_wait is not available on this connection.");
       const limit = seconds ?? waitSeconds;
       return holdFor(c, async () => {
         const woke = await waitForWake(c.agent, limit * 1000, extra.signal);
-        if (c.agent.stopping) return refuse(CONNECTION_REQUIRED);
+        if (c.agent.stopping) return connectionRequired(host, account);
         if (!woke) {
           const span = `${limit} second${limit === 1 ? "" : "s"}`;
           // A wait that could not hear from the broker only knows the local buffer, as cotal_inbox says.

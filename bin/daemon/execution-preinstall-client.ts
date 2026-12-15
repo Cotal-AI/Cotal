@@ -2,9 +2,12 @@ import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { readFileSync, realpathSync } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
+import { runningTimer } from "@cotal-ai/core";
 import { validUpdateAdmission, type UpdateAdmission } from "@cotal-ai/workspace";
+import { UpdateStepTimeout } from "@cotal-ai/cli/update";
 import type { ExecutionPreinstallRequest } from "./execution-preinstall.js";
 import { SERVICE_LOCK_WAIT_LINE } from "./startup-recovery.js";
+import { linuxUpdateStopConsent } from "./update-watcher-admission.js";
 
 export interface ExecutionPreinstallReceipt {
   readonly v: 1;
@@ -24,12 +27,13 @@ export async function targetExecutionPreinstall(root: string, installedEntry: st
   const entry = realpathSync(join(root, meta.cotalPreinstall.entry));
   const rel = relative(realpathSync(root), entry);
   if (isAbsolute(rel) || rel === ".." || rel.startsWith(`..${sep}`)) throw new Error("target pre-install entry escapes retained package");
-  const request: ExecutionPreinstallRequest = { v: 1, nonce: randomBytes(16).toString("hex"), installedEntry,
+  const request: ExecutionPreinstallRequest = { v: 1, nonce: randomBytes(16).toString("hex"), installedEntry, retainHosted: true,
+    ...(linuxUpdateStopConsent(flags["stop-agents"]) ? { stopAgents: true as const } : {}),
     daemonArgv, flags: Object.fromEntries(Object.entries(flags).filter(([key, value]) => ["space", "server", "creds", "on"].includes(key) && typeof value === "string")),
   };
   const result = await new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve, reject) => {
     const child = spawn(process.execPath, [entry, JSON.stringify(request)], { env: { ...process.env, COTAL_SKIP_CONNECTOR_SEED: "1" }, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
-    let stdout = "", stderr = "", failure = "", announced = false;
+    let stdout = "", stderr = "", failure = "", timedOut = false, announced = false;
     let escalation: ReturnType<typeof setTimeout> | undefined;
     const terminate = () => { child.kill("SIGTERM"); escalation ??= setTimeout(() => child.kill("SIGKILL"), 2000); };
     const collect = (chunk: Buffer, stream: "stdout" | "stderr") => {
@@ -43,10 +47,10 @@ export async function targetExecutionPreinstall(root: string, installedEntry: st
     };
     child.stdout.on("data", chunk => collect(chunk, "stdout"));
     child.stderr.on("data", chunk => collect(chunk, "stderr"));
-    const timer = setTimeout(() => { failure = "target pre-install checks timed out"; terminate(); }, 120_000);
-    const clear = () => { clearTimeout(timer); if (escalation) clearTimeout(escalation); };
+    const timer = runningTimer(120_000, () => { failure = "target pre-install checks timed out"; timedOut = true; terminate(); });
+    const clear = () => { timer.clear(); if (escalation) clearTimeout(escalation); };
     child.once("error", error => { clear(); reject(error); });
-    child.once("close", status => { clear(); if (failure) reject(new Error(failure)); else resolve({ status, stdout, stderr }); });
+    child.once("close", status => { clear(); if (timedOut) reject(new UpdateStepTimeout(failure, "target pre-install checks timed out")); else if (failure) reject(new Error(failure)); else resolve({ status, stdout, stderr }); });
   });
   if (result.status !== 0) throw new Error(`target pre-install checks refused: ${result.stderr.trim()}`);
   const receipts = result.stdout.split("\n").filter(line => line.startsWith("COTAL_PREINSTALL_RESULT "));

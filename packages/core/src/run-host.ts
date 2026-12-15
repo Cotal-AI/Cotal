@@ -99,8 +99,18 @@ export interface RunHostDrive {
   /** The internal recovery hint is not part of the public outcome in a cancellation receipt. */
   readonly done: Promise<RunHostOutcome & { readonly brokerInterrupted?: true }>;
   release(reason: string): void;
+  /** Handover release invoked only by release-custody: checks attemptId against the armed attempt, stops post-release pause consumption, and keeps status running for the successor. */
+  releaseForHandover?(reason: string, attemptId: string): boolean;
+  /** Attempt id currently armed on this drive's handover gate, or undefined when unarmed. */
+  handoverArmedAttempt?(): string | undefined;
   /** Cooperatively cancel the root and in-flight effect contexts after the host establishes authority. */
   cancel(reason: string): void;
+  /** True while any unjournaled effect or pre-park write is in flight on this drive. */
+  effectInFlight?(): boolean;
+  /** Synchronously park or unpark new effects at dispatch entry without interrupting in-flight ones. */
+  gateEffects?(gated: boolean, attemptId?: string): void;
+  /** Subscribe to the transition to zero in-flight effects; returns an unsubscribe callback. */
+  onEffectsIdle?(fn: () => void): () => void;
 }
 
 /** The READ half of an answer: which pause, addressed by its step. */
@@ -246,6 +256,10 @@ export type RunJournalRow =
       readonly endedAt?: number;
       /** On a settled `race` that took a branch's value, that branch. */
       readonly winner?: string;
+      /** The agents the step produced or addressed, as `name#lifecycleUid`: the agent a settled
+       *  `spawn` or `participant` made, the agent a `turn`, `ask` or `monitor` addressed once it is
+       *  bound, and the agents a `notify` told. Absent on every other step. */
+      readonly agents?: readonly string[];
       /** On a step in a branch that lost a `race`, that race's step key. The program never read
        *  what the step settled with, so an answer it holds was not acted on. */
       readonly lostRace?: string;
@@ -298,6 +312,12 @@ export interface RunStatusView {
   /** Why the recorded program could not be read or parsed. The view then carries no `programHash`,
    *  and the run's program identity is unknown, not absent. */
   readonly programUnreadable?: string;
+  /** On a read that asks for it: every step the recorded program's source writes, as the language's
+   *  own outline rows, opaque here. Absent for a run with no readable recorded program. */
+  readonly outline?: readonly object[];
+  /** Why the recorded program has no outline on this host, which read it but refuses to parse it.
+   *  The view then carries no `outline`, and what the program writes is unknown, not nothing. */
+  readonly outlineUnreadable?: string;
   readonly journal: RunJournalRow[];
   /** On a paged read, the journal's row count; `journal` then holds the rows from the requested
    *  offset that fit in one reply. */
@@ -346,7 +366,7 @@ export interface RunHost extends Extension {
   /** The run's record plus its journal view, or undefined when no run record exists. The replay
    *  rides a durable named by `takeoverId`, the one the caller's credential row pins. With
    *  `journal`, the view holds one page of the journal, measured by `context`. */
-  status(planes: RunHostPlanes, req: { readonly endpoint: string; readonly runId: string; readonly takeoverId: string; readonly journal?: RunJournalPageRequest }, context?: RunJournalPageContext): Promise<RunStatusView | undefined>;
+  status(planes: RunHostPlanes, req: { readonly endpoint: string; readonly runId: string; readonly takeoverId: string; readonly journal?: RunJournalPageRequest; readonly outline?: boolean }, context?: RunJournalPageContext): Promise<RunStatusView | undefined>;
   /** Every run recorded on `endpoint`, or on every endpoint when none is named. */
   list(planes: RunHostPlanes, req: { readonly endpoint?: string }): Promise<RunListRow[]>;
   /** Bounded diagnostic pages, when supported. Never emulate with a full list followed by slicing. */

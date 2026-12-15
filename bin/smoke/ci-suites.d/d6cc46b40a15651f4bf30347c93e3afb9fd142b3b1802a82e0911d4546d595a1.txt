@@ -1,0 +1,3 @@
+# Agent revision 11 native controls on a real broker through the shipped callout: owner reads and acts,
+# every other caller refused, old callers and seats, an adapterless seat, an open mesh and presence.
+smoke:native-controls:auth

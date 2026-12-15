@@ -25,6 +25,7 @@ async function main() {
   const { nativeRemoteManager } = await import("./_native-remote-manager.js");
   const { nativeAccountConnections } = await import("./_native-account-connections.js");
   const { remoteManagerClient } = await import("../dist/index.js");
+  const { PASTE_END } = await import("../src/terminal-input.js");
   const { meshSessionTransport } = await import("../../../packages/workspace/src/attach/attach-client.js");
   await import("../../runtime/dist/index.js");
   const { emitSentinel } = await import("@cotal-ai/smoke-kit");
@@ -124,8 +125,33 @@ async function main() {
     const target = { mode: "owner" as const, owner, actor: "native", lifecycleUid: row.lifecycleUid };
     const badUid = await call("attach", undefined, { ...target, lifecycleUid: mintLifecycleUid() });
     check("wrong lifecycle UID cannot establish participant session", !badUid.ok && badUid.error?.code === "expired" && /current mapping/.test(badUid.error.message));
-    const deniedInput = await call("input", { text: "native" }, target).then(() => false, (e: Error) => /REFUSED BY THE BROKER/.test(e.message));
-    check("ordinary selected user cannot mint operator-only input reach", deniedInput && readFileSync(sink).length === 0);
+    // A person's own view carries owner-mode input with the target owner pinned to their own
+    // (SPEC 13.21), so it types into their agent and is broker-refused for anyone else's.
+    const inputFrom = readFileSync(sink).length;
+    const ownInput = await call("input", { text: "native", enter: false }, target);
+    check("a person's own view types into their own agent", ownInput.ok && await until(() => {
+      const slice = readFileSync(sink).subarray(inputFrom);
+      return slice.includes("native") && slice.includes(PASTE_END);
+    }));
+    const afterOwn = readFileSync(sink).length;
+    let foreignResolved: "yes" | "no" = "no";
+    let foreignOk: "yes" | "no" | "na" = "na";
+    let foreignCode = "none";
+    const foreignInput = await call("input", { text: "foreign", enter: false }, { ...target, owner: otherOwner }).then(
+      (reply) => {
+        foreignResolved = "yes";
+        foreignOk = reply.ok ? "yes" : "no";
+        return false;
+      },
+      (e: unknown) => {
+        foreignResolved = "no";
+        foreignCode = e instanceof core.EpEnvelopeError && (core.EP_ERROR_CODES as readonly string[]).includes(e.code) ? e.code : "other";
+        return e instanceof Error && /REFUSED BY THE BROKER/.test(e.message);
+      },
+    );
+    const sinkDelta = readFileSync(sink).length - afterOwn;
+    console.log(`PROBE foreignInput resolved=${foreignResolved} ok=${foreignOk} code=${foreignCode} sinkDelta=${sinkDelta}`);
+    check("input naming another owner stays broker-refused", foreignInput && sinkDelta === 0);
     const attached = await call("attach", undefined, target); assert.ok(attached.ok); const grant = (attached.data as any).grant;
     const sc = await exchange({ idpToken: token, actor: "cli", view: "session-caller", sessionGrant: grant }, false);
     check("real redeemed session exchanges for holder session-caller bearer", sc.status === 200 && typeof sc.body.token === "string");

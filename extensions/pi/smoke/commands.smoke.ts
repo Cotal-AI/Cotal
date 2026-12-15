@@ -13,12 +13,14 @@
  *
  * Run: pnpm smoke:pi-commands
  */
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { CommandDispatch, MeshAgent } from "@cotal-ai/connector-core";
 import { CommandRefused, type AgentCommand, type AgentTurn } from "@cotal-ai/connector-core";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
 import { servedCommands } from "../../connector-core/dist/agent-commands.js";
 import { piCommandDispatcher, piRunsCommands, piSwitchesModels, type PiCommandHost, type PiCommandInfo, type PiSessionView } from "../src/commands.js";
 import { PiDriver, type CotalBatchDetails, type PiContextLike, type PiHost } from "../src/driver.js";
+import { piNativeControls } from "../src/native-controls.js";
 
 let passed = 0;
 let failed = 0;
@@ -33,6 +35,54 @@ const until = async (cond: () => boolean, ms = 2_000): Promise<boolean> => {
   for (let waited = 0; !cond() && waited < ms; waited += 10) await sleep(10);
   return cond();
 };
+
+async function checkNativeSettings(): Promise<void> {
+  const cwd = "/private-pi-fixture", id = "private-session";
+  const file = `${cwd}/journal.jsonl`;
+  let current = id, hasGetter = false;
+  let raw: unknown = { compaction: { enabled: false, other: "/private-value" }, retry: { enabled: true }, private: "private-value" };
+  const ctx = { cwd, sessionManager: { getCwd: () => cwd, getSessionId: () => current, getSessionFile: () => file } } as unknown as ExtensionContext;
+  const host = { getCommands: () => [] };
+  const native = piNativeControls({
+    host: () => hasGetter ? { ...host, getSettings: () => raw } : host,
+    context: () => ctx, custody: { id, cwd },
+  });
+  native.bind(ctx);
+  check("legacy pi does not advertise settings without the embedded getter", !native.kinds.has("settings"));
+  hasGetter = true;
+  const flags = await native.read({ kind: "settings", limit: 2 });
+  const rows = flags.items.map((row) => "setting" in row && [row.setting, row.value, row.scope, row.editable, row.actions]);
+  check("pi projects only the two configured boolean flags, including false, with no raw settings or writes", native.kinds.has("settings") &&
+    same(rows, [["auto-compaction", false, "session", false, []], ["auto-retry", true, "session", false, []]]) && !JSON.stringify(flags).includes("private-"));
+  raw = { compaction: { enabled: "off" } };
+  const blank = await native.read({ kind: "settings", limit: 2 });
+  check("pi omits invalid and absent preferences and changes the view snapshot", blank.items.length === 0 && blank.snapshot !== flags.snapshot);
+  current = "other-session";
+  const refused = await native.read({ kind: "settings", limit: 2 }).then(() => false, () => true);
+  check("pi refuses settings when the launch's native session is no longer open", refused);
+}
+await checkNativeSettings();
+
+async function checkNativeResources(): Promise<void> {
+  const cwd = "/private-pi-fixture", id = "private-session";
+  const ctx = { cwd, sessionManager: { getCwd: () => cwd, getSessionId: () => id, getSessionFile: () => `${cwd}/journal.jsonl` } } as unknown as ExtensionContext;
+  const extension = (filename: string, name: string) => ({ name, source: "extension" as const, description: "private-description",
+    sourceInfo: { path: `${cwd}/${filename}`, scope: "project" as const, source: "local", origin: "top-level" as const } });
+  const nameOrder = ["z-last", "alpha", "beta", "beta", "gamma", "/private-path", "x".repeat(49)];
+  const registry: ReturnType<ExtensionAPI["getCommands"]> = [
+    ...nameOrder.map(name => extension("first.js", name)), extension("second.js", "other"), extension("third.js", "bad/name"),
+  ];
+  const native = piNativeControls({ host: () => ({ getCommands: () => registry }), context: () => ctx, custody: { id, cwd } });
+  native.bind(ctx);
+  const first = await native.read({ kind: "extensions", limit: 32 });
+  registry.reverse();
+  const again = await native.read({ kind: "extensions", limit: 32 });
+  check("pi groups loaded extensions and shows only up to three safe distinct command names", first.items.length === 3 &&
+    same(first.items.map(row => row.description ?? "").sort(), ["", "Commands: /alpha, /beta, /gamma", "Commands: /other"]) &&
+    first.items.every(row => row.scope === "project" && row.actions.length === 0) && !JSON.stringify(first).includes("private-"));
+  check("pi extension labels and snapshot do not depend on command discovery order", same(first, again));
+}
+await checkNativeResources();
 
 const PI_COMMANDS: PiCommandInfo[] = [
   { name: "spike-cmd", source: "extension", description: "an extension command" },

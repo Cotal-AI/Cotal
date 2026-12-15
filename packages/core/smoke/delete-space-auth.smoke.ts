@@ -20,9 +20,9 @@ import { join } from "node:path";
 import { connect } from "@nats-io/transport-node";
 import { JetStreamApiCodes, JetStreamApiError, jetstream, jetstreamManager } from "@nats-io/jetstream";
 import {
-  canonicalBackupStreamConfig, createSpaceAuth, deleteSpace, isReachable, isStreamNotFound, mintCreds, mintLifecycleUid, newIdentity,
+  canonicalBackupStreamConfig, createSpaceAuth, deleteSpace, displayLabelStream, displayLabelStreamConfig, isReachable, isStreamNotFound, mintCreds, mintLifecycleUid, newIdentity,
   pluginFanoutDurableConfig, serverConfig, setupSpaceStreams,
-  spaceDeletionStreams, standaloneConnectOpts,
+  displayLabelBucket, openDisplayLabelBucket, readDisplayLabels, spaceDeletionStreams, standaloneConnectOpts, writeDisplayLabels,
 } from "../src/index.js";
 import { PLUGIN_CHANNEL_ROOT, PLUGIN_FANOUT_DURABLE, pluginChannelStream, pluginChannelSubject } from "../src/plugin-channel-route.js";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, emitSentinel, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
@@ -67,18 +67,27 @@ async function present(): Promise<string[]> {
   }
 }
 
-async function pluginTeardown(): Promise<void> {
+async function pluginTeardown(): Promise<number> {
   const other = `${space}_other`;
   const history = pluginChannelStream(space), decoy = pluginChannelStream(other);
+  const label = displayLabelStream(space), otherLabel = displayLabelStream(other);
   const actor = newIdentity().id;
   const subject = (name: string) => pluginChannelSubject(name, actor, actor, `${PLUGIN_CHANNEL_ROOT}.fixture.post`);
+  const labelRow = (name: string) => displayLabelStreamConfig(name).subjects![0]!.replace(">", "channel.fixture");
   const nc = await openSigned(servers, auth, "plugin_teardown_fixture", {
-    pub: { allow: ["$JS.API.INFO", subject(space), subject(other), ...[history, decoy].flatMap((name) => [
+    pub: { allow: ["$JS.API.INFO", subject(space), subject(other), labelRow(space), labelRow(other), ...[history, decoy].flatMap((name) => [
       `$JS.API.STREAM.CREATE.${name}`, `$JS.API.STREAM.INFO.${name}`, `$JS.API.STREAM.MSG.GET.${name}`,
       `$JS.API.CONSUMER.CREATE.${name}.>`, `$JS.API.CONSUMER.INFO.${name}.${PLUGIN_FANOUT_DURABLE}`,
+    ]), ...[label, otherLabel].flatMap((name) => [
+      `$JS.API.STREAM.CREATE.${name}`, `$JS.API.STREAM.INFO.${name}`, `$JS.API.STREAM.UPDATE.${name}`,
     ])] },
     sub: { allow: ["_INBOX_plugin_teardown_fixture.>"] },
   });
+  let labelProbes = 0;
+  const denied = async (operation: () => Promise<unknown>) => {
+    await assert.rejects(operation, /permissions violation/i);
+    labelProbes++;
+  };
   const mint = (transferStreams: string[]) => mintCreds(auth, newIdentity(), "teardown", { lifecycleUid: mintLifecycleUid(), transferStreams });
   try {
     const jsm = await jetstreamManager(nc);
@@ -88,26 +97,84 @@ async function pluginTeardown(): Promise<void> {
       await jsm.consumers.add(stream, pluginFanoutDurableConfig(name));
       assert.equal((await jetstream(nc).publish(subject(name), new Uint8Array([42]))).stream, stream);
     }
+    for (const owner of [space, other]) {
+      const config = displayLabelStreamConfig(owner);
+      await jsm.streams.add(config);
+      assert.equal((await jetstream(nc).publish(labelRow(owner), new Uint8Array([7]))).stream, config.name);
+      const sealed = { ...config, sealed: true };
+      await jsm.streams.update(config.name, sealed);
+    }
+    const labelsBefore = new Map<string, string>();
+    for (const name of [label, otherLabel]) {
+      const info = await jsm.streams.info(name);
+      assert.equal(info.state.messages, 1);
+      labelsBefore.set(name, JSON.stringify({ config: info.config, state: info.state }));
+    }
     const unscoped = await connect({ servers, ...standaloneConnectOpts({ creds: await mint([]), tls: false }) });
     try {
       const observer = await jetstreamManager(unscoped, { timeout: 1_000 });
       assert.ok((await observer.streams.names().next()).includes(history));
       await assert.rejects(() => observer.streams.info(history), /permissions violation/i);
       await assert.rejects(() => observer.streams.delete(history), /permissions violation/i);
+      for (const name of [label, otherLabel]) {
+        await denied(() => observer.streams.info(name));
+        await denied(() => observer.streams.delete(name));
+      }
     } finally { await unscoped.close(); }
     await assert.rejects(() => mint([decoy]), /teardown transferStreams names/);
-    const exact = await connect({ servers, ...standaloneConnectOpts({ creds: await mint([history]), tls: false }) });
+    await assert.rejects(() => mint([otherLabel]), /teardown transferStreams names/);
+    const exact = await connect({ servers, ...standaloneConnectOpts({ creds: await mint([history, label]), tls: false }) });
     try {
       const observer = await jetstreamManager(exact, { timeout: 1_000 });
       assert.equal((await observer.streams.info(history)).state.messages, 1);
+      assert.equal((await observer.streams.info(label)).config.sealed, true);
       await assert.rejects(() => observer.streams.delete(decoy), /permissions violation/i);
+      await denied(() => observer.streams.info(otherLabel));
+      await denied(() => observer.streams.delete(otherLabel));
+      await denied(() => observer.streams.purge(otherLabel));
     } finally { await exact.close(); }
+    for (const name of [label, otherLabel]) {
+      const info = await jsm.streams.info(name);
+      assert.equal(JSON.stringify({ config: info.config, state: info.state }), labelsBefore.get(name), `${name} is untouched by the refused deletions`);
+    }
     await deleteSpace({ servers, auth, space });
     await assert.rejects(() => jsm.streams.info(history), isStreamNotFound);
+    await assert.rejects(() => jsm.streams.info(label), isStreamNotFound);
+    const survivor = await jsm.streams.info(otherLabel);
+    assert.equal(survivor.config.sealed, true);
+    assert.equal(JSON.stringify({ config: survivor.config, state: survivor.state }), labelsBefore.get(otherLabel), "the other space's label stream and its row survive the teardown");
     await assert.rejects(() => jsm.consumers.info(history, PLUGIN_FANOUT_DURABLE), isStreamNotFound);
     assert.equal((await jsm.streams.getMessage(decoy, { last_by_subj: subject(other) }))?.data[0], 42);
     assert.equal((await jsm.consumers.info(decoy, PLUGIN_FANOUT_DURABLE)).num_pending, 1);
     await deleteSpace({ servers, auth, space });
+    return labelProbes;
+  } finally { await nc.close(); }
+}
+
+async function displayLabelTeardown(): Promise<void> {
+  const other = `${space}_label_decoy`;
+  const streams = [space, other].map(name => `KV_${displayLabelBucket(name)}`);
+  const channel = "same.channel";
+  const nc = await openSigned(servers, auth, "label_teardown_fixture", {
+    pub: { allow: ["$JS.API.INFO", ...streams.flatMap(name => [
+      `$JS.API.STREAM.CREATE.${name}`, `$JS.API.STREAM.INFO.${name}`, `$JS.API.STREAM.MSG.GET.${name}`,
+    ]), ...[space, other].map(name => `$KV.${displayLabelBucket(name)}.channel.${channel}`)] },
+    sub: { allow: ["_INBOX_label_teardown_fixture.>"] },
+  });
+  try {
+    const principal = { kind: "person" as const, owner: `u_${"a".repeat(26)}`, actor: "cli", uid: mintLifecycleUid() };
+    for (const name of [space, other]) {
+      const store = await openDisplayLabelBucket(nc, name, true);
+      assert.equal(await writeDisplayLabels(store, { kind: "channel-display-labels", v: 1, space: name,
+        channel, version: 1, labels: [name], audit: { operation: "add", tag: name, principal } }, 0), "stored");
+    }
+    await deleteSpace({ servers, auth, space });
+    const jsm = await jetstreamManager(nc);
+    await assert.rejects(() => jsm.streams.info(streams[0]!), isStreamNotFound);
+    assert.equal((await jsm.streams.info(streams[1]!)).state.messages, 1);
+    await setupSpaceStreams({ servers, space, creds: await mintCreds(auth, newIdentity(), "provisioner") });
+    const fresh = await openDisplayLabelBucket(nc, space, true);
+    assert.deepEqual(await readDisplayLabels(fresh, space, channel), { revision: 0, version: 0, generation: 0, labels: [] });
   } finally { await nc.close(); }
 }
 
@@ -141,7 +208,12 @@ try {
   await check("a second delete of the gone space resolves", async () => {
     await deleteSpace({ servers, auth, space });
   });
-  await check("authenticated teardown remints for only the observed plugin history and removes it, not another space's history", pluginTeardown);
+  let labelProbes = 0;
+  await check("authenticated teardown remints for only the observed plugin history and removes it, not another space's history", async () => { labelProbes = await pluginTeardown(); });
+  await check("every label deletion outside the exact scope was refused by the broker: 4 with no transfer grant (info and delete of both buckets), 3 for the other space's bucket under the exact grant", async () => {
+    expect(labelProbes === 7, { labelProbes });
+  });
+  await check("authenticated teardown removes the display label bucket; the same space name starts empty", displayLabelTeardown);
 } finally {
   await killAndAwaitExit(broker);
   releaseBroker();
@@ -149,4 +221,4 @@ try {
 
 console.log(`\ndelete-space-auth.smoke: ${passed} passed, ${failed} failed`);
 emitSentinel({ passed, failed });
-if (failed > 0 || passed !== 4) process.exitCode = 1;
+if (failed > 0 || passed !== 6) process.exitCode = 1;

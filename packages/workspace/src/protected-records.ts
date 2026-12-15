@@ -558,8 +558,15 @@ export class ProtectedRecordStore<T> {
   ) {}
 
   directory(create = false): string | undefined {
+    return this.directoryAt(homeCotalDir(), create);
+  }
+
+  readDirectoryAt(home: string): string | undefined {
+    return this.directoryAt(home, false);
+  }
+
+  private directoryAt(home: string, create: boolean): string | undefined {
     const access = requireLocalRecordAccess();
-    let home = homeCotalDir();
     if (create) prepareCotalHomeForWrite();
     try { privateDirectory(home, access); }
     catch (error) {
@@ -582,9 +589,9 @@ export class ProtectedRecordStore<T> {
     return found;
   }
 
-  read(name: string): LocalRecordSnapshot<T> | undefined {
+  read(name: string, home?: string): LocalRecordSnapshot<T> | undefined {
     localRecordName(name);
-    const dir = this.directory();
+    const dir = home === undefined ? this.directory() : this.readDirectoryAt(home);
     if (!dir) return undefined;
     const path = join(dir, `${spaceKey(name)}.json`);
     const bytes = readLocalRecordSource(path, RECORD_LIMIT, true);

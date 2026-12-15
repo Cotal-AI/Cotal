@@ -1,5 +1,6 @@
 /** Real import, seed and public setup boundaries with an unrelated unusable Claude command.
  * This POSIX fixture starts no model, broker or normal harness profile. Build the workspace first. */
+import "@cotal-ai/smoke-kit";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";

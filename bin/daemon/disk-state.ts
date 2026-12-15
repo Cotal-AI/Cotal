@@ -1,6 +1,6 @@
 import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { homeCotalDir, isDiskFull, readUpdateSettings, saveUpdateSettings } from "@cotal-ai/workspace";
+import { homeCotalDir, isDiskFull, writeUpdateChoices } from "@cotal-ai/workspace";
 import { DAEMON_PROTOCOL_VERSION } from "./endpoint.js";
 import type { DaemonStatus } from "./protocol.js";
 import type { ObserveWrite } from "./write-observation.js";
@@ -95,9 +95,8 @@ type DiskFullState = ReturnType<typeof createDiskFullState>;
 
 /** One atomic publication for a request that changes either or both preferences. */
 export function updateDaemonSettings(disk: DiskFullState, { auto, notify }: { auto?: boolean; notify?: boolean }): void {
-  const settings = readUpdateSettings();
   if (auto === undefined && notify === undefined) return;
-  disk.guard(homeCotalDir(), () => saveUpdateSettings({ v: 1, auto: auto ?? settings.auto, notify: notify ?? settings.notify }));
+  disk.guard(homeCotalDir(), () => writeUpdateChoices({ auto, notify }));
 }
 
 export function diskFullRefusal(op: string) {
@@ -106,7 +105,7 @@ export function diskFullRefusal(op: string) {
     : ["status", "manager-status", "service-status", "update-check", "connect-check"].includes(op)
       ? "Cotal couldn't complete this because the disk is full. Free up space on this computer, then try again."
       : "The disk is full, so Cotal can't tell whether this change was saved. Free up space on this computer, then try again.";
-  return { code: "OPERATION_FAILED" as const, message, remedy: "free up space on this computer, then run the same command again" };
+  return { code: "OPERATION_FAILED" as const, message };
 }
 
 /** Assemble the one DaemonStatus frame every surface reads, keeping the disk-full field with the

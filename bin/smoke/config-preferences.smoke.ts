@@ -57,8 +57,8 @@ type Envelope = {
   error?: { code: string; message: string; remedy?: string };
 };
 const sandboxEnv = (extra: NodeJS.ProcessEnv) => ({ ...HOST_ENV, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: xdg, COTAL_HOME: cotalHome, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", ...extra });
-function run(args: string[], extra: NodeJS.ProcessEnv = {}, cwd = home) {
-  const r = spawnSync(process.execPath, [BIN, ...args], { cwd, env: sandboxEnv(extra), encoding: "utf8", timeout: 60_000 });
+function run(args: string[], extra: NodeJS.ProcessEnv = {}, cwd = home, timeout = 60_000) {
+  const r = spawnSync(process.execPath, [BIN, ...args], { cwd, env: sandboxEnv(extra), encoding: "utf8", timeout });
   const stdout = r.stdout ?? "";
   const lines = stdout.split("\n").filter(Boolean);
   const envelope = lines.length === 1 && lines[0]!.startsWith("{") ? (JSON.parse(lines[0]!) as Envelope) : undefined;
@@ -829,7 +829,8 @@ else if (args.join(" ") === "plugin marketplace list --json") {
 `);
   writeFileSync(join(bin, "codex"), `#!/bin/sh\nexec "${process.execPath}" "${codexFixture}" "$@"\n`, { mode: 0o755 });
   const linkedEnv = { HOME: linkedHome, USERPROFILE: linkedHome, XDG_CONFIG_HOME: join(linkedHome, ".config"), COTAL_HOME: join(linkedHome, ".cotal"), PATH: `${bin}:${process.env.PATH ?? ""}` };
-  const seed = run(["ext", "seed"], { ...linkedEnv, COTAL_ALLOW_CHECKOUT_SEED: "1" });
+  // A fresh seed reconciles all seven built-ins and needs its own timeout.
+  const seed = run(["ext", "seed"], { ...linkedEnv, COTAL_ALLOW_CHECKOUT_SEED: "1" }, home, 240_000);
   const setupArgs = ["setup", "--destination", "local", "--harness", "codex", "--project", projectDir, "--space", "linked", "--configure-only", "--yes", "--json"];
   const setup = run(setupArgs, linkedEnv);
   const trusted = run(["trust", projectDir, "--json"], linkedEnv);
@@ -837,7 +838,7 @@ else if (args.join(" ") === "plugin marketplace list --json") {
   const trustedRoots = existsSync(trustFile) ? (JSON.parse(readFileSync(trustFile, "utf8")) as { roots: string[] }).roots : [];
   check("setup through a linked home writes the preparation, and trust of that project completes",
     seed.status === 0 && setup.status === 0 && setup.envelope?.result?.spaceState === "created" &&
-    trusted.status === 0 && trustedRoots.includes(realpathSync(projectDir)), { seed: shown(seed), setup: shown(setup), trust: shown(trusted) });
+    trusted.status === 0 && trustedRoots.includes(realpathSync(projectDir)), { seed: { status: seed.status, stdout: seed.stdout, stderr: seed.stderr }, setup: shown(setup), trust: shown(trusted) });
   const recordHome = join(stickyLink, "records");
   const otherProject = join(linkedHomeTarget, "other-project");
   mkdirSync(otherProject, { mode: 0o700 });

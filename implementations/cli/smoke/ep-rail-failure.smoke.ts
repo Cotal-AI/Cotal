@@ -55,6 +55,12 @@ console.log("epRailFailure polarity (hand-built errors, one per producer shape):
   // endpoint-verbs.ts epCall: the reply deadline elapsed (marked).
   const r = epRailFailure(cliControl, ep("deadline-exceeded", "no reply to manager.ps within the 2000ms budget (SPEC 13.5)", [unansweredMark]));
   c("reply-deadline (marked): unanswered=true and the verdict is stated", r.unanswered === true && VERDICT.test(r.error ?? ""), r);
+  const reason = "no reply to manager.chat-session-open within the 10000ms budget (SPEC 13.5)";
+  for (const rail of ["ep", "ep.v1"]) {
+    const mark = { ...unansweredMark, command: "chat-session-open", requestId: "fixture-request", rail };
+    const opened = epRailFailure(cliControl, ep("deadline-exceeded", reason, [mark]));
+    c(`published chat open on ${rail}: only the missing reply is reported`, opened.unanswered === true && opened.error === `deadline-exceeded: ${reason}`, opened);
+  }
   // endpoint-invoke.ts describe: no describe reply within the deadline (marked, command "describe").
   const d = epRailFailure(cliControl, ep("deadline-exceeded", "no describe reply from manager within 10000ms", [{ kind: EP_UNANSWERED, endpoint: "manager", command: "describe" }]));
   c("describe-deadline (marked): unanswered=true and the verdict is stated", d.unanswered === true && VERDICT.test(d.error ?? ""), d);

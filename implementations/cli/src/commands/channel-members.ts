@@ -2,7 +2,7 @@ import { CotalEndpoint, durableCovers, subjectMatches, type DeliveryClass, type 
 import { TimeoutError } from "@nats-io/transport-node";
 import { brokerAddressForDisplay, codeSpan, CommandFailure, exitCode, isCommandFailure, isConnectRefusal, isMeshRegistryError, streamRecord, writeStreamRecord, writeResult, renderReport, userViewAuthOrThrow, type ConnectRefusal, type Presentation, type Report } from "@cotal-ai/workspace";
 import { targetWords } from "../lib/confirmation-required.js";
-import { connectOrThrow, credentialEnded, userViewAuthOrExit } from "../lib/connect.js";
+import { connectOrThrow, credentialEnded } from "../lib/connect.js";
 import { onRerun } from "../lib/control.js";
 import { shellWord } from "../lib/endpoint-errors.js";
 import { exitAfterStreamSetupFailure, membershipSetupFailureRecords } from "../lib/stream-setup-failure.js";
@@ -42,10 +42,10 @@ async function readMembers(values: Values, channel: string, presentation: Presen
   // The delivery service writes the feed, and an open mesh runs none, so no poll would ever arrive.
   if (connection.mode === "open")
     throw new CommandFailure("refused", "UNSUPPORTED", "an open mesh runs no delivery service, so it has no membership feed", { target: { space: connection.space, channel }, remedy: `${codeSpan(onRerun("cotal who", { ...values, space: connection.space }))} lists who is present; channel membership is observed on a static-auth or user-auth space` });
-  const user = connection.bearer ? await (state ? userViewAuthOrThrow : userViewAuthOrExit)(connection, "admin") : undefined;
+  const user = connection.bearer ? await userViewAuthOrThrow(connection, "admin") : undefined;
   let opened = false;
   const ep = new CotalEndpoint({
-    space: connection.space, servers: connection.server,
+    space: connection.space, servers: connection.server, tls: connection.tls,
     ...(user ? { bearer: user.source, sentinelCreds: user.sentinelCreds, card: { owner: user.owner, actor: user.actor, name: "channel-members", kind: "endpoint" as const } }
       : { creds: connection.creds, card: { name: "channel-members", kind: "endpoint" as const } }),
     channels: [], consume: false, registerPresence: false, watchPresence: true,

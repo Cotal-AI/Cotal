@@ -13,12 +13,16 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { join, resolve } from "node:path";
-import { registry, type CommandCatalog, type CommandListOpts, type Connector, type LaunchModes, type LaunchOpts, type LaunchSpec, type ModelCatalog, type ModelCatalogOpts, type ModelInfo, type ModeInfo } from "@cotal-ai/core";
+import { registry, writeLaunchArtifact, type CommandCatalog, type CommandListOpts, type Connector, type LaunchModes, type LaunchOpts, type LaunchSpec, type ModelCatalog, type ModelCatalogOpts, type ModelInfo, type ModeInfo } from "@cotal-ai/core";
 import { aclEnv, nameEnv, connectorLaunchOptions, controlEndpoint, eventChannel, firstCommandEnv, launchArmsEvents, launchEnv, materialEnv } from "@cotal-ai/connector-core";
 import { askAppServer } from "./app-server-once.js";
+import { approvedCodexForkLaunch } from "./approved-fork.js";
+import { CODEX_FORK_FILE_ENV, FORK_FILE_NAME, CODEX_FORK_REVISION_ENV } from "./fork-bundle.js";
+import { captureCodexSavedSession, listCodexSavedSessions } from "./saved-sessions.js";
 import type { CodexSkill } from "./app-server.js";
 import { codexSkillEntries } from "./skills.js";
 import { CODEX_FIXED_OPTIONS, launchedWidening, launchRefusal } from "./fixed-options.js";
+import { codexSessionEnv, prepareCodexSessionState } from "./session.js";
 
 /** The bundled host loop (self-contained — core + connector-core inlined, see package.json's
  *  bundle script) run with this same node; from SOURCE (dev), the `.ts` entry through tsx. */
@@ -33,9 +37,12 @@ const CODEX_ENV_KEYS = ["OPENAI_API_KEY", "CODEX_HOME"] as const;
 
 /** Discovery env for `listModels`: the operator's own codex (their CODEX_HOME/auth), with the
  *  mesh identity scrubbed so a catalog probe can never look like a managed session. */
-function discoveryEnv(): NodeJS.ProcessEnv {
+function discoveryEnv(path?: string): NodeJS.ProcessEnv {
   const env = { ...process.env };
   for (const k of Object.keys(env)) if (k.startsWith("COTAL_")) delete env[k];
+  // The PATH Codex was found on, under the name this process already uses for it, when the Manager names one.
+  const pathKey = Object.keys(env).find((k) => k.toLowerCase() === "path");
+  if (path !== undefined && pathKey !== undefined) env[pathKey] = path;
   return env;
 }
 
@@ -73,7 +80,7 @@ function codexBin(resolved: Readonly<Record<string, string>> | undefined): strin
  *  `codex models` subcommand). Times out rather than hanging the manager's selector UI. */
 async function listCodexModels(opts: ModelCatalogOpts = {}): Promise<ModelCatalog> {
   const bin = codexBin(opts.resolvedBinaries);
-  const result = ((await askAppServer({ bin, env: discoveryEnv(), method: "model/list", params: {}, boundMs: 10_000 })) ?? {}) as { data?: CodexModelEntry[] };
+  const result = ((await askAppServer({ bin, env: discoveryEnv(opts.resolvedPath), method: "model/list", params: {}, boundMs: 10_000 })) ?? {}) as { data?: CodexModelEntry[] };
   const models = (result.data ?? []).filter((m) => !m.hidden && (m.model || m.id)).map(codexModelInfo);
   return { source: "codex app-server model/list", models };
 }
@@ -128,7 +135,7 @@ async function codexSkillCatalog(opts: CommandListOpts): Promise<CommandCatalog>
   const home = mkdtempSync(join(tmpdir(), "cotal-codex-skills-"));
   try {
     const params = { cwds: [opts.cwd], forceReload: true };
-    const env = { ...launchEnv({ providerKeys: CODEX_ENV_KEYS, envAllow: opts.envAllow }), CODEX_HOME: home };
+    const env = { ...launchEnv({ providerKeys: CODEX_ENV_KEYS, envAllow: opts.envAllow, path: opts.resolvedPath }), CODEX_HOME: home };
     const r = (await askAppServer({ bin: codexBin(opts.resolvedBinaries), env, cwd: opts.cwd, method: "skills/list", params, boundMs: 10_000 })) as { data?: { skills?: CodexSkill[] }[] } | undefined;
     if (!Array.isArray(r?.data)) throw new Error("skills/list answered with no data list");
     return { supported: true, commands: codexSkillEntries(r.data.flatMap((entry) => entry.skills ?? [])) };
@@ -139,17 +146,9 @@ async function codexSkillCatalog(opts: CommandListOpts): Promise<CommandCatalog>
 
 /** Refuse a launch this connector cannot honour, before anything is written. */
 function refuseUnsupported(opts: LaunchOpts): void {
-  if (opts.continueSession) throw new Error("codex connector does not support exact-session continuation");
-  // Resuming isn't wired: a thread brought up with `thread/resume` does not carry the cotal_*
-  // MCP surface. Verified against codex-cli 0.145.0 — the resume succeeds and the turn runs,
-  // but the model answers "mesh_ping tool unavailable" — so a resumed agent would come up mute
-  // on the mesh (silent degradation). Throw until a resumed thread gets its configured MCP
-  // servers. (`codex exec resume` is a same-thread HIJACK and is never an option.)
-  if (opts.resume)
-    throw new Error(
-      "codex connector: resuming an existing session (resume) is not supported — a resumed codex " +
-        "thread comes up without the cotal_* MCP tools, so the agent would be mute on the mesh",
-    );
+  // Only a live seat's snapshot that the Manager approved can be forked (approved-fork.ts).
+  if (opts.resume !== undefined && !opts.resumeFromHandle)
+    throw new Error("codex connector: resuming an existing session (resume) requires forking, which is not supported");
   // Tool-sharing isn't wired: rendering operator MCP servers into the per-agent codex config
   // means resolving `${VAR}` secret refs into a child config surface; that expansion story is a
   // separate feature. Throw rather than silently ignore (no fallbacks).
@@ -165,6 +164,9 @@ export const codexConnector: Connector = {
   name: "codex",
   setup: { kind: "connector-setup", name: "codex" },
   supportsFreshStart: true,
+  supportsSessionContinuation: true,
+  supportsSessionReopen: true,
+  supportsSleep: true,
   requires: ["codex"],
   install: {
     title: "Codex",
@@ -207,8 +209,15 @@ export const codexConnector: Connector = {
   fixedOptions: CODEX_FIXED_OPTIONS,
 
   supportsLaunchValidation: true,
+  // A live seat can be forked into a new one through the Manager (fork-source.ts, approved-fork.ts).
+  ...(process.platform === "linux" && { supportsSnapshotFork: true as const }),
+  // The operator's saved conversations, which a launch forks through the same approved path
+  // (saved-sessions.ts). A raw thread id is still refused.
+  sessions: { list: listCodexSavedSessions, capture: captureCodexSavedSession },
   buildLaunch(opts: LaunchOpts): LaunchSpec {
+    const sessionEnv = codexSessionEnv(opts);
     refuseUnsupported(opts);
+    const fork = approvedCodexForkLaunch(opts);
 
     // The launch's artifact list (core launch-artifacts): the launcher removes every entry once the
     // child has exited.
@@ -218,6 +227,7 @@ export const codexConnector: Connector = {
       ...aclEnv(opts),
       COTAL_SPACE: opts.space,
       ...nameEnv(opts),
+      ...sessionEnv,
     };
     // The machine-wide COTAL_CODEX_BIN is an operator pin and already rides launchEnv. The boot
     // inventory is a fallback for the common no-override case, carried separately so a managed spawn
@@ -277,8 +287,9 @@ export const codexConnector: Connector = {
             "event write-ahead log has nowhere to live that a later start would look. Refusing rather " +
             "than defaulting to the working directory.",
         );
-      env.COTAL_WORKSPACE_ROOT = opts.workspaceRoot;
     }
+    // The workspace root rides with or without events (attachments are saved there); only COTAL_EVENTS arms.
+    if (opts.workspaceRoot) env.COTAL_WORKSPACE_ROOT = opts.workspaceRoot;
 
     // An agent file carries identity (read in-session via COTAL_AGENT_FILE) plus persona (the
     // host injects it as thread developerInstructions).
@@ -328,6 +339,7 @@ export const codexConnector: Connector = {
     // signal-less runtime. Minted here, after every refusal, because minting makes its socket
     // directory; held in memory by the manager, served by the host. The key goes into the material.
     if (opts.validateOnly) return { command: "", args: [] };
+    const sessionStatePath = prepareCodexSessionState(env, opts);
     const control = controlEndpoint(opts.space, opts.name, artifacts);
     env.COTAL_CONTROL_SOCKET = control.path;
 
@@ -337,8 +349,12 @@ export const codexConnector: Connector = {
     // child has exited (core launch-artifacts).
     Object.assign(env, materialEnv({ creds: opts.creds, servers: opts.servers, control, eventsRequired: opts.eventsRequired, eventPayloads: opts.eventPayloads, askPermissions: opts.askPermissions, reasoningEvents: opts.reasoningEvents, fixedOptions: opts.fixedOptions, userAuth: opts.userAuth }, artifacts));
     Object.assign(env, firstCommandEnv(opts.firstCommand, artifacts));
+    if (fork) {
+      env[CODEX_FORK_FILE_ENV] = writeLaunchArtifact(artifacts, "cotal-codex-fork-", FORK_FILE_NAME, fork.text);
+      env[CODEX_FORK_REVISION_ENV] = fork.revision;
+    }
 
-    return { command: HOST_COMMAND, args: [HOST_ENTRY], env, control, ...(artifacts.length > 0 ? { artifacts } : {}) };
+    return { command: HOST_COMMAND, args: [HOST_ENTRY], env, control, sessionStatePath, ...(artifacts.length > 0 ? { artifacts } : {}) };
   },
 };
 

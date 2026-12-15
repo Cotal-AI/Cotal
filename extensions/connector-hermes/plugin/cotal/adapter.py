@@ -29,9 +29,10 @@ from gateway.platforms.base import (
 from gateway.config import Platform, PlatformConfig
 from gateway.session import build_session_key
 
-from . import approvals, clarify, hooks, journal, model_switch, models, replies, streams
+from . import approvals, clarify, hooks, journal, model_switch, models, native, replies, streams
 from .bridge_client import get_client
 from .commands import operator_commands
+from .permissions import widening_turn
 from .resume import seed_chat
 from .framing import format_injection, shown_sender
 
@@ -94,6 +95,10 @@ class CotalAdapter(BasePlatformAdapter):
         # its processing completes, so the id is not reused. The sidecar starts the owner's next
         # turn only while this is empty (``busy``).
         self._busy: dict[int, tuple[Any, Optional[str]]] = {}
+        # How many operator turns the gateway has started, so a live fork read can tell that none
+        # started and finished while it read.
+        self._operator_turns = 0
+        self._listing_models = False
 
     async def connect(self, *, is_reconnect: bool = False) -> bool:
         """Connect the bridge and start receiving.
@@ -258,6 +263,7 @@ class CotalAdapter(BasePlatformAdapter):
     async def on_processing_start(self, event: MessageEvent) -> None:
         """The gateway began processing a message: a turn starts (journal.py)."""
         if getattr(event.source, "chat_id", None) == OPERATOR_CHAT:
+            self._operator_turns += 1
             journal.operator_turn_started()
         key = uuid.uuid4().hex
         logged = journal.processing_started(key)
@@ -274,12 +280,14 @@ class CotalAdapter(BasePlatformAdapter):
         chat_id = str(getattr(event.source, "chat_id", ""))
         streams.turn_done(self._client, chat_id)
         clarify.turn_done(self._client, chat_id)
-        wake = getattr(event.source, "chat_id", None) == OPERATOR_CHAT and journal.operator_done(ended)
+        operator = chat_id == OPERATOR_CHAT
+        wake = operator and journal.operator_done(ended)
         if key and journal.processing_done(key, ended):
             wake = True
         if wake:
             await asyncio.to_thread(hooks.journal_wake)
-        self._client.busy(len(self._busy))
+        # Hermes has persisted this turn before calling the processing completion hook.
+        self._client.busy(len(self._busy), checkpoints_changed=entry is not None and operator and ended == "success")
 
     def _set_busy(self, event: MessageEvent, key: Optional[str]) -> None:
         self._busy[id(event)] = (event.source, key)
@@ -334,6 +342,10 @@ class CotalAdapter(BasePlatformAdapter):
         # the seat busy for good.
         if not self._message_handler:
             raise RuntimeError("the gateway has not finished starting")
+        # The launch fixed how this seat asks before a command; the owner's turn does not widen it.
+        widening = widening_turn(text)
+        if widening:
+            raise RuntimeError(f"{widening} widens the approvals this seat's launch set, so the seat does not run it")
         # The gateway's own image cache checks each image's size and bytes, and refuses before the
         # turn starts.
         paths = [cache_image_from_bytes(base64.b64decode(i["data"], validate=True), IMAGE_EXTENSIONS[i["mimeType"]]) for i in images]
@@ -358,8 +370,7 @@ class CotalAdapter(BasePlatformAdapter):
             raise
 
     def _on_request(self, frame: dict) -> None:
-        """A request from the sidecar (reader thread): ``interrupt``, ``usage``, ``commands`` or ``model``,
-        answered once it ran on the gateway loop."""
+        """Run a request from the sidecar on the gateway loop, then answer the bridge."""
         request_id = str(frame.get("id") or "")
         if os.name == "nt" and frame.get("t") == "shutdown":
             if self._loop is not None and self.gateway_runner is not None:
@@ -368,6 +379,12 @@ class CotalAdapter(BasePlatformAdapter):
         work = {"interrupt": self._interrupt, "usage": self._usage, "commands": self._commands}.get(str(frame.get("t")))
         if frame.get("t") == "model":
             work = lambda: self._switch_model(frame)  # noqa: E731
+        elif frame.get("t") == "model_choices":
+            work = self._model_choices
+        elif frame.get("t") in ("native", "native_act"):
+            work = lambda: self._native(frame)  # noqa: E731
+        elif frame.get("t") == "fork_source":
+            work = lambda: self._fork_source(frame)  # noqa: E731
         loop = self._loop
         if work is None or loop is None:
             self._client.answer(request_id, error="the gateway is not running" if work else f"unknown request {frame.get('t')!r}")
@@ -417,6 +434,18 @@ class CotalAdapter(BasePlatformAdapter):
             raise RuntimeError("the gateway gave the cotal adapter no runner, so its commands cannot be read")
         return {"commands": await asyncio.to_thread(operator_commands, runner.config, self._operator_source())}
 
+    async def _model_choices(self) -> dict:
+        """Keep at most one provider catalog request in flight without blocking the gateway."""
+        if self.gateway_runner is None or self._listing_models:
+            raise RuntimeError("the gateway cannot list models right now")
+        self._listing_models = True
+        try:
+            return await asyncio.to_thread(models.live_catalog)
+        except Exception:
+            raise RuntimeError("the gateway could not list its live model choices") from None
+        finally:
+            self._listing_models = False
+
     async def _switch_model(self, frame: dict) -> dict:
         """The owner's set-model: the model and reasoning effort the whole gateway runs from its next
         turn (model_switch.py). It runs on the gateway loop, so no turn starts while it writes."""
@@ -428,6 +457,33 @@ class CotalAdapter(BasePlatformAdapter):
         # The provider's model list is a network read, so it runs off the loop. The write runs on it.
         listed = await asyncio.to_thread(models.catalog) if model is not None else {}
         return model_switch.switch(runner, model, variant, catalog=lambda: listed)
+
+    async def _native(self, frame: dict) -> dict:
+        """A native read or session write (native.py). The database calls block, so they run off the
+        loop; the gateway's session database serializes its own writes."""
+        runner = self.gateway_runner
+        if runner is None:
+            raise RuntimeError("the gateway gave the cotal adapter no runner, so its native controls cannot be read")
+        call = native.act if frame.get("t") == "native_act" else native.read
+        return await asyncio.to_thread(call, runner, self._operator_source(), frame)
+
+    async def _fork_source(self, frame: dict) -> dict:
+        """The operator session's export for a live fork (native.fork_source), refused while an
+        operator message is in progress or when an operator turn started during the read."""
+        runner = self.gateway_runner
+        if runner is None:
+            raise RuntimeError("the gateway gave the cotal adapter no runner, so its session cannot be read")
+        source = self._operator_source()
+        turns = self._operator_turns
+        if self._operator_busy():
+            raise native.NativeRefused("failed-precondition", "wait for the Hermes turn to finish")
+        export = await asyncio.to_thread(native.fork_source, runner, source, frame.get("directory"))
+        if self._operator_turns != turns or self._operator_busy():
+            raise native.NativeRefused("failed-precondition", "the Hermes session changed during the fork read")
+        return export
+
+    def _operator_busy(self) -> bool:
+        return any(getattr(source, "chat_id", None) == OPERATOR_CHAT for source, _ in self._busy.values())
 
     def _maybe_ack(self, msg: dict, fut: Any) -> None:
         """Ack a message on the mesh stream once it has been surfaced into a turn.
@@ -536,4 +592,5 @@ def _outcome(fut: Any) -> tuple[Optional[dict], Optional[str], Optional[str]]:
     exc = fut.exception()
     if exc is None:
         return fut.result(), None, None
-    return None, str(exc) or type(exc).__name__, exc.code if isinstance(exc, model_switch.SwitchRefused) else None
+    code = exc.code if isinstance(exc, (model_switch.SwitchRefused, native.NativeRefused)) else None
+    return None, str(exc) or type(exc).__name__, code

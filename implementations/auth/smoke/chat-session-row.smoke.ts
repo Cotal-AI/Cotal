@@ -38,6 +38,16 @@ try {
       });
     }
   }
+  // A refused row keeps its error's name, code and message, byte for byte.
+  const refusedDir = join(root, "not-an-object");
+  mkdirSync(join(refusedDir, "chat-sessions"), { recursive: true, mode: 0o700 });
+  const refusedPath = join(refusedDir, "chat-sessions", `${owner}.${actor}.json`);
+  writeFileSync(refusedPath, "null", { mode: 0o600 });
+  check("a row that is not an object refuses with its name, code and message unchanged", () => assert.throws(
+    () => readChatSessionRow(refusedDir, owner, actor),
+    { name: "EpEnvelopeError", code: "failed-precondition",
+      message: `${refusedPath}: chat-session row is not an object - a chat row outside the closed contract never authorizes` },
+  ));
 } finally {
   rmSync(root, { recursive: true, force: true });
 }

@@ -15,8 +15,13 @@ const nonce = (): string => base64url(globalThis.crypto.getRandomValues(new Uint
 /** A describe is the reserved read-only discovery bootstrap, so an unanswered request may be
  *  re-published within its ORIGINAL deadline. Core NATS does not retain a request sent before a
  *  responder subscribes; without this bounded retry, a responder that registers one moment later
- *  is invisible until the caller pays the whole deadline. Commands are never retried here. */
+ *  is invisible until the caller pays the whole deadline. Commands are never retried here.
+ *  The gap between re-publishes starts at DESCRIBE_RETRY_MS and doubles up to
+ *  DESCRIBE_RETRY_MAX_MS: 250, 500, 1000, 2000, 2000 ms. The base and the factor are SPEC 13.8's.
+ *  The cap here is 2 s, not its 15 s, and there is no jitter, so a responder that registers late
+ *  is found within 2 s of registering. */
 const DESCRIBE_RETRY_MS = 250;
+const DESCRIBE_RETRY_MAX_MS = 2000;
 
 /** Format a caught value on a path that cannot afford to throw (timer/callback). A
  *  poisoned `Error.message` getter or `toString` must not escape the catch; the
@@ -110,7 +115,7 @@ export async function describeEndpoint(
   };
   let sub: Subscription | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let retryTimer: ReturnType<typeof setInterval> | undefined;
+  let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let denialWatch: { denied: Promise<never>; release(): void } | undefined;
   let onAbort: (() => void) | undefined;
   const startedAt = performance.now();
@@ -158,12 +163,17 @@ export async function describeEndpoint(
       // deadline expires; this neither extends the budget nor retries the command being resolved.
       // `publish` throws synchronously after close/drain. A timer throw escapes the caller's promise
       // and crashes the process, so make transport loss settle this describe instead.
-      retryTimer = setInterval(() => {
+      let gapMs = DESCRIBE_RETRY_MS;
+      const republish = () => {
         try { nc.publish(subject, request); }
         catch (e) {
           reject(new EpEnvelopeError("unavailable", `the describe retry for ${endpoint} could not publish: ${caughtText(e, "unknown publish failure")}`));
+          return;
         }
-      }, DESCRIBE_RETRY_MS);
+        gapMs = Math.min(gapMs * 2, DESCRIBE_RETRY_MAX_MS);
+        retryTimer = setTimeout(republish, gapMs);
+      };
+      retryTimer = setTimeout(republish, gapMs);
     });
     const timeout = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(unanswered(deadlineMs)), deadlineMs); });
     const { body: reply, responder } = await Promise.race([got, timeout, denialWatch.denied, cancelled]);
@@ -178,7 +188,7 @@ export async function describeEndpoint(
   } finally {
     sub?.unsubscribe();
     if (timer !== undefined) clearTimeout(timer);
-    if (retryTimer !== undefined) clearInterval(retryTimer);
+    if (retryTimer !== undefined) clearTimeout(retryTimer);
     if (onAbort) opts.signal?.removeEventListener("abort", onAbort);
     // Release on EVERY exit, success included. See {@link openPublishDenialWatch}.
     denialWatch?.release();
@@ -188,7 +198,7 @@ export async function describeEndpoint(
 /** The describe answer shape a caller reads (a subset — the fields the resolver needs). */
 interface DescribeAnswer {
   public: boolean;
-  descriptor: { endpoint: string; owner: string; clusters: { digest: string; commands: string[] }[] };
+  descriptor: { endpoint: string; owner: string; clusters: { digest: string; commands: string[]; document?: Record<string, unknown> }[] };
 }
 
 /** How many times a call is re-issued after a `not-executed` bind refusal. Every
@@ -231,6 +241,8 @@ export async function invokeCommand(
     /** The issued caller this one call rides, in place of the describe's: a registry listing rides
      *  its listing generation (SPEC 13.15). It must name the describe's triple. */
     caller?: IssuedCaller;
+    /** Stay on the class rail even if the broker refuses the publish. */
+    noInstanceRepair?: boolean;
     /** Size the args inside each attempt against that attempt's own frame (see {@link EpArgsFit}). */
     fitArgs?: EpArgsFit;
   },
@@ -277,7 +289,7 @@ export async function invokeCommand(
       // tools, a manifest deploy) do not. The CLI names its own flag when it renders this.
       throw new EpEnvelopeError("failed-precondition", service.pinnedInstanceId !== undefined
         ? `the ${service.endpoint} instance ${instanceId} answered but this handle is PINNED to ${service.pinnedInstanceId}; a pinned call names its instance and never accepts another. ${instanceId} did receive and answer the request, so if "${command}" mutates, that effect may already have landed - verify before re-issuing (SPEC 13.2)`
-        : `the ${service.endpoint} instance ${instanceId} won the class queue but this UNPINNED handle resolved against ${service.responder.instanceId}; the describe and the invoke are separate trips through the same queue, so in a multi-instance space this is an ordinary split and not necessarily a supersession - the handle cannot currently adopt a different winner. THIS SAYS NOTHING ABOUT WHETHER THE COMMAND RAN: ${instanceId} received the request and answered it, possibly after this error was raised. For a read that is harmless and re-issuing is safe; if "${command}" mutates, verify the outcome ('ps'/'inspect'/roster) before re-issuing, because a retry that assumes failure duplicates the effect. A call that addresses one instance does not split (SPEC 13.2)`,
+        : `the ${service.endpoint} instance ${instanceId} won the class queue but this UNPINNED handle resolved against ${service.responder.instanceId}; the describe and the invoke are separate trips through the same queue, so in a multi-instance space this is an ordinary split and not necessarily a supersession - the handle cannot currently adopt a different winner. THIS SAYS NOTHING ABOUT WHETHER THE COMMAND RAN: ${instanceId} received the request and answered it, possibly after this error was raised. For a read that is harmless and re-issuing is safe; if "${command}" mutates, check whether the requested change took effect before re-issuing, because a retry that assumes failure duplicates the effect. A call that addresses one instance does not split (SPEC 13.2)`,
         [{ kind: EP_UNBOUND_RESPONDER, endpoint: service.endpoint, command, answeredBy: instanceId, boundTo: service.responder.instanceId, pinned: service.pinnedInstanceId !== undefined }]);
     }
     return service.responder.epoch;
@@ -324,7 +336,7 @@ export async function invokeCommand(
     // holds just the `inst` rail of the instance it names, and this handle's describe already reached
     // an instance, attested by the broker. So the same bound request goes once to that instance's
     // rail; a credential without that row is refused there too, and that refusal stands.
-    if (!(e instanceof EpEnvelopeError) || e.code !== "permission-denied" || e.outcome !== "not-executed" || deadline <= Date.now()) throw e;
+    if (opts.noInstanceRepair || !(e instanceof EpEnvelopeError) || e.code !== "permission-denied" || e.outcome !== "not-executed" || deadline <= Date.now()) throw e;
     return call({ mode: "inst", instanceId: service.responder.instanceId, epoch: service.responder.epoch });
   }
 }

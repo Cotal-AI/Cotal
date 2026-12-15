@@ -124,6 +124,50 @@ console.log("Jcode interrupt");
     JSON.stringify(calls) === JSON.stringify([["cancel", "session_1"]]), calls);
 }
 
+console.log("Jcode model choices");
+{
+  const requestNames: string[] = [];
+  const modelList = { ev: "models", session_id: "session_1", current: "current", models: ["selectable", "foreign", "disabled", "shared", "prefix/path"] };
+  const rows = [
+    ["selectable", "current-provider", true], ["foreign", "other-provider", true],
+    ["disabled", "current-provider", false], ["shared", "current-provider", true],
+    ["shared", "other-provider", true], ["prefix/path", "current-provider", true], ["not-listed", "current-provider", true],
+  ];
+  const runtime = {
+    ev: "runtime_info", session_id: "session_1", model: "current", provider: "current-provider", reasoning_effort: "high",
+    routes: rows.map(([model, provider, available]) => ({ model, provider, available, detail: "not a choice" })),
+  };
+  let models = async () => modelList;
+  const reader = { request: async ({ req }: { req: string }) => {
+    requestNames.push(req);
+    return req === "list_models" ? models() : runtime;
+  } } as unknown as JcodeClient;
+  const modelHost = { ...host, client: reader, turnActive: false, jcodeRelease: "0.99.0" };
+  const modelCommands = jcodeCommands(modelHost, async () => { throw new Error("a model read does not run a turn"); });
+  const read = (signal = new AbortController().signal) => modelCommands.listModelChoices!(signal);
+  const expected = '[{"model":"selectable","variants":[]}]';
+  check("only selectable bare IDs uniquely available on the current provider are returned", await answer(read()) === expected &&
+    same(requestNames, ["list_models", "get_runtime_info"]), requestNames);
+  modelHost.jcodeRelease = "1.3.3";
+  check("unqualified releases do not register live model choices", modelCommands.listModelChoices === undefined);
+  modelHost.jcodeRelease = "1.3.2";
+  let release!: (reply: typeof modelList) => void;
+  const held = new Promise<typeof modelList>(resolve => { release = resolve; });
+  models = () => held;
+  const controller = new AbortController();
+  requestNames.length = 0;
+  const pending = answer(read(controller.signal));
+  controller.abort();
+  check("an aborted owner read stops waiting without releasing the native lookup slot", (await pending).includes("aborted") &&
+    (await answer(read())).includes("lookup is already running") && same(requestNames, ["list_models"]), requestNames);
+  release(modelList);
+  await new Promise(resolve => setImmediate(resolve));
+  models = async () => modelList;
+  check("a fresh read works after the abandoned one settles", await answer(read()) === expected);
+  models = async () => ({ ...modelList, current: "prior-model" });
+  check("a model change between the two native reads refuses the snapshot", (await answer(read())).includes("model list's runtime routes"));
+}
+
 console.log("Jcode set-model");
 {
   host.turnActive = false;

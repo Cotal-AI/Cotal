@@ -47,12 +47,13 @@ import type {
   PresencePrompts,
   PresenceAgentEndpoint,
   PresenceSent,
-  PresenceOptions,
+  PresenceOptions, PresenceNativeControls,
   PresenceStatus,
   PresenceCondition,
   AttentionMode,
   ChannelMode,
   CotalMessage,
+  PluginMentionPointer,
   DmHistoryRead,
   HistoryMessage,
   DeliveryClass,
@@ -398,8 +399,8 @@ export class CotalEndpoint extends EventEmitter {
    *  The presence epoch moves first: a bind still awaiting the broker must find it moved
    *  before any await below gives it a window to install a watch on a stopped endpoint
    *  (see {@link EndpointPresence.startPresenceWatch}). */
-  stop(): Promise<void> {
-    return this.stopPromise ??= this.connection.stopOnce();
+  stop(opts?: { publishOffline?: boolean }): Promise<void> {
+    return this.stopPromise ??= this.connection.stopOnce(opts?.publishOffline ?? true);
   }
 
   /** The native binding of every connection this endpoint holds. A host compares the list with a
@@ -578,7 +579,7 @@ export class CotalEndpoint extends EventEmitter {
   async unicastAttributed(
     instanceId: string,
     text: string,
-    opts?: { parts?: Part[]; replyTo?: string; contextId?: string },
+    opts?: { parts?: Part[]; replyTo?: string; contextId?: string; addressFence?: { lifecycleUid: string; sequence: number } },
   ): Promise<{ msg: CotalMessage; ack: { seq: number; duplicate: boolean } }> {
     return this.messaging.unicastAttributed(instanceId, text, opts);
   }
@@ -1170,6 +1171,9 @@ export class CotalEndpoint extends EventEmitter {
     return this.history.readHistory(channel, opts);
   }
 
+  /** Reauthorize and fetch one retained plugin mention on the delivery service. */
+  readPluginMentionHistory(pointer: PluginMentionPointer): Promise<CotalMessage | undefined> { return this.history.readPluginMentionHistory(pointer); }
+
   /** Fetch recent DMs (any sender→any recipient) from the space's DM backlog. `signal` cancels the
    *  active pull and reclaims its ephemeral consumer. God-view only:
    *  a normal agent/observer's ACL denies CONSUMER.CREATE on DM_<space>, so this throws-and-
@@ -1226,6 +1230,12 @@ export class CotalEndpoint extends EventEmitter {
    */
   async provisionDmInbox(owner: string, actor: string, lifecycleUid: string): Promise<void> {
     return this.provisioning.provisionDmInbox(owner, actor, lifecycleUid);
+  }
+
+  /** Issuer check before exposing a new lifecycle's address or credentials. Invalidate the
+   * predecessor before opening this activation revision. Reads consumer metadata, not DMs. */
+  async assertDmAddressInbox(owner: string, actor: string, uid: string, activation: number): Promise<void> {
+    return this.provisioning.assertDmAddressInbox(owner, actor, uid, activation);
   }
 
   /**
@@ -1740,11 +1750,10 @@ export class CotalEndpoint extends EventEmitter {
    * `AGENT_CONTRACTS`; `describe` is built in.
    *
    * Serves under a user-auth or static credential, whose rows name who may call, and on an open mesh,
-   * where the broker confines no caller (SPEC 13.21). Throws without a lifecycle UID, before the
-   * endpoint has started, while it already serves `agent`, for an
-   * `endpoint` or `cluster` field, which this entry point does not take, and for a set of handlers
-   * that is not the cluster's commands with its contracts. It subscribes this process's own subject
-   * with no queue group.
+   * where the broker confines no caller (SPEC 13.21). Throws without a lifecycle UID, before start,
+   * after stop begins, while already serving `agent`, for an `endpoint` or `cluster` field, or for
+   * handlers that do not match the cluster's commands and contracts. It subscribes this process's
+   * own subject with no queue group.
    *
    * `ready` is a positive check: it resolves only after the broker accepted the subscription
    * (subscribe, flush, and no permission violation for that subject), and rejects with the
@@ -1754,6 +1763,7 @@ export class CotalEndpoint extends EventEmitter {
    * handlers' `signal`, and waits for each handler in flight until its request's deadline at most.
    */
   servePrincipal(spec: { handlers: EpPrincipalCommandDef[] }): PrincipalServe {
+    if (this.lifecycle.stopped) throw new Error(this.notLiveMsg());
     return this.principalServe.servePrincipal(spec);
   }
 
@@ -1782,11 +1792,10 @@ export class CotalEndpoint extends EventEmitter {
     return this.principalServe.nextPromptsSeq();
   }
 
-  /** Set this process's `agentEndpoint` presence field (SPEC §6): the `agent` endpoint commands it
-   *  serves now, shown under the same gate as `prompts`. Presence is written when the value changed.
-   *  Throws when the `agent` endpoint is not served, and a TypeError for a flag that is not boolean. */
-  async setAgentEndpointPresence(served: PresenceAgentEndpoint): Promise<void> {
-    return this.principalServe.setAgentEndpointPresence(served);
+  /** Set this process's `agentEndpoint` presence field (SPEC §6), and with `native` its `nativeControls` counter in the same record (`null` removes it).
+   *  Shown under the same gate as `prompts`; written when changed. Throws when the `agent` endpoint is not served, and a TypeError for a bad flag. */
+  async setAgentEndpointPresence(served: PresenceAgentEndpoint, native?: PresenceNativeControls | null): Promise<void> {
+    return this.principalServe.setAgentEndpointPresence(served, native);
   }
 
   /** Set this process's `sent` presence field (SPEC §6): how many items its read-back store holds
@@ -1797,14 +1806,14 @@ export class CotalEndpoint extends EventEmitter {
     return this.principalServe.setSentPresence(sent);
   }
 
-  /** Set this process's `options` presence field (SPEC §6): the settings counter, shown under the same
-   *  gate as `prompts`, or remove it with `undefined`. Presence is written when it changed. Throws when
-   *  the `agent` endpoint is not served, and a TypeError for a counter that is not a non-negative safe
-   *  integer. */
+  /** Set this process's `options` (settings) or `nativeControls` (native controls) presence counter
+   *  (SPEC §6), shown under the same gate as `prompts`, or remove it with `undefined`. Presence is
+   *  written when it changed. Throws when the `agent` endpoint is not served, and a TypeError for a
+   *  counter that is not a non-negative safe integer. */
   async setOptionsPresence(options: PresenceOptions | undefined): Promise<void> {
     return this.principalServe.setOptionsPresence(options);
   }
-
+  async setNativeControlsPresence(native: PresenceNativeControls | undefined): Promise<void> { return this.principalServe.setNativeControlsPresence(native); }
   /** The `seq` a new read-back store starts at for this process's runtime (SPEC 13.22): 0 the first
    *  time, then one above every `sent` `seq` this process showed under its runtime id. Throws without a
    *  lifecycle UID. */
@@ -1913,11 +1922,7 @@ export class CotalEndpoint extends EventEmitter {
     emit: (event, ...args) => this.emit(event, ...args),
   }, this.parts);
 
-  /** Current frontier (last sequence) of the chat stream — a channel's join watermark, the
-   *  focus-watermark a connector captures on entering `focus` (recall reads ambient after it), and
-   *  the backfill floor a preservation cut records for each retained seat. The manager reads it in
-   *  open mode over its own `consume: false` endpoint, which binds no JetStream manager at start, so
-   *  the manager is obtained lazily here rather than assumed. */
+  /** Current frontier of the ordinary chat stream, including on a non-consuming endpoint. */
   async chatFrontier(): Promise<number> {
     return this.consumers.chatFrontier();
   }
@@ -1935,9 +1940,7 @@ export class CotalEndpoint extends EventEmitter {
     return this.consumers.storedBytes();
   }
 
-  /** Phase 1 of a join: capture each channel's current CHAT stream frontier before opening the
-   *  core subscription. The frontier bounds the {@link EndpointHistory.backfillArmed} read (`seq <= frontier`),
-   *  and the live subscription carries everything published after it. */
+  /** Capture the legacy CHAT frontiers before opening live subscriptions. */
   private async armJoin(channels: string[]): Promise<Map<string, number>> {
     const frontiers = new Map<string, number>();
     for (const ch of channels) {

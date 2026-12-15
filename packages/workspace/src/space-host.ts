@@ -67,6 +67,10 @@ export interface SpaceSettings<S> {
   parse(space: string, fields: Readonly<Record<string, unknown>>): S;
   /** Refuse entries that conflict with each other, such as two spaces naming one port. */
   across?(settings: ReadonlyMap<string, S>): void;
+  /** The settings every space gets from a version 1 manifest (a list of names). Present, the host reads
+   *  version 1 and version 2 with this one parser, so a writer can move a file from one to the other
+   *  while the host runs. Absent, the host reads version 2 only. */
+  version1?: S;
 }
 
 /** One space's lane, as a host holds it. */
@@ -84,8 +88,8 @@ export interface SpaceLane {
 export interface SpaceHostOptions<S = undefined> {
   /** Path of the manifest file. */
   manifest: string;
-  /** Present for a host whose lanes take per-space settings: it reads version 2 manifests only.
-   *  Absent, the host reads version 1 only, so neither kind of host runs on the other's file. */
+  /** Present for a host whose lanes take per-space settings: it reads version 2 manifests, and version 1
+   *  as well when the settings give a `version1` default. Absent, the host reads version 1 only. */
   settings?: SpaceSettings<S>;
   /** Open one space's lane, or throw naming why the space cannot be served. */
   open(space: string, settings: S): Promise<SpaceLane>;
@@ -121,7 +125,8 @@ export interface SpaceHost {
 }
 
 /** Parse a space manifest. Throws with what is wrong: the caller keeps its live lanes rather than
- *  acting on a file it could not read whole. With `settings` it reads version 2, otherwise version 1. */
+ *  acting on a file it could not read whole. Without `settings` it reads version 1. With `settings` it
+ *  reads version 2, and version 1 too when they give a `version1` default, which every space then gets. */
 export function parseSpaceManifest(text: string): SpaceManifest;
 export function parseSpaceManifest<S>(text: string, settings: SpaceSettings<S>): SpaceSettingsManifest<S>;
 export function parseSpaceManifest<S>(text: string, settings?: SpaceSettings<S>): SpaceManifest | SpaceSettingsManifest<S> {
@@ -138,21 +143,26 @@ export function parseSpaceManifest<S>(text: string, settings?: SpaceSettings<S>)
   const { version, spaces } = doc as { version?: unknown; spaces?: unknown };
   if (settings === undefined && version !== 1)
     throw new Error(`version must be 1, got ${JSON.stringify(version)}${version === 2 ? "; this host takes no per-space settings" : ""}`);
-  if (settings !== undefined && version !== 2)
-    throw new Error(`version must be 2, got ${JSON.stringify(version)}${version === 1 ? '; this host reads one object per space, {"space": "<s>", ...}' : ""}`);
-  if (!Array.isArray(spaces)) throw new Error(`spaces must be an array of ${settings === undefined ? "space names" : "space objects"}`);
+  const takesVersion1 = settings?.version1 !== undefined;
+  if (settings !== undefined && version !== 2 && !(takesVersion1 && version === 1))
+    throw new Error(`version must be ${takesVersion1 ? "1 or 2" : "2"}, got ${JSON.stringify(version)}${version === 1 ? '; this host reads one object per space, {"space": "<s>", ...}' : ""}`);
+  // From here on, `listOfNames` is whether the entries are bare space names.
+  const listOfNames = settings === undefined || version === 1;
+  if (!Array.isArray(spaces)) throw new Error(`spaces must be an array of ${listOfNames ? "space names" : "space objects"}`);
   if (spaces.length === 0) throw new Error("spaces is empty; a host serves at least one space");
   const names: string[] = [];
   const parsed = new Map<string, S>();
   for (const entry of spaces) {
     let name: unknown = entry;
     let fields: Record<string, unknown> = {};
-    if (settings === undefined) {
+    if (listOfNames) {
+      if (typeof entry === "object" && entry !== null && !Array.isArray(entry) && settings !== undefined)
+        throw new Error(`a version 1 manifest lists space names; the object ${JSON.stringify(entry)} is a version 2 entry, so set "version": 2 to give per-space settings`);
       if (typeof entry !== "string")
         throw new Error(`every entry of spaces must be a space name string, got ${JSON.stringify(entry)}; one host serves one broker, so run one host per broker rather than naming a server per space`);
     } else {
       if (typeof entry !== "object" || entry === null || Array.isArray(entry))
-        throw new Error(`every entry of spaces must be an object {"space": "<s>", ...}, got ${JSON.stringify(entry)}`);
+        throw new Error(`every entry of spaces must be an object {"space": "<s>", ...}, got ${JSON.stringify(entry)}${typeof entry === "string" && takesVersion1 ? '; a list of space names is version 1, so set "version": 1' : ""}`);
       ({ space: name, ...fields } = entry as Record<string, unknown>);
       if (typeof name !== "string") throw new Error(`every entry of spaces needs a space name string, got ${JSON.stringify(name)}`);
     }
@@ -160,6 +170,7 @@ export function parseSpaceManifest<S>(text: string, settings?: SpaceSettings<S>)
     if (names.includes(name as string)) throw new Error(`space ${JSON.stringify(name)} is named more than once`);
     names.push(name as string);
     if (settings === undefined) continue;
+    if (listOfNames) { parsed.set(name as string, settings.version1 as S); continue; }
     try {
       parsed.set(name as string, settings.parse(name as string, fields));
     } catch (e) {
@@ -168,6 +179,8 @@ export function parseSpaceManifest<S>(text: string, settings?: SpaceSettings<S>)
   }
   if (settings === undefined) return { version: 1, spaces: names };
   settings.across?.(parsed);
+  // Read through settings, a version 1 file is the same shape as a version 2 one: every lane's
+  // settings come from the map, so the reconcile compares them the same way across a rewrite.
   return { version: 2, spaces: names, settings: parsed };
 }
 

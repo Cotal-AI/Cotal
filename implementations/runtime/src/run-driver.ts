@@ -69,6 +69,7 @@ import {
 } from "@cotal-ai/lang";
 import { runOnHostedEngine } from "./engine-host.js";
 import { RunJournalStore, RunJournalUnavailable, replayOwnJournal } from "./journal-store.js";
+import type { SeatEnd } from "./mesh-handler-support.js";
 import { releasableSeats } from "./run-scope-authority.js";
 
 /**
@@ -377,7 +378,7 @@ const seatAdoptionOf = (handler: unknown): SeatAdoptingHandler | undefined => {
  * discharge is the flip alone.
  */
 interface DischargingHandler {
-  discharge(entries: readonly JournalEntry[]): Promise<unknown>;
+  discharge(entries: readonly JournalEntry[], by: SeatEnd): Promise<unknown>;
 }
 
 const dischargeOf = (handler: unknown): DischargingHandler | undefined =>
@@ -391,7 +392,7 @@ const dischargeOf = (handler: unknown): DischargingHandler | undefined =>
  * when the run completes is the driver's concern.
  */
 interface ReleasingHandler {
-  release(entries: readonly JournalEntry[]): Promise<unknown>;
+  release(entries: readonly JournalEntry[], after: "completed" | "failed"): Promise<unknown>;
 }
 
 /**
@@ -402,10 +403,47 @@ interface ReleasingHandler {
  * already gone is tolerated, so a crash between this and the completed note is repaired by the next
  * completion.
  */
-export async function releaseSeats(runId: string, entries: readonly JournalEntry[], handler: unknown): Promise<void> {
-  if (typeof (handler as ReleasingHandler | undefined)?.release !== "function") return;
+export async function releaseSeats(
+  runId: string,
+  entries: readonly JournalEntry[],
+  handler: unknown,
+  after: "completed" | "failed" = "completed",
+): Promise<string[]> {
+  if (typeof (handler as ReleasingHandler | undefined)?.release !== "function") return [];
   const seats = releasableSeats(runId, entries);
-  if (seats.length > 0) await (handler as ReleasingHandler).release(seats);
+  if (seats.length === 0) return [];
+  const ended = await (handler as ReleasingHandler).release(seats, after);
+  return Array.isArray(ended) ? ended.filter((seat): seat is string => typeof seat === "string") : [];
+}
+
+/**
+ * A run that failed ends the seats it spawned, as a completed one does: the same two sweeps over the
+ * same releasable set, the cancellation discharge first. It runs in the driver's catch before the
+ * failure is noted, over the entries this attempt wrote on top of the prefix it replayed, because a
+ * program that throws leaves no journal behind. Neither sweep may replace the program's own failure:
+ * each is logged and the next still runs. A released run never comes here, and keeps its seats.
+ */
+async function endFailedRunSeats(
+  runId: string,
+  prefix: readonly JournalEntry[],
+  written: readonly JournalEntry[],
+  store: { append(entry: JournalEntry): Promise<void> },
+  handler: unknown,
+): Promise<void> {
+  const latest = new Map<string, JournalEntry>();
+  for (const e of [...prefix, ...written]) latest.set(journalEntryKeyString(e), e);
+  const entries = [...latest.values()];
+  try {
+    await dischargeCancellations(entries, store, handler);
+  } catch (err) {
+    console.error(`run ${runId}: after the run failed, spawns a cancellation still owes could not be ended: ${String(err)}; inspect them with \`cotal ps\``);
+  }
+  try {
+    const ended = await releaseSeats(runId, entries, handler, "failed");
+    if (ended.length > 0) console.error(`run ${runId}: ended ${ended.length} seat(s) after the run failed: ${ended.join(", ")}`);
+  } catch (err) {
+    console.error(`run ${runId}: after the run failed, its seats could not be released: ${String(err)}; inspect them with \`cotal ps\``);
+  }
 }
 
 /**
@@ -440,7 +478,7 @@ export async function dischargeCancellations(
       const prefixes = e.cancel.losers.map((b) => `${scopeKey}/b:${b}/`);
       const losers = entries.filter((x) =>
         x !== e && prefixes.some((p) => journalEntryKeyString(x).startsWith(p)));
-      await discharger.discharge(losers);
+      await discharger.discharge(losers, "discharge");
     }
     try {
       await store.append({ ...e, cancel: { losers: e.cancel.losers, issued: true } });
@@ -756,7 +794,9 @@ async function drive(
     // program has neither failed nor finished.
     if (e instanceof RunReleased || (e instanceof Cancelled
       && (req.cancellation?.reason !== undefined || req.cancellationObserved?.() !== undefined))) {
-      await noteFinal(req, "released", appender.journalHigh, specRevision, statusRevision);
+      if (!(e instanceof RunReleased && e.handover)) {
+        await noteFinal(req, "released", appender.journalHigh, specRevision, statusRevision);
+      }
       return { status: "released", reason: e };
     }
     // A HELD run is released with its journal already saying why: this host could not perform the
@@ -768,7 +808,8 @@ async function drive(
     }
     // A program that FAILED is a fact about the program, and the run record is where a reader looks
     // for it. Recorded, then re-raised: swallowing it here would leave the caller believing the
-    // driver finished normally.
+    // driver finished normally. The seats it spawned end first, as a completed run's do.
+    await endFailedRunSeats(req.runId, seeded, store.appended(), store, req.handler);
     await noteFinal(req, "failed", appender.journalHigh, specRevision, statusRevision, runFailureOf(e));
     throw e;
   }

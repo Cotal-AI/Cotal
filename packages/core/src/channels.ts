@@ -12,7 +12,9 @@ import { drainAndClose } from "./connection-cleanup.js";
 import { type NatsConnection } from "@nats-io/transport-node";
 import { dialerFor } from "./endpoint.js";
 import { channelBucket, CHANNEL_DEFAULTS_KEY } from "./subjects.js";
+import { PLUGIN_CHANNEL_PROJECTION_KEY } from "./plugin-channel-projection.js";
 import { standaloneConnectOpts } from "./streams.js";
+import { connectOperation } from "./standalone-connect.js";
 import type { ChannelConfig, ChannelDefaults, DeliveryClass } from "./types.js";
 import { lastKvEntries, liveKvEntries } from "./kv-scan.js";
 import { isCasLoss } from "./endpoint-records.js";
@@ -83,7 +85,8 @@ export function validateChannelDefaults(d: ChannelDefaults): void {
  *  bypass {@link writeChannelConfig}, so a value that does not parse, is not a JSON object, or
  *  fails {@link validateChannelDefaults} (the defaults key) or {@link validateChannelConfig}
  *  throws, and every reader drops it as it drops a value that does not parse. */
-export function decodeChannelEntry(e: KvEntry): ChannelConfig | ChannelDefaults {
+export function decodeChannelEntry(e: Pick<KvEntry, "key" | "json">): ChannelConfig | ChannelDefaults {
+  if (e.key === PLUGIN_CHANNEL_PROJECTION_KEY) throw new Error("plugin channel route projection is not channel configuration");
   const value: unknown = e.json();
   if (typeof value !== "object" || value === null || Array.isArray(value))
     throw new Error("not a JSON object");
@@ -219,7 +222,7 @@ function entryValue(e: KvEntry | null): ChannelConfig | ChannelDefaults | undefi
 /** A delete or a missing key has no value. A value that does not decode names its error, and the
  *  caller decides whether that is absence or a report. */
 function entryDecode(e: KvEntry | null): { value?: ChannelConfig | ChannelDefaults; error?: string } {
-  if (!e || e.operation === "DEL" || e.operation === "PURGE") return {};
+  if (!e || e.key === PLUGIN_CHANNEL_PROJECTION_KEY || e.operation === "DEL" || e.operation === "PURGE") return {};
   try {
     return { value: decodeChannelEntry(e) };
   } catch (err) {
@@ -253,13 +256,14 @@ export function channelDeliveryDefaultPatch(deliveryClass: DeliveryClass): Chann
 export async function seedChannelRegistry(opts: {
   servers: string;
   space: string;
+  tls?: boolean;
   creds?: string;
   /** User mode: a `channel-writer`-view bearer + the space's sentinel creds (instead of a creds file). */
   bearer?: string;
   sentinelCreds?: string;
   file: ChannelRegistryFile;
 }): Promise<boolean> {
-  const nc = await dialerFor(opts.servers)({ servers: opts.servers, ...standaloneConnectOpts({ ...opts, /* not yet wired to a recorded transport - see broker-policy/MeshEntry work */ tls: false }) });
+  const nc = await connectOperation(opts.servers, opts);
   try {
     // The seed path is privileged (`provisioner` or `channel-writer` creds, or open) so it may CREATE the bucket — this
     // makes `cotal channels` work on a space whose bucket wasn't pre-created (e.g. one set up
@@ -311,13 +315,14 @@ export async function ensureDefaultDeliveryClass(opts: {
 export async function deleteChannels(opts: {
   servers: string;
   space: string;
+  tls?: boolean;
   creds?: string;
   /** User mode: a `channel-writer`-view bearer + the space's sentinel creds (instead of a creds file). */
   bearer?: string;
   sentinelCreds?: string;
   channels: string[];
 }): Promise<string[]> {
-  const nc = await dialerFor(opts.servers)({ servers: opts.servers, ...standaloneConnectOpts({ ...opts, /* not yet wired to a recorded transport - see broker-policy/MeshEntry work */ tls: false }) });
+  const nc = await connectOperation(opts.servers, opts);
   const removed: string[] = [];
   try {
     const kv = await openChannelRegistry(nc, opts.space, { create: false });
@@ -342,6 +347,7 @@ export async function deleteChannels(opts: {
 export async function readChannelRegistry(opts: {
   servers: string;
   space: string;
+  tls?: boolean;
   creds?: string;
   /** User mode: the caller's OWN agent-view bearer + the space's sentinel creds — the registry is
    *  world-readable in-space, so no elevated view is needed for the read side. */
@@ -352,7 +358,7 @@ export async function readChannelRegistry(opts: {
    *  no CONSUMER.DELETE there: the default scan's consumer outlives the read by five minutes (#4091). */
   directGet?: boolean;
 }): Promise<ChannelRegistryRead> {
-  const nc = await dialerFor(opts.servers)({ servers: opts.servers, ...standaloneConnectOpts({ ...opts, /* not yet wired to a recorded transport - see broker-policy/MeshEntry work */ tls: false }) });
+  const nc = await connectOperation(opts.servers, opts);
   try {
     // Read-only: never CREATE the bucket — a scoped read cred (operator) has no STREAM.CREATE, and a
     // read must not have the side effect of provisioning. `Kvm.open` binds lazily, so a never-seeded
@@ -368,6 +374,7 @@ export async function readChannelRegistry(opts: {
         ? (await kv.status(), (await lastKvEntries(kv)).filter((e) => e.operation !== "DEL" && e.operation !== "PURGE"))
         : await liveKvEntries(kv);
       for (const e of entries) {
+        if (e.key === PLUGIN_CHANNEL_PROJECTION_KEY) continue;
         const decoded = entryDecode(e);
         if (decoded.error !== undefined) {
           undecodable.push({ key: e.key, error: decoded.error });

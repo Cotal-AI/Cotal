@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createServer } from "node:http";
 import { saveIdpSession } from "@cotal-ai/auth";
+import { smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
 const root = mkdtempSync(join(tmpdir(), "dacct-"));
 const home = join(root, "home"), machine = join(root, "machine"), runtime = join(root, "rt");
 for (const path of [home, runtime]) mkdirSync(path, { mode: 0o700 });
@@ -27,7 +28,7 @@ await new Promise<void>(resolve => fixture.listen(0, "127.0.0.1", resolve));
 const idp = `http://127.0.0.1:${(fixture.address() as { port: number }).port}/api/auth`;
 saveIdpSession(machine, idp, { token: "crash-fixture", sub: "owner", expiresAt: Date.now() / 1000 + 3600 });
 const start = () => {
-  const child = spawn(process.execPath, [resolve("bin/dist/cotal.js"), "daemon", "serve", "--daemon-home", machine], { env, cwd: home, stdio: ["ignore", "pipe", "pipe"] });
+  const child = spawn(process.execPath, [resolve("bin/dist/cotal.js"), "daemon", "serve", "--daemon-home", machine], { env: smokeTelemetryEnv(env), cwd: home, stdio: ["ignore", "pipe", "pipe"] });
   child.stdout!.on("data", chunk => process.stdout.write(chunk));
   child.stderr!.on("data", chunk => process.stderr.write(chunk));
   child.on("error", error => { throw error; });

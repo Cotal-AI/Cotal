@@ -18,8 +18,8 @@
  * It spawns in steps (`--steps 10,25,50`) and, at each step, lets the seats settle and then reads
  * the manager process's CPU and RSS over an idle window, so the per-seat slope comes from one
  * manager process rather than across runs. It also reports the manager's CPU per spawn. The
- * manager's own ceiling is `MAX_AGENTS` (50) per manager; a step above it is refused by design and
- * the refusal is reported, not hidden.
+ * manager's default ceiling is 50. Use `--max-agents` to exercise a different startup ceiling.
+ * `--assert-capacity` checks admissions and a refusal at the configured ceiling with stub seats.
  *
  * `--process-memory --seat real` reads process RSS/PSS/USS without heap snapshots. It checks
  * authenticated manager `ps` before and after each idle window against the successful spawn
@@ -80,7 +80,7 @@ import {
   type AgentHandle, type AttachSession, type Connector, type LaunchOpts, type LaunchSpec, type Runtime, type RuntimeProvider, type SpaceAuth,
 } from "@cotal-ai/core";
 import { MeshAgent, configFromEnv } from "@cotal-ai/connector-core";
-import { authDir, saveSpaceAuth, saveBrokerAuth, saveSpaceAccountAuth, identityRecord, assertRecordIdentity, type ProcessIdentityRecord, workspaceSecretStore } from "@cotal-ai/workspace";
+import { authDir, saveSpaceAuth, saveBrokerAuth, saveSpaceAccountAuth, identityRecord, assertRecordIdentity, type ProcessIdentityRecord, workspaceSecretStore, parseManagerMaxAgentsFlag, DEFAULT_MANAGER_MAX_AGENTS } from "@cotal-ai/workspace";
 // Every relative and test-only import is dynamic and in the orchestrator, so that `--shape dist`
 // can run this file's manager child under plain `node`, which resolves only built packages.
 
@@ -96,7 +96,8 @@ const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const ipcSend = (m: unknown): Promise<void> => new Promise((r) => { process.send!(m, () => r()); });
 const nextCmd = <T>(): Promise<T> => new Promise((r) => process.once("message", (m) => r(m as T)));
 
-interface ManagerJob { kind: "manager"; space: string; servers: string; workspaceRoot: string; seatDir: string; stubToken: string; dist: boolean; realSeat?: string; observeSeats?: boolean; storeRoot?: string; strictStop?: boolean; initializedMcp?: boolean }
+interface ManagerJob { kind: "manager"; space: string; servers: string; workspaceRoot: string; seatDir: string; stubToken: string; dist: boolean; realSeat?: string; observeSeats?: boolean; storeRoot?: string; strictStop?: boolean; initializedMcp?: boolean; maxAgents?: number; measureInventory?: boolean }
+const seatName = (n: number, realistic?: boolean) => realistic ? `code-review-worker-${n}` : `seat${n}`;
 interface SeatReceipt { name: string; id: string; lifecycleUid: string }
 interface SeatsJob { kind: "seats"; seatDir: string }
 type Job = ManagerJob | SeatsJob;
@@ -328,14 +329,25 @@ async function runManager(job: ManagerJob): Promise<void> {
     const provider: RuntimeProvider = { kind: "runtime", name: runtime.kind, available: () => true, create: () => runtime };
     registry.register(provider);
   }
-  const mgr = new Manager({ space: job.space, servers: job.servers, runtime: job.initializedMcp ? "initialized-mcp" : "pty", workspaceRoot: job.workspaceRoot, ...(job.storeRoot ? { secretStore: workspaceSecretStore(job.storeRoot) } : {}) });
+  const mgr = new Manager({ space: job.space, servers: job.servers, runtime: job.initializedMcp ? "initialized-mcp" : "pty", workspaceRoot: job.workspaceRoot, maxAgents: job.maxAgents, ...(job.storeRoot ? { secretStore: workspaceSecretStore(job.storeRoot) } : {}) });
   await mgr.start();
   const observation = job.observeSeats ? mgr.localServiceObservation() : undefined;
   if (job.observeSeats && !observation) throw new Error("manager-seat-load: manager service observation is unavailable");
   await ipcSend({ ready: true, ...(observation ? { instanceId: observation.registration.instanceId, epoch: observation.registration.epoch, ...(job.storeRoot ? { principal: observation.registration.principal } : {}) } : {}) });
   for (;;) {
     const cmd = await nextCmd<{ cmd: "spawn"; from: number; to: number } | { cmd: "sample" } | { cmd: "snapshot"; path: string } | { cmd: "stop" }
-      | { cmd: "mcp-ready" } | { cmd: "mcp-arm"; workload: DocsWorkload } | { cmd: "mcp-go" }>();
+      | { cmd: "inventory" } | { cmd: "mcp-ready" } | { cmd: "mcp-arm"; workload: DocsWorkload } | { cmd: "mcp-go" }>();
+    if (cmd.cmd === "inventory") {
+      const read = mgr as unknown as { list(): unknown; managerStatusData(owner?: string): unknown };
+      const attemptId = "load-measure";
+      const plan = await mgr.preparePreservation(attemptId, true);
+      mgr.abortPreservation(attemptId);
+      if (!plan.ok) throw new Error(JSON.stringify(plan.failures));
+      const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
+      await ipcSend({ inventory: { seats: plan.inventory.agents.length, hosted: bytes(mgr.hostedAgents()),
+        resume: bytes({ attemptId, inventory: plan.inventory }), ps: bytes(read.list()), status: bytes(read.managerStatusData()) } });
+      continue;
+    }
     if (cmd.cmd === "mcp-ready") {
       // Every client must have finished initialize and listTools before any measurement or workload.
       const settled = await Promise.allSettled([...handles.values()].map((h) => h.initialized));
@@ -385,7 +397,7 @@ async function runManager(job: ManagerJob): Promise<void> {
     const cpu0 = process.cpuUsage();
     for (let i = cmd.from; i < cmd.to; i++) {
       const t0 = performance.now();
-      const r = await mgr.startAgent({ name: `seat${i}`, agent: CONNECTOR, cwd: job.workspaceRoot, events: false });
+      const r = await mgr.startAgent({ name: seatName(i, job.measureInventory), agent: CONNECTOR, cwd: job.workspaceRoot, events: false });
       spawnMs.push(performance.now() - t0);
       if (r.ok) {
         ok++;
@@ -513,6 +525,9 @@ const flag = (name: string, dflt?: string): string => {
 };
 const requestedSteps = flag("steps", "10,25,50").split(",").map(Number);
 const STEPS = requestedSteps.filter((n) => Number.isInteger(n) && n > 0).sort((a, b) => a - b);
+const MAX_AGENTS_OPTION = parseManagerMaxAgentsFlag(flag("max-agents", "") || undefined);
+const ASSERT_CAPACITY = argv.includes("--assert-capacity");
+const MEASURE_INVENTORY = argv.includes("--measure-inventory");
 const SECONDS = Number(flag("seconds", "60"));
 const SETTLE_S = Number(flag("settle", "20"));
 const RAM = argv.includes("--ram");
@@ -739,7 +754,7 @@ const seatRoot = mkdtempSync(join(tmpdir(), "s"));
 for (const d of [join(workspaceRoot, ".cotal", "agents"), seatDir, home]) mkdirSync(d, { recursive: true, mode: 0o700 });
 const maxSeats = STEPS[STEPS.length - 1];
 for (let i = 0; i < maxSeats; i++)
-  writeFileSync(join(workspaceRoot, ".cotal", "agents", `seat${i}.md`), `---\nname: seat${i}\nrole: ${ROLE}\nsubscribe: [${CHANNEL}]\nallowSubscribe: [${CHANNEL}]\nallowPublish: [${CHANNEL}]\n---\n`);
+  writeFileSync(join(workspaceRoot, ".cotal", "agents", `${seatName(i, MEASURE_INVENTORY)}.md`), `---\nname: ${seatName(i, MEASURE_INVENTORY)}\nrole: ${ROLE}\nsubscribe: [${CHANNEL}]\nallowSubscribe: [${CHANNEL}]\nallowPublish: [${CHANNEL}]\n---\n`);
 
 const { bootBroker } = await import("./_boot-broker.js");
 const { bootDeliveryDaemon } = await import("./_boot-delivery.js");
@@ -766,7 +781,7 @@ const startChild = (job: Job, env: NodeJS.ProcessEnv): ChildProcess => {
   child.send(job);
   return child;
 };
-type Cmd = { cmd: "spawn"; from: number; to: number } | { cmd: "sample" } | { cmd: "snapshot"; path: string } | { cmd: "stop" }
+type Cmd = { cmd: "spawn"; from: number; to: number } | { cmd: "sample" } | { cmd: "snapshot"; path: string } | { cmd: "stop" } | { cmd: "inventory" }
   | { cmd: "mcp-ready" } | { cmd: "mcp-arm"; workload: DocsWorkload } | { cmd: "mcp-go" };
 const ask = (child: ChildProcess, cmd: Cmd | undefined, key: string): Promise<Record<string, unknown>> => guard(new Promise((resolve) => {
   const on = (m: Record<string, unknown>) => { if (key in m) { child.off("message", on); resolve(m); } };
@@ -792,7 +807,7 @@ try {
   const childEnv = { ...cleanEnv, HOME: home, DO_NOT_TRACK: "1", COTAL_TELEMETRY: "off", COTAL_HOME: home, COTAL_SEAT_ROOT: seatRoot };
   const seatHost = REAL_SEATS ? undefined : startChild({ kind: "seats", seatDir }, childEnv);
   if (seatHost) await ask(seatHost, undefined, "ready");
-  const manager = startChild({ kind: "manager", space, servers: broker.servers, workspaceRoot, seatDir, stubToken, dist: SHAPE === "dist", ...(realSeat ? { realSeat } : {}), observeSeats: PROCESS_MEMORY }, childEnv);
+  const manager = startChild({ kind: "manager", space, servers: broker.servers, workspaceRoot, seatDir, stubToken, dist: SHAPE === "dist", maxAgents: MAX_AGENTS_OPTION, ...(realSeat ? { realSeat } : {}), observeSeats: PROCESS_MEMORY, measureInventory: MEASURE_INVENTORY }, childEnv);
   const managerReady = await ask(manager, undefined, "ready");
   const instanceId = managerReady.instanceId, epoch = managerReady.epoch;
   if (PROCESS_MEMORY) {
@@ -917,8 +932,15 @@ try {
   let have = 0;
   for (const step of STEPS) {
     const r = (await ask(manager, { cmd: "spawn", from: have, to: step }, "spawned")).spawned as { ok: number; failed: number; refusals: string[]; spawnMs: number[]; cpuMs: number; receipts: SeatReceipt[] };
+    if (ASSERT_CAPACITY) {
+      const limit = MAX_AGENTS_OPTION ?? DEFAULT_MANAGER_MAX_AGENTS;
+      const accepted = Math.min(step, limit) - Math.min(have, limit);
+      verify(r.ok === accepted && r.failed === step - have - accepted, `expected ${accepted} admissions at step ${step}, got ${r.ok}: ${r.refusals.join(", ")}`);
+      verify(!r.failed || r.refusals.every((text) => text.includes(`${limit} of ${limit} slots`) && text.includes("--max-agents")), "unexpected host-capacity refusal");
+    }
     have = step;
     await measure(step, r);
+    if (MEASURE_INVENTORY) console.log("MSL_INVENTORY", JSON.stringify((await ask(manager, { cmd: "inventory" }, "inventory")).inventory));
   }
 
   if (PROCESS_MEMORY) console.log(`MSL_DONE checks=${measurementChecks} steps=${STEPS.length + 1}`);

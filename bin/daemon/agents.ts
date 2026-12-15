@@ -1,10 +1,13 @@
 /** Read-only questions over a retained Manager child channel: its public seats and its connection. */
 import { randomUUID } from "node:crypto";
-import type { ChildProcess } from "node:child_process";
+import type { ManagerChild } from "./manager-unit.js";
 import type { HostedAgent, HostedManager } from "./protocol.js";
 
+/** Leave room in the 64 KiB local status frame for Manager and daemon metadata. */
+export const HOSTED_AGENT_INVENTORY_BYTES = 48 * 1024;
+
 export function parseHostedAgents(value: unknown): HostedAgent[] {
-  if (!Array.isArray(value) || value.length > 50 || Buffer.byteLength(JSON.stringify(value)) > 24 * 1024) throw new Error("invalid agent inventory");
+  if (!Array.isArray(value) || Buffer.byteLength(JSON.stringify(value)) > HOSTED_AGENT_INVENTORY_BYTES) throw new Error("invalid agent inventory");
   const text = (v: unknown, max: number): v is string => typeof v === "string" && v.length > 0 && v.length <= max && !/[\u0000-\u001f\u007f]/.test(v);
   return value.map(raw => {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("invalid agent row");
@@ -20,7 +23,7 @@ export function parseHostedAgents(value: unknown): HostedAgent[] {
 
 /** One read-only question over a retained Manager child channel. Any failure, timeout or
  *  malformed answer rejects; the caller decides what an unanswered question means. */
-function askChild<T>(child: ChildProcess, kind: string, parse: (frame: Record<string, unknown>) => T, failure: string, timeoutMs = 1500): Promise<T> {
+function askChild<T>(child: ManagerChild, kind: string, parse: (frame: Record<string, unknown>) => T, failure: string, timeoutMs = 1500): Promise<T> {
   return new Promise((resolve, reject) => {
     const attemptId = randomUUID();
     let settled = false;
@@ -48,12 +51,12 @@ function askChild<T>(child: ChildProcess, kind: string, parse: (frame: Record<st
   });
 }
 
-export function readHostedAgents(child: ChildProcess): Promise<HostedAgent[]> {
+export function readHostedAgents(child: ManagerChild): Promise<HostedAgent[]> {
   return askChild(child, "machine-agents", frame => parseHostedAgents(frame.agents), "could not read local agents");
 }
 
 /** Read connector readiness from the same child, without testing its broker connection. */
-export function readHostedConnectors(child: ChildProcess): Promise<NonNullable<HostedManager["connectors"]>> {
+export function readHostedConnectors(child: ManagerChild): Promise<NonNullable<HostedManager["connectors"]>> {
   return askChild(child, "machine-connectors", ({ connectors }) => {
     if (!Array.isArray(connectors) || Buffer.byteLength(JSON.stringify(connectors)) > 24 * 1024) throw new Error("invalid connector inventory");
     return connectors.map((row: unknown) => {
@@ -66,7 +69,7 @@ export function readHostedConnectors(child: ChildProcess): Promise<NonNullable<H
 }
 
 /** Whether the Manager's rails are served on a connected transport: its own liveness grade. */
-export function readServeBound(child: ChildProcess): Promise<boolean> {
+export function readServeBound(child: ManagerChild): Promise<boolean> {
   return askChild(child, "machine-connection", (frame) => {
     if (typeof frame.bound !== "boolean") throw new Error("invalid connection answer");
     return frame.bound;

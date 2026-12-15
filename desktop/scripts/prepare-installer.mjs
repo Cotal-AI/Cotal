@@ -17,6 +17,11 @@ const guard = '  ; A newer installer owns service preparation before replacing a
 const confirmAnchor = '!define MUI_PAGE_CUSTOMFUNCTION_SHOW un.ConfirmShow\nFunction un.ConfirmShow ; Add add a `Delete app data` check box';
 const copyAnchor = '  ; Copy main executable\n  File "${MAINBINARYSRCPATH}"';
 if (source.split(copyAnchor).length !== 2) throw new Error('The NSIS file-copy anchor is not singular.');
+const copiedAnchor = '  ; Create file associations\n';
+if (source.split(copiedAnchor).length !== 2) throw new Error('The NSIS after-copy anchor is not singular.');
+const finishRunAnchor = 'Function RunMainBinary\n  nsis_tauri_utils::RunAsUser';
+const successRunAnchor = '      ${GetOptions} $CMDLINE "/ARGS" $R0\n      nsis_tauri_utils::RunAsUser';
+if (source.split(finishRunAnchor).length !== 2 || source.split(successRunAnchor).length !== 2) throw new Error('The NSIS relaunch anchors are not singular.');
 if (source.split(confirmAnchor).length !== 2) throw new Error('The NSIS uninstall confirm anchor is not singular.');
 const hooksAnchor = '{{#if installer_hooks}}\n!include "{{installer_hooks}}"\n{{/if}}';
 const pluginDefine = '!define ADDITIONALPLUGINSPATH "{{additional_plugins_path}}"\n';
@@ -31,6 +36,12 @@ const patched = source
   .replace(welcomeAnchor, welcomeShow)
   .replace(confirmAnchor, confirmAnchor + '\n  ${If} $PassiveMode <> 1\n  ${AndIfNot} ${Silent}\n    System::Call "user32::SetWindowPos(p $HWNDPARENT, p -1, i 0, i 0, i 0, i 0, i 0x13)"\n    System::Call "user32::SetWindowPos(p $HWNDPARENT, p -2, i 0, i 0, i 0, i 0, i 0x13)"\n  ${EndIf}')
   .replace(anchor, guard + anchor)
-  .replace(copyAnchor, '  StrCpy $CotalCopying 1\n\n' + copyAnchor);
+  .replace(finishRunAnchor, 'Function RunMainBinary\n  Call CotalCloseSetupMutex\n  nsis_tauri_utils::RunAsUser')
+  .replace(successRunAnchor, '      ${GetOptions} $CMDLINE "/ARGS" $R0\n      Call CotalCloseSetupMutex\n      nsis_tauri_utils::RunAsUser')
+  .replace(copyAnchor, '  Call CotalDrain\n  StrCpy $CotalCopying 1\n  StrCpy $CotalCopyAttempt 0\n  cotal_copy:\n  Call CotalCloseReopenedApp\n  ClearErrors\n\n')
+  // The app executable goes last, and only once every runtime file is written: a copy that stops
+  // partway leaves the previous app, which still reports the previous version, so its updater offers
+  // the same signed update again. Silence lasts until the executable is written (the last check).
+  .replace(copiedAnchor, '  Push 0\n  Call CotalCopied\n  ${If} $CotalCopyRetry = 1\n    Goto cotal_copy\n  ${EndIf}\n\n  ; Copy main executable\n  File "${MAINBINARYSRCPATH}"\n\n  Push 1\n  Call CotalCopied\n  ${If} $CotalCopyRetry = 1\n    Goto cotal_copy\n  ${EndIf}\n\n' + copiedAnchor);
 writeFileSync(new URL('installer.nsi', base), patched);
 console.log(`Prepared guarded NSIS template: ${fileURLToPath(new URL('installer.nsi', base))}`);

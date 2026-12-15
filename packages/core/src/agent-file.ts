@@ -470,6 +470,7 @@ function dropWireDefaultIfScoped(def: AgentDef): void {
  * `capabilities` or `endpoints` argument sets that field. `launchOptions` has no wire slot: a
  * persona saved over the wire carries none, from the prompt or from the file it redefines, so
  * only the operator's own files and the spawner's own call name a connector's launch surface.
+ * A fresh definition keeps the prompt's `eventPayloads` setting.
  * The result is always one frontmatter block once {@link saveAgentFile} writes it. On redefine,
  * prompt grants are not applied (the stored file's policy is preserved) except where an explicit
  * tool argument names a field.
@@ -509,6 +510,7 @@ export function composeWirePersona(args: WirePersonaArgs, existing?: AgentDef): 
     description: fromPrompt?.description,
     tags: fromPrompt?.tags,
     variant: fromPrompt?.variant,
+    eventPayloads: fromPrompt?.eventPayloads,
     quiet: fromPrompt?.quiet,
     muted: fromPrompt?.muted,
     meta: authored ? fromPrompt?.meta : { scope_source: "wire-default" },

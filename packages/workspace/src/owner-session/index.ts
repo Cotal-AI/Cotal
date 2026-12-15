@@ -11,6 +11,7 @@ export {
 } from "./live-mesh.js";
 export {
   AgentCallFailed, defaultManager, deregisterRemedy, LaunchListsRefused, NoLaunchManager, NoManagerRegistered, SignInRequired,
-  type AgentCatalog, type AguiEventLike, type CatalogModel, type ChannelRow, type FrameHistory, type ManagerChoice, type Mesh, type PersonaRow,
+  type AgentCatalog, type AguiEventLike, type CatalogModel, type ChannelRow, type FrameHistory, type HarnessSessionRow, type HarnessSessions, type ManagerChoice, type Mesh,
+  type NativeActionCall, type NativeActionStateCall, type NativeControlsCall, type PersonaRow,
   type PromptCounter, type RosterEntry, type SeatCondition, type SeatFrame, type SeatList, type SeatRef, type SeatRow, type SpawnRequest,
 } from "./mesh.js";

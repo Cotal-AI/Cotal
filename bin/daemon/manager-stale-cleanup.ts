@@ -19,7 +19,7 @@ export interface StaleCleanup {
   /** The older instance the cleanup record names. */
   readonly recorded: string;
   /** The instance the Manager identity file names now. */
-  readonly current: string;
+  readonly current: string | undefined;
 }
 
 export interface StaleCleanupDeps {
@@ -31,7 +31,7 @@ export interface StaleCleanupDeps {
   readonly verifyAuthority: () => void;
   readonly deregister: (request: RemoteEndpointDeregisterRequest) => Promise<RemoteEndpointDeregisterResult>;
   /** Rebind the record to `current`, phase hosted. */
-  readonly rebind: (current: string) => void;
+  readonly rebind: (current: string | undefined) => void;
   readonly start: () => Promise<void>;
   /** Finish the disconnect the person asked for, now that the record names the current instance. */
   readonly finishDisconnect: () => Promise<void>;
@@ -41,20 +41,43 @@ export type StaleCleanupOutcome =
   | { readonly state: "removed"; readonly message: string }
   /** The old registration was removed, but starting the host or finishing the disconnect did not. */
   | { readonly state: "removed-unfinished"; readonly message: string; readonly detail: string }
-  | { readonly state: "still-answers"; readonly message: string }
-  | { readonly state: "kept"; readonly message: string };
+  | { readonly state: "still-answers" | "kept"; readonly message: string; readonly reason?: StaleCleanupReason };
 
-export async function repairStaleCleanup(deps: StaleCleanupDeps): Promise<StaleCleanupOutcome> {
-  // Read the intent before anything else: a disconnected space must not be started again.
-  const intended = deps.intended();
-  const stale = deps.read();
-  if (!stale || stale.recorded === stale.current) return { state: "kept", message: "Nothing needed to change." };
+export type StaleCleanupReason = "authority" | "still-running" | "liveness-uncertain" | "registration-changing" | "unsupported" | "unconfirmed" | "unfinished";
+
+export class StaleCleanupRefusal extends Error {
+  constructor(readonly reason: StaleCleanupReason, message: string) { super(message); }
+}
+
+export function staleCleanupFailure(error: unknown): StaleCleanupOutcome {
+  return { state: "kept", reason: error instanceof StaleCleanupRefusal ? error.reason : "unconfirmed",
+    message: "Repair could not remove the old registration." };
+}
+
+export async function removeStaleManagerRegistration(stale: StaleCleanup, deps: Pick<StaleCleanupDeps, "verifyAuthority" | "deregister" | "rebind">): Promise<StaleCleanupOutcome> {
   deps.verifyAuthority();
   const request = { v: 1, kind: "endpoint-deregister", space: stale.space, endpoint: "manager", instanceId: stale.recorded } as const;
   const result = await deps.deregister(request);
   if (result.instanceId !== stale.recorded) throw new Error("the space answered for another instance; nothing was changed");
   if (result.state === "removed" || (result.state === "refused" && result.condition === "not-registered")) {
     deps.rebind(stale.current);
+    return { state: "removed", message: `The old registration in ${stale.space} was removed.` };
+  }
+  if (result.state === "refused" && result.condition === "instance-answered")
+    return { state: "still-answers", reason: "still-running", message: `An older copy of this computer's agent host still answers in ${stale.space}, so Repair left it alone.` };
+  if (result.state === "refused" && result.condition === "instance-not-affirmed-gone")
+    return { state: "still-answers", reason: "liveness-uncertain", message: `The space could not confirm the old agent host in ${stale.space} stopped, so Repair left it alone.` };
+  const reason: Partial<Record<typeof result.condition, StaleCleanupReason>> = { "permission-denied": "authority", "liveness-unestablishable": "liveness-uncertain", "registration-in-flight": "registration-changing", superseded: "registration-changing" };
+  return { state: "kept", reason: reason[result.condition] ?? "unconfirmed", message: `The space did not confirm removing the old registration in ${stale.space}, so Repair left it as it was.` };
+}
+
+export async function repairStaleCleanup(deps: StaleCleanupDeps): Promise<StaleCleanupOutcome> {
+  // Read the intent before anything else: a disconnected space must not be started again.
+  const intended = deps.intended();
+  const stale = deps.read();
+  if (!stale || stale.recorded === stale.current) return { state: "kept", message: "Nothing needed to change." };
+  const removal = await removeStaleManagerRegistration(stale, deps);
+  if (removal.state === "removed") {
     const unfinished = (what: string, error: unknown): StaleCleanupOutcome => ({ state: "removed-unfinished", detail: error instanceof Error ? error.message : String(error),
       message: `The old registration in ${stale.space} was removed, but ${what}. Choose Repair again to ${what.startsWith("the agent host") ? "start it" : "finish it"}.` });
     // A disconnect that ran during the request withdrew the intent too.
@@ -67,7 +90,5 @@ export async function repairStaleCleanup(deps: StaleCleanupDeps): Promise<StaleC
     catch (error) { return unfinished("the agent host didn't start again", error); }
     return { state: "removed", message: `The old registration in ${stale.space} was removed and the agent host started again.` };
   }
-  if (result.state === "refused" && (result.condition === "instance-answered" || result.condition === "instance-not-affirmed-gone"))
-    return { state: "still-answers", message: `An older copy of this computer's agent host still answers in ${stale.space}, so Repair left it alone.` };
-  return { state: "kept", message: `The space did not confirm removing the old registration in ${stale.space}, so Repair left it as it was.` };
+  return removal;
 }

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { approvedAlready, resultScreen, type RepairPlanView, type RepairStepView } from "../src/repair.ts";
+import { approvedAlready, readResult, resultScreen, type RepairPlanView, type RepairStepView } from "../src/repair.ts";
 
 /** The screen after Repair: one line for what was fixed, then one row per step and space that still
  *  needs the person, each with its one button. Done steps and steps that needed no change aren't listed. */
@@ -40,6 +40,16 @@ test("a repaired computer lists nothing; Nothing needed is not reported as a fix
   assert.deepEqual(resultScreen({ repaired: true, steps: [{ step: "spaces", outcome: "fix", found: "x", changed: "Nothing needed to start." }] }), { line: "Nothing needed to change.", rows: [] });
 });
 
+test("spaces the background service is still starting are said, never Nothing needed to change", () => {
+  // The service's answer after a run whose new check found a space still starting (`waiting`).
+  const restarted = { step: "service-running", outcome: "fix", found: "x", changed: "The background service was restarted with this version." };
+  assert.deepEqual(resultScreen(readResult({ repaired: true, remaining: [], steps: [], waiting: true })), { line: "Some spaces on this computer are still starting.", rows: [] });
+  assert.deepEqual(resultScreen(readResult({ repaired: true, remaining: [], steps: [restarted], waiting: true })), { line: "The background service was restarted with this version. Some spaces on this computer are still starting.", rows: [] });
+  assert.equal(resultScreen(readResult({ repaired: false, remaining: [stale("demo")], steps: [], waiting: true })).line, "1 step still needs you. Some spaces on this computer are still starting.");
+  assert.deepEqual(resultScreen(readResult({ repaired: true, remaining: [], steps: [] })), { line: "Nothing needed to change.", rows: [] }, "with every space answering the line is unchanged");
+  assert.equal(readResult({ repaired: true, steps: [], waiting: "yes" }).waiting, undefined, "only a true waiting counts");
+});
+
 test("a failed step is the one row; what it fixed first leads the line", () => {
   const screen = resultScreen({ repaired: false, steps: [{ step: "connectors", outcome: "fix", found: "x", changed: "The agent app connectors were set up again." }, { step: "spaces", outcome: "fix", found: "y", failed: "Repair could not finish this step. Details shows what the background service said." }] });
   assert.equal(screen.line, "The agent app connectors were set up again. Then Repair stopped at a step it couldn't finish.");
@@ -48,6 +58,25 @@ test("a failed step is the one row; what it fixed first leads the line", () => {
 
 test("a run that couldn't check again says so", () => {
   assert.equal(resultScreen({ repaired: false, steps: [{ step: "connectors", outcome: "fix", found: "x", changed: "The agent app connectors were set up again." }] }).line, "The agent app connectors were set up again. Repair couldn't check this computer again.");
+});
+
+test("a failed removal uses only fixed copy for an unknown reason and still shows other work", () => {
+  const removal = { ...stale("team"), disconnected: true as const };
+  const screen = resultScreen({ repaired: false, remaining: [removal, stale("other")], steps: [
+    { ...removal, failed: "raw failure text", failureReason: "unrecognized", detail: "/private/store.id" },
+  ] });
+  assert.equal(screen.line, "Repair stopped at a step it couldn't finish.");
+  assert.deepEqual(screen.rows.map(row => [row.text, row.action]), [
+    ["An old copy of this computer's agent host is still registered in team. Repair could not remove the old registration.", undefined],
+    ["An old copy of this computer's agent host is still registered in other.", "repair"],
+  ]);
+});
+
+test("an unfinished disconnect offers the action to finish removal", () => {
+  const step = { ...stale("team"), disconnected: true as const };
+  const screen = resultScreen({ repaired: false, steps: [{ ...step, failed: "untrusted", failureReason: "unfinished" }] });
+  assert.equal(screen.rows[0]?.action, "finish-removal");
+  assert.equal(screen.rows[0]?.text, "Cotal removed the old registration in team, but couldn't finish disconnecting the space.");
 });
 
 test("with no new check, a step the run left alone is never in the fixed line and stays a row", () => {

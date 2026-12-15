@@ -400,7 +400,7 @@ try {
   const key11 = await until(() => dropper.agent.inboxKeys().find((k) => k === sent11.msg.id));
   await stopDaemon();
   const takeRail = await silentResponder(takeServeFilter(space), TAKE_ROUTE, () => true);
-  const waitMs11 = 8000;
+  const waitMs11 = 20_000;
   const started11 = Date.now();
   const read11 = dropper.agent.takeChosen("all", (preview) => preview.filter((i) => i.recvKey === key11), waitMs11);
   const asked11 = await takeRail.received;

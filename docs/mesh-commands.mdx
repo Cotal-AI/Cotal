@@ -26,56 +26,58 @@ The output schemas below describe successful command results, not the protocol e
 
 ## manager
 
-Cluster `ai.cotal.manager`, revision 58. 46 commands.
+Cluster `ai.cotal.manager`, revision 65. 48 commands.
 
-| Command                                                   | Capability          | Class     | Target modes |
-| --------------------------------------------------------- | ------------------- | --------- | ------------ |
-| [`vitals`](#manager-vitals)                               | `manager.vitals`    | ephemeral | untargeted   |
-| [`status`](#manager-status)                               | `manager.read`      | ephemeral | untargeted   |
-| [`ps`](#manager-ps)                                       | `manager.read`      | ephemeral | untargeted   |
-| [`inspect`](#manager-inspect)                             | `manager.read`      | ephemeral | untargeted   |
-| [`slots`](#manager-slots)                                 | `manager.read`      | ephemeral | untargeted   |
-| [`models`](#manager-models)                               | `manager.read`      | ephemeral | untargeted   |
-| [`list-dir`](#manager-list-dir)                           | `manager.spawn`     | ephemeral | untargeted   |
-| [`resolve-cwd`](#manager-resolve-cwd)                     | `manager.spawn`     | ephemeral | untargeted   |
-| [`resolve-agent`](#manager-resolve-agent)                 | `manager.spawn`     | ephemeral | untargeted   |
-| [`harness-commands`](#manager-harness-commands)           | `manager.spawn`     | ephemeral | untargeted   |
-| [`spawn`](#manager-spawn)                                 | `manager.spawn`     | ephemeral | untargeted   |
-| [`despawn`](#manager-despawn)                             | `manager.lifecycle` | ephemeral | owner, any   |
-| [`attach`](#manager-attach)                               | `manager.lifecycle` | ephemeral | owner, any   |
-| [`input`](#manager-input)                                 | `manager.lifecycle` | ephemeral | owner, any   |
-| [`interrupt`](#manager-interrupt)                         | `manager.lifecycle` | ephemeral | owner, any   |
-| [`turn`](#manager-turn)                                   | `manager.lifecycle` | ephemeral | owner, any   |
-| [`turn-participate`](#manager-turn-participate)           | `manager.self`      | ephemeral | self         |
-| [`turn-pending`](#manager-turn-pending)                   | `manager.self`      | ephemeral | self         |
-| [`turn-yield`](#manager-turn-yield)                       | `manager.self`      | ephemeral | self         |
-| [`turn-unconfirmed`](#manager-turn-unconfirmed)           | `manager.self`      | ephemeral | self         |
-| [`cancel`](#manager-cancel)                               | `manager.lifecycle` | ephemeral | untargeted   |
-| [`stop`](#manager-stop)                                   | `manager.self`      | ephemeral | self         |
-| [`run-start`](#manager-run-start)                         | `manager.run`       | ephemeral | untargeted   |
-| [`run-start-keyed`](#manager-run-start-keyed)             | `manager.run`       | ephemeral | untargeted   |
-| [`run-submission-status`](#manager-run-submission-status) | `manager.run`       | ephemeral | untargeted   |
-| [`run-resume`](#manager-run-resume)                       | `manager.run`       | ephemeral | untargeted   |
-| [`run-cancel`](#manager-run-cancel)                       | `manager.run`       | ephemeral | untargeted   |
-| [`run-answer`](#manager-run-answer)                       | `manager.run`       | ephemeral | self         |
-| [`run-status`](#manager-run-status)                       | `manager.read`      | ephemeral | untargeted   |
-| [`run-ps`](#manager-run-ps)                               | `manager.read`      | ephemeral | untargeted   |
-| [`goal-result`](#manager-goal-result)                     | `manager.read`      | ephemeral | untargeted   |
-| [`define-persona`](#manager-define-persona)               | `manager.persona`   | ephemeral | untargeted   |
-| [`remove-persona`](#manager-remove-persona)               | `manager.persona`   | ephemeral | untargeted   |
-| [`chat-session-open`](#manager-chat-session-open)         | `manager.chat`      | ephemeral | untargeted   |
-| [`chat-session-retire`](#manager-chat-session-retire)     | `manager.chat`      | ephemeral | untargeted   |
-| [`list-personas`](#manager-list-personas)                 | `manager.read`      | ephemeral | untargeted   |
-| [`show-persona`](#manager-show-persona)                   | `manager.read`      | ephemeral | untargeted   |
-| [`purge`](#manager-purge)                                 | `manager.admin`     | ephemeral | untargeted   |
-| [`launch`](#manager-launch)                               | `manager.admin`     | ephemeral | untargeted   |
-| [`resume-preserved`](#manager-resume-preserved)           | `manager.admin`     | ephemeral | untargeted   |
-| [`commit-resume`](#manager-commit-resume)                 | `manager.admin`     | ephemeral | untargeted   |
-| [`finalize-resume`](#manager-finalize-resume)             | `manager.admin`     | ephemeral | untargeted   |
-| [`prepare-preservation`](#manager-prepare-preservation)   | `manager.admin`     | ephemeral | untargeted   |
-| [`commit-preservation`](#manager-commit-preservation)     | `manager.admin`     | ephemeral | untargeted   |
-| [`abort-preservation`](#manager-abort-preservation)       | `manager.admin`     | ephemeral | untargeted   |
-| [`transcript-receive`](#manager-transcript-receive)       | `manager.admin`     | ephemeral | untargeted   |
+| Command                                                   | Capability              | Class     | Target modes |
+| --------------------------------------------------------- | ----------------------- | --------- | ------------ |
+| [`vitals`](#manager-vitals)                               | `manager.vitals`        | ephemeral | untargeted   |
+| [`status`](#manager-status)                               | `manager.read`          | ephemeral | untargeted   |
+| [`ps`](#manager-ps)                                       | `manager.read`          | ephemeral | untargeted   |
+| [`inspect`](#manager-inspect)                             | `manager.read`          | ephemeral | untargeted   |
+| [`slots`](#manager-slots)                                 | `manager.read`          | ephemeral | untargeted   |
+| [`models`](#manager-models)                               | `manager.read`          | ephemeral | untargeted   |
+| [`list-dir`](#manager-list-dir)                           | `manager.spawn`         | ephemeral | untargeted   |
+| [`resolve-cwd`](#manager-resolve-cwd)                     | `manager.spawn`         | ephemeral | untargeted   |
+| [`resolve-agent`](#manager-resolve-agent)                 | `manager.spawn`         | ephemeral | untargeted   |
+| [`harness-commands`](#manager-harness-commands)           | `manager.spawn`         | ephemeral | untargeted   |
+| [`harness-sessions`](#manager-harness-sessions)           | `manager.sessions.read` | ephemeral | untargeted   |
+| [`spawn`](#manager-spawn)                                 | `manager.spawn`         | ephemeral | untargeted   |
+| [`despawn`](#manager-despawn)                             | `manager.lifecycle`     | ephemeral | owner, any   |
+| [`attach`](#manager-attach)                               | `manager.lifecycle`     | ephemeral | owner, any   |
+| [`input`](#manager-input)                                 | `manager.lifecycle`     | ephemeral | owner, any   |
+| [`interrupt`](#manager-interrupt)                         | `manager.lifecycle`     | ephemeral | owner, any   |
+| [`turn`](#manager-turn)                                   | `manager.lifecycle`     | ephemeral | owner, any   |
+| [`turn-participate`](#manager-turn-participate)           | `manager.self`          | ephemeral | self         |
+| [`turn-pending`](#manager-turn-pending)                   | `manager.self`          | ephemeral | self         |
+| [`turn-yield`](#manager-turn-yield)                       | `manager.self`          | ephemeral | self         |
+| [`turn-unconfirmed`](#manager-turn-unconfirmed)           | `manager.self`          | ephemeral | self         |
+| [`cancel`](#manager-cancel)                               | `manager.lifecycle`     | ephemeral | untargeted   |
+| [`stop`](#manager-stop)                                   | `manager.self`          | ephemeral | self         |
+| [`run-start`](#manager-run-start)                         | `manager.run`           | ephemeral | untargeted   |
+| [`run-start-keyed`](#manager-run-start-keyed)             | `manager.run`           | ephemeral | untargeted   |
+| [`run-submission-status`](#manager-run-submission-status) | `manager.run`           | ephemeral | untargeted   |
+| [`run-resume`](#manager-run-resume)                       | `manager.run`           | ephemeral | untargeted   |
+| [`run-cancel`](#manager-run-cancel)                       | `manager.run`           | ephemeral | untargeted   |
+| [`run-answer`](#manager-run-answer)                       | `manager.run`           | ephemeral | self         |
+| [`run-status`](#manager-run-status)                       | `manager.read`          | ephemeral | untargeted   |
+| [`run-ps`](#manager-run-ps)                               | `manager.read`          | ephemeral | untargeted   |
+| [`goal-result`](#manager-goal-result)                     | `manager.read`          | ephemeral | untargeted   |
+| [`define-persona`](#manager-define-persona)               | `manager.persona`       | ephemeral | untargeted   |
+| [`remove-persona`](#manager-remove-persona)               | `manager.persona`       | ephemeral | untargeted   |
+| [`chat-session-open`](#manager-chat-session-open)         | `manager.chat`          | ephemeral | untargeted   |
+| [`chat-session-retire`](#manager-chat-session-retire)     | `manager.chat`          | ephemeral | untargeted   |
+| [`list-personas`](#manager-list-personas)                 | `manager.read`          | ephemeral | untargeted   |
+| [`show-persona`](#manager-show-persona)                   | `manager.read`          | ephemeral | untargeted   |
+| [`purge`](#manager-purge)                                 | `manager.admin`         | ephemeral | untargeted   |
+| [`set-limits`](#manager-set-limits)                       | `manager.admin`         | ephemeral | untargeted   |
+| [`launch`](#manager-launch)                               | `manager.admin`         | ephemeral | untargeted   |
+| [`resume-preserved`](#manager-resume-preserved)           | `manager.admin`         | ephemeral | untargeted   |
+| [`commit-resume`](#manager-commit-resume)                 | `manager.admin`         | ephemeral | untargeted   |
+| [`finalize-resume`](#manager-finalize-resume)             | `manager.admin`         | ephemeral | untargeted   |
+| [`prepare-preservation`](#manager-prepare-preservation)   | `manager.admin`         | ephemeral | untargeted   |
+| [`commit-preservation`](#manager-commit-preservation)     | `manager.admin`         | ephemeral | untargeted   |
+| [`abort-preservation`](#manager-abort-preservation)       | `manager.admin`         | ephemeral | untargeted   |
+| [`transcript-receive`](#manager-transcript-receive)       | `manager.admin`         | ephemeral | untargeted   |
 
 ### manager vitals
 
@@ -211,7 +213,7 @@ Registered declaration:
   "targeted": false,
   "capability": "manager.read",
   "inputDigest": "sha256:1db0472aaee8e6b9d8d3d430ee021a1b6efc559ab7c0b99186898c972c53dd2d",
-  "outputDigest": "sha256:7ddc01b2950b21aa624051d4cc8f679f63a189101833422af3869171f02ad4f4"
+  "outputDigest": "sha256:82d53146f22aacb20b44a14de0a0d19e979c2fc66ef345cfa7eab19dfebd4421"
 }
 ```
 
@@ -284,6 +286,26 @@ Output schema:
     "agentCount": {
       "type": "integer",
       "minimum": 0
+    },
+    "slotLimit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "maxAgents",
+        "aboveLimit"
+      ],
+      "properties": {
+        "maxAgents": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "aboveLimit": {
+          "type": "boolean"
+        },
+        "warning": {
+          "type": "string"
+        }
+      }
     },
     "uptimeMs": {
       "type": "integer",
@@ -1560,6 +1582,190 @@ Output schema:
       }
     }
   ]
+}
+```
+
+### manager harness-sessions
+
+Registered declaration:
+
+```json
+{
+  "name": "harness-sessions",
+  "class": "ephemeral",
+  "targeted": false,
+  "capability": "manager.sessions.read",
+  "inputDigest": "sha256:047b409cae1fe1cad3535eb43f9b9337e25d383fdefc525429aacb1d0afccb5e",
+  "outputDigest": "sha256:6fbca82f52d832cecd76ea1cb728b6d8ea5acd6cd22d713b6a6e00d9da2c5040"
+}
+```
+
+Input schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "agent",
+    "cwd"
+  ],
+  "properties": {
+    "agent": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "cwd": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024
+    },
+    "cursor": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{24,96}$"
+    },
+    "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 32
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "actor",
+        "uid",
+        "runtimeId"
+      ],
+      "properties": {
+        "actor": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_]{1,64}$"
+        },
+        "uid": {
+          "type": "string",
+          "pattern": "^[a-z0-9]{26,32}$"
+        },
+        "runtimeId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$"
+        }
+      }
+    }
+  }
+}
+```
+
+Output schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "sessions"
+  ],
+  "properties": {
+    "modes": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 8,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "label"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z0-9-]{1,32}$"
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80
+          }
+        }
+      }
+    },
+    "sessions": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "supported",
+            "items"
+          ],
+          "properties": {
+            "supported": {
+              "const": true
+            },
+            "items": {
+              "type": "array",
+              "maxItems": 32,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "handle",
+                  "title",
+                  "state"
+                ],
+                "properties": {
+                  "handle": {
+                    "type": "string",
+                    "pattern": "^ncs1_[A-Za-z0-9_-]{24,96}$"
+                  },
+                  "title": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 120
+                  },
+                  "updatedAt": {
+                    "type": "string",
+                    "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$"
+                  },
+                  "state": {
+                    "enum": [
+                      "saved",
+                      "active",
+                      "archived",
+                      "unknown"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "supported",
+            "reason"
+          ],
+          "properties": {
+            "supported": {
+              "const": false
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      ]
+    },
+    "nextCursor": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{24,96}$"
+    }
+  }
 }
 ```
 
@@ -3309,8 +3515,8 @@ Registered declaration:
   "class": "ephemeral",
   "targeted": false,
   "capability": "manager.read",
-  "inputDigest": "sha256:67695dbcf54a9f34a8d1fdf88c46da0808c5cc3a045e14b8a55cad725944999d",
-  "outputDigest": "sha256:b0979319b29095b917451e3de9b8a9d80827e07cad3cba44047acd30c05c827f"
+  "inputDigest": "sha256:0408f2436dfd2120f2b2ac6e097b23fdb83707dc6b49b35adb1c2657da90756f",
+  "outputDigest": "sha256:48c721db1d5da8242367f711a42887cbf84bf26797cf37b113298667d3438d8f"
 }
 ```
 
@@ -3344,6 +3550,9 @@ Input schema:
           "minimum": 0
         }
       }
+    },
+    "outline": {
+      "type": "boolean"
     }
   }
 }
@@ -3391,6 +3600,15 @@ Output schema:
       "type": "string"
     },
     "programUnreadable": {
+      "type": "string"
+    },
+    "outline": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    },
+    "outlineUnreadable": {
       "type": "string"
     },
     "spec": {
@@ -3467,6 +3685,12 @@ Output schema:
           },
           "winner": {
             "type": "string"
+          },
+          "agents": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           },
           "lostRace": {
             "type": "string"
@@ -4387,7 +4611,7 @@ Registered declaration:
   "targeted": false,
   "capability": "manager.read",
   "inputDigest": "sha256:c74bfe6c0426cf31f56796a48992639eb08a46c36f7dd7205b497cf2c83a8382",
-  "outputDigest": "sha256:45118d9dfc9803469c095dc2d34d8f6bec6b48eec90d8017f4617acc9d6fb7d2"
+  "outputDigest": "sha256:90a358835b8b107a34372d2d45f8bb0b9cc8aa808c9a88025cb00a1ee7e1d9e0"
 }
 ```
 
@@ -4426,6 +4650,9 @@ Output schema:
       "type": "string"
     },
     "model": {
+      "type": "string"
+    },
+    "variant": {
       "type": "string"
     },
     "description": {
@@ -4488,6 +4715,64 @@ Output schema:
       "minimum": 0
     },
     "dm": {
+      "type": "integer",
+      "minimum": 0
+    }
+  }
+}
+```
+
+### manager set-limits
+
+Registered declaration:
+
+```json
+{
+  "name": "set-limits",
+  "class": "ephemeral",
+  "targeted": false,
+  "capability": "manager.admin",
+  "inputDigest": "sha256:456e21853c87363b7b88c137f807c0e2af999990954011293011c1646ebe16f0",
+  "outputDigest": "sha256:409f482ae84a4bc8fa8d9aa1696e0410866d3945f66c4140b0853a219db12ff4"
+}
+```
+
+Input schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "maxAgents"
+  ],
+  "properties": {
+    "maxAgents": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 120
+    }
+  }
+}
+```
+
+Output schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "maxAgents",
+    "occupied"
+  ],
+  "properties": {
+    "maxAgents": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 120
+    },
+    "occupied": {
       "type": "integer",
       "minimum": 0
     }
@@ -4780,7 +5065,7 @@ Registered declaration:
   "class": "ephemeral",
   "targeted": false,
   "capability": "manager.admin",
-  "inputDigest": "sha256:b863e0912fbf9344b346a1f69179a1039254fad2a5dec27cb691fd7812617976",
+  "inputDigest": "sha256:8fa385bd124fb63223a127a3ea31457fd8a68d131d11930c4333a9fec032b212",
   "outputDigest": "sha256:241df3a8f87af62ea53beb2267ab5309af830a357180952924a0fca26e748efb"
 }
 ```
@@ -4798,6 +5083,9 @@ Input schema:
     "attemptId": {
       "type": "string",
       "minLength": 1
+    },
+    "resumeVersion": {
+      "const": 3
     }
   }
 }
@@ -4986,11 +5274,17 @@ Output schema:
 
 ## auth
 
-Cluster `ai.cotal.auth`, revision 1. 1 commands.
+Cluster `ai.cotal.auth`, revision 5. 7 commands.
 
 | Command                                      | Capability   | Class     | Target modes |
 | -------------------------------------------- | ------------ | --------- | ------------ |
 | [`retire-lifecycle`](#auth-retire-lifecycle) | `auth.admin` | ephemeral | exact        |
+| [`label-add`](#auth-label-add)               | `tags`       | ephemeral | untargeted   |
+| [`label-remove`](#auth-label-remove)         | `tags`       | ephemeral | untargeted   |
+| [`label-set`](#auth-label-set)               | `tags`       | ephemeral | untargeted   |
+| [`label-list`](#auth-label-list)             | `tags`       | ephemeral | untargeted   |
+| [`label-list-many`](#auth-label-list-many)   | `tags`       | ephemeral | untargeted   |
+| [`label-purge`](#auth-label-purge)           | `admin`      | ephemeral | untargeted   |
 
 ### auth retire-lifecycle
 
@@ -5071,6 +5365,639 @@ Output schema:
   }
 }
 ```
+
+### auth label-add
+
+Registered declaration:
+
+```json
+{
+  "name": "label-add",
+  "class": "ephemeral",
+  "targeted": false,
+  "capability": "tags",
+  "inputDigest": "sha256:bd2429bce821021bc0d98799652062dcea8ea732a1fd899c64b8128fd53e83c5",
+  "outputDigest": "sha256:ebb747b87adcdc3bed8652b36bb835f324c9ef494d0a91c4096f2487c8813743"
+}
+```
+
+Input schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "channel",
+    "tag"
+  ],
+  "properties": {
+    "channel": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$",
+      "not": {
+        "pattern": "^[A-Za-z0-9_.-]*\\.(?:\\.|$)"
+      }
+    },
+    "tag": {
+      "anyOf": [
+        {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+        },
+        {
+          "type": "string",
+          "maxLength": 129,
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}:[a-z0-9][a-z0-9_-]{0,63}$"
+        }
+      ]
+    }
+  }
+}
+```
+
+Output schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "channel",
+    "labelVersion",
+    "status"
+  ],
+  "properties": {
+    "channel": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$",
+      "not": {
+        "pattern": "^[A-Za-z0-9_.-]*\\.(?:\\.|$)"
+      }
+    },
+    "labelVersion": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "stored",
+        "unchanged"
+      ]
+    }
+  }
+}
+```
+
+After the ordinary access checks, a restored space refuses this edit with `failed-precondition` and outcome `not-executed`.
+
+### auth label-remove
+
+Registered declaration:
+
+```json
+{
+  "name": "label-remove",
+  "class": "ephemeral",
+  "targeted": false,
+  "capability": "tags",
+  "inputDigest": "sha256:bd2429bce821021bc0d98799652062dcea8ea732a1fd899c64b8128fd53e83c5",
+  "outputDigest": "sha256:ebb747b87adcdc3bed8652b36bb835f324c9ef494d0a91c4096f2487c8813743"
+}
+```
+
+Input schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "channel",
+    "tag"
+  ],
+  "properties": {
+    "channel": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$",
+      "not": {
+        "pattern": "^[A-Za-z0-9_.-]*\\.(?:\\.|$)"
+      }
+    },
+    "tag": {
+      "anyOf": [
+        {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+        },
+        {
+          "type": "string",
+          "maxLength": 129,
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}:[a-z0-9][a-z0-9_-]{0,63}$"
+        }
+      ]
+    }
+  }
+}
+```
+
+Output schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "channel",
+    "labelVersion",
+    "status"
+  ],
+  "properties": {
+    "channel": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$",
+      "not": {
+        "pattern": "^[A-Za-z0-9_.-]*\\.(?:\\.|$)"
+      }
+    },
+    "labelVersion": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "stored",
+        "unchanged"
+      ]
+    }
+  }
+}
+```
+
+After the ordinary access checks, a restored space refuses this edit with `failed-precondition` and outcome `not-executed`.
+
+### auth label-set
+
+Registered declaration:
+
+```json
+{
+  "name": "label-set",
+  "class": "ephemeral",
+  "targeted": false,
+  "capability": "tags",
+  "inputDigest": "sha256:45bfd2d8be4bc13ea57fa0765552d0dee2ee99b89e244f4f4e2aef73fe1e0a81",
+  "outputDigest": "sha256:ebb747b87adcdc3bed8652b36bb835f324c9ef494d0a91c4096f2487c8813743"
+}
+```
+
+Input schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "channel",
+    "tag"
+  ],
+  "properties": {
+    "channel": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$",
+      "not": {
+        "pattern": "^[A-Za-z0-9_.-]*\\.(?:\\.|$)"
+      }
+    },
+    "tag": {
+      "type": "string",
+      "maxLength": 129,
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}:[a-z0-9][a-z0-9_-]{0,63}$"
+    }
+  }
+}
+```
+
+Output schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "channel",
+    "labelVersion",
+    "status"
+  ],
+  "properties": {
+    "channel": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$",
+      "not": {
+        "pattern": "^[A-Za-z0-9_.-]*\\.(?:\\.|$)"
+      }
+    },
+    "labelVersion": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "stored",
+        "unchanged"
+      ]
+    }
+  }
+}
+```
+
+After the ordinary access checks, a restored space refuses this edit with `failed-precondition` and outcome `not-executed`.
+
+### auth label-list
+
+Registered declaration:
+
+```json
+{
+  "name": "label-list",
+  "class": "ephemeral",
+  "targeted": false,
+  "capability": "tags",
+  "inputDigest": "sha256:4b34f9e134cf8a0c59486bee5e3fd719ea834578b46ce754fa758e5f7deacf60",
+  "outputDigest": "sha256:67243f90b0c4e31c726d1c2bee55b3a9ef844ce5b868e46e8234000a8f013d15"
+}
+```
+
+Input schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "channel"
+  ],
+  "properties": {
+    "channel": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$",
+      "not": {
+        "pattern": "^[A-Za-z0-9_.-]*\\.(?:\\.|$)"
+      }
+    }
+  }
+}
+```
+
+Output schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "channel",
+    "labelVersion",
+    "labels"
+  ],
+  "properties": {
+    "channel": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$",
+      "not": {
+        "pattern": "^[A-Za-z0-9_.-]*\\.(?:\\.|$)"
+      }
+    },
+    "labelVersion": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "labels": {
+      "type": "array",
+      "items": {
+        "anyOf": [
+          {
+            "type": "string",
+            "maxLength": 64,
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+          },
+          {
+            "type": "string",
+            "maxLength": 129,
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}:[a-z0-9][a-z0-9_-]{0,63}$"
+          }
+        ]
+      },
+      "maxItems": 64,
+      "uniqueItems": true
+    },
+    "restore": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "restored",
+        "readOnly",
+        "history",
+        "cut"
+      ],
+      "properties": {
+        "restored": {
+          "const": true
+        },
+        "readOnly": {
+          "const": true
+        },
+        "history": {
+          "enum": [
+            "snapshot",
+            "empty"
+          ]
+        },
+        "cut": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "pattern": "^(?:[0-9]{4}|[+-][0-9]{6})-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+            }
+          ]
+        }
+      },
+      "if": {
+        "properties": {
+          "history": {
+            "const": "empty"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "cut": {
+            "type": "null"
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+A successful read in a restored space carries one top-level `restore` member. The member records read-only status and the backup cut when known. A batch includes it even when no channels are visible.
+
+### auth label-list-many
+
+Registered declaration:
+
+```json
+{
+  "name": "label-list-many",
+  "class": "ephemeral",
+  "targeted": false,
+  "capability": "tags",
+  "inputDigest": "sha256:bcb5d8300944c477fac278c1f73bcd712e9c3709863ab12147592123d1d1c751",
+  "outputDigest": "sha256:3a1dabd211d1601e913bce2675b69a9c78d408e2db9a8f43263175f5641f5349"
+}
+```
+
+Input schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "channels"
+  ],
+  "properties": {
+    "channels": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 4096,
+        "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$",
+        "not": {
+          "pattern": "^[A-Za-z0-9_.-]*\\.(?:\\.|$)"
+        }
+      },
+      "minItems": 1,
+      "maxItems": 50,
+      "uniqueItems": true
+    }
+  }
+}
+```
+
+Output schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "channels"
+  ],
+  "properties": {
+    "channels": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "channel",
+          "labelVersion",
+          "labels"
+        ],
+        "properties": {
+          "channel": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$",
+            "not": {
+              "pattern": "^[A-Za-z0-9_.-]*\\.(?:\\.|$)"
+            }
+          },
+          "labelVersion": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "labels": {
+            "type": "array",
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 64,
+                  "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+                },
+                {
+                  "type": "string",
+                  "maxLength": 129,
+                  "pattern": "^[a-z0-9][a-z0-9_-]{0,63}:[a-z0-9][a-z0-9_-]{0,63}$"
+                }
+              ]
+            },
+            "maxItems": 64,
+            "uniqueItems": true
+          }
+        }
+      },
+      "maxItems": 50
+    },
+    "restore": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "restored",
+        "readOnly",
+        "history",
+        "cut"
+      ],
+      "properties": {
+        "restored": {
+          "const": true
+        },
+        "readOnly": {
+          "const": true
+        },
+        "history": {
+          "enum": [
+            "snapshot",
+            "empty"
+          ]
+        },
+        "cut": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "pattern": "^(?:[0-9]{4}|[+-][0-9]{6})-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+            }
+          ]
+        }
+      },
+      "if": {
+        "properties": {
+          "history": {
+            "const": "empty"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "cut": {
+            "type": "null"
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+A successful read in a restored space carries one top-level `restore` member. The member records read-only status and the backup cut when known. A batch includes it even when no channels are visible.
+
+### auth label-purge
+
+Registered declaration:
+
+```json
+{
+  "name": "label-purge",
+  "class": "ephemeral",
+  "targeted": false,
+  "capability": "admin",
+  "inputDigest": "sha256:4b34f9e134cf8a0c59486bee5e3fd719ea834578b46ce754fa758e5f7deacf60",
+  "outputDigest": "sha256:2fddba62c198a50615480d170c53f28d74664704cd4665e2bd59d3c06d2a7579"
+}
+```
+
+Input schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "channel"
+  ],
+  "properties": {
+    "channel": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$",
+      "not": {
+        "pattern": "^[A-Za-z0-9_.-]*\\.(?:\\.|$)"
+      }
+    }
+  }
+}
+```
+
+Output schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "channel",
+    "result"
+  ],
+  "properties": {
+    "channel": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$",
+      "not": {
+        "pattern": "^[A-Za-z0-9_.-]*\\.(?:\\.|$)"
+      }
+    },
+    "result": {
+      "enum": [
+        "cleared",
+        "restored-empty",
+        "lost"
+      ]
+    }
+  }
+}
+```
+
+The Auth service checks the signed-in caller’s live `admin` purge grant. A restored store with saved labels refuses before any change. The success reply member `result` is `cleared`, `restored-empty` or `lost`.
 
 ## registry
 

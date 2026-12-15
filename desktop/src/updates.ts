@@ -10,6 +10,12 @@ export interface UpdateStatus {
   notify?: boolean;
 }
 
+export interface ReleaseCheck {
+  version?: string;
+  failure?: string;
+  checkedAt: number;
+}
+
 export function lastChecked(value: string | undefined, now = new Date()): string {
   if (!value || !Number.isFinite(Date.parse(value))) return "Not checked yet";
   const date = new Date(value);
@@ -57,7 +63,7 @@ export function installerLink(version: string, platform: string, arch: string, a
   return asset ? { url: asset.url, label: "Download update", available: true } : { url: page, label: "Open release page", available: false };
 }
 
-export function updateNotice(status: UpdateStatus | undefined, appVersion: string, dismissed?: string): string | undefined {
+export function updateNotice(status: Pick<UpdateStatus, "channel" | "notify" | "latest"> | undefined, appVersion: string, dismissed?: string): string | undefined {
   return status?.channel === "desktop" && status.notify !== false && newerVersion(status.latest, appVersion) && status.latest !== dismissed ? status.latest : undefined;
 }
 
@@ -68,14 +74,12 @@ export function updatePolicy(channel: UpdateStatus["channel"], platform: string,
   return { label: "Notify me about updates", description: "Automatic installation is unavailable for this installation. Install a new version yourself." };
 }
 
-/** The Linux Updates row, from the app's own feed read. The failure, when there is one, sits in the
- *  row and replaces the last-check time, so it is next to Check now and never at the bottom of the page. */
-export function linuxUpdateRow(release: { version?: string; failure?: string; checkedAt: number } | undefined, current: string, now = new Date()): { summary: string; lastCheck: string; available?: string } {
-  if (!release) return { summary: `Version ${current}`, lastCheck: "Not checked yet" };
-  if (release.failure) return { summary: "The update check failed.", lastCheck: release.failure };
-  const lastCheck = lastChecked(new Date(release.checkedAt).toISOString(), now);
-  if (release.version && newerVersion(release.version, current)) return { summary: `Version ${release.version} is available.`, lastCheck, available: release.version };
-  return { summary: "You are up to date.", lastCheck };
+/** A check failure is shown beside Check now, even when a known installer is still available. */
+export function releaseUpdateRow(release: ReleaseCheck, current: string, offered: string | undefined): { summary: string; lastCheck: string } {
+  return {
+    summary: newerVersion(offered, current) ? `Version ${offered} is available.` : release.failure ? "The update check failed." : "You are up to date.",
+    lastCheck: release.failure ?? lastChecked(new Date(release.checkedAt).toISOString()),
+  };
 }
 
 export function updateSummary(status: UpdateStatus | undefined, current: string): string {

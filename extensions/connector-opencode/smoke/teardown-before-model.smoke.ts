@@ -83,6 +83,13 @@ async function arm(name: string, env: Record<string, string>): Promise<void> {
   await sleep(300);
   ctx.end();
   await (teardown as () => Promise<void>)();
+  if (!env.COTAL_MODEL) {
+    const failure = await Promise.resolve(ctx.sessionHooks.get("model.request")!({
+      model: { id: "m", providerID: "prov" }, kind: "primary", agent: "cotal",
+    } as never)).then(() => undefined, (error: Error) => error.message);
+    check("a late primary model request returns the presence refusal to OpenCode",
+      failure === "agent is stopping; presence writes are refused", failure);
+  }
   await sleep(2500); // past the point where the queued continuation would have fired
 }
 

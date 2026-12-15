@@ -5,9 +5,11 @@
  * which a refused launch does not make and a link standing there does not lose. On Linux the live
  * cell then saves the preset over a broker-only open stack,
  * runs `service start --foreground`, waits for the roster boot, sends SIGINT to the CLI alone and
- * requires exit 130 with the native stop recorded on the instance. A corrupt seat-cap record then
- * fails the native child at boot: the line it logs last names the record and the one step that
- * clears it, the background refusal quotes that line and its log holds it, and a foreground start
+ * requires exit 130 with the native stop recorded on the instance. A foreground manager whose
+ * process group gets SIGTERM, and one whose native child crashes, must leave a record the next start
+ * relaunches, and the CLI must not tell the person to kill a process that already exited. A corrupt
+ * seat-cap record then fails the native child at boot: the line it logs last names the record and
+ * the one step that clears it, the background refusal quotes that line and its log holds it, and a foreground start
  * prints that line on stderr after its Mesh heading and lifetime notice and says its output went
  * there. On an 80-column pty that line wraps at 80 columns, each continuation under the text.
  *
@@ -193,7 +195,7 @@ function cotal(args: string[], timeout = 120_000) {
 const out = (r: ReturnType<typeof cotal>) => `${r.stdout ?? ""}${r.stderr ?? ""}`;
 
 async function checkForegroundManagerSignal(space: string): Promise<void> {
-  const { server: intake, url, received } = await openTelemetryIntake();
+  const { server: intake, url, received, waitForCommand } = await openTelemetryIntake();
   const child = spawnProc(process.execPath, ["--import", TSX_LOADER, BIN, "manager", "start", "--foreground", "--space", space], {
     cwd: root, env: { ...env, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: url, DO_NOT_TRACK: undefined, CI: undefined }, stdio: ["ignore", "pipe", "pipe"],
   });
@@ -212,6 +214,7 @@ async function checkForegroundManagerSignal(space: string): Promise<void> {
     check("SIGTERM keeps the foreground Manager exit 143 and native stop receipt",
       code === 143 && row?.state === "stopped" && row.nativeStop?.nativeStop === "returned",
       { exit: code, stopped: row?.state === "stopped", native: row?.nativeStop?.nativeStop === "returned" });
+    await waitForCommand();
     const events = received.filter(event => event.event === "command" && event.command === "manager"), [event] = events;
     check("foreground Manager SIGTERM records a fixed signal diagnostic without service details",
       events.length === 1 && event?.subcommand === "start" && event.outcome === "error" && event.exitCode === 143 &&
@@ -222,6 +225,41 @@ async function checkForegroundManagerSignal(space: string): Promise<void> {
     if (current()?.state === "running") cotal(["manager", "stop", "--space", space, "--yes"]);
     await killAndAwaitExit(child, "SIGTERM");
     intake.close();
+  }
+}
+
+/** A foreground Manager that ends without its controller's stop: a SIGTERM sent to its whole process
+ *  group, which the native child also receives and acts on, and a crash of the native child. Either
+ *  way the next start relaunches it, as it does after a background Manager crashes. */
+async function checkForegroundExitWithoutStop(space: string): Promise<void> {
+  const current = () => serviceInstances(space, "manager")[0]?.record.value;
+  for (const ending of ["group SIGTERM", "child crash"] as const) {
+    const child = spawnProc(process.execPath, ["--import", TSX_LOADER, BIN, "manager", "start", "--foreground", "--space", space], {
+      cwd: root, env, stdio: ["ignore", "pipe", "pipe"], detached: ending === "group SIGTERM",
+    });
+    const closed = new Promise<number | null>(resolve => child.once("close", resolve));
+    let output = "";
+    child.stdout.on("data", chunk => { output += chunk; });
+    child.stderr.on("data", chunk => { output += chunk; });
+    try {
+      const ready = () => current()?.state === "running" && /Owned (?:service )?process running/.test(output);
+      for (let i = 0; i < 300 && child.exitCode === null && child.signalCode === null && !ready(); i++) await sleep(200);
+      const pid = current()?.process?.pid;
+      check(`the foreground Manager is ready before its ${ending}`, ready() && child.exitCode === null && pid !== undefined);
+      if (!ready() || pid === undefined || child.pid === undefined) return;
+      process.kill(ending === "group SIGTERM" ? -child.pid : pid, ending === "group SIGTERM" ? "SIGTERM" : "SIGKILL");
+      const code = await Promise.race([closed, sleep(90_000).then(() => "timeout" as const)]);
+      const row = current();
+      const settled = row?.state === "failed" || row?.state === "stopped" && row.nativeStop?.nativeStop === "returned";
+      check(`after a ${ending} the foreground CLI exits ${ending === "group SIGTERM" ? 143 : 5} and settles the instance as failed or natively stopped, without telling the person to kill an exited process`,
+        code === (ending === "group SIGTERM" ? 143 : 5) && settled && !output.includes("did not answer its endpoint"),
+        { code, state: row?.state, native: row?.nativeStop?.nativeStop ?? null, tail: output.slice(-1200) });
+      const next = cotal(["manager", "start", "--space", space, "--json"]);
+      check(`after a ${ending} the next manager start relaunches it`, next.status === 0 && current()?.state === "running", out(next));
+    } finally {
+      if (current()?.state === "running") cotal(["manager", "stop", "--space", space, "--yes"]);
+      await killAndAwaitExit(child, "SIGTERM");
+    }
   }
 }
 
@@ -356,6 +394,10 @@ async function interruptedStopAfterReboot(space: string, cutBeforePublication = 
     check(`the same boot refuses a replacement after an interrupted ${cutBeforePublication ? "unpublished" : "published"} stop`,
       refused.status === (cutBeforePublication ? 3 : 2) && JSON.parse(refused.stdout).error?.code === (cutBeforePublication ? "OPERATION_UNKNOWN" : "LIFECYCLE_BLOCKED")
       && current()?.hash === retained.hash, out(refused));
+    const { error } = JSON.parse(refused.stdout);
+    check("the replacement refusal describes only the stop evidence available", cutBeforePublication
+      ? error.message.includes("terminal stop was not confirmed") && !error.message.includes("retained stop request") && error.remedy.includes(`inspect the original instance with \`cotal service status manager --instance ${initial.name} --space ${space}\``)
+      : error.message.includes("native stop request is retained") && error.remedy.includes("inspect the original request"));
     // Model a reboot followed by a CLI upgrade in the private instance record.
     const { host, adapter } = retained.record.value;
     assert.ok(host.platform !== "win32");
@@ -438,7 +480,8 @@ try {
     await interruptedStopAfterReboot(SPACE);
     await interruptedStopAfterReboot(SPACE, true);
     await checkForegroundManagerSignal(SPACE);
-    const add = cotal(["service", "add", "mgr", "--preset", "manager", "--space", SPACE, "--root", root, "--runtime", "pty", "--roster", roster]);
+    await checkForegroundExitWithoutStop(SPACE);
+    const add =cotal(["service", "add", "mgr", "--preset", "manager", "--space", SPACE, "--root", root, "--runtime", "pty", "--roster", roster]);
     check("service add saves the manager preset with its roster", add.status === 0, out(add));
     const fg = spawnProc(process.execPath, ["--import", TSX_LOADER, BIN, "service", "start", "mgr", "--space", SPACE, "--foreground"], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
     started.push(fg);
@@ -502,10 +545,12 @@ try {
     // ---- --idle-exit applies to one start: the manager stops itself once it holds no agents --------
     const misplaced = cotal(["service", "stop", "mgr", "--space", SPACE, "--idle-exit", "5", "--yes"]);
     check("--idle-exit on anything but start is a usage refusal", misplaced.status !== 0 && out(misplaced).includes("--idle-exit belongs to start"), out(misplaced));
-    const other = cotal(["service", "add", "idleother", "--exec", "sleep 30", "--space", SPACE]);
+    writeFileSync(join(root, "idleother.sh"), "#!/bin/sh\n: > idleother-started\n", { mode: 0o700 });
+    const other = cotal(["service", "add", "idleother", "--exec", "./idleother.sh", "--space", SPACE]);
+    assert.equal(other.status, 0, out(other));
     const otherStart = cotal(["service", "start", "idleother", "--space", SPACE, "--idle-exit", "5"]);
     check("--idle-exit on another service is refused before anything launches",
-      other.status === 0 && otherStart.status !== 0 && out(otherStart).includes("--idle-exit belongs to the manager") && serviceInstances(SPACE, "idleother").length === 0, out(otherStart));
+      otherStart.status === 1 && out(otherStart).includes("--idle-exit belongs to the manager") && serviceInstances(SPACE, "idleother").length === 0 && !existsSync(join(root, "idleother-started")), out(otherStart));
     cotal(["service", "remove", "idleother", "--space", SPACE, "--yes"]);
     const idle = cotal(["service", "start", "mgr", "--space", SPACE, "--idle-exit", "2"]);
     const idleRow = serviceInstances(SPACE, "mgr")[0]?.record.value;
@@ -557,8 +602,10 @@ try {
       const doc = JSON.parse(preview.stdout) as { result?: { serviceChecks?: typeof checks }; warnings?: typeof warnings };
       checks = doc.result?.serviceChecks ?? []; warnings = doc.warnings ?? [];
     } catch { /* the cell reports the output */ }
-    check("bare down --dry-run lists the running service, warns that the real stop would refuse, and changes nothing",
-      preview.status === 4 && checks.length === 1 && checks[0]?.definition === "mgr" && checks[0].instanceId === live?.name && checks[0].action === "stop-first"
+    const stoppedManager = serviceInstances(SPACE, "manager").find(row => row.record.value.nativeStop?.nativeStop === "returned");
+    check("bare down --dry-run distinguishes the stopped Manager and running service, warns that the real stop would refuse, and changes nothing",
+      preview.status === 4 && checks.length === 2 && !!stoppedManager && checks.some(row => row.definition === "manager" && row.instanceId === stoppedManager.name && row.action === "already-stopped")
+        && checks.some(row => row.definition === "mgr" && row.instanceId === live?.name && row.action === "stop-first")
         && warnings.some((w) => w.code === "LIFECYCLE_BLOCKED" && w.message?.startsWith("the real stop would refuse: ") && w.message.includes(stopCommand))
         && liveState() === "running" && await isReachable(SERVER), out(preview));
     const preserve = cotal(["down", "--preserve-state"]);

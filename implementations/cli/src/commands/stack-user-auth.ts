@@ -93,7 +93,8 @@ export function userLoginRequired(space: string, login: Awaited<ReturnType<typeo
         : "no user is signed in for this space";
   const remedy = login.state === "not-granted"
     ? `ask the space owner to grant the CLI actor, then ${then}`
-    : `cotal login${idp}, then ${then}`;
+    : login.state === "unreadable" ? `check that the local sign-in cache and this space's authentication records are readable and valid, then ${then}`
+      : `cotal login${idp}, then ${then}`;
   return new CommandFailure("refused", "AUTH_REQUIRED", `${reason}; ${undone}`, { target: { space }, remedy });
 }
 

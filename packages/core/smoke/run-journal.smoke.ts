@@ -18,9 +18,10 @@
  */
 import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
+import { connect as connectSocket, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { connect, headers as natsHeaders } from "@nats-io/transport-node";
+import { connect, headers as natsHeaders, TimeoutError } from "@nats-io/transport-node";
 import { jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import {
@@ -1056,6 +1057,132 @@ const step = (run: string, n: number, ord: number) => ({ v: 1, kind: "step", run
   const stillStale = await pub("e6", e1.landed ? e1.seq : 0, cmp);
   c("while the comparator form refuses that same driver, which is the difference the extra header is carrying",
     !stillStale.landed && stillStale.code === 10071, stillStale);
+}
+
+// ── 11) a replay whose link is cut while its fetch is outstanding ─────────────────────────────
+//
+// The replay is one `consumer.fetch`. Its 15s `expires` is the SERVER's; the client has no timer of
+// its own, and its idle-heartbeat monitor is cancelled while the connection is down. A drive's
+// connections reconnect without bound, so a link cut inside a replay left the read waiting for as
+// long as the outage lasted: no error, no append, nothing logged.
+//
+// The cut is made by a relay this suite owns, not by anything in the product: it forwards bytes
+// until it sees the pull request for the WFJ stream, then swallows that request, destroys every
+// socket and refuses new dials. The client reconnects forever and never gets a link.
+{
+  const RUN = "r-cut";
+  // The fix's limit is the fetch's 15s expiry plus 5s of grace, and the delete that follows on a dead
+  // link has the client's own 5s timeout. This wait sits a little above that sum.
+  const REPLAY_BOUND_MS = 30_000;
+  const PULL_SUBJECT = `$JS.API.CONSUMER.MSG.NEXT.${STREAM}.`;
+  const brokerPort = Number(new URL(servers).port);
+
+  const pullRelay = async () => {
+    const sockets = new Set<Socket>();
+    let armed = false, cut = false, pulls = 0, refused = 0;
+    let cutAt: number | undefined;
+    const server = createServer((client) => {
+      if (cut) { refused += 1; client.destroy(); return; }
+      const upstream = connectSocket(brokerPort, "127.0.0.1");
+      let tail = "";
+      for (const s of [client, upstream]) {
+        sockets.add(s);
+        s.on("error", () => s.destroy());
+        s.once("close", () => { sockets.delete(s); client.destroy(); upstream.destroy(); });
+      }
+      upstream.pipe(client);
+      client.on("data", (bytes: Buffer) => {
+        const text = tail + bytes.toString("latin1");
+        tail = text.slice(-(PULL_SUBJECT.length - 1));
+        if (text.includes(PULL_SUBJECT)) {
+          pulls += 1;
+          if (armed && !cut) {
+            cut = true;
+            cutAt = Date.now();
+            for (const s of sockets) s.destroy();
+            return;
+          }
+        }
+        upstream.write(bytes);
+      });
+    });
+    await new Promise<void>((ready, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", ready); });
+    const address = server.address();
+    if (address === null || typeof address === "string") throw new Error("relay has no TCP address");
+    return {
+      url: `nats://127.0.0.1:${address.port}`,
+      arm: () => { armed = true; },
+      pulls: () => pulls,
+      refused: () => refused,
+      cutAt: () => cutAt,
+      close: async () => { for (const s of sockets) s.destroy(); await new Promise<void>((done2) => server.close(() => done2())); },
+    };
+  };
+  const throughRelay = async (url: string) => {
+    const conn = await connect({ servers: url, maxReconnectAttempts: -1, reconnectTimeWait: 100 });
+    return { conn, js: jetstream(conn), jsm: await jetstreamManager(conn) };
+  };
+  const shape = (replay: Awaited<ReturnType<typeof replayRunJournal>>) =>
+    replay.records.map(({ seq, record }) => `${seq}:${record.n}:${record.kind}`).join(",");
+
+  const a = await activateRun(js, jsm, startRun(RUN, "d1", 1));
+  await a.append({ step: "one" }, 1);
+  await a.append({ step: "two" }, 2);
+  await a.append({ step: "three" }, 3);
+  const baseline = shape(await replayRunJournal(js, jsm, SPACE, RUN, tid()));
+  c("the cut run has four records to replay, so the replay does fetch", baseline.split(",").length === 4, baseline);
+
+  // (b) the control: the same relay and the same replay, never armed.
+  {
+    const relay = await pullRelay();
+    const via = await throughRelay(relay.url);
+    try {
+      const got = shape(await replayRunJournal(via.js, via.jsm, SPACE, RUN, tid()));
+      c("control: a replay through the uncut relay returns the records in order", got === baseline, { got, baseline });
+      c("control: the relay saw the replay's pull request on the wire (never saw a pull request)", relay.pulls() >= 1, relay.pulls());
+    } finally {
+      await via.conn.close();
+      await relay.close();
+    }
+  }
+
+  // (a) the cut: swallow the pull request, destroy the sockets, refuse every redial.
+  const abortedTakeover = tid();
+  const relay = await pullRelay();
+  const via = await throughRelay(relay.url);
+  relay.arm();
+  const started = Date.now();
+  const replay = replayRunJournal(via.js, via.jsm, SPACE, RUN, abortedTakeover).then(
+    (replayed) => ({ kind: "records" as const, replayed }),
+    (error: unknown) => ({ kind: "error" as const, error }),
+  );
+  const outcome = await Promise.race([replay, wait(REPLAY_BOUND_MS).then(() => ({ kind: "pending" as const }))]);
+  const elapsed = Date.now() - started;
+  const sawPull = relay.cutAt() !== undefined;
+  c("the relay saw the replay's pull request and cut there (never saw a pull request)", sawPull, { pulls: relay.pulls() });
+  if (sawPull) {
+    const seen = outcome.kind === "pending" ? `still pending after ${elapsed}ms`
+      : outcome.kind === "records" ? `returned ${outcome.replayed.records.length} records after ${elapsed}ms`
+        : `${(outcome.error as Error)?.name}: ${(outcome.error as Error)?.message} after ${elapsed}ms`;
+    c(`the cut replay ends in a TimeoutError within ${REPLAY_BOUND_MS}ms while the broker is unreachable (${seen})`,
+      outcome.kind === "error" && outcome.error instanceof TimeoutError, seen);
+    c("the broker stayed unreachable for the whole wait: the client redialled and was refused", relay.refused() >= 1, relay.refused());
+  }
+  // Whatever happened, end the aborted replay here: closing its connection is what stops a fetch that
+  // has no deadline, and its outcome is read so nothing is left pending behind the next cells.
+  await via.conn.close();
+  await replay;
+  await relay.close();
+
+  // (c) the link is back (a direct connection): a replay on a new takeover id returns the same
+  // ordered records, nothing skipped by the aborted one and nothing duplicated.
+  const after = shape(await replayRunJournal(js, jsm, SPACE, RUN, tid()));
+  c("after the cut, a replay on a new takeover id returns identical ordered records", after === baseline, { after, baseline });
+
+  // (d) the aborted replay's own takeover id: whatever consumer it left behind does not disturb the
+  // next replay on that name, which removes it and reads from the top.
+  const again = shape(await replayRunJournal(js, jsm, SPACE, RUN, abortedTakeover));
+  c("a replay on the aborted replay's own takeover id returns identical ordered records", again === baseline, { again, baseline });
 }
 
 await nc.drain();

@@ -13,11 +13,12 @@ import { tmpdir, userInfo } from "node:os";
 import { basename, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { skipSuite } from "@cotal-ai/smoke-kit";
+import { skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
 import { daemonPaths } from "../daemon/endpoint.js";
 import { generationOf, holdLifetime } from "../daemon/lifetime.js";
 import { withAppMutation } from "../daemon/agent-app-admission.js";
 import { daemonAppApproval } from "../daemon/desktop-agent-apps.js";
+import { codexReplacementConsole, stopCodexConsole } from "../daemon/desktop-codex-replace.js";
 import { queryDaemon } from "../daemon/client.js";
 
 if (process.platform === "win32") skipSuite("daemon-desktop-agent-apps: the recording curl and login-shell PATH are POSIX; Windows runs the real installers in the setup proof");
@@ -79,7 +80,7 @@ const claudeStub = `case "$1 $2" in\n  "--version ") echo "9.8.7 (Claude Code)";
 
 function request(target: Isolated, body: Record<string, unknown>, timeoutMs = 120_000, spawned?: (child: ReturnType<typeof spawn>) => void): Promise<Frame[]> {
   return new Promise((resolve, reject) => {
-    const child = spawn(node, [cli, "daemon", "desktop"], { env: target.env, cwd: target.dir, stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(node, [cli, "daemon", "desktop"], { env: smokeTelemetryEnv(target.env), cwd: target.dir, stdio: ["pipe", "pipe", "pipe"] });
     spawned?.(child);
     let out = "", err = "";
     const timer = setTimeout(() => { child.kill("SIGKILL"); reject(new Error(`timed out: ${JSON.stringify(body)}\n${out}\n${err}`)); }, timeoutMs);
@@ -105,7 +106,7 @@ async function waitFor<T>(read: () => T | Promise<T>, what: string, signal?: Abo
 
 function launchService(target: Isolated, servicePath = target.env.PATH) {
   const child = spawn(node, [cli, "daemon", "serve"], {
-    env: { ...target.env, PATH: servicePath, COTAL_DAEMON_NATIVE_SERVICE: "1" },
+    env: smokeTelemetryEnv({ ...target.env, PATH: servicePath, COTAL_DAEMON_NATIVE_SERVICE: "1" }),
     cwd: target.dir, stdio: ["ignore", "ignore", "ignore"],
   });
   const exited = once(child, "exit");
@@ -269,7 +270,7 @@ async function startupDuringInstall() {
   let running: ReturnType<typeof launchService> | undefined;
   try {
     await waitFor(() => existsSync(join(target.home, ".installer-entered")), "held local installer");
-    const start = spawnSync(node, [cli, "daemon", "start"], { env: target.env, cwd: target.dir, encoding: "utf8", timeout: 10_000 });
+    const start = spawnSync(node, [cli, "daemon", "start"], { env: smokeTelemetryEnv(target.env), cwd: target.dir, encoding: "utf8", timeout: 10_000 });
     check(start.status === 0 && native.actions().join() === "start", `CLI start submitted through fixture systemd during install: ${start.stderr}`);
     native.setState("activating");
     running = launchService(target);
@@ -377,7 +378,75 @@ try {
   for (const runtime of runtimes) rmSync(runtime, { recursive: true, force: true });
 }
 
+async function codexConsoleCells() {
+  const replies: string[] = [], stages: string[] = [];
+  const dir = "C:\\Users\\Test User\\AppData\\Local\\Programs\\OpenAI\\Codex\\bin";
+  const prompt = "Replace it with the current Codex setup now? [y/N]:";
+  const npm = "Uninstall the existing npm-managed Codex now? [y/N]:";
+  let replaced = false;
+  const consoleFor = () => codexReplacementConsole(dir, value => replies.push(value), value => stages.push(value), () => replaced);
+  const folderLine = `==> We found an older Codex install at ${dir}\r\n`;
+  const diagnostic = consoleFor().push(`${folderLine}Diagnostic: ${prompt} \r\n`);
+  check(diagnostic?.question === `Diagnostic: ${prompt}` && !replies.length, "a diagnostic containing the prompt is refused without replying");
+  const replacement = consoleFor();
+  replacement.push(folderLine);
+  replacement.push("Replace it with the current Codex");
+  check(!replacement.confirmed && !replies.length, "replacement waits for the full prompt");
+  replacement.push(" setup now? \x1b[0m[y/N]: ");
+  check(replacement.push("\x1b[?25h\x1b[0m") === undefined, "a control-only chunk before the echo does not repeat the prompt");
+  check(replacement.push(`y\r\n${npm} `)?.question === npm, "uninstall is refused if the replacement has not happened");
+  const completed = consoleFor();
+  completed.push(`${folderLine}${prompt} `);
+  replaced = true;
+  check(completed.push(`y\r\n${npm} `) === undefined, "decline npm uninstall after replacing the folder");
+  const launch = completed.push("n\r\nCodex CLI 0.174.0 installed successfully.\r\nStart Codex now? [y/N]: ");
+  check(launch?.installed, "the completed installer stops at its optional launch offer");
+  const repeated = consoleFor();
+  repeated.push(`${folderLine}${prompt} `);
+  check(repeated.push(`y\r\n${prompt} `)?.installed === false, "a repeated replacement question stops the installer");
+  assert.deepEqual(replies, ["y\r", "y\r", "n\r", "y\r"]); checks++;
+  const replacing = "Replacing the older Codex installation…";
+  assert.deepEqual(stages, [replacing, replacing, "Keeping your npm-managed Codex installation…", replacing]); checks++;
+  const bun = consoleFor();
+  bun.push(`${folderLine}${prompt} `);
+  check(bun.push("y\r\nUninstall the existing bun-managed Codex now? [y/N]: ") === undefined && replies.at(-1) === "n\r"
+    && stages.at(-1) === "Keeping your bun-managed Codex installation…", "decline bun removal after replacing the folder");
+  const guarded = codexReplacementConsole(dir, () => assert.fail("unexpected confirmation"), () => {}, () => false);
+  check(guarded.push("Continue with another installation?")?.question === "Continue with another installation?", "an unexpected question stops without a yes/no hint");
+  const otherFolder = codexReplacementConsole(dir, () => assert.fail("approved a different folder"), () => {}, () => false);
+  const mismatch = otherFolder.push(`==> We found an older Codex install at C:\\Other\\Codex\\bin\r\n${prompt} `);
+  check(mismatch?.question === prompt && "differentFolder" in mismatch && mismatch.differentFolder, "a replacement question for a different directory requests a fresh check");
+  const quiet = consoleFor();
+  check(quiet.push("Enter your choice") === undefined && quiet.quiet()?.question === "Enter your choice", "an unterminated line left waiting is refused without prompt punctuation");
+
+  const taskkill = "C:\\Windows\\System32\\taskkill.exe";
+  const stopped = await stopCodexConsole(taskkill, 123, Promise.resolve(1), () => undefined, () => assert.fail("confirmed stop timed out"), (file, args, options, done) => {
+    assert.equal(file, taskkill);
+    assert.deepEqual(args, ["/T", "/F", "/PID", "123"]);
+    assert.equal(options.timeout, 10_000);
+    assert.equal(options.cwd, "C:\\Windows\\System32");
+    done(null);
+  });
+  check(!stopped.stopFailure && stopped.code === 1, "taskkill includes descendants and waits for console exit");
+  let recordExit!: (code: number) => void;
+  const exitsAfterKill = new Promise<number>(resolve => { recordExit = resolve; });
+  const alreadyExited = await stopCodexConsole(taskkill, 123, exitsAfterKill, () => undefined,
+    () => assert.fail("an exited console needs no fallback"), (_file, _args, _options, done) => {
+      done(new Error("process already exited"));
+      queueMicrotask(() => recordExit(1));
+    });
+  check(!alreadyExited.stopFailure && alreadyExited.code === 1, "a taskkill error does not hide a later console exit event");
+  const started = Date.now();
+  let closed = false;
+  const unconfirmed = await Promise.race([
+    stopCodexConsole(taskkill, 123, new Promise(() => {}), () => undefined, () => { closed = true; }, (_file, _args, _options, done) => done(null)),
+    delay(12_000, undefined, { ref: false }),
+  ]);
+  check(unconfirmed?.stopFailure?.includes("couldn’t confirm that OpenAI’s installer stopped") && closed && Date.now() - started >= 9_900, "a missing exit triggers the 10 second deadline and reports an unconfirmed stop");
+}
+
 async function standardCells() {
+  await codexConsoleCells();
   const approval = new URL("https://auth.openai.com/oauth/authorize");
   approval.search = new URLSearchParams({ client_id: "fixture", response_type: "code", redirect_uri: "http://localhost:1455/auth/callback", code_challenge_method: "S256", code_challenge: "a".repeat(43), state: "b".repeat(64) }).toString();
   check(approval.href.length > 200 && daemonAppApproval("codex", `Visit ${approval.href}`) === approval.href, "the full approved URL survives the service hop");
@@ -442,7 +511,7 @@ async function standardCells() {
     check(end.ok === true && (end.result!.app as App).state === "signed-in", `claude signs in: ${JSON.stringify(end)}`);
     const lines = progressOf(frames, "claude");
     check(lines.includes("Opening browser to sign in…"), lines.join(" | "));
-    check(lines.includes("https://claude.ai/oauth/authorize?x=<redacted>"), `a token-shaped value is redacted from progress: ${lines.join(" | ")}`);
+    check(!lines.some(line => line.includes("https://") || line.includes("eyJsecret")), `an unverified URL is not sent as sign-in progress: ${lines.join(" | ")}`);
     const listed = appsOf(await request(target, { op: "agent-apps" })).find(app => app.name === "claude")!;
     check(listed.state === "signed-in" && listed.version === "9.8.7", "the list reads the new state");
   }
@@ -458,17 +527,19 @@ async function standardCells() {
   }
   // Cell 6: the webview can name an application and nothing else.
   {
-    for (const body of [{ op: "agent-app-install", name: "claude", script: "https://example.com/x.sh" }, { op: "agent-app-install", name: "../claude" }, { op: "agent-app-sign-in" }, { op: "agent-apps", refresh: "yes" }]) {
+    for (const body of [{ op: "agent-app-install", name: "claude", script: "https://example.com/x.sh" }, { op: "agent-app-install", name: "../claude" }, { op: "agent-app-sign-in" }, { op: "agent-apps", refresh: "yes" }, { op: "agent-app-install", name: "claude", replace: true }, { op: "agent-app-install", name: "codex", replace: "yes" }]) {
       const end = resultOf(await request(target, body));
       check(end.ok === false && end.error?.code === "BAD_REQUEST", `refused ${JSON.stringify(body)}`);
     }
+    const replace = resultOf(await request(target, { op: "agent-app-install", name: "codex", replace: true }));
+    check(replace.ok === false && replace.error?.native?.code === "CODEX_REPLACE_FAILED", `replacement is refused on ${process.platform}: ${JSON.stringify(replace)}`);
     const unknown = resultOf(await request(target, { op: "agent-app-install", name: "nonesuch" }));
     check(unknown.ok === false && unknown.error?.code === "TARGET_NOT_FOUND", JSON.stringify(unknown));
   }
   // Cell 7: when the app's process ends mid sign-in, the harness's process group ends with it.
   {
     writeFileSync(join(target.home, ".local", "bin", "codex"), `#!/bin/sh\ncase "$1 $2" in\n  "--version ") echo "codex-cli 0.1.0";;\n  "login status") exit 1;;\n  "login ") echo "Starting local login server"; exec sleep 600;;\nesac\n`, { mode: 0o700 });
-    const app = spawn("/bin/sh", ["-c", `printf '%s\\n' '{"op":"agent-app-sign-in","name":"codex"}' | "$0" "$1" daemon desktop > /dev/null 2>&1 & wait`, node, cli], { env: target.env, cwd: target.dir, stdio: "ignore" });
+    const app = spawn("/bin/sh", ["-c", `printf '%s\\n' '{"op":"agent-app-sign-in","name":"codex"}' | "$0" "$1" daemon desktop > /dev/null 2>&1 & wait`, node, cli], { env: smokeTelemetryEnv(target.env), cwd: target.dir, stdio: "ignore" });
     const deadline = Date.now() + 30_000;
     const sleepers = () => readdirSync("/proc").filter(pid => /^\d+$/.test(pid)).filter(pid => { try { return readFileSync(`/proc/${pid}/environ`, "utf8").split("\0").includes(`HOME=${target.home}`) && readFileSync(`/proc/${pid}/comm`, "utf8").trim() === "sleep"; } catch { return false; } });
     if (process.platform === "linux") {
@@ -499,7 +570,7 @@ async function routingCells(target: Isolated) {
     const nativeState = join(target.dir, "native-state");
     writeFileSync(nativeState, "activating\n");
     writeFileSync(join(target.dir, "native", "systemctl"), `#!/bin/sh\nif [ "$*" = "--user show-environment" ]; then printf 'HOME=%s\\nXDG_CONFIG_HOME=%s\\n' "$HOME" "$XDG_CONFIG_HOME"; exit 0; fi\nif [ "$*" = "--user show --no-pager --property=ActiveState --value cotal-daemon.service" ]; then cat "${nativeState}"; exit $?; fi\nprintf '%s\\n' "$*" >> "${systemctlCalls}"\nexit 99\n`, { mode: 0o700 });
-    const identity = spawnSync(node, ["--input-type=module", "-e", `import { installedDaemonIdentity } from ${JSON.stringify(new URL("../dist/daemon/install.js", import.meta.url).href)}; installedDaemonIdentity({ state: process.argv[1] }, undefined, process.argv.slice(2));`, paths.state, node, cli, "daemon", "serve"], { env: target.env, encoding: "utf8" });
+    const identity = spawnSync(node, ["--input-type=module", "-e", `import { installedDaemonIdentity } from ${JSON.stringify(new URL("../dist/daemon/install.js", import.meta.url).href)}; installedDaemonIdentity({ state: process.argv[1] }, undefined, process.argv.slice(2));`, paths.state, node, cli, "daemon", "serve"], { env: smokeTelemetryEnv(target.env), encoding: "utf8" });
     check(identity.status === 0, `fixture identity is readable: ${identity.stderr}`);
     const activating = resultOf(await request(target, { op: "agent-app-install", name: "claude" }));
     check(!activating.ok && activating.error?.native?.code === "APP_OWNER_CHECKING", "systemd activation without a socket or lock never falls back");
@@ -528,7 +599,12 @@ async function routingCells(target: Isolated) {
         for (let newline; (newline = buffer.indexOf("\n")) !== -1; buffer = buffer.slice(newline + 1)) {
           const wire = JSON.parse(buffer.slice(0, newline)) as { id: string; v: number; op: string; appVersion?: string };
           const { id, v, op } = wire;
+          if (op === "status") {
+            peer.write(`${JSON.stringify({ id, v, ok: true, result: { state: "ready", protocol: v, version: "0.183.1", pid: process.pid, managers: [] } })}\n`);
+            continue;
+          }
           ops.push(op);
+          assert.equal(wire.appVersion, "0.183.1", "agent app operations use the compatible service's version");
           if (dropMutation && op === "agent-app-sign-in") { peer.destroy(); return; }
           if (refusal) {
             assert.equal(Object.keys(wire)[2], "appVersion");

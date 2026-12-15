@@ -1,0 +1,2 @@
+# Fixture-only registry endpoint projection over covered instances, covered literals and unprojected denies.
+smoke:registry-covered-only

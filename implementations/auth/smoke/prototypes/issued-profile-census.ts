@@ -9,7 +9,7 @@ import {
   eptStreamName, eptReqStreamName, epwStreamName,
   channelBucket, presenceBucket, membershipBucket, deliveryBucket, managerBucket,
   membersBucket, aclBucket, epAuthBucket, recordsBucket, sessionsBucket, anycastBucket, transferBucket, objectStoreStream,
-  artifactBucket, artifactIndexBuckets,
+  artifactBucket, artifactIndexBuckets, displayLabelStream, displayLabelBucket,
   type Profile, type MintOpts, type MintPrincipal, type EpCapability,
 } from "@cotal-ai/core";
 import { calloutPermissions } from "../../src/permissions.js";
@@ -53,6 +53,7 @@ export async function profileFixtures(space: string): Promise<ProfileFixture[]> 
     provisioner: () => one("provisioner"),
     deprovisioner: () => one("deprovisioner", { deprovisionTarget: { principal: "local.worker", lifecycleUid: uid } }),
     "retirement-requester": () => one("retirement-requester", { retirementRequester: { owner: "local", actor: "census", uid, target: { owner: "local", actor: "worker", lifecycleUid: uid } } }),
+    "presence-keeper": () => one("presence-keeper", { presenceKeeper: { owner: "local", actor: "worker", lifecycleUid: uid } }),
     "lifecycle-executor": () => one("lifecycle-executor", { lifecycleExecutor: { owner: "local", actor: "worker", lifecycleUid: uid, alias: "worker" } }),
     "endpoint-serve-executor": () => one("endpoint-serve-executor", { endpointServeExecutor: { endpoint: "manager", instanceId: instance } }),
     operator: () => one("operator"), purger: () => one("purger"),
@@ -61,6 +62,7 @@ export async function profileFixtures(space: string): Promise<ProfileFixture[]> 
     delivery: () => one("delivery"), "membership-rw": () => one("membership-rw"),
     "space-quiescence-reader": () => one("space-quiescence-reader"),
     probe: () => one("probe"), "channel-writer": () => one("channel-writer"), "channel-purger": () => one("channel-purger"),
+    "static-label-purger": () => one("static-label-purger"),
     teardown: () => one("teardown"), "issued-store-recreate": () => one("issued-store-recreate"),
     "membership-store-recreate": () => one("membership-store-recreate"),
     "control-caller-privileged": () => one("control-caller-privileged"),
@@ -194,6 +196,7 @@ export function streamSubjects(space: string): Record<string, string> {
     [`KV_${aclBucket(space)}`]: kv(aclBucket(space)),
     [`KV_${epAuthBucket(space)}`]: kv(epAuthBucket(space)),
     [`KV_${recordsBucket(space)}`]: kv(recordsBucket(space)),
+    [displayLabelStream(space)]: kv(displayLabelBucket(space)),
     // The issued-authority stores (SPEC 13.15) and the run admission store (SPEC 14.8): the
     // `issuer` and `run-admitter` profiles write them, so a ceiling carrying those grants is
     // checked for the write-plus-raw-read overlap like any other.
@@ -269,11 +272,14 @@ export const TRUSTED_PROFILES: readonly Profile[] = Object.freeze([
   // The delivery daemon's artifacts store and sweep credentials: a write plus a body-selected read
   // on the index buckets, so never a peer's.
   "artifact-data", "artifact-sweeper",
-  "teardown", "issued-store-recreate", "channel-writer", "channel-purger", "membership-rw", "deployer", "goal-writer",
+  "teardown", "issued-store-recreate", "channel-writer", "channel-purger", "static-label-purger", "membership-rw", "deployer", "goal-writer",
   "session-ledger", "session-serving", "run-mediator", "run-operator", "remote-manager",
   "lifecycle-executor", "endpoint-serve-executor", "endpoint-serve", "control-caller-privileged",
   "control-caller-admin", "backup", "restore", "endpoint-evictor", "retirement-requester",
   "issuer", "run-admitter", "transfer-writer", "transfer-reader",
+  // The sleeping agent's presence heartbeat: one exact key, minted by the holding manager, so
+  // never a peer's credential.
+  "presence-keeper",
   // The registry's reads: the evidence store stream-wide, so never a peer's.
   "registry-reader", "space-quiescence-reader",
   // The operator/embedding host holds this one-shot credential only for a stopped-space

@@ -83,18 +83,28 @@ function Wait-Window($path) {
   Screenshot 'window-timeout.png'
   throw 'Cotal did not present one top-level window.'
 }
-function Shortcuts($path) {
-  $roots = @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('CommonDesktopDirectory'), [Environment]::GetFolderPath('StartMenu'), [Environment]::GetFolderPath('CommonStartMenu'))
-  $links = @($roots | Where-Object { Test-Path $_ } | ForEach-Object { Get-ChildItem $_ -Filter 'Cotal.lnk' -Recurse })
-  if ($links.Count -lt 2) { throw 'Start menu and desktop shortcuts are required.' }
+function Shortcuts($path, $kind) {
+  # NSIS installs for the current user and the MSI per machine, so each must put its links in its own scope. The Start
+  # menu link may sit in a subfolder; a desktop link must sit on the desktop itself.
+  $scope = @{ nsis = @('StartMenu', 'Desktop'); msi = @('CommonStartMenu', 'CommonDesktopDirectory') }[$kind]
+  $places = [ordered]@{ "$kind Start menu" = @{ root = $scope[0]; recurse = $true }; "$kind desktop" = @{ root = $scope[1]; recurse = $false } }
   $shell = New-Object -ComObject Shell.Application
   $wsh = New-Object -ComObject WScript.Shell
-  foreach ($link in $links) {
+  $all = @()
+  $wrong = @()
+  foreach ($place in $places.Keys) {
+    $root = [Environment]::GetFolderPath($places[$place].root)
+    $links = @(if ($root -and (Test-Path $root)) { Get-ChildItem $root -Filter 'Cotal.lnk' -Recurse:$places[$place].recurse })
+    if ($links.Count -ne 1) { $wrong += "Expected one $place shortcut in $root, found $($links.Count)." }
+    $all += $links
+  }
+  if ($wrong) { throw "$($wrong -join ' ') Found: $(if ($all) { $all.FullName -join ', ' } else { 'none' })" }
+  foreach ($link in $all) {
     if ($wsh.CreateShortcut($link.FullName).TargetPath -ne $path) { throw "Wrong shortcut target: $($link.FullName)" }
     $item = $shell.Namespace($link.DirectoryName).ParseName($link.Name)
     if ($item.ExtendedProperty('System.AppUserModel.ID') -ne 'ai.cotal.desktop') { throw "Wrong shortcut identity: $($link.FullName)" }
   }
-  return $links.FullName
+  return $all.FullName
 }
 function Check-LoginScope($path) {
   $userRun = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
@@ -187,7 +197,7 @@ foreach ($kind in $(if ($LoginScopeOnly) { @('nsis') } else { @('nsis', 'msi') }
       $installed = $false
       return
     }
-    $links = @(Shortcuts $path)
+    $links = @(Shortcuts $path $kind)
     $links | Set-Content (Join-Path $out "$kind-shortcuts.txt")
     $launch = Start-Process -FilePath $path -PassThru -RedirectStandardOutput (Join-Path $out "$kind-stdout.log") -RedirectStandardError (Join-Path $out "$kind-stderr.log")
     $launch.Id | Set-Content (Join-Path $out "$kind-launched-pid.txt")
@@ -287,9 +297,10 @@ foreach ($kind in $(if ($LoginScopeOnly) { @('nsis') } else { @('nsis', 'msi') }
       $p.WaitForExit()
     }
     if ($p.ExitCode -notin @(0, 3010)) {
-      # The NSIS uninstaller's refusal (21) records which step refused and the line it printed.
+      # The NSIS uninstaller's refusal (21) records which step refused and the line it printed. Only the
+      # nsis pass reads it: the msi pass runs after it, and a record left by an NSIS refusal is not its reason.
       $why = Join-Path $env:LOCALAPPDATA 'CotalSetup\uninstall-message.txt'
-      $reason = if (Test-Path -LiteralPath $why) { ": $((Get-Content -Raw -LiteralPath $why).Trim())" } else { '' }
+      $reason = if ($kind -eq 'nsis' -and (Test-Path -LiteralPath $why)) { ": $((Get-Content -Raw -LiteralPath $why).Trim())" } else { '' }
       throw "$kind uninstall exited $($p.ExitCode)$reason"
     }
     foreach ($link in $links) { if (Test-Path $link) { throw "Shortcut remains: $link" } }

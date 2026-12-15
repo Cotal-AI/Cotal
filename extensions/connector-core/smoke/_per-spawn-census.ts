@@ -29,10 +29,10 @@ export function* sources(dir: string): Generator<string> {
   }
 }
 
-/** A per-spawn assignment, matched BY SHAPE. Four forms, because the connectors use four:
- *  `env.COTAL_X = v`, a `COTAL_X: v` entry, a computed `[IDENT]: v` key, and a bracket-string
- *  `env["COTAL_X"] = v`. Matching the ASSIGNMENT rather than a bare mention is what keeps a doc
- *  comment or an import from registering as a producer.
+/** A per-spawn assignment, matched BY SHAPE: `env.COTAL_X = v`, a `COTAL_X: v` entry, a computed
+ *  `[IDENT]: v` key, a bracket-string `env["COTAL_X"] = v`, or `env[IDENT] = v`. Matching the
+ *  ASSIGNMENT rather than a bare mention is what keeps a doc comment or an import from
+ *  registering as a producer.
  *
  *  WHY THE COMPUTED FORM RESOLVES A MAP AND NOT A NAME. This pattern was once literally
  *  `/\[(LAUNCH_MATERIAL_ENV)\]\s*:/`, with the constant baked into the regex. That did not miss a
@@ -62,6 +62,7 @@ export const ASSIGN = [
   /^\s*(COTAL_[A-Z0-9_]+):\s/gm,
   /\[([A-Za-z_$][\w$]*)\]\s*:/g,
   /\benv\[\s*["'](COTAL_[A-Z0-9_]+)["']\s*\]\s*=/g,
+  /\benv\[\s*([A-Za-z_$][\w$]*)\s*\]\s*=(?!=|>)/g,
 ];
 
 /** Every `COTAL_` name a connector source assigns per spawn, mapped to the first file that assigns

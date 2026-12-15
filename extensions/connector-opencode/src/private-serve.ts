@@ -10,6 +10,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { SEAT_DB_ENV, SEAT_USERNAME_ENV } from "./seat-own-env.js";
 
 /** The whole read, from the server's start to its stop. */
 const LIST_MS = 15_000;
@@ -61,7 +62,7 @@ export async function readPrivateServe<T>(o: PrivateServe, read: (serve: ServeRe
   const controller = new AbortController();
   const server = spawn(o.bin, ["serve", "--hostname", "127.0.0.1", "--port", o.port], {
     cwd: o.cwd,
-    env: { ...o.env, OPENCODE_SERVER_USERNAME: "opencode", OPENCODE_SERVER_PASSWORD: password, OPENCODE_DB: join(data, "opencode.db") },
+    env: { ...o.env, [SEAT_USERNAME_ENV]: "opencode", OPENCODE_SERVER_PASSWORD: password, [SEAT_DB_ENV]: join(data, "opencode.db") },
     stdio: ["ignore", "pipe", "ignore"], windowsHide: true,
     // Its own process group, so the stop below reaches what the server started too.
     detached: process.platform !== "win32",

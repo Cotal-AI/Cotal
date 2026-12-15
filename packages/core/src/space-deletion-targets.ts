@@ -1,6 +1,6 @@
 import {
   aclBucket, anycastBucket, artifactBucket, channelBucket, chatStream, deliveryBucket, dlvStream, dmStream,
-  inboxStream, isTransferStream, managerBucket, membershipBucket, membersBucket,
+  displayLabelStream, inboxStream, isTransferStream, managerBucket, membershipBucket, membersBucket,
   objectStoreStream, presenceBucket, taskStream,
 } from "./subjects.js";
 import { endpointPlaneStreamNames } from "./endpoint-binding.js";
@@ -13,8 +13,12 @@ export function spacePluginStreams(space: string): readonly string[] {
   return [pluginChannelStream(space)];
 }
 
-/** Native streams belonging to one space, including the backing streams of its KV and object buckets.
- * A plugin or transfer stream is included only when its exact name was observed on this broker. */
+/** An optional owned stream can enter the exact deletion set only when observed. */
+export function isOptionalSpaceDeletionStream(space: string, name: string): boolean {
+  return name === displayLabelStream(space) || spacePluginStreams(space).includes(name) || isTransferStream(space, name);
+}
+
+/** Native streams belonging to one space, including the backing streams of its KV and object buckets. */
 export function spaceDeletionStreams(space: string, observedNames: readonly string[] = []): string[] {
   const base = [
     chatStream(space), eventPayloadStream(space), dmStream(space), taskStream(space), inboxStream(space), dlvStream(space),
@@ -23,6 +27,6 @@ export function spaceDeletionStreams(space: string, observedNames: readonly stri
     `KV_${deliveryBucket(space)}`, `KV_${managerBucket(space)}`,
     ...endpointPlaneStreamNames(space), objectStoreStream(artifactBucket(space)), ...artifactIndexStreamNames(space),
   ];
-  return [...base, ...spacePluginStreams(space).filter((name) => observedNames.includes(name)),
+  return [...base, ...[...spacePluginStreams(space), displayLabelStream(space)].filter((name) => observedNames.includes(name)),
     ...observedNames.filter((name) => isTransferStream(space, name))];
 }

@@ -68,6 +68,8 @@ product coordinates:
 | Linux host update with a foreign-UID container's bare `cotal supervise` | 1 |
 | Linux npm upgrade followed by interruption during a connector snapshot copy and two self-update retries | 1 |
 | Existing project `.cotal` trust across `status`, foreground `spawn`, background Manager `spawn --detach`, prepared spaces, symlinks and untrusted-project refusals on all three platforms, from the frozen predecessor and from pinned 0.182.1 | 6 |
+| Windows npm self-update from pinned source 0.182.1 on a drive root another account owns, refused and rolled back | 1 |
+| Windows npm self-update from pinned source 0.182.1 with a config folder the Users group may delete from, refused and rolled back | 1 |
 | The target release's own manual updater to a synthetic next version, with the service installed, on all three platforms | 3 |
 | The target release's own manual updater to a synthetic next version after stopping the installed native service, on all three platforms | 3 |
 | POSIX manual updater to a synthetic next version with the recorded user service disabled (`systemctl --user disable --now` on Linux, `launchctl disable` + `launchctl bootout` on macOS), staying stopped and reporting `service is disabled; not started` | 2 |
@@ -94,6 +96,34 @@ a symbolic link or Windows junction, and refusals for unregistered pre-existing 
 projects created after the update. The refusal prints `cotal.cmd trust` on Windows and `cotal trust`
 elsewhere. A failure during preparation still stops every stack the cell started.
 
+The Windows rollback cell stays on the runner's own drive instead of the runner profile. Its root is
+owned by another account, which the published CLI refuses for connector retention after npm has
+replaced the package. The cell requires exit code 1, that refusal, the message that the source
+release was restored and reconciled, the source version selected, every extension at the source
+version, a working `status` and no recovery record. It also records the folders npm left in the
+prefix, with the version each one declares, and every process that mapped a native file under the
+prefix while the update ran. Those two records are not graded, so a leftover folder or a mapped file
+does not fail the cell. The cell proves that a refused update restores the source and leaves it
+working. It does not prove that the prefix is clean afterwards, and it does not show which process
+held a native file. If the runner's drive root is not owned by another account, the cell does not
+run. It reports a skip with the drive and owner as its reason. The summary counts the skip and names
+it in its first lines, a skip does not fail the summary, and it never counts as a full upgrade
+acceptance. Only this cell may report a skip, and only the cell itself sets it.
+
+Every Windows npm cell that runs an update also records the temporary package folders npm left in the
+prefix after its last update call, with the version each declares and the native files inside. The
+record is in the cell's report and log, is not graded, and cannot fail a cell.
+
+A second Windows rollback cell does not depend on the runner image. Before the update it makes a folder in
+the config that the Users group may delete from, with `icacls` on a folder the account owns, which needs no
+administrator right. The published CLI refuses that folder through the same access check as the drive root,
+and the cell requires that refusal, that it came after the package was replaced, and the same restore results
+as the drive-root cell. Its report says when the product refused: after replacement with the rollback run, or
+before replacement with no rollback run, which fails the cell. It also states that the drive-root owner case is a
+unit test only. It never skips. It proves the refusal and the restore for an unsafe folder inside the
+config. The drive-root owner case is covered by the unit test of the access check and by the first cell
+when the runner's drive root is owned by Network Service.
+
 The killed-updater cells use the installed target's public updater and native service. They hold the
 snapshot owner alive with `SIGSTOP`, verify that custody remains held, then kill that owner.
 The public `ps` command must recover and the hosted Manager must answer without a repair command.
@@ -112,6 +142,42 @@ The census verifies the archived observation hashes and
 rechecks the final state rather than trusting the updater's success output. A missing recovery record
 or its hash-verified JSON-null clear is healthy; a paused, unreadable or unobserved record is not.
 These are separate from unattended scheduler cells. A failed manual service update stays red until fixed.
+
+The Linux `aged-state` cell seeds the published 0.192.0 CLI and the legacy desktop connector
+folder before seeding the published 0.194.0 desktop runtime. The native CLI scheduler installs the
+target on its normal tick. The cell ages the release hold and next-attempt times to make that tick
+due, as in the other scheduler cells. If the scheduler succeeds but leaves a source-generation
+Manager running, the cell records that handoff and waits up to 330 seconds for a Manager that hosts
+nothing to move to the target by itself. For a Manager that still hosts something after that, it runs
+`cotal daemon stop --yes` and `cotal daemon start` in the same home. This exercises the target with
+the existing broker records.
+A failed scheduler attempt stays red. On a published phase the cell first reads the desktop package digest
+from the release. The desktop build attaches that package after the release is cut, so the step reads the
+release every 30 seconds, up to 70 times, and fails with the missing-digest message and the time it waited
+if the digest is still not listed. A failed read is never skipped and no unchecked package is used. The job
+limit for this cell is 60 minutes, 30 more than the other Linux cells. The cell also replaces the separate desktop runtime. For a candidate, the verified npm
+closure is arranged in the desktop runtime layout. Both services use the runner's systemd user
+manager. The desktop control space makes its connector result observable even when the aged
+space cannot start.
+
+| Parameter | Default | Reason |
+|---|---:|---|
+| `--history-revisions` | 524,000 | Match the reported records-bucket sequence. Keep distinct live keys so a full scan must read the history. |
+| `--workflow-runs` | 240 | About ten runs a day across three weeks. |
+| `--running-workflows` | 8 | Include a small set of interrupted runs for take-back to inspect. |
+| `--registered-managers` | 6 | The real hosted Manager and five peer registration records in the aged space. |
+| `--cli-hosted-spaces` | 2 | Keep a smaller signed-in space on the same CLI service. |
+| `--broker-rtt-ms` | 220 | Reproduce the upper part of the reported range with a fixture-only TCP proxy. |
+| `--retained-credential-rows` | 480 | Reproduce the registration barrier's historical renewal work in batches of 16. |
+| `--predecessor-goals` | 55 | Reproduce about 12 seconds of serial goal status reads at the fixture RTT. |
+| `--ready-ms` | 220,000 | Allow the evidence to include two missed 90-second starts and a retry. |
+| `--stable-ms` | 180,000 | Require three minutes of successful Manager status and inventory replies with unchanged PIDs and restart counts. |
+
+The fixture uses the stock issuer's 60-second run-operator credential from
+`implementations/auth/src/service-manager-runs.ts`. There is no renewal during a scan.
+The report includes the measured round trip, startup status with restart counts, Manager logs,
+and the result of launching and observing a seat through the installed CLI. Failed observations
+remain release-matrix failures.
 
 The next-hop cells install the same candidate artifact as the ordinary packed cells, then invoke that
 installed candidate's public manual updater. The synthetic target comes from the same immutable source,
@@ -164,7 +230,30 @@ launch contract. The participant stack includes the real delivery-admin endpoint
 It must complete the update. Its test-only launcher retains the child's full stdout, stderr and
 exit result, plus the Manager's launch request and owned log, before cleanup. Missing or unreadable
 diagnostics are recorded explicitly. Console bearer tokens and JWTs are redacted in uploaded logs.
+Before any cell uploads its evidence, a step counts whole nkey seeds, PEM blocks and JWTs in it and
+prints only the counts. It recognises gzip, zip, xz and zstd files by their first bytes and counts
+them without reading them. The evidence is uploaded only when all three counts are 0. A seed cut
+short in a log is not counted. `-----BEGIN` counts a whole creds file.
 Launch failure remains a failed cell, not a consent result.
+For Linux sources that support hosted Manager retention, stop consent does not stop the owned seat.
+The cell checks that the same principal and lifecycle remain running on an answering Manager after
+the update. The stand-in answers one request before the update. After the service and the Manager
+both report the target, a second request must be answered once by the same seat and lifecycle. The
+receipt records each step and the four versions before and after as fixed words. The stand-in is
+not a connector the live mover moves, so the receipt states that no live worker move was reached.
+The cell reads for up to 300 seconds, a budget for the background service to replace a retained
+Manager. A read that ends without the target fails the cell as not reached, and the second request
+is not sent.
+The pinned 0.164.10 consent chain continues to require the earlier seat to have ended.
+
+A separate dispatch-only workflow, `0.206.0 transition reading`, runs the same cell from source
+0.206.0 to a dispatched candidate twice: once with a sleeping workflow run on the hosted Manager and
+once without. It takes the commit and the Upgrade matrix run that packed its candidate, and checks
+that the downloaded candidate names that commit. Each run records fixed words: how the update was
+admitted, what the background service did to the Manager as read from its own log lines, the
+Manager version and the workflow and seat state before and after. The control passes when the
+Manager moved and the seat answered once. The workflow run is a measurement of what main does and is
+never graded as an update pass. It is not part of the release matrix.
 
 Every cell that installs a native daemon collects evidence before updating and again before any
 cleanup, including when the update fails or times out. It retains the service's own log, and on
@@ -179,6 +268,21 @@ capture on macOS has a 15-second deadline to allow for slow CLI startup on a bus
 artifact records the start and finish times. A timeout still fails the independent final-state check.
 Missing, unreadable, timed-out or truncated observations remain explicit. Diagnostics never turn an
 update failure into a pass.
+
+When a recorded call prints `waiting for another cotal command (pid <id>) to finish changing this
+installation`, or is five seconds from its timeout, the cell also records who holds the closure
+lock while the call is still running. On Linux the call's `lockHolder` entry holds the named
+process and its parents up to pid 1, each with its parent pid, start time and command line, and
+one extra daemon snapshot named `during-wait-<n>` or `at-timeout-<n>` that includes
+`.update-closure.lock` and the daemon log as they are at that moment. A command line is recorded
+by shape: program and path arguments by file name, flag names without their values, short
+lowercase words that do not follow a flag, and `<arg>` for anything else. No environment or working
+directory is recorded. On macOS and Windows the record says that nothing was captured on that
+platform. A part that cannot be read is recorded as a failed capture, with the reason. The capture
+never changes a call's result, exit code, timeout or elapsed time. After the call ends the cell
+waits at most five seconds for a capture, and a part that has not finished by then is recorded as
+failed next to the parts that did.
+
 The daemon-hosted consent failure tracked in [#6822](https://github.com/Cotal-AI/Cotal/issues/6822)
 is a product failure, not a known refusal.
 The standalone cell starts with `up --detach` and records its
@@ -211,11 +315,21 @@ Both public latest resolutions must match the frozen target. The published next-
 explicit paired synthetic target while retaining the public source bytes. If a newer release supersedes
 the frozen public target, the cell fails rather than certifying the wrong version.
 
-Each cell runs in a fresh disposable hosted runner. The release matrix admits all 53 required
-product cells concurrently, so a macOS queue does not consume a workflow-wide slot needed by Linux
-or Windows. GitHub runner availability still controls when a job starts. The six native builders
-retain their separate concurrency limit. Artifact timestamps record actual durations; neither the
-workflow limit nor the per-job timeout is a publication-time guarantee.
+Each cell runs in a fresh disposable hosted runner. The release matrix has 56 required product
+cells in two jobs with the same steps. The cells that run on an arm64 Mac form their own job, which
+runs at most four at a time, because hosted arm64 Mac machines are short and the release's own
+Mac jobs need two of them as well. The other 38 cells are admitted concurrently. The summary job
+waits for both jobs and requires every cell. GitHub runner availability still controls when a job
+starts. The five native builders off arm64 Mac retain their separate concurrency limit. The arm64 Mac
+builder is a job of its own, because the host sometimes gives it no machine and ends it after about 15
+minutes with no step run. Its first step records that it got a machine. When that record is missing,
+and the run was not cancelled, one retry runs on the same label with the same steps in the same run.
+The candidate is packed from whichever of the two succeeded. A builder that ran and failed is not
+retried. The summary records what both jobs reported. After a retry that succeeded, the run's
+conclusion still reads cancelled or failure, because the first builder stays a cancelled job. Read the
+result of the `release-summary` job and its census of required, passed and failed cells instead.
+Artifact timestamps record
+actual durations; neither the workflow limit nor the per-job timeout is a publication-time guarantee.
 
 ## Exclusions
 
@@ -266,6 +380,16 @@ node scripts/automatic-update-platform-baseline.mjs --source <source-version> --
 node scripts/automatic-update-platform-baseline.mjs --summary ./upgrade-evidence
 ```
 
+Run the aged cell on a disposable Linux account with a real systemd user manager, a private
+`TMPDIR`, Node 24, NATS Server on `PATH`, and built dependencies for `@cotal-ai/auth`:
+
+```sh
+node --import tsx scripts/automatic-update-platform-baseline.mjs --state aged-state --real-systemd true --source 0.192.0 --expected-target 0.195.0 --output ./aged-evidence
+```
+
+For a version PR candidate, pass `--candidate <packed-closure>` and set `--expected-target` to its
+version. The cell uses the same isolated registry as other candidate updates.
+
 You can also pass a symlink to the matrix driver in these commands. Leave
 `--preserve-symlinks-main` off when the symlink is outside `scripts/`, so Node can resolve the
 driver's imports from the script directory.
@@ -307,6 +431,14 @@ and digest, loaded job, runner creation identity, completion, exit, job/source r
 generation. A terminal success alone does not establish custody cleanup. Unknown custody retains
 the service for disposable-runner teardown. Off-before-tick and killed-before-result modes remain
 available in the scoped candidate-A diagnostic campaign.
+
+The macOS hosted Manager check installs the stock LaunchAgent into a disposable runner's GUI
+domain and hosts a PTY agent in a signed-in test mesh. It records kernel start times for the
+daemon, Manager and agent, observes the Manager lease at the broker and exchanges sequenced
+messages with the agent during the update. The published-source checks use the released 0.192.0
+and 0.193.1 npm packages and let the fixture task finish before verifying the first activation. A
+separate retained-source check requires activation with the same Manager and agent processes while
+the task is still running, then verifies adoption after launchd restarts a crashed daemon.
 
 The scheduler cells observe automatic-update eligibility for at most 90 seconds after the daemon
 answers, on Linux and macOS, before aging any clock or starting the upgrade observation. Readiness

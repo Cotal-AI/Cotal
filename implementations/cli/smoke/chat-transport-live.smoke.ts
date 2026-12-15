@@ -4,7 +4,7 @@
  * scratch directory. Run: pnpm smoke:chat-transport:live (build the CLI first).
  */
 import { spawn, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { isReachable, setupSpaceStreams } from "@cotal-ai/core";
@@ -15,8 +15,9 @@ const root = process.env.CHAT_TRANSPORT_EVIDENCE ?? mkdtempSync(join(tmpdir(), S
 mkdirSync(root, { recursive: true, mode: 0o700 });
 const cli = resolve(import.meta.dirname, "../../../bin/dist/cotal.js");
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_") && key !== "HOME" && !key.startsWith("XDG_")));
-Object.assign(env, { HOME: join(root, "home"), COTAL_HOME: join(root, "cotal"), XDG_CONFIG_HOME: join(root, "config"), XDG_RUNTIME_DIR: join(root, "runtime"), COTAL_SKIP_CONNECTOR_SEED: "1" });
-for (const name of ["home", "cotal", "config", "runtime"]) mkdirSync(join(root, name), { recursive: true, mode: 0o700 });
+const home = mkdtempSync(join(root, "home-"));
+Object.assign(env, { HOME: home, USERPROFILE: home, LOCALAPPDATA: home, DO_NOT_TRACK: "1", COTAL_HOME: join(root, "cotal"), XDG_CONFIG_HOME: join(root, "config"), XDG_RUNTIME_DIR: join(root, "runtime"), COTAL_SKIP_CONNECTOR_SEED: "1" });
+for (const name of ["cotal", "config", "runtime"]) mkdirSync(join(root, name), { recursive: true, mode: 0o700 });
 const port = await freePort();
 const server = `nats://127.0.0.1:${port}`;
 const space = "chat-transport";
@@ -237,6 +238,7 @@ try {
   await setupSpaceStreams({ servers: seedServer, space });
 } finally { await seed.stop(); }
 
+check("ordinary transport checks create no telemetry identity", !existsSync(join(home, process.platform === "win32" ? "Cotal" : ".cotal", "telemetry.json")));
 const intake = await openTelemetryIntake();
 const name = "fixture-private-lost-chat";
 srv = broker("before-loss");
@@ -253,6 +255,7 @@ try {
   check("the chat ends itself after losing its inbox and confirms its connection close",
     lost.child.exitCode === 5 && end?.close?.connectionClosed === "confirmed" && end.close.lost?.includes("its inbox is gone") === true,
     { exit: lost.child.exitCode, lost: Boolean(end?.close?.lost), closed: end?.close?.connectionClosed });
+  await intake.waitForCommand();
   const events = intake.received.filter(event => event.event === "command"), [event] = events;
   check("confirmed session loss reports a fixed failure without private close details",
     events.length === 1 && event?.command === "chat" && event.exitCode === 5 && event.outcome === "error" &&

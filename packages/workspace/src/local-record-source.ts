@@ -54,9 +54,9 @@ export function readLocalRecordSource(path: string, limit = LOCAL_INPUT_LIMIT, p
     if (code === "ENOENT") return undefined;
     if (code === "EACCES" || code === "EPERM") {
       const folder = unsearchableFolder(path);
-      throw new CommandFailure("refused", "PERMISSION_DENIED", folder ? `${folder} cannot be read by this account (${code}), so ${path} was not read` : `${path} cannot be read by this account (${code})`, { target: { path, ...(folder ? { folder } : {}) }, remedy: folder ? `make it readable by you, for example with chmod u+rx ${shellPath(folder)}` : `make it readable by you, for example with chmod u+r ${shellPath(path)}` });
+      throw new CommandFailure("refused", "PERMISSION_DENIED", folder ? `${folder} cannot be read by this account (${code}), so ${path} was not read` : `${path} cannot be read by this account (${code})`, { cause: error, target: { path, ...(folder ? { folder } : {}) }, remedy: folder ? `make it readable by you, for example with chmod u+rx ${shellPath(folder)}` : `make it readable by you, for example with chmod u+r ${shellPath(path)}` });
     }
-    throw new CommandFailure("refused", "PERMISSION_DENIED", posix ? `the local record source ${path} could not be opened without following links` : `the local record source ${path} could not be opened`, { target: { path } });
+    throw new CommandFailure("refused", "PERMISSION_DENIED", posix ? `the local record source ${path} could not be opened without following links` : `the local record source ${path} could not be opened`, { cause: error, target: { path } });
   }
   try {
     const before = fstatSync(fd);
@@ -74,7 +74,7 @@ export function readLocalRecordSource(path: string, limit = LOCAL_INPUT_LIMIT, p
       });
     }
     if (before.size > limit) throw new CommandFailure("refused", "SCHEMA_INVALID", "local record input exceeds its byte limit", { target: { path } });
-    const bytes = Buffer.alloc(limit + 1);
+    const bytes = Buffer.alloc(Math.min(limit, before.size) + 1);
     let length = 0;
     while (length < bytes.length) { const count = readSync(fd, bytes, length, bytes.length - length, null); if (!count) break; length += count; }
     const after = fstatSync(fd);

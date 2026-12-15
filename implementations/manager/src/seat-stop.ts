@@ -1,8 +1,9 @@
 import { assertValidName, clearGoalIndex, clearSpaceHistory, commitGoalResult, DEFAULT_SERVER, deprovisionTargetPrincipal, describeCleanupFailures, DEV_OWNER, EpEnvelopeError, fenceLifecycleAcl, isChannelFamily, isConcreteChannel, managedRetirementOpId, mintCreds, newIdentity, parsePrincipalKey, principalKey, rejectionText, transitionGoal } from "@cotal-ai/core";
 import type { CleanupFailure, ControlReply, Presence } from "@cotal-ai/core";
-import { agentLifecycleSecretFilePaths } from "@cotal-ai/workspace";
+import { agentLifecycleSecretFilePaths, findMesh } from "@cotal-ai/workspace";
 import { controlShutdown } from "./control-shutdown.js";
 import { removeInlineSnapshot } from "./launch.js";
+import { recordsItsStop, unendedRecorded } from "./runtime/linux-stop.js";
 import { noteModelSet } from "./seat-model.js";
 import { withTimeout } from "./manager-timeout.js";
 import type { FreeSlotCause, Manager } from "./manager.js";
@@ -11,6 +12,10 @@ import type { ManagedAgent } from "./seat-types.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 import type { ManagerParts } from "./manager-parts.js";
+
+function provesRecordedProcesses(a: ManagedAgent): boolean {
+  return recordsItsStop(a.handle);
+}
 
 /** The stop family of {@link FreeSlotCause}: the causes a manager-initiated stop records. */
 type FreeSlotStopCause = Extract<FreeSlotCause, { kind: string }>;
@@ -68,11 +73,21 @@ function onceStopReason(cause: FreeSlotStopCause): string {
   }
 }
 
+/** Record why a stop of this kind ends a once seat's task, and who is behind it, unless an earlier
+ *  stop already recorded its own. */
+function noteOnceStop(once: NonNullable<ManagedAgent["once"]>, cause: FreeSlotStopCause): void {
+  if (once.stopReason !== undefined) return;
+  once.stopReason = onceStopReason(cause);
+  if (cause.kind === "stopped-requested") once.stoppedBy = { requester: cause.requester };
+  if (cause.kind === "stopped-reap") once.stoppedBy = { parent: cause.parent };
+}
+
 /** What {@link SeatStop} reads from the Manager. Every entry is read at use, so a field the Manager
  *  assigns after construction is always current, and a Manager method a test replaces is the one that runs. */
 export interface SeatStopDeps {
   agentGoals: () => Manager["agentGoals"];
   agents: () => Manager["agents"];
+  sleep: () => Manager["sleepComponent"];
   ep: () => Manager["ep"];
   lifecycleInFlight: () => Manager["lifecycleInFlight"];
   setLifecycleInFlight: (value: Manager["lifecycleInFlight"]) => void;
@@ -104,6 +119,7 @@ export function seatStopDeps(m: Manager): SeatStopDeps {
   return {
     agentGoals: () => m["agentGoals"],
     agents: () => m["agents"],
+    sleep: () => m["sleepComponent"],
     ep: () => m["ep"],
     lifecycleInFlight: () => m["lifecycleInFlight"],
     setLifecycleInFlight: (value) => { m["lifecycleInFlight"] = value; },
@@ -201,7 +217,11 @@ export class SeatStop {
 
   /** Windows PTY stops release their name only after the captured process cohort and PTY exited. */
   async stopWindowsSeat(a: ManagedAgent, graceful: boolean, floor: boolean, cause: FreeSlotStopCause): Promise<void> {
-    if (a.once) a.once.stopReason ??= onceStopReason(cause);
+    await this.stopWithExitProof(a, graceful, floor, cause, "Windows stop could not prove the captured process tree exited");
+  }
+
+  private async stopWithExitProof(a: ManagedAgent, graceful: boolean, floor: boolean, cause: FreeSlotStopCause, refusal: string, recorded = false): Promise<void> {
+    if (a.once) noteOnceStop(a.once, cause);
     const failure = this.stopHandle(a, graceful, cause);
     this.lifecycleInFlight++;
     try {
@@ -210,13 +230,40 @@ export class SeatStop {
       this.unverifiedStops = this.unverifiedStops.filter((stopped) => stopped.handle !== a.handle);
       this.freeSlot(a, floor, cause, true);
     } catch (error) {
-      const detail = `Windows stop could not prove the captured process tree exited: ${rejectionText(error)}`;
+      const detail = recorded ? this.recordedStopRefusal(a, error) : `${refusal}: ${rejectionText(error)}`;
       this.unverifiedStops = this.unverifiedStops.filter((stopped) => stopped.handle !== a.handle);
       this.unverifiedStops.push({ name: a.name, id: a.id, handle: a.handle, authoritative: true, error: detail });
       throw new EpEnvelopeError("unavailable", detail, undefined, "unknown");
     } finally {
       this.releaseLifecycle();
     }
+  }
+
+  /** A stop that was refused keeps its name held. When the same stop proves the recorded processes ended
+   *  after all, the name is freed with the cause it was stopped with. This only observes the handle: it
+   *  signals nothing, and a wait that ends unproved again leaves the entry and the row as they are, for
+   *  a later despawn of the name to act on. */
+  private freeOnLateProof(a: ManagedAgent, floor: boolean, cause: FreeSlotCause): void {
+    const handle = a.handle, lifecycleUid = a.lifecycleUid;
+    void handle.waitForExit?.().then(() => {
+      if (handle.status() !== "exited") return;
+      // Only the row this stop was recorded for is freed: a despawn by name may have removed it, and a
+      // new seat may hold the name since, with its own handle and lifecycle.
+      const row = this.agents.get(a.name);
+      if (row !== a || row.handle !== handle || row.lifecycleUid !== lifecycleUid) return;
+      this.unverifiedStops = this.unverifiedStops.filter((stopped) => stopped.handle !== handle);
+      this.freeSlot(a, floor, cause, true);
+    }, () => {});
+  }
+
+  /** The refusal of a stop that could not prove its recorded processes ended: the reply carries a count
+   *  and the bound, and this manager's own log names the pids, which are the seat's own processes. */
+  private recordedStopRefusal(a: ManagedAgent, error: unknown): string {
+    const pids = unendedRecorded(a.handle) ?? [];
+    if (pids.length === 0) return `${a.name}'s stop did not prove exit; custody was kept: ${rejectionText(error)}`;
+    console.error(`stop ${a.name} (${a.id}): ${pids.length} recorded processes had not ended: ${pids.join(" ")}`);
+    const seconds = Math.round(this.config.preserveStopTimeoutMs / 1000);
+    return `${a.name}'s stop did not prove exit; custody was kept: ${pids.length} of its recorded processes had not ended within ${seconds} s. Run despawn again to try once more.`;
   }
 
   /** Keep an accepted stop inside the lifecycle drain until the runtime proves the child is gone,
@@ -232,8 +279,10 @@ export class SeatStop {
    * runtime says otherwise, and a runtime that cannot prove exit records an unverified stop. */
   trackStoppedHandle(a: ManagedAgent, floor: boolean, cause: FreeSlotCause, requireAuthoritativeExit = false): void {
     if (process.platform === "win32" && a.handle.kind === "pty") requireAuthoritativeExit = true;
+    // A Linux pty seat keeps its name until the processes its stop recorded have ended.
+    if (provesRecordedProcesses(a)) requireAuthoritativeExit = true;
     // What a once seat's task is cancelled with if this stop ends it before the task has a terminal.
-    if (a.once && typeof cause !== "string") a.once.stopReason ??= onceStopReason(cause);
+    if (a.once && typeof cause !== "string") noteOnceStop(a.once, cause);
     if (!a.handle.waitForExit) {
       // Preserve ordinary external-runtime stop behavior, but retain enough evidence for a later
       // maintenance prepare to fail if that runtime still cannot prove the surface disappeared.
@@ -259,13 +308,10 @@ export class SeatStop {
       }) // no-op once an accepted stop already freed it
       .catch((e) => {
         this.unverifiedStops = this.unverifiedStops.filter((stopped) => stopped.handle !== a.handle);
-        this.unverifiedStops.push({
-          name: a.name,
-          id: a.id,
-          handle: a.handle,
-          authoritative: true,
-          error: `accepted stop could not prove exit: ${rejectionText(e)}`,
-        });
+        const detail = provesRecordedProcesses(a) ? this.recordedStopRefusal(a, e) : `accepted stop could not prove exit: ${rejectionText(e)}`;
+        if (provesRecordedProcesses(a)) console.error(detail);
+        this.unverifiedStops.push({ name: a.name, id: a.id, handle: a.handle, authoritative: true, error: detail });
+        if (provesRecordedProcesses(a)) this.freeOnLateProof(a, floor, cause);
       })
       .finally(() => this.releaseLifecycle());
   }
@@ -415,10 +461,10 @@ export class SeatStop {
     }
   }
 
-  /** Reap a parent's children on its exit (P4b). Every descendant remains managed until the runtime's
-   * authoritative wait proves exit; the wait participates in the lifecycle drain, so preservation can
-   * never omit a child that may still be alive. Recursive descendants are scheduled before their parent
-   * slot can disappear. */
+  /** Reap a parent's children when it leaves: on its exit, or at the stop that frees its slot
+   * (P4b). Every descendant remains managed until the runtime's authoritative wait proves exit; the
+   * wait participates in the lifecycle drain, so preservation can never omit a child that may still
+   * be alive. Recursive descendants are scheduled before their parent slot can disappear. */
   reapChildrenOf(parentId: string): void {
     for (const child of [...this.agents.values()]) {
       if (child.spawner !== parentId) continue;
@@ -435,15 +481,19 @@ export class SeatStop {
    *  way, without classifying a session-state file. Every other exit follows the existing terminal
    *  path. */
   onAgentExit(a: ManagedAgent): void {
+    if (this.deps.sleep().ownsSleepExit(a) || this.agents.get(a.name) !== a) return;
     // Preservation owns the child-stop snapshot. Exit watchers must neither delete that snapshot nor
     // trigger normal deprovision/reap while the cut is being formed.
     if (this.maintenanceState !== "active") return;
     // A Windows stop owns the exit proof and its truthful reap cause. The raw
     // terminal event must not release a slot while cohort verification is pending.
-    if (process.platform === "win32" && a.handle.kind === "pty" && a.terminalizing) return;
+    if (a.terminalizing && process.platform === "win32" && a.handle.kind === "pty") return;
     // A replacement is proving readiness under this row. Its own wait owns a failed
     // relaunch; treating that exit as a seat death would free the slot mid-recovery.
     if (a.restart?.recovering && !a.terminalizing) return;
+    // A Linux pty seat whose stop was requested is freed by that stop, once the processes it recorded
+    // have ended, and not by the launcher's own exit.
+    if (a.terminalizing && provesRecordedProcesses(a)) return;
     if (a.restart?.armed && !a.terminalizing) {
       if (a.restart.policy !== undefined) {
         this.recoverManagedSession(a);
@@ -464,11 +514,16 @@ export class SeatStop {
 
   async opStop(args: Record<string, unknown>, caller: string, admin: boolean): Promise<ControlReply> {
     const name = String(args.name ?? "").trim();
-    const a = this.agents.get(name);
+    const a = this.agents.get(name) ?? (() => {
+      const sleeping = this.deps.sleep().asleepEntry(name);
+      return sleeping ? this.deps.sleep().asleepTargetAgent(sleeping) : undefined;
+    })();
     if (!a) return { ok: false, error: `no agent "${name}"` };
     try {
       return await this.despawnCore(a, caller, admin, args.graceful !== false);
     } catch (error) {
+      if (error instanceof EpEnvelopeError && error.outcome === "unknown" && this.deps.sleep().needsStopProof(a))
+        return { ok: false, code: "OPERATION_UNKNOWN", outcome: "unknown", error: error.message };
       return { ok: false, error: rejectionText(error) };
     }
   }
@@ -489,13 +544,32 @@ export class SeatStop {
    *  wire principal the door already resolved — so an operator reading the log can tell one peer's
    * despawn from another's. */
   despawnAuthorized(a: ManagedAgent, graceful: boolean, trackNonAdmin: boolean, caller: string): ControlReply | Promise<ControlReply> {
-    if (process.platform === "win32" && a.handle.kind === "pty") {
-      return this.stopWindowsSeat(a, graceful, trackNonAdmin, { kind: "stopped-requested", requester: caller }).then(() => {
+    return this.deps.sleep().orderDespawn(a.name, () => this.despawnCurrent(a, graceful, trackNonAdmin, caller));
+  }
+
+  private despawnCurrent(a: ManagedAgent, graceful: boolean, trackNonAdmin: boolean, caller: string): ControlReply | Promise<ControlReply> {
+    const sleep = this.deps.sleep();
+    const sleeping = sleep.asleepEntry(a.name);
+    if (sleeping && sleeping.record.agent.identity.lifecycleUid === a.lifecycleUid) {
+      return sleep.despawnAsleepAuthorized(sleeping, graceful);
+    }
+    const live = this.agents.get(a.name);
+    if (!live || live.lifecycleUid !== a.lifecycleUid) return { ok: false, error: `no agent "${a.name}"` };
+    a = live;
+    // The exit watcher reaps only a seat whose slot it still finds, and a stop frees the slot
+    // itself, so the stop reaps the seat's children.
+    this.reapChildrenOf(this.managedPrincipal(a));
+    const cause = { kind: "stopped-requested", requester: caller } as const;
+    const windows = process.platform === "win32" && a.handle.kind === "pty";
+    const recorded = provesRecordedProcesses(a);
+    if (windows || recorded || sleep.needsStopProof(a)) {
+      const stop = windows ? this.stopWindowsSeat(a, graceful, trackNonAdmin, cause)
+        : this.stopWithExitProof(a, graceful, trackNonAdmin, cause, `${a.name}'s stop did not prove exit; custody was kept`, recorded);
+      return stop.then(() => {
         void this.cancelAgentGoal(a.name, graceful ? "graceful" : "terminate");
         return { ok: true, data: { name: a.name, stopped: true, graceful } };
       });
     }
-    const cause = { kind: "stopped-requested", requester: caller } as const;
     this.stopHandle(a, graceful, cause);
     this.trackStoppedHandle(a, trackNonAdmin, cause);
     void this.cancelAgentGoal(a.name, graceful ? "graceful" : "terminate"); // Cancel a live spawn goal
@@ -563,7 +637,8 @@ export class SeatStop {
       const matches = a.userOwner ? a.id === principalKey(t.owner, t.actor).key : t.owner === DEV_OWNER && a.id === t.actor;
       if (matches && a.lifecycleUid === t.lifecycleUid) return a;
     }
-    return undefined;
+    const sleeping = this.deps.sleep().findAsleepByTarget(t);
+    return sleeping ? this.deps.sleep().asleepTargetAgent(sleeping) : undefined;
   }
 
   /** Settle race: a despawn MID-GOAL drives the goal's cancel terminal - transition to
@@ -615,9 +690,12 @@ export class SeatStop {
     const includeDms = args.includeDms === true;
     try {
       const creds = this.auth ? await mintCreds(this.auth, newIdentity(), "purger") : undefined;
+      const servers = this.config.servers ?? DEFAULT_SERVER;
+      const mesh = findMesh(this.config.space);
       const result = await clearSpaceHistory({
-        servers: this.config.servers ?? DEFAULT_SERVER,
+        servers,
         space: this.config.space,
+        tls: mesh?.server === servers && mesh.tlsRequired === true,
         creds,
         includeDms,
       });

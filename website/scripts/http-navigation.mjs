@@ -31,6 +31,7 @@ export const httpSidebarTitles = {
     'auth-mesh-discovery': 'Mesh registration',
   },
   'auth-host': {
+    'auth-host-retained-expiry': 'Read retained expiry',
     'auth-host-retire-interactive': 'Retire interactive',
     'auth-host-activate-managed': 'Activate managed',
     'auth-host-retire-managed': 'Retire managed',

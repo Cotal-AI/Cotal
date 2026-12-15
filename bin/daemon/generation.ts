@@ -2,10 +2,12 @@
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { connectorConfigDir, deferredUpdateActivation, loadExtensionsManifest, logicalExecutionEntry, updateActivationBlocked } from "@cotal-ai/workspace";
+import { claimUpdateClosureAccess, codeSpan, connectorConfigDir, deferredUpdateActivation, executionIdentity, extensionProvides, hasCurrentConnectorSelection, installationWriter, installedExtensionVersion, isReleaseExtension, isWorkflowUpdateWait, loadExtensionsManifest, logicalExecutionEntry, recordUpdateActivation, updateActivationBlocked } from "@cotal-ai/workspace";
 import { observeExecutionVersion, selectExecutionProgram } from "../cotal.js";
 import { fileURLToPath } from "node:url";
 import { ManagerStartupError } from "./manager-start-failure.js";
+import { windowsActivationDeferral, windowsActivationDeferred } from "./update-windows-result.js";
+import { daemonCommandCopy } from "./guidance.js";
 
 export function installedGenerationVersion(): string {
   const selected = selectExecutionProgram(dirname(packageFile()));
@@ -21,6 +23,20 @@ export class ReplacedDaemonGeneration extends Error {
   }
 }
 
+export function hasDeferredWindowsManagerStart(installed: string): boolean {
+  if (process.platform !== "win32") return false;
+  try { return !updateActivationBlocked() && windowsActivationDeferral(installed) === windowsActivationDeferred; }
+  catch { return false; }
+}
+
+export function deferredWindowsManagerStart(installed: string, home?: string): { reason: string; next: string } | undefined {
+  if (!hasDeferredWindowsManagerStart(installed)) return;
+  return {
+    reason: windowsActivationDeferred,
+    next: `Choose Restart in Background service in the app, or run ${codeSpan(daemonCommandCopy("stop", home))} and then ${codeSpan(daemonCommandCopy("start", home))}. Review which agents will stop before confirming.`,
+  };
+}
+
 export async function reconcileHostedConnectors(version: string): Promise<void> {
   if (updateActivationBlocked()) throw new ManagerStartupError("update-pending", "an update is in progress, retry in a minute");
   const installed = installedGenerationVersion();
@@ -29,11 +45,33 @@ export async function reconcileHostedConnectors(version: string): Promise<void> 
     const seed = join(connectorConfigDir(), "seed");
     const stamp = JSON.parse(readFileSync(join(seed, "stamp.json"), "utf8"));
     const skewed = loadExtensionsManifest().extensions.some((entry) => entry.pkg.startsWith("@cotal-ai/") && entry.version !== version);
-    if (stamp?.generation === version && !skewed && !existsSync(join(seed, "reconcile.cursor.json"))) return;
+    // The app checks and repairs its selection separately before the Manager launches.
+    if (stamp?.generation === version && !skewed && !existsSync(join(seed, "reconcile.cursor.json")) &&
+        (process.platform === "win32" || hostedDesktopRuntime() || hasCurrentConnectorSelection({ allowUnretained: true }))) return;
   } catch (error) {
     if (!(error instanceof SyntaxError) && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
   await reconcileInstalledGeneration();
+}
+
+function hostedDesktopRuntime(): boolean {
+  const identity = executionIdentity();
+  return identity !== undefined && existsSync(join(dirname(dirname(identity.loadedEntry)), "desktop-runtime.json"));
+}
+
+/** An app's hosted Manager must use its current connector set before launch or replacement. */
+export function hostedAppConnectorMismatch(version: string): string | undefined {
+  if (!hostedDesktopRuntime()) return;
+  if (process.platform !== "win32" && !hasCurrentConnectorSelection())
+    return `This Cotal app has no selected connector set for ${version}.`;
+  for (const entry of loadExtensionsManifest().extensions) {
+    if (!isReleaseExtension(entry) || !extensionProvides(entry).some(provider => provider.kind === "connector" || provider.kind === "connector-setup")) continue;
+    const installed = entry.version === version ? installedExtensionVersion(entry.pkg) : entry.version;
+    if (installed !== version)
+      return installed
+        ? `Connector ${entry.pkg}@${installed} does not match this Cotal app's version ${version}.`
+        : `Connector ${entry.pkg} is missing from this Cotal app's ${version} connector set.`;
+  }
 }
 
 function packageFile(): string {
@@ -85,22 +123,26 @@ async function runInstalledSeed(flags: readonly string[], failure: string): Prom
   });
 }
 
-/** Poll cheap package metadata. Expensive validation and activation attempts back off on failure. */
-export function watchDaemonGeneration(version: string, changed: (version: string) => Promise<void>, report: (line: string) => void, pending: (version: string | undefined, reason?: string) => void = () => {}, activate = true): () => void {
+/** Poll cheap package metadata. Expensive validation and activation attempts back off on failure.
+ *  `activate` may be a function, read at each poll, so ownership verified after the watch began counts. */
+export function watchDaemonGeneration(version: string, changed: (version: string) => Promise<void>, report: (line: string) => void, pending: (version: string | undefined, reason?: string) => void = () => {}, activate: boolean | (() => boolean) = true, workflowWait?: () => Promise<string | undefined>): () => void {
+  const mayActivate = typeof activate === "function" ? activate : () => activate;
   const file = packageFile();
   const entry = join(dirname(file), "dist", "cotal.js");
   const initialProbeMs = 5000, maxProbeMs = 60_000;
-  let busy = false, closed = false, candidate: string | undefined;
+  let busy = false, closed = false, candidate: string | undefined, candidateActivates = false;
   let retryAt = 0, delay = 5000, lastReport = "";
   let probeMs = initialProbeMs;
+  let nextWorkflowRead = 0;
   const announce = (line: string) => { if (line !== lastReport) { lastReport = line; report(line); } };
   const failed = (next: string, reason: string) => {
     pending(next, reason);
-    announce(`daemon: installed CLI ${next} activation pending: ${reason}; current generation remains loaded and will retry automatically`);
-    retryAt = Date.now() + delay;
-    delay = Math.min(300_000, delay * 2);
+    announce(isWorkflowUpdateWait(reason) ? reason : `daemon: installed CLI ${next} activation pending: ${reason}; current generation remains loaded and will retry automatically`);
+    retryAt = Date.now() + (isWorkflowUpdateWait(reason) ? 5_000 : delay);
+    if (!isWorkflowUpdateWait(reason)) delay = Math.min(300_000, delay * 2);
     busy = false;
   };
+  const deferral = (next: string) => (process.platform === "win32" ? windowsActivationDeferral(next) : undefined) ?? deferredUpdateActivation(entry, next);
   const timer = setInterval(() => {
     if (busy || closed) return;
     try { if (updateActivationBlocked()) return; } catch { return; }
@@ -108,19 +150,41 @@ export function watchDaemonGeneration(version: string, changed: (version: string
     try {
       next = observeExecutionVersion(dirname(file));
     } catch { return; }
-    if (next === version) { candidate = undefined; retryAt = 0; delay = 5000; probeMs = initialProbeMs; pending(undefined); return; }
+    if (next === version) {
+      candidate = undefined; retryAt = 0; delay = 5000; probeMs = initialProbeMs; pending(undefined);
+      try {
+        if (!installationWriter() && isWorkflowUpdateWait(deferredUpdateActivation(entry, next))) {
+          const release = claimUpdateClosureAccess();
+          try { if (isWorkflowUpdateWait(deferredUpdateActivation(entry, next))) recordUpdateActivation(entry, next); }
+          finally { release(); }
+        }
+      }
+      catch { /* Leave unreadable or inaccessible activation authority untouched. */ }
+      return;
+    }
     try {
-      const deferred = deferredUpdateActivation(entry, next);
-      if (deferred) { pending(next, deferred); announce(`daemon: installed CLI ${next} activation deferred: ${deferred}; current generation remains loaded`); return; }
+      const deferred = deferral(next);
+      if (deferred && (!isWorkflowUpdateWait(deferred) || installationWriter())) {
+        announce(`daemon: installed CLI ${next} activation deferred: ${deferred}; current generation remains loaded`);
+        if (!workflowWait) { pending(next, deferred); return; }
+        if (Date.now() < nextWorkflowRead) return;
+        nextWorkflowRead = Date.now() + 5000;
+        busy = true;
+        void workflowWait().then(reason => { if (!closed) pending(next, reason ?? deferred); }).catch(() => {
+          if (!closed) pending(next, deferred);
+        }).finally(() => { busy = false; });
+        return;
+      }
     } catch { pending(next, "activation authority is unreadable; current generation remains loaded"); return; }
-    if (candidate !== next) {
-      candidate = next; retryAt = 0; delay = 5000; probeMs = initialProbeMs;
-      const reason = activate ? "verifying the installed entry" : "no verified native launch marker; automatic activation is unavailable; use the installed CLI to restart this daemon";
+    const activates = mayActivate();
+    if (candidate !== next || candidateActivates !== activates) {
+      candidate = next; candidateActivates = activates; retryAt = 0; delay = 5000; probeMs = initialProbeMs;
+      const reason = activates ? "verifying the installed entry" : "no verified native launch marker; automatic activation is unavailable; use the installed CLI to restart this daemon";
       pending(next, reason);
       announce(`daemon: installed CLI generation changed to ${next}; ${reason}`);
       return;
     }
-    if (!activate || Date.now() < retryAt) return;
+    if (!activates || Date.now() < retryAt) return;
     busy = true;
     const child = spawn(process.execPath, [entry, "--version"], { env: { ...process.env, COTAL_SKIP_CONNECTOR_SEED: "1" }, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
     let output = "", settled = false, timedOut = false;
@@ -140,8 +204,10 @@ export function watchDaemonGeneration(version: string, changed: (version: string
         return;
       }
       if (code !== 0 || output.split(/\r?\n/, 1)[0] !== `cotal-ai ${next}`) { failed(next, `entry verification did not confirm its version (exit ${code})`); return; }
-      try { if (updateActivationBlocked()) { busy = false; return; } } catch { busy = false; return; }
-      try { if (deferredUpdateActivation(entry, next)) { busy = false; return; } } catch { busy = false; return; }
+      try {
+        const deferred = deferral(next);
+        if (updateActivationBlocked() || deferred && (!isWorkflowUpdateWait(deferred) || installationWriter())) { busy = false; return; }
+      } catch { busy = false; return; }
       void changed(next).catch((error: unknown) => { if (!closed) failed(next, error instanceof Error ? error.message : "the replacement could not be activated"); });
     });
   }, 1000);

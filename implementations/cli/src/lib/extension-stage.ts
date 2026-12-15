@@ -1,7 +1,8 @@
 import { randomBytes } from "node:crypto";
-import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
-import { connectorConfigDir, canRecoverConnectorConfig, claimExtensionMutationLock, claimUpdateClosureAccess, inspectLock, installationWriter, previousUpdateConnectorConfig, processStartToken, protectedLocalDirectory, protectedResolvedDirectory, assertProtectedFileAccess, readLocalRecordSource } from "@cotal-ai/workspace";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
+import { globalConfigDir } from "@cotal-ai/core";
+import { connectorConfigDir, copyConnectorTree, canRecoverConnectorConfig, claimExtensionMutationLock, claimUpdateClosureAccess, inspectLock, installationWriter, localWriterGapWin32, previousUpdateConnectorConfig, processStartToken, protectedLocalDirectory, protectedResolvedDirectory, assertProtectedFileAccess, readLocalRecordSource } from "@cotal-ai/workspace";
 import { claimExtensionMutation } from "./ext-mutation.js";
 import { repairInstallModes } from "./install-umask.js";
 
@@ -14,6 +15,11 @@ interface Promotion {
   readonly oldIdentity?: { readonly dev: string; readonly ino: string; readonly birth: number };
 }
 const journalPath = (): string => join(connectorConfigDir(), ".extensions-promotion.json");
+
+/** Whether a promotion journal is waiting for {@link recoverExtensionPromotion}. Reads nothing but the folder entry. */
+export function extensionPromotionPending(): boolean {
+  return existsSync(journalPath());
+}
 function save(record: Promotion): void {
   const path = journalPath(), temp = `${path}.${randomBytes(6).toString("hex")}.tmp`;
   writeFileSync(temp, JSON.stringify(record), { flag: "wx", mode: 0o600 });
@@ -59,13 +65,20 @@ function checkedRecord(): Promotion | undefined {
   if (!existsSync(path)) return undefined;
   if (!lstatSync(path).isFile() || lstatSync(path).isSymbolicLink()) throw new Error("extension promotion journal is not a regular file");
   assertProtectedFileAccess();
+  if (process.platform === "win32") assertPrivateStage(path);
   const source = readLocalRecordSource(path, 64 * 1024);
   if (!source) throw new Error("extension promotion journal disappeared");
   const record = JSON.parse(Buffer.from(source).toString("utf8")) as Promotion;
   const config = resolve(connectorConfigDir());
+  const adjacent = dirname(record.stage) === config && record.stage.startsWith(join(config, ".extensions.stage-"));
+  const shortStage = process.platform === "win32" && dirname(record.stage) === resolve(globalConfigDir()) && /^\.s-[A-Za-z0-9]{6}\.ready$/.test(basename(record.stage));
+  const adjacentOld = dirname(record.old) === config && record.old.startsWith(join(config, ".extensions.rollback-"));
+  const shortOld = shortStage && record.old === `${record.stage.slice(0, -".ready".length)}.old`;
   if (record.v !== 1 || !record.stageIdentity || resolve(record.root) !== join(config, "extensions") ||
-      dirname(record.stage) !== config || !record.stage.startsWith(join(config, ".extensions.stage-")) ||
-      dirname(record.old) !== config || !record.old.startsWith(join(config, ".extensions.rollback-"))) throw new Error("invalid extension promotion journal");
+      (!adjacent && !shortStage) ||
+      (!adjacentOld && !shortOld)) throw new Error("invalid extension promotion journal");
+  if (shortStage && existsSync(record.stage)) assertPrivateStage(record.stage);
+  if (shortOld && existsSync(record.old)) assertPrivateStage(record.old);
   return record;
 }
 /** Complete a journaled directory promotion while holding the ordinary closure and prefix barriers. */
@@ -128,17 +141,40 @@ export interface ExtensionStage {
   discard(): void;
   retain(): void;
 }
+
+function assertPrivateStage(path: string): void {
+  const gap = localWriterGapWin32(path);
+  if (gap) throw new Error(`extension stage is not private: ${gap.path} ${gap.reason}`);
+}
+
+/** Use a short same-volume path for Windows npm copies and preserve POSIX placement. */
+export function createExtensionScratch(config: string, purpose: "stage" | "rollback"): string {
+  if (process.platform !== "win32") return mkdtempSync(join(config, `.extensions.${purpose}-`));
+  const base = resolve(globalConfigDir());
+  mkdirSync(base, { recursive: true, mode: 0o700 });
+  assertPrivateStage(base);
+  const scratch = mkdtempSync(join(base, purpose === "stage" ? ".s-" : ".r-"));
+  assertPrivateStage(scratch);
+  return scratch;
+}
 /** Copy the prefix once. The caller holds the writer throughout staging, verification and promotion. */
 export function stageExtensions(): ExtensionStage {
   const config = connectorConfigDir(), root = join(config, "extensions");
   if (checkedRecord()) throw new Error("an unfinished extension promotion must be recovered before staging");
   mkdirSync(config, { recursive: true, mode: 0o700 });
   protectedLocalDirectory(realpathSync(config));
-  const stage = mkdtempSync(join(config, ".extensions.stage-"));
-  const stageConfig = join(stage, "config"), prefix = join(stageConfig, "cotal", "extensions");
+  const windows = process.platform === "win32";
+  const stage = createExtensionScratch(config, "stage");
+  const stageConfig = windows ? stage : join(stage, "config"), prefix = join(stageConfig, "cotal", "extensions");
   mkdirSync(dirname(prefix), { recursive: true, mode: 0o700 });
-  if (existsSync(root)) cpSync(root, prefix, { recursive: true, verbatimSymlinks: true });
-  else { mkdirSync(prefix, { mode: 0o755 }); writeFileSync(join(prefix, "package.json"), JSON.stringify({ name: "cotal-extensions", private: true })); }
+  try {
+    if (existsSync(root)) copyConnectorTree(root, prefix);
+    else { mkdirSync(prefix, { mode: 0o755 }); writeFileSync(join(prefix, "package.json"), JSON.stringify({ name: "cotal-extensions", private: true })); }
+  } catch (error) {
+    if (process.platform === "win32") try { rmSync(stage, { recursive: true, force: true }); }
+    catch { /* Preserve the original staging failure. */ }
+    throw error;
+  }
   // The stage is this process's own: under a umask of 0002 the folder above, and on Node before
   // 24.22 every copied folder, would be group-writable and the protected-path rule would refuse it.
   repairInstallModes(prefix);
@@ -146,10 +182,11 @@ export function stageExtensions(): ExtensionStage {
   return {
     config: stageConfig, prefix,
     promote() {
-      const old = join(config, `.extensions.rollback-${randomBytes(8).toString("hex")}`);
+      const old = windows ? `${stage}.old` : join(config, `.extensions.rollback-${randomBytes(8).toString("hex")}`);
       // Move the verified prefix out of the stage's config wrapper before the journal. This is
       // still invisible to readers. Only the final pair of whole-directory renames touches live.
       const ready = `${stage}.ready`;
+      if (windows) assertPrivateStage(prefix);
       renameSync(prefix, ready);
       if (existsSync(old)) throw new Error("extension rollback destination already exists");
       const record: Promotion = { v: 1, root, stage: ready, old, stageIdentity: identity(ready), ...(existsSync(root) ? { oldIdentity: identity(root) } : {}) };

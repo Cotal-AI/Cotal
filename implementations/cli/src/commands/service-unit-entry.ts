@@ -65,15 +65,17 @@ export const serviceUnitEntry: Command = {
       catch { throw new CommandFailure("refused", "UNSUPPORTED", "the native unit entry is not a durable Cotal executable"); }
       if (!receipt || receipt.seededGeneration !== seedGeneration() || cli.length !== 2) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "the unit's private store generation does not match this executable; no process replacement was attempted");
       assertPrivateSystemdGeneration(receipt.privateHome, receipt.seededGeneration, cli[1]!);
-      if (["starting", "stopping", "unknown"].includes(original.record.value.state)) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "the original unit attempt has no settled lifecycle outcome; no later invocation replaced its retained request");
       const prior = observeServiceProcess(original.record.value);
+      const previousInvocationEnded = original.record.value.supervisorInvocationId && original.record.value.supervisorInvocationId !== unit.invocationId &&
+        ["gone", "previous-boot", "foreign-pid"].includes(prior);
+      if (["stopping", "unknown"].includes(original.record.value.state) || original.record.value.state === "starting" && !previousInvocationEnded) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "the original unit attempt has no settled lifecycle outcome; no later invocation replaced its retained request");
       if (!["gone", "previous-boot", "foreign-pid"].includes(prior) && !(prior === "running" && original.record.value.process?.pid === self.pid && original.record.value.process.token === self.token)) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "a live or unresolved prior service incarnation is retained; the unit entry did not launch beside it");
-      prepared = prepareProcessService(definition);
-      if (!prepared.program || prepared.adapter) throw new CommandFailure("refused", "UNSUPPORTED", "the unit entry did not resolve an accepted direct executable; no adapter was loaded");
       hold.check();
-      const requestId = randomUUID(), now = new Date().toISOString();
+      const requestId = action?.attemptId ?? randomUUID(), now = new Date().toISOString();
       const value: ServiceInstance = { schemaVersion: 1, instanceId: id, definition: definition.name, definitionRevision: definition.record.revision, space, host, requestId, launchRequestId: requestId, state: "starting", launcher: self, process: self, readiness: "not-checked", supervisor: "none", supervisorInvocationId: unit.invocationId, foreground: false, createdAt: original.record.value.createdAt, updatedAt: now };
       instances.commit(id, original, value);
+      prepared = prepareProcessService(definition);
+      if (!prepared.program || prepared.adapter) throw new CommandFailure("refused", "UNSUPPORTED", "the unit entry did not resolve an accepted direct executable; no adapter was loaded");
     } finally { hold.release(); }
     try {
       // There are no package loads or awaits between cwd selection and native replacement.

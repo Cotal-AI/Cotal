@@ -26,16 +26,17 @@ import {
   AmbiguousAclAlias, ARTIFACT_ATTACHMENT_TTL_MS, ARTIFACT_CHUNK_MAX, ARTIFACT_MAX_BYTES, ARTIFACT_RESERVATION_TTL_MS,
   assertLifecycleToken, EpEnvelopeError, principalKey,
   type ArtifactsConfirmAttachInput, type ArtifactsFetchBeginInput, type ArtifactsFetchBeginOutput, type ArtifactsFetchChunkInput,
-  type ArtifactsFetchChunkOutput, type ArtifactsPinInput, type ArtifactsPutBeginInput, type ArtifactsPutBeginOutput,
+  type ArtifactsFetchChunkReply, type ArtifactsPinInput, type ArtifactsPutBeginInput, type ArtifactsPutBeginOutput,
   type ArtifactsPutChunkInput, type ArtifactsPutChunkOutput, type ArtifactsPutCommitInput, type ArtifactsPutCommitOutput,
-  type EpCaller, type EpServeContext,
+  type ArtifactStoreSpace, type EpCaller, type EpServeContext,
 } from "@cotal-ai/core";
 import type { ArtifactIndex, Caller, WriteGuard } from "./artifact-index.js";
-import type { ArtifactObjects } from "./artifact-objects.js";
 import { concreteChannel } from "./artifact-keys.js";
 import type { ChatEntryForConfirm } from "./artifact-chat-read.js";
 import { stagedBlocks, StagingLedger } from "./artifact-staging.js";
 import type { ServeScope } from "./endpoint-bind.js";
+import { directFetchChunk, directPutBegin, directPutCommit, DIRECT, type DirectDeps } from "./artifact-direct.js";
+import type { DirectRecord } from "./artifact-direct-objects.js";
 
 type Code = "permission-denied" | "bad-request" | "unavailable" | "failed-precondition" | "not-found" | "resource-exhausted";
 const notExecuted = (code: Code, message: string): EpEnvelopeError => new EpEnvelopeError(code, message, undefined, "not-executed");
@@ -83,13 +84,15 @@ function writeFence(scope: ServeScope): { guard: WriteGuard; reply: (what: strin
  *  gate, and the delivery connection's chat read. */
 export interface VerbDeps {
   space: string;
-  stores: () => { index: ArtifactIndex; objects: ArtifactObjects } | undefined;
+  stores: () => { index: ArtifactIndex; objects: ArtifactStoreSpace } | undefined;
   /** The caller's live lifecycle (S5): refuses unless the ACL row for the caller's alias is this uid. */
   fenceCaller: (caller: EpCaller, command: string) => Promise<Caller>;
   /** The channel read gate (S7), run before any digest-dependent branch. */
   mayReadChannel: (caller: EpCaller, channel: string, command: string) => Promise<void>;
   readChatEntry: (seq: number) => Promise<ChatEntryForConfirm | undefined>;
   locks: DigestLocks;
+  /** The direct path's handles when the installed store takes bytes directly (SPEC 13.23 rev 3). */
+  direct?: () => DirectDeps | undefined;
   now?: () => number;
   /** Ordered test barriers: awaited at the named point of a real handler, so a cell holds a verb there
    *  and drives the sweep or a quiesce against it. Absent in a running daemon. */
@@ -145,17 +148,24 @@ export class ArtifactVerbs {
     if (args.size === 0) throw notExecuted("bad-request", "put-begin: an artifact holds at least one byte; nothing was staged");
     const over = this.staging.refusal(caller, args.size);
     if (over !== undefined) throw notExecuted("resource-exhausted", `put-begin: ${over}`);
-    const tooSmall = this.stores("put-begin").objects.storeRefusal(args.size);
+    const { objects } = this.stores("put-begin");
+    const tooSmall = objects.admits(args.size);
     if (tooSmall !== undefined) throw notExecuted("resource-exhausted", `put-begin: ${tooSmall}; nothing was staged`);
+    const direct = this.deps.direct?.();
+    if (direct !== undefined) {
+      const fence = writeFence(scope);
+      return directPutBegin(direct, caller, args, fence.guard, fence.reply, sctx.replyFits ? (v) => sctx.replyFits!(v, FETCH_REPLY_CEILING) : undefined);
+    }
     scope.fence.check(scope.generation, "staging the upload");
     const uploadId = randomBytes(16).toString("hex");
-    this.staging.begin(uploadId, { caller, name: args.name, mediaType: args.mediaType, size: args.size, digest: args.digest });
+    this.staging.begin(uploadId, { caller, name: args.name, mediaType: args.mediaType, size: args.size, digest: args.digest, blockBytes: objects.blockBytes });
     return { uploadId };
   };
 
   putChunk = (scope: ServeScope) => async (sctx: EpServeContext): Promise<ArtifactsPutChunkOutput> => {
     const caller = await this.deps.fenceCaller(sctx.subject.caller, "put-chunk");
     const args = sctx.request.args as unknown as ArtifactsPutChunkInput;
+    if (this.deps.direct?.() !== undefined) throw notExecuted("failed-precondition", DIRECT.noChunks);
     const s = this.staging.own(args.uploadId, caller);
     if (s === undefined) throw notExecuted("not-found", `put-chunk: no upload ${args.uploadId} is staged for you; begin a new one`);
     // Fenced before anything touches the upload: a stale handler neither appends to it nor ends it (E18).
@@ -178,6 +188,13 @@ export class ArtifactVerbs {
   putCommit = (scope: ServeScope) => async (sctx: EpServeContext): Promise<ArtifactsPutCommitOutput> => {
     const caller = await this.deps.fenceCaller(sctx.subject.caller, "put-commit");
     const args = sctx.request.args as unknown as ArtifactsPutCommitInput;
+    const direct = this.deps.direct?.();
+    if (direct !== undefined) {
+      const fence = writeFence(scope);
+      const out = await directPutCommit(direct, caller, args.uploadId, fence.guard, (d, work) => this.deps.locks.run(d, work));
+      fence.reply("the commit reply");
+      return out;
+    }
     if (this.staging.own(args.uploadId, caller) === undefined)
       throw notExecuted("not-found", `put-commit: no upload ${args.uploadId} is staged for you; begin a new one`);
     const fence = writeFence(scope);
@@ -203,13 +220,13 @@ export class ArtifactVerbs {
         scope.fence.check(scope.generation, "the commit's storage check");
         // The limit for THIS artifact, read again right before the reservation: it can have dropped
         // since put-begin, or while this commit waited for the digest (E23).
-        const tooSmall = objects.storeRefusal(s.size);
+        const tooSmall = objects.admits(s.size);
         if (tooSmall !== undefined) throw notExecuted("resource-exhausted", `put-commit: ${tooSmall}; nothing was committed`);
         // Commit order (plan section 6): reservation, chunks, meta, possession. A blob is never visible
         // to the sweep without a live reservation in front of it.
         const reservationId = randomUUID();
         await index.writeReservation(digest, caller, { deadline: this.now() + ARTIFACT_RESERVATION_TTL_MS, reservationId }, fence.guard);
-        const meta = await objects.write({ digest, name: s.name, mediaType: s.mediaType }, blocks, fence.guard);
+        const meta = await objects.put({ digest, name: s.name, mediaType: s.mediaType }, blocks, fence.guard);
         await index.writePossession(digest, caller, { size: meta.size, name: s.name, mediaType: s.mediaType, committedAt: this.now(), reservationId }, fence.guard);
       });
       return { digest, size: s.size };
@@ -231,7 +248,7 @@ export class ArtifactVerbs {
     if (row === undefined) throw notExecuted("not-found", `${command}: ${FETCH_UNKNOWN}`);
     if (row.value.state !== "attached" || (!row.value.pinned && row.value.expiresAt <= this.now()))
       throw notExecuted("not-found", `${command}: ${FETCH_EXPIRED}`);
-    const meta = await objects.readMeta(digest);
+    const meta = await objects.stat(digest);
     if (meta === undefined) throw notExecuted("not-found", `${command}: ${FETCH_EXPIRED}`);
     return { row: row.value, meta, objects };
   }
@@ -243,9 +260,13 @@ export class ArtifactVerbs {
     return { name: row.name, mediaType: row.mediaType, size: meta.size };
   };
 
-  fetchChunk = (scope: ServeScope) => async (sctx: EpServeContext): Promise<ArtifactsFetchChunkOutput> => {
+  fetchChunk = (scope: ServeScope) => async (sctx: EpServeContext): Promise<ArtifactsFetchChunkReply> => {
     const args = sctx.request.args as unknown as ArtifactsFetchChunkInput;
     const { meta, objects } = await this.fetchGate(sctx, "fetch-chunk", args.digest, args.channel);
+    const direct = this.deps.direct?.();
+    if (direct !== undefined)
+      return directFetchChunk(direct, meta as DirectRecord, args as { offset: number; accept?: string[] },
+        (what) => scope.fence.check(scope.generation, what), sctx.replyFits ? (v) => sctx.replyFits!(v, FETCH_REPLY_CEILING) : undefined) as Promise<ArtifactsFetchChunkReply>;
     if (args.offset > meta.size) throw notExecuted("bad-request", `fetch-chunk: offset ${args.offset} is past the ${meta.size}-byte artifact`);
     if (!sctx.replyFits) throw notExecuted("unavailable", "fetch-chunk: this serving connection cannot measure a reply, so no chunk is sent");
     const fits = sctx.replyFits;
@@ -278,18 +299,31 @@ export class ArtifactVerbs {
       const possession = await index.readPossession(args.digest, caller);
       if (possession === undefined) throw confirmRefused();
       // No attachment is ever created for swept bytes (plan section 6).
-      if ((await objects.readMeta(args.digest)) === undefined) throw confirmRefused();
+      const record = await objects.stat(args.digest);
+      if (record === undefined) throw confirmRefused();
+      // On a direct store a possession counts only at the kept object's epoch.
+      if (record.epoch !== undefined && (possession.value as { pointerEpoch?: string }).pointerEpoch !== record.epoch) throw confirmRefused();
       const now = this.now();
       const inserted = await index.attachIfAbsent(channel, args.digest, {
         state: "attached", confirmerLifecycleUid: caller.uid, name: possession.value.name, mediaType: possession.value.mediaType,
         size: possession.value.size, createdAt: now, expiresAt: now + ARTIFACT_ATTACHMENT_TTL_MS, pinned: false,
       }, fence.guard);
-      // Re-read possession after the insert, and roll back only an insert of our own (S19).
-      if (inserted && (await index.readPossession(args.digest, caller)) === undefined) {
-        await index.rollbackAttach(channel, args.digest, fence.guard);
-        throw confirmRefused();
+      // Re-read possession after the insert, and roll back only an insert of our own (S19). On a direct
+      // store removal claims the kept pointer before it deletes possession, so the pointer is read again
+      // too: a claim that landed meanwhile, on any daemon, rolls the insert back.
+      if (inserted) {
+        const after = await index.readPossession(args.digest, caller);
+        const stillKept = record.epoch === undefined
+          || ((after?.value as { pointerEpoch?: string } | undefined)?.pointerEpoch === record.epoch && (await objects.stat(args.digest))?.epoch === record.epoch);
+        if (after === undefined || !stillKept) {
+          await index.rollbackAttach(channel, args.digest, fence.guard);
+          throw confirmRefused();
+        }
       }
-      await index.deleteReservation(args.digest, caller, fence.guard);
+      // A direct store consumes only the reservation of the possession that authorized this confirm,
+      // at the revision read; a newer re-put's hold is another revision and stays.
+      if (record.epoch !== undefined) await index.consumeReservation(args.digest, caller, possession.value.reservationId, record.epoch, fence.guard);
+      else await index.deleteReservation(args.digest, caller, fence.guard);
     });
     fence.reply("the confirm reply");
     return {};
@@ -307,7 +341,11 @@ export class ArtifactVerbs {
       const row = await index.readAttachment(channel, args.digest);
       if (row === undefined || row.value.state !== "attached") throw refused();
       // Possession at the live lifecycle, or the caller is the lifecycle that confirmed this attachment.
-      const holds = (await index.readPossession(args.digest, caller)) !== undefined || row.value.confirmerLifecycleUid === caller.uid;
+      // On a direct store a possession counts only at the kept object's epoch.
+      const epoch = this.deps.direct?.() !== undefined ? (await this.stores("pin").objects.stat(args.digest))?.epoch : undefined;
+      const p = await index.readPossession(args.digest, caller);
+      const possessed = p !== undefined && (epoch === undefined ? this.deps.direct?.() === undefined : (p.value as { pointerEpoch?: string }).pointerEpoch === epoch);
+      const holds = possessed || row.value.confirmerLifecycleUid === caller.uid;
       if (!holds) throw refused();
       if (!(await index.pin(channel, args.digest, fence.guard))) throw refused();
     });
@@ -319,23 +357,25 @@ export class ArtifactVerbs {
 /** The bytes one `fetch-chunk` reply carries from `offset`: whole stored chunks while the ACTUAL reply
  *  still fits, or, when not even the rest of the first chunk fits, the largest prefix of it that does (a
  *  measured binary search), so every call makes progress or refuses by name. Stored chunks are fixed
- *  size, so the chunk holding `offset` is found without reading the ones before it. */
+ *  size, so the chunk holding `offset` is found without reading the ones before it. Each read asks the
+ *  store for exactly one stored chunk's byte range, in stored-chunk order. */
 async function collectChunk(
-  objects: ArtifactObjects,
-  meta: { digest: string; size: number; chunks: number },
+  objects: ArtifactStoreSpace,
+  meta: { digest: string; size: number; blocks: number },
   offset: number,
   fits: (data: unknown, ceiling: number) => boolean,
 ): Promise<Buffer> {
-  const read = async (j: number) => {
-    const c = await objects.readChunk(meta.digest, j);
+  const read = async (j: number, stride: number) => {
+    const from = j * stride, length = Math.min(stride, meta.size - from);
+    const c = await objects.read(meta.digest, from, length);
     if (c === undefined) throw notExecuted("not-found", `fetch-chunk: ${FETCH_EXPIRED}`);
     return c;
   };
-  const stride = (await read(0)).byteLength;
-  const first = Math.min(Math.floor(offset / stride), Math.max(0, meta.chunks - 1));
+  const stride = (await read(0, objects.blockBytes)).byteLength;
+  const first = Math.min(Math.floor(offset / stride), Math.max(0, meta.blocks - 1));
   let collected = Buffer.alloc(0);
-  for (let j = first; j < meta.chunks; j++) {
-    const c = await read(j);
+  for (let j = first; j < meta.blocks; j++) {
+    const c = await read(j, stride);
     const from = j === first ? offset - first * stride : 0;
     const next = Buffer.concat([collected, Buffer.from(c.subarray(from))]);
     const done = offset + next.byteLength >= meta.size;

@@ -20,7 +20,7 @@
  *
  * Run: pnpm smoke:backup-conservation:live   (needs `nats-server` on PATH; local-only, temp roots)
  */
-import assert from "node:assert/strict";
+import strictAssert from "node:assert/strict";
 import { spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -53,6 +53,10 @@ import {
 } from "@cotal-ai/core";
 import { authDir, loadSoleSpaceAuth } from "@cotal-ai/workspace";
 import { assertSmokeSandboxDown, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
+import { countedAssert, emitSentinel } from "./sentinel.mjs";
+
+const counted = countedAssert(strictAssert);
+const assert: typeof strictAssert = counted.assert as typeof strictAssert;
 
 const waitUntil = async (
   predicate: () => boolean | Promise<boolean>,
@@ -528,3 +532,4 @@ async function restoredMeshWorksScenario(): Promise<void> {
 await conservationScenario();
 await restoredMeshWorksScenario();
 console.log("backup conservation live smoke: ok (2 scenarios)");
+emitSentinel({ passed: counted.cells(), failed: 0 });

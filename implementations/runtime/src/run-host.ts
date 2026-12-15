@@ -48,7 +48,7 @@ import {
   type RunValidation,
   EpEnvelopeError,
 } from "@cotal-ai/core";
-import { CATALOG, codeFrame, primitiveDoc, validate, LangErrors, RootCancellation, journalEntryKeyString, programHashOf, stepPauseToken, type JournalEntry } from "@cotal-ai/lang";
+import { CATALOG, codeFrame, primitiveDoc, validate, LangErrors, RootCancellation, journalEntryKeyString, outline, programHashOf, stepPauseToken, type JournalEntry } from "@cotal-ai/lang";
 import { startRun, driveRun, PauseToken, type DriveOutcome } from "./run-driver.js";
 import { createRunEffectHost } from "./run-effect-host.js";
 import { createRunScopeAuthority } from "./run-scope-authority.js";
@@ -97,6 +97,31 @@ export function journalOutcomeOf(e: JournalEntry): string {
 
 type StepJournalRow = Extract<RunJournalRow, { readonly kind: "step" }>;
 
+/** The agents a step produced or addressed, as `name#lifecycleUid`, from what the entry already
+ *  records: a settled `spawn` or `participant` result's handle, the seat a `turn` was accepted for,
+ *  the agent an `ask` or `monitor` bound, and the agents a `notify` bound. Empty for every other
+ *  step, and for one that has not bound its agent yet or was recorded before it bound one. */
+function stepAgents(e: JournalEntry): string[] {
+  const external = e.external as { agent?: unknown; agents?: unknown; name?: unknown; uid?: unknown } | undefined;
+  switch (e.kind) {
+    case "spawn":
+    case "participant": {
+      const settled = e.state === "settled" && e.result !== null && typeof e.result === "object" ? (e.result as { agent?: unknown }).agent : undefined;
+      if (typeof settled === "string") return [settled];
+      return e.kind === "participant" && typeof external?.name === "string" && typeof external.uid === "string" ? [`${external.name}#${external.uid}`] : [];
+    }
+    case "turn":
+      return typeof external?.name === "string" && typeof external.uid === "string" ? [`${external.name}#${external.uid}`] : [];
+    case "ask":
+    case "monitor":
+      return typeof external?.agent === "string" ? [external.agent] : [];
+    case "notify":
+      return Array.isArray(external?.agents) ? external.agents.filter((a): a is string => typeof a === "string") : [];
+    default:
+      return [];
+  }
+}
+
 /** Build the one step-row view used by both hosted status reads and the local journal command. */
 export function journalStepRow(n: number, e: JournalEntry): StepJournalRow {
   const outcome = journalOutcomeOf(e);
@@ -120,6 +145,7 @@ export function journalStepRow(n: number, e: JournalEntry): StepJournalRow {
         ...(typeof result.at === "number" ? { at: result.at } : {}),
       }
     : undefined;
+  const agents = stepAgents(e);
   // A race that took a branch's value settles `{ branches, value: { index, value } }`, where
   // `index` names that branch.
   const winner = e.kind === "race" && e.status === "ok" && result?.value !== null && typeof result?.value === "object"
@@ -139,6 +165,7 @@ export function journalStepRow(n: number, e: JournalEntry): StepJournalRow {
     startedAt: e.startedAt,
     ...(e.endedAt !== undefined ? { endedAt: e.endedAt } : {}),
     ...(typeof winner === "string" ? { winner } : {}),
+    ...(agents.length > 0 ? { agents } : {}),
     ...(typeof external?.asks === "string" ? { asks: external.asks } : {}),
     ...(external?.schema !== undefined ? { schema: external.schema } : {}),
     ...(typeof external?.addressee === "string" ? { addressee: external.addressee } : {}),
@@ -333,7 +360,7 @@ export const cotalLangRunHost: RunHost = {
       space: planes.space, endpoint: req.endpoint, runId: req.runId,
       caller: runDriverCaller(req.runId, admitted.caller.owner), instanceId: req.instanceId, epoch: req.epoch,
       holder: req.holder, defaultCheckpointTimeout: req.defaultCheckpointTimeout,
-    }, authority, admission, cancellationObserved);
+    }, authority, admission, cancellationObserved, pause);
     const records = createRunRecordHost(mediator, req.endpoint, req.runId);
     const driveReq = {
       space: planes.space,
@@ -357,8 +384,23 @@ export const cotalLangRunHost: RunHost = {
       .then(outcomeOf, failureOf);
     return {
       done,
-      release: (reason: string) => pause.pause(reason),
-      cancel: (reason: string) => cancellation.cancel(reason),
+      release: (reason: string) => {
+        pause.pause(reason);
+        handler.gateEffects(false);
+      },
+      releaseForHandover: (reason: string, attemptId: string) => {
+        if (!handler.releaseForHandover(reason, attemptId)) return false;
+        pause.pause(reason);
+        return true;
+      },
+      handoverArmedAttempt: () => handler.handoverArmedAttempt(),
+      cancel: (reason: string) => {
+        cancellation.cancel(reason);
+        handler.gateEffects(false);
+      },
+      effectInFlight: () => handler.effectInFlight(),
+      gateEffects: (gated: boolean, attemptId?: string) => handler.gateEffects(gated, attemptId),
+      onEffectsIdle: (fn: () => void) => handler.onEffectsIdle(fn),
     };
   },
 
@@ -402,7 +444,7 @@ export const cotalLangRunHost: RunHost = {
     );
   },
 
-  async status(planes: RunHostPlanes, req: { endpoint: string; runId: string; takeoverId: string; journal?: { offset: number } }, context?: RunJournalPageContext): Promise<RunStatusView | undefined> {
+  async status(planes: RunHostPlanes, req: { endpoint: string; runId: string; takeoverId: string; journal?: { offset: number }; outline?: boolean }, context?: RunJournalPageContext): Promise<RunStatusView | undefined> {
     const record = await readRunRecord(planes.kv, req.endpoint, req.runId);
     if (record === undefined) return undefined;
     // The replay durable is named by the caller's takeover id (its credential's row); the read
@@ -417,10 +459,20 @@ export const cotalLangRunHost: RunHost = {
     }
     // The run's program identity, as its run-list row carries it, from this run's record alone. A
     // record that cannot be read or parsed is reported as such, never as a hash or as no program.
-    let program: Pick<RunStatusView, "programHash" | "programUnreadable"> = {};
+    let program: Pick<RunStatusView, "programHash" | "programUnreadable" | "outline" | "outlineUnreadable"> = {};
     try {
       const recorded = await readRunProgram(planes.kv, req.endpoint, req.runId);
       if (recorded !== undefined) program = { programHash: programHashOf(recorded.source) };
+      // The outline is asked for, never sent unasked: it is as large as the program, and a reader
+      // paging the journal needs it once. A recorded program this host's validator refuses has an
+      // identity and no outline, and the view says so.
+      if (recorded !== undefined && req.outline === true) {
+        try {
+          program = { ...program, outline: outline(recorded.source) };
+        } catch (error) {
+          program = { ...program, outlineUnreadable: (error as Error).message.split("\n")[0]! };
+        }
+      }
     } catch (error) {
       program = { programUnreadable: (error as Error).message };
     }

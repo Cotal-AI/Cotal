@@ -1,3 +1,4 @@
+import "@cotal-ai/smoke-kit";
 import strictAssert from "node:assert/strict";
 import { countedAssert, emitSentinel } from "./sentinel.mjs";
 const counted = countedAssert(strictAssert);

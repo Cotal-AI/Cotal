@@ -179,10 +179,40 @@ assert.deepEqual(withheldView.rails.map(r => r.rail), ["public"]);
 assert.ok(!JSON.stringify(withheldView.rails).includes("canary"));
 console.log("PASS withheld arguments take their view with them");
 
-const own = await viewRun({ label: "own", limit: 100000, name: "mcp__cotal__cotal_send", argsView: view });
-assert.deepEqual(own.rails.map(r => r.rail), ["public"]);
-assert.ok(!JSON.stringify(own.rails).includes("canary"));
-console.log("PASS Cotal's own tools publish no view");
+const ownToolNames = [
+  "mcp__cotal__cotal_send",
+  "mcp__plugin_cotal_cotal__cotal_inbox",
+  "mcp__cotal__cotal_wait",
+  "cotal_connect",
+  "cotal_disconnect",
+  "mcp__plugin_cotal_cotal__cotal_turn_participate",
+  "mcp__renamed_server__cotal_inbox",
+  "cotal_artifact_fetch",
+  "mcp__cotal__cotal_artifact_fetch",
+  "mcp__plugin_cotal_cotal__cotal_artifact_fetch",
+];
+const ownToolRails = [];
+for (const name of ownToolNames) {
+  const own = await viewRun({ label: name, limit: 100000, name, argsView: view });
+  assert.ok(own.public.some(e => e.type === "TOOL_CALL_START" && e.toolCallName === name), name);
+  assert.ok(!JSON.stringify(own.public).includes("canary"), name);
+  ownToolRails.push({ name, rails: own.rails.map(r => r.rail) });
+}
+assert.deepEqual(ownToolRails, ownToolNames.map(name => ({ name, rails: ["public"] })));
+console.log("PASS registered Cotal tools publish metadata only across host name forms");
+{
+  const { isCotalPayloadExcludedTool } = await import("../src/event-payload-policy.js");
+  assert.equal(isCotalPayloadExcludedTool("cotal_artifact_fetch"), true, "the artifact fetch tool's payload is withheld");
+  assert.equal(isCotalPayloadExcludedTool("mcp__cotal__cotal_artifact_fetch"), true, "and in the launch's MCP form");
+  assert.equal(isCotalPayloadExcludedTool("mcp__plugin_cotal_cotal__cotal_artifact_fetch"), true, "and in the plugin's MCP form");
+  assert.equal(isCotalPayloadExcludedTool("mcp__other__read_file"), false, "a tool this package does not register keeps its payload");
+  console.log("PASS the artifact fetch tool is a registered Cotal tool in every name form");
+}
+
+const unregistered = await viewRun({ label: "unregistered", limit: 100000, name: "mcp__other__cotal_unregistered", argsView: view });
+assert.deepEqual(unregistered.rails.map(r => r.rail), ["payload", "public"]);
+assert.deepEqual(unregistered.payload.map(e => e.type), ["TOOL_CALL_ARGS", "TOOL_CALL_RESULT"]);
+console.log("PASS unregistered tools with Cotal-style names still publish payloads");
 
 // The shared builders every connector's mapper calls: each answers a view inside core's shape.
 {

@@ -31,7 +31,12 @@ import { recordOperationWarning } from "./output.js";
 
 /** Version 1 lives in `<project>/.cotal/maintenance/v1`; the lock is shared across versions. */
 export const MAINTENANCE_JOURNAL_VERSION = 1 as const;
+/** A journal whose only reason to keep the previous store is possible display label history carries this
+ *  version, so a release that knows no such reason refuses the journal instead of cleaning the store. */
+export const LABELS_ONLY_JOURNAL_VERSION = 2 as const;
 export const MAINTENANCE_RESUME_DOCUMENT_VERSION = 1 as const;
+export const WIDE_MAINTENANCE_RESUME_DOCUMENT_VERSION = 2 as const;
+type MaintenanceResumeVersion = typeof MAINTENANCE_RESUME_DOCUMENT_VERSION | typeof WIDE_MAINTENANCE_RESUME_DOCUMENT_VERSION;
 export const MAX_MAINTENANCE_RESUME_BYTES = 1024 * 1024;
 
 export type MaintenanceAuthMode = "auth" | "open" | "user";
@@ -124,7 +129,7 @@ export function isMaintenanceError(error: unknown): error is MaintenanceError {
 }
 
 interface JournalBase {
-  readonly version: typeof MAINTENANCE_JOURNAL_VERSION;
+  readonly version: typeof MAINTENANCE_JOURNAL_VERSION | typeof LABELS_ONLY_JOURNAL_VERSION;
   readonly revision: number;
   readonly updatedAt: string;
   readonly space: string;
@@ -384,14 +389,14 @@ export interface MaintenanceResumeDocument<
   Inventory extends JsonValue = JsonValue,
   Launch extends JsonValue = JsonValue,
 > {
-  readonly version: typeof MAINTENANCE_RESUME_DOCUMENT_VERSION;
+  readonly version: MaintenanceResumeVersion;
   readonly inventory: Inventory;
   readonly launch: Launch;
 }
 
 /** Content-addressed descriptor persisted in every maintenance journal state. */
 export interface MaintenanceResumeDescriptor {
-  readonly version: typeof MAINTENANCE_RESUME_DOCUMENT_VERSION;
+  readonly version: MaintenanceResumeVersion;
   readonly file: "resume.json";
   readonly bytes: number;
   readonly sha256: string;

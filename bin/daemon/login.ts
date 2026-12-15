@@ -17,7 +17,8 @@
  */
 import { randomBytes } from "node:crypto";
 import { resolve } from "node:path";
-import { deleteIdpSpaceCatalog, establishIdpSession, IdpDeviceAuthorizationRefusedError, IdpLoginCancelled, IdpUnreachableError } from "@cotal-ai/auth";
+import { deleteIdpSpaceCatalog, establishIdpSession, IdpDeviceAuthorizationRefusedError, IdpLoginCancelled, IdpUnreachableError, retryConversationCleanup } from "@cotal-ai/auth";
+import { registerConversationSignOut } from "@cotal-ai/cli/app-user-identity";
 import { homeCotalDir, isCommandFailure, removeCatalogAccount, type KeptCatalogCredential } from "@cotal-ai/workspace";
 import type { CancelResult, LoginPrompt, LoginResult } from "./protocol.js";
 
@@ -94,6 +95,8 @@ export function createLoginCoordinator(opts: { readonly sessionDir: string; read
         // A separate daemon owns its catalog cache, not the shared registry or its credentials.
         if (resolve(opts.sessionDir) === resolve(homeCotalDir())) ({ credentialsKept } = removeCatalogAccount(owner));
       }
+      registerConversationSignOut();
+      await retryConversationCleanup(opts.sessionDir, req.idp, r.session);
       return { outcome: "signed-in", idp: req.idp, sub: r.sub, ...(r.label ? { label: r.label } : {}), ...(r.previousSub ? { previousSub: r.previousSub } : {}), ...(credentialsKept.length ? { credentialsKept } : {}) };
     } catch (e) {
       if (e instanceof IdpLoginCancelled) return { outcome: "cancelled" };

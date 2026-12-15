@@ -1,3 +1,4 @@
+import "@cotal-ai/smoke-kit";
 import "./update-isolation.js";
 import strictAssert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
@@ -6,7 +7,7 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, parse } from "node:path";
 import { pathToFileURL } from "node:url";
-import { claimGlobalNpmUpdateLock, processGroupMembers, processStartToken, readProcessCommand, recoveryProcessStartToken, withWindowsUpdateIdentity } from "@cotal-ai/workspace";
+import { claimGlobalNpmUpdateLock, CommandFailure, processGroupMembers, processStartToken, readProcessCommand, recoveryProcessStartToken, withWindowsUpdateIdentity, workflowUpdateWait } from "@cotal-ai/workspace";
 import { countedAssert, emitSentinel } from "../../../bin/smoke/sentinel.mjs";
 import { executeUpdate, updateRuntime, type UpdateRuntime } from "../src/commands/update.js";
 import { collectUpdateCaches } from "../src/commands/update-caches.js";
@@ -15,6 +16,7 @@ import { DependencyCheckNoSpace, ReleaseNotAvailable, waitForReleasePreflight } 
 import { npmInvocation, npmProjectDirectory, npmUpdateChildEnvironment } from "../src/lib/npm-invocation.js";
 import { claimExtensionMutation, claimExtensionUpdatePass } from "../src/lib/ext-mutation.js";
 import { SEED_BUILTINS } from "../src/seed/paths.js";
+import { checkMissingInventory } from "./update-missing-inventory.smoke.js";
 import { repairRuntimeEntry } from "./update-runtime-entry.smoke.js";
 const counted = countedAssert(strictAssert);
 const assert: typeof strictAssert = counted.assert as typeof strictAssert;
@@ -99,6 +101,19 @@ const rt: UpdateRuntime = {
 assert.equal(await executeUpdate(true, rt), 0, "current package closure with no newer release succeeds");
 assert.deepEqual(effects, []);
 assert.ok(output.some(line => line.includes("installed package closure is current")) && !output.some(line => line.includes("Run `cotal update` to repair connector integrations")), "a current no-op reports its observed current package closure without inventing connector repair work");
+{
+  const lines: string[] = [], actions: string[] = [];
+  const reason = workflowUpdateWait("fixture", "run-00000000000000000000000000000001");
+  const inPlace: UpdateRuntime = { ...rt,
+    npm: args => { actions.push(args[0]!); return { status: 0, stdout: '"0.13.2"', stderr: "" }; },
+    preflightReplacement: async () => { actions.push("preflight"); },
+    reportRunningManager: async () => { actions.push("custody"); throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", reason, { native: { code: "GENERATION_PENDING" }, remedy: reason }); },
+    out: line => lines.push(line), err: line => lines.push(line),
+  };
+  assert.equal(await executeUpdate(true, inPlace), 0, "an in-place update reports a pending workflow without failing");
+  assert.deepEqual(actions, ["view", "preflight", "custody"], "in-place deferral does not install or activate a release");
+  assert.ok(lines.includes(reason));
+}
 for (const [label, env, target, recovering] of [
   ["fresh", {}, {}, false], ["recovery", {}, {}, true], ["automatic", { COTAL_AUTO_UPDATE: "1" }, {}, false],
   ["space", {}, { space: "fixture" }, false], ["on", {}, { on: "fixture" }, false],
@@ -2259,6 +2274,9 @@ if (process.platform !== "win32") {
     assert.doesNotMatch(during.output, /getcwd\(\) failed|this folder no longer exists|update preflight failed|registry cannot be reached/i);
   } finally { rmSync(home, { recursive: true, force: true }); }
 }
+
+await checkMissingInventory(assert);
+
 const totalSkipped = skippedCells + registryArrivalSkippedCount();
 console.log(`UPDATE CURRENT SMOKE OK (${counted.cells()} passed, 0 failed; ${totalSkipped} skipped)`);
 emitSentinel({ passed: counted.cells(), failed: 0 });

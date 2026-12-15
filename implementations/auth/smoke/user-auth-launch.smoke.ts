@@ -56,7 +56,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { createServer, request as httpRequest } from "node:http";
 import { createServer as createHttpsServer, type Server as HttpsServer } from "node:https";
 import type { AddressInfo } from "node:net";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { assertSmokeSandboxDown, recordSmokeSandbox, type SmokeSandboxAnchor } from "@cotal-ai/smoke-kit";
@@ -66,6 +66,7 @@ import { jwt } from "better-auth/plugins/jwt";
 import { deviceAuthorization } from "better-auth/plugins/device-authorization";
 import { bearer } from "better-auth/plugins/bearer";
 import { toNodeHandler } from "better-auth/node";
+import { DEFAULT_AGENT } from "../../cli/src/lib/default-persona.js";
 import { pickFreePort } from "./_free-port.js";
 import { approveDevice } from "./_device-approval.js";
 const TSX = join(import.meta.dirname, "..", "..", "..", "node_modules", ".bin", "tsx");
@@ -310,8 +311,8 @@ try {
   check("interactive lifecycle retirement refuses a UID other than the current actor row",
     retireWrongUid.status === 409 && wrongUidBody?.outcome === "not-executed", wrongUidBody);
   // The --full grant covers the persona that up actually wrote; an explicit scope still narrows it.
-  check("--full grant takes the full envelope, scope spawn, run and role:default",
-    field(grant.out, "May read", ">") && field(grant.out, "May post", ">") && field(grant.out, "Capabilities", "spawn, run, role:default"), grant.out);
+  check("--full grant takes the full envelope, scope spawn, run, tags and role:default",
+    field(grant.out, "May read", ">") && field(grant.out, "May post", ">") && field(grant.out, "Capabilities", "spawn, run, tags, role:default"), grant.out);
   const shippedDefault = loadLaunchPersonaFile(join(root, ".cotal", "agents", "default.md"));
   const defaultIdentity = newIdentity();
   const defaultLifecycle = mintLifecycleUid();
@@ -326,10 +327,10 @@ try {
       parent: `${cliRow!.owner}.cli`, custody: { kind: "foreground" }, fresh: true,
     });
     defaultGranted = true;
-    check("full grant delegates the actual shipped default persona",
-      loadActorLedger(stateDir).some(row => row.actor === defaultIdentity.id && row.scope.includes("run")));
+    check("full grant delegates the actual shipped default persona, which does not include tags",
+      loadActorLedger(stateDir).some(row => row.actor === defaultIdentity.id && row.scope.includes("run") && !row.scope.includes("tags")));
   } catch (error) {
-    check("full grant delegates the actual shipped default persona", false, String(error));
+    check("full grant delegates the actual shipped default persona, which does not include tags", false, String(error));
   } finally {
     if (defaultGranted) await cotalAuthProvider.revokeAgent({ dir: stateDir, owner: cliRow!.owner, actor: defaultIdentity.id, lifecycleUid: defaultLifecycle });
   }
@@ -387,6 +388,21 @@ try {
   const epSpawn = await cotal(["spawn", "ep-probe", "--foreground", "--space", SPACE], { env: nativeEnv });
   check("a foreground spawn of a persona naming endpoints is refused by name on a user-auth mesh",
     epSpawn.status !== 0 && epSpawn.out.includes("per-user auth mesh endpoint access comes from the service owner's grants") && epSpawn.out.includes("cotal service-endpoint grant"), epSpawn.out);
+
+  // A person granted --full before display labels holds spawn, run and role:default only (existing rows keep
+  // their scope). The shipped `up` leaves a byte-exact default persona alone, and that person still spawns it.
+  const olderFull = await cotal(["actor", "grant", "cli", "--sub", sub, "--full", "--scope", "spawn,run,role:default", "--label", "smoke human"]);
+  check("an older --full row [spawn, run, role:default] is stored by the shipped grant command", olderFull.status === 0 && field(olderFull.out, "Capabilities", "spawn, run, role:default"), olderFull.out);
+  const defaultFile = join(root, ".cotal", "agents", "default.md");
+  writeFileSync(defaultFile, DEFAULT_AGENT);
+  const refresh = await cotal(["up", "--server", SERVER, "--space", SPACE]);
+  check("the shipped `up` leaves the byte-exact default persona as it was written", refresh.status === 0 && readFileSync(defaultFile, "utf8") === DEFAULT_AGENT,
+    { status: refresh.status, capabilities: readFileSync(defaultFile, "utf8").split("\n").find((line) => line.startsWith("capabilities")) });
+  const olderSpawn = await cotal(["spawn", "--foreground", "--space", SPACE], { env: nativeEnv });
+  check("a person granted --full before the upgrade spawns the default persona after it",
+    olderSpawn.status === 0 && olderSpawn.out.includes("COTAL_PLACEMENT_NATIVE_REACHED") && !olderSpawn.out.includes("would exceed its spawner's grant"), olderSpawn.out.slice(-900));
+  const narrowAgain = await cotal(["actor", "grant", "cli", "--sub", sub, "--full", "--allow-subscribe", "general", "--allow-publish", "general", "--label", "smoke human"]);
+  check("the narrow cli row the next cells use is stored again", narrowAgain.status === 0 && field(narrowAgain.out, "May read", "general"), narrowAgain.out);
 
   // The witness: a directly-minted static admin tap (pre-flip static+user coexist) on the chat wire.
   const auth = loadSoleSpaceAuth(authDir(root))!;
@@ -822,6 +838,17 @@ try {
     check("with no sign-in, up starts the other members and names cotal login first",
       up2.status === 4 && field(up2.out, "Native code", "AUTH_REQUIRED") && plain(up2.out).includes(`\nNext\n  cotal login --idp ${base}, then`), up2.out);
     const scopedUp = ["up", "--root", root2, "--space", SPACE, "--seat-cap", "3", "--json"];
+    check("the first partial start names the confirmed absence in its summary", up2.status === 4 && plain(up2.out).replace(/\s+/g, " ").includes("started its other members; no user is signed in for this space"));
+    // An empty directory in place of the cache makes the local read fail without creating a session.
+    const cacheDir = join(home2, "idp-sessions.json");
+    mkdirSync(cacheDir, { mode: 0o700 });
+    try {
+      const unreadable = await cotal(scopedUp, { cwd: home2, env });
+      const envelope = JSON.parse(unreadable.out.split("\n").find(line => line.startsWith("{")) ?? "null");
+      check("a reused stack with unreadable sign-in state does not report a missing login or grant", unreadable.status === 4 && envelope?.error?.code === "OPERATION_PARTIAL"
+        && envelope.error.message.includes("already running and were reused; this machine's login for the space could not be read")
+        && !envelope.error.message.includes("no signed-in, granted login exists") && !existsSync(managerPid));
+    } finally { rmdirSync(cacheDir); }
     const partial = await cotal(scopedUp, { cwd: home2, env });
     const retryUp = /then run `cotal ([^`]+)` again/.exec(partial.out)?.[1];
     const copiedUp = retryUp === scopedUp.join(" ") ? await cotal(retryUp.split(" "), { cwd: home2, env }) : undefined;
@@ -1012,7 +1039,7 @@ try {
     const added = await cotal(["space", "add", "--file", bundleFile, "--root", joinRoot], { cwd: joinRoot, env: joinEnv });
     check("a participant under its own home registers the space from its bundle", added.status === 0, added.out);
     const { sub: joinSub } = await establishIdpSession({ dir: joinHome, idpUrl: base, clientId: CLIENT_ID, onPrompt: (p: DeviceLoginPrompt) => approve(p.userCode) });
-    const joinGrant = await cotal(["actor", "grant", "cli", "--sub", joinSub, "--full", "--scope", "spawn,run,role:default,supervise"], { cwd: hostRoot, env: hostEnv });
+    const joinGrant = await cotal(["actor", "grant", "cli", "--sub", joinSub, "--full", "--scope", "spawn,run,tags,role:default,supervise"], { cwd: hostRoot, env: hostEnv });
     check("the host grants the participant's signed-in CLI supervise", joinGrant.status === 0, joinGrant.out);
     const trusted = await cotal(["manager", "start", "--name", "joined"], { cwd: joinRoot, env: joinEnv });
     check("with NODE_EXTRA_CA_CERTS set, as docs/cli.mdx says, the participant's manager start comes up",

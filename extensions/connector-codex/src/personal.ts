@@ -9,7 +9,7 @@
  * stdio carries JSON-RPC on stdout, so every diagnostic goes to stderr.
  */
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { GATEWAY_CONNECTING, GATEWAY_TOOLS, serveGatewayStdio, type GatewayConnection } from "@cotal-ai/connector-core";
 import { readCliRecord } from "./cli-record.js";
 import { CodexController, codexParentBinary } from "./native-queue.js";
@@ -52,14 +52,27 @@ const TOOLS: ReadonlySet<string> = new Set([...GATEWAY_TOOLS, "cotal_spawn", "co
 
 const log = (line: string) => process.stderr.write(`[cotal-codex] ${line}\n`);
 
+/** Hold the command for this server's lifetime, but report a broken install on the tool call. */
+function cliCommand(here: string): () => string[] {
+  try {
+    const argv = readCliRecord(here);
+    return () => argv;
+  } catch (error) {
+    return () => { throw error; };
+  }
+}
+
 export async function serveCodexPersonal(): Promise<void> {
-  const here = dirname(process.argv[1] ?? "");
-  const codexHome = process.env.CODEX_HOME?.trim() || join(homedir(), ".codex");
+  const cotal = cliCommand(dirname(process.argv[1] ?? ""));
+  const codexHome = resolve(process.env.CODEX_HOME?.trim() || join(homedir(), ".codex"));
+  // Keep the server and its children out of the version directory that refresh replaces.
+  process.chdir(codexHome);
   let controller: CodexController | undefined;
   const native = (): CodexController => (controller ??= new CodexController({ bin: codexParentBinary(), env: process.env, codexHome }));
   const host = createCodexPersonalHost({
-    cotal: () => readCliRecord(here),
+    cotal,
     env: process.env,
+    cwd: codexHome,
     // Codex's own record of the thread, and its queue, before anything is requested: a conversation
     // Cotal cannot wake is refused rather than connected without its wake path. A notice an earlier
     // connection of this conversation left queued names a connection that no longer exists.

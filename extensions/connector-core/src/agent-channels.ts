@@ -9,6 +9,7 @@ import {
   type ChannelMode,
 } from "@cotal-ai/core";
 import type { MeshAgent } from "./agent.js";
+import type { LogicPort } from "./agent-port.js";
 
 /** Whether the configured broker is one the caller could actually start themselves. Matches the
  *  host of a `nats://`/`ws://`/`wss://` server string; anything else (a hosted mesh, a LAN box) is
@@ -24,7 +25,8 @@ export function isLocalServer(servers: string): boolean {
 export interface AgentChannelsDeps {
   channelMode: (...args: Parameters<MeshAgent["channelMode"]>) => ReturnType<MeshAgent["channelMode"]>;
   config: () => MeshAgent["config"];
-  ep: () => MeshAgent["ep"];
+  /** The agent logic's port: every mesh read and write goes through it. */
+  port: () => LogicPort;
   inboxState: () => MeshAgent["inboxState"];
   joinedChannels: (...args: Parameters<MeshAgent["joinedChannels"]>) => ReturnType<MeshAgent["joinedChannels"]>;
   requireConnected: (...args: Parameters<MeshAgent["requireConnected"]>) => ReturnType<MeshAgent["requireConnected"]>;
@@ -39,7 +41,7 @@ export class AgentChannels {
   // is the one that runs.
   private channelMode(...args: Parameters<MeshAgent["channelMode"]>): ReturnType<MeshAgent["channelMode"]> { return this.deps.channelMode(...args); }
   private get config() { return this.deps.config(); }
-  private get ep() { return this.deps.ep(); }
+  private get port() { return this.deps.port(); }
   private get inboxState() { return this.deps.inboxState(); }
   private joinedChannels(...args: Parameters<MeshAgent["joinedChannels"]>): ReturnType<MeshAgent["joinedChannels"]> { return this.deps.joinedChannels(...args); }
   private requireConnected(...args: Parameters<MeshAgent["requireConnected"]>): ReturnType<MeshAgent["requireConnected"]> { return this.deps.requireConnected(...args); }
@@ -52,9 +54,9 @@ export class AgentChannels {
    *  advisory framing — the same injection fence as the pull. Best-effort: empty until the
    *  registry cache has loaded (returns undefined when there's nothing to say). */
   channelBriefing(): string | undefined {
-    const lines = this.ep
+    const lines = this.port.read
       .joinedChannels()
-      .map((c) => ({ c, d: this.ep.getChannelConfig(c)?.description }))
+      .map((c) => ({ c, d: this.port.read.channelConfig(c)?.description }))
       .filter((x): x is { c: string; d: string } => Boolean(x.d))
       .map((x) => `  #${x.c} — ${x.d}`);
     if (!lines.length) return undefined;
@@ -64,18 +66,18 @@ export class AgentChannels {
   /** Read the channel registry from the broker now: a seat holds no registry watch, so a surface
    *  that shows the registry reads it first (SPEC §7). Calls made while a read is in flight share it. */
   async readChannels(): Promise<void> {
-    await this.ep.readChannels();
+    await this.port.read.refreshChannels();
   }
 
   /** A channel's registry config + effective replay policy, from the endpoint's cache as of its last
    *  registry read ({@link readChannels}). Config only — never membership (that view is kept off
    *  agents on purpose). */
   channelInfo(channel: string): { description?: string; instructions?: string; replay: boolean; registered: boolean; event?: "own" | "agent" } {
-    const cfg = this.ep.getChannelConfig(channel);
+    const cfg = this.port.read.channelConfig(channel);
     return {
       description: cfg?.description,
       instructions: cfg?.instructions,
-      replay: this.ep.channelReplay(channel),
+      replay: this.port.read.channelReplay(channel),
       registered: cfg !== undefined,
       event: this.eventChannelOf(channel),
     };
@@ -86,7 +88,7 @@ export class AgentChannels {
   private eventChannelOf(channel: string): "own" | "agent" | undefined {
     const principal = eventChannelPrincipal(channel);
     if (!principal) return undefined;
-    const own = this.ep.principal;
+    const own = this.port.read.principal();
     return principal.owner === own.owner && principal.actor === own.actor ? "own" : "agent";
   }
 
@@ -109,8 +111,8 @@ export class AgentChannels {
       follow?: "family" | "live";
     }[]
   > {
-    const mine = this.ep.joinedChannels();
-    const pending = this.ep.pendingDurableLeaves();
+    const mine = this.port.read.joinedChannels();
+    const pending = this.port.read.pendingDurableLeaves();
     const unclosed = new Set(pending);
     // Non-gating delivery-health signal (#445): "active" requires an AFFIRMATIVE bounded round-trip
     // to the delivery daemon's ctl.delivery responder — the one signal a killed daemon cannot leave
@@ -125,14 +127,14 @@ export class AgentChannels {
     let daemonMemberships: { channel: string }[] | undefined;
     try {
       // "ready" (responder bound), not mere lease existence (single-flight slot claimed mid-startup).
-      leaseLive = (await this.ep.readDeliveryLease(0))?.ready === true;
+      leaseLive = (await this.port.read.deliveryLease(0))?.ready === true;
       leaseReadable = true;
     } catch {
       /* open dev mode or no delivery plane here — health surface does not apply */
     }
     if (leaseReadable) {
       try {
-        daemonMemberships = await this.ep.fetchMemberships();
+        daemonMemberships = await this.port.read.memberships();
       } catch {
         /* responder present but errored — health cannot be established, never "active" */
         daemonMemberships = undefined;
@@ -158,18 +160,18 @@ export class AgentChannels {
     // Health applies where stored copies were asked for: the channel itself or a family over it. A
     // channel read only through a pattern with * or the root > is live only and has none.
     const health = (channel: string, stored: boolean): "active" | "degraded" | "unknown" | undefined =>
-      stored && this.ep.channelDeliveryClass(channel) === "durable" ? held(channel) : undefined;
+      stored && this.port.read.channelDeliveryClass(channel) === "durable" ? held(channel) : undefined;
     const rows: {
       channel: string; description?: string; replay: boolean; joined: boolean;
       durableUnclosed: boolean; deliveryHealth?: "active" | "degraded" | "unknown"; messages: number; mode: ChannelMode | "normal";
       event?: "own" | "agent"; follow?: "family" | "live";
-    }[] = (await this.ep.listChannels()).map((c) => {
+    }[] = (await this.port.read.listChannels()).map((c) => {
       const joined = mine.some((p) => subjectMatches(p, c.channel));
       const stored = mine.some((p) => p === c.channel || (isChannelFamily(p) && subjectMatches(p, c.channel)));
       return {
         channel: c.channel,
         description: c.config?.description,
-        replay: this.ep.channelReplay(c.channel),
+        replay: this.port.read.channelReplay(c.channel),
         joined,
         // A live sub was refused while a Plane-3 durable membership stayed open; its §7 tombstone is
         // still retrying. Surface it so the channel is never shown as ordinary "not subscribed" (ux).
@@ -185,7 +187,7 @@ export class AgentChannels {
       const family = isChannelFamily(pattern);
       rows.push({
         channel: pattern,
-        replay: this.ep.channelReplay(pattern),
+        replay: this.port.read.channelReplay(pattern),
         joined: true,
         durableUnclosed: unclosed.has(pattern),
         deliveryHealth: family ? held(pattern) : undefined,
@@ -202,7 +204,7 @@ export class AgentChannels {
       rows.push({
         channel: ch,
         description: undefined,
-        replay: this.ep.channelReplay(ch),
+        replay: this.port.read.channelReplay(ch),
         joined: false,
         durableUnclosed: true,
         deliveryHealth: undefined,
@@ -225,7 +227,7 @@ export class AgentChannels {
     channel: string,
   ): Promise<{ joined: boolean; backfilled: number; durable: boolean; reason?: string }> {
     await this.requireConnected();
-    return this.ep.joinChannel(channel);
+    return this.port.call.joinChannel(channel);
   }
 
   /** Leave a channel mid-session (refuses to leave the last one). Ambient already buffered from it
@@ -235,7 +237,7 @@ export class AgentChannels {
     const legacyDiscoveryMessage = isLocalServer(this.config.servers)
       ? undefined
       : "this space's host runs an older delivery service, so this durable leave was not applied and the channel stays joined; the host must update the delivery service";
-    const result = await this.ep.leaveChannel(channel, legacyDiscoveryMessage);
+    const result = await this.port.call.leaveChannel(channel, legacyDiscoveryMessage);
     if (result.left) this.inboxState.lowerBuffered(channel, false, this.joinedChannels());
     return result;
   }

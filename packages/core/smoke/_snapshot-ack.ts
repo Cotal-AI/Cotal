@@ -10,10 +10,16 @@ import type { SpaceAuth } from "../src/index.js";
 
 /** A connection under a user the space account signs with exactly `permissions`. */
 export async function openSigned(servers: string, auth: SpaceAuth, name: string, permissions: Partial<User>): Promise<NatsConnection> {
+  return (await signedConnector(auth, name, permissions))(servers);
+}
+
+/** Mint once so a smoke can present the same credential to successive listeners. */
+export async function signedConnector(auth: SpaceAuth, name: string, permissions: Partial<User>): Promise<(servers: string) => Promise<NatsConnection>> {
   const key = createUser();
   const jwt = await encodeUser(name, fromPublic(key.getPublicKey()), fromPublic(auth.account.pub), permissions,
     { signer: fromSeed(new TextEncoder().encode(auth.account.signingSeed)), exp: Math.floor(Date.now() / 1000) + 600 });
-  return connect({ servers, authenticator: credsAuthenticator(fmtCreds(jwt, key)), maxReconnectAttempts: 0, inboxPrefix: `_INBOX_${name}` });
+  const credentials = fmtCreds(jwt, key);
+  return (servers) => connect({ servers, authenticator: credsAuthenticator(credentials), maxReconnectAttempts: 0, inboxPrefix: `_INBOX_${name}` });
 }
 
 /** Run `work` while counting the snapshot chunk ACKs that reach `stream`'s ACK subjects. A

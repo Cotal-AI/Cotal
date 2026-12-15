@@ -381,6 +381,7 @@ export function closePane(paneId: string, opts: { timeoutMs?: number; server?: s
   } catch (err) {
     // The socket path may hold these words too, so only the start of stderr counts.
     if (/^can't find pane: /.test(String((err as { stderr?: unknown }).stderr ?? ""))) return;
+    if (opts.server !== undefined && noServer(err) && missingServerState(paneId, opts.server) === "exited") return;
     throw err;
   }
 }

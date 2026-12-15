@@ -2,12 +2,14 @@
  *  the platform supervisor's end, endpoint deregistration and remote Manager maintenance. */
 import { drainAndClose } from "@cotal-ai/core";
 import { Kvm } from "@nats-io/kv";
+import { jetstreamManager } from "@nats-io/jetstream";
+import { CREDENTIAL_LIFETIMES, lifecycleHeadKey, parseLifecycleHead, readRecordLeader, remoteManagerKeeperActor } from "@cotal-ai/core";
 import { dialerFor, commitSiblingIssuance, EpEnvelopeError, epAuthBucket, managedRetirementOpId, mintCreds, mintPublicUserJwt, newIdentity, observeHostedRunAttempt, openRecordsBucket, parseEndpointGate, credentialIdOf, reconcileEndpointGate, recordsBucket, remoteManagerActors, remoteManagerServePrincipal, runDriverCaller, serveIssuanceGateKv, standaloneConnectOpts, withIssuerSession, acceptedReadGrant, connectionAcceptedToken, importNativeSubjectPermissions, mintGeneration, writeAcceptedRow, type IssuedAuthorityRef, type IssuerSession, principalKey, provisionEndpointGateOpen, type EpGateState, type RemoteManagerAuthorityRequest, type SpaceAuth, epgateKey, isCasLoss } from "@cotal-ai/core";
 import { decodeJwt } from "jose";
 import { platformSupervisorEnded } from "./platform-supervisor.js";
 import type { managerGateReads } from "./callout-authority.js";
 import { authorizeRemoteManagerRenewal, isRenewal, holdsRunFence, issueRemoteManagerAuthority } from "./manager-authority.js";
-import { assertCurrentManagerGate, assertCurrentManagerRegistration, remoteManagerCurrentRegistrationProof } from "./retained-manager-validation.js";
+import { assertCurrentManagerGate, assertCurrentManagerRegistration, assertManagerGateNotRetired, assertManagerGatePrincipal, remoteManagerCurrentRegistrationProof } from "./retained-manager-validation.js";
 import { authorizeRemoteManagerMaintenance, completeRemoteManagerMaintenance } from "./manager-maintenance.js";
 import { deregisterUserEndpoint } from "./endpoint-deregister.js";
 import { parsePrincipalKey } from "@cotal-ai/core";
@@ -33,6 +35,59 @@ export function authorizeRemoteManagerRetirement(args: {
   if (args.targetOwner !== args.owner)
     throw new EpEnvelopeError("permission-denied", `manager-service retirement may target only its authenticated owner ${args.owner}, not ${args.targetOwner}`);
   assertCurrentManagerGate(args.gate, args.instanceId, args.serveEpoch, args.owner, "manager-service retirement");
+}
+
+/** A keeper may write for its own owner, through the current Manager serve gate only. */
+export function authorizeRemoteManagerPresenceKeeper<G extends RemoteRetirementGate>(args: {
+  owner: string;
+  instanceId: string;
+  targetOwner: string;
+  serveEpoch: number;
+  gate: G | null;
+}): G {
+  if (args.targetOwner !== args.owner)
+    throw new EpEnvelopeError("permission-denied", `manager-service presence keeper may target only its authenticated owner ${args.owner}, not ${args.targetOwner}`);
+  return assertCurrentManagerGate(args.gate, args.instanceId, args.serveEpoch, args.owner, "manager-service presence keeper");
+}
+
+async function ledgerManagerSibling(
+  gate: ReturnType<typeof serveIssuanceGateKv>, observed: EpGateState, instanceId: string,
+  issued: Awaited<ReturnType<typeof mintPublicUserJwt>>, id: string, owner: string, actor: string,
+) {
+  await commitSiblingIssuance(gate, observed, {
+    credentialId: credentialIdOf(issued.jwt), credentialKey: id, holderPrincipal: principalKey(owner, actor).key,
+    endpoint: "manager", lifecycleUid: instanceId, sourceChain: ["root"], state: "active", exp: issued.exp,
+    generation: observed.generation, processEpoch: observed.processEpoch,
+    registrationRevision: observed.registrationRevision, nameAuthorityRevision: observed.nameAuthorityRevision,
+  });
+  return issued;
+}
+
+async function issuePresenceKeeper(
+  deps: ManagerIssuanceDeps, owner: string, r: RemoteManagerAuthorityRequest,
+  bounded: (opts: Parameters<typeof mintPublicUserJwt>[3]) => Parameters<typeof mintPublicUserJwt>[3],
+) {
+  const { id, target } = r.keeper!;
+  const registration = { space: r.space, instanceId: r.instanceId, lifecycleUid: r.managerLifecycleUid, identities: r.identities };
+  if (r.registrationProof !== remoteManagerRegistrationProof(owner, registration))
+    throw new EpEnvelopeError("permission-denied", "manager-service presence keeper proof does not match this owner/lifecycle");
+  const gate = deps.managerIssuanceGate(r.instanceId);
+  const observed = authorizeRemoteManagerPresenceKeeper({
+    owner, instanceId: r.instanceId, targetOwner: target.owner, serveEpoch: r.serveEpoch!, gate: await gate.observe(),
+  });
+  if (observed.authorityFamily === "environment-manager")
+    throw new EpEnvelopeError("permission-denied", `manager instance ${r.instanceId} belongs to the environment-manager authority family`);
+  const key = lifecycleHeadKey(target.owner, target.actor);
+  const head = await readRecordLeader(await jetstreamManager(deps.remoteIssuer.nc), deps.space, key);
+  const mapping = head && parseLifecycleHead(new TextEncoder().encode(JSON.stringify(head.value)), key, target.owner, target.actor);
+  if (!mapping || mapping.state !== "active" || mapping.lifecycleUid !== target.lifecycleUid)
+    throw new EpEnvelopeError("failed-precondition", `manager-service presence keeper requires the current active lifecycle for ${target.owner}.${target.actor}`);
+  const actor = remoteManagerKeeperActor(r.instanceId, target.actor);
+  const issued = await mintPublicUserJwt(deps.issuerAuth(), id, "presence-keeper", bounded({
+    principal: { owner, actor }, lifecycleUid: r.managerLifecycleUid, presenceKeeper: target,
+    expiresInSeconds: CREDENTIAL_LIFETIMES["presence-keeper"].defaultTtlSeconds,
+  }));
+  return ledgerManagerSibling(gate, observed, r.instanceId, issued, id, owner, actor);
 }
 
 /** The accepted-row token one platform supervisor duty's issued generation is recorded under. */
@@ -112,6 +167,11 @@ export function managerIssuanceAuthority(deps: ManagerIssuanceDeps): Pick<AuthAu
         }),
         issue: async ({ actors, request: r }) => {
           const existing = await observeLegacyManagerGate(r.instanceId);
+          // Principal and not retired: prepare carries no registration proof and resumes a frozen gate.
+          if (r.operation === "prepare" && existing !== null) {
+            assertManagerGatePrincipal(existing, r.instanceId, owner, "manager-service prepare");
+            assertManagerGateNotRetired(existing, r.instanceId, "manager-service prepare");
+          }
           if (r.operation === "prepare" && existing === null) {
             await provisionEndpointGateOpen(authKv, {
               endpoint: "manager", instanceId: r.instanceId, principal: remoteManagerServePrincipal(owner, r.instanceId),
@@ -140,22 +200,12 @@ export function managerIssuanceAuthority(deps: ManagerIssuanceDeps): Pick<AuthAu
           const credentials: import("@cotal-ai/core").RemoteManagerAuthorityMaterial["credentials"] = {};
           const siblingOn = (gate: ReturnType<typeof serveIssuanceGateKv>, observed: EpGateState) => async (key: "goalWriter" | "sessionLedger", profile: "goal-writer" | "session-ledger", actor: string) => {
             const issued = await credential(key, profile, actor, profile === "goal-writer" ? { goalWriter: { endpoint: "manager" }, expiresInSeconds: standingTtl } : { expiresInSeconds: standingTtl });
-            await commitSiblingIssuance(gate, observed, {
-              credentialId: credentialIdOf(issued.jwt),
-              credentialKey: r.identities[key].id,
-              holderPrincipal: `${owner}.${actor}`,
-              endpoint: "manager",
-              lifecycleUid: r.instanceId,
-              sourceChain: ["root"],
-              state: "active",
-              exp: issued.exp,
-              generation: observed.generation,
-              processEpoch: observed.processEpoch,
-              registrationRevision: observed.registrationRevision,
-              nameAuthorityRevision: observed.nameAuthorityRevision,
-            });
-            return issued;
+            return ledgerManagerSibling(gate, observed, r.instanceId, issued, r.identities[key].id, owner, actor);
           };
+          if (r.operation === "keepPresence") {
+            credentials.presenceKeeper = await issuePresenceKeeper(deps, owner, r, bounded);
+            return { credentials };
+          }
           if (r.operation === "renew") {
             // `renew` carries no epoch on the wire, so its staleness is the proof's to refuse.
             const gate = managerIssuanceGate(r.instanceId);
@@ -178,6 +228,7 @@ export function managerIssuanceAuthority(deps: ManagerIssuanceDeps): Pick<AuthAu
             });
           }
           if (r.operation === "session") {
+            assertCurrentManagerGate(existing, r.instanceId, undefined, owner, "manager-service session");
             const expectedProof = remoteManagerRegistrationProof(owner, registration);
             if (r.registrationProof !== expectedProof)
               throw new EpEnvelopeError("permission-denied", "manager-service session proof does not match this owner/lifecycle");
@@ -197,6 +248,7 @@ export function managerIssuanceAuthority(deps: ManagerIssuanceDeps): Pick<AuthAu
             return { credentials };
           }
           if (r.operation === "transferReader") {
+            assertCurrentManagerGate(existing, r.instanceId, undefined, owner, "manager-service transfer reader");
             const expectedProof = remoteManagerRegistrationProof(owner, registration);
             if (r.registrationProof !== expectedProof)
               throw new EpEnvelopeError("permission-denied", "manager-service transfer reader proof does not match this owner/lifecycle");

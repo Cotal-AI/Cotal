@@ -13,6 +13,7 @@ import { daemonPathsFor } from "../daemon/endpoint.js";
 import { serveDaemon } from "../daemon/server.js";
 import { queryDaemon } from "../daemon/client.js";
 import { accountComputerId } from "../daemon/account-identity.js";
+import { captureNativeDaemonOutput } from "../daemon/native-log.js";
 
 const root = mkdtempSync(join(tmpdir(), "dacct-"));
 for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_") && !["COTAL_TELEMETRY", "COTAL_SKIP_CONNECTOR_SEED"].includes(key)) delete process.env[key];
@@ -84,7 +85,11 @@ const issuer = `http://127.0.0.1:${(fixture.address() as { port: number }).port}
 const idpUrl = `${issuer}/api/auth`;
 saveIdpSession(machineHome, idpUrl, { token: "fixture-session", sub: "owner", expiresAt: Date.now() / 1000 + 3600 });
 const paths = daemonPathsFor(machineHome, { XDG_RUNTIME_DIR: runtime });
-let daemon = await serveDaemon({ paths, version: "0.157.2", sessionDir: machineHome });
+// The native entry's own wiring: the service writes its lines to stderr, and stderr is the service log.
+const serviceState = join(root, "service-state");
+mkdirSync(serviceState, { mode: 0o700 });
+captureNativeDaemonOutput(serviceState);
+let daemon = await serveDaemon({ paths, version: "0.157.2", sessionDir: machineHome, log: line => process.stderr.write(`${line}\n`) });
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 async function until(test: () => boolean, label: string, timeoutMs = 12_000) {
   const end = Date.now() + timeoutMs;
@@ -238,6 +243,32 @@ try {
   assert.equal(daemon.status().account!.message, undefined);
   assert.equal(daemon.status().account!.cloud?.reason, "refused");
   assert.equal(daemon.status().account!.cloud?.notice, undefined);
+  const serviceLog = readFileSync(join(serviceState, "daemon.log"), "utf8");
+  const stamp = "\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z";
+  const retryLines = serviceLog.split("\n").filter(line => line.includes("account computer read is retrying"));
+  assert.ok(retryLines.length > 0, "the service log names the retry");
+  const retryShape = new RegExp(`^${stamp} daemon: account computer read is retrying \\(refused\\) (PUT /api/cli/machines/<machine>|GET /api/cli/machines/<machine>/spaces) \\d{3}$`);
+  assert.ok(retryLines.every(line => retryShape.test(line)), `every retry line carries its time, method, route template and status: ${retryLines.join(" | ")}`);
+  assert.ok(retryLines.some(line => line.endsWith(" 503")), `a 503 from the host is named: ${retryLines.join(" | ")}`);
+  assert.ok(Math.abs(Date.parse(retryLines.at(-1)!.slice(0, 24)) - Date.now()) < 120_000, "the time on the retry line is the time it was written");
+  assert.ok(!/127\.0\.0\.1|localhost|[?&=]|fixture-session|fixture-jwt|[Bb]earer|authorization/.test(retryLines.join("\n")), "a retry line names no host, query, credential or header");
+  assert.ok(!retryLines.some(line => line.includes(machineHome) || line.includes(identity)), "a retry line carries the route template, not this computer's id");
+  console.log("ok the retry line in the service log carries its time, method, route template and status");
+  {
+    const retryTexts = () => readFileSync(join(serviceState, "daemon.log"), "utf8").split("\n").filter(line => line.includes("account computer read is retrying")).map(line => line.slice(25));
+    const statusOf = (text: string) => text.slice(text.lastIndexOf(" ") + 1);
+    const lastBefore = retryTexts().at(-1);
+    assert.equal(statusOf(lastBefore!), "503", "the retry running now was logged with its 503");
+    const written = retryTexts().length;
+    mode = 401; const flipped = gets;
+    await until(() => gets > flipped + 1 && retryTexts().length > written, "a 401 after a 503 prints a second retry line, since the status is part of what is logged once", 90_000);
+    const sinceFlip = () => retryTexts().slice(written);
+    assert.equal(statusOf(sinceFlip()[0]!), "401", `the first line after the change names the 401: ${sinceFlip().join(" | ")}`);
+    assert.ok([lastBefore, ...sinceFlip()].every((text, i, all) => i === 0 || text !== all[i - 1]), `the same method, route and status is logged once, not on every retry: ${sinceFlip().join(" | ")}`);
+    mode = 503; const restored = gets;
+    await until(() => gets > restored && statusOf(retryTexts().at(-1)!) === "503", "a return to 503 prints a new line", 90_000);
+    console.log("ok a changed status prints a new retry line and an unchanged one does not");
+  }
   const quiet = gets;
   await sleep(70_000);
   assert.ok(gets > quiet, "the refusal keeps being asked during the quiet minute");
@@ -341,6 +372,24 @@ try {
   } finally { if (deadline) clearTimeout(deadline); }
   assert.equal(existsSync(paths.socket), false, "shutdown cancels initial account poll before releasing endpoint");
   console.log("ok shutdown cancels pending initial account check");
+  // A port this suite owns and has closed: a connection to it is refused, so the host never answers.
+  const refusedHome = join(root, "refused");
+  mkdirSync(refusedHome, { mode: 0o700 });
+  const refusedPort = await new Promise<number>(resolve => { const probe = createServer(); probe.listen(0, "127.0.0.1", () => { const { port } = probe.address() as { port: number }; probe.close(() => resolve(port)); }); });
+  saveIdpSession(refusedHome, `http://127.0.0.1:${refusedPort}/api/auth`, { token: "fixture-session", sub: "owner", expiresAt: Date.now() / 1000 + 3600 });
+  const unreachableLines = () => readFileSync(join(serviceState, "daemon.log"), "utf8").split("\n").filter(line => line.includes("read is retrying (unreachable)"));
+  const unreachableBefore = unreachableLines().length;
+  const refusedDaemon = await serveDaemon({ paths: daemonPathsFor(refusedHome, { XDG_RUNTIME_DIR: runtime }), version: "0.157.2", sessionDir: refusedHome, log: line => process.stderr.write(`${line}\n`) });
+  try {
+    await until(() => unreachableLines().length > unreachableBefore, "a host that refuses the connection is logged as a retry", 20_000);
+    const fresh = unreachableLines().slice(unreachableBefore);
+    const unreachableShape = new RegExp(`^${stamp} daemon: account computer read is retrying \\(unreachable\\) PUT /api/cli/machines/<machine> IdpUnreachableError$`);
+    assert.ok(fresh.every(line => unreachableShape.test(line)), `with no answer the line names the route and the error's class name, with no status, host, port or message: ${fresh.join(" | ")}`);
+    assert.ok(!fresh.join("\n").includes(String(refusedPort)), "the line names no port");
+    await sleep(6_000);
+    assert.equal(unreachableLines().length - unreachableBefore, 1, "the same failure on the same route is logged once, not on every retry");
+    console.log("ok a refused connection is logged with its time, route template and the error's class name");
+  } finally { await refusedDaemon.close(); }
   const signedOutHome = join(root, "signed-out");
   mkdirSync(signedOutHome, { mode: 0o700 });
   const signedOutPaths = daemonPathsFor(signedOutHome, { XDG_RUNTIME_DIR: runtime });

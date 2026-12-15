@@ -72,15 +72,15 @@ let specBody = "";
 {
   const json = run(["docs", "architecture", "--json"]);
   const r = json.envelope?.result as { kind: string; slug: string; source: string; refresh: unknown; body: string } | undefined;
-  check("a page is the bundled copy, with no refresh asked", json.status === 0 && r?.kind === "docs-page" && r.slug === "architecture" && r.source === "bundled" && r.refresh === null && r.body.startsWith("# Architecture"), r && { ...r, body: r.body.slice(0, 80) });
+  check("a page is the bundled copy, with no refresh asked", json.status === 0 && r?.kind === "docs-page" && r.slug === "architecture" && r.source === "bundled" && r.refresh === null && r.body.startsWith("# How Cotal works"), r && { ...r, body: r.body.slice(0, 80) });
   const plain = run(["docs", "ARCHITECTURE.md", "--plain"]);
   const lines = plain.stdout.split("\n");
   // A line of the page with no punctuation that plain writes in ASCII, so it reads the same in both.
   const asciiLine = r?.body.split("\n").find((line) => line.length > 20 && /^[\x20-\x7e]+$/.test(line));
-  check("a page's slug is matched without case or .md, and the plain page says which copy it is", plain.status === 0 && lines[0] === `bundled v${VERSION}` && plain.stdout.includes("# Architecture") && plain.stdout.includes(asciiLine ?? "\u0000"), shown(plain));
+  check("a page's slug is matched without case or .md, and the plain page says which copy it is", plain.status === 0 && lines[0] === `bundled v${VERSION}` && plain.stdout.includes("# How Cotal works") && plain.stdout.includes(asciiLine ?? "\u0000"), shown(plain));
   // A page is drawn only on a terminal (the pty suite reads that); to a pipe it keeps its Markdown.
-  const piped = run(["docs", "cli"]);
-  check("the CLI hub read to a pipe keeps its Markdown heading and links", piped.status === 0 && piped.stdout.includes("\n# CLI reference\n") && piped.stdout.includes("[CLI usage](cli-usage.mdx#structured-output)"), shown(piped));
+  const piped = run(["docs", "cli-reference"]);
+  check("the full CLI reference read to a pipe keeps its Markdown heading and links", piped.status === 0 && piped.stdout.includes("\n# CLI reference (full)\n") && piped.stdout.includes("[CLI usage](cli-usage.mdx#structured-output)"), shown(piped));
   const usage = run(["docs", "cli-usage"]);
   check("a reference page read to a pipe keeps its Markdown table", usage.status === 0 && usage.stdout.includes("\n# CLI usage\n") && /^\|---\|---\|$/m.test(usage.stdout) && /^\| `schemaVersion` \| `1` \|$/m.test(usage.stdout), shown(usage));
   const structured = usage.stdout.split(/^## Structured output.*$/m)[1]?.split(/^## /m)[0]?.replace(/\s+/g, " ") ?? "";
@@ -90,7 +90,7 @@ let specBody = "";
   check("the bundled reference distinguishes finite JSON refusals from NDJSON streams",
     usage.status === 0 && structured.includes("Finite JSON output is one document on stdout") &&
     structured.includes("newline-delimited JSON (NDJSON)") && /usage error[^.]+finite `--json` output[^.]+`USAGE_INVALID`/.test(structured) &&
-    ["[`history --follow`](cli-messaging.mdx#history)", "[`channel members --follow`](cli-messaging.mdx#channel)", "[`watch`](cli-observation.mdx#observer-stream)"].every((link) => structured.includes(link)) &&
+    ["[`history --follow`](cli-messaging-reference.mdx#history)", "[`channel members --follow`](cli-messaging-reference.mdx#channel)", "[`watch`](cli-observation.mdx#observer-stream)"].every((link) => structured.includes(link)) &&
     history.status === 1 && history.envelope?.outcome === "refused" && history.envelope.error?.code === "USAGE_INVALID" &&
     follow.status === 1 && records.length === 2 && records[0]?.stream === "history" && records[0]?.type === "error" &&
     records[0]?.data?.code === "USAGE_INVALID" && records[1]?.type === "end" && records[1]?.data?.reason === "setup-failed", { history: shown(history), follow: shown(follow) });
@@ -101,7 +101,7 @@ let specBody = "";
   const help = run(["help"]);
   const mcpHelp = run(["mcp", "--help"]);
   check("the CLI command table links the MCP entry that help lists",
-    usage.status === 0 && /^\| Agents \| \[`mcp`\]\(cli-messaging\.mdx#mcp\) \|/m.test(usage.stdout) &&
+    usage.status === 0 && /^\| Agents \| \[`mcp`\]\(cli-messaging-reference\.mdx#mcp\) \|/m.test(usage.stdout) &&
     help.status === 0 && /^\s+mcp +serve Cotal tools over stdio/m.test(help.stdout) &&
     mcpHelp.status === 0 && mcpHelp.stdout.includes("cotal mcp [--space <name>]"),
     { usage: shown(usage), help: shown(help), mcpHelp: shown(mcpHelp) });
@@ -116,14 +116,14 @@ let specBody = "";
   const managedSeats = typeof body === "string"
     ? (body.split(/^## Managed seats(?: \[#managed-seats\])?$/m)[1]?.split(/^## /m)[0] ?? "").replace(/\s+/g, " ")
     : "";
-  const startup = run(["docs", "cli-startup.mdx#up", "--json"]);
+  const startup = run(["docs", "cli-startup-reference.mdx#up", "--json"]);
   check("the bundled managed seats reference qualifies bare up with the 263168-byte manager payload floor and restart link",
     docs.status === 0 && startup.status === 0 &&
     managedSeats.includes("Bare `cotal up` adds the manager when the running broker's `--max-payload` is at least 263168 bytes.") &&
     managedSeats.includes("below 263168 bytes") &&
     managedSeats.includes("`cotal down --yes`") &&
     managedSeats.includes("`cotal up --max-payload 1048576`") &&
-    managedSeats.includes("[startup reference](cli-startup.mdx#up)") &&
+    managedSeats.includes("[startup reference](cli-startup-reference.mdx#up)") &&
     !managedSeats.includes("Bare `cotal up` adds the manager."),
     managedSeats);
   const input = typeof body === "string" ? body.split(/^## input(?: \[#input\])?$/m)[1]?.split(/^## /m)[0] ?? "" : "";
@@ -137,7 +137,7 @@ let specBody = "";
 }
 
 {
-  const docs = run(["docs", "cli-messaging", "--json"]);
+  const docs = run(["docs", "cli-messaging-reference", "--json"]);
   const body = docs.envelope?.result?.body;
   const pending = typeof body === "string" ? body.split(/^## pending(?: \[#pending\])?$/m)[1]?.split(/^## /m)[0] ?? "" : "";
   const synopsis = /^cotal pending .*$/m.exec(pending)?.[0] ?? "";
@@ -179,7 +179,7 @@ let specBody = "";
 }
 
 {
-  const docs = run(["docs", "cli-endpoints", "--json"]);
+  const docs = run(["docs", "cli-endpoints-reference", "--json"]);
   const body = docs.envelope?.result?.body;
   const authoring = typeof body === "string" ? body.split(/^## Endpoint authoring$/m)[1]?.split(/^## /m)[0] ?? "" : "";
   const fields = ["result.kind", "local-endpoint-contract", "result.closureDigest", "result.commands", "inputDigest", "outputDigest",
@@ -213,7 +213,7 @@ let specBody = "";
 }
 
 {
-  const docs = run(["docs", "cli-agents", "--json"]);
+  const docs = run(["docs", "cli-agents-reference", "--json"]);
   const body = docs.envelope?.result?.body;
   const remedy = typeof body === "string" ? /`cotal (persona create default --file <persona\.md>)`/.exec(body)?.[1] : undefined;
   check("the bundled spawn reference gives a complete default persona remedy", docs.status === 0 && !!remedy, shown(docs));

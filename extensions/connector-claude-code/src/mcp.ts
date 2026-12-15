@@ -8,21 +8,18 @@
  *
  * stdio transport owns stdout for JSON-RPC — ALL diagnostics go to stderr.
  */
+import { randomUUID } from "node:crypto";
 import type { Readable, Writable } from "node:stream";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import {
   configFromEnv,
+  cotalToolSpecs,
   envFlag,
-  eventPlaneArmed,
   hasIdentity,
-  MeshAgent,
   prepareInlineDelivery,
   type GatewayConnection,
-  startControlServer,
-  registerCotalTools,
   briefing,
-  orientationCard,
   controlFromEnv,
   GATEWAY_CONNECTING,
   GATEWAY_LISTENING,
@@ -30,23 +27,22 @@ import {
   serveGatewayStdio,
   DOCS_VERSION,
   registerOnceExit,
+  type ToolResult,
 } from "@cotal-ai/connector-core";
 import { homedir } from "node:os";
-import { dirname, parse } from "node:path";
-import { createClaudeHandle, createWakePolicy, type ClaudeHooks, type WakePolicy } from "./hooks.js";
-import { createClaudePrompts, launchedSessionHooks } from "./prompts.js";
-import { CLAUDE_RESOLVED_BIN_ENV, claudeNaming } from "./naming.js";
-import { listClaudeModels } from "./models.js";
-import { createClaudeEventPlane, type ClaudeEventHolder } from "./claude-events.js";
+import { dirname, join, parse } from "node:path";
 import { createAppHost } from "./app-host.js";
 import { readCliRecord } from "./cli-record.js";
 import { openWakeFeed } from "./wake-feed.js";
-import { openCommandFeed, type CommandFeed } from "./command-feed.js";
-import type { ModDelta } from "./command-frames.js";
-import { claudeCommands, commandTurns } from "./commands.js";
-import { TURN_IMAGES_ENV } from "./turn-images.js";
+import { openCommandFeed } from "./command-feed.js";
 import { endHost, recordHost } from "./once-exit.js";
-import { holdAdvice, holdCommand, markNeeded, sdkHosted } from "./sdk-hold.js";
+import { connectNeeds, hosted, markNeeded } from "./sdk-hold.js";
+import { startClaudeControlServer, type ClaudeControlServerHandle } from "./claude-control-server.js";
+import { createClaudeWorker, connectorVersion, WORKER_API_VERSION } from "./mcp-worker.js";
+import { createClaudeSupervisorGuards, type ClaudeNegotiatedCapabilities } from "./seat-guards.js";
+import type { ClaudeHandoffState, ClaudeSupervisorSurface, ClaudeWorkerHandle, ClaudeWorkerModule } from "./seat-surface.js";
+import { createClaudeSwapCoordinator } from "./seat-swap.js";
+import { deriveOwnClaudeAnchor, type LoadedClaudeWorker } from "./worker-loader.js";
 
 /** Mesh selection and approval details for a plain Claude Code session. */
 const LOCAL =
@@ -87,6 +83,11 @@ async function serveLocal(desktop: boolean): Promise<void> {
   // children of the same host process, which names their private feed.
   const feed = desktop ? undefined : await openWakeFeed(process.ppid);
   const commands = desktop ? undefined : await openCommandFeed(process.ppid, { warn: (msg) => void process.stderr.write(`[cotal-connector] ${msg}\n`) });
+  // A host that runs Claude Code for the person may stop an idle session, so each session this
+  // server follows a pending request or holds a connection for is marked until the request ends
+  // and the connection closes; the hold the hooks module runs for it lasts that long (`sdk-hold.ts`).
+  const holds = !desktop && hosted(process.env);
+  const needs = connectNeeds();
   const host = createAppHost({
     cotal: () => readCliRecord(dirname(process.argv[1] ?? "")),
     // Claude Desktop's working directory is not the person's project, so the mesh is found from a
@@ -98,24 +99,26 @@ async function serveLocal(desktop: boolean): Promise<void> {
     ...(feed ? { turn: (session, id, text) => feed.sendTurn(session, id, text) } : {}),
     participate: (connection) => connection.agent.participateInTurns(),
     ...(commands ? { commands } : {}),
+    ...(holds ? { following: (session: string, on: boolean) => needs.following(session, on) } : {}),
   });
-  feed?.onNative((event) => host.nativeEvent(event));
+  feed?.onNative(async (event) => {
+    await host.nativeEvent(event);
+    // A session's end closes its connection and drops its request inside the host, so its hold ends too.
+    if (holds && event.hook_event_name === "SessionEnd" && typeof event.session_id === "string" && event.agent_id === undefined) {
+      markNeeded(event.session_id, "connection", false);
+      markNeeded(event.session_id, "request", false);
+    }
+  });
   let rearm: (connection?: GatewayConnection, fireNow?: boolean) => void = () => {};
-  // An Agent SDK host stops an idle session, so each session this server holds a connection for is
-  // marked for the Stop hook until that connection closes (`sdk-hold.ts`).
-  const holds = !desktop && sdkHosted(process.env);
   const gateway: typeof host = holds ? {
     ...host,
-    async open(...args) {
-      const connection = await host.open(...args);
-      const session = host.sessionFor(connection.id);
-      if (session) markNeeded(session, true);
-      return connection;
-    },
+    // The host's request ends inside its open (app-host.ts stopWatch), before the connection is
+    // known here, so the need is carried across that step.
+    open: (...args) => needs.open(() => host.open(...args), (connection) => host.sessionFor(connection.id)),
     async close(account, id) {
       const session = host.sessionFor(id);
       try { return await host.close(account, id); }
-      finally { if (session) markNeeded(session, false); }
+      finally { if (session) markNeeded(session, "connection", false); }
     },
   } : host;
   const served = await serveGatewayStdio(gateway, {
@@ -162,7 +165,7 @@ async function serveLocal(desktop: boolean): Promise<void> {
               const reader = feed.supportsInline(session)
                 ? "The Cotal incoming-message reader is connected with complete short-message delivery. New messages can start a turn, subject to Claude's Stop and organization policies."
                 : "The Cotal incoming-message reader is connected in notification-only mode. Read messages with cotal_inbox; reload the Cotal plugin to enable complete short-message delivery.";
-              return holds ? `${reader}\n${holdAdvice(holdCommand(process.execPath, process.argv[1] ?? "", session))}` : reader;
+              return reader;
             },
           },
         }
@@ -262,6 +265,41 @@ function requireControl(env: NodeJS.ProcessEnv): NonNullable<ReturnType<typeof c
   return control;
 }
 
+function toolResultContent(r: ToolResult) {
+  const content: ({ type: "text"; text: string } | { type: "image"; data: string; mimeType: string })[] = [{ type: "text" as const, text: r.text }];
+  if (r.structured) content.push({ type: "text" as const, text: JSON.stringify(r.structured) });
+  for (const image of r.images ?? []) content.push({ type: "image" as const, data: image.data, mimeType: image.mimeType });
+  const structured = r.structured ? { structuredContent: r.structured } : {};
+  return r.isError ? { content, ...structured, isError: true as const } : { content, ...structured };
+}
+
+function createToolCutoverGate() {
+  let active = 0;
+  let gate: Promise<void> | undefined;
+  let drainResolvers: Array<() => void> = [];
+  return {
+    async run<T>(fn: () => Promise<T>): Promise<T> {
+      while (gate) await gate;
+      active++;
+      try { return await fn(); }
+      finally {
+        active--;
+        if (active === 0 && drainResolvers.length > 0) {
+          const list = drainResolvers;
+          drainResolvers = [];
+          for (const done of list) done();
+        }
+      }
+    },
+    async enter(): Promise<() => void> {
+      let release!: () => void;
+      gate = new Promise<void>((done) => { release = done; });
+      if (active > 0) await new Promise<void>((done) => { drainResolvers.push(done); });
+      return () => { gate = undefined; release(); };
+    },
+  };
+}
+
 async function startSession(
   opts: ClaudeSessionOptions,
   setClose: (close: () => Promise<void>) => void,
@@ -269,77 +307,55 @@ async function startSession(
   const env = { ...opts.env };
   if (opts.input.readableEnded || opts.input.destroyed)
     throw new Error("hosted MCP input is already ended or destroyed");
-  /** Publishes this session's activity as AG-UI events on `events.<owner>.<actor>` — set below
-   *  when launch policy arms it. Personal native connections use the same recorder through the
-   *  app host, with a boundary captured when that conversation connects. */
-  let events: ClaudeEventHolder | undefined;
-
-  /** The `claude/channel` push side — set below once the MCP server exists. */
-  let wake: WakePolicy | undefined;
-
-  /** Claude Code lifecycle events → presence + (on inject-capable events) queued peer messages.
-   *  Read `events` and `wake` lazily: they are assigned after this handler is built. `onReply` is
-   *  the commit half — an injected batch is acked only once its reply is confirmed delivered. */
-  const claude = createClaudeHandle({
-    env,
-    events: () => events,
-    surfaced: (items) => wake?.surfaced(items),
-    // Read lazily too: `agent` and `config` are built below. Unbound, there is no card to hand over yet.
-    orientation: async () => (agent.connected ? orientationCard(agent, config, "claude-code", env) : undefined),
-    idle: () => turns.idle(),
-  });
 
   const config = configFromEnv(env);
-  config.connector = "claude"; // advertise the host harness on our AgentCard (meta.connector)
-  // Parsed here, not in the handshake handler that applies it: the SDK routes a throw from that
-  // handler to its error hook and the session would run on with the flag unread.
+  config.connector = "claude";
   const channelFlag = envFlag(env, "COTAL_CHANNEL");
-  // One process may host several sessions, so its own directory is not a session's: the card's
-  // directory comes from that session's SessionStart hook instead.
   const warn = (msg: string): void => void process.stderr.write(`[cotal-connector] ${msg}\n`);
-  // The command mod's socket opens below, once the session's teardown is in place.
-  const commands = sessionCommands(env, claude, () => agent, warn, () => events !== undefined);
-  const agent: MeshAgent = new MeshAgent(config, env, {
-    withholdProcessCwd: true,
-    onceClaimBound: true,
-    commands: commands.dispatcher,
-    naming: claudeNaming(env, config.model),
-  });
-  const turns = commandTurns(agent);
-  const plane = eventPlaneArmed(config, env) ? createClaudeEventPlane(agent, config, env) : undefined;
-  events = plane?.events;
-  // Claude's tool permissions, answerable on the agent's own `agent` endpoint while Claude's dialog
-  // stays open. The desk exists once the agent serves that endpoint.
-  const prompts = createClaudePrompts({ desk: () => agent.prompts, warn });
-  const hooks = launchedSessionHooks(prompts, claude, warn);
-
   const control = requireControl(env);
-  // Defined before the server so it can be the cooperative-shutdown handler; only ever CALLED after
-  // `controlServer` is assigned (on a signal or an authed `{op:"shutdown"}`), so the forward ref is safe.
-  // `wake` is likewise assigned later, so a shutdown frame arriving before the MCP server exists
-  // reads `undefined`.
-  let controlServer: ReturnType<typeof startControlServer> | undefined;
+  const anchor = deriveOwnClaudeAnchor(import.meta.dirname);
+  const stageRoot = join(dirname(control.path), "workers");
+  const guards = createClaudeSupervisorGuards();
+  const toolGate = createToolCutoverGate();
+
+  let negotiated: ClaudeNegotiatedCapabilities = { claudeChannel: channelFlag ?? false };
+  let controlHandle: ClaudeControlServerHandle | undefined;
   let mcp: McpServer | undefined;
   let stopping: Promise<void> | undefined;
   let shuttingDown = false;
+
+  const initialMod: ClaudeWorkerModule = { WORKER_API_VERSION, connectorVersion, createClaudeWorker };
+  let activeLoaded: LoadedClaudeWorker | undefined = { mod: initialMod, stageDir: undefined, sha256: undefined, cleanup: () => {} };
+  let activeWorkerId = 1;
+  let swap: ReturnType<typeof createClaudeSwapCoordinator> | undefined;
+
+  const makeSurface = (workerId: number): ClaudeSupervisorSurface => ({
+    workerId,
+    env,
+    config,
+    negotiated,
+    claudePid: opts.claudePid,
+    bindPermission: (onResolve) => guards.bindPermission(workerId, randomUUID(), onResolve),
+    notifyChannel: (params) => mcp ? mcp.server.notification({ method: "notifications/claude/channel", params }) : Promise.resolve(),
+    warn,
+    onLatchCleared: () => swap?.onLatchCleared(),
+  });
+
+  guards.activateWorker(activeWorkerId);
+  let activeWorker: ClaudeWorkerHandle = initialMod.createClaudeWorker(makeSurface(activeWorkerId));
+
   const onInputClose = () => shutdown();
   const close = (): Promise<void> =>
     (stopping ??= (async () => {
       opts.input.off("end", onInputClose);
       opts.input.off("close", onInputClose);
-      prompts.sessionEnd();
-      plane?.stop();
+      swap?.cleanup();
+      controlHandle?.close();
+      guards.retireWorker(activeWorkerId);
       try {
-        controlServer?.close();
-      } catch {
-        /* ignore */
-      }
-      commands.close();
-      wake?.stop();
-      try {
-        await events?.close();
-        await agent.stop();
+        await activeWorker.close();
       } finally {
+        activeLoaded?.cleanup();
         await mcp?.close().catch(() => {});
       }
     })());
@@ -355,57 +371,70 @@ async function startSession(
     );
   };
   setClose(close);
-  await commands.open(opts.claudePid, plane && ((list) => plane.deltas(list)));
-  controlServer = startControlServer(
-    agent,
-    control,
-    hooks.handle,
-    { fatalBind: opts.fatalBind ?? false, onShutdown: () => void shutdown(), onReply: hooks.onReply },
-  );
+
+  swap = createClaudeSwapCoordinator({
+    anchor,
+    stageRoot,
+    guards,
+    negotiated: () => negotiated,
+    enterToolGate: () => toolGate.enter(),
+    drainHooks: () => controlHandle?.drainHooks() ?? Promise.resolve(),
+    inFlightHookCount: () => controlHandle?.inFlightHookCount() ?? 0,
+    getWorker: () => activeWorker,
+    getWorkerId: () => activeWorkerId,
+    getLoaded: () => activeLoaded,
+    instantiate: (mod, workerId, handoff: ClaudeHandoffState) => mod.createClaudeWorker(makeSurface(workerId), handoff),
+    commitWorker: (worker, workerId, loaded) => {
+      activeWorker = worker;
+      activeWorkerId = workerId;
+      activeLoaded = loaded;
+    },
+    isStopping: () => shuttingDown || stopping !== undefined,
+    warn,
+  });
+
+  controlHandle = startClaudeControlServer(control, {
+    guards,
+    fatalBind: opts.fatalBind ?? false,
+    getWorker: () => activeWorker,
+    onShutdown: () => void shutdown(),
+    onUpgradeConnector: (frame) => swap!.handleUpgrade(frame),
+    onHookSettled: () => swap?.onLatchCleared(),
+  });
   await new Promise<void>((resolve, reject) => {
-    controlServer!.once("listening", resolve);
-    controlServer!.once("error", reject);
+    controlHandle!.server.once("listening", resolve);
+    controlHandle!.server.once("error", reject);
   });
   if (opts.input.readableEnded || opts.input.destroyed)
     throw new Error("hosted MCP input ended before startup completed");
-  agent.start(); // custody is claimed before background broker connect, after control bind
+
+  await activeWorker.start();
 
   const server = new McpServer(
-    // The Cotal release this process loaded, the same value cotal_orientation reports.
     { name: "cotal", version: DOCS_VERSION },
     {
-      // `claude/channel` makes this MCP server a Claude Code *channel*: peer
-      // messages can be pushed straight into the session (waking it if idle).
       capabilities: { experimental: { "claude/channel": {} } },
       instructions: briefing(config, "claude-code"),
     },
   );
-
   mcp = server;
-  registerCotalTools(server, agent, config, "claude-code", env, claude.inboxDeliveryNote);
+  for (const spec of cotalToolSpecs(config, "claude-code", env)) {
+    server.registerTool(
+      spec.name,
+      { title: spec.title, description: spec.description, inputSchema: spec.schema, annotations: spec.annotations },
+      async (args: Record<string, unknown>) => toolResultContent(await toolGate.run(() => activeWorker.callTool(spec.name, args))),
+    );
+  }
 
-  // The wake policy owns every `claude/channel` push (arriving messages + the Stop→idle flush).
-  // It stays inert until the handshake below confirms the client speaks claude/channel.
-  wake = createWakePolicy(
-    agent,
-    (params) => server.server.notification({ method: "notifications/claude/channel", params }),
-    (msg) => process.stderr.write(`[cotal-connector] ${msg}\n`),
-  );
-
-  // A client ends a stdio session by closing our stdin, and so does a harness that dies. The mesh
-  // connection would keep this process alive past it, heartbeating a presence no session backs,
-  // which every peer's roster reads as a live agent (#544).
   opts.input.once("end", onInputClose);
   opts.input.once("close", onInputClose);
 
-  // Is this session consuming us as a channel? Decided once the client finishes the handshake,
-  // after its `initialize` has carried its capabilities: `connect()` resolves as soon as stdio is
-  // attached, before any client message has been read. The handlers registered above no-op until then.
   server.server.oninitialized = () => {
     const clientCaps = server.server.getClientCapabilities();
     const channelActive =
       channelFlag ?? Boolean((clientCaps?.experimental as Record<string, unknown> | undefined)?.["claude/channel"]);
-    wake?.setChannelActive(channelActive);
+    negotiated = Object.freeze({ claudeChannel: channelActive });
+    activeWorker.setChannelActive(channelActive);
     process.stderr.write(
       `[cotal-connector] client capabilities: ${JSON.stringify(clientCaps ?? {})} → channel ${channelActive ? "ACTIVE" : "off"}\n`,
     );
@@ -418,30 +447,6 @@ async function startSession(
     `[cotal-connector] MCP ready (stdio) — space="${config.space}" name="${config.name}"${config.role ? ` role="${config.role}"` : ""}\n`,
   );
   return { name: config.name, close };
-}
-
-/** A session's command mod: the dispatcher its agent serves, and the mod's socket behind it, which
- *  `open` opens for the named Claude Code process. With none named, the dispatcher refuses. */
-function sessionCommands(env: NodeJS.ProcessEnv, claude: Pick<ClaudeHooks, "interrupting">, agent: () => MeshAgent, warn: (msg: string) => void, publishes: () => boolean) {
-  let feed: CommandFeed | undefined;
-  return {
-    dispatcher: claudeCommands({
-      feed: () => feed, interrupting: () => claude.interrupting(agent()), warn, publishes,
-      imageDir: env[TURN_IMAGES_ENV] || undefined, onStop: (stop) => agent().once("stopping", stop),
-      models: {
-        catalog: () => listClaudeModels({ resolvedBinaries: { claude: env[CLAUDE_RESOLVED_BIN_ENV]?.trim() || "claude" } }),
-        launchEffort: env.COTAL_VARIANT || undefined,
-      },
-    }),
-    /** Serve the command socket of the Claude Code process `claudePid`, and, given a sink, ask its
-     *  mod to relay the reply text the session streams. */
-    async open(claudePid: number | undefined, deltas?: (list: ModDelta[]) => void): Promise<void> {
-      if (claudePid === undefined) return;
-      feed = await openCommandFeed(claudePid, { warn });
-      if (deltas) feed.stream(deltas);
-    },
-    close: (): void => feed?.close(),
-  };
 }
 
 /**

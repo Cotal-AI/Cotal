@@ -151,6 +151,9 @@ check("a prompt whose digest does not match is refused", (await promptRefusal(aw
 const dup = await prompt({ content: { ...content, options: [content.options[0]!, { ...content.options[1]!, id: "allow" }] } });
 check("a prompt with two options sharing an id is refused", (await promptRefusal(dup)) === "two of its options share an id");
 check("hidden characters show as visible code points", neutralise(content.title) === "Allow Bash: rm<U+202E> -rf?", neutralise(content.title));
+// Review-7 X4: every direction mark is shown, U+061C ARABIC LETTER MARK among them.
+for (const [name, ch] of [["U+061C", "\u061C"], ["U+200E", "\u200E"], ["U+200F", "\u200F"], ["U+2066", "\u2066"]] as const)
+  check(`neutralise shows ${name} as a visible code point`, neutralise(`a${ch}b`) === `a<${name}>b`, neutralise(`a${ch}b`));
 const classes = content.options.map(classifyOption);
 check("options classify as proceed, persists, needs a note and submits a form",
   classes[0]!.effect === "proceed" && !classes[0]!.persists && classes[1]!.persists && classes[2]!.needsNote && classes[2]!.effect === "refuse" && classes[3]!.submitsForm, classes);

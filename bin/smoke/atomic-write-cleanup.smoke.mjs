@@ -129,6 +129,14 @@ try {
         : [bin, "config", "set", "color", "never"];
       const dir = kind === "prepared" ? join(home, ".cotal", "prepared") : join(home, ".config", "cotal");
       const file = join(dir, kind === "prepared" ? "space.64656d6f.json" : "preferences.json");
+      // The project trust seed writes first on a fresh home, so the size limit would stop that write
+      // and never reach the prepared one. An earlier unrestricted create completes the seed.
+      if (kind === "prepared") {
+        const other = join(home, "other-project");
+        mkdirSync(other, { recursive: true });
+        const setup = run(home, [bin, "space", "create", "other", "--root", other]);
+        assert.equal(setup.status, 0, setup.stdout + setup.stderr);
+      }
       const failed = run(home, args, kind === "prepared" ? 64 : 40);
       assert.equal(failed.signal, null);
       assert.equal(failed.status, 5, failed.stdout + failed.stderr);
@@ -138,6 +146,12 @@ try {
       assert.match(failed.stderr, /save did not complete/);
       assert.match(failed.stderr, /Next[\s\S]*file-size limit/);
       assert.equal(existsSync(file), false);
+      if (kind === "prepared") {
+        assert.ok(existsSync(dir), "the prepared folder exists, so the failure came after it was made");
+        const seed = join(home, ".cotal", "trusted-projects-seed.json");
+        assert.equal(typeof JSON.parse(readFileSync(seed, "utf8")).completedAt, "string", "the trust seed was complete before the limited write");
+        assert.equal(existsSync(`${seed}.lock`), false, "no seed lock file remains");
+      }
       const residue = temporaryFiles(dir);
       const retry = run(home, args);
       assert.equal(retry.status, 0, retry.stdout + retry.stderr);

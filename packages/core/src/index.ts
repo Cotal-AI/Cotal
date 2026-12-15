@@ -5,8 +5,10 @@ export { decodeNatsJwt, nativeNkeySigner } from "./nkey-signer.js";
 export { nativeCredsAuthenticator } from "./creds-authenticator.js";
 export { retryAfterSeconds } from "./deadline.js";
 export * from "./advisory-lock.js";
+export { runningTimer, WaitBudget, type RunningTimer } from "./wait-budget.js";
 export * from "./local-consumer-custody.js";
 export * from "./subjects.js";
+export * from "./dm-address-fence.js";
 export * from "./endpoint-subjects.js";
 export * from "./digest-id.js";
 export * from "./endpoint-auth-digest.js";
@@ -16,9 +18,22 @@ export * from "./registry-contract.js";
 export * from "./agent-endpoint.js";
 export * from "./agent-command-list.js";
 export * from "./registry-client.js";
+export * from "./display-label-client.js";
+export * from "./display-label-contract.js";
+export { clearDisplayLabels, inspectDisplayLabelStream, openDisplayLabelBucket, preflightDisplayLabelPurge, readDisplayLabels, writeDisplayLabels } from "./display-label-kv.js";
+export { DISPLAY_LABEL_KIND, DISPLAY_LABEL_LIMIT, displayLabelCaller, displayLabelChannel, nextLabels,
+  type DisplayLabelEdit, type DisplayLabelTarget } from "./display-label-record.js";
 export type { RegistryService, RegistryServiceHandle, RegistryServiceInputs } from "./registry-service.js";
 export * from "./endpoint-envelope.js";
-export * from "./endpoint-records.js";
+export {
+  recordsBucket, openRecordsBucket, readRecordLeader, LIFECYCLE_HEAD, UID_RESERVATION,
+  OBLIGATION_EP_SENTINEL, OBLIGATION, POLICY_VERSION, RETIREMENT_FRONTIER, GOVERN_HEAD,
+  RECORD_KINDS, AUTHORITY_KIND_DEFS, callerReadableRecordKind, registerRecordKind,
+  recordAtomicKey, recordSpecKey, recordStatusKey, parseRecordKey, isCasLoss, createRecordEntry,
+  updateRecordEntry, deleteRecordEntry, assertStatusValue, decodeRecordJson, decodeEntry,
+  readRecord, readAtomicRecord, watchRecord,
+  type RecordQualifier, type RecordKindDef, type ParsedRecordKey, type MergedRecord,
+} from "./endpoint-records.js";
 export * from "./lifecycle-state.js";
 export * from "./environment-manager-grants.js";
 export * from "./lifecycle-saga.js";
@@ -109,6 +124,7 @@ export * from "./fs-safe.js";
 export {
   createPrivateRecord,
   hardenPrivate,
+  hardenPrivateAsync,
   mkSecretDir,
   openPrivateAppend,
   writePrivateRecord,
@@ -120,6 +136,7 @@ export * from "./launch-material.js";
 export * from "./fixed-options.js";
 export * from "./control-exchange.js";
 export * from "./launch-artifacts.js";
+export * from "./seat-store.js";
 export * from "./connector-config.js";
 export * from "./kv-scan.js";
 export * from "./jetstream-missing.js";
@@ -148,6 +165,7 @@ export * from "./canonical.js";
 export * from "./artifact.js";
 export * from "./artifact-index-stores.js";
 export * from "./artifacts-contract.js";
+export * from "./artifact-store.js";
 export * from "./artifacts-client.js";
 export * from "./parts.js";
 export * from "./agui-kind.js";
@@ -193,6 +211,7 @@ export {
   pluginChannelFilter,
   pluginChannelStream,
 } from "./plugin-channel-route.js";
+export { ChannelRegistryReadRefusedError } from "./plugin-channel-projection.js";
 export {
   initializePluginChannelSpaceState,
   readPluginChannelSpaceState,

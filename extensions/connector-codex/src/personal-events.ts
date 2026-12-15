@@ -27,7 +27,8 @@ export function startCodexPersonalEvents(agent: MeshAgent, config: AgentConfig, 
   const events = new AguiEmitterHolder<CodexRecord>(async (path: string) => {
     await agent.whenConnected(20_000);
     const workspaceRoot = resolveEventsStateRoot(env);
-    const principal = principalKey(agent.ep.principal.owner, agent.ep.principal.actor).key;
+    const own = agent.eventPlane.principal();
+    const principal = principalKey(own.owner, own.actor).key;
     const { walPath, subjectPath } = await ensureEventWalDir({ workspaceRoot, space: config.space, principal, threadId });
     const subjectFrontier = await FileSubjectFrontier.open(subjectPath, { space: config.space, principal });
     const wal = await EventWal.open(walPath, { space: config.space, threadId, principal, subjectMayExist: false });
@@ -35,7 +36,7 @@ export function startCodexPersonalEvents(agent: MeshAgent, config: AgentConfig, 
     mapper = createCodexMapper({ threadId, mintRunId: () => randomUUID(), resumeRunId, reasoning: config.reasoningEvents });
     const source = new BoundStartSource<CodexRecord>(new JsonlFileSource<CodexRecord>(path), start);
     const emitter = await AguiEmitter.start<CodexRecord>({
-      endpoint: agent.ep, withholdPayloads: config.eventPayloadsWithheld, wal, subjectFrontier, source, map: mapper.map,
+      endpoint: agent.eventPlane.events(), withholdPayloads: config.eventPayloadsWithheld, wal, subjectFrontier, source, map: mapper.map,
       onUnreadable: (gap) => log(`AG-UI source: skipped an unreadable rollout record at offset ${gap.offset} (${gap.bytes} bytes): ${gap.reason}`),
     });
     // A log with no cursor would otherwise take its boundary from the file's later end.

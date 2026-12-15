@@ -7,12 +7,13 @@ import { assertPlainMarkdown } from './assert-plain-markdown.mjs';
 
 const read = path => readFileSync(new URL(path, import.meta.url), 'utf8');
 const artifact = path => read(`../dist/${path}`);
-const configuration = JSON.parse(read('./fixtures/configuration-anchors.json'));
-const models = JSON.parse(read('./fixtures/models-anchors.json'));
-const legacy = { ...JSON.parse(read('./fixtures/api-reference-anchors.json')), ...configuration, ...models };
-const cli = JSON.parse(read('./fixtures/cli-fragments.json'));
-const focused = [...new Set(Object.values(cli))];
-const slugs = ['overview', 'api-reference', 'mesh-commands', 'cli', 'mcp-tools', 'agent-briefing', ...focused, ...Object.keys(configuration), ...Object.keys(models)];
+const cliSlugs = ['cli', 'cli-startup', 'cli-agents', 'cli-messaging', 'cli-endpoints', 'cli-auth', 'cli-runs'];
+const cliDepthSlugs = ['cli-reference', 'cli-usage', 'cli-installation', 'cli-selection', 'cli-startup-reference', 'cli-shutdown', 'cli-backups', 'cli-agents-reference', 'cli-agent-control', 'cli-agent-views', 'cli-messaging-reference', 'cli-observation', 'cli-endpoints-reference', 'cli-services', 'cli-processes', 'cli-maintenance', 'cli-integrations', 'cli-auth-reference', 'cli-runs-reference'];
+const configSlugs = ['agent-files', 'manifest', 'channels-and-permissions', 'config', 'config-reference'];
+const toolSlugs = ['mcp-tools', 'agent-briefing'];
+const sdkSlugs = ['embedding', 'embedding-reference', 'mesh-commands'];
+const modelSlugs = ['mesh-view', 'lang-card', 'glossary'];
+const slugs = ['overview', ...cliSlugs, ...cliDepthSlugs, ...toolSlugs, ...configSlugs, ...sdkSlugs, ...modelSlugs];
 const attr = (node, name) => node.attrs?.find(attribute => attribute.name === name)?.value;
 const elements = (node, result = []) => {
   if (node.tagName) result.push(node);
@@ -27,17 +28,17 @@ for (const slug of slugs) {
   const nodes = elements(article);
   articles.set(slug, nodes);
   assert.equal(nodes.filter(node => node.tagName === 'h1').length, 1, `one title: ${slug}`);
-  for (const id of legacy[slug] ?? [])
-    assert.equal(nodes.filter(node => attr(node, 'id') === id).length, 1, `legacy fragment: ${slug}/#${id}`);
   const markdown = artifact(`api-reference/${slug}.md`);
   assert(markdown.startsWith('# '), `Markdown title: ${slug}`);
   assertPlainMarkdown(markdown, slug);
   assert(!/^> \*\*Reference\*\*/m.test(markdown), `classification outside prose: ${slug}`);
+  // The in-depth pages keep the previous site's classification; the structure below holds for the core set.
+  if ([...cliDepthSlugs, ...modelSlugs, 'config-reference', 'embedding-reference'].includes(slug)) continue;
   const document = await readDocument(new URL(`../../docs/${slug}.mdx`, import.meta.url).pathname);
   assert.equal(document.format, 'mdx', `direct MDX reference: ${slug}`);
   assert.equal(documentationCategory(document.metadata.kind, document.sourcePath), 'Reference', `reference metadata: ${slug}`);
   assert(document.metadata.audience, `audience metadata: ${slug}`);
-  if (Object.hasOwn(configuration, slug) || slug === 'mesh-view' || slug === 'lang-card') {
+  if (slug !== 'agent-briefing' && slug !== 'mesh-commands') {
     assert(nodes.some(node => node.tagName === 'table'), `native reference tables: ${slug}`);
   }
 }
@@ -52,21 +53,14 @@ for (const [slug, nodes] of articles) {
     assert(articles.get(target).some(element => attr(element, 'id') === decodeURIComponent(url.hash.slice(1))), `valid reference fragment: ${slug}/${href}`);
   }
 }
-const index = articles.get('cli');
-for (const [id, slug] of Object.entries(cli)) {
-  assert.equal(index.filter(node => attr(node, 'id') === id).length, 1, `CLI index fragment: ${id}`);
-  assert.equal(articles.get(slug).filter(node => attr(node, 'id') === id).length, 1, `focused CLI fragment: ${slug}/#${id}`);
-  const start = index.findIndex(node => attr(node, 'id') === id);
-  const end = index.findIndex((node, i) => i > start && /^h[2-6]$/.test(node.tagName));
-  assert(index.slice(start, end === -1 ? undefined : end).some(node => node.tagName === 'a' && attr(node, 'href') === `/api-reference/${slug}/#${id}`), `CLI forwarding link: ${id}`);
+for (const slug of cliSlugs.slice(1)) {
+  assert(artifact('api-reference/cli.md').includes(`](/api-reference/${slug}/)`), `CLI index links export: ${slug}`);
 }
-const overviewCards = articles.get('overview').filter(node => node.tagName === 'a' && attr(node, 'data-card') === 'true');
-assert.equal(overviewCards.length, 10, 'ten native API overview destinations');
-assert.equal(index.filter(node => node.tagName === 'div' && attr(node, 'data-card') === 'true').length, 6, 'six native CLI groups without nested anchors');
-for (const slug of focused) assert(artifact('api-reference/cli.md').includes(`](/api-reference/${slug}/)`), `CLI group links export: ${slug}`);
 const { navigation } = await import('../src/generated/navigation.mjs');
 const pages = JSON.parse(read('../src/generated/pages.json'));
-assert.deepEqual(pages.filter(page => page.section === 'api-reference').map(page => page.slug).sort(), [...slugs].sort(), 'every published API reference is checked as direct MDX');
+const publishedApiSlugs = new Set(pages.filter(page => page.section === 'api-reference').map(page => page.slug));
+assert.equal(publishedApiSlugs.size, slugs.length, `exact published API reference count (${slugs.length})`);
+for (const slug of slugs) assert(publishedApiSlugs.has(slug), `core API reference published: ${slug}`);
 const homes = new Map();
 const visit = (nodes, path) => {
   for (const node of nodes) {
@@ -76,12 +70,15 @@ const visit = (nodes, path) => {
 };
 for (const section of navigation) visit(section.children, [section.title]);
 for (const slug of slugs) assert.equal(homes.get(`/api-reference/${slug}/`)?.[0], 'API Reference', `reference navigation home: ${slug}`);
-for (const slug of focused) assert(homes.get(`/api-reference/${slug}/`).includes('CLI'), `CLI topic grouping: ${slug}`);
-for (const slug of Object.keys(configuration)) assert(homes.get(`/api-reference/${slug}/`).includes('Configuration'), `configuration grouping: ${slug}`);
-for (const slug of Object.keys(models)) assert(homes.get(`/api-reference/${slug}/`).includes('Models'), `models grouping: ${slug}`);
+for (const slug of cliSlugs) assert(homes.get(`/api-reference/${slug}/`).includes('CLI'), `CLI topic grouping: ${slug}`);
+for (const slug of toolSlugs) assert(homes.get(`/api-reference/${slug}/`).includes('Agent tools'), `agent tools grouping: ${slug}`);
+for (const slug of configSlugs) assert(homes.get(`/api-reference/${slug}/`).includes('Configuration'), `configuration grouping: ${slug}`);
+for (const slug of sdkSlugs) assert(homes.get(`/api-reference/${slug}/`).includes('SDK and mesh'), `SDK grouping: ${slug}`);
+for (const slug of cliDepthSlugs) assert(homes.get(`/api-reference/${slug}/`).includes('CLI in depth'), `CLI in-depth grouping: ${slug}`);
+for (const slug of modelSlugs) assert(homes.get(`/api-reference/${slug}/`).includes('Models'), `models grouping: ${slug}`);
 for (const path of ['/api-reference', '/api-reference/'])
-  assert(artifact('_redirects').includes(`${path} /api-reference/api-reference/ 301`), 'legacy API root keeps its original document');
-assert(artifact('_redirects').includes('/api-reference.md /api-reference/api-reference.md 301'), 'legacy HTML and Markdown resolve to the same document');
+  assert(artifact('_redirects').includes(`${path} /api-reference/overview/ 301`), 'API root redirects to overview');
+assert(artifact('_redirects').includes('/api-reference.md /api-reference/overview.md 301'), 'API root Markdown resolves to overview');
 assert(artifact('api-reference/overview/index.html').includes('href="/api-reference/overview/"'), 'API tab opens overview');
 const catalog = await readDocument(new URL('../../docs/mesh-commands.mdx', import.meta.url).pathname);
 const jsonBlocks = markdown => lexer(markdown).filter(token => token.type === 'code' && token.lang === 'json').map(token => JSON.parse(token.text));
@@ -89,4 +86,4 @@ const sourceBlocks = jsonBlocks(catalog.markdown);
 assert(sourceBlocks.length > 0, 'mesh catalog has contract data');
 assert.deepEqual(jsonBlocks(artifact('api-reference/mesh-commands.md')), sourceBlocks, 'every declaration and schema survives Markdown export');
 console.log(`check-api-reference: mesh catalog retains ${sourceBlocks.length} JSON blocks`);
-console.log(`check-api-reference: ${slugs.length} direct MDX references, ${Object.values(legacy).flat().length} legacy fragments, native Cards, Markdown and navigation verified`);
+console.log(`check-api-reference: ${slugs.length} direct MDX references, tables, Markdown and navigation verified`);

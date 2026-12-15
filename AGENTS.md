@@ -45,10 +45,17 @@ pnpm cotal <cmd>   # run the CLI via tsx bin/cotal.ts (base + manager commands)
 pnpm smoke         # core smoke test
 pnpm smoke:ci      # security/protocol smoke suite (the CI gate); needs nats-server on PATH
 pnpm smoke:ci:offline # the gate minus the suites that start a stack or drive real processes; prints what it excluded, and is not the gate
+# to read every red suite of a shard in one pass: node bin/smoke/shard.mjs 0 1 --keep-going (exit 20 if any failed; not the gate)
 pnpm typecheck     # tsc --noEmit across all packages
 pnpm build         # tsc build across all packages
 pnpm check         # every local check, :live suites included; runs every step and lists each failure at the end
 ```
+
+The gate also needs the native helpers for every platform assembled into `@cotal-ai/seat` and
+`@cotal-ai/workspace`. A one-machine build has only its own, so `smoke:post-publish-install-probe` and
+`smoke:seat-installed-dist` fail there, and `smoke:ci:offline` does not skip them. CI assembles the
+helpers before the shards with `scripts/seat-assemble-natives.mjs` and
+`scripts/workspace-assemble-natives.mjs`.
 
 ESM only (`"type": "module"`); `tsx` runs TS directly, but packages import each other from their
 built `dist/`, so run `pnpm build` after `pnpm install` and after editing a package
@@ -77,7 +84,7 @@ built `dist/`, so run `pnpm build` after `pnpm install` and after editing a pack
 Dependencies flow one way: `examples → implementations → workspace → owner-session → core ← (peer) extensions`
 (`packages/*` is core, owner-session and workspace; extensions peer-depend core only).
 `@cotal-ai/owner-session` depends on `@cotal-ai/core/agent-contract` and nothing else, so it bundles
-for a browser. While it is private, no published package may import it, type-only included
+for a browser. No published package may import a private one, type-only included
 (enforced by `pnpm smoke:core-boundary`). `@cotal-ai/smoke-kit` sits
 outside that flow entirely: it is a test-only devDependency of the packages whose smokes use it, and
 no shipped file may import it.
@@ -86,7 +93,7 @@ import**; a composition root just imports the surfaces it wants. An unknown agen
 with no silent fallback.
 
 - `**@cotal-ai/core**` (`packages/core`): endpoint, subjects, message types; the NATS client
-layer plus the extension contracts (`Connector`, `Command`, `Runtime`) and the `Registry`
+layer plus the extension contracts (`Connector`, `Command`, `Runtime`, `ArtifactStore`) and the `Registry`
 they self-register into. The wire standard — depends on nothing else in the repo.
 - `**@cotal-ai/workspace**` (`packages/workspace`): the machine-local operator and client-surface
 layer over `~/.cotal` — the mesh registry, target resolution, preflight, the `.cotal/` auth-path
@@ -99,7 +106,11 @@ Depends on core; not part of the wire standard.
 and browser-safe: it decodes and pairs the frames of a seat's event channel and payload rail,
 applies the prompt reader rules of SPEC 13.22, follows what the owner sent, and composes them into
 one session over a transport the host implements. Depends on `@cotal-ai/core/agent-contract` only.
-Private until its first publication.
+The ACP bridge, the CLI console and `@cotal-ai/workspace/owner-session` use only some of its helpers:
+the frame decoder `decodeFrame` (workspace history and live frames, the console's tool-call view),
+the history pairing rule `companionOf` (workspace history) and
+the prompt checks `promptRefusal`, `plainOptions` and `neutralise` (the ACP bridge). None of them runs
+`openSession`: each keeps its own follower and state, so the session's state rules do not apply there.
 - `**@cotal-ai/smoke-kit**` (`packages/smoke-kit`): private test-only helpers shared by the smoke
 suites — the broker ownership that kills a spawned `nats-server` when a suite is
 *signalled* rather than only when it returns, and the spawn-site census behind
@@ -281,6 +292,38 @@ list. Update the Linear issue in the same step as the event, never as a sweep la
 
   An agent without Linear access reports each of these moments to its coordinator, who records
   it. Live work never sits at New or Ready.
+
+## Plugins run on service endpoints
+
+An outside plugin hosts a service endpoint in a space so the space's agents can call its commands.
+The embedder owns installation in each space. These plugins are separate from Cotal's command
+extensions (`cotal ext`). Cotal provides endpoint names (`name-bind`), owner approval (`decide`),
+host operations and revocation ([host](docs/embedding-service-host.mdx)), registration and callout
+credentials ([access](docs/embedding-service-access.mdx)), and caller grants
+([callers](docs/embedding-service-callers.mdx)).
+Restore quarantine (`quarantine-restored`, `admission-open`) is declared but has no handler yet:
+`handle` in `implementations/auth/src/service-host-ops.ts` answers `unsupported`.
+
+Embedders build their plugin install on the published packages and never patch them. So a gap is
+closed here, as a released change, and these surfaces are a contract (in
+`implementations/auth/src/` unless the path is given):
+
+- Host operations and typed answers: `ServiceHostInputs`, `ServiceHostResult`, `SERVICE_HOST_REASONS`
+  and `SERVICE_OPERATION_REFUSALS` in `service-host-contract.ts`.
+- Safe repeats: `serviceHostOperationId` in `service-host-kernel.ts` keys an operation by space and
+  request id; the same body gets the stored answer, another body `conflict`.
+- Only the owner grants a caller: `parseServiceHostRequest` in `service-host-contract.ts` and
+  `callerGrant` in `service-host-caller.ts` refuse an operator granter.
+- Operator-only operations: `OPERATOR_HOST_OPERATIONS` and `serviceHostGranterFor` in
+  `service-endpoint-authority.ts`, served on the loopback face only by `service-routes.ts`.
+- Limits and lifetimes: `packages/core/src/service-authority-limits.ts`, the `S2A_MAX_*`, `S3_MAX_*`
+  caps in `service-host-records.ts` and the `S2A_*` lifetimes in `service-host-kernel.ts`.
+
+Changing the wire behaviour or refusal codes of these surfaces breaks embedders: ship its changeset
+and doc page in the same change. A new public operation or a wider operator power is the owner's
+decision: open an issue and wait. Open examples: #11287 (the operator settles an owner's approval
+without the owner), #11297 (refuse a host request meant for another account), #11330 (an owner's
+recorded caller decision covers later grantees).
 
 ## Closing out a lane
 

@@ -127,6 +127,7 @@ try {
     check("status names the default persona validation failure and the way to recover",
       invalid.warnings.length === 1 && warning?.target.path === invalidPath && warning.message.includes('"name" is required') &&
       invalid.result.hints.includes("repair the selected default persona file or change the default setting that selected it"), warning);
+    await intake.waitForCommand();
     const event = intake.received.find((row) => row.event === "command" && row.command === "status");
     check("status reports a default persona read failure without sharing the details",
       event?.exitCode === 4 && event.errorCode === "OPERATION_PARTIAL" && event.errorMessage === "the default launch persona could not be read" &&

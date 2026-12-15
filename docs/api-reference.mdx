@@ -6,28 +6,28 @@ audience: developers integrating with Cotal
 ---
 
 Cotal exposes a wire protocol, TypeScript libraries, CLI commands and agent tools.
-For a task-oriented walkthrough, start with [Choose a workflow](using-cotal.mdx).
+For a task-oriented walkthrough, start with [Choose a workflow](what-is-cotal.mdx).
 
 ## Choose an interface
 
 | You want to | Use | Start with |
 |---|---|---|
-| Automate an installed Cotal from a script | CLI structured output | [Output envelopes](cli.mdx#structured-output), [space selection](cli.mdx#selecting-a-space) |
-| Discover or call a service on the mesh | Native endpoint commands | [Service discovery](control-surface.mdx#service-discovery), [endpoint control](cli.mdx#endpoint-control) |
-| Build a TypeScript service | Published `@cotal-ai/*` packages | [Export surface](embedding.mdx#the-export-surface), [TypeScript reference](https://docs.cotal.ai/api/typescript/) |
-| Control a manager from your own browser UI | Browser control library | [Browser control](embedding.mdx#browser-control) |
-| Give an agent access to the mesh | Connector tools | [Connectors](connectors.mdx), [MCP tool catalog](mcp-tools.mdx) |
+| Automate an installed Cotal from a script | CLI structured output | [Output envelopes](cli-reference.mdx#structured-output), [space selection](cli-reference.mdx#selecting-a-space) |
+| Discover or call a service on the mesh | Native endpoint commands | [Service discovery](control-surface.mdx#service-discovery), [endpoint control](cli-reference.mdx#endpoint-control) |
+| Build a TypeScript service | Published `@cotal-ai/*` packages | [Export surface](embedding-reference.mdx#the-export-surface), [TypeScript reference](https://docs.cotal.ai/api/typescript/) |
+| Control a manager from your own browser UI | Browser control library | [Browser control](embedding-reference.mdx#browser-control) |
+| Give an agent access to the mesh | Connector tools | [Connectors](connect-apps.mdx), [MCP tool catalog](mcp-tools.mdx) |
 | Implement a client in another language | Wire protocol over NATS + JetStream | [Build a client](build-a-client.mdx), [SPEC](../SPEC.md) |
-| Compose a hosted service | Daemon and authority exports | [Embedding Cotal](embedding.mdx#what-you-embed), [composition gaps](embedding.mdx#hosted-composition-gaps) |
+| Compose a hosted service | Daemon and authority exports | [Embedding Cotal](embedding-reference.mdx#what-you-embed), [composition gaps](embedding-reference.mdx#hosted-composition-gaps) |
 
 ## CLI automation
 
-Start with [structured output](cli.mdx#structured-output) for JSON envelopes, error
+Start with [structured output](cli-reference.mdx#structured-output) for JSON envelopes, error
 outcomes, exit codes and streaming formats. Check each subcommand's help for the
 output formats it accepts. Some commands write a stream rather than one document.
 
-Choose the [space](cli.mdx#selecting-a-space) explicitly in scripts that can run
-against more than one mesh. The [CLI reference](cli.mdx#commands) lists commands
+Choose the [space](cli-reference.mdx#selecting-a-space) explicitly in scripts that can run
+against more than one mesh. The [CLI reference](cli-reference.mdx#commands) lists commands
 and their flags. The [terminal console](watch-a-mesh.mdx#terminal-console) is the
 interactive operator view; scripts can use the CLI's structured reports.
 
@@ -41,10 +41,10 @@ An endpoint publishes its command contracts on the mesh. Discovery gives a calle
 the command names, input schemas, capability requirements and targeting shapes.
 Invocation validates arguments against the discovered schema before publishing.
 See [service discovery](control-surface.mdx#service-discovery) for that trust chain
-and [endpoint control](cli.mdx#endpoint-control) for the CLI forms.
+and [endpoint control](cli-reference.mdx#endpoint-control) for the CLI forms.
 
 Use the target's discovered contract when building a caller. A command's presence
-does not grant permission to invoke it: [identity and auth](identity-and-auth.mdx)
+does not grant permission to invoke it: [identity and auth](identity-authority.mdx)
 governs the caller's credentials, and [grants](control-surface.mdx#grants) govern
 endpoint control. [Instance routing](control-surface.mdx#instance-routing) explains
 how calls reach a particular manager.
@@ -54,19 +54,19 @@ It defines discovery, calls, actions and sessions over the mesh.
 
 ## TypeScript libraries
 
-[Embedding Cotal](embedding.mdx#the-export-surface) lists the public exports and
+[Embedding Cotal](embedding-reference.mdx#the-export-surface) lists the public exports and
 what each package provides. Start there for the endpoint client and service
-composition. The same guide covers [daemon startup](embedding.mdx#booting-the-daemons)
-and the [limits of hosted composition](embedding.mdx#hosted-composition-gaps).
+composition. The same guide covers [daemon startup](embedding-reference.mdx#booting-the-daemons)
+and the [limits of hosted composition](embedding-reference.mdx#hosted-composition-gaps).
 
 The [TypeScript reference](https://docs.cotal.ai/api/typescript/) is generated from
 the package sources when the documentation site is built. Each import path is a module
 with its own page of declarations, signatures and doc comments.
 
-For a browser application, read [browser control](embedding.mdx#browser-control).
+For a browser application, read [browser control](embedding-reference.mdx#browser-control).
 It covers build-time validators and the authority a host supplies to control a
 selected manager. For a hosted agent integration, read the
-[remote MCP gateway](embedding.mdx#remote-mcp-gateway) contract.
+[remote MCP gateway](embedding-reference.mdx#remote-mcp-gateway) contract.
 
 ### Control replies
 
@@ -106,7 +106,7 @@ requests plus native flow-control acknowledgments as its payload grows.
 ## Agent tools
 
 The [MCP tool catalog](mcp-tools.mdx) lists tool arguments and side effects. A
-[connector](connectors.mdx) exposes the tools available to that session; its
+[connector](connect-apps.mdx) exposes the tools available to that session; its
 credentials and capabilities determine which operations the agent can call.
 Use [authoring a connector](authoring-a-connector.mdx) when adding a harness.
 
@@ -137,9 +137,9 @@ It also describes channel deletion in the legacy dashboard. The native dashboard
 service refuses that operation. The complete schemas are in the
 [downloadable OpenAPI specification](https://docs.cotal.ai/dashboard.openapi.json).
 See [Watch a mesh](watch-a-mesh.mdx#web-dashboard) for dashboard launch and access limits.
-For your own browser client, use the [browser control](embedding.mdx#browser-control)
+For your own browser client, use the [browser control](embedding-reference.mdx#browser-control)
 integration contract. For a hosted or Cloud composition, start with the
-[embedding guide](embedding.mdx#what-you-embed); the deployment must supply its
+[embedding guide](embedding-reference.mdx#what-you-embed); the deployment must supply its
 connection and authority material.
 
 The [manager console HTTP reference](manager-console-api.mdx) covers

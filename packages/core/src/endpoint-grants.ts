@@ -251,6 +251,7 @@ export const CHAT_SESSION_COMMANDS = Object.freeze(["chat-session-open", "chat-s
 /** The actor capability that grants one pinned Manager's machine-vitals read. */
 export const MANAGER_VITALS_SCOPE = "machine-vitals" as const;
 export const MANAGER_VITALS_COMMAND = "vitals" as const;
+export const MANAGER_SET_LIMITS_COMMAND = "set-limits" as const;
 
 /** The manager endpoint's read commands (`manager.read` class). */
 export const MANAGER_READ_COMMANDS = Object.freeze(["status", "ps", "slots", "inspect", "models", "list-personas", "show-persona", "goal-result"] as const);
@@ -365,6 +366,8 @@ export function baselineCallerCapabilities(): EpCapability[] {
  *  baseline credential carries them, so every existing agent's credential is unchanged. Who holds it
  *  by default is not decided here. */
 export const ARTIFACTS_CAPABILITY = "artifacts";
+
+export { TAGS_CAPABILITY, DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_LIST_MANY, DISPLAY_LABEL_PURGE, DISPLAY_LABEL_PURGE_SCOPE } from "./display-label-commands.js";
 
 /** The `artifacts` capability's rows: one untargeted class-rail request row per served command. The
  *  commands authorize each call against the caller's live read rule and possession; the row only
@@ -523,6 +526,7 @@ export function instancePinnedInstrumentCapabilities(tier: "privileged" | "admin
     assertLifecycleToken(id, "instanceId"); // fail loud at mint on a malformed id, never widen a subject
     return [
       { endpoint: BASELINE_LIFECYCLE_ENDPOINT, command: "describe", instanceId: id },
+      ...(tier === "admin" ? instanceOnlyManagerCapabilities([{ endpoint: BASELINE_LIFECYCLE_ENDPOINT, command: MANAGER_SET_LIMITS_COMMAND }], id) : []),
       ...tierCaps.map((cap) => ({ ...cap, instanceId: id })),
     ];
   });

@@ -142,7 +142,7 @@ for (const [label, alter, expected] of [
   ['file hash', m => { m.packages[0].files['dist/index.js'] = '0'.repeat(64); }, /file hash/],
   ['omitted member', m => { delete m.packages[0].files['package.json']; }, /package metadata file hash/],
   ['unrecorded member', m => { m.packages[0].files = { 'package.json': m.packages[0].files['package.json'], 'dist/missing.js': hash('missing') }; }, /file hash/],
-  ['incomplete closure', m => { m.packages.pop(); }, /complete 25-package closure/],
+  ['incomplete closure', m => { m.packages.pop(); }, /complete fixed-group closure/],
   ['unsafe manifest member', m => { m.packages[0].files['../escape'] = '0'.repeat(64); }, /safe archive member/],
 ]) test(`rejects ${label} before build`, async t => {
   const f = fixture(t);

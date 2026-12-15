@@ -107,7 +107,7 @@ const deliver = deprecatedDaemonEntry("deliver", daemonDeliver, (args) => args.p
 registry.register(...commands, deliver, nativeIntake, feedbackIntakePreset, feedbackIntakeProcess, nativeDeliveryCommand, deliveryPreset, deliveryService);
 
 export { assertUninjectedCredsSharesCwdRoot, DELIVERY_CREDS_KIND, deliveryCredsKey, openDeliveryLane, reloadStoreIdentityFromCredsPath, reloadStoreIdentityOf, runDelivery, startDeliveryService, type DeliveryLane, type DeliveryLaneOptions, type DeliveryLog, type DeliveryNativeConnection, type DeliveryServiceHandle };
-export { runDeliveryHost } from "./delivery-host.js";
+export { deliveryLaneSettings, parseDeliveryHostManifest, runDeliveryHost, type DeliveryLaneSettings } from "./delivery-host.js";
 export { hostKickAuthority, type KickAuthority, type KickRequest } from "./kick-authority.js";
 export { retainedBrokerSeed, type RetainedBrokerSeed } from "./sys-creds.js";
 export { runFeedbackIntake };

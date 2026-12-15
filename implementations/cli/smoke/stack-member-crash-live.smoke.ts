@@ -69,7 +69,7 @@ const root = join(base, "we ird $x 'q'");
 mkdirSync(root, { mode: 0o700 });
 const configDir = join(home, "xdg");
 const anchor = recordSmokeSandbox({ root, cotalHome: home, xdgConfigHome: configDir });
-const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), HOME: home, COTAL_HOME: home, XDG_CONFIG_HOME: configDir, COTAL_SKIP_CONNECTOR_SEED: "1" };
+const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), HOME: home, USERPROFILE: home, LOCALAPPDATA: home, COTAL_HOME: home, XDG_CONFIG_HOME: configDir, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1" };
 const { check, finish } = createSuite();
 const plain = (text: string) => text.replace(/\x1b\[[0-9;]*m/g, "");
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -98,6 +98,7 @@ async function checkSilentRoster(pid: number): Promise<void> {
     check("ps identifies the suspended manager and suggests resuming it", exit === 2 && error?.code === "TARGET_UNAVAILABLE" &&
       error.message.includes(`(pid ${pid}) is suspended`) && error.remedy.includes(`kill -CONT ${pid}`) && !error.remedy.includes("kill -KILL") && report.result === null,
       { exit, code: error?.code });
+    await intake.waitForCommand();
     const events = intake.received.filter(row => row.event === "command" && row.command === "ps"), [event] = events;
     check("the roster event records fixed text without the local Manager PID", events.length === 1 && event?.exitCode === 2 &&
       event.outcome === "refused" && event.errorCode === "TARGET_UNAVAILABLE" && event.errorStack === null &&
@@ -235,6 +236,7 @@ try {
   const missingPlain = cli("endpoint", "--space", "missing-space", "--plain");
   check("the plain saved inventory refusal names the space and keeps plain output in its retry", missingPlain.status === 2
     && missingPlain.stdout === "" && missingPlain.out.includes("missing-space") && missingPlain.out.includes("`cotal endpoint --space <name> --plain`"), missingPlain.out);
+  check("ordinary crash fixture commands create no telemetry identity", !existsSync(join(home, process.platform === "win32" ? "Cotal" : ".cotal", "telemetry.json")));
   const offline = cli("endpoint", "--space", "crash", "--json");
   const savedInventory = JSON.parse(offline.stdout);
   check("the prepared space's saved inventory is readable without live registration reads", offline.status === 0
@@ -322,9 +324,9 @@ try {
   check("...and its Next names bare cotal up", ps.out.includes("start the stack's manager with bare `cotal up`"), ps.out);
   // The crashed manager is still registered, so chat waits out its describe and then refuses, since
   // no session was asked for.
-  const crashedChat = cli("chat", "general", "--plain");
+  const crashedChat = cli("chat", "general", "--space", "crash", "--plain");
   check("chat refuses TARGET_UNAVAILABLE, exit 2, saying chat-session-open was not sent", crashedChat.status === 2 && crashedChat.out.includes("TARGET_UNAVAILABLE") && crashedChat.out.includes("chat-session-open was not sent"), crashedChat.out);
-  check("...and its Next points to status", crashedChat.out.includes("cotal status shows whether this space's manager answers"), crashedChat.out);
+  check("...and its Next checks the space passed to chat", crashedChat.out.includes("`cotal status --space crash`"), crashedChat.out);
 
   const again = cli("up");
   check("up starts the manager again", again.status === 0, again.out);

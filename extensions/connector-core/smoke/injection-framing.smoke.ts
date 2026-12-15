@@ -327,7 +327,7 @@ const columnZeroLines = (block: string): string[] =>
 {
   const hintSites: ReadonlyArray<readonly [string, string]> = [
     ["codex", "../../connector-codex/src/host.ts"],
-    ["opencode", "../../connector-opencode/src/plugin.ts"],
+    ["opencode", "../../connector-opencode/src/plugin-body.ts"],
     ["claude-code", "../../connector-claude-code/src/hooks.ts"],
   ];
   for (const [name, rel] of hintSites) {
@@ -356,7 +356,9 @@ const columnZeroLines = (block: string): string[] =>
   const frames: ReadonlyArray<readonly [string, string]> = [
     ["connector-core", "../src/control.ts"],
     ["codex", "../../connector-codex/src/host.ts"],
-    ["opencode", "../../connector-opencode/src/plugin.ts"],
+    ["opencode", "../../connector-opencode/src/plugin-body.ts"],
+    ["opencode 2", "../../connector-opencode/src/plugin2.ts"],
+    ["opencode reply check", "../../connector-opencode/src/reply-check.ts"],
     ["claude-code", "../../connector-claude-code/src/hooks.ts"],
   ];
   // Every field a peer writes or can influence, as it would be spelled at an interpolation site.

@@ -1,0 +1,1 @@
+smoke:display-labels:auth

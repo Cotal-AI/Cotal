@@ -12,9 +12,12 @@
  *   on `POST /api/session/:sid/form/:id/reply` with an answer per field key, or cancelled with
  *   `DELETE /api/session/:sid/form/:id`.
  *
- * A reject's note goes to OpenCode as its message, which OpenCode hands the model. A permission ask
- * names the tool call it gates, and the plugin's `execute.before` hook, which OpenCode runs before the
- * tool checks its permission, has handed that call over by then.
+ * A permission reject always carries a message: the person's note, else a fixed one. Both lines end
+ * the turn on a reject without a message, as the person stopping it, and hand a message to the model
+ * as the call's result, so the model can answer in the same turn.
+ *
+ * A permission ask names the tool call it gates, and the plugin's `execute.before` hook, which
+ * OpenCode runs before the tool checks its permission, has handed that call over by then.
  */
 import type { PromptDesk, PromptVerdict } from "@cotal-ai/connector-core";
 import { createOpenCodePrompts, formContent, permissionContent, type FormField, type OpenCodeAsk, type OpenCodePrompts, type PermissionAsk } from "./prompts.js";
@@ -25,7 +28,9 @@ export type Send = (path: string, init: RequestInit) => Promise<boolean>;
 
 const enc = encodeURIComponent;
 const post = (body: unknown): RequestInit => ({ method: "POST", body: JSON.stringify(body) });
-const message = (v: PromptVerdict) => (v.note ? { message: v.note } : {});
+/** A reject's message when the person gave no note: 2.x's own words for a declined call. */
+const DECLINED = "The user declined this tool call";
+const message = (v: PromptVerdict) => (v.option === "reject" ? { message: v.note || DECLINED } : {});
 
 interface Permission1 { id: string; sessionID: string; permission: string; patterns: string[]; always: string[]; tool?: { callID?: string } }
 

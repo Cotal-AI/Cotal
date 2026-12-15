@@ -23,9 +23,24 @@ mkdir -p "$home"
 out="${RUNNER_TEMP:-$work}/desktop-command-line"
 mkdir -p "$out"
 pid=
+mount=
+image=
+disk_image() {
+  local output status operation=$1
+  if output=$(hdiutil "$@" 2>&1); then return 0; else status=$?; fi
+  printf 'hdiutil %s failed (exit %s): image %s, mount point %s\n%s\n' \
+    "$operation" "$status" "$image" "$mount" "${output:-No diagnostic from hdiutil.}" >&2
+  printf 'Attached disk images and mount points:\n' >&2
+  hdiutil info | awk '
+    /^image-path[[:space:]]*:/ { print; next }
+    /^\/dev\// && match($0, /[[:space:]]\/.*/) { print "mount-point: " substr($0, RSTART + 1) }
+  ' >&2 || true
+  return "$status"
+}
 cleanup() {
   [ -z "$pid" ] || kill "$pid" 2>/dev/null || true
-  for mount in "$work"/mnt-*; do [ -d "$mount" ] && hdiutil detach "$mount" -quiet 2>/dev/null || true; done
+  # A completed unpack already detached its image. Only an interrupted unpack needs cleanup.
+  if [ -n "$mount" ] && [ -d "$mount" ]; then disk_image detach "$mount" || true; fi
 }
 trap cleanup EXIT
 
@@ -36,11 +51,17 @@ unpack() {
   mkdir -p "$2"
   case "$1" in
     *.dmg)
-      local mount
+      local status
+      image=$1
       mount="$work/mnt-$(basename "$2")"; mkdir -p "$mount"
-      hdiutil attach "$1" -mountpoint "$mount" -nobrowse -readonly -quiet
+      disk_image attach "$image" -mountpoint "$mount" -nobrowse -readonly || {
+        status=$?
+        mount=
+        return "$status"
+      }
       /usr/bin/ditto "$mount/Cotal.app" "$2/Cotal.app"
-      hdiutil detach "$mount" -quiet ;;
+      disk_image detach "$mount"
+      mount= ;;
     *.tar.gz) /usr/bin/tar -xzf "$1" -C "$2" ;;
     *) echo "Pass a .dmg or .app.tar.gz" >&2; exit 2 ;;
   esac

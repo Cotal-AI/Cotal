@@ -3,7 +3,8 @@
  * submits validated notifications or complete inline messages with plugin attribution. Private
  * admission receipts travel back over the session's local socket, never through model text.
  * A session Cotal launched has its own channel, so there it exits. With `--hold` it is instead the
- * silent hold that keeps an Agent SDK host's session running (`sdk-hold.ts`).
+ * silent hold that keeps a session running under a host that stops idle ones (`sdk-hold.ts`), which
+ * the hooks module starts as a background command.
  */
 import { createConnection } from "node:net";
 import { hasIdentity } from "@cotal-ai/connector-core/relay";
@@ -11,7 +12,8 @@ import { WAKE_ID, wakeSockets, nativeSocketPath } from "./wake-feed.js";
 import { approvalEvent, approvalFrame } from "./approval-notice.js";
 import { INLINE_FRAME_LIMIT, isNativeInlineFrame } from "./native-deliveries.js";
 import { bindPersonalSession, readPersonalBinding } from "./native-binding.js";
-import { HOLD_MS, HOLD_SESSION, holdCommand, holdEnded, markHold } from "./sdk-hold.js";
+import { processStartToken } from "@cotal-ai/core/advisory-lock";
+import { HOLD_CHECK_MS, HOLD_SESSION, needed } from "./sdk-hold.js";
 import type { RenderedInboxPreview } from "@cotal-ai/connector-core";
 
 /** How often to look for a server that opened its feed since. */
@@ -60,25 +62,42 @@ async function relayInline(claude: number, session: string | undefined): Promise
   process.stdout.write(`${JSON.stringify(result)}\n`);
 }
 
-/** A hold (`sdk-hold.ts`) for `session`: mark itself, run silently, then print the line that starts
- *  the next. It ends when the shell the session started it in goes, so it never outlives the session. */
+/** A hold (`sdk-hold.ts`) for `session`. It prints nothing, and ends only when the shell the session
+ *  started it in is gone: the hooks module stops it with TaskStop, which shows the model nothing,
+ *  where an end of its own would. */
 function hold(session: string): void {
   if (!HOLD_SESSION.test(session)) throw new Error("--hold needs this conversation's session id");
-  markHold(session);
   const parent = process.ppid;
-  const ended = setTimeout(() => {
-    process.stdout.write(`${holdEnded(holdCommand(process.execPath, process.argv[1] ?? "", session))}\n`);
-    process.exit(0);
-  }, HOLD_MS);
-  setInterval(() => {
-    if (process.ppid === parent) return;
-    clearTimeout(ended);
-    process.exit(0);
-  }, 60_000).unref();
+  setInterval(() => { if (process.ppid !== parent) process.exit(0); }, HOLD_CHECK_MS);
 }
 
 function main(): void {
   if (hasIdentity()) return;
+  // The hooks module asks whether a live server still follows a request or holds a connection for
+  // the conversation. It acts only on `not-needed` with exit 1; a check that cannot read the marks,
+  // or finds one malformed, answers neither and exits 2.
+  const neededAt = process.argv.indexOf("--hold-needed");
+  if (neededAt >= 0) {
+    const session = process.argv[neededAt + 1] ?? "";
+    let answer: boolean;
+    try {
+      if (!HOLD_SESSION.test(session)) throw new Error("invalid session");
+      answer = needed(session);
+    } catch { process.exitCode = 2; return; }
+    process.stdout.write(answer ? "needed\n" : "not-needed\n");
+    process.exitCode = answer ? 0 : 1;
+    return;
+  }
+  // The host process a hold belongs to, as the hooks module's child sees it: its parent and that
+  // parent's start, which a reload of the module keeps and a new process changes. Exit 2 when the
+  // start cannot be read.
+  if (process.argv.includes("--hold-host")) {
+    const pid = process.ppid;
+    const start = pid > 1 ? processStartToken(pid) : undefined;
+    if (!start) { process.exitCode = 2; return; }
+    process.stdout.write(`${JSON.stringify({ pid, start })}\n`);
+    return;
+  }
   const holdAt = process.argv.indexOf("--hold");
   if (holdAt >= 0) {
     hold(process.argv[holdAt + 1] ?? "");
