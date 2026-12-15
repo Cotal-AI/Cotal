@@ -1,32 +1,114 @@
 import type { Manager } from "./manager.js";
+import { DEFAULT_WORKFLOW_GATE_MS } from "./run-hosting-gate.js";
+
+/** Closed refusal reasons carried on every ok:false reply to hold-service and release-custody. */
+export type GenerationRefusalReason =
+  | "effect-in-flight"
+  | "not-active"
+  | "another-attempt"
+  | "no-hold"
+  | "seat-release-unconfirmed"
+  | "handover-unsupported"
+  | "not-armed";
+
+type GenerationManager = Pick<
+  Manager,
+  | "hostedRunId"
+  | "hostedSeatCount"
+  | "hostedWorkflowEffectInFlight"
+  | "armWorkflowGate"
+  | "disarmWorkflowGate"
+  | "releaseWorkflowsForMove"
+  | "releaseCustodiedSeats"
+  | "reclaimReleasedSeats"
+  | "holdWorkflowStarts"
+  | "holdServiceAdmission"
+  | "preparePreservation"
+  | "abortPreservation"
+>;
+
+const GENERATION_OPS = ["inspect", "hold-workflows", "arm-workflow-gate", "hold-service", "release-custody", "prepare", "abort"] as const;
 
 /** Answer only on the owning daemon's private parent channel. */
-export function parentGenerationHandler(mgr: Pick<Manager, "hostedRunId" | "hostedSeatCount" | "holdWorkflowStarts" | "holdServiceAdmission" | "preparePreservation" | "abortPreservation">, send: (frame: object) => void) {
+export function parentGenerationHandler(mgr: GenerationManager, send: (frame: object) => void) {
   let pending = Promise.resolve();
   let workflowHold: string | undefined, preservation: string | undefined, serviceHold: string | undefined;
+  let custodyReleased: string | undefined, workflowGate: string | undefined;
+
+  const disarmGate = (attemptId?: string): void => {
+    if (!workflowGate) return;
+    const owner = workflowGate;
+    workflowGate = undefined;
+    mgr.disarmWorkflowGate(attemptId ?? owner);
+  };
+  const reclaimIfReleased = async (): Promise<void> => {
+    if (!custodyReleased) return;
+    custodyReleased = undefined;
+    await mgr.reclaimReleasedSeats().catch(() => {});
+  };
+
   return (frame: { kind?: unknown; attemptId?: unknown; op?: unknown }) => {
     if (frame.kind === "machine-supervisor-changed") return pending = pending.then(async () => {
+      await reclaimIfReleased();
+      disarmGate();
       if (preservation) { mgr.abortPreservation(preservation); preservation = undefined; }
       if (workflowHold) { mgr.holdWorkflowStarts(false); workflowHold = undefined; }
       if (serviceHold) { await mgr.holdServiceAdmission(false); serviceHold = undefined; }
     });
-    if (frame.kind !== "machine-generation" || typeof frame.attemptId !== "string" || !["inspect", "hold-workflows", "hold-service", "prepare", "abort"].includes(String(frame.op))) return;
+    if (frame.kind !== "machine-generation" || typeof frame.attemptId !== "string" || !GENERATION_OPS.includes(String(frame.op) as (typeof GENERATION_OPS)[number])) return;
     const attemptId = frame.attemptId;
-    const reply = (ok: boolean, seats?: number, runId?: string) => send({ kind: "machine-generation-result", attemptId, op: frame.op, ok, ...(seats === undefined ? {} : { seats }), ...(runId === undefined ? {} : { runId }) });
+    const reply = (ok: boolean, seats?: number, runId?: string, extra?: Record<string, unknown>) =>
+      send({ kind: "machine-generation-result", attemptId, op: frame.op, ok, ...(seats === undefined ? {} : { seats }), ...(runId === undefined ? {} : { runId }), ...(extra ?? {}) });
+    const refuseWithReason = (reason: GenerationRefusalReason, extra?: Record<string, unknown>) =>
+      reply(false, undefined, undefined, { ...(extra ?? {}), reason });
     return pending = pending.then(async () => {
       try {
-        if (frame.op === "inspect") { const runId = mgr.hostedRunId(); reply(!runId, mgr.hostedSeatCount(), runId); return; }
-        if ([workflowHold, preservation, serviceHold].some(held => held && held !== attemptId)) throw new Error("another parent attempt holds the manager");
+        if (frame.op === "inspect") {
+          const runId = mgr.hostedRunId();
+          reply(!runId, mgr.hostedSeatCount(), runId, { effectInFlight: mgr.hostedWorkflowEffectInFlight() });
+          return;
+        }
+        if ([workflowHold, preservation, serviceHold, custodyReleased, workflowGate].some(held => held && held !== attemptId)) {
+          if (frame.op === "arm-workflow-gate" || frame.op === "hold-service" || frame.op === "release-custody") { refuseWithReason("another-attempt"); return; }
+          throw new Error("another parent attempt holds the manager");
+        }
         if (frame.op === "abort") {
+          await reclaimIfReleased();
+          disarmGate(attemptId);
           if (preservation) { mgr.abortPreservation(attemptId); preservation = undefined; }
           if (workflowHold) { mgr.holdWorkflowStarts(false); workflowHold = undefined; }
           if (serviceHold) { await mgr.holdServiceAdmission(false); serviceHold = undefined; }
         } else if (frame.op === "hold-workflows") {
           if (!mgr.holdWorkflowStarts(true)) { reply(false, mgr.hostedSeatCount(), mgr.hostedRunId()); return; }
           workflowHold = attemptId;
+        } else if (frame.op === "arm-workflow-gate") {
+          if (workflowGate === attemptId) { reply(true); return; }
+          const onParked = () => send({ kind: "machine-generation-event", attemptId, event: "workflows-parked" });
+          if (!mgr.armWorkflowGate(attemptId, DEFAULT_WORKFLOW_GATE_MS, onParked)) { refuseWithReason("another-attempt"); return; }
+          workflowGate = attemptId;
         } else if (frame.op === "hold-service") {
-          if (!await mgr.holdServiceAdmission(true)) { reply(false); return; }
+          if (!await mgr.holdServiceAdmission(true, attemptId)) {
+            refuseWithReason(mgr.hostedWorkflowEffectInFlight() ? "effect-in-flight" : "not-active");
+            return;
+          }
           serviceHold = attemptId;
+        } else if (frame.op === "release-custody") {
+          if (serviceHold !== attemptId) { refuseWithReason("no-hold"); return; }
+          if (mgr.hostedWorkflowEffectInFlight()) { refuseWithReason("effect-in-flight"); return; }
+          custodyReleased = attemptId;
+          const result = await mgr.releaseCustodiedSeats();
+          if (!result.ok) {
+            refuseWithReason("seat-release-unconfirmed", { counts: result.counts, words: result.words });
+            return;
+          }
+          const workflowRelease = mgr.releaseWorkflowsForMove(attemptId);
+          if (workflowRelease !== "ok") {
+            await reclaimIfReleased();
+            refuseWithReason(workflowRelease, { counts: result.counts, words: result.words });
+            return;
+          }
+          reply(true, undefined, undefined, { counts: result.counts, words: result.words });
+          return;
         } else {
           const before = mgr.hostedRunId();
           if (before) { reply(false, mgr.hostedSeatCount(), before); return; }
@@ -41,7 +123,12 @@ export function parentGenerationHandler(mgr: Pick<Manager, "hostedRunId" | "host
           }
         }
         reply(true);
-      } catch { reply(false); }
+      } catch {
+        if (frame.op === "arm-workflow-gate") refuseWithReason("another-attempt");
+        else if (frame.op === "hold-service") refuseWithReason("not-active");
+        else if (frame.op === "release-custody") refuseWithReason("seat-release-unconfirmed");
+        else reply(false);
+      }
     });
   };
 }

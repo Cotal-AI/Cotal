@@ -794,7 +794,9 @@ async function drive(
     // program has neither failed nor finished.
     if (e instanceof RunReleased || (e instanceof Cancelled
       && (req.cancellation?.reason !== undefined || req.cancellationObserved?.() !== undefined))) {
-      await noteFinal(req, "released", appender.journalHigh, specRevision, statusRevision);
+      if (!(e instanceof RunReleased && e.handover)) {
+        await noteFinal(req, "released", appender.journalHigh, specRevision, statusRevision);
+      }
       return { status: "released", reason: e };
     }
     // A HELD run is released with its journal already saying why: this host could not perform the

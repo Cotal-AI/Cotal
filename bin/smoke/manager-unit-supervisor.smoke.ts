@@ -149,6 +149,8 @@ if (mode === "receiver") {
   const state = () => record({ kind: "hold-state", service, workflow });
   const generation = parentGenerationHandler({
     hostedRunId: () => undefined, hostedSeatCount: () => 0,
+    hostedWorkflowEffectInFlight: () => false, armWorkflowGate: () => true, disarmWorkflowGate: () => true, releaseWorkflowsForMove: () => "ok" as const,
+    releaseCustodiedSeats: async () => ({ ok: true, counts: { held: 0, notHeld: 0, noReply: 0 }, words: [] }), reclaimReleasedSeats: async () => {},
     holdWorkflowStarts: (held) => { workflow = held; state(); return true; },
     holdServiceAdmission: async (held) => { service = held; state(); return true; },
     preparePreservation: async (attemptId) => ({ attemptId, ok: true, state: "prepared", inventory: { version: "cotal-manager-resume/v2", space: "receiver", createdAt: new Date().toISOString(), agents: [] }, failures: [] }),

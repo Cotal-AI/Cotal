@@ -3,6 +3,7 @@
   "bin/smoke/backup-conservation-live.smoke.ts": 1,
   "bin/smoke/backup-restore-live.smoke.ts": 1,
   "bin/smoke/connection-cleanup.smoke.ts": 4,
+  "bin/smoke/daemon-manager-move-workflow-live.smoke.ts": 1,
   "bin/smoke/daemon-service-connect.smoke.ts": 7,
   "bin/smoke/daemon-update-connect-rate.smoke.ts": 1,
   "bin/smoke/display-label-census.smoke.ts": 1,

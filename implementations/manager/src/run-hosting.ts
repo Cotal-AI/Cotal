@@ -43,10 +43,8 @@ import { drainAndClose } from "@cotal-ai/core";
 import { randomBytes } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { describeOutcome, stopRunScanOnAbort, withoutFrame } from "./run-hosting-support.js";
-import {
-  readInterruptedRunRecovery, recoveryHttpStatus, updateInterruptedRunRecovery,
-  type InterruptedRunRecovery, type InterruptedRunRecoveryRead,
-} from "./interrupted-run-recovery.js";
+import { WorkflowHandoverGate, type WorkflowReleaseOutcome } from "./run-hosting-gate.js";
+import { readInterruptedRunRecovery, recoveryHttpStatus, updateInterruptedRunRecovery, type InterruptedRunRecovery, type InterruptedRunRecoveryRead } from "./interrupted-run-recovery.js";
 import { interruptedRunRetryWaitMs, interruptedRunStoppedLine, retryInterruptedRun } from "./interrupted-run-retry.js";
 import type { HostedRun } from "./hosted-run.js";
 import { startedBy } from "./run-resume-caller.js";
@@ -54,20 +52,8 @@ import { credsAuthenticator, type NatsConnection } from "@nats-io/transport-node
 import { jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { Kvm, type KV } from "@nats-io/kv";
 import {
-  COTAL_LANG_RUN_HOST,
-  DEFAULT_SERVER,
-  EpEnvelopeError,
-  LANG_PROBLEM_DETAIL_KIND,
-  RUN_ACTIVATION_WAIT_MS,
-  RUN_HOST_KIND,
-  dialerFor,
-  inspectCredHealth,
-  mintCreds,
-  newIdentity,
-  newTakeoverId,
-  admissionBucket,
-  createRunAdmission,
-  issuedSpawnerStanding,
+  COTAL_LANG_RUN_HOST, DEFAULT_SERVER, EpEnvelopeError, LANG_PROBLEM_DETAIL_KIND, RUN_ACTIVATION_WAIT_MS, RUN_HOST_KIND,
+  dialerFor, inspectCredHealth, mintCreds, newIdentity, newTakeoverId, admissionBucket, createRunAdmission, issuedSpawnerStanding,
   bindAndAdmitRunSubmission, readRunSubmission, submissionFingerprint, newSubmissionRunId, KEYED_SUBMISSION_MAX_DEADLINE_MS,
   canonicalJson,
   type RunSubmissionView, type RemoteRunSubmissionResult,
@@ -183,7 +169,6 @@ const INTERRUPTED_RUN_RETRY_WINDOW_MS = 30 * 60 * 1000;
  *  the wait's length. */
 const MAX_LAUNCHING = 8;
 
-
 /** The request subject this host served, rebuilt from the parsed context: what a signerless host
  *  forwards to the issuing host, which re-parses it. */
 export function servedRequestSubject(space: string, ctx: EpServeContext): string {
@@ -207,6 +192,7 @@ export class RunHosting {
   private readonly stopSignal: AbortSignal;
   private get stopping(): boolean { return this.stopSignal.aborted; }
   private workflowStartsHeld = false;
+  private readonly handover = new WorkflowHandoverGate();
   private takeBackRetry: ReturnType<typeof setTimeout> | undefined;
 
   private readonly remote: boolean;
@@ -1089,7 +1075,7 @@ export class RunHosting {
    *  launch sees `stopping` and closes its own connection. */
   async stop(): Promise<void> {
     this.stopController.abort();
-    clearTimeout(this.takeBackRetry);
+    clearTimeout(this.takeBackRetry); this.handover.stop();
     const live = [...this.runs.values()].filter((r): r is HostedRun & { nc: NatsConnection; drive: RunHostDrive } => r.nc !== undefined && r.drive !== undefined);
     this.runs.clear();
     for (const run of live) run.drive.release("the hosting manager is stopping");
@@ -1125,9 +1111,16 @@ export class RunHosting {
 
   get liveRunId(): string | undefined { return this.runs.keys().next().value ?? this.recovering.values().next().value ?? [...this.launching.values()].find(id => id !== undefined); }
   get liveCount(): number { return this.runs.size; }
-  holdWorkflowStarts(held: boolean): boolean {
-    if (held && (this.liveRunId || this.launching.size)) return false;
+  get hasEffectInFlight(): boolean { return this.handover.hasEffectInFlight(this.launching.size, this.runs.values()); }
+  armWorkflowGate(attemptId: string, boundMs: number, onParked?: () => void): boolean { return this.handover.arm(attemptId, boundMs, () => this.launching.size, () => this.runs.values(), h => { this.workflowStartsHeld = h; }, onParked); }
+  disarmWorkflowGate(attemptId?: string): boolean { return this.handover.disarm(attemptId, this.runs.values(), h => { this.workflowStartsHeld = h; }); }
+  releaseForCustodiedMove(attemptId: string): WorkflowReleaseOutcome { return this.handover.releaseAll(attemptId, this.launching.size, this.runs.values()); }
+  holdWorkflowStarts(held: boolean, opts?: { allowLive?: boolean; attemptId?: string }): boolean {
+    if (held && (this.hasEffectInFlight || (!opts?.allowLive && this.liveRunId))) return false;
+    if (held && opts?.allowLive && opts.attemptId !== undefined && !this.handover.canHold(opts.attemptId, this.runs.values())) return false;
     this.workflowStartsHeld = held;
+    if (held && opts?.allowLive) for (const run of this.runs.values()) run.drive?.gateEffects?.(true, opts.attemptId);
+    else if (!held) for (const run of this.runs.values()) run.drive?.gateEffects?.(false);
     return true;
   }
 

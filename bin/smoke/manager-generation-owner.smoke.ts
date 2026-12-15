@@ -23,6 +23,8 @@ async function checkDrainRace() {
   const aborted: string[] = [];
   const generation = parentGenerationHandler({
     hostedRunId: () => drive, hostedSeatCount: () => 0, holdWorkflowStarts: () => true,
+    hostedWorkflowEffectInFlight: () => false, armWorkflowGate: () => true, disarmWorkflowGate: () => true, releaseWorkflowsForMove: () => "ok" as const,
+    releaseCustodiedSeats: async () => ({ ok: true, counts: { held: 0, notHeld: 0, noReply: 0 }, words: [] }), reclaimReleasedSeats: async () => {},
     holdServiceAdmission: async () => true,
     async preparePreservation(attemptId) {
       await drained;
