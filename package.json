@@ -1295,6 +1295,7 @@
     "smoke:daemon-disk-full": "pnpm --filter cotal-ai... build && tsx bin/smoke/daemon-disk-full.smoke.ts",
     "smoke:daemon-stop": "pnpm --dir bin build && tsx bin/smoke/daemon-stop.smoke.ts",
     "smoke:daemon-service-manage": "pnpm --dir bin build && tsx bin/smoke/daemon-service-manage.smoke.ts",
+    "smoke:held-reader-measure": "pnpm --filter cotal-ai... build && tsx bin/smoke/held-reader-measure.smoke.ts",
     "smoke:daemon-name": "tsx bin/smoke/daemon-name.smoke.ts",
     "smoke:daemon-handoff-protocol": "tsx bin/smoke/daemon-handoff-protocol.smoke.ts",
     "smoke:daemon-hold-record": "tsx bin/smoke/daemon-hold-record.smoke.ts",

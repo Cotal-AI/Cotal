@@ -1,0 +1,216 @@
+/**
+ * The 120-record measurement of the intended held-seat reader (`bin/daemon/held-agents.ts` over `packages/seat/src/held-seats.ts`), run alone.
+ *
+ * It drives `readHeldAgents` itself, in this process, over synthetic homes written under a private folder of /var/tmp. It is a measurement and
+ * not a gate: nothing here changes a bound, and a figure over a bound is printed and returned to the access reviewer, never absorbed.
+ *
+ * What one pass times: the whole call, under its own real 2 s timer: the directory walk, the no-follow open, fstat of owner and mode, the size
+ * bound, the read, the parse, the attribution to a registration and the start-token liveness of each record's child. Both tree hashes of a pass,
+ * and the SHA-256 of the reader's files, are taken outside the timed call.
+ *
+ * Two loads of 120 held seats each: the realistic one (each file about 600 bytes) and a maximal one (every record and every hold file 65535
+ * bytes, one byte under the 64 KiB bound). For each load, two groups. "First reader pass after fixture creation" is one pass on a home written
+ * a moment before: the tree hash taken before the pass reads every file, so the operating system's file cache is warm for it, and no claim of a
+ * cold physical disk is made and no cache is flushed. "Warm" is further passes on one home.
+ *
+ * What the synthetic seats are: each record names THIS process as its live child, with this process's own start token, as the red suite does,
+ * so the liveness part runs 120 times against one process and not against 120 distinct ones. No other process's command line or environment is
+ * read, and no real key, seat or Manager is touched.
+ *
+ * Printed: counts, milliseconds, byte sizes, hashes and closed words only.
+ */
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpus, loadavg } from "node:os";
+import { join } from "node:path";
+import { performance } from "node:perf_hooks";
+import { fileURLToPath } from "node:url";
+import { bootToken, identityVerdict, processStartToken, readHeldSeats, seatId } from "@cotal-ai/seat";
+import { MAX_MANAGER_MAX_AGENTS, spaceSegment } from "@cotal-ai/workspace";
+import { MAX_HELD_AGENTS, readHeldAgents } from "../daemon/held-agents.js";
+
+if (process.platform !== "linux") {
+  console.log("GATED the reader reads a Linux custody store; nothing was started");
+  process.exit(0);
+}
+
+const BOUND_MS = 2_000;
+const FILE_LIMIT = 64 * 1024;
+const PASSES = 25;
+const RECORDS = MAX_HELD_AGENTS;
+const READER_FILES = ["bin/daemon/held-agents.ts", "packages/seat/src/held-seats.ts", "packages/seat/src/record.ts", "packages/seat/src/hold.ts", "packages/seat/src/reap.ts", "packages/seat/src/index.ts"];
+const repo = fileURLToPath(new URL("../..", import.meta.url));
+
+let failed = 0, passed = 0;
+const cell = (name: string, ok: boolean, facts: Record<string, string | number | boolean>): void => {
+  if (ok) passed++; else failed++;
+  console.log(`${ok ? "PASS" : "FAIL"} ${name} ${JSON.stringify(facts)}`);
+};
+const info = (line: string): void => console.log(`INFO ${line}`);
+
+// Taken first, before any timed call: which commit and which bytes of the reader this run measures.
+const head = spawnSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).stdout.trim();
+const changed = spawnSync("git", ["status", "--porcelain", "--", ...READER_FILES], { cwd: repo, encoding: "utf8" }).stdout.trim().length > 0;
+info(`reader-commit=${head} reader-files-modified=${changed ? "yes" : "no"}`);
+for (const file of READER_FILES) info(`reader-file=${file} sha256=${createHash("sha256").update(readFileSync(join(repo, file))).digest("hex")}`);
+info(`bound-constant-is-the-import=${MAX_HELD_AGENTS === MAX_MANAGER_MAX_AGENTS ? "yes" : "no"} records=${RECORDS} file-limit-bytes=${FILE_LIMIT} timer-ms=${BOUND_MS}`);
+
+const boot = bootToken();
+const own = processStartToken(process.pid);
+if (boot === undefined || own === undefined) { console.log("GATED this host publishes no boot identity or no start token for this process; nothing was started"); process.exit(0); }
+const scratchRoot = mkdtempSync("/var/tmp/held-reader-measure-");
+chmodSync(scratchRoot, 0o700);
+
+interface Space { readonly space: string; readonly instance: string; readonly count: number }
+interface Fixture { readonly base: string; readonly homeDir: string; readonly cotalHome: string; readonly seatRoot: string; readonly files: number; readonly largest: number; readonly total: number }
+type Pad = "realistic" | "max";
+
+const lifecycleOf = (n: number): string => `measureheldreaderlifecycle${String(n).padStart(4, "0")}`;
+const padded = (text: string, pad: Pad): string => pad === "max" ? `${text}${" ".repeat(FILE_LIMIT - 1 - Buffer.byteLength(text))}` : `${text}\n`;
+
+let fixtures = 0;
+/** One synthetic home: a custody root of held seats under `<home>/.cotal/seats` and one cleanup record per space under the daemon home. */
+function writeFixture(pad: Pad, spaces: readonly Space[]): Fixture {
+  const base = join(scratchRoot, `home-${++fixtures}`);
+  const homeDir = join(base, "home"), cotalHome = join(base, "cotal"), seatRoot = join(homeDir, ".cotal", "seats"), spaceRoot = join(base, "space-root");
+  for (const dir of [base, homeDir, join(homeDir, ".cotal"), seatRoot, cotalHome, join(cotalHome, "daemon"), spaceRoot]) { mkdirSync(dir, { recursive: true, mode: 0o700 }); chmodSync(dir, 0o700); }
+  let files = 0, largest = 0, total = 0, serial = 0;
+  const put = (path: string, text: string): void => {
+    writeFileSync(path, text, { mode: 0o600 });
+    const size = Buffer.byteLength(text);
+    files++; total += size; largest = Math.max(largest, size);
+  };
+  for (const { space, instance, count } of spaces) {
+    const dir = join(cotalHome, "daemon", spaceSegment(space));
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    put(join(dir, "manager-cleanup.json"), `${JSON.stringify({ version: 1, space, provider: "cotal-auth", root: spaceRoot, storeIdentity: { kind: "fs", root: spaceRoot, id: "00000000-0000-4000-8000-000000000000" }, instanceId: instance, phase: "hosted" })}\n`);
+    for (let n = 0; n < count; n++) {
+      const id = seatId(), seat = join(seatRoot, id);
+      mkdirSync(seat, { mode: 0o700 });
+      const record = { version: 1, id, name: "synthetic-seat", socket: join(seat, "seat.sock"), token: "synthetic-token", custodianPid: process.pid, childPid: process.pid, custodianStart: own, childStart: own, bootId: boot, space: "synthetic-space", managerInstanceId: instance };
+      put(join(seat, "record.json"), padded(JSON.stringify(record), pad));
+      put(join(seat, "hold.json"), padded(JSON.stringify({ v: 1, held: true, instanceId: instance, lifecycleUid: lifecycleOf(serial++), releasedAt: "2026-12-14T00:00:00.000Z", gen: 1 }), pad));
+    }
+  }
+  return { base, homeDir, cotalHome, seatRoot, files, largest, total };
+}
+
+/** A hash of every path, type, size, mode, modification time, inode and byte under `root`. A read changes none of them. */
+function treeHash(root: string): string {
+  const hash = createHash("sha256");
+  const walk = (dir: string, prefix: string): void => {
+    for (const name of readdirSync(dir).sort()) {
+      const path = join(dir, name), rel = `${prefix}${name}`, info = lstatSync(path, { bigint: true });
+      if (info.isDirectory()) { hash.update(`d|${rel}|${info.mode}\n`); walk(path, `${rel}/`); }
+      else { hash.update(`f|${rel}|${info.size}|${info.mode}|${info.mtimeNs}|${info.ino}\n`); hash.update(readFileSync(path)); }
+    }
+  };
+  walk(root, "");
+  return hash.digest("hex");
+}
+
+interface Pass { readonly ms: number; readonly known: boolean; readonly count: number; readonly unchanged: boolean }
+/** One pass: the tree hash before, the timed call, the tree hash after. Only the call is timed. */
+async function pass(fixture: Fixture): Promise<Pass> {
+  const before = treeHash(fixture.base);
+  const started = performance.now();
+  const answer = await readHeldAgents(fixture.cotalHome, { HOME: fixture.homeDir });
+  const ms = performance.now() - started;
+  const after = treeHash(fixture.base);
+  return { ms, known: answer.state === "known", count: answer.state === "known" ? answer.count : -1, unchanged: before === after };
+}
+
+const stats = (values: readonly number[]): { min: number; median: number; p95: number; max: number } => {
+  const sorted = [...values].sort((a, b) => a - b);
+  const at = (q: number): number => sorted[Math.min(sorted.length - 1, Math.ceil(q * sorted.length) - 1)]!;
+  return { min: sorted[0]!, median: at(0.5), p95: at(0.95), max: sorted[sorted.length - 1]! };
+};
+const fixed = (value: number): string => value.toFixed(1);
+const loadNow = (): string => loadavg()[0]!.toFixed(2);
+
+interface Group { readonly passes: Pass[]; readonly fixture: Fixture }
+const one = [{ space: "space-a", instance: "measure-held-reader-instance-a", count: RECORDS }] as const;
+
+/** `PASSES` homes, each written and passed once and removed: the first reader pass after fixture creation. */
+async function firstPasses(pad: Pad): Promise<Group> {
+  const passes: Pass[] = [];
+  let sample: Fixture | undefined;
+  for (let n = 0; n < PASSES; n++) {
+    const fixture = writeFixture(pad, one);
+    sample ??= fixture;
+    passes.push(await pass(fixture));
+    if (fixture !== sample) rmSync(fixture.base, { recursive: true, force: true });
+  }
+  rmSync(sample!.base, { recursive: true, force: true });
+  return { passes, fixture: sample! };
+}
+
+/** One home, one untimed pass to settle it, then `PASSES` passes on it. */
+async function warmPasses(pad: Pad): Promise<Group> {
+  const fixture = writeFixture(pad, one);
+  try {
+    await readHeldAgents(fixture.cotalHome, { HOME: fixture.homeDir });
+    const passes: Pass[] = [];
+    for (let n = 0; n < PASSES; n++) passes.push(await pass(fixture));
+    return { passes, fixture };
+  } finally { rmSync(fixture.base, { recursive: true, force: true }); }
+}
+
+function report(label: string, group: Group): boolean {
+  const s = stats(group.passes.map((p) => p.ms));
+  const every = group.passes.every((p) => p.known && p.count === RECORDS);
+  const inside = s.p95 < BOUND_MS && s.max < BOUND_MS;
+  info(`${label} passes=${group.passes.length} min-ms=${fixed(s.min)} median-ms=${fixed(s.median)} p95-ms=${fixed(s.p95)} max-ms=${fixed(s.max)} load1-after=${loadNow()}`);
+  cell(`${label} every pass reads known ${RECORDS} and p95 and max are inside ${BOUND_MS} ms`, every && inside, { allKnown: every, p95Inside: s.p95 < BOUND_MS, maxInside: s.max < BOUND_MS });
+  return every && inside;
+}
+
+let allUnchanged = true;
+const loads: Record<Pad, Fixture | undefined> = { realistic: undefined, max: undefined };
+let overBound = false;
+try {
+  info(`machine cpus=${cpus().length} load1-start=${loadNow()}`);
+  for (const pad of ["realistic", "max"] as const) {
+    const first = await firstPasses(pad);
+    const warm = await warmPasses(pad);
+    loads[pad] = first.fixture;
+    overBound = !report(`${pad}-first-reader-pass-after-fixture-creation`, first) || overBound;
+    overBound = !report(`${pad}-warm`, warm) || overBound;
+    allUnchanged = allUnchanged && [...first.passes, ...warm.passes].every((p) => p.unchanged);
+    info(`${pad}-files count=${first.fixture.files} largest-bytes=${first.fixture.largest} total-bytes=${first.fixture.total} file-bound-bytes=${FILE_LIMIT}`);
+  }
+  cell("the tree of every home is unchanged by every pass", allUnchanged, { passes: PASSES * 4 });
+  const realistic = loads.realistic!, maximal = loads.max!;
+  cell("the largest single file is under the file bound and the file count is two per seat", realistic.largest < FILE_LIMIT && maximal.largest < FILE_LIMIT && maximal.largest === FILE_LIMIT - 1 && realistic.files === 2 * RECORDS + 1 && maximal.files === 2 * RECORDS + 1,
+    { largestRealistic: realistic.largest, largestMax: maximal.largest, files: maximal.files, perSeat: 2, cleanupRecords: 1 });
+
+  // Two spaces: the bound is aggregate, so one more than the bound across them reads unknown, and the bound itself across them reads known.
+  const two = (a: number, b: number): readonly Space[] => [{ space: "space-a", instance: "measure-held-reader-instance-a", count: a }, { space: "space-b", instance: "measure-held-reader-instance-b", count: b }];
+  const over = writeFixture("realistic", two(61, RECORDS + 1 - 61));
+  const at = writeFixture("realistic", two(61, RECORDS - 61));
+  try {
+    const overRead = await pass(over), atRead = await pass(at);
+    cell(`${RECORDS + 1} held seats across two spaces read unknown, never a lower count`, !overRead.known && overRead.unchanged, { known: overRead.known, count: overRead.count });
+    cell(`${RECORDS} held seats across two spaces read known ${RECORDS}`, atRead.known && atRead.count === RECORDS && atRead.unchanged, { known: atRead.known, count: atRead.count });
+  } finally { rmSync(over.base, { recursive: true, force: true }); rmSync(at.base, { recursive: true, force: true }); }
+
+  // Where the time goes, on a fresh maximal home, outside every graded pass: the seat reader alone, and the synchronous liveness of 120 records, which no timer can cut short.
+  const diag = writeFixture("max", one);
+  try {
+    const seatStart = performance.now();
+    const seats = await readHeldSeats(join(diag.homeDir, ".cotal", "seats"), { maxRecords: RECORDS, maxFileBytes: FILE_LIMIT, timeoutMs: BOUND_MS });
+    const seatMs = performance.now() - seatStart;
+    const liveStart = performance.now();
+    let live = 0;
+    for (let n = 0; n < RECORDS; n++) if (identityVerdict(process.pid, own) === "live") live++;
+    const liveMs = performance.now() - liveStart;
+    info(`where-the-time-goes seat-reader-ms=${fixed(seatMs)} seat-state=${seats.state} liveness-checks=${RECORDS} liveness-live=${live} liveness-ms=${fixed(liveMs)} (one process named by every record)`);
+  } finally { rmSync(diag.base, { recursive: true, force: true }); }
+} finally {
+  rmSync(scratchRoot, { recursive: true, force: true });
+}
+info(`machine load1-end=${loadNow()}`);
+if (overBound) info("a figure is over a bound: it returns to the access reviewer, and no cap, size or timer was changed here");
+console.log(`held-reader-measure: ${passed} passed, ${failed} failed`);
+process.exitCode = failed === 0 ? 0 : 1;
