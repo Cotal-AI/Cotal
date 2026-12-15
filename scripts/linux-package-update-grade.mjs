@@ -137,6 +137,9 @@ function seatReadings(rows) {
   return `seat readings: ${[...counts].map(([word, total]) => `${word} ${total}`).join(', ')}`;
 }
 
+// A reading the service answered while it prepared or verified the new worker.
+const duringSwitch = row => row.generation === 'preparing' || row.generation === 'verifying';
+
 function noAgentLines({ adminInstall, packageAfter, disable, automaticOff }) {
   const install = adminInstall !== 'refused' ? adminInstall : packageAfter !== 'N' ? `package after: ${packageAfter}` : undefined;
   const setting = disable !== 'refused' ? disable : automaticOff !== 'unchanged' ? 'setting changed' : undefined;
@@ -168,12 +171,16 @@ export function gradeReceipt({ route, authority, install, rows, queued, held, no
     return lines;
   }
   lines.push(seatReadings(rows));
+  const switched = rows.filter(duringSwitch).length;
+  lines.push(`readings during the switch: ${switched}`);
+  lines.push(`readings whose status had no agents field: ${rows.filter(row => row.seatLifecycle === 'no-agents-field').length}`);
   lines.push('reply source: stand-in reply, native conversation not exercised');
   if (queued) {
     lines.push(`queued message: released ${queued.releasedAfterTarget === true ? 'after' : 'before'} both reached the target; duplicates counted for ${queued.windowSeconds} s`);
   }
   if (held) lines.push(`held delivery (not graded): replies ${held.replies}, delivery count ${held.deliveryCount ?? 'unread'}`);
   const failed = continuityFailure(rows, queued);
-  lines.push(`(c) same seat at every sampled read, queued message received once by the same lifecycle: ${failed ? `FAIL (${failed})` : 'PASS'}`);
+  const verdict = failed ? `FAIL (${failed})` : switched === 0 ? 'NOT PROVEN (no reading during the switch)' : 'PASS';
+  lines.push(`(c) same seat at every sampled read, queued message received once by the same lifecycle: ${verdict}`);
   return lines;
 }
