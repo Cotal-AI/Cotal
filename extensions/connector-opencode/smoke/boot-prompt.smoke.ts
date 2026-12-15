@@ -32,6 +32,8 @@ import { delimiter, join } from "node:path";
 import { seedChannelRegistry, isReachable, CotalEndpoint } from "@cotal-ai/core";
 import { opencodeConnector } from "../src/extension.js";
 import { opencodeLine } from "../src/opencode-line.js";
+import { opencode2ModelSwitch } from "../src/model-switch.js";
+import { privateOpenCodeApi } from "../src/opencode2-http.js";
 import { ReplyCheck, replyCheckPrompt } from "../src/reply-check.js";
 import { bootPlugin, bootPlugin2, fakeOpenCode2Context, disposeInProcess } from "./_boot-plugin.js";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, freePort, teardownOnSignal } from "@cotal-ai/smoke-kit";
@@ -470,6 +472,32 @@ try {
   let firstPromptFails = false;
   let firstPromptFailed = false;
 
+  // What the fake knows about models. CATALOG is what it lists; `unlisted` takes a model out of the list (a
+  // gateway that lost its candidate); `agentPin` is the model the launch's config puts on the `cotal` agent;
+  // `sessionModel` is the model stored on the session, from a create body or `POST /api/session/:id/model`.
+  const CATALOG = ["prov/m", "prov/m2", "opencode/free-m"];
+  const FALLBACK_MODEL = "opencode/free-m";
+  const unlisted = new Set<string>();
+  let agentPin: string | undefined;
+  let sessionModel: string | undefined;
+  const ran: string[] = [];
+  const rootCreates: Record<string, unknown>[] = [];
+  const childCreates: Record<string, unknown>[] = [];
+  const modelPosts: unknown[] = [];
+  let childDeletes = 0;
+  let namingFails = false;
+  let dropsModel = false;
+  let dropsChildModel = false; // the naming child's create stores no model and answers none
+  let refusesChild = false; // a naming child's create that names a model answers 400 with a body echoing the authorization
+  let childModel: string | undefined; // the model the naming child stores
+  const generates: { model: string | undefined }[] = []; // each `generate` on the child, with the model the child stored
+  let ignoresModelPost = false; // `POST /api/session/:id/model` answers 204 and stores nothing
+  let refusesModel: "post" | "create" | undefined; // that route, or a pinned create, answers 400 with a body that echoes the request's authorization
+  const refString = (ref: unknown): string | undefined => {
+    const { providerID, id } = (ref ?? {}) as { providerID?: unknown; id?: unknown };
+    return typeof providerID === "string" && typeof id === "string" ? `${providerID}/${id}` : undefined;
+  };
+
   const oc2 = createHttpServer((req, res) => {
     if (req.headers.authorization !== auth2) {
       res.writeHead(401).end();
@@ -480,7 +508,57 @@ try {
     req.on("data", (d) => (raw += d));
     req.on("end", () => {
       if (req.method === "POST" && req.url === "/api/session") {
-        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data: { id: SID2 } }));
+        const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+        // A create that names a parent is the naming request's child session; any other is the seat's own.
+        // The answer carries the model the session stores, as `Session.create` answers it (session.ts:357,
+        // v2.4.3); a server that does not know the field (`dropsModel`) stores none and answers none.
+        const asked = body.model as { providerID?: string; id?: string; variant?: string } | undefined;
+        if (refusesModel === "create" && asked !== undefined && body.parentID === undefined) {
+          rootCreates.push(body);
+          return void res.writeHead(400, { "content-type": "application/json" })
+            .end(JSON.stringify({ _tag: "InvalidRequestError", message: `rejected request with authorization ${req.headers.authorization}` }));
+        }
+        if (body.parentID !== undefined) {
+          childCreates.push(body);
+          if (refusesChild && asked !== undefined) {
+            return void res.writeHead(400, { "content-type": "application/json" })
+              .end(JSON.stringify({ _tag: "InvalidRequestError", message: `rejected request with authorization ${req.headers.authorization}` }));
+          }
+          childModel = dropsChildModel ? undefined : refString(body.model);
+        } else {
+          rootCreates.push(body);
+          sessionModel = dropsModel ? undefined : refString(body.model);
+        }
+        const drops = body.parentID === undefined ? dropsModel : dropsChildModel;
+        const answered = !drops && asked ? { model: { ...asked, variant: asked.variant ?? "default" } } : {};
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data: { id: body.parentID !== undefined ? "ses_name_child" : SID2, ...answered } }));
+        return;
+      }
+      if (req.method === "GET" && req.url === `/api/session/${SID2}`) {
+        const [providerID, ...id] = (sessionModel ?? "").split("/");
+        res.writeHead(200, { "content-type": "application/json" })
+          .end(JSON.stringify({ data: { id: SID2, ...(sessionModel ? { model: { providerID, id: id.join("/") } } : {}) } }));
+        return;
+      }
+      if (req.method === "POST" && req.url === `/api/session/${SID2}/model`) {
+        modelPosts.push(raw ? (JSON.parse(raw) as unknown) : {});
+        if (refusesModel === "post") {
+          return void res.writeHead(400, { "content-type": "application/json" })
+            .end(JSON.stringify({ _tag: "InvalidRequestError", message: `rejected request with authorization ${req.headers.authorization}` }));
+        }
+        if (!ignoresModelPost) sessionModel = refString((modelPosts.at(-1) as { model?: unknown }).model);
+        res.writeHead(204).end();
+        return;
+      }
+      if (req.method === "POST" && req.url === "/api/session/ses_name_child/generate") {
+        generates.push({ model: childModel });
+        if (namingFails) return void res.writeHead(500).end();
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data: { text: "Pinned probe" } }));
+        return;
+      }
+      if (req.method === "DELETE" && req.url === "/api/session/ses_name_child") {
+        childDeletes += 1;
+        res.writeHead(204).end();
         return;
       }
       if (req.method === "PUT" && req.url === `${instructions2}/cotal-persona`) {
@@ -492,9 +570,27 @@ try {
         return void res.writeHead(200, { "content-type": "application/json" })
           .end(JSON.stringify({ data: [{ key: "cotal-persona", value: instructionValue }] }));
       }
+      // What a seat pinned to prov/m checks before it joins: the server's plugins have loaded and its model list names the pin.
+      if (req.method === "GET" && req.url === "/api/plugin") {
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data: [{ id: "opencode.agent" }] }));
+        return;
+      }
+      if (req.method === "GET" && req.url === "/api/model") {
+        const data = CATALOG.filter((ref) => !unlisted.has(ref)).map((ref) => {
+          const [providerID, id] = ref.split("/");
+          return { providerID, modelID: id, id, variants: [] };
+        });
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data }));
+        return;
+      }
       if (req.method === "POST" && req.url === `/api/session/${SID2}/prompt`) {
         const body = raw ? (JSON.parse(raw) as { text?: string; system?: string }) : {};
         prompts2.push({ session: SID2, text: body.text ?? "", system: body.system });
+        // The model the turn runs on, as OpenCode 2.4.3's `select` picks it (runner/model.ts:96-106): a model
+        // stored on the session that is not listed fails the turn; with none stored, the agent's model when it
+        // is listed, else OpenCode's own default.
+        if (sessionModel) ran.push(unlisted.has(sessionModel) ? `unavailable:${sessionModel}` : sessionModel);
+        else ran.push(agentPin && !unlisted.has(agentPin) ? agentPin : FALLBACK_MODEL);
         if (firstPromptFails && !firstPromptFailed) {
           firstPromptFailed = true;
           res.writeHead(500).end();
@@ -724,6 +820,303 @@ try {
       reminder.includes("(unverified name)") && !reminder.includes(hostile) && !/["\[\]\n]/.test(reminder.slice(reminder.indexOf("reply to"), reminder.indexOf(" is warranted"))),
       reminder,
     );
+
+    // CELLS 10-25: what a seat pinned to a model does about that pin. The fake lists prov/m, prov/m2 and
+    // opencode/free-m, stores the model a session is created with or switched to, and runs each prompt as
+    // OpenCode 2.4.3's `select` would (runner/model.ts:96-106): a stored model that is not listed fails the
+    // turn with `provider.no-route`; with none stored, the agent's model when listed, else the free one. The
+    // fake emits the turn's end itself, in `endTurn`, from what it ran.
+    await dispose2?.();
+    dispose2 = undefined;
+    type Seat = Awaited<ReturnType<typeof bootSeat>>;
+    let pinSeq = 100;
+    const conditionOf = (name: string) => watcher2!.getRoster().find((p) => p.card.name === name)?.condition;
+    const awaitCondition = async (name: string, ms = 3000) => {
+      for (let i = 0; i < ms / 100 && !conditionOf(name); i++) await sleep(100);
+      return conditionOf(name);
+    };
+    const until = async (read: () => boolean, ms = 3000): Promise<boolean> => {
+      for (let i = 0; i < ms / 100 && !read(); i++) await sleep(100);
+      return read();
+    };
+    const resetFake = (): void => {
+      unlisted.clear();
+      agentPin = undefined;
+      sessionModel = undefined;
+      namingFails = false;
+      dropsModel = false;
+      ignoresModelPost = false;
+      refusesModel = undefined;
+      dropsChildModel = false;
+      refusesChild = false;
+      childModel = undefined;
+      childDeletes = 0;
+      for (const list of [ran, rootCreates, childCreates, modelPosts, generates]) list.length = 0;
+    };
+    /** A seat launched as the connector launches one: COTAL_MODEL and the `cotal` agent's model name `model`. */
+    const launchSeat = async (name: string, opts: { model?: string; variant?: string; autoName?: boolean; continued?: boolean; stored?: string } = {}): Promise<Seat> => {
+      resetFake();
+      sessionModel = opts.stored;
+      const env: Record<string, string> = {
+        ...(opts.model !== undefined ? { COTAL_MODEL: opts.model } : {}),
+        ...(opts.variant !== undefined ? { COTAL_VARIANT: opts.variant } : {}),
+        ...(opts.autoName ? { COTAL_AUTO_NAME: "1" } : {}),
+        ...(opts.continued ? { COTAL_OPENCODE_REOPEN_SESSION: SID2 } : {}),
+      };
+      agentPin = opts.model;
+      Object.assign(process.env, env);
+      try {
+        const seat = await bootSeat(name);
+        await until(() => rootCreates.length > 0 || opts.continued === true);
+        await sleep(opts.continued ? 1000 : 200);
+        return seat;
+      } finally {
+        for (const k of Object.keys(env)) delete process.env[k];
+      }
+    };
+    /** The end of the turn the last prompt started, as OpenCode ends it: the hook names the model that ran, and a
+     *  turn whose model was unavailable fails with `provider.no-route`, any other succeeds after a reply is sent. */
+    const endTurn = async (seat: Seat): Promise<void> => {
+      const last = ran.at(-1) ?? "";
+      seat.ctx.feed({ type: "session.execution.started", durable: { aggregateID: SID2, seq: ++pinSeq }, data: { sessionID: SID2 } });
+      if (last.startsWith("unavailable:")) {
+        seat.ctx.feed({ type: "session.execution.failed", durable: { aggregateID: SID2, seq: ++pinSeq }, data: { sessionID: SID2, error: { type: "provider.no-route", message: `Model unavailable: ${last.slice("unavailable:".length)}` } } });
+      } else {
+        const [providerID, ...id] = last.split("/");
+        await seat.ctx.sessionHooks.get("model.request")!({ model: { providerID, id: id.join("/") }, kind: "primary", agent: "cotal" } as never);
+        await seat.ctx.addedTools.find((t) => t.name === "cotal_dm")?.execute({ to: "watch2", text: "done" });
+        seat.ctx.feed({ type: "session.execution.succeeded", durable: { aggregateID: SID2, seq: ++pinSeq }, data: { sessionID: SID2 } });
+      }
+      await sleep(300);
+    };
+    const dmTurn = async (seat: Seat, text: string): Promise<void> => {
+      const before = prompts2.length;
+      await watcher2!.unicast(seat.id, text);
+      await waitForPrompts2(before + 1);
+      await endTurn(seat);
+    };
+
+    // CELL 10: OpenCode's free-tier refusal is reported as the closed code `failed` with its own kind kept, today.
+    const FREE_SENTENCE = "Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.";
+    const free = await launchSeat("Free2");
+    dispose2 = free.dispose;
+    const beforeFree = prompts2.length;
+    await watcher2.unicast(free.id, "a DM whose turn hits the free limit");
+    await waitForPrompts2(beforeFree + 1);
+    free.ctx.feed({ type: "session.execution.started", durable: { aggregateID: SID2, seq: ++pinSeq }, data: { sessionID: SID2 } });
+    free.ctx.feed({ type: "session.execution.failed", durable: { aggregateID: SID2, seq: ++pinSeq }, data: { sessionID: SID2, error: { type: "provider.free-limit", message: FREE_SENTENCE, status: 429 } } });
+    const freeCondition = await awaitCondition("Free2");
+    const { since: freeSince, ...freeRead } = freeCondition ?? { since: undefined };
+    check("condition:a turn that hit OpenCode's free limit reads as `failed` with its own kind and sentence",
+      JSON.stringify(freeRead) === JSON.stringify({ code: "failed", source: "provider.free-limit", message: FREE_SENTENCE }) && typeof freeSince === "number",
+      { condition: freeCondition ?? null });
+    await dispose2?.();
+    dispose2 = undefined;
+
+    // CELLS D1a, D1b: a pinned seat whose model is listed creates its session with that model and runs on it.
+    const right = await launchSeat("Right2", { model: "prov/m" });
+    dispose2 = right.dispose;
+    check("D1a: a seat pinned to prov/m creates its session with that model",
+      JSON.stringify(rootCreates[0]?.model) === JSON.stringify({ providerID: "prov", id: "m" }), { body: rootCreates[0] ?? null });
+    await dmTurn(right, "a DM to the pinned seat");
+    await sleep(QUIET_MS);
+    check("D1b: the turn of a pinned seat whose model is listed runs on that model and reports no condition",
+      ran.at(-1) === "prov/m" && conditionOf("Right2") === undefined, { ran, condition: conditionOf("Right2") ?? null });
+    const afterRight = prompts2.length;
+    await watcher2.unicast(right.id, "a DM after the pin was kept");
+    await waitForPrompts2(afterRight + 1);
+    check("a seat that ran its pinned model drives the next turn", prompts2.length === afterRight + 1 && prompts2[afterRight]?.text.includes("a DM after the pin was kept") === true, prompts2.slice(afterRight));
+    await dispose2?.();
+    dispose2 = undefined;
+
+    // CELL D2: the pin leaves the list after the seat joined. OpenCode fails the turn, the owner reads why, and
+    // nothing runs on another model.
+    const gone = await launchSeat("Gone2", { model: "prov/m" });
+    dispose2 = gone.dispose;
+    unlisted.add("prov/m");
+    await dmTurn(gone, "a DM after the pin left the list");
+    const goneCondition = await awaitCondition("Gone2");
+    const { since: goneSince, ...goneRead } = goneCondition ?? { since: undefined };
+    check("D2: a pinned seat whose model left the list reads `model` from provider.no-route with OpenCode's own sentence",
+      JSON.stringify(goneRead) === JSON.stringify({ code: "model", source: "provider.no-route", message: "Model unavailable: prov/m" }) && typeof goneSince === "number",
+      { condition: goneCondition ?? null, ran });
+    check("D2: no turn of that seat ran on another model", !ran.includes(FALLBACK_MODEL), { ran });
+    await dispose2?.();
+    dispose2 = undefined;
+
+    // CELL D3: no pin, nothing added to the creation.
+    const bare = await launchSeat("Bare2");
+    dispose2 = bare.dispose;
+    check("D3: a seat with no model creates its session with a title and nothing else",
+      rootCreates.length === 1 && Object.keys(rootCreates[0]!).sort().join() === "title", { bodies: rootCreates });
+    await dispose2?.();
+    dispose2 = undefined;
+
+    // CELL D4: the variant rides in the same ref, because a session's model outranks the agent's variant.
+    const varied = await launchSeat("Varied2", { model: "prov/m", variant: "high" });
+    dispose2 = varied.dispose;
+    check("D4: a seat pinned with a variant creates its session with the variant in the model",
+      JSON.stringify(rootCreates[0]?.model) === JSON.stringify({ providerID: "prov", id: "m", variant: "high" }), { body: rootCreates[0] ?? null });
+    await dispose2?.();
+    dispose2 = undefined;
+
+    // CELLS D7, D6c, E1, E2: a seat that cannot have its pin on its session ends with one fixed sentence and runs no
+    // turn, whatever the server did: stored nothing on a create (D7), answered 204 and stored nothing on a
+    // continued session (D6c), or refused with a body that echoes the request's authorization (E1, E2). The seat's
+    // exit and its log lines are read with process.exit and stderr held. The sentence is the same in each case.
+    type Refused = { exits: Array<number | undefined>; lines: string[]; prompts: number };
+    const refusedSeat = async (name: string, opts: { model: string; continued?: boolean; stored?: string; fault: () => void }): Promise<Refused> => {
+      const exits: Array<number | undefined> = [];
+      const lines: string[] = [];
+      const realExit = process.exit;
+      const realWrite = process.stderr.write;
+      process.exit = ((code?: number) => { exits.push(code); }) as typeof process.exit;
+      process.stderr.write = ((chunk: string | Uint8Array, ...rest: unknown[]) => {
+        lines.push(String(chunk));
+        return realWrite.call(process.stderr, chunk, ...(rest as [BufferEncoding, (error?: Error | null) => void]));
+      }) as typeof process.stderr.write;
+      let dispose: (() => Promise<void>) | void = undefined;
+      const before = prompts2.length;
+      resetFake();
+      opts.fault();
+      sessionModel = opts.stored;
+      const env: Record<string, string> = { COTAL_MODEL: opts.model, ...(opts.continued ? { COTAL_OPENCODE_REOPEN_SESSION: SID2 } : {}) };
+      try {
+        process.env.COTAL_NAME = name;
+        process.env.COTAL_ID = name.toLowerCase();
+        Object.assign(process.env, env);
+        clearSetupGuard();
+        dispose = await bootPlugin2(fakeOpenCode2Context());
+        await until(() => exits.length > 0, 4000);
+      } finally {
+        for (const k of Object.keys(env)) delete process.env[k];
+        await dispose?.();
+        process.exit = realExit;
+        process.stderr.write = realWrite;
+      }
+      return { exits, lines, prompts: prompts2.length - before };
+    };
+    const SENTENCE = "OpenCode returned a session without the pinned model prov/m";
+
+    const d7 = await refusedSeat("Drops2", { model: "prov/m", fault: () => { dropsModel = true; } });
+    check("D7: a pinned create whose answer carries no model ends the seat with the sentence, and runs no turn",
+      d7.exits[0] === 1 && d7.lines.some((l) => l.includes(SENTENCE)) && d7.prompts === 0, d7);
+
+    const d6c = await refusedSeat("Ignores2", { model: "prov/m", continued: true, fault: () => { ignoresModelPost = true; } });
+    check("D6c: a continued session whose model POST answers 204 and stores nothing ends the seat with the sentence, and runs no turn",
+      d6c.exits[0] === 1 && d6c.lines.some((l) => l.includes(SENTENCE)) && d6c.prompts === 0 && modelPosts.length === 1, { ...d6c, posts: modelPosts.length });
+
+    const e1 = await refusedSeat("Echoes2", { model: "prov/m", continued: true, fault: () => { refusesModel = "post"; } });
+    check("E1: a model POST the server refuses with a body echoing the authorization ends the seat with the sentence, and neither log nor stderr carries the echo",
+      e1.exits[0] === 1 && e1.lines.some((l) => l.includes(SENTENCE) && l.includes("(HTTP 400)")) && !e1.lines.some((l) => l.includes(auth2) || l.includes("test-secret-3") || l.includes(Buffer.from("opencode:test-secret-3").toString("base64"))), e1);
+
+    const e2 = await refusedSeat("Echoes3", { model: "prov/m", fault: () => { refusesModel = "create"; } });
+    check("E2: a pinned create the server refuses with a body echoing the authorization ends the seat with the sentence, and neither log nor stderr carries the echo",
+      e2.exits[0] === 1 && e2.lines.some((l) => l.includes(SENTENCE) && l.includes("(HTTP 400)")) && !e2.lines.some((l) => l.includes(auth2) || l.includes("test-secret-3") || l.includes(Buffer.from("opencode:test-secret-3").toString("base64"))), e2);
+    resetFake();
+
+    // CELL D5: an owner's switch writes the session's model, so it still takes effect over the stored pin.
+    const switched = await launchSeat("Switched2", { model: "prov/m" });
+    dispose2 = switched.dispose;
+    const postsBeforeSwitch = modelPosts.length;
+    const switcher = opencode2ModelSwitch({ api: privateOpenCodeApi(`http://127.0.0.1:${ocPort2}`, auth2), ensureSession: async () => SID2, launchModel: "prov/m" });
+    const answered = await switcher.setModel("prov/m2", undefined);
+    await dmTurn(switched, "a DM after the switch");
+    check("D5: a switch to prov/m2 posts the session's model once, and the next turn runs on it",
+      modelPosts.length === postsBeforeSwitch + 1 && JSON.stringify((modelPosts.at(-1) as { model?: unknown }).model) === JSON.stringify({ providerID: "prov", id: "m2" })
+        && ran.at(-1) === "prov/m2" && answered.model === "prov/m2", { modelPosts, ran, answered });
+    await dispose2?.();
+    dispose2 = undefined;
+
+    // CELLS D6a, D6b: a seat that continues a session created before this change. With no model stored it gets
+    // the pin once; a model stored, such as an owner's earlier switch, is left as it is.
+    const resumed = await launchSeat("Resumed2", { model: "prov/m", continued: true });
+    dispose2 = resumed.dispose;
+    check("D6a: a seat continuing a session with no stored model posts its model once, and creates no session",
+      modelPosts.length === 1 && rootCreates.length === 0
+        && JSON.stringify((modelPosts[0] as { model?: unknown }).model) === JSON.stringify({ providerID: "prov", id: "m" }), { modelPosts, creates: rootCreates });
+    await dispose2?.();
+    dispose2 = undefined;
+    const keeps = await launchSeat("Keeps2", { model: "prov/m", continued: true, stored: "prov/m2" });
+    dispose2 = keeps.dispose;
+    check("D6b: a seat continuing a session that stores another model posts nothing and leaves that model",
+      modelPosts.length === 0 && sessionModel === "prov/m2" && rootCreates.length === 0, { modelPosts, sessionModel, creates: rootCreates });
+    await dispose2?.();
+    dispose2 = undefined;
+
+    // CELLS N1, N2, N3: the naming request's child session. Naming reads the seat's first message from its owner.
+    const named = await launchSeat("Named2", { model: "prov/m", autoName: true });
+    dispose2 = named.dispose;
+    await watcher2.unicast(named.id, "call yourself the probe");
+    await until(() => childCreates.length > 0);
+    check("N1: a pinned seat's naming request creates its child session with the same model",
+      JSON.stringify(childCreates[0]?.model) === JSON.stringify({ providerID: "prov", id: "m" }), { bodies: childCreates });
+    await dispose2?.();
+    dispose2 = undefined;
+    const plain = await launchSeat("Plain2", { autoName: true });
+    dispose2 = plain.dispose;
+    await watcher2.unicast(plain.id, "call yourself the probe");
+    await until(() => childCreates.length > 0);
+    check("N2: a seat with no pin creates the naming child session with its parent and a title and nothing else",
+      childCreates.length === 1 && Object.keys(childCreates[0]!).sort().join() === "parentID,title", { bodies: childCreates });
+    await dispose2?.();
+    dispose2 = undefined;
+    const failing = await launchSeat("Failing2", { model: "prov/m", autoName: true });
+    dispose2 = failing.dispose;
+    namingFails = true;
+    const beforeFailing = prompts2.length;
+    await watcher2.unicast(failing.id, "call yourself the probe");
+    await waitForPrompts2(beforeFailing + 1);
+    await until(() => childDeletes > 0);
+    await endTurn(failing);
+    const afterFailing = prompts2.length;
+    await watcher2.unicast(failing.id, "a DM after naming failed");
+    await waitForPrompts2(afterFailing + 1);
+    check("N3: a naming request that fails leaves the child session deleted and the next turn driven",
+      childDeletes === 1 && prompts2.length === afterFailing + 1 && prompts2[afterFailing]?.text.includes("a DM after naming failed") === true,
+      { childDeletes, prompts: prompts2.slice(beforeFailing) });
+    await dispose2?.();
+    dispose2 = undefined;
+
+    // CELLS N4, N5, N6: the naming child never asks a model to answer unless its session stores the pin, and a
+    // refused naming create is logged with a fixed reason only. The seat's own log lines are read with stderr held.
+    const nameWith = async (name: string, fault: () => void): Promise<{ lines: string[]; named: boolean }> => {
+      const lines: string[] = [];
+      const realWrite = process.stderr.write;
+      process.stderr.write = ((chunk: string | Uint8Array, ...rest: unknown[]) => {
+        lines.push(String(chunk));
+        return realWrite.call(process.stderr, chunk, ...(rest as [BufferEncoding, (error?: Error | null) => void]));
+      }) as typeof process.stderr.write;
+      try {
+        const seat = await launchSeat(name, { model: "prov/m", autoName: true });
+        dispose2 = seat.dispose;
+        fault();
+        await watcher2!.unicast(seat.id, "call yourself the probe");
+        await until(() => childCreates.length > 0);
+        await until(() => lines.some((l) => l.includes("shows no label") || l.includes("labelled itself")), 3000);
+        await sleep(300);
+        await dispose2?.();
+        dispose2 = undefined;
+        return { lines, named: lines.some((l) => l.includes("labelled itself")) };
+      } finally {
+        process.stderr.write = realWrite;
+      }
+    };
+    const NAMING_SENTENCE = "OpenCode returned a naming session without the pinned model prov/m";
+    const leaks = (lines: string[]) => lines.some((l) => l.includes(auth2) || l.includes("test-secret-3") || l.includes(Buffer.from("opencode:test-secret-3").toString("base64")));
+
+    const n4 = await nameWith("Naming4", () => { dropsChildModel = true; });
+    check("N4: a naming child whose answer carries no model is deleted and never asked to generate, and the seat logs the fixed reason",
+      generates.length === 0 && childDeletes === 1 && n4.lines.some((l) => l.includes("shows no label") && l.includes(NAMING_SENTENCE)) && !n4.named,
+      { generates, childDeletes, lines: n4.lines.filter((l) => l.includes("label")) });
+    const n5 = await nameWith("Naming5", () => { refusesChild = true; });
+    check("N5: a naming create the server refuses with a body echoing the authorization is logged with the fixed reason and its code, and neither log nor stderr carries the echo",
+      n5.lines.some((l) => l.includes("shows no label") && l.includes(NAMING_SENTENCE) && l.includes("(HTTP 400)")) && !leaks(n5.lines) && generates.length === 0,
+      { generates, lines: n5.lines.filter((l) => l.includes("label")) });
+    const n6 = await nameWith("Naming6", () => { /* the pinned child stores the pin */ });
+    check("N6: a naming child that stores the pin is asked to generate once, with that model stored, and the seat names itself",
+      generates.length === 1 && generates[0]?.model === "prov/m" && childDeletes === 1 && n6.named && n6.lines.every((l) => !l.includes("shows no label")),
+      { generates, childDeletes, lines: n6.lines.filter((l) => l.includes("label")) });
   } catch (e) {
     fail++;
     console.error("  ✗ scenario threw:", (e as Error).message);
