@@ -63,3 +63,11 @@ export function gradeTransition(t) {
   if (held && t.admission === 'deferred-workflow' && t.outcome === 'none-observed' && t.moveLines === 0) return 'measured-defect-wb';
   return 'unexpected';
 }
+
+/** What a cell writes. Case W's measurement is written as read. The control keeps its pass only when the
+ *  whole cell passed, its seat and turn checks and its cleanup included. */
+export function transitionReading(report, kase) {
+  const reading = report.transition ?? { case: kase, grade: 'not-reached' };
+  if (kase !== 'control' || reading.grade !== 'pass') return reading;
+  return report.result === 'passed' && report.cleanupSafety?.passed === true ? reading : { ...reading, grade: 'fail', cell: 'failed' };
+}

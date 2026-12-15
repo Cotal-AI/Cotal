@@ -44,3 +44,10 @@ test('the release matrix carries no 0.206.0 transition cell', () => {
   const plan = planRelease({ eventName: 'workflow_dispatch', inputs: { phase: 'candidate', sourceSHA: 'a'.repeat(40), targetVersion: '0.207.0' } }, { sourceVersion: '0.206.0' });
   assert(!plan.cells.some(cell => cell.scenario.startsWith('transition')));
 });
+
+test('the cell writes the reading taken from its whole report, so the grade job reads the cell result and cleanup with the label', () => {
+  const cell = parse(read()).jobs.cell.steps.find(step => step.id === 'transition-cell');
+  assert(cell.run.includes("import('./transition-0206-words.mjs')") || cell.run.includes("'/scripts/transition-0206-words.mjs'"), 'the reading helper is loaded');
+  assert(cell.run.includes('const reading = transitionReading(report, process.env.CASE);'), 'the written reading comes from the whole report');
+  assert(!cell.run.includes('report.transition ??'), 'the label alone is not written');
+});

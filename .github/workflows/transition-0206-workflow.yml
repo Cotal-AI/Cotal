@@ -94,8 +94,9 @@ jobs:
           const { prepareUpdateParticipant } = await import(pathToFileURL(process.cwd() + '/implementations/auth/smoke/update-participant.fixture.ts'));
           options.prepare = prepareUpdateParticipant;
           const { matrixCell } = await import(pathToFileURL(process.cwd() + '/scripts/automatic-update-platform-baseline.mjs'));
+          const { transitionReading } = await import(pathToFileURL(process.cwd() + '/scripts/transition-0206-words.mjs'));
           const report = await matrixCell(options);
-          const reading = report.transition ?? { case: process.env.CASE, grade: 'not-reached' };
+          const reading = transitionReading(report, process.env.CASE);
           writeFileSync(evidence + '/transition.json', JSON.stringify(reading, null, 2));
           console.log(`${reading.case}: ${reading.grade}`);
           NODE
