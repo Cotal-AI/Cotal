@@ -220,7 +220,7 @@ export class AgentApps {
   private focusNext: "detail" | string | undefined;
   /** A failure that ended while another app's detail was open: which app, the detail it shows on, and its package then, so the
    *  notice goes once the person moves on or the failure no longer stands. */
-  private elsewhere: { name: string; on: string; package?: string } | undefined;
+  private elsewhere: { name: string; on: string; package?: string; unknown?: true } | undefined;
   constructor(private readonly host: AgentAppsHost) {}
 
   /** Whether an app's detail is shown in place of the list. */
@@ -451,6 +451,11 @@ export class AgentApps {
       if (result.app?.state === "signed-out") {
         this.activity.set(name, { kind: "failed", action: "sign-in", message: STILL_SIGNED_OUT });
         this.failedElsewhere(name);
+        this.host.announce(`You’re still signed out of ${title}.`);
+      } else if (result.app?.state === "auth-unknown") {
+        // Not a failure: the sign-in finished, and only its result could not be read. The row offers Check again.
+        this.failedElsewhere(name, true);
+        this.host.announce(`Cotal couldn’t check whether you’re signed in to ${title}.`);
       }
       else if (result.app?.state === "signed-in") {
         this.message = installedMessage(title, installed, true);
@@ -541,20 +546,24 @@ export class AgentApps {
     }
   }
 
-  /** Note a failure that ended while another app's detail was open, so that detail can say so. */
-  private failedElsewhere(name: string): void {
+  /** Note a failure, or a sign-in whose result could not be read, that ended while another app's detail was open, so that detail
+   *  can say so. */
+  private failedElsewhere(name: string, unknown?: true): void {
     if (this.selected === undefined || this.selected === name) return;
-    this.elsewhere = { name, on: this.selected, package: this.apps?.find(app => app.name === name)?.package };
+    this.elsewhere = { name, on: this.selected, package: this.apps?.find(app => app.name === name)?.package, ...(unknown ? { unknown } : {}) };
   }
 
-  /** What the notice says, or nothing once the failure no longer stands as it was: a resolved, removed or replaced app, a read-only
-   *  panel, or a signed-out notice whose app no longer reads signed out. */
+  /** What the notice says, or nothing once what it says no longer stands: a resolved, removed or replaced app, a read-only panel, a
+   *  signed-out notice whose app no longer reads signed out, or an unread sign-in whose app no longer reads unknown. */
   private elsewhereText(): { text: string; app: AgentApp } | undefined {
     const note = this.elsewhere;
     if (!note || this.readOnly || this.selected !== note.on) return undefined;
     const app = this.apps?.find(item => item.name === note.name);
+    if (!app || app.package !== note.package) return undefined;
+    // An unread sign-in result stands only while the app still reads that way; it is never a failure.
+    if (note.unknown) return app.state === "auth-unknown" ? { text: `Cotal couldn’t check whether you’re signed in to ${app.title}.`, app } : undefined;
     const activity = this.activity.get(note.name);
-    if (!app || app.package !== note.package || activity?.kind !== "failed") return undefined;
+    if (activity?.kind !== "failed") return undefined;
     if (activity.action === "install") return { text: `Cotal couldn’t install ${usesUv(app) ? "uv for Hermes" : app.title}.`, app };
     if (activity.message === STILL_SIGNED_OUT) {
       return app.state === "signed-out" ? { text: `You’re still signed out of ${app.title}.`, app } : undefined;
