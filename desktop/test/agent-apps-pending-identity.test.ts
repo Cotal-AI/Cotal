@@ -182,7 +182,8 @@ for (const reason of ["unconfirmed", "agents-running"] as const) {
         a.list([opencode, next], refreshed);
         const reads = a.requests.length;
         await a.checkAgain();
-        if (waits) assert.match(a.message.textContent ?? "", waitFor(reason), "the status line keeps the service wait");
+        if (waits && label.startsWith("a replacement")) assert.equal(a.message.textContent, general(reason), "a replacement keeps only the general wait");
+        else if (waits) assert.match(a.message.textContent ?? "", waitFor(reason), "the status line keeps the service wait");
         else assert.equal(a.message.textContent, "", "the status line is cleared");
         assert.doesNotMatch(a.message.textContent ?? "", /is ready\./, "nothing says ready");
         assert.deepEqual(a.requests.slice(reads), ["agent-apps:refresh"], "one deliberate refresh and nothing else");
@@ -222,3 +223,18 @@ test("a plain list that reports the service waiting for running agents, with no 
     assert.deepEqual(a.actions(), [], "nothing but list reads");
   } finally { a.dom.window.close(); }
 }));
+
+// The latest pending reason decides the sentence, in both directions.
+const changes: [Reason, Reason][] = [["unconfirmed", "agents-running"], ["agents-running", "unconfirmed"]];
+for (const [first, then] of changes) {
+  test(`install pending (${first}), then a list pending (${then}) with Claude Code still the same and signed out, then its sign-in succeeds: the ${then} sentence`, reported(async () => {
+    const a = await installedPending(first);
+    try {
+      a.list([opencode, claude({ state: "signed-out", missing: [] })], pending(then));
+      await a.passive();
+      a.signInEndsAs("signed-in");
+      await a.press("Sign in: Claude Code");
+      assert.equal(a.message.textContent, signedInWith("Claude Code", then), "the latest reason's sentence");
+    } finally { a.dom.window.close(); }
+  }));
+}
