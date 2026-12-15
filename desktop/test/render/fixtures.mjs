@@ -1147,7 +1147,7 @@ const appsScenarios = [
     const before = await page.evaluate(() => [...window.__renderState.daemonOps]);
     await appButton(page, "Open Jcode setup").click();
     // The hidden list holds the same words, so only visible text outside the list counts as the detail's.
-    const shown = page.locator("#apps-panel").getByText("Installing from jcode.sh…").filter({ visible: true });
+    const shown = page.locator("#apps-panel").getByText("Installing Jcode from jcode.sh…").filter({ visible: true });
     await shown.first().waitFor({ timeout: 5000 });
     assert.deepEqual(await shown.evaluateAll(nodes => nodes.map(node => node.closest("#app-list") === null)), [true], "the detail shows the progress once");
     await appButton(page, "Back to Agent apps").click();
@@ -1155,6 +1155,20 @@ const appsScenarios = [
     assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), ["agent-app-install:jcode"], "one install");
     assert.deepEqual(await page.evaluate(() => [...window.__renderState.daemonOps]), before, "navigation sends nothing");
   } },
+  // An install's progress line names the app it installs, so opening a different app's setup while it runs leaves no
+  // doubt which app is installing. The row keeps its own status; nothing else is sent.
+  ...[["jcode", "Install: Jcode", "Installing Jcode from jcode.sh…", "Open Codex setup"], ["hermes", "Install: Hermes", "Installing uv for Hermes from astral.sh…", "Open Codex setup"]].map(([name, button, line, other]) => ({
+    name: `agent-apps-install-progress-names-app-${name}`, state: { ...connectedApps, agentApps: noApps, appInstallHold: true }, act: openApps, expect: async page => {
+      await appButton(page, button).click();
+      await page.locator(`[data-app="${name}"] .app-status`).filter({ hasText: /Installing/ }).waitFor();
+      const before = await page.evaluate(() => [...window.__renderState.daemonOps]);
+      await appButton(page, other).click();
+      const shown = page.locator("[data-action-progress]").filter({ visible: true });
+      await shown.first().waitFor({ timeout: 5000 });
+      assert.deepEqual(await shown.allTextContents(), [line], "the progress line names the app being installed");
+      assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), [`agent-app-install:${name}`], "one install");
+      assert.deepEqual(await page.evaluate(() => [...window.__renderState.daemonOps]), before, "opening another app sends nothing");
+    } })),
   { name: "agent-apps-navigation-read-only", state: { ...connectedApps, agentApps: navigationApps, appManagement: "other-copy", serviceOwner: { kind: "app" } }, act: openApps, expect: async page => {
     // Another copy runs the service: navigation stays, and nothing that changes an app is offered, in the list or the detail.
     assert.equal(await page.locator("#app-list button:enabled").count(), 6, "only the six navigation buttons are enabled");

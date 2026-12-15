@@ -74,18 +74,18 @@ const official = (name: string, title: string, maker: string, source: string, st
 /** One case: the app before, the app the newer list describes, which button is pressed, and what it must say and send. */
 const CASES: { name: string; change: Change; before: AgentApp; after: AgentApp; label: string; line: string; request: string; red: boolean }[] = [
   { name: "jcode", change: "source", before: official("jcode", "Jcode", "Jeremy Huang", "jcode.sh", "missing"), after: official("jcode", "Jcode", "Jeremy Huang", "new.example", "missing"),
-    label: "Install: Jcode", line: "Installing from new.example…", request: "agent-app-install:jcode", red: true },
+    label: "Install: Jcode", line: "Installing Jcode from new.example…", request: "agent-app-install:jcode", red: true },
   { name: "jcode", change: "title", before: official("jcode", "Jcode", "Jeremy Huang", "jcode.sh", "missing"), after: official("jcode", "Jcode Next", "Jeremy Huang", "jcode.sh", "missing"),
-    label: "Install: Jcode Next", line: "Installing from jcode.sh…", request: "agent-app-install:jcode", red: true },
+    label: "Install: Jcode Next", line: "Installing Jcode Next from jcode.sh…", request: "agent-app-install:jcode", red: true },
   { name: "hermes", change: "package", before: official("hermes", "Hermes", "Nous Research", "astral.sh", "missing"),
     after: official("hermes", "Hermes", "Nous Research", "astral.sh", "missing", { package: "hermes-agent", missing: ["hermes"] }),
-    label: "Install: Hermes", line: "Installing from astral.sh…", request: "agent-app-install:hermes", red: false },
+    label: "Install: Hermes", line: "Installing Hermes from astral.sh…", request: "agent-app-install:hermes", red: false },
   { name: "codex", change: "title", before: official("codex", "Codex", "OpenAI", "chatgpt.com", "signed-out"), after: official("codex", "Codex CLI", "OpenAI", "chatgpt.com", "signed-out"),
     label: "Sign in: Codex CLI", line: "Sign in to Codex CLI in your browser.", request: "agent-app-sign-in:codex", red: true },
   { name: "claude", change: "title", before: official("claude", "Claude Code", "Anthropic", "claude.ai", "signed-out"), after: official("claude", "Claude Code Next", "Anthropic", "claude.ai", "signed-out"),
     label: "Sign in: Claude Code Next", line: "Sign in to Claude Code Next in your browser.", request: "agent-app-sign-in:claude", red: true },
   { name: "jcode", change: "maker", before: official("jcode", "Jcode", "Jeremy Huang", "jcode.sh", "missing"), after: official("jcode", "Jcode", "Jcode Labs", "jcode.sh", "missing"),
-    label: "Install: Jcode", line: "Installing from jcode.sh…", request: "agent-app-install:jcode", red: false },
+    label: "Install: Jcode", line: "Installing Jcode from jcode.sh…", request: "agent-app-install:jcode", red: false },
   { name: "codex", change: "maker", before: official("codex", "Codex", "OpenAI", "chatgpt.com", "signed-out"), after: official("codex", "Codex", "OpenAI Labs", "chatgpt.com", "signed-out"),
     label: "Sign in: Codex", line: "Sign in to Codex in your browser.", request: "agent-app-sign-in:codex", red: false },
 ];

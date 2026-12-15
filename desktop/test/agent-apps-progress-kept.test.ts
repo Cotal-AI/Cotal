@@ -31,7 +31,7 @@ const apps = [
 
 /** The app operation the person starts, and what the service's agent list says while it is held. */
 type Operation = { op: "agent-app-install"; name: "jcode"; button: string; line: string } | { op: "agent-app-sign-in"; name: "codex"; button: string; line: string };
-const install: Operation = { op: "agent-app-install", name: "jcode", button: "Install: Jcode", line: "Installing from jcode.sh…" };
+const install: Operation = { op: "agent-app-install", name: "jcode", button: "Install: Jcode", line: "Installing Jcode from jcode.sh…" };
 const signIn: Operation = { op: "agent-app-sign-in", name: "codex", button: "Sign in: Codex", line: "Sign in to Codex in your browser." };
 /** "offline": no agent runs, and the space reports this computer offline, which disables Connect (main.ts:1336-1337). */
 type Agents = "idle" | "running" | "unreadable" | "offline";
@@ -188,13 +188,18 @@ function shown<T>(label: string, value: T): T {
   return value;
 }
 
-/** Open Agent apps, start the operation, let 130 s of status reads pass while it is held, and read both panes. */
-async function overlap(a: Awaited<ReturnType<typeof app>>, operation: Operation): Promise<void> {
+/** Open Agent apps, start the operation, let 130 s of status reads pass while it is held, and read both panes. A case about the
+ *  app's own line checks its exact words when it starts; a control, whose subject is something else, only needs a line to show,
+ *  and gets back the line that showed so it can check that the same line stays. */
+async function overlap(a: Awaited<ReturnType<typeof app>>, operation: Operation, exact = true): Promise<string | null> {
   await a.advance(1_000);
   a.node<HTMLButtonElement>("view-apps").click(); await a.advance(1_000);
   await a.pressApp();
-  assert.equal(shown("Agent apps line when the operation starts", a.appsLine()), operation.line, "the app's line shows when it starts");
+  const started = shown("Agent apps line when the operation starts", a.appsLine());
+  if (exact) assert.equal(started, operation.line, "the app's line shows when it starts");
+  else assert.ok(started, "a line shows when the operation starts");
   await a.advance(130_000);
+  return started;
 }
 
 for (const operation of [install, signIn]) {
@@ -218,9 +223,9 @@ for (const operation of [install, signIn]) {
     test(`control: ${label} held on Agent apps with ${agents === "running" ? "an agent running" : "an unreadable agent list"}: no setup, and the app's line stays`, async () => {
       const a = await app(operation, agents);
       try {
-        await overlap(a, operation);
+        const started = await overlap(a, operation, false);
         assert.equal(shown("setups by the window", a.count("setup")), 0, "no setup is sent");
-        assert.equal(shown("Agent apps line", a.appsLine()), operation.line);
+        assert.equal(shown("Agent apps line", a.appsLine()), started, "the line that showed when it started stays");
         assert.equal(a.count(operation.op), 1, "one app request");
         await a.finishApp();
         assert.equal(a.count(operation.op), 1, "the app result settles once");
@@ -330,7 +335,7 @@ test("control: Home's Agent apps fix opens Agent apps and its reading line comes
 test("control: the window's own setup sends one setup request, with today's arguments", async () => {
   const a = await app(install, "idle");
   try {
-    await overlap(a, install);
+    await overlap(a, install, false);
     const requests = shown("setup requests", a.setupRequests());
     assert.equal(requests.length, 1);
     assert.deepEqual(Object.keys(requests[0]).sort(), ["idp", "op", "space"]);
@@ -345,7 +350,7 @@ for (const withReceipt of [true, false]) {
   test(`control: Home during the window's own setup ${withReceipt ? "with" : "without"} an installed update receipt shows its card and no Connecting line`, async () => {
     const a = await app(install, "idle", false, withReceipt);
     try {
-      await overlap(a, install);
+      await overlap(a, install, false);
       assert.equal(a.count("setup"), 1);
       const home = shown(`Home during the setup, ${withReceipt ? "with" : "without"} a receipt`, await a.homeThere());
       if (withReceipt) {
@@ -387,7 +392,7 @@ for (const width of [560, 880]) {
 test("control: with Connect disabled when the window would set up an idle older service, nothing is sent and nothing is busy", async () => {
   const a = await app(install, "offline");
   try {
-    await overlap(a, install);
+    await overlap(a, install, false);
     const connect = a.node<HTMLButtonElement>("connect");
     shown("Connect disabled while offline", connect.disabled);
     assert.equal(connect.disabled, true, "Connect is disabled while the space is offline");

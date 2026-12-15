@@ -285,7 +285,7 @@ for (const outcome of ["signed-in", "failed"] as const) {
 }
 
 for (const [action, label, op, line] of [
-  ["install", "Install: pi", "agent-app-install", "Installing from pi.example…"],
+  ["install", "Install: pi", "agent-app-install", "Installing pi from pi.example…"],
   ["sign-in", "Sign in: Codex", "agent-app-sign-in", "Sign in to Codex in your browser."],
 ] as const) {
   for (const outcome of ["finished", "failed"] as const) {
@@ -300,6 +300,23 @@ for (const [action, label, op, line] of [
       } finally { await closeAfterRelease(dom, world); }
     });
   }
+}
+
+// Hermes's progress line says what is being installed: uv on the official path, Hermes itself when a package is listed.
+const hermesTargets: [string, Partial<AgentApp>, string][] = [
+  ["the official uv path", { install: { source: "astral.sh" }, missing: ["uv"] }, "Installing uv for Hermes from astral.sh…"],
+  ["a listed package with its own executable", { install: { source: "astral.sh" }, package: "hermes-agent", missing: ["hermes"] }, "Installing Hermes from astral.sh…"],
+];
+for (const [kind, extra, line] of hermesTargets) {
+  test(`Hermes on ${kind}: Install shows the line naming what it installs, once, and sends one install`, async () => {
+    const { dom, world, progress, press } = await openPanel([app("hermes", "missing", { title: "Hermes", ...extra })], undefined, { hold: ["agent-app-install"] });
+    try {
+      press("Install: Hermes"); await settle();
+      assert.deepEqual(progress(), [line], "the progress line names what is being installed");
+      world.release.forEach(release => release()); await settle();
+      assert.equal(world.requests.filter(request => request.startsWith("agent-app-install")).length, 1);
+    } finally { await closeAfterRelease(dom, world); }
+  });
 }
 
 // Guards, green before any Jcode status read exists: the daemon declares no sign-in check for Jcode, so a Jcode row never reads signed out, and nothing offers or

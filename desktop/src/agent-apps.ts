@@ -467,7 +467,7 @@ export class AgentApps {
     } else if (kind === "retry-update" || kind === "update") void showActionProgress(progressCopy.replaceCodex, () => this.install(app.name, true));
     else if (kind === "install") {
       // One line for the whole action: an install that goes on to sign in changes it to the sign-in's own.
-      const progress = beginActionProgress(progressCopy.installAgentApp(app.install?.source ?? "its maker"));
+      const progress = beginActionProgress(progressCopy.installAgentApp(usesUv(app) ? "uv for Hermes" : app.title, app.install?.source ?? "its maker"));
       void this.install(app.name, undefined, () => progress.update(progressCopy.signInAgentApp(app.title))).finally(progress);
     }
     else void showActionProgress(progressCopy.signInAgentApp(app.title), () => this.signIn(app.name));
