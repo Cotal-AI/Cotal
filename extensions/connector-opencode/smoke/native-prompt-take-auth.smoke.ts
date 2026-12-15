@@ -28,6 +28,7 @@ import {
   serverConfig,
   setupSpaceStreams,
 } from "@cotal-ai/core";
+import { scopedProvisioner } from "../../../packages/core/smoke/_scoped-provisioner.js";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, freePort, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { bootPlugin, bootPlugin2, disposeInProcess, fakeOpenCode2Context, type FakeOpenCode2Context } from "./_boot-plugin.js";
 
@@ -89,8 +90,7 @@ try {
   await awaitBrokerReady(() => isReachable(servers), { servers, attempts: 50, delayMs: 200 });
   const provCreds = await mintCreds(auth, newIdentity(), "provisioner");
   await setupSpaceStreams({ servers, space, creds: provCreds });
-  const mgr = new CotalEndpoint({ space, servers, creds: provCreds, card: { name: "mgr", kind: "endpoint" }, consume: false, registerPresence: false, watchPresence: false });
-  mgr.on("error", () => {});
+  const mgr = scopedProvisioner({ space, servers, auth });
   await mgr.start();
   stops.push(() => mgr.stop());
   const daemon = new CotalEndpoint({ space, servers, creds: await mintCreds(auth, newIdentity(), "delivery"), channels: [], consume: false, watchPresence: false, registerPresence: false, card: { name: "delivery", role: "delivery", kind: "endpoint" } });

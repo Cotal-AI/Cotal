@@ -17,6 +17,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect, credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import { Kvm } from "@nats-io/kv";
+import { scopedProvisioner } from "../../../packages/core/smoke/_scoped-provisioner.js";
 import {
   ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, ARTIFACTS_FETCH_BEGIN_COMMAND, ARTIFACTS_FETCH_CHUNK_COMMAND, ARTIFACTS_PUT_BEGIN_COMMAND,
   ARTIFACTS_PUT_CHUNK_COMMAND, ARTIFACTS_PUT_COMMIT_COMMAND, ARTIFACT_RANGE_MAX, ARTIFACT_RESERVATION_TTL_MS,
@@ -98,10 +99,7 @@ try {
   const provisionerId = newIdentity();
   const provisioner = await mintCreds(auth, provisionerId, "provisioner");
   await setupSpaceStreams({ servers, space, creds: provisioner });
-  const provisionerEp = new CotalEndpoint({ space, servers, creds: provisioner, channels: [], consume: false, registerPresence: false, watchPresence: false,
-    card: { id: provisionerId.id, name: "provisioner", role: "provisioner", kind: "agent" } });
-  provisionerEp.on("error", () => {});
-  endpoints.push(provisionerEp);
+  const provisionerEp = scopedProvisioner({ space, servers, auth });
   await provisionerEp.start();
 
   const store = new MemoryStore({ kind: "injected", coordinate: `memory:${space}` });

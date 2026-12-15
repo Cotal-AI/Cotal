@@ -42,6 +42,7 @@ const { authDir, recordMesh, saveSpaceAuth } = await import("@cotal-ai/workspace
 const { meshes } = await import("../src/commands/meshes.js");
 const { appIdentity } = await import("../src/commands/app-identity.js");
 const { bootBroker } = await import("../../manager/smoke/_boot-broker.js");
+const { scopedProvisioner } = await import("../../../packages/core/smoke/_scoped-provisioner.js");
 
 let pass = 0;
 const check = (name: string, cond: boolean, extra?: unknown) => {
@@ -156,10 +157,7 @@ try {
   check("an open broker is up", await until(() => isReachable(openServers)));
   await setupSpaceStreams({ servers: openServers, space: OPEN });
   recordMesh({ space: OPEN, server: openServers, root: openRoot, mode: "open", origin: "manual", ts: new Date().toISOString() });
-  const supervisor = new CotalEndpoint({
-    space: SPACE, servers: broker.servers, creds: provisioner, card: { name: "prov", kind: "endpoint" },
-    consume: false, watchPresence: false, registerPresence: false,
-  });
+  const supervisor = scopedProvisioner({ space: SPACE, servers: broker.servers, auth });
   await supervisor.start();
   cleanup.push(() => supervisor.stop());
 

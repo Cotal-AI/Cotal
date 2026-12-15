@@ -18,6 +18,7 @@ import { join } from "node:path";
 import { connect, headers, type NatsConnection } from "@nats-io/transport-node";
 import { DeliverPolicy, JetStreamApiError, jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
+import { scopedProvisioner, type SmokeScopedProvisioner } from "./_scoped-provisioner.js";
 import { CotalEndpoint, isReachable, createSpaceAuth, mintCreds, provisionAgent, mintLifecycleUid, serverConfig, newIdentity, setupSpaceStreams, principalKey, DEV_OWNER, membershipBucket, MEMBERSHIP_FEED_KEY, standaloneConnectOpts, dlvDurable, type MembershipChange } from "../src/index.js";
 import { pickFreePort } from "./_free-port.js";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
@@ -797,7 +798,7 @@ async function checkHistoryDuringDaemonRouteRead(daemon: CotalEndpoint, reader: 
 }
 
 async function checkKnownOffDeliveryAuthority(space: string, auth: Awaited<ReturnType<typeof createSpaceAuth>>,
-  provisioner: CotalEndpoint, daemon: CotalEndpoint) {
+  provisioner: SmokeScopedProvisioner, daemon: CotalEndpoint) {
   const chat = "authority-chat", reserved = `${PLUGIN_CHANNEL_ROOT}.notes`;
   const readerId = newIdentity(), readerUid = mintLifecycleUid(), writerId = newIdentity(), writerUid = mintLifecycleUid();
   const reader = new CotalEndpoint({ space, servers: SERVERS, lifecycleUid: readerUid,
@@ -926,7 +927,7 @@ http: "127.0.0.1:${MON}"
 const srv = spawn("nats-server", ["-c", join(dir, "server.conf")], { stdio: "ignore" });
 const releaseBroker = teardownOnSignal(srv, dir);
 
-let mgr: CotalEndpoint | undefined, daemon: CotalEndpoint | undefined, agent: CotalEndpoint | undefined, observer: CotalEndpoint | undefined, sup: CotalEndpoint | undefined;
+let mgr: SmokeScopedProvisioner | undefined, daemon: CotalEndpoint | undefined, agent: CotalEndpoint | undefined, observer: CotalEndpoint | undefined, sup: CotalEndpoint | undefined;
 try {
   let up = false;
   for (let i = 0; i < 50; i++) { if (await isReachable(SERVERS)) { up = true; break; } await wait(200); }
@@ -934,8 +935,8 @@ try {
   const mgrCreds = await mintCreds(auth, newIdentity(), "provisioner");
   await setupSpaceStreams({ servers: SERVERS, space, creds: mgrCreds });
 
-  mgr = new CotalEndpoint({ space, servers: SERVERS, creds: mgrCreds, channels: [], consume: false, watchPresence: false, registerPresence: false, card: { name: "prov", role: "manager", kind: "endpoint" } });
-  mgr.on("error", () => {}); await mgr.start();
+  mgr = scopedProvisioner({ space, servers: SERVERS, auth });
+  await mgr.start();
 
   daemon = new CotalEndpoint({ space, servers: SERVERS, creds: await mintCreds(auth, newIdentity(), "delivery"), channels: [], consume: false, watchPresence: true, registerPresence: false, card: { name: "delivery", role: "delivery", kind: "endpoint" } });
   daemon.on("error", () => {}); await daemon.start();

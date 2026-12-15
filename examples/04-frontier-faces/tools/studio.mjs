@@ -28,7 +28,7 @@ import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { dirname, join, extname } from "node:path";
 import { parse as parseYaml } from "yaml";
-import { CotalEndpoint, mintCreds, mintLifecycleUid, newIdentity, provisionAgent } from "@cotal-ai/core";
+import { CotalEndpoint, DEV_OWNER, mintCreds, mintLifecycleUid, newIdentity, provisionAgent, provisionTargetFor } from "@cotal-ai/core";
 import { getSpaceAuth, workspaceSecretStore } from "@cotal-ai/workspace";
 
 // ---- paths + config -------------------------------------------------------------------------
@@ -200,17 +200,15 @@ function writeChannelSeed() {
  *
  *  This composition mints in-process so it owns the identity and the lifecycle UID it launches
  *  together. The grants and pre-created footprint use that same UID (SPEC 13.1). */
-let provisioner = null;
-/** A privileged, NON-consuming seat used only to pre-create other principals' broker footprint.
+/** Open a one-shot, target-pinned non-consuming provisioner for a single agent's broker footprint.
  *  Minting a cred is not enough on an authed mesh: dm/dlv durables are BIND-ONLY lifecycle-keyed
  *  names, so something privileged must create them first or the launch dies binding them
  *  ("consumer not found"). `cotal spawn` does exactly this; the studio is its own launcher. */
-async function ensureProvisioner(auth) {
-  if (provisioner) return provisioner;
-  provisioner = new CotalEndpoint({
+async function withProvisioner(auth, provisionTarget, work) {
+  const prov = new CotalEndpoint({
     space: SPACE,
     servers: SERVERS,
-    creds: await mintCreds(auth, newIdentity(), "provisioner"),
+    creds: await mintCreds(auth, newIdentity(), "provisioner", { provisionTarget }),
     card: { name: "studio-provisioner", role: "provisioner", kind: "endpoint" },
     channels: [],
     consume: false,
@@ -218,9 +216,13 @@ async function ensureProvisioner(auth) {
     watchPresence: false,
     watchChannels: false,
   });
-  provisioner.on("error", (e) => warn(`provisioner: ${e?.message || e}`));
-  await provisioner.start();
-  return provisioner;
+  prov.on("error", (e) => warn(`provisioner: ${e?.message || e}`));
+  await prov.start();
+  try {
+    return await work(prov);
+  } finally {
+    await prov.stop().catch(() => {});
+  }
 }
 
 async function mintCred(name, subs, pubs, role) {
@@ -229,10 +231,9 @@ async function mintCred(name, subs, pubs, role) {
   // other (or unreadable) account record, and this root may carry more than one space's material.
   const auth = await getSpaceAuth(store, SPACE);
   if (!auth) throw new Error(`no auth material for space "${SPACE}" under ${AUTH_ROOT}/.cotal`);
-  const prov = await ensureProvisioner(auth);
+  const identity = newIdentity();
   const lifecycleUid = mintLifecycleUid();
-  // Durables + ACL row + scoped cred in one privileged step.
-  const creds = await provisionAgent(prov, auth, newIdentity(), {
+  const provisionOpts = {
     subscribe: subs,
     allowSubscribe: subs,
     allowPublish: pubs,
@@ -240,7 +241,15 @@ async function mintCred(name, subs, pubs, role) {
     // up at start, so a cred minted without it is denied on its own queue.
     ...(role ? { role } : {}),
     lifecycleUid,
-  });
+  };
+  const provisionTarget = provisionTargetFor(
+    { owner: DEV_OWNER, actor: identity.id, lifecycleUid },
+    provisionOpts,
+  );
+  // Durables + ACL row + scoped cred in one privileged step under a single-target provisioner.
+  const creds = await withProvisioner(auth, provisionTarget, (prov) =>
+    provisionAgent(prov, auth, identity, provisionOpts),
+  );
   const out = credsPath(name);
   mkdirSync(dirname(out), { recursive: true });
   writeFileSync(out, creds, { mode: 0o600 });

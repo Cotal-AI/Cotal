@@ -37,11 +37,11 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { SignJWT, decodeJwt, exportJWK, generateKeyPair } from "jose";
 import { connect, credsAuthenticator, tokenAuthenticator, type NatsConnection } from "@nats-io/transport-node";
-import { jetstream, jetstreamManager } from "@nats-io/jetstream";
+import { jetstream } from "@nats-io/jetstream";
 import { createUser } from "@nats-io/nkeys";
 import {
   CotalEndpoint, DmBindRefusedError, DmDurableMissingError, chatSubject, dlvDurable, dlvStream, dmDurable, dmStream,
-  idFromCreds, isConsumerNotFound, mintCreds, mintLifecycleUid, newIdentity, permissionsFor, presenceBucket, principalKey,
+  isConsumerNotFound, mintCreds, mintLifecycleUid, newIdentity, permissionsFor, presenceBucket, principalKey,
   setupSpaceStreams, unicastSubject, type CotalMessage, type EndpointOptions, type SignerAnchor,
 } from "@cotal-ai/core";
 import { createSuite } from "@cotal-ai/smoke-kit";
@@ -52,6 +52,7 @@ import {
   verifyIdpToken, type AuthServiceHandle, type UserTokenIssuer,
 } from "../src/index.js";
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
+import { scopedProvisioner, withTargetProvisionerJsm } from "../../../packages/core/smoke/_scoped-provisioner.js";
 
 const EXPECTED_CELLS = 54;
 const { check, finish, passed, failed } = createSuite();
@@ -131,7 +132,7 @@ try {
   const provCreds = await mintCreds(a.auth, newIdentity(), "provisioner");
   await setupSpaceStreams({ servers: fx.servers, space: a.space, creds: provCreds });
   await setupSpaceStreams({ servers: fx.servers, space: foreignSpace.space, creds: await mintCreds(foreignSpace.auth, newIdentity(), "provisioner") });
-  const prov = own(new CotalEndpoint({ space: a.space, servers: fx.servers, creds: provCreds, channels: [], consume: false, watchPresence: false, registerPresence: false, card: { name: "prov", role: "manager", kind: "endpoint" } }));
+  const prov = scopedProvisioner({ space: a.space, servers: fx.servers, auth: a.auth });
   await prov.start();
   // The reader's own dm_ and dlv_ durables, provisioned like a spawn does; and the agent's.
   for (const r of [readerRow, agentRow]) {
@@ -154,16 +155,15 @@ try {
   const sender = own(new CotalEndpoint({ space: a.space, servers: fx.servers, bearer: agentBearer, sentinelCreds: a.sentinelCreds, lifecycleUid: agentRow.lifecycleUid, channels: [], consume: false, watchPresence: false, registerPresence: false, watchChannels: false, card: { owner, actor: "dmagent", name: "dmagent", kind: "agent" } }));
   await sender.start();
   const readerKey = principalKey(owner, "dmreader").key, senderKey = principalKey(owner, "dmagent").key;
-  const pending = async (durable: string) => {
-    const jsm = await jetstreamManager(await ownedConn(provCreds), { checkAPI: false });
-    const i = await jsm.consumers.info(DM, durable);
-    return { pending: i.num_pending, ackPending: i.num_ack_pending };
-  };
-  async function ownedConn(creds: string): Promise<NatsConnection> {
-    const nc = await connect({ servers: fx.servers, authenticator: credsAuthenticator(enc(creds)), inboxPrefix: `_INBOX_${idFromCreds(creds)}`, maxReconnectAttempts: 0 });
-    conns.push(nc);
-    return nc;
-  }
+  const pending = async (durable: string) =>
+    withTargetProvisionerJsm(
+      { servers: fx.servers, space: a.space, auth: a.auth },
+      { owner, actor: "dmreader", lifecycleUid: readerRow.lifecycleUid! },
+      async (jsm) => {
+        const i = await jsm.consumers.info(DM, durable);
+        return { pending: i.num_pending, ackPending: i.num_ack_pending };
+      },
+    );
   /** Connect through the callout with a user bearer; the inbox nonce rides the connect name. */
   async function bearerConn(bearer: string): Promise<NatsConnection> {
     const nonce = `ibx${newIdentity().id.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 24)}`;
@@ -263,8 +263,11 @@ try {
     const ep = own(new CotalEndpoint({ ...dmOnlyOpts(loneBearer, { handler: () => {} }), lifecycleUid: lone.lifecycleUid, card: { owner, actor: "dmlone", name: "dmlone", kind: "agent" } }));
     const missing = await ep.start().then(() => "started", (e) => e);
     await ep.stop().catch(() => {});
-    const absent = await (await jetstreamManager(await ownedConn(provCreds), { checkAPI: false })).consumers.info(DM, dmDurable(owner, "dmlone", lone.lifecycleUid!))
-      .then(() => "present", (e) => (isConsumerNotFound(e) ? "absent" : errClass(e)));
+    const absent = await withTargetProvisionerJsm(
+      { servers: fx.servers, space: a.space, auth: a.auth },
+      { owner, actor: "dmlone", lifecycleUid: lone.lifecycleUid! },
+      (jsm) => jsm.consumers.info(DM, dmDurable(owner, "dmlone", lone.lifecycleUid!)),
+    ).then(() => "present", (e) => (isConsumerNotFound(e) ? "absent" : errClass(e)));
     check("U3.missing: an absent dm_ refuses with dm-durable-missing and is not created", missing instanceof DmDurableMissingError && absent === "absent", { class: errClass(missing), absent });
     // The bearer's rows name ITS lifecycle's durable; an endpoint launched at another lifecycle asks
     // for a durable the rows do not grant, and the broker refuses the bind.

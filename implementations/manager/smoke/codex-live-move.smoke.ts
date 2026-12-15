@@ -24,6 +24,7 @@ import { delimiter, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { connect, credsAuthenticator } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
+import { scopedProvisioner } from "../../../packages/core/smoke/_scoped-provisioner.js";
 import {
   controlCall,
   CotalEndpoint,
@@ -381,11 +382,7 @@ async function openMesh(): Promise<Mesh> {
     await setupSpaceStreams({ servers: broker.servers, space, creds: await mintCreds(auth, newIdentity(), "provisioner") });
     const delivery = await bootDeliveryDaemon({ space, servers: broker.servers, auth, reloadStoreIdentity: workspaceSecretStore(root).identity });
     closers.unshift(() => delivery.stop());
-    const provisioner = new CotalEndpoint({
-      space, servers: broker.servers, creds: await mintCreds(auth, newIdentity(), "provisioner"),
-      card: { name: "prov", kind: "endpoint" }, consume: false, registerPresence: false, watchPresence: false,
-    });
-    provisioner.on("error", () => {});
+    const provisioner = scopedProvisioner({ space, servers: broker.servers, auth });
     await provisioner.start();
     closers.unshift(() => provisioner.stop());
     const peerId = newIdentity();
@@ -414,7 +411,7 @@ async function pendingDmCount(mesh: Mesh, seat: string): Promise<number> {
   const id = newIdentity();
   const nc = await connect({
     servers: mesh.servers,
-    authenticator: credsAuthenticator(new TextEncoder().encode(await mintCreds(mesh.auth, id, "provisioner"))),
+    authenticator: credsAuthenticator(new TextEncoder().encode(await mintCreds(mesh.auth, id, "provisioner", { provisionTarget: { owner, actor, lifecycleUid: identity.lifecycleUid } }))),
     inboxPrefix: `_INBOX_${id.id}`,
     maxReconnectAttempts: 0,
   });

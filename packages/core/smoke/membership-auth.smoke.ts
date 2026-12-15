@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect, credsAuthenticator } from "@nats-io/transport-node";
 import { Kvm } from "@nats-io/kv";
+import { scopedProvisioner } from "./_scoped-provisioner.js";
 import {
   CotalEndpoint,
   isReachable,
@@ -99,18 +100,7 @@ try {
   // The onboarding authority: a provisioner-cred endpoint (the DurableProvisioner for provisionAgent).
   // It does NOT watch presence — the provisioner cred holds no presence-watch grant; the dashboard
   // membership read (roster + members-KV) rides the scoped `delivery` cred (`dlv`) below instead.
-  const mgr = new CotalEndpoint({
-    space,
-    servers: SERVERS,
-    creds: mgrCreds,
-    card: { name: "mgr", kind: "endpoint" },
-    consume: false,
-    registerPresence: false,
-    watchPresence: false,
-    heartbeatMs: 300,
-    ttlMs: 1500,
-  });
-  mgr.on("error", (e: Error) => console.error("  ! mgr", e.message));
+  const mgr = scopedProvisioner({ space, servers: SERVERS, auth });
   await mgr.start();
   // Plane-3 host = the server-side delivery daemon (scoped `delivery` cred), NOT the
   // manager — the manager cred no longer carries the Plane-3 inject grants (closure (i)).

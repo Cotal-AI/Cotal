@@ -483,13 +483,13 @@ try {
   check("nats-server reachable", true);
 
   await setupSpaceStreams({ servers: SERVER, space: SPACE, creds: await mintCreds(auth, newIdentity(), "provisioner") });
-  provNc = await connect({ servers: SERVER, ...standaloneConnectOpts({ creds: await mintCreds(auth, newIdentity(), "provisioner"), tls: false }) });
+  const ownerAUid = mintLifecycleUid();
+  provNc = await connect({ servers: SERVER, ...standaloneConnectOpts({ creds: await mintCreds(auth, newIdentity(), "provisioner", { provisionTarget: { owner: OWNER_A, actor: AGENT_ACTOR, lifecycleUid: ownerAUid, includeDlv: true, taskRoles: ["worker"] } }), tls: false }) });
   const provJsm = await jetstreamManager(provNc);
   const provKvm = new Kvm(provNc);
   await createEndpointStreams(provJsm, provKvm, SPACE);
 
   // Pre-provision Owner A's DM, DLV and role consumers so MeshAgent can bind
-  const ownerAUid = mintLifecycleUid();
   await provJsm.consumers.add(dmStream(SPACE), dmDurableConfig(SPACE, OWNER_A, AGENT_ACTOR, ownerAUid));
   await provJsm.consumers.add(dlvStream(SPACE), dlvDurableConfig(SPACE, OWNER_A, AGENT_ACTOR, ownerAUid));
   await provJsm.consumers.add(taskStream(SPACE), taskDurableConfig(SPACE, "worker"));

@@ -12,6 +12,7 @@ import {
   newIdentity,
   mintCreds,
   provisionAgent,
+  provisionTargetFor,
   deleteAcl,
   deleteMember,
   isChannelFamily,
@@ -359,7 +360,7 @@ async function joinSpace(args: ParsedArgs): Promise<void> {
             });
           });
           mintedFrom = spaceAuth;
-        });
+        }, provisionTargetFor({ owner: DEV_OWNER, actor: identity.id, lifecycleUid }, { subscribe: [channel], allowSubscribe: [channel], role: values.role }));
       } catch (e) {
         await leaveSeat();
         // The self-mint step runs BEFORE ep.start(), so its auth/provisioning failure must render

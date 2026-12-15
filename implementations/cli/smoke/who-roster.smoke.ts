@@ -46,6 +46,7 @@ import {
 import { createSuite, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal, teardownPathOnSignal } from "@cotal-ai/smoke-kit";
 import { agentGrants, authDir, recordMesh, recordPreparedSpace, saveSpaceAuth, setCurrent, userAuthStateDir } from "@cotal-ai/workspace";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
+import { scopedProvisioner } from "../../../packages/core/smoke/_scoped-provisioner.js";
 import { openTelemetryIntake } from "./_telemetry-intake.js";
 
 const BIN = join(import.meta.dirname, "..", "..", "..", "bin", "dist", "cotal.js");
@@ -156,7 +157,7 @@ function probeTraceLine(value: ReturnType<typeof probeTraceResult> & { format?: 
 }
 
 const endpoints: CotalEndpoint[] = [];
-let provisioner: CotalEndpoint | undefined;
+let provisioner: ReturnType<typeof scopedProvisioner> | undefined;
 try {
   let ready = false;
   for (let i = 0; i < 50 && !ready; i++) {
@@ -188,7 +189,7 @@ try {
     if (priorHome === undefined) delete process.env.COTAL_HOME;
     else process.env.COTAL_HOME = priorHome;
   }
-  provisioner = new CotalEndpoint({ space, servers, creds: provisionerCreds, card: { name: "who-provisioner", kind: "endpoint" }, consume: false, watchPresence: false, registerPresence: false });
+  provisioner = scopedProvisioner({ space, servers, auth });
   await provisioner.start();
 
   /** One participant on the roster under its own provisioned credential. */

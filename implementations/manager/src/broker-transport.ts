@@ -1,5 +1,5 @@
 import { bindIssuedStores, DEFAULT_SERVER, DEV_OWNER, dialerFor, drainAndClose, ensureAuthorityStores, epAuthBucket, inspectCredHealth, mintCreds, newIdentity, principalKey, recordsBucket, rejectionText, standaloneConnectOpts } from "@cotal-ai/core";
-import type { CotalEndpoint, EpServeHandle, IssuanceSeam, IssuedStore, LifecycleStateTransport } from "@cotal-ai/core";
+import type { CotalEndpoint, EpServeHandle, IssuanceSeam, IssuedStore, LifecycleStateTransport, ProvisionTarget } from "@cotal-ai/core";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import type { KV } from "@nats-io/kv";
@@ -245,10 +245,17 @@ export class BrokerTransport {
    *  this window, never as a standing grant on the long-lived supervisor. A provision-only endpoint
    *  (no presence/consume/channel-watch) connected with memory-only `provisioner` creds; it sets its own
    *  `inboxPrefix` so JS-API replies land on the `_INBOX_<id>.>` the provisioner cred subscribes. */
-  async withProvisioner<T>(fn: (prov: CotalEndpoint) => Promise<T>): Promise<T> {
+  async withProvisioner<T>(fn: (prov: CotalEndpoint) => Promise<T>, provisionTarget?: ProvisionTarget): Promise<T> {
     if (!this.auth) throw new Error("withProvisioner: no space auth (an open mesh has no scoped creds)");
     // Onboarding runs several provisioning ops, so it keeps the provisioner profile's five-minute window.
-    return withScopedEndpoint({ space: this.config.space, servers: this.config.servers ?? DEFAULT_SERVER, auth: this.auth }, "provisioner", "provisioner", fn, 5 * 60);
+    return withScopedEndpoint(
+      { space: this.config.space, servers: this.config.servers ?? DEFAULT_SERVER, auth: this.auth },
+      "provisioner",
+      "provisioner",
+      fn,
+      5 * 60,
+      provisionTarget ? { provisionTarget } : undefined,
+    );
   }
 
   /** A connection holding this instance's transfer reader grants (docs/design/resume-transfer.md

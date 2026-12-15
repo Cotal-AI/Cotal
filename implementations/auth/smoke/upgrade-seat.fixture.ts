@@ -4,6 +4,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { scopedProvisioner } from "../../../packages/core/smoke/_scoped-provisioner.js";
 import { CotalEndpoint, mintCreds, mintLifecycleUid, newIdentity, provisionAgentDurables, setupSpaceStreams } from "@cotal-ai/core";
 import { deriveOwnerForIdpSubject, grantActor, grantManagedActor, loadOwnerSecret, newActorToken, startAuthService } from "../src/index.js";
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
@@ -11,7 +12,7 @@ import { bootDeliveryDaemon } from "../../manager/smoke/_boot-delivery.js";
 
 const fx = await startHostedAuthFixture("upgrade-seat", 1), account = fx.accounts[0]!;
 let auth: Awaited<ReturnType<typeof startAuthService>> | undefined, delivery: Awaited<ReturnType<typeof bootDeliveryDaemon>> | undefined;
-let observer: CotalEndpoint | undefined, provisioner: CotalEndpoint | undefined, child: ChildProcess | undefined;
+let observer: CotalEndpoint | undefined, provisioner: ReturnType<typeof scopedProvisioner> | undefined, child: ChildProcess | undefined;
 const actor = "upgrade_proof_worker", uid = mintLifecycleUid();
 const owner = deriveOwnerForIdpSubject((await loadOwnerSecret(account.store, account.space))!, "http://127.0.0.1:1", "upgrade-seat");
 let output = "";
@@ -25,8 +26,8 @@ try {
   delivery = await bootDeliveryDaemon({ space: account.space, servers: fx.servers, auth: account.auth, reloadStoreIdentity: account.store.identity });
   observer = new CotalEndpoint({ space: account.space, servers: fx.servers, creds: await mintCreds(account.auth, newIdentity(), "admin"), card: { name: "observer", kind: "endpoint" }, channels: [], consume: false, registerPresence: false });
   observer.on("error", () => {}); await observer.start();
-  provisioner = new CotalEndpoint({ space: account.space, servers: fx.servers, creds, card: { name: "provisioner", kind: "endpoint" }, channels: [], consume: false, registerPresence: false, watchPresence: false });
-  provisioner.on("error", () => {}); await provisioner.start();
+  provisioner = scopedProvisioner({ space: account.space, servers: fx.servers, auth: account.auth });
+  await provisioner.start();
   await provisionAgentDurables(provisioner, { owner, actor, lifecycleUid: uid }, { subscribe: [], allowSubscribe: [] });
   const root = join(fx.dir, "generated-seat"); mkdirSync(root, { mode: 0o700 });
   const tokenFile = join(root, "actor-token"), sentinel = join(root, "sentinel.creds");

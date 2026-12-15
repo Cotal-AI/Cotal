@@ -424,8 +424,22 @@ export interface IssuedBinding {
   readonly listing?: true;
 }
 
+/** Single-target scope for `provisioner` consumer grants: pins exact full-tail CREATE + INFO rows
+ *  for one onboarding target, or exact DLV INFO alone when `consumerInfoOnly` is true. */
+export interface ProvisionTarget {
+  readonly owner: string;
+  readonly actor: string;
+  readonly lifecycleUid: string;
+  readonly includeDlv?: boolean;
+  readonly taskRoles?: readonly string[];
+  /** When true, emit only exact CONSUMER.INFO on the pinned DLV durable and zero CONSUMER.CREATE rows. */
+  readonly consumerInfoOnly?: true;
+}
+
 /** Options shaping a minted user's permissions. */
 export interface MintOpts {
+  /** Single-target consumer scope for the `provisioner` profile. Omitted ⇒ zero DM/DLV/TASK consumer rows. */
+  provisionTarget?: ProvisionTarget;
   /** Opt-in issuance or teardown write to one offline-address lifecycle marker. */
   dmAddressFence?: { owner: string; actor: string; lifecycleUid: string };
   /** Routing decision from trusted space state. Omission preserves legacy channel grants. */

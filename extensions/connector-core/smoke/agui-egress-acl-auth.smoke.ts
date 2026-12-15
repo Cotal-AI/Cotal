@@ -44,6 +44,7 @@ import {
   setupSpaceStreams,
   standaloneConnectOpts,
 } from "@cotal-ai/core";
+import { scopedProvisioner } from "../../../packages/core/smoke/_scoped-provisioner.js";
 // The package's built entry, the copy the Claude connector imports, so the agent, the tools and the
 // event plane below are one module graph.
 import { MeshAgent, isAguiFramePart, parseAguiFrame, registerCotalTools, type AgentConfig, type AguiEvent } from "@cotal-ai/connector-core";
@@ -95,8 +96,7 @@ try {
   const reed = { owner: DEV_OWNER, actor: reedId.id };
   const events = eventChannel(reed);
   await seedChannelRegistry({ servers, space, creds: provCreds, file: { defaults: { replay: false }, channels: { vault: { replay: false }, [events]: { replay: true } } } });
-  const mgr = new CotalEndpoint({ space, servers, creds: provCreds, card: { name: "mgr", kind: "endpoint" }, consume: false, registerPresence: false, watchPresence: false });
-  mgr.on("error", () => {});
+  const mgr = scopedProvisioner({ space, servers, auth });
   await mgr.start();
   stops.push(() => mgr.stop());
 

@@ -35,6 +35,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect, credsAuthenticator } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
+import { scopedProvisioner } from "./_scoped-provisioner.js";
 import {
   CotalEndpoint,
   isReachable,
@@ -96,15 +97,9 @@ try {
   for (let i = 0; i < 50; i++) { if (await isReachable(SERVERS)) { up = true; break; } await wait(200); }
   if (!up) throw new Error(`auth nats-server did not come up on ${PORT}`);
 
-  const mgrId = newIdentity();
-  const mgrCreds = await mintCreds(auth, mgrId, "provisioner");
+  const mgrCreds = await mintCreds(auth, newIdentity(), "provisioner");
   await setupSpaceStreams({ servers: SERVERS, space, creds: mgrCreds });
-  const mgr = new CotalEndpoint({
-    space, servers: SERVERS, creds: mgrCreds,
-    card: { id: mgrId.id, name: "mgr", kind: "endpoint" },
-    channels: [], consume: false, registerPresence: false, watchPresence: false,
-  });
-  mgr.on("error", (e: Error) => console.error("  ! mgr", e.message));
+  const mgr = scopedProvisioner({ space, servers: SERVERS, auth });
   await mgr.start();
   const poster = new CotalEndpoint({
     space, servers: SERVERS, creds: await mintCreds(auth, newIdentity(), "operator"),

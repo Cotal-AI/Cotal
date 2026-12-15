@@ -8,7 +8,7 @@ import { eventPayloadStream } from "./event-payloads.js";
 import { artifactIndexStreamNames } from "./artifact-index-stores.js";
 import { TTL_RECONCILE_CANARY_KEY, ttlBuckets } from "./streams.js";
 import { BROKER_USER_INFO_SUBJECT } from "./broker-identity.js";
-import { dmAddressFenceSubject, spacePrefix, principalKey, deprovisionTargetPrincipal, unicastSubject, artifactBucket, objectStoreStream, chatStream, dmStream, taskStream, dlvStream, inboxStream, dmDurable, dlvDurable, presenceBucket, channelBucket, membersBucket, aclBucket, aclKey, memberKey, assertLifecycleToken, type DeprovisionTarget, membershipBucket, deliveryBucket, managerBucket, connzRequestSubject, accountConnectSubject, accountDisconnectSubject, MEMBERSHIP_INBOX_PREFIX, INBOX_READER_DURABLE, livenessServeFilter, livenessReplyGrant, takeServeFilter, takeReplyGrant, anycastBucket } from "./subjects.js";
+import { anycastServeFilter, dmAddressFenceSubject, spacePrefix, principalKey, deprovisionTargetPrincipal, unicastRecvFilter, unicastSubject, artifactBucket, objectStoreStream, chatStream, dmStream, taskStream, dlvStream, dlvSubject, inboxStream, dmDurable, dlvDurable, taskDurable, presenceBucket, channelBucket, membersBucket, aclBucket, aclKey, memberKey, assertLifecycleToken, type DeprovisionTarget, membershipBucket, deliveryBucket, managerBucket, connzRequestSubject, accountConnectSubject, accountDisconnectSubject, MEMBERSHIP_INBOX_PREFIX, INBOX_READER_DURABLE, livenessServeFilter, livenessReplyGrant, takeServeFilter, takeReplyGrant, anycastBucket } from "./subjects.js";
 import { goalWriterGrants, sessionLedgerGrants, epAuthBucket, epcStreamName, endpointPlaneStreamNames, eptReqStreamName, eptStreamName, hardenedAuthorityStreamNames, timerWriterDurable, timerWriterGrants } from "./endpoint-binding.js";
 import { epsSubject } from "./endpoint-subjects.js";
 import { acceptedBucket, issuedBucket } from "./issued-authority.js";
@@ -39,6 +39,43 @@ export function purgerPermissions(space: string, pr: MintPrincipal): Record<stri
   };
 }
 
+function provisionerConsumerRows(
+  space: string,
+  DM: string,
+  DLV: string,
+  TASK: string,
+  target: MintOpts["provisionTarget"],
+): string[] {
+  if (!target) return [];
+  const uid = assertLifecycleToken(target.lifecycleUid);
+  if (target.consumerInfoOnly) {
+    if (!target.includeDlv || (target.taskRoles?.length ?? 0) > 0) {
+      throw new Error("provisionerPermissions: consumerInfoOnly requires includeDlv=true and no taskRoles");
+    }
+    return [`$JS.API.CONSUMER.INFO.${DLV}.${dlvDurable(target.owner, target.actor, uid)}`];
+  }
+  const dmD = dmDurable(target.owner, target.actor, uid);
+  const rows: string[] = [
+    `$JS.API.CONSUMER.CREATE.${DM}.${dmD}.${unicastRecvFilter(space, target.owner, target.actor)}`,
+    `$JS.API.CONSUMER.INFO.${DM}.${dmD}`,
+  ];
+  if (target.includeDlv) {
+    const dlvD = dlvDurable(target.owner, target.actor, uid);
+    rows.push(
+      `$JS.API.CONSUMER.CREATE.${DLV}.${dlvD}.${dlvSubject(space, target.owner, target.actor, uid)}`,
+      `$JS.API.CONSUMER.INFO.${DLV}.${dlvD}`,
+    );
+  }
+  for (const role of target.taskRoles ?? []) {
+    const svcD = taskDurable(role);
+    rows.push(
+      `$JS.API.CONSUMER.CREATE.${TASK}.${svcD}.${anycastServeFilter(space, role)}`,
+      `$JS.API.CONSUMER.INFO.${TASK}.${svcD}`,
+    );
+  }
+  return rows;
+}
+
 /** The ephemeral PROVISIONER permission set — the onboarding authority,
  *  carved off the long-lived manager. Minted short-lived for per-spawn provisioning (pre-create each
  *  agent's bind-only DM/DLV/TASK durables + record its read ACL via `commitAcl`) — the daemon opens it per
@@ -48,15 +85,20 @@ export function purgerPermissions(space: string, pr: MintPrincipal): Record<stri
  *  NEVER minted for an agent — `cotal mint` whitelists
  *  agent/observer/admin only, like `manager`/`delivery`.
  *
- *  This profile HOLDS the DM/DLV `CONSUMER.CREATE` push-consumer surface — the irreducible onboarding
- *  power (the create-time `deliver_subject` of a push consumer is not ACL-constrained, so whoever can
- *  create a DM/DLV consumer can stream the bodies). That is exactly why it is split OFF the always-on
- *  supervisor and made EPHEMERAL: the daemon opens a provisioner connection per spawn and drains it
- *  immediately, so the surface exists only for the provisioning window, not as a standing target. The
- *  cred is MEMORY-ONLY (never written to `.cotal`) and carries a short profile-default `exp`.
+ *  Without `opts.provisionTarget`, this profile holds ZERO `DM`/`DLV`/`TASK` consumer grants (used for
+ *  stream/bucket setup, history limits, and read-only sweeps). With a single-target `opts.provisionTarget`,
+ *  it emits only exact full-tail `$JS.API.CONSUMER.CREATE.<stream>.<durable>.<filter>` and exact
+ *  `$JS.API.CONSUMER.INFO.<stream>.<durable>` rows (no stream-wide or durable-name wildcards—the only
+ *  wildcard is the trailing token of the target's own filter, `unicastRecvFilter`'s `.>` on DM and
+ *  `anycastServeFilter`'s `.>` on TASK—and no filterless `DURABLE.CREATE`), or exact DLV `CONSUMER.INFO`
+ *  alone when `consumerInfoOnly` is true. Residual: until a brand-new pinned pull durable exists on the
+ *  broker, the create request body can still supply a push `deliver_subject` for that single pinned
+ *  `(durable, filter)` tuple, and because `svc_<role>` is role-shared a targeted provisioner for a role
+ *  can create that role's durable for any agent of the role; once created, `nats-server` (>= 2.12) refuses
+ *  updating or recreating the pull durable as push-based. The cred is MEMORY-ONLY and carries a short default `exp`.
  *
  *  `$JS` is an ENUMERATED allow-list, never `$JS.>`: STREAM.CREATE + INFO for the space streams/buckets,
- *  DM/DLV/TASK consumer CREATE/DURABLE.CREATE/INFO — and deliberately NO `MSG.NEXT`/`MSG.GET`/`ACK` on
+ *  optional single-target DM/DLV/TASK consumer CREATE/INFO — and deliberately NO `MSG.NEXT`/`MSG.GET`/`ACK` on
  *  DM/DLV (it creates the bind-only mailbox but never reads it), and NO STREAM.DELETE/PURGE/MSG.DELETE
  *  (it provisions, it does not tear down). STREAM.UPDATE is held on EXACTLY thirteen streams and no others:
  *  the three TTL'd KV buckets (presence + the two leases, #286: an existing bucket's `max_age` cannot be
@@ -71,7 +113,7 @@ export function purgerPermissions(space: string, pr: MintPrincipal): Record<stri
  *  power is worse than none — it is the document a reader trusts instead of checking. KV value-writes are
  *  scoped to exactly the two
  *  registries provisioning touches: the read-ACL bucket (`commitAcl`) and the channel registry (seed). */
-export function provisionerPermissions(space: string, pr: MintPrincipal, opts: Pick<MintOpts, "initializePluginChannelState" | "pluginChannelsEnabled" | "dmAddressFence"> = {}): Record<string, unknown> {
+export function provisionerPermissions(space: string, pr: MintPrincipal, opts: Pick<MintOpts, "initializePluginChannelState" | "pluginChannelsEnabled" | "dmAddressFence" | "provisionTarget"> = {}): Record<string, unknown> {
   const CHAT = chatStream(space), DM = dmStream(space), TASK = taskStream(space);
   const INBOX = inboxStream(space), DLV = dlvStream(space);
   // Every non-endpoint KV backing stream the provisioner pre-creates. Endpoint control streams and
@@ -142,14 +184,9 @@ export function provisionerPermissions(space: string, pr: MintPrincipal, opts: P
   // provisioner still cannot write presence identities or lease keys; it can only write this fixed
   // maintenance key, which expires through the policy the reconcile is proving.
   const ttlCanaries = ttlBuckets(space).map(([bucket]) => `$KV.${bucket}.${TTL_RECONCILE_CANARY_KEY}`);
-  // DM/DLV/TASK durable pre-create (bind-only mailboxes): both the new-API CREATE and legacy DURABLE.CREATE
-  // forms (the client's consumer-add path varies by version), plus INFO (the add returns ConsumerInfo).
-  // NO MSG.NEXT/MSG.GET/ACK — the provisioner creates the consumer but MUST NOT read its body.
-  const consumerCreate = [DM, DLV, TASK].flatMap((s) => [
-    `$JS.API.CONSUMER.CREATE.${s}.>`,
-    `$JS.API.CONSUMER.DURABLE.CREATE.${s}.>`,
-    `$JS.API.CONSUMER.INFO.${s}.>`,
-  ]);
+  // Target-pinned DM/DLV/TASK durable pre-create (exact full-tail CREATE + INFO only; zero wildcards,
+  // zero filterless DURABLE.CREATE, and zero consumer rows when untargeted). NO MSG.NEXT/MSG.GET/ACK.
+  const consumerCreate = provisionerConsumerRows(space, DM, DLV, TASK, opts.provisionTarget);
   return {
     pub: {
       allow: [

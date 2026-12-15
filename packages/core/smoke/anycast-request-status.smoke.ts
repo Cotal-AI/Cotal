@@ -32,6 +32,7 @@ import { connect, credsAuthenticator, type NatsConnection } from "@nats-io/trans
 import { jetstream, jetstreamManager, type JetStreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import { decode, encodeUser, fmtCreds, fromPublic, fromSeed, type User } from "@nats-io/jwt";
+import { scopedProvisioner, withTargetProvisionerJsm } from "./_scoped-provisioner.js";
 import {
   ANYCAST_NOTICE_KEY,
   ANYCAST_RECORD_RETENTION_MS,
@@ -106,13 +107,7 @@ try {
   // The optional idle observation outlasts the provisioner profile's five-minute default.
   const provCreds = await mintCreds(auth, provIdent, "provisioner", { expiresInSeconds: 15 * 60 });
   await setupSpaceStreams({ servers: SERVERS, space, creds: provCreds });
-  const mgr = new CotalEndpoint({ space, servers: SERVERS, creds: provCreds, card: { name: "mgr", kind: "endpoint" }, consume: false, registerPresence: false, watchPresence: false });
-  mgr.on("error", () => {});
-  await mgr.start();
-  endpoints.push(mgr);
-  const provNc = await connect({ servers: SERVERS, authenticator: credsAuthenticator(new TextEncoder().encode(provCreds)), inboxPrefix: `_INBOX_${provIdent.id}`, maxReconnectAttempts: 0 });
-  conns.push(provNc);
-  const provJsm = await jetstreamManager(provNc);
+  const mgr = scopedProvisioner({ space, servers: SERVERS, auth });
   // The queue is read the way the daemon reads it: only the delivery credential may.
   const dIdent = newIdentity();
   const dCreds = await mintCreds(auth, dIdent, "delivery");
@@ -126,7 +121,13 @@ try {
     provisionDmInbox: mgr.provisionDmInbox.bind(mgr),
     provisionDlvInbox: mgr.provisionDlvInbox.bind(mgr),
     provisionTaskQueue: async (role: string) => {
-      await provJsm.consumers.add(taskStream(space), taskDurableConfig(space, role, role === "quick" ? { ackWaitMs: QUICK_ACK_MS } : {}));
+      await withTargetProvisionerJsm(
+        { space, servers: SERVERS, auth },
+        { owner: DEV_OWNER, actor: "taskqueue", lifecycleUid: mintLifecycleUid(), taskRoles: [role] },
+        async (provJsm) => {
+          await provJsm.consumers.add(taskStream(space), taskDurableConfig(space, role, role === "quick" ? { ackWaitMs: QUICK_ACK_MS } : {}));
+        },
+      );
     },
   };
 

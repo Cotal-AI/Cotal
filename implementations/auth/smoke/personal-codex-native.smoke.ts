@@ -51,6 +51,7 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
   } = await import("@cotal-ai/core");
   const { authDir, assertUserAuthInfo, recordMesh, saveSpaceAuth, userAuthStateDir, workspaceSecretStore } = await import("@cotal-ai/workspace");
   const { cotalAuthProvider, grantActor, loadCalloutAuth } = await import("@cotal-ai/auth");
+  const { scopedProvisioner } = await import("../../../packages/core/smoke/_scoped-provisioner.js");
   const { saveIdpSession } = await import("../src/login.js");
   const { codexSetupProvider } = await import("../../../extensions/connector-codex/src/setup.js");
   const { pickFreePort } = await import("./_free-port.js");
@@ -186,10 +187,7 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
     authService = spawn(process.execPath, [...process.execArgv, import.meta.filename, "auth-service", "--space", space, "--server", servers,
       "--exchange-public-port", String(publicPort)], { cwd: root, env: childEnv, stdio: "ignore" });
     await until(async () => { try { return (await fetch(`http://127.0.0.1:${publicPort}/health`)).ok; } catch { return false; } }, "isolated real auth service did not become ready");
-    const provisioner = new CotalEndpoint({ space, servers, creds: await mintCreds(auth, newIdentity(), "provisioner"), channels: [], consume: false,
-      registerPresence: false, watchPresence: false, watchChannels: false, card: { name: "fixture-provisioner", kind: "endpoint" } });
-    endpoints.push(provisioner);
-    provisioner.on("error", () => {});
+    const provisioner = scopedProvisioner({ space, servers, auth });
     await provisioner.start();
     authority.addMesh({ space, server: servers, root, owner, userAuth: assertUserAuthInfo(prepared.publicAuth),
       sentinelCreds: (await loadCalloutAuth(store, space))!.sentinelCreds, exchange: `http://127.0.0.1:${publicPort}/exchange`,

@@ -45,7 +45,9 @@ import {
   chatSubject,
   chatStream,
   dmStream,
+  anycastServeFilter,
   dlvStream,
+  dlvSubject,
   inboxStream,
   taskStream,
   dmDurable,
@@ -247,10 +249,24 @@ try {
   check("native-subscribe a peer's DM lane (inst.<victim>) DENIED", await trySubscribe(supCreds, sup.id, unicastRecvFilter(space, DEV_OWNER, prov.id)) === "denied");
   check("serve the (deleted) manager control tier (subscribe ctl.manager.*) DENIED", await trySubscribe(supCreds, sup.id, controlServiceSubject(space, "manager", "*", "*")) === "denied");
 
-  console.log("provisioner (ephemeral onboarding — holds the DM/DLV create surface, nothing destructive):");
-  check("CONSUMER.DURABLE.CREATE on DM ALLOWED (the onboarding power)", await tryPublish(provCreds, dmCreate, prov.id) === "allowed");
-  check("CONSUMER.DURABLE.CREATE on DLV ALLOWED", await tryPublish(provCreds, dlvCreate, prov.id) === "allowed");
-  check("CONSUMER.DURABLE.CREATE on TASK ALLOWED", await tryPublish(provCreds, `$JS.API.CONSUMER.DURABLE.CREATE.${TASK}.svc_worker`, prov.id) === "allowed");
+  console.log("provisioner (untargeted has no DM/DLV/TASK consumer rows; targeted pins exact full-tail CREATE+INFO):");
+  const targetedProv = newIdentity();
+  const targetedProvCreds = await mintCreds(auth, targetedProv, "provisioner", {
+    provisionTarget: { owner: DEV_OWNER, actor: "victim", lifecycleUid: victimUid, includeDlv: true, taskRoles: ["worker"] },
+  });
+  const dmFullCreate = `$JS.API.CONSUMER.CREATE.${DM}.${dmDurable(DEV_OWNER, "victim", victimUid)}.${unicastRecvFilter(space, DEV_OWNER, "victim")}`;
+  const dlvFullCreate = `$JS.API.CONSUMER.CREATE.${DLV}.${dlvDurable(DEV_OWNER, "victim", victimUid)}.${dlvSubject(space, DEV_OWNER, "victim", victimUid)}`;
+  const taskFullCreate = `$JS.API.CONSUMER.CREATE.${TASK}.${taskDurable("worker")}.${anycastServeFilter(space, "worker")}`;
+  check("untargeted provisioner: CONSUMER.DURABLE.CREATE on DM DENIED", await tryPublish(provCreds, dmCreate, prov.id) === "denied");
+  check("untargeted provisioner: CONSUMER.DURABLE.CREATE on DLV DENIED", await tryPublish(provCreds, dlvCreate, prov.id) === "denied");
+  check("untargeted provisioner: CONSUMER.DURABLE.CREATE on TASK DENIED", await tryPublish(provCreds, `$JS.API.CONSUMER.DURABLE.CREATE.${TASK}.svc_worker`, prov.id) === "denied");
+  check("untargeted provisioner: full-tail CONSUMER.CREATE on DM DENIED", await tryPublish(provCreds, dmFullCreate, prov.id) === "denied");
+  check("untargeted provisioner: full-tail CONSUMER.CREATE on DLV DENIED", await tryPublish(provCreds, dlvFullCreate, prov.id) === "denied");
+  check("untargeted provisioner: full-tail CONSUMER.CREATE on TASK DENIED", await tryPublish(provCreds, taskFullCreate, prov.id) === "denied");
+  check("targeted provisioner: legacy filterless DURABLE.CREATE on DM DENIED", await tryPublish(targetedProvCreds, dmCreate, targetedProv.id) === "denied");
+  check("targeted provisioner: full-tail CONSUMER.CREATE on DM ALLOWED", await tryPublish(targetedProvCreds, dmFullCreate, targetedProv.id) === "allowed");
+  check("targeted provisioner: full-tail CONSUMER.CREATE on DLV ALLOWED", await tryPublish(targetedProvCreds, dlvFullCreate, targetedProv.id) === "allowed");
+  check("targeted provisioner: full-tail CONSUMER.CREATE on TASK ALLOWED", await tryPublish(targetedProvCreds, taskFullCreate, targetedProv.id) === "allowed");
   check("write the ACL registry ALLOWED (commitAcl)", await tryPublish(provCreds, `$KV.${aclBucket(space)}.${sup.id}`, prov.id) === "allowed");
   check("read the ACL registry ALLOWED (commitAcl read-before-write)", await tryPublish(provCreds, `$JS.API.STREAM.MSG.GET.KV_${aclBucket(space)}`, prov.id) === "allowed");
   check("write the channel registry ALLOWED (seed)", await tryPublish(provCreds, `$KV.${channelBucket(space)}.general`, prov.id) === "allowed");

@@ -3,7 +3,7 @@ import {
   HISTORY_NO_COUNT, HistoryLimitChanged, HistoryLimitUpdateUnknown, describeHistoryLimit, dialerFor, dlvDurable, formatChatAge, historyAgeProblem, historyLimitOf, historyLimitProblem,
   historyLimitStreamName, isPrincipalOwnerToken, isPublishPermissionDenied, isStreamNotFound, mintCreds, newIdentity, parseDinboxPrincipal, parseDuration, parseSubject, requireBrokerFloor,
   readPluginMaintenanceState, setHistoryLimit, spacePluginStreams, standaloneConnectOpts, validateCanonicalBackupStreamConfig,
-  type HistoryLimit, type HistoryLimitStream,
+  type HistoryLimit, type HistoryLimitStream, type SpaceAuth,
 } from "@cotal-ai/core";
 import { JetStreamApiError, jetstreamManager, type JetStreamManager, type StreamInfo } from "@nats-io/jetstream";
 import { ConfirmationRequired, CommandFailure, authDir, brokerAddressForDisplay, getSpaceAuth, oneLine, presentationOf, recordOperationSpace, resolveMeshTarget, workspaceSecretStore, writeResult, type Report } from "@cotal-ai/workspace";
@@ -118,16 +118,48 @@ function subjectLabel(kind: HistoryLimitStream, subject: string): string | null 
 /** The DLV copies of one lifecycle its own durable has not delivered yet, or null when its info
  *  cannot be read. A delivered copy the agent has not acknowledged is not counted: acknowledgements
  *  may come in any order, so nothing says which copies those are. */
-async function undeliveredOf(jsm: JetStreamManager, stream: string, subject: string): Promise<number | null> {
+async function undeliveredOf(
+  jsm: JetStreamManager,
+  stream: string,
+  subject: string,
+  auth: SpaceAuth | undefined,
+  selected: { server: string; tlsRequired?: boolean },
+): Promise<number | null> {
   const life = lifecycleOf(subject, "dlv");
   if (!life) return null;
+  const durable = dlvDurable(life.owner, life.actor, life.lifecycleUid);
+  if (!auth) {
+    try {
+      const info = await jsm.consumers.info(stream, durable);
+      return info.num_pending;
+    } catch { return null; }
+  }
+  let infoNc;
   try {
-    const info = await jsm.consumers.info(stream, dlvDurable(life.owner, life.actor, life.lifecycleUid));
+    const infoCreds = await mintCreds(auth, newIdentity(), "provisioner", {
+      provisionTarget: { owner: life.owner, actor: life.actor, lifecycleUid: life.lifecycleUid, includeDlv: true, consumerInfoOnly: true },
+    });
+    infoNc = await dialerFor(selected.server)({
+      servers: selected.server,
+      ...standaloneConnectOpts({ creds: infoCreds, tls: selected.tlsRequired === true }),
+      maxReconnectAttempts: 0,
+    });
+    const info = await (await jetstreamManager(infoNc, { checkAPI: false })).consumers.info(stream, durable);
     return info.num_pending;
-  } catch { return null; }
+  } catch {
+    return null;
+  } finally {
+    await infoNc?.close().catch(() => {});
+  }
 }
 
-async function lowering(jsm: JetStreamManager, row: Row, readAt: Date): Promise<LoweringSnapshot | undefined> {
+async function lowering(
+  jsm: JetStreamManager,
+  row: Row,
+  readAt: Date,
+  auth: SpaceAuth | undefined,
+  selected: { server: string; tlsRequired?: boolean },
+): Promise<LoweringSnapshot | undefined> {
   const age = ageDrops(row.from, row.to), count = countDrops(row.from, row.to);
   if (!age && !count) return undefined;
   const overCount: LoweringSnapshot["overCount"] = [];
@@ -137,7 +169,7 @@ async function lowering(jsm: JetStreamManager, row: Row, readAt: Date): Promise<
     const dropped = held - row.to.perSubject;
     // The durable delivers in stream order, so the copies it has not delivered are the newest, and
     // those among the oldest ones the count removes are the ones past what the count keeps.
-    const undelivered = row.kind === "dlv" ? await undeliveredOf(jsm, row.stream, subject) : undefined;
+    const undelivered = row.kind === "dlv" ? await undeliveredOf(jsm, row.stream, subject, auth, selected) : undefined;
     overCount.push({ subject: label, dropped, ...(undelivered !== undefined ? { undelivered: undelivered === null ? null : Math.min(dropped, Math.max(0, undelivered - row.to.perSubject)) } : {}) });
   }
   overCount.sort((a, b) => a.subject.localeCompare(b.subject));
@@ -186,8 +218,9 @@ export async function historyLimit(values: Values): Promise<void> {
   const target = { space: selected.space, broker: brokerLabel(selected.server), streams: kinds.map((kind) => historyLimitStreamName(selected.space, kind)) };
   recordOperationSpace(selected.space);
   let provisioner: string | undefined;
+  let auth: SpaceAuth | undefined;
   if (selected.mode !== "open") {
-    const auth = await getSpaceAuth(workspaceSecretStore(selected.root), selected.space);
+    auth = await getSpaceAuth(workspaceSecretStore(selected.root), selected.space);
     if (!auth) throw new CommandFailure("refused", "PERMISSION_DENIED", `space ${selected.space} has no trust material under ${authDir(selected.root)}; nothing was changed`, { target, remedy: "run this on the broker host, from the space's root" });
     provisioner = await mintCreds(auth, newIdentity(), "provisioner");
   }
@@ -244,7 +277,7 @@ export async function historyLimit(values: Values): Promise<void> {
     if (!values.yes && (!canPrompt() || presentation === "json")) throw new ConfirmationRequired(yesRequired("history limit", presentation === "json"), { remedy: "add --yes to set the limit without a prompt; a lower limit deletes the entries it no longer keeps" });
     const snapshots: LoweringSnapshot[] = [];
     for (const row of changing) {
-      const snapshot = await lowering(jsm, row, readAt);
+      const snapshot = await lowering(jsm, row, readAt, auth, selected);
       if (snapshot) snapshots.push(snapshot);
     }
     if (!values.yes && snapshots.length) {

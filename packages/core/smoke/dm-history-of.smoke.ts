@@ -16,6 +16,7 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { scopedProvisioner } from "./_scoped-provisioner.js";
 import {
   CotalEndpoint, DEV_OWNER, createSpaceAuth, isReachable, mintCreds, mintLifecycleUid, newIdentity,
   principalKey, provisionAgent, serverConfig, setupSpaceStreams, type CotalMessage, type DmHistoryRead,
@@ -52,7 +53,7 @@ try {
     endpoints.push(ep);
     return ep;
   };
-  const mgr = await start(mgrCreds, "prov", { card: { name: "prov", role: "manager", kind: "endpoint" } });
+  const mgr = scopedProvisioner({ space, servers: SERVERS, auth });
   const agent = async (name: string) => {
     const id = newIdentity(), uid = mintLifecycleUid();
     const creds = await provisionAgent(mgr, auth, id, { allowSubscribe: [], subscribe: [], lifecycleUid: uid });

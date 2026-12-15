@@ -123,6 +123,7 @@ import { connect as connectNats } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { readSvcRecordLeader } from "../../packages/core/src/endpoint-service.js";
 import { describeEndpoint } from "../../packages/core/src/endpoint-caller.js";
+import { scopedProvisioner } from "../../packages/core/smoke/_scoped-provisioner.js";
 import {
   CotalEndpoint, EpEnvelopeError, SERVICE_AUTHORITY_MAX_BYTES, VOID_SCHEMA, compileContract, epAuthBucket, epCall, unansweredRequest, composeSpaceAuth, createBrokerAuth, createSpaceAccountAuth, isReachable, mintCreds, mintLifecycleUid, mkSecretDir, newIdentity, serverConfig, setupSpaceStreams,
   standaloneConnectOpts, issuedUserCaller, resolveService, invokeCommand, partsToText, provisionAgentDurables, type CotalMessage,
@@ -6861,9 +6862,7 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
             const { server, auth } = renewProbeAuth ? await resolveTarget() : target;
             return askManager(control, ON, server, op, args, auth, "owner", 40_000, pin);
           };
-          const provisioner = new CotalEndpoint({ space: ON, servers: target.server, creds: await mintCreds(ctx[0]!.auth, newIdentity(), "provisioner"),
-            channels: [], consume: false, registerPresence: false, watchPresence: false, watchChannels: false,
-            card: { name: "retained-upgrade-provisioner", kind: "endpoint" } });
+          const provisioner = scopedProvisioner({ space: ON, servers: target.server, auth: ctx[0]!.auth });
           try {
             await provisioner.start();
             await provisionAgentDurables(provisioner, { owner: fixture.owner, actor: "cli", lifecycleUid: cliLifecycle });

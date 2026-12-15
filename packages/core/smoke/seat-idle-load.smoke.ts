@@ -107,6 +107,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { getHeapSpaceStatistics, writeHeapSnapshot } from "node:v8";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { jetstreamManager } from "@nats-io/jetstream";
+import { scopedProvisioner } from "./_scoped-provisioner.js";
 import {
   CotalEndpoint, LEASE_TTL_MS, composeSpaceAuth, createBrokerAuth, createSpaceAccountAuth, isReachable,
   lastKvEntries, mintCreds, mintLifecycleUid, newIdentity, provisionAgent, serverConfig, setupSpaceStreams,
@@ -530,9 +531,7 @@ try {
   await step("+ KV buckets, registries, object store");
   for (let s = 0; s < SPACES; s++) {
     const space = spaceNames[s], auth = auths[s];
-    const provCreds = await mintCreds(auth, newIdentity(), "provisioner");
-    const prov = new CotalEndpoint({ space, servers: SERVERS, creds: provCreds, channels: [], consume: false, watchPresence: false, registerPresence: false, watchChannels: false, card: { name: "prov", role: "manager", kind: "endpoint" } });
-    prov.on("error", () => {});
+    const prov = scopedProvisioner({ space, servers: SERVERS, auth });
     await prov.start();
     const here = Math.min(SPACE_SIZE, SEATS - s * SPACE_SIZE);
     for (let i = 0; i < here; i++) {

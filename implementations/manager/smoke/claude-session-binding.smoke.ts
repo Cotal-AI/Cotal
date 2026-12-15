@@ -32,6 +32,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { scopedProvisioner } from "../../../packages/core/smoke/_scoped-provisioner.js";
 import { CotalEndpoint, createSpaceAuth, mintCreds, mintLifecycleUid, newIdentity, provisionAgent, registry, setupSpaceStreams, type Connector, type LaunchOpts } from "@cotal-ai/core";
 import { skipSuite } from "@cotal-ai/smoke-kit";
 import { authDir, saveSpaceAuth, workspaceSecretStore } from "@cotal-ai/workspace";
@@ -107,7 +108,7 @@ let manager = newManager();
 const rows = () => (manager as unknown as { agents: Map<string, Row> }).agents;
 let delivery: Awaited<ReturnType<typeof bootDeliveryDaemon>> | undefined;
 let peer: CotalEndpoint | undefined;
-let provisioner: CotalEndpoint | undefined;
+let provisioner: ReturnType<typeof scopedProvisioner> | undefined;
 
 const spawn = async (name: string): Promise<Reply> => manager.startAgent({ name, agent: "claude", events: false });
 const seatRow = (name: string) => peer!.getRoster().find((p) => p.card.name === name);
@@ -124,8 +125,7 @@ try {
   await setupSpaceStreams({ servers: broker.servers, space, creds: await mintCreds(auth, newIdentity(), "provisioner") });
   delivery = await bootDeliveryDaemon({ space, servers: broker.servers, auth, reloadStoreIdentity: workspaceSecretStore(root).identity });
   await manager.start();
-  provisioner = new CotalEndpoint({ space, servers: broker.servers, creds: await mintCreds(auth, newIdentity(), "provisioner"), card: { name: "prov", kind: "endpoint" }, consume: false, registerPresence: false, watchPresence: false });
-  provisioner.on("error", () => {});
+  provisioner = scopedProvisioner({ space, servers: broker.servers, auth });
   await provisioner.start();
   const peerId = newIdentity(), peerUid = mintLifecycleUid();
   const peerCreds = await provisionAgent(provisioner, auth, peerId, { subscribe: ["general"], allowSubscribe: ["general"], allowPublish: ["general"], role: "worker", lifecycleUid: peerUid });

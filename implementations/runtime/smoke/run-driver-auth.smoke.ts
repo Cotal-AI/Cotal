@@ -70,6 +70,7 @@ import {
   type CotalMessage,
   CotalEndpoint,
   provisionAgent,
+  provisionTargetFor,
   principalKey,
   fenceLifecycleAcl,
   openMembersRegistry,
@@ -1060,14 +1061,21 @@ const A = await driver(RUN_A, TK_A);
 // retiring lifecycle's ACL row before it reads the inventory. The write now reads that row before
 // the commit and again after it, on real seats with real ACL rows and self-published presence.
 {
-  const prov = new CotalEndpoint({ space: S, servers: SERVERS, creds: await mintCreds(auth, newIdentity(), "provisioner"), card: { name: "prov", kind: "endpoint" }, channels: [], consume: false, registerPresence: false, watchPresence: false });
-  prov.on("error", () => {});
-  await prov.start();
   const seats: CotalEndpoint[] = [];
   const member = async (name: string) => {
     const id = newIdentity();
     const uid = mintLifecycleUid();
-    const creds = await provisionAgent(prov, auth, id, { subscribe: [], allowSubscribe: [CHANNEL], lifecycleUid: uid });
+    const provisionOpts = { subscribe: [] as string[], allowSubscribe: [CHANNEL], lifecycleUid: uid };
+    const provisionTarget = provisionTargetFor({ owner: DEV_OWNER, actor: id.id, lifecycleUid: uid }, provisionOpts);
+    const prov = new CotalEndpoint({
+      space: S, servers: SERVERS,
+      creds: await mintCreds(auth, newIdentity(), "provisioner", { provisionTarget }),
+      card: { name: "prov", kind: "endpoint" }, channels: [], consume: false, registerPresence: false, watchPresence: false,
+    });
+    prov.on("error", () => {});
+    await prov.start();
+    let creds: string;
+    try { creds = await provisionAgent(prov, auth, id, provisionOpts); } finally { await prov.stop().catch(() => {}); }
     const ep = new CotalEndpoint({ space: S, servers: SERVERS, creds, lifecycleUid: uid, card: { id: id.id, name, kind: "agent" }, channels: [], consume: false, registerPresence: true, watchPresence: false, watchChannels: false });
     ep.on("error", () => {});
     await ep.start();
@@ -1130,7 +1138,6 @@ const A = await driver(RUN_A, TK_A);
     c("…and the post-write ACL read took that row back by its exact key (#4995)", rowPost === undefined && lastOp === "PURGE", { row: rowPost?.record, lastOp });
   } finally {
     for (const ep of seats) await ep.stop().catch(() => {});
-    await prov.stop().catch(() => {});
   }
 }
 

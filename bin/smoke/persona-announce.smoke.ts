@@ -58,6 +58,7 @@ import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { scopedProvisioner } from "../../packages/core/smoke/_scoped-provisioner.js";
 import {
   CotalEndpoint,
   createSpaceAuth,
@@ -133,7 +134,7 @@ const releaseBroker = teardownOnSignal(srv, dir);
 const SETTLE_MS = 2000;
 
 const mgr = new Manager({ space, servers: SERVERS, runtime: "pty", workspaceRoot });
-let provisioner: CotalEndpoint | undefined;
+let provisioner: ReturnType<typeof scopedProvisioner> | undefined;
 let definer: MeshAgent | undefined;
 let witness: CotalEndpoint | undefined;
 
@@ -153,16 +154,7 @@ try {
     creds: provisionerCreds,
     file: { defaults: { replay: false }, channels: { general: {}, [LANE]: {} } },
   });
-  provisioner = new CotalEndpoint({
-    space,
-    servers: SERVERS,
-    creds: provisionerCreds,
-    card: { name: "provisioner", kind: "endpoint" },
-    consume: false,
-    registerPresence: false,
-    watchPresence: false,
-  });
-  provisioner.on("error", () => {});
+  provisioner = scopedProvisioner({ space, servers: SERVERS, auth });
   await provisioner.start();
   await mgr.start();
 

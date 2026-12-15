@@ -34,6 +34,7 @@ import {
   newIdentity,
   principalKey,
   provisionAgent,
+  provisionTargetFor,
   provisionEndpointGateOpen,
   publishContractArtifact,
   readEndpointGateGeneration,
@@ -259,7 +260,9 @@ export async function provisionLinearCaller(
     space: target.space,
     servers: target.servers,
     tls: target.tls,
-    creds: await mintCreds(auth, newIdentity(), "provisioner"),
+    creds: await mintCreds(auth, newIdentity(), "provisioner", {
+      provisionTarget: provisionTargetFor({ owner: DEV_OWNER, actor: identity.id, lifecycleUid }, { allowSubscribe: channels, subscribe: channels }),
+    }),
     channels: [],
     consume: false,
     registerPresence: false,

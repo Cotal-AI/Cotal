@@ -22,6 +22,7 @@ import { join } from "node:path";
 import { connect, credsAuthenticator, headers as natsHeaders, TimeoutError, type NatsConnection } from "@nats-io/transport-node";
 import { encodeUser, fmtCreds } from "@nats-io/jwt";
 import { createUser, fromPublic, fromSeed } from "@nats-io/nkeys";
+import { scopedProvisioner } from "./_scoped-provisioner.js";
 import {
   CotalEndpoint, isReachable, createSpaceAuth, mintCreds, provisionAgent, mintLifecycleUid, serverConfig,
   newIdentity, setupSpaceStreams, DEV_OWNER, chatSubject, unicastSubject, anycastSubject, controlServiceSubject,
@@ -77,10 +78,9 @@ try {
     return { id: key.getPublicKey(), creds: new TextDecoder().decode(fmtCreds(jwt, key)) };
   };
 
-  const mgrId = newIdentity();
-  const mgrCreds = await mintCreds(auth, mgrId, "provisioner");
+  const mgrCreds = await mintCreds(auth, newIdentity(), "provisioner");
   await setupSpaceStreams({ servers: SERVERS, space, creds: mgrCreds });
-  const mgr = new CotalEndpoint({ space, servers: SERVERS, creds: mgrCreds, card: { id: mgrId.id, name: "mgr", kind: "endpoint" }, channels: [], consume: false, registerPresence: false, watchPresence: false });
+  const mgr = scopedProvisioner({ space, servers: SERVERS, auth });
   await mgr.start();
   stops.push(() => mgr.stop());
 

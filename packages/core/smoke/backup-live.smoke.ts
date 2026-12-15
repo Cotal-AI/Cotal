@@ -17,6 +17,7 @@ import {
   chatSubject,
   createSpaceAuth,
   credsClaims,
+  DEV_OWNER,
   dmStream,
   downloadStreamSnapshot,
   fanoutDurableConfig,
@@ -116,7 +117,10 @@ try {
   const deliveryNc = await connect({ servers, ...standaloneConnectOpts({ creds: deliveryCreds, tls: false }) });
   const deliveryManager = await jetstreamManager(deliveryNc);
   const fanout = await deliveryManager.consumers.add(chatStream(space), fanoutDurableConfig(space));
-  const taskProvisionerNc = await connect({ servers, ...standaloneConnectOpts({ creds: provisionerCreds, tls: false }) });
+  const taskProvisionerCreds = await mintCreds(auth, newIdentity(), "provisioner", {
+    provisionTarget: { owner: DEV_OWNER, actor: "taskqueue", lifecycleUid: mintLifecycleUid(), taskRoles: ["worker"] },
+  });
+  const taskProvisionerNc = await connect({ servers, ...standaloneConnectOpts({ creds: taskProvisionerCreds, tls: false }) });
   const taskProvisionerManager = await jetstreamManager(taskProvisionerNc);
   const task = await taskProvisionerManager.consumers.add(taskStream(space), taskDurableConfig(space, "worker"));
   const consumersByStream: Record<string, ConsumerInfo[]> = Object.fromEntries(spaceBackupInventory(space).full.map((stream) => [stream, []]));

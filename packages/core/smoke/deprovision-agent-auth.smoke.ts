@@ -26,6 +26,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect, credsAuthenticator } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
+import { scopedProvisioner, withTargetProvisionerJsm } from "./_scoped-provisioner.js";
 import {
   isReachable,
   createSpaceAuth,
@@ -40,7 +41,6 @@ import {
   openAclRegistry,
   readAcl,
   mintLifecycleUid,
-  CotalEndpoint,
   dmStream,
   dlvStream,
   taskStream,
@@ -87,24 +87,23 @@ const srv = spawn("nats-server", ["-c", join(dir, "server.conf")], { stdio: "ign
 const releaseBroker = teardownOnSignal(srv, dir);
 const localPrincipal = (actor: string) => principalKey(DEV_OWNER, actor).key;
 
-/** Does consumer `name` exist on `stream`? Opens a short-lived provisioner-cred jsm to check. */
-async function consumerExists(provCreds: string, provId: string, stream: string, name: string): Promise<boolean> {
-  const nc = await connect({
-    servers: SERVERS,
-    authenticator: credsAuthenticator(new TextEncoder().encode(provCreds)),
-    inboxPrefix: `_INBOX_${provId}`,
-    maxReconnectAttempts: 0,
+/** Does consumer `name` exist on `stream`? Opens a short-lived target-pinned provisioner jsm to check. */
+async function consumerExists(stream: string, name: string, target: Parameters<typeof withTargetProvisionerJsm>[1]): Promise<boolean> {
+  return await withTargetProvisionerJsm({ servers: SERVERS, space, auth }, target, async (jsm) => {
+    try {
+      await jsm.consumers.info(stream, name);
+      return true;
+    } catch {
+      return false; // ConsumerNotFound (or gone) → false
+    }
   });
-  try {
-    const jsm = await jetstreamManager(nc);
-    await jsm.consumers.info(stream, name);
-    return true;
-  } catch {
-    return false; // ConsumerNotFound (or gone) → false
-  } finally {
-    await nc.drain().catch(() => {});
-  }
 }
+const dmExists = (actor: string, lifecycleUid: string) =>
+  consumerExists(dmStream(space), dmDurable(DEV_OWNER, actor, lifecycleUid), { owner: DEV_OWNER, actor, lifecycleUid });
+const dlvExists = (actor: string, lifecycleUid: string) =>
+  consumerExists(dlvStream(space), dlvDurable(DEV_OWNER, actor, lifecycleUid), { owner: DEV_OWNER, actor, lifecycleUid, includeDlv: true, consumerInfoOnly: true });
+const taskExists = (role: string) =>
+  consumerExists(taskStream(space), taskDurable(role), { owner: DEV_OWNER, actor: "taskqueue", lifecycleUid: mintLifecycleUid(), taskRoles: [role] });
 
 /** Is `owner`'s read-ACL row present? Reads it via a provisioner-cred connection. */
 async function aclPresent(provCreds: string, provId: string, owner: string, lifecycleUid: string): Promise<boolean> {
@@ -129,18 +128,13 @@ try {
   }
   if (!up) throw new Error(`auth nats-server did not come up on ${PORT}`);
 
-  const DM = dmStream(space), DLV = dlvStream(space), TASK = taskStream(space);
+  const DM = dmStream(space);
 
   // ---- provision an agent the real way (provisioner endpoint → provisionAgent) ----
   const provId = newIdentity();
   const provCreds = await mintCreds(auth, provId, "provisioner");
   await setupSpaceStreams({ servers: SERVERS, space, creds: provCreds });
-  const prov = new CotalEndpoint({
-    space, servers: SERVERS, creds: provCreds,
-    card: { id: provId.id, name: "prov", kind: "endpoint" },
-    channels: [], consume: false, registerPresence: false, watchPresence: false, watchChannels: false,
-  });
-  prov.on("error", (e: Error) => console.error("  ! prov", e.message));
+  const prov = scopedProvisioner({ space, servers: SERVERS, auth });
   await prov.start();
 
   const agent = newIdentity();
@@ -148,9 +142,9 @@ try {
   await provisionAgent(prov, auth, agent, { subscribe: ["general"], allowSubscribe: ["general"], role: "worker", lifecycleUid: uidA });
 
   console.log("after provisionAgent — the lifecycle-keyed footprint + the role-shared svc_<role> exist:");
-  check("dm_local-<id>-<uidA> durable present", await consumerExists(provCreds, provId.id, DM, dmDurable(DEV_OWNER, agent.id, uidA)));
-  check("dlv_local-<id>-<uidA> durable present", await consumerExists(provCreds, provId.id, DLV, dlvDurable(DEV_OWNER, agent.id, uidA)));
-  check("svc_<role> (worker) durable present", await consumerExists(provCreds, provId.id, TASK, taskDurable("worker")));
+  check("dm_local-<id>-<uidA> durable present", await dmExists(agent.id, uidA));
+  check("dlv_local-<id>-<uidA> durable present", await dlvExists(agent.id, uidA));
+  check("svc_<role> (worker) durable present", await taskExists("worker"));
   check("read-ACL row present (lifecycle-keyed)", await aclPresent(provCreds, provId.id, localPrincipal(agent.id), uidA));
 
   // ---- deprovision with a TARGET-PINNED cred (what the manager mints on the agent's exit) ----
@@ -158,10 +152,10 @@ try {
   const a1 = await deprovisionAgent({ servers: SERVERS, space, targetId: agent.id, lifecycleUid: uidA, creds: dpvCreds });
 
   console.log("after deprovisionAgent — the lifecycle A footprint is gone; the role-shared durable survives:");
-  check("dm_local-<id>-<uidA> durable GONE", !(await consumerExists(provCreds, provId.id, DM, dmDurable(DEV_OWNER, agent.id, uidA))));
-  check("dlv_local-<id>-<uidA> durable GONE", !(await consumerExists(provCreds, provId.id, DLV, dlvDurable(DEV_OWNER, agent.id, uidA))));
+  check("dm_local-<id>-<uidA> durable GONE", !(await dmExists(agent.id, uidA)));
+  check("dlv_local-<id>-<uidA> durable GONE", !(await dlvExists(agent.id, uidA)));
   check("read-ACL row GONE", !(await aclPresent(provCreds, provId.id, localPrincipal(agent.id), uidA)));
-  check("svc_<role> (worker) durable UNTOUCHED (role-shared — siblings still bind it)", await consumerExists(provCreds, provId.id, TASK, taskDurable("worker")));
+  check("svc_<role> (worker) durable UNTOUCHED (role-shared — siblings still bind it)", await taskExists("worker"));
 
   // ---- idempotent: a second teardown (missing consumers / absent ACL row) must not throw ----
   let threw = false;
@@ -205,8 +199,8 @@ try {
   await prov.stop();
   await inspJs.publish(aliasDm, JSON.stringify({ id: "dm2", body: "post-successor" }));
   check("successor (uidB) footprint present after same-name re-provision",
-    (await consumerExists(provCreds, provId.id, DM, dmDurable(DEV_OWNER, agent.id, uidB)))
-    && (await consumerExists(provCreds, provId.id, DLV, dlvDurable(DEV_OWNER, agent.id, uidB)))
+    (await dmExists(agent.id, uidB))
+    && (await dlvExists(agent.id, uidB))
     && (await aclPresent(provCreds, provId.id, localPrincipal(agent.id), uidB)));
 
   // REPLAY of the retired lifecycle A's teardown (the at-least-once world): its cred + its uid.
@@ -216,8 +210,8 @@ try {
     await deprovisionAgent({ servers: SERVERS, space, targetId: agent.id, lifecycleUid: uidA, creds: dpvCreds });
   } catch { replayThrew = true; }
   check("replayed retired-lifecycle teardown is a no-op (never resolves to the successor)", !replayThrew);
-  check("successor dm durable SURVIVES the replayed teardown", await consumerExists(provCreds, provId.id, DM, dmDurable(DEV_OWNER, agent.id, uidB)));
-  check("successor dlv durable SURVIVES the replayed teardown", await consumerExists(provCreds, provId.id, DLV, dlvDurable(DEV_OWNER, agent.id, uidB)));
+  check("successor dm durable SURVIVES the replayed teardown", await dmExists(agent.id, uidB));
+  check("successor dlv durable SURVIVES the replayed teardown", await dlvExists(agent.id, uidB));
   check("successor read-ACL row SURVIVES the replayed teardown", await aclPresent(provCreds, provId.id, localPrincipal(agent.id), uidB));
   {
     const dnc = await connect({ servers: SERVERS, ...standaloneConnectOpts({ creds: dpvCreds, tls: false }), maxReconnectAttempts: 0 });
@@ -226,7 +220,7 @@ try {
       let successorInfoDenied = false;
       try { await djsm.consumers.info(DM, dmDurable(DEV_OWNER, agent.id, uidB)); }
       catch { successorInfoDenied = true; }
-      check("SECURITY: exact INFO grant denies successor consumer", successorInfoDenied && await consumerExists(provCreds, provId.id, DM, dmDurable(DEV_OWNER, agent.id, uidB)));
+      check("SECURITY: exact INFO grant denies successor consumer", successorInfoDenied && await dmExists(agent.id, uidB));
       let foreignInfoDenied = false;
       try { await djsm.consumers.info(DM, dmDurable(DEV_OWNER, newIdentity().id, uidA)); }
       catch { foreignInfoDenied = true; }
@@ -242,8 +236,8 @@ try {
     await deprovisionAgent({ servers: SERVERS, space, targetId: agent.id, lifecycleUid: uidB, creds: dpvCreds });
   } catch { wrongUidOutcome = "threw"; }
   check("A's teardown cred aimed at B's names is broker-DENIED (threw, never deleted)", wrongUidOutcome === "threw", { wrongUidOutcome });
-  check("successor dm durable INTACT after the denied wrong-uid attempt", await consumerExists(provCreds, provId.id, DM, dmDurable(DEV_OWNER, agent.id, uidB)));
-  check("successor dlv durable INTACT after the denied wrong-uid attempt", await consumerExists(provCreds, provId.id, DLV, dlvDurable(DEV_OWNER, agent.id, uidB)));
+  check("successor dm durable INTACT after the denied wrong-uid attempt", await dmExists(agent.id, uidB));
+  check("successor dlv durable INTACT after the denied wrong-uid attempt", await dlvExists(agent.id, uidB));
   check("successor read-ACL row INTACT after the denied wrong-uid attempt", await aclPresent(provCreds, provId.id, localPrincipal(agent.id), uidB));
 
   // FRONTIER PROBE assert: B's dm durable (ByStartSequence frontier+1) delivers ONLY the
@@ -447,11 +441,7 @@ try {
       familyGrants.length === 2 && familyGrants.every((g) => g.endsWith(memberKey("team.>", who, uidE)) && !g.split(".").some((t) => t === ">" || t === "*")), familyGrants);
   }
   // Coordinator audit: concurrent callers use the shipped teardown and real target-pinned grants.
-  const auditProv = new CotalEndpoint({
-    space, servers: SERVERS, creds: provCreds,
-    card: { id: provId.id, name: "audit-prov", kind: "endpoint" },
-    channels: [], consume: false, registerPresence: false, watchPresence: false, watchChannels: false,
-  });
+  const auditProv = scopedProvisioner({ space, servers: SERVERS, auth });
   await auditProv.start();
   try {
     // Inject only scheduling: another real publisher advances this key after the shipped Direct Get.
@@ -483,7 +473,7 @@ try {
       const after = await acl.get(key);
       check("AUDIT: genuine competing PUT advanced the native ACL revision", interleaved && after?.operation === "PUT" && after.revision > before.revision);
       check("AUDIT: CAS loss to a live PUT refuses instead of claiming complete absence", failure instanceof DeprovisionError && failure.accounting.acls.refused === 1, outcome);
-      check("AUDIT: CAS-losing cleanup still has live consumers", await consumerExists(provCreds, provId.id, DM, dmDurable(DEV_OWNER, target.id, uid)) && await consumerExists(provCreds, provId.id, DLV, dlvDurable(DEV_OWNER, target.id, uid)));
+      check("AUDIT: CAS-losing cleanup still has live consumers", await dmExists(target.id, uid) && await dlvExists(target.id, uid));
     }
     // A competing native purge after our live pre-read proves disappearance, not prior absence.
     for (const resource of ["acls", "members"] as const) {
@@ -536,10 +526,10 @@ try {
       await provisionAgent(auditProv, auth, target, { subscribe: ["general"], allowSubscribe: ["general"], lifecycleUid: uid });
       const { aclKey } = await import("../src/subjects.js");
       await (await openAclRegistry(insp, space)).purge(aclKey(localPrincipal(target.id), uid));
-      check(`AUDIT: residual trial ${trial} starts with two live consumers`, await consumerExists(provCreds, provId.id, DM, dmDurable(DEV_OWNER, target.id, uid)) && await consumerExists(provCreds, provId.id, DLV, dlvDurable(DEV_OWNER, target.id, uid)));
+      check(`AUDIT: residual trial ${trial} starts with two live consumers`, await dmExists(target.id, uid) && await dlvExists(target.id, uid));
       const creds = await Promise.all([0, 1].map(() => mintCreds(auth, newIdentity(), "deprovisioner", { deprovisionTarget: { principal: target.id, lifecycleUid: uid } })));
       const outcomes = await Promise.all(creds.map(creds => deprovisionAgent({ servers: SERVERS, space, targetId: target.id, lifecycleUid: uid, creds })));
-      check(`AUDIT: residual trial ${trial} does not invent unique consumer removals`, outcomes.every((r) => r.deleted === null || r.deleted === 0) && outcomes.some((r) => r.consumers.disappeared > 0) && !(await consumerExists(provCreds, provId.id, DM, dmDurable(DEV_OWNER, target.id, uid))) && !(await consumerExists(provCreds, provId.id, DLV, dlvDurable(DEV_OWNER, target.id, uid))), outcomes);
+      check(`AUDIT: residual trial ${trial} does not invent unique consumer removals`, outcomes.every((r) => r.deleted === null || r.deleted === 0) && outcomes.some((r) => r.consumers.disappeared > 0) && !(await dmExists(target.id, uid)) && !(await dlvExists(target.id, uid)), outcomes);
     }
     for (let trial = 0; trial < 8; trial++) {
       const target = newIdentity();

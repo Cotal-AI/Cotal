@@ -10,6 +10,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { SignJWT, exportJWK, generateKeyPair } from "jose";
+import { scopedProvisioner } from "../../../packages/core/smoke/_scoped-provisioner.js";
 import { CotalEndpoint, chatSubject, mintCreds, mintLifecycleUid, newIdentity, principalKey, provisionAgentDurables, setupSpaceStreams } from "@cotal-ai/core";
 import { findMesh, recordMesh, userAuthStateDir } from "@cotal-ai/workspace";
 import { deriveOwnerForIdpSubject, grantActor, loadOwnerSecret, saveIdpSession, startAuthService, type AuthServiceHandle } from "../src/index.js";
@@ -48,7 +49,7 @@ if (process.platform !== "linux") {
   const owner = deriveOwnerForIdpSubject(secret, origin, "human");
   const uid = mintLifecycleUid();
   grantActor(a.stateDir, { owner, actor: "cli", lifecycleUid: uid, scope: [], allowSubscribe: ["general"], allowPublish: ["general"] });
-  let service: AuthServiceHandle | undefined, prov: CotalEndpoint | undefined, daemon: CotalEndpoint | undefined, sender: CotalEndpoint | undefined, witness: CotalEndpoint | undefined;
+  let service: AuthServiceHandle | undefined, prov: ReturnType<typeof scopedProvisioner> | undefined, daemon: CotalEndpoint | undefined, sender: CotalEndpoint | undefined, witness: CotalEndpoint | undefined;
   let leaseRevision: number | undefined;
   let leaseTimer: NodeJS.Timeout | undefined;
   let leaseFailure: unknown;
@@ -96,8 +97,7 @@ if (process.platform !== "linux") {
     const unsigned = launch({ space: a.space });
     check("user join without expiry still requires login", await until(() => unsigned.closed) && unsigned.code === 2 && /AUTH_REQUIRED/.test(unsigned.output));
     saveIdpSession(home, `${origin}/api/auth`, { token: "join-user-private-session", expiresAt: Math.floor(Date.now() / 1000) + 600, sub: "human" });
-    prov = new CotalEndpoint({ space: a.space, servers: fx.servers, creds, channels: [], consume: false, registerPresence: false, watchPresence: false, card: { name: "provisioner", kind: "endpoint" } });
-    prov.on("error", () => {});
+    prov = scopedProvisioner({ space: a.space, servers: fx.servers, auth: a.auth });
     await prov.start();
     await provisionAgentDurables(prov, { owner, actor: "cli", lifecycleUid: uid }, { subscribe: ["general"], allowSubscribe: ["general"] });
     daemon = new CotalEndpoint({ space: a.space, servers: fx.servers, creds: await mintCreds(a.auth, newIdentity(), "delivery"), channels: [], consume: false, registerPresence: false, card: { name: "delivery", kind: "endpoint" } });

@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { spawn } from "node:child_process";
 import { SMOKE_BROKER_TOKEN, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { pickFreePort } from "./_free-port.js";
+import { scopedProvisioner } from "./_scoped-provisioner.js";
 import {
   createSpaceAuth, serverConfig, mintCreds, newIdentity, isReachable,
   setupSpaceStreams, seedChannelRegistry, provisionAgent, deprovisionAgent, CotalEndpoint,
@@ -63,8 +64,7 @@ if (!up) throw new Error(`server not up (exit ${child.exitCode}):\n${readFileSyn
 await setupSpaceStreams({ servers: server, space, creds: mgrCreds });
 await seedChannelRegistry({ servers: server, space, creds: mgrCreds, file: { defaults: { replay: false }, channels: { log: { replay: true }, incident: { replay: true } } } });
 
-const mgr = new CotalEndpoint({ space, servers: server, creds: mgrCreds, card: { name: "mgr", kind: "endpoint" }, consume: false, watchPresence: false, registerPresence: false });
-mgr.on("error", (e) => console.log("mgr err:", e.message));
+const mgr = scopedProvisioner({ space, servers: server, auth });
 await mgr.start();
 // Plane-3 host = the server-side delivery daemon (scoped `delivery` cred), NOT the
 // manager — the manager cred no longer carries the Plane-3 inject grants (closure (i)).

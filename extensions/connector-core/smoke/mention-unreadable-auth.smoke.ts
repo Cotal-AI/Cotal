@@ -28,6 +28,7 @@ import {
   serverConfig,
   setupSpaceStreams,
 } from "../../../packages/core/dist/index.js";
+import { scopedProvisioner } from "../../../packages/core/smoke/_scoped-provisioner.js";
 import { MeshAgent, type InboxItem } from "../src/agent.js";
 import type { AgentConfig } from "../src/config.js";
 import { cotalToolSpecs, type CotalToolSpec } from "../src/tool-specs.js";
@@ -73,8 +74,7 @@ try {
   const provCreds = await mintCreds(auth, newIdentity(), "provisioner");
   await setupSpaceStreams({ servers, space, creds: provCreds });
   await seedChannelRegistry({ servers, space, creds: provCreds, file: { defaults: { replay: false }, channels: { general: { replay: false }, side: { replay: false }, log: { replay: false, deliveryClass: "durable" } } } });
-  const mgr = new CotalEndpoint({ space, servers, creds: provCreds, card: { name: "mgr", kind: "endpoint" }, consume: false, registerPresence: false, watchPresence: false });
-  mgr.on("error", () => {});
+  const mgr = scopedProvisioner({ space, servers, auth });
   await mgr.start();
   stops.push(() => mgr.stop());
 

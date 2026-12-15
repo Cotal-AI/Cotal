@@ -193,6 +193,7 @@ import {
 } from "@cotal-ai/auth";
 import { persistRemoteUserEntry } from "../../cli/src/commands/meshes-add.js";
 import { pickFreePort } from "../../auth/smoke/_free-port.js";
+import { scopedProvisioner } from "../../../packages/core/smoke/_scoped-provisioner.js";
 import { Manager, type ManagerResumeAgent, type ManagerResumeInventory } from "@cotal-ai/manager";
 // Fixture assembly only: these reproduce the published supervisor composition around the package-root
 // Manager. The behavior under acceptance stays on public Manager.start/resumePreserved and endpoint
@@ -872,11 +873,7 @@ try {
       store: hostStore, dir: hostDir, space, broker: { server }, owner, actor, scope: [], allowSubscribe: [], allowPublish: [],
       parent: `${owner}.cli`, lifecycleUid,
     });
-    const provisioner = new CotalEndpoint({
-      space, servers: server, creds: await mintCreds(auth, newIdentity(), "provisioner"), channels: [],
-      consume: false, registerPresence: false, watchPresence: false, watchChannels: false,
-      card: { name: "native-provisioner", kind: "endpoint" },
-    });
+    const provisioner = scopedProvisioner({ space, servers: server, auth });
     await provisioner.start();
     try { await provisionAgentDurables(provisioner, { owner, actor, lifecycleUid }, { subscribe: [], allowSubscribe: [] }); }
     finally { await provisioner.stop(); }

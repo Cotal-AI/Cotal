@@ -4,6 +4,7 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { scopedProvisioner } from "./_scoped-provisioner.js";
 import {
   CotalEndpoint, createSpaceAuth, isReachable, mintCreds, mintLifecycleUid, newIdentity,
   provisionAgent, seedChannelRegistry, serverConfig, setupSpaceStreams,
@@ -55,7 +56,7 @@ try {
     await ep.start();
     return ep;
   };
-  const manager = await start(creds, "provisioner");
+  const manager = scopedProvisioner({ space, servers, auth });
   const agent = async (name: string, allowSubscribe: string[], allowPublish: string[]) => {
     const id = newIdentity();
     const lifecycleUid = mintLifecycleUid();

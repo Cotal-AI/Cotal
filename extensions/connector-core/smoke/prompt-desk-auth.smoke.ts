@@ -44,6 +44,7 @@ import {
   type AgentPrompt, type EndpointReply, type EpCaller, type EpPrincipal, type Presence, type PromptContent, type PromptState,
   type PromptsOutput,
 } from "@cotal-ai/core";
+import { scopedProvisioner } from "../../../packages/core/smoke/_scoped-provisioner.js";
 import { createCalloutAuth, calloutPermissions, deriveOwnerToken, startAuthCallout, USER_TOKEN_VER, type AclResolver, type ValidatedUserToken } from "@cotal-ai/auth";
 import { SMOKE_BROKER_TOKEN, createSuite, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import {
@@ -339,7 +340,7 @@ try {
   }
   const provisionerCreds = await mintCreds(auth, newIdentity(), "provisioner");
   await setupSpaceStreams({ servers: SERVERS, space, creds: provisionerCreds });
-  const provisioner = own(new CotalEndpoint({ space, servers: SERVERS, creds: provisionerCreds, card: { name: "provisioner", kind: "endpoint" }, consume: false, registerPresence: false, watchPresence: false }), "provisioner");
+  const provisioner = scopedProvisioner({ space, servers: SERVERS, auth });
   await provisioner.start();
   for (const w of [W.coder, W.coder2, W.legacy])
     await provisionAgentDurables(provisioner, { owner: w.owner, actor: w.actor, lifecycleUid: w.uid }, { durableMembership: false });

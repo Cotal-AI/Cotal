@@ -27,7 +27,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import { CotalEndpoint, createSpaceAuth, isReachable, mintCreds, mintLifecycleUid, newIdentity, provisionAgentDurables, serverConfig, setupSpaceStreams, type NativeControlsOutput } from "@cotal-ai/core";
+import { scopedProvisioner } from "../../core/smoke/_scoped-provisioner.js";
+import { createSpaceAuth, isReachable, mintCreds, mintLifecycleUid, newIdentity, provisionAgentDurables, serverConfig, setupSpaceStreams, type NativeControlsOutput } from "@cotal-ai/core";
 import { CallRefused, NotServed, openSession, type CallAnswer, type SeatPresence, type SessionTransport } from "@cotal-ai/owner-session";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, freePort, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { authDir, saveSpaceAuth } from "../src/auth-paths.js";
@@ -109,13 +110,12 @@ const openMesh = () => openLiveMesh({ space, log: () => {}, stop: () => {}, star
 
 const children: Child[] = [];
 const meshes: Mesh[] = [];
-let provisioner: CotalEndpoint | undefined;
+let provisioner: ReturnType<typeof scopedProvisioner> | undefined;
 try {
   await awaitBrokerReady(() => isReachable(server), { servers: server, attempts: 100, delayMs: 50 });
   const provisionerCreds = await mintCreds(auth, newIdentity(), "provisioner");
   await setupSpaceStreams({ servers: server, space, creds: provisionerCreds });
-  provisioner = new CotalEndpoint({ space, servers: server, creds: provisionerCreds, card: { name: "provisioner", kind: "endpoint" }, consume: false, registerPresence: false, watchPresence: false });
-  provisioner.on("error", () => {});
+  provisioner = scopedProvisioner({ space, servers: server, auth });
   await provisioner.start();
   saveSpaceAuth(authDir(join(dir, space)), auth);
   recordMesh({ space, server, root: join(dir, space), mode: "auth", ts: new Date().toISOString() });

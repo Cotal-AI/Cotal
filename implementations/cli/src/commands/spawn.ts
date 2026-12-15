@@ -20,6 +20,7 @@ import {
   MANAGED_HANDOFF_FILE_ENV,
   parseManagedLifecycleHandoff,
   provisionAgent,
+  provisionTargetFor,
   lowerPersonaEndpoints,
   copyPersonaEndpoints,
   registry,
@@ -917,7 +918,7 @@ export async function spawn(args: ParsedArgs): Promise<void> {
             issuance: issue.issuance,
           });
         });
-      });
+      }, provisionTargetFor({ owner: DEV_OWNER, actor: identity.id, lifecycleUid }, { subscribe, allowSubscribe, role, capabilities: def.capabilities }));
       // Store first (the source of truth), then materialize — the child's launch reads this FILE.
       // The CLI is the local FS composition (byte-identical), same posture as the manager's spawn.
       const secrets = workspaceSecretStore(target.root);

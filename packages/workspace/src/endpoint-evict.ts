@@ -16,7 +16,7 @@
  * contradictory answer throws too; the barrier treats all of these as fail-closed. Verified-gone is
  * conclusive only as (scan complete, none remain).
  */
-import { CotalEndpoint, EVICT_PRINCIPALS_MAX, LEASE_TTL_MS, mintCreds, newIdentity, type ControlReply, type EvictionResult, type SpaceAuth } from "@cotal-ai/core";
+import { CotalEndpoint, EVICT_PRINCIPALS_MAX, LEASE_TTL_MS, mintCreds, newIdentity, type ControlReply, type EvictionResult, type MintOpts, type SpaceAuth } from "@cotal-ai/core";
 import { RequestError, TimeoutError } from "@nats-io/transport-node";
 
 /** How long a manager BOOT waits out a `ctl.delivery-admin` rail that does not answer (#871): two
@@ -92,6 +92,7 @@ export async function withScopedEndpoint<T>(
   name: string,
   work: (ep: CotalEndpoint) => Promise<T>,
   expiresInSeconds = 60,
+  mintOpts?: Pick<MintOpts, "provisionTarget">,
 ): Promise<T> {
   const id = newIdentity();
   let ep: CotalEndpoint | undefined;
@@ -100,7 +101,10 @@ export async function withScopedEndpoint<T>(
       space: opts.space,
       servers: opts.servers,
       tls: opts.tlsRequired,
-      creds: await mintCreds(opts.auth, id, profile, { expiresInSeconds }),
+      creds: await mintCreds(opts.auth, id, profile, {
+        expiresInSeconds,
+        ...(mintOpts?.provisionTarget ? { provisionTarget: mintOpts.provisionTarget } : {}),
+      }),
       card: { id: id.id, name, kind: "endpoint" },
       channels: [],
       consume: false,

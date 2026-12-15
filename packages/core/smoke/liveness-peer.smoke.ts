@@ -46,6 +46,7 @@ import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { connect, credsAuthenticator } from "@nats-io/transport-node";
+import { scopedProvisioner } from "./_scoped-provisioner.js";
 import {
   CotalEndpoint,
   isReachable,
@@ -183,12 +184,7 @@ try {
   await setupSpaceStreams({ servers: SERVERS, space, creds: setupCreds });
 
   // The PROVISIONER endpoint, used only to mint the peer below.
-  const mgr = new CotalEndpoint({
-    space, servers: SERVERS, creds: setupCreds,
-    card: { id: mgrId.id, name: "mgr", kind: "endpoint" },
-    channels: [], consume: false, registerPresence: false, watchPresence: false,
-  });
-  mgr.on("error", (e: Error) => console.error("  ! mgr", e.message));
+  const mgr = scopedProvisioner({ space, servers: SERVERS, auth });
   await mgr.start();
 
   // ---------------------------------------------------------------------------------------------

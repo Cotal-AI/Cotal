@@ -34,6 +34,7 @@ import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { connect, credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
+import { scopedProvisioner } from "../../../packages/core/smoke/_scoped-provisioner.js";
 import {
   ARTIFACT_STORE_KIND, ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, ARTIFACTS_FETCH_CHUNK_COMMAND, artifactBucket, composeSpaceAuth,
   confirmAttach, CotalEndpoint, createBrokerAuth, createSpaceAccountAuth, DEV_OWNER, idFromCreds, isReachable,
@@ -114,10 +115,7 @@ try {
   const provisionerId = newIdentity();
   const provisioner = await mintCreds(auth, provisionerId, "provisioner");
   await setupSpaceStreams({ servers, space, creds: provisioner });
-  const provisionerEp = new CotalEndpoint({ space, servers, creds: provisioner, channels: [], consume: false, registerPresence: false, watchPresence: false,
-    card: { id: provisionerId.id, name: "provisioner", role: "provisioner", kind: "agent" } });
-  provisionerEp.on("error", () => {});
-  endpoints.push(provisionerEp);
+  const provisionerEp = scopedProvisioner({ space, servers, auth });
   await provisionerEp.start();
 
   // ---- 0. the default store is registered by the daemon module alone ----

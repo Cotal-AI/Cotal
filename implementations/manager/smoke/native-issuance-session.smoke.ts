@@ -21,6 +21,7 @@ async function main() {
   const { connect } = await import("@nats-io/transport-node");
   const { startAuthService, grantActor, loadOwnerSecret, deriveOwnerForIdpSubject } = auth;
   const { startHostedAuthFixture } = await import("../../auth/smoke/_hosted-auth-fixture.js");
+  const { scopedProvisioner } = await import("../../../packages/core/smoke/_scoped-provisioner.js");
   const { bootDeliveryDaemon } = await import("./_boot-delivery.js");
   const { nativeRemoteManager } = await import("./_native-remote-manager.js");
   const { nativeAccountConnections } = await import("./_native-account-connections.js");
@@ -103,7 +104,7 @@ async function main() {
     const selected = await resolveService(caller, a.space, "manager", issued, { instanceId: participant.state.instanceId });
     const call = async (command: string, args?: any, target?: any) => { const r = await invokeCommand(caller!, a.space, selected, command, args, { deadlineMs: 25000, ...(target ? { target } : {}) }); assert.equal(r.responder.instanceId, participant!.state.instanceId); return r.reply; };
     const baseline = await exchange({ idpToken: token, actor: "freelance" }); assert.equal(baseline.status, 200);
-    const provisioner = new CotalEndpoint({ space: a.space, servers: fx.servers, creds: await mintCreds(a.auth, newIdentity(), "provisioner"), card: { name: "native-provisioner", kind: "endpoint" }, channels: [], consume: false, registerPresence: false, watchPresence: false, watchChannels: false });
+    const provisioner = scopedProvisioner({ space: a.space, servers: fx.servers, auth: a.auth });
     await provisioner.start();
     try { await provisionAgentDurables(provisioner, { owner, actor: "freelance", lifecycleUid: freelanceUid }); } finally { await provisioner.stop(); }
     freelance = new CotalEndpoint({ space: a.space, servers: fx.servers, bearer: baseline.body.token, sentinelCreds: a.sentinelCreds, lifecycleUid: freelanceUid, channels: [], consume: false, watchPresence: false, watchChannels: false, registerPresence: true, card: { owner, actor: "freelance", name: "freelance", kind: "agent" } });

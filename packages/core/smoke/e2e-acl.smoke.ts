@@ -23,6 +23,7 @@ import { mkdtempSync, writeFileSync, rmSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect, credsAuthenticator } from "@nats-io/transport-node";
+import { scopedProvisioner } from "./_scoped-provisioner.js";
 import {
   createSpaceAuth, serverConfig, mintCreds, newIdentity, isReachable, loadAgentFile,
   setupSpaceStreams, seedChannelRegistry, provisionAgent, mintLifecycleUid, CotalEndpoint,
@@ -90,8 +91,7 @@ try {
   // each agent's allowSubscribe — keyed by id, exactly as ManagedAgent does — and validates joins.
   const allowById = new Map<string, string[]>();
   const uidById = new Map<string, string>(); // each agent's lifecycle uid (SPEC §13.1), keyed by principal dot-form
-  const mgr = new CotalEndpoint({ space, servers: SERVERS, creds: mgrCreds, card: { name: "mgr", kind: "endpoint" }, consume: false, watchPresence: false, registerPresence: false });
-  mgr.on("error", (e) => console.log("mgr err:", e.message));
+  const mgr = scopedProvisioner({ space, servers: SERVERS, auth });
   await mgr.start();
   // Plane-3 host = the server-side delivery daemon (scoped `delivery` cred), NOT the
   // manager — the manager cred no longer carries the Plane-3 inject grants (closure (i)).

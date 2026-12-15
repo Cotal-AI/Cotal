@@ -23,6 +23,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { scopedProvisioner } from "../../../packages/core/smoke/_scoped-provisioner.js";
 import {
   CotalEndpoint, createSpaceAuth, deprovisionAgent, DEV_OWNER, listMembers, memberKey, mintCreds, mintLifecycleUid, newIdentity,
   openMembersRegistry, principalKey, provisionAgent, setupSpaceStreams, type ControlReply, type ControlRequest,
@@ -162,9 +163,7 @@ try {
 
   // 4. A lifecycle's memberships stop changing once its inventory is asked for. The seats stay
   //    connected, as a user-mode seat's bearer can be until the auth plane evicts it.
-  const prov = new CotalEndpoint({ space, servers: broker.servers, creds: await mintCreds(auth, newIdentity(), "provisioner"), channels: [], consume: false, watchPresence: false, registerPresence: false, card: { name: "prov", role: "manager", kind: "endpoint" } });
-  endpoints.push(prov);
-  prov.on("error", () => {});
+  const prov = scopedProvisioner({ space, servers: broker.servers, auth });
   await prov.start();
   const seat = async (name: string, id = newIdentity()) => {
     const uid = mintLifecycleUid();

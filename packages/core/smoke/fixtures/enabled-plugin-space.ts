@@ -17,6 +17,7 @@ import { PLUGIN_CHANNEL_PROJECTION_KEY } from "../../src/plugin-channel-projecti
 import { PLUGIN_CHANNEL_ROOT, pluginChannelStream } from "../../src/plugin-channel-route.js";
 import { pluginChannelSpaceStateSubject } from "../../src/plugin-channel-space-state.js";
 import { pickFreePort } from "../_free-port.js";
+import { scopedProvisioner } from "../_scoped-provisioner.js";
 
 type EndpointOptions = ConstructorParameters<typeof CotalEndpoint>[0];
 
@@ -76,6 +77,7 @@ export async function startEnabledPluginSpace() {
     const provisioner = endpoint({ creds: provisionerCreds, channels: [], consume: false, registerPresence: false, watchPresence: false,
       card: { name: "prov", kind: "endpoint" } });
     await provisioner.start();
+    const scoped = scopedProvisioner({ servers, space, auth });
 
     const mintAgent = async (options: EnabledPluginAgentOptions = {}) => {
       const id = newIdentity();
@@ -85,8 +87,8 @@ export async function startEnabledPluginSpace() {
       const principal = principalKey(DEV_OWNER, actor).key;
       const creds = await mintCreds(auth, id, "agent", { lifecycleUid, pluginChannelsEnabled: !options.legacy,
         allowSubscribe, allowPublish: [...(options.post ?? [])] });
-      await provisioner.provisionDmInbox(DEV_OWNER, actor, lifecycleUid);
-      if (allowSubscribe.length) await provisioner.provisionDlvInbox(DEV_OWNER, actor, lifecycleUid);
+      await scoped.provisionDmInbox(DEV_OWNER, actor, lifecycleUid);
+      if (allowSubscribe.length) await scoped.provisionDlvInbox(DEV_OWNER, actor, lifecycleUid);
       await provisioner.reissueAcl(principal, lifecycleUid, allowSubscribe);
       return { creds, lifecycleUid, owner: DEV_OWNER, actor, principal };
     };

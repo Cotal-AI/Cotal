@@ -4,6 +4,7 @@ import { createServer, request as httpRequest, type Server } from "node:http";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { SignJWT, exportJWK, generateKeyPair } from "jose";
+import { scopedProvisioner } from "../../../packages/core/smoke/_scoped-provisioner.js";
 import { CotalEndpoint, managerBucket, managerLeaseKey, mintCreds, mintLifecycleUid, nativeNkeySigner, newIdentity, provisionAgentDurables, setupSpaceStreams, standaloneConnectOpts, type ManagerLeaseInfo } from "@cotal-ai/core";
 import { encodeUser, fmtCreds } from "@nats-io/jwt";
 import { Kvm } from "@nats-io/kv";
@@ -158,8 +159,7 @@ export async function prepareUpdateParticipant(context: UpdateParticipantContext
     report.participant = { space: account.space, server: fixture.servers, owner, idp: `${origin}/api/auth`, remote: true, selected: true, localManagerStarted: false };
     await context.prepareRecords?.({ server: fixture.servers, space: account.space, auth: account.auth, owner });
     if (observeHostedManager) {
-      const writer = new CotalEndpoint({ space: account.space, servers: fixture.servers, creds: provisioner, channels: [],
-        consume: false, registerPresence: false, watchPresence: false, watchChannels: false, card: { name: "update-provisioner", kind: "endpoint" } });
+      const writer = scopedProvisioner({ space: account.space, servers: fixture.servers, auth: account.auth });
       try {
         await writer.start();
         await provisionAgentDurables(writer, { owner, actor: "cli", lifecycleUid: cliLifecycle });

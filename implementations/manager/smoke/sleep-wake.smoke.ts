@@ -49,6 +49,7 @@ import { processStatFields, processStartToken } from "@cotal-ai/seat";
 import { makeSeatRoot } from "@cotal-ai/smoke-kit";
 import { connect, type NatsConnection } from "@nats-io/transport-node";
 import { Kvm } from "@nats-io/kv";
+import { scopedProvisioner } from "../../../packages/core/smoke/_scoped-provisioner.js";
 import {
   CotalEndpoint,
   DEV_OWNER,
@@ -1632,7 +1633,7 @@ try {
 
   let staticDelivery: Awaited<ReturnType<typeof bootDeliveryDaemon>> | undefined;
   let mgr: FixtureManager | undefined;
-  let provEp: CotalEndpoint | undefined;
+  let provEp: ReturnType<typeof scopedProvisioner> | undefined;
   let peerA: CotalEndpoint | undefined;
   let peerB: CotalEndpoint | undefined;
   let allowEviction = true;
@@ -1677,16 +1678,7 @@ try {
       );
 
     // Ephemeral provisioner endpoint to onboard peer-a and peer-b with real DM/DLV durables + ACL rows
-    provEp = new CotalEndpoint({
-      space: staticSpace,
-      servers: staticBroker.servers,
-      creds: await mintCreds(staticAuth, newIdentity(), "provisioner"),
-      card: { name: "smoke-prov", kind: "endpoint" },
-      consume: false,
-      registerPresence: false,
-      watchPresence: false,
-    });
-    provEp.on("error", () => {});
+    provEp = scopedProvisioner({ space: staticSpace, servers: staticBroker.servers, auth: staticAuth });
     await provEp.start();
 
     // Peer A joins BEFORE sleeper-a spawns so it sees sleeper-a live first.

@@ -1,6 +1,6 @@
 /** The authority plane's managed-agent family: retained-agent validation, managed-agent enrollment and
  *  its verification, prepare-retirement, and the managed runtime check. */
-import { CotalEndpoint, provisionAgentDurables, EpEnvelopeError, mintCreds, newIdentity, type readRunAdmission, mintLifecycleUid, type SpaceAuth, sameManagedGrantCustody } from "@cotal-ai/core";
+import { CotalEndpoint, provisionAgentDurables, provisionTargetFor, EpEnvelopeError, mintCreds, newIdentity, type readRunAdmission, mintLifecycleUid, type SpaceAuth, sameManagedGrantCustody } from "@cotal-ai/core";
 import { authorizeRemoteRetainedAgentValidation } from "./retained-manager-validation.js";
 import { authorizeRemoteManagedAgentEnrollment, resolveRemoteSpawner, authorizeRemoteManagedAgentPrepareRetirement, authorizeRemoteManagedAgentRuntimeCreate, authorizeRemoteManagedAgentRuntimeStatus } from "./managed-agent-enrollment.js";
 import { resolveReadAcl } from "@cotal-ai/core";
@@ -278,7 +278,7 @@ async function provisionManagedAgent({ space, server, onConnection, issuerAuth }
     servers: server,
     onConnection: nc => onConnection?.(nc, `cotal:provisioner:${space}`),
     channels: [],
-    creds: await mintCreds(issuerAuth(), identity, "provisioner"),
+    creds: await mintCreds(issuerAuth(), identity, "provisioner", { provisionTarget: provisionTargetFor(agent, grant) }),
     card: { id: identity.id, name: "provisioner", role: "provisioner", kind: "endpoint" },
     registerPresence: false,
     watchPresence: false,

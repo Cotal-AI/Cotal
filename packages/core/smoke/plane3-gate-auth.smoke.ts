@@ -18,6 +18,7 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { scopedProvisioner } from "./_scoped-provisioner.js";
 import {
   CotalEndpoint,
   isReachable,
@@ -69,15 +70,9 @@ try {
   for (let i = 0; i < 50; i++) { if (await isReachable(SERVERS)) { up = true; break; } await wait(200); }
   if (!up) throw new Error(`auth nats-server did not come up on ${PORT}`);
 
-  const mgrId = newIdentity();
-  const mgrCreds = await mintCreds(auth, mgrId, "provisioner");
+  const mgrCreds = await mintCreds(auth, newIdentity(), "provisioner");
   await setupSpaceStreams({ servers: SERVERS, space, creds: mgrCreds });
-  const mgr = new CotalEndpoint({
-    space, servers: SERVERS, creds: mgrCreds,
-    card: { id: mgrId.id, name: "mgr", kind: "endpoint" },
-    channels: [], consume: false, registerPresence: false, watchPresence: false,
-  });
-  mgr.on("error", (e: Error) => console.error("  ! mgr", e.message));
+  const mgr = scopedProvisioner({ space, servers: SERVERS, auth });
   await mgr.start();
   // The provisioner cred (`mgr`) can onboard but CANNOT publish chat (least-privilege split, PR 1.5).
   // Posts ride a separate `operator` cred (like plane3-auth's poster); the daemon's fan-out reads CHAT.

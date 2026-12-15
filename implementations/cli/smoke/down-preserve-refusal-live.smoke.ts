@@ -23,7 +23,8 @@
 import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve as resolvePath } from "node:path";
-import { CotalEndpoint, mintCreds, mintLifecycleUid, newIdentity, provisionAgent } from "@cotal-ai/core";
+import { scopedProvisioner } from "../../../packages/core/smoke/_scoped-provisioner.js";
+import { mintLifecycleUid, newIdentity, provisionAgent } from "@cotal-ai/core";
 import { acquireMaintenanceLock, getSpaceAuth, readMaintenanceJournal, releaseMaintenanceLock, workspaceSecretStore } from "@cotal-ai/workspace";
 import { assertSmokeSandboxDown, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { makeScratch, assertScratchHeld } from "../../../bin/smoke/_scratch.js";
@@ -144,8 +145,7 @@ try {
   const identity = newIdentity();
   const lifecycleUid = mintLifecycleUid();
   const credsFile = join(root, "bystander.creds");
-  const provisioner = new CotalEndpoint({ space, servers: server, creds: await mintCreds(auth!, newIdentity(), "provisioner"), channels: [], consume: false, watchPresence: false, registerPresence: false, card: { name: "prov", role: "manager", kind: "endpoint" } });
-  provisioner.on("error", () => {});
+  const provisioner = scopedProvisioner({ space, servers: server, auth: auth! });
   await provisioner.start();
   try { writeFileSync(credsFile, await provisionAgent(provisioner, auth!, identity, { lifecycleUid }), { mode: 0o600 }); }
   finally { await provisioner.stop(); }

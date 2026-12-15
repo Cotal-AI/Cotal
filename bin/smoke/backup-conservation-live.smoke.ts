@@ -26,6 +26,7 @@ import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { connect, type NatsConnection } from "@nats-io/transport-node";
+import { scopedProvisioner } from "../../packages/core/smoke/_scoped-provisioner.js";
 import {
   CotalEndpoint,
   DEV_OWNER,
@@ -241,14 +242,7 @@ function memberEndpoint(mesh: Mesh, identity: Identity, creds: string, uid: stri
  *  and one unresolved TASK item, neither ever delivered — so a post-cut replay is immediate and the
  *  test never has to wait out a 60s canonical ack_wait to observe at-least-once. */
 async function seedPlane3State(mesh: Mesh, auth: SpaceAuth, sampler: Sampler): Promise<{ identity: Identity; creds: string; uid: string }> {
-  const provisioner = new CotalEndpoint({
-    space: mesh.space,
-    servers: mesh.server,
-    creds: await mintCreds(auth, newIdentity(), "provisioner"),
-    card: { name: "provisioner", kind: "endpoint" },
-    channels: [], consume: false, registerPresence: false, watchPresence: false, watchChannels: false,
-  });
-  provisioner.on("error", () => {});
+  const provisioner = scopedProvisioner({ space: mesh.space, servers: mesh.server, auth });
   await provisioner.start();
   const identity = newIdentity();
   const uid = mintLifecycleUid();

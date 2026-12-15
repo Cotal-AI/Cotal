@@ -12,6 +12,7 @@ import { connect, credsAuthenticator, NoRespondersError, RequestError, type Nats
 import { jetstreamManager } from "@nats-io/jetstream";
 import { encodeUser } from "@nats-io/jwt";
 import { fromPublic, fromSeed } from "@nats-io/nkeys";
+import { scopedProvisioner } from "../../../packages/core/smoke/_scoped-provisioner.js";
 import {
   CONTROL_DELIVERY, CotalEndpoint, DEV_OWNER, INBOX_READER_DURABLE, composeSpaceAuth, controlServiceSubject, createBrokerAuth,
   createSpaceAccountAuth, credsFromJwt, dlvDurable, dlvStream, inboxStream, isConsumerNotFound, isReachable, mintAccountCensusCreds,
@@ -162,9 +163,8 @@ try {
   check("the lane answers a delivery control request", await firstAsk.ask() === "answered");
   await drop(firstAsk.nc);
 
-  const provisioner = new CotalEndpoint({ space: spaces[0]!, servers, creds: await mintCreds(auths[0]!, newIdentity(), "provisioner"),
-    card: { name: "fixture-provisioner", kind: "endpoint" }, channels: [], consume: false, registerPresence: false, watchPresence: false });
-  provisioner.on("error", () => {}); endpoints.push(provisioner); await provisioner.start();
+  const provisioner = scopedProvisioner({ space: spaces[0]!, servers, auth: auths[0]! });
+  await provisioner.start();
   const member = { id: newIdentity(), uid: mintLifecycleUid() }, sender = { id: newIdentity(), uid: mintLifecycleUid() };
   for (const who of [member, sender])
     await provisionAgentDurables(provisioner, { owner: DEV_OWNER, actor: who.id.id, lifecycleUid: who.uid }, { subscribe: ["review"], allowSubscribe: ["review"], allowPublish: ["review"] });
@@ -217,7 +217,7 @@ try {
   }, 120_000);
   console.log(`    inbox reader readings over ${Date.now() - settleStarted} ms: ${readings.join(" | ")}`);
   check("the lane's inbox reader has no pending and no unacknowledged entry before the close", drained, readings);
-  await stop(provisioner); await drop(watch);
+  await provisioner.stop(); await drop(watch);
   const beforeClose = await owned(laneA, planeA), nativeBeforeClose = await census(0), siblingBefore = JSON.stringify(await owned(laneB, planeB));
   check("with the fixture's own clients gone, the lane and the plane again hold the account's complete native census", sameIds(beforeClose, nativeBeforeClose), show(beforeClose, nativeBeforeClose));
   await planeA.close();

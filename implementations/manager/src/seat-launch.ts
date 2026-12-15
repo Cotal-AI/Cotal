@@ -2,7 +2,7 @@ import type { ExecutionConnector } from "./execution-connector.js";
 import { accessSync, constants, existsSync, lstatSync, realpathSync, statSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { isAbsolute, join, sep } from "node:path";
-import { agentFilePath, assertLifecycleToken, assertValidChannel, DEFAULT_SERVER, digestIdToken, EpEnvelopeError, eventChannel, eventChannelPrincipal, grantOverreach, grantParts, isIssuedCaller, issuedSpawnerStanding, MAX_SCHEDULE_MS, parsePersonaEndpoints, personaDir, personaLinkTarget, principalKey, registry, rejectionText, renderOnceTask, resolveReadAcl, runDriverCaller, shownSpawner, withIssuerSession, type AgentDef, type Connector, type ControlReply, type CotalEndpoint, type DelegatedGrant, type EpCaller, type EpCapability, type GrantOverreach, type InlinePersona, type IssuedStore, type IssuedSubjectPermissions, type LaunchOpts, type LifecycleStateTransport, type RunAdmission, type RunRevocation } from "@cotal-ai/core";
+import { agentFilePath, assertLifecycleToken, assertValidChannel, DEFAULT_SERVER, digestIdToken, EpEnvelopeError, eventChannel, eventChannelPrincipal, grantOverreach, grantParts, isIssuedCaller, issuedSpawnerStanding, MAX_SCHEDULE_MS, parsePersonaEndpoints, personaDir, personaLinkTarget, principalKey, registry, rejectionText, renderOnceTask, resolveReadAcl, runDriverCaller, shownSpawner, withIssuerSession, type AgentDef, type Connector, type ControlReply, type CotalEndpoint, type DelegatedGrant, type EpCaller, type EpCapability, type GrantOverreach, type InlinePersona, type IssuedStore, type IssuedSubjectPermissions, type LaunchOpts, type LifecycleStateTransport, type ProvisionTarget, type RunAdmission, type RunRevocation } from "@cotal-ai/core";
 import { loadTrustCheckedPersona, manifestExtensionNames, manifestPersonaLaunchOptionsRefusal, PersonaSourceError, resolveAgentType } from "@cotal-ai/workspace";
 import type { KV } from "@nats-io/kv";
 import { inlinePersonaDir } from "./launch.js";
@@ -210,7 +210,7 @@ export interface SeatLaunchDeps {
   watchOnceExit: (...args: Parameters<Manager["watchOnceExit"]>) => ReturnType<Manager["watchOnceExit"]>;
   withIssuer: <T>(fn: (i: { store: IssuedStore; accepted: KV }) => Promise<T>) => Promise<T>;
   withLifecycleExecutor: <T>(pin: { owner: string; actor: string; lifecycleUid: string; alias: string }, fn: (t: LifecycleStateTransport) => Promise<T>) => Promise<T>;
-  withProvisioner: <T>(fn: (prov: CotalEndpoint) => Promise<T>) => Promise<T>;
+  withProvisioner: <T>(fn: (prov: CotalEndpoint) => Promise<T>, provisionTarget?: ProvisionTarget) => Promise<T>;
 }
 
 /** Builds the {@link SeatLaunchDeps} for a Manager. It reads Manager members by name at each use, so a
@@ -261,7 +261,7 @@ export function seatLaunchDeps(m: Manager): SeatLaunchDeps {
     watchOnceExit: (...args) => m["watchOnceExit"](...args),
     withIssuer: (fn) => m["withIssuer"](fn),
     withLifecycleExecutor: (pin, fn) => m["withLifecycleExecutor"](pin, fn),
-    withProvisioner: (fn) => m["withProvisioner"](fn),
+    withProvisioner: (fn, provisionTarget) => m["withProvisioner"](fn, provisionTarget),
   };
 }
 

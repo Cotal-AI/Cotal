@@ -15,7 +15,6 @@ import { createConnection } from "node:net";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { connect, credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import {
   controlCall,
   CotalEndpoint,
@@ -34,6 +33,7 @@ import {
   type ControlEndpoint,
   type Presence,
 } from "@cotal-ai/core";
+import { scopedProvisioner, withTargetProvisionerJsm } from "../../../packages/core/smoke/_scoped-provisioner.js";
 import { emitSentinel, freePort, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
 const pkgRoot = resolve(import.meta.dirname, "..");
@@ -251,8 +251,7 @@ writeFileSync(join(root, "server.conf"), serverConfig(auth, [auth], { transport:
 const srv = spawn("nats-server", ["-c", join(root, "server.conf")], { stdio: "ignore" });
 const releaseBroker = teardownOnSignal(srv, root);
 
-let prov: CotalEndpoint | undefined;
-let provNc: NatsConnection | undefined;
+let prov: ReturnType<typeof scopedProvisioner> | undefined;
 let peer: CotalEndpoint | undefined;
 let seatProc: ChildProcess | undefined;
 let seatOffProc: ChildProcess | undefined;
@@ -275,23 +274,10 @@ try {
   }
   if (!up) throw new Error("auth nats-server did not come up");
 
-  const provId = newIdentity();
-  const provCreds = await mintCreds(auth, provId, "provisioner");
+  const provCreds = await mintCreds(auth, newIdentity(), "provisioner");
   await setupSpaceStreams({ servers: SERVERS, space, creds: provCreds });
-  prov = new CotalEndpoint({
-    space, servers: SERVERS, creds: provCreds,
-    card: { id: provId.id, name: "prov", kind: "endpoint" },
-    channels: [], consume: false, registerPresence: false, watchPresence: false, watchChannels: false,
-  });
-  prov.on("error", () => {});
+  prov = scopedProvisioner({ space, servers: SERVERS, auth });
   await prov.start();
-
-  provNc = await connect({
-    servers: SERVERS,
-    authenticator: credsAuthenticator(new TextEncoder().encode(provCreds)),
-    inboxPrefix: `_INBOX_${provId.id}`,
-    maxReconnectAttempts: 0,
-  });
 
   const peerId = newIdentity();
   const peerUid = mintLifecycleUid();
@@ -320,12 +306,17 @@ try {
   const transcriptPath = join(root, `${sessionId}.jsonl`);
   writeFileSync(transcriptPath, "", { mode: 0o600 });
 
-  const pendingDmCount = async (): Promise<number> => {
-    const subj = `$JS.API.CONSUMER.INFO.${dmStream(space)}.${dmDurable(DEV_OWNER, seatId.id, seatUid)}`;
-    const reply = await provNc!.request(subj, new Uint8Array(0), { timeout: 3_000 });
-    const parsed = JSON.parse(new TextDecoder().decode(reply.data)) as { num_pending?: number; num_ack_pending?: number };
-    return (parsed.num_pending ?? 0) + (parsed.num_ack_pending ?? 0);
-  };
+  const pendingDmCount = (): Promise<number> =>
+    withTargetProvisionerJsm(
+      { servers: SERVERS, space, auth },
+      { owner: DEV_OWNER, actor: seatId.id, lifecycleUid: seatUid },
+      async (_jsm, nc) => {
+        const subj = `$JS.API.CONSUMER.INFO.${dmStream(space)}.${dmDurable(DEV_OWNER, seatId.id, seatUid)}`;
+        const reply = await nc.request(subj, new Uint8Array(0), { timeout: 3_000 });
+        const parsed = JSON.parse(new TextDecoder().decode(reply.data)) as { num_pending?: number; num_ack_pending?: number };
+        return (parsed.num_pending ?? 0) + (parsed.num_ack_pending ?? 0);
+      },
+    );
   const rosterRow = (): Presence | undefined => peer!.getRoster().find((p) => p.card.name === seatName);
 
   const hookEnv = {
@@ -628,7 +619,6 @@ try {
   }
   await peer?.stop().catch(() => {});
   await prov?.stop().catch(() => {});
-  await provNc?.drain().catch(() => {});
   await killAndAwaitExit(srv);
   releaseBroker();
   rmSync(sockDir, { recursive: true, force: true });

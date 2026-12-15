@@ -24,6 +24,7 @@ import { join } from "node:path";
 import { jetstream, jetstreamManager, type JetStreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import { connect, headers, nanos, type NatsConnection } from "@nats-io/transport-node";
+import { scopedProvisioner, withTargetProvisionerJsm } from "./_scoped-provisioner.js";
 import {
   CHAT_HISTORY_DEFAULT,
   CotalEndpoint,
@@ -214,9 +215,9 @@ try {
   // A removed sequence does not record its subject, so stream state cannot tell this channel's
   // eviction from another channel's removal. SPEC §4 bounds the durable guarantee by the limit.
   console.log("\ndurable join catch-up over the stream's limits (auth mode):");
-  const mgr = new CotalEndpoint({ space: S, servers: authBroker.servers, creds: provisioner, channels: [], consume: false, watchPresence: false, registerPresence: false, card: { name: "prov", role: "manager", kind: "endpoint" } });
+  const mgr = scopedProvisioner({ space: S, servers: authBroker.servers, auth });
   const daemon = new CotalEndpoint({ space: S, servers: daemonHop.servers, creds: await mintCreds(auth, newIdentity(), "delivery"), channels: [], consume: false, watchPresence: true, registerPresence: false, card: { name: "delivery", role: "delivery", kind: "endpoint" } });
-  for (const ep of [mgr, daemon]) { ep.on("error", () => {}); await ep.start(); endpoints.push(ep); }
+  daemon.on("error", () => {}); await daemon.start(); endpoints.push(daemon);
   await daemon.startPlane3((owner, lifecycleUid) => daemon.aclForOwner(owner, lifecycleUid));
   const posterId = newIdentity(), posterUid = mintLifecycleUid();
   const joinChannels = ["elsewhere", "held", "full", "fam.full", "capped", "gone"];
@@ -313,7 +314,11 @@ try {
     const subject = dlvSubject(S, DEV_OWNER, id.id, uid);
     const stored = async () => (await jsm.streams.info(dlvStream(S), { subjects_filter: subject })).state.subjects?.[subject] ?? 0;
     /** Copies its durable has not delivered yet. The store also keeps the ones it acknowledged. */
-    const unread = async () => (await jsm.consumers.info(dlvStream(S), dlvDurable(DEV_OWNER, id.id, uid))).num_pending;
+    const unread = () => withTargetProvisionerJsm(
+      { space: S, servers: authBroker.servers, auth },
+      { owner: DEV_OWNER, actor: id.id, lifecycleUid: uid, includeDlv: true, consumerInfoOnly: true },
+      async (j) => (await j.consumers.info(dlvStream(S), dlvDurable(DEV_OWNER, id.id, uid))).num_pending,
+    );
     /** Connects, reads until `last` arrives, and returns the limits each notice carried. */
     const read = async (last: string) => {
       const ep = new CotalEndpoint({ space: S, servers: authBroker.servers, creds, channels: [], lifecycleUid: uid, heartbeatMs: 500, ttlMs: 2000, card: { id: id.id, name: `stamp-${channel || "raw"}`, kind: "agent" } });

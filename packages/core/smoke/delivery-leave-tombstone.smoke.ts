@@ -12,6 +12,7 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { scopedProvisioner } from "./_scoped-provisioner.js";
 import { CotalEndpoint, isReachable, createSpaceAuth, mintCreds, provisionAgent, mintLifecycleUid, serverConfig, newIdentity, setupSpaceStreams, principalKey, DEV_OWNER } from "../src/index.js";
 import { pickFreePort } from "./_free-port.js";
 import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
@@ -33,7 +34,7 @@ writeFileSync(join(dir, "server.conf"), serverConfig(auth, [auth], { transport: 
 const srv = spawn("nats-server", ["-c", join(dir, "server.conf")], { stdio: "ignore" });
 const releaseBroker = teardownOnSignal(srv, dir);
 
-let mgr: CotalEndpoint | undefined, daemon: CotalEndpoint | undefined, agent: CotalEndpoint | undefined;
+let mgr: ReturnType<typeof scopedProvisioner> | undefined, daemon: CotalEndpoint | undefined, agent: CotalEndpoint | undefined;
 try {
   let up = false;
   for (let i = 0; i < 50; i++) { if (await isReachable(SERVERS)) { up = true; break; } await wait(200); }
@@ -42,8 +43,8 @@ try {
   await setupSpaceStreams({ servers: SERVERS, space, creds: mgrCreds });
 
   // Privileged provisioner endpoint (allow-all) — writes + narrows the ACL registry (a manager-cred job).
-  mgr = new CotalEndpoint({ space, servers: SERVERS, creds: mgrCreds, channels: [], consume: false, watchPresence: false, registerPresence: false, card: { name: "prov", role: "manager", kind: "endpoint" } });
-  mgr.on("error", () => {}); await mgr.start();
+  mgr = scopedProvisioner({ space, servers: SERVERS, auth });
+  await mgr.start();
 
   // Delivery daemon — hosts Plane-3 + serves ctl.delivery (validates join against the ACL registry).
   daemon = new CotalEndpoint({ space, servers: SERVERS, creds: await mintCreds(auth, newIdentity(), "delivery"), channels: [], consume: false, watchPresence: true, registerPresence: false, card: { name: "delivery", role: "delivery", kind: "endpoint" } });

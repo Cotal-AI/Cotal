@@ -363,6 +363,7 @@
     "smoke:evict-live:auth": "tsx packages/core/smoke/evict-live-auth.smoke.ts",
     "smoke:deprovision": "tsx packages/core/smoke/deprovision-agent-auth.smoke.ts",
     "smoke:provision-stream-info": "tsx packages/core/smoke/provision-stream-info.smoke.ts",
+    "smoke:provisioner-consumer-bounds": "tsx packages/core/smoke/provisioner-consumer-bounds.smoke.ts",
     "smoke:attention": "tsx extensions/connector-core/smoke/attention.smoke.ts",
     "smoke:focus-drop-exhaustion": "tsx extensions/connector-core/smoke/focus-drop-exhaustion.smoke.ts",
     "smoke:focus-exclusion-mention": "tsx extensions/connector-core/smoke/focus-exclusion-mention.smoke.ts",

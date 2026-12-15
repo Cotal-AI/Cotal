@@ -24,6 +24,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect, credsAuthenticator } from "@nats-io/transport-node";
 import { jetstream } from "@nats-io/jetstream";
+import { scopedProvisioner } from "./_scoped-provisioner.js";
 import {
   CotalEndpoint,
   isReachable,
@@ -90,12 +91,7 @@ try {
 
   const mgrCreds = await mintCreds(auth, newIdentity(), "provisioner");
   await setupSpaceStreams({ servers: SERVERS, space, creds: mgrCreds });
-  const pub = new CotalEndpoint({
-    space, servers: SERVERS, creds: mgrCreds,
-    card: { name: "pub", kind: "endpoint" },
-    consume: false, registerPresence: false, watchPresence: false, heartbeatMs: 300, ttlMs: 1500,
-  });
-  pub.on("error", (e: Error) => console.error("  ! pub", e.message));
+  const pub = scopedProvisioner({ space, servers: SERVERS, auth });
   await pub.start();
   // The provisioner cred (`pub`) onboards agents but CANNOT publish chat (least-privilege split, PR 1.5).
   // Posts ride a separate `operator` cred (`poster`), like the sibling self-serve-join-auth's poster.

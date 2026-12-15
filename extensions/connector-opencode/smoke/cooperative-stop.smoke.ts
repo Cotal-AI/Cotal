@@ -39,6 +39,7 @@ import { CONTROL_PROTOCOL_VERSION, controlCall } from "@cotal-ai/core";
 import { controlFromEnv } from "@cotal-ai/connector-core";
 import { opencodeConnector } from "../src/extension.js";
 import { pickFreePort } from "./_free-port.js";
+import { scopedProvisioner } from "../../../packages/core/smoke/_scoped-provisioner.js";
 import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
 // An OS-assigned free port (see _free-port.ts): a Windows-reserved port makes nats-server fail to bind.
@@ -100,7 +101,7 @@ writeFileSync(join(dir, "server.conf"), serverConfig(auth, [auth], { transport: 
 const srv = spawn("nats-server", ["-c", join(dir, "server.conf")], { stdio: "ignore" });
 const releaseBroker = teardownOnSignal(srv, dir);
 
-let mgr: CotalEndpoint | undefined;
+let mgr: ReturnType<typeof scopedProvisioner> | undefined;
 let watcher: CotalEndpoint | undefined;
 let probe: ReturnType<typeof spawn> | undefined;
 let toolProbe: ReturnType<typeof spawn> | undefined;
@@ -126,17 +127,7 @@ try {
 
   const mgrCreds = await mintCreds(auth, newIdentity(), "provisioner");
   await setupSpaceStreams({ servers: SERVERS, space, creds: mgrCreds });
-  mgr = new CotalEndpoint({
-    space,
-    servers: SERVERS,
-    creds: mgrCreds,
-    card: { name: "mgr", kind: "endpoint" },
-    consume: false,
-    registerPresence: false,
-    watchPresence: false,
-    heartbeatMs: 300,
-    ttlMs: 1500,
-  });
+  mgr = scopedProvisioner({ space, servers: SERVERS, auth });
   await mgr.start();
 
   const acl = { subscribe: ["general"], allowSubscribe: ["general"], allowPublish: ["general"] };

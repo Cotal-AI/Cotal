@@ -29,6 +29,7 @@ import {
   setupSpaceStreams, type Presence, type PresenceEvent,
 } from "../src/index.js";
 import { pickFreePort } from "./_free-port.js";
+import { scopedProvisioner } from "./_scoped-provisioner.js";
 import { SMOKE_BROKER_TOKEN, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
 let cells = 0;
@@ -197,8 +198,7 @@ try {
 
     const provCreds = await mintCreds(auth, newIdentity(), "provisioner");
     await setupSpaceStreams({ servers, space, creds: provCreds });
-    const prov = new CotalEndpoint({ space, servers, creds: provCreds, channels: [], consume: false, watchPresence: false, registerPresence: false, watchChannels: false, card: { name: "prov", role: "manager", kind: "endpoint" } });
-    prov.on("error", () => {});
+    const prov = scopedProvisioner({ space, servers, auth });
     await prov.start();
     const seat = async (name: string): Promise<CotalEndpoint> => {
       const identity = newIdentity();

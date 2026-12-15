@@ -23,6 +23,7 @@ import { join, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { connect, credsAuthenticator } from "@nats-io/transport-node";
 import { jetstreamManager, JetStreamApiError, JetStreamApiCodes } from "@nats-io/jetstream";
+import { withTargetProvisionerJsm } from "../../../packages/core/smoke/_scoped-provisioner.js";
 import {
   isReachable, createSpaceAuth, mintCreds, serverConfig, newIdentity, setupSpaceStreams,
   openAclRegistry, readAcl, dmStream, dlvStream, dmDurable, dlvDurable, DEV_OWNER, principalKey,
@@ -85,8 +86,13 @@ async function inspect<T>(fn: (jsm: Awaited<ReturnType<typeof jetstreamManager>>
   const nc = await connect({ servers: SERVERS, authenticator: credsAuthenticator(new TextEncoder().encode(provCreds)), inboxPrefix: `_INBOX_${provId.id}`, maxReconnectAttempts: 0 });
   try { return await fn(await jetstreamManager(nc), nc); } finally { await nc.drain().catch(() => {}); }
 }
-const consumerExists = (stream: string, name: string) =>
-  inspect(async (jsm) => {
+const consumerExists = (stream: string, name: string) => {
+  const m = name.match(/^(dm|dlv)_([^-]+)-([^-]+)-([^-]+)$/);
+  if (!m) throw new Error(`unexpected consumer name: ${name}`);
+  const target = m[1] === "dlv"
+    ? { owner: m[2]!, actor: m[3]!, lifecycleUid: m[4]!, includeDlv: true as const, consumerInfoOnly: true as const }
+    : { owner: m[2]!, actor: m[3]!, lifecycleUid: m[4]! };
+  return withTargetProvisionerJsm({ servers: SERVERS, space, auth }, target, async (jsm) => {
     try {
       await jsm.consumers.info(stream, name);
       return true;
@@ -95,6 +101,7 @@ const consumerExists = (stream: string, name: string) =>
       throw e;
     }
   });
+};
 const localPrincipal = (id: string) => principalKey(DEV_OWNER, id).key;
 const aclPresent = (id: string, uid: string) => inspect(async (_j, nc) => (await readAcl(await openAclRegistry(nc, space), localPrincipal(id), uid)) !== undefined);
 const credsFile = (name: string, uid: string) => agentLifecycleSecretFilePaths(workspaceRoot, space, name, uid).creds;

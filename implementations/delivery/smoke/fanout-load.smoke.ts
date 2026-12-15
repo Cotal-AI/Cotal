@@ -54,6 +54,7 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { getHeapSpaceStatistics, writeHeapSnapshot } from "node:v8";
 import { jetstreamManager } from "@nats-io/jetstream";
+import { scopedProvisioner } from "../../../packages/core/smoke/_scoped-provisioner.js";
 import {
   CotalEndpoint, chatStream, composeSpaceAuth, createBrokerAuth, createSpaceAccountAuth, dlvStream, inboxStream,
   isReachable, mintCreds, mintLifecycleUid, mintMembershipObserverCreds, newIdentity, provisionAgent, serverConfig,
@@ -365,8 +366,7 @@ try {
   const ready = await ask(daemon, undefined, "ready");
   if (ready.ready !== "ready") throw new Error(`delivery service reported ${String(ready.ready)}, not ready`);
 
-  const prov = new CotalEndpoint({ space, servers: SERVERS, creds: provCreds, channels: [], consume: false, watchPresence: false, registerPresence: false, watchChannels: false, card: { name: "prov", role: "manager", kind: "endpoint" } });
-  prov.on("error", () => {});
+  const prov = scopedProvisioner({ space, servers: SERVERS, auth });
   await prov.start();
   const members: MemberSpec[] = [];
   for (let i = 0; i < MEMBERS; i++) {

@@ -86,6 +86,7 @@ type CotalMessage = import("@cotal-ai/core").CotalMessage;
 const { agentSecretFilePaths, authDir, canonicalRoot, saveSpaceAuth, recordMesh } = await import("@cotal-ai/workspace");
 const { credsClaims } = await import("@cotal-ai/core");
 const { bootBroker } = await import("../../manager/smoke/_boot-broker.js");
+const { scopedProvisioner } = await import("../../../packages/core/smoke/_scoped-provisioner.js");
 
 let pass = 0;
 const check = (name: string, cond: boolean, extra?: unknown) => {
@@ -199,10 +200,7 @@ try {
   // A second, ordinary peer that will DM and anycast the minted identity. Provisioned the launcher
   // way (the control): its footprint is what --provision must reproduce for the minted one.
   const peerIdent = newIdentity();
-  const prov = new CotalEndpoint({
-    space: SPACE, servers: broker.servers, creds: provisioner,
-    card: { name: "prov", kind: "endpoint" }, consume: false, watchPresence: false, registerPresence: false,
-  });
+  const prov = scopedProvisioner({ space: SPACE, servers: broker.servers, auth });
   await prov.start();
   const peerCreds = await provisionAgent(prov, auth, peerIdent, {
     subscribe: ["general"], allowSubscribe: ["general", "fix.x"], allowPublish: ["general", "fix.x"], lifecycleUid: mintLifecycleUid(),

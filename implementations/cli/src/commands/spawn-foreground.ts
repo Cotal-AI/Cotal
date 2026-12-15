@@ -7,6 +7,7 @@ import {
   newIdentity,
   principalKey,
   provisionAgentDurables,
+  provisionTargetFor,
   resolveAuthProvider,
   runAgentBearer,
   acquireLock,
@@ -337,6 +338,10 @@ export async function provisionUserForeground(
         allowSubscribe: opts.allowSubscribe,
         role: opts.role,
         ...(opts.liveOnly ? { durableMembership: false } : {}),
+      }), provisionTargetFor({ owner, actor: name, lifecycleUid: opts.lifecycleUid }, {
+        subscribe: opts.subscribe,
+        allowSubscribe: opts.allowSubscribe,
+        role: opts.role,
       }));
     // The store holds the source of truth; the bearer re-exec (`--token-file`) and the launch's
     // sentinel handoff read FILES — materialize both at the canonical paths (byte-identical
