@@ -8,6 +8,6 @@ polkit.addRule(function (action, subject) {
     }
     if (unit === "cotal-package-update@admin-install.service" || unit === "cotal-package-update@enable.service" ||
         unit === "cotal-package-update@disable.service") {
-        return polkit.Result.AUTH_ADMIN_KEEP;
+        return polkit.Result.AUTH_ADMIN;
     }
 });
