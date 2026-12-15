@@ -32,6 +32,7 @@ import {
   loadMeshes,
   localProcessPath,
   readMaintenanceJournal,
+  parseResumeInventory,
   readMaintenanceResumeDocument,
   readPreservationCommitIntent,
   readPreservationPrepareIntent,
@@ -242,7 +243,7 @@ export async function preserveStateDown(storeOverride?: string, sessionStores: r
           // before finishing forward; if the broker is already gone we cannot check, but preserving the
           // cut still beats deleting it. Then journal cut-committed and finish WITHOUT the dead manager.
           if (await isReachable(mesh.server)) {
-            const retained = retainedPrincipalKeys(readMaintenanceResumeDocument(root, existing.resume).inventory);
+            const retained = retainedPrincipalKeys(parseResumeInventory(attemptId, readMaintenanceResumeDocument(root, existing.resume).inventory));
             if (retained.size) {
               const stillLive = (await readPresenceWithoutConsumer(mesh.space, mesh.server))
                 .roster.filter((presence) => retained.has(presence.card.id)).map((presence) => presence.card.id);
@@ -469,7 +470,7 @@ export async function preserveStateDown(storeOverride?: string, sessionStores: r
     // (`commitPreservation` above returned state "preserved" with no failures) and the whole stack
     // is down, so nothing is writing to a working tree or a transcript. A capture any earlier races
     // the harness by construction.
-    const captured = await captureSeatCheckpoints(root, mesh.space, resume, seatCheckpointDir(root, attemptId), sessionStores);
+    const captured = await captureSeatCheckpoints(root, mesh.space, attemptId, resume, seatCheckpointDir(root, attemptId), sessionStores);
     completeMaintenanceCut(lock, {
       attemptId,
       observedAt: new Date().toISOString(),
@@ -513,18 +514,17 @@ export function assertSeatsCheckpointable(inventory: unknown): void {
 export async function captureSeatCheckpoints(
   root: string,
   space: string,
+  attemptId: string,
   resume: MaintenanceResumeDescriptor,
   destination: string,
   sessionStores: readonly string[],
 ): Promise<SeatCheckpoint[]> {
-  const document = readMaintenanceResumeDocument(root, resume);
-  const inventory = document.inventory as { agents?: ManagerResumeAgentShape[] } | undefined;
-  const agents = inventory?.agents ?? [];
+  const agents = parseResumeInventory(attemptId, readMaintenanceResumeDocument(root, resume).inventory).agents;
   const sealed: SeatCheckpoint[] = [];
   for (const entry of agents) {
     // Re-asserted over the document that was actually written, not the plan read at prepare time.
     assertSeatsCheckpointable({ agents: [entry] });
-    const cwd = entry.launch.cwd as string;
+    const cwd = entry.launch.cwd;
     // The generation this cut is taken at, from what this host holds. A destination claims the
     // successor by exclusive create before it launches anything.
     const held = loadSeatWriterGeneration(root, space, entry.name);
@@ -542,8 +542,7 @@ export async function captureSeatCheckpoints(
       workspaceRoot: root,
       profile: {
         configSha256: entry.launch.source.configSha256,
-        ...(entry.launch.source.manifestSha256 ? { manifestSha256: entry.launch.source.manifestSha256 } : {}),
-        ...(entry.launch.source.hash ? { hash: entry.launch.source.hash } : {}),
+        ...(entry.launch.source.kind === "manifest" ? { manifestSha256: entry.launch.source.manifestSha256, hash: entry.launch.source.hash } : {}),
       },
       connector,
       ...(entry.launch.sessionId ? { sessionId: entry.launch.sessionId } : {}),

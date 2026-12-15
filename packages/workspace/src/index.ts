@@ -105,6 +105,19 @@ export * from "./service-target.js";
 export * from "./service-extension-metadata.js";
 export * from "./endpoint-contract.js";
 export * from "./mesh-manifest-schema.js";
+export {
+  MAX_RESUME_COMMIT_BYTES,
+  MAX_RESUME_CONTROL_BYTES,
+  parseResumeCommitArgs,
+  parseResumeControlArgs,
+  parseResumeFinalizeArgs,
+  parseResumeInventory,
+  resumeAgentSchema,
+  resumeAgentUidSchema,
+  resumeDigestSchema,
+  resumeLabelSchema,
+  type ResumeInventory,
+} from "./resume-inventory.js";
 export * from "./launch-persona.js";
 
 export {
