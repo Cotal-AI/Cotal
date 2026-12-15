@@ -217,3 +217,21 @@ test("latest with no read out returns at once and starts none", async () => {
   await reader.latest!();
   assert.equal(reads, 0);
 });
+
+// A check waiting on the read that is out is released when that read ends, even if what the reader calls on its answer throws:
+// otherwise Fix in Connection would stay on its progress line.
+for (const throwing of ["changed", "valid", "settled"] as const) {
+  test(`a waiting check is released when the current read ends, even if ${throwing} throws`, async () => {
+    let resolve!: (answer: Record<string, unknown>) => void;
+    const boom = (name: string) => () => { if (name === throwing) throw new Error(`${name} failed`); };
+    const refresh = answeringReader(() => new Promise(r => { resolve = r; }), boom("changed"), boom("settled"), boom("valid"));
+    const reader = refresh as typeof refresh & Answering;
+    const read = refresh().catch(() => {});
+    let released = false;
+    const waited = reader.latest!().then(() => { released = true; });
+    resolve(another);
+    await read;
+    await Promise.race([waited, new Promise<void>(r => setTimeout(r, 50))]);
+    assert.equal(released, true, "the waiting check is released");
+  });
+}
