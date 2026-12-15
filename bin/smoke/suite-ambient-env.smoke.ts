@@ -764,6 +764,10 @@ const REVIEWED: Record<string, string> = {
     "the spread only saves process.env for restoration around an in-process unit render; every child is spawned with the suite's own private env object, and the snapshot is never passed to a child",
   "packages/workspace/smoke/win32-creation-native.smoke.ts":
     "the spread only saves process.env for restoration in finally; coldOsEnvironment(before) replaces process.env before any child is spawned, and the snapshot is never passed to a child",
+  "bin/smoke/fixtures/legacy-rig-codex.mjs":
+    "the stand-in for the program the shipped connector execs, so its environment is the seat's launch environment by design; it uses COTAL_MCP_TOKEN only as the bearer to the URL it was given and never prints it (:24, :30-37); it starts the fake codex with that environment plus FAKE_CODEX_LOG and FAKE_CODEX_END_MARK, the fake journals an env row naming each COTAL_ variable other than the token and the seat's own attribution names (fake-codex.mjs:95-103, :158-163), and codex-live-move.smoke.ts:761-762 requires at least one env row and no name in any of them",
+  "implementations/manager/smoke/legacy-session-recovery.smoke.ts":
+    "the spread only saves process.env for restoration in finally; every key is deleted, PATH, HOME, TMPDIR and the case's own names are added back, and the saved copy is written back, so the snapshot is never passed to a child (:283-296)",
   "implementations/auth/smoke/personal-native-auth.smoke.ts":
     "strips COTAL_ from process.env first in its parent branch, then sets only the COTAL_ keys its children need; the strip cannot move to module scope because the same file's agent-bearer, auth-service and app-identity child modes read the COTAL_ keys their parent passes",
   "implementations/auth/smoke/personal-native-recovery.smoke.ts":
