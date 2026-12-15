@@ -66,6 +66,14 @@ pub fn check_skips(phase: &str) -> bool { matches!(phase, "unconfigured" | "unsu
 
 pub enum ApplyAction { Nothing, Install }
 
+/// The worker mode an explicit install starts: the administrator's while automatic installs are off, so a local user never
+/// installs past a machine's choice. The CLI picks by the same rows in `result-cases.json`.
+pub fn install_mode(automatic: bool) -> &'static str { if automatic { "install" } else { "admin-install" } }
+
+/// Whether starting this mode may show the session's authorization prompt. Only the modes the polkit rule answers with an
+/// administrator may; every other start keeps refusing to ask.
+pub fn prompts(mode: &str) -> bool { matches!(mode, "admin-install" | "enable" | "disable") }
+
 /// What an explicit apply does, by the phase before it. A version already installed is reported as it is: an update never
 /// relaunches the app.
 pub fn apply_action(phase: &str) -> ApplyAction {

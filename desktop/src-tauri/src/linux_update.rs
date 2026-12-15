@@ -1,6 +1,7 @@
 use crate::{update_receipt::{self, Receipt}, updater::UpdateView};
 use crate::linux_update_decide::{decide, setup_reason, timer_state, ReceiptRevision, UNSUPPORTED};
-pub use crate::linux_update_decide::{apply_action, check_result, check_skips, ApplyAction};
+pub use crate::linux_update_decide::{apply_action, check_result, check_skips, install_mode, ApplyAction};
+use crate::linux_update_decide::prompts;
 use std::{fs, os::unix::fs::MetadataExt, path::Path, process::{Command, Stdio}};
 
 const STATE: &str = "/var/lib/cotal-package-update";
@@ -68,12 +69,17 @@ pub async fn request(mode: &'static str) -> Result<(), String> {
     if !packaged() { return Err(UNSUPPORTED.into()); }
     if let Some(reason) = unsupported_reason() { return Err(reason.into()); }
     tauri::async_runtime::spawn_blocking(move || {
-        Command::new("/usr/bin/systemctl").args(["--system", "--no-ask-password", "start", &format!("cotal-package-update@{mode}.service")])
+        let unit = format!("cotal-package-update@{mode}.service");
+        let args: &[&str] = if prompts(mode) { &["--system", "start", unit.as_str()] } else { &["--system", "--no-ask-password", "start", unit.as_str()] };
+        Command::new("/usr/bin/systemctl").args(args)
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status()
             .map_err(|_| "Cotal couldn't reach the system updater. Check again.".to_string())
             .and_then(|status| if status.success() { Ok(()) } else { Err("The system updater couldn't complete this request. Check again.".into()) })
     }).await.map_err(|_| "The system updater did not answer. Check again.".to_string())?
 }
+
+/// Whether automatic installs are on, read as the worker's own gate reads it: the machine's `automatic-off` file.
+pub fn automatic_installs() -> bool { !Path::new(STATE).join("automatic-off").exists() }
 
 pub async fn preference(auto: Option<bool>) -> Result<bool, String> {
     if let Some(value) = auto { request(if value { "enable" } else { "disable" }).await?; }
