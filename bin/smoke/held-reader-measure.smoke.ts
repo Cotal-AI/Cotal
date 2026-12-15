@@ -245,7 +245,8 @@ try {
       const passes: Pass[] = [];
       for (let n = 0; n < PASSES; n++) passes.push(await pass(home));
       const ok = report("distinct-children-warm", { passes, fixture: home });
-      allUnchanged = allUnchanged && passes.every((p) => p.unchanged);
+      const crowdUnchanged = passes.filter((p) => p.unchanged).length;
+      cell("the tree of the home of 120 distinct children is unchanged by every pass", crowdUnchanged === passes.length && passes.length === PASSES, { unchanged: crowdUnchanged, passes: passes.length });
       const live: number[] = [];
       for (let round = 0; round < PASSES; round++) {
         const begun = performance.now();
