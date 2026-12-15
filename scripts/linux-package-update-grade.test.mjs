@@ -6,7 +6,7 @@ import { authorityWord, gradeReceipt } from './linux-package-update-grade.mjs';
 const row = (at, extra = {}) => ({ at, service: 'new', manager: 'new', connectorLoaded: 'old', seatLifecycle: 'same', seatAlive: 'yes', ...extra });
 const steady = [row(0, { service: 'old', manager: 'old' }), row(5, { manager: 'old' }), row(15), row(30), row(60), row(120), row(300)];
 const installed = { packageAfter: 'N+1', receiptPhase: 'installed', receiptFrom: 'N', receiptTo: 'N+1', applied: 'equal to the receipt' };
-const queued = { before: 'answered', beforeInstall: 0, replies: 1, lifecycle: 'same' };
+const queued = { beforeInstall: 0, replies: 1, lifecycle: 'same', later: 'answered' };
 const timer = (extra = {}) => ({ route: 'timer', authority: 'system-timer', install: installed, rows: steady, queued, ...extra });
 const line = (lines, part) => lines.find(text => text.startsWith(`(${part}) `));
 
@@ -65,9 +65,9 @@ test('an unread or missing seat inventory fails continuity by its own word', () 
   }
 });
 
-test('the queued message counts exactly one reply after the install, none before, from the same lifecycle', () => {
+test('the queued message counts exactly one reply after the install, none before, from the same lifecycle, and the seat answers a later turn', () => {
   for (const [change, reason] of [[{ replies: 0 }, 'queued replies: 0'], [{ replies: 2 }, 'queued replies: 2'],
-    [{ beforeInstall: 1 }, 'queued reply before install: 1'], [{ lifecycle: 'other' }, 'queued lifecycle: other'], [{ before: 'no-answer' }, 'before: no-answer']]) {
+    [{ beforeInstall: 1 }, 'queued reply before install: 1'], [{ lifecycle: 'other' }, 'queued lifecycle: other'], [{ later: 'no-answer' }, 'later turn: no-answer']]) {
     assert.match(line(gradeReceipt(timer({ queued: { ...queued, ...change } })), 'c'), new RegExp(`: FAIL \\(${reason}\\)$`), reason);
   }
 });
