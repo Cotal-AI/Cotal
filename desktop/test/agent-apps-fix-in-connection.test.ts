@@ -57,8 +57,9 @@ const widerPlan = { digest: "e".repeat(64), steps: [...versionPlan.steps, { step
 /** `home`: what Home is doing when the press comes. "ready" is a settled, ready Home; "starting" has its agent host starting (Home
  *  says Reconnecting); "first-run" has no account on this computer yet, so Home asks the person to sign in. */
 type Home = "ready" | "starting" | "first-run";
-/** `holdStartupOwner`: the window's own ownership read at startup is held until the cell releases it. */
-async function app(list: List, learned: Learned = "initial", sameVersion = false, home: Home = "ready", holdStartupOwner = false) {
+/** `holdStartupOwner`: the window's own ownership read at startup is held until the cell releases it. `startupOwner`: what ownership
+ *  reads answer until a cell changes it; by default another copy when the list says another copy, else this copy. */
+async function app(list: List, learned: Learned = "initial", sameVersion = false, home: Home = "ready", holdStartupOwner = false, startupOwner?: OwnerAnswer) {
   const html = readFileSync(new URL("../index.html", import.meta.url), "utf8").replace(/<script\b[^>]*><\/script>/g, "");
   const dom = new JSDOM(html, { url: "http://localhost/", pretendToBeVisual: true, runScripts: "outside-only" });
   const win = dom.window, doc = win.document as Document;
@@ -100,7 +101,7 @@ async function app(list: List, learned: Learned = "initial", sameVersion = false
   let failList = false, holdList = false;
   const listWaiters: (() => void)[] = [];
   /** The ownership read's answer, when a cell changes it, and whether it is held. */
-  let ownerAnswer: OwnerAnswer | undefined;
+  let ownerAnswer: OwnerAnswer | undefined = startupOwner;
   let holdOwner = holdStartupOwner;
   const ownerWaiters: (() => void)[] = [];
   const listAnswer = () => {
@@ -208,9 +209,15 @@ async function app(list: List, learned: Learned = "initial", sameVersion = false
     ownerAnswer: (answer: OwnerAnswer) => { ownerAnswer = answer; },
     /** Hold the ownership reads asked for from now on, or, with false, let new ones answer while held ones stay held. */
     holdOwner: (on = true) => { holdOwner = on; },
-    releaseOwner: async () => { holdOwner = false; for (const resolve of ownerWaiters.splice(0)) resolve(); await advance(1_000); },
+    releaseOwner: async () => { holdOwner = false; for (const resolve of ownerWaiters.splice(0)) resolve(); await settle(); await advance(1_000); },
   };
   return { dom, node, advance, card, ops, openApps, calls, end, repair, block, service, unblock: () => { blocked = false; } };
+}
+
+/** The window's width as the layout reads it. jsdom lays nothing out, so true geometry is the hosted render's to check. */
+function setWidth(a: Awaited<ReturnType<typeof app>>, width: number): void {
+  Object.defineProperty(a.dom.window, "innerWidth", { value: width, configurable: true });
+  Object.defineProperty(a.dom.window, "innerHeight", { value: 660, configurable: true });
 }
 
 /** Prints what a cell compares as one FAILED line the run's receipt keeps, then fails as before. */
@@ -233,7 +240,7 @@ for (const [cause, input] of groups) {
     test(`${cause}, from ${onDetail ? "an app's detail" : "the list"}, ${learned === "focus" ? "learned on focus" : "from the first read"}, at ${width} px: Fix in Connection ends on Repair`, async () => {
       const a = await app(input, learned);
       try {
-        a.dom.window.resizeTo?.(width, 660);
+        setWidth(a, width);
         await a.openApps(onDetail);
         const fix = a.node<HTMLButtonElement>("apps-fix-connection");
         check("Fix in Connection is offered", a, 0, () => assert.equal(fix.hidden, false));
@@ -356,7 +363,7 @@ for (const onDetail of [false, true]) for (const width of [560, 880]) {
   test(`control: a supported service, from ${onDetail ? "an app's detail" : "the list"}, at ${width} px: no Fix in Connection and Install stays`, async () => {
     const a = await app("service");
     try {
-      a.dom.window.resizeTo?.(width, 660);
+      setWidth(a, width);
       await a.openApps(onDetail);
       check("supported", a, 0, () => {
         assert.equal(a.node<HTMLButtonElement>("apps-fix-connection").hidden, true);
@@ -457,6 +464,8 @@ for (const review of ["initial-pending", "initial-settled", "settings-initial", 
 // the new reason's card, with no new ownership check. A list still saying another copy, a failed list and a proved owner keep theirs.
 const UNKNOWN_OWNER = "Cotal couldn’t check which copy runs the background service";
 const OTHER_OWNER = "Another copy of Cotal runs the background service";
+/** Another copy as the list's reason only: the window's startup read proved this copy, so no warning is already shown. */
+const listSaysOther = () => app("other-copy-app", "initial", false, "ready", false, "same-installation");
 const ownerReads = (a: Awaited<ReturnType<typeof app>>) => a.ops().filter(op => op === "ownership").length;
 
 /** Press Fix with another copy as the reason and an unreadable ownership answer, and see the unknown-owner card. */
@@ -477,9 +486,9 @@ async function secondFix(a: Awaited<ReturnType<typeof app>>): Promise<void> {
 for (const [to, input] of [["older-service", "older-service"], ["version-conflict", "version-conflict"]] as const) {
   for (const width of [560, 880]) {
     test(`at ${width} px, after the unknown-owner prompt an accepted ${to} list and a second Fix show that reason's card, with no new ownership check`, async () => {
-      const a = await app("other-copy-app");
+      const a = await listSaysOther();
       try {
-        a.dom.window.resizeTo?.(width, 660);
+        setWidth(a, width);
         await unknownOwner(a);
         const reads = ownerReads(a);
         a.service.listSays(to);
@@ -499,7 +508,7 @@ for (const [to, input] of [["older-service", "older-service"], ["version-conflic
 for (const order of ["inspection-first", "list-first"] as const) {
   for (const says of ["service", "other-copy-app"] as const) {
     test(`held replies, ${order}, the list says ${says === "service" ? "apps can be managed" : "another copy"}: the unknown-owner prompt ${says === "service" ? "goes" : "stays"}`, async () => {
-      const a = await app("other-copy-app");
+      const a = await listSaysOther();
       try {
         await a.openApps(false);
         a.service.ownerAnswer("unreadable");
@@ -529,7 +538,7 @@ for (const order of ["inspection-first", "list-first"] as const) {
 }
 
 test("control: after the unknown-owner prompt, a failed list keeps it", async () => {
-  const a = await app("other-copy-app");
+  const a = await listSaysOther();
   try {
     await unknownOwner(a);
     a.service.listSays("older-service"); a.service.failList(true);
@@ -556,7 +565,7 @@ test("control: a proved other owner stays through an accepted change of the list
 
 // More orders the app owner named. Each press gives Home an immediate answer and lands somewhere useful.
 test("the unknown-owner prompt stays when the person leaves Connection and comes back, with no new check", async () => {
-  const a = await app("other-copy-app");
+  const a = await listSaysOther();
   try {
     await unknownOwner(a);
     const reads = ownerReads(a);
@@ -571,7 +580,7 @@ test("the unknown-owner prompt stays when the person leaves Connection and comes
 });
 
 test("an accepted list still saying another copy during the held check keeps the prompt once the check answers unreadable", async () => {
-  const a = await app("other-copy-app");
+  const a = await listSaysOther();
   try {
     await a.openApps(false);
     a.service.ownerAnswer("unreadable"); a.service.holdOwner();
@@ -598,7 +607,7 @@ for (const answer of ["unreadable", "malformed", "another-installation", "same-i
     test(`at ${width} px, Fix pressed while the startup ownership read is out, which then answers ${answer}`, async () => {
       const a = await app("service", "initial", false, "ready", true);
       try {
-        a.dom.window.resizeTo?.(width, 660);
+        setWidth(a, width);
         await a.advance(1_000);
         check("startup", a, 0, () => {
           assert.equal(a.node("refresh").hidden, true, "Refresh status is hidden on a connected Home");
