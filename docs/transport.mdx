@@ -109,7 +109,8 @@ redeliver. Cotal acknowledges a consumed copy only after it is surfaced or handl
 An empty id supplies no publish-deduplication key, but a consumed copy still needs
 its own acknowledgement. History and late-join backfill use short-lived,
 single-channel `chathist_<owner>-<actor>-<uid>` consumers pinned to `allowSubscribe`.
-In a space with access rules, the name also carries the credential generation.
+In a policy-enabled space, the name is `chathist_<owner>-<actor>-<uid>-<cg>`, where `<cg>` is the
+credential generation of the credential that holds it.
 Agents have no unfiltered Direct Get grant. See the
 [acknowledgement and history rules](../SPEC.md#8-nats--jetstream-binding) and NATS's
 [pull consumer documentation](https://docs.nats.io/learn/jetstream/pull-consumers).
