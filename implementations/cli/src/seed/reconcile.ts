@@ -139,7 +139,7 @@ export function seedInstallationCurrent(): boolean {
     const entries = SEED_BUILTINS.map(name => ({ name, entry: installedEntry(name) }));
     if (entries.some(({ entry }) => entry !== undefined) && prefixLockDiffers() !== undefined) return false;
     return entries.every(({ name, entry }) => entry === undefined ||
-      (seededInstallDiffers(name, generation, entry) === undefined && seededPeerLinksCurrent(entry.pkg)));
+      (seededInstallDiffers(name, generation, entry, true) === undefined && seededPeerLinksCurrent(entry.pkg)));
   } catch {
     return false;
   }
@@ -709,7 +709,7 @@ async function runUnderLocks(mode: Mode, generation: string, nonce: string, refr
         refresh = false;
       }
       if (mode === "verify" && !refresh) {
-        const differs = unverifiable() ?? seededInstallDiffers(name, generation, entry);
+        const differs = unverifiable() ?? seededInstallDiffers(name, generation, entry, true);
         if (differs === undefined) {
           // Proven identical to the shipped payload. The reinstall it replaces also rebinds the shared
           // peers to this binary's copies, so a stale link is rebound here too, under the same locks.

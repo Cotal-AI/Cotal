@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync, type Dirent } from "node:fs";
-import { join, resolve, sep } from "node:path";
+import { lstatSync, readdirSync, readFileSync, realpathSync, statSync, type Dirent } from "node:fs";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { SEEDED_EXTENSIONS, extensionPackageDir, extensionsDir, hostPackageDir, installedExtensionPackage, isExtensionPathSpec, isReleaseExtension, loadExtensionsManifest, resolveExtensionEntry, type InstalledExtension } from "@cotal-ai/workspace";
 import { cliPackageRoot, seedStorePath, shippedSourceDir } from "./paths.js";
@@ -48,6 +48,46 @@ function isGeneratedClaudeMetadata(file: string): boolean {
     (file.startsWith(claudeTypesDir + sep) && /(?:\.d\.[cm]?ts|\.json)$/.test(file));
 }
 
+function npmPackFileList(sourceDir: string): string[] | string {
+  const [cmd, args] = process.platform === "win32"
+    ? [process.execPath, [join(dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js"), "pack", "--dry-run", "--json", "--ignore-scripts", "--logs-max=0", "--update-notifier=false"]]
+    : ["npm", ["pack", "--dry-run", "--json", "--ignore-scripts", "--logs-max=0", "--update-notifier=false"]];
+  const res = spawnSync(cmd, args, {
+    cwd: sourceDir,
+    encoding: "utf8",
+    timeout: 30_000,
+    windowsHide: true,
+  });
+  if (res.error || res.status !== 0) {
+    return `cannot read npm pack file list (${res.error?.message ?? `exit ${String(res.status)}`})`;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(res.stdout);
+  } catch (e) {
+    return `npm pack --dry-run --json returned invalid JSON: ${(e as Error).message}`;
+  }
+  if (!Array.isArray(parsed) || parsed.length !== 1) {
+    return "npm pack --dry-run --json did not return one package entry";
+  }
+  const files = (parsed[0] as { files?: unknown } | undefined)?.files;
+  if (!Array.isArray(files) || files.length === 0) {
+    return "npm pack --dry-run --json returned no files";
+  }
+  const out: string[] = [];
+  for (const item of files) {
+    const rel = (item as { path?: unknown } | null)?.path;
+    if (typeof rel !== "string" || rel.length === 0 || isAbsolute(rel)) return "npm pack --dry-run --json returned an invalid file path";
+    const segments = rel.split("/");
+    if (segments.some((part) => part === "" || part === "." || part === "..")) return `npm pack --dry-run --json returned an unsafe path ${rel}`;
+    const normalized = join(...segments);
+    const stat = lstatSync(join(sourceDir, normalized), { throwIfNoEntry: false });
+    if (!stat?.isFile() || stat.isSymbolicLink()) return `contains a non-regular entry at ${normalized}`;
+    out.push(normalized);
+  }
+  return out.sort();
+}
+
 /**
  * Why `cotal update` still has to reinstall a seeded built-in that is recorded at this generation, or
  * undefined when its installed copy is proven to be the payload this binary ships.
@@ -76,18 +116,18 @@ export function seededInstallDiffers(name: string, generation: string, entry: In
   if (!kind.isDirectory()) return "the installed path is not a directory";
   if (!realpathSync(installed).startsWith(realpathSync(extensionsDir()) + sep)) return "the installed copy resolves outside the extensions prefix";
   const sourceDir = shippedSourceDir(name);
-  const packedDir = comparePacked ? join(cliPackageRoot(), "seeded-connectors", name) : sourceDir;
-  const shipped = existsSync(join(packedDir, "package.json")) ? packedDir : sourceDir;
-  const own = payloadFiles(shipped);
+  const packedDir = join(cliPackageRoot(), "seeded-connectors", name);
+  const checkoutPacked = comparePacked && resolve(sourceDir) !== resolve(packedDir);
+  const own = checkoutPacked ? npmPackFileList(sourceDir) : payloadFiles(sourceDir);
   if (typeof own === "string") return `the shipped payload ${own}`;
   // A published payload's docs data ships once in the shared directory; each copy is compared with that.
   let shared: SharedPlacement[];
   try {
-    shared = sharedPlacements(name, shipped);
+    shared = sharedPlacements(name, sourceDir);
   } catch (e) {
     return (e as Error).message;
   }
-  const sources = new Map(own.map((file) => [file, join(shipped, file)]));
+  const sources = new Map(own.map((file) => [file, join(sourceDir, file)]));
   for (const { rel, source } of shared) {
     const file = join(...rel.split("/"));
     if (sources.has(file)) return `the shipped payload holds ${file} and also ships it shared`;
@@ -98,7 +138,7 @@ export function seededInstallDiffers(name: string, generation: string, entry: In
     const listed = payloadFiles(copy);
     if (typeof listed === "string") return `${label} ${listed}`;
     // The checkout store is staged before npm selects the package's published files.
-    const have = (copy === store && shipped !== sourceDir ? listed.filter(file => sources.has(file)) : name === "claude" && copy === installed
+    const have = (copy === store && checkoutPacked ? listed.filter(file => sources.has(file)) : name === "claude" && copy === installed
       ? listed.filter(file => sources.has(file) || !isGeneratedClaudeMetadata(file))
       : listed).sort();
     if (have.length !== files.length) return `${label} holds ${have.length} files, the shipped payload ${files.length}`;
