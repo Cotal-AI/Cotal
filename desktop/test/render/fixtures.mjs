@@ -1895,7 +1895,7 @@ export const scenarios = [
   ...[
     ["settings", { phase: "ready", version: "0.161.0" }, true],
     ["banner", { phase: "ready", version: "0.161.0" }, true],
-    ["settings", { phase: "current" }, false],
+    ["settings", { phase: "current", checkedAt: Date.now() }, false],
     ["settings", { phase: "failed", version: "0.161.0", reason: "error sending request for url (http://127.0.0.1/latest.json)" }, true],
     // The release is between publications: the updater keeps the verified candidate, and the retry installs it.
     ["settings", { phase: "preparing", version: "0.161.0" }, true],
@@ -1938,7 +1938,7 @@ export const scenarios = [
   // Check now pressed while Try again's check runs is acknowledged once; the next Check now is a new check, not "already checking".
   { name: "failed-check-try-again-check-now-acknowledged-once",
     state: { installed: true, signedIn: true, connected: true, platform: "darwin", arch: "arm64", autoUpdates: false, update, nativeManualCheckHold: true,
-      appUpdate: { phase: "failed", version: "0.161.0", reason: "error sending request for url (http://127.0.0.1/latest.json)" }, appUpdateAfterCheck: { phase: "current" } },
+      appUpdate: { phase: "failed", version: "0.161.0", reason: "error sending request for url (http://127.0.0.1/latest.json)" }, appUpdateAfterCheck: { phase: "current", checkedAt: Date.now() } },
     act: page => page.click("#view-settings"),
     expect: async page => {
       const summary = page.locator("#settings-update-summary");
@@ -2545,7 +2545,7 @@ export const scenarios = [
     state: { recordApplyVersion: true, installed: true, signedIn: true, connected: true, platform: "win32", arch: "x64", autoUpdates: true, update,
       statusRefusal: { code: "SETUP_INTERRUPTED", message: "Run the installer again to finish updating Cotal." },
       appReceipt: { schema: 1, from: "0.156.0", target: "0.161.0", phase: "failed", reopen: true, reason: "Setup code 25: Setup could not replace a file and stopped partway. Run the installer again to finish." },
-      appUpdate: { phase: "idle" }, appUpdateAfterCheck: { phase: "current" } },
+      appUpdate: { phase: "idle" }, appUpdateAfterCheck: { phase: "current", checkedAt: Date.now() } },
     expect: async page => {
       // The app opens on a stopped update and finishes it by itself once: here its check finds nothing.
       await page.waitForFunction(() => document.querySelector("#recover")?.textContent === "Download installer");

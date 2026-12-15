@@ -256,7 +256,11 @@ function updatePhaseSummary(state: AppUpdate, automatic: AutomaticUpdatePreferen
     case "unconfigured": return state.reason ?? "This build cannot update itself. Use the installer to update Cotal.";
     case "idle": return "Updates have not been checked yet.";
     case "checking": return "Checking for desktop updates…";
-    case "current": return automatic === false ? "Automatic updates are off. You are up to date." : "You are up to date.";
+    case "current": {
+      // Up to date is a claim about a check. Without a check time there is none to name.
+      const claim = state.checkedAt === undefined ? "Latest version unknown." : "You are up to date.";
+      return automatic === false ? `Automatic updates are off. ${claim}` : claim;
+    }
     case "installing": return `Installing Cotal ${state.version} and restarting…`;
     case "available": return `Version ${state.version} is available.${state.reason ? "" : automatic === true ? " Download update, or close the window to update automatically." : `${automatic === false ? " Automatic updates are off." : ""} Choose Download update.`}`;
     case "downloading": return `Downloading Cotal ${state.version}${state.total ? ` (${Math.min(100, Math.floor((state.downloaded ?? 0) / state.total * 100))}%)` : ""}…`;
