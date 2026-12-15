@@ -279,5 +279,76 @@ check("each answered request writes one callout line",
   replyOf(warm)?.jwt !== undefined && lineOf("warm").length === 1 &&
   deadlineLog.filter((line) => line.startsWith("auth callout: level=")).length === 5);
 
+// ---- a linked bearer (version 2, act.agentUid) and the callout's own link check ----
+// `links` is optional on the options: absent, the callout refuses any linked bearer as it always
+// has; present, it admits one only when the reader names that exact agent ID. A reader that throws
+// refuses. Each cell reads the signed reply and the callout's own line, never only "something answered".
+const linkedAgentUid = `ag_${"l".repeat(26)}`;
+const linkedLifecycle = "a".repeat(26);
+const linkedRequest = async (actor: string) => {
+  const t = Math.floor(Date.now() / 1000);
+  const bearer = await new SignJWT({ scope: [], ver: 2, act: { owner, actor, scope: [], lifecycleUid: linkedLifecycle, agentUid: linkedAgentUid } })
+    .setProtectedHeader({ alg: "EdDSA" }).setSubject(owner).setAudience("shape").setIssuer("https://auth.test")
+    .setIssuedAt(t).setNotBefore(t).setExpirationTime(t + 300).sign(privateKey);
+  const m: Tracked = {
+    data: await sealedRequest({ token: bearer }),
+    headers: { get: (k) => (k === "Nats-Server-Xkey" ? serverXkey : undefined) },
+    answers: 0,
+    respond(d) { m.answers++; m.reply ??= d; },
+  };
+  return m;
+};
+type LinkReaderOption = NonNullable<StartAuthCalloutOpts["links"]>;
+const linkedRun = async (actor: string, links: LinkReaderOption | undefined) => {
+  const m = await linkedRequest(actor);
+  const lines: string[] = [];
+  let authorized = false;
+  await startAuthCallout({ async *subscribe() { yield m; } }, {
+    ...options,
+    ...(links === undefined ? {} : { links }),
+    authorizeActor: () => { authorized = true; },
+    permissionsFor: () => ({ pub: { deny: [">"] }, sub: { deny: [">"] } }),
+    log: (line) => lines.push(line),
+  }).done;
+  const denied = lines.filter((line) => line.includes("outcome=denied"));
+  return {
+    minted: replyOf(m)?.jwt !== undefined, authorized,
+    /** The error claim of the sealed reply the broker receives. */
+    replyError: replyOf(m)?.error,
+    refusedAtLink: denied.some((line) => line.includes("permanent agent link")),
+    deniedFor: (reason: string) => denied.some((line) => line.includes(reason)),
+  };
+};
+const refusal = (r: Awaited<ReturnType<typeof linkedRun>>) => ({ minted: r.minted, refusedAtLink: r.refusedAtLink, reachedAuthorizeActor: r.authorized });
+
+const withoutLinks = await linkedRun("nolinks", undefined);
+check("linked bearer, callout without a link reader: refused at the callout's own link check, before any hook",
+  !withoutLinks.minted && withoutLinks.refusedAtLink && !withoutLinks.authorized);
+const matching = await linkedRun("matching", { linkedAgent: async () => ({ agentUid: linkedAgentUid, linkSeq: 1 }) });
+check("linked bearer, callout with a link reader naming that agent ID: admitted to the ledger hook and minted",
+  matching.minted && matching.authorized && !matching.refusedAtLink);
+if (!(matching.minted && matching.authorized)) console.log("    ", JSON.stringify(refusal(matching)));
+const asked = { other: false, absent: false, thrown: false };
+const READER_FAULT = "fixture link store unreadable";
+const other = await linkedRun("other", { linkedAgent: async () => { asked.other = true; return { agentUid: `ag_${"o".repeat(26)}`, linkSeq: 1 }; } });
+const absent = await linkedRun("absent", { linkedAgent: async () => { asked.absent = true; return undefined; } });
+const thrown = await linkedRun("thrown", { linkedAgent: async () => { asked.thrown = true; throw new Error(READER_FAULT); } });
+check("linked bearer, callout with a link reader naming another agent ID, none, or failing: refused, nothing minted",
+  [other, absent, thrown].every((r) => !r.minted && !r.authorized));
+// Fails only once the callout asks the reader in each case: today it refuses before any reader exists.
+check("linked bearer, callout with a link reader: the reader is what decides each refusal", asked.other && asked.absent && asked.thrown);
+if (!(asked.other && asked.absent && asked.thrown)) console.log("    ", JSON.stringify({ asked }));
+// Fails if a failing reader is refused for any reason but its own error: the throw itself must refuse.
+check("linked bearer, callout with a failing link reader: refused by the reader's own error",
+  !thrown.minted && thrown.deniedFor(READER_FAULT));
+// The sealed reply leaves the auth service and the broker logs it, so a reader failure is told there in
+// one fixed sentence. Fails if the reply carries any part of the reader's own error text.
+const LINK_UNREADABLE = "agent link could not be read";
+// The fixture's words the fixed sentence does not share ("link" is in both).
+const leaked = ["fixture", "store", "unreadable"].filter((word) => (thrown.replyError ?? "").includes(word));
+check("linked bearer, callout with a failing link reader: the sealed reply says only that the agent link could not be read",
+  thrown.replyError === LINK_UNREADABLE && leaked.length === 0);
+if (thrown.replyError !== LINK_UNREADABLE) console.log("    ", JSON.stringify({ fixedSentence: thrown.replyError === LINK_UNREADABLE, leakedWords: leaked.length }));
+
 console.log(`\ncallout-shape smoke: ${pass} passed, ${fail} failed`);
 process.exit(fail > 0 ? 1 : 0);

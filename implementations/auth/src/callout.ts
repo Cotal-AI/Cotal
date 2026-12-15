@@ -41,6 +41,7 @@ import { SESSION_EXP, ENDPOINT_CALLER_EXP, ENDPOINT_CALLER_RECHECK } from "./per
 import type { NativeIssuanceRecorder } from "./native-issuance.js";
 import { assertNativeServiceCalloutAuthority, issueNativeServiceCallout, type NativeServiceCalloutAuthority } from "./native-service-callout.js";
 import type { ServiceKeys } from "./store.js";
+import { assertLinkHolds, LINK_UNREADABLE, LinkUnreadable, type LinkReader } from "./agent-link-reader.js";
 
 /** The one subject the callout serves (ADR-26). */
 export const AUTH_CALLOUT_SUBJECT = "$SYS.REQ.USER.AUTH";
@@ -241,6 +242,10 @@ export interface StartAuthCalloutOpts {
   /** The spawn-ledger hook: THROW to deny. Client-supplied actor claims are only as good as this
    *  server-side check — the flip wires the manager's authenticated spawn ledger in here. */
   authorizeActor: (t: ValidatedUserToken) => void | Promise<void>;
+  /** The permanent agent link reader. Absent: every bearer carrying an agent ID is refused before any
+   *  other hook runs. Present: such a bearer goes on only while the reader names that agent ID for
+   *  its lifecycle, and a reader that fails refuses it. */
+  links?: LinkReader;
   /** Allow-list of trusted nats-server ids (`server_id.id`) — the tightest request-provenance pin:
    *  a request whose server id is not listed is dropped (no response). STRONGLY RECOMMENDED for any
    *  hardened / multi-server deploy. When omitted, the ONLY barrier left is NATS $SYS system-subject
@@ -513,9 +518,9 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
       c.actor = validated.act.actor;
       // Before any ledger read or issuance write: a reconnect loop stops here once it is limited.
       limiter.take({ owner: validated.owner, actor: validated.act.actor });
-      // Parsing a linked bearer is reader compatibility. No authority can verify its current link yet.
-      if (validated.act.agentUid !== undefined)
-        throw new Error("callout: permanent agent link verification is unavailable");
+      // A linked bearer is admitted only by a link reader that names its agent ID. With no reader the
+      // callout refuses every linked bearer, whatever its own authorizeActor would say.
+      if (validated.act.agentUid !== undefined) await step(c, "ledger", () => admitLinkedBearer(opts.links, validated));
       // Both arms accept legacy names and validate principal-bound names against the bearer before
       // issuance. The broker's connection nkey is not known to the client when it chooses its inbox.
       const connId = assertUserInboxConnId(req.connect_opts?.name ?? "", validated.owner, validated.act.actor);
@@ -580,9 +585,7 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
       send(c, sealed, "minted", "", () => opts.onMint?.({ jwt: userJwt, principal: key, exp }));
     } catch (e) {
       if (e === ANSWERED || c.answered) return;
-      const reason = e instanceof ConnectRateLimited
-        ? `${e.code} retry-after ${e.retryAfterSeconds}s: ${e.message}`
-        : e instanceof Error ? e.message : String(e);
+      const { reason, replied } = denialOf(e);
       try {
         // The deny response MUST always encode: a denied connect that can't be answered TIMES OUT
         // instead of getting a legible signed refusal, which breaks the fail-closed "refuse, never
@@ -590,7 +593,7 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
         // non-ASCII char like the em-dash in many of our throw messages raises "Invalid character"),
         // so coerce the reason to ASCII at this boundary. It is a human-readable hint, not a security
         // token, so lossy folding (em-dash → "-", smart quotes → ASCII, else "?") is fine.
-        send(c, await seal(c, { error: asciiFold(reason) }), "denied", ` reason=${JSON.stringify(reason)}`);
+        send(c, await seal(c, { error: asciiFold(replied) }), "denied", ` reason=${JSON.stringify(reason)}`);
       } catch (re) {
         log(`auth callout: failed to send deny response to ${c.id} (${reason}): ${re instanceof Error ? re.message : String(re)}`);
       }
@@ -689,6 +692,29 @@ function signedIat(jwt: string): number {
  *  `max_payload` when that is smaller (SPEC 13.9). */
 function responseBound(configured: number, live: number | undefined): number {
   return typeof live === "number" && live > 0 ? Math.min(configured, live) : configured;
+}
+
+/** A linked bearer goes on only while `links` names its agent ID for its lifecycle. With no reader the
+ *  callout refuses every linked bearer, whatever its own authorizeActor would say. */
+async function admitLinkedBearer(links: LinkReader | undefined, t: ValidatedUserToken): Promise<void> {
+  if (!links) throw new Error("callout: permanent agent link verification is unavailable");
+  const lifecycleUid = t.act.lifecycleUid;
+  if (lifecycleUid === undefined) throw new Error("callout: a linked bearer carries no lifecycle claim");
+  await assertLinkHolds(links, { owner: t.owner, actor: t.act.actor, lifecycleUid }, t.act.agentUid!);
+}
+
+/** A refusal's two texts: `reason` for the callout's own line and `replied` for the sealed reply. A
+ *  link reader's failure can name a ledger path and the sealed reply leaves this service, so the reply
+ *  holds the fixed sentence and only the callout's line keeps the cause. */
+function denialOf(e: unknown): { reason: string; replied: string } {
+  if (e instanceof ConnectRateLimited) {
+    const reason = `${e.code} retry-after ${e.retryAfterSeconds}s: ${e.message}`;
+    return { reason, replied: reason };
+  }
+  if (e instanceof LinkUnreadable)
+    return { reason: `${e.message}: ${e.cause instanceof Error ? e.cause.message : String(e.cause)}`, replied: LINK_UNREADABLE };
+  const reason = e instanceof Error ? e.message : String(e);
+  return { reason, replied: reason };
 }
 
 /** Answer a request whose minted response the broker would not carry with the signed denial, small
