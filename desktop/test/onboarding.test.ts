@@ -1740,6 +1740,41 @@ test("a status push while a later setup holds the mutex keeps the window saying 
   } finally { a.dom.window.close(); }
 });
 
+// A later setup was seen held, then the answers stop saying: the mutex check cannot tell, or the ask itself is
+// rejected. The update stays in progress through the first two such answers, also when a status push arrives after
+// each, and the third shows the bound with Check again. Nothing is taken or dispatched meanwhile; once the real
+// result arrives it is taken and the window is connected.
+for (const miss of ["unknown", "rejected"] as const) for (const pushed of [false, true]) {
+  test(`after a held answer, ${miss} answers keep the update in progress until the third${pushed ? ", with a status push after each" : ""}`, async () => {
+    const a = await app({ platform: "win32", setup: ended, ...setupEnds.success,
+      ...(miss === "rejected" ? { deliveryFailures: { count: 3, when: "before-take" as const } } : {}) });
+    try {
+      a.connect();
+      await ownTicks(a);
+      a.moveSetup({ phase: "running", mutex: "held" }, { ...readyLive, appVersion: earlyTarget });
+      a.advance(60_000); await a.quietTick(); await a.push();
+      assert.equal(a.node("connection-title").textContent, "Cotal is updating", "held");
+      if (miss === "unknown") a.moveSetup({ phase: "ended", mutex: "unknown" }, setupEnds.success);
+      else a.moveSetup(ended, setupEnds.success);
+      for (let n = 1; n <= 3; n++) {
+        a.advance(60_000); await a.quietTick();
+        if (pushed) await a.push();
+        assert.equal(miss === "unknown" ? a.receiptReads.unknown : a.receiptReads.failed, n, `miss ${n} reached the window`);
+        if (n < 3) assert.equal(a.node("connection-title").textContent, "Cotal is updating", `still in progress after miss ${n}`);
+        else assert.equal(seen(a).recover, "Check again", "the bound at the third");
+      }
+      assert.equal(a.receiptReads.taken, 1, "nothing taken while it could not say");
+      startedNothing(a);
+      if (miss === "unknown") a.moveSetup(ended, setupEnds.success);
+      for (let i = 0; i < 2; i++) { a.advance(60_000); await a.quietTick(); }
+      await a.push();
+      assert.equal(a.receiptReads.taken, 2, "the real result is taken");
+      assert.equal(a.node("connection-title").textContent, "This computer is connected");
+      startedNothing(a);
+    } finally { a.dom.window.close(); }
+  });
+}
+
 // A stopped service with no problem of its own on the card: a later setup that holds its mutex shows the update in
 // progress, which is correct; it is not a higher-priority problem that the update must leave in place.
 test("a later setup that holds its mutex shows the update in progress over a stopped service with no problem of its own", async () => {
