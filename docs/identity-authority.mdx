@@ -93,7 +93,7 @@ endpoint serves both.
 ```mermaid
 flowchart LR
   accTitle: Identity exchange, auth callout, and issued authority rail
-  accDescr: A client exchanges an IdP token or receives a minted credential, connects through the quarantine auth account and xkey-sealed callout, reads its accepted generation, and sends broker-pinned ep.v1 requests.
+  accDescr: A client exchanges an IdP token or receives a minted credential, connects through the space's auth account and xkey-sealed callout, reads its accepted generation, and sends broker-pinned ep.v1 requests.
 
   Client["Client / Agent<br/>(IdP JWT, bearer, or static cred)"]
   AuthSvc["Auth Service / Issuer<br/>(/exchange, ledger, issuer cred)"]
@@ -105,8 +105,8 @@ flowchart LR
   Client -- "1. /exchange or mint" --> AuthSvc
   AuthSvc -- "2. record ceiling" --> Issued
   AuthSvc -- "3. record lookup row" --> Accepted
-  Client -- "4. connect via quarantine account" --> Broker
-  Broker -- "5. short-lived data-account JWT" --> Client
+  Client -- "4. connect via<br/>auth account" --> Broker
+  Broker -- "5. short-lived<br/>data-account JWT" --> Client
   Client -- "6. read own generation" --> Accepted
   Client -- "7. broker-pinned requests" --> EpRail
   EpRail -. "host resolves ceiling<br/>before horizon" .-> Issued

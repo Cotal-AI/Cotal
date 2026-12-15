@@ -37,6 +37,8 @@ flowchart TB
   AgentProf -. "wire identity" .-> Sub
 ```
 
+See the profile table in [SPEC §9](../SPEC.md#9-nats--jetstream-security-and-authorization) and the concrete grant lists in [SPEC Appendix B](../SPEC.md#appendix-b-profile-acls) for each profile's sender-suffix rules and bind-only `dm_*` and `dlv_*` consumers.
+
 ## Credential lifetime [#credential-lifetime]
 
 Static authentication puts permissions into a signed credential. Reconnecting does not recheck an actor ledger. Per-user authentication checks current authority during exchange and connect, with lifecycle retirement responsible for live eviction.
