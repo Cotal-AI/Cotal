@@ -50,7 +50,10 @@ case "$(systemctl is-enabled cotal-package-update.timer 2>/dev/null || :)" in ma
 if [ -f "$timer" ] && [ ! -L "$wants" ] && [ ! -e "$wants" ] &&
   [ ! -e /etc/systemd/system/cotal-package-update.timer ] && [ ! -L /etc/systemd/system/cotal-package-update.timer ] &&
   [ ! -e /run/systemd/system/cotal-package-update.timer ] && [ ! -L /run/systemd/system/cotal-package-update.timer ]; then
-  install -d "${wants%/*}" && link_source "$timer" "$wants" || :
+  if ! install -d "${wants%/*}" || ! link_source "$timer" "$wants"; then
+    rmdir -- "$state" 2>/dev/null || :
+    exit 0
+  fi
   if [ -d /run/systemd/system ]; then
     systemctl daemon-reload || :
     systemctl start --no-block cotal-package-update.timer || :

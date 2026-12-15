@@ -255,6 +255,9 @@ if [[ $mode == fixed ]]; then
   fi
   for _ in {1..50}; do systemctl is-active --quiet "$timer" && break; sleep .1; done
   systemctl is-active --quiet "$timer"
+  systemctl show -p SubState -p Triggers "$timer" > "$work/timer-properties"
+  grep -Eq '^SubState=(waiting|running)$' "$work/timer-properties"
+  grep -Fxq 'Triggers=cotal-package-update@scheduled.service' "$work/timer-properties"
   echo "PASS $kind: installer-only upgrade enabled and started the timer"
   remove_package
   assert_removed
@@ -288,4 +291,35 @@ if [[ $mode == fixed ]]; then
   if [[ $kind == deb ]]; then dpkg --purge cotal; fi
   assert_removed
   echo "PASS $kind: unavailable updater state did not fail the package transaction"
+
+  fresh_install 1.0.4
+  systemctl start cotal-package-update@disable.service
+  systemctl disable --now "$timer"
+  if [[ $kind == rpm ]]; then rpm -U --replacepkgs "$work/cotal-1.0.4.rpm"; else install_version 1.0.4; fi
+  [[ $(systemctl is-enabled "$timer" || :) == disabled && -e $state/automatic-off ]]
+  remove_package
+  assert_removed
+  if [[ $kind == deb ]]; then dpkg --purge cotal; fi
+  echo "PASS $kind: same-version reinstall preserved the disabled timer and Off"
+
+  # A non-directory in place of the wants directory makes mkdir fail even as root.
+  wants_dir=/etc/systemd/system/timers.target.wants
+  mv "$wants_dir" "$work/timers.target.wants"
+  touch "$wants_dir"
+  install_version 1.0.4
+  [[ $(installed) == 1.0.4 && ! -L $wants_dir/$timer ]]
+  ! systemctl is-active --quiet "$timer"
+  if [[ -e $state ]]; then
+    echo "FAIL $kind: timer setup failure left updater state that prevents retry" >&2
+    exit 1
+  fi
+  rm -- "$wants_dir"
+  mv "$work/timers.target.wants" "$wants_dir"
+  if [[ $kind == rpm ]]; then rpm -U --replacepkgs "$work/cotal-1.0.4.rpm"; else install_version 1.0.4; fi
+  [[ -d $state ]]
+  systemctl is-enabled --quiet "$timer"
+  remove_package
+  assert_removed
+  if [[ $kind == deb ]]; then dpkg --purge cotal; fi
+  echo "PASS $kind: timer setup failure was nonfatal and reinstall enabled the timer"
 fi
