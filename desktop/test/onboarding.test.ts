@@ -4530,3 +4530,105 @@ test("the agent list says a starting space shows its agents once it has started 
     assert.equal(a.node("agents-unavailable").textContent, "Agents in slow show here once it has started.");
   } finally { a.dom.window.close(); }
 });
+
+// The Restart or Remove question asked again after its list changed, and what Cancel and a later question then show and send.
+// The service answers a confirmed request with needs-confirm and a changed list, the person cancels, asks again and confirms. Every request is recorded, and the ids sent
+// must be the ids of the list the person was shown. Each ordinary case changes the list one way; the controls leave it as it was.
+const agentRow = (id: string, label = id, kind: "agent" | "host" = "agent") => ({ id, label, kind });
+const FIRST = agentRow("agent:team:one", "one in My team");
+const SECOND = agentRow("agent:team:two", "two in My team");
+const HOST_ROW = agentRow("host:team", "My team's agent host", "host");
+const HOST_OTHER = agentRow("host:other", "Another team's agent host", "host");
+
+type Change = { name: string; before: ReturnType<typeof agentRow>[]; after: ReturnType<typeof agentRow>[] };
+const CHANGES: Change[] = [
+  { name: "an agent appears", before: [FIRST], after: [FIRST, SECOND] },
+  { name: "an agent leaves", before: [FIRST, SECOND], after: [FIRST] },
+  { name: "an agent changes", before: [FIRST], after: [agentRow("agent:team:one", "one in My team, renamed")] },
+  { name: "an agent is replaced under the same label", before: [FIRST], after: [agentRow("agent:team:one-replacement", FIRST.label)] },
+  { name: "a host is replaced", before: [HOST_ROW], after: [HOST_OTHER] },
+];
+const idsOf = (rows: readonly { id: string }[]): string[] => rows.map(row => row.id);
+
+/** A running service whose first confirmed request for `op` answers needs-confirm with `after`; later confirmed requests are refused, so that only a deliberate confirmation of what was shown is recorded. */
+function changingService(op: "restart" | "remove-service", before: readonly ReturnType<typeof agentRow>[], after: readonly ReturnType<typeof agentRow>[]) {
+  let answeredChanged = false;
+  let listed = before;
+  return (r: Request): Record<string, unknown> | undefined => {
+    if (r.op === "service") return { ...runningService, agents: listed.map(row => row.label), lines: listed };
+    if (r.op !== op) return undefined;
+    if (r.confirm !== true) return { state: "needs-confirm", agents: listed.map(row => row.label), lines: listed };
+    if (!answeredChanged) { answeredChanged = true; listed = after; return { state: "needs-confirm", agents: after.map(row => row.label), lines: after }; }
+    return { state: op === "restart" ? "restarted" : "kept" };
+  };
+}
+const confirmed = (a: { calls: Request[] }, op: string): string[][] => JSON.parse(JSON.stringify(a.calls.filter(r => r.op === op && r.confirm === true).map(r => r.agents)));
+const reviewLabels = (a: { node: (id: string) => HTMLElement }): string[] => [...a.node("service-manage-agents").querySelectorAll("li")].map(li => li.textContent ?? "");
+
+for (const op of ["restart", "remove-service"] as const) {
+  const open = op === "restart" ? "restart-service" : "remove-service";
+  for (const change of CHANGES) {
+    test(`${op}: ${change.name}, the changed question is cancelled and asked again, and the ids sent are the ids shown`, async () => {
+      const a = await app({ installed: true, connected: true, serviceControl: changingService(op, change.before, change.after) });
+      try {
+        await a.click("view-settings");
+        await a.click(open);
+        await a.click("service-manage-confirm");
+        assert.deepEqual(reviewLabels(a), change.after.map(row => row.label), "the changed question shows the changed list");
+        const calls = a.calls.length;
+        await a.click("service-manage-cancel");
+        assert.equal(a.calls.slice(calls).filter(r => r.op === op).length, 0, "Cancel sends no operation");
+        assert.equal(a.doc.activeElement?.id, open, "Cancel returns focus to the button that asked");
+        assert.equal(a.node("service-agent-names").textContent, change.after.map(row => row.label).join(""), "Settings behind the question lists the changed agents, not the earlier ones");
+        await a.click(open);
+        assert.deepEqual(reviewLabels(a), change.after.map(row => row.label), "the question asked again shows the changed list");
+        await a.click("service-manage-confirm");
+        assert.deepEqual(confirmed(a, op).at(-1), idsOf(change.after), "the ids sent are the ids of the list shown");
+      } finally { a.dom.window.close(); }
+    });
+  }
+
+  test(`${op}: an unchanged list is cancelled and asked again, and the same ids are sent`, async () => {
+    const a = await app({ installed: true, connected: true, serviceControl: changingService(op, [FIRST], [FIRST]) });
+    try {
+      await a.click("view-settings");
+      await a.click(open);
+      await a.click("service-manage-confirm");
+      await a.click("service-manage-cancel");
+      await a.click(open);
+      assert.deepEqual(reviewLabels(a), [FIRST.label]);
+      await a.click("service-manage-confirm");
+      assert.deepEqual(confirmed(a, op).at(-1), idsOf([FIRST]));
+    } finally { a.dom.window.close(); }
+  });
+}
+
+test("restart: a list that grows from none to one asks again with the history warning, not the none-running sentence", async () => {
+  const a = await app({ installed: true, connected: true, serviceControl: changingService("restart", [], [FIRST]) });
+  try {
+    await a.click("view-settings");
+    await a.click("restart-service");
+    await a.click("service-manage-confirm");
+    await a.click("service-manage-cancel");
+    await a.click("restart-service");
+    const panel = visibleText(a.node("service-manage-confirmation"));
+    assert.ok(!panel.includes(NONE), "an agent is running, so the question does not say none are");
+    assert.ok(panel.includes("Some agents may lose their conversation history."), "the history warning is shown");
+    assert.ok((a.node("service-manage-title").getAttribute("aria-describedby") ?? "").split(/\s+/).includes("service-manage-copy"), "the warning is the heading's description");
+  } finally { a.dom.window.close(); }
+});
+
+test("restart: a list that shrinks to none, cancelled and asked again, says none are running and sends no id", async () => {
+  const a = await app({ installed: true, connected: true, serviceControl: changingService("restart", [FIRST], []) });
+  try {
+    await a.click("view-settings");
+    await a.click("restart-service");
+    await a.click("service-manage-confirm");
+    await a.click("service-manage-cancel");
+    assert.equal(visibleText(a.node("service-manage-row")).includes(NONE), true, "Settings behind the question says none are running");
+    await a.click("restart-service");
+    assert.equal(occurrences(visibleText(a.node("service-manage-confirmation")), NONE), 1);
+    await a.click("service-manage-confirm");
+    assert.deepEqual(confirmed(a, "restart").at(-1), []);
+  } finally { a.dom.window.close(); }
+});
