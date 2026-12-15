@@ -210,6 +210,8 @@ async function app(list: List, learned: Learned = "initial", sameVersion = false
     /** Hold the ownership reads asked for from now on, or, with false, let new ones answer while held ones stay held. */
     holdOwner: (on = true) => { holdOwner = on; },
     releaseOwner: async () => { holdOwner = false; for (const resolve of ownerWaiters.splice(0)) resolve(); await settle(); await advance(1_000); },
+    /** Let only the oldest held ownership read answer; later ones stay held. */
+    releaseOldestOwner: async () => { ownerWaiters.shift()?.(); await settle(); await advance(1_000); },
   };
   return { dom, node, advance, card, ops, openApps, calls, end, repair, block, service, unblock: () => { blocked = false; } };
 }
@@ -695,28 +697,83 @@ for (const answer of ["same-installation", "not-recorded", "another-installation
   });
 }
 
-test("a startup read superseded by a newer read while Fix waits decides nothing; the newer one decides", async () => {
-  const a = await app("service", "initial", false, "ready", true);
-  try {
-    await a.advance(1_000);
-    a.service.listSays("other-copy-app");
-    a.node<HTMLButtonElement>("view-apps").click(); await a.advance(1_000);
-    a.node<HTMLButtonElement>("apps-refresh").click(); await a.advance(2_000);
-    const since = a.calls.length;
-    a.node<HTMLButtonElement>("apps-fix-connection").click(); await a.advance(500);
-    // A newer read answers this copy while the startup read is still held; then the startup read answers unreadable.
-    a.service.ownerAnswer("same-installation"); a.service.holdOwner(false);
-    await settingsRepairThenCancel(a);
-    a.service.ownerAnswer("malformed");
-    await a.service.releaseOwner(); await a.advance(2_000);
-    check("superseded startup read", a, since, () => {
-      assert.notEqual(a.card().title, UNKNOWN_OWNER, "the superseded read's unreadable answer shows nothing");
-      assert.equal(a.card().title, "This computer is connected");
-      assert.equal(ownerReads(a), 2, "the startup read and Repair's, and no other");
-      assert.deepEqual(a.ops(since).filter(op => MUTATIONS.includes(op)), []);
+// A read Fix waits on, superseded by a newer one: the startup read still out at the press, or Fix's own check after the startup read
+// answered. The newer read is Settings' Repair, opened and cancelled. Home must follow the newer answer as soon as it comes, not when
+// the stale request returns, and keep it after.
+type Origin = "startup" | "inspection";
+async function heldFix(origin: Origin) {
+  const a = await app("service", "initial", false, "ready", origin === "startup");
+  await a.advance(1_000);
+  a.service.listSays("other-copy-app");
+  a.node<HTMLButtonElement>("view-apps").click(); await a.advance(1_000);
+  a.node<HTMLButtonElement>("apps-refresh").click(); await a.advance(2_000);
+  if (origin === "inspection") a.service.holdOwner();
+  const since = a.calls.length;
+  a.node<HTMLButtonElement>("apps-fix-connection").click(); await a.advance(500);
+  return { a, since, reads: origin === "startup" ? 2 : 3 };
+}
+const progressLine = (a: Awaited<ReturnType<typeof app>>) => a.node("connection-view").querySelector<HTMLElement>("[data-action-progress]:not([hidden])")?.textContent;
+/** Where a current answer leaves Connection. */
+function expectDestination(a: Awaited<ReturnType<typeof app>>, answer: OwnerAnswer): void {
+  if (answer === "another-installation") { assert.equal(a.card().title, OTHER_OWNER); assert.equal(a.card().recover?.label, "Repair"); }
+  else if (answer === "same-installation" || answer === "not-recorded") { assert.equal(a.card().title, "This computer is connected"); assert.equal(a.card().recover, null); }
+  else { assert.equal(a.card().title, UNKNOWN_OWNER); assert.deepEqual(a.card().recover, { label: "Repair", action: "repair", disabled: false }); }
+}
+/** Run each check, print every failure, and fail with the first. */
+function checks(a: Awaited<ReturnType<typeof app>>, since: number, ...steps: [string, () => void][]): void {
+  let first: unknown;
+  for (const [label, assertion] of steps) { try { check(label, a, since, assertion); } catch (error) { first ??= error; } }
+  if (first) throw first;
+}
+const staleAnswer = { "same-installation": "another-installation", "another-installation": "same-installation", "malformed": "same-installation", "unreadable": "another-installation" } as const;
+
+for (const origin of ["startup", "inspection"] as const) {
+  for (const answer of ["same-installation", "another-installation", "malformed", "unreadable"] as const) {
+    test(`Fix waiting on the ${origin === "startup" ? "startup read" : "its own check"}, a newer read answering ${answer} decides at once, and the stale reply changes nothing`, async () => {
+      const { a, since, reads } = await heldFix(origin);
+      try {
+        a.service.ownerAnswer(answer); a.service.holdOwner(false);
+        await settingsRepairThenCancel(a);
+        const before = (): [string, () => void][] => [
+          [`${origin} ${answer}, newer answered: no progress`, () => assert.equal(progressLine(a), undefined, "no Checking your connection… once the newer read answered")],
+          [`${origin} ${answer}, newer answered: destination`, () => expectDestination(a, answer)],
+          [`${origin} ${answer}, newer answered: reads`, () => { assert.equal(ownerReads(a), reads); assert.deepEqual(a.ops(since).filter(op => MUTATIONS.includes(op)), []); }],
+        ];
+        let early: unknown;
+        try { checks(a, since, ...before()); } catch (error) { early = error; }
+        a.service.ownerAnswer(staleAnswer[answer]);
+        await a.service.releaseOwner(); await a.advance(2_000);
+        checks(a, since,
+          [`${origin} ${answer}, stale released: no progress`, () => assert.equal(progressLine(a), undefined)],
+          [`${origin} ${answer}, stale released: destination`, () => expectDestination(a, answer)],
+          [`${origin} ${answer}, stale released: reads`, () => {
+            assert.equal(ownerReads(a), reads, "no read beyond the stale one and Repair's");
+            assert.equal(a.ops(since).filter(op => op === "repair-plan").length, 1, "Repair's one plan");
+            assert.deepEqual(a.ops(since).filter(op => MUTATIONS.includes(op)), []);
+          }]);
+        if (early) throw early;
+      } finally { await a.end(); }
     });
-  } finally { await a.end(); }
-});
+  }
+  test(`Fix waiting on the ${origin === "startup" ? "startup read" : "its own check"}: the stale reply first, then a newer read answering unreadable, ends on the unknown-owner card`, async () => {
+    const { a, since, reads } = await heldFix(origin);
+    try {
+      // Repair's read starts and is held too; the stale read answers first, then Repair's answers unreadable.
+      a.service.holdOwner();
+      a.node<HTMLButtonElement>("view-settings").click(); await a.advance(1_000);
+      a.node<HTMLButtonElement>("settings-repair").click(); await a.advance(1_000);
+      a.service.ownerAnswer("same-installation");
+      await a.service.releaseOldestOwner();
+      a.service.ownerAnswer("unreadable");
+      await a.service.releaseOwner(); await a.advance(1_000);
+      a.node<HTMLButtonElement>("repair-cancel").click(); await a.advance(2_000);
+      checks(a, since,
+        [`${origin} stale first: no progress`, () => assert.equal(progressLine(a), undefined)],
+        [`${origin} stale first: destination`, () => expectDestination(a, "unreadable")],
+        [`${origin} stale first: reads`, () => { assert.equal(ownerReads(a), reads); assert.deepEqual(a.ops(since).filter(op => MUTATIONS.includes(op)), []); }]);
+    } finally { await a.end(); }
+  });
+}
 
 test("the startup read's own follow-up is the same whether or not Fix waited on it", async () => {
   const after: string[][] = [];
