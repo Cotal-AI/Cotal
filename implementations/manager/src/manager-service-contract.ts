@@ -69,6 +69,7 @@ import {
   INSPECT_INPUT_SCHEMA,
   SPAWN_INPUT_SCHEMA,
   PERSONA_ENDPOINTS_SCHEMA,
+  SPAWN_ACCEPTANCE_OUTPUT_SCHEMA,
   SPAWN_OUTPUT_SCHEMA,
   GRACEFUL_INPUT_SCHEMA,
   STOP_OUTPUT_SCHEMA,
@@ -796,7 +797,7 @@ const LAUNCH_INPUT_SCHEMA = {
  *  allocated identity + goal coordinates. The manifest details (requested/runId/hash) that the
  *  pre-action reply carried are re-derivable by the deploy caller (it submitted the runId + name) and
  *  are not part of the goal acceptance; the spawned outcome rides the goal terminal. */
-const LAUNCH_OUTPUT_SCHEMA = SPAWN_OUTPUT_SCHEMA;
+const LAUNCH_OUTPUT_SCHEMA = SPAWN_ACCEPTANCE_OUTPUT_SCHEMA;
 
 // `transcript-receive` (#1499, docs/design/resume-transfer.md 5.1): the operator announces carried
 // bytes by digest; the answer is a claim on a staged copy, or a request to upload.
@@ -1165,9 +1166,12 @@ export const MANAGER_STATUS_CONTRACT: { input: CompiledContract; output: Compile
  *  64 = `show-persona` reports the template's pinned variant when it has one.
  *
  *  65 = a `run-status` step row names the agents the step produced or addressed (`agents`). The
- *  journal item schema is closed, so a revision-64 contract rejects a reply that carries it. */
+ *  journal item schema is closed, so a revision-64 contract rejects a reply that carries it.
+ *
+ *  66 = `spawn` accepts optional boolean `checkOnly` for read-only preflight and answers with
+ *  `PREFLIGHT_SPAWN_OUTPUT_SCHEMA`. Both schemas are closed, so a revision-65 contract rejects it. */
 export function managerClusterDocument(): ClusterDocument {
-  return buildClusterDocument(MANAGER_CLUSTER_URN, 65, ROWS);
+  return buildClusterDocument(MANAGER_CLUSTER_URN, 66, ROWS);
 }
 
 /** Revision, count, and names from the shipped cluster document. Reached smokes derive surface pins from this. */

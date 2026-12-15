@@ -1,0 +1,2 @@
+# Fixture-only preflight contract, R2 registry endpoints preflight, auth-host delegation, Manager check-only spawn, cotal_preflight tool proof and scale benchmark.
+smoke:preflight-visibility

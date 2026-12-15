@@ -4,6 +4,7 @@
  */
 
 import { AGENT_COMMAND_INPUT_SCHEMA } from "./agent-endpoint.js";
+import { PREFLIGHT_SPAWN_OUTPUT_SCHEMA } from "./preflight-contract.js";
 
 /** Optional spawn strings must be nonblank when present. Omission can inherit a value;
  *  a blank string must not silently select that value. A fresh object per field is needed because
@@ -223,15 +224,16 @@ export const SPAWN_INPUT_SCHEMA = deepFreeze({
         deadlineMs: { anyOf: [{ const: -1 }, { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER }] },
       },
     },
+    // Check-only preflight mode: read-only evaluation of Manager availability and compatibility
+    // without allocating a goal, reserving a slot, calling beginLifecycle or starting a seat.
+    checkOnly: { type: "boolean" },
   },
 } as const);
 
-/** `spawn` success output: the ACTION ACCEPTANCE floor — the ALLOCATED agent identity
- *  (name + the owner/actor/uid addressing triple) plus the goal coordinates
- *  (goalId = the request id), the accepted readiness budget a synchronous follower must outlive,
- *  and the executor coordinate (the manager incarnation its terminal fences on). No secret material.
- *  The spawned identity + outcome ride the goal's progress + terminal, not this reply. */
-export const SPAWN_OUTPUT_SCHEMA = deepFreeze({
+/** `spawn` action acceptance floor — the ALLOCATED agent identity (name + owner/actor/uid
+ *  addressing triple) plus goal coordinates, readiness budget and executor coordinate. Shared with
+ *  `launch` so `launch` keeps its acceptance-only output schema. */
+export const SPAWN_ACCEPTANCE_OUTPUT_SCHEMA = deepFreeze({
   type: "object",
   additionalProperties: false,
   // Additive for mixed-version readers: current managers always emit readinessDeadlineMs, while a
@@ -258,6 +260,12 @@ export const SPAWN_OUTPUT_SCHEMA = deepFreeze({
       properties: { lifecycleUid: { type: "string" }, epoch: { type: "integer", minimum: 0 } },
     },
   },
+} as const);
+
+/** `spawn` success output: either the action acceptance floor (normal spawn) or the advisory
+ *  preflight answer (`checkOnly: true`). */
+export const SPAWN_OUTPUT_SCHEMA = deepFreeze({
+  oneOf: [SPAWN_ACCEPTANCE_OUTPUT_SCHEMA, PREFLIGHT_SPAWN_OUTPUT_SCHEMA],
 } as const);
 
 /** The shared graceful-stop input for `stop` and `despawn`. */

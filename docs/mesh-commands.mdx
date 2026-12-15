@@ -26,7 +26,7 @@ The output schemas below describe successful command results, not the protocol e
 
 ## manager
 
-Cluster `ai.cotal.manager`, revision 65. 48 commands.
+Cluster `ai.cotal.manager`, revision 66. 48 commands.
 
 | Command                                                   | Capability              | Class     | Target modes |
 | --------------------------------------------------------- | ----------------------- | --------- | ------------ |
@@ -1779,8 +1779,8 @@ Registered declaration:
   "class": "ephemeral",
   "targeted": false,
   "capability": "manager.spawn",
-  "inputDigest": "sha256:5e9e02eceb581747bc7f14825a533baf2d6b177fc6edfacabedb7ee0eb1e03aa",
-  "outputDigest": "sha256:8db6027204c85b301a3fb109d3fd53dac815204b55d433824cff566d8b766154"
+  "inputDigest": "sha256:b05e8b4a01d04e81c9cece56cebef9b453dd4348b005a1c4e7c4da9084953c10",
+  "outputDigest": "sha256:6ddd9128eac54d4973dbca4e14f21cae51772f74f79961e6900ce04e063cb9f2"
 }
 ```
 
@@ -2084,6 +2084,9 @@ Input schema:
           ]
         }
       }
+    },
+    "checkOnly": {
+      "type": "boolean"
     }
   }
 }
@@ -2093,71 +2096,217 @@ Output schema:
 
 ```json
 {
-  "type": "object",
-  "additionalProperties": false,
-  "required": [
-    "name",
-    "owner",
-    "actor",
-    "uid",
-    "goalId",
-    "fingerprint",
-    "executor"
-  ],
-  "properties": {
-    "name": {
-      "type": "string"
-    },
-    "owner": {
-      "type": "string"
-    },
-    "actor": {
-      "type": "string"
-    },
-    "uid": {
-      "type": "string"
-    },
-    "goalId": {
-      "type": "string"
-    },
-    "fingerprint": {
-      "type": "string"
-    },
-    "readinessDeadlineMs": {
-      "type": "integer",
-      "minimum": 1
-    },
-    "firstCommand": {
+  "oneOf": [
+    {
       "type": "object",
       "additionalProperties": false,
       "required": [
-        "id"
+        "name",
+        "owner",
+        "actor",
+        "uid",
+        "goalId",
+        "fingerprint",
+        "executor"
       ],
       "properties": {
-        "id": {
-          "type": "string",
-          "pattern": "^[a-z2-7]{26}$"
+        "name": {
+          "type": "string"
+        },
+        "owner": {
+          "type": "string"
+        },
+        "actor": {
+          "type": "string"
+        },
+        "uid": {
+          "type": "string"
+        },
+        "goalId": {
+          "type": "string"
+        },
+        "fingerprint": {
+          "type": "string"
+        },
+        "readinessDeadlineMs": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "firstCommand": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-z2-7]{26}$"
+            }
+          }
+        },
+        "executor": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "lifecycleUid",
+            "epoch"
+          ],
+          "properties": {
+            "lifecycleUid": {
+              "type": "string"
+            },
+            "epoch": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
         }
       }
     },
-    "executor": {
+    {
       "type": "object",
       "additionalProperties": false,
       "required": [
-        "lifecycleUid",
-        "epoch"
+        "v",
+        "advisory",
+        "observedAt",
+        "generation",
+        "action",
+        "target",
+        "verdict",
+        "permission",
+        "availability",
+        "compatibility",
+        "scope",
+        "reason",
+        "nextStep"
       ],
       "properties": {
-        "lifecycleUid": {
-          "type": "string"
+        "v": {
+          "const": 1
         },
-        "epoch": {
+        "advisory": {
+          "const": true
+        },
+        "observedAt": {
           "type": "integer",
           "minimum": 0
+        },
+        "generation": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "caller",
+            "source"
+          ],
+          "properties": {
+            "caller": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "source": {
+              "enum": [
+                "live-ledger",
+                "recorded-ceiling",
+                "no-permission-system"
+              ]
+            }
+          }
+        },
+        "action": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "target": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "endpoint",
+            "command"
+          ],
+          "properties": {
+            "endpoint": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "instanceId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            "command": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            }
+          }
+        },
+        "verdict": {
+          "enum": [
+            "yes",
+            "no",
+            "unknown"
+          ]
+        },
+        "permission": {
+          "enum": [
+            "allowed",
+            "denied",
+            "unknown"
+          ]
+        },
+        "availability": {
+          "enum": [
+            "accepting",
+            "not-accepting",
+            "stale",
+            "unknown"
+          ]
+        },
+        "compatibility": {
+          "enum": [
+            "compatible",
+            "incompatible",
+            "unknown"
+          ]
+        },
+        "scope": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "nextStep": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "ownerSeats": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "used",
+            "cap"
+          ],
+          "properties": {
+            "used": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "cap": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
         }
       }
     }
-  }
+  ]
 }
 ```
 
@@ -6001,7 +6150,7 @@ The Auth service checks the signed-in caller’s live `admin` purge grant. A res
 
 ## registry
 
-Cluster `ai.cotal.registry`, revision 1. 1 commands.
+Cluster `ai.cotal.registry`, revision 2. 1 commands.
 
 | Command                            | Capability           | Class     | Target modes |
 | ---------------------------------- | -------------------- | --------- | ------------ |
@@ -6017,8 +6166,8 @@ Registered declaration:
   "class": "ephemeral",
   "targeted": false,
   "capability": "registry.endpoints",
-  "inputDigest": "sha256:dbad33c4a2b77079ceca72beb1a9645dcc35757932a80349c8ae6ddc97dbda5a",
-  "outputDigest": "sha256:d41895936172446a6b7f82e53cacb477b3459a0458be98a8cc3e47945a0868f1"
+  "inputDigest": "sha256:987f15aeba30225334065a493346432cb0fea4c89f8fc2e2488f40a70f355b7f",
+  "outputDigest": "sha256:fbe0417a454d902f7bf4c3401ce6d46c71d6a98e2be64dda33872ff55399769c"
 }
 ```
 
@@ -6038,6 +6187,65 @@ Input schema:
       "type": "string",
       "minLength": 1,
       "maxLength": 128
+    },
+    "preflight": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "endpoint",
+        "command"
+      ],
+      "properties": {
+        "space": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "endpoint": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "instanceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "command": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "mode": {
+          "enum": [
+            "self",
+            "owner",
+            "any",
+            "child",
+            "ledger",
+            "handle",
+            "exact"
+          ]
+        },
+        "targetOwner": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "targetActor": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "targetUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "args": {
+          "type": "object"
+        }
+      }
     }
   }
 }
@@ -6047,176 +6255,320 @@ Output schema:
 
 ```json
 {
-  "type": "object",
-  "additionalProperties": false,
-  "required": [
-    "rows",
-    "source"
-  ],
-  "properties": {
-    "rows": {
-      "type": "array",
-      "maxItems": 100,
-      "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "endpoint",
-          "instances",
-          "commands"
-        ],
-        "properties": {
-          "endpoint": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 128
-          },
-          "instances": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": [
-                "instanceId",
-                "state",
-                "artifacts"
-              ],
-              "properties": {
-                "instanceId": {
-                  "type": "string",
-                  "minLength": 1,
-                  "maxLength": 64
-                },
-                "state": {
-                  "type": [
-                    "string",
-                    "null"
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "rows",
+        "source"
+      ],
+      "properties": {
+        "rows": {
+          "type": "array",
+          "maxItems": 100,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "endpoint",
+              "instances",
+              "commands"
+            ],
+            "properties": {
+              "endpoint": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "instances": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "instanceId",
+                    "state",
+                    "artifacts"
                   ],
-                  "maxLength": 64
-                },
-                "artifacts": {
-                  "enum": [
-                    "verified",
-                    "missing",
-                    "invalid"
-                  ]
+                  "properties": {
+                    "instanceId": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64
+                    },
+                    "state": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "maxLength": 64
+                    },
+                    "artifacts": {
+                      "enum": [
+                        "verified",
+                        "missing",
+                        "invalid"
+                      ]
+                    }
+                  }
                 }
-              }
-            }
-          },
-          "commands": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": [
-                "name",
-                "class",
-                "forms"
-              ],
-              "properties": {
-                "name": {
-                  "type": "string",
-                  "minLength": 1,
-                  "maxLength": 64
-                },
-                "class": {
-                  "enum": [
-                    "ephemeral",
-                    "journal"
-                  ]
-                },
-                "forms": {
-                  "type": "array",
-                  "items": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": [
-                      "rail",
-                      "literals",
-                      "covered"
-                    ],
-                    "properties": {
-                      "rail": {
-                        "enum": [
-                          "ep",
-                          "ep.v1",
-                          "epj"
-                        ]
-                      },
-                      "route": {
-                        "enum": [
-                          "one",
-                          "all",
-                          "inst"
-                        ]
-                      },
-                      "mode": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": 64
-                      },
-                      "literals": {
+              },
+              "commands": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "name",
+                    "class",
+                    "forms"
+                  ],
+                  "properties": {
+                    "name": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64
+                    },
+                    "class": {
+                      "enum": [
+                        "ephemeral",
+                        "journal"
+                      ]
+                    },
+                    "forms": {
+                      "type": "array",
+                      "items": {
                         "type": "object",
-                        "additionalProperties": {
-                          "type": "array",
-                          "items": {
+                        "additionalProperties": false,
+                        "required": [
+                          "rail",
+                          "literals",
+                          "covered"
+                        ],
+                        "properties": {
+                          "rail": {
+                            "enum": [
+                              "ep",
+                              "ep.v1",
+                              "epj"
+                            ]
+                          },
+                          "route": {
+                            "enum": [
+                              "one",
+                              "all",
+                              "inst"
+                            ]
+                          },
+                          "mode": {
                             "type": "string",
                             "minLength": 1,
                             "maxLength": 64
-                          }
-                        }
-                      },
-                      "covered": {
-                        "type": "array",
-                        "items": {
-                          "type": "object",
-                          "additionalProperties": {
-                            "type": [
-                              "string",
-                              "null"
-                            ],
-                            "maxLength": 64
+                          },
+                          "literals": {
+                            "type": "object",
+                            "additionalProperties": {
+                              "type": "array",
+                              "items": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 64
+                              }
+                            }
+                          },
+                          "covered": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "additionalProperties": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ],
+                                "maxLength": 64
+                              }
+                            }
                           }
                         }
                       }
+                    },
+                    "instances": {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 64
+                      }
                     }
                   }
-                },
-                "instances": {
-                  "type": "array",
-                  "items": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 64
-                  }
+                }
+              },
+              "unprojected": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
                 }
               }
             }
-          },
-          "unprojected": {
-            "type": "array",
-            "items": {
+          }
+        },
+        "next": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "source": {
+          "enum": [
+            "recorded-ceiling",
+            "no-permission-system"
+          ]
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "v",
+        "advisory",
+        "observedAt",
+        "generation",
+        "action",
+        "target",
+        "verdict",
+        "permission",
+        "availability",
+        "compatibility",
+        "scope",
+        "reason",
+        "nextStep"
+      ],
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "advisory": {
+          "const": true
+        },
+        "observedAt": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "generation": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "caller",
+            "source"
+          ],
+          "properties": {
+            "caller": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "source": {
+              "enum": [
+                "live-ledger",
+                "recorded-ceiling",
+                "no-permission-system"
+              ]
+            },
+            "policyRev": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "registrationRev": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "action": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "target": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "endpoint",
+            "command"
+          ],
+          "properties": {
+            "endpoint": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "instanceId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            "command": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            "mode": {
               "type": "string",
               "minLength": 1,
               "maxLength": 64
             }
           }
+        },
+        "verdict": {
+          "enum": [
+            "yes",
+            "no",
+            "unknown"
+          ]
+        },
+        "permission": {
+          "enum": [
+            "allowed",
+            "denied",
+            "unknown"
+          ]
+        },
+        "availability": {
+          "enum": [
+            "accepting",
+            "not-accepting",
+            "stale",
+            "unknown"
+          ]
+        },
+        "compatibility": {
+          "enum": [
+            "compatible",
+            "incompatible",
+            "unknown"
+          ]
+        },
+        "scope": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "nextStep": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "throttled": {
+          "type": "boolean"
         }
       }
-    },
-    "next": {
-      "type": "string",
-      "minLength": 1,
-      "maxLength": 128
-    },
-    "source": {
-      "enum": [
-        "recorded-ceiling",
-        "no-permission-system"
-      ]
     }
-  }
+  ]
 }
 ```
 

@@ -882,6 +882,8 @@
     "smoke:issued-space:live": "tsx packages/core/smoke/issued-space-live.smoke.ts",
     "smoke:issued-observe:live": "tsx packages/core/smoke/issued-observe-live.smoke.ts",
     "smoke:listing-issuance:live": "tsx packages/core/smoke/listing-issuance-live.smoke.ts",
+    "smoke:preflight-tool:live": "tsx bin/smoke/preflight-tool-live.smoke.ts",
+    "smoke:preflight-visibility": "tsx packages/core/smoke/preflight-contract.smoke.ts && tsx implementations/registry/smoke/preflight-exact.smoke.ts && tsx implementations/auth/smoke/preflight-auth.smoke.ts && tsx implementations/manager/smoke/preflight-spawn.smoke.ts && tsx extensions/connector-core/smoke/preflight-tool.smoke.ts && tsx implementations/registry/smoke/preflight-bench.smoke.ts",
     "smoke:registry-covered-only": "pnpm --filter @cotal-ai/registry build && tsx implementations/registry/smoke/endpoints-covered-only.smoke.ts",
     "smoke:registry-answer:live": "pnpm --filter @cotal-ai/registry build && tsx implementations/registry/smoke/registry-answer-live.smoke.ts",
     "smoke:registry-listing-e2e:live": "pnpm --filter @cotal-ai/registry build && tsx implementations/registry/smoke/registry-listing-e2e-live.smoke.ts",

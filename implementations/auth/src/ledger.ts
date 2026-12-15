@@ -434,6 +434,76 @@ function rawGrantInteractive(dir: string, row: ActorGrantInput): ActorRow {
 
 export class SpawnerGrantRefusal extends Error {}
 
+type SpawnerChainWalk =
+  | { ok: true; chainDigestInput: unknown[] }
+  | { ok: false; kind: "cycle"; chainDigestInput: unknown[]; deep: boolean; parentKey: string }
+  | { ok: false; kind: "no-grant"; chainDigestInput: unknown[]; deep: boolean; parentKey: string; pOwner: string; pActor: string }
+  | { ok: false; kind: "cross-owner"; chainDigestInput: unknown[]; deep: boolean; childKey: string; parentKey: string }
+  | {
+      ok: false;
+      kind: "overreach";
+      chainDigestInput: unknown[];
+      deep: boolean;
+      childKey: string;
+      childRole?: string;
+      pOwner: string;
+      pActor: string;
+      parent: ActorRow;
+      overScope: string[];
+      overSub: string[];
+      overPub: string[];
+      needRole?: string;
+    };
+
+/** Single authoritative read-only walk over the delegation chain, shared by
+ *  {@link assertWithinSpawnerGrant} and {@link measureSpawnerOverreach}. */
+function walkSpawnerChain(
+  dir: string,
+  row: Pick<ActorRow, "owner" | "actor" | "scope" | "allowSubscribe" | "allowPublish" | "parent" | "role">,
+  pluginChannelsEnabled = false,
+): SpawnerChainWalk {
+  let child = row;
+  const seen = new Set<string>([`${row.owner}.${row.actor}`]);
+  const chainDigestInput: unknown[] = [];
+  while (child.parent) {
+    const parentKey = child.parent;
+    const childKey = `${child.owner}.${child.actor}`;
+    const deep = child !== row;
+    if (seen.has(parentKey)) return { ok: false, kind: "cycle", chainDigestInput, deep, parentKey };
+    seen.add(parentKey);
+    const dot = parentKey.indexOf(".");
+    const pOwner = parentKey.slice(0, dot);
+    const pActor = parentKey.slice(dot + 1);
+    const parent = findActorUnified(dir, pOwner, pActor);
+    if (!parent) return { ok: false, kind: "no-grant", chainDigestInput, deep, parentKey, pOwner, pActor };
+    chainDigestInput.push([parent.scope, parent.allowSubscribe, parent.allowPublish, parent.lifecycleUid ?? "", parent.grantedAt]);
+    const admin = parent.scope.includes("admin");
+    if (admin && !pluginChannelsEnabled) return { ok: true, chainDigestInput };
+    if (!admin && child.owner !== pOwner) return { ok: false, kind: "cross-owner", chainDigestInput, deep, childKey, parentKey };
+    const { overScope, overSub, overPub, needRole } = overreachOf(parent, child, pluginChannelsEnabled);
+    if (overScope.length || overSub.length || overPub.length || needRole) {
+      return {
+        ok: false,
+        kind: "overreach",
+        chainDigestInput,
+        deep,
+        childKey,
+        ...(child.role !== undefined ? { childRole: child.role } : {}),
+        pOwner,
+        pActor,
+        parent,
+        overScope,
+        overSub,
+        overPub,
+        ...(needRole !== undefined ? { needRole } : {}),
+      };
+    }
+    if (admin) return { ok: true, chainDigestInput };
+    child = parent;
+  }
+  return { ok: true, chainDigestInput };
+}
+
 /** Delegation attenuation — the ENVELOPE rule: everything under an owner stays within the
  *  spawner's own grant. A spawn-scoped actor can delegate only a SUBSET of what it holds — channel
  *  ACLs by NATS-pattern containment ({@link patternInAllow}), capability scope by set inclusion —
@@ -455,51 +525,86 @@ export function assertWithinSpawnerGrant(
   // stops at an authority root: an admin-scoped ancestor or a parentless (operator/roster) row.
   // `seen` is the cycle guard — legitimate upserts can close a parent loop (re-parent a root under
   // its own descendant), which must deny, not spin.
+  const result = walkSpawnerChain(dir, row, pluginChannelsEnabled);
+  if (result.ok) return;
   const leaf = row.actor;
-  let child = row;
-  const seen = new Set<string>([`${row.owner}.${row.actor}`]);
-  while (child.parent) {
-    const parentKey = child.parent;
-    const childKey = `${child.owner}.${child.actor}`;
-    const deep = child !== row;
-    if (seen.has(parentKey))
-      throw new SpawnerGrantRefusal(
-        `agent "${leaf}": its delegation chain contains a cycle at "${parentKey}" - a broken ledger denies; repair the parent links (\`cotal actor list\`)`,
-      );
-    seen.add(parentKey);
-    const dot = parentKey.indexOf(".");
-    const pOwner = parentKey.slice(0, dot);
-    const pActor = parentKey.slice(dot + 1);
-    const parent = findActorUnified(dir, pOwner, pActor);
-    if (!parent)
-      throw new SpawnerGrantRefusal(
-        boundary === "spawn"
-          ? `spawner "${parentKey}"${deep ? ` (an ancestor of "${leaf}")` : ""} has no grant in this space - delegation flows from a granted spawner chain, so grant "${pActor}" under owner "${pOwner}" first, carrying "spawn" in its --scope. NO ready-to-run line is printed for it, deliberately: the row does not exist, so there is nothing to copy its read and post sets from, and any \`cotal actor grant\` short of all three flags widens the spawner on paste. Choose --allow-subscribe and --allow-publish yourself, because a flag left off is the WIDE default (\`>\` read, \`>\` post), and a spawner's own ACL is the ceiling every agent spawned under it is attenuated against`
-          : `agent "${leaf}": spawner "${parentKey}"${deep ? ` (an ancestor)` : ""} is no longer granted. Renewal requires that spawner's grant.`,
-      );
-    const admin = parent.scope.includes("admin");
-    if (admin && !pluginChannelsEnabled) return;
-    if (!admin && child.owner !== pOwner)
-      throw new SpawnerGrantRefusal(
-        `agent "${childKey}" cannot be delegated by spawner "${parentKey}" of a different owner - cross-owner spawns are operator (admin) launches only`,
-      );
-    const { overScope, overSub, overPub, needRole } = overreachOf(parent, child, pluginChannelsEnabled);
-    if (overScope.length || overSub.length || overPub.length || needRole) {
-      const wrongs = describeOverreach({ overScope, overSub, overPub, needRole }, parent, child.role);
-      const widen = widenGrantCommand(pOwner, pActor, parent, [...overScope, ...(needRole ? [needRole] : [])], overSub, overPub);
-      const who = deep ? `agent "${leaf}": its ancestor "${childKey}"` : `agent "${leaf}"`;
-      throw new SpawnerGrantRefusal(
-        (boundary === "spawn"
-          ? `${who} would exceed its spawner's grant - delegation only narrows: `
-          : `${who} exceeds its spawner's CURRENT grant (narrowed since spawn): `) +
-          wrongs.join("; ") +
-          ` - the mesh operator widens the spawner with \`${widen}\`` +
-          (boundary === "spawn" ? ", then respawn" : ", or respawn within it"),
-      );
-    }
-    if (admin) return;
-    child = parent;
+  if (result.kind === "cycle") {
+    throw new SpawnerGrantRefusal(
+      `agent "${leaf}": its delegation chain contains a cycle at "${result.parentKey}" - a broken ledger denies; repair the parent links (\`cotal actor list\`)`,
+    );
   }
+  if (result.kind === "no-grant") {
+    throw new SpawnerGrantRefusal(
+      boundary === "spawn"
+        ? `spawner "${result.parentKey}"${result.deep ? ` (an ancestor of "${leaf}")` : ""} has no grant in this space - delegation flows from a granted spawner chain, so grant "${result.pActor}" under owner "${result.pOwner}" first, carrying "spawn" in its --scope. NO ready-to-run line is printed for it, deliberately: the row does not exist, so there is nothing to copy its read and post sets from, and any \`cotal actor grant\` short of all three flags widens the spawner on paste. Choose --allow-subscribe and --allow-publish yourself, because a flag left off is the WIDE default (\`>\` read, \`>\` post), and a spawner's own ACL is the ceiling every agent spawned under it is attenuated against`
+        : `agent "${leaf}": spawner "${result.parentKey}"${result.deep ? ` (an ancestor)` : ""} is no longer granted. Renewal requires that spawner's grant.`,
+    );
+  }
+  if (result.kind === "cross-owner") {
+    throw new SpawnerGrantRefusal(
+      `agent "${result.childKey}" cannot be delegated by spawner "${result.parentKey}" of a different owner - cross-owner spawns are operator (admin) launches only`,
+    );
+  }
+  const wrongs = describeOverreach(
+    { overScope: result.overScope, overSub: result.overSub, overPub: result.overPub, ...(result.needRole !== undefined ? { needRole: result.needRole } : {}) },
+    result.parent,
+    result.childRole,
+  );
+  const widen = widenGrantCommand(result.pOwner, result.pActor, result.parent, [...result.overScope, ...(result.needRole ? [result.needRole] : [])], result.overSub, result.overPub);
+  const who = result.deep ? `agent "${leaf}": its ancestor "${result.childKey}"` : `agent "${leaf}"`;
+  throw new SpawnerGrantRefusal(
+    (boundary === "spawn"
+      ? `${who} would exceed its spawner's grant - delegation only narrows: `
+      : `${who} exceeds its spawner's CURRENT grant (narrowed since spawn): `) +
+      wrongs.join("; ") +
+      ` - the mesh operator widens the spawner with \`${widen}\`` +
+      (boundary === "spawn" ? ", then respawn" : ", or respawn within it"),
+  );
+}
+
+export type SpawnerOverreachReport =
+  | { ok: true; chainDigestInput: unknown[] }
+  | {
+      ok: false;
+      kind: "cycle" | "no-grant" | "cross-owner" | "overreach";
+      chainDigestInput: unknown[];
+      missingRoles: string[];
+      missingCapabilities: string[];
+      missingRead: string[];
+      missingPost: string[];
+    };
+
+/** Read-only delegation walk over {@link walkSpawnerChain}. Returns per-field deficit lists for
+ *  the first hop only (caller request vs caller grant); deeper hops return empty lists so ancestor
+ *  ACLs are never disclosed. */
+export function measureSpawnerOverreach(
+  dir: string,
+  row: Pick<ActorRow, "owner" | "actor" | "scope" | "allowSubscribe" | "allowPublish" | "parent" | "role">,
+  pluginChannelsEnabled = false,
+): SpawnerOverreachReport {
+  const result = walkSpawnerChain(dir, row, pluginChannelsEnabled);
+  if (result.ok) return { ok: true, chainDigestInput: result.chainDigestInput };
+  if (result.deep) {
+    return { ok: false, kind: result.kind, chainDigestInput: result.chainDigestInput, missingRoles: [], missingCapabilities: [], missingRead: [], missingPost: [] };
+  }
+  if (result.kind === "cycle") {
+    return { ok: false, kind: "cycle", chainDigestInput: result.chainDigestInput, missingRoles: [], missingCapabilities: [], missingRead: [], missingPost: [] };
+  }
+  if (result.kind === "no-grant") {
+    return { ok: false, kind: "no-grant", chainDigestInput: result.chainDigestInput, missingRoles: [], missingCapabilities: ["spawn"], missingRead: [], missingPost: [] };
+  }
+  if (result.kind === "cross-owner") {
+    return { ok: false, kind: "cross-owner", chainDigestInput: result.chainDigestInput, missingRoles: [], missingCapabilities: ["admin"], missingRead: [], missingPost: [] };
+  }
+  return {
+    ok: false,
+    kind: "overreach",
+    chainDigestInput: result.chainDigestInput,
+    missingRoles: result.needRole ? [result.needRole] : [],
+    missingCapabilities: result.overScope,
+    missingRead: result.overSub,
+    missingPost: result.overPub,
+  };
 }
 
 /** What a child's grant asks for beyond its spawner's, part by part: the per-link envelope rule. */

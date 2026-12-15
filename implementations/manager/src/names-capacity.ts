@@ -278,7 +278,16 @@ export class NamesCapacity {
    *  `agents`. A launch whose seat already freed holds no slot but its cooling stamp, so its
    *  failure can free nothing. */
   occupancy(): Occupancy {
-    const cooling = this.coolingCount();
+    this.coolingCount();
+    return this.peekOccupancy();
+  }
+
+  /** Read-only occupancy snapshot without pruning or mutating `this.cooling`. Called directly by
+   *  check-only spawn preflight, and by {@link occupancy} after {@link coolingCount} prunes. */
+  peekOccupancy(): Occupancy {
+    const now = Date.now();
+    const liveCooling = this.cooling.filter((stamp) => stamp > now);
+    const cooling = liveCooling.length;
     let reserved = 0;
     let launching = 0;
     for (const name of this.reserved.keys()) {
@@ -293,7 +302,7 @@ export class NamesCapacity {
       cooling,
       launching,
       used: managed + reserved + cooling,
-      nextCoolingMs: cooling ? Math.min(...this.cooling) - Date.now() : undefined,
+      nextCoolingMs: cooling ? Math.min(...liveCooling) - now : undefined,
     };
   }
 

@@ -15,12 +15,17 @@ import {
   type RegistryEndpointsInput,
 } from "@cotal-ai/core";
 import { answerEndpoints, type RegistryAnswerOptions } from "./answer.js";
+import { parseRegistryPreflightInput, preflightEndpoint, type RegistryPreflightOptions } from "./preflight.js";
 
-export function registryCommandDefs(opts: RegistryAnswerOptions): EpCommandDef[] {
+export function registryCommandDefs(opts: RegistryPreflightOptions): EpCommandDef[] {
   return [{
     command: REGISTRY_ENDPOINTS_COMMAND,
     contract: REGISTRY_CONTRACTS[REGISTRY_ENDPOINTS_COMMAND]!,
-    handler: (ctx) => answerEndpoints(opts, ctx, (ctx.request.args ?? {}) as RegistryEndpointsInput),
+    handler: (ctx) => {
+      const raw = (ctx.request.args ?? {}) as Record<string, unknown>;
+      if (raw.preflight !== undefined) return preflightEndpoint(opts, ctx, parseRegistryPreflightInput(raw.preflight, opts.maxArgsBytes));
+      return answerEndpoints(opts, ctx, raw as RegistryEndpointsInput);
+    },
   }];
 }
 

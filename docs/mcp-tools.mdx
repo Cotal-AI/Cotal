@@ -13,7 +13,7 @@ The conversation MCP gateway, including the personal Codex plugin, declares `ope
 
 | Tools                                                                                                                                                                                                                                                  | `readOnlyHint` | `destructiveHint` |
 | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------- | ----------------- |
-| `cotal_orientation`, `cotal_connection_status`, `cotal_roster`, `cotal_overview`, `cotal_docs`, `cotal_channel_info`, `cotal_channels`, `cotal_personas`                                                                                               | `true`         | `false`           |
+| `cotal_orientation`, `cotal_connection_status`, `cotal_roster`, `cotal_overview`, `cotal_preflight`, `cotal_docs`, `cotal_channel_info`, `cotal_channels`, `cotal_personas`                                                                            | `true`         | `false`           |
 | `cotal_connect`, `cotal_join`, `cotal_reconnect`                                                                                                                                                                                                       | `false`        | `false`           |
 | `cotal_disconnect`, `cotal_wait`, `cotal_inbox`, `cotal_send`, `cotal_dm`, `cotal_anycast`, `cotal_status`, `cotal_channel_mode`, `cotal_leave`, `cotal_spawn`, `cotal_persona`, `cotal_despawn`, `cotal_run`, `cotal_turn_participate`, `cotal_yield` | `false`        | `true`            |
 
@@ -25,35 +25,36 @@ With default Codex MCP approval mode (`auto`), the last group requires a Codex p
 
 A manager on another Cotal release can refuse an argument its contract does not declare. A manager-op tool then names the argument and this connector's version, and asks the bound manager for its version. When the manager is older, it names `cotal update --self` on the manager's host and then `cotal manager restart`, or, for an argument you set, calling again without it. When this connector is older, it names `cotal update --self` here and a new session. A request no manager was bound for is treated as an older manager.
 
-| Tool                                                  | Does                                   | Side-effect                                                                                              |
-| ----------------------------------------------------- | -------------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| [`cotal_orientation`](#cotal_orientation)             | orient (who you are & what you can do) | read-only                                                                                                |
-| [`cotal_connection_status`](#cotal_connection_status) | connection status                      | read-only                                                                                                |
-| [`cotal_docs`](#cotal_docs)                           | read the docs (version-exact)          | read-only                                                                                                |
-| [`cotal_roster`](#cotal_roster)                       | who's present                          | read-only                                                                                                |
-| [`cotal_overview`](#cotal_overview)                   | short mesh overview                    | read-only                                                                                                |
-| [`cotal_inbox`](#cotal_inbox)                         | read incoming messages                 | clears only the messages it returns (nothing at all when peek is true)                                   |
-| [`cotal_send`](#cotal_send)                           | broadcast to a channel                 | publishes to a channel                                                                                   |
-| [`cotal_dm`](#cotal_dm)                               | direct-message a peer                  | sends a private message to one peer                                                                      |
-| [`cotal_anycast`](#cotal_anycast)                     | ask any agent of a role                | queues a request for one holder of a role; with `seq`, reads or cancels one you sent                     |
-| [`cotal_status`](#cotal_status)                       | set your status / attention            | updates your own presence / attention                                                                    |
-| [`cotal_channel_info`](#cotal_channel_info)           | what a channel is for                  | read-only                                                                                                |
-| [`cotal_channels`](#cotal_channels)                   | list channels                          | read-only                                                                                                |
-| [`cotal_channel_mode`](#cotal_channel_mode)           | silence or mute a channel              | sets your own per-channel receive preference (quiet / muted / normal)                                    |
-| [`cotal_join`](#cotal_join)                           | join a channel                         | subscribes you to a channel                                                                              |
-| [`cotal_leave`](#cotal_leave)                         | leave a channel                        | unsubscribes you from a channel                                                                          |
-| [`cotal_spawn`](#cotal_spawn)                         | spawn a new teammate                   | starts a new agent process via the manager                                                               |
-| [`cotal_feedback`](#cotal_feedback)                   | send beta feedback                     | sends data to an external HTTPS intake (network egress)                                                  |
-| [`cotal_despawn`](#cotal_despawn)                     | stop a teammate                        | stops a teammate (or yourself)                                                                           |
-| [`cotal_yield`](#cotal_yield)                         | yield a run turn                       | settles one run turn via the manager (done / blocked / handoff)                                          |
-| [`cotal_run`](#cotal_run)                             | run a workflow program                 | starts, resumes, or answers a durable workflow run hosted by the manager; `status`/`ps` are read-only    |
-| [`cotal_persona`](#cotal_persona)                     | define a persona                       | writes a persona file via the manager (becomes spawnable); posts one message ONLY if you pass `announce` |
-| [`cotal_personas`](#cotal_personas)                   | list or show personas                  | read-only                                                                                                |
-| [`cotal_endpoints`](#cotal_endpoints)                 | list the endpoints you can call        | none; asks the space's registry which endpoints and commands your recorded grants cover                  |
-| [`cotal_describe`](#cotal_describe)                   | describe an endpoint                   | none; reads an endpoint's registered command surface                                                     |
-| [`cotal_invoke`](#cotal_invoke)                       | invoke an endpoint command             | whatever the named command does                                                                          |
-| [`cotal_reconnect`](#cotal_reconnect)                 | reconnect to the mesh                  | tears down and rebuilds your own mesh connection                                                         |
-| [`cotal_artifact_fetch`](#cotal_artifact_fetch)       | fetch an attached artifact             | saves a file in your workspace                                                                           |
+| Tool                                                  | Does                                            | Side-effect                                                                                              |
+| ----------------------------------------------------- | ----------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| [`cotal_orientation`](#cotal_orientation)             | orient (who you are & what you can do)          | read-only                                                                                                |
+| [`cotal_connection_status`](#cotal_connection_status) | connection status                               | read-only                                                                                                |
+| [`cotal_docs`](#cotal_docs)                           | read the docs (version-exact)                   | read-only                                                                                                |
+| [`cotal_roster`](#cotal_roster)                       | who's present                                   | read-only                                                                                                |
+| [`cotal_overview`](#cotal_overview)                   | short mesh overview                             | read-only                                                                                                |
+| [`cotal_preflight`](#cotal_preflight)                 | read-only permission and availability preflight | read-only                                                                                                |
+| [`cotal_inbox`](#cotal_inbox)                         | read incoming messages                          | clears only the messages it returns (nothing at all when peek is true)                                   |
+| [`cotal_send`](#cotal_send)                           | broadcast to a channel                          | publishes to a channel                                                                                   |
+| [`cotal_dm`](#cotal_dm)                               | direct-message a peer                           | sends a private message to one peer                                                                      |
+| [`cotal_anycast`](#cotal_anycast)                     | ask any agent of a role                         | queues a request for one holder of a role; with `seq`, reads or cancels one you sent                     |
+| [`cotal_status`](#cotal_status)                       | set your status / attention                     | updates your own presence / attention                                                                    |
+| [`cotal_channel_info`](#cotal_channel_info)           | what a channel is for                           | read-only                                                                                                |
+| [`cotal_channels`](#cotal_channels)                   | list channels                                   | read-only                                                                                                |
+| [`cotal_channel_mode`](#cotal_channel_mode)           | silence or mute a channel                       | sets your own per-channel receive preference (quiet / muted / normal)                                    |
+| [`cotal_join`](#cotal_join)                           | join a channel                                  | subscribes you to a channel                                                                              |
+| [`cotal_leave`](#cotal_leave)                         | leave a channel                                 | unsubscribes you from a channel                                                                          |
+| [`cotal_spawn`](#cotal_spawn)                         | spawn a new teammate                            | starts a new agent process via the manager                                                               |
+| [`cotal_feedback`](#cotal_feedback)                   | send beta feedback                              | sends data to an external HTTPS intake (network egress)                                                  |
+| [`cotal_despawn`](#cotal_despawn)                     | stop a teammate                                 | stops a teammate (or yourself)                                                                           |
+| [`cotal_yield`](#cotal_yield)                         | yield a run turn                                | settles one run turn via the manager (done / blocked / handoff)                                          |
+| [`cotal_run`](#cotal_run)                             | run a workflow program                          | starts, resumes, or answers a durable workflow run hosted by the manager; `status`/`ps` are read-only    |
+| [`cotal_persona`](#cotal_persona)                     | define a persona                                | writes a persona file via the manager (becomes spawnable); posts one message ONLY if you pass `announce` |
+| [`cotal_personas`](#cotal_personas)                   | list or show personas                           | read-only                                                                                                |
+| [`cotal_endpoints`](#cotal_endpoints)                 | list the endpoints you can call                 | none; asks the space's registry which endpoints and commands your recorded grants cover                  |
+| [`cotal_describe`](#cotal_describe)                   | describe an endpoint                            | none; reads an endpoint's registered command surface                                                     |
+| [`cotal_invoke`](#cotal_invoke)                       | invoke an endpoint command                      | whatever the named command does                                                                          |
+| [`cotal_reconnect`](#cotal_reconnect)                 | reconnect to the mesh                           | tears down and rebuilds your own mesh connection                                                         |
+| [`cotal_artifact_fetch`](#cotal_artifact_fetch)       | fetch an attached artifact                      | saves a file in your workspace                                                                           |
 
 ## `cotal_orientation`
 
@@ -119,6 +120,28 @@ Summarize who is present and what is waiting in the current inbox, without clear
 | Argument | Type   | Required | Meaning                                                         |
 | -------- | ------ | -------- | --------------------------------------------------------------- |
 | `agent`  | string | no       | Display name of the agent to check. Omit to summarize the mesh. |
+
+## `cotal_preflight`
+
+*read-only permission and availability preflight*
+
+Inspect what this session can and cannot do before trying, without launching a worker or invoking a target endpoint. With no action, returns a short grouped overview of visible Managers and callable endpoints; pass action, endpoint, instance and command for an exact yes/no/unknown check with separate permission, availability and compatibility verdicts, or detail="full" with after and limit for paginated drill-down.
+
+* **Side-effect:** read-only.
+* **Available:** always; answers are advisory and action-time checks remain authoritative.
+* Keeps permission, availability and compatibility separate, carries a timestamp and generation, and reports `unknown` when a target is stale or a server-side check sits past the publish ceiling. Hidden, other-space and nonexistent targets return the same `target not visible` answer.
+
+| Argument   | Type                                                                     | Required | Meaning                                                       |
+| ---------- | ------------------------------------------------------------------------ | -------- | ------------------------------------------------------------- |
+| `action`   | `manager.spawn` \| `endpoint.invoke`                                     | no       | Exact action to check; omit for the grouped overview.         |
+| `endpoint` | string                                                                   | no       | Target endpoint name for exact checks.                        |
+| `instance` | string                                                                   | no       | Target Manager or endpoint instance id.                       |
+| `command`  | string                                                                   | no       | Target command name for exact checks.                         |
+| `mode`     | `self` \| `owner` \| `any` \| `child` \| `ledger` \| `handle` \| `exact` | no       | Optional authorization mode for targeted endpoint checks.     |
+| `args`     | record                                                                   | no       | Optional candidate arguments for spawn or endpoint preflight. |
+| `detail`   | `short` \| `full`                                                        | no       | `short` (default): grouped summary. `full`: paginated detail. |
+| `after`    | string                                                                   | no       | Pagination cursor from the previous page.                     |
+| `limit`    | number                                                                   | no       | Items per page (max 25).                                      |
 
 ## `cotal_inbox`
 

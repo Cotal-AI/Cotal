@@ -1,8 +1,9 @@
-import { DEV_OWNER, EpEnvelopeError, firstCommandId, goalRefOf, principalKey, readGoalResult, rejectionText, resolveAuthProvider } from "@cotal-ai/core";
+import { DEV_OWNER, EpEnvelopeError, firstCommandId, goalRefOf, isIssuedCaller, principalKey, readGoalResult, rejectionText, resolveAuthProvider } from "@cotal-ai/core";
 import type { ControlReply, EpCaller, EpCommandDef, EpErrorCode, EpServeContext } from "@cotal-ai/core";
-import { userAuthStateDir } from "@cotal-ai/workspace";
+import { SEAT_CAP_UNLIMITED, userAuthStateDir } from "@cotal-ai/workspace";
 import { managerCommandDefs } from "./manager-service-contract.js";
-import type { Manager } from "./manager.js";
+import { evaluatePreflightSpawn } from "./preflight-spawn.js";
+import type { Manager, ManagerMaintenanceState } from "./manager.js";
 import { servedRequestSubject } from "./run-hosting.js";
 import type { ManagedAgent, StartAgentOpts } from "./seat-types.js";
 import type { TerminalInput } from "./terminal-input.js";
@@ -25,6 +26,7 @@ export interface CommandDispatchDeps {
   agents: () => Manager["agents"];
   occupancy: () => ReturnType<Manager["occupancy"]>;
   participants: () => Manager["participants"];
+  preflightState: () => { maintenance: ManagerMaintenanceState; stopping: boolean; serviceAdmissionHeld: boolean; resumeRequired: boolean };
   resumeRequired: () => Manager["resumeRequired"];
   runHosting: () => Manager["runHosting"];
   transcripts: () => Manager["transcripts"];
@@ -81,6 +83,12 @@ export function commandDispatchDeps(m: Manager): CommandDispatchDeps {
     agents: () => m["agents"],
     occupancy: () => m["occupancy"](),
     participants: () => m["participants"],
+    preflightState: () => ({
+      maintenance: m["maintenanceState"],
+      stopping: m["leaseStopping"],
+      serviceAdmissionHeld: m["serviceAdmissionHeld"],
+      resumeRequired: m["resumeRequired"],
+    }),
     resumeRequired: () => m["resumeRequired"],
     runHosting: () => m["runHosting"],
     transcripts: () => m["transcripts"],
@@ -139,7 +147,7 @@ function spawnArgs(ctx: EpServeContext): Record<string, unknown> {
 
 /** The typed manager command table, the control admission both doors share, and the admin reach it reads. */
 export class CommandDispatch {
-  constructor(private readonly config: Readonly<ManagerConfig> & Pick<ManagerConfig, "maxAgents" | "maxAgentsWarning">, private readonly deps: CommandDispatchDeps, private readonly parts: Pick<ManagerParts, "connectorInventory" | "goalWriter" | "harnessResolution" | "personaCatalog" | "seatLaunch" | "seatStop">, private readonly state: ManagerStartState) {}
+  constructor(private readonly config: Readonly<ManagerConfig> & Pick<ManagerConfig, "maxAgents" | "maxAgentsWarning">, private readonly deps: CommandDispatchDeps, private readonly parts: Pick<ManagerParts, "connectorInventory" | "goalWriter" | "harnessResolution" | "namesCapacity" | "personaCatalog" | "seatLaunch" | "seatStop">, private readonly state: ManagerStartState) {}
 
   // The Manager members these bodies read, under their Manager names. Each reads through its dep at
   // use, so a field the Manager assigns later is current and a method a test replaces on the Manager
@@ -273,6 +281,63 @@ export class CommandDispatch {
       await this.parts.connectorInventory.refreshConnectors(undefined, false, true);
       // Report current inventory without waiting for an install.
       return this.managerStatusData(ownerFilter, !this.resumeRequired);
+    });
+  }
+
+  /** Read-only `spawn({ checkOnly: true })` evaluation: takes no admission slot and never calls
+   *  `beginLifecycle`, `serveSpawnGoal`, `opStart`, `managerStatusData`, `refreshConnectors`, or `coolingCount`.
+   *  Enforces only membership before reading state directly. */
+  private async servePreflightSpawn(ctx: EpServeContext) {
+    const caller = ctx.subject.caller;
+    const callerKey = principalKey(caller.owner, caller.actor).key;
+    const membership = this.lifecycleMembershipRefusal(callerKey);
+    if (membership) throw new EpEnvelopeError("permission-denied", membership, undefined, "not-executed");
+    const a = (ctx.request.args ?? {}) as Record<string, unknown>;
+    const ownerFilter = this.remoteAuthority ? undefined : await this.psOwnerFilter(caller, false);
+    const connectors = this.parts.connectorInventory.connectorStatuses;
+    const occ = this.parts.namesCapacity.peekOccupancy();
+    const state = this.deps.preflightState();
+    const ownerSeats = ownerFilter === undefined
+      ? this.agents.size
+      : [...this.agents.values()].filter((seat) => seat.userOwner === ownerFilter).length;
+    const callerGen = isIssuedCaller(caller) ? caller.generation : "unbound";
+    const requestedName = typeof a.name === "string" ? a.name.trim() : "";
+    let visibility: "shared" | "own" | "foreign-private" | "missing" = "shared";
+    let connectorReady = connectors.some((c) => c.state === "available");
+    if (requestedName) {
+      const loaded = await this.spawnPersona(
+        { name: requestedName, agent: typeof a.agent === "string" ? a.agent : undefined },
+        callerKey,
+        caller,
+      );
+      if ("error" in loaded) visibility = "missing";
+      else connectorReady = connectors.some((c) => c.agent === loaded.agent && c.state === "available");
+    }
+    const seatCap = this.config.seatCap === SEAT_CAP_UNLIMITED ? 0 : this.config.seatCap;
+    return evaluatePreflightSpawn({
+      observedAt: Date.now(),
+      generation: { caller: callerGen, source: this.userMode ? "live-ledger" : this.auth ? "recorded-ceiling" : "no-permission-system" },
+      managerInstanceId: this.managerInstanceId,
+      callerOwner: caller.owner,
+      execution: this.config.execution === "none" ? "none" : "runtime",
+      maintenance: state.maintenance,
+      resumeRequired: state.resumeRequired,
+      stopping: state.stopping,
+      serviceAdmissionHeld: state.serviceAdmissionHeld,
+      maxAgents: this.config.maxAgents,
+      usedSlots: occ.used,
+      ownerSeats,
+      ownerSeatCap: seatCap,
+      sharedManager: ownerFilter !== undefined,
+      persona: {
+        name: requestedName || "default",
+        visibility,
+        ...(typeof a.role === "string" ? { role: a.role } : {}),
+        connectorReady,
+        runtimeReady: this.config.execution !== "none",
+        modelAllowed: true,
+        cwdOk: true,
+      },
     });
   }
 
@@ -440,7 +505,9 @@ export class CommandDispatch {
       // follows owner-domain reach on a user mesh. Resolve the caller's admin tier once for
       // the residual cross-owner case; opStart decides before connector resolution or grant
       // mutation. Static meshes resolve true and nothing changes.
-      spawn: (ctx) => this.loggedSpawnRefusal(ctx, () => this.serveGated(ctx, async () => this.serveSpawnGoal(ctx, async (h) => this.opStart(spawnArgs(ctx), callerOf(ctx), await this.epAdminReach(ctx.subject.caller), h, ctx.subject.route, ctx.subject.caller, servedRequestSubject(this.config.space, ctx))))),
+      spawn: (ctx) => args(ctx).checkOnly === true
+        ? this.servePreflightSpawn(ctx)
+        : this.loggedSpawnRefusal(ctx, () => this.serveGated(ctx, async () => this.serveSpawnGoal(ctx, async (h) => this.opStart(spawnArgs(ctx), callerOf(ctx), await this.epAdminReach(ctx.subject.caller), h, ctx.subject.route, ctx.subject.caller, servedRequestSubject(this.config.space, ctx))))),
       despawn: (ctx) => this.serveGated(ctx, async () => {
         const a = targetAgent(ctx);
         const denied = await this.authorizeNamed(a, callerOf(ctx), await this.epAnyModeAdmin(ctx), ctx.subject.caller);
