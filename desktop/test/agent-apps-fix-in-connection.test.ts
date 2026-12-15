@@ -91,10 +91,20 @@ async function app(list: List, learned: Learned = "initial", sameVersion = false
   let applyResult: Record<string, unknown> = fullResult;
   const planWaiters: (() => void)[] = [], applyWaiters: (() => void)[] = [];
   let blocked = learned === "initial";
+  /** What the next list says, when a cell changes it: another reason, or "service" for a list that can manage apps again. */
+  let listSays: List | undefined;
+  /** A list read that fails, and one that is held until the cell lets it answer. */
+  let failList = false, holdList = false;
+  const listWaiters: (() => void)[] = [];
+  /** The ownership read's answer, when a cell changes it, and whether it is held. */
+  let ownerAnswer: "another-installation" | "same-installation" | "unreadable" | undefined;
+  let holdOwner = false;
+  const ownerWaiters: (() => void)[] = [];
   const listAnswer = () => {
-    if (list === "service" || !blocked) return { apps, management: "service", serviceAppPickup: true };
-    if (other) return { apps, management: "other-copy", serviceOwner: { kind: list === "other-copy-app" ? "app" : "cli" } };
-    return { apps, management: list };
+    const says = listSays ?? list;
+    if (says === "service" || !blocked) return { apps, management: "service", serviceAppPickup: true };
+    if (says === "other-copy-app" || says === "other-copy-cli") return { apps, management: "other-copy", serviceOwner: { kind: says === "other-copy-app" ? "app" : "cli" } };
+    return { apps, management: says };
   };
   const callbacks = new Map<number, (frame: unknown) => void>(); let next = 0;
   const ok = (result: Record<string, unknown>): Frame => ({ v: 1, event: "result", ok: true, result });
@@ -115,14 +125,23 @@ async function app(list: List, learned: Learned = "initial", sameVersion = false
       if (cmd === "open_browser") return null;
       if (cmd !== "daemon_request") return null;
       const r = args.request!; calls.push(r);
-      if (r.op === "about" && r.ownership) return ok({ ownership: other ? { state: "another-installation", owner: { kind: list === "other-copy-app" ? "app" : "cli" } } : { state: "same-installation" } });
+      if (r.op === "about" && r.ownership) {
+        if (holdOwner) await new Promise<void>(resolve => ownerWaiters.push(resolve));
+        const answer = ownerAnswer ?? (other ? "another-installation" : "same-installation");
+        if (answer === "unreadable") return { v: 1, event: "result", ok: false, error: { code: "OPERATION_FAILED", message: "The installation record could not be read." } } satisfies Frame;
+        return ok({ ownership: answer === "another-installation" ? { state: answer, owner: { kind: list === "other-copy-app" ? "app" : "cli" } } : { state: answer } });
+      }
       if (r.op === "about") return ok({ version: APP, machine: "My computer", platform: "linux", arch: "x64", memoryBytes: 16 * 1024 ** 3 });
       if (r.op === "command-line") return ok({ launchers: [] });
       if (r.op === "update-policy") return ok({ auto: true, notify: true });
       if (r.op === "update-latest") return ok({ version: APP, checkedAt: now });
       if (r.op === "name") return ok({ computer: "My computer" });
       if (r.op === "spaces") return ok({ signedInProviders: [COTAL_CLOUD_IDP], spaces: [{ space: "team", label: "My team", mode: "user", idp: COTAL_CLOUD_IDP, catalogId: "sp_team", kind: "team", role: "owner" }] });
-      if (r.op === "agent-apps") return ok(listAnswer());
+      if (r.op === "agent-apps") {
+        if (holdList) await new Promise<void>(resolve => listWaiters.push(resolve));
+        if (failList) return { v: 1, event: "result", ok: false, error: { code: "OPERATION_FAILED", message: "The service could not list your agent apps." } } satisfies Frame;
+        return ok(listAnswer());
+      }
       if (r.op === "status") return ok(status());
       if (r.op === "status-watch") { callbacks.get((args as { onEvent?: { id: number } }).onEvent?.id ?? -1)?.({ message: { v: 1, event: "status", ok: true, watchMode: "push", result: status() }, index: 0 }); return await new Promise<Frame>(() => {}); }
       if (r.op === "repair-plan") { planReplies++; if (holdPlan) await new Promise<void>(resolve => planWaiters.push(resolve)); return ok(nextPlan()); }
@@ -160,7 +179,8 @@ async function app(list: List, learned: Learned = "initial", sameVersion = false
   /** End the window with nothing of its own still running: let pending replies and their renders finish, then close it. A read
    *  left running after the cell ends would act on a closed window and could fail the next cell for this one's reason. */
   const end = async () => {
-    holdPlan = holdApply = false; for (const resolve of [...planWaiters.splice(0), ...applyWaiters.splice(0)]) resolve();
+    holdPlan = holdApply = holdList = holdOwner = false;
+    for (const resolve of [...planWaiters.splice(0), ...applyWaiters.splice(0), ...listWaiters.splice(0), ...ownerWaiters.splice(0)]) resolve();
     await advance(2_000); await settle(); dom.window.close();
   };
   const repair = {
@@ -174,7 +194,17 @@ async function app(list: List, learned: Learned = "initial", sameVersion = false
   };
   /** Make Agent apps blocked again on its next list read, as a newer refusal would. */
   const block = () => { blocked = true; };
-  return { dom, node, advance, card, ops, openApps, calls, end, repair, block, unblock: () => { blocked = false; } };
+  /** Control what the next lists and ownership reads answer, and when. */
+  const service = {
+    listSays: (says: List) => { listSays = says; blocked = true; },
+    failList: (on: boolean) => { failList = on; },
+    holdList: () => { holdList = true; },
+    releaseList: async () => { holdList = false; for (const resolve of listWaiters.splice(0)) resolve(); await advance(1_000); },
+    ownerAnswer: (answer: "another-installation" | "same-installation" | "unreadable") => { ownerAnswer = answer; },
+    holdOwner: () => { holdOwner = true; },
+    releaseOwner: async () => { holdOwner = false; for (const resolve of ownerWaiters.splice(0)) resolve(); await advance(1_000); },
+  };
+  return { dom, node, advance, card, ops, openApps, calls, end, repair, block, service, unblock: () => { blocked = false; } };
 }
 
 /** Prints what a cell compares as one FAILED line the run's receipt keeps, then fails as before. */
@@ -415,3 +445,105 @@ for (const review of ["initial-pending", "initial-settled", "settings-initial", 
     } finally { await a.end(); }
   });
 }
+
+// The unknown-owner prompt and a change of reason. Another copy is the reason; Fix in Connection's ownership check can't be read,
+// so Home shows the unknown-owner card. A later accepted list that gives another reason retires that prompt, and a second Fix shows
+// the new reason's card, with no new ownership check. A list still saying another copy, a failed list and a proved owner keep theirs.
+const UNKNOWN_OWNER = "Cotal couldn’t check which copy runs the background service";
+const OTHER_OWNER = "Another copy of Cotal runs the background service";
+const ownerReads = (a: Awaited<ReturnType<typeof app>>) => a.ops().filter(op => op === "ownership").length;
+
+/** Press Fix with another copy as the reason and an unreadable ownership answer, and see the unknown-owner card. */
+async function unknownOwner(a: Awaited<ReturnType<typeof app>>): Promise<void> {
+  await a.openApps(false);
+  a.service.ownerAnswer("unreadable");
+  a.node<HTMLButtonElement>("apps-fix-connection").click(); await a.advance(1_000);
+  check("the unknown-owner prompt", a, 0, () => assert.equal(a.card().title, UNKNOWN_OWNER, "the unreadable check shows the unknown-owner card first"));
+}
+/** Go to Agent apps, get the next list, and press Fix again if it is offered. */
+async function secondFix(a: Awaited<ReturnType<typeof app>>): Promise<void> {
+  a.node<HTMLButtonElement>("view-apps").click(); await a.advance(1_000);
+  a.node<HTMLButtonElement>("apps-refresh").click(); await a.advance(2_000);
+  const fix = a.node<HTMLButtonElement>("apps-fix-connection");
+  if (!fix.hidden) { fix.click(); await a.advance(1_000); } else { a.node<HTMLButtonElement>("view-connection").click(); await a.advance(1_000); }
+}
+
+for (const [to, input] of [["older-service", "older-service"], ["version-conflict", "version-conflict"]] as const) {
+  for (const width of [560, 880]) {
+    test(`at ${width} px, after the unknown-owner prompt an accepted ${to} list and a second Fix show that reason's card, with no new ownership check`, async () => {
+      const a = await app("other-copy-app");
+      try {
+        a.dom.window.resizeTo?.(width, 660);
+        await unknownOwner(a);
+        const reads = ownerReads(a);
+        a.service.listSays(to);
+        await secondFix(a);
+        check(`unknown → ${to}`, a, 0, () => {
+          assert.equal(a.card().title, RECOVERY[input].title, "the new reason's card");
+          assert.deepEqual(a.card().recover, { label: "Repair", action: "repair", disabled: false });
+          assert.equal(ownerReads(a), reads, "no new ownership check");
+          assert.deepEqual(a.ops().filter(op => op === "repair-plan" || MUTATIONS.includes(op)), []);
+        });
+      } finally { await a.end(); }
+    });
+  }
+}
+
+// Both orders of the ownership answer and the list: the check held while the list answers, and the list held while the check answers.
+for (const order of ["inspection-first", "list-first"] as const) {
+  for (const says of ["service", "other-copy-app"] as const) {
+    test(`held replies, ${order}, the list says ${says === "service" ? "apps can be managed" : "another copy"}: the unknown-owner prompt ${says === "service" ? "goes" : "stays"}`, async () => {
+      const a = await app("other-copy-app");
+      try {
+        await a.openApps(false);
+        a.service.ownerAnswer("unreadable");
+        a.service.listSays(says);
+        if (order === "inspection-first") {
+          a.service.holdList();
+          a.node<HTMLButtonElement>("apps-refresh").click(); await a.advance(1_000);
+          a.node<HTMLButtonElement>("apps-fix-connection").click(); await a.advance(1_000);
+          check(`${order} ${says}, the prompt while the list is pending`, a, 0, () => assert.equal(a.card().title, UNKNOWN_OWNER));
+          await a.service.releaseList();
+        } else {
+          a.service.holdOwner();
+          a.node<HTMLButtonElement>("apps-fix-connection").click(); await a.advance(1_000);
+          a.node<HTMLButtonElement>("view-apps").click(); await a.advance(1_000);
+          a.node<HTMLButtonElement>("apps-refresh").click(); await a.advance(2_000);
+          await a.service.releaseOwner();
+        }
+        a.node<HTMLButtonElement>("view-connection").click(); await a.advance(1_000);
+        check(`${order} ${says}`, a, 0, () => {
+          if (says === "service") assert.notEqual(a.card().title, UNKNOWN_OWNER, "an accepted supported list leaves no unknown-owner prompt");
+          else assert.equal(a.card().title, UNKNOWN_OWNER, "a list still saying another copy keeps the prompt");
+          assert.deepEqual(a.ops().filter(op => op === "repair-plan" || MUTATIONS.includes(op)), []);
+        });
+      } finally { await a.end(); }
+    });
+  }
+}
+
+test("control: after the unknown-owner prompt, a failed list keeps it", async () => {
+  const a = await app("other-copy-app");
+  try {
+    await unknownOwner(a);
+    a.service.listSays("older-service"); a.service.failList(true);
+    a.node<HTMLButtonElement>("view-apps").click(); await a.advance(1_000);
+    a.node<HTMLButtonElement>("apps-refresh").click(); await a.advance(2_000);
+    a.node<HTMLButtonElement>("view-connection").click(); await a.advance(1_000);
+    check("failed list", a, 0, () => assert.equal(a.card().title, UNKNOWN_OWNER, "a failed list is no evidence"));
+  } finally { await a.end(); }
+});
+
+test("control: a proved other owner stays through an accepted change of the list's reason", async () => {
+  const a = await app("other-copy-app");
+  try {
+    await a.openApps(false);
+    a.node<HTMLButtonElement>("apps-fix-connection").click(); await a.advance(1_000);
+    check("proved owner", a, 0, () => assert.equal(a.card().title, OTHER_OWNER));
+    a.service.listSays("older-service");
+    a.node<HTMLButtonElement>("view-apps").click(); await a.advance(1_000);
+    a.node<HTMLButtonElement>("apps-refresh").click(); await a.advance(2_000);
+    a.node<HTMLButtonElement>("view-connection").click(); await a.advance(1_000);
+    check("proved owner after the list", a, 0, () => assert.equal(a.card().title, OTHER_OWNER, "a proved owner is not app-specific advice"));
+  } finally { await a.end(); }
+});
