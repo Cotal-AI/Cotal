@@ -102,7 +102,7 @@ fn available_on_disk(current: &str, installed: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_action, available_on_disk, check_result, check_skips, decide, install_mode, prompts, support_reason, timer_schedules_updates, ApplyAction, SystemTime, UpdateView};
+    use super::{apply_action, available_on_disk, check_result, check_skips, apply_request, decide, install_mode, policy_word, prompts, request_word, schedule_word, support_reason, timer_schedules_updates, Policy, RequestError, Schedule, StatRead, ApplyAction, SystemTime, UpdateView};
     use crate::update_receipt::Receipt;
 
     #[test]
@@ -246,21 +246,92 @@ mod tests {
         }
     }
 
-    /// An explicit update needs an administrator while automatic installs are off, and the window and the CLI pick alike.
+    /// An explicit update needs an administrator while automatic installs are off, and asks for nothing while the policy is
+    /// unread; the window and the CLI pick alike.
     #[test]
-    fn an_explicit_update_while_automatic_installs_are_off_asks_an_administrator() {
-        assert_eq!(install_mode(true), "install", "control: with automatic installs on, the plain install");
-        assert_eq!(install_mode(false), "admin-install");
+    fn an_explicit_update_picks_the_unit_by_the_policy_word() {
+        assert_eq!(install_mode(Policy::On), Some("install"), "control: with automatic installs on, the plain install");
+        assert_eq!(install_mode(Policy::Off), Some("admin-install"));
+        assert_eq!(install_mode(Policy::Unknown), None, "an unread policy starts no install");
     }
 
     #[test]
     fn the_install_mode_matches_the_shared_rows_the_cli_reads() {
         let doc: serde_json::Value = serde_json::from_str(RESULT_CASES).expect("result-cases.json parses");
         let rows = doc["installMode"].as_array().expect("installMode");
-        assert_eq!(rows.len(), 2);
+        let mut seen = Vec::new();
         for row in rows {
-            let automatic = row["automatic"].as_bool().expect("automatic");
-            assert_eq!(Some(install_mode(automatic)), row["mode"].as_str(), "automatic {automatic}");
+            let word = row["policy"].as_str().expect("policy");
+            let policy = match word { "on" => Policy::On, "off" => Policy::Off, "unknown" => Policy::Unknown, other => panic!("policy {other}") };
+            assert_eq!(policy.word(), word);
+            assert_eq!(install_mode(policy), row["mode"].as_str(), "policy {word}");
+            seen.push(word);
+        }
+        seen.sort_unstable();
+        assert_eq!(seen, ["off", "on", "unknown"], "every policy has its row");
+    }
+
+    /// The reviewer's bridge rule: a request answers with a word from the shared list, never with text, and anything the list
+    /// does not name crosses as request-unconfirmed.
+    #[test]
+    fn every_request_error_crosses_as_a_closed_word() {
+        let doc: serde_json::Value = serde_json::from_str(RESULT_CASES).expect("result-cases.json parses");
+        let words: Vec<&str> = doc["requestWords"].as_array().expect("requestWords").iter().map(|word| word.as_str().expect("a word")).collect();
+        let reasons: Vec<&str> = doc["unsupportedReasons"].as_array().expect("unsupportedReasons").iter().map(|word| word.as_str().expect("a word")).collect();
+        let mut cases: Vec<(RequestError, String)> = vec![
+            (RequestError::Unpackaged, "unsupported:unpackaged".into()),
+            (RequestError::Spawn, "request-unconfirmed".into()),
+            (RequestError::Exit, "request-unconfirmed".into()),
+            (RequestError::Lost, "request-unconfirmed".into()),
+            (RequestError::Unsupported("a-reason-no-list-names"), "request-unconfirmed".into()),
+        ];
+        for &reason in &reasons { cases.push((RequestError::Unsupported(reason), format!("unsupported:{reason}"))); }
+        for (error, expected) in cases {
+            let word = request_word(&error);
+            assert_eq!(word, expected);
+            assert!(words.contains(&word.as_str()), "{word} is in requestWords");
+            assert!(!word.contains(' ') && !word.contains('/') && !word.chars().any(|c| c.is_ascii_digit()), "{word} carries no text, path or code");
+        }
+    }
+
+    /// The policy is the root-owned marker and nothing else. Only a proven absence reads on; any read that fails is unknown.
+    #[test]
+    fn the_policy_is_read_from_the_marker_only_and_an_unreadable_read_is_unknown() {
+        use StatRead::{Error, Missing, NotDirectory, Present};
+        for (folder, marker, expected) in [
+            (Present, Missing, Policy::On),
+            (Present, Present, Policy::Off),
+            (Present, NotDirectory, Policy::Off),
+            (Present, Error, Policy::Unknown),
+            (Missing, Missing, Policy::Unknown),
+            (Missing, Present, Policy::Unknown),
+            (Error, Missing, Policy::Unknown),
+            (Error, Error, Policy::Unknown),
+            (NotDirectory, Missing, Policy::Unknown),
+        ] {
+            assert_eq!(policy_word(folder, marker), expected, "folder {folder:?}, marker {marker:?}");
+        }
+    }
+
+    /// Whether the timer schedules updates is shown on its own and is never the policy.
+    #[test]
+    fn schedule_health_is_its_own_word() {
+        let active = "SubState=waiting\nTriggers=cotal-package-update@scheduled.service\n";
+        assert_eq!(schedule_word(Some((true, active))), Schedule::Scheduled);
+        assert_eq!(schedule_word(Some((true, "SubState=dead\nTriggers=cotal-package-update@scheduled.service\n"))), Schedule::NotScheduled);
+        assert_eq!(schedule_word(Some((false, active))), Schedule::Unread);
+        assert_eq!(schedule_word(None), Schedule::Unread);
+        assert_eq!([Schedule::Scheduled.word(), Schedule::NotScheduled.word(), Schedule::Unread.word()], ["scheduled", "not-scheduled", "unread"]);
+    }
+
+    /// An explicit Update starts the unit the policy names, and sends nothing while the policy is unknown.
+    #[test]
+    fn an_update_under_an_unknown_policy_sends_no_request() {
+        assert_eq!(apply_request("available", Policy::On), Some("install"));
+        assert_eq!(apply_request("available", Policy::Off), Some("admin-install"));
+        assert_eq!(apply_request("available", Policy::Unknown), None);
+        for phase in ["current", "ready", "installing", "failed", "idle", "unsupported", "setup-incomplete"] {
+            for policy in [Policy::On, Policy::Off, Policy::Unknown] { assert_eq!(apply_request(phase, policy), None, "{phase}"); }
         }
     }
 

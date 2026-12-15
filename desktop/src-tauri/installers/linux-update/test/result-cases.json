@@ -57,18 +57,32 @@
  },
  "installMode": [
   {
-   "automatic": true,
+   "policy": "on",
    "mode": "install"
   },
   {
-   "automatic": false,
+   "policy": "off",
    "mode": "admin-install"
+  },
+  {
+   "policy": "unknown",
+   "mode": null
   }
  ],
  "administratorUnits": [
   "admin-install",
   "enable",
   "disable"
+ ],
+ "requestWords": [
+  "unsupported:image-based",
+  "unsupported:no-systemd",
+  "unsupported:no-polkit",
+  "unsupported:no-apt",
+  "unsupported:no-dnf",
+  "unsupported:unknown-format",
+  "unsupported:unpackaged",
+  "request-unconfirmed"
  ],
  "cases": [
   {
