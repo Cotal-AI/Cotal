@@ -246,7 +246,7 @@ export class MeshAgent extends EventEmitter {
       },
     });
     this.owner = new AgentOwner(this.ep, { log: (msg) => this.log(msg), bound: () => this._connected && this._transportConnected, endpoint: () => this.ep });
-    holdLogicPort(this, this.logicPort = this.owner.port());
+    holdLogicPort(this, this.logicPort = this.owner.port(), this.managerCalls);
     receiveThrough(this.logicPort, { message: (m, d, meta) => this.receive(m, d, meta), settled: (ack, outcome) => this.inboxState.settled(ack, outcome) });
     if (config.autoName && options.naming)
       this.naming = new AutoNaming({

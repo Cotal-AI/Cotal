@@ -251,8 +251,8 @@ try {
   };
   const launcher = await open("launcher"), second = await open("second"), runner = await open("runner");
   const described = launcher.service.commands.get("harness-sessions");
-  cell("describe: the pinned Manager serves harness-sessions at revision 65 under manager.sessions.read",
-    managerClusterDocument().revision === 65 && described?.capability === "manager.sessions.read" && described?.targeted === false, described);
+  cell("describe: the pinned Manager serves harness-sessions at revision 66 under manager.sessions.read",
+    managerClusterDocument().revision === 66 && described?.capability === "manager.sessions.read" && described?.targeted === false, described);
 
   const livePin = { actor: "unmanaged", uid: mintLifecycleUid(), runtimeId: "fixture-process" };
   const beforeLive = lists;
@@ -496,9 +496,10 @@ try {
   const current = new Map(managerClusterDocument().commands.map(c => [c.name, c]));
   const drifted = Object.entries(r58.commands).filter(([name, d]) => {
     const c = current.get(name);
-    // `run-status` gained an optional `outline` request field and the reply fields it asks for.
-    return !c || (c.inputDigest !== d.input) !== (name === "prepare-preservation" || name === "run-status")
-      || (c.outputDigest !== d.output) !== (name === "status" || name === "run-status" || name === "show-persona") || c.capability !== d.capability;
+    // `run-status` gained an optional `outline` request field and the reply fields it asks for;
+    // `spawn` gained optional `checkOnly` and its advisory preflight reply branch at revision 66.
+    return !c || (c.inputDigest !== d.input) !== (name === "prepare-preservation" || name === "run-status" || name === "spawn")
+      || (c.outputDigest !== d.output) !== (name === "status" || name === "run-status" || name === "show-persona" || name === "spawn") || c.capability !== d.capability;
   }).map(([name]) => name);
   const added = [...current.keys()].filter(name => !Object.hasOwn(r58.commands, name)).sort();
   cell("old clients: only the preservation and run-status inputs and the status, run-status and show-persona outputs change, and new commands are additive",

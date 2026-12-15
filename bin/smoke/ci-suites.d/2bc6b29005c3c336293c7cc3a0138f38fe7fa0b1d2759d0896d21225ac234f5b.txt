@@ -1,0 +1,2 @@
+# Broker-backed live combined proof for cotal_preflight against real Managers (checkOnly spawn) and registry (endpoints preflight).
+smoke:preflight-tool:live

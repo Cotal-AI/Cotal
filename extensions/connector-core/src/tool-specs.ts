@@ -9,6 +9,7 @@
  */
 import { z } from "zod";
 import { isConcreteChannel, isChannelFamily, assertValidChannel, MAX_CHANNEL_LENGTH, channelInAllow, patternInAllow, AmbiguousPeerError, peerLabel, sharedNameIds, assertLifecycleToken, isPermissionDenied, EpEnvelopeError, EP_UNANSWERED, REGISTRY_PAGE_LIMIT, formatAge, presenceAges, presenceText, sleepingDmNotice, isAnycastSeq, type AnycastStatus, type PresenceStatus } from "@cotal-ai/core";
+import { preflightToolSpec } from "./tool-preflight.js";
 import type { MeshAgent, InboxItem } from "./agent.js";
 // The neutralization and the per-item rendering live in `framing.ts`, one convention shared with
 // the auto-injected block, and are used here rather than restated. See that file for the rule.
@@ -593,7 +594,7 @@ export function cotalToolSpecs(
         return ok(`${preface}Present in "${config.space}" (${roster.length}):\n${lines.join("\n")}`);
       },
     },
-    overviewToolSpec,
+    overviewToolSpec, preflightToolSpec,
     ...inboxToolSpecs(emptyInboxNote),
     {
       name: "cotal_send",

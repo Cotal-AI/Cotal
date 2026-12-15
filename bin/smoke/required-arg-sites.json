@@ -9,6 +9,7 @@
   "bin/smoke/display-label-census.smoke.ts": 1,
   "bin/smoke/jcode-once.smoke.ts": 2,
   "bin/smoke/lang-spawn-live-conclave.ts": 4,
+  "bin/smoke/preflight-tool-live.smoke.ts": 1,
   "bin/smoke/run-cancel-live.smoke.ts": 2,
   "bin/smoke/run-host-live.smoke.ts": 19,
   "bin/smoke/run-ps-latency.smoke.ts": 2,

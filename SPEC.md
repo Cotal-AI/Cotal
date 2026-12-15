@@ -1472,6 +1472,32 @@ once its handler has bound it, and a `notify` names every agent it told. The fie
 what the run already records, so a step recorded before its handler bound an agent has none. It
 changes no other command or grant, and no one who may read a run.
 
+Revision 66 adds the optional boolean `checkOnly` to the closed `spawn` input (`SPAWN_INPUT_SCHEMA`)
+and adds the advisory preflight answer schema (`PREFLIGHT_SPAWN_OUTPUT_SCHEMA`) as a second `oneOf`
+branch of `spawn`'s output (`SPAWN_OUTPUT_SCHEMA`). `launch` keeps the acceptance-only output schema.
+It adds no command row and changes no grant or `manager-caller` view.
+
+When `checkOnly` is `true`, the Manager MUST evaluate the request read-only before taking a
+lifecycle admission slot, calling `beginLifecycle`, allocating a goal, reserving occupancy or
+starting a process. Check-only MUST NOT write any durable state: no goal, journal entry, ledger
+record, audit row or presence update. Per-caller rate-limit counters are the only permitted
+state update. Check-only requests MUST count against the same per-caller limit as real spawns, if
+one exists, so check-only is never a cheaper probe than a real attempt.
+
+The Manager enforces membership and returns an advisory answer with separate `permission`,
+`availability` and `compatibility` verdicts (`verdict` is `yes`, `no` or `unknown`; `unknown` or
+`stale` never yields `yes`). Refusal text MUST be a strict subset of what a real `spawn` refusal
+tells the same caller: foreign occupancy counts, global slot limits, host paths, hostnames and
+owner tokens MUST be omitted on shared Managers, and a foreign private persona MUST answer
+identically to a missing persona (`target not visible`). A credential without `spawn` receives the
+same refusal as a real `spawn`. Every subsequent real `spawn` MUST be authorized on its own, never
+by a prior check-only reply.
+
+Because `SPAWN_INPUT_SCHEMA` is closed (`additionalProperties: false`) and requests pin schema
+digests (§13.7), a revision-65 Manager refuses a `spawn` carrying `checkOnly` with `contract-mismatch`
+or `bad-request` and outcome `not-executed`, launching nothing. Callers MUST inspect the Manager's
+cluster revision before sending `checkOnly` and answer `unknown` for a Manager predating revision 66.
+
 On such a runtime, a caller-supplied persona `config` override MUST be refused before resolving,
 checking or reading its host path. Every path shape MUST receive `failed-precondition` and the
 same message: `delegated execution cannot use a manager-host persona config path; select a named persona`.
@@ -7017,6 +7043,47 @@ names, and matches each against the ceiling the same way. The form is covered on
 is permitted. It leaves out an endpoint with no covered and no unprojected command, including one
 whose declarations it cannot read, so an answer never names an endpoint, command or form the
 ceiling does not cover.
+
+**Preflight mode of `endpoints` (revision 2).** The closed `endpoints` input accepts an optional
+`preflight` object `{ space?, endpoint, instanceId?, command, mode?, targetOwner?, targetActor?,
+targetUid?, args? }` (`additionalProperties: false`, required `endpoint` and `command`), and
+`endpoints` output is `oneOf` the revision-1 `{ rows, next?, source }` listing or the closed
+advisory preflight answer. A request without `preflight` MUST return the byte-identical revision-1
+listing shape `{ rows, next?, source }`. A credential without the `registry.endpoints` listing
+grant receives the same broker refusal as a plain listing; no new permission row or capability is
+added. A preflight `yes` is advisory and never authorizes a later request; the target enforces its
+own authority on the real call.
+
+- **Bounded `args`:** Preflight MUST bound the serialized byte size of `args` to at most the
+  command's own request bound (capped at the broker `max_payload` ceiling and, for journal-class
+  commands, the declared `admissionCeiling.maxBytes`) and refuse any over-bound value with the
+  uniform `bad-request` (`not-executed`), independent of target visibility.
+- **Ceiling-first opacity and timing:** In preflight mode, before reading any
+  `svc.<endpoint>.<instanceId>.spec` or status record, the registry checks whether the caller's
+  recorded ceiling covers a request subject for the target command and mode. Targets outside the
+  ceiling, in another space, or nonexistent MUST return the same opaque denial (`verdict: "no"`,
+  `permission: "denied"`, `availability: "unknown"`, `compatibility: "unknown"`,
+  `reason: "target not visible"`). The opaque denial SHOULD NOT be distinguishable by timing from a
+  visible target's answer. At minimum, the ceiling check runs first with zero record reads on the
+  opaque path; residual timing difference between an opaque denial (0 record reads) and a cold
+  visible target (keyed spec/status/artifact reads) is bounded by the caller's own ceiling because
+  a visible target is already within the caller's granted ceiling and hidden vs nonexistent targets
+  both take the exact same zero-read path.
+- **Local compatibility without probing:** When the ceiling permits the target and `args` are
+  supplied, the registry validates `args` locally against the command's digest-verified
+  `inputDigest` schema without sending a request to the target endpoint. Invalid arguments return
+  `verdict: "no"`, `compatibility: "incompatible"`. Valid arguments where server-side checks sit
+  past the publish ceiling return `permission: "unknown"` and `verdict: "unknown"`, never promoting
+  `unknown` to `yes`.
+- **Caller isolation and throttling:** Cache entries MUST be keyed by caller identity, generation,
+  policy revision and registration revision so one caller never observes another caller's preflight
+  answer. Per-caller rate limiting MUST return one uniform throttled answer (`verdict: "unknown"`,
+  `throttled: true`) independent of whether the requested target exists.
+- **Revision-1 compatibility:** Because the revision-1 `endpoints` input schema is closed
+  (`additionalProperties: false`), a revision-1 registry refuses a request carrying `preflight`
+  with `contract-mismatch` or `bad-request` and outcome `not-executed`. Callers MUST inspect the
+  registry's cluster revision before sending `preflight` and answer `unknown` (never `yes`) for a
+  revision-1 registry.
 
 **The ceiling.** On a space with a permission system the request rides `ep.v1` (§13.15). The
 registry reads the ceiling recorded for the generation the broker pinned on the subject, with a

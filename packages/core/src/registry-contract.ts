@@ -26,10 +26,24 @@ export const REGISTRY_ENDPOINTS_GRANT: EpCapability = Object.freeze({ endpoint: 
  *  command. `no-permission-system`: an open mesh, where every registered endpoint is callable. */
 export type RegistrySource = "recorded-ceiling" | "no-permission-system";
 
+export interface RegistryPreflightInput {
+  space?: string;
+  endpoint: string;
+  instanceId?: string;
+  command: string;
+  mode?: "self" | "owner" | "any" | "child" | "ledger" | "handle" | "exact";
+  targetOwner?: string;
+  targetActor?: string;
+  targetUid?: string;
+  args?: Record<string, unknown>;
+}
+
 export interface RegistryEndpointsInput {
   limit?: number;
   /** The last endpoint name of the previous page. */
   after?: string;
+  /** Optional read-only exact preflight mode on the existing `endpoints` command (revision 2). */
+  preflight?: RegistryPreflightInput;
 }
 
 /** One registered instance as its records state it. `state` is the recorded serving state, not
@@ -75,12 +89,30 @@ export interface RegistryEndpointsOutput {
 const NAME = { type: "string", minLength: 1, maxLength: 128 } as const;
 const TOKEN = { type: "string", minLength: 1, maxLength: 64 } as const;
 
+const PREFLIGHT_INPUT = {
+  type: "object",
+  additionalProperties: false,
+  required: ["endpoint", "command"],
+  properties: {
+    space: { type: "string", minLength: 1, maxLength: 64 },
+    endpoint: { type: "string", minLength: 1, maxLength: 128 },
+    instanceId: { type: "string", minLength: 1, maxLength: 64 },
+    command: { type: "string", minLength: 1, maxLength: 64 },
+    mode: { enum: ["self", "owner", "any", "child", "ledger", "handle", "exact"] },
+    targetOwner: { type: "string", minLength: 1, maxLength: 64 },
+    targetActor: { type: "string", minLength: 1, maxLength: 64 },
+    targetUid: { type: "string", minLength: 1, maxLength: 64 },
+    args: { type: "object" },
+  },
+} as const;
+
 const ENDPOINTS_INPUT = {
   type: "object",
   additionalProperties: false,
   properties: {
     limit: { type: "integer", minimum: 1, maximum: REGISTRY_PAGE_LIMIT },
     after: NAME,
+    preflight: PREFLIGHT_INPUT,
   },
 } as const;
 
@@ -97,7 +129,7 @@ const FORM = {
   },
 } as const;
 
-const ENDPOINTS_OUTPUT = {
+const ENDPOINTS_LIST_OUTPUT = {
   type: "object",
   additionalProperties: false,
   required: ["rows", "source"],
@@ -147,6 +179,52 @@ const ENDPOINTS_OUTPUT = {
   },
 } as const;
 
+const PREFLIGHT_OUTPUT = {
+  type: "object",
+  additionalProperties: false,
+  required: ["v", "advisory", "observedAt", "generation", "action", "target", "verdict", "permission", "availability", "compatibility", "scope", "reason", "nextStep"],
+  properties: {
+    v: { const: 1 },
+    advisory: { const: true },
+    observedAt: { type: "integer", minimum: 0 },
+    generation: {
+      type: "object",
+      additionalProperties: false,
+      required: ["caller", "source"],
+      properties: {
+        caller: { type: "string", minLength: 1, maxLength: 128 },
+        source: { enum: ["live-ledger", "recorded-ceiling", "no-permission-system"] },
+        policyRev: { type: "integer", minimum: 0 },
+        registrationRev: { type: "integer", minimum: 0 },
+      },
+    },
+    action: { type: "string", minLength: 1, maxLength: 64 },
+    target: {
+      type: "object",
+      additionalProperties: false,
+      required: ["endpoint", "command"],
+      properties: {
+        endpoint: { type: "string", minLength: 1, maxLength: 128 },
+        instanceId: { type: "string", minLength: 1, maxLength: 64 },
+        command: { type: "string", minLength: 1, maxLength: 64 },
+        mode: { type: "string", minLength: 1, maxLength: 64 },
+      },
+    },
+    verdict: { enum: ["yes", "no", "unknown"] },
+    permission: { enum: ["allowed", "denied", "unknown"] },
+    availability: { enum: ["accepting", "not-accepting", "stale", "unknown"] },
+    compatibility: { enum: ["compatible", "incompatible", "unknown"] },
+    scope: { type: "string", maxLength: 512 },
+    reason: { type: "string", maxLength: 512 },
+    nextStep: { type: "string", maxLength: 256 },
+    throttled: { type: "boolean" },
+  },
+} as const;
+
+const ENDPOINTS_OUTPUT = {
+  oneOf: [ENDPOINTS_LIST_OUTPUT, PREFLIGHT_OUTPUT],
+} as const;
+
 const ROWS = [
   { name: REGISTRY_ENDPOINTS_COMMAND, capability: REGISTRY_ENDPOINTS_CAPABILITY, input: ENDPOINTS_INPUT, output: ENDPOINTS_OUTPUT, targeted: false },
 ];
@@ -159,9 +237,9 @@ export const REGISTRY_CONTRACTS = TABLE.contracts;
 /** Every contract artifact the registry publishes to the contract store at registration. */
 export const registryContractArtifactValues = TABLE.artifactValues;
 
-/** The cluster document for the registry's served commands. Revision 1: `endpoints`. */
+/** The cluster document for the registry's served commands. Revision 2 adds optional `preflight` mode on `endpoints`. */
 export function registryClusterDocument(): ClusterDocument {
-  return buildClusterDocument(REGISTRY_CLUSTER_URN, 1, ROWS);
+  return buildClusterDocument(REGISTRY_CLUSTER_URN, 2, ROWS);
 }
 
 /** The document's two digests: the root artifact and the closure manifest the service spec names. */

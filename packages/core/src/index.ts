@@ -212,6 +212,7 @@ export {
   pluginChannelStream,
 } from "./plugin-channel-route.js";
 export { ChannelRegistryReadRefusedError } from "./plugin-channel-projection.js";
+export * from "./preflight-contract.js";
 export {
   initializePluginChannelSpaceState,
   readPluginChannelSpaceState,
