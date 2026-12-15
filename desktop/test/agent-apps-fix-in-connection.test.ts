@@ -547,3 +547,61 @@ test("control: a proved other owner stays through an accepted change of the list
     check("proved owner after the list", a, 0, () => assert.equal(a.card().title, OTHER_OWNER, "a proved owner is not app-specific advice"));
   } finally { await a.end(); }
 });
+
+// More orders the app owner named. Each press gives Home an immediate answer and lands somewhere useful.
+test("the unknown-owner prompt stays when the person leaves Connection and comes back, with no new check", async () => {
+  const a = await app("other-copy-app");
+  try {
+    await unknownOwner(a);
+    const reads = ownerReads(a);
+    a.node<HTMLButtonElement>("view-settings").click(); await a.advance(1_000);
+    a.node<HTMLButtonElement>("view-connection").click(); await a.advance(1_000);
+    check("left and returned", a, 0, () => {
+      assert.equal(a.card().title, UNKNOWN_OWNER, "leaving Connection doesn't clear it");
+      assert.deepEqual(a.card().recover, { label: "Repair", action: "repair", disabled: false });
+      assert.equal(ownerReads(a), reads, "no new ownership check");
+    });
+  } finally { await a.end(); }
+});
+
+test("an accepted list still saying another copy during the held check keeps the prompt once the check answers unreadable", async () => {
+  const a = await app("other-copy-app");
+  try {
+    await a.openApps(false);
+    a.service.ownerAnswer("unreadable"); a.service.holdOwner();
+    a.node<HTMLButtonElement>("apps-fix-connection").click(); await a.advance(1_000);
+    check("held check, immediate feedback", a, 0, () => {
+      assert.equal(a.card().tab, "view-connection");
+      assert.equal(a.card().focused, "connection-title");
+      assert.deepEqual(a.node("connection-view").querySelector<HTMLElement>("[data-action-progress]:not([hidden])")?.textContent, "Checking your connection…");
+    });
+    a.service.listSays("other-copy-app");
+    a.node<HTMLButtonElement>("view-apps").click(); await a.advance(1_000);
+    a.node<HTMLButtonElement>("apps-refresh").click(); await a.advance(2_000);
+    await a.service.releaseOwner();
+    a.node<HTMLButtonElement>("view-connection").click(); await a.advance(1_000);
+    check("held check, other-copy list", a, 0, () => assert.equal(a.card().title, UNKNOWN_OWNER, "the list is no ownership evidence"));
+  } finally { await a.end(); }
+});
+
+test("a press while an ordinary ownership read is still out starts no second check, and Home still answers at once", async () => {
+  const a = await app("other-copy-app");
+  try {
+    await a.openApps(false);
+    // The window's own ownership read (as at startup or Refresh status) is out and held when Fix is pressed.
+    a.service.holdOwner();
+    a.node<HTMLButtonElement>("view-connection").click(); await a.advance(500);
+    a.node<HTMLButtonElement>("refresh").hidden = false;
+    a.node<HTMLButtonElement>("refresh").click(); await a.advance(500);
+    const before = ownerReads(a);
+    a.node<HTMLButtonElement>("view-apps").click(); await a.advance(500);
+    a.node<HTMLButtonElement>("apps-fix-connection").click(); await a.advance(500);
+    check("pending ordinary read", a, 0, () => {
+      assert.equal(a.card().tab, "view-connection", "the press lands on Connection at once");
+      assert.equal(a.card().focused, "connection-title");
+      assert.equal(ownerReads(a), before, "no second ownership read");
+    });
+    await a.service.releaseOwner();
+    check("pending ordinary read, answered", a, 0, () => assert.equal(a.card().title, OTHER_OWNER, "the ordinary read's answer decides"));
+  } finally { await a.end(); }
+});
