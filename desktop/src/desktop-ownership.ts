@@ -11,8 +11,8 @@ export function desktopOwnershipReader(read: () => Promise<Record<string, unknow
    *  not-recorded answer), another copy does, or the read failed or answered something unreadable. */
   let outcome: "confirmed" | "other" | "unknown" | undefined;
   let pending = false;
-  /** The read that is out, so a person's check can wait on it rather than send another. */
-  let inFlight: Promise<void> | undefined;
+  /** Checks waiting for the read that is out: the current read wakes them when it ends, so a superseded read never holds them. */
+  let waiting: (() => void)[] = [];
   let retried = false;
   async function refresh(observeOnly = false): Promise<void> {
     const current = ++generation;
@@ -34,6 +34,8 @@ export function desktopOwnershipReader(read: () => Promise<Record<string, unknow
         if (flipped) changed();
         if (answered && outcome !== "unknown") valid();
         if (answered && !observeOnly) settled();
+        const woken = waiting; waiting = [];
+        for (const wake of woken) wake();
       }
     }
   }
@@ -41,22 +43,17 @@ export function desktopOwnershipReader(read: () => Promise<Record<string, unknow
    *  reads once more, and not again until a read answers. */
   function confirmed(retry: boolean): boolean {
     if (pending) return false;
-    if (outcome === "unknown" && retry && !retried) { retried = true; void start(); }
+    if (outcome === "unknown" && retry && !retried) { retried = true; void refresh(); }
     return outcome === "confirmed";
   }
-  function start(observeOnly = false): Promise<void> {
-    const run = refresh(observeOnly);
-    inFlight = run;
-    return run;
+  /** Wait until no read is out, without starting one: the current read's end wakes it, whichever read that turns out to be. */
+  function latest(): Promise<void> {
+    return pending ? new Promise(resolve => { waiting.push(resolve); }) : Promise.resolve();
   }
-  /** Wait until no read is out, without starting one: the read out now, and any newer one started meanwhile. */
-  async function latest(): Promise<void> {
-    while (pending && inFlight) await inFlight;
-  }
-  return Object.assign(() => start(), {
+  return Object.assign(() => refresh(), {
     anotherInstallation: () => anotherInstallation, confirmed, pending: () => pending,
     /** Read ownership to show what is true now, without the follow-up a settled answer starts. */
-    inspect: () => start(true),
+    inspect: () => refresh(true),
     latest,
     /** Whether the latest finished read was failed or unreadable. */
     unknown: () => !pending && outcome === "unknown",
