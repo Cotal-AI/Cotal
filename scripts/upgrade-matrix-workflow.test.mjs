@@ -832,7 +832,11 @@ test('retaining daemon consent summary requires the original seat on an answerin
     report.cleanup = 'receipt-guarded native removal confirmed';
     report.calls = [{argv: ['update', '--self', '--stop-agents'], exit: 0}];
     report.agentBefore = inventory('old-manager', [seat]);
-    report.managerHost = {space, after: {exit: 0, stdout: inventory('new-manager', [seat])}, statusAfter: {exit: 0, stdout: JSON.stringify({result: {managers: [{space, state: 'answering', instanceId: 'new-manager'}]}})}};
+    report.managerHost = {space, after: {exit: 0, stdout: inventory('new-manager', [seat])}, statusAfter: {exit: 0, stdout: JSON.stringify({result: {managers: [{space, state: 'answering', instanceId: 'new-manager'}]}})},
+      turn: {before: 'answered', versionRead: 'reached', versionReads: 2, afterManagerTarget: 'answered-once', replyFrom: 'stand-in', nativeSession: 'not exercised',
+        liveWorkerMove: 'not reached', liveWorkerMoveReason: 'the seat is a stand-in the live mover does not move',
+        versions: {before: {serviceGeneration: 'source', managerVersion: 'source', standInCore: 'source', extensionSetOnDisk: 'source'},
+          after: {serviceGeneration: 'target', managerVersion: 'target', standInCore: 'source', extensionSetOnDisk: 'target'}}}};
     report.assertions.push({name: retainedSeatAssertion, passed: true}, {name: 'owned daemon-hosted Manager stop succeeds', passed: true});
   };
   assert.equal(fixture(retained, options).exit, 0);
@@ -842,6 +846,25 @@ test('retaining daemon consent summary requires the original seat on an answerin
     d => { const result = JSON.parse(d.report.managerHost.after.stdout); result.result.items = []; d.report.managerHost.after.stdout = JSON.stringify(result); },
     d => { const status = JSON.parse(d.report.managerHost.statusAfter.stdout); status.result.managers[0].state = 'starting'; d.report.managerHost.statusAfter.stdout = JSON.stringify(status); },
   ]) assert.notEqual(fixture(data => { retained(data); change(data); }, options).exit, 0);
+  for (const change of [
+    d => { delete d.report.managerHost.turn; },
+    d => { d.report.managerHost.turn.afterManagerTarget = 'no-answer'; },
+    d => { d.report.managerHost.turn.liveWorkerMove = 'moved'; },
+    d => { d.report.managerHost.turn.versionRead = 'timeout'; },
+    d => { d.report.managerHost.turn.versions.after.managerVersion = 'unread'; },
+  ]) assert.notEqual(fixture(data => { retained(data); change(data); }, options).exit, 0, 'the retained seat must answer a turn on each side of the reached target');
+});
+test('cell evidence is counted for secret-shaped strings and uploaded only when both counts are zero', () => {
+  for (const name of ['release-cells', 'release-cells-arm-mac']) {
+    const steps = workflow.jobs[name].steps;
+    const upload = steps.findIndex(step => step.uses?.startsWith('actions/upload-artifact@') && step.with?.path === '${{ runner.temp }}/upgrade-evidence');
+    const count = steps.findIndex(step => step.id === 'secret-count');
+    assert(upload >= 0, `${name} uploads the cell evidence`);
+    assert(count >= 0 && count < upload, `${name} counts secret-shaped strings before the evidence upload`);
+    assert.equal(steps[count].if, 'always()');
+    assert.equal(steps[count].run.trim(), 'node scripts/evidence-secret-count.mjs "$RUNNER_TEMP/upgrade-evidence"');
+    assert.equal(steps[upload].if, "always() && steps.secret-count.outcome == 'success'");
+  }
 });
 test('actual workflow census refuses missing manual/recovery/status requirements', () => {
   for (const name of ['no manual step or refusal', 'no paused recovery record', 'cotal status exits zero']) assert.notEqual(fixture(d => { d.report.assertions = d.report.assertions.filter(a => a.name !== name); }).exit, 0);

@@ -230,10 +230,21 @@ launch contract. The participant stack includes the real delivery-admin endpoint
 It must complete the update. Its test-only launcher retains the child's full stdout, stderr and
 exit result, plus the Manager's launch request and owned log, before cleanup. Missing or unreadable
 diagnostics are recorded explicitly. Console bearer tokens and JWTs are redacted in uploaded logs.
+Before any cell uploads its evidence, a step counts whole nkey seeds, PEM blocks and JWTs in it and
+prints only the counts. It recognises gzip, zip, xz and zstd files by their first bytes and counts
+them without reading them. The evidence is uploaded only when all three counts are 0. A seed cut
+short in a log is not counted. `-----BEGIN` counts a whole creds file.
 Launch failure remains a failed cell, not a consent result.
 For Linux sources that support hosted Manager retention, stop consent does not stop the owned seat.
 The cell checks that the same principal and lifecycle remain running on an answering Manager after
-the update. The pinned 0.164.10 consent chain continues to require the earlier seat to have ended.
+the update. The stand-in answers one request before the update. After the service and the Manager
+both report the target, a second request must be answered once by the same seat and lifecycle. The
+receipt records each step and the four versions before and after as fixed words. The stand-in is
+not a connector the live mover moves, so the receipt states that no live worker move was reached.
+The cell reads for up to 300 seconds, a budget for the background service to replace a retained
+Manager. A read that ends without the target fails the cell as not reached, and the second request
+is not sent.
+The pinned 0.164.10 consent chain continues to require the earlier seat to have ended.
 
 Every cell that installs a native daemon collects evidence before updating and again before any
 cleanup, including when the update fails or times out. It retains the service's own log, and on

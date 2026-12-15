@@ -695,8 +695,13 @@ jobs:
           }
           }
           NODE
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - name: Count secret-shaped strings in the cell evidence
+        id: secret-count
         if: always()
+        shell: bash
+        run: node scripts/evidence-secret-count.mjs "$RUNNER_TEMP/upgrade-evidence"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always() && steps.secret-count.outcome == 'success'
         with:
           name: upgrade-cell-${{ matrix.id }}
           path: ${{ runner.temp }}/upgrade-evidence
@@ -812,7 +817,7 @@ jobs:
           import { verifyResults } from './scripts/upgrade-matrix-plan.mjs';
           import { matchKnownRefusal } from './scripts/upgrade-matrix-refusals.mjs';
           import { evaluateManualDaemonState } from './scripts/daemon-manual-acceptance.mjs';
-          import { endedSeatAssertion, hostedConsentSeatRetained, retainedSeatAssertion, retainsHostedConsentSeat } from './scripts/hosted-consent-seat.mjs';
+          import { endedSeatAssertion, hostedConsentSeatRetained, hostedTurnPassed, retainedSeatAssertion, retainsHostedConsentSeat } from './scripts/hosted-consent-seat.mjs';
           const root = process.env.RUNNER_TEMP + '/upgrade-results';
           mkdirSync(root, { recursive: true });
           const plan = JSON.parse(readFileSync(process.env.RUNNER_TEMP + '/upgrade-plan/plan.json'));
@@ -1044,7 +1049,7 @@ jobs:
                   ? pairedEvidence?.firstRefusal === true && pairedEvidence?.hostedManagerRestored === true && ok(endedSeatAssertion)
                   : report.calls.some(call => Array.isArray(call.argv) && call.argv.includes('--stop-agents') && call.exit === 0)
                     && (cell.scenario !== 'agent-stop-consent' || (retainsHostedConsentSeat(cell.sourceVersion)
-                      ? ok(retainedSeatAssertion) && hostedConsentSeatRetained(report) : true)),
+                      ? ok(retainedSeatAssertion) && hostedConsentSeatRetained(report) && hostedTurnPassed(report.managerHost?.turn) : true)),
                 'owned-stack-cleanup': (cell.scenario === 'agent-stop-consent' ? ok('owned daemon-hosted Manager stop succeeds') && report.cleanup === 'receipt-guarded native removal confirmed' : ok('owned local stack cleanup succeeds')) && (cell.scenario !== 'container-manager' || ok('foreign container cleanup succeeds')),
                 'aged-scheduler': ok('native scheduler performed the aged update') && report.agedState?.automaticUpdate?.attempt?.version === finalTarget
                   && ['updated to ', 'repaired and updated to '].some(prefix => report.agedState.automaticUpdate.attempt.result === prefix + finalTarget),
