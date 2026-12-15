@@ -352,6 +352,20 @@ async function preflightHostedDisconnect(input: {
   }
 }
 
+/** The view a disconnect holds for a space with no live entry. The instance a saved refusal names is not a source of one: only the
+ *  identity file, a Manager that reported ready, or the cleanup record's own instance may name the registration to remove. */
+function withoutInstance({ instanceId: _, ...view }: HostedManager): HostedManager {
+  return view;
+}
+
+/** What a local disconnect left at the space: the instance when it is known, or only that a registration may exist. */
+type SkippedRegistration = { skippedRemoteInstanceId?: string; registrationMayStay?: true };
+
+function skippedRegistration(instanceId: string | undefined, recorded: boolean): SkippedRegistration | undefined {
+  if (instanceId) return { skippedRemoteInstanceId: instanceId };
+  return recorded ? { registrationMayStay: true } : undefined;
+}
+
 async function deregisterHostedManagerInstance(input: {
   home: string;
   space: string;
@@ -374,6 +388,7 @@ async function deregisterHostedManagerInstance(input: {
     if (storeIdentity.kind !== "fs") return incomplete("Manager cleanup requires its original filesystem store identity");
     cleanup = { version: 1, space, root: entry.root, provider: entry.userAuth.provider, storeIdentity, instanceId, phase: "pending" };
   }
+  if (cleanup.instanceId === undefined) cleanup = { ...cleanup, instanceId };
   if (cleanup.instanceId !== instanceId) return incomplete(STALE_MANAGER_CLEANUP);
   if (cleanup.phase === "unknown") return incomplete("Manager registration removal is unconfirmed; no automatic request was repeated");
   cleanup = { ...cleanup, phase: "pending" };
@@ -1313,7 +1328,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       return repairHostedManagerCleanup({ home, space, options, attachingUnits, blockedUnits, live, status,
         disconnect: target => this.disconnect(target), refusalFile, start, notify, schedule });
     },
-    async disconnect(space: string, options?: { account?: boolean; local?: boolean }): Promise<{ skippedRemoteInstanceId?: string } | undefined> {
+    async disconnect(space: string, options?: { account?: boolean; local?: boolean }): Promise<SkippedRegistration | undefined> {
       await attachingUnits;
       if (blockedUnits.has(space)) throw new HostedManagerRefusal("MANAGER_UNAVAILABLE", "The retained Manager could not be verified; its registration and hosting intent were kept", "The background service kept the Manager registration.");
       // A crash during child shutdown must not restore a withdrawn hosting intent.
@@ -1333,7 +1348,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         await l.healthTask;
         await l.starting;
       }
-      const held = l ?? { view: status(space), stopping: true, failures: 0 };
+      const held = l ?? { view: withoutInstance(status(space)), stopping: true, failures: 0 };
       let instanceId = held.view.instanceId ?? (!options?.local ? readManagerCleanup(home, space)?.instanceId : undefined);
       if (options?.local && !instanceId) {
         try { instanceId = readManagerCleanup(home, space)?.instanceId; } catch {}
@@ -1364,11 +1379,11 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         return undefined;
       }
       live.set(space, held);
-      let skippedRemoteInstanceId: string | undefined;
+      let skipped: SkippedRegistration | undefined;
       if (options?.local) {
+        skipped = skippedRegistration(instanceId, existsSync(cleanupFile) || existsSync(refusalFile(space)));
         remove(cleanupFile);
         held.view = { ...held.view, registrationCleanup: undefined };
-        skippedRemoteInstanceId = instanceId;
       } else if (instanceId) {
         await deregisterHostedManagerInstance({
           home, space, instanceId, held, incomplete, refuse, remedy,
@@ -1383,7 +1398,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       else if (!options?.local) remove(withdrawalFile(intent));
       remove(refusalFile(space));
       notify();
-      return skippedRemoteInstanceId ? { skippedRemoteInstanceId } : undefined;
+      return skipped;
     },
     async resume(remoteWithdrawals: string[] = [], attemptedRemoval = (_space: string) => false) {
       const recordRefusal = (space: string, error: unknown, code = managerStartupCode(error)) => {

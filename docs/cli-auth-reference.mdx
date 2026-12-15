@@ -653,7 +653,9 @@ verifying that the provider session can still authorize Manager deregistration u
 is passed), then disconnects this computer from each of the account's spaces while still signed
 in. Local machine-service credentials are removed and hosted Managers are deregistered, while a
 space's remote machine-service record may remain; remove the computer in the dashboard to
-revoke its authority. If local state cannot be read or a disconnect fails partway through,
+revoke its authority. When a local sign-out cannot name a space's Manager registration because its
+record names no instance, the result says the registration may stay at the space authority. If local
+state cannot be read or a disconnect fails partway through,
 `cotal logout` stops before revoking the provider session or clearing the cached login and
 names the file or recovery step (picking an unused `.bak` backup name when suggesting `mv`); if the provider session has already expired or been revoked,
 `cotal logout --local` stops local hosting and clears the cached login while leaving remote

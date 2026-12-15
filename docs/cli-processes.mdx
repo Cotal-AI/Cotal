@@ -880,6 +880,8 @@ reply's `repair.state` is `removed-unfinished` and the step fails with cause `CL
 saying the old registration was removed and what is left. Any other answer keeps the record. Repair's own request never names the
 current instance. The daemon request is `manager-repair-cleanup {space}`.
 
+A cleanup record can name no instance when its Manager never reached its first request. Disconnect then takes the instance from the Manager identity file, or from the instance the background service holds for that Manager, and asks the space to remove that registration under the same guard.
+
 The desktop app offers Repair as the one button on the error screens whose cause it handles, and in
 the tray menu. One approval names every change it approves. After a step fails, opening the same
 plan again says so and does not offer its apply button again. Agent apps, when another copy runs the
